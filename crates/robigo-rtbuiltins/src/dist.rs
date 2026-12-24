@@ -19,7 +19,7 @@ const NONNUM: &str = "non-numeric argument to mathematical function";
 /// (shallowly duplicated) and OBJECT/S4 bits onto `to`.
 // R: attrib.c:shallow_duplicate_attrib
 pub(crate) fn shallow_duplicate_attrib(cx: &mut Cx, to: Root<'_>, from: Root<'_>) -> RResult<()> {
-    let has_attrib = from.bind(cx).attrib().is_some();
+    let has_attrib = from.bind(cx).attrib().is_some_and(|a| a.sexptype() != NILSXP);
     if has_attrib {
         cx.scope(|cx, s| {
             let a = s.root(cx, from.bind(cx).attrib().unwrap());

@@ -30,10 +30,11 @@ pub(crate) struct Cache {
     /// (each may be a `CLOSXP` or its lazy-load `PROMSXP` whose forced `prvalue`
     /// is the `CLOSXP`).
     slots: RefCell<[Option<Global>; 9]>,
-    /// Cached immortal `seq.default` symbol and `base::.__S3MethodsTable__.`
-    /// symbol so `seq_s3_clean_in` avoids repeated `find_symbol` hashing.
+    /// Cached immortal `seq.default` symbol, `base::.__S3MethodsTable__.`
+    /// symbol, and `c` symbol so hot intrinsics avoid repeated `find_symbol` hashing.
     seq_default_sym: Cell<Option<robigo_heap::Sexp>>,
     s3_methods_tbl_sym: Cell<Option<robigo_heap::Sexp>>,
+    c_sym: Cell<Option<robigo_heap::Sexp>>,
     /// Warmup latch for `try_base_match_arg`: let the first cold call run R's
     /// `match.arg` (matching GNU R's call-2 compilation threshold) before
     /// enabling the fast path on subsequent calls.
@@ -51,6 +52,7 @@ impl Cache {
             slots: RefCell::new([None, None, None, None, None, None, None, None, None]),
             seq_default_sym: Cell::new(None),
             s3_methods_tbl_sym: Cell::new(None),
+            c_sym: Cell::new(None),
             match_arg_seen: Cell::new(false),
         }
     }
@@ -1088,16 +1090,72 @@ fn try_base_get<'s>(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'s>) ->
     Ok(None)
 }
 
+/// Stack-inline buffer for `match.arg` constant choices (zero heap allocation
+/// for up to 16 choices, falling back to a `Vec` only for larger choice lists).
+enum ChoiceBuf {
+    Inline { buf: [robigo_heap::Sexp; 16], len: usize },
+    Heap(Vec<robigo_heap::Sexp>),
+}
+
+impl ChoiceBuf {
+    #[inline]
+    fn new() -> Self {
+        Self::Inline { buf: [robigo_heap::Sexp::NULL; 16], len: 0 }
+    }
+
+    #[inline]
+    fn push(&mut self, s: robigo_heap::Sexp) {
+        match self {
+            Self::Inline { buf, len } if *len < 16 => {
+                buf[*len] = s;
+                *len += 1;
+            }
+            Self::Inline { buf, len } => {
+                let mut v = Vec::with_capacity(32);
+                v.extend_from_slice(&buf[..*len]);
+                v.push(s);
+                *self = Self::Heap(v);
+            }
+            Self::Heap(v) => v.push(s),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[robigo_heap::Sexp] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+/// Cached immortal `SYMSXP` for `"c"` (avoids hashing `"c"` on every `match.arg`).
+#[inline]
+fn cached_c_sym(cx: &Cx) -> Option<robigo_heap::Sexp> {
+    let cell = &prims::state(cx).intrinsics.c_sym;
+    if let Some(s) = cell.get() {
+        return Some(s);
+    }
+    let s = cx.find_symbol(b"c")?.as_ref().sexp();
+    cell.set(Some(s));
+    Some(s)
+}
+
 /// Extract a list of ASCII `CHARSXP` handles from a plain string literal or a
 /// guarded `base::c("s1", "s2", ...)` default expression (no R code executed).
-fn extract_const_choices(cx: &Cx, expr: Ref<'_>, rho: Ref<'_>) -> Option<Vec<robigo_heap::Sexp>> {
+fn extract_const_choices(cx: &Cx, expr: Ref<'_>, rho: Ref<'_>) -> Option<ChoiceBuf> {
     let na_str = cx.na_string().as_ref().sexp();
-    if expr.sexptype() == STRSXP && !expr.is_object() && expr.attrib().is_none() {
+    if expr.sexptype() == STRSXP && !expr.is_object() && !has_attrib(expr) {
         let sv = expr.as_vector::<Char<'_>>()?;
         if sv.is_empty() {
             return None;
         }
-        let mut out = Vec::with_capacity(sv.len());
+        let mut out = ChoiceBuf::new();
         for i in 0..sv.len() {
             let ch = sv.get(i);
             let s = ch.as_ref().sexp();
@@ -1113,24 +1171,25 @@ fn extract_const_choices(cx: &Cx, expr: Ref<'_>, rho: Ref<'_>) -> Option<Vec<rob
         return None;
     }
     let head_sym = call.car().as_sym()?;
-    if head_sym.name(cx).bytes() != b"c" {
+    let c_sexp = cached_c_sym(cx)?;
+    if head_sym.as_ref().sexp() != c_sexp {
         return None;
     }
     // Verify `c` resolves to base `c` in `rho` (and is not shadowed locally).
-    let base_c = base_binding_val(cx, b"c")?;
+    let base_c = peek_value(cx, cx.symvalue(head_sym))?;
     // SAFETY: `head_sym` is an immortal `SYMSXP` and `rho` is a live `ENVSXP`.
-    let resolved_c = unsafe { cx.fun_lookup_raw(head_sym.as_ref().sexp(), rho.sexp()) }?;
+    let resolved_c = unsafe { cx.fun_lookup_raw(c_sexp, rho.sexp()) }?;
     if resolved_c != base_c.sexp() {
         return None;
     }
-    let mut out = Vec::new();
+    let mut out = ChoiceBuf::new();
     let mut cur = call.cdr().as_cons();
     while let Some(cell) = cur {
         if cell.tag().sexptype() != NILSXP {
             return None;
         }
         let item = cell.car();
-        if item.sexptype() != STRSXP || item.is_object() || item.attrib().is_some() {
+        if item.sexptype() != STRSXP || item.is_object() || has_attrib(item) {
             return None;
         }
         let sv = item.as_vector::<Char<'_>>()?;
@@ -1221,7 +1280,7 @@ fn try_base_match_arg<'s>(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'
             }) else {
                 return Ok(Some(out));
             };
-            let Some(ch) = match_arg_select(cx, arg_val, &choices, na_str) else {
+            let Some(ch) = match_arg_select(cx, arg_val, choices.as_slice(), na_str) else {
                 return Ok(Some(out));
             };
             ch
@@ -1284,12 +1343,14 @@ fn try_base_match_arg<'s>(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'
             // constant default `choices` -> `identical(arg, choices)` is TRUE -> `choices[0]`!
             if binding.missing(cx) == 2 {
                 // Ensure `c` cannot be shadowed inside `rho`'s own frame later.
-                let c_local =
-                    cx.find_symbol(b"c").is_some_and(|cs| !matches!(cx.frame_binding(rho_env, cs), Lookup::Unbound));
+                let c_local = cached_c_sym(cx)
+                    // SAFETY: `cs` is the cached immortal `SYMSXP` for `"c"`.
+                    .and_then(|cs| unsafe { Ref::from_sexp(cs, cx) }.as_sym())
+                    .is_some_and(|cs| !matches!(cx.frame_binding(rho_env, cs), Lookup::Unbound));
                 if c_local {
                     return Ok(Some(out));
                 }
-                choices[0]
+                choices.as_slice()[0]
             } else {
                 // Formal was supplied explicitly: read its value purely without running R code.
                 let arg_sexp = match binding.get(cx) {
@@ -1311,7 +1372,7 @@ fn try_base_match_arg<'s>(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'
                 };
                 // SAFETY: `arg_sexp` is a live object of this isolate.
                 let arg_val = unsafe { Ref::from_sexp(arg_sexp, cx) };
-                let Some(ch) = match_arg_select(cx, arg_val, &choices, na_str) else {
+                let Some(ch) = match_arg_select(cx, arg_val, choices.as_slice(), na_str) else {
                     return Ok(Some(out));
                 };
                 ch

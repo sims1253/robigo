@@ -88,6 +88,28 @@ impl Cx {
         Ok(FreshVec { x, n, cx: self, _t: PhantomData })
     }
 
+    /// A vector of `n` plain elements filled in-place by `f` without prior
+    /// zeroing. `f` receives an uninitialized slice of length `n` and must
+    /// return the initialized `&mut [T]` covering the exact same buffer.
+    #[inline]
+    pub fn alloc_init_slice<'g, T: Plain>(
+        &'g self,
+        n: usize,
+        f: impl FnOnce(&mut [std::mem::MaybeUninit<T>]) -> &mut [T],
+    ) -> Result<FreshVec<'g, T>, NeedGc> {
+        let x = self.alloc_raw(T::SEXPTYPE, n)?;
+        // SAFETY: a fresh vector with room for `n` uninitialized `T` elements.
+        let raw = unsafe { x.std_data() } as *mut std::mem::MaybeUninit<T>;
+        // SAFETY: `raw` is properly aligned and valid for `n` `MaybeUninit<T>` writes.
+        let buf = unsafe { std::slice::from_raw_parts_mut(raw, n) };
+        let inited = f(buf);
+        assert!(
+            inited.len() == n && (n == 0 || inited.as_ptr() == raw.cast::<T>()),
+            "robigo: alloc_init_slice closure did not initialize the provided buffer"
+        );
+        Ok(FreshVec { x, n, cx: self, _t: PhantomData })
+    }
+
     /// [`Cx::alloc_with`] for a fill that can fail: element `i` is `f(i)`
     /// until `f` returns an error, which is returned instead of the vector
     /// (the vector, partly written, is never published).

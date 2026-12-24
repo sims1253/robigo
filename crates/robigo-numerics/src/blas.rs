@@ -112,7 +112,9 @@ pub fn dgemm(
     if m == 0 || n == 0 {
         return;
     }
-    dgemm_with::<Bare>(t, m, n, k, a, lda, b, ldb, c, ldc);
+    if !try_dgemm_avx2(t, m, n, k, a, lda, b, ldb, c, ldc, false) {
+        dgemm_with::<Bare>(t, m, n, k, a, lda, b, ldb, c, ldc);
+    }
     if has_nan(c, m, n, ldc, false) {
         dgemm_x86(t, m, n, k, a, lda, b, ldb, c, ldc);
     }
@@ -138,7 +140,35 @@ pub fn dgemm_finite(
     if m == 0 || n == 0 {
         return;
     }
-    dgemm_with::<Bare>(t, m, n, k, a, lda, b, ldb, c, ldc);
+    if !try_dgemm_avx2(t, m, n, k, a, lda, b, ldb, c, ldc, false) {
+        dgemm_with::<Bare>(t, m, n, k, a, lda, b, ldb, c, ldc);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    if has_nan(c, m, n, ldc, false) {
+        dgemm_x86(t, m, n, k, a, lda, b, ldb, c, ldc);
+    }
+}
+
+/// [`dgemm_finite`] under `NumericPolicy::Fast`: allows AVX2+FMA contraction.
+#[allow(clippy::too_many_arguments)]
+pub fn dgemm_fast(
+    t: Trans,
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[f64],
+    lda: usize,
+    b: &[f64],
+    ldb: usize,
+    c: &mut [f64],
+    ldc: usize,
+) {
+    if m == 0 || n == 0 {
+        return;
+    }
+    if !try_dgemm_avx2(t, m, n, k, a, lda, b, ldb, c, ldc, true) {
+        dgemm_with::<Bare>(t, m, n, k, a, lda, b, ldb, c, ldc);
+    }
     #[cfg(not(target_arch = "x86_64"))]
     if has_nan(c, m, n, ldc, false) {
         dgemm_x86(t, m, n, k, a, lda, b, ldb, c, ldc);
@@ -225,7 +255,9 @@ pub fn dgemv(trans: bool, m: usize, n: usize, a: &[f64], lda: usize, x: &[f64], 
     if m == 0 || n == 0 {
         return;
     }
-    dgemv_with::<Bare>(trans, m, n, a, lda, x, y);
+    if !try_dgemv_avx2(trans, m, n, a, lda, x, y, false) {
+        dgemv_with::<Bare>(trans, m, n, a, lda, x, y);
+    }
     if has_nan(y, if trans { n } else { m }, 1, 0, false) {
         dgemv_x86(trans, m, n, a, lda, x, y);
     }
@@ -236,7 +268,23 @@ pub fn dgemv_finite(trans: bool, m: usize, n: usize, a: &[f64], lda: usize, x: &
     if m == 0 || n == 0 {
         return;
     }
-    dgemv_with::<Bare>(trans, m, n, a, lda, x, y);
+    if !try_dgemv_avx2(trans, m, n, a, lda, x, y, false) {
+        dgemv_with::<Bare>(trans, m, n, a, lda, x, y);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    if has_nan(y, if trans { n } else { m }, 1, 0, false) {
+        dgemv_x86(trans, m, n, a, lda, x, y);
+    }
+}
+
+/// [`dgemv_finite`] under `NumericPolicy::Fast`: allows AVX2+FMA contraction.
+pub fn dgemv_fast(trans: bool, m: usize, n: usize, a: &[f64], lda: usize, x: &[f64], y: &mut [f64]) {
+    if m == 0 || n == 0 {
+        return;
+    }
+    if !try_dgemv_avx2(trans, m, n, a, lda, x, y, true) {
+        dgemv_with::<Bare>(trans, m, n, a, lda, x, y);
+    }
     #[cfg(not(target_arch = "x86_64"))]
     if has_nan(y, if trans { n } else { m }, 1, 0, false) {
         dgemv_x86(trans, m, n, a, lda, x, y);
@@ -283,7 +331,9 @@ pub fn dsyrk_upper(trans: bool, n: usize, k: usize, a: &[f64], lda: usize, c: &m
     if n == 0 {
         return;
     }
-    dsyrk_upper_with::<Bare>(trans, n, k, a, lda, c, ldc);
+    if !try_dsyrk_upper_avx2(trans, n, k, a, lda, c, ldc, false) {
+        dsyrk_upper_with::<Bare>(trans, n, k, a, lda, c, ldc);
+    }
     if has_nan(c, n, n, ldc, true) {
         dsyrk_upper_x86(trans, n, k, a, lda, c, ldc);
     }
@@ -294,10 +344,598 @@ pub fn dsyrk_upper_finite(trans: bool, n: usize, k: usize, a: &[f64], lda: usize
     if n == 0 {
         return;
     }
-    dsyrk_upper_with::<Bare>(trans, n, k, a, lda, c, ldc);
+    if !try_dsyrk_upper_avx2(trans, n, k, a, lda, c, ldc, false) {
+        dsyrk_upper_with::<Bare>(trans, n, k, a, lda, c, ldc);
+    }
     #[cfg(not(target_arch = "x86_64"))]
     if has_nan(c, n, n, ldc, true) {
         dsyrk_upper_x86(trans, n, k, a, lda, c, ldc);
+    }
+}
+
+/// [`dsyrk_upper_finite`] under `NumericPolicy::Fast`: allows AVX2+FMA contraction.
+pub fn dsyrk_upper_fast(trans: bool, n: usize, k: usize, a: &[f64], lda: usize, c: &mut [f64], ldc: usize) {
+    if n == 0 {
+        return;
+    }
+    if !try_dsyrk_upper_avx2(trans, n, k, a, lda, c, ldc, true) {
+        dsyrk_upper_with::<Bare>(trans, n, k, a, lda, c, ldc);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    if has_nan(c, n, n, ldc, true) {
+        dsyrk_upper_x86(trans, n, k, a, lda, c, ldc);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn try_dgemm_avx2(
+    t: Trans,
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[f64],
+    lda: usize,
+    b: &[f64],
+    ldb: usize,
+    c: &mut [f64],
+    ldc: usize,
+    allow_fma: bool,
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if k >= 8 && (m as u128) * (n as u128) * (k as u128) >= 4_096 && std::arch::is_x86_feature_detected!("avx2") {
+            let use_fma = allow_fma && std::arch::is_x86_feature_detected!("fma");
+            avx2_blas::gemm_blocked(t, m, n, k, a, lda, b, ldb, c, ldc, false, use_fma);
+            return true;
+        }
+    }
+    let _ = (t, m, n, k, a, lda, b, ldb, c, ldc, allow_fma);
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn try_dsyrk_upper_avx2(
+    trans: bool,
+    n: usize,
+    k: usize,
+    a: &[f64],
+    lda: usize,
+    c: &mut [f64],
+    ldc: usize,
+    allow_fma: bool,
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if k >= 8 && (n as u128) * (n as u128) * (k as u128) >= 8_192 && std::arch::is_x86_feature_detected!("avx2") {
+            let use_fma = allow_fma && std::arch::is_x86_feature_detected!("fma");
+            let t = if trans { Trans::TN } else { Trans::NT };
+            avx2_blas::gemm_blocked(t, n, n, k, a, lda, a, lda, c, ldc, true, use_fma);
+            return true;
+        }
+    }
+    let _ = (trans, n, k, a, lda, c, ldc, allow_fma);
+    false
+}
+
+#[inline]
+fn try_dgemv_avx2(
+    trans: bool,
+    m: usize,
+    n: usize,
+    a: &[f64],
+    lda: usize,
+    x: &[f64],
+    y: &mut [f64],
+    allow_fma: bool,
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if m >= 16 && n >= 16 && std::arch::is_x86_feature_detected!("avx2") {
+            let use_fma = allow_fma && std::arch::is_x86_feature_detected!("fma");
+            avx2_blas::gemv(trans, m, n, a, lda, x, y, use_fma);
+            return true;
+        }
+    }
+    let _ = (trans, m, n, a, lda, x, y, allow_fma);
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+mod avx2_blas {
+    //! Cache-blocked, packed 8×6 AVX2 BLAS kernels.
+    //!
+    //! In exact mode (`use_fma == false`), every element `(i, j)` executes
+    //! `c = c + a[i, l] * b[l, j]` strictly in ascending order `l = 0..k`
+    //! using separate `vmulpd` and `vaddpd` (no FMA contraction), producing
+    //! bit-for-bit identical results to netlib reference BLAS on every finite
+    //! input. In fast mode (`use_fma == true`), uses `vfmadd231pd`.
+    use super::Trans;
+    use core::arch::x86_64::*;
+
+    const MR: usize = 8;
+    const NR: usize = 6;
+    const MC: usize = 96;
+    const KC: usize = 256;
+    const NC: usize = 120;
+
+    fn pack_a(t: Trans, a: &[f64], lda: usize, ic: usize, mc: usize, pc: usize, kc: usize, dst: &mut [f64]) {
+        let mut idx = 0usize;
+        let mut ir = 0usize;
+        while ir < mc {
+            let mr = (mc - ir).min(MR);
+            match t {
+                Trans::NN | Trans::NT => {
+                    for l in 0..kc {
+                        let col = (pc + l) * lda + ic + ir;
+                        dst[idx..(mr + idx)].copy_from_slice(&a[col..(mr + col)]);
+                        dst[(idx + mr)..(idx + MR)].fill(0.0);
+                        idx += MR;
+                    }
+                }
+                Trans::TN => {
+                    for l in 0..kc {
+                        let row = pc + l;
+                        for ii in 0..mr {
+                            dst[idx + ii] = a[row + (ic + ir + ii) * lda];
+                        }
+                        for ii in mr..MR {
+                            dst[idx + ii] = 0.0;
+                        }
+                        idx += MR;
+                    }
+                }
+            }
+            ir += MR;
+        }
+    }
+
+    fn pack_b(t: Trans, b: &[f64], ldb: usize, pc: usize, kc: usize, jc: usize, nc: usize, dst: &mut [f64]) {
+        let mut idx = 0usize;
+        let mut jr = 0usize;
+        while jr < nc {
+            let nr = (nc - jr).min(NR);
+            match t {
+                Trans::NN | Trans::TN => {
+                    for l in 0..kc {
+                        let row = pc + l;
+                        for jj in 0..nr {
+                            dst[idx + jj] = b[row + (jc + jr + jj) * ldb];
+                        }
+                        for jj in nr..NR {
+                            dst[idx + jj] = 0.0;
+                        }
+                        idx += NR;
+                    }
+                }
+                Trans::NT => {
+                    for l in 0..kc {
+                        let col = (pc + l) * ldb + jc + jr;
+                        dst[idx..(nr + idx)].copy_from_slice(&b[col..(nr + col)]);
+                        dst[(idx + nr)..(idx + NR)].fill(0.0);
+                        idx += NR;
+                    }
+                }
+            }
+            jr += NR;
+        }
+    }
+
+    macro_rules! mul_add_exact {
+        ($a:expr, $b:expr, $c:expr) => {
+            _mm256_add_pd($c, _mm256_mul_pd($a, $b))
+        };
+    }
+
+    macro_rules! mul_add_fma {
+        ($a:expr, $b:expr, $c:expr) => {
+            _mm256_fmadd_pd($a, $b, $c)
+        };
+    }
+
+    macro_rules! define_micro_8x6 {
+        ($name:ident, $feat:literal, $acc_op:ident) => {
+            /// # Safety
+            /// Caller guarantees CPU supports `$feat`, `pa` has `kc * 8` readable
+            /// `f64`s, `pb` has `kc * 6` readable `f64`s, and `c_ptr` covers an
+            /// `8 × 6` column-major tile with stride `ldc >= 8`.
+            #[target_feature(enable = $feat)]
+            unsafe fn $name(
+                kc: usize,
+                mut pa: *const f64,
+                mut pb: *const f64,
+                c_ptr: *mut f64,
+                ldc: usize,
+                first_k: bool,
+            ) {
+                // SAFETY: caller's contract on CPU features and buffer bounds.
+                unsafe {
+                    let (
+                        mut c00,
+                        mut c10,
+                        mut c01,
+                        mut c11,
+                        mut c02,
+                        mut c12,
+                        mut c03,
+                        mut c13,
+                        mut c04,
+                        mut c14,
+                        mut c05,
+                        mut c15,
+                    ) = if first_k {
+                        let z = _mm256_setzero_pd();
+                        (z, z, z, z, z, z, z, z, z, z, z, z)
+                    } else {
+                        (
+                            _mm256_loadu_pd(c_ptr),
+                            _mm256_loadu_pd(c_ptr.add(4)),
+                            _mm256_loadu_pd(c_ptr.add(ldc)),
+                            _mm256_loadu_pd(c_ptr.add(ldc + 4)),
+                            _mm256_loadu_pd(c_ptr.add(2 * ldc)),
+                            _mm256_loadu_pd(c_ptr.add(2 * ldc + 4)),
+                            _mm256_loadu_pd(c_ptr.add(3 * ldc)),
+                            _mm256_loadu_pd(c_ptr.add(3 * ldc + 4)),
+                            _mm256_loadu_pd(c_ptr.add(4 * ldc)),
+                            _mm256_loadu_pd(c_ptr.add(4 * ldc + 4)),
+                            _mm256_loadu_pd(c_ptr.add(5 * ldc)),
+                            _mm256_loadu_pd(c_ptr.add(5 * ldc + 4)),
+                        )
+                    };
+                    for _ in 0..kc {
+                        let a0 = _mm256_loadu_pd(pa);
+                        let a1 = _mm256_loadu_pd(pa.add(4));
+                        let b0 = _mm256_broadcast_sd(&*pb);
+                        c00 = $acc_op!(a0, b0, c00);
+                        c10 = $acc_op!(a1, b0, c10);
+                        let b1 = _mm256_broadcast_sd(&*pb.add(1));
+                        c01 = $acc_op!(a0, b1, c01);
+                        c11 = $acc_op!(a1, b1, c11);
+                        let b2 = _mm256_broadcast_sd(&*pb.add(2));
+                        c02 = $acc_op!(a0, b2, c02);
+                        c12 = $acc_op!(a1, b2, c12);
+                        let b3 = _mm256_broadcast_sd(&*pb.add(3));
+                        c03 = $acc_op!(a0, b3, c03);
+                        c13 = $acc_op!(a1, b3, c13);
+                        let b4 = _mm256_broadcast_sd(&*pb.add(4));
+                        c04 = $acc_op!(a0, b4, c04);
+                        c14 = $acc_op!(a1, b4, c14);
+                        let b5 = _mm256_broadcast_sd(&*pb.add(5));
+                        c05 = $acc_op!(a0, b5, c05);
+                        c15 = $acc_op!(a1, b5, c15);
+                        pa = pa.add(MR);
+                        pb = pb.add(NR);
+                    }
+                    _mm256_storeu_pd(c_ptr, c00);
+                    _mm256_storeu_pd(c_ptr.add(4), c10);
+                    _mm256_storeu_pd(c_ptr.add(ldc), c01);
+                    _mm256_storeu_pd(c_ptr.add(ldc + 4), c11);
+                    _mm256_storeu_pd(c_ptr.add(2 * ldc), c02);
+                    _mm256_storeu_pd(c_ptr.add(2 * ldc + 4), c12);
+                    _mm256_storeu_pd(c_ptr.add(3 * ldc), c03);
+                    _mm256_storeu_pd(c_ptr.add(3 * ldc + 4), c13);
+                    _mm256_storeu_pd(c_ptr.add(4 * ldc), c04);
+                    _mm256_storeu_pd(c_ptr.add(4 * ldc + 4), c14);
+                    _mm256_storeu_pd(c_ptr.add(5 * ldc), c05);
+                    _mm256_storeu_pd(c_ptr.add(5 * ldc + 4), c15);
+                }
+            }
+        };
+    }
+
+    define_micro_8x6!(micro_8x6_exact, "avx2", mul_add_exact);
+    define_micro_8x6!(micro_8x6_fma, "avx2,fma", mul_add_fma);
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn gemm_blocked(
+        t: Trans,
+        m: usize,
+        n: usize,
+        k: usize,
+        a: &[f64],
+        lda: usize,
+        b: &[f64],
+        ldb: usize,
+        c: &mut [f64],
+        ldc: usize,
+        upper_only: bool,
+        use_fma: bool,
+    ) {
+        // Validate input slice bounds once up front so the microkernel's raw
+        // pointer accesses are guaranteed in-bounds.
+        let (a_rows, a_cols) = match t {
+            Trans::NN | Trans::NT => (m, k),
+            Trans::TN => (k, m),
+        };
+        let (b_rows, b_cols) = match t {
+            Trans::NN | Trans::TN => (k, n),
+            Trans::NT => (n, k),
+        };
+        assert!(lda >= a_rows && ldb >= b_rows && ldc >= m);
+        assert!(a.len() >= (a_cols - 1) * lda + a_rows);
+        assert!(b.len() >= (b_cols - 1) * ldb + b_rows);
+        assert!(c.len() >= (n - 1) * ldc + m);
+
+        let max_mc = m.min(MC).next_multiple_of(MR);
+        let max_nc = n.min(NC).next_multiple_of(NR);
+        let max_kc = k.min(KC);
+        let mut pa_buf = vec![0.0f64; max_mc * max_kc];
+        let mut pb_buf = vec![0.0f64; max_nc * max_kc];
+        let mut edge = [0.0f64; MR * NR];
+
+        let mut jc = 0usize;
+        while jc < n {
+            let nc = (n - jc).min(NC);
+            let mut pc = 0usize;
+            while pc < k {
+                let kc = (k - pc).min(KC);
+                let first_k = pc == 0;
+                pack_b(t, b, ldb, pc, kc, jc, nc, &mut pb_buf);
+
+                let m_lim = if upper_only { (jc + nc).min(m) } else { m };
+                let mut ic = 0usize;
+                while ic < m_lim {
+                    let mc = (m_lim - ic).min(MC);
+                    pack_a(t, a, lda, ic, mc, pc, kc, &mut pa_buf);
+
+                    let mut jr = 0usize;
+                    let mut pb_off = 0usize;
+                    while jr < nc {
+                        let nr = (nc - jr).min(NR);
+                        let col_start = jc + jr;
+                        let col_end = col_start + nr - 1;
+                        let mut ir = 0usize;
+                        let mut pa_off = 0usize;
+                        while ir < mc {
+                            let mr = (mc - ir).min(MR);
+                            let row_start = ic + ir;
+                            if upper_only && row_start > col_end {
+                                break;
+                            }
+                            let row_end = row_start + mr - 1;
+                            let full_tile = mr == MR && nr == NR && (!upper_only || row_end <= col_start);
+                            if full_tile {
+                                // SAFETY: `avx2` (and `fma` when `use_fma`) checked by caller;
+                                // `pa_buf`/`pb_buf`/`c` bounds verified above and `ldc >= m >= 8`.
+                                unsafe {
+                                    let pa_ptr = pa_buf.as_ptr().add(pa_off);
+                                    let pb_ptr = pb_buf.as_ptr().add(pb_off);
+                                    let c_ptr = c.as_mut_ptr().add(row_start + col_start * ldc);
+                                    if use_fma {
+                                        micro_8x6_fma(kc, pa_ptr, pb_ptr, c_ptr, ldc, first_k);
+                                    } else {
+                                        micro_8x6_exact(kc, pa_ptr, pb_ptr, c_ptr, ldc, first_k);
+                                    }
+                                }
+                            } else {
+                                if !first_k {
+                                    for jj in 0..nr {
+                                        let gcol = col_start + jj;
+                                        let i_lim = if upper_only {
+                                            if gcol < row_start { 0 } else { (gcol - row_start + 1).min(mr) }
+                                        } else {
+                                            mr
+                                        };
+                                        for ii in 0..i_lim {
+                                            edge[ii + jj * MR] = c[row_start + ii + gcol * ldc];
+                                        }
+                                    }
+                                }
+                                // SAFETY: `edge` is `[f64; 48]` (`8 × 6`, stride `MR = 8`);
+                                // `pa_buf`/`pb_buf` bounds verified above.
+                                unsafe {
+                                    let pa_ptr = pa_buf.as_ptr().add(pa_off);
+                                    let pb_ptr = pb_buf.as_ptr().add(pb_off);
+                                    if use_fma {
+                                        micro_8x6_fma(kc, pa_ptr, pb_ptr, edge.as_mut_ptr(), MR, first_k);
+                                    } else {
+                                        micro_8x6_exact(kc, pa_ptr, pb_ptr, edge.as_mut_ptr(), MR, first_k);
+                                    }
+                                }
+                                for jj in 0..nr {
+                                    let gcol = col_start + jj;
+                                    let i_lim = if upper_only {
+                                        if gcol < row_start { 0 } else { (gcol - row_start + 1).min(mr) }
+                                    } else {
+                                        mr
+                                    };
+                                    for ii in 0..i_lim {
+                                        c[row_start + ii + gcol * ldc] = edge[ii + jj * MR];
+                                    }
+                                }
+                            }
+                            pa_off += MR * kc;
+                            ir += MR;
+                        }
+                        pb_off += NR * kc;
+                        jr += NR;
+                    }
+                    ic += MC;
+                }
+                pc += KC;
+            }
+            jc += NC;
+        }
+    }
+
+    macro_rules! define_gemv_n {
+        ($name:ident, $feat:literal, $acc_op:ident) => {
+            /// # Safety
+            /// Caller guarantees CPU supports `$feat` and slice bounds hold.
+            #[target_feature(enable = $feat)]
+            unsafe fn $name(m: usize, n: usize, a: &[f64], lda: usize, x: &[f64], y: &mut [f64]) {
+                y[..m].fill(0.0);
+                let ap = a.as_ptr();
+                let yp = y.as_mut_ptr();
+                let mut j = 0usize;
+                while j + 4 <= n {
+                    // SAFETY: `j + 4 <= n` and `a`/`y` bounds validated by caller.
+                    unsafe {
+                        let x0 = _mm256_set1_pd(*x.get_unchecked(j));
+                        let x1 = _mm256_set1_pd(*x.get_unchecked(j + 1));
+                        let x2 = _mm256_set1_pd(*x.get_unchecked(j + 2));
+                        let x3 = _mm256_set1_pd(*x.get_unchecked(j + 3));
+                        let c0 = ap.add(j * lda);
+                        let c1 = ap.add((j + 1) * lda);
+                        let c2 = ap.add((j + 2) * lda);
+                        let c3 = ap.add((j + 3) * lda);
+                        let mut i = 0usize;
+                        while i + 8 <= m {
+                            let mut y0 = _mm256_loadu_pd(yp.add(i));
+                            let mut y1 = _mm256_loadu_pd(yp.add(i + 4));
+                            y0 = $acc_op!(_mm256_loadu_pd(c0.add(i)), x0, y0);
+                            y1 = $acc_op!(_mm256_loadu_pd(c0.add(i + 4)), x0, y1);
+                            y0 = $acc_op!(_mm256_loadu_pd(c1.add(i)), x1, y0);
+                            y1 = $acc_op!(_mm256_loadu_pd(c1.add(i + 4)), x1, y1);
+                            y0 = $acc_op!(_mm256_loadu_pd(c2.add(i)), x2, y0);
+                            y1 = $acc_op!(_mm256_loadu_pd(c2.add(i + 4)), x2, y1);
+                            y0 = $acc_op!(_mm256_loadu_pd(c3.add(i)), x3, y0);
+                            y1 = $acc_op!(_mm256_loadu_pd(c3.add(i + 4)), x3, y1);
+                            _mm256_storeu_pd(yp.add(i), y0);
+                            _mm256_storeu_pd(yp.add(i + 4), y1);
+                            i += 8;
+                        }
+                        if i + 4 <= m {
+                            let mut y0 = _mm256_loadu_pd(yp.add(i));
+                            y0 = $acc_op!(_mm256_loadu_pd(c0.add(i)), x0, y0);
+                            y0 = $acc_op!(_mm256_loadu_pd(c1.add(i)), x1, y0);
+                            y0 = $acc_op!(_mm256_loadu_pd(c2.add(i)), x2, y0);
+                            y0 = $acc_op!(_mm256_loadu_pd(c3.add(i)), x3, y0);
+                            _mm256_storeu_pd(yp.add(i), y0);
+                            i += 4;
+                        }
+                        while i < m {
+                            let mut acc = *yp.add(i);
+                            acc += *x.get_unchecked(j) * *c0.add(i);
+                            acc += *x.get_unchecked(j + 1) * *c1.add(i);
+                            acc += *x.get_unchecked(j + 2) * *c2.add(i);
+                            acc += *x.get_unchecked(j + 3) * *c3.add(i);
+                            *yp.add(i) = acc;
+                            i += 1;
+                        }
+                    }
+                    j += 4;
+                }
+                while j < n {
+                    // SAFETY: `j < n` and bounds validated by caller.
+                    unsafe {
+                        let x0 = _mm256_set1_pd(*x.get_unchecked(j));
+                        let c0 = ap.add(j * lda);
+                        let mut i = 0usize;
+                        while i + 4 <= m {
+                            let mut y0 = _mm256_loadu_pd(yp.add(i));
+                            y0 = $acc_op!(_mm256_loadu_pd(c0.add(i)), x0, y0);
+                            _mm256_storeu_pd(yp.add(i), y0);
+                            i += 4;
+                        }
+                        while i < m {
+                            *yp.add(i) += *x.get_unchecked(j) * *c0.add(i);
+                            i += 1;
+                        }
+                    }
+                    j += 1;
+                }
+            }
+        };
+    }
+
+    macro_rules! define_gemv_t {
+        ($name:ident, $feat:literal, $acc_op:ident) => {
+            /// # Safety
+            /// Caller guarantees CPU supports `$feat` and slice bounds hold.
+            #[target_feature(enable = $feat)]
+            unsafe fn $name(m: usize, n: usize, a: &[f64], lda: usize, x: &[f64], y: &mut [f64]) {
+                let ap = a.as_ptr();
+                let xp = x.as_ptr();
+                let mut j = 0usize;
+                while j + 4 <= n {
+                    // SAFETY: `j + 4 <= n` and `a`/`x`/`y` bounds validated by caller.
+                    unsafe {
+                        let c0 = ap.add(j * lda);
+                        let c1 = ap.add((j + 1) * lda);
+                        let c2 = ap.add((j + 2) * lda);
+                        let c3 = ap.add((j + 3) * lda);
+                        let mut acc = _mm256_setzero_pd();
+                        let mut i = 0usize;
+                        while i + 4 <= m {
+                            let a0 = _mm256_loadu_pd(c0.add(i));
+                            let a1 = _mm256_loadu_pd(c1.add(i));
+                            let a2 = _mm256_loadu_pd(c2.add(i));
+                            let a3 = _mm256_loadu_pd(c3.add(i));
+                            let t0 = _mm256_unpacklo_pd(a0, a1);
+                            let t1 = _mm256_unpackhi_pd(a0, a1);
+                            let t2 = _mm256_unpacklo_pd(a2, a3);
+                            let t3 = _mm256_unpackhi_pd(a2, a3);
+                            let r0 = _mm256_permute2f128_pd::<0x20>(t0, t2);
+                            let r1 = _mm256_permute2f128_pd::<0x20>(t1, t3);
+                            let r2 = _mm256_permute2f128_pd::<0x31>(t0, t2);
+                            let r3 = _mm256_permute2f128_pd::<0x31>(t1, t3);
+                            acc = $acc_op!(r0, _mm256_broadcast_sd(&*xp.add(i)), acc);
+                            acc = $acc_op!(r1, _mm256_broadcast_sd(&*xp.add(i + 1)), acc);
+                            acc = $acc_op!(r2, _mm256_broadcast_sd(&*xp.add(i + 2)), acc);
+                            acc = $acc_op!(r3, _mm256_broadcast_sd(&*xp.add(i + 3)), acc);
+                            i += 4;
+                        }
+                        let mut lane = [0.0f64; 4];
+                        _mm256_storeu_pd(lane.as_mut_ptr(), acc);
+                        while i < m {
+                            let xv = *xp.add(i);
+                            lane[0] += *c0.add(i) * xv;
+                            lane[1] += *c1.add(i) * xv;
+                            lane[2] += *c2.add(i) * xv;
+                            lane[3] += *c3.add(i) * xv;
+                            i += 1;
+                        }
+                        y[j] = 0.0 + lane[0];
+                        y[j + 1] = 0.0 + lane[1];
+                        y[j + 2] = 0.0 + lane[2];
+                        y[j + 3] = 0.0 + lane[3];
+                    }
+                    j += 4;
+                }
+                while j < n {
+                    let mut temp = 0.0;
+                    let col = j * lda;
+                    for i in 0..m {
+                        temp += a[col + i] * x[i];
+                    }
+                    y[j] = 0.0 + temp;
+                    j += 1;
+                }
+            }
+        };
+    }
+
+    define_gemv_n!(gemv_n_exact, "avx2", mul_add_exact);
+    define_gemv_n!(gemv_n_fma, "avx2,fma", mul_add_fma);
+    define_gemv_t!(gemv_t_exact, "avx2", mul_add_exact);
+    define_gemv_t!(gemv_t_fma, "avx2,fma", mul_add_fma);
+
+    pub(super) fn gemv(
+        trans: bool,
+        m: usize,
+        n: usize,
+        a: &[f64],
+        lda: usize,
+        x: &[f64],
+        y: &mut [f64],
+        use_fma: bool,
+    ) {
+        assert!(lda >= m);
+        assert!(a.len() >= (n - 1) * lda + m);
+        assert!(x.len() >= if trans { m } else { n });
+        assert!(y.len() >= if trans { n } else { m });
+        // SAFETY: CPU feature verified by caller and slice bounds asserted above.
+        unsafe {
+            match (trans, use_fma) {
+                (false, false) => gemv_n_exact(m, n, a, lda, x, y),
+                (false, true) => gemv_n_fma(m, n, a, lda, x, y),
+                (true, false) => gemv_t_exact(m, n, a, lda, x, y),
+                (true, true) => gemv_t_fma(m, n, a, lda, x, y),
+            }
+        }
     }
 }
 
@@ -774,6 +1412,113 @@ mod tests {
         // re = sub(NA_Q, P) = NA_Q; im = add(ai*br=1, bi*ar=p*na=P) = P.
         assert_eq!(c_tn[0].0.to_bits(), NA_Q);
         assert_eq!(c_tn[0].1.to_bits(), P);
+    }
+
+    #[test]
+    fn avx2_blas_matches_bare_bit_for_bit() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            match seed & 31 {
+                0 => 0.0,
+                1 => -0.0,
+                _ => ((seed >> 11) as f64 / (1u64 << 53) as f64 - 0.5) * 1e3,
+            }
+        };
+
+        // Test odd/prime dimensions that cross MC=96, NC=120, KC=256 and MR=8, NR=6 edges.
+        for &(m, n, k) in &[(17, 19, 23), (32, 30, 16), (97, 121, 259)] {
+            for &t in &[Trans::NN, Trans::TN, Trans::NT] {
+                let (a_len, lda) = match t {
+                    Trans::NN | Trans::NT => (m * k, m),
+                    Trans::TN => (k * m, k),
+                };
+                let (b_len, ldb) = match t {
+                    Trans::NN | Trans::TN => (k * n, k),
+                    Trans::NT => (n * k, n),
+                };
+                let a: Vec<f64> = (0..a_len).map(|_| rnd()).collect();
+                let b: Vec<f64> = (0..b_len).map(|_| rnd()).collect();
+                let mut c_ref = vec![0.0; m * n];
+                let mut c_got = vec![0.0; m * n];
+                dgemm_with::<Bare>(t, m, n, k, &a, lda, &b, ldb, &mut c_ref, m);
+                dgemm_finite(t, m, n, k, &a, lda, &b, ldb, &mut c_got, m);
+                for idx in 0..m * n {
+                    assert_eq!(
+                        c_got[idx].to_bits(),
+                        c_ref[idx].to_bits(),
+                        "dgemm {t:?} ({m}x{n}x{k}) mismatch at {idx}: got {} vs ref {}",
+                        c_got[idx],
+                        c_ref[idx]
+                    );
+                }
+            }
+        }
+
+        // Test dsyrk_upper (both trans = false and true) crossing block boundaries.
+        for &(n, k) in &[(19, 25), (103, 261)] {
+            for &trans in &[false, true] {
+                let lda = if trans { k } else { n };
+                let a: Vec<f64> = (0..n * k).map(|_| rnd()).collect();
+                let mut c_ref = vec![f64::NAN; n * n];
+                let mut c_got = vec![f64::NAN; n * n];
+                dsyrk_upper_with::<Bare>(trans, n, k, &a, lda, &mut c_ref, n);
+                dsyrk_upper_finite(trans, n, k, &a, lda, &mut c_got, n);
+                for j in 0..n {
+                    for i in 0..=j {
+                        let idx = i + j * n;
+                        assert_eq!(
+                            c_got[idx].to_bits(),
+                            c_ref[idx].to_bits(),
+                            "dsyrk trans={trans} ({n}x{k}) mismatch at ({i},{j})"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Test dgemv (both trans = false and true).
+        for &(m, n) in &[(17, 19), (65, 73)] {
+            for &trans in &[false, true] {
+                let a: Vec<f64> = (0..m * n).map(|_| rnd()).collect();
+                let x: Vec<f64> = (0..if trans { m } else { n }).map(|_| rnd()).collect();
+                let leny = if trans { n } else { m };
+                let mut y_ref = vec![0.0; leny];
+                let mut y_got = vec![0.0; leny];
+                dgemv_with::<Bare>(trans, m, n, &a, m, &x, &mut y_ref);
+                dgemv_finite(trans, m, n, &a, m, &x, &mut y_got);
+                for i in 0..leny {
+                    assert_eq!(y_got[i].to_bits(), y_ref[i].to_bits(), "dgemv trans={trans} ({m}x{n}) mismatch at {i}");
+                }
+            }
+        }
+
+        // Test non-finite inputs (Inf * 0.0, NaN payload preservation) in full `dgemm`/`dsyrk_upper`/`dgemv`.
+        let (m, n, k) = (17, 19, 21);
+        let mut a: Vec<f64> = (0..m * k).map(|_| rnd()).collect();
+        let mut b: Vec<f64> = (0..k * n).map(|_| rnd()).collect();
+        a[0] = f64::INFINITY;
+        b[0] = 0.0;
+        a[5] = f64::from_bits(0x7ff8_0000_0000_07a2);
+        let mut c_ref = vec![0.0; m * n];
+        let mut c_got = vec![0.0; m * n];
+        dgemm_x86(Trans::NN, m, n, k, &a, m, &b, k, &mut c_ref, m);
+        dgemm(Trans::NN, m, n, k, &a, m, &b, k, &mut c_got, m);
+        for idx in 0..m * n {
+            assert_eq!(c_got[idx].to_bits(), c_ref[idx].to_bits(), "nonfinite dgemm mismatch at {idx}");
+        }
+        let mut s_ref = vec![f64::NAN; m * m];
+        let mut s_got = vec![f64::NAN; m * m];
+        dsyrk_upper_x86(false, m, k, &a, m, &mut s_ref, m);
+        dsyrk_upper(false, m, k, &a, m, &mut s_got, m);
+        for j in 0..m {
+            for i in 0..=j {
+                let idx = i + j * m;
+                assert_eq!(s_got[idx].to_bits(), s_ref[idx].to_bits(), "nonfinite dsyrk mismatch at ({i},{j})");
+            }
+        }
     }
 
     /// What the x86-64 NaN rules cost a 200 x 200 `dgemm` on the target that

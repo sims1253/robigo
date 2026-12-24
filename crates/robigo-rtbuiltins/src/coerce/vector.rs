@@ -720,7 +720,7 @@ fn coerce_package_altrep(cx: &mut Cx, v: Root<'_>, ty: u8, keep_attrs: bool, out
             if keep_attrs {
                 let (has_attr, is_obj, is_s4) = {
                     let vv = v.bind(cx);
-                    (vv.attrib().is_some(), vv.is_object(), vv.is_s4())
+                    (vv.attrib().is_some_and(|a| a.sexptype() != NILSXP), vv.is_object(), vv.is_s4())
                 };
                 if has_attr {
                     let attr = s.root(cx, v.bind(cx).attrib().unwrap());
@@ -734,7 +734,10 @@ fn coerce_package_altrep(cx: &mut Cx, v: Root<'_>, ty: u8, keep_attrs: bool, out
             return Ok(());
         }
         let tmp = s.capture(cx, |cx, o| cx.altrep_to_std_vec(v, false, o))?;
-        if keep_attrs && let Some(attr) = v.bind(cx).attrib() {
+        if keep_attrs
+            && let Some(attr) = v.bind(cx).attrib()
+            && attr.sexptype() != NILSXP
+        {
             let ar = s.root(cx, attr);
             cx.set_attrib_list(tmp, ar);
         }

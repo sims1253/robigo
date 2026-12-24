@@ -228,11 +228,11 @@ mod avx2 {
             /// # Safety
             /// Caller must ensure CPU supports `avx2` and `xs.len() == ys.len() == out.len()`.
             #[target_feature(enable = "avx2")]
-            unsafe fn $fn_name(xs: &[f64], ys: &[f64], out: &mut [f64], x_dest: bool) {
+            unsafe fn $fn_name(xs: &[f64], ys: &[f64], out: &mut [core::mem::MaybeUninit<f64>], x_dest: bool) {
                 let n = out.len();
                 let xp = xs.as_ptr();
                 let yp = ys.as_ptr();
-                let op = out.as_mut_ptr();
+                let op = out.as_mut_ptr().cast::<f64>();
                 let mut nan_acc = _mm256_setzero_pd();
                 let mut i = 0usize;
                 while i + 8 <= n {
@@ -258,10 +258,12 @@ mod avx2 {
                     i += 4;
                 }
                 if _mm256_movemask_pd(nan_acc) != 0 {
-                    repair_eq($op, &xs[..i], &ys[..i], &mut out[..i], x_dest);
+                    // SAFETY: elements `0..i` were just written by `_mm256_storeu_pd`.
+                    let init_prefix = unsafe { core::slice::from_raw_parts_mut(op, i) };
+                    repair_eq($op, &xs[..i], &ys[..i], init_prefix, x_dest);
                 }
                 while i < n {
-                    out[i] = scalar_op($op, xs[i], ys[i], x_dest);
+                    out[i].write(scalar_op($op, xs[i], ys[i], x_dest));
                     i += 1;
                 }
             }
@@ -275,11 +277,11 @@ mod avx2 {
             /// # Safety
             /// Caller must ensure CPU supports `avx2` and `xs.len() == ys.len() == out.len()`.
             #[target_feature(enable = "avx2")]
-            unsafe fn $fn_name(xs: &[f64], ys: &[f64], out: &mut [f64]) {
+            unsafe fn $fn_name(xs: &[f64], ys: &[f64], out: &mut [core::mem::MaybeUninit<f64>]) {
                 let n = out.len();
                 let xp = xs.as_ptr();
                 let yp = ys.as_ptr();
-                let op = out.as_mut_ptr();
+                let op = out.as_mut_ptr().cast::<f64>();
                 let mut i = 0usize;
                 while i + 8 <= n {
                     // SAFETY: `i + 8 <= n`.
@@ -300,7 +302,7 @@ mod avx2 {
                     i += 4;
                 }
                 while i < n {
-                    out[i] = scalar_op($op, xs[i], ys[i], true);
+                    out[i].write(scalar_op($op, xs[i], ys[i], true));
                     i += 1;
                 }
             }
@@ -315,7 +317,13 @@ mod avx2 {
     /// # Safety
     /// Caller must ensure the CPU supports `avx2` and `xs.len() == ys.len() == out.len()`.
     #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn binary_eq(op: VecOp, xs: &[f64], ys: &[f64], out: &mut [f64], x_dest: bool) {
+    pub(super) unsafe fn binary_eq(
+        op: VecOp,
+        xs: &[f64],
+        ys: &[f64],
+        out: &mut [core::mem::MaybeUninit<f64>],
+        x_dest: bool,
+    ) {
         // SAFETY: CPU feature `avx2` guaranteed by caller.
         unsafe {
             match op {
@@ -340,10 +348,10 @@ mod avx2 {
             /// # Safety
             /// Caller must ensure CPU supports `avx2` and `xs.len() == out.len()`.
             #[target_feature(enable = "avx2")]
-            unsafe fn $fn_name(xs: &[f64], s: f64, out: &mut [f64], x_dest: bool) {
+            unsafe fn $fn_name(xs: &[f64], s: f64, out: &mut [core::mem::MaybeUninit<f64>], x_dest: bool) {
                 let n = out.len();
                 let xp = xs.as_ptr();
-                let op = out.as_mut_ptr();
+                let op = out.as_mut_ptr().cast::<f64>();
                 let sv = _mm256_set1_pd(s);
                 let need_check = $comm && !scalar_is_safe($op, s);
                 let mut nan_acc = _mm256_setzero_pd();
@@ -375,10 +383,12 @@ mod avx2 {
                     i += 4;
                 }
                 if need_check && _mm256_movemask_pd(nan_acc) != 0 {
-                    repair_scalar_r($op, &xs[..i], s, &mut out[..i], x_dest);
+                    // SAFETY: elements `0..i` were just written by `_mm256_storeu_pd`.
+                    let init_prefix = unsafe { core::slice::from_raw_parts_mut(op, i) };
+                    repair_scalar_r($op, &xs[..i], s, init_prefix, x_dest);
                 }
                 while i < n {
-                    out[i] = scalar_op($op, xs[i], s, x_dest);
+                    out[i].write(scalar_op($op, xs[i], s, x_dest));
                     i += 1;
                 }
             }
@@ -393,7 +403,13 @@ mod avx2 {
     /// # Safety
     /// Caller must ensure CPU supports `avx2` and `xs.len() == out.len()`.
     #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn binary_scalar_r(op: VecOp, xs: &[f64], s: f64, out: &mut [f64], x_dest: bool) {
+    pub(super) unsafe fn binary_scalar_r(
+        op: VecOp,
+        xs: &[f64],
+        s: f64,
+        out: &mut [core::mem::MaybeUninit<f64>],
+        x_dest: bool,
+    ) {
         // SAFETY: CPU feature `avx2` guaranteed by caller.
         unsafe {
             match op {
@@ -408,10 +424,16 @@ mod avx2 {
     /// # Safety
     /// Caller must ensure CPU supports `avx2` and `ys.len() == out.len()`.
     #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn binary_scalar_l(op: VecOp, s: f64, ys: &[f64], out: &mut [f64], x_dest: bool) {
+    pub(super) unsafe fn binary_scalar_l(
+        op: VecOp,
+        s: f64,
+        ys: &[f64],
+        out: &mut [core::mem::MaybeUninit<f64>],
+        x_dest: bool,
+    ) {
         let n = out.len();
         let yp = ys.as_ptr();
-        let op_p = out.as_mut_ptr();
+        let op_p = out.as_mut_ptr().cast::<f64>();
         let sv = _mm256_set1_pd(s);
         // SAFETY: CPU feature `avx2` guaranteed by caller.
         unsafe {
@@ -450,10 +472,11 @@ mod avx2 {
                             i += 4;
                         }
                         if _mm256_movemask_pd(nan_acc) != 0 {
-                            repair_scalar_l(op, s, &ys[..i], &mut out[..i], x_dest);
+                            let init_prefix = core::slice::from_raw_parts_mut(op_p, i);
+                            repair_scalar_l(op, s, &ys[..i], init_prefix, x_dest);
                         }
                         while i < n {
-                            out[i] = scalar_op(op, s, ys[i], x_dest);
+                            out[i].write(scalar_op(op, s, ys[i], x_dest));
                             i += 1;
                         }
                     }
@@ -473,7 +496,7 @@ mod avx2 {
                         i += 4;
                     }
                     while i < n {
-                        out[i] = sub(s, ys[i]);
+                        out[i].write(sub(s, ys[i]));
                         i += 1;
                     }
                 }
@@ -492,7 +515,7 @@ mod avx2 {
                         i += 4;
                     }
                     while i < n {
-                        out[i] = div(s, ys[i]);
+                        out[i].write(div(s, ys[i]));
                         i += 1;
                     }
                 }
@@ -712,11 +735,30 @@ mod avx2 {
     }
 }
 
-/// Runtime-dispatched 256-bit AVX2 equal-length `out[i] = xs[i] op ys[i]`
-/// preserving exact x86-64 SSE/AVX NaN operand semantics (`#512`). Returns
-/// `true` iff handled by AVX2.
+/// Whether the current CPU supports 256-bit AVX2 vector kernels.
+#[inline(always)]
+pub fn has_avx2() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Runtime-dispatched 256-bit AVX2 equal-length `out[i] = xs[i] op ys[i]` into
+/// an uninitialized slice, preserving exact x86-64 SSE/AVX NaN operand
+/// semantics (`#512`). Returns `Some(initialized)` iff handled by AVX2.
 #[inline]
-pub fn vec_binary_eq(op: VecOp, xs: &[f64], ys: &[f64], out: &mut [f64], x_dest: bool) -> bool {
+pub fn vec_binary_eq_uninit<'a>(
+    op: VecOp,
+    xs: &[f64],
+    ys: &[f64],
+    out: &'a mut [core::mem::MaybeUninit<f64>],
+    x_dest: bool,
+) -> Option<&'a mut [f64]> {
     #[cfg(target_arch = "x86_64")]
     {
         if out.len() >= 8
@@ -725,53 +767,105 @@ pub fn vec_binary_eq(op: VecOp, xs: &[f64], ys: &[f64], out: &mut [f64], x_dest:
             && std::arch::is_x86_feature_detected!("avx2")
         {
             #[allow(unsafe_code)]
-            // SAFETY: `is_x86_feature_detected!("avx2")` verified and slice lengths equal.
+            // SAFETY: `is_x86_feature_detected!("avx2")` verified, slice lengths equal,
+            // and `avx2::binary_eq` writes every element `0..out.len()`.
             unsafe {
                 avx2::binary_eq(op, xs, ys, out, x_dest);
+                return Some(core::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<f64>(), out.len()));
             }
-            return true;
         }
     }
     let _ = (op, xs, ys, out, x_dest);
-    false
+    None
+}
+
+/// Runtime-dispatched 256-bit AVX2 `out[i] = xs[i] op s` into an uninitialized
+/// slice, preserving exact x86-64 SSE/AVX NaN operand semantics (`#512`).
+#[inline]
+pub fn vec_binary_scalar_r_uninit<'a>(
+    op: VecOp,
+    xs: &[f64],
+    s: f64,
+    out: &'a mut [core::mem::MaybeUninit<f64>],
+    x_dest: bool,
+) -> Option<&'a mut [f64]> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if out.len() >= 8 && xs.len() == out.len() && std::arch::is_x86_feature_detected!("avx2") {
+            #[allow(unsafe_code)]
+            // SAFETY: `is_x86_feature_detected!("avx2")` verified, slice lengths equal,
+            // and `avx2::binary_scalar_r` writes every element `0..out.len()`.
+            unsafe {
+                avx2::binary_scalar_r(op, xs, s, out, x_dest);
+                return Some(core::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<f64>(), out.len()));
+            }
+        }
+    }
+    let _ = (op, xs, s, out, x_dest);
+    None
+}
+
+/// Runtime-dispatched 256-bit AVX2 `out[i] = s op ys[i]` into an uninitialized
+/// slice, preserving exact x86-64 SSE/AVX NaN operand semantics (`#512`).
+#[inline]
+pub fn vec_binary_scalar_l_uninit<'a>(
+    op: VecOp,
+    s: f64,
+    ys: &[f64],
+    out: &'a mut [core::mem::MaybeUninit<f64>],
+    x_dest: bool,
+) -> Option<&'a mut [f64]> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if out.len() >= 8 && ys.len() == out.len() && std::arch::is_x86_feature_detected!("avx2") {
+            #[allow(unsafe_code)]
+            // SAFETY: `is_x86_feature_detected!("avx2")` verified, slice lengths equal,
+            // and `avx2::binary_scalar_l` writes every element `0..out.len()`.
+            unsafe {
+                avx2::binary_scalar_l(op, s, ys, out, x_dest);
+                return Some(core::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<f64>(), out.len()));
+            }
+        }
+    }
+    let _ = (op, s, ys, out, x_dest);
+    None
+}
+
+/// Runtime-dispatched 256-bit AVX2 equal-length `out[i] = xs[i] op ys[i]`
+/// preserving exact x86-64 SSE/AVX NaN operand semantics (`#512`). Returns
+/// `true` iff handled by AVX2.
+#[inline]
+pub fn vec_binary_eq(op: VecOp, xs: &[f64], ys: &[f64], out: &mut [f64], x_dest: bool) -> bool {
+    #[allow(unsafe_code)]
+    // SAFETY: `MaybeUninit<f64>` is `repr(transparent)` over `f64`, and
+    // `vec_binary_eq_uninit` never writes uninitialized values into `out`.
+    let out_uninit =
+        unsafe { core::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<core::mem::MaybeUninit<f64>>(), out.len()) };
+    vec_binary_eq_uninit(op, xs, ys, out_uninit, x_dest).is_some()
 }
 
 /// Runtime-dispatched 256-bit AVX2 `out[i] = xs[i] op s` preserving exact
 /// x86-64 SSE/AVX NaN operand semantics (`#512`).
 #[inline]
 pub fn vec_binary_scalar_r(op: VecOp, xs: &[f64], s: f64, out: &mut [f64], x_dest: bool) -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if out.len() >= 8 && xs.len() == out.len() && std::arch::is_x86_feature_detected!("avx2") {
-            #[allow(unsafe_code)]
-            // SAFETY: `is_x86_feature_detected!("avx2")` verified and slice lengths equal.
-            unsafe {
-                avx2::binary_scalar_r(op, xs, s, out, x_dest);
-            }
-            return true;
-        }
-    }
-    let _ = (op, xs, s, out, x_dest);
-    false
+    #[allow(unsafe_code)]
+    // SAFETY: `MaybeUninit<f64>` is `repr(transparent)` over `f64`, and
+    // `vec_binary_scalar_r_uninit` never writes uninitialized values into `out`.
+    let out_uninit =
+        unsafe { core::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<core::mem::MaybeUninit<f64>>(), out.len()) };
+    vec_binary_scalar_r_uninit(op, xs, s, out_uninit, x_dest).is_some()
 }
 
 /// Runtime-dispatched 256-bit AVX2 `out[i] = s op ys[i]` preserving exact
 /// x86-64 SSE/AVX NaN operand semantics (`#512`).
 #[inline]
 pub fn vec_binary_scalar_l(op: VecOp, s: f64, ys: &[f64], out: &mut [f64], x_dest: bool) -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        if out.len() >= 8 && ys.len() == out.len() && std::arch::is_x86_feature_detected!("avx2") {
-            #[allow(unsafe_code)]
-            // SAFETY: `is_x86_feature_detected!("avx2")` verified and slice lengths equal.
-            unsafe {
-                avx2::binary_scalar_l(op, s, ys, out, x_dest);
-            }
-            return true;
-        }
-    }
-    let _ = (op, s, ys, out, x_dest);
-    false
+    #[allow(unsafe_code)]
+    // SAFETY: `MaybeUninit<f64>` is `repr(transparent)` over `f64`, and
+    // `vec_binary_scalar_l_uninit` never writes uninitialized values into `out`.
+    let out_uninit =
+        unsafe { core::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<core::mem::MaybeUninit<f64>>(), out.len()) };
+    vec_binary_scalar_l_uninit(op, s, ys, out_uninit, x_dest).is_some()
 }
 
 /// Runtime-dispatched 256-bit AVX2 equal-length in-place `dst[i] = x op y`

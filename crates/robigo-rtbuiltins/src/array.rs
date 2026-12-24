@@ -1619,7 +1619,7 @@ fn csimple(
 /// #512, #515).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MatprodMode {
-    Default,
+    Default(NumericPolicy),
     Internal(NumericPolicy),
     Blas,
 }
@@ -1629,7 +1629,7 @@ fn matprod_mode(cx: &mut Cx, s: robigo_rtcore::Scope<'_>) -> RResult<MatprodMode
     Ok(match crate::options::matprod_name(cx, opt.bind(cx)) {
         Some(b"internal") => MatprodMode::Internal(cx.numeric_policy()),
         Some(b"blas") => MatprodMode::Blas,
-        _ => MatprodMode::Default,
+        _ => MatprodMode::Default(cx.numeric_policy()),
     })
 }
 
@@ -1753,10 +1753,29 @@ fn real_product(
         return;
     }
     let finite = mode != MatprodMode::Blas;
+    let fast_policy = matches!(mode, MatprodMode::Default(NumericPolicy::Fast));
     let nonfinite = finite && (may_have_nan_or_inf(x) || (!sym && may_have_nan_or_inf(y)));
-    let dgemv = if finite { blas::dgemv_finite } else { blas::dgemv };
-    let dgemm = if finite { blas::dgemm_finite } else { blas::dgemm };
-    let dsyrk_upper = if finite { blas::dsyrk_upper_finite } else { blas::dsyrk_upper };
+    let dgemv = if fast_policy {
+        blas::dgemv_fast
+    } else if finite {
+        blas::dgemv_finite
+    } else {
+        blas::dgemv
+    };
+    let dgemm = if fast_policy {
+        blas::dgemm_fast
+    } else if finite {
+        blas::dgemm_finite
+    } else {
+        blas::dgemm
+    };
+    let dsyrk_upper = if fast_policy {
+        blas::dsyrk_upper_fast
+    } else if finite {
+        blas::dsyrk_upper_finite
+    } else {
+        blas::dsyrk_upper
+    };
     match (op, sym) {
         (0, _) => {
             if nonfinite {
