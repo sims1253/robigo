@@ -29,7 +29,7 @@ use std::cmp::Ordering;
 pub(crate) struct Cache {
     epoch: Cell<u64>,
     base_locked: Cell<bool>,
-    /// `[rank, structure, %in%, stop, get, match.arg, stopifnot, seq, seq.default, exists, get0, assign]`
+    /// `[exists, get0, assign, rank, structure, %in%, stop, get, match.arg, stopifnot, seq, seq.default]`
     /// (each may be a `CLOSXP` or its lazy-load `PROMSXP` whose forced `prvalue`
     /// is the `CLOSXP`).
     slots: RefCell<[Option<Global>; 12]>,
@@ -45,6 +45,9 @@ pub(crate) struct Cache {
 }
 
 const NAMES: [&[u8]; 12] = [
+    b"exists",
+    b"get0",
+    b"assign",
     b"rank",
     b"structure",
     b"%in%",
@@ -54,9 +57,6 @@ const NAMES: [&[u8]; 12] = [
     b"stopifnot",
     b"seq",
     b"seq.default",
-    b"exists",
-    b"get0",
-    b"assign",
 ];
 
 impl Cache {
@@ -178,18 +178,18 @@ pub(crate) fn try_base_intrinsic<'s>(
         return Ok(Some(out));
     };
     match which {
-        0 => try_base_rank(cx, call, src, arglist, rho, out),
-        1 if matches!(src, Source::Site(..)) => try_base_structure(cx, call, rho, out),
-        2 if matches!(src, Source::Site(..)) => try_base_in(cx, call, rho, out),
-        3 if matches!(src, Source::Site(..)) => try_base_stop(cx, call, out),
-        4 => try_base_get(cx, call, src, arglist, rho, out),
-        5 if matches!(src, Source::Site(..)) => try_base_match_arg(cx, call, rho, out),
-        6 if matches!(src, Source::Site(..)) => try_base_stopifnot(cx, call, rho, out),
-        7 if matches!(src, Source::Site(..)) => try_base_seq(cx, call, rho, true, out),
-        8 if matches!(src, Source::Site(..)) => try_base_seq(cx, call, rho, false, out),
-        9 => try_base_exists(cx, call, src, arglist, rho, out),
-        10 => try_base_get0(cx, call, src, arglist, rho, out),
-        11 if matches!(src, Source::Site(..)) => try_base_assign(cx, call, rho, out),
+        0 => try_base_exists(cx, call, src, arglist, rho, out),
+        1 => try_base_get0(cx, call, src, arglist, rho, out),
+        2 if matches!(src, Source::Site(..)) => try_base_assign(cx, call, rho, out),
+        3 => try_base_rank(cx, call, src, arglist, rho, out),
+        4 if matches!(src, Source::Site(..)) => try_base_structure(cx, call, rho, out),
+        5 if matches!(src, Source::Site(..)) => try_base_in(cx, call, rho, out),
+        6 if matches!(src, Source::Site(..)) => try_base_stop(cx, call, out),
+        7 => try_base_get(cx, call, src, arglist, rho, out),
+        8 if matches!(src, Source::Site(..)) => try_base_match_arg(cx, call, rho, out),
+        9 if matches!(src, Source::Site(..)) => try_base_stopifnot(cx, call, rho, out),
+        10 if matches!(src, Source::Site(..)) => try_base_seq(cx, call, rho, true, out),
+        11 if matches!(src, Source::Site(..)) => try_base_seq(cx, call, rho, false, out),
         _ => Ok(Some(out)),
     }
 }
@@ -1172,16 +1172,13 @@ fn try_base_get<'s>(
         let Some(name) = plain_ascii_name(cx, xv) else {
             return Ok(Some(out));
         };
-        let env_ref = match env_val {
-            Some(ev) => {
-                if ev.sexptype() != ENVSXP || ev.is_object() {
-                    return Ok(Some(out));
-                }
-                ev
-            }
-            None => rho.bind(cx),
+        let Some(ev) = env_val else {
+            return Ok(Some(out));
         };
-        let View::Env(env) = env_ref.view() else {
+        if ev.sexptype() != ENVSXP || ev.is_object() {
+            return Ok(Some(out));
+        }
+        let View::Env(env) = ev.view() else {
             return Ok(Some(out));
         };
         let Some(sym) = cx.find_symbol(name) else {
@@ -2266,16 +2263,13 @@ fn try_base_exists<'s>(
         let Some(name) = plain_ascii_name(cx, xv) else {
             return Ok(Some(out));
         };
-        let env_ref = match env_val {
-            Some(ev) => {
-                if ev.sexptype() != ENVSXP || ev.is_object() {
-                    return Ok(Some(out));
-                }
-                ev
-            }
-            None => rho.bind(cx),
+        let Some(ev) = env_val else {
+            return Ok(Some(out));
         };
-        let View::Env(env) = env_ref.view() else {
+        if ev.sexptype() != ENVSXP || ev.is_object() {
+            return Ok(Some(out));
+        }
+        let View::Env(env) = ev.view() else {
             return Ok(Some(out));
         };
         let Some(sym) = cx.find_symbol(name) else {
@@ -2391,16 +2385,13 @@ fn try_base_get0<'s>(
         let Some(name) = plain_ascii_name(cx, xv) else {
             return Ok(Some(out));
         };
-        let env_ref = match env_val {
-            Some(ev) => {
-                if ev.sexptype() != ENVSXP || ev.is_object() {
-                    return Ok(Some(out));
-                }
-                ev
-            }
-            None => rho.bind(cx),
+        let Some(ev) = env_val else {
+            return Ok(Some(out));
         };
-        let View::Env(env) = env_ref.view() else {
+        if ev.sexptype() != ENVSXP || ev.is_object() {
+            return Ok(Some(out));
+        }
+        let View::Env(env) = ev.view() else {
             return Ok(Some(out));
         };
         let inherits = inherits_val.unwrap_or(true);
@@ -2508,15 +2499,12 @@ fn try_base_assign<'s>(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'s>)
         let Some(name) = plain_ascii_name(cx, xv) else {
             return Ok(Some(out));
         };
-        let env_ref = match env_val {
-            Some(ev) => {
-                if ev.sexptype() != ENVSXP || ev.is_object() {
-                    return Ok(Some(out));
-                }
-                ev
-            }
-            None => rho.bind(cx),
+        let Some(env_ref) = env_val else {
+            return Ok(Some(out));
         };
+        if env_ref.sexptype() != ENVSXP || env_ref.is_object() {
+            return Ok(Some(out));
+        }
         let es = env_ref.sexp();
         if es == cx.empty_env().sexp() || es == cx.base_env().sexp() || es == cx.base_namespace().sexp() {
             return Ok(Some(out));
