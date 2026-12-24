@@ -73,3 +73,10 @@ x <- list(NULL); x[[3]] <- 1 + 1; str(x)
 f <- function() { x <- list(NULL); x[[3]] <- 1 + 1; x }
 for (i in 1:3) r <- f()
 str(r)
+# integers and logicals stored in a double vector, also past its end
+f <- function(n) { x <- c(0.5, 1); for (i in 1:n) x[i] <- i; x[n + 1] <- NA; x[2] <- TRUE; x[[3]] <- NA_integer_; x }
+for (k in 1:3) r <- f(30)
+r; typeof(r)
+g <- function(v) { x <- numeric(0); for (i in 1:40) x[i] <- v; x }
+for (k in 1:3) r <- list(g(2L), g(NA), g(c(a = 3L)))
+str(r); g(factor("b"))[1:3]

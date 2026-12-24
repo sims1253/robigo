@@ -636,14 +636,16 @@ pub(crate) unsafe fn store_element(
         // a value of one element, of the vector's type
         let single =
             |t: u8| slot.as_object().filter(|v| !v.is_altrep() && !v.is_object() && v.typ() == t && v.std_len() == 1);
+        // an integer or logical value (NA is the same) in a double vector
+        let real = |v: i32| Elt::Real(if v == i32::MIN { robigo_text::NA_REAL } else { v as f64 });
         let elt = match (x.typ(), slot.tag()) {
             (REALSXP, Tag::Real) => Elt::Real(slot.as_real().unwrap()),
-            (REALSXP, Tag::Int) => {
-                let v = slot.as_int().unwrap();
-                Elt::Real(if v == i32::MIN { robigo_text::NA_REAL } else { v as f64 })
-            }
+            (REALSXP, Tag::Int | Tag::Logical) => real(slot.as_int().unwrap()),
             (INTSXP, Tag::Int) | (LGLSXP, Tag::Logical) => Elt::Int(slot.as_int().unwrap()),
             (REALSXP, Tag::Object) if let Some(v) = single(REALSXP) => Elt::Real(*(v.std_data() as *const f64)),
+            (REALSXP, Tag::Object) if let Some(v) = single(INTSXP).or_else(|| single(LGLSXP)) => {
+                real(*(v.std_data() as *const i32))
+            }
             (INTSXP, Tag::Object) if let Some(v) = single(INTSXP) => Elt::Int(*(v.std_data() as *const i32)),
             (STRSXP, Tag::Object) if let Some(v) = single(STRSXP) => Elt::Str(*(v.std_data() as *const Sexp)),
             (VECSXP, Tag::Object) if is_1d && sub2 => {
@@ -791,6 +793,8 @@ fn body_as_eval(
     }
 }
 
+// (inlined into `run`, the hot one of its two callers)
+#[inline(always)]
 fn body(cx: &mut Cx, s: Scope<'_>, plan: Root<'_>, rho: Root<'_>, saverhs: Root<'_>, super_: bool) -> RResult<()> {
     let sym = s.root(cx, field(cx, plan, P_SYM));
     // the right-hand side counts a reference meanwhile (STARTASSIGN's
