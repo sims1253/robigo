@@ -15,7 +15,7 @@ chk = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(chk)
 
 JOBS = ["select", "lint", "miri", "rdb-data", "builtin-diff-data", "rt", "rt-jit", "rt-crate-torture", "rt-gctorture", "rt-feature-builds", "rt-builtin-diff", "rt-debug-assertions", "rt-release-crate-tests", "rt-arm", "rt-wasm", "build", "perf-base", "release-tests", "test",
-        "corpora", "fuzz", "cran", "package-gate", "perf", "perf-rt-build", "perf-rt"]
+        "corpora", "fuzz", "cran", "package-gate", "perf", "perf-rt", "perf-rt-starts"]
 
 
 def needs(heavy="true", runtime="true", rt_sel="true", mode=None, **results):
@@ -40,7 +40,6 @@ class Rule(unittest.TestCase):
 
     def test_light_pull_request_skips_heavy_jobs(self):
         self.assertTrue(passes(needs("false", "false", "false", rt="skipped",
-                                    perf_rt_build="skipped", perf_rt="skipped",
                                     **SKIP_HEAVY)))
 
     def test_the_main_only_jobs_skip_on_pull_requests_and_must_run_on_main(self):
@@ -74,15 +73,13 @@ class Rule(unittest.TestCase):
         self.assertFalse(passes(needs("false", "false", "true", rt="skipped", **SKIP_HEAVY)))
         self.assertFalse(passes(needs("false", "false", "true", rt="failure", **SKIP_HEAVY)))
 
-    def test_perf_rt_runs_with_rt(self):
-        # robigo-rt's M1 bars (scripts/perf.py rt-bars): skipped only with rt
-        self.assertFalse(passes(needs("false", "false", "true", perf_rt="skipped", **SKIP_HEAVY)))
-        self.assertFalse(passes(needs(perf_rt="failure")))
-        # its build job too: a skipped or failed build is a skipped gate
-        self.assertFalse(passes(needs("false", "false", "true", perf_rt_build="skipped", **SKIP_HEAVY)))
-        self.assertFalse(passes(needs(perf_rt_build="failure")))
-        self.assertTrue(passes(needs("false", "false", "false", rt="skipped",
-                                    perf_rt_build="skipped", perf_rt="skipped", **SKIP_HEAVY)))
+    def test_perf_rt_runs_with_heavy(self):
+        # robigo-rt's M1 bars and startup checks reuse build and perf-base:
+        # skipped only with heavy
+        for job in ("perf_rt", "perf_rt_starts"):
+            self.assertFalse(passes(needs(**{job: "skipped"})), job)
+            self.assertFalse(passes(needs(**{job: "failure"})), job)
+        self.assertTrue(passes(needs("false", "false", "false", rt="skipped", **SKIP_HEAVY)))
 
     def test_rdb_data_and_builtin_diff_data_run_with_rt(self):
         # L1's rdb data and A4's GNU R records: skipped only with rt
@@ -90,7 +87,6 @@ class Rule(unittest.TestCase):
             self.assertFalse(passes(needs("false", "false", "true", **{job: "skipped"}, **SKIP_HEAVY)), job)
             self.assertFalse(passes(needs(**{job: "failure"})), job)
         self.assertTrue(passes(needs("false", "false", "false", rt="skipped",
-                                    perf_rt_build="skipped", perf_rt="skipped",
                                     rdb_data="skipped", builtin_diff_data="skipped", **SKIP_HEAVY)))
 
     def test_rt_skipped_without_reason_fails(self):
@@ -137,7 +133,7 @@ class Rule(unittest.TestCase):
             self.assertFalse(passes(needs(**{job: "cancelled"})), job)
         self.assertTrue(passes(needs("false", "false", "false", rt="skipped", rt_jit="skipped", rt_gctorture="skipped",
                                     rt_feature_builds="skipped", rt_builtin_diff="skipped", rt_debug_assertions="skipped",
-                                    rt_arm="skipped", rt_wasm="skipped", perf_rt_build="skipped", perf_rt="skipped",
+                                    rt_arm="skipped", rt_wasm="skipped",
                                     rdb_data="skipped", builtin_diff_data="skipped", **SKIP_HEAVY)))
 
     def test_cli(self):
@@ -163,8 +159,8 @@ class Rule(unittest.TestCase):
                            text=True, env={**os.environ, "NEEDS": json.dumps(n)})
         self.assertEqual(p.returncode, 1)           # ...and Check still fails: a retarget starts no run
         self.assertIn("stacked pull request", p.stdout)
-        # not stacked, the same skips are not explained
-        self.assertFalse(passes(needs("false", "false", "true", **skip)))
+        # not stacked (heavy=true), the same skips are not explained
+        self.assertFalse(passes(needs("true", "true", "true", **skip)))
 
     def test_the_release_crate_tests_run_on_main_and_may_be_skipped_on_pull_requests(self):
         skipped = needs(rt_release_crate_tests="skipped")

@@ -13,12 +13,12 @@ import os
 import sys
 
 # Skipped when `select` reports heavy=false: the change cannot affect the binary.
-HEAVY = {"build", "release-tests", "test", "corpora", "fuzz", "cran", "package-gate", "perf"}
+HEAVY = {"build", "release-tests", "test", "corpora", "fuzz", "cran", "package-gate", "perf", "perf-rt", "perf-rt-starts"}
 
 
 # Skipped on a stacked pull request (select's `stacked`), beside HEAVY:
 # only select, lint and rt (with rdb-data) run there.
-STACKED_SKIP = {"perf-rt-build", "perf-rt"}
+STACKED_SKIP = set()
 
 
 # Never run on a pull request: main's pushes and a manual dispatch only (the
@@ -35,7 +35,7 @@ def allowed_skip(job, sel, pull_request):
     if job in HEAVY:
         return sel.get("heavy") == "false"
     if job in ("rt", "rt-jit", "rt-crate-torture", "rt-gctorture", "rt-feature-builds", "rt-builtin-diff",
-               "rt-debug-assertions", "rt-release-crate-tests", "rt-arm", "rt-wasm", "rdb-data", "builtin-diff-data", "perf-rt-build", "perf-rt"):
+               "rt-debug-assertions", "rt-release-crate-tests", "rt-arm", "rt-wasm", "rdb-data", "builtin-diff-data"):
         # G3's runtime crates (with L1's rdb data and A4's GNU R records for
         # their tests), its M1 bars and its corpus column: skipped only when nothing but docs changed
         return sel.get("rt") == "false"

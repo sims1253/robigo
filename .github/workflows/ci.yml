@@ -1557,82 +1557,24 @@ jobs:
 
   # perf's gate for robigo-rt: the M1 bars (docs/g3.md §15.3: E1, E2, E7 and
   # the peak-RSS bars of E2 and E4), `scripts/perf.py rt-bars` over
-  # benchmarks/rt/m1-bars.toml, in two jobs beside `rt` (only `select`
-  # before them). `perf-rt-build` builds robigo-rt, and main's binary of the
-  # merge's base, on rt's cargo cache. `perf-rt` measures them in the 4.6.2
-  # oracle image, so that GNU R's side of every bar is measured on the same
-  # runner's CPU: instruction counts move with glibc's CPU dispatch, so no
-  # bar may mix CPUs (docs/ledger/g3/2026-11-16-a2-perf-rt-policy.md).
-  perf-rt-build:
-    needs: select
-    if: ${{ needs.select.outputs.rt == 'true' && needs.select.outputs.stacked != 'true' }}
-    runs-on: ubuntu-24.04
-    container:
-      image: ${{ needs.select.outputs.image_rust }}
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          # the merge commit and its parents: the base is HEAD^1
-          fetch-depth: 2
-      - uses: ./.github/actions/setup
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: rt
-          # the rt job saves this cache; two jobs saving one key would race
-          save-if: false
-      # the starts' R_HOME trees (perf-rt's [[startup]]) are build products:
-      # made here, with the toolchain and GNU R's sources, each binary's in
-      # its own checkout, and shipped beside the binaries (perf-rt runs in
-      # the oracle image, which has no cargo)
-      - uses: actions/cache/restore@v6
-        with:
-          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
-          key: r-4.6.2-tarball
-      - name: GNU R 4.6.2 sources
-        run: scripts/r-src.sh
-      - name: Build robigo-rt
-        run: |
-          cargo build --release --locked -p robigo-rtapi
-          mkdir -p dist
-          cp target/release/robigo-rt dist/robigo-rt
-          python3 scripts/rt-startup.py --robigo-rt dist/robigo-rt --pack-trees dist/rt-trees.tar
-      - name: Build main's robigo-rt
-        # the merge's base, HEAD^1, on the same cache: only the crates that
-        # differ rebuild. Its trees are main's checkout's, packed by this
-        # checkout's rt-startup.py (main's may not have it)
-        if: github.ref != 'refs/heads/main'
-        run: |
-          git config --global --add safe.directory '*'
-          cp scripts/rt-startup.py scripts/scratch.py "$RUNNER_TEMP/"
-          head=$(git rev-parse HEAD)
-          git checkout -q --detach HEAD^1
-          cargo build --release --locked -p robigo-rtapi
-          cp target/release/robigo-rt dist/robigo-rt-main
-          python3 "$RUNNER_TEMP/rt-startup.py" --robigo-rt dist/robigo-rt-main --checkout . \
-            --pack-trees dist/rt-trees-main.tar
-          git checkout -q --detach "$head"
-      - uses: actions/upload-artifact@v7
-        with:
-          name: perf-rt-bins
-          path: dist
-          retention-days: 1
-
-  # The gate. It fails when a bar marked met breaks, against GNU R measured
-  # on this CPU signature and today's-robigo's committed numbers, when an
-  # accepted regression passes its ceiling, or when a row is more than
-  # perf's threshold slower than with main's binary, measured beside it.
+  # benchmarks/rt/m1-bars.toml. Reuses the release binary and packed R_HOME
+  # trees already built by `build` and `perf-base`, measuring them in the 4.6.2
+  # oracle image so GNU R's side of every bar is measured on the same runner's
+  # CPU: instruction counts move with glibc's CPU dispatch, so no bar may mix
+  # CPUs (docs/ledger/g3/2026-11-16-a2-perf-rt-policy.md).
+  #
+  # The gate fails when a bar marked met breaks, against GNU R measured on this
+  # CPU signature and today's-robigo's committed numbers, when an accepted
+  # regression passes its ceiling, or when a row is more than perf's threshold
+  # slower than with main's binary, measured beside it.
   # GNU R's side (`perf.py rt-gnur`) is cached per (oracle image, CPU
   # signature, the libc6 and valgrind packages, measurement inputs) and
   # measured here on a miss.
   # Estimated cycles under the pinned cache model are reported, never failed
   # on (docs/ledger/g3/2026-11-16-cycles-study.md).
   perf-rt:
-    needs: [select, perf-rt-build]
-    if: ${{ needs.select.outputs.rt == 'true' && needs.select.outputs.stacked != 'true' }}
+    needs: [select, build, perf-base]
+    if: ${{ !cancelled() && !failure() && needs.select.outputs.heavy == 'true' }}
     runs-on: ubuntu-24.04
     container:
       image: ${{ needs.select.outputs.image_oracle_4_6_2 }}
@@ -1657,14 +1599,20 @@ jobs:
         run: scripts/r-src.sh
       - uses: actions/download-artifact@v8
         with:
-          name: perf-rt-bins
+          name: robigo
           path: dist
+      - uses: actions/download-artifact@v8
+        if: github.event_name == 'pull_request'
+        with:
+          name: robigo-base
+          path: base
       - name: The runner's CPU
         id: cpu
         env:
           IMAGE: ${{ needs.select.outputs.image_oracle_4_6_2 }}
         run: |
-          chmod +x dist/*
+          chmod +x dist/robigo
+          if [ -f base/robigo ]; then chmod +x base/robigo; fi
           sig=$(python3 -c 'import sys; sys.path.insert(0, "scripts"); import perf; print(perf.cpu_signature()[1])')
           model=$(python3 -c 'import sys; sys.path.insert(0, "scripts"); import perf; print(perf.cpu_signature()[0])')
           # installing valgrind pulls libc6-dbg, which needs libc6's exact
@@ -1728,31 +1676,81 @@ jobs:
           # refuses files on the container's overlayfs (as in rt-gnur above)
           export TMPDIR="$RUNNER_TEMP"
           main_flag=()
-          if [ -f dist/robigo-rt-main ]; then
-            main_flag=(--main dist/robigo-rt-main --main-trees dist/rt-trees-main.tar)
+          if [ -f base/robigo ]; then
+            main_flag=(--main base/robigo --main-trees base/rt-trees.tar)
           fi
           # (rt-bars' --boot: the rows' boot for both binaries, the default
-          # boot's since the flip; each binary boots the trees perf-rt-build
-          # packed for it, as in the starts below)
-          python3 scripts/perf.py rt-bars --cold --robigo-rt dist/robigo-rt --trees dist/rt-trees.tar "${main_flag[@]}" \
+          # boot's since the flip; each binary boots the trees packed for it
+          # by `build` / `perf-base`, as in `perf-rt-starts`)
+          python3 scripts/perf.py rt-bars --cold --robigo-rt dist/robigo --trees dist/rt-trees.tar "${main_flag[@]}" \
             --gnur rt-gnur.json --boot rdb --cycles --jobs "$(nproc)" | tee -a "$GITHUB_STEP_SUMMARY"
-      # The starts ([[startup]]): an invocation of their own, with its own
-      # JSON, in this job. Each binary boots from the trees perf-rt-build
-      # packed for it, over rt-startup.py's 15 layout shifts. Run when the bars
-      # failed too, so that both report.
+
+  # Startup measurements ([[startup]] of m1-bars.toml): runs in parallel with
+  # `perf-rt` on the same `build` and `perf-base` artifacts. Restores the
+  # cached `rt-gnur.json` for report-only GNU R numbers when present without
+  # rebuilding GNU R on a cache miss (`perf-rt` populates the cache).
+  perf-rt-starts:
+    needs: [select, build, perf-base]
+    if: ${{ !cancelled() && !failure() && needs.select.outputs.heavy == 'true' }}
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ needs.select.outputs.image_oracle_4_6_2 }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+      options: --security-opt seccomp=unconfined
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: valgrind
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends valgrind > /dev/null
+          valgrind --version
+      - uses: actions/download-artifact@v8
+        with:
+          name: robigo
+          path: dist
+      - uses: actions/download-artifact@v8
+        if: github.event_name == 'pull_request'
+        with:
+          name: robigo-base
+          path: base
+      - name: The runner's CPU
+        id: cpu
+        env:
+          IMAGE: ${{ needs.select.outputs.image_oracle_4_6_2 }}
+        run: |
+          chmod +x dist/robigo
+          if [ -f base/robigo ]; then chmod +x base/robigo; fi
+          sig=$(python3 -c 'import sys; sys.path.insert(0, "scripts"); import perf; print(perf.cpu_signature()[1])')
+          model=$(python3 -c 'import sys; sys.path.insert(0, "scripts"); import perf; print(perf.cpu_signature()[0])')
+          pkgs=$(dpkg-query -W -f '${Package}=${Version} ' libc6 valgrind)
+          image=$(printf '%s' "$IMAGE" | sha256sum | cut -c1-16)
+          echo "CPU: $model, signature $sig; ${pkgs% }; oracle image $IMAGE" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "key=rt-gnur-3-$image-$sig-$(printf '%s' "$pkgs" | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v6
+        id: gnur
+        with:
+          path: rt-gnur.json
+          key: ${{ steps.cpu.outputs.key }}-${{ hashFiles('benchmarks/rt/calls-rows.toml', 'benchmarks/rt/capi/*.c', 'benchmarks/rt/m1-bars.toml', 'benchmarks/rt/mem/*.R', 'benchmarks/suite/binarytrees.R', 'scripts/idiom-vs-r.py', 'scripts/rss.py', 'scripts/perf.py', 'scripts/perf_suite.py', 'scripts/rt-startup.py', 'scripts/gnur-stock.sh', 'scripts/r-src.sh') }}
       - name: Starts
-        if: success() || failure()
         run: |
           python3 scripts/test-rt-startup.py
           # the trees rt-starts unpacks, on the workspace's bind mount:
           # rss.py's prepare() refuses files on the container's overlayfs
           export TMPDIR="$RUNNER_TEMP"
           main_flag=()
-          if [ -f dist/robigo-rt-main ]; then
-            main_flag=(--main dist/robigo-rt-main --main-trees dist/rt-trees-main.tar)
+          if [ -f base/robigo ]; then
+            main_flag=(--main base/robigo --main-trees base/rt-trees.tar)
           fi
-          python3 scripts/perf.py rt-starts --robigo-rt dist/robigo-rt --trees dist/rt-trees.tar \
-            "${main_flag[@]}" --gnur rt-gnur.json --out rt-starts.json | tee -a "$GITHUB_STEP_SUMMARY"
+          gnur_flag=()
+          if [ -f rt-gnur.json ]; then
+            gnur_flag=(--gnur rt-gnur.json)
+          fi
+          python3 scripts/perf.py rt-starts --robigo-rt dist/robigo --trees dist/rt-trees.tar \
+            "${main_flag[@]}" "${gnur_flag[@]}" --out rt-starts.json | tee -a "$GITHUB_STEP_SUMMARY"
 
   # Branch protection requires this job, `Check`, and nothing else, so
   # adding, splitting or resharding jobs needs no ruleset change: add every
@@ -1770,7 +1768,7 @@ jobs:
   check:
     name: Check
     if: ${{ always() }}
-    needs: [select, lint, miri, rdb-data, builtin-diff-data, rt, rt-jit, rt-crate-torture, rt-gctorture, rt-feature-builds, rt-builtin-diff, rt-debug-assertions, rt-release-crate-tests, rt-arm, rt-wasm, build, perf-base, release-tests, test, corpora, fuzz, cran, package-gate, perf, perf-rt-build, perf-rt]
+    needs: [select, lint, miri, rdb-data, builtin-diff-data, rt, rt-jit, rt-crate-torture, rt-gctorture, rt-feature-builds, rt-builtin-diff, rt-debug-assertions, rt-release-crate-tests, rt-arm, rt-wasm, build, perf-base, release-tests, test, corpora, fuzz, cran, package-gate, perf, perf-rt, perf-rt-starts]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
