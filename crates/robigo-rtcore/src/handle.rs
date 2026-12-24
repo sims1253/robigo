@@ -247,7 +247,8 @@ impl<'g> Ref<'g> {
     /// vector in standard storage (and a CHARSXP: its bytes) or a compact
     /// sequence, NULL (0) and the pairlist types (their nodes); `None` for
     /// any other ALTREP object, an environment and the other types, where
-    /// GNU R's `xlength` needs a method or a frame (`cx.xlength`).
+    /// GNU R's `xlength` needs a method ([`Cx::altrep_length`]) or a
+    /// frame.
     pub fn len(self) -> Option<usize> {
         let t = self.sexptype();
         if robigo_heap::is_vector_type(t) {

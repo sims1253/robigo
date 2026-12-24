@@ -42,8 +42,9 @@ fn main() {
         }
         Ok("windows") => {
             // On Windows PE/COFF, native packages link against `R.dll`
-            // (built by `robigo-libr` using `libr-exports.def`) rather than
-            // exporting symbols from `.exe` binaries.
+            // (`scripts/windows-dist.sh` links it from `robigo-libr` with
+            // `libr-exports.def`) rather than exporting symbols from `.exe`
+            // binaries.
         }
         Ok("wasi") => {
             // WASI has no dlopen / dynamic C package loading; all 9 base
