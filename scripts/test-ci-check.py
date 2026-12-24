@@ -147,7 +147,7 @@ class Rule(unittest.TestCase):
         self.assertIn("not passed: fuzz", p.stdout)
 
     def test_stacked_pull_request_skips_all_but_select_lint_and_rt_and_fails(self):
-        skip = {**SKIP_HEAVY, **{j.replace("-", "_"): "skipped" for j in chk.STACKED_SKIP}}
+        skip = SKIP_HEAVY
         n = needs("false", "false", "true", **skip)
         n["select"]["outputs"]["stacked"] = "true"
         self.assertTrue(passes(n))                  # every skip is explained...

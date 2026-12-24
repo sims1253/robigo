@@ -260,14 +260,14 @@ class Cli(unittest.TestCase):
 
     def test_summary_lists_run_and_skip(self):
         _, out = self.outputs("--event", "pull_request", "--changed", "tests/r/strings/escape.R")
-        self.assertIn("- **run:** build, test, corpora, fuzz, cran, perf, rt and lint\n", out)
+        self.assertIn("- **run:** build, test, corpora, fuzz, cran, perf, perf-rt, perf-rt-starts, rt and lint\n", out)
         self.assertIn("- **skip:** nothing (main only: miri, package-gate,", out)
         _, out = self.outputs("--event", "pull_request", "--changed", "crates/robigo-rt/src/vm.rs")
-        self.assertIn("- **run:** build, test, corpora, fuzz, cran, perf, rt and lint\n", out)
+        self.assertIn("- **run:** build, test, corpora, fuzz, cran, perf, perf-rt, perf-rt-starts, rt and lint\n", out)
         self.assertIn("- **skip:** nothing (main only: miri, package-gate,", out)
         _, out = self.outputs("--event", "pull_request", "--changed", "docs/a.md")
         self.assertIn("- **run:** lint\n", out)
-        self.assertIn("- **skip:** build, test, corpora, fuzz, cran, perf and rt (main only: miri, package-gate,", out)
+        self.assertIn("- **skip:** build, test, corpora, fuzz, cran, perf, perf-rt, perf-rt-starts and rt (main only: miri, package-gate,", out)
         _, out = self.outputs("--event", "push")
         self.assertIn("rt and lint, and main's own: miri, package-gate,", out)
         self.assertIn("- **skip:** nothing\n", out)

@@ -16,9 +16,8 @@ import sys
 HEAVY = {"build", "release-tests", "test", "corpora", "fuzz", "cran", "package-gate", "perf", "perf-rt", "perf-rt-starts"}
 
 
-# Skipped on a stacked pull request (select's `stacked`), beside HEAVY:
+# A stacked pull request (select's `stacked`) skips every job in HEAVY:
 # only select, lint and rt (with rdb-data) run there.
-STACKED_SKIP = set()
 
 
 # Never run on a pull request: main's pushes and a manual dispatch only (the
@@ -30,14 +29,15 @@ MAIN_ONLY = {"miri", "package-gate", "rt-crate-torture", "rt-gctorture", "rt-fea
 def allowed_skip(job, sel, pull_request):
     if job in MAIN_ONLY and pull_request:
         return True
-    if sel.get("stacked") == "true" and (job in HEAVY or job in STACKED_SKIP):
+    if sel.get("stacked") == "true" and job in HEAVY:
         return True
     if job in HEAVY:
         return sel.get("heavy") == "false"
     if job in ("rt", "rt-jit", "rt-crate-torture", "rt-gctorture", "rt-feature-builds", "rt-builtin-diff",
                "rt-debug-assertions", "rt-release-crate-tests", "rt-arm", "rt-wasm", "rdb-data", "builtin-diff-data"):
         # G3's runtime crates (with L1's rdb data and A4's GNU R records for
-        # their tests), its M1 bars and its corpus column: skipped only when nothing but docs changed
+        # their tests): skipped only when nothing but docs changed. (Its M1
+        # bars, perf-rt and perf-rt-starts, gate on heavy now: see HEAVY.)
         return sel.get("rt") == "false"
     if job == "perf-base":
         # perf's base build: pull requests with the heavy jobs only
