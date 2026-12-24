@@ -1,3 +1,10 @@
+//! cmp.R's `is.simpleInternal(def)` reads `body(def)`, R_ClosureExpr: a
+//! closure whose body is byte code (base's closures as the lazy-load
+//! database installs them) is judged by that byte code's source, so it is
+//! the simple internal its language-bodied twin is
+//! ([`robigo_rt::cenv::simple_internal`]). The `e7-match` row showed the
+//! difference only as cost: an error from an inlined `match` reports the
+//! call the closure's would.
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 

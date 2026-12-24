@@ -1,3 +1,13 @@
+//! apply.c: `.Internal(lapply(X, FUN))`, `.Internal(vapply(X, FUN,
+//! FUN.VALUE, USE.NAMES))` and `.Internal(islistfactor(X, recursive))`.
+//!
+//! `lapply` and `vapply` are specials: their arguments are the symbols `X`
+//! and `FUN` of the closure that wraps them, and each element is computed
+//! by evaluating the call `FUN(X[[i]], ...)` in that closure's
+//! environment, with `i` bound there to the index (written in place, as
+//! GNU R does, until the callee captures it). GNU R evaluates that call
+//! with `R_forceAndCall(call, 1, rho)`, which forces `X[[i]]` before the
+//! callee's body runs: here the `force_and_call` hook, robigo-rt's port.
 use crate::attrib::{self, Attr, Attrs};
 use crate::coerce;
 use crate::util::{not_yet, type_to_char};
@@ -18,10 +28,16 @@ struct Loop<'s> {
     ind: Root<'s>,
     loc: Root<'s>,
     rho: Root<'s>,
+    /// `X`'s evaluated vector when the call is base's kept one
+    /// ([`BaseCalls`]): its `X[[i]]` may then be forced directly
+    /// ([`Cx::force_and_call_indexed`]).
     xx: Option<Root<'s>>,
     pp: i32,
 }
 
+/// Batch-execution hooks installed lazily by `robigo-rt` on the first
+/// `force_and_call_indexed` call to run pure scalar native closures over
+/// `start..n` without per-element promise/env/guard/hash overhead.
 pub struct ApplyBatch {
     /// Run `vapply` elements `start..n` (`common_len == 1`) directly into
     /// `ans`, returning the index `next_i` (`start..=n`) where normal
@@ -105,6 +121,10 @@ impl BaseCalls {
     }
 }
 
+/// The closure of the innermost function context, if that context's frame
+/// is `rho`: the closure whose body runs the builtin (`.Internal` is a
+/// special and pushes no context). Another `rho` (the builtin evaluated in
+/// a promise of a call's argument, or by `eval`) is no closure's here.
 fn calling_closure<'g>(cx: &'g Cx, rho: Root<'_>) -> Option<Ref<'g>> {
     let mut c = Some(cx.global_context());
     while let Some(r) = c {
@@ -116,6 +136,10 @@ fn calling_closure<'g>(cx: &'g Cx, rho: Root<'_>) -> Option<Ref<'g>> {
     None
 }
 
+/// Whether `c` is still the call `fun(x[[i]], ...)` as [`Loop::new`] builds
+/// it, every cell of it: its heads and arguments, the cells' types, no tag
+/// and no attribute anywhere (what a C caller could have set through
+/// `sys.call()`).
 fn has_shape(cx: &Cx, c: Ref<'_>, fun: Ref<'_>, x: Ref<'_>, isym: Ref<'_>) -> bool {
     let nil = cx.nil();
     let Some(fc) = c.as_cons() else { return false };
@@ -213,6 +237,8 @@ fn base_closure<'s>(cx: &mut Cx, s: Scope<'s>, which: Which, rho: Root<'_>) -> R
     let sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(name)?.into())))?;
     let ns = s.root(cx, cx.base_namespace());
     let bound = s.capture(cx, |cx, o| cx.find_var_in_frame3(ns, sym, true, o))?;
+    // (a lazy-loaded binding is the promise; its value once forced, which
+    // the closure that is running has been)
     let f = match bound.bind(cx).view() {
         View::Promise(p) if !p.is_unboxed() => p.value(),
         _ => bound.bind(cx),
@@ -228,6 +254,8 @@ fn keep_call(cx: &mut Cx, which: Which, fcall: Root<'_>, tmp: Root<'_>, clo: Roo
     if cx.ext::<BaseCalls>().is_none() {
         cx.set_ext(BaseCalls::default());
     }
+    // MARK_NOT_MUTABLE(R_fcall), and its X[[i]]: no R writer changes the
+    // call for the next invocation
     cx.mark_not_mutable(fcall);
     cx.mark_not_mutable(tmp);
     let (g, gc) = (cx.global(fcall.bind(cx)), cx.global(clo.bind(cx)));
@@ -616,6 +644,9 @@ fn set_attr<'s>(
     cx.install_attrib(ans, tag, v)
 }
 
+/// The values of one plain type `vapply` copies into its answer, through a
+/// buffer kept across the calls of FUN (the answer is written while no
+/// value of the heap is borrowed).
 struct Copier<T>(Vec<T>);
 
 impl<T> Default for Copier<T> {
@@ -657,6 +688,7 @@ fn is_factor(x: Ref<'_>) -> bool {
     x.sexptype() == INTSXP && attrib::inherits(x, b"factor")
 }
 
+/// `islistfactor(X)`: TRUE, FALSE or NA (a list with no leaves).
 // R: apply.c:islistfactor
 fn islistfactor(x: Ref<'_>) -> i32 {
     match x.view() {
@@ -692,6 +724,11 @@ pub fn do_islistfactor(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
     cx.build_scalar(out, Lgl(ans as i32))
 }
 
+/// `.Internal(mapply(FUN, dots, MoreArgs))`: `FUN` called on the `i`-th
+/// elements of the lists in `dots`, recycled to the longest, and the
+/// arguments in `MoreArgs`; each call is `R_forceAndCall` of
+/// `FUN(dots[[1L]][[i]], dots[[2L]][[i]], ..., <MoreArgs>)` in the calling
+/// frame, its index constants written in place between calls.
 // R: mapply.c:do_mapply
 pub fn do_mapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("mapply", true).check_arity(cx, call, args)?;
@@ -907,6 +944,9 @@ fn rapply_container(cx: &mut Cx, x: Root<'_>, replace: bool, out: Out<'_>) -> RR
     }
 }
 
+/// `.Internal(rapply(object, f, classes, deflt, how))`.
+/// Uses an explicit work stack so deeply nested lists never overflow the
+/// native Rust stack.
 // R: apply.c:do_rapply
 pub fn do_rapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("rapply", true).check_arity(cx, call, args)?;

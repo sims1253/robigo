@@ -14,6 +14,7 @@ const NA_INTEGER: i32 = i32::MIN;
 const NA_REAL: f64 = crate::kernel::arith::NA_REAL;
 const R_XLEN_T_MAX: f64 = 4503599627370496.0;
 
+/// GNU R's `isNumeric`: an integer (not a factor), logical or double vector.
 fn is_numeric(x: Ref<'_>) -> bool {
     match x.sexptype() {
         INTSXP => !crate::attrib::inherits(x, b"factor"),
@@ -109,6 +110,8 @@ pub fn do_matrix(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
         cx.build(ans, |cx| {
             let v = vals.bind(cx);
             let n = nr * nc;
+            // copyMatrix: by row, or the data recycled in order; no data:
+            // NA (raw 0, list NULL)
             let src = |k: usize| -> usize {
                 if byrow {
                     let (i, j) = (k % nr, k / nr);
@@ -208,6 +211,12 @@ pub fn do_matrix(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
 
 const LENGTHS: Generic = Generic::builtin("lengths");
 
+/// `.Internal(lengths(x, use.names))`: each element's length, or 1 for
+/// every element of an atomic vector, with `x`'s dim and, for `use.names`,
+/// its names and dimnames; a double vector when a length passes
+/// `INT_MAX` (`do_lengths_long`). A classed `x` and classed elements are
+/// read through their `[[` and `length` methods (`dispatch_subset2`,
+/// `dispatch_xlength`).
 // R: array.c:do_lengths, getElementLength, do_lengths_long
 pub fn do_lengths(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("lengths").check_arity(cx, call, args)?;
@@ -335,6 +344,9 @@ pub fn dispatch_xlength(cx: &mut Cx, x: Root<'_>, call: Root<'_>, rho: Root<'_>)
     }
 }
 
+/// `dispatch_subset2(x, i, call, rho)`: element `i` of `x`, through `[[`
+/// (its method, else the default) for an object, called as
+/// `x[[i + 1]]` with a double index.
 // R: subset.c:dispatch_subset2
 fn dispatch_subset2<'s>(
     cx: &mut Cx,
@@ -482,6 +494,11 @@ fn colsums<A: Accumulator + Send + Sync, const CODE: i32>(
     (Sums { re, im }, cancelled)
 }
 
+/// `DropDims(x)`: `x` (fresh, or a copy) without its extents of length
+/// one: a vector with the names of the one extent left (or, for one
+/// element, of the only extent with names) when at most one remains, else
+/// an array of the extents left with their dimnames and the names of both.
+/// The attributes are set through `setAttrib`, as GNU R sets them.
 // R: array.c:DropDims
 pub fn drop_dims(cx: &mut Cx, x: Root<'_>) -> RResult<()> {
     use crate::attrib::set::set_attrib;
@@ -505,6 +522,8 @@ pub fn drop_dims(cx: &mut Cx, x: Root<'_>) -> RResult<()> {
             }
         }
         if n <= 1 {
+            // a vector: if it has length one it is ambiguous which dimnames
+            // to use, so use one only if there is only one
             let newnames = {
                 let cx = &*cx;
                 if dimnames.bind(cx).sexptype() == NILSXP {
@@ -983,6 +1002,10 @@ pub fn do_rowscols<const CODE: i32>(
     })
 }
 
+/// `.Internal(asplit(x, da, dc, dna, dnc, d1, d2, drop))`: `x` (permuted by
+/// base's asplit so that each piece is contiguous) cut into `d2` pieces of
+/// `d1` elements, a list with dim `da` (and dimnames `dna`), each piece with
+/// dim `dc` (and dimnames `dnc`) unless `drop`.
 // R: array.c:do_asplit, ASPLIT_ITERATE
 pub fn do_asplit(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("asplit", true).check_arity(cx, call, args)?;
@@ -1839,6 +1862,9 @@ fn dims(op: i32, xd: &[i32], yd: &[i32], lx: usize, ly: usize) -> (usize, usize,
     }
 }
 
+/// The product's dimnames (`ALLOC_DIMNAMES_NAMES`, `YDIMS_ET_CETERA`,
+/// `SET_DIMNAMES_NAMES`): None when both would be NULL. `x` and `y` are
+/// the coerced operands (coerceVector keeps their attributes).
 // R: array.c:do_matprod
 fn dimnames<'g>(
     cx: &'g Cx,

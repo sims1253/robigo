@@ -56,6 +56,8 @@ fn find_rbrace(s: &[u8]) -> Option<usize> {
     Some(pr)
 }
 
+/// `findterm(s)`: `s` with each `${...}` replaced by its value (`s` as it
+/// is when the result would pass the buffer).
 // R: Renviron.c:findterm
 pub fn findterm(s: &[u8], get: &dyn Fn(&[u8]) -> Option<Vec<u8>>) -> Vec<u8> {
     let orig = s;
@@ -81,6 +83,10 @@ pub fn findterm(s: &[u8], get: &dyn Fn(&[u8]) -> Option<Vec<u8>>) -> Vec<u8> {
     ans
 }
 
+/// `Putenv(a, b)`'s value: quotes around sections removed (a quote after
+/// a backslash kept), outside them a backslash dropped (a doubled one kept
+/// once, one before a newline dropped with it), inside them a backslash
+/// before the quote character dropped.
 // R: Renviron.c:Putenv
 pub fn putenv_value(b: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(b.len());

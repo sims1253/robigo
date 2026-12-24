@@ -617,6 +617,10 @@ fn need_gc_collects_the_garbage_and_keeps_the_roots() {
     });
 }
 
+/// A stretch past `isize::MAX` (`x[2^63] <- v` asks for 2^63 elements) is
+/// refused and leaves the vector as it was: compared as an `isize` it
+/// wrapped negative, passed the capacity test, and a list's fill wrote
+/// past the vector (#1121). A length that fits still grows in place.
 #[test]
 fn growth_past_isize_max_is_refused_and_leaves_the_vector_intact() {
     let mut iso = small();

@@ -1,3 +1,7 @@
+//! connections.c's binary reads and writes: `readBin` and `writeBin`, of a
+//! raw vector or a binary connection, through the connection's own
+//! `con->read` and `con->write` (past the text buffer and the pushback, as
+//! GNU R's do).
 use super::{
     NA_INTEGER, close_conn, close_quiet, conn_write, flags, open_with_mode, read_items, translate_char0, with_conn,
 };
@@ -88,6 +92,8 @@ impl Source<'_> {
                     let n1 = n0.min(BLOCK);
                     let at = out.len();
                     out.resize(at + n1 * size, 0);
+                    // fread's items: whole elements only (con->read's size_t
+                    // as R_xlen_t)
                     let m0 = read_sized(cx, ncon, &mut out[at..], size)? as i64;
                     if m0 < 0 {
                         return Err(cx.error("error reading from the connection"));

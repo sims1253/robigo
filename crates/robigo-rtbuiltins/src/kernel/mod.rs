@@ -1,3 +1,17 @@
+//! The kernels (docs/g3.md §10, "one Rust implementation shared by the op
+//! and the builtin object"): GNU R's arithmetic, comparison and logic on
+//! plain data, with no R objects and no `Cx`. The builtins of this crate
+//! run them over vectors (recycling, attributes, warnings and dispatch are
+//! theirs); the VM's ops run the scalar functions on unboxed values (V1),
+//! so the two can never disagree.
+//!
+//! - [`nan`]: `+` and `*` with the NaN payload GNU R's compiled code keeps
+//!   (NA against NaN is observable).
+//! - [`arith`]: arithmetic.c's integer and double operations and their
+//!   recycling loops.
+//! - [`complex`]: complex.c's operations over libgcc's `__muldc3`/`__divdc3`
+//!   and glibc's `clog`/`cexp`.
+//! - [`relop`] and [`logic`]: relop.c's and logic.c's element rules.
 pub mod arith;
 pub mod complex;
 pub mod logic;

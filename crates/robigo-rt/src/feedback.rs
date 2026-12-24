@@ -20,8 +20,14 @@ use std::hash::{BuildHasherDefault, Hasher};
 /// `c == 1024` always reaches `poll(cx)` while avoiding redundant probes.
 pub(crate) const ALL_DECIDED_MASK: i32 = 1023;
 
+/// Overflow bucket bit mask in `CodeFeedback::hot_bits` / `Act::backjmp_hot`
+/// for code objects with more than 15 `Op::BackJmp` instructions (bits 0..14
+/// identify the first 15 loops individually as pre-shifted one-hot `u16` masks;
+/// bit 15 = `0x8000` is the overflow bucket).
 pub(crate) const HOT_BIT_OVERFLOW: u16 = 0x8000;
 
+/// Fast non-cryptographic hasher for internal monotonic code stamps (`u64`)
+/// and bytecode PCs (`u32`) — never exposed to untrusted input.
 #[derive(Default)]
 pub(crate) struct StampHasher(u64);
 
@@ -77,6 +83,8 @@ struct CodeFeedback {
 
 pub const MAX_CONTEXT_VERSIONS: usize = 4;
 
+/// Maximum deoptimizations allowed for one `(code_stamp, CallContext)` before
+/// that context is marked rejected (prevents deopt/re-entry thrashing).
 pub const MAX_OPT_DEOPTS: u8 = 4;
 
 #[repr(u8)]
@@ -114,6 +122,14 @@ pub const CTX_NO_NAMED: u8 = 1 << 1;
 pub const CTX_NO_DOTS: u8 = 1 << 2;
 pub const CTX_HAS_DEFAULT: u8 = 1 << 3;
 
+/// Compact 64-bit Ř-style call-site context descriptor (`#1299`).
+///
+/// Layout:
+/// - bits `0..4`: `nargs` (`0..=4`)
+/// - bits `4..20`: 4 × 4-bit [`ArgContext`] for formals `0..4`
+/// - bits `20..24`: context assumption flags (`CTX_*`)
+/// - bits `24..56`: 32-bit hash of specialized constant string/default args
+///   (`0` when no constant-value specialization is active)
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct CallContext(pub u64);
 
@@ -153,6 +169,9 @@ impl CallContext {
         (self.0 >> 24) as u32
     }
 
+    /// Ř-style context subtyping check (`self <= specialized`): returns `true`
+    /// iff a call arriving with `self` satisfies all assumptions required by a
+    /// compiled version specialized for `specialized`.
     #[inline(always)]
     pub const fn satisfies(self, specialized: CallContext) -> bool {
         if self.nargs() != specialized.nargs() {
@@ -203,6 +222,9 @@ pub struct CallSiteIC {
     pub megamorphic: bool,
 }
 
+/// Lazily boxed opt-tier contextual specialization tables (`#1299`), allocated
+/// only when a closure actually enters opt-tier feedback (zero startup cost and
+/// keeps `FeedbackVector` / `RtState` compact).
 #[derive(Default)]
 struct OptFeedback {
     opt_contexts: FastMap<(u64, u64), OptContextEntry>,

@@ -278,6 +278,8 @@ fn a_start_up_file_created_or_touched_or_another_directory_differs() {
     assert_differs(&compare(&d.work), "start", ".Renviron");
 }
 
+/// The command line is an input only of a start that reads it: another
+/// `-e` compares equal, unless a start-up file called `commandArgs()`.
 #[test]
 fn the_command_line_is_an_input_once_commandargs_reads_it() {
     let d = Dirs::new("argv");
@@ -305,6 +307,12 @@ fn the_command_line_is_an_input_once_commandargs_reads_it() {
     assert_differs(&err, "start", "given argv ");
 }
 
+/// `file.info()` hands R code a file's whole `stat`: a start whose profile
+/// calls it compares equal while nothing changed, and differs when the
+/// file's access time (`touch -a`) or its mode (`chmod`) did. A file the
+/// start read before it asked has an access time the start may have moved
+/// itself, which no comparison before the start can predict: the start
+/// cannot be snapshotted.
 #[test]
 fn file_info_sees_the_access_time_and_the_mode() {
     use std::os::unix::fs::PermissionsExt;
@@ -337,6 +345,8 @@ fn file_info_sees_the_access_time_and_the_mode() {
         "no info entry for {}",
         f.display()
     );
+    // a second start, nothing changed: the same, twice (the comparison and
+    // the start read nothing of the file)
     assert_same(&compare(), "start");
     assert_same(&compare(), "start");
     // touch -a
@@ -362,11 +372,17 @@ fn file_info_sees_the_access_time_and_the_mode() {
     assert!(err.lines().any(|l| l.starts_with("robigo:   ! volatile clock ") && l.contains("watched")), "{err}");
 }
 
+/// Whether the tests run as root, whose `access(2)` ignores the mode bits.
 fn root() -> bool {
     // SAFETY: geteuid has no preconditions and cannot fail.
     unsafe { libc::geteuid() == 0 }
 }
 
+/// `file.access(F, 2)` is recorded as the answer R code saw, not as the
+/// `stat` and ids `access(2)` answers from (which miss a read-only mount,
+/// ACLs, capabilities): a start whose profile asks compares equal while
+/// the answer stands, even with the file rewritten, and differs once write
+/// permission is taken away.
 #[test]
 fn file_access_is_compared_by_its_answer() {
     use std::os::unix::fs::PermissionsExt;
@@ -413,6 +429,10 @@ fn file_access_is_compared_by_its_answer() {
     assert_same(&compare(), "start");
 }
 
+/// With `TMPDIR` set, `R_isWriteableDir(TMPDIR)` is recorded as its answer:
+/// the session directory the start makes there moves the directory's
+/// times, which are no input, so a start compares equal with its own
+/// record; the directory made read-only differs.
 #[test]
 fn a_start_with_tmpdir_compares_equal_with_its_own_record() {
     use std::os::unix::fs::PermissionsExt;
@@ -460,6 +480,8 @@ fn a_start_with_tmpdir_compares_equal_with_its_own_record() {
     assert_differs(&err, "start", "test writeable-dir ");
 }
 
+/// Comparing against an untrusted record file must NOT execute recorded `cmd`
+/// entries unless `ROBIGO_START_INPUTS_COMPARE_EXEC=1` is explicitly set.
 #[test]
 fn untrusted_record_command_is_not_executed_without_opt_in() {
     let d = Dirs::new("noexec");

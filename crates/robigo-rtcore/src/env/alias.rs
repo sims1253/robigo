@@ -85,6 +85,12 @@ pub(super) unsafe fn bind(iso: &Isolate, s: SlotRef, sym: Sexp, stamp: u64, g: S
     }
 }
 
+/// Drop the alias in slot `s` (a write or removal replaces the binding, or
+/// the cleanup releases it): its entry goes, its target loses
+/// [`META_ALIASED`] if no other alias reads it, and `s` is left a value
+/// slot holding null (its stamp, MISSING and lock kept) for the caller to
+/// store over or unbind. Nothing is counted.
+///
 /// # Safety
 /// `s` is a live slot of kind [`ALIAS`] of `iso`'s heap.
 #[inline(always)]
@@ -98,6 +104,8 @@ pub(super) unsafe fn unalias(iso: &Isolate, s: SlotRef) {
         if !r.targeted(t.owner, t.index as u32) {
             t.set_flag(META_ALIASED, false);
         }
+        // (ASSIGNMENT_PENDING is a cell's: a complex assignment makes the
+        // binding cell-backed, which resolves the alias first)
         debug_assert!(!s.has(META_PENDING), "robigo: an assignment pending on an alias");
         note_alias_cut(s);
         s.clear_raw_val();
@@ -122,6 +130,11 @@ unsafe fn note_alias_cut(s: SlotRef) {
     }
 }
 
+/// Make the reserved promise node `p` the promise GNU R's binding of the
+/// delayed or forced slot `s` would hold, as [`Cx::ensure_object`] makes it:
+/// unforced, in the caller's environment, PRSEEN and the byte-code mark
+/// kept; or forced, with its value. Every field store counts.
+///
 /// # Safety
 /// `s` a live delayed or forced slot of `iso`'s heap, `p` a fresh node
 /// from the reserve (unevaluated, R_NilValue code and environment).
@@ -146,6 +159,11 @@ unsafe fn fill_promise(iso: &Isolate, s: SlotRef, p: Sexp) {
     }
 }
 
+/// `R_CleanupEnvir`'s release of the bound slot `s` of a method's frame
+/// that is no value, argument or cell (the walk's other arms): an alias,
+/// dropped ([`unalias`]), the binding then R_NilValue. Out of line, off
+/// the cleanup's path.
+///
 /// # Safety
 /// `s` is a live bound slot of `iso`'s heap.
 #[cold]
@@ -160,6 +178,12 @@ pub(super) unsafe fn release(iso: &Isolate, s: SlotRef) {
     }
 }
 
+/// The aliased slot `t` was just made a value holding the argument's
+/// promise `p` ([`Cx::ensure_object`]): every alias of it becomes a value
+/// holding `p` too (counted, as GNU R's bindings count it; a locked one
+/// marks it not mutable), and `t` loses [`META_ALIASED`]. Nothing is
+/// allocated.
+///
 /// # Safety
 /// `t` is a live slot of `iso`'s heap that had [`META_ALIASED`], `p` a live
 /// promise.

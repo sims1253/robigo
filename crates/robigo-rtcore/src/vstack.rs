@@ -123,6 +123,10 @@ impl Slot {
         // object's word ([`Slot::object`]'s contract).
         (self.tag == Tag::Object as u64).then(|| unsafe { Sexp::from_ptr(self.word) })
     }
+    /// A mark the evaluator leaves on its own slots: a word that is neither
+    /// an object (nothing traces it) nor a value ([`Slot::tag`] names no
+    /// such slot, and no register or root holds one). robigo-rt's VM heads
+    /// each activation's registers with marks (its link walk reads them).
     #[inline(always)]
     pub fn mark(w: u64) -> Slot {
         Slot::bits(MARK, w)
@@ -132,6 +136,12 @@ impl Slot {
         (self.tag == MARK).then(|| self.payload())
     }
 
+    /// What a dead slot holds: register `reg` of an activation, read for
+    /// the last time by instruction `pc` (`u32::MAX`: no instruction), D9.
+    /// Empty, but with the `poison-dead` feature and `ROBIGO_POISON_DEAD=1`
+    /// a poison that names the slot, the pc and the caller's source line,
+    /// which [`Slot::check_live`] panics on. Like a mark, nothing traces
+    /// it and no reader takes it for a value.
     #[inline(always)]
     #[cfg_attr(feature = "poison-dead", track_caller)]
     pub fn dead(reg: u16, pc: u32) -> Slot {
@@ -172,10 +182,15 @@ mod poison {
 
     pub(super) const TAG: u64 = super::MARK + 1;
     const _: () = assert!(TAG < 0x100, "robigo: a poison's tag word must fit the low byte `check_live` masks");
+    /// [`Slot::dead`]'s `reg` for a slot a scope's restore freed (its
+    /// index from the stack's base is in the pc field).
     pub(super) const RESTORED: u64 = 0xffffff;
 
     static ON: OnceLock<bool> = OnceLock::new();
 
+    /// The low bit of a poison's payload: a `Location` is aligned past it,
+    /// so a poison names itself twice (its tag byte and this bit) before
+    /// [`read`] takes the payload for a `Location`.
     pub(super) const PAYLOAD: usize = 1;
     const _: () = assert!(align_of::<Location<'static>>() > PAYLOAD, "robigo: a Location must leave its low bit free");
 
@@ -225,6 +240,9 @@ mod poison {
 const MARK: u64 = 5;
 const _: () = assert!(MARK > Tag::Logical as u64, "robigo: a mark's tag word must be past every Tag's");
 
+/// One isolate's value stack. `base` and `limit` never change; `top` is the
+/// next free slot. Only this module reads or writes slots.
+/// `log2(size_of::<Slot>())`, for [`ValueStack::owns`].
 const SLOT_SHIFT: u32 = size_of::<Slot>().trailing_zeros();
 const _: () = assert!(size_of::<Slot>().is_power_of_two() && size_of::<Slot>() == 1 << SLOT_SHIFT);
 
@@ -312,6 +330,9 @@ impl ValueStack {
         off.rotate_right(SLOT_SHIFT) < self.nslots
     }
 
+    /// Push `s`, returning its slot. Panics on overflow, the last resort:
+    /// R code reaches GNU R's stack-depth errors first, at the R entries
+    /// that check [`ValueStack::headroom`] (C2, V1).
     #[inline(always)]
     pub(crate) fn push(&self, s: Slot) -> NonNull<Slot> {
         let t = self.top.get();

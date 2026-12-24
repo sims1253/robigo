@@ -71,6 +71,7 @@ pub(crate) fn flush_nmath(cx: &mut Cx, naflag: bool) -> RResult<()> {
     Ok(())
 }
 
+/// Clear any stale thread-local nmath state before running a loop.
 #[inline]
 pub(crate) fn clear_nmath() {
     if robigo_numerics::pending() {
@@ -79,6 +80,7 @@ pub(crate) fn clear_nmath() {
     }
 }
 
+/// `if_NA_Math*_set`: NA_REAL if any input is NA, else NaN if any input is NaN.
 #[inline]
 fn na2(a: f64, b: f64) -> Option<f64> {
     if robigo_text::is_na(a) || robigo_text::is_na(b) {
@@ -317,6 +319,9 @@ fn math2_2(
     Ok(())
 }
 
+/// Allocate a Bessel work array of length `nw` (falling back to an R error on
+/// OOM rather than aborting). Only finite orders within `max_alpha` are
+/// considered; out-of-range orders are rejected before touching `work`.
 fn alloc_bessel_work(cx: &mut Cx, b: &[f64], max_alpha: f64) -> RResult<Vec<f64>> {
     let mut amax = 0.0f64;
     for &bi in b {
@@ -343,6 +348,8 @@ fn psignrank_462(x: f64, n: f64, lower_tail: bool, log_p: bool) -> f64 {
 
 const MAX_ALPHA_IK: f64 = 1e9;
 
+/// R 4.6.2: nmath/bessel_i.c:bessel_i_ex with `M_bessel_ik_max_alpha = 1e9`
+/// guard before touching `work`.
 fn bessel_i_ex_462(x: f64, alpha: f64, expo: f64, work: &mut [f64]) -> f64 {
     if x < 0.0 {
         robigo_numerics::ml_warning(robigo_numerics::ME_RANGE, "bessel_i");
@@ -367,6 +374,8 @@ fn bessel_i_ex_462(x: f64, alpha: f64, expo: f64, work: &mut [f64]) -> f64 {
     bessel::bessel_i_ex(x, alpha, expo, work)
 }
 
+/// R 4.6.2: nmath/bessel_k.c:bessel_k_ex with `M_bessel_ik_max_alpha = 1e9`
+/// guard before touching `work`.
 fn bessel_k_ex_462(x: f64, alpha: f64, expo: f64, work: &mut [f64]) -> f64 {
     if x < 0.0 {
         robigo_numerics::ml_warning(robigo_numerics::ME_RANGE, "bessel_k");

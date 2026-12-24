@@ -196,6 +196,8 @@ pub(super) fn mb_cur_max(utf8: bool) -> Option<usize> {
 
 pub(super) fn wcstod_of(s: &[u32]) -> Option<(f64, usize)> {
     let loc = c_locale()?;
+    // Skip leading Unicode whitespace (including em space U+2003), matching
+    // C.UTF-8 `iswspace` behavior expected by `wcstod_of` callers.
     let mut start = 0;
     while start < s.len() {
         let ch = char::from_u32(s[start]);

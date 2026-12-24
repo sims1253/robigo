@@ -48,6 +48,15 @@ fn main() {
         .compile("robigo_libdeflate");
 }
 
+/// Deterministic 20-byte (160-bit) compatibility fingerprint of `robigo-rt`
+/// and its workspace runtime dependencies for `.rtc` translation caches
+/// (`ROBIGO_TCACHE_FINGERPRINT`): SHA-256 over crate version, target ABI,
+/// feature flags, `Cargo.toml`, every `.rs` source file under `src/`, and the
+/// `src/` trees of workspace dependency crates whose semantics/layouts affect
+/// compiled translations (`robigo-heap`, `robigo-numerics`, `robigo-rtcore`,
+/// `robigo-rtbuiltins`, `robigo-syntax`, `robigo-text`). Identical for
+/// `robigo`, `robigo-rt`, and `libR.so` built from the same tree, with no
+/// `/proc/self/exe` dependency.
 fn emit_tcache_fingerprint(manifest: &std::path::Path) {
     // Known-answer self-check for the inline FIPS 180-4 SHA-256 implementation.
     sha256_self_test();

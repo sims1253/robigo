@@ -23,6 +23,14 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 
+/// A live object, readable for `'g`: an 8-byte `Copy` pointer branded by a
+/// shared borrow `&'g Cx`. Minted only by this crate, from a root, `Args`,
+/// a `Global`, a field of an object so reached, or a fresh allocation, all
+/// within one `&Cx` interval.
+///
+/// A `Ref` has the shape of an object field, a [`Sexp`]: one pointer on a
+/// 64-bit target, the pointer and a high half of 0 (8 bytes, 8-aligned) on
+/// a 32-bit one (G5's D1), so a list's elements read as `Ref`s.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(target_pointer_width = "64", repr(transparent))]
 #[cfg_attr(target_pointer_width = "32", repr(C, align(8)))]
@@ -30,6 +38,8 @@ pub struct Ref<'g> {
     p: NonNull<u8>,
     #[cfg(target_pointer_width = "32")]
     hi: u32,
+    /// the brand: covariant in `'g`, a `fn` type so that only the lifetime
+    /// matters (`p` makes `Ref` `!Send` and `!Sync`)
     _g: PhantomData<fn() -> &'g Cx>,
 }
 
@@ -309,6 +319,11 @@ impl<'g> Ref<'g> {
         unsafe { (x.std_len() == 1).then(|| *(x.std_data() as *const T)) }
     }
 
+    /// The elements of a logical or integer vector as integers: GNU R's
+    /// `INTEGER_RO`, which reads both (a logical is an int that is 0, 1 or
+    /// NA). An instance of one of robigo's classes must be materialized
+    /// first ([`Vector::as_slice`]); None for another type or a package
+    /// ALTREP vector.
     #[inline]
     #[cfg_attr(debug_assertions, track_caller)]
     pub fn as_ints(self) -> Option<&'g [i32]> {
@@ -776,6 +791,14 @@ impl<'g> Sym<'g> {
         unsafe { crate::sym::id_of(self.0.sexp()) }
     }
 
+    /// GNU R's PRINTNAME: the isolate's CHARSXP of the name (symbols are
+    /// the process's, H5; a PRINTNAME is what R code sees of a name, so it
+    /// is each isolate's own, from its CHARSXP cache).
+    ///
+    /// # Panics
+    /// If `cx`'s isolate has not taken the symbol: it did not install its
+    /// name and did not adopt it ([`crate::Cx::adopt_symbol`]). Only a
+    /// handle of another isolate can carry such a symbol here.
     #[inline]
     pub fn name(self, cx: &'g crate::Cx) -> Char<'g> {
         // SAFETY: one read of the core, which calls nothing of ours. The
@@ -858,6 +881,9 @@ impl<'g> Clo<'g> {
 node_view!(Prom { code: cdr, env: tag });
 
 impl<'g> Prom<'g> {
+    /// GNU R's PRVALUE: R_UnboundValue until forced. Panics if the value
+    /// is unboxed (`PROMISE_TAG`, [`Prom::is_unboxed`]): that one is read
+    /// through `Cx::promise_value`, which boxes it once.
     #[inline]
     pub fn value(self) -> Ref<'g> {
         assert!(!self.is_unboxed(), "robigo: an unboxed promise value is read through Cx::promise_value");

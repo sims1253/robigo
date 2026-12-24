@@ -1,3 +1,11 @@
+//! platform.c's `Init_R_Platform`: `.Platform` in base, the list GNU R
+//! makes at startup (`dyn.load`'s definition reads `.Platform$OS.type`).
+//! The values are a unix build's under Rscript, as GNU R 4.6.2's oracle
+//! reports them. `pkgType` is the environment variable
+//! `R_PLATFORM_PKGTYPE` when it is set and not empty (its bytes, as `getenv`
+//! gives them; GNU R reads it since 4.6.0, so that builds can set it in
+//! their `Renviron`), else the configure value `PLATFORM_PKGTYPE`, which a
+//! unix build leaves unset: `"source"` (platform.c).
 use crate::connections::R_PATH_MAX;
 use robigo_numerics::ldouble::LDouble;
 use robigo_numerics::machar::machar;
@@ -48,6 +56,9 @@ enum MachineValue {
     Int(i32),
 }
 
+/// Define `.Machine` in the base environment: what `machar` finds for
+/// `double` and `long double`, and the C types' sizes on this target
+/// (LP64: `long` 8 bytes, `long double` 16, `time_t` 8).
 // R: machine.c:Init_R_Machine
 pub fn init_machine(cx: &mut Cx) -> RResult<()> {
     use MachineValue::{Int, Real};
@@ -190,6 +201,8 @@ pub fn do_filerename(
     if args.get(cx, 1).len() != Some(n) {
         return Err(cx.error("'from' and 'to' are of different lengths"));
     }
+    // R_ExpandFileName(translateCharFP(STRING_ELT(x, i))), at most
+    // R_PATH_MAX - 2 bytes
     let expand = |cx: &mut Cx, k: usize, i: usize, what: &str| -> RResult<Option<Vec<u8>>> {
         let name = {
             let c = args.get(cx, k).as_vector::<Char<'_>>().unwrap().get(i);
@@ -260,6 +273,10 @@ pub fn do_rhome(
     cx.build(out, |cx| cx.mk_string(&b, Encoding::Native))
 }
 
+/// `.Internal(dir.exists(paths))`: whether each path names a directory
+/// (`stat`, so a link to one counts). NA is FALSE; so is a name iconv
+/// cannot translate, after `translateCharFP2`'s warning; a "bytes" name
+/// is its error.
 // R: platform.c:do_direxists, sysutils.c:translateCharFP2
 pub fn do_direxists(
     cx: &mut Cx,
@@ -433,6 +450,9 @@ pub fn do_dircreate(
     lgl(cx, failed.is_none())
 }
 
+/// `translateCharFP2(s)` of element `i` of a character vector: `None` for NA
+/// and, after its warning, for a name iconv cannot translate; a "bytes"
+/// name is its error.
 // R: sysutils.c:translateCharFP2
 fn translate_fp2(cx: &mut Cx, x: robigo_rtcore::Root<'_>, i: usize) -> RResult<Option<Vec<u8>>> {
     let loc = robigo_rtbuiltins::text::ctype(cx.locale());
@@ -465,8 +485,14 @@ fn is_dir_path(path: &[u8]) -> bool {
     robigo_inputs::is_dir(&*os(path))
 }
 
+/// Per-isolate hook allowing built-in pure-Rust base packages (`robigo-rtapi`)
+/// to report `file.exists(...) == TRUE` for their `<R_HOME>/library/<pkg>/libs[/<arch>]/<pkg>.so`
+/// path when no `.so` exists on disk.
 pub struct BuiltinDllExistsHook(pub fn(&Cx, &[u8]) -> bool);
 
+/// `.Internal(file.exists(file))`: whether each file exists (`stat` of its
+/// expanded name). NA is FALSE, and so is a name iconv cannot translate
+/// (after the warning) or one longer than `R_PATH_MAX`.
 // R: platform.c:do_fileexists, R_FileExists
 pub fn do_fileexists(
     cx: &mut Cx,
@@ -536,6 +562,11 @@ impl ListFiles<'_> {
         }
     }
 
+    /// `list_files(pb, offset, len, ..., dir)`: the entries of `dir`, the
+    /// directory `pb[..len]` names (it ends in a separator; `dir` was opened
+    /// before the separator was added, as GNU R opens it), with `.` and
+    /// `..` as `readdir` gives them (their order does not matter: the
+    /// result is sorted); a match is added as `pb[offset..]`.
     fn list(
         &self,
         cx: &mut Cx,
@@ -732,6 +763,8 @@ struct Stdio {
     f: std::fs::File,
     buf: Vec<u8>,
     cap: usize,
+    /// The buffer is allocated: a fresh stream has none, so its first
+    /// write overflows (allocating it) before anything is buffered.
     started: bool,
 }
 
@@ -778,6 +811,8 @@ impl Stdio {
         if data.is_empty() {
             return true;
         }
+        // _IO_OVERFLOW(f, EOF): a fresh stream allocates its buffer (nothing
+        // to write); otherwise the buffer is flushed
         if !self.started {
             self.started = true;
         } else if !self.flush() {
@@ -924,6 +959,10 @@ pub fn do_filecreate(
     cx.build(out, |cx| Ok(cx.alloc_copy(&ans)?.finish().into()))
 }
 
+/// `.Internal(path.expand(path))`: each path with a leading `~` or
+/// `~user` expanded; NA and a name iconv cannot translate (after its
+/// warning) stay as they are. A translated path is marked as its input
+/// was, when that is a known encoding (`markKnown`).
 // R: platform.c:do_pathexpand, util.c:markKnown
 pub fn do_pathexpand(
     cx: &mut Cx,
@@ -947,6 +986,8 @@ pub fn do_pathexpand(
             continue;
         };
         let e = crate::connections::r_expand_file_name(cx, &p)?;
+        // markKnown(s, ref): UTF-8 when ref is marked and the locale is
+        // UTF-8 (a C locale is neither UTF-8 nor latin1: native)
         let known =
             matches!(fn_.bind(cx).as_vector::<Char<'_>>().unwrap().get(i).enc(), Encoding::Utf8 | Encoding::Latin1);
         let enc = if known && cx.locale().utf8 { Encoding::Utf8 } else { Encoding::Native };
@@ -968,6 +1009,9 @@ pub fn do_pathexpand(
     })
 }
 
+/// `.Internal(Sys.chmod(paths, mode, use_umask))`: each path's permission
+/// bits set to its mode (recycled; NA is 0777), masked by the process's
+/// umask when `use_umask`; TRUE where `chmod` worked.
 // R: platform.c:do_syschmod
 pub fn do_syschmod(
     cx: &mut Cx,

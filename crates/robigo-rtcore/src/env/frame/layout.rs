@@ -1,3 +1,7 @@
+//! The slot frame's word map, as the runtime reads it: `robigo_heap::slots`
+//! (where the collector reads it too) and typed accessors over it. Nothing
+//! else in the runtime knows an offset; a measured variant (m1-plan X1, D2)
+//! swaps the heap module and these accessors.
 #![allow(unsafe_code)]
 
 pub(crate) use robigo_heap::slots::*;
@@ -71,6 +75,8 @@ pub(crate) struct SlotRef {
 impl SlotRef {
     #[inline(always)]
     fn base(self) -> *mut u8 {
+        // the address arithmetic stays inside the owner's allocation for
+        // every index below its capacity (the callers' contract)
         self.owner.as_ptr().wrapping_add(OFF_SLOTS + self.index * SLOT_SIZE)
     }
 
@@ -199,6 +205,8 @@ impl SlotRef {
         unsafe { *(self.base().add(SLOT_AUX) as *mut u64) = bits }
     }
 
+    /// Zero `val` without touching any count (it held raw bits).
+    ///
     /// # Safety
     /// As for [`SlotRef::key`].
     #[inline(always)]

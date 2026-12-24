@@ -76,6 +76,10 @@ pub(crate) unsafe fn find_bound(f: Sexp, sym: Sexp, nil: Sexp) -> Option<SlotRef
     unsafe { find_slot(f, sym, nil).filter(|s| s.kind() != UNBOUND) }
 }
 
+/// The next definition stamp of frame `f`, advancing it. Stamps only
+/// order bindings, so when the counter would wrap the bound slots are
+/// renumbered from 1 in their order.
+///
 /// # Safety
 /// `f` is a live slot frame.
 pub(crate) unsafe fn next_stamp(f: Sexp, nil: Sexp) -> u32 {
@@ -158,6 +162,11 @@ pub(crate) const fn grown_capacity(live: usize) -> usize {
     if n > 4 { n } else { 4 }
 }
 
+/// Make the fresh block `new` (from `alloc_slot_frame(cap, nil)`, not yet
+/// published) `f`'s overflow block: the bound slots of the old one move
+/// into it in order, their references with them (no count changes; the
+/// old block, now garbage, is left with no slot bound).
+///
 /// # Safety
 /// `f` a live slot frame, `new` a fresh empty block with room for the old
 /// block's bound slots.
@@ -191,6 +200,13 @@ pub(crate) unsafe fn adopt_overflow(f: Sexp, new: Sexp, nil: Sexp) {
     }
 }
 
+/// Store the object `v` as the value of the bound slot `s`, whose kind is
+/// a value (boxed or not), delayed or forced: the store of GNU R's
+/// `SET_BINDING_VALUE` after its lock and active checks. The slot becomes
+/// a value; GNU R's `FIX_BINDING_REFCNT` keeps the old value's count once
+/// while `ASSIGNMENT_PENDING` is set. Whether the caller environment is
+/// still needed is the caller's to settle ([`release_caller`]).
+///
 /// # Safety
 /// `s` a bound slot of a live frame, of one of those kinds; `v` live.
 // R: memory.c:SET_BNDCELL (FIX_BINDING_REFCNT)
@@ -244,6 +260,11 @@ pub(crate) unsafe fn store_scalar(s: SlotRef, kind: u64, bits: u64) {
     }
 }
 
+/// Remove the binding in slot `s`: GNU R's `RemoveFromList` on a frame. A
+/// cell-backed binding's cell is detached as GNU R detaches a removed cell
+/// (it holds R_UnboundValue, locked, "in case binding is cached"). The slot
+/// becomes unbound and keeps its key.
+///
 /// # Safety
 /// `s` a bound slot of a live frame; `unbound` is R_UnboundValue.
 // R: envir.c:RemoveFromList
@@ -269,6 +290,10 @@ pub(crate) unsafe fn unbind(s: SlotRef, unbound: Sexp) {
     }
 }
 
+/// Clear `f`'s caller word once no delayed slot evaluates there any more:
+/// GNU R drops a promise's environment when it is forced (`SET_PRENV(e,
+/// R_NilValue)`), so the caller's frame is not kept by the callee's.
+///
 /// # Safety
 /// `f` is a live slot frame.
 pub(crate) unsafe fn release_caller(f: Sexp, nil: Sexp) {

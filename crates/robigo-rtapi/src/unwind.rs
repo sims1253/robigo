@@ -6,6 +6,9 @@ use std::ffi::{c_int, c_void};
 type VoidFn = unsafe extern "C" fn(*mut c_void) -> ();
 
 entry! {
+    /// `R_ToplevelExec(fun, data)`: TRUE if `fun` returned, FALSE if an
+    /// error ended it (reported before the jump, as GNU R's default
+    /// handler does).
     // R: context.c:R_ToplevelExec
     [2] fn R_ToplevelExec(fun: VoidFn, data: *mut c_void) -> c_int => |cx, s| {
         let global = s.root(cx, cx.global_env());
@@ -61,6 +64,11 @@ entry! {
     }
 }
 
+/// `begincontext(cptr, flags, syscall, env, sysp, promargs, callfun)` on a
+/// record in a C frame (C compiled against robigo's `Defn.h`): written and
+/// linked as the innermost. It allocates nothing and cannot fail, so it is
+/// a leaf: no machine entry.
+///
 /// # Safety
 /// C's contract: `cptr` is an `RCNTXT` of its frame, which it ends with
 /// `endcontext` (or an exit leaves); the objects are live and protected.

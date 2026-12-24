@@ -26,6 +26,17 @@ use crate::Sexp;
 use crate::image::buf::SexpSlice;
 use std::ptr::NonNull;
 
+/// The slots a symbol table starts with: room for 3,072 symbols before it
+/// grows (at three quarters full).
+/// - Measured: a base boot (`robigo-rt --vanilla -e 1`, `ROBIGO_RT_BOOT=rdb`,
+///   #922's head 2ca695862) makes 1,970 symbols. That is the callgrind count
+///   of the symbol-bits rule, which runs once per new symbol of the process.
+///   2,048 slots (room for 1,536) would grow during the boot; 4,096 leave
+///   room for a session's own names.
+/// - Cost: 4,096 × 8 bytes = 32 KiB for each heap, from its start, so an
+///   embedder pays it per isolate; and 32 KiB once for the arena's table.
+///   The tables they replace held one boxed copy of each name per heap and
+///   per process, and grew by doubling to the same size.
 pub(crate) const SLOTS: usize = 4096;
 
 pub(crate) struct SymTable {
@@ -41,6 +52,8 @@ impl SymTable {
         SymTable { slots: SexpSlice::zeroed(slots), len: 0 }
     }
 
+    /// An unallocated placeholder table (only for `Core::new_for_image` before
+    /// the image loader installs the real table).
     pub(crate) const fn empty() -> SymTable {
         SymTable { slots: SexpSlice::empty(), len: 0 }
     }

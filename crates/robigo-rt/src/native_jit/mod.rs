@@ -135,6 +135,7 @@ pub enum RejectReason {
 }
 
 impl RejectReason {
+    /// All variants in discriminant order.
     pub const ALL: &'static [RejectReason] = &[
         RejectReason::SizeOrArity,
         RejectReason::UnsupportedOp,
@@ -204,6 +205,10 @@ impl Stats {
     }
 }
 
+/// Lazy per-isolate rejection telemetry stored outside [`Engine`] so programs
+/// that reject loops/closures without ever compiling anything still record
+/// accurate rejection counts and analysis wall time without allocating a
+/// Cranelift `JITModule` or blocking Start Images (`#1209`).
 #[cfg(feature = "jit")]
 pub(crate) struct RejectCounters {
     pub(crate) inner: std::cell::RefCell<RejectCountersInner>,

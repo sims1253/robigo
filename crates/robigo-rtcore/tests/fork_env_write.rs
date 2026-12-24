@@ -31,6 +31,8 @@ fn the_first_environment_write_does_not_hold_the_live_isolates_while_it_waits_fo
         held_tx.send(()).unwrap();
         // the writer is now inside env_writer, waiting for `FORK`
         std::thread::sleep(Duration::from_millis(200));
+        // `prepare`'s next lock: asked for on another thread, so a writer
+        // holding it cannot hang this one
         let (got_tx, got_rx) = mpsc::channel();
         std::thread::spawn(move || {
             let _ = robigo_rtcore::live_isolate_count();

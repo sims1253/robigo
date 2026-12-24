@@ -1,3 +1,49 @@
+//! `ROBIGO_NATIVE_TRACE`: an opt-in native backtrace, for debugging, when
+//! an R error leaves package C code through the C API or when the process
+//! crashes (issue #202; `docs/profiling.md`, "Native backtraces").
+//!
+//! Off by default: with the variable unset nothing is installed, nothing is
+//! written, and robigo's output is GNU R's byte for byte. Set, it writes to
+//! a stream of its own, never to stderr unless asked (stderr is GNU R's):
+//!
+//! - `1`: the file `robigo-native-trace.<pid>.log` in the working
+//!   directory at start (a relative name is made absolute then), where a script's other output (and a core file) goes; the
+//!   pid keeps two runs, or a run and its forked children's own runs, apart.
+//! - `fd:N`: file descriptor N, already open (`fd:2` for stderr, `fd:3`
+//!   with `3>trace.log` in the shell);
+//! - anything else: a file of that name, appended to.
+//!
+//! `0` or an empty value is off. A file is opened at the first record (a
+//! run that records nothing leaves none; that it could be created is
+//! checked at start), with `O_APPEND`, and every record is one `write`, so
+//! the records of forked children (`parallel::mcparallel`) land whole in
+//! the parent's file, each naming its pid.
+//!
+//! What is traced:
+//!
+//! - **An exit from a C API export** ([`crate::entry::run_export`]): an
+//!   `Rf_error`, `Rf_errorcall`, `R_signal_protect_error`, an accessor's
+//!   type error, or an R error from `Rf_eval` of R code that C called; any
+//!   exit (error, a handler's jump, a restart, an interrupt), labelled with
+//!   its kind. The frames start at the C code that called the export, up to
+//!   the native call that runs it, then the C code around each export
+//!   further out (an `R_UnwindProtect` callback's caller, say), robigo's own
+//!   frames between left out, at most [`MAX_FRAMES`]. They are taken before
+//!   the export's `longjmp`, while the C frames are still there
+//!   ([`capture`]).
+//! - **A crash** ([`crash`]): `SIGSEGV`, `SIGBUS`, `SIGILL` or `SIGABRT`,
+//!   on an alternate signal stack, then the signal's previous disposition.
+//!
+//! Each frame is the pc, the dynamic symbol `dladdr` finds with its offset,
+//! and the object with the pc's offset in it; with the
+//! `native-trace-dwarf` feature, the function, file and line from the
+//! object's DWARF (`addr2line`), inlined calls included, when the object
+//! has debug information (`-g`), and the `dladdr` line alone when it has
+//! none. Release binaries and CI build without the feature: it adds a DWARF
+//! reader (`addr2line`, `gimli`, `object`) the runtime otherwise has no use
+//! for. Build with `cargo build --features robigo-rtapi/native-trace-dwarf`
+//! (or `scripts/build.sh --features robigo-rtapi/native-trace-dwarf`) to
+//! get source lines.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod capture;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -22,6 +68,9 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) const MAX_FRAMES: usize = 64;
 
+/// Whether traces are on: read on an export's exit path only, so with the
+/// variable unset an export pays one load of this when it exits, and
+/// nothing when it returns.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 static ARMED: AtomicBool = AtomicBool::new(false);
 
@@ -63,6 +112,11 @@ pub(crate) fn armed() -> bool {
     }
 }
 
+/// Read `ROBIGO_NATIVE_TRACE` and, when it is set, open its stream and
+/// install the crash handlers. Called once by the front end, before R
+/// starts; a stream that cannot be opened is said on stderr (the variable
+/// asked for traces) and leaves traces off.
+///
 /// # Safety
 /// Called on the thread that runs R, before any other thread exists: it
 /// sets that thread's alternate signal stack and the process's handlers of
@@ -250,6 +304,9 @@ fn write_all(fd: c_int, bytes: &[u8]) -> bool {
 #[cold]
 #[inline(never)]
 pub(crate) fn export_exit(cx: &Cx, e: &RError, lo: usize) {
+    // every export running (the chain's innermost is this one), so a
+    // callback's error shows the package code around the API call that
+    // ran it (R_UnwindProtect's, R_ToplevelExec's) too
     let mut frames = capture::Frames::new();
     let here = 0u8;
     capture::segments(&mut frames, std::hint::black_box(&raw const here) as usize);

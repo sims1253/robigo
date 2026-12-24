@@ -34,6 +34,21 @@ use std::ptr::NonNull;
 
 pub const NATIVE_MAX_ARGS: usize = 65;
 
+/// The three explicit native-boundary transition modes (`#1272`).
+///
+/// Every Rust -> foreign/C call picks one mode explicitly instead of mixing
+/// ad-hoc `call_out` and `enter_native` calls:
+/// - [`NativeTransition::Leaf`]: non-reentrant C calls (such as `dlopen` /
+///   `dlclose` static initializers, `clib.rs:875-891`) that never call back
+///   into allocating/re-entering R C API exports (`enter_export` aborts because
+///   no `ScanSegment` is opened).
+/// - [`NativeTransition::Reentrant`]: C calls that may re-enter the R C API,
+///   allocate, trigger moving GC, or raise `Rf_error` (opens a conservative
+///   `ScanSegment` and a `JmpBuf` unwind landing).
+/// - [`NativeTransition::Host`]: bounded-frame transition for external
+///   `libR.so` embedders (Python/rpy2, Rust, RStudio) that opens a `JmpBuf`
+///   and a conservative `ScanSegment` anchored at the host callback boundary so
+///   foreign host stacks are never scanned unboundedly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeTransition {
     Leaf,
@@ -149,6 +164,9 @@ impl Landing {
         unsafe { robigo_heap::unwind::jump(self.jb.as_ptr()) }
     }
 
+    /// Record this exit on the landing's jump buffer so the enclosing
+    /// `robigo_no_c` trampoline (`wasm32`) observes it upon normal return.
+    ///
     /// # Safety
     /// Same lifetime contract as [`Landing::jump`]: the enclosing trampoline's
     /// record is still live on this thread.
@@ -199,6 +217,12 @@ impl Cx {
         }
     }
 
+    /// [`NativeTransition::Host`]: invoke a pure C host callback `fun(data)`
+    /// inside a bounded conservative `ScanSegment` and `JmpBuf` landing
+    /// anchored at this frame, so external embedders (`libR.so` hosts in
+    /// Python, Rust, RStudio) can safely call into the R C API without
+    /// unboundedly scanning foreign host stacks.
+    ///
     /// # Safety
     /// `fun` is a valid C function pointer taking `data` and returning a word;
     /// `data` must remain valid for `fun`'s duration, and if the returned word
@@ -256,6 +280,10 @@ impl Cx {
             "robigo: a jump landed at a record that is not the innermost"
         );
         if jumped {
+            // a jump to the record restores the C state it saved (the
+            // protect stack, R_alloc's stack, the C segments), as GNU R's
+            // R_restore_globals does: the exports it left reopened their
+            // segments, and code that left one by its own longjmp did not
             self.restore_c_state(c);
         }
         jumped
@@ -430,6 +458,15 @@ impl Cx {
         })
     }
 
+    /// A top-level record of kind `kind`, the record `R_ToplevelContext`
+    /// while `body` runs in it. For `R_ToplevelExec`'s kinds,
+    /// `R_HandlerStack` and `R_RestartStack` are empty while `body` runs and
+    /// restored after; the REPL's ([`Cx::repl_toplevel`]) keeps them for
+    /// `body`, and the record's end restores them from what it saved.
+    /// Ok(true): `body` finished; Ok(false): an exit to the record landed
+    /// there (an error with no handler outside the record: GNU R reported it
+    /// before the jump). An exit to a record further out passes (GNU R's
+    /// `longjmp` would leave `R_ToplevelExec`'s frame too).
     fn toplevel_with(
         &mut self,
         global_env: Root<'_>,
@@ -453,6 +490,8 @@ impl Cx {
         let mut init = Init::plain(self, ctxt::TOPLEVEL, if landing { rflags::LANDING } else { 0 });
         init.cloenv = global_env.bind(self).sexp();
         init.sysparent = base_env.bind(self).sexp();
+        // the saved stacks stay roots (R_ToplevelExec PROTECTs them) in a
+        // scope around the record
         self.scope(|cx, s| {
             let old_h = s.root(cx, cx.raw_ref(old_h));
             let old_r = s.root(cx, cx.raw_ref(old_r));
@@ -491,6 +530,12 @@ impl Cx {
         })
     }
 
+    /// `R_ToplevelExec(fun, data)`: `fun(data)` as a native entry from a
+    /// top-level record; Ok(true) if it returned, Ok(false) if an exit to
+    /// the record landed (an error, which GNU R reported before jumping).
+    /// `global_env` and `base_env` are the record's `cloenv` and
+    /// `sysparent` (`R_GlobalEnv`, `R_BaseEnv`).
+    ///
     /// # Safety
     /// `fun` is a C function of one pointer argument returning nothing,
     /// callable with `data`.
@@ -567,6 +612,11 @@ impl Cx {
         })
     }
 
+    /// A new `R_UnwindProtect` continuation (`R_MakeUnwindCont`): robigo's
+    /// shape is the pairlist `(value, condition, call, info)`, `info` a raw
+    /// vector of the exit's kind, mask and target; it owns an exit's record
+    /// from the jump to `R_UnwindProtect`'s record until
+    /// [`Cx::continue_unwind`].
     pub fn make_unwind_cont<'g>(&'g self) -> Result<Ref<'g>, NeedGc> {
         let nil = self.nil();
         let info = self.alloc_copy(&[0u8; CONT_INFO])?.finish().into();
@@ -709,11 +759,24 @@ impl Cx {
         self.ctxs().chain().any(|r| r.landing())
     }
 
+    /// Find the innermost `LANDING` context for unwinding a poisoned isolate
+    /// out of C without running R `on.exit`/`cend` handlers or allocating on
+    /// the poisoned heap. Returns `None` if no native landing is on the chain.
     #[cold]
     pub fn prepare_poisoned_jump(&mut self) -> Option<Landing> {
         self.iso().innermost_landing()
     }
 
+    /// What an export wrapper does with an exit before it jumps (GNU R's
+    /// `R_jumpctxt` up to its `LONGJMP`): start the exit's leg from the
+    /// record C code runs in (the `cend`s above the leg's stop run now,
+    /// innermost first, while every frame is still there), then make the
+    /// innermost native entry's record `R_GlobalContext`. The records above
+    /// it were C's, and are gone with the jump. Call [`Landing::jump`]
+    /// once the export's capability has ended.
+    ///
+    /// Aborts if no native entry is on the chain: C code that runs outside
+    /// one cannot be left.
     pub fn prepare_jump(&mut self, e: RError) -> Landing {
         let e = self.start_leg(e);
         let RError { .. } = e; // (the record stays pending; the trampoline's owner resumes it)
@@ -997,6 +1060,8 @@ pub unsafe fn enter_export<R>(
     match r {
         Ok(res) => res,
         Err(payload) => {
+            // Panic occurred inside `enter_raw` itself (e.g. re-entry while
+            // active). Poison and abort cleanly rather than crossing `extern "C"`.
             let msg = crate::checkpoint::panic_payload_message(payload.as_ref());
             // SAFETY: `iso` is live on this thread.
             unsafe { (*iso).mark_poisoned("panic entering C API export") };
@@ -1009,6 +1074,8 @@ pub unsafe fn enter_export<R>(
 pub struct ClosedSegments {
     pub n: usize,
     pub cut: bool,
+    /// The stack range it read nodes from, `[lo, hi)`: every word a caller
+    /// reads near a segment's `lo` must be inside it too.
     pub stack: (usize, usize),
 }
 
@@ -1038,6 +1105,8 @@ pub fn closed_scan_segments(sp: usize, out: &mut [(usize, usize)]) -> ClosedSegm
     let (lo, hi) = core.stack_bounds();
     let stack = (lo.max(sp), hi);
     if stack.0 >= stack.1 {
+        // (an `sp` above the stack, a damaged one: an empty range, ordered;
+        // `cut`: the chain was not walked at all, so not walked to its end)
         return ClosedSegments { n: 0, cut: true, stack: (hi, hi) };
     }
     // SAFETY: [sp, hi) is the live part of the thread's stack (from the
@@ -1084,6 +1153,11 @@ fn no_native_entry() -> ! {
     abort_c_boundary("robigo: a C API function was called outside a native call")
 }
 
+/// [`enter_export`] for an export that cannot collect or exit but needs
+/// the isolate (`Rprintf`, an accessor's slow path that only reads): no C
+/// segment is closed, since nothing below collects. `f` gets the shared
+/// capability only.
+///
 /// # Safety
 /// As [`enter_export`], without `lo`: called from C code a native entry of
 /// the thread's current isolate runs. `f` runs no R or C code: the C
@@ -1183,6 +1257,8 @@ pub unsafe fn alloc_vector_for_c(g: *mut crate::capi::CGlobals, t: u32, n: usize
         if (*iso).poll.load(std::sync::atomic::Ordering::Relaxed) != 0 {
             return None;
         }
+        // ROBIGO_RETRY_TORTURE refuses each build's first allocation in
+        // the export's build (`Cx::build_with`): the export makes them all
         #[cfg(feature = "retry-torture")]
         if (*iso).retry_torture.get() {
             return None;
@@ -1191,6 +1267,13 @@ pub unsafe fn alloc_vector_for_c(g: *mut crate::capi::CGlobals, t: u32, n: usize
     }
 }
 
+/// GNU R's `ScalarLogical(x)` for C: the isolate's shared `R_FalseValue`,
+/// `R_TrueValue` or `R_LogicalNAValue`, allocating nothing, with no
+/// capability (a leaf: it reads three words), marked as handed to C under
+/// the moving debug collector as an export's result is. Outside a native
+/// entry (no open C segment) it aborts as the exports do: the four C
+/// constructors keep one rule for where C may call them.
+///
 /// # Safety
 /// As [`alloc_vector_for_c`].
 // R: Rinlinedfuns.h:ScalarLogical
@@ -1226,6 +1309,7 @@ impl Drop for RestoreToplevel {
     }
 }
 
+/// Bytes of a continuation's info vector: kind (u32), mask (i32), target.
 const CONT_INFO: usize = 16;
 
 fn is_cont(x: Sexp) -> bool {

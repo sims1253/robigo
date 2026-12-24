@@ -45,6 +45,8 @@ fn approx1(v: f64, x: &[f64], y: &[f64], meth: &ApprMeth) -> f64 {
     }
 }
 
+/// Matches GNU R's `REAL(x)` accessor contract: requires `REALSXP` rather
+/// than silently returning an empty vector on non-numeric inputs.
 fn require_real_vec(cx: &mut Cx, x: Root<'_>) -> RResult<Vec<f64>> {
     if x.bind(cx).sexptype() != REALSXP {
         let ty = robigo_rtbuiltins::util::type_to_char(x.bind(cx));

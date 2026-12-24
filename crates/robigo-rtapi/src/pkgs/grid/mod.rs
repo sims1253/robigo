@@ -1,3 +1,10 @@
+//! Pure-Rust replacement for GNU R 4.6.2's `grid.so` (`docs/g3.md` §10,
+//! §14.2 M8 L4).
+//!
+//! Registered in-process by `rdynload.rs` when `dyn.load` loads `grid.so`,
+//! avoiding `dlopen()` of GNU R's C shared library. All entry points delegate
+//! to `#[cold]` implementations so startup (`--vanilla -e 1`) faults zero
+//! extra `.text` pages.
 use robigo_stdpkgs::grid::{draw, gpar, grid, path, points, state, typeset, unit};
 
 #[allow(dead_code)]

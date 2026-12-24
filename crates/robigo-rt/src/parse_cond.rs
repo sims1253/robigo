@@ -5,9 +5,27 @@ use robigo_heap::types::*;
 use robigo_rtcore::{Cx, RError, Ref};
 use robigo_syntax::{ConditionValue, ErrorExpr, ParseError, Source};
 
+/// The condition's `filename` without a source file: gram.y's
+/// `getFilename()` reads the `filename` of the parse's srcfile environment
+/// and gives "<input>" without one. robigo-rt's parses keep no source
+/// references yet (`keep.source = TRUE` is refused), so every caller
+/// passes this today.
 // R: gram.y:getFilename (gram.y:4426)
 pub const NO_SRCFILE: &str = "<input>";
 
+/// `raiseParseError(subclass, call, valuetype, value, lloc, format)` /
+/// `raiseLexError(...)` for the parse error `e` of `src`: the condition of
+/// class `c(e.subclass, "parseError", "error", "condition")`, its message
+/// ending in `(<filename>:<lineno>:<colno>)`, with the fields `value`,
+/// `filename`, `lineno` and `colno` (gram.y's line and column: 1-based
+/// lines, columns counted in characters with tabs to the next multiple of
+/// 8), its call the expression the parser passed (`NULL` for the lexer's),
+/// signalled: the handlers for its classes, then the default handling.
+///
+/// `filename` is gram.y's `getFilename()` (gram.y:4426): the `filename` of
+/// the parse's srcfile environment, "<input>" ([`NO_SRCFILE`]) without one.
+/// The seam for source references: a caller that keeps them passes the
+/// srcfile's name ("<text>" or the file's path).
 // R: gram.y:raiseParseError, raiseLexError, getFilename; errors.c:R_makeErrorCondition, R_signalErrorCondition
 pub fn signal(cx: &mut Cx, src: Source<'_>, e: &ParseError, filename: &str) -> RError {
     debug_assert!(e.style == robigo_syntax::ErrorStyle::Condition, "robigo: a parse error that is no condition");

@@ -43,6 +43,9 @@
 
 pub(crate) mod format;
 
+/// The format's reader over arbitrary bytes, for the fuzz target
+/// (fuzz/fuzz_targets/rtc.rs): a file's header, then every entry it lists,
+/// decoded and checksummed. Returns how many entries decoded; never panics.
 pub fn fuzz_decode(b: &[u8]) -> usize {
     let Some(h) = format::header(b) else { return 0 };
     (0..h.rows().min(1 << 16)).filter(|&i| h.entry(b, i as u32).is_some()).count()
@@ -62,6 +65,7 @@ use std::sync::{Mutex, OnceLock};
 // ---- the stub in a BCODESXP's `aux` -------------------------------------------
 
 const STUB_MAGIC: u16 = 0x5243;
+/// A stub's length: magic (2), database (2), ordinal (4), offset (8).
 pub(crate) const STUB_BYTES: usize = 24;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,12 +131,25 @@ impl RecordKey {
 
 pub(crate) fn record_key(cx: &Cx, file: &[u8], offset: u64, data: &[u8]) -> Option<RecordKey> {
     let (db, write) = db_of_file(file, cx.numeric_policy())?;
+    // the record is hashed only when the cache has its translations (or
+    // the writer runs): what an entry checks it was written from
     if !write && !self::db(db).is_some_and(|d| d.header.has_record(d.bytes, offset)) {
         return None;
     }
     Some(RecordKey { db, offset, next: 0, source: record_checksum(data), write })
 }
 
+/// The key context for the record `lazyLoadDBinsertValue` just appended to
+/// `file` at `offset` (its stored bytes `stored`), when `file` is an
+/// installed package's database (`<lib>/<pkg>/R/<pkg>.rdb`, not one of
+/// the tree's): the install-time writer's ([`install_begin`]), whose
+/// entries this process writes beside the database when it ends
+/// ([`write_installed`]). The record is then read back with this key, as
+/// `lazyLoadDBfetch` will read it, so each BCODESXP has the ordinal a
+/// load's reader gives it. A database written again from its start
+/// (offset 0: `makeLazyLoadDB` truncates the file first) drops the
+/// entries of its earlier writing. None when the cache is off
+/// (`ROBIGO_TRANSLATION_CACHE=0`) or the tree's writer runs.
 pub(crate) fn install_record_key(cx: &Cx, file: &[u8], offset: u64, stored: &[u8]) -> Option<RecordKey> {
     if !enabled() || writing() || pkg_of_file(file).is_some() {
         return None;
@@ -141,6 +158,8 @@ pub(crate) fn install_record_key(cx: &Cx, file: &[u8], offset: u64, stored: &[u8
     let policy = cx.numeric_policy();
     let db = {
         let mut r = registry().lock().ok()?;
+        // (a database this process read before under any policy and now
+        // writes: its old cache is not read again)
         for e in &mut r.dbs {
             if e.file == file {
                 e.db = None;
@@ -175,6 +194,8 @@ pub(crate) fn install_record_key(cx: &Cx, file: &[u8], offset: u64, stored: &[u8
     Some(RecordKey { db, offset, next: 0, source: record_checksum(stored), write: true })
 }
 
+/// A record's checksum (its stored bytes), out of line so a profile shows
+/// what keying a record costs.
 #[inline(never)]
 fn record_checksum(data: &[u8]) -> u64 {
     format::checksum(data)
@@ -244,6 +265,8 @@ fn enabled() -> bool {
     *robigo_heap::once_excluding_fork(&E, || robigo_inputs::var_os("ROBIGO_TRANSLATION_CACHE").is_none_or(|v| v != "0"))
 }
 
+/// The cache's directory: R_HOME's path with `-cache` appended, the place
+/// `scripts/rt-home-db.sh` writes it, and the only one it is read from.
 fn cache_dir() -> Option<PathBuf> {
     let h = r_home()?;
     let mut d = std::ffi::OsStr::from_bytes_owned(h);
@@ -365,6 +388,10 @@ fn cache_path(file: &[u8], pkg: &[u8], home: Home) -> Option<PathBuf> {
     }
 }
 
+/// The stamp a cache at `home` must carry: the tree's; for an installed
+/// package's, the tree's and the checksum of the database's index
+/// (`<pkg>.rdx`, written last by `makeLazyLoadDB`), so a package
+/// installed again, or under another tree, ignores the old file whole.
 fn stamp_for(file: &[u8], home: Home) -> Option<Vec<u8>> {
     let mut s = tree_stamp()?;
     if home == Home::Package {
@@ -382,6 +409,9 @@ fn package_stamp(file: &[u8]) -> Option<String> {
 
 fn open(file: &[u8], pkg: &[u8], home: Home, policy: robigo_rtcore::NumericPolicy) -> Option<&'static Db> {
     let path = cache_path(file, pkg, home)?;
+    // (mapped, not read: the bytes still pass every check an entry has,
+    // its keyed checksum and its decode; an empty or unmappable file is a
+    // miss, and so is one shorter than its header says)
     let bytes = robigo_rtcore::map_file_readonly(&path)?;
     if format::header_fields(bytes)?.table_end() > bytes.len() {
         return None;
@@ -1114,6 +1144,12 @@ unsafe fn elt(v: Sexp, i: u32) -> Option<Sexp> {
     unsafe { (v.typ() == VECSXP && (i as isize) < v.std_len()).then(|| *(v.std_data() as *const Sexp).add(i as usize)) }
 }
 
+/// Cache-only constant invariants (`MkClosure` `c == 0` and `BcAssign` steps
+/// without in-memory `S_PARTS` codes). Used by [`typed_ok`] (the writer's and
+/// verify-mode reference decoder's gate); the hot cache-hit path enforces them
+/// instead inside [`crate::code::Verified::from_cached_translation_with`] (via
+/// `code::check::<true>`).
+///
 /// # Safety
 /// `b`'s constants are live.
 unsafe fn cache_typed_ok(b: &Built) -> bool {
@@ -1237,6 +1273,15 @@ pub(crate) fn tree_packages() -> Vec<Vec<u8>> {
         .unwrap_or_default()
 }
 
+/// At the end of a session that wrote installed packages' databases
+/// (`lazyLoadDBinsertValue`, `tools:::makeLazyLoading` at `R CMD
+/// INSTALL`'s lazy-load step): each one's cache, beside it
+/// (`<lib>/<pkg>/R/.<pkg>.rtc`), stamped with the tree's stamp and the
+/// checksum of the `.rdx` the session wrote last, and this binary's build
+/// ID. A database with no entries (no byte code) gets none, and an older
+/// cache there is removed. A file that cannot be written is left out: the
+/// package loads as it would with no cache. Nothing is said, unless under
+/// `ROBIGO_TRANSLATION_CACHE_STATS=1`.
 pub(crate) fn write_installed(cx: &Cx) {
     let Some(s) = peek(cx) else { return };
     let policy = cx.numeric_policy();
@@ -1281,6 +1326,10 @@ pub(crate) fn write_installed(cx: &Cx) {
     }
 }
 
+/// Whether every hit is verified against a fresh translation:
+/// `ROBIGO_TRANSLATION_CACHE=verify`, or the crosscheck
+/// (`ROBIGO_BC_CROSSCHECK`), so that the cached code is compared, never
+/// trusted, wherever translations are compared.
 pub(crate) fn verify_enabled() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
     *robigo_heap::once_excluding_fork(&V, || verifying_all() || crate::compile::crosscheck::enabled())
@@ -1289,11 +1338,18 @@ pub(crate) fn verify_enabled() -> bool {
 pub(crate) fn verify_begin(cx: &Cx) {
     let s = state(cx);
     s.verifying.set(true);
+    // under ROBIGO_RETRY_TORTURE, the fresh translation's first allocation
+    // refused, once per verification: a stop for a retry inside it is then
+    // certain (tests/boot_db.rs), and its retry verifies
     if !s.torture_stopped.replace(true) {
         cx.torture_refuse_next();
     }
 }
 
+/// The fresh translation begun with [`verify_begin`] stopped with a `Need`
+/// (a collection or a promise's force first; the attempt runs again, and
+/// verifies again): the verification is over with nothing compared, and no
+/// partial capture is left for the next one to compare.
 pub(crate) fn verify_abort(cx: &Cx) {
     let s = state(cx);
     s.verifying.set(false);
@@ -1347,6 +1403,10 @@ pub(crate) unsafe fn writer_begin(cx: &Cx, bc: Sexp) -> bool {
     true
 }
 
+/// The writer's pass skipped something for `why`: counted with the
+/// writer's other reasons (`translation cache: not written (...)`).
+/// The writer is made here if no translation has begun yet (the pass's
+/// first namespace may fail to list), so no skip goes uncounted.
 pub(crate) fn skip(cx: &Cx, why: &'static str) {
     if writing() {
         skip_in(&state(cx).writer, why);
@@ -1632,6 +1692,11 @@ unsafe fn pool_paths<'g>(cx: &'g Cx, bc: Sexp) -> HashMap<Ref<'g>, Vec<Step>> {
     m
 }
 
+/// Write the cache files of every package the writer has entries for, into
+/// the tree's cache directory (beside R_HOME, the tree being built), stamped
+/// with the tree's stamp (its `.rt-home-db`, which rt-home-db.sh writes
+/// first) and this binary's build ID; report what was written and skipped
+/// on stderr. False if a file could not be written.
 pub fn write_files(cx: &Cx) -> bool {
     if !writing() {
         return true;
@@ -1660,6 +1725,8 @@ pub fn write_files(cx: &Cx) -> bool {
         let Some(w) = w.as_mut() else { return true };
         for &(i, ref pkg) in &pkgs {
             let es = std::mem::take(w.entries.get_mut(i).unwrap_or(&mut Vec::new()));
+            // in the order they were translated (the writer's own start's
+            // first), one per key
             let file = format::encode_file(&id, &stamp, &es);
             let n = format::header(&file).map_or(0, |h| h.rows());
             let mut p = PathBuf::from(&dir);
@@ -1684,6 +1751,9 @@ pub fn write_files(cx: &Cx) -> bool {
 
 #[cfg(test)]
 mod tests {
+    // a hit the verifier refuses counts as a mismatch: the tree's verify
+    // step (scripts/rt-home-db.sh, `mismatches() == 0`) fails on it, where
+    // an uncounted miss would let the cache shrink unseen (#979's bot)
     #[test]
     fn a_refused_hit_fails_the_verify_step() {
         let before = super::mismatches();

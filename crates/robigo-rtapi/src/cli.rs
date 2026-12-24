@@ -1,3 +1,13 @@
+//! Shared CLI front end for `robigo` and `robigo-rt` over G3's runtime
+//! (`docs/g3.md` §14.2): the isolate made, the evaluator and the C API
+//! installed, R started GNU R's way from robigo's `R_HOME` tree
+//! (`crate::boot::start`: base from its database, the profiles), and the
+//! script run as Rscript runs it (`robigo_rt::repl`). `--quiet [--no-save] -f
+//! FILE` runs it as `R -f FILE` does instead, echoing each line after its
+//! prompt (R CMD check's transcripts), and with neither a FILE nor `-e`, a
+//! stdin that is not a terminal is read the same way (`R --vanilla --no-echo <
+//! script`, as GNU R's own build runs R). Exit status 0, or 1 after "Execution
+//! halted"; 2 for a usage or start-up failure.
 use robigo_rt::repl::run_session;
 use robigo_rtcore::OwnedIsolate;
 use robigo_rtcore::clib::{os_bytes, os_from_bytes};
@@ -133,6 +143,11 @@ pub unsafe fn run_main(meta: CliMeta) -> ! {
     let argv0 = raw_args.next().unwrap_or_else(|| std::ffi::OsString::from(meta.name));
     let mut args: Vec<std::ffi::OsString> = raw_args.collect();
 
+    // Which front end ran: R_HOME's `bin/Rscript` passes `--rscript-front`
+    // first; `bin/R` passes `--r-front` first; a link to the binary named `R`
+    // or `Rscript` (the install prefix's `bin/R`, `bin/Rscript`:
+    // scripts/dist.sh) is that front end; anything else is `robigo` /
+    // `robigo-rt` itself.
     let argv0_name = std::path::Path::new(&argv0).file_name();
     let argv0_is = |want: &str| -> bool {
         let Some(n) = argv0_name else { return false };
@@ -254,6 +269,13 @@ pub unsafe fn run_main(meta: CliMeta) -> ! {
             let numeric = take_numeric_option(&mut pre, pre_end)
                 .or_else(|| robigo_inputs::var_os(NUMERIC_OPTION_VAR).map(|v| v.into_encoded_bytes()));
             let home = init_r_home();
+            // no Renviron has been read on this path: only the process
+            // environment and the option are checked here. The tool's R
+            // sessions (R_HOME's `bin/R`) read their Renviron files (the
+            // system one even under --vanilla), which may set
+            // ROBIGO_NUMERIC, so the option's choice goes on under
+            // NUMERIC_OPTION_VAR, which each session applies as its own
+            // option after them.
             match select_numeric_policy(numeric.as_deref()) {
                 Err(m) => {
                     eprintln!("{}: {m}", meta.name);
@@ -306,6 +328,9 @@ pub unsafe fn run_main(meta: CliMeta) -> ! {
     }
 }
 
+/// `--numeric=`'s value among the options before `args[opts_end]` (the
+/// last one given), removed from `args` so `commandArgs()` does not show
+/// it; [`select_numeric_policy`] applies it.
 fn take_numeric_option(args: &mut Vec<std::ffi::OsString>, opts_end: usize) -> Option<Vec<u8>> {
     let mut given = None;
     let mut end = opts_end;
@@ -330,6 +355,16 @@ fn take_numeric_option(args: &mut Vec<std::ffi::OsString>, opts_end: usize) -> O
 /// `ROBIGO_NUMERIC`, as `run`'s do.
 const NUMERIC_OPTION_VAR: &str = "ROBIGO_NUMERIC_OPTION";
 
+/// The numeric policy (`docs/architecture.md`, "Numerics"): `--numeric=`'s
+/// value `given`, else `ROBIGO_NUMERIC` as the environment holds it when
+/// called. `run` calls it once the Renviron files have set the
+/// environment; `R CMD` and `--list-builtins` call it before any Renviron
+/// is read, so there it checks the process environment only (`R CMD`
+/// forwards the option under [`NUMERIC_OPTION_VAR`]). A value other than
+/// `exact` or `fast` is an error naming them. The option's choice is
+/// exported as `ROBIGO_NUMERIC`, which the session reads
+/// (`robigo_rt::numeric_policy_from_env`) and its child processes inherit,
+/// and returned.
 fn select_numeric_policy(given: Option<&[u8]>) -> Result<Option<robigo_numerics::policy::NumericPolicy>, String> {
     use robigo_numerics::policy::NumericPolicy;
     let Some(v) = given else {
@@ -366,6 +401,10 @@ fn is_common_value_option(b: &[u8]) -> bool {
     matches!(b, b"--encoding" | b"--min-nsize" | b"--min-vsize" | b"--max-ppsize" | b"--max-connections")
 }
 
+/// Index of the first non-option argument (or `-e`, `-f`, `--args`) where
+/// top-level `--version` / `-h` / `--help` scanning stops. Skips the value
+/// word of known space-form `R_common_command_line` options so e.g.
+/// `R --encoding latin1 --version` still sees `--version`.
 fn opts_end_index(args: &[std::ffi::OsString]) -> usize {
     let mut i = 0;
     while i < args.len() {
@@ -579,6 +618,15 @@ fn r_sh_is_value(v: Option<&std::ffi::OsString>) -> bool {
         .is_some_and(|w| w[0] != b'-')
 }
 
+/// R's front-end script's argument loop, for what it does itself: `RHOME`
+/// and `--print-home`, `-h`/`--help`, `CMD`, each where the loop meets it,
+/// before `--args`; its `error`s for an option without its value and for a
+/// sub-architecture R_HOME has not; `-d`/`--debugger` and `-g`/`--gui`; and
+/// the variables its options export. The other start-up options are the
+/// binary's, as the script hands them to R. robigo's own front end, which is
+/// not the script, follows the same loop for its start-up options before its
+/// FILE, `-e` or `-f` (what follows those is the script's or the binary's
+/// own: its `-e` and `-f` are checked by `run`), and has no `RHOME`.
 // R: scripts/R.sh.in (the argument loop)
 #[cfg(test)]
 fn r_sh_args(args: &[std::ffi::OsString], front: FrontEnd, home: &std::path::Path) -> RSh {
@@ -603,6 +651,14 @@ fn r_sh_args_with(args: &[std::ffi::OsString], front: FrontEnd, mut home: impl F
             _ if robigo && !b.starts_with(b"-") => break,
             _ => {}
         }
+        // `--arch NAME` or `--arch=NAME`: `R_ARCH="/NAME"` if R_HOME has
+        // `etc/NAME` (by concatenation: `test -d ${R_HOME}/etc${R_ARCH}`).
+        // robigo has one architecture: a sub-architecture whose `etc/NAME`
+        // is there is exported as R_ARCH (for `R CMD`'s `etc${R_ARCH}/ldpaths`
+        // and the tools that read R_ARCH), and the session runs this binary.
+        // `-d`/`--debugger`, `--debugger-args` and `-g`/`--gui` are recorded
+        // and checked after the loop (so `CMD` / `RHOME` / `--help` take
+        // precedence, as in R.sh.in, and a session reports them explicitly).
         let arch = if let Some(msg) = r_sh_value_option(b) {
             if !r_sh_is_value(args.get(i + 1)) {
                 return RSh {
@@ -639,6 +695,8 @@ fn r_sh_args_with(args: &[std::ffi::OsString], front: FrontEnd, mut home: impl F
             }
             None
         } else if b == b"--debugger-args" {
+            // Bare space form (`--debugger-args -q`): consume the following
+            // value word so debugger flags cannot leak into session options.
             if debugger.is_none() {
                 debugger = Some("--debugger-args");
             }
@@ -691,6 +749,10 @@ fn r_sh_args_with(args: &[std::ffi::OsString], front: FrontEnd, mut home: impl F
     RSh { then: RShArgs::Session(session), env, debugger, gui }
 }
 
+/// What the script exports for whatever it runs: `SED=@SED@` (an inherited
+/// SED, else `sed` found on PATH: configure's absolute path is not on every
+/// machine a tarball runs on), `: ${R_ARCH=@R_ARCH@}` (an inherited R_ARCH,
+/// else none), and then the loop's own (`env`).
 // R: scripts/R.sh.in (SED, R_ARCH, `export R_ARCH`)
 fn r_sh_exports(env: Vec<(&'static str, std::ffi::OsString)>) -> Vec<(&'static str, std::ffi::OsString)> {
     let sed = robigo_inputs::var_os("SED").filter(|s| !s.is_empty()).unwrap_or_else(|| "sed".into());
@@ -734,8 +796,16 @@ fn r_cmd(name: &str, env: Vec<(&'static str, std::ffi::OsString)>, args: &[std::
     }
 }
 
+/// The `R CMD` tools that run `make` on R_HOME's `etc/Makeconf`, and so
+/// need an R_HOME without blanks: GNU make cannot name a file with one in
+/// an `include` or a target, and GNU R's scripts pass `$(R_HOME)` through
+/// make and `eval` unquoted (GNU R's configure refuses such a prefix). Their
+/// failures there are word-split paths; this says why at once.
+/// (docs/distribution.md, Install.)
 const MAKE_TOOLS: [&str; 6] = ["INSTALL", "SHLIB", "COMPILE", "config", "check", "build"];
 
+/// The error for `R CMD tool` when `tool` needs make and R_HOME has a blank
+/// (its caller prefixes the binary's name, as for [`missing_tree`]).
 #[cold]
 #[inline(never)]
 fn needs_make_without_spaces(tool: Option<&std::ffi::OsStr>, home: &std::path::Path) -> Option<String> {
@@ -820,6 +890,11 @@ fn init_r_home() -> RHome {
     home
 }
 
+/// robigo's R_HOME tree when the environment names none: an install's, else
+/// the build checkout's, each only when it has base's files. `MissingDefault`
+/// with the checkout's when neither has: it is still exported (so that
+/// `R.home()` names where the tree belongs), and what reads the tree says it
+/// is missing ([`missing_tree`]).
 fn default_r_home() -> RHome {
     // Canonicalize `current_exe()` so symlinked installs (and macOS
     // `_NSGetExecutablePath()`, which does not dereference symlinks the way
@@ -843,6 +918,8 @@ fn default_r_home() -> RHome {
     if let Some(h) = installed {
         return RHome::Given(robigo_session::env::strip_win_verbatim(std::path::absolute(&h).unwrap_or(h)));
     }
+    // the build checkout, or the one `ROBIGO_RT_CHECKOUT` names (robigo's
+    // own control, not GNU R's R_HOME: a relocated binary, a test)
     let checkout = match robigo_inputs::var_os("ROBIGO_RT_CHECKOUT").filter(|c| !c.is_empty()) {
         Some(c) => std::path::PathBuf::from(c),
         None => match option_env!("ROBIGO_WORKTREE") {
@@ -871,6 +948,9 @@ enum Boot {
     Rdb,
 }
 
+/// `ROBIGO_RT_BOOT`'s boot; unset or empty is GNU R's from base's
+/// database (`rdb`), any other value than `rdb` or `stage0` an error (a
+/// typo must not choose a boot silently).
 fn boot_checked() -> Result<Boot, String> {
     match robigo_inputs::var_os("ROBIGO_RT_BOOT") {
         None => Ok(Boot::Rdb),
@@ -1086,6 +1166,10 @@ fn run(
     let r_front = front == FrontEnd::R;
     let rscript_front = front == FrontEnd::Rscript;
     let raw_args = args.clone();
+    // Rf_initialize_R's system Renviron, before the options are read
+    // (not read from a tree that is not there: the start stops at the
+    // check below, after the options as R's script checks R_HOME after its
+    // argument loop, with that error alone)
     if home.is_made() {
         // SAFETY: before the isolate, before any other thread exists.
         #[allow(unsafe_code)]
@@ -1110,6 +1194,9 @@ fn run(
     }
     let mut dap_mode: Option<DapMode> = None;
     let mut st = Startup { environ: true, site_file: true, init_file: true, restore: true };
+    // the restore action as the options leave it, in their order (None:
+    // the mode's, R's restore or Rscript's --no-restore, which Rscript puts
+    // before the user's options)
     let mut restore: Option<bool> = None;
     let mut restore_history: Option<bool> = None;
     // after --interactive only R_common_command_line's options count: the
@@ -1278,7 +1365,11 @@ fn run(
         eprintln!("{bin_name}: --verbose ({what}) is not implemented yet");
         return 2;
     }
+    // Rscript runs R with --no-restore before the user's options (a FILE or
+    // -e); R restores unless told not to
     st.restore = restore.unwrap_or(r_mode);
+    // Rf_initialize_R's site and user Renviron, after the options and
+    // before any input is read, unless --no-environ
     if st.environ {
         // SAFETY: as for the system Renviron above.
         #[allow(unsafe_code)]
@@ -1330,7 +1421,12 @@ fn run(
         // the console input is stdin, read as the session goes (below)
         ScriptInput::Stdin
     } else {
+        // (a start with neither -e nor a FILE reads stdin: the console
+        // branch above made it `stdin`). Open the file here (matching GNU R's
+        // Rf_initialize_R) and stream it once the session begins (#1087).
         let f = file.expect("robigo: a start with no -e and no FILE is the console's");
+        // (the script is read after the start's boundary, and its open
+        // decides only whether the start runs: no input of the start)
         #[allow(clippy::disallowed_methods)] // inputs: the script, read after the start's last boundary
         let opened = std::fs::File::open(&f);
         match opened {
@@ -1510,6 +1606,9 @@ fn run(
         robigo_rt::dap::finish_session(cx, exit_code);
         return exit_code;
     }
+    // end_Rmainloop's R_CleanUp(SA_DEFAULT, 0, 1) runs .Last; after an
+    // error, check_session_exit's R_CleanUp(SA_NOSAVE, 1, 0) does not
+    // (end_Rmainloop's newline unless R_NoEcho, then .Last: run_session)
     let mut ok = match script_input {
         ScriptInput::Stdin => run_session(cx, &mut robigo_rt::repl::Input::Stdin(robigo_rt::repl::StdinBuf::new())),
         ScriptInput::Bytes(src) => run_session(cx, &mut robigo_rt::repl::Input::Bytes(&src)),
@@ -1578,6 +1677,8 @@ fn halt(cx: &mut robigo_rtcore::Cx) -> ! {
     }
 }
 
+/// R_Suicide's `R_CleanUp(SA_SUICIDE, 2, 0)`, its message written: the exit
+/// finalizers, no warnings, status 2.
 // R: unix/sys-std.c:Rstd_Suicide
 #[cold]
 #[inline(never)]
@@ -1651,6 +1752,9 @@ mod tests {
         assert_eq!(sh(&["", "CMD"], FrontEnd::R), RShArgs::Session(os(&["", "CMD"])));
     }
 
+    /// `-g|--gui`, `-d|--debugger`, `--arch`, `-e` and `-f` take the next
+    /// word if `echo ${2} | sed 's/^-.*//'` leaves something, else `error`
+    /// (R.sh.in:145-153, 158-164, 173-179, 193-203, 204-211).
     #[test]
     fn the_front_end_scripts_options_refuse_a_missing_value() {
         for f in [FrontEnd::R, FrontEnd::Robigo] {
@@ -1714,6 +1818,10 @@ mod tests {
         assert_eq!(sh(&["CMD", "-d"], FrontEnd::R), RShArgs::Cmd(0));
     }
 
+    /// `--arch NAME` and `--arch=NAME`: `R_ARCH="/NAME"`, refused unless
+    /// `test -d ${R_HOME}/etc${R_ARCH}`, the message quoting NAME
+    /// (`${1}` after the `shift`; `${r_arch}`) (R.sh.in:173-192); R gets
+    /// neither (no `args=`), and R_ARCH is exported (R.sh.in:142, 253).
     #[test]
     fn the_front_end_scripts_arch_is_checked_in_the_loop() {
         let h = arch_home();
@@ -1769,6 +1877,8 @@ mod tests {
         assert_eq!(shell_word("/tmp/it's/robigo-rt"), "'/tmp/it'\\''s/robigo-rt'");
     }
 
+    /// The unmade checkout's message (no installed tree either), which an
+    /// integration test cannot reach: it depends on the machine's trees.
     #[test]
     fn a_missing_default_tree_says_how_to_make_it() {
         let h = std::path::PathBuf::from("/nonexistent/robigo/.robigo/rt-home");

@@ -46,6 +46,10 @@ impl std::fmt::Display for TransactionalPanic {
     }
 }
 
+/// Internal panic payload thrown by `leave_native` / `toplevel_with` when a
+/// C-boundary `longjmp` unwound out of a poisoned isolate so the outer
+/// `run_transactional` boundary receives [`TransactionalPanic::Poisoned`]
+/// without running any R code or allocating on the poisoned heap.
 pub(crate) struct PoisonedLanding(pub(crate) &'static str);
 
 pub fn panic_payload_message(payload: &(dyn Any + Send)) -> String {
@@ -61,6 +65,16 @@ pub fn panic_payload_message(payload: &(dyn Any + Send)) -> String {
     "unknown panic payload".to_string()
 }
 
+/// Shared stack-only snapshot of scalar `Isolate` / `Contexts` / `PPACCT` /
+/// `PendingExits` / sink-hook / `gc_inhibit` state.
+///
+/// Used directly by both [`EvalCheckpoint`] (which additionally roots `vmax`,
+/// `bc_expr`, `handler_stack`, `restart_stack`, and `srcref`, plus higher-layer
+/// [`CheckpointHooks`]) and [`crate::native::enter_export`]'s zero-allocation
+/// panic boundary (where `bc_expr`, `handler_stack`, `restart_stack`, `srcref`,
+/// and the value-stack frame are restored by their own unwind guards:
+/// `bc_activation`'s `RestoreBc*`, context `Unlink`, `enter_raw`'s
+/// `EndCallback`, and `R_restore_globals` at the native `LANDING`).
 #[derive(Clone, Copy)]
 pub(crate) struct ScalarSnapshot {
     exit_count: usize,
@@ -164,6 +178,19 @@ impl ScalarSnapshot {
     }
 }
 
+/// RAII rollback guard for transactional evaluation state (`#1276`).
+///
+/// Captures `ValueStack` top & `innermost` (never monotonic `scope_serial`),
+/// [`ScalarSnapshot`] (`PendingExits`, `PPACCT`, `RCNTXT` globals, sink hooks,
+/// `gc_inhibit`), rooted `Sexp` globals (`vmax`, `bc_expr`, `handler_stack`,
+/// `restart_stack`, `srcref`), and higher-layer [`CheckpointHooks`] (such as
+/// `robigo-rt`'s `Connections` sinks and `RtState`).
+///
+/// Call [`EvalCheckpoint::commit`] on normal completion or
+/// [`EvalCheckpoint::rollback`] after catching a panic (passing the caller's
+/// exclusive `&mut Cx` so no second capability is ever minted). Dropping
+/// without calling either falls back to rolling back `robigo-rtcore` state
+/// directly through `&Isolate`.
 pub struct EvalCheckpoint {
     iso: NonNull<Isolate>,
     committed: bool,
@@ -180,6 +207,16 @@ pub struct EvalCheckpoint {
 }
 
 impl EvalCheckpoint {
+    /// Begin a transactional evaluation checkpoint on a healthy isolate.
+    ///
+    /// Invokes the higher-layer `begin` hook *before* rooting the internal
+    /// `Global` handles so a panicking `begin` hook never leaks roots. If the
+    /// `begin` hook panics, the isolate is poisoned before re-unwinding so
+    /// [`Cx::run_transactional`] fails-stop rather than continuing on
+    /// half-captured higher-layer state.
+    ///
+    /// # Panics
+    /// Panics if the isolate is already [`IsolateHealth::Poisoned`].
     #[must_use = "a dropped EvalCheckpoint rolls back all captured evaluation state; call commit or rollback explicitly"]
     #[cfg_attr(feature = "poison-dead", track_caller)]
     pub fn begin(cx: &Cx) -> Self {
@@ -242,6 +279,9 @@ impl EvalCheckpoint {
         self.committed = true;
     }
 
+    /// Discard this checkpoint on an isolate that became poisoned mid-flight:
+    /// skips higher-layer commit hooks and leaves heap roots untouched so the
+    /// isolate can be dropped cleanly.
     pub(crate) fn discard_poisoned(mut self) {
         self.layer_token = None;
         self.committed = true;
@@ -373,6 +413,8 @@ impl Cx {
                 {
                     let message = panic_payload_message(payload.as_ref());
                     if !self.is_poisoned() {
+                        // A panicking commit hook cannot roll back the higher
+                        // layer (its token was already consumed): fail-stop.
                         self.poison("panic during checkpoint commit");
                     }
                     let reason = self.poison_reason().unwrap_or("panic during checkpoint commit");

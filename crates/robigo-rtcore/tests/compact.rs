@@ -245,6 +245,8 @@ fn altrep_storage_is_decoupled_from_own_ownership_and_deferred_string_routes_roo
             })
             .unwrap();
         let ds_na = s.capture(cx, |cx, o| cx.new_deferred_string(na_src, o)).unwrap();
+        // S1: capturing `na_src` must mark it immutable so `unique_mut` copies
+        // rather than mutating the deferred string's backing data1.
         assert!(na_src.bind(cx).maybe_shared());
         {
             let mut copy = cx.unique_mut::<i32>(na_src).unwrap();

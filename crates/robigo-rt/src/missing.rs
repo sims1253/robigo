@@ -1,3 +1,7 @@
+//! `missing(x)`: GNU R's `R_missing` and `R_isMissing` (envir.c), over a
+//! frame's bindings as the raw layer reads them ([`Cx::frame_arg_raw`]):
+//! `MISSING` bits, and what an argument holds (a value, a promise, a
+//! delayed or forced argument slot) without materializing it.
 #![allow(unsafe_code)]
 
 use crate::prims;
@@ -48,6 +52,10 @@ struct Seen {
     value: ArgValue,
 }
 
+/// The binding of `var` (a `..N` symbol: the N-th element of `...`) in
+/// `rho`'s frame. Ok(None): no binding; Ok(Some(None)): a `..N` past the
+/// end of `...` (missing).
+///
 /// # Safety
 /// `var` a live symbol, `rho` a live environment, both rooted.
 unsafe fn binding(cx: &mut Cx, rho: Sexp, var: Sexp) -> RResult<Option<Option<Seen>>> {

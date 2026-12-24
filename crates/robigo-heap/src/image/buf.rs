@@ -22,6 +22,8 @@ use std::ptr::NonNull;
 pub(crate) struct SexpSlice {
     ptr: NonNull<Sexp>,
     len: usize,
+    /// True when `ptr..ptr+len` is an owned `Box<[Sexp]>` (freed on drop);
+    /// false when empty or backed by a heap image's mapping.
     owned: bool,
 }
 

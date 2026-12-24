@@ -1,3 +1,12 @@
+//! arithmetic.c's operators `+ - * / ^ %% %/%`: `do_arith`, `R_binary`,
+//! `R_unary`, and the attribute rules of `integer_binary`, `real_binary`
+//! and complex.c's `complex_binary`. The element work is the kernels'
+//! ([`crate::kernel::arith`], [`crate::kernel::complex`]).
+//!
+//! Not here yet, each noted where GNU R does it: reusing an argument's
+//! storage for the result (`R_allocOrReuseVector`, `NO_REFERENCES`: R1b's
+//! `cx.unique_mut` makes that possible), so a result is always a fresh
+//! vector; package ALTREP arguments (an error says so).
 use crate::attrib::{self, Attr, Attrs};
 use crate::kernel::arith::{self as k, ArithOp, RealArg};
 use crate::kernel::complex as kc;
@@ -96,6 +105,9 @@ enum Ty {
     Cplx,
 }
 
+/// What `R_binary` decides from its arguments' types, lengths and
+/// attributes before it computes: plain data, so the warnings and errors
+/// can be signalled (`&mut Cx`) in GNU R's order around the computation.
 struct Plan {
     nx: usize,
     ny: usize,
@@ -147,6 +159,8 @@ fn r_binary(cx: &mut Cx, op: ArithOp, call: Root<'_>, x: Root<'_>, y: Root<'_>, 
         }
         .arrays(xarray, yarray)
     };
+    // R_ARITHMETIC_ARRAY_1_SPECIAL: a length-1 array against a vector of
+    // another length loses its dim (and dimnames); deprecated with a warning
     let mut plan = plan;
     {
         let (xv, yv) = (x.bind(cx), y.bind(cx));
@@ -704,6 +718,8 @@ fn alloc_real_int_binary<'g>(
     }
 }
 
+/// Allocate and compute a complex binary vector result without zero-initializing
+/// the payload on equal-length `+ - *` fast paths.
 fn alloc_complex_binary<'g>(
     cx: &'g Cx,
     op: ArithOp,
@@ -805,6 +821,8 @@ fn alloc_complex_binary<'g>(
     Ok(v)
 }
 
+/// An operand of `R_binary`/`R_unary` past `do_arith`'s checks (numeric or
+/// NULL, and no package ALTREP argument): a vector in standard storage.
 fn admitted(r: Ref<'_>) -> robigo_rtcore::StdVec<'_> {
     r.std_vector().expect("robigo: an arithmetic operand is a numeric vector or NULL in standard storage")
 }
@@ -915,6 +933,9 @@ where
     }
     let n = v.len();
     let mut a = Attrs::new();
+    // *_binary: "copy attributes from longer argument", y's first so that
+    // x's overwrite them (dim and dimnames never come along); an empty
+    // result returns before that
     if n > 0 && n == plan.ny && attrib::has_attrib(y) {
         a.copy_most(y);
     }
@@ -1105,6 +1126,8 @@ fn logical_unary<'g>(cx: &'g Cx, op: ArithOp, x: Ref<'g>) -> Result<Ref<'g>, Nee
     Ok(v.finish().into())
 }
 
+/// `setAttrib` of `x`'s names, dim and dimnames, in that order (as
+/// `logical_unary` and `lunary` copy them).
 pub(crate) fn names_dim_dimnames<'g>(cx: &'g Cx, a: &mut Attrs<'g>, x: Ref<'g>) -> Result<(), NeedGc> {
     if !attrib::has_attrib(x) {
         return Ok(());

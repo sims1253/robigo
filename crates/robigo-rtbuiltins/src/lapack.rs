@@ -269,6 +269,10 @@ fn pivot_dimnames(cx: &mut Cx, target: Root<'_>, adn: Root<'_>, jpvt: &[i32]) ->
     })
 }
 
+/// `dgesdd`/`zgesdd`'s own argument checks for `LDU`/`LDVT`, in its order:
+/// `LDU < 1`, or `(A|S and LDU < M)`, or `(O and M < N and LDU < M)` → -8;
+/// `LDVT < 1`, or `(A and LDVT < N)`, or `(S and LDVT < MINMN)`, or
+/// `(O and M >= N and LDVT < N)` → -10.
 fn svd_ldu_info(job: u8, n: usize, p: usize, ldu: usize, ldvt: usize) -> i32 {
     if ldu < 1 {
         return -8;

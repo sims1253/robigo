@@ -8,6 +8,18 @@ fn sessions() -> [Session; 2] {
     [Session::new(Profile::Eval), Session::new(Profile::Bc)]
 }
 
+/// Each step, run on a bound and otherwise unreferenced `x`, and whether it
+/// leaves `x` at the same address: GNU R 4.6.2's answers, read from
+/// `.Internal(inspect(x))` after each step at the top level with the JIT
+/// off. `attributes<-` with attributes to set copies an object it may
+/// write (`MAYBE_REFERENCED(object) && nattrs`), and `unclass` outside an
+/// assignment copies a referenced one.
+///
+/// The test reads addresses, so under `ROBIGO_GC_MOVE` (collections
+/// move objects) it skips and says so in the log. They are production
+/// identities (docs/g3.md §15.3 E5), so it runs with `ROBIGO_NO_INPLACE`
+/// off whatever the environment says; [`no_inplace_copies_every_setter`]
+/// is the mode's side.
 #[test]
 fn setters_write_in_place_when_gnu_r_does() {
     if gc_move_on() {

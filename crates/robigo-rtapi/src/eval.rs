@@ -85,6 +85,9 @@ fn get_var_ex(
     Ok(v)
 }
 
+/// `R_tryEval(e, env, ErrorOccurred)`: `e` evaluated in a top-level
+/// context; an error is reported there (GNU R's default handler, before
+/// the jump) and gives NULL with `*err` set.
 // R: context.c:R_tryEval, protectedEval
 fn try_eval(cx: &mut Cx, s: Scope<'_>, e: Root<'_>, env: Option<Root<'_>>, err: *mut c_int) -> RResult<Sexp> {
     let env = match env {
@@ -186,6 +189,7 @@ entry! {
         Ok(r.bind(cx).sexp())
     }
 
+    /// `GetOption1(tag)`: the option's value, or NULL; allocates nothing.
     // R: options.c:GetOption1
     [1] fn Rf_GetOption1(tag: Sexp) -> Sexp => |cx, s| {
         let Some(name) = tag.bind(cx).as_sym().map(|y| y.name_bytes().to_vec()) else {
@@ -199,6 +203,9 @@ entry! {
         alloc(cx, s, |cx| cx.new_env(enclos.bind(cx), hash != 0, size))
     }
 
+    /// `defineVar(sym, val, rho)`: GNU R conses a new binding (and may
+    /// resize a hashed frame) only for a symbol the frame does not bind,
+    /// so only then does this collect first.
     // R: envir.c:defineVar
     [3] fn Rf_defineVar(sym: Sexp, val: Sexp, rho: Sexp) -> () => |cx, _s| {
         if rho.bind(cx).sexptype() == ENVSXP && sym.bind(cx).sexptype() == SYMSXP && !cx.exists_var_in_frame(rho, sym)? {
@@ -207,6 +214,10 @@ entry! {
         cx.define_var(sym, val, rho)
     }
 
+    /// `setAttrib(vec, name, val)`: GNU R allocates the attribute's cell
+    /// for an attribute `vec` does not have (the name is interned already
+    /// for every name the cases use: `install` of a known name allocates
+    /// nothing), so only then does this collect first.
     // R: attrib.c:setAttrib
     [3] fn Rf_setAttrib(vec: Sexp, name: Sexp, val: Sexp) -> Sexp => |cx, _s| {
         let Some(n) = name_bytes(cx, name) else {
@@ -220,6 +231,9 @@ entry! {
         Ok(val.bind(cx).sexp())
     }
 
+    /// `getAttrib(vec, name)`: GNU R builds the result only for a
+    /// pairlist's, call's or `...`'s names and for compact `c(NA, n)` row
+    /// names, so only then does this collect first.
     // R: attrib.c:getAttrib
     [2] fn Rf_getAttrib(vec: Sexp, name: Sexp) -> Sexp => |cx, s| {
         let Some(n) = name_bytes(cx, name) else {
@@ -361,6 +375,9 @@ entry! {
         get_var_ex(cx, s, sym, rho, inherits != 0, ifnotfound)
     }
 
+    /// `R_getVar(sym, rho, inherits)`: [`R_getVarEx`]'s value with
+    /// R_UnboundValue as the fallback, "object '%s' not found" when that is
+    /// the value (also a promise's that gave it).
     // R: envir.c:R_getVar
     [3] fn R_getVar(sym: Sexp, rho: Sexp, inherits: c_int) -> Sexp => |cx, s| {
         let unbound = s.root(cx, cx.unbound());

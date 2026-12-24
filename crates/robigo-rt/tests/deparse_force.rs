@@ -1,3 +1,9 @@
+//! Deparse forces the promises it meets, as GNU R's `deparse2buff` does
+//! (`case PROMSXP`: `eval(s, R_EmptyEnv)` unless `DELAYPROMISES`): in the
+//! order its walk meets them, once each, an error in one raised; with
+//! `delayPromises` none is forced. R code cannot make a raw promise, so a
+//! builtin here does (`mkprom(expr)`: a promise of `expr` in the global
+//! environment). These run without base's R code.
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 

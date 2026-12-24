@@ -1,3 +1,9 @@
+//! A translated call's promise code (a BCODESXP, `Op::CallCodes`'s
+//! arguments) computed early (`early::value`, step 1a): a force that takes
+//! the early value makes the counts the ordinary force makes, `eval`'s
+//! evaluation count and `bcEval`'s entry poll count, and the early path
+//! declines where either would poll or the depth would pass
+//! `R_Expressions` (S1's conditions on step 1a).
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 

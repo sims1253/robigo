@@ -5,6 +5,9 @@
 // numbers (robigo-rtapi's api.c, robigo-rtcore's Defn.h).
 use crate::types::*;
 
+/// The allocation unit and every object's alignment: sizes are whole
+/// granules, so a word at a multiple of 8 is aligned for a pointer. The
+/// allocator's size classes (heap.rs) are multiples of it.
 pub const GRANULE: usize = 16;
 pub const WORD: usize = 8;
 
@@ -13,6 +16,12 @@ pub const fn granule_round(bytes: usize) -> usize {
     bytes.div_ceil(GRANULE) * GRANULE
 }
 
+/// The header every object starts with (16 bytes):
+///
+/// ```text
+/// +0 type u8   +1 flags u8   +2 gp u16   +4 refcnt u16   +6 extra u16
+/// +8 ATTRIB (a CHARSXP keeps its hash here instead: charsxp::OFF_HASH)
+/// ```
 pub mod header {
     pub const OFF_TYPE: usize = 0;
     pub const OFF_FLAGS: usize = 1;
@@ -26,6 +35,9 @@ pub mod header {
     pub const OFF_LINK: usize = OFF_ATTRIB;
     pub const SIZE: usize = 16;
 
+    /// A fresh object's first word: type `t` and no flags, gp, count or
+    /// `extra` bits, which share it. A fresh header is this word and
+    /// ATTRIB.
     #[inline(always)]
     pub const fn first_word(t: u8) -> u64 {
         const _: () = assert!(
@@ -37,12 +49,20 @@ pub mod header {
     }
 }
 
+/// A standard (not ALTREP) vector of any type but CHARSXP: the header,
+/// LENGTH, TRUELENGTH, then the payload (or EXTDATA's words, [`super::extdata`]).
 pub mod vector {
     pub const OFF_LEN: usize = super::header::SIZE;
+    /// GNU R's TRUELENGTH: the growable capacity, a hash table's fill
+    /// count (docs/g3.md §8: every variant keeps storage for it).
     pub const OFF_TRUELEN: usize = OFF_LEN + super::WORD;
     pub const OFF_DATA: usize = OFF_TRUELEN + super::WORD;
 }
 
+/// A CHARSXP: its hash where attributes go (it has none), LENGTH,
+/// TRUELENGTH (the hash of `HASHASH`, `radixsort.c`'s scratch), then the
+/// bytes and a NUL. A layout of its own, which a vector-header variant
+/// (D8's h24) need not change.
 pub mod charsxp {
     pub const OFF_HASH: usize = super::header::OFF_ATTRIB;
     pub const OFF_LEN: usize = super::header::SIZE;
@@ -50,6 +70,9 @@ pub mod charsxp {
     pub const OFF_DATA: usize = OFF_TRUELEN + super::WORD;
 }
 
+/// An EXTDATA vector (`Core::alloc_extdata`): the vector header, then its
+/// payload pointer where a standard vector's payload starts, its owner word
+/// and its release function.
 pub mod extdata {
     pub const OFF_PTR: usize = super::vector::OFF_DATA;
     pub const OFF_OWNER: usize = OFF_PTR + super::WORD;
@@ -73,12 +96,31 @@ pub mod own_seq {
     pub const INFO_FIELDS: usize = 3;
 }
 
+/// Node-shaped objects (`Core::alloc_node`): the header, then CAR, CDR, TAG
+/// and the 4th word ([`OFF_AUX`]). Every type that is not a vector, and
+/// ALTREP instances, has this body; ENVSXP slot frames ([`super::slots`])
+/// extend it.
+///
+/// ```text
+/// LISTSXP, LANGSXP, DOTSXP   CAR      CDR    TAG       aux: call-site cache
+/// CLOSXP                     FORMALS  BODY   CLOENV    aux: code cache
+/// PROMSXP                    PRVALUE  PRCODE PRENV     (unboxed: promise_tag)
+/// ENVSXP                     FRAME    ENCLOS HASHTAB   aux: version box
+/// SYMSXP                     PRINTNAME SYMVALUE INTERNAL  aux: id | hash (not an object)
+/// EXTPTRSXP                  address  PROT   TAG
+/// ALTREP                     data1    data2  class
+/// ```
 pub mod node {
     use crate::types::*;
 
     pub const OFF_CAR: usize = super::header::SIZE;
     pub const OFF_CDR: usize = OFF_CAR + super::WORD;
     pub const OFF_TAG: usize = OFF_CDR + super::WORD;
+    /// The 4th node word (council item 20): R_NilValue when made, traced
+    /// by every collection (but a symbol's, [`super::sym::OFF_ID`]). No C
+    /// API reaches it: it is the runtime's (G3), for the environment's
+    /// version box, a closure's compiled-code cache and a call's call-site
+    /// cache (docs/core.md §2).
     pub const OFF_AUX: usize = OFF_TAG + super::WORD;
     pub const SIZE: usize = OFF_AUX + super::WORD;
 
@@ -105,9 +147,20 @@ pub mod sym {
     pub const OFF_PRINTNAME: usize = super::node::OFF_CAR;
     pub const OFF_VALUE: usize = super::node::OFF_CDR;
     pub const OFF_INTERNAL: usize = super::node::OFF_TAG;
+    /// A symbol's 4th word: its id (low 32 bits) and GNU R's
+    /// `R_Newhashpjw` of its name (high 32 bits), set when the symbol is
+    /// made and never changed. Not an object: the collector does not trace
+    /// it. The id is dense, in the order the heap made its symbols
+    /// (`R_UnboundValue` 0, `R_MissingArg` 1, then installs): the runtime's
+    /// per-isolate binding tables are indexed by it (docs/g3.md §5.3; M2's
+    /// shared symbol arena computes it instead).
     pub const OFF_ID: usize = super::node::OFF_AUX;
 }
 
+/// An environment's body (council item 20): only ENCLOS has a fixed
+/// offset. FRAME and HASHTAB are shims over the frame words (`crate::env`),
+/// so a frame representation is free to change; a slot frame's words are
+/// [`super::slots`]'.
 pub mod env {
     pub const OFF_FRAME: usize = super::node::OFF_CAR;
     pub const OFF_ENCLOS: usize = super::node::OFF_CDR;
@@ -122,6 +175,7 @@ pub mod promise {
 }
 
 pub mod extptr {
+    /// The address: a word, not an object (never traced).
     pub const OFF_ADDR: usize = super::node::OFF_CAR;
     pub const OFF_PROT: usize = super::node::OFF_CDR;
     pub const OFF_TAG: usize = super::node::OFF_TAG;
@@ -223,6 +277,8 @@ pub(super) fn disjoint_for_tests(bits: &[u64]) -> bool {
 pub mod flags {
     pub const OBJECT: u8 = 0x01;
     pub const ALTREP: u8 = 0x02;
+    /// The payload is elsewhere: a data pointer at `extdata::OFF_PTR`,
+    /// owned by the words after it ([`super::extdata`]).
     pub const EXTDATA: u8 = 0x04;
     /// Never marked, moved or freed (`Core::make_immortal`, and the
     /// process's shared constants). The contract that comes with it:
@@ -239,6 +295,13 @@ pub mod flags {
     /// - A shared constant (H5, `shared.rs`) takes no store at all: the
     ///   barrier's slow path refuses it before writing anything.
     pub const IMMORTAL: u8 = 0x08;
+    /// The barrier's state bit (council item 8): a store into this object
+    /// must take the barrier's slow path (`Sexp::store`), which logs the
+    /// object in its heap's remembered set and clears the bit, so each
+    /// object is logged once. Set today on every immortal object (made a
+    /// root by its first store); a generational or incremental collector
+    /// sets it on the objects it promotes (sticky marks, docs/core.md §11),
+    /// so the inline fast path stays one test of this byte.
     pub const BARRIER: u8 = 0x10;
     /// One of the boot heap's frozen objects (`gc/freeze.rs`): set with
     /// [`IMMORTAL`] by the freeze, cleared when the frozen-reachability pass
@@ -262,7 +325,11 @@ pub mod flags {
     /// "frozen segment") is `IMMORTAL` without `FROZEN`, its objects at the
     /// maximum count.
     pub const FROZEN: u8 = 0x20;
+    /// An ENVSXP laid out as a slot frame or an overflow block
+    /// ([`super::slots`]): its body is the slot map, not node fields.
     pub const SLOTS: u8 = 0x40;
+    /// Do not maintain reference counts of the children: GNU R's `spare`
+    /// bit (TRACKREFS(x) is `!spare`, and closures always track).
     pub const NO_TRACKREFS: u8 = 0x80;
 
     const _: () = assert!(super::disjoint(&[
@@ -281,6 +348,8 @@ pub mod gp {
     pub const S4: u16 = 1 << 4;
 
     pub mod charsxp {
+        /// `HASHASH_MASK`: TRUELENGTH holds `R_Newhashpjw` of the bytes
+        /// (set on every symbol's PRINTNAME by install).
         pub const HASHASH: u16 = 1;
         pub const BYTES: u16 = 1 << 1;
         pub const LATIN1: u16 = 1 << 2;
@@ -326,6 +395,9 @@ pub mod gp {
 
     pub mod cell {
         pub const MISSING: u16 = 15;
+        /// `ASSIGNMENT_PENDING_MASK` (Defn.h:320): a complex assignment to
+        /// this binding is in progress, and the next store keeps the old
+        /// value's count.
         pub const ASSIGNMENT_PENDING: u16 = 1 << 11;
         pub const BINDING_LOCK: u16 = 1 << 14;
         pub const ACTIVE_BINDING: u16 = 1 << 15;
@@ -351,6 +423,8 @@ pub mod gp {
     }
 
     pub mod env {
+        /// `NO_SPECIAL_SYMBOLS` (Defn.h:1335): no special symbol was ever
+        /// bound here (the symbol's `SPECIAL_SYMBOL_MASK` bit).
         pub const NO_SPECIAL_SYMBOLS: u16 = 1 << 12;
         pub const FRAME_LOCK: u16 = 1 << 14;
         pub const GLOBAL_FRAME: u16 = 1 << 15;
@@ -375,6 +449,7 @@ pub mod gp {
             && call::ASSIGNMENT_CALL == cell::ASSIGNMENT_PENDING
     );
 
+    /// A promise's `PRSEEN` (GNU R keeps it in the whole gp field).
     pub mod promise {
         pub const PRSEEN_EVALUATING: u16 = 1;
         pub const PRSEEN_INTERRUPTED: u16 = 2;
@@ -383,6 +458,11 @@ pub mod gp {
     }
 }
 
+/// robigo's bits of the header's `extra` word (+6): what a bit means
+/// depends on the type, so each type has its map, and [`SEEN_BY_C`] and
+/// [`MOVED`] are in all of them. A fresh allocation writes the whole header, so every bit
+/// starts clear. Each map's bits are checked not to overlap; the bits a
+/// map leaves free are listed with it.
 pub mod extra {
     /// The object was handed to C (a native routine's argument, an export's
     /// result, a word a C frame pinned): sticky, since C may keep the
@@ -390,6 +470,11 @@ pub mod extra {
     /// such an object. Set it with `Sexp::mark_seen_by_c`, which keeps the
     /// other bits. On every type.
     pub const SEEN_BY_C: u16 = 1 << 4;
+    /// Under `ROBIGO_GC_MOVE=young:N`: a moving collection copied this
+    /// object (it is the copy), so the young collections leave it where it
+    /// is (robigo-heap's `gc/mover.rs`, its `OLD`). A fresh allocation
+    /// writes the whole header, so every fresh object, at whatever address,
+    /// starts young. On every type.
     pub const MOVED: u16 = 1 << 15;
     /// The bits code tests without knowing the type: [`SEEN_BY_C`] and
     /// [`MOVED`], and the code-source marks of [`cell`], which every
@@ -403,12 +488,35 @@ pub mod extra {
         pub const DEBUG: u16 = 1 << 0;
         pub const TRACE: u16 = 1 << 1;
         pub const STEP: u16 = 1 << 2;
+        /// Kept with GNU R's three for debug.c's port.
         pub const DEBUG_RESERVED: u16 = 1 << 3;
         pub const DEBUG_BITS: u16 = DEBUG | TRACE | STEP | DEBUG_RESERVED;
+        /// GNU R holds this closure's BODY as byte code (a BCODESXP:
+        /// installed with base, or compiled by GNU R's JIT); robigo-rt's
+        /// JIT keeps the source body (docs/g3.md §6.1, §9.1). Set and read by
+        /// robigo-rt's JIT port; `duplicate` copies it with the body.
         pub const BYTECODE: u16 = 1 << 5;
+        /// robigo-rt's JIT decides at each call of this closure, in the
+        /// call's record, once the arguments are matched and the frame made
+        /// (`R_execClosure`'s `R_CheckJIT` and its read of BODY): set by
+        /// robigo-rt when the JIT's compiles are cmp.R's
+        /// (`ROBIGO_RT_COMPILER=always`), and kept, so that no call takes
+        /// another's decision. robigo's, not GNU R's: it only costs that
+        /// check.
         pub const JIT_CHECK: u16 = 1 << 6;
+        /// robigo-rt's verdict on its attached byte code is that a compiled
+        /// caller cannot run it inline (`robigo-rt`'s `inline`). Set once,
+        /// never cleared: a stale mark only costs an inline run, never a
+        /// result.
         pub const NO_INLINE: u16 = 1 << 14;
+        /// robigo-rt's Tier 1 native JIT verdict on its attached byte code:
+        /// this closure cannot run natively (`robigo-rt`'s `native_jit`). Set
+        /// once, never cleared: a stale mark only costs a native run, never a
+        /// result.
         pub const NO_NATIVE: u16 = 1 << 8;
+        /// robigo-rt's base-closure intrinsic verdict: this closure is not one
+        /// of `robigo-rt`'s base intrinsics (`intrinsic.rs`). Set once on the
+        /// first call to an unrelated base closure; never cleared.
         pub const NO_INTRINSIC: u16 = 1 << 9;
         const _: () = assert!(super::super::disjoint(&[
             super::TYPE_BLIND as u64,
@@ -423,6 +531,10 @@ pub mod extra {
 
     pub mod promise {
         pub const BYTECODE: u16 = 1 << 5;
+        /// Where a promise keeps GNU R's `PROMISE_TAG`
+        /// (`IMMEDIATE_PROMISE_VALUES`, `Defn.h:34-39`): bits 8-12, the type
+        /// of the unboxed value in PRVALUE (REALSXP, INTSXP or LGLSXP), 0 for
+        /// none.
         pub const TAG_SHIFT: u16 = 8;
         pub const TAG_MASK: u16 = 0x1F << TAG_SHIFT;
         const _: () = assert!(super::super::disjoint(&[super::TYPE_BLIND as u64, BYTECODE as u64, TAG_MASK as u64]));
@@ -442,6 +554,14 @@ pub mod extra {
         /// call, whatever runs its body, so a write into the cell makes
         /// every closure's code stale. `duplicate` does not copy it.
         pub const FORMALS_SOURCE: u16 = 1 << 13;
+        /// Under robigo-rt's routing witness (`ROBIGO_JIT_WITNESS`): the
+        /// cell is part of base's or the compiler's code as it was
+        /// installed (fetched from their lazy-load databases, or bound when
+        /// base was locked and when the JIT's init loaded the compiler),
+        /// on a pairlist or call cell and on a BCODESXP (node-shaped, its
+        /// map otherwise empty). A fresh allocation's header has it clear,
+        /// so a copy (`duplicate`, `body<-`) and code a user wrote are
+        /// not theirs.
         pub const THEIRS: u16 = 1 << 10;
         const _: () = assert!(super::vector::TRACE == TRACE && super::closure::TRACE == TRACE);
         const _: () = assert!(super::super::disjoint(&[
@@ -457,8 +577,17 @@ pub mod extra {
     pub mod env {
         pub const DEBUG: u16 = 1 << 0;
         const _: () = assert!(super::closure::DEBUG == DEBUG);
+        /// robigo-rt's JIT routing watches the environment's bindings: an
+        /// `unlockBinding` in it is counted (robigo-rtcore's
+        /// `Cx::watched_changes`), as a binding of the compiler's entry
+        /// points may be replaced after it (the compiler's namespace), and
+        /// so is a change of its enclosure. Base's bindings are watched by
+        /// their writes instead ([`super::sym::WATCH_BASE`]).
         pub const WATCH_UNLOCK: u16 = 1 << 8;
         pub const WATCH_WRITE: u16 = 1 << 9;
+        /// On a slot frame: the closure call that made the frame is still
+        /// running, so its supplied arguments are also held by the call's
+        /// argument list as GNU R's are (robigo-rtcore's `env::promise`).
         pub const CALL_LIVE: u16 = 1 << 6;
         /// On a slot frame: R code or C had the frame as a value (a
         /// context's `cloenv` or `sysparent` read as one), where no count
@@ -477,7 +606,14 @@ pub mod extra {
 
     pub mod sym {
         pub const WATCH_DEF: u16 = 1 << 0;
+        /// robigo-rt's JIT routing watches base's binding of the symbol, a
+        /// value cmp.R or robigo-rt's compiler reads that is no function
+        /// (`pi`, `.ArgsEnv`, ...): a write of it in base is counted
+        /// (robigo-rtcore's `Cx::watched_changes`), as a write in base of
+        /// a function-like value is under any name.
         pub const WATCH_BASE: u16 = 1 << 1;
+        /// GNU R's RTRACE (`sxpinfo.trace`): `tracemem` is on. Bit 2
+        /// because bits 0 and 1 are the symbol watch bits.
         pub const TRACE: u16 = 1 << 2;
         const _: () = assert!(super::super::disjoint(&[
             super::TYPE_BLIND as u64,
@@ -517,6 +653,8 @@ pub mod extra {
         pub const ALTREP_STORAGE_MASK: u16 = 0b11 << ALTREP_STORAGE_SHIFT;
         pub const ALTREP_STORAGE_PACKAGE: u16 = 0;
         pub const ALTREP_STORAGE_COMPACT_SEQ: u16 = 1 << ALTREP_STORAGE_SHIFT;
+        /// Runtime-owned allocating deferred-string ALTREP (routes through the
+        /// rooted fallible `&mut Cx` ALTREP tier, never compact-sequence paths).
         pub const ALTREP_STORAGE_DEFERRED_STRING: u16 = 2 << ALTREP_STORAGE_SHIFT;
         // `COMPACT_SEQ` is a single bit disjoint from `DEFERRED_STRING` and
         // `PACKAGE` (0), and pattern `0b11` is never emitted (`AltrepStorage::extra_bits`),
@@ -683,6 +821,11 @@ pub const TABLE: &[(&str, u64)] = &[
     ("GP_CLOSURE_MAYBEJIT", gp::closure::MAYBEJIT as u64),
 ];
 
+/// The C view of the layout, asserted here and, from the same numbers, in
+/// api.c: a `#[repr(C)]` struct per body whose field offsets must be the
+/// table's, so neither language can read a field the other does not. Every
+/// pointer and length is a 64-bit word on every target ([`WORD`]; on a
+/// 32-bit one a pointer is its low half, `Sexp`'s rule).
 #[repr(C)]
 pub struct HeaderView {
     pub typ: u8,
@@ -726,6 +869,8 @@ const _: () = {
     assert!(offset_of!(NodeView, tag) == node::OFF_TAG);
     assert!(offset_of!(NodeView, aux) == node::OFF_AUX);
     assert!(size_of::<NodeView>() == node::SIZE);
+    // a CHARSXP's hash is a u64 word (the u32 hash, widened) where ATTRIB
+    // would be
     assert!(charsxp::OFF_HASH + size_of::<u64>() <= header::SIZE);
     // every body and field boundary is granule- or word-aligned
     assert!(header::SIZE.is_multiple_of(GRANULE) && node::SIZE.is_multiple_of(GRANULE));

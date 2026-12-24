@@ -1,3 +1,21 @@
+//! File connections across the process, against GNU R 4.6.2 recorded in
+//! the oracle image with the environment the conformance suites use; a
+//! conformance case cannot set these up, so they are here.
+//!
+//! - A write after a failed flush: under a file size limit (`ulimit -f 8`,
+//!   8192 bytes, with SIGXFSZ ignored, so a write past it fails with
+//!   EFBIG), an append connection fills the file, a third string's flush
+//!   fails (the buffer's bytes are dropped, writeLines raises), another
+//!   connection empties the file, and the next write goes to the new end.
+//!   Recorded with `scripts/oracle-run.sh 4.6.2 bash -c 'trap "" XFSZ;
+//!   ulimit -f 8; Rscript --vanilla -' < script`.
+//! - Exit: a connection left open has its buffer written when the process
+//!   exits (glibc's `_IO_cleanup`), at the script's end, at `q()` and after
+//!   an error. GNU R 4.6.2 leaves "hello\n" in the file in each. The
+//!   streams are flushed the newest opened first (glibc's list of streams):
+//!   two appenders to one file leave the second's line first, unless the
+//!   first was closed and opened again; a `gzcon`'s file is flushed too
+//!   (its gzip header, written at open).
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use std::process::Command;
 

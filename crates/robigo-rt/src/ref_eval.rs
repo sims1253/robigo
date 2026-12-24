@@ -60,6 +60,8 @@ pub fn eval_call(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RR
     eval(cx, call, rho, out)
 }
 
+/// The isolate's `force_and_call_indexed` hook under `ROBIGO_REF_EVAL=1`:
+/// always forces through `apply::force_and_call` without the `X[[i]]` shortcut.
 pub fn force_and_call_indexed(
     cx: &mut Cx,
     call: Root<'_>,

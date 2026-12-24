@@ -2,6 +2,10 @@ use robigo_rtcore::{
     CheckpointHooks, ConditionHooks, Cx, EvalHooks, GettextFn, HooksBuilder, NativeDllHooks, WitnessHooks,
 };
 
+/// Typed assembly of hook layers installed into an isolate at session start.
+///
+/// Only layers explicitly attached (`Some`) are updated when [`Self::install`]
+/// runs; previously installed layers on the isolate survive unchanged.
 #[derive(Clone, Copy, Default)]
 pub struct SessionHooks {
     eval: Option<EvalHooks>,

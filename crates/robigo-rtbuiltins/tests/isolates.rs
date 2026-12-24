@@ -1,3 +1,7 @@
+//! Two isolates in one process (H5): a symbol is the process's, its
+//! PRINTNAME each isolate's own, so `match` in an isolate that adopted
+//! another's symbol finds the name, as GNU R's one CHARSXP per string
+//! requires (unique.c hashes strings by address).
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use robigo_rtbuiltins::registry;
 use robigo_rtcore::{Char, Cx, Encoding, OwnedIsolate, Ref, Sexp};
@@ -35,6 +39,17 @@ fn match_name(cx: &mut Cx, name: &[u8], sym: Sexp) -> i32 {
     })
 }
 
+/// Isolate A installs fresh names while isolate B, on another thread,
+/// adopts each symbol, reads its PRINTNAME and runs `match` on it, with a
+/// collection in B between the first and the second run. A hands each
+/// symbol over through a rendezvous channel, then installs fresh names of
+/// its own (never handed over) until B says it is done with that symbol;
+/// B starts only once A has completed an install after the hand-off. So
+/// A's install loop spans B's adoption, PRINTNAME read and `match` by
+/// construction (the arena's lock contended whenever both threads run).
+/// B makes the name with `mkChar` before it adopts the symbol for even
+/// names and after it for odd ones: the two orders, each checked to give
+/// one CHARSXP.
 #[test]
 #[cfg_attr(all(target_family = "wasm", not(target_feature = "atomics")), ignore = "spawns threads: needs WASI threads")]
 fn match_finds_an_adopted_symbol_name_under_contention() {

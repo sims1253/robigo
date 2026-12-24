@@ -5,6 +5,14 @@ use crate::isolate::Cx;
 use crate::root::{Out, Root};
 use robigo_heap::{NeedGc, Sexp, Trace};
 
+/// An exit is in progress: an R error, a `return`/`break`/`next` that
+/// crosses frames, a restart, an interrupt. Its record (kind, target,
+/// value, condition, call) is the top of the isolate's pending-exit stack,
+/// a precise root, so the token itself carries nothing.
+///
+/// Only [`Cx::exit`] makes one, so every `Err` has its record. A token is
+/// neither `Copy` nor `Clone`: each stands for exactly one record, which
+/// [`Cx::resolve_exit`] consumes.
 #[must_use = "an RError stands for a pending exit: return it, or resolve it with Cx::resolve_exit"]
 #[derive(Debug, PartialEq, Eq)]
 pub struct RError {
@@ -27,6 +35,12 @@ pub enum ExitKind {
     Jump,
     Restart,
     Interrupt,
+    /// `Exec` or `Tailcall`'s jump to the function record of the closure
+    /// that called it (eval.c's `do_tailcall`), carrying the continuation:
+    /// a list of the call, its environment and its function. Where it lands
+    /// the record ends as for a `return`, and the exit is pending again,
+    /// with no target, for the closure call that made the record to run
+    /// (robigo-rt's `tailcall`, GNU R's `handle_exec_continuation`).
     Exec,
 }
 
@@ -48,6 +62,8 @@ pub struct ExitInfo {
     pub target: usize,
 }
 
+/// An exit to record, with its objects in roots (so that nothing in it can
+/// be collected between building it and recording it).
 #[derive(Clone, Copy, Debug)]
 pub struct Exit<'s> {
     pub info: ExitInfo,
@@ -123,6 +139,11 @@ impl Cx {
         self.error_bytes(msg.as_bytes())
     }
 
+    /// [`Cx::error`] of a message in the native encoding's bytes
+    /// ([`Cx::error_call_bytes`]). GNU R formats `error()`'s message into
+    /// `min(BUFSIZE, R_WarnLength)` bytes, its NUL included, so a longer one
+    /// is cut there (999 bytes at `warning.length`'s default), short of a
+    /// character it would split.
     // R: errors.c:Rf_error, errors.c:Rvsnprintf_mbcs
     pub fn error_bytes(&mut self, msg: &[u8]) -> RError {
         let size = ERROR_BUFSIZE.min(self.report_options().warn_length.get());
@@ -131,6 +152,14 @@ impl Cx {
         self.error_call_sexp(call, msg)
     }
 
+    /// The call GNU R's `error()` and `warning()` report: the innermost
+    /// record as R sees the chain, or the one below it if that is a
+    /// `CTXT_BUILTIN` record (a foreign call's); R_NilValue at the base.
+    /// While byte code runs in the innermost record (`R_BCIntActive`), the
+    /// expression it evaluates, as `R_getBCInterpreterExpression` maps it
+    /// to what the AST interpreter would report: a symbol, a call of a
+    /// closure wrapper (`.Internal`, `.Call`, ...) or of a primitive, or no
+    /// known expression, is the innermost function's call.
     // R: errors.c:Rf_error, errors.c:getCurrentCall; eval.c:R_getBCInterpreterExpression
     pub fn error_context_call(&self) -> Ref<'_> {
         let g = self.global_context();
@@ -143,6 +172,11 @@ impl Cx {
         self.bc_interpreter_expression()
     }
 
+    /// The call `error()` and `warning()` report under a `CTXT_CCODE`
+    /// context begun with the call R_NilValue (datetime.c's
+    /// `prepare_reset_tz`): `getCurrentCall` finds that context first, so
+    /// while byte code runs the expression it evaluates
+    /// (`R_getBCInterpreterExpression`), else NULL.
     // R: errors.c:getCurrentCall
     pub fn ccode_context_call(&self) -> Ref<'_> {
         if self.iso().contexts().bc_active.get() { self.bc_interpreter_expression() } else { self.nil() }
@@ -232,6 +266,9 @@ impl Cx {
             let _guard = RestoreBcNil { iso: self.iso_ptr(), active, fin };
             return f(self);
         }
+        // an activation begun while the outer one is at an expression (a
+        // callback of the builtin it calls): the expression is rooted
+        // meanwhile, so a moving collection updates it.
         struct RestoreBcRoot<'s> {
             iso: std::ptr::NonNull<crate::isolate::Isolate>,
             active: bool,
@@ -355,6 +392,13 @@ impl Cx {
         RError { _record: () }
     }
 
+    /// The answer of the first `&mut Cx` frame to a failed `&Cx`
+    /// allocation (docs/g3.md §3 item 5): collect (a `Retry` safepoint, with
+    /// the isolate's precise roots), then check GNU R's limits for the
+    /// request. `Ok(())`: retry exactly that allocation. `Err`: GNU R's
+    /// error ("vector memory limit ... reached", "cons memory ...", "cannot
+    /// allocate vector of size ..."), recorded with no call. [`Cx::build`]
+    /// is the usual way to use it.
     pub fn need_gc(&mut self, e: NeedGc) -> RResult<()> {
         self.assert_healthy();
         if e.sexptype() == crate::fresh::EMBEDDED_NUL {
@@ -381,6 +425,10 @@ impl Cx {
         self.error(&msg)
     }
 
+    /// The innermost pending exit: the top of the pending-exit stack. `e`
+    /// is the evidence that one is pending, not a pointer to its record (the
+    /// token is zero-sized): it is `e`'s record while no exit raised after
+    /// `e` is still pending (C2 parks those in the context being left).
     pub fn exit_info(&self, e: &RError) -> ExitInfo {
         let _ = e; // (zero-sized: it names no record)
         let iso = self.iso();

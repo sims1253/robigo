@@ -91,6 +91,8 @@ pub unsafe trait CArg<'s>: Copy {
     const INT: bool;
     type C: Copy;
     type Body;
+    /// Make the body's view: a `SEXP` is rooted in `s` for the body's
+    /// duration (docs/g3.md §3 item 6) and marked as handed to C.
     fn enter(c: Self::C, cx: &mut Cx, s: Scope<'s>) -> Self::Body;
 }
 
@@ -112,6 +114,8 @@ unsafe impl<'s> CArg<'s> for Sexp {
     }
 }
 
+/// A `SEXP` argument C may pass as NULL (`R_tryEval`'s `env`): rooted
+/// when it is an object.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug)]
 pub struct OrNull(pub CSexp);
@@ -174,6 +178,9 @@ unsafe impl<'s, A, B, C> CArg<'s> for unsafe extern "C" fn(A, B) -> C {
 pub unsafe trait CRet {
     type C: Copy;
     fn to_c(self, cx: &Cx) -> Self::C;
+    /// Sentinel value returned on `wasm32` after marking the landing's jump
+    /// buffer on an R exit (never observed by callers because the trampoline
+    /// returns `jumped = 1`).
     fn default_c() -> Self::C;
 }
 
@@ -376,6 +383,11 @@ macro_rules! __entry_lo_reg {
     };
 }
 
+/// The machine stub of class `$n`, as assembly text with one operand,
+/// `{body}`: push the callee-saved registers C left in place, hand the
+/// lowest one's address to the body in the register after the arguments',
+/// call it with the stack 16-byte aligned, restore, and return what the
+/// body left in the result registers (rax/rdx/xmm0; x0/x1/d0).
 #[cfg(all(target_arch = "x86_64", not(windows)))]
 #[macro_export]
 #[doc(hidden)]
@@ -405,6 +417,11 @@ macro_rules! __entry_stub {
     };
 }
 
+/// Win64 x86-64 fast stub for exports with 0..=3 total arguments.
+/// Saves all 8 Win64 callee-saved integer registers (rbp, rbx, rdi, rsi,
+/// r12-r15), allocates 32-byte shadow space + 8-byte alignment (40 bytes),
+/// passes `lo = rsp + 40` in positional slot `$k`, and emits complete SEH
+/// unwind metadata (`.pdata`/`.xdata`) plus C++ exception boundary handler.
 #[cfg(all(target_arch = "x86_64", windows))]
 #[macro_export]
 #[doc(hidden)]
@@ -482,6 +499,12 @@ macro_rules! __entry_stub {
     };
 }
 
+/// The machine stub of an [`entry_spilled!`] export, as assembly text with
+/// one operand, `{body}`: push the callee-saved registers as
+/// [`__entry_stub`] does, store the [`INT_ARG_REGS`] argument registers
+/// below them, and call `body(lo, regs, stack)`: `lo` the lowest
+/// callee-saved register's address, `regs` the stored argument registers',
+/// `stack` the caller's first stack argument's.
 #[cfg(all(target_arch = "x86_64", not(windows)))]
 #[macro_export]
 #[doc(hidden)]
@@ -520,6 +543,18 @@ macro_rules! __entry_spill_stub {
     };
 }
 
+/// Win64 x86-64 spilled stub for exports with 4+ total arguments (including
+/// mixed integer and `f64` arguments) and `entry_spilled!`.
+///
+/// Stack frame after prologue (`rsp_entry ≡ 8 mod 16`):
+///   `[rsp + 0..32)`    32-byte Win64 shadow space for `body`
+///   `[rsp + 32..64)`   saved `rcx, rdx, r8, r9`
+///   `[rsp + 64..96)`   saved `xmm0, xmm1, xmm2, xmm3`
+///   `[rsp + 96..104)`  8-byte alignment pad (`rsp ≡ 0 mod 16`)
+///   `[rsp + 104..168)` 8 callee-saved integer regs (`r15..rbp`), `lo = rsp + 104`
+///   `[rsp + 168..176)` return address
+///   `[rsp + 176..208)` caller's 32-byte shadow space
+///   `[rsp + 208..]`    caller's stack arguments (slot 4, 5, ...)
 #[cfg(all(target_arch = "x86_64", windows))]
 #[macro_export]
 #[doc(hidden)]
@@ -696,6 +731,18 @@ impl SpilledArgs {
     }
 }
 
+/// Define C API exports with machine entries:
+///
+/// ```ignore
+/// entry! {
+///     /// GNU R's `Rf_cons(car, cdr)`
+///     [2] fn Rf_cons(car: Sexp, cdr: Sexp) -> Sexp => |cx, s, car, cdr| { ... }
+/// }
+/// ```
+///
+/// `[n]` is the argument-count class (integer-class arguments); the body
+/// gets the capability, the export's root scope and the arguments as
+/// [`CArg::enter`] made them, and returns `RResult` of the C result.
 #[macro_export]
 macro_rules! entry {
     ($(
@@ -741,6 +788,8 @@ macro_rules! __entry_one_impl {
             0 $(+ (<$t as $crate::entry::CArg<'static>>::INT as usize))* == $n,
             concat!("robigo-rtapi: ", stringify!($name), "'s argument-count class is not ", stringify!($n))
         );
+        // `lo` goes in the integer register after the arguments'
+        // (INT_ARG_REGS of them): one fewer arguments at most
         const _: () = assert!(
             $n < $crate::entry::INT_ARG_REGS,
             concat!(
@@ -766,6 +815,8 @@ macro_rules! __entry_one_impl {
                 body = sym $name::body,
             );
         }
+        // the body, in a module of the export's name (a naked function holds
+        // its assembly only), with the class EXPORTS is checked against
         #[allow(non_snake_case)]
         #[doc(hidden)]
         pub(crate) mod $name {
@@ -792,6 +843,8 @@ macro_rules! __entry_one_impl {
     };
 }
 
+/// Wasm32 `__entry_one!`: plain `extern "C" fn`s (no naked stubs, no stack
+/// scanning, no SJLJ). Exits mark the landing's `JmpBuf` and return `CRet::default_c()`.
 #[cfg(target_arch = "wasm32")]
 #[macro_export]
 #[doc(hidden)]
@@ -836,6 +889,10 @@ macro_rules! __entry_wasm_impl {
     };
 }
 
+/// Win64 `__entry_one!`: 0..=3 total args use the fast register stub (`__entry_stub!`),
+/// while 4+ total args (including mixed int/float) automatically use the Win64
+/// positional spilled stub (`__entry_spill_stub!`) so every export compiles with
+/// zero call-site changes and full `.pdata`/`.xdata` SEH metadata.
 #[cfg(all(target_arch = "x86_64", windows))]
 #[macro_export]
 #[doc(hidden)]
@@ -972,6 +1029,19 @@ macro_rules! __entry_win_fast {
     };
 }
 
+/// Define exports of any number of integer-class arguments (the `.C`,
+/// `.Call` and `.Fortran` routines of six and more):
+///
+/// ```ignore
+/// entry_spilled! {
+///     fn robigo_rtapi_stats_rcont2(nrow: c_int, ..., matrix: *mut c_int) -> () => |cx, s| { ... }
+/// }
+/// ```
+///
+/// As [`entry!`]'s, but the stub ([`__entry_spill_stub`]) stores the
+/// argument registers and the body reads them, and the stack arguments
+/// after them, through [`SpilledArgs`]. The functions are `pub(crate)` and
+/// not `no_mangle`: the package tables name them.
 #[cfg(not(any(all(target_arch = "x86_64", windows), target_arch = "wasm32")))]
 #[macro_export]
 macro_rules! entry_spilled {

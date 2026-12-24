@@ -395,6 +395,8 @@ fn in_process_verify_catches_injected_mismatches_and_refuses_user_weakref() {
     robigo_rtapi::install(cx);
 
     if std::env::var_os("ROBIGO_GC_MOVE").is_some_and(|v| !v.is_empty() && v != "0") {
+        // Under the moving-collector CI step (`ROBIGO_GC_MOVE=1`), in-process
+        // heap snapshotting is intentionally refused.
         let err = robigo_rtapi::start_image::verify_round_trip_for_test(cx, |_| {})
             .expect_err("snapshotting under ROBIGO_GC_MOVE must be refused");
         assert!(err.contains("moving collector"), "expected moving collector refusal, got: {err}");
@@ -646,6 +648,8 @@ fn stage4_tree_cache_hit_and_moved_tree_fallback() {
             .expect("running robigo-rt")
     };
 
+    // Restore locked/widened directory modes on Drop so an earlier panic never
+    // leaves permission-locked residue behind in CI temp space.
     struct RestoreModes<'a>(&'a Path, u32);
     impl Drop for RestoreModes<'_> {
         fn drop(&mut self) {

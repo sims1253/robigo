@@ -16,6 +16,9 @@ fn api_c_reads_the_heaps_layout() {
     robigo_rtapi::check_layout();
 }
 
+/// `api.c`'s definitions against GNU R 4.6.2's declarations: compiled with
+/// robigo's `Rinternals.h` (GNU R's, then the globals' macros) forced in, a
+/// definition whose type differs from GNU R's prototype does not compile.
 #[test]
 fn api_c_defines_gnu_rs_declarations() {
     let api = root().join("crates/robigo-rtapi/src/api.c");
@@ -29,6 +32,10 @@ fn api_c_defines_gnu_rs_declarations() {
     assert!(st.success(), "api.c disagrees with GNU R's headers");
 }
 
+/// The foreman's rule (H2): every export that may collect or exit is
+/// entered through a machine entry, whose first instructions push the
+/// callee-saved registers C left in place. GNU R's allocating functions are
+/// all such entries, or C whose collecting paths are.
 #[test]
 fn every_allocating_export_has_a_machine_entry() {
     let mut names = std::collections::HashSet::new();
@@ -79,6 +86,11 @@ fn every_export_is_a_dynamic_symbol() {
         let p = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
         assert!(!p.is_null(), "data/TLS symbol {sym} is not exported from the binary");
     }
+    // On Linux, test binaries link with `--version-script=rtapi-exports.ver`
+    // + `--undefined-version`, so `INTERNAL_ENTRIES` are hidden from `dlsym`
+    // even in the test binary. On macOS, test binaries use `-export_dynamic`
+    // (ld64 rejects dead-stripped names in `-exported_symbols_list`), while
+    // the `robigo-rt` executable itself is gated below via `nm -gU`.
     #[cfg(target_os = "linux")]
     for e in INTERNAL_ENTRIES {
         let name = std::ffi::CString::new(e.name).unwrap();
@@ -107,6 +119,15 @@ fn robigo_rt_dynamic_symbols_match_export_allowlist() {
     );
 }
 
+/// The libR entries GNU R 4.6.2 offers packages (`crates/robigo-rtapi/libr-4.6.tsv`),
+/// the exports and the stubs agree: every function of the table that an
+/// installed header declares and no other track owns is a dynamic symbol,
+/// which is either robigo's export of that name or its "not implemented yet"
+/// stub, and the stubs are exactly those rows. A function no header declares
+/// is never a stub. On ELF a stub has an address of its own, so a strong
+/// definition missing from `EXPORTS` shows. Where there are no aliases
+/// (Mach-O), the table names the symbol itself, which follows a strong
+/// definition: there the test cannot tell such a definition from a stub.
 #[test]
 fn libr_table_exports_and_stubs_agree() {
     let text = std::fs::read_to_string(root().join("crates/robigo-rtapi/libr-4.6.tsv")).unwrap();
@@ -173,6 +194,8 @@ fn child_libr_stub_without_isolate() {
     std::thread::spawn(move || f()).join().unwrap();
 }
 
+/// Where no R error can be raised (a package's own thread), a stub still
+/// names its entry: on stderr, before the abort every export makes there.
 #[test]
 fn a_libr_stub_outside_any_isolate_names_itself() {
     if in_child() {
@@ -300,6 +323,9 @@ fn printing_deparsing_and_cat_of_a_package_altrep_vector_match_gnu_r() {
                 Val::Str(vec!["ff".into(), "10".into(), "".into()]),
                 "{p:?} deparse useSource"
             );
+            // an S4 object holding a package ALTREP vector in a slot prints as
+            // GNU R prints it, without reading the slot
+            // (robigo-rt has no asS4 yet: the bit is set from here)
             s.val("o <- 1; attr(o, \"slot\") <- z");
             s.cx()
                 .scope(|cx, sc| {
@@ -340,6 +366,10 @@ fn serialize_list_with_allocating_altrep_state_survives_moving_gc() {
     });
 }
 
+/// The attribute setters read a package ALTREP vector's length through its
+/// class's Length method (GNU R's `xlength`, `ALTREP_LENGTH`), so `names<-`,
+/// `dim<-`, `dimnames<-`, `comment<-` and `row.names` take one as GNU R
+/// does; where GNU R would read its elements, robigo says it cannot.
 #[test]
 fn the_attribute_setters_read_a_package_altrep_length() {
     booted(|| {
@@ -420,6 +450,10 @@ fn the_attribute_setters_read_a_package_altrep_length() {
     });
 }
 
+/// datetime.c's builtins read a package ALTREP input (`x`, `tz`, `format`,
+/// a component, the names, the `tzone` attribute) where GNU R runs its
+/// class's methods: robigo says it cannot, at that point in GNU R's order
+/// of checks; a numeric one GNU R's type check refuses first.
 #[test]
 fn the_datetime_builtins_refuse_a_package_altrep_input() {
     booted(|| {
@@ -665,6 +699,9 @@ fn paths_gnu_r_serves_without_allocating_never_collect() {
     });
 }
 
+/// An `R_alloc` block is C's: its address stays valid across a full
+/// collection (under `ROBIGO_GC_MOVE=1` the debug collector must not move
+/// it).
 #[test]
 fn an_r_alloc_block_keeps_its_address_across_a_collection() {
     booted(|| {
@@ -752,6 +789,9 @@ fn child_cross_isolate_object() {
     b.val(".Call(\"rt_use_stash\")");
 }
 
+/// An object of one isolate rooted by an export running in another is
+/// caught in release builds, and stops the process (an export cannot
+/// unwind into C).
 #[test]
 fn an_object_of_another_isolate_is_refused_by_the_exports() {
     if in_child() {
@@ -838,6 +878,11 @@ fn accessor_errors_are_gnu_rs() {
     });
 }
 
+/// `coerceVector` to a code no type names, below 256 too (30 is NEWSXP):
+/// type2char's warning first wherever the error names the target, not for
+/// an environment, whose error does not; and a pairlist that GNU R
+/// allocates the target for first (allocVector's error, a named target's
+/// too).
 // R: coerce.c:coerceVector, coerce.c:coercePairList, memory.c:allocVector3
 #[test]
 fn coerce_vector_to_an_unnamed_type_warns_as_type2char_does() {
@@ -869,6 +914,8 @@ fn coerce_vector_to_an_unnamed_type_warns_as_type2char_does() {
                 "invalid type/length (unknown type #30/2) in vector allocation".into(),
             ])
         );
+        // intCHARSXP (73): allocVector allocates it, so coercePairList's own
+        // error, without a warning; an atomic source still names it
         assert_eq!(
             run(&mut s, "pairlist(1)", 73),
             Val::Str(vec!["unimplemented type 'pairlist' in 'coercePairList'\n".into()])
@@ -900,6 +947,9 @@ fn coerce_vector_to_an_unnamed_type_warns_as_type2char_does() {
     });
 }
 
+/// `allocVector` of a code no type names: type2char's warning, then GNU
+/// R's "invalid type/length" naming the caller's code (30 is NEWSXP, in the
+/// table without a name; 999 is past it, named as given).
 // R: memory.c:allocVector3, util.c:type2char
 #[test]
 fn alloc_vector_of_an_unknown_type_names_the_callers_code() {
@@ -927,6 +977,10 @@ fn alloc_vector_of_an_unknown_type_names_the_callers_code() {
     });
 }
 
+/// `coerceVector` to a type code no SEXPTYPE has, past robigo's `u8`
+/// codes: COERCE_ERROR names the code the caller gave, after type2char's
+/// warning (GNU R reads past its type table for such a code, so no oracle
+/// case records it).
 #[test]
 fn coerce_vector_to_an_unknown_type_names_the_callers_code() {
     booted(|| {
@@ -949,6 +1003,11 @@ fn coerce_vector_to_an_unknown_type_names_the_callers_code() {
     });
 }
 
+/// eval.c's `check_stack_balance` after a `.Call` that leaves an object
+/// protected: GNU R's warnings with GNU R's depths, the `.Call`'s and then
+/// the enclosing builtin's, for an `eval` of the call at the top level
+/// with nothing protected (an embedder's `Rf_eval`; Rscript's REPL
+/// protects its statement first, tests/rt/capi/ppacct-*.R).
 #[test]
 fn an_unbalanced_routine_gets_the_stack_imbalance_warning() {
     booted(|| {
@@ -978,6 +1037,9 @@ fn unwind_protect_with_r_nil_value_is_setcars_bad_value() {
     });
 }
 
+/// `error()` formats into `min(BUFSIZE, R_WarnLength)` bytes, and
+/// `R_WarnLength` is `options(warning.length)`: 999 characters at the
+/// default 1000, all 1500 at 2000.
 #[test]
 fn errors_from_c_are_bounded_by_warning_length() {
     booted(|| {
@@ -1051,6 +1113,11 @@ fn byte_code_with_altrep_constants_translates() {
 
 // ---- printing ------------------------------------------------------------------------
 
+/// An external pointer prints its address and a weak reference its kind,
+/// as print.c's PrintSpecial-free cases do ("<pointer: %p>", glibc's `%p`
+/// of NULL being "(nil)"; "<weak reference>"), at the top level and in a
+/// list: values no R code makes with an address of its choosing, so their
+/// case is here, not in tests/rt.
 #[test]
 fn pointers_and_weak_references_print() {
     booted(|| {
@@ -1150,6 +1217,9 @@ fn envir_binding_dot_and_any_duplicated_exports() {
         s.val("invisible(.Call('rt_setcar', f_car, pairlist(a = 7L)))");
         assert_eq!(s.val("f_car()"), Val::Int(vec![7]));
 
+        // #1273: runtime-owned allocating DeferredString (OWN_ALTREP without CompactSeq)
+        // must route through rooted api.c paths (XLENGTH, LENGTH, STRING_ELT, SET_STRING_ELT,
+        // DATAPTR_OR_NULL, INTEGER_ELT type check) without misreading compact_seq info.
         {
             let cx = s.cx();
             cx.scope(|cx, sc| {
@@ -1203,6 +1273,9 @@ fn envir_binding_dot_and_any_duplicated_exports() {
     });
 }
 
+/// #1272: header-mutating C writers (`SET_OBJECT`, `SET_S4_OBJECT`,
+/// `UNSET_S4_OBJECT`, `SET_TYPEOF`) refuse mutating the process-shared
+/// immutable constants and leave no-op calls unwritten.
 #[test]
 fn shared_object_header_mutations_are_refused() {
     booted(|| {
@@ -1244,6 +1317,9 @@ fn nested_c_callbacks_and_host_frame_survive_moving_gc() {
         let alt_err = s.err("alt[2L]");
         assert!(alt_err.contains("altrep-elt-boom"), "unexpected ALTREP error: {alt_err}");
 
+        // Exercise pure-C `transition_reentrant` and `transition_host` directly:
+        // allocating + triggering GC + raising `Rf_error` without any Rust
+        // destructors between the trampoline and C.
         unsafe extern "C" {
             fn Rf_allocVector(t: std::ffi::c_uint, n: isize) -> robigo_rtcore::Sexp;
             fn Rf_ScalarInteger(x: std::ffi::c_int) -> robigo_rtcore::Sexp;
@@ -1419,6 +1495,10 @@ fn child_openmp_misuse() {
     s.val(&format!(".Call(\"rt_omp_misuse\", {mode}L, 1:16)"));
 }
 
+/// Calling isolate-requiring C API functions (`PROTECT`, `Rf_ScalarLogical`,
+/// `Rf_allocVector`, or unmaterialized ALTREP materialization) from an OpenMP
+/// worker thread must still abort cleanly rather than dereferencing a null
+/// isolate or racing the GC.
 #[test]
 fn openmp_worker_calling_isolate_capi_aborts_cleanly() {
     if in_child() || !openmp_supported() || !omp_allows_workers() {

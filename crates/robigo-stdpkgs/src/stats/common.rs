@@ -387,9 +387,14 @@ pub fn install<'s>(cx: &mut Cx, s: Scope<'s>, name: &[u8]) -> RResult<Root<'s>> 
     cx.install_rooted(s, name)
 }
 
+/// Materialize the first element of a package ALTREP vector into a 0- or 1-element
+/// standard vector so scalar coercion (`asInteger`/`asReal`/`asLogical`) works identically
+/// to GNU R (including coercion warnings).
 #[cold]
 fn first_altrep_scalar<'s>(cx: &mut Cx, s: Scope<'s>, x: Root<'_>) -> RResult<Root<'s>> {
     let ty = x.bind(cx).sexptype();
+    // GNU R's asInteger/asReal/asLogical return NA for non-atomic inputs (including VECSXP)
+    // without calling Length or Elt.
     if !matches!(ty, LGLSXP | INTSXP | REALSXP | CPLXSXP | STRSXP | RAWSXP) {
         return Ok(s.root(cx, cx.nil()));
     }
@@ -424,6 +429,8 @@ fn first_altrep_scalar<'s>(cx: &mut Cx, s: Scope<'s>, x: Root<'_>) -> RResult<Ro
             let b = cx.altraw_elt(x, 0)?;
             build_root(cx, s, |cx| cx.alloc_copy(&[b]).map(|v| v.finish().as_ref()))
         }
+        // GNU R's asInteger/asReal/asLogical return NA for non-atomic inputs (including VECSXP)
+        // without evaluating list elements.
         _ => Ok(s.root(cx, cx.nil())),
     }
 }

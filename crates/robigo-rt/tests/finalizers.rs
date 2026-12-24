@@ -1,9 +1,23 @@
+//! Finalizers and dead roots (docs/g3.md §2.3, last bullet; §3 item 7; the
+//! D9 bar): an object whose last reference is a VM register that is no
+//! longer used must be finalized at the same `gc()` as in GNU R, and the
+//! evaluation-count poll runs pending finalizers in GNU R's unit.
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 
 use common::*;
 use robigo_rt::Profile;
 
+/// GNU R 4.6.2 (the oracle image), for
+/// `f <- function() { reg.finalizer(new.env(), function(e) cat("finalized\n")); gc(); cat("after gc\n") }; invisible(f())`:
+///
+/// ```text
+/// finalized
+/// after gc
+/// ```
+///
+/// Here `reg.finalizer` is a builtin, so the environment is an argument
+/// register of the call: dead once the call returns, and cleared then.
 #[test]
 fn a_dead_register_does_not_delay_a_finalizer() {
     for p in [Profile::Eval, Profile::Bc] {
@@ -72,6 +86,9 @@ fn a_live_binding_keeps_its_object() {
     assert_eq!(log_take(), vec!["between", "fin", "end"]);
 }
 
+/// Pending finalizers run at the evaluation-count poll (eval.c:1096):
+/// after an automatic collection made one pending, it runs within the
+/// next 1001 evaluations, before the loop ends.
 #[test]
 fn the_eval_count_poll_runs_pending_finalizers() {
     let mut r = Session::new(Profile::Eval);
@@ -85,6 +102,9 @@ fn the_eval_count_poll_runs_pending_finalizers() {
     assert_eq!(log_take(), vec!["fin", "done"]);
 }
 
+/// A `break` or `next` abandons the temporaries of the expression it is in:
+/// they are cleared, lexically and when the jump lands through a promise
+/// (GNU R keeps no reference to the abandoned operand).
 #[test]
 fn break_and_next_clear_the_temporaries_they_abandon() {
     for p in [Profile::Eval, Profile::Bc] {
@@ -99,6 +119,9 @@ fn break_and_next_clear_the_temporaries_they_abandon() {
     }
 }
 
+/// A lexical `next` is a back-edge: in the `Bc` profile it polls as
+/// bcEval's GOTO does, so a loop that only ever takes `next` still runs
+/// pending finalizers.
 #[test]
 fn next_polls_like_a_back_edge() {
     let mut r = Session::new(Profile::Bc);

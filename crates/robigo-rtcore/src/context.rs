@@ -1,3 +1,47 @@
+//! Contexts and unwinding (docs/g3.md §6.5): GNU R's chain of `RCNTXT`
+//! records, the pending-exit stack's parking, and the walk every exit makes
+//! (`R_run_onexits` before each jump, `R462/main/context.c`).
+//!
+//! # The chain
+//!
+//! One chain, GNU R's: `R_GlobalContext` (the innermost record) links
+//! through `nextcontext` to the session's base record (`R_Toplevel`), with
+//! `R_ToplevelContext` and `R_ExitContext` pointing into it. A record stays
+//! at one address for its life: a Rust driver's ([`Cx::function_context`],
+//! the native entries in `native.rs`) in a slot of the isolate's record
+//! stack (`records.rs`), not in the driver's frame, so that an R call keeps
+//! no record on the C stack; for C compiled against robigo's `Defn.h`, in a
+//! C frame. Its layout is `#[repr(C)]` and checked against `Defn.h`'s
+//! ([`check_layout`]).
+//!
+//! A native entry's jump record is the `cjmpbuf` of its own record (flag
+//! `LANDING`): the heap's trampoline sets it, and an export wrapper that
+//! leaves C code by an exit `longjmp`s to the innermost such record
+//! ([`Cx::prepare_jump`]). Records GNU R has no counterpart of (the native
+//! entry of an ALTREP method or a `cend`) are `HIDDEN`: inert in every walk,
+//! and skipped by the R-level ones.
+//!
+//! # Exits
+//!
+//! An exit is the top record of the pending-exit stack, and an `Err` is
+//! returned up the Rust frames (only export wrappers `longjmp`). GNU R's
+//! `R_jumpctxt` is split into *legs*: a leg starts where GNU R would call
+//! `R_jumpctxt` (when the exit is first seen by the owner of the innermost
+//! record, or after an intermediate stop's exit code ran), finds the leg's
+//! stop (`first_jump_target`: the first record with `on.exit` code or of
+//! type `CTXT_UNWIND`, else the target), and runs the `cend`s of every
+//! record above it, innermost first, with `R_GlobalContext` still the
+//! innermost, as `R_run_onexits` does before the `longjmp`. The records
+//! above the stop are then inert and their owners pop them as the `Err`
+//! passes. At the stop, GNU R's globals are restored (`R_restore_globals`),
+//! and the owner either lands the exit (the stop is the target) or runs its
+//! exit code with the exit *parked* in the record (GNU R's `jumptarget`,
+//! `jumpmask` and `R_ReturnedValue`, `context.c:198-244, 298-319`) and
+//! resumes it, which starts the next leg. Code that leaves exit code by an
+//! exit of its own supersedes the parked one, as in GNU R.
+//!
+//! Every record is traced: the chain is a precise root (§3, "What a
+//! collection marks", item 1), as are the parked exits in it.
 #![allow(unsafe_code)]
 
 use crate::exit::{ExitRecord, RError, RResult};
@@ -28,6 +72,8 @@ pub mod ctxt {
 }
 
 pub mod record_mode {
+    /// Fill `promargs` when a record is pushed (compiled C that reads the
+    /// field is loaded, docs/g3.md §6.5), not when it is first read.
     pub const EAGER_PROMARGS: u8 = 1;
     pub const WITNESS: u8 = 2;
 }
@@ -35,6 +81,7 @@ pub mod record_mode {
 pub(crate) mod rflags {
     pub const LANDING: u32 = 1;
     pub const HIDDEN: u32 = 2;
+    /// `promargs` is not filled yet; `nargs` holds its length.
     pub const LAZY_ARGS: u32 = 4;
 }
 
@@ -46,6 +93,8 @@ pub(crate) union StackValU {
     pub(crate) sxpval: Sexp,
 }
 
+/// GNU R's `R_bcstack_t`: in a context only `returnValue`, tag 0 with
+/// `sxpval` (`SEXP_TO_STACKVAL`; null: undefined).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct StackVal {
@@ -121,6 +170,8 @@ pub struct Context {
     pub(crate) robigo: Ext,
 }
 
+// The layout `Defn.h` declares, field by field, in the order of
+// `context.c`'s `robigo_rcntxt_layout`.
 macro_rules! offsets {
     ($($f:ident)*) => { [$(std::mem::offset_of!(Context, $f)),*] };
 }
@@ -265,6 +316,9 @@ impl Rec {
         self.0.as_ptr()
     }
 
+    /// The record's slot was released (its memory holds the debug poison,
+    /// `records.rs`): a stale pointer. Only meaningful under
+    /// `debug_assertions`.
     pub(crate) fn poisoned(self) -> bool {
         use crate::records::POISON;
         // (two fields, initialized whether the record is live or poisoned;
@@ -456,6 +510,7 @@ pub(crate) struct Contexts {
     base: NonNull<Context>,
     #[persist(rebuild = "Records::new()")]
     pub(crate) records: Records,
+    /// R_NilValue (immortal: the root list leaves it out)
     nil: Sexp,
     pub(crate) handler_stack: Cell<Sexp>,
     pub(crate) restart_stack: Cell<Sexp>,
@@ -495,6 +550,9 @@ pub(crate) struct Contexts {
     pub(crate) intr_pending_c: Cell<c_int>,
     #[persist(rebuild = "Cell::new(0)")]
     pub(crate) intr_flags: Cell<u8>,
+    /// What a function record does when it is pushed, beyond the record
+    /// ([`record_mode`]): one byte, read once per record, so that the modes
+    /// cost a record nothing while they are off.
     pub(crate) record_mode: Cell<u8>,
     pub(crate) evalcount: Cell<i32>,
     pub(crate) bc_evalcount: Cell<i32>,
@@ -503,6 +561,10 @@ pub(crate) struct Contexts {
     /// `bc_evalcount == 1024` always probes).
     pub(crate) native_loop_mask: Cell<i32>,
     pub(crate) native_hot_bloom: Cell<u64>,
+    /// The frame whose delayed slots hold early values (docs/g3.md §6.2's
+    /// precomputed arguments; [`Cx::set_early_frame`]), R_NilValue when
+    /// none does, and how many of its slots still hold one. At most one
+    /// frame holds any: the first effect drops them ([`Cx::note_effect`]).
     #[persist(rebuild = "Cell::new(Sexp::NULL)")]
     pub(crate) early_frame: Cell<Sexp>,
     #[persist(rebuild = "Cell::new(0)")]
@@ -654,6 +716,9 @@ impl Contexts {
         })
     }
 
+    /// Every object the context state reaches: the globals, then each
+    /// record's fields, innermost first (the same edges as its `Trace`),
+    /// R_NilValue left out (it is immortal, and every idle field holds it).
     pub(crate) fn for_each_object(&self, f: &mut dyn FnMut(Sexp)) {
         let nil = self.nil;
         let mut f = |x: Sexp| {
@@ -849,6 +914,9 @@ pub struct RawFunctionContext {
 
 pub type OnExitEval<'a> = dyn FnMut(&mut Cx, Root<'_>, Root<'_>) -> RResult<()> + 'a;
 
+/// A read view of a live record for one `&'g Cx` interval: a record
+/// cannot be popped while `&Cx` is held (popping takes its owner's
+/// `&mut Cx`), and nothing collects.
 #[derive(Clone, Copy)]
 pub struct CtxRef<'g> {
     rec: Rec,
@@ -882,9 +950,13 @@ impl<'g> CtxRef<'g> {
         crate::env::recycle::mark_escaped(x);
         self.obj(x)
     }
+    /// Whether the record's environment is `env`: a comparison, which reads
+    /// no frame as a value (no escape mark, unlike [`CtxRef::cloenv`]).
     pub fn cloenv_is(self, env: Ref<'_>) -> bool {
         self.rec.cloenv() == env.sexp()
     }
+    /// The caller's environment, as a value (marked escaped, as
+    /// [`RecordRef::cloenv`]).
     pub fn sysparent(self) -> Ref<'g> {
         let x = self.rec.sysparent();
         crate::env::recycle::mark_escaped(x);
@@ -953,6 +1025,11 @@ pub(crate) fn list_length(mut x: Sexp) -> i32 {
     n
 }
 
+/// Unlinks a driver's record on every path: normally after the driver's
+/// exit code ran, or if a panic unwinds through the driver. The record is
+/// the innermost one then (inner drivers unlinked theirs first). `RELEASE`:
+/// its slot is released too (it was taken for the record, not reserved by
+/// a [`Release`] guard outside).
 struct Unlink<const RELEASE: bool> {
     iso: NonNull<Isolate>,
     rec: Rec,
@@ -1013,6 +1090,14 @@ impl Cx {
         f(self, rec)
     }
 
+    /// Reserve the next slot of the record stack for the record `f` pushes
+    /// ([`Cx::function_context_raw`]), with its fill area holding a `T`
+    /// for the record's owner (robigo-rt's lazy-`promargs` fill data, made
+    /// before the record is pushed and read while it lives): what `f`
+    /// keeps in the slot is kept off the C stack. Records pushed while the
+    /// reservation lasts, before or inside its record, take the slots after
+    /// it. The slot is released on every path when `f` returns; the fill
+    /// area is never read or dropped here ([`Reserved::fill`]).
     #[inline(always)]
     pub fn with_reserved<T, R>(&mut self, f: impl for<'r> FnOnce(&mut Cx, Reserved<'r, T>) -> R) -> R {
         let slot = self.ctxs().records.take();
@@ -1142,6 +1227,10 @@ impl Cx {
         unsafe { self.iso().core().set_scan_state(c.scan()) };
     }
 
+    /// GNU R's `R_UnwindHandlerStack(target)`, as `endcontext` uses it: pop
+    /// the handler stack back to `target` if `target` is on it, clearing
+    /// the environments of the entries it pops; otherwise `target` is a
+    /// saved stack to restore.
     #[inline(always)]
     pub(crate) fn unwind_handler_stack(&mut self, target: Sexp) -> Sexp {
         // (the usual case: nothing to pop)
@@ -1188,6 +1277,12 @@ impl Cx {
             .expect("robigo: an RError without its pending-exit record")
     }
 
+    /// Start the current leg of the pending exit `e`, unless it is under
+    /// way: `R_jumpctxt` up to its `LONGJMP`. Finds the leg's stop
+    /// (`first_jump_target`) from the innermost record, records it in the
+    /// exit, and runs every `cend` above it (`R_run_onexits`). A `cend`
+    /// that leaves by an exit of its own supersedes `e`: then that exit
+    /// (with its own leg started by its jumper) is returned.
     pub(crate) fn start_leg(&mut self, e: RError) -> RError {
         let rec = self.top_exit();
         if rec.stop != 0 {
@@ -1224,6 +1319,12 @@ impl Cx {
         }
     }
 
+    /// GNU R's `R_run_onexits(stop)` for an exit's leg: the `cend` of every
+    /// record from the innermost down to `stop` (excluded), each called
+    /// with the exit parked in its record. The records above a leg's stop
+    /// carry no `on.exit` code: `first_jump_target` stopped at the first
+    /// that does. Err: a `cend` left by an exit of its own, which
+    /// supersedes `e` (its leg is under way).
     fn run_onexits(&mut self, stop: *mut Context, mut e: RError) -> Result<RError, RError> {
         let nil = self.iso().nil;
         let mut c = self.ctxs().global.get();
@@ -1305,6 +1406,8 @@ impl Cx {
         self.iso().exit_pop().expect("robigo: an RError without its pending-exit record")
     }
 
+    /// Call a `cend` (`void (*)(void *)`) through a hidden native entry, so
+    /// that an exit out of it comes back as an `Err`.
     pub(crate) fn call_cend(&mut self, cend: unsafe extern "C" fn(*mut c_void), data: *mut c_void) -> RResult<()> {
         // SAFETY: a `cend` takes one pointer, its `cenddata`, and returns
         // nothing (GNU R's contract for `RCNTXT::cend`).
@@ -1327,6 +1430,14 @@ impl Cx {
             .map(drop)
     }
 
+    /// [`Cx::function_context`] for the raw layer (the VM), whose call,
+    /// frames, closure and `promargs` are objects in its own rooted slots:
+    /// no root is bound or checked. The record is pushed in the slot `res`
+    /// reserved ([`Cx::with_reserved`]), whose fill area a lazy `promargs`'
+    /// data may be. `body` returns true when it left an unboxed scalar in
+    /// `out` (robigo-rt's VM, for a compiled caller); the result is true
+    /// when `out` still holds it.
+    ///
     /// # Safety
     /// Every object in `spec` is a live object of this isolate's heap,
     /// rooted by the caller until this returns.
@@ -1459,6 +1570,14 @@ impl Cx {
         }
     }
 
+    /// An [`crate::ExitKind::Exec`] exit that landed in function record `c`
+    /// (taken: `value`, its continuation): the record ends as for a `return` of the
+    /// continuation (its
+    /// `returnValue`; `do_tailcall` jumps only when the record has no
+    /// `on.exit` code), and the exit is pending again, its continuation
+    /// rooted in `slot`, the call's out slot, with no target: the record's
+    /// caller runs it (robigo-rt's `args::apply`). `Err` is an exit out of
+    /// the record's end, which the record's loop handles as any other.
     #[cold]
     #[inline(never)]
     fn land_exec(&mut self, c: Rec, value: Sexp, eval: &mut OnExitEval<'_>, slot: Root<'_>) -> RResult<RError> {
@@ -1532,6 +1651,11 @@ impl Cx {
         }
     }
 
+    /// `endcontext` on the normal path (the body returned, or a jump to
+    /// the record landed): the `on.exit` code, with `R_ExitContext` set
+    /// and the return value's link count raised while it runs. An exit out
+    /// of the code is returned (it reaches the record again: the rest of
+    /// the code still runs, or a `return` lands here).
     fn end_function(&mut self, c: Rec, eval: &mut OnExitEval<'_>) -> RResult<()> {
         let nil = self.iso().nil;
         // R: context.c:endcontext
@@ -1544,6 +1668,8 @@ impl Cx {
             let savevis = st.visible.get();
             let savecontext = st.exit_context.get();
             st.exit_context.set(c.ptr());
+            // (R_FixupExitingHandlerResult is S1's: its token does not
+            // exist before S1 makes handler results.)
             let retval = c.return_value();
             if !retval.is_null() {
                 // SAFETY: the record's returnValue is a live object.
@@ -1626,6 +1752,9 @@ impl Cx {
         self.unpark(c)
     }
 
+    /// Evaluate the `on.exit` list `s` of `c` in `c`'s environment, one
+    /// expression at a time, keeping the rest in `conexit` (so an exit out
+    /// of one leaves the rest to run when it reaches the record).
     fn run_conexit(&mut self, c: Rec, s: Sexp, eval: &mut OnExitEval<'_>) -> RResult<()> {
         let nil = self.iso().nil;
         let mut s = s;
@@ -1649,6 +1778,8 @@ impl Cx {
         Ok(())
     }
 
+    /// A `Ref` for an object the caller knows to be live and reachable for
+    /// this `&Cx` interval (a traced record field, a root's object).
     #[inline(always)]
     pub(crate) fn raw_ref(&self, x: Sexp) -> Ref<'_> {
         // SAFETY: the caller's knowledge, as the doc says: every use passes
@@ -1659,6 +1790,13 @@ impl Cx {
 
     // ---- records in C frames ------------------------------------------------
 
+    /// GNU R's `begincontext(cptr, flags, call, env, sysp, promargs,
+    /// callfun)` for a record in a C frame (C compiled against robigo's
+    /// `Defn.h`; the export wrapper of `begincontext` calls this). The
+    /// record becomes the innermost. An exit that passes it runs its `cend`
+    /// before the jump destroys the frame; [`Cx::end_foreign`] ends it
+    /// otherwise.
+    ///
     /// # Safety
     /// `rec` is writable memory for an `RCNTXT` in a frame that stays
     /// until [`Cx::end_foreign`] or a jump past it; the objects are live
@@ -1685,6 +1823,12 @@ impl Cx {
         self.begin(Rec(rec), &init);
     }
 
+    /// GNU R's `endcontext(cptr)` for a record [`Cx::begin_foreign`]
+    /// pushed, which must be the innermost. The record is popped either
+    /// way. `on.exit` code that R code added to it (a function record of C
+    /// whose environment R code ran in) is not run yet: it is an error that
+    /// says so, which the C caller raises.
+    ///
     /// # Safety
     /// `rec` was pushed by [`Cx::begin_foreign`] and is still on the chain.
     pub unsafe fn end_foreign(&mut self, rec: NonNull<Context>) -> RResult<()> {
@@ -2074,6 +2218,8 @@ impl Cx {
         let global = st.global.get();
         let toplevel = st.toplevel.get();
         let detached = global != base;
+        // (a second reset, quit() from a .Last that quit() runs, cuts the
+        // records pushed since the first: a new segment, the first kept)
         if detached {
             st.detached.borrow_mut().push(global);
         }
@@ -2082,6 +2228,11 @@ impl Cx {
         SessionReset { global, toplevel, detached }
     }
 
+    /// Undo a [`Cx::reset_to_session`] once every record pushed after it has
+    /// popped (`global == base && toplevel == base`), re-attaching the
+    /// suspended chain so [`Cx::abort_to_toplevel`] can unwind Rust frames
+    /// cleanly back to the enclosing `R_ToplevelContext` (`#1331`).
+    ///
     /// # Safety
     /// `saved` must be the most recent un-restored token returned by
     /// [`Cx::reset_to_session`] on this isolate, and all records pushed after
@@ -2101,6 +2252,10 @@ impl Cx {
         st.toplevel.set(saved.toplevel);
     }
 
+    /// Record an exit directly to the current `R_ToplevelContext` that skips
+    /// all intermediate `on.exit()` handlers, `cend`s, and `CTXT_UNWIND`
+    /// frames, matching GNU R's `LONGJMP(R_Toplevel.cjmpbuf)` after
+    /// `R_dot_Last`'s `R_GlobalContext = &R_Toplevel` reset (`#1331`).
     pub fn abort_to_toplevel(&mut self) -> RError {
         let st = self.ctxs();
         let target = st.toplevel.get() as usize;
@@ -2208,6 +2363,9 @@ impl Cx {
         self.ctxs().handler_stack.set(x);
     }
 
+    /// `do_addGlobHands`' check: every record below the top level saved
+    /// the top level's handler stack, so no handlers are established
+    /// between them.
     // R: errors.c:do_addGlobHands
     pub fn handlers_only_global(&self) -> bool {
         let st = self.ctxs();

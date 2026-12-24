@@ -227,6 +227,16 @@ fn the_bc_profile_runs_the_same_programs() {
     assert_eq!(r.val("f()"), lgl(true));
 }
 
+/// GNU R's evaluation depth per evaluation point (`eval`'s
+/// INCREMENT_EVAL_DEPTH for every symbol, call and promise): how many
+/// levels a recursion reaches before "evaluation nested too deeply" is
+/// GNU R 4.6.2's exactly. Recorded on the oracle image with the JIT off
+/// (`compiler::enableJIT(0)`, the AST interpreter whose observables the
+/// `Eval` profile keeps), `options(expressions = 200)`, at the top level:
+///
+/// ```text
+/// f: 98   g: 66   h: 98   p: 98
+/// ```
 #[test]
 fn eval_depth_matches_gnu_rs_ast_interpreter() {
     let mut r = eval_session();
@@ -244,6 +254,10 @@ fn eval_depth_matches_gnu_rs_ast_interpreter() {
     }
 }
 
+/// `eval`'s poll runs when its count passes 1000 (eval.c:1091), before the
+/// evaluation that made it pass: a pending finalizer runs exactly there.
+/// At the top level each `record("x")` is two evaluations (the call, its
+/// argument), as in GNU R's REPL.
 #[test]
 fn the_eval_count_polls_in_gnu_rs_unit() {
     let mut r = eval_session();
@@ -265,6 +279,10 @@ fn return_keeps_its_operands_visibility() {
     assert_eq!(r.run("h()").unwrap(), (Val::Null, true));
 }
 
+/// `evalList` evaluates a builtin's arguments in order, looking `...` up
+/// when it reaches it: an earlier argument's side effects happen before a
+/// `...` error, and an earlier argument can rebind `...` (GNU R 4.6.2:
+/// ``f(2)`` below is `1`).
 #[test]
 fn builtin_arguments_and_dots_evaluate_in_order() {
     let mut r = eval_session();

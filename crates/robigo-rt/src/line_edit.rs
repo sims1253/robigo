@@ -1,3 +1,10 @@
+//! Pure-Rust, zero-thread, signal-safe terminal line editor for the
+//! interactive REPL (`#1193`).
+//!
+//! Active only on Unix TTY stdin when interactive and `UsingReadline` is
+//! enabled (not `--no-readline`, not overridden by `ptr_R_ReadConsole`, and
+//! not piped stdin). Restores original `termios` via an RAII guard on every
+//! return, error, interrupt, or unwind.
 use robigo_rtcore::Cx;
 
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -40,6 +47,9 @@ mod unix {
                 return None;
             }
             let mut raw = orig;
+            // Disable canonical line buffering, terminal echo, and extended input
+            // processing while keeping `ISIG` (so Ctrl-C delivers SIGINT) and
+            // `OPOST` (so `\n` maps to `\r\n` on output).
             raw.c_lflag &= !(libc::ICANON | libc::ECHO | libc::IEXTEN);
             raw.c_iflag &= !(libc::IXON | libc::ICRNL);
             raw.c_cc[libc::VMIN] = 1;

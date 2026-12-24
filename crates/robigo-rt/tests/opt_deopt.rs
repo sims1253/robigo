@@ -379,6 +379,9 @@ fn forced_deopt_every_step_multi_frame_inlined_closures_match_vm() {
     s_fast.val("outer2(1L); trace_val <- 0L");
     let (fast_ret, fast_steps, fast_deopted) =
         run_opt_invocation(&mut s_fast, "outer2", "outer2(4L)", &[(OptType::Int, 4u32 as u64, None)], None);
+    // Under `ROBIGO_GCTORTURE=1`, every scalar `<<-` allocation intentionally
+    // triggers a safe pre-commit deopt so GC can run cleanly; under normal GC,
+    // all 3 inlined frames complete 100% natively with `did_deopt == false`!
     let gc_torture = std::env::var("ROBIGO_GCTORTURE").is_ok_and(|v| !v.is_empty() && v != "0");
     if !gc_torture {
         assert!(!fast_deopted, "pure effectful 3-frame inlined call should complete 100% natively without deopt!");

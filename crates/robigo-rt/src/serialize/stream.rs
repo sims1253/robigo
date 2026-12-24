@@ -1,3 +1,11 @@
+//! serialize.c's streams: the three formats' encodings of integers, reals,
+//! bytes and strings (`OutInteger`, `OutReal`, `OutString`, `InInteger`,
+//! `InReal`, `InString`, `InWord`, ...), over an output buffer and an
+//! input that is memory or a connection read on demand.
+//!
+//! The input keeps what it has read while a look-ahead is open
+//! ([`InStream::mark`]): the reader peeks at an environment's contents
+//! before it makes the environment (`read.rs`), and rewinds.
 use super::Format;
 use crate::connections::Held;
 use robigo_rtcore::{Cx, Out, RError, RResult, Root};
@@ -7,6 +15,8 @@ pub type InResult<T> = Result<T, InErr>;
 
 const NA_INTEGER: i32 = i32::MIN;
 
+/// A C API stream's read exited with an error: the stream keeps the error,
+/// which [`InStream::error`] gives in place of this message.
 const NATIVE_READ_FAILED: &str = "robigo: the stream's read failed";
 
 pub trait NativeOut {
@@ -23,6 +33,9 @@ pub trait NativeOut {
     fn persist(&mut self, cx: &mut Cx, x: Root<'_>, out: Out<'_>) -> RResult<()>;
 }
 
+/// The output: everything is buffered, and the caller hands the bytes to
+/// their sink (a raw vector, a connection) at the end; a C API stream's
+/// ([`NativeOut`]) gets them before each call of its hook as well.
 pub struct OutStream {
     pub fmt: Format,
     pub version: i32,
@@ -285,6 +298,9 @@ pub trait NativeIn {
 
     fn has_hook(&self) -> bool;
 
+    /// `PersistentRestore(stream, x)`: the hook's value for the names `x`.
+    /// The hook reads the stream itself, from the bytes after the ones the
+    /// reader has taken.
     fn restore(&mut self, cx: &mut Cx, x: Root<'_>, out: Out<'_>) -> RResult<()>;
 }
 
@@ -326,6 +342,9 @@ struct ConnState {
     /// same amount; `sync`'s fast path and `raise`'s prefix count rely on it.
     pending: Vec<(usize, Held)>,
     scratch: Vec<Held>,
+    /// Extra bytes borrowed from a `gzfile` connection's already-inflated
+    /// block at the tail of `InStream::data` (to be rewound via
+    /// [`InStream::return_buffered`] when the stream finishes or before R hooks).
     gz_borrowed: usize,
 }
 
@@ -375,6 +394,10 @@ impl InStream {
         self.native.as_ref().is_some_and(|st| st.io.has_hook())
     }
 
+    /// The C API stream's `PersistentRestore(stream, x)` ([`NativeIn::restore`]).
+    /// The reader's look-ahead stops before a hooked object
+    /// (`Reader::skip_item`), so it has consumed every byte it took when
+    /// the hook reads the stream.
     pub fn native_restore(&mut self, cx: &mut Cx, x: Root<'_>, out: Out<'_>) -> RResult<()> {
         if self.pos < self.data.len() {
             return Err(
@@ -395,6 +418,9 @@ impl InStream {
         }
     }
 
+    /// `stream->InChar(stream)` of a C API stream, into the buffer: GNU R
+    /// reads an ascii stream's words and strings by it. False for its EOF,
+    /// which [`InStream::in_char`] gives as GNU R's callers take it.
     #[cold]
     fn native_fill_char(&mut self, cx: &mut Cx) -> InResult<bool> {
         let st = self.native.as_mut().expect("a C API stream");
@@ -526,6 +552,8 @@ impl InStream {
         }
     }
 
+    /// Return any unconsumed extra bytes borrowed from a `gzfile` connection's
+    /// inflated block so the connection's position stays exact.
     #[inline]
     pub fn return_buffered(&mut self, cx: &mut Cx) {
         if let Source::Conn(c, _) = self.src
@@ -541,6 +569,9 @@ impl InStream {
         }
     }
 
+    /// Give R what the connection's reads held for the bytes read so far
+    /// (`pos` past where their reads' bytes start): the reader calls it
+    /// after each read, where it may run R code.
     #[inline]
     pub fn sync(&mut self, cx: &mut Cx) -> RResult<()> {
         match &self.conn {
@@ -579,6 +610,8 @@ impl InStream {
         self.raise(cx, true)
     }
 
+    /// The stream's error `m` (`error(m)`), after returning any buffered
+    /// read-ahead and giving what its reads held ([`InStream::raise_pending`]).
     #[cold]
     #[inline(never)]
     pub fn error(&mut self, cx: &mut Cx, m: &str) -> RError {
@@ -892,6 +925,8 @@ fn scan_int(w: &[u8]) -> Option<i32> {
     Some(v.clamp(i64::MIN, i64::MAX) as i32)
 }
 
+/// `sscanf(word, "%lg", &d)`: strtod's longest prefix (decimal, hex,
+/// infinity, nan).
 pub fn scan_real(w: &[u8]) -> Option<f64> {
     let s = std::str::from_utf8(w).ok()?;
     let (sign, body) = match s.as_bytes().first() {

@@ -20,6 +20,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 
+/// The user's start-up settings a start reads (`Rf_initialize_R`'s
+/// Renviron files, `setup_Rmainloop`'s profiles, the library paths and
+/// default packages the system profile takes, the history, the source
+/// references option, the default save and serialization versions, the
+/// translations): a spawn has none of the caller's, so a developer's
+/// `~/.Rprofile` or `R_LIBS_USER` never reaches a pinned transcript. The
+/// JIT's variables and robigo's modes stay: steps set those on purpose.
 pub const USER_VARS: &[&str] = &[
     "R_HOME",
     "R_ENVIRON",
@@ -133,6 +140,14 @@ pub fn home_in(tmp: &Path, prefix: &str) -> PathBuf {
     try_unique_dir(tmp, prefix).unwrap_or_else(|_| unique_dir(Path::new(env!("CARGO_TARGET_TMPDIR")), prefix))
 }
 
+/// A new, empty `<parent>/<prefix>-<pid>-<n>`, an absolute path (a spawn
+/// that runs in another directory finds it as well), made with
+/// `create_dir`, which fails on a name that exists, at the first `n` whose
+/// name no one has: two processes, in two containers with the same pid
+/// too, never get one directory. Its mode is 0700: no more from its making,
+/// so no other user writes into it first, whatever the umask, and then
+/// exactly that, so a umask that takes the owner's bits leaves it usable.
+/// Panics if `parent` takes none.
 pub fn unique_dir(parent: &Path, prefix: &str) -> PathBuf {
     try_unique_dir(parent, prefix).unwrap_or_else(|e| panic!("making a directory in {}: {e}", parent.display()))
 }
@@ -155,6 +170,10 @@ pub fn try_unique_dir(parent: &Path, prefix: &str) -> std::io::Result<PathBuf> {
     unreachable!()
 }
 
+/// A copy of robigo-rtapi's `shell_word` (src/main.rs, tested there by
+/// `a_shell_word_is_one_word`), for the messages that quote a path as a
+/// command's word: as it is when every byte is one the shell leaves alone,
+/// else single-quoted.
 pub fn shell_word(s: &str) -> String {
     let plain = !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-+,:@%=".contains(&b));
     if plain { s.to_string() } else { format!("'{}'", s.replace('\'', "'\\''")) }
@@ -164,6 +183,17 @@ pub fn rt_command() -> Command {
     command_for(Path::new(env!("CARGO_BIN_EXE_robigo-rt")))
 }
 
+/// The checkout-shaped directory of `bin`'s test tree
+/// (`<dir>/.robigo/rt-home-db`), made once per test process and binary by
+/// `scripts/rt-test-tree.sh --robigo-rt BIN`: it does nothing when the
+/// tree's stamp says it is fresh, and rt-home-db.sh holds its lock while it
+/// writes, so test binaries that start at once wait for one build. The
+/// script runs without the torture and mode variables a step may set for
+/// its tests (`ROBIGO_*` but `ROBIGO_RESEARCH_CACHE`, `R_GCTORTURE*`) and
+/// without the user's [`USER_VARS`]: the tree is built as the scripts build
+/// it. A failure panics with the
+/// script's stderr and the command to run; no test skips or runs on another
+/// boot instead.
 pub fn ensure_db_tree(bin: &Path) -> PathBuf {
     static DONE: Mutex<Option<HashMap<PathBuf, Result<PathBuf, String>>>> = Mutex::new(None);
     let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
@@ -174,6 +204,8 @@ pub fn ensure_db_tree(bin: &Path) -> PathBuf {
     }
 }
 
+/// Whether `CC`'s value `v` names a path: only with a `/` in it. A bare name
+/// is looked up in PATH where a spawn runs it, as here.
 pub fn cc_is_path(v: &std::ffi::OsStr) -> bool {
     v.as_encoded_bytes().contains(&b'/')
 }
@@ -191,6 +223,9 @@ fn make(bin: &Path) -> Result<PathBuf, String> {
             cmd.env_remove(&k);
         }
     }
+    // nor the user's start-up settings (R_KEEP_PKG_SOURCE=yes, say, would
+    // have the compiler's database built from sources it cannot keep):
+    // HOME stays, where rt-home.sh finds GNU R's sources and cargo its own
     for v in USER_VARS {
         cmd.env_remove(v);
     }

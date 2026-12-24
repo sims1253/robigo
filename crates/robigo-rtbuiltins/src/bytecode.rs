@@ -1,3 +1,17 @@
+//! eval.c's byte-code objects (docs/g3.md §6.1, §9.1): GNU R's opcode
+//! table, `mkCode`'s encoding checks (`R_bcEncode`), `R_bcDecode`,
+//! `bytecodeExpr`, and the internals cmp.R builds its code with: `mkCode`,
+//! `bcClose`, `disassemble`, `bcVersion`, `growconst`, `putconst` and
+//! `getconst`, and `is.builtin.internal`. (`enableJIT` and `compilePKGS`
+//! change the evaluator's settings: robigo-rt's `jit`.)
+//!
+//! A BCODESXP holds its code decoded ([`robigo_rtcore::Bytecode`]): GNU R's
+//! threaded encoding (`THREADED_CODE`, each opcode an address) is not
+//! observable, since `inspect` prints a BCODESXP's header alone and
+//! `disassemble` and `serialize` decode it. So [`mk_code`] makes
+//! `R_bcEncode`'s decisions (the version installed, the mismatch code, an
+//! unknown opcode's error) and keeps the integers, and [`decode`] copies
+//! them. V3 translates the same integers; L1 writes them.
 use crate::util::{not_yet, type2char};
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Cx, Out, RResult, Ref, Root, View};
@@ -7,6 +21,9 @@ pub const MIN_VERSION: i32 = 9;
 pub const BCMISMATCH_OP: i32 = 0;
 pub const OPCOUNT: usize = 129;
 
+/// GNU R 4.6.2's opcodes in `enum` order (their numbers), each with its
+/// operand count: eval.c's enum and bcEval's `OP(NAME, argc)`, which agree
+/// with cmp.R's `Opcodes.argc` (the names there carry `.OP`).
 // R: eval.c (the opcode enum, bcEval's OP labels); cmp.R:Opcodes.argc
 pub static OPCODES: [(&str, u8); OPCOUNT] = [
     ("BCMISMATCH", 0),
@@ -173,6 +190,11 @@ fn code_ints(cx: &mut Cx, bytes: Root<'_>) -> RResult<Vec<i32>> {
     })
 }
 
+/// `R_bcEncode(bytes)`'s decisions, on the decoded integers: None for
+/// empty code (GNU R's R_NilValue); for a version outside
+/// `MIN_VERSION..=VERSION`, the version and `BCMISMATCH_OP`; else the
+/// code with the current version installed (version 2 for a mismatch
+/// code), each opcode checked.
 // R: eval.c:R_bcEncode
 fn encode(cx: &mut Cx, ipc: &[i32]) -> RResult<Option<Vec<i32>>> {
     let n = ipc.len();
@@ -201,11 +223,17 @@ pub fn encodes(ipc: &[i32]) -> bool {
     ipc.first().is_none_or(|v| !(MIN_VERSION..=VERSION).contains(v)) || opcodes_known(ipc)
 }
 
+/// Whether bcEval runs the code `R_bcEncode` makes of `ipc` ([`version_ok`]
+/// of it): code that is not empty, of a version in `MIN_VERSION..=VERSION`,
+/// and no mismatch code (which encodes as version 2). The reader reads
+/// byte code bcEval does not run as its expression.
 // R: eval.c:R_bcEncode, R_BCVersionOK
 pub fn encoded_runs(ipc: &[i32]) -> bool {
     ipc.first().is_some_and(|v| (MIN_VERSION..=VERSION).contains(v)) && !(ipc.len() == 2 && ipc[1] == BCMISMATCH_OP)
 }
 
+/// Each instruction after the version a known opcode, as `R_bcEncode`
+/// walks them (an operand is never taken for an opcode).
 fn opcodes_known(pc: &[i32]) -> bool {
     let mut i = 1;
     while i < pc.len() {
@@ -215,6 +243,9 @@ fn opcodes_known(pc: &[i32]) -> bool {
     true
 }
 
+/// `R_bcEncode(bytes)`: the code a BCODESXP holds for `bytes` (None for
+/// empty code, GNU R's R_NilValue), with `R_bcEncode`'s errors.
+/// `unserialize` encodes a code vector before it reads the constants.
 // R: eval.c:R_bcEncode
 pub fn bc_encode(cx: &mut Cx, bytes: Root<'_>) -> RResult<Option<Vec<i32>>> {
     let ipc = code_ints(cx, bytes)?;
@@ -366,6 +397,8 @@ pub fn do_is_builtin_internal(
     let Some(sym) = args.get(cx, 0).as_sym() else {
         return Err(cx.error("invalid symbol"));
     };
+    // INTERNAL(sym)'s type: names.c's, for an internal robigo may not
+    // implement yet (cmp.R chooses CALLBUILTIN by it)
     let b = match crate::names::internal_eval(sym.name_bytes()) {
         Some(eval) => eval % 10 == 1,
         None => cx.internal(sym).sexptype() == BUILTINSXP,

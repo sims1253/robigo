@@ -1,3 +1,10 @@
+//! Pure-Rust replacement for GNU R 4.6.2's `tools.so` (`docs/g3.md` §10,
+//! §14.2 M8 L4).
+//!
+//! Registered in-process by `rdynload.rs` when `dyn.load` loads `tools.so`,
+//! avoiding `dlopen()` of GNU R's C shared library. All entry points delegate
+//! to `#[cold]` implementations so startup (`--vanilla -e 1`) faults zero
+//! extra `.text` pages.
 mod signals;
 
 use robigo_stdpkgs::tools::{getfmts, gram_latex, gram_rd, http, install, md5, pdscan, sha256, text};

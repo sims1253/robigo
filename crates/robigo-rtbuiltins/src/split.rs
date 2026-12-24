@@ -1,3 +1,7 @@
+//! split.c: `.Internal(split(x, f))` (`do_split`, with split-incl.c's two
+//! passes): each level's elements of `x` in order (the factor recycled),
+//! their names with them, each piece of `x`'s type carrying `x`'s `levels`
+//! attribute, the list named by the factor's levels.
 use crate::util::not_yet;
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Char, Cx, Lgl, Out, RResult, Rcomplex, Ref, Root, Scope};
@@ -84,6 +88,8 @@ fn split<'s>(cx: &mut Cx, s: Scope<'s>, x: Root<'_>, f: Root<'_>, out: Out<'_>) 
             }
         }
     }
+    // the second pass's copy, for a type its switch takes; another type is
+    // an error once an element would be copied
     let t = x.bind(cx).sexptype();
     let takes = matches!(t, LGLSXP | INTSXP | REALSXP | CPLXSXP | STRSXP | VECSXP | RAWSXP);
     if !takes && idx.iter().any(|v| !v.is_empty()) {
@@ -160,6 +166,9 @@ mod tests {
     use super::*;
     use robigo_rtcore::{Encoding, OwnedIsolate};
 
+    /// Names that are not character (a raw attribute write: R code's
+    /// `names<-`, `dimnames<-` and the C API's setAttrib all coerce) are
+    /// STRING_ELT's error, as in GNU R, not a panic.
     #[test]
     fn non_character_names_are_string_elts_error() {
         let mut iso = OwnedIsolate::new();

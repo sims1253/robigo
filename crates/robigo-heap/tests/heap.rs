@@ -55,6 +55,10 @@ fn map_placed_chunk(_at: usize, _size: usize) -> *mut u8 {
     std::ptr::null_mut()
 }
 
+/// The system allocator, except that a heap chunk (the only 64 KiB-aligned
+/// request) can be made to arrive with chosen contents, as recycled memory
+/// does: `malloc` gives no guarantee, so a test cannot wait for a chunk to
+/// come back dirty.
 struct DirtyChunks;
 
 // SAFETY: every request is forwarded to `System`, except a heap chunk that
@@ -476,6 +480,8 @@ fn tagged_promises_keep_their_bits_and_their_edges() {
     let code = int_vec(&mut c, &[7]);
     let env = int_vec(&mut c, &[8]);
     let p = unsafe { c.alloc_node(PROMSXP, nil, code, env) }.unwrap();
+    // an address-like bit pattern into the heap's range: a marker that
+    // traced it would read a stale object
     let bits = (code.addr() as u64) ^ 0x10;
     unsafe {
         p.set_promise_unboxed(REALSXP, bits);
@@ -755,6 +761,8 @@ fn gctorture_counts_allocations() {
     }
     assert_eq!(collections(&c), n2 + 1);
     assert_eq!(c.torture_counters(), (3, 3));
+    // while a collection is due the countdown waits (FORCE_GC's
+    // `gc_pending ||`): three allocations without a safepoint, one due
     c.set_torture(true);
     let n3 = collections(&c);
     for _ in 0..3 {
@@ -798,6 +806,8 @@ fn the_overshoot_runs_from_due_to_the_serving_collection() {
         c.alloc_vector(INTSXP, 1).unwrap();
     }
     assert!(!c.gc_due());
+    // the third makes one due: 48 bytes from here (header, length words,
+    // one int, rounded to 16), then 100 nodes of 48 bytes
     c.alloc_vector(INTSXP, 1).unwrap();
     assert!(c.gc_due());
     let nil = c.nil();
@@ -1049,6 +1059,8 @@ fn a_node_limit_refuses_under_cx_and_fails_on_live_nodes() {
     // dropped: the retry finds room
     unsafe { c.make_room(req, &mut ()) }.unwrap();
     unsafe { c.alloc_node(LISTSXP, nil, nil, nil) }.unwrap();
+    // with collections inhibited GNU R checks no node limit (R_gc_internal's
+    // `!R_GCEnabled` branch grows R_NSize): nor does the poll-only path
     c.gc_inhibit += 1;
     let in_use = c.heap_sizes().nodes_in_use;
     for _ in in_use..n_size + 10 {
@@ -1164,6 +1176,8 @@ fn each_type_traces_exactly_its_pointer_words() {
             let s = OFF_SLOTS + i * SLOT_SIZE;
             unsafe {
                 *(f.as_ptr().add(s + SLOT_KEY) as *mut u64) = sym.addr() as u64 | k;
+                // every word a valid edge, so that tracing the wrong one is
+                // seen as an extra offset, not a crash
                 *(f.as_ptr().add(s + SLOT_VAL) as *mut usize) = nil.addr();
                 *(f.as_ptr().add(s + SLOT_AUX) as *mut usize) = nil.addr();
             }
@@ -1307,6 +1321,8 @@ fn plant(w: usize, lo: usize, hi: usize) {
         }
     }
     std::hint::black_box(&mut a);
+    // every word of [lo, hi) planted: a buffer elsewhere would plant
+    // nothing, and the test would pass without testing anything
     assert_eq!(planted, (hi - lo) / 8, "the plant buffer does not cover [{lo:#x}, {hi:#x})");
 }
 
@@ -1911,6 +1927,10 @@ fn a_reference_readied_above_the_walk_waits_for_the_next_pass() {
     assert_eq!(c.pop_finalizable_before(usize::MAX).map(|p| p.0), Some(w[2]));
 }
 
+/// A ready reference's fields are not roots before the classification, as
+/// in GNU R (memory.c:RunGenCollect keeps every reference's fields after
+/// CheckFinalizers): a key that only a ready reference's finalizer
+/// reaches is dead for its own reference.
 #[test]
 fn a_ready_references_finalizer_does_not_keep_another_key_live() {
     let mut c = core();
@@ -3334,6 +3354,19 @@ fn a_new_symbol_gets_its_names_bits_when_it_is_made() {
 }
 
 #[cfg(not(robigo_no_c))]
+/// A child forked while another thread interns can intern too (H5): the
+/// arena's lock is taken around the fork and released on both sides, so the
+/// child never finds it held by a thread it does not have. The child
+/// installs a name the parent has (the same symbol) and a new one, and exits
+/// with the result.
+///
+/// What it covers: the arena's lock with heap-only users, the handlers
+/// registered before `main` by `fork.rs`'s constructor (on Linux; the
+/// first `Core::new` registers them only where there is none). What it does not cover:
+/// whether the fork lands while the other thread holds the lock. The
+/// interleaving is left to the scheduler, so a pass may never have
+/// overlapped. robigo-rtcore's `fork_tests` hold each of the process's
+/// locks across the fork deterministically, and fail without the handlers.
 #[test]
 fn a_fork_child_interns_while_another_thread_interns() {
     use std::sync::atomic::AtomicBool;
@@ -3431,6 +3464,10 @@ fn generational_minor_collects_young_and_keeps_old_to_young_barrier_edges() {
     }
 }
 
+/// Write-barrier-unprotected old vectors (Ruby RGenGC rule, docs/core.md §11):
+/// an old VECSXP handed to C via writable DATAPTR (`Core::remember` + raw
+/// payload writes bypassing `Sexp::store`) stays traced on every minor GC
+/// until collected by a major GC.
 #[test]
 fn generational_unprotected_old_vec_keeps_raw_written_young_children() {
     let mut c = core();
@@ -3547,6 +3584,8 @@ fn generational_resumes_cleanly_after_gctorture() {
     assert_eq!(c.stats.minor_collections, 0);
     assert!(majors_under_torture >= 4);
 
+    // Turning torture off schedules one major collection to re-establish
+    // sticky marks and mortal write barriers before minor collections resume.
     c.set_torture(false);
     allocate_until_due(&mut c);
     assert!(safepoint(&mut c, &mut roots));

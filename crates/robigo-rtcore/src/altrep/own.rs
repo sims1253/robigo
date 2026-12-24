@@ -1,3 +1,30 @@
+//! robigo-rt's own ALTREP classes (GNU R's `altclasses.c`; docs/g3.md
+//! §2.4, §8): base's compact integer and real sequences, which `:`,
+//! `seq_len` and `seq_along` make, as GNU R's `R_compact_intrange` does.
+//!
+//! An instance is laid out as every ALTREP object is (robigo-heap): a node
+//! of the class's base type with the ALTREP flag, data1 (CAR) the state,
+//! data2 (CDR) the expanded vector or R_NilValue, the class (TAG). The
+//! class is a class object made here once per isolate: a RAWSXP that holds
+//! [`MAGIC`] and the class's number, its ATTRIB GNU R's
+//! `list3(class symbol, package symbol, base type)` so that `serialize`
+//! and `inspect` read it as GNU R's. An instance carries the header bit
+//! `extra::vector::OWN_ALTREP`, which only this module sets: the hot
+//! accessors tell robigo's classes from a package's with one more bit test
+//! and no call ([`Ref::own_class`]), and the base type names the class.
+//! The class object's content (a package class's object is a method table,
+//! far longer and starting with function pointers) is checked against it
+//! in debug builds.
+//!
+//! The methods are Rust and run no R code. The reads (length, element,
+//! region, sortedness, NA, sum) allocate nothing and are token-free on a
+//! `Ref` ([`crate::handle`]'s views); materializing ([`Cx::materialize`],
+//! GNU R's `Dataptr`) and duplicating allocate, under `&mut Cx`.
+//!
+//! As GNU R builds them (`COMPACT_INTSEQ_MUTABLE` undefined), a compact
+//! sequence is marked not mutable when made, so every write copies it
+//! first, and its serialized state is its info whether it has been
+//! expanded or not.
 #![allow(unsafe_code)]
 
 use crate::{Cx, Global, Out, RResult, Ref, Root, View};
@@ -10,6 +37,13 @@ use std::cell::RefCell;
 pub(crate) const MAGIC: [u8; 16] = *b"robigo-altclass\0";
 const CLASS_LEN: usize = 24;
 
+/// robigo-rt's own ALTREP classes.
+///
+/// Class ownership (`extra::vector::OWN_ALTREP`) is decoupled from storage
+/// representation ([`AltrepStorage`], `#1273`): `CompactIntseq` and
+/// `CompactRealseq` use non-allocating `AltrepStorage::CompactSeq`, whereas
+/// `DeferredString` uses allocating `AltrepStorage::DeferredString` and routes
+/// through the rooted fallible `&mut Cx` ALTREP tier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OwnClass {
     CompactIntseq,
@@ -120,6 +154,9 @@ unsafe fn mark_own(x: Sexp, c: OwnClass) {
     }
 }
 
+/// A compact sequence's info: length, first element, increment (`REAL0(info)`
+/// of data1, a REALSXP of three).
+///
 /// # Safety
 /// `x` is a live compact sequence.
 #[inline]
@@ -169,6 +206,9 @@ pub unsafe fn intseq_elt(x: Sexp, i: usize) -> i32 {
         if let Some(e) = expanded(x) {
             return *(e.std_data() as *const i32).add(i);
         }
+        // the info's first element and increment, as doubles: an integer
+        // sequence's first element is an int and its increment 1 or -1, so
+        // each converts exactly (`(int) (n1 + inc * i)`)
         let p = x.car().inline_data() as *const f64;
         let (n1, inc): (i32, i32) =
             ((*p.add(own_seq::INFO_FIRST)).to_int_unchecked(), (*p.add(own_seq::INFO_INCREMENT)).to_int_unchecked());
@@ -209,6 +249,8 @@ impl<'g> Ref<'g> {
         unsafe { expanded(self.sexp()).is_some() }
     }
 
+    /// A compact sequence's info, `(length, first, increment)` (data1).
+    /// Panics unless this is a `CompactSeq`.
     pub fn compact_info(self) -> (usize, f64, f64) {
         assert!(self.is_compact_seq(), "robigo: compact_info of a vector that is not a compact sequence");
         // SAFETY: a live compact sequence.
@@ -227,6 +269,9 @@ impl<'g> Ref<'g> {
         self.is_compact_seq().then_some(true)
     }
 
+    /// The class's `Sum` (`compact_intseq_Sum`, `compact_realseq_Sum`):
+    /// the integer sum when it fits (`Ok(Some(i))`), else the double one
+    /// (`Err(d)`); None for any other object.
     // R: altclasses.c:compact_intseq_Sum, compact_realseq_Sum
     pub fn own_sum(self) -> Option<Result<i32, f64>> {
         if !self.is_compact_seq() {
@@ -329,6 +374,8 @@ impl Cx {
         Ok(())
     }
 
+    /// `new_compact_intseq(n, n1, inc)` / `new_compact_realseq`: the
+    /// scalar for `n == 1`, else a compact sequence marked not mutable.
     // R: altclasses.c:new_compact_intseq, new_compact_realseq
     fn new_compact(&mut self, c: OwnClass, n: usize, n1: f64, inc: f64, out: Out<'_>) -> RResult<()> {
         debug_assert!(c.is_compact_seq(), "new_compact called with non-CompactSeq class {c:?}");
@@ -586,6 +633,10 @@ impl Cx {
         }
     }
 
+    /// GNU R's `DATAPTR(x)` of an instance of one of robigo's classes: its
+    /// expanded vector, made (and kept as data2) the first time, as the
+    /// class's `Dataptr` does. Anything else is left alone. Afterwards
+    /// `as_slice` of the view reads the expansion.
     // R: altclasses.c:compact_intseq_Dataptr, compact_realseq_Dataptr, deferred_string_Dataptr
     pub fn materialize(&mut self, x: Root<'_>) -> RResult<()> {
         let r = x.bind(self);
@@ -645,6 +696,13 @@ impl Cx {
         })
     }
 
+    /// [`Cx::materialize`] of each instance of robigo's classes among the
+    /// elements of the lists (VECSXP, EXPRSXP), pairlists and calls under
+    /// `x`, to `depth` levels (`None`: all): what a builtin whose GNU R
+    /// counterpart walks into list elements and reads them through
+    /// `INTEGER` and `REAL` does first (bind.c's answers, deparse.c's
+    /// vectors). Its entry has already materialized `x` itself. Nothing is
+    /// rooted or allocated when there is nothing to expand.
     // R: bind.c:IntegerAnswer, RealAnswer, ...; deparse.c:vector2buff
     pub fn materialize_nested(&mut self, x: Root<'_>, depth: Option<usize>) -> RResult<()> {
         if !has_unexpanded(x.bind(self), depth) {
@@ -695,6 +753,9 @@ impl Cx {
         })
     }
 
+    /// [`Cx::materialize`] of each of `args` that is ALTREP: what a
+    /// builtin whose GNU R counterpart reads its arguments through
+    /// `DATAPTR` (`INTEGER`, `REAL`, ...) does first.
     #[inline(always)]
     pub fn materialize_args(&mut self, args: crate::Args<'_>) -> RResult<()> {
         if args.any_altrep() { self.materialize_each(args) } else { Ok(()) }

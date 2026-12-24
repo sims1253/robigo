@@ -1,3 +1,26 @@
+//! serialize.c (L1): GNU R's serialization, its ascii, binary and xdr
+//! formats in versions 2 and 3 ([`stream`]), `WriteItem` ([`write`]) and
+//! `ReadItem` ([`read`]) with the reference table, the persistent-name
+//! hooks, byte code (`WriteBC`, `ReadBC`: the shared language cells as
+//! `BCREPDEF`/`BCREPREF`, L1b over C1-BC's BCODESXP) and ALTREP's
+//! serialized classes; `R_compile_pkgs`' compile of each closure as it
+//! is written (`R_cmpfun1`: the compiler package's `tryCmpfun`), and of a
+//! closure robigo-rt's JIT compiled, whose BODY GNU R's JIT has made that
+//! byte code; and its builtins: `serialize`,
+//! `serializeb`, `unserialize`, `serializeToConn`, `unserializeFromConn`,
+//! `serializeInfoFromConn`, and the lazy-load database's
+//! `lazyLoadDBinsertValue`, `lazyLoadDBfetch`, `lazyLoadDBflush` and
+//! `getVarsFromFrame`.
+//!
+//! Not yet, and saying so when reached (AGENTS rule 6): a promise
+//! robigo-rt's compiled code made, where GNU R's holds the argument's byte
+//! code (MAKEPROM's, compiled with its closure: there is no BCODESXP of
+//! GNU R's to write; one whose code is a BCODESXP is written as it is),
+//! package ALTREP classes
+//! (robigo-rtapi's; base's compact sequences are robigo-rt's own,
+//! `robigo_rtcore::altrep::own`, written and read as GNU R writes them),
+//! bzip2 and xz compressed databases, and native encodings other than
+//! UTF-8, Latin-1 and ASCII.
 #![allow(unsafe_code)]
 
 mod inflate;
@@ -419,6 +442,8 @@ pub fn do_unserialize_from_conn<const CODE: i32>(
 
 // ---- lazy-load databases ------------------------------------------------------
 
+/// The `.rdb` files read whole (serialize.c's `names`/`ptr` cache: up to
+/// 100 files under 10 MB, kept until `lazyLoadDBflush`).
 #[derive(Default)]
 pub struct RdbCache {
     files: std::cell::RefCell<Vec<Option<(Vec<u8>, Vec<u8>)>>>,
@@ -530,6 +555,10 @@ fn slice_at(d: &[u8], offset: i64, len: usize) -> Option<Vec<u8>> {
 struct RdbInflater(std::cell::Cell<Option<inflate::Decompressor>>);
 robigo_rtcore::impl_rebuilt_ext!(RdbInflater);
 
+/// `R_decompress1(in, &err)`: a 4-byte big-endian length, then a zlib
+/// stream, decompressed by libdeflate as GNU R's build does
+/// ([`inflate::Decompressor`]): its result codes in the warning, and the
+/// stream's own length when it is shorter than the header says.
 // R: connections.c:R_decompress1 (HAVE_LIBDEFLATE)
 fn decompress1(cx: &mut Cx, data: &[u8]) -> RResult<Option<Vec<u8>>> {
     match inflate1(cx, data) {
@@ -594,6 +623,8 @@ fn compress1(data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// `R_compress3(in)` (raw LZMA2, preset 6): 4-byte BE length, type byte `'Z'`
+/// (or `'0'` uncompressed if expansion exceeds `inlen + 5`), then payload.
 // R: connections.c:R_compress3
 fn compress3(data: &[u8]) -> Vec<u8> {
     use liblzma::stream::{Action, Filters, LzmaOptions, Status, Stream};
@@ -626,6 +657,8 @@ fn compress3(data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// `R_decompress3(in, &err)`: decode 4-byte BE length + type byte (`'Z'` raw
+/// LZMA2, `'1'` zlib, `'0'` uncompressed).
 // R: connections.c:R_decompress3
 fn decompress3(cx: &mut Cx, data: &[u8]) -> RResult<Option<Vec<u8>>> {
     if data.len() < 5 {
@@ -693,6 +726,13 @@ pub fn do_lazyload_dbfetch(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Ro
         let shown = String::from_utf8_lossy(&c).into_owned();
         return Err(cx.error(&format!("lazy-load database '{shown}' is corrupt")));
     };
+    // (the routing witness's provenance: base's and the compiler's code as
+    // fetched from their databases, crate::witness::installed_fetch; and a
+    // handler table the routing watches from its fetch on,
+    // crate::purity::watch_fetched). A fetch whose record is no watched
+    // table's (any but cmp.R's own first reads of the three) costs one
+    // compare per record left, and no look-up of its package. (`off`, the
+    // record's offset, is the translation cache key's, read above.)
     let watched = off.is_some_and(|o| crate::prims::state(cx).watched_fetches.borrow().iter().any(|&(w, _)| w == o));
     let pkg: Option<Vec<u8>> = if watched || crate::witness::enabled(cx) {
         match file.bind(cx).view() {
@@ -732,6 +772,10 @@ pub fn do_lazyload_dbfetch(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Ro
         if let Some(off) = table {
             crate::purity::watch_fetched(cx, off, v);
         }
+        // the late freeze's seed (robigo-heap's `Core::freeze_late`): a
+        // value only the stream made, which the promise being forced will
+        // hold (a registration is dropped at the next collection; nothing
+        // when the late freeze is off)
         if !foreign {
             cx.note_fetched(v.bind(cx));
         }
@@ -748,6 +792,12 @@ pub fn do_lazyload_dbfetch(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Ro
     res
 }
 
+/// Whether `lazyLoadDBfetch(key, file, compressed, hook)` would run R code
+/// besides reading its record ([`read::record_runs_code`]), the routing's
+/// check before it forces a fetch itself (`crate::purity::fetch_runs_code`).
+/// True as well for arguments the fetch would coerce, warn of or signal an
+/// error for, or a record it could not read: the check signals nothing.
+/// The file is cached as the fetch caches it (its read is the fetch's).
 // R: serialize.c:do_lazyLoadDBfetch, readRawFromFile, connections.c:R_decompress1
 pub(crate) fn fetch_runs_code(cx: &mut Cx, key: Root<'_>, file: Root<'_>, compressed: Root<'_>) -> RResult<bool> {
     let cfile = match file.bind(cx).view() {
@@ -862,6 +912,15 @@ pub fn do_lazyload_dbinsert_value(
     cx.build(out, |cx| Ok(cx.alloc_copy(&[pos as i32, len as i32])?.finish().into()))
 }
 
+/// The install-time writer ([`crate::tcache::install_record_key`]): the
+/// record just written (`raw`, its serialized bytes) read back with its
+/// key, as `lazyLoadDBfetch` will read it, and its closures translated
+/// ([`crate::compile::translate_value_for_cache`]). A reference to another
+/// record's environment (`env::<n>`, the database's own `envhook` at a
+/// load) reads as the empty environment: each environment is a record of
+/// its own, and a closure's translation does not look at its environment.
+/// The cache is an optimization: whatever fails here leaves the record's
+/// translations out, never the install.
 fn translate_record_for_cache(cx: &mut Cx, raw: Vec<u8>, key: crate::tcache::RecordKey) {
     let _ = cx.scope(|cx, s| -> RResult<()> {
         let exprs = s.capture(cx, |cx, o| crate::lower::parse(cx, "function(name) emptyenv()", o))?;
@@ -992,6 +1051,9 @@ pub fn unserialize_native(cx: &mut Cx, stream: Box<dyn stream::NativeIn>, fmt: F
     read::unserialize(cx, inp, None, out)
 }
 
+/// Fuzz target entry point (`fuzz/fuzz_targets/rds.rs`): decode raw bytes as an
+/// RDS/serialize stream in a fresh isolate. Malformed input must return `false`,
+/// never panic.
 pub fn fuzz_decode(data: &[u8]) -> bool {
     let mut iso = robigo_rtcore::OwnedIsolate::new();
     let cx = iso.cx();

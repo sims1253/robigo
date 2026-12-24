@@ -1,3 +1,17 @@
+//! Source references: gram.y's srcrefs, made when `keep.source` is TRUE.
+//!
+//! GNU R's lexer keeps a position state (`ParseState`'s `xxlineno`,
+//! `xxcolno`, `xxbyteno` and `xxparseno`) and updates it in `xxgetc`, one
+//! character at a time. A token's location is that state after its first
+//! character was read (its first fields, gram.y's `token()`) and after its
+//! last (its last fields, `setlastloc`). An expression's location is
+//! bison's default: the first fields of its first token and the last
+//! fields of its last. robigo-syntax keeps a byte span per node, so the
+//! state after each byte of the source ([`Positions`]) gives every field
+//! exactly: `xxgetc`'s rules are ported here, and a node's srcref is the
+//! state after its first byte and after its last.
+//!
+//! None of this runs when `keep.source` is FALSE.
 #![allow(unsafe_code)]
 
 use robigo_heap::types::*;
@@ -73,6 +87,8 @@ impl Positions {
                     }
                 }
             } else {
+                // "We only advance the column for the 1st byte in UTF-8, so
+                // handle later bytes specially"
                 if !known_utf8 || !(0x80..0xC0).contains(&c) {
                     s.col += 1;
                 }
@@ -132,6 +148,10 @@ fn utf8_len(c: u8) -> i32 {
     }
 }
 
+/// makeSrcref: the INTSXP of `v`, its "srcfile" attribute `srcfile` and
+/// class "srcref". Under `&Cx`: allocates, never collects (a refusal is
+/// retried by the caller).
+///
 /// # Safety
 /// `srcfile` is live; `class` is the STRSXP "srcref".
 // R: gram.y:makeSrcref

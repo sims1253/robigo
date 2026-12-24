@@ -1,3 +1,7 @@
+//! The internet module's entry points that GNU R's base-package natives
+//! call (`R_ext/R-ftp-http.h`): tools' help server (`startHTTPD`,
+//! `stopHTTPD`). robigo-rt has no internet module yet: each raises robigo's
+//! "not implemented yet" error.
 use crate::entry;
 use crate::errors::not_yet;
 use robigo_rtbuiltins::attrib::{Attr, Attrs};

@@ -38,6 +38,10 @@ fn run(code: i32, trace: TraceTo) -> Run {
     run_expr(&object(), &format!(".Call(\"nt_call\", {code}L)"), trace)
 }
 
+/// `expr` after loading `so`, as [`run`]. Without rt-ci's observation
+/// modes ([`db_tree::without_modes`]): the trace is the subject, and a
+/// boot under torture or an injected failure would change the output the
+/// tests compare.
 fn run_expr(so: &Path, expr: &str, trace: TraceTo) -> Run {
     let dir = db_tree::unique_dir(Path::new(env!("CARGO_TARGET_TMPDIR")), "native-trace");
     let expr = format!("invisible(dyn.load({})); {expr}", common::lit(so));
@@ -215,8 +219,16 @@ fn the_variable_names_the_stream() {
     );
 }
 
+/// api.c's unwind tables let no C++ exception cross its frames: one thrown
+/// by the package code api.c calls (R_withCallingErrorHandler's body,
+/// R_UnwindProtect's cleanup, R_mapAttrib's FUN) ends in std::terminate at barrier.c's frame,
+/// even under a package `catch` (without the barrier that catch takes it,
+/// past robigo's handler stack); a package's own throw and catch, and an R
+/// error through R_UnwindProtect, are unaffected. With traces on or off.
 #[test]
 fn cxx_exceptions_stop_at_the_barrier() {
+    // (link flags, not -D defines: support_object hands its flags to cc as
+    // they are)
     let so = common::support_object("native_trace_cxx.cpp", "native_trace_cxx", &["-Wl,--no-as-needed", "-lstdc++"]);
     for trace in [TraceTo::Unset, TraceTo::NoFile("fd:2")] {
         let r = run_expr(&so, "print(.Call(\"nx_own_catch\"))", trace);
@@ -242,6 +254,8 @@ fn a_fault_inside_the_api_shows_the_package_call() {
     check_frames(&t, None, "NT_BAD_SEXP");
 }
 
+/// A call through a null function pointer: the pc is in no object, and the
+/// walk starts from the caller.
 #[test]
 fn a_call_through_a_null_pointer_is_traced() {
     let (r, t) = traced(7);
@@ -261,6 +275,10 @@ fn a_callbacks_error_shows_the_code_around_the_api_call() {
     check_frames(first, None, "NT_UNWIND");
 }
 
+/// A pipe sink whose reader is gone, with SIGPIPE's default disposition
+/// (a package can restore it): the record's write fails, and the process
+/// does what it would have done without traces, a crash dies of its own
+/// signal and an error is an error (not SIGPIPE).
 #[test]
 fn a_closed_pipe_sink_kills_nothing() {
     struct FdGuard(i32);
@@ -304,6 +322,8 @@ fn no_record_no_file() {
     assert!(r.left.is_empty(), "{:?}", r.left);
 }
 
+/// A relative file name is the start's working directory's, whatever
+/// `setwd()` did before the first record.
 #[test]
 fn a_relative_file_is_where_the_run_started() {
     let so = object();

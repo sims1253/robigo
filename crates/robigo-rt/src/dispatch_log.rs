@@ -1,3 +1,48 @@
+//! `ROBIGO_DISPATCH_LOG=FILE`, a measuring switch: every S3 dispatch made
+//! while a closure of the compiler's namespace (cmp.R) is on the context
+//! stack, one line each, appended to FILE, tab-separated:
+//!
+//! - the kind ([`SearchKind`]): `UseMethod`, `internal` (an internal
+//!   generic's DispatchOrEval, `c`'s DispatchAnyOrEval among them),
+//!   `group` (DispatchGroup), `NextMethod`, `bind` (`cbind`/`rbind`'s own
+//!   dispatch);
+//! - the generic (`group`: `generic|group`, `NextMethod`: `generic|base`,
+//!   the two names its search looks up class by class);
+//! - the object's classes, `,`-joined, `NA` for an `NA_character_` entry
+//!   (GNU R's method name for it, objects.c:498), each escaped (`escape`:
+//!   `%XX` for `%`, `,`, `;`, tab and newline, `%` for the empty name):
+//!   the classes the search
+//!   tries, but for `NextMethod`, whose search starts after the current
+//!   method's class, `skipped;tried`: `.Class`'s classes up to the current
+//!   method's, a `;`, then the ones tried (no `;` when the current method's
+//!   class is not found: all are tried). Usemethod and NextMethod try
+//!   `default` after them;
+//! - `explicit` (the object has a class attribute) or `implicit` (the
+//!   class is the object's implicit class: `call`, `if`, `name`,
+//!   `character`, `integer,numeric`, ...). A `group` line is always
+//!   `explicit` (DispatchGroup searches class attributes only), and so is
+//!   a `NextMethod` line. Its classes are `.Class`'s, which the dispatch
+//!   that called the method set (that dispatch's own line has the object's
+//!   provenance), or when `.Class` is unbound the first argument's class
+//!   attribute (explicit). NextMethod has no object at hand (GNU R's
+//!   GetObject forces the first argument, which a measuring switch must
+//!   not do, and `UseMethod(generic, object)` dispatches on another). A
+//!   `cmp` NextMethod line comes from a closure whose top environment is
+//!   base's (cmp.R calls no NextMethod; `cmp_frame`), and every such
+//!   closure that calls NextMethod is a method of an explicit class;
+//! - `cmp` when cmp.R made the dispatch, `user` when other code did (a
+//!   method, a condition handler cmp.R's call reached, a promise's code
+//!   cmp.R forced): by the environment the dispatch was called from, its
+//!   top environment the compiler's namespace (cmp.R's) or another but
+//!   base's (other code's); from base's (`lapply`, `union`, `warning`),
+//!   by the innermost closure on the stack that is not base's;
+//! - the innermost cmp.R function on the stack.
+//!
+//! The rt-ci step that compiles every closure of base and the compiler
+//! with cmp.R checks the lines against `tests/rt/cmp-dispatch.txt`, the
+//! table of the method names cmp.R's dispatches may look up, which the
+//! JIT's routing watches ([`crate::purity`]). Off (the variable unset), a
+//! dispatch pays one load of a cached flag.
 #![allow(unsafe_code)]
 
 use robigo_heap::Sexp;

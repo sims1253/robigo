@@ -83,6 +83,10 @@ impl Cx {
         self.ctxs().native_hot_bloom.set(bloom);
     }
 
+    /// A node (`LISTSXP`, `LANGSXP`, `PROMSXP`, `CLOSXP`, `DOTSXP`, ...)
+    /// with the given fields, under `&Cx`: never collects. The 4th word is
+    /// R_NilValue.
+    ///
     /// # Safety
     /// `car`, `cdr` and `tag` are live objects of this isolate's heap,
     /// reachable from a root for this call (or immortal); `t` is a node
@@ -119,6 +123,11 @@ impl Cx {
         unsafe { self.iso().core() }.freeze_enabled()
     }
 
+    /// Turn the boot heap's freeze on or off before the boot boundary, as
+    /// `ROBIGO_GC_FREEZE` does (the tests' switch).
+    ///
+    /// # Panics
+    /// Once the boundary is drawn or anything is frozen.
     pub fn set_freeze_enabled(&mut self, on: bool) {
         // SAFETY: one call on the core, no collection.
         unsafe { self.iso().core() }.set_freeze_enabled(on)
@@ -139,6 +148,9 @@ impl Cx {
         unsafe { self.iso().core().is_frozen(x.sexp()) }
     }
 
+    /// The freeze's invariant, checked (`ROBIGO_GC_FREEZE_CHECK`'s check):
+    /// panics if a frozen object that is not logged points to an ordinary
+    /// one.
     pub fn check_frozen(&self) {
         // SAFETY: outside a collection, frozen objects and their fields are
         // live; one read of the core.
@@ -184,6 +196,11 @@ impl Cx {
         }
     }
 
+    /// Run `f` while base's own file (`library/base/R/base`, GNU R's
+    /// `R_ReplFile` of it) is read: the window in which `makeLazy` records
+    /// base's lazy-load frame ([`Cx::note_lazy_load_frame`]). The window
+    /// closes however `f` ends, a panic included, back to what it was (Sol
+    /// step 2 r4 S16).
     pub fn while_reading_base_file<R>(&mut self, f: impl FnOnce(&mut Cx) -> R) -> R {
         struct Restore(std::ptr::NonNull<crate::isolate::Isolate>, bool);
         impl Drop for Restore {
@@ -198,6 +215,16 @@ impl Cx {
         f(self)
     }
 
+    /// The boot heap's freeze (robigo-heap's `freeze.rs`,
+    /// docs/ledger/g3/2026-11-21-h-boot-freeze-bar.md and its amendments),
+    /// on unless `ROBIGO_GC_FREEZE=0`: the boot boundary, drawn by
+    /// the front end once, at the end of the boot. Only the boot's blocks
+    /// are marked here; the first collection after it freezes every boot
+    /// object reachable from the freeze roots (the base environment and
+    /// namespace, the symbols' cells, the namespace registry, the search
+    /// path; not `Globals` or the C API's constants), the global environment
+    /// and its frame left out. Nothing when the freeze is off (`ROBIGO_GC_FREEZE=0`) or
+    /// under the moving collector's modes.
     pub fn freeze_boot_heap(&mut self) {
         let iso = self.iso();
         // SAFETY: one read of the core.
@@ -220,6 +247,16 @@ impl Cx {
         }
     }
 
+    /// Turn the late freeze on (`ROBIGO_GC_LATE_FREEZE`, read by the front
+    /// end): a value a lazy-load database read returns after the boot
+    /// boundary ([`Cx::note_fetched`]) freezes at the next collection when
+    /// a frozen promise holds it (robigo-heap's `Core::freeze_late`,
+    /// docs/ledger/g3/2026-12-04-h-late-freeze.md). Nothing when the freeze
+    /// is off.
+    ///
+    /// # Panics
+    /// Once anything is frozen: it is turned on before the boot boundary's
+    /// freeze (robigo-rtapi does, before [`Cx::freeze_boot_heap`]).
     pub fn enable_late_freeze(&mut self) {
         // SAFETY: the heap's condition is that every removal from the root
         // set's logical freeze roots that can sever a frozen path is
@@ -298,6 +335,11 @@ impl Cx {
         unsafe { iso.core().note_fetched(x) }
     }
 
+    /// Move every movable object at every collection from now on, or stop
+    /// (`ROBIGO_GC_MOVE=1` sets it for every isolate: docs/g3.md §3
+    /// "Checks"). A debug check: a raw `Sexp` kept across a safepoint
+    /// outside the roots then reads the old copy's poison.
+    ///
     /// # Safety
     /// As for [`robigo_heap::Core::set_gc_move`]: starting needs that C
     /// holds no address of an object of this isolate handed to it while
@@ -320,6 +362,8 @@ impl Cx {
         unsafe { self.iso().core() }.end_finalizer_pass()
     }
 
+    /// `R_RunExitFinalizers`' marking: every weak reference registered
+    /// with `onexit = TRUE` becomes due, in the weak-reference list's order.
     // R: memory.c:R_RunExitFinalizers
     pub fn queue_exit_finalizers(&mut self) {
         // SAFETY: one call into the core, which calls nothing of ours.
@@ -379,6 +423,11 @@ impl Cx {
         unsafe { self.iso().core().release(x) }
     }
 
+    /// A vector of type `t` and length `n` where a collection may run first
+    /// ([`Cx::alloc_rooted`], typed by its `SEXPTYPE`): for requests of
+    /// [`robigo_heap::LARGE`] bytes or more. Plain data is zeroed, pointer
+    /// elements are `""` or R_NilValue. The result is fresh: the caller
+    /// roots it before its next safepoint.
     pub fn alloc_vector_rooted_raw(&mut self, t: u8, n: usize) -> crate::RResult<Sexp> {
         self.assert_healthy();
         let r = {
@@ -391,12 +440,23 @@ impl Cx {
         r.map_err(|e| self.error_call(None, &e.message()))
     }
 
+    /// GNU R's shared logical scalars `R_FalseValue`, `R_TrueValue` and
+    /// `R_LogicalNAValue` (`ScalarLogical(x)` returns one, allocating
+    /// nothing): never mutable (their count is saturated, so every write
+    /// duplicates first).
     pub fn logical_value(&self, x: i32) -> crate::Ref<'_> {
         let i = if x == robigo_heap::NA_LOGICAL { 2 } else { (x != 0) as usize };
         // SAFETY: rooted by the C API's state, and never freed.
         unsafe { crate::Ref::from_sexp(self.iso().capi_logicals()[i], self) }
     }
 
+    /// The value-stack slots `from..to` (indices from the base) as they are
+    /// now, read in place: how robigo-rt's link walk finds the marks that
+    /// head its activations' registers ([`crate::Slot::mark`]) and the
+    /// objects in them, whose link counts it raises or drops (GNU R's
+    /// `INCLNK_stack_commit` and `DECLNK_stack`, eval.c:997-1056). Panics
+    /// unless `from <= to <=` [`Cx::stack_depth`].
+    ///
     /// # Safety
     /// No slot of the range is written while the slice lives (a link count
     /// is the object's header field, not a slot).
@@ -437,6 +497,9 @@ impl Cx {
         }
     }
 
+    /// `DISABLE_REFCNT(cell)` then `DECREMENT_REFCNT(CDR(cell))`: complex
+    /// assignment's `*tmp*` binding counts neither its value nor the cell
+    /// after it (eval.c:applydefine).
     pub fn disable_binding_refcnt(&mut self, cell: crate::Root<'_>) {
         let c = cell.bind(self);
         assert!(c.sexptype() == types::LISTSXP, "robigo: not a binding cell");

@@ -34,6 +34,8 @@ fn icmp(x: i32, y: i32, nalast: bool) -> i32 {
     (x > y) as i32 - (x < y) as i32
 }
 
+/// `rcmp`: every NaN (NA too) equal, after (`nalast`) or before the
+/// numbers.
 // R: sort.c:rcmp
 fn rcmp(x: f64, y: f64, nalast: bool) -> i32 {
     let (nax, nay) = (x.is_nan(), y.is_nan());
@@ -182,6 +184,9 @@ fn unimplemented_type(cx: &mut Cx, t: &str, func: &str) -> RError {
     cx.error(&format!("unimplemented type '{t}' in '{func}'\n"))
 }
 
+/// `isUnsorted(x, strictly)` of an atomic vector without NAs (the R code
+/// removes them): GNU R's loops over one region, its `INT_MIN` and `-Inf`
+/// barrier values included.
 // R: sort.c:isUnsorted
 fn is_unsorted(x: Ref<'_>, strictly: bool, na: Char<'_>, coll: &Scollator<'_>) -> Result<bool, CmpErr> {
     let n = crate::coerce::xlength(x);
@@ -287,6 +292,10 @@ fn isunsorted3(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: 
     cx.build_scalar(out, Lgl::NA)
 }
 
+/// `do_isunsorted` for a package ALTREP atomic vector: for `INTSXP` and
+/// `REALSXP`, consult `Is_sorted` (returning immediately on `KNOWN_UNSORTED`
+/// or `SORTED_INCR*`, and checking only endpoints for `SORTED_DECR*`, matching
+/// `sort.c:do_isunsorted`); otherwise materialize via `Elt` and check.
 // R: sort.c:do_isunsorted
 #[cold]
 #[inline(never)]
@@ -390,6 +399,11 @@ fn sort2<T: Copy, E>(x: &mut [T], mut gt: impl FnMut(&T, &T) -> Result<bool, E>)
     Ok(())
 }
 
+/// `sortVector`'s STRSXP arm for the C API's `Rf_sortVector`: nothing
+/// (`None`) for fewer than two strings or, increasing, when
+/// `isUnsorted(s, FALSE)` says it is sorted; otherwise `ssort2`'s
+/// arrangement as positions into `x`. Scollate's first error ends the
+/// sort, as GNU R's `error()` does.
 // R: sort.c:sortVector, ssort2
 pub fn ssort2_positions(
     x: &[Char<'_>],
@@ -421,6 +435,9 @@ pub fn ssort2_positions(
     Ok(Some(p))
 }
 
+/// The data `sortVector` sorts, out of the duplicate: values, or for
+/// strings the positions (the algorithm moves positions as it would move
+/// the CHARSXPs, so the arrangement is the same).
 enum Vals {
     Int(Vec<i32>),
     Real(Vec<f64>),
@@ -476,6 +493,9 @@ fn sort_vector(x: Ref<'_>, decreasing: bool, na: Char<'_>, coll: &Scollator<'_>)
     })
 }
 
+/// Fast exact sort of `i32` values (all equal values are bit-identical):
+/// O(n) sorted/reversed shortcut, counting sort for narrow ranges,
+/// `sort_unstable` for small inputs, 11-bit LSD radix sort otherwise.
 fn sort_i32_slice(v: &mut [i32], decreasing: bool) {
     let n = v.len();
     if n < 2 {
@@ -701,6 +721,8 @@ pub fn do_sort(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
     })
 }
 
+/// `psort_body`: quickselect, so that `x[k]` is in its place, the smaller
+/// to its left and the larger to its right (0-based, `lo <= k <= hi`).
 // R: sort.c:psort_body
 fn psort2<T: Copy>(
     x: &mut [T],
@@ -737,6 +759,8 @@ fn psort2<T: Copy>(
     Ok(())
 }
 
+/// `Psort0`: each of the 1-based positions `ind` (sorted) in its place,
+/// the one nearest the middle first.
 // R: sort.c:Psort0, Psort
 fn psort0(
     v: &mut Vals,
@@ -812,6 +836,9 @@ fn sort2_with_index<E>(
     Ok(())
 }
 
+/// Assign dense integer ranks (`0..`, `NA_INTEGER` for `NA_STRING`) to a
+/// character vector `x` according to `collate`, deduplicating identical
+/// `(bytes, enc)` strings first so ICU collation runs only on unique values.
 fn rank_strings(x: &[Char<'_>], na: Char<'_>, coll: &Scollator<'_>) -> Result<Vec<i32>, CollateError> {
     let mut map: std::collections::HashMap<(&[u8], u8), u32> = std::collections::HashMap::new();
     let mut unique: Vec<Char<'_>> = Vec::new();
@@ -880,6 +907,9 @@ fn order_vector(
         return Ok(());
     }
     let nl = nalast ^ decreasing;
+    // Fast path for n >= 32 when all keys are atomic: pre-rank string keys
+    // once (deduplicating unique strings before ICU collation) and sort with
+    // O(n log n) comparison sort instead of Shell sort.
     if n >= 32 && keys.iter().any(|k| matches!(k, Key::Str(_))) && keys.iter().all(|k| !matches!(k, Key::Other(_))) {
         let mut ranked: Vec<Key<'_>> = Vec::with_capacity(keys.len());
         let mut ok = true;
@@ -994,6 +1024,9 @@ pub(crate) fn order_vector1(
     order_values(indx, lo, hi, &k, decreasing, coll)
 }
 
+/// `orderVector1`'s sort of `indx[lo..=hi]` by the values of an atomic key
+/// (its typed `less` macros: plain `<`/`>` on numbers, `ccmp(, , 0)`,
+/// `Scollate` with no NA check: under `rank` NAs are not moved first).
 // R: sort.c:orderVector1
 #[allow(clippy::too_many_arguments)]
 fn order_values(
@@ -1073,6 +1106,8 @@ pub fn do_order(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     cx.build(out, |cx| Ok(cx.alloc_copy(&ans)?.finish().into()))
 }
 
+/// `.gt(x, i, j)` in `rho` (1-based `i`, `j`) as `asInteger` reads it: how
+/// `rank` compares the elements of an object.
 // R: sort.c:greater, equal (isObject(x) && !isNull(rho))
 fn gt_call(cx: &mut Cx, x: Root<'_>, i: usize, j: usize, rho: Root<'_>) -> RResult<i32> {
     cx.scope(|cx, s| {
@@ -1093,6 +1128,9 @@ fn gt_call(cx: &mut Cx, x: Root<'_>, i: usize, j: usize, rho: Root<'_>) -> RResu
     })
 }
 
+/// `.Internal(rank(x, length(x), ties.method))`: `orderVector1` with `rho`
+/// (no NAs moved first; an object compared by `.gt`), then each run of
+/// equal elements ranked.
 // R: sort.c:do_rank
 pub fn do_rank(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("rank", true).check_arity(cx, call, args)?;
@@ -1483,6 +1521,9 @@ pub fn do_qsort(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     })
 }
 
+/// `.Internal(sorted_fpass(x, decr, nalast))`: whether `x` is known to be
+/// sorted so (ALTREP metadata, which robigo's vectors do not carry), or is
+/// an increasing integer vector without NAs.
 // R: sort.c:do_sorted_fpass, fastpass_sortcheck, makeSortEnum
 pub fn do_sorted_fpass(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("sorted_fpass", true).check_arity(cx, call, args)?;
@@ -1491,6 +1532,8 @@ pub fn do_sorted_fpass(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
     if x.needs_rooted_altrep() {
         return Err(not_yet(cx, Some(call), "sorted_fpass() of a package ALTREP vector (its Is_sorted method)"));
     }
+    // makeSortEnum: NA `decr` is UNKNOWN_SORTEDNESS, which is never a
+    // wanted sort; otherwise increasing is positive
     let done = decr != NA_INTEGER
         && decr == 0
         && match x.view() {
@@ -1520,6 +1563,9 @@ pub fn do_xtfrm(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out:
     })
 }
 
+/// `.Internal(wrap_meta(x, srt, no_na))`: `x` itself (GNU R wraps it in an
+/// ALTREP wrapper that records its sortedness; robigo has no wrappers, and
+/// the values are the same), after GNU R's checks.
 // R: altclasses.c:do_wrap_meta, wrap_meta
 pub fn do_wrap_meta(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("wrap_meta", true).check_arity(cx, call, args)?;
@@ -1540,6 +1586,8 @@ pub fn do_wrap_meta(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     Ok(())
 }
 
+/// `CHAR(asChar(x))` as far as `rank` reads it: a string's first element,
+/// a symbol's name; anything else matches no ties method.
 // R: coerce.c:asChar
 fn as_char_bytes(x: Ref<'_>) -> Vec<u8> {
     match x.view() {

@@ -36,6 +36,8 @@ fn get_seeds_from_var<'s>(cx: &mut Cx, s: Scope<'s>) -> RResult<Root<'s>> {
     Ok(seeds)
 }
 
+/// `TimeToSeed()`: a seed from the clock and the process id, both read
+/// through robigo-inputs as volatile inputs of `why`.
 // R: times.c:TimeToSeed
 #[track_caller]
 pub(crate) fn time_to_seed(why: robigo_inputs::Why) -> u32 {
@@ -93,6 +95,10 @@ fn fixup_seeds(cx: &mut Cx, kind: RngKind, initial: bool) -> RResult<()> {
     Ok(())
 }
 
+/// `GetRNGkind(seeds)`: the kinds from `.Random.seed` (`seeds`, or the
+/// variable for `None`); true, after a warning, a fresh seed and
+/// `PutRNGstate`, when it is not valid; true without anything done when
+/// there is none.
 // R: RNG.c:GetRNGkind
 fn get_rng_kind(cx: &mut Cx, seeds: Option<Root<'_>>) -> RResult<bool> {
     let tmp = cx.scope(|cx, s| {
@@ -211,8 +217,13 @@ pub fn get_rng_state(cx: &mut Cx) -> RResult<()> {
     })
 }
 
+/// `PutRNGstate()`: `.Random.seed` in the global environment, the kinds'
+/// code then the seed; the existing vector rewritten when it is not shared,
+/// has no attributes and has the length, else a fresh one bound.
 // R: RNG.c:PutRNGstate
 pub fn put_rng_state(cx: &mut Cx) -> RResult<()> {
+    // (RNG_kind, N01_kind and Sample_kind are always valid here: the
+    // "Internal .Random.seed is corrupt" warning cannot happen)
     let (kinds, len_seed) =
         with_rng(cx, |r| (r.kind as i32 + 100 * r.n01_kind as i32 + 10000 * r.sample_kind as i32, r.kind.n_seed()));
     // copy_seeds_out: the seed words as they are after the lookup (an

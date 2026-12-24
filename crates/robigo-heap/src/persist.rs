@@ -1,3 +1,22 @@
+//! Persistence of non-heap isolate and runtime state for start images
+//! (G6 stage 2: `docs/namespace-snapshot.md`, "The design").
+//!
+//! Every persisted type implements [`Persist`], either via
+//! `#[derive(Persist)]` (which checks every field at compile time and
+//! supports `#[persist(rebuild = "...")]`, `#[persist(skip = "...")]`, and
+//! `#[persist(with = "...")]`) or via a manual implementation for primitive
+//! and container types below.
+//!
+//! `Sexp` handles are encoded as indices into the writer's root vector
+//! (`PersistEncoder::roots`), which is passed to `Core::write_image_with_rebuilt`
+//! so `robigo-heap` writes and relocates every handle cleanly. On decode,
+//! `PersistDecoder` reads back the relocated `Sexp` handles from
+//! `Loaded::roots`.
+//!
+//! [`Persist::persist_diff`] compares two values field by field for
+//! `ROBIGO_START_IMAGE=verify`, recording the first scalar mismatch path and
+//! collecting paired `(path, a_sexp, b_sexp)` roots for structural heap graph
+//! comparison (`crate::image::diff_graphs`).
 use crate::{Core, Sexp};
 use robigo_numerics::policy::NumericPolicy;
 use std::cell::{Cell, OnceCell, RefCell};

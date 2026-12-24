@@ -4,6 +4,10 @@ use crate::util::{is_vector_atomic, not_yet, str2type};
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Char, Cx, Lgl, Out, RResult, Rcomplex, Ref, Root, View};
 
+/// `asVecSize(args[i])`: a vector size from the first element of an
+/// integer, double or character vector; `Err` is GNU R's error message,
+/// `Ok(None)` its -999 (the caller's "invalid argument"). A string is read
+/// by `asReal`, which warns "NAs introduced by coercion" first.
 // R: builtin.c:asVecSize
 pub fn as_vec_size(cx: &mut Cx, args: Args<'_>, i: usize) -> RResult<Result<Option<usize>, &'static str>> {
     let (size, warn) = vec_size(cx, args.get(cx, i)).map_err(|m| cx.error_bytes(&m))?;
@@ -11,6 +15,9 @@ pub fn as_vec_size(cx: &mut Cx, args: Args<'_>, i: usize) -> RResult<Result<Opti
     Ok(size)
 }
 
+/// `asVecSize(args[i])` as GNU R returns it, an `R_xlen_t`: a negative
+/// size kept (`readLines`' `n = -1`), -999 for an argument that is no
+/// vector size (the caller's "invalid argument"); `Err` is GNU R's error.
 // R: builtin.c:asVecSize
 pub fn as_vec_size_signed(cx: &mut Cx, args: Args<'_>, i: usize) -> RResult<Result<i64, &'static str>> {
     let x = args.get(cx, i);
@@ -202,6 +209,8 @@ pub fn do_nargs(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out:
     cx.build_scalar(out, n)
 }
 
+/// `length(x)`: an internal generic; a method's double result that is a
+/// whole number in the integer range becomes an integer.
 // R: array.c:do_length
 pub fn do_length(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("length").check_arity(cx, call, args)?;
@@ -265,6 +274,11 @@ fn length_altrep(cx: &mut Cx, call: Root<'_>, x: Root<'_>, out: Out<'_>) -> RRes
     }
 }
 
+/// GNU R's `xlength(x)`: a vector's length, a pairlist's or call's cells,
+/// an environment's bindings (`Rf_envxlength`, all of them), 1 for any
+/// other object. None for an environment robigo cannot list, and for a
+/// package ALTREP object, whose length is its class's C method
+/// ([`length_mut`]).
 // R: Rinlinedfuns.h:xlength, envir.c:Rf_envxlength
 pub fn length(cx: &Cx, x: Ref<'_>) -> Option<usize> {
     Some(match x.view() {
@@ -274,6 +288,8 @@ pub fn length(cx: &Cx, x: Ref<'_>) -> Option<usize> {
     })
 }
 
+/// [`length`], with a package ALTREP object's Length method run
+/// (`ALTREP_LENGTH`: C that may allocate and re-enter R).
 // R: Rinlinedfuns.h:xlength, altrep.c:ALTREP_LENGTH
 pub fn length_mut(cx: &mut Cx, x: Root<'_>) -> RResult<Option<usize>> {
     if x.bind(cx).needs_rooted_altrep() {
@@ -282,6 +298,9 @@ pub fn length_mut(cx: &mut Cx, x: Root<'_>) -> RResult<Option<usize>> {
     Ok(length(cx, x.bind(cx)))
 }
 
+/// `.Internal(formals(fun))`: a closure's formals (the list itself, as
+/// GNU R returns it, shared); NULL for a builtin or special, with a
+/// warning for anything else.
 // R: builtin.c:do_formals
 pub fn do_formals(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("formals", true).check_arity(cx, call, args)?;

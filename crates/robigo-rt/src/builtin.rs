@@ -110,6 +110,10 @@ fn r_length(cx: &Cx, x: Ref<'_>) -> usize {
     }
 }
 
+/// `.Internal(dput(x, file, opts))`: `x` deparsed (a closure with the
+/// global environment as its own) and written to `file`, a line each; `x`
+/// returned. robigo-rt has the standard connections only: another is GNU
+/// R's error for a connection that does not exist.
 // R: deparse.c:do_dput
 pub fn do_dput(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     check_arity(cx, call, args, "dput", 3, true)?;

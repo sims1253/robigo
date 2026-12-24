@@ -45,12 +45,18 @@ fn boot_bin_reading(
     remove: &[&str],
     stdin: Option<&[u8]>,
 ) -> (String, String, Option<i32>) {
+    // one directory per run (the tests run in parallel), no other process's
+    // (db_tree::unique_dir)
     let home = db_tree::unique_dir(&std::env::temp_dir(), "robigo-boot-db-home");
+    // (cargo's binary from its test tree; another, an install layout's copy,
+    // from the tree beside it, which a start finds first)
     let mut cmd = if bin == std::path::Path::new(env!("CARGO_BIN_EXE_robigo-rt")) {
         db_tree::rt_command()
     } else {
         Command::new(bin)
     };
+    // rt-ci runs the tests under its observation modes (scripts/rt-ci.py
+    // inherits the environment): the boot under them is not this test's
     db_tree::without_modes(&mut cmd);
     cmd.args(args)
         .current_dir(&home)
@@ -68,6 +74,8 @@ fn boot_bin_reading(
         .env_remove("R_PROFILE")
         .env_remove("R_ENVIRON_USER")
         .env_remove("R_PROFILE_USER")
+        // what the system Renviron and the tests' files read: the system
+        // Renviron's own values, not the caller's
         .env_remove("R_BROWSER")
         .env_remove("R_PAPERSIZE")
         .env_remove("ROBIGO_T_UNSET")
@@ -163,6 +171,10 @@ fn the_start_up_files_are_read_as_gnu_r_reads_them() {
     assert_eq!((out2.as_str(), err2.as_str(), status2), ("", halted.as_str(), Some(1)));
 }
 
+/// A user profile with CR LF line ends: R_Parse1File reads it with
+/// R_fgetc, which drops the CR before a LF; a lone CR stays, and the lexer
+/// rejects it as bison's undefined token, the CR shown in the context
+/// (recorded with GNU R 4.6.2 on the oracle). #1062.
 #[test]
 fn a_crlf_user_profile_reads_as_r_fgetc_gives_it() {
     let dir = std::env::temp_dir().join(format!("robigo-boot-db-crlf-{}", std::process::id()));
@@ -192,6 +204,12 @@ fn a_crlf_user_profile_reads_as_r_fgetc_gives_it() {
     assert_eq!(nul, ("a\n".to_string(), "Error: 2:8: unexpected end of file\nExecution halted\n".to_string(), Some(1)));
 }
 
+/// A user profile's errors as GNU R 4.6.2 handles them (recorded on the
+/// oracle): `R_LoadProfile`'s SETJMP, not R_ReplFile's, takes them, so the
+/// statements before a syntax error run, the error (with the failing
+/// statement's context alone) halts the script, and with
+/// `options(catch.script.errors = TRUE)` the rest of the profile is not
+/// read and the script runs.
 #[test]
 fn a_user_profile_s_errors_end_it_as_in_gnu_r() {
     let dir = std::env::temp_dir().join(format!("robigo-boot-db-profile-{}", std::process::id()));
@@ -207,13 +225,23 @@ fn a_user_profile_s_errors_end_it_as_in_gnu_r() {
     let error = run("error", "cat(\"one\\n\")\nstop(\"boom\")\ncat(\"continued\\n\")\n");
     let caught =
         run("caught", "options(catch.script.errors = TRUE)\ncat(\"one\\n\")\nstop(\"boom\")\ncat(\"continued\\n\")\n");
+    // a lexical error is raiseLexError's condition; the lexer's warnings go
+    // with their statement (an error under warn = 2, else printed after it)
     let lex = run("lex", "cat(\"a\\n\")\nx <- \"\\q\"\ncat(\"b\\n\")\n");
     let warn2 = run("warn2", "options(warn = 2)\nx <- 1.1L\ncat(\"continued\\n\")\n");
     let warn = run("warn", "x <- 1.1L\ncat(\"continued\\n\")\n");
+    // a code-generation error after the lookahead was lexed: its warning
+    // fired first (an error under warn = 2, else "In addition")
     let formal2 = run("formal2", "options(warn = 2)\nf <- function(x, x = 1.1L) {}\n");
     let formal = run("formal", "f <- function(x, x = 1.1L) {}\n");
+    // a grammar error's frontier is the token it rejects: the literal after
+    // it is not lexed, so its warning does not fire
     let reject = run("reject", "options(warn = 2)\n) 1.1L\n");
+    // an R error raised with no lookahead read (a zero-length name): the
+    // literal after it is not lexed either
     let zero = run("zero", "options(warn = 2)\n\"\"() 1.1L\n");
+    // an empty tag's error comes after the lookahead was read: the
+    // literal's warning first
     let tag = run("tag", "options(warn = 2)\nf(\"\" = 1 1.1L)\n");
     let _ = std::fs::remove_dir_all(&dir);
     let lex_err = format!(
@@ -306,6 +334,16 @@ fn an_unknown_boot_is_an_error() {
 
 #[test]
 fn the_jit_starts_as_setup_rmainloop_ends() {
+    // GNU R 4.6.2's (R_DEFAULT_PACKAGES=NULL R --vanilla --no-echo -e ...):
+    // the compiler loaded at the end of the start when the JIT is on, its
+    // closures byte code from compiler.rdb; the JIT's level, then
+    // _R_COMPILE_PKGS_ and R_DISABLE_BYTECODE read there
+    // (a closure the JIT compiled is not yet byte code to bodyCode: C1's
+    // V4 step 3, #931; then add GNU R's `f <- function(x) x + 1; for (i in
+    // 1:3) f(i)` giving "bytecode", "language" with R_ENABLE_JIT=0 or
+    // R_DISABLE_BYTECODE=1, and R_JIT_STRATEGY's default read at base's
+    // first closure call, the JIT still off: with R_ENABLE_JIT=1 `g <-
+    // function() 1` is byte code after its second call, TOP_SMALL_MAYBE)
     let state = "cat(loadedNamespaces(), typeof(.Internal(bodyCode(compiler::cmpfun))), \
                  compiler::enableJIT(-1), compiler::compilePKGS(FALSE), '\\n')";
     let cases: &[(&[(&str, &str)], &str)] = &[
@@ -352,6 +390,10 @@ fn a_named_profile_that_does_not_open_is_no_profile() {
     assert_eq!((out.as_str(), err.as_str(), status), ("ran\n", PROFILE_STOPS, Some(0)));
 }
 
+/// A copy of the tree in a scratch checkout named for `what`, with this
+/// binary's translation cache for it, as scripts/rt-home-db.sh writes one
+/// (the binary under test need not be the one that built the tree, whose
+/// cache would be another build's).
 fn cached_tree(what: &str) -> Scratch {
     let tmp = std::env::temp_dir().join(format!("robigo-{what}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
@@ -396,6 +438,10 @@ fn write_cache(tmp: &std::path::Path) {
     assert!(mine.join("base.rtc").is_file() && mine.join("compiler.rtc").is_file(), "the writer wrote no files: {err}");
 }
 
+/// The writer replaces a cache file by rename, never writing an existing
+/// one in place: a process that maps the old file (the reader does) keeps
+/// its bytes, which a write or truncation in place would change under it
+/// (or end it with SIGBUS).
 #[test]
 fn the_writer_replaces_a_cache_file_by_rename() {
     use std::io::Read;
@@ -419,6 +465,9 @@ fn the_writer_replaces_a_cache_file_by_rename() {
     assert!(leftovers.is_empty(), "the writer left {leftovers:?}");
 }
 
+/// The writer and the verify pass in one run would verify nothing (the
+/// write pass translates every body first): the combination is refused,
+/// with a message, not passed.
 #[test]
 fn writing_and_verifying_the_cache_in_one_run_is_refused() {
     let tmp = cached_tree("tcache-write-verify");
@@ -434,12 +483,24 @@ fn writing_and_verifying_the_cache_in_one_run_is_refused() {
     assert!(err.contains("together verify nothing"), "{err}");
 }
 
+/// A verification whose fresh translation stops with a retryable `Need`
+/// compares nothing and leaves nothing for the next one: the attempt runs
+/// again and verifies then. Under ROBIGO_RETRY_TORTURE (the retry-torture
+/// build: rt-ci's feature-builds shard runs this test there) every
+/// attempt's first allocation is refused, so every fresh translation of a
+/// verification stops once inside the verification: none may count as
+/// differing. In a build without the feature the binary refuses the knob,
+/// and the test has nothing to run.
 #[test]
 fn a_verification_stopped_for_a_retry_compares_nothing() {
     let (_, err, st) = boot(
         &[std::ffi::OsStr::new("--vanilla"), std::ffi::OsStr::new("-e"), std::ffi::OsStr::new("1")],
         &[("ROBIGO_RETRY_TORTURE", std::ffi::OsStr::new("1"))],
     );
+    // the knob's refusal (a build without the feature) is the only skip;
+    // any other failure of the probe is loud, and rt-ci's step, which runs
+    // the feature build, sets ROBIGO_REQUIRE_RETRY_TORTURE so that a
+    // refusal fails there too
     let refused = st != Some(0) && err.contains("needs robigo-rtcore built with its retry-torture feature");
     assert!(refused || st == Some(0), "the probe failed: {st:?} {err}");
     if refused {
@@ -554,6 +615,14 @@ fn a_start_falls_back_silently_without_a_valid_translation_cache() {
     assert_eq!((out.as_str(), st, hits(&err)), ("55 \n", Some(0), 0), "absent: {err}");
 }
 
+/// An installed package's database gets its translation cache where it is
+/// written (`lazyLoadDBinsertValue`, which `tools:::makeLazyLoading` calls at
+/// R CMD INSTALL's lazy-load step), at the end of that session, beside it as
+/// `R/.<pkg>.rtc` (a dot file: `list.files()` shows what GNU R's would). A
+/// load from the database then uses it: closure bodies, their function
+/// literals and the promise codes their frames force. Verified, every hit
+/// is the same as a fresh translation; with the file gone, a load gives the
+/// same output with fewer hits.
 #[test]
 fn an_installed_package_s_database_gets_its_translation_cache() {
     test_tree();
@@ -608,6 +677,14 @@ fn an_installed_package_s_database_gets_its_translation_cache() {
     assert!(with >= without + 4, "the package's cache gave {with} hits against {without} without it");
 }
 
+/// R_Interactive, set before base and the profiles (Rf_initialize_R), makes
+/// every start-up step's error go on, as GNU R 4.6.2 does (recorded on the
+/// oracle, `R --no-readline --interactive --no-save --quiet < input`):
+/// setup_Rmainloop runs each step under its own `SETJMP(R_Toplevel.cjmpbuf)`
+/// whose `check_session_exit` halts only `if (! R_Interactive)` (main.c:331).
+/// The site profile's and the user profile's rest is not read, `.First`'s
+/// error is reported, and the console reads its input. The same files halt
+/// a script at the site profile's error.
 #[test]
 fn start_up_errors_go_on_to_the_interactive_prompt() {
     let dir = std::env::temp_dir().join(format!("robigo-boot-db-interactive-{}", std::process::id()));
@@ -639,6 +716,12 @@ fn start_up_errors_go_on_to_the_interactive_prompt() {
     assert_eq!((script.0.as_str(), script.1.as_str(), script.2), ("site one\n", halted.as_str(), Some(1)));
 }
 
+/// An interactive console keeps source references: Common.R's
+/// `options(keep.source = interactive())` is TRUE there, and the console's
+/// parse (R_Parse1Buffer) gives a typed function its srcref and a
+/// "srcfilecopy" of the statement, so it prints as typed. GNU R 4.6.2's
+/// transcript (`R --no-readline --interactive --vanilla --quiet --no-save`,
+/// R_DEFAULT_PACKAGES=NULL, C.UTF-8).
 #[test]
 fn an_interactive_console_keeps_source_references() {
     let input = b"f <- function(x)  x # c\nf\ng <- function(y) {\n  y  # two\n}\ng\nattr(attr(g, \"srcref\"), \"srcfile\")$lines\n";
@@ -665,7 +748,16 @@ fn an_interactive_console_keeps_source_references() {
 
 #[test]
 fn a_broken_compiler_database_ends_the_start_as_in_gnu_r() {
+    // R_init_jit_enabled's loadCompilerNamespace fails: check_session_exit
+    // halts R, or with options(error) lets it go on to R_Suicide("unable to
+    // initialize the JIT") (main.c:1205-1214, eval.c:1415); GNU R 4.6.2's
+    // output with its compiler's .rdb and .rdx removed (an emptied .rdb is
+    // not a case: GNU R's readRawFromFile then copies the record from past
+    // its zero-length cache, serialize.c:3146, and inflates what it read)
     let tree = test_tree().join(".robigo/rt-home-db");
+    // (the install layout robigo-rt finds its R_HOME by: DIR/bin/robigo-rt,
+    // DIR/lib/robigo, a copy of the tree; an R_HOME in the environment is
+    // ignored, as GNU R's is)
     let copy = |what: &str| {
         let dir = db_tree::unique_dir(&std::env::temp_dir(), &format!("robigo-boot-db-{what}"));
         std::fs::create_dir_all(dir.join("bin")).unwrap();
@@ -716,6 +808,14 @@ fn a_broken_compiler_database_ends_the_start_as_in_gnu_r() {
     assert_eq!((out.as_str(), err.as_str(), status), ("ran\n", PROFILE_STOPS, Some(0)));
 }
 
+/// Stage 0 (`library/base/R/base` and `library/base/R/Rprofile`), as GNU R
+/// 4.6.2 runs it (recorded on the oracle against its `R_HOME` copy): each
+/// file runs under its own top-level `SETJMP` (`setup_Rmainloop` and
+/// `R_LoadProfile`), so a runtime or parse error skips the rest of that
+/// file and is `check_session_exit`'s — halting a script (status 1,
+/// "Execution halted"), and continuing to the next step interactively or
+/// with `options(catch.script.errors = TRUE)`. A missing system profile is
+/// no profile; an unopenable base file is `R_Suicide` (status 2).
 #[test]
 fn stage0_errors_end_the_start_as_in_gnu_r() {
     use std::os::unix::fs::PermissionsExt;
@@ -806,9 +906,16 @@ fn stage0_errors_end_the_start_as_in_gnu_r() {
     let r = boot_bin(&bin, script_args, &[]);
     assert_eq!((r.0.as_str(), r.1.as_str(), r.2), ("sys before\n", pmsg.as_str(), Some(1)));
 
+    // 4. Missing system profile: skipped without error; with JIT off the
+    //    script runs cleanly, with JIT on compiler fails to load as in GNU R
+    //    (whose message has ASCII quotes: no Rprofile.unix, so no
+    //    options(useFancyQuotes = TRUE)).
     std::fs::remove_file(&prof_path).unwrap();
     let r = boot_bin(&bin, script_args, &[("R_ENABLE_JIT", "0".as_ref())]);
     assert_eq!((r.0.as_str(), r.1.as_str(), r.2), ("script\n", "", Some(0)));
+    //    `.Options` is then InitOptions' alone, as GNU R 4.6.2 lists it
+    //    (recorded on the oracle with its Rprofile removed): the three
+    //    variables it reads off, then on; echo and quiet from the mode.
     let opts = "cat(sprintf(\"%s=%s\", names(.Options), vapply(.Options, \
                 function(v) paste(deparse(v), collapse = \"\"), \"\")), sep = \"\\n\")";
     let init_options = |keep: &str, bounds: &str| {
@@ -880,8 +987,25 @@ fn stage0_errors_end_the_start_as_in_gnu_r() {
     }
 }
 
+/// The boot heap's freeze in steady state (step 2, the foreman's clause):
+/// once a workload has run once, running it again collects without a
+/// frozen-reachability pass. Each shape runs a warm-up and then 0 or
+/// `ROUNDS` more rounds, a collection after each; the passes
+/// (`ROBIGO_GC_STATS`) must be the same, so a write that notes in a loop
+/// fails here and names its shape. Dispatch cycles 400 generics through
+/// S3's method memo (256 entries), which replaced its entries' globals at
+/// every call: before globals stopped being freeze roots, a pass at every
+/// collection. Run with the freeze's check at every collection, so that a
+/// missed note (frozen garbage no pass removes) fails here too.
 #[test]
 fn no_frozen_reachability_pass_in_steady_state() {
+    // (name, setup, body, iterations per round, gctorture: a collection at
+    // every allocation, as rt-ci's E3 steps run: deep frames there were the
+    // case the foreman named, tests/r/lang/tailcall-frames.R. Turned on by
+    // the script after its setup, `gctorture(TRUE)`, so the shape's own
+    // work runs under it and the boot does not: the boot under gctorture
+    // is E3's and the crates' gctorture step's, and it was most of this
+    // test's time with debug assertions on)
     const SHAPES: &[(&str, &str, &str, u32, bool)] = &[
         (
             "dispatch",
@@ -938,6 +1062,9 @@ fn no_frozen_reachability_pass_in_steady_state() {
                 std::ffi::OsStr::new("-f"),
                 file.as_os_str(),
             ],
+            // the freeze's check at every collection too: with no pass in
+            // steady state, a missed note would leave frozen garbage for the
+            // session, which I2 reports (Opus step 2 r7 R3)
             &[
                 ("ROBIGO_GC_FREEZE", "1".as_ref()),
                 ("ROBIGO_GC_FREEZE_CHECK", "1".as_ref()),

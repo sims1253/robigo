@@ -59,6 +59,8 @@ fn days_in_month(mon: i32, yr: i32) -> i32 {
     if mon == 1 && isleap(1900i32.wrapping_add(yr)) { 29 } else { MONTH_DAYS[mon as usize] }
 }
 
+/// `validate_tm(tm)`: `tm` adjusted to a valid date-time; 0 if it was one,
+/// -1 if it cannot be, else about the number of corrections.
 // R: datetime.c:validate_tm
 fn validate_tm(tm: &mut Tm) -> i32 {
     let mut res = 0;
@@ -219,6 +221,10 @@ fn timegm00(tm: &mut Tm) -> f64 {
     tm.sec as f64 + (tm.min as f64 * 60.0) + (tm.hour as f64 * 3600.0) + day * 86400.0
 }
 
+/// `mktime0(tm, local)` (`PATH 1`, every `HAVE_WORKING_MKTIME_*` and
+/// `HAVE_POSIX_LEAPSECONDS`): `-1` and `errno` set when `tm` cannot be
+/// validated; else `timegm00` (UTC, `local` None) or the C library's
+/// `mktime` in the session's zone, with whether it set `errno`.
 // R: datetime.c:mktime0
 fn mktime0(tm: &mut Tm, local: Option<&mut clib::TzSession>) -> (f64, bool) {
     if validate_tm(tm) < 0 {
@@ -382,6 +388,10 @@ struct Strptime<'a> {
 struct StrptimeError(String);
 
 impl Strptime<'_> {
+    /// `w_strptime_internal(rp, fmt, ...)` / `strptime_internal`: the position
+    /// after what `fmt` matched in `s`, or `None` (C's NULL). `s` and `fmt`
+    /// are code points (bytes outside a multibyte locale); past their end is
+    /// C's NUL.
     // R: Rstrptime.h:w_strptime_internal, strptime_internal
     fn internal(&mut self, s: &[u32], mut rp: usize, fmt: &[u32]) -> Result<Option<usize>, StrptimeError> {
         let at = |i: usize| s.get(i).copied().unwrap_or(0);
@@ -852,6 +862,9 @@ fn strptime_format(wide: bool, format: &[u8]) -> Result<Vec<u32>, StrptimeError>
     Ok(f)
 }
 
+/// `x`'s characters into `out` (its bytes, or in a multibyte locale its
+/// wide characters, at most 1000, else `long`; `invalid` for bytes that
+/// are not UTF-8), ending at the first NUL as a C string does.
 // R: Rstrptime.h:R_strptime (mbstowcs)
 fn to_chars(wide: bool, x: &[u8], out: &mut Vec<u32>, invalid: &str, long: &str) -> Result<(), StrptimeError> {
     out.clear();
@@ -932,6 +945,10 @@ fn year_of<'s>(cx: &mut Cx, s: robigo_rtcore::Scope<'s>, ans: Root<'_>) -> Root<
     s.root(cx, y)
 }
 
+/// `GET_tz_n_CHECK`'s `set_tz(tz, &tzsi)`, `f`, then `reset_tz`: `f` runs
+/// in the zone (with the session; None for UTC, which needs none), after
+/// `set_tz`'s warning. R code may run in `f` (a handler of its warnings and
+/// errors) and sees `TZ` set, as in GNU R.
 // R: datetime.c:GET_tz_n_CHECK, set_tz, reset_tz
 fn in_tz<R>(
     cx: &mut Cx,
@@ -983,6 +1000,9 @@ fn tz_error(cx: &mut Cx, msg: &str) -> robigo_rtcore::RError {
     cx.error_in_ccode_context(msg)
 }
 
+/// `set_tz`'s one error, where `GET_tz_n_CHECK` calls it: a previous `TZ`
+/// longer than 1000 bytes, when the zone is not UTC (before anything
+/// later in the builtin is checked).
 // R: datetime.c:set_tz
 fn set_tz_check(cx: &mut Cx, is_utc: bool) -> RResult<()> {
     if !is_utc && robigo_inputs::var_os("TZ").is_some_and(|p| robigo_rtcore::clib::os_bytes(p.as_os_str()).len() > 1000)
@@ -992,6 +1012,8 @@ fn set_tz_check(cx: &mut Cx, is_utc: bool) -> RResult<()> {
     Ok(())
 }
 
+/// `set_tz`'s warning ("problem with setting timezone"), given in the zone
+/// before the conversions run, as `set_tz` gives it.
 fn tz_warn(cx: &mut Cx, set_failed: bool) -> RResult<()> {
     if set_failed {
         cx.warning("problem with setting timezone")?;
@@ -1149,6 +1171,8 @@ pub fn do_strptime(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
                         }
                     }
                 } else {
+                    // wday, yday, isdst set, without adjusting the
+                    // structure at DST boundaries
                     let mut tm2 = tm.clone();
                     if is_utc {
                         tm.isdst = 0;
@@ -1170,6 +1194,8 @@ pub fn do_strptime(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
             let (zone, gmtoff) = if is_utc {
                 (zones.id(&tz), 0)
             } else {
+                // tm.tm_zone (none: strptime sets none), else
+                // R_tzname[tm.tm_isdst] as the conversions left it
                 let zone = match sess.as_deref() {
                     Some(s) if !invalid && tm.isdst >= 0 => {
                         let [a, b] = s.tzname();
@@ -1221,6 +1247,10 @@ struct LtRow {
     gmtoff: i32,
 }
 
+/// The zone names of a "POSIXlt" result's rows, each kept once (the rows
+/// name a few: the zone and its two `tzname`s), so a row stores its place
+/// and [`make_lt`] makes each name's CHARSXP once (GNU R's `mkChar` per
+/// row finds the same CHARSXP in its cache each time).
 #[derive(Default)]
 struct Zones(Vec<Vec<u8>>);
 
@@ -1236,9 +1266,15 @@ impl Zones {
     }
 }
 
+/// The "POSIXlt" list of `rows` (`makelt` for each, the zone and gmtoff
+/// components), then `END_MAKElt`: its names, class `c("POSIXlt",
+/// "POSIXt")`, the `tzone` attribute and `balanced = TRUE`. (The year's
+/// names, which `END_MAKElt` sets through `setAttrib`, are the caller's.)
 // R: datetime.c:makelt, END_MAKElt
 fn make_lt<'g>(cx: &'g Cx, rows: &[LtRow], zones: &Zones, tzone: &[Vec<u8>]) -> Result<Ref<'g>, robigo_rtcore::NeedGc> {
     let nn = rows.len();
+    // each zone's CHARSXP, made at its first row (no collection runs
+    // within this `&Cx`: an allocation that needs one fails instead)
     let mut made: Vec<Option<Char<'g>>> = vec![None; zones.0.len()];
     let mut sec = cx.alloc_vector::<f64>(nn)?;
     let mut ints: Vec<_> = (0..8).map(|_| cx.alloc_vector::<i32>(nn)).collect::<Result<Vec<_>, _>>()?;
@@ -1300,6 +1336,10 @@ fn make_lt<'g>(cx: &'g Cx, rows: &[LtRow], zones: &Zones, tzone: &[Vec<u8>]) -> 
     Ok(ans.finish().into())
 }
 
+/// `valid_POSIXlt(x, nm)`'s checks, and the components coerced as it
+/// coerces them (`sec` to double, the next ones to integer). When `mutate`
+/// is true (for `balancePOSIXlt`/`unCfillPOSIXlt`), writes the coerced
+/// components back into `x` via `SET_VECTOR_ELT` as GNU R does.
 // R: datetime.c:valid_POSIXlt
 fn valid_posixlt<'s>(
     cx: &mut Cx,
@@ -1429,6 +1469,10 @@ pub fn do_as_posixct(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
         let ans = in_tz(cx, &tz, is_utc, "as.POSIXct()", |cx, mut sess| {
             let cx: &Cx = cx;
             let mut ans = Vec::with_capacity(n);
+            // the components' data, read once (valid_posixlt coerced them;
+            // nothing in the loop allocates or runs R code). Use Vector::get
+            // so unexpanded ALTREP components (e.g. CompactIntseq) work without
+            // materializing.
             let secs_of = match comps[0].bind(cx).view() {
                 View::Real(v) => v,
                 _ => unreachable!("coerced"),
@@ -1523,6 +1567,9 @@ pub fn do_as_posixlt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
                     let (zone, gmtoff) = if is_utc {
                         (zones.id(&tz), 0)
                     } else {
+                        // R_tzname[tm_isdst] as this conversion left it (glibc's
+                        // localtime_r sets tzname for the time converted); or
+                        // ptm->tm_zone, which POSIX does not specify
                         let zone = match sess.as_deref() {
                             Some(s) if valid && tm.isdst >= 0 => {
                                 let [a, b] = s.tzname();
@@ -1707,6 +1754,9 @@ fn c_fixed(s: f64, w: usize, p: usize) -> Vec<u8> {
     format!("{s:0w$.p$}").into_bytes()
 }
 
+/// The format of element `i` with datetime.c's `%OS` handling: the first
+/// `%OS<d>` (or `%OS`, `digits` decimals) as the seconds with that many
+/// decimals, truncated (at most 6); none is `%S`.
 // R: datetime.c:do_formatPOSIXlt
 fn os_format(q: &[u8], tm: &Tm, secs: f64, fsecs: f64, digits: i32, ns0: &mut i32) -> Vec<u8> {
     let Some(at) = q.windows(3).position(|w| w == b"%OS") else {
@@ -1768,6 +1818,8 @@ pub fn do_format_posixlt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root
             let f = sformat.bind(cx).as_vector::<Char<'_>>().unwrap().get(i);
             crate::text::to_native(crate::coerce::text(f), loc).map(|b| b.into_owned()).map_err(|e| e.to_string())
         };
+        // prepare_reset_tz: errors from here on have no call. If the format
+        // includes %Z or %z we need to try to set TZ
         let mut need_tz = false;
         if tz.as_ref().is_some_and(|t| t.first().is_some_and(|t1| !t1.is_empty())) {
             for i in 0..m {

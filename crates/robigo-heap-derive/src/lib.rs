@@ -1,3 +1,27 @@
+//! `#[derive(Trace)]` for `robigo_heap::Trace` (docs/g3.md §3, "What a
+//! collection marks", item 1): the derived `trace` shows the visitor every
+//! field through the field's own `Trace`, so a field that holds an object
+//! and has no `Trace` (a raw pointer, a foreign type) does not compile.
+//! A field the collector must not see takes `#[trace(skip = "reason")]`;
+//! the reason is required, so every exception is written down where it is
+//! made.
+//!
+//! Each type parameter gets a `Trace` bound, also one that only a skipped
+//! field uses: implement `Trace` by hand for such a type. Unions are
+//! rejected: the derive cannot know which field is live. `#[trace(...)]`
+//! belongs on fields, but for two keys on a struct:
+//! `#[trace(freeze = "method")]` makes the derived `trace_freeze` call
+//! `self.method(visitor)` (the embedder's freeze roots, a part of its
+//! roots: robigo-heap's `gc/freeze.rs`), and `search_path = "method"` the
+//! derived `trace_search_path` (the search path's environments, a part of
+//! the freeze roots). It is rejected on an enum variant, in any other form
+//! on the type, and when empty: an annotation that does nothing is a
+//! compile error.
+//!
+//! The generated names cannot collide with the input's: the visitor and the
+//! tuple-field bindings are local variables with `Span::mixed_site()`
+//! hygiene, and the visitor's type parameter is renamed until no type
+//! parameter of the input has its name.
 #![forbid(unsafe_code)]
 
 // The checkout this crate is built from (.cargo/config.toml): cargo then

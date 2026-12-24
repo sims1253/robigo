@@ -19,6 +19,10 @@ pub const NA: i32 = i32::MIN;
 
 static LOG: Mutex<Vec<(std::thread::ThreadId, String)>> = Mutex::new(Vec::new());
 
+/// Whether `ROBIGO_GC_MOVE` turns the moving collector on, by
+/// robigo-heap's rule (`mover::policy_from_env`: off when unset, empty or
+/// `0`): under it an address does not identify an object, so the tests that
+/// read addresses skip.
 pub fn gc_move_on() -> bool {
     std::env::var("ROBIGO_GC_MOVE").is_ok_and(|v| !v.is_empty() && v != "0")
 }
@@ -96,6 +100,8 @@ impl Session {
                 let e = s.root(cx, exr.bind(cx).as_vector::<Ref<'_>>().unwrap().get(i));
                 let o = s.out(cx);
                 let or = o.root();
+                // as GNU R's REPL: an error lands at the top level, which
+                // restores the globals an exit's stop restores
                 let mut msg = None;
                 let done = cx
                     .toplevel(g, base, |cx| match robigo_rt::eval(cx, e, g, o) {

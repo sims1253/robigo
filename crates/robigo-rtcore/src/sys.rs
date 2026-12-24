@@ -2,9 +2,16 @@
 
 use std::ptr::NonNull;
 
+/// Memory for the life of its owner, at an address that never changes:
+/// at least the bytes asked for, zeroed and writable ([`Reservation::usable`]
+/// of them), and, where the system maps memory, a guard page (no access)
+/// after them. Aborts if the system refuses: an isolate cannot run without
+/// its stack.
 pub(crate) struct Reservation {
     base: NonNull<u8>,
     usable: usize,
+    /// the mapping's length (the guard included), or the allocation's
+    /// alignment
     #[cfg(not(any(miri, target_family = "wasm")))]
     map_bytes: usize,
     #[cfg(any(miri, target_family = "wasm"))]
@@ -12,6 +19,9 @@ pub(crate) struct Reservation {
 }
 
 impl Reservation {
+    /// `n` (not 0) elements of `size` bytes, aligned to `align` (at most a
+    /// page). Aborts as a refusal does when the bytes do not fit the
+    /// address space (a count a caller chose: `Options::value_stack_slots`).
     pub(crate) fn new(n: usize, size: usize, align: usize) -> Reservation {
         debug_assert!(n > 0 && size > 0);
         Reservation::of_bytes(n, size, align)
@@ -25,6 +35,9 @@ impl Reservation {
         Reservation { base: reserve(map_bytes, usable), usable, map_bytes }
     }
 
+    /// Miri and WebAssembly cannot map memory: the allocator's zeroed
+    /// memory, no guard page (the value stack checks its limit on every
+    /// push; the guard only stops a write past it that a bug let through).
     #[cfg(any(miri, target_family = "wasm"))]
     fn of_bytes(n: usize, size: usize, align: usize) -> Reservation {
         // (more than isize::MAX bytes is no layout)

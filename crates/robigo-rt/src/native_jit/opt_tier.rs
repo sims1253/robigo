@@ -50,6 +50,8 @@ pub(crate) struct OptClosureKey {
 
 #[repr(C)]
 pub(crate) struct OptCtx {
+    /// Thin pointer to an exclusive `&mut Cx` on the caller's stack for
+    /// non-collecting effect helpers (`<<-`, free reads).
     pub cx: *mut (),
     /// Live `CLOENV` addresses indexed by `frame_depth` (`0..=MAX_INLINE_DEPTH`),
     /// populated fresh on every entry so moving GC never invalidates compiled code.
@@ -104,6 +106,8 @@ struct LowerFrame {
     /// Current SSA values in VM registers (`None` = dead/empty).
     regs: Vec<Option<(OptSlotValue, OptType)>>,
     slots: Vec<Option<(OptSlotValue, OptType)>>,
+    /// Order in which local slots (`>= nargs`) were first assigned, for GNU R
+    /// `ls(sorted = FALSE)` fidelity.
     local_def_order: Vec<u16>,
     fun_regs: Vec<Option<(Sexp, Sexp, Sexp, u64)>>,
 }
@@ -207,6 +211,14 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Lower a straight-line/branching `Profile::Bc` closure body starting at
+    /// `start_pc = 0`, returning `(ret_val, ret_ty, ret_vis, exit_blk)` when
+    /// inlining a callee, or terminating blocks directly for the root closure.
+    ///
+    /// To keep SSA dominance airtight without phi-node insertion complexity in
+    /// the vertical slice, any control-flow join that falls back or exceeds
+    /// simple if/else lowers cleanly to a verified mid-closure `OptTerm::Deopt`
+    /// at the exact target `vm_pc`!
     #[allow(clippy::too_many_arguments)]
     unsafe fn lower_region(
         &mut self,
@@ -327,6 +339,8 @@ impl<'a> Lowerer<'a> {
                                 pc += 1;
                             }
                             _ => {
+                                // Unforced delayed formal, missing, or unbound local:
+                                // deopt cleanly at `vm_pc` so VM forces/errors verbatim!
                                 let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
                                 self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
                                 return Ok(());
@@ -628,6 +642,9 @@ impl<'a> Lowerer<'a> {
                     self.opt_fn.blocks[cur_blk.0 as usize].term =
                         OptTerm::Branch { cond, then_blk, else_blk, deopt_na };
 
+                    // If we are inside an inlined callee, deopt cleanly on the
+                    // taken/fallthrough branch if complex; for root closures,
+                    // lower BOTH arms recursively (tree-shaped SSA, 100% dominating!).
                     if inlining_into.is_some() {
                         let then_deopt = self.capture_deopt(outer_frames, cur, (pc + 1) as u32, visible);
                         let else_deopt = self.capture_deopt(outer_frames, cur, false_tgt as u32, visible);
@@ -1063,6 +1080,9 @@ impl<'a> Lowerer<'a> {
         }
 
         let callee_depth = caller.depth + 1;
+        // Record inlined callee metadata (immortal symbol + stable stamp only,
+        // zero movable heap pointers!) so runtime deopt validates & materializes
+        // its `RCNTXT` safely across moving GC.
         self.opt_fn.inlined_callees.push(InlinedCalleeMeta {
             frame_depth: callee_depth,
             parent_depth: caller.depth,
@@ -2277,6 +2297,13 @@ fn op_is_opt_supported(op: Op) -> bool {
     )
 }
 
+/// Fast static eligibility pre-check for G8 whole-closure optimizing tier
+/// (`#1299`). Returns `false` for closures that can never produce a native
+/// fast path (base-namespace closures, `...` formals, `> MAX_ARGS` formals,
+/// huge bodies, or bodies whose entry basic block unconditionally hits an
+/// unsupported op like `Internal`/`Dollar`/`Sub2`/`ForPrep`), so those closures
+/// get stamped `NO_NATIVE` on first cold hit with zero steady-state overhead.
+///
 /// # Safety
 /// `fun` and `code` must be live objects of `cx`'s isolate.
 pub(crate) unsafe fn code_can_ever_be_opt(cx: &Cx, fun: Sexp, code: Sexp) -> bool {
@@ -2317,6 +2344,12 @@ pub(crate) unsafe fn code_can_ever_be_opt(cx: &Cx, fun: Sexp, code: Sexp) -> boo
     if nslots < nargs {
         return false;
     }
+    // Scan `0..v.nins`: track which registers (`< 32`) can hold a supported
+    // value, require at least one `Ret`/`Return` of such a register, AND
+    // require every op in the entry basic block (up to the first branch
+    // `BrFalse`/`Jmp`) to be supported by `lower_region` (immediately rejecting
+    // `make`, `check`, `unlist`, `area.sq`, etc. on call #64 with zero
+    // steady-state overhead).
     let mut has_ret = false;
     let mut in_entry_bb = true;
     let mut supported_defs = 0u32;
@@ -2605,6 +2638,8 @@ unsafe fn compile_opt_closure_contextual(
     let guard_syms = lowerer.guard_syms;
     let mut opt_fn = lowerer.opt_fn;
 
+    // Require at least one genuine native return path so we never compile a
+    // closure that always deoptimizes on every invocation!
     if !opt_fn.has_native_return() {
         return Err(RejectReason::UnsupportedOp);
     }
@@ -2675,6 +2710,9 @@ fn build_arg_inputs(resolved: &[ResolvedArg], nil: Sexp) -> [OptArgInput; MAX_AR
     out
 }
 
+/// True iff any resolved non-default argument is a non-literal expression
+/// (`SYMSXP`/`LANGSXP`/`BCODESXP`/`PROMSXP`) whose forcing order could observe
+/// a `<<-` super-assignment inside the callee.
 #[inline]
 unsafe fn resolved_has_non_literal(resolved: &[ResolvedArg]) -> bool {
     resolved.iter().any(|a| match *a {

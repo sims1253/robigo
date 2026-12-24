@@ -1,3 +1,9 @@
+//! Pure-Rust port of GNU R 4.6.2 `src/main/sort.c` and `src/main/qsort.c`:
+//! `R_isort`, `R_rsort`, `R_csort`, `rsort_with_index`, `revsort`, `Rf_revsort`,
+//! `iPsort`, `Rf_iPsort`, `rPsort`, `Rf_rPsort`, `cPsort`, `Rf_cPsort`,
+//! `R_qsort`, `R_qsort_int`, `R_qsort_I`, `R_qsort_int_I`.
+//!
+//! All of these are pure in-place array operations (no R heap allocation, no exit).
 use robigo_heap::Rcomplex;
 use std::ffi::c_int;
 

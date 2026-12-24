@@ -32,6 +32,17 @@ use robigo_rtcore::{Cx, RResult, RawBinding, Ref, Root, Slot};
 /// registers are a local array: nothing allocates while it runs).
 pub(crate) const MAX_REGS: usize = 12;
 
+/// The value of the argument expression `expr` (an actual of compiled
+/// code, so its promise would hold byte code) in `rho`, if computing it runs
+/// no code and has no effect: a symbol bound to a value, or a call whose
+/// byte code, compiled by an earlier force ([`crate::eval::expr_code`]'s
+/// cache; this compiles nothing), only loads constants, reads such
+/// variables and does arithmetic on its fast path; or a translated call's
+/// promise code (a BCODESXP, `Op::CallCodes`'s arguments) whose translation
+/// an earlier force made ([`crate::compile::bytecode_code`]'s cache; this
+/// translates nothing, and a translation cache's stub is no translation)
+/// and passes the same check. `Ok(None)` when it is not such an expression.
+/// Allocates the boxed result.
 pub(crate) fn value<'s>(
     cx: &mut Cx,
     s: robigo_rtcore::Scope<'s>,
@@ -91,6 +102,13 @@ fn bytecode_value(cx: &Cx, expr: Root<'_>, rho: Root<'_>) -> Option<Slot> {
     bytecode_runs(cx, expr).then_some(x)
 }
 
+/// Whether the byte code `expr`'s early value, just declined
+/// ([`bytecode_value`]), is declined for good at its call site: its
+/// translation exists and either is not early-pure, or its run declined (a
+/// read of a variable not plainly bound: translated base code passes its
+/// formals on, unforced, on every call). Not when there is no translation
+/// yet (an earlier force makes it: the next call may take the value) or
+/// the arm's own conditions refused (they change with the session).
 #[cold]
 #[inline(never)]
 pub(crate) fn declined_for_good(cx: &Cx, expr: Root<'_>) -> bool {
@@ -158,6 +176,15 @@ pub(crate) unsafe fn read(cx: &Cx, b: RawBinding) -> Option<Slot> {
     }
 }
 
+/// D9's deaths of instruction `i` (at `at`) in an evaluator's own
+/// registers `regs`, as `vm::run` makes them in an activation's, under
+/// `ROBIGO_POISON_DEAD` only (C1-PZ): its operands read for the last time
+/// (`F_CLR_B`, `F_CLR_C`, not its destination), a builtin call's or a
+/// default subset's register window, and `Clear`'s and `ClearRange`'s
+/// registers. The evaluators that run compiled code outside
+/// the VM ([`run`], `inline::pure`, `inline::body_loop`) apply it to the
+/// instruction they ran, before the next one reads, so a register read
+/// after its last use panics there too.
 #[inline(always)]
 pub fn poison_deaths(regs: &mut [Slot], i: &Ins, at: usize) {
     if !robigo_rtcore::poison_dead() {
@@ -168,6 +195,9 @@ pub fn poison_deaths(regs: &mut [Slot], i: &Ins, at: usize) {
             *s = Slot::dead(r, at as u32);
         }
     };
+    // a register-window operation's window, `n` arguments from `b` (and
+    // their names after them), dead after the call (`call_builtin_regs`,
+    // `dflt_subset` and its fast path's `clear_subset_operands`)
     let window = |i: &Ins| i.b..i.b + if i.fl & F_NAMES != 0 { 2 * i.c } else { i.c };
     match i.op {
         Op::Clear => kill(i.a),
@@ -275,6 +305,18 @@ pub(crate) unsafe fn run(cx: &Cx, code: Sexp, rho: Sexp) -> Option<Slot> {
     None
 }
 
+/// [`robigo_rtcore::hooks::EarlyForceFn`]: the counts the evaluation of a
+/// delayed argument's expression (of SEXPTYPE `kind`) makes in
+/// `eval::eval_in` (the path a force without an early value takes), made in
+/// place, with `R_Visible` and the depth check:
+/// - a symbol: `eval`'s evaluation count;
+/// - a call: its code's `vm::exec` entry, `bcEval`'s entry poll count;
+/// - byte code (a translated call's promise code): both, `eval`'s count
+///   (eval.rs's `tick` before the BCODESXP arm) and then `bcEval`'s entry
+///   poll (`vm::exec`, or `run_single_read`'s).
+///
+/// False, with nothing counted, when any count would poll or the depth
+/// would pass `R_Expressions`.
 // R: eval.c:eval, eval.c:bcEval (the entry's BC_CHECK_SIGINT)
 pub fn early_force(cx: &mut Cx, bytecode: bool, kind: u8) -> bool {
     // a call's argument takes one type test, as before byte-code objects
@@ -296,6 +338,8 @@ pub fn early_force(cx: &mut Cx, bytecode: bool, kind: u8) -> bool {
 /// (No inline attribute, as the one function before it had none: forcing
 /// it inline shifted the inliner's own inlining, +0.1% on binarytrees.)
 pub(crate) fn early_force_ast(cx: &mut Cx, bytecode: bool, call: bool) -> bool {
+    // (only compiled code's arguments are computed early: their promises
+    // hold byte code, evaluated under the `Bc` profile)
     if !bytecode {
         return false;
     }

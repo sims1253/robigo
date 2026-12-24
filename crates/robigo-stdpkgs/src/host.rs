@@ -46,6 +46,7 @@ pub trait StdPkgsHost: Sync {
 
     fn conn_info(&self, cx: &Cx, con: ConnHandle) -> ConnInfo;
 
+    /// Set the connection's mode string (e.g. `b"r"` or `b"w"`) before opening.
     fn conn_set_mode(&self, cx: &mut Cx, con: ConnHandle, mode: &[u8]);
 
     fn conn_open(&self, cx: &mut Cx, con: ConnHandle) -> RResult<bool>;

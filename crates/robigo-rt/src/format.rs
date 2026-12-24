@@ -449,6 +449,11 @@ pub fn do_formatinfo(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
     cx.build(out, |cx| Ok(cx.alloc_copy(&vals)?.finish().into()))
 }
 
+/// `.Internal(formatC(x, mode, width, digits, format, flag, i.strlen))`:
+/// each number through C's `printf` as `str_signif` builds the format
+/// (`%<flag>*d`, `%<flag>*.*<format>`, and "fg"'s significant digits), each
+/// result cut to `i.strlen + 2` bytes as `snprintf` into its buffer cuts it.
+/// (formatC's R code replaces non-finite numbers before this.)
 // R: util.c:do_formatC, str_signif
 pub fn do_formatc(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "formatC", 7, true)?;
@@ -558,6 +563,8 @@ pub fn do_formatc(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
                             iex = -5;
                         }
                         if iex < -4 {
+                            // "g" would result in 'e-' representation: f0 is
+                            // "%<flag>.*f" (no width)
                             let mut ff = b"%".to_vec();
                             ff.extend_from_slice(&flag);
                             ff.extend_from_slice(format!(".{}f", dig - 1 - iex).as_bytes());

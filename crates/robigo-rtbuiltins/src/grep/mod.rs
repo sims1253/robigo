@@ -128,6 +128,7 @@ pub(crate) fn have(x: &[Char<'_>], enc: Encoding) -> bool {
 
 // ---- the marks of the results -------------------------------------------
 
+/// `StringTrue(getenv(name))`, read once as GNU R does.
 fn env_true(name: &str) -> bool {
     robigo_inputs::var(name).is_ok_and(|v| matches!(v.as_str(), "T" | "True" | "TRUE" | "true"))
 }
@@ -167,6 +168,11 @@ pub(crate) fn mark_known(r: Char<'_>, loc: Locale) -> Encoding {
     if matches!(r.enc(), Encoding::Utf8 | Encoding::Latin1) && loc.utf8 { Encoding::Utf8 } else { Encoding::Native }
 }
 
+/// `mkCharWLenASCII(wc, nc, maybe_ascii)` with `wc` NUL-terminated after
+/// its last element: UTF-8. As in the C, only `wc[..nc]` is read when it
+/// is all ASCII and `maybe_ascii`; otherwise `wcstoutf8` converts what of
+/// `wc` fits in `(nc + 1) * 4` bytes with the terminator (all of it beyond
+/// 8192).
 // R: grep.c:mkCharWLenASCII, util.c:wcstoutf8, util.c:Rwcrtomb32
 pub(crate) fn wide_utf8(wc: &[i32], nc: usize, maybe_ascii: bool) -> Vec<u8> {
     if maybe_ascii && wc[..nc].iter().all(|&u| (u as u32) <= 127) {
@@ -698,6 +704,8 @@ impl FixedLenAlt {
         None
     }
 
+    /// Find all non-overlapping left-to-right matches (1-based byte starts),
+    /// merging one pending hit per branch and advancing past each emitted match.
     pub(crate) fn find_all(&self, s: &[u8]) -> Vec<i32> {
         if s.len() < self.len {
             return Vec::new();
@@ -734,6 +742,7 @@ impl FixedLenAlt {
         out
     }
 
+    /// Find the leftmost match start (0-based byte offset).
     pub(crate) fn find_first(&self, s: &[u8]) -> Option<usize> {
         if s.len() < self.len {
             return None;
@@ -823,9 +832,14 @@ fn notbol_matters(p: &[u8]) -> bool {
 
 pub(crate) struct Pcre {
     re: pcre2::bytes::Regex,
+    /// Whether `PCRE2_NOTBOL` could change a match from an offset past 0:
+    /// only a lookbehind reaches back to a `^` at the subject's start.
     notbol_matters: bool,
 }
 
+/// The PCRE2 JIT stack's maximum (`jit_stack_size`), and whether
+/// `R_PCRE_JIT_STACK_MAXSIZE` was invalid. GNU R reads it when it first
+/// allocates the stack, once.
 // R: grep.c:jit_stack_size
 fn jit_stack_size() -> (usize, bool) {
     static S: OnceLock<(usize, bool)> = OnceLock::new();
@@ -975,6 +989,8 @@ fn encode_pcre_byte_pattern(pattern: &[u8]) -> (String, Vec<usize>) {
             continue;
         }
         if in_class {
+            // POSIX bracket class `[:name:]`: consume verbatim so its closing
+            // `]` is not mistaken for the end of the outer class.
             if b == b'[' && pattern.get(i + 1) == Some(&b':') {
                 let mut j = i + 2;
                 while j + 1 < pattern.len() && !(pattern[j] == b':' && pattern[j + 1] == b']') {
@@ -1106,6 +1122,9 @@ impl Pcre {
         }
     }
 
+    /// Emit GNU R's `R_PCRE_JIT_STACK_MAXSIZE` warning once per isolate if the
+    /// env var is invalid, shared by [`Pcre::prepare_cached`] and `perl = TRUE`
+    /// shortcuts that bypass [`Pcre::prepare`].
     #[inline]
     pub(crate) fn check_jit_stack_warning(cx: &Cx, rep: &mut Report) {
         if jit_stack_size().1 {
@@ -1204,6 +1223,10 @@ impl Pcre {
         self.re.capture_locations()
     }
 
+    /// `pcre2_match(re, subject, len, start, notbol ? PCRE2_NOTBOL : 0,
+    /// ...)`: whether it matched (the offsets in `locs`), `Err` a matching
+    /// error's message. The `pcre2` crate passes no options, so a pattern
+    /// that `PCRE2_NOTBOL` could change is not matched with it.
     pub(crate) fn match_at(
         &self,
         locs: &mut pcre2::bytes::CaptureLocations,
@@ -1295,6 +1318,8 @@ mod tests {
         assert!(re.is_match(b"\xff").unwrap());
         assert!(!re.is_match(b"a").unwrap());
 
+        // \c[ consumes `[` as operand instead of opening a character class,
+        // so `(?x)` after it is still recognized outside a class.
         let (out, _) = encode_pcre_byte_pattern(b"\\c[\xff");
         assert_eq!(out, "\\c[\\xff");
         let re = pcre2::bytes::RegexBuilder::new().utf(false).build(&out).unwrap();
@@ -1332,6 +1357,8 @@ mod tests {
         let alt = FixedLenAlt::try_compile(b"[^a]bbb|ccc[^d]").unwrap();
         assert_eq!(alt.find_all(b"abbbxbbbcccdccce"), vec![5, 13]);
 
+        // Huge literal pattern stays off the fixed-literal shortcut so PCRE2
+        // compile limits still apply.
         let huge = vec![b'a'; 5000];
         assert!(!is_posix_ere_literal(&huge));
     }

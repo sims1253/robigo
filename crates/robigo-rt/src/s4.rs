@@ -1,3 +1,11 @@
+//! S4 runtime support and `objects.c` / `attrib.c` slot & class helpers
+//! (`.cache_class`, `.class2`, `setS4Object`, `standardGeneric`,
+//! `.isMethodsDispatchOn`, `R_do_slot`, `R_do_slot_assign`, `R_has_slot`,
+//! `R_extends`, `R_getClassDef`, `R_set_standardGeneric_ptr`, etc.).
+//!
+//! All mutable S4 state lives strictly inside [`S4State`], which is a field
+//! of `prims::RtState` (an extension of the isolate): no statics or
+//! thread-locals.
 #![allow(unsafe_code)]
 
 use crate::prims;
@@ -8,6 +16,9 @@ use std::ffi::c_void;
 
 pub type StdGenRustFn = fn(&mut Cx, Root<'_>, Root<'_>, Root<'_>, Out<'_>) -> RResult<()>;
 
+/// Rust callback signature for `R_quick_dispatch` / `R_quick_method_check`.
+/// Writes the matched method (or `R_NilValue`) to `out` and returns `Ok(true)`
+/// if a non-null method was returned, `Ok(false)` otherwise.
 pub type QuickMethodRustFn = fn(&mut Cx, Root<'_>, Root<'_>, Root<'_>, Out<'_>) -> RResult<bool>;
 
 #[derive(Clone, Copy, Debug)]
@@ -18,6 +29,8 @@ pub enum StdGenPtr {
     Rust(StdGenRustFn),
 }
 
+/// Persisted logical identity of `S4State::std_gen_ptr` (ASLR-safe, no raw
+/// function pointers in start images).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, robigo_rtcore::Persist)]
 pub enum BuiltinStdGen {
     #[default]
@@ -124,6 +137,8 @@ impl S4Syms {
     }
 }
 
+/// Per-isolate S4 dispatch and class-cache state (`objects.c`, `attrib.c`).
+/// Initialized lazily so non-S4 startup pays zero symbol-interning cost.
 #[derive(robigo_rtcore::Persist)]
 pub struct S4State {
     #[persist(rebuild = "OnceCell::new()")]
@@ -1069,6 +1084,10 @@ pub fn exec_method(cx: &mut Cx, op: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RR
     })
 }
 
+/// `do_set_prim_method(op, code_string, fundef, mlist)` (`objects.c:do_set_prim_method`).
+/// Writes the previous generic (`prim_generics[offset]`) into `out` and returns `true`
+/// if one was present (or `false` when GNU R returns C `NULL`), without allocating on
+/// the R heap.
 // R: objects.c:do_set_prim_method
 pub fn do_set_prim_method(
     cx: &mut Cx,

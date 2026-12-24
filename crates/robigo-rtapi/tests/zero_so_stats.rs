@@ -23,6 +23,8 @@ fn rt_home_has_zero_base_so_files_and_stats_works_end_to_end() {
     let bin = PathBuf::from(env!("CARGO_BIN_EXE_robigo-rt"));
     let checkout = db_tree::ensure_db_tree(&bin);
 
+    // 1. Assert ZERO base-package `.so` files exist under `library/` in BOTH `rt-home` and `rt-home-db`
+    //    (only the optional external `grDevices/libs/cairo.so` module may exist when Cairo is installed).
     for tree in [".robigo/rt-home", ".robigo/rt-home-db"] {
         let lib_dir = checkout.join(tree).join("library");
         assert!(lib_dir.is_dir(), "missing {tree}/library at {}", lib_dir.display());
@@ -32,7 +34,7 @@ fn rt_home_has_zero_base_so_files_and_stats_works_end_to_end() {
         assert!(found.is_empty(), "expected ZERO base-package .so files under {tree}/library, found: {found:?}");
     }
 
-    // Run end-to-end `library(stats)` + path-interception checks in a clean subprocess.
+    // 2. Run end-to-end `library(stats)` + path-interception checks in a clean subprocess.
     let script = r#"
         h <- normalizePath(R.home(), "/", TRUE)
 

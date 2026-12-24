@@ -18,6 +18,8 @@ fn boot_vanilla(default_packages: Option<&str>) -> (OwnedIsolate, SharedBuf, Sha
             Some(v) => std::env::set_var("R_DEFAULT_PACKAGES", v),
             None => std::env::remove_var("R_DEFAULT_PACKAGES"),
         }
+        // `--vanilla` implies `--no-environ` (`environ = false`): only system
+        // `etc/Renviron` runs, not site/user Renviron.
         robigo_rtapi::boot::prepare_env(&home, false);
     }
     let (console, out, err) = Console::capture();
@@ -56,6 +58,8 @@ fn boot_vanilla(default_packages: Option<&str>) -> (OwnedIsolate, SharedBuf, Sha
         String::from_utf8_lossy(&o),
         String::from_utf8_lossy(&e)
     );
+    // Complete the boot-boundary freeze so frozen and ordinary segments are
+    // both populated exactly as a start image captures them.
     iso.cx().collect();
     iso.cx().flush_console();
     let (o, e) = (out.take(), err.take());

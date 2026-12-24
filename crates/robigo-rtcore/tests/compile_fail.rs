@@ -1,3 +1,9 @@
+//! What the borrow checker proves about the API (docs/g3.md §2.2): each
+//! case under `tests/ui` must fail to compile, with the error recorded next
+//! to it. A missing or different record fails the test (trybuild writes the
+//! actual output under the target directory's `wip/`, never into
+//! `tests/ui`); regenerate the records with `TRYBUILD=overwrite` after a
+//! compiler update, and read the diff.
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #[cfg(not(miri))]
 #[test]

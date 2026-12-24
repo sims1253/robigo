@@ -74,6 +74,12 @@ fn main() {
         }
         barrier.compile("robigo_rtapi_barrier");
     }
+    // The API's symbols in the executables' dynamic symbol table, which a
+    // package dlopen'ed later resolves them against. On Linux, pair `-rdynamic`
+    // with the exact generated allowlist (`rtapi-exports.ver`, `local: *;`) so
+    // only GNU R's C API, C data/TLS, and weak stubs are exported (zero Rust
+    // internals or un-allowlisted `robigo_*` leaks), and order non-startup
+    // subsystems into `.text.cold` (`rtapi-cold-text.ld`).
     let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("robigo-rtapi: cargo sets CARGO_MANIFEST_DIR");
     let ver = std::path::Path::new(&manifest).join("rtapi-exports.ver");
     let exp = std::path::Path::new(&manifest).join("rtapi-exports.exp");
@@ -143,6 +149,10 @@ fn main() {
     }
 }
 
+/// Probe whether the Linux linker `rustc` will invoke accepts
+/// `--undefined-version` / `--no-undefined-version` (binutils >= 2.39 or
+/// lld >= 17). Older GNU ld (e.g. Ubuntu 22.04's 2.38, RHEL 9's 2.35) is
+/// permissive by default and rejects `--undefined-version` outright.
 fn linux_linker_supports_undefined_version() -> bool {
     let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("robigo-rtapi: cargo sets OUT_DIR"));
     let src = out_dir.join("probe_undef_ver.c");

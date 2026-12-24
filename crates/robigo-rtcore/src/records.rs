@@ -38,6 +38,8 @@ use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ptr::{NonNull, addr_of, addr_of_mut, null_mut};
 
+/// The bytes beside each record for its owner (robigo-rt's `FillData`, 392
+/// bytes on x86-64, asserts it fits).
 pub const FILL_SIZE: usize = 400;
 pub const FILL_ALIGN: usize = 8;
 
@@ -68,6 +70,8 @@ type Chunk = [Slot; CHUNK_SLOTS];
 
 pub(crate) struct Records {
     next: Cell<NonNull<Slot>>,
+    /// Every chunk made, in order: owned (from `Box::into_raw`), freed
+    /// when the arena is dropped.
     chunks: UnsafeCell<Vec<NonNull<Chunk>>>,
 }
 
@@ -77,6 +81,8 @@ impl Records {
         Records { next: Cell::new(first.cast()), chunks: UnsafeCell::new(vec![first]) }
     }
 
+    /// Take the next slot (uninitialized memory for a record and its fill
+    /// area, at a stable address until it is released).
     #[inline(always)]
     pub(crate) fn take(&self) -> NonNull<Slot> {
         let p = self.next.get();

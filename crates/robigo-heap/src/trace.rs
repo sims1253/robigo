@@ -190,6 +190,11 @@ pub trait Visitor {
 /// root set cannot allocate or collect while it is traced.
 pub trait Trace {
     fn trace<V: Visitor + ?Sized>(&mut self, v: &mut V);
+    /// The embedder's freeze roots, a part of [`Trace::trace`]'s (the boot
+    /// heap's lazy freeze, `gc/freeze.rs`, walks from them inside the first
+    /// collection after the boot boundary). Whether there are any: a root
+    /// set without them (every one but the embedder's, by default) shows
+    /// nothing, and the freeze then freezes nothing.
     fn trace_freeze<V: Visitor + ?Sized>(&mut self, _v: &mut V) -> bool {
         false
     }
@@ -341,6 +346,11 @@ tuple_trace!(0 A, 1 B, 2 C, 3 D, 4 E);
 tuple_trace!(0 A, 1 B, 2 C, 3 D, 4 E, 5 F);
 
 impl Sexp {
+    /// The edges of a slot frame or overflow block ([`crate::slots`]):
+    /// overflow, ENCLOS, shape, version and caller, then for each slot its
+    /// `val` and `aux` when its kind holds an object there. Keys are never
+    /// edges (a symbol, immortal, with kind bits).
+    ///
     /// # Safety
     /// As for [`Sexp::trace_fields`]; `self` is an ENVSXP with
     /// `flags::SLOTS`, its capacity and every slot's kind written.

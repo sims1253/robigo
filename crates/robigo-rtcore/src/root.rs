@@ -1,3 +1,22 @@
+//! The rooted layer (docs/g3.md §2.3): `Scope<'s>`, `Root<'s>`, `Out<'s>`,
+//! `Args<'a>` and `Global`, all of them value-stack slots except `Global`.
+//!
+//! - A scope is generative: [`Cx::scope`] runs a closure that is generic
+//!   over the scope's lifetime, so no `Root<'s>` can leave it, and the
+//!   value-stack top is restored when the closure returns, errs or panics.
+//!   Roots are pushed only into the innermost open scope (checked in every
+//!   build), so restoring a scope's top never removes a root of a scope
+//!   that is still open.
+//! - Root storage does not borrow the capability: a `Root` survives every
+//!   `&mut Cx` call made inside its scope, and [`Root::bind`] mints a fresh
+//!   `Ref` after it.
+//! - Owner checks, in every build: binding or resetting a root, reading
+//!   `Args`, writing an `Out` and binding a `Global` check that the handle
+//!   is this isolate's; rooting, writing an `Out` and adding a global check
+//!   that the object is this isolate's heap's. A failed check panics.
+//! - Replacing a root's value takes `&mut Cx` ([`Root::reset`],
+//!   [`Root::replace_from`], [`Root::replace_with`]), which ends every `Ref`
+//!   and slice read from it.
 #![allow(unsafe_code)]
 
 use crate::exit::RResult;
@@ -9,6 +28,8 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 
+/// An open root scope of one isolate. `Copy`; usable only inside the
+/// closure [`Cx::scope`] runs, and only while no inner scope is open.
 #[derive(Clone, Copy)]
 pub struct Scope<'s> {
     id: u64,
@@ -65,6 +86,9 @@ impl Drop for EndScope {
 }
 
 impl<'s> Scope<'s> {
+    /// The isolate, checked: `cx` is this scope's, and the scope is the
+    /// innermost open one (so a push is above every slot of an open scope
+    /// and below every slot of a closed one).
     #[inline(always)]
     fn open<'c>(&self, cx: &'c Cx) -> &'c Isolate {
         if cx.iso_ptr() != self.iso {
@@ -86,6 +110,11 @@ impl<'s> Scope<'s> {
         Root { slot: iso.stack().push(unsafe { Slot::object(x) }), _s: PhantomData }
     }
 
+    /// `n` empty slots in this scope, the first returned: the registers of a
+    /// VM activation (the raw layer's frame, docs/g3.md §9.2). They live
+    /// until the scope ends, like its roots; the VM reads and writes them
+    /// through raw pointers, under the value stack's rules (an object slot
+    /// holds a live object of this isolate).
     #[inline]
     pub fn frame(&self, cx: &Cx, n: usize) -> NonNull<Slot> {
         let iso = self.open(cx);
@@ -98,6 +127,22 @@ impl<'s> Scope<'s> {
         Out { slot: iso.stack().push(Slot::EMPTY), _s: PhantomData }
     }
 
+    /// GNU R's `PROTECT(x = f(...))` for a callee that writes an `Out`: an
+    /// empty slot in this scope, `f` called with it, and the slot as a root
+    /// once `f` has written it. Panics if `f` returned `Ok` without writing
+    /// the slot (the callee's bug: an unwritten result is not a NULL one).
+    ///
+    /// ```
+    /// # use robigo_rtcore::OwnedIsolate;
+    /// # let mut iso = OwnedIsolate::new();
+    /// # let cx = iso.cx();
+    /// cx.scope(|cx, s| {
+    ///     let v = s.capture(cx, |cx, out| cx.build(out, |cx| Ok(cx.alloc_copy(&[1.5])?.finish().into())))?;
+    ///     assert_eq!(v.bind(cx).as_vector::<f64>().unwrap().get(0), 1.5);
+    ///     Ok::<_, robigo_rtcore::RError>(())
+    /// })
+    /// .unwrap();
+    /// ```
     pub fn capture(&self, cx: &mut Cx, f: impl FnOnce(&mut Cx, Out<'s>) -> RResult<()>) -> RResult<Root<'s>> {
         let out = self.out(cx);
         let r = out.root();
@@ -157,6 +202,9 @@ impl fmt::Debug for Root<'_> {
 }
 
 impl<'s> Root<'s> {
+    /// Read the rooted `Sexp` directly from the value-stack slot without a `&Cx`
+    /// borrow (for unwind-safe `Drop` guards running while the scope is still open).
+    ///
     /// # Safety
     /// The scope that created this `Root` is still open and the slot holds an object.
     #[inline]
@@ -208,6 +256,34 @@ impl<'s> Root<'s> {
         unsafe { iso.stack().write(self.slot, Slot::object(x)) };
     }
 
+    /// Replace this root's object with the one `f` reads or builds under
+    /// `&Cx` (`current = f(current)`), in place: the slot holds its old
+    /// object until `f` succeeds, so `f` may read it, and a loop that walks
+    /// or rebuilds a value through one root pushes no slot per iteration.
+    /// `f` is retried after a collection as [`Cx::build`] retries (the same
+    /// request refused twice is GNU R's "cannot allocate"). Panics if the
+    /// root or the object is of another isolate.
+    ///
+    /// ```
+    /// # use robigo_rtcore::{OwnedIsolate, View};
+    /// # let mut iso = OwnedIsolate::new();
+    /// # let cx = iso.cx();
+    /// // walk an environment's enclosures with one root
+    /// cx.scope(|cx, s| {
+    ///     let e = s.root(cx, cx.global_env());
+    ///     let mut depth = 0;
+    ///     while e.bind(cx) != cx.empty_env() {
+    ///         e.replace_with(cx, |cx| match e.bind(cx).view() {
+    ///             View::Env(r) => Ok(r.enclos()),
+    ///             _ => unreachable!(),
+    ///         })?;
+    ///         depth += 1;
+    ///     }
+    ///     assert!(depth >= 1);
+    ///     Ok::<_, robigo_rtcore::RError>(())
+    /// })
+    /// .unwrap();
+    /// ```
     pub fn replace_with(
         self,
         cx: &mut Cx,
@@ -228,6 +304,9 @@ impl<'s> Root<'s> {
         Ok(())
     }
 
+    /// Whether this slot has been written: false for an [`Out`] slot no one
+    /// has set yet (which [`Root::bind`] reads as R_NilValue), true once it
+    /// holds anything, R_NilValue included.
     #[inline]
     pub fn is_written(self, cx: &Cx) -> bool {
         let iso = cx.iso();
@@ -270,6 +349,9 @@ fn unboxed() -> ! {
     panic!("robigo: a root that holds an unboxed value (box it before binding)")
 }
 
+/// A slot to write one result into: the caller's VM register or a slot of
+/// the caller's scope. Written before the callee's roots are released (the
+/// callee writes it, then returns). Not `Copy`: writing consumes it.
 #[must_use = "an Out is where a result goes: write it, or pass it to the callee that does"]
 pub struct Out<'s> {
     slot: NonNull<Slot>,
@@ -283,6 +365,11 @@ impl fmt::Debug for Out<'_> {
 }
 
 impl<'s> Out<'s> {
+    /// Write the result. Panics if the slot or the object is of another
+    /// isolate, or if the slot is no longer empty: an `Out` fills an empty
+    /// slot once, so it never replaces a value (that takes [`Root::reset`],
+    /// under `&mut Cx`), even when [`Root::reset`] made a second `Out` for
+    /// the same slot.
     #[inline]
     pub fn set<'g>(self, cx: &'g Cx, v: impl Into<Ref<'g>>) {
         let iso = cx.iso();
@@ -398,6 +485,9 @@ impl<'a> Args<'a> {
     }
 }
 
+/// A root in the isolate's global table, until [`Cx::release_global`]. Not
+/// `Copy`: releasing consumes it. Dropping it without releasing keeps the
+/// object rooted (GNU R's `R_PreserveObject` without a release).
 #[must_use = "a Global roots its object until released"]
 #[derive(Debug)]
 pub struct Global {

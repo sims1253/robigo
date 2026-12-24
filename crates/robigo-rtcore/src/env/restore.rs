@@ -87,6 +87,12 @@ impl Cx {
         matches!(unsafe { kind(self.iso(), env.sexp()) }, Kind::Hashed(_))
     }
 
+    /// `R_Unserialize`'s `SET_FRAME(s, frame); SET_HASHTAB(s, table);
+    /// R_RestoreHashCount(s)` on the environment shell `env`, which the
+    /// reader made with [`Cx::new_env`] (hashed if the stream's table is
+    /// not R_NilValue, else unhashed) and nothing has bound into yet. The
+    /// caller sets ENCLOS, the attributes and the lock afterwards, as GNU R
+    /// does.
     // R: serialize.c:ReadItem_Recursive (ENVSXP), envir.c:R_RestoreHashCount
     pub fn restore_env(&mut self, env: Root<'_>, frame: Root<'_>, table: Root<'_>) -> RResult<()> {
         let iso = self.iso();

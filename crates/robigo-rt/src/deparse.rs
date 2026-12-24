@@ -1,3 +1,30 @@
+//! Deparsing: an object back to R source text, ported from GNU R 4.6.2's
+//! `deparse.c` (`deparse1WithCutoff`, `deparse2buff`, `args2buff`,
+//! `vec2buff`, `vector2buff`, `attr1`/`attr2`, `needsparens`,
+//! `parenthesizeCaller`, `linebreak`, `writeline`).
+//!
+//! Deparsing reads objects and writes text: it runs under `&Cx`, allocates
+//! nothing on the heap and returns the lines, which the caller makes a
+//! character vector of (`do_deparse`), prints (`PrintLanguage`) or puts in
+//! a message (`deparse1s`, the calls of errors and warnings). The few
+//! places where GNU R's deparse runs code are handled without it:
+//!
+//! - a promise (`case PROMSXP`, `eval(s, R_EmptyEnv)`): its value when it
+//!   is forced. An unforced one stops the deparse; the `*_forcing` entries
+//!   (deparse(), dput(), printing a language object, matchArgs' message)
+//!   force it and start again, so promises are forced in GNU R's order. A
+//!   caller under `&Cx` (an error's call, the deparse hook) says "not
+//!   implemented" instead;
+//! - `SYMVALUE(op)` of a call's function is read from base without
+//!   forcing; GNU R forces a lazy base binding only to see whether it is
+//!   the closure of `::` or `:::`, which are primitives in R 4.6.2, so the
+//!   forced value never changes the text;
+//! - S4 objects (`new("cls", ...)` through methods), srcrefs
+//!   (`as.character(srcref)`) and the `hexNumeric`, `digits17` and `S_compatible`
+//!   encodings of numbers say "not implemented".
+//!
+//! `R_BrowseLines` is 0 and `getOption("deparse.max.lines")` unset (no
+//! `options()` yet), so `deparse1m` is `deparse1`.
 use crate::prims;
 use robigo_heap::types::*;
 use robigo_rtbuiltins::registry::{PpInfo, PpKind, Prec, pp_info};
@@ -22,6 +49,7 @@ pub const HEXNUMERIC: i32 = 256;
 pub const DIGITS17: i32 = 512;
 pub const NICE_NAMES: i32 = 1024;
 pub const SIMPLEDEPARSE: i32 = 0;
+/// KEEPINTEGER | KEEPNA | NICE_NAMES, used for calls.
 pub const DEFAULTDEPARSE: i32 = 1089;
 
 pub const MIN_CUTOFF: i32 = 20;
@@ -75,6 +103,9 @@ impl Stop {
 
 type DResult = Result<(), Stop>;
 
+/// `deparse1WithCutoff(call, abbrev, cutoff, backtick, opts, nlines)`:
+/// `nlines > 0` keeps at most that many lines, otherwise all (nlines is
+/// -1 from R, 0 from C callers; `R_BrowseLines` is 0).
 // R: deparse.c:deparse1WithCutoff
 pub fn deparse1_with_cutoff(
     cx: &Cx,
@@ -106,6 +137,8 @@ pub fn deparse1_with_cutoff_forcing(
     opts: i32,
     nlines: i32,
 ) -> robigo_rtcore::RResult<Result<Deparsed, Fail>> {
+    // the srcrefs' texts evaluated so far: (the srcref's address, its
+    // lines), each srcref held by the Global of the same index in `held`
     let mut sources: Vec<(usize, Vec<Vec<u8>>)> = Vec::new();
     let mut held: Vec<robigo_rtcore::Global> = Vec::new();
     let mut s4_entries: Vec<(usize, Option<robigo_rtcore::Global>, Option<robigo_rtcore::Global>)> = Vec::new();
@@ -365,6 +398,8 @@ fn deparse_run<'g>(
         // PrintDefaults(), then R_print.digits = DBL_DIG
         pp: PrintParams { digits: 15, locale: robigo_rtbuiltins::text::ctype(cx.locale()), ..PrintParams::DEFAULT },
     };
+    // deparse2(): GNU R runs it once to count the lines and once to fill
+    // them; one pass makes the same text
     d.deparse2buff(call)?;
     d.writeline();
     let mut lines = d.lines;
@@ -466,6 +501,14 @@ fn is_user_binop(s: Ref<'_>) -> bool {
     })
 }
 
+/// `PPINFO(SYMVALUE(op))` when `op`'s base binding is a primitive, with
+/// whether it is `[` (`PRIMVAL == 1` of `PP_SUBSET`).
+///
+/// GNU R binds every primitive of names.c in base; robigo-rt's base binds
+/// the subset's. A names.c primitive that is unbound here is read as GNU R
+/// has it bound: its `PPINFO` from names.c's table. (Only the kinds other
+/// than `PP_FUNCALL` change the text: a `PP_FUNCALL` primitive deparses
+/// as a closure's call does.)
 fn sym_prim(cx: &Cx, op: Ref<'_>) -> Option<(PpInfo, bool)> {
     let sym = op.as_sym()?;
     let base = cx.base_env();
@@ -801,6 +844,8 @@ impl<'g> State<'g> {
         let fnarg = self.fnarg;
         let d_opts_in = self.opts;
         self.fnarg = false;
+        // This flag should only be set when recursing through the LHS of
+        // binary ops, so by default we reset to zero
         let prev_left = self.left;
         self.left = 0;
         if !self.active {
@@ -843,6 +888,8 @@ impl<'g> State<'g> {
             }
             return Ok(());
         }
+        // a package class's length and elements are its C methods' (M5), and
+        // so are its names' or dimnames' when they are one
         let s = if crate::print::has_package_altrep(s) {
             let addr = s.sexp().as_ptr() as usize;
             if let Some(&(_, mat)) = self.altreps.iter().find(|&&(a, _)| a == addr) {
@@ -977,6 +1024,9 @@ impl<'g> State<'g> {
             }
             LISTSXP => {
                 let attr = if d_opts_in & SHOW_ATTR_OR_NMS != 0 { self.attr1(s) } else { AttrType::Simple };
+                // pairlist(x=) cannot be evaluated, hence with missings we
+                // use as.pairlist(alist(...)) to allow evaluation of
+                // deparsed formals
                 let missing = cells(s).any(|c| c.car().sexp() == cx.missing_arg().sexp());
                 self.print(if missing { b"as.pairlist(alist(" as &[u8] } else { b"pairlist(" });
                 self.inlist += 1;
@@ -1700,6 +1750,8 @@ impl<'g> State<'g> {
         Ok(())
     }
 
+    /// `EncodeNonFiniteComplexElement(x, buff)`: `complex(real=, imaginary=)`,
+    /// since `1+Infi` or `3+NaNi` do not parse.
     // R: deparse.c:EncodeNonFiniteComplexElement
     fn encode_non_finite_complex(&self, x: Rcomplex, out: &mut Vec<u8>) {
         let (fr, fi) = format_complex(&[(x.r, x.i)], 0, &self.pp);

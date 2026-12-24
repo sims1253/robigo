@@ -113,6 +113,8 @@ fn main() {
     std::fs::create_dir_all(&include).expect("robigo-heap: creating OUT_DIR/include");
     let header = include.join("robigo_layout.h");
     let text = layout_header();
+    // rewritten only when it changes, so that C depending on it is not
+    // rebuilt for nothing
     if std::fs::read_to_string(&header).ok().as_deref() != Some(text.as_str()) {
         std::fs::write(&header, text).expect("robigo-heap: writing robigo_layout.h");
     }
@@ -153,6 +155,9 @@ fn main() {
         shim.flag_if_supported("-fno-unwind-tables").flag_if_supported("-fno-asynchronous-unwind-tables");
     }
     shim.compile("robigo_heap_shim");
+    // Package-routine stand-ins for tests/heap.rs: compiled only when the
+    // `test-support` feature is active (enabled in [dev-dependencies]), so
+    // release binaries and `libR` never include test objects.
     if std::env::var_os("CARGO_FEATURE_TEST_SUPPORT").is_some() {
         cc::Build::new().file("src/test_routines.c").compile("robigo_heap_test_routines");
     }

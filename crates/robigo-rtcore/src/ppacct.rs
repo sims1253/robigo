@@ -87,6 +87,11 @@ impl Cx {
         self.reprintf(&msg);
     }
 
+    /// The protect stack's top restored to the innermost record's, as the
+    /// `longjmp` GNU R's AST interpreter takes to that record restores
+    /// `R_PPStackTop` (`R_restore_globals`): `return` leaving a closure's
+    /// body, `break` and `next` landing at their loop. robigo's VM leaves
+    /// by returning there instead.
     // R: context.c:R_restore_globals
     pub fn pp_restore_innermost(&mut self) {
         let top = self.ctxs().innermost_cstacktop();

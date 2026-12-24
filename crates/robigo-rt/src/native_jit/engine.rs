@@ -43,6 +43,8 @@ struct HotEntry {
     _pad: u32,
 }
 
+/// Fixed-size inline counter table stored directly on `RtState`: zero heap
+/// allocation during startup, O(1) lookup on hot back-edges and calls.
 pub struct HotTable {
     entries: [Cell<HotEntry>; HOT_SLOTS],
 }
@@ -358,6 +360,10 @@ impl CodeGeneration {
     }
 }
 
+/// Per-isolate Cranelift native JIT engine, lazily installed via `Cx::ext`.
+///
+/// Explicitly blocks Start Image snapshots (`impl_blocking_ext!`) because it
+/// owns host-specific executable memory mappings (`#1332`).
 pub struct Engine {
     pub(crate) inner: RefCell<EngineInner>,
 }
@@ -587,6 +593,9 @@ impl EngineInner {
             cx.request_jit_retire();
         }
 
+        // Hard safety cap: if retired or on-stack generations have not yet
+        // reached a safe epoch to reclaim and total live + retired code exceeds
+        // 2x budget, defer new compiles without permanently rejecting the site.
         if self.live_code_bytes.saturating_add(self.retired_code_bytes) <= self.budget_bytes.saturating_mul(2) {
             PrepareOutcome::Proceed
         } else {
@@ -657,6 +666,9 @@ impl Engine {
     }
 }
 
+/// Safepoint callback (`Cx::set_jit_retire_tick`) reclaiming retired native
+/// code generations whose return addresses are no longer on `RtState::active_native`
+/// and when `FrameStateRegistry` holds no active PC-map pins (`#1332`).
 #[cold]
 #[inline(never)]
 pub(crate) fn reclaim_at_safepoint(cx: &mut Cx) {
@@ -699,6 +711,8 @@ pub(crate) fn reclaim_at_safepoint(cx: &mut Cx) {
     }
 }
 
+/// Ensure the isolate's lazy [`Engine`] and [`crate::framestate::FrameStateRegistry`]
+/// are installed on `Cx::ext`. Called ONLY when a hot loop or closure is about to compile.
 #[cold]
 #[inline(never)]
 pub(crate) fn ensure_engine(cx: &mut Cx) {

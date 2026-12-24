@@ -1,4 +1,37 @@
+//! A heap image driver (`robigo_heap::image`) for the checks that need a
+//! process of their own: `scripts/heap-image-mutate.py` (damaged images
+//! must be misses) and the loader's measurement under callgrind
+//! (docs/ledger/g6/2026-12-09-heap-image.md).
+//!
+//! ```text
+//! heap_image write OUT [--objects N] [--ordinary M] [--base HEX]
+//!     a synthetic heap after the freeze (about N frozen objects, R's
+//!     boot-heap mix: nodes, strings, small vectors, and M ordinary ones,
+//!     64 by default), written to OUT; prints its digest
+//! heap_image load IMG [--base HEX] [--occupy] [--expect DIGEST] [--collect]
+//!     load it (with --occupy, its range taken first, so the load
+//!     relocates); exit 0 with the report and digest on a hit, 3 with
+//!     "miss: <reason>" on a miss, 4 with "digest mismatch" when --expect
+//!     names another digest. With --collect, then two collections
+//!     that allocation makes due, served at a safepoint (`first_collection`
+//!     and `second_collection`, for callgrind's --toggle-collect), and the
+//!     kind of each
+//! heap_image check IMG [--base HEX]
+//!     the header's and tables' checks only (exit 0 or 3, as load)
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
+//! heap_image reseal IMG
+//!     recompute the checksum in place (the forging mode's step)
+//! heap_image ranges IMG
+//!     the header's and the tables' byte ranges, as `image::checked_ranges`
+//!     reads them from the header: "HEADER_LEN TABLES_OFF TABLES_LEN" (the
+//!     mutation script checks its own reading against this)
+//! ```
+//!
+//! A bad invocation (an unknown command, a flag without its value, a value
+//! that does not parse) exits 2 with the usage. The key and build id are
+//! fixed test values. Native 64-bit targets only
+//! (its ranges are above 32 bits): on WebAssembly, which maps no image
+//! file, and on a 32-bit target it says so and exits 2.
 #![allow(clippy::undocumented_unsafe_blocks)]
 
 #[cfg(target_family = "wasm")]
@@ -169,6 +202,8 @@ mod native {
         let base = base_of(&args);
         match cmd {
             "write" => {
+                // (the default: the default start's boot heap's 276,320 objects, less
+                // the two vectors the roots hold)
                 let n = number(&args, "--objects", 276_318);
                 let m = number(&args, "--ordinary", 64);
                 let mut c = Core::new();
@@ -189,6 +224,8 @@ mod native {
             }
             "load" => {
                 if args.iter().any(|a| a == "--occupy") {
+                    // (never over a mapping: Linux's NOREPLACE, else the
+                    // address as a hint, which a free range gets)
                     #[cfg(any(target_os = "linux", target_os = "android"))]
                     let fixed = libc::MAP_FIXED_NOREPLACE;
                     #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -213,6 +250,8 @@ mod native {
                     let mut roots = Roots(std::mem::take(&mut l.roots));
                     l.core.set_torture(false);
                     let kind = |c: &Core| (c.stats.major_collections, c.stats.minor_collections);
+                    // (the same garbage before each: the difference is the
+                    // image's ordinary objects, traced or not)
                     while !l.core.gc_due() {
                         let _ = l.core.alloc_vector(REALSXP, 4096).unwrap();
                     }

@@ -80,11 +80,17 @@ use sys::OsStrExt;
 /// is the call it wraps and [`StartInputs::from_env`] turns nothing on.
 pub const RECORDS: bool = cfg!(all(target_os = "linux", target_env = "gnu"));
 
+/// How many starts record in the process now ([`StartInputs`] that record
+/// and have not passed their last boundary): the gateway's fast path, one
+/// relaxed load when it is 0. It counts; it holds no recorder.
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
 static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
+    /// The recording start of this thread: the one [`StartInputs`] made on
+    /// it installs its session here. A read on another thread (another
+    /// isolate's) is not this start's input and is not recorded.
     static CURRENT: RefCell<Option<Arc<Session>>> = const { RefCell::new(None) };
 }
 
@@ -109,6 +115,9 @@ impl Session {
     }
 }
 
+/// Snapshot of the process's received environment stored in two flat buffers
+/// (2 heap allocations total instead of `2 * N_env`), for zero-overhead
+/// start-image lookup/comparison and lazy `Entry::EnvAll` digest computation.
 #[derive(Clone, Default)]
 pub struct ReceivedEnv {
     buf: Vec<u8>,
@@ -162,6 +171,10 @@ struct Recorder {
     received_digest: Option<(usize, u64)>,
     env_written: HashSet<Vec<u8>, BuildFx>,
     paths_written: HashSet<Vec<u8>, BuildFx>,
+    /// The inodes of the files and directories the start read (opened for
+    /// reading, listed, loaded): their access time may be the start's own
+    /// doing after. Loaded objects' inodes are populated lazily on the first
+    /// `file.info()` (`note_info`) call.
     inos_read: HashSet<u64, BuildFx>,
     inos_loaded: bool,
     seen_extptrs: HashSet<(usize, usize), BuildFx>,
@@ -173,6 +186,8 @@ struct Recorder {
     pending_volatile: Vec<(Kind, Why, &'static std::panic::Location<'static>)>,
     pending_env_buf: Vec<u8>,
     pending_env_spans: Vec<(u32, u32, u32, u32)>,
+    /// `hash_env_name(name)` -> first index in `pending_env_spans` (plus
+    /// `seen_env_collisions` for any 64-bit collision) for O(1) dedup.
     seen_env: HashMap<u64, u32, BuildFx>,
     seen_env_collisions: Vec<(u64, u32)>,
     #[cfg(unix)]
@@ -329,6 +344,8 @@ fn with(f: impl FnOnce(&mut Recorder)) {
 struct StartInputsActive {
     session: Option<Arc<Session>>,
     compare: Option<(PathBuf, Vec<(Vec<u8>, Vec<u8>)>, bool)>,
+    /// Snapshot of the process's received environment before any Renviron or
+    /// `export_r_home` mutation, kept for start-image manifest comparison.
     received_env: Option<Arc<ReceivedEnv>>,
 }
 
@@ -349,11 +366,15 @@ impl Drop for StartInputsBox {
 
 pub struct StartInputs(Option<StartInputsBox>);
 
+/// Unrecorded read of `ROBIGO_START_IMAGE` (never an input to a start).
 #[inline(always)]
 pub fn start_image_env() -> Option<OsString> {
     std::env::var_os("ROBIGO_START_IMAGE").filter(|v| !v.is_empty())
 }
 
+/// Unrecorded read of `ROBIGO_START_IMAGE_WRITE_TREE` (build-time tree-image
+/// writer switch used by `scripts/rt-home-db.sh` and `scripts/dist.sh`, never
+/// an input to a start).
 #[inline(always)]
 pub fn start_image_write_tree_env() -> bool {
     std::env::var_os("ROBIGO_START_IMAGE_WRITE_TREE").is_some_and(|v| v == "1")
@@ -465,6 +486,8 @@ impl StartInputs {
             })),
         });
         ACTIVE.fetch_add(1, Ordering::SeqCst);
+        // (a start made before on this thread is replaced: it records no
+        // more reads made here)
         CURRENT.with(|c| *c.borrow_mut() = Some(session.clone()));
         session
     }
@@ -488,6 +511,10 @@ impl StartInputs {
         }
     }
 
+    /// Snapshot the inputs recorded up to the current boundary (flushing any
+    /// deferred external pointer lookups and adding loaded shared objects),
+    /// returning a [`Record`] for start-image manifest embedding. Does not
+    /// stop recording.
     #[cold]
     #[inline(never)]
     pub fn snapshot_record(&self) -> Option<Record> {
@@ -535,6 +562,9 @@ impl StartInputs {
     #[cold]
     #[inline(never)]
     fn boundary_slow(&self, s: &Arc<Session>, name: &str, last: bool) {
+        // In-memory start-image recording (`out == None`) writes no file at
+        // boundaries (the forked child calls `snapshot_record()` instead):
+        // skip `loaded_objects()` / `dladdr` work in the parent.
         let (has_out, pending_extptrs, pending_volatile) = {
             let mut g = s.lock();
             let Some(r) = g.as_mut() else { return };
@@ -640,6 +670,9 @@ impl StartInputs {
     }
 }
 
+/// Write `bytes` to `out` through a freshly created (`O_CREAT | O_EXCL`, mode
+/// `0600` on Unix) temporary file in the same directory, then rename it into
+/// place. Refuses any pre-existing entry (including a pre-placed symlink).
 fn write_record_atomic(out: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write;
     let pid = sys::pid();
@@ -674,6 +707,8 @@ fn write_record_atomic(out: &Path, bytes: &[u8]) -> io::Result<()> {
 // ---- recording ---------------------------------------------------------
 
 fn note(r: &mut Recorder, e: Entry) {
+    // a relative path makes the working directory an input, recorded
+    // before it
     if e.path().is_some_and(|p| p.first() != Some(&b'/')) {
         r.record.add(Entry::Cwd { path: sys::cwd() });
     }
@@ -705,6 +740,10 @@ fn note_dir_read(r: &mut Recorder, path: &[u8]) {
     }
 }
 
+/// Every field of a path's `stat` (`file.info()`) recorded. An access
+/// time the start may have moved itself (it read the same inode before) is
+/// no comparable input: the entry leaves it out and a volatile one, which
+/// blocks, names it.
 fn note_info(path: &[u8], probe: record::OwnerProbe, at: &std::panic::Location<'_>) {
     let mut need_load_inos = false;
     with(|r| {
@@ -761,6 +800,11 @@ fn note_test(test: Test, path: &[u8], yes: bool) {
     });
 }
 
+/// `access(path, mode) == 0` (`mode` the C library's `F_OK`, `R_OK`,
+/// `W_OK`, `X_OK` bits; false for a path with a NUL byte), recorded as
+/// its answer: what `access(2)` answers from (the mode bits, the owner,
+/// ACLs, the mount's flags, the process's ids and capabilities) is no input
+/// beyond it.
 #[inline]
 pub fn access(path: &[u8], mode: libc::c_int) -> bool {
     let yes = if cfg!(target_os = "wasi") && path.is_empty() { false } else { sys::access(path, mode) };
@@ -770,6 +814,9 @@ pub fn access(path: &[u8], mode: libc::c_int) -> bool {
     yes
 }
 
+/// `R_isWriteableDir(path)`: `stat` says a directory and `access(path,
+/// W_OK)` succeeds; recorded as its answer (the directory's times are no
+/// input: the start may make its own files in it).
 // R: sysutils.c:R_isWriteableDir
 #[inline]
 pub fn writeable_dir(path: &[u8]) -> bool {
@@ -815,6 +862,9 @@ fn note_fopen_slow(path: &CStr, mode: &CStr, ok: bool) {
     });
 }
 
+/// A directory listed by code that does not list it through this crate (the
+/// C API's `R_opendir`): its names recorded, unless the directory was
+/// created by the start itself (`paths_written`).
 #[inline]
 pub fn note_dir_listed(path: &Path) {
     if recording() {
@@ -895,10 +945,14 @@ enum Why2 {
 }
 
 impl Why {
+    /// The value may reach the session's state: the start cannot be
+    /// snapshotted. `what` names the R call or the front end's step.
     pub const fn blocks(what: &'static str) -> Why {
         Why { what, disposition: Why2::Blocks }
     }
 
+    /// The value stays in the process and never reaches the heap or the
+    /// persisted state; `note` says how.
     pub const fn process(what: &'static str, note: &'static str) -> Why {
         Why { what, disposition: Why2::Process(note) }
     }
@@ -937,6 +991,11 @@ fn note_volatile(kind: Kind, why: Why, at: &'static std::panic::Location<'static
     });
 }
 
+/// An external pointer made with `addr` in it: an address in a loaded
+/// object (a Rust function of the binary, a native routine) is relocated
+/// by that object's load address at a load; any other (the C heap, a
+/// stack) keeps the start from being snapshotted. A null one is a
+/// constant.
 #[track_caller]
 #[inline]
 pub fn note_extptr(addr: usize) {
@@ -945,6 +1004,11 @@ pub fn note_extptr(addr: usize) {
     }
 }
 
+/// Resolve a deferred external-pointer observation via `dladdr` at flush time
+/// (`boundary()` / `snapshot_record()`). If a shared object is unloaded via
+/// `dyn.unload` (`dlclose`) between `note_extptr` and flush, `sys::object_of`
+/// returns `None` and the entry degrades fail-closed to `Disposition::Blocks`
+/// (refusing snapshot capture rather than emitting a stale object reference).
 fn resolve_extptr_entry(addr: usize, at: &'static std::panic::Location<'static>) -> Entry {
     let (what, disposition) = match sys::object_of(addr) {
         Some(obj) => (
@@ -1179,6 +1243,8 @@ pub fn create_dir_all<P: AsRef<Path>>(path: P) -> io::Result<()> {
     r
 }
 
+/// `std::fs::read`, recorded. (Not recording, `std::fs::read` itself:
+/// its size hint, no more system calls.)
 pub fn read<P: AsRef<Path>>(path: P) -> io::Result<Vec<u8>> {
     let p = path.as_ref();
     if !recording() {
@@ -1565,6 +1631,10 @@ pub unsafe fn glob(pattern: &CStr, flags: libc::c_int, buf: &mut libc::glob_t) -
 }
 
 #[cfg(unix)]
+/// `/bin/sh -c cmd`, as `system()` runs it, unstarted. Its caller records
+/// what it got with [`note_command`]: the command is then an input a later
+/// start compares by running it again (on a hit, in place of the start
+/// that would have run it).
 pub fn shell(cmd: &[u8]) -> std::process::Command {
     sys::shell(cmd)
 }
@@ -1578,6 +1648,9 @@ pub fn note_command(cmd: &[u8], intern: bool, status: i32, output: &[u8]) {
     }
 }
 
+/// `std::process::Command::new(program)` for a child whose run is not a
+/// recorded command: it is named as a volatile input (`why`), since what
+/// it reads and does is outside the record.
 #[track_caller]
 pub fn command<S: AsRef<OsStr>>(program: S, why: Why) -> std::process::Command {
     volatile(Kind::Child, why);
@@ -1594,6 +1667,9 @@ pub fn note_entry(e: Entry) {
     }
 }
 
+/// The time zone the C library's local-time conversions read: `TZ` and
+/// `TZDIR`, and the zone file (`/etc/localtime` when `TZ` is unset or
+/// empty), recorded. Called before a conversion that reads it.
 #[inline]
 pub fn note_time_zone() {
     if recording() {
@@ -1607,6 +1683,9 @@ fn note_time_zone_slow() {
     {
         let tz = var_os("TZ");
         let dir = var_os("TZDIR").filter(|d| !d.is_empty());
+        // (glibc's tzset: unset or empty is /etc/localtime; else a name, a
+        // leading ':' dropped, is a file under TZDIR unless absolute; a
+        // POSIX rule that names no file is looked for as one all the same)
         let file: Vec<u8> = match tz.as_ref().map(|t| t.as_bytes()) {
             None | Some(b"") => b"/etc/localtime".to_vec(),
             Some(t) => {
@@ -1666,6 +1745,10 @@ pub fn newlocale(mask: libc::c_int, name: &CStr) -> libc::locale_t {
                 need_locale_paths = true;
             }
         });
+        // the C library's locale data a name resolves to (glibc's default
+        // LOCPATH): its archive, the directories of compiled locales, and
+        // the alias file, so a locale installed, removed or rebuilt is seen
+        // even where its names stay the same (probed once per session)
         if need_locale_paths {
             let entries = [
                 Entry::File {

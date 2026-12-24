@@ -1,3 +1,10 @@
+//! identical.c: `.Internal(identical(x, y, ...))` and
+//! `R_compute_identical`, which `unique.c` uses to compare list elements.
+//!
+//! The comparison only reads (GNU R's allocations, a duplicate of a
+//! closure to drop its `srcref` and the expansion of compact row names,
+//! are avoided: robigo-rt keeps no srcrefs, and compact row names are
+//! compared as the sequences they stand for).
 use crate::attrib::{Attr, attrs};
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Char, Cx, Lgl, Out, RResult, Ref, Root, View};
@@ -9,9 +16,16 @@ pub const IDENT_USE_BYTECODE: u32 = 8;
 pub const IDENT_USE_CLOENV: u32 = 16;
 pub const IDENT_USE_SRCREF: u32 = 32;
 pub const IDENT_EXTPTR_AS_REF: u32 = 64;
+/// The flag bits GNU R's `R_compute_identical` honors; other bits arriving
+/// through the C API (e.g. a negative `flags`) are ignored, as in GNU R.
 const IDENT_KNOWN_FLAGS: u32 = 0x7f;
+/// Internal bit for `R_body_no_src`: strip `srcref`, `srcfile`, `wholeSrcref`
+/// on the immediate closure body object only (not passed to recursive calls).
 const IDENT_STRIP_BODY_SRC: u32 = 1 << 31;
 
+/// Attributes kept when comparing a value of type `t`: `identical.c` drops
+/// `"srcref"` on `CLOSXP` when srcrefs are ignored, and `R_body_no_src`
+/// additionally drops `"srcref"`, `"srcfile"`, `"wholeSrcref"` on closure bodies.
 #[inline]
 fn keep_src_attrs(t: u8, ignore_srcref: bool, strip_body_src: bool, name: &[u8]) -> bool {
     if ignore_srcref && t == CLOSXP && name == b"srcref" {
@@ -156,6 +170,8 @@ fn compute_identical_inner(cx: &Cx, x: Ref<'_>, y: Ref<'_>, flags: u32) -> Resul
     let single_na = flags & IDENT_NA_AS_BITS == 0;
     Ok(match (x.view(), y.view()) {
         (View::Null, _) => true,
+        // (INTEGER_RO and REAL_RO expand one of robigo's compact sequences
+        // in GNU R; this reads its elements without, under `&Cx`)
         (View::Lgl(a), View::Lgl(b)) => a.elements() == b.elements(),
         (View::Int(a), View::Int(b)) => a.elements() == b.elements(),
         (View::Raw(a), View::Raw(b)) => a.as_slice() == b.as_slice() && a.as_slice().is_some(),
@@ -245,6 +261,8 @@ fn compute_identical_inner(cx: &Cx, x: Ref<'_>, y: Ref<'_>, flags: u32) -> Resul
             }
             flags & IDENT_USE_CLOENV == 0 || a.env() == b.env()
         }
+        // PRIMOFFSET(x) == PRIMOFFSET(y): an isolate has one object per
+        // primitive, so different objects are different primitives
         (View::Builtin(_), _) | (View::Special(_), _) => false,
         (View::Env(_), _) | (View::Sym(_), _) | (View::WeakRef(_), _) => x == y,
         (View::ExtPtr(a), View::ExtPtr(b)) => {
@@ -287,6 +305,10 @@ fn as_flag(cx: &mut Cx, args: Args<'_>, i: usize, name: &str) -> RResult<bool> {
 
 const ALT_NOT_YET: &str = "identical() of a package ALTREP vector";
 
+/// Slow path for [`do_identical`] when [`compute_identical`] hits a package
+/// ALTREP vector (at top level, in a list/pairlist, or in attributes).
+/// Preserves GNU R's early exits (`x == y`, type mismatch, length mismatch)
+/// and uses read-only `DATAPTR` for atomic vectors (`identical.c`).
 // R: identical.c:R_compute_identical
 #[cold]
 #[inline(never)]
@@ -453,6 +475,8 @@ fn compute_identical_altrep_inner(cx: &mut Cx, x: Root<'_>, y: Root<'_>, flags: 
                 } else {
                     y
                 };
+                // Strip attributes on a temporary view? No: `mx`/`my` from `altrep_to_std_vec_dataptr`
+                // have no attributes, while a non-ALTREP `x`/`y` might. Compare elements directly.
                 let (a, b) = (mx.bind(cx), my.bind(cx));
                 let num_eq = flags & IDENT_NUM_AS_BITS == 0;
                 let single_na = flags & IDENT_NA_AS_BITS == 0;

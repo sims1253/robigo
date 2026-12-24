@@ -1,3 +1,18 @@
+//! `#[derive(Persist)]` for `robigo_heap::Persist` (G6 start image, stage 2:
+//! `docs/namespace-snapshot.md`, "The design"): generates `persist_encode`,
+//! `persist_decode`, and `persist_diff` so every field of `Isolate`, `Roots`,
+//! and every persisted extension is explicitly accounted for at compile time.
+//!
+//! Field attributes:
+//! - (none): field type implements `::robigo_heap::Persist`.
+//! - `#[persist(rebuild = "expr")]`: skipped during encode and diff; on decode
+//!   the expression `expr` is evaluated (with `dec` not required, e.g.
+//!   `"Default::default()"` or `"rebuild_foo()"`).
+//! - `#[persist(skip = "reason")]`: skipped during encode and diff; on decode
+//!   uses `::core::default::Default::default()` (the field type must implement
+//!   `Default`). A non-empty reason is required.
+//! - `#[persist(with = "path")]`: delegates to `path::encode(field, enc)`,
+//!   `path::decode(dec)`, and `path::diff(a, b, cmp)`.
 use proc_macro2::{Ident, Span, TokenStream};
 use quote::{format_ident, quote, quote_spanned};
 use syn::spanned::Spanned;
@@ -150,6 +165,11 @@ pub(crate) fn expand(mut input: DeriveInput) -> syn::Result<TokenStream> {
     })
 }
 
+/// Deterministic 32-bit FNV-1a wire tag for an enum variant, incorporating the
+/// enum name, variant identifier, field shape/arity, field names, field types,
+/// field persist modes, and any explicit discriminant expression so reordering,
+/// renaming, or changing field types/names cannot silently alias stale
+/// persisted images.
 fn enum_variant_tag(type_name: &str, variant: &syn::Variant) -> syn::Result<u32> {
     let mut h: u32 = 0x811c_9dc5;
     let feed = |h: &mut u32, bytes: &[u8]| {

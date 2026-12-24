@@ -1,3 +1,11 @@
+//! A user interrupt from outside the process: SIGINT, which robigo-rt
+//! takes at its poll points as GNU R does (main.c:handleInterrupt,
+//! errors.c:onintrEx). Each case's script writes a marker line, then loops;
+//! the test waits for each marker and sends SIGINT once per marker. The
+//! expected output was recorded with GNU R 4.6.2 in the oracle image the
+//! same way (`R --vanilla --no-echo -f FILE`, SIGINT reset to its default
+//! before the exec, since a shell starts a background job with it ignored,
+//! and GNU R keeps an ignored SIGINT ignored).
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![allow(unsafe_code)]
 
@@ -128,6 +136,12 @@ fn sigint_is_gnu_rs_user_interrupt() {
     }
 }
 
+/// A user interrupt while the interactive console waits for input
+/// (`R --no-readline --interactive`): sys-std.c's `handleInterrupt`,
+/// `onintrNoResume`: the console's newline, the statement begun dropped, a
+/// new prompt. Recorded with GNU R 4.6.2 in the oracle image reading a FIFO
+/// the same way (SIGINT reset to its default): `x <- 1 +`, SIGINT at the
+/// continuation prompt, then `2` and `x <- 5; x`.
 #[test]
 fn an_interrupt_at_the_interactive_prompt_starts_a_new_statement() {
     let want = ("> + > [1] 2\n> [1] 5\n> \n", "\n", Some(0));
@@ -198,6 +212,8 @@ fn interrupt_session() -> (String, String, Option<i32>) {
     wait_for(b"> + > ");
     stdin.write_all(b"2\nx <- 5; x\n").unwrap();
     drop(stdin);
+    // bounded: a console that hangs after the interrupt fails the test,
+    // with what it wrote, instead of holding the job to its timeout
     let status = loop {
         if let Some(s) = child.try_wait().unwrap() {
             break s;

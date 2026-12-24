@@ -81,6 +81,8 @@ fn front_end_events_separate_from_pending_interrupt_and_respects_suspend() {
     iso2.cx().check_user_interrupt().expect("unarmed isolate ok");
     assert_eq!(EVENTS_CALLS.load(Ordering::Relaxed), 1);
 
+    // 4. GNU R 4.6.2 errors.c:141-158: while interrupts are suspended,
+    //    R_CheckUserInterrupt returns immediately and does NOT run R_ProcessEvents().
     iso1.cx().set_interrupts_suspended(true);
     assert!(!iso1.cx().has_pending_interrupt());
     assert!(!iso1.cx().has_front_end_events());

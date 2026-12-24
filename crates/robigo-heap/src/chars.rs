@@ -1,3 +1,12 @@
+//! The CHARSXP cache: a flat open-addressing table of `Sexp`s with linear
+//! probing (council item 10). The 32-bit hash lives in each CHARSXP's
+//! header (the attribute slot, which CHARSXPs do not use), so a probe
+//! compares hashes before bytes and the table contains one word per entry.
+//! Entries are weak: the collector prunes dead CHARSXPs by rebuilding
+//! the table from the survivors (no tombstones).
+//!
+//! Below the table: GNU R's encoding rules for CHARSXPs (see "encoding
+//! marks"), public so that the C API and the runtime share one copy.
 use crate::Sexp;
 use crate::image::buf::SexpSlice;
 use std::ptr::NonNull;
@@ -9,6 +18,15 @@ pub(crate) struct CharTable {
     len: usize,
 }
 
+/// The slots a heap's CHARSXP cache starts with, and the least a prune
+/// leaves: room for 3,072 strings before it grows.
+/// - Measured: a base boot (`--vanilla -e 1`, `ROBIGO_RT_BOOT=rdb`, #922's
+///   head 2ca695862) makes 2,201 cached strings. From 1,024 slots the table
+///   grew twice during it, to 4,096.
+/// - Cost: 4,096 × 8 bytes = 32 KiB per heap, which a boot reached anyway.
+///   A heap that never boots base pays 24 KiB more than before, and its
+///   collections scan four times as many slots (a prune at the floor, a
+///   moving collection's forwarding).
 pub(crate) const MIN_SLOTS: usize = 4096;
 
 impl CharTable {
@@ -16,6 +34,8 @@ impl CharTable {
         CharTable { slots: SexpSlice::zeroed(MIN_SLOTS), len: 0 }
     }
 
+    /// An unallocated placeholder table (only for `Core::new_for_image` before
+    /// the image loader installs the real table, or `prune_chars`'s take).
     pub(crate) const fn empty() -> CharTable {
         CharTable { slots: SexpSlice::empty(), len: 0 }
     }
@@ -123,6 +143,9 @@ impl CharTable {
         }
     }
 
+    /// Make the entry `old` the moved string `new` (same bytes, so the same
+    /// hash and slot); nothing if `old` is not an entry.
+    ///
     /// # Safety
     /// `new` is a live CHARSXP, `old`'s copy.
     pub unsafe fn replace(&mut self, old: Sexp, new: Sexp) {
@@ -143,6 +166,11 @@ impl CharTable {
         self.slots.iter().all(|c| c.is_null() || f(*c))
     }
 
+    /// Remove `c` from the table in place using backward-shift deletion (no
+    /// tombstones), preserving linear-probing invariants. Used by minor
+    /// collections to prune only dead young CHARSXPs in O(dead) instead of
+    /// rebuilding the whole table.
+    ///
     /// # Safety
     /// `c` and every entry in the table must be live CHARSXPs (called after
     /// marking and before the sweep frees dead ones).
@@ -200,6 +228,12 @@ impl Default for CharTable {
     }
 }
 
+// ---- encoding marks ---------------------------------------------------------
+//
+// GNU R's rules for a CHARSXP's encoding (envir.c:mkCharLenCE,
+// sysutils.c:getCharCE and needsTranslation*), on the gp bits alone. They
+// need no iconv and no C globals, so the C API and the runtime (G3) share
+// them; the locale enters as a [`Locale`] value.
 use crate::{Core, ce, gp};
 
 pub const ENC_MASK: u16 = gp::charsxp::UTF8 | gp::charsxp::LATIN1 | gp::charsxp::BYTES | gp::charsxp::ASCII;
@@ -208,6 +242,8 @@ pub const ENC_MASK: u16 = gp::charsxp::UTF8 | gp::charsxp::LATIN1 | gp::charsxp:
 pub enum MkCharError {
     UnknownEncoding(i32),
     EmbeddedNul,
+    /// "unknown encoding mask: %d": non-ASCII CE_SYMBOL or CE_ANY text
+    /// that is not in the cache as a native string
     UnknownMask(i32),
     NeedGc(crate::NeedGc),
 }
@@ -261,6 +297,8 @@ pub enum Translation {
     FromNative,
 }
 
+/// A "bytes" string cannot be translated: GNU R's error is
+/// `translating strings with "bytes" encoding is not allowed`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BytesEncoding;
 

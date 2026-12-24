@@ -1,3 +1,20 @@
+//! The object layout (docs/g3.md §8, the appendix's layout row): every
+//! per-type size, offset and header bit, in one module. The rest of the
+//! heap, the rt crates and the C that reads objects (robigo-rtapi's
+//! `api.c`, robigo-rtcore's `Defn.h`, through the generated
+//! `robigo_layout.h`) read them from here, so a measured layout variant
+//! (X3's D8 × D13) is a change inside this module and the allocator's size
+//! classes (`heap.rs`), and nothing else.
+//!
+//! - `defs`: the offsets per body ([`header`], [`vector`], [`charsxp`],
+//!   [`extdata`], [`node`] and its per-type views [`sym`], [`env`],
+//!   [`promise`], [`extptr`], [`altrep`], [`slots`]), the sizes
+//!   ([`GRANULE`], [`node::size`], [`vector_bytes`], [`charsxp_bytes`]),
+//!   and the header bits: [`flags`] (one map), and per-type maps for GNU
+//!   R's [`gp`] and robigo's [`extra`] bits, each checked at compile time
+//!   for overlaps. build.rs includes this file to write `robigo_layout.h`
+//!   from [`TABLE`].
+//! - `access`: `Sexp`'s field accessors over those offsets.
 mod access;
 mod defs;
 pub use defs::*;

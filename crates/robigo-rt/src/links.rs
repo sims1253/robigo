@@ -214,6 +214,9 @@ unsafe fn walk<const INC: bool>(cx: &Cx, from: usize, to: usize) {
     }
 }
 
+/// `INCREMENT_LINKS(x)` (`INCREMENT_NAMED` is a no-op under reference
+/// counting).
+///
 /// # Safety
 /// `x` is a live object of the calling thread's isolate, or a process-shared
 /// one ([`Sexp::incref`]).
@@ -232,6 +235,11 @@ pub unsafe fn decrement_links(x: Sexp) {
     unsafe { x.decref() }
 }
 
+/// Whether any uncommitted value-stack slot (`committed..depth`) holds
+/// `target`. Used by `bcassign`'s fast path to ensure an in-place write cannot
+/// alias a live pending operand without paying for a full `commit` + `release`
+/// refcount walk.
+///
 /// # Safety
 /// `target` is a live object of `cx`'s isolate.
 #[inline]
@@ -312,6 +320,9 @@ impl Linked {
         Linked { held: Held::Slots { base, n: 0 } }
     }
 
+    /// A guard for the values of the `CONS_NR` list rooted in `head`, whose
+    /// cars the caller links as it appends them.
+    ///
     /// # Safety
     /// As for [`Linked::slots`]: the slot, the calling thread's isolate's,
     /// stays live, and holds the list (or nothing) until the guard goes on

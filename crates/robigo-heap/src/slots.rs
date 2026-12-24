@@ -36,10 +36,19 @@ pub const VALUE: u64 = 0;
 pub const REAL: u64 = 1;
 pub const INT: u64 = 2;
 pub const LGL: u64 = 3;
+/// Reserved by the shape and never defined, or removed by `rm`: lookup
+/// continues in the enclosure, and listing does not see it.
 pub const UNBOUND: u64 = 4;
+/// An argument not yet evaluated: `aux` its expression; `val` a value the
+/// caller computed early (§6.2's precomputed argument) or null; the
+/// environment is the frame's caller (ORIGIN caller) or the frame itself
+/// (ORIGIN self: a default). PRSEEN and MISSING in the meta flags.
 pub const DELAYED: u64 = 5;
 pub const FORCED: u64 = 6;
 pub const ACTIVE: u64 = 7;
+/// Cell-backed (`R_findVarLocInFrame` made it so, for good): `val` is a
+/// GNU R binding cell (a LISTSXP whose CAR is the value and gp the binding
+/// bits), and every read and write goes through it.
 pub const CELL: u64 = 8;
 /// An S3 method's argument shared with its generic (GNU R's method binds
 /// the generic's own promise): `val` the generic's frame (traced, not
@@ -54,6 +63,10 @@ pub const META_PENDING: u64 = 1 << 33;
 pub const META_MISSING_SHIFT: u32 = 34;
 pub const META_PRSEEN_SHIFT: u32 = 36;
 pub const META_ORIGIN_SELF: u64 = 1 << 38;
+/// A delayed slot's expression is byte code's: compiled code made the
+/// argument, so GNU R's promise would hold a BCODESXP as PRCODE and run it
+/// by `bcEval` (robigo-rt evaluates the expression under its `Bc`
+/// profile). Kept when the slot becomes a promise object.
 pub const META_BYTECODE: u64 = 1 << 39;
 /// A delayed or forced argument slot some method's [`ALIAS`] reads: a write,
 /// removal, materialization or cell conversion of the slot makes its
@@ -62,6 +75,10 @@ pub const META_BYTECODE: u64 = 1 << 39;
 pub const META_ALIASED: u64 = 1 << 40;
 pub const META_STAMP: u64 = 0xFFFF_FFFF;
 
+/// A slot frame's header `extra` bit: the closure call that made the frame
+/// is still running ([`crate::extra::env::CALL_LIVE`], in the environment's
+/// `extra` map, so none overlaps another; it was 1 << 4 here, which is
+/// `extra::SEEN_BY_C`).
 pub use crate::extra::env::CALL_LIVE;
 
 #[inline]

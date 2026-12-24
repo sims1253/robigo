@@ -295,6 +295,11 @@ fn math1<F: Fn(f64) -> f64>(cx: &mut Cx, call: Root<'_>, x: Root<'_>, f: F, nmat
     Ok(())
 }
 
+/// `math2(sa, sb, f, lcall)`: `f` over the double coercions of two
+/// numeric vectors, recycled (silently) to the longer; NA where either is
+/// NA, else NaN where either is NaN. The longer's attributes are kept (the
+/// first's on a tie; the first's alone if it is empty), and "NaNs
+/// produced" is a `warning()`, against the context.
 // R: arithmetic.c:math2
 fn math2(cx: &mut Cx, call: Root<'_>, sa: Root<'_>, sb: Root<'_>, f: fn(f64, f64) -> f64, out: Out<'_>) -> RResult<()> {
     if !is_numeric(sa.bind(cx)) || !is_numeric(sb.bind(cx)) {
@@ -346,6 +351,7 @@ fn math2(cx: &mut Cx, call: Root<'_>, sa: Root<'_>, sb: Root<'_>, f: fn(f64, f64
     Ok(())
 }
 
+/// `R_log(x)`: -Inf at 0 and NaN below, whatever the C library does.
 // R: arithmetic.h:R_log
 /// bcEval's `math1funs` (eval.c): the function `MATH1`'s index names, the
 /// C library's (or nmath's) as the table has it, never `do_math1`'s
@@ -420,6 +426,10 @@ fn logbase(x: f64, base: f64) -> f64 {
 
 const LOG: Generic = Generic::group("Math", "log");
 
+/// `log(x, base = exp(1))` on its evaluated arguments, missing ones kept
+/// (robigo-rt's `log` special evaluates them, as `do_log` does):
+/// `log(x)` and `log(x, b)` of non-objects skip the matching and the
+/// dispatch.
 // R: arithmetic.c:do_log_builtin
 pub fn do_log_builtin(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
@@ -757,6 +767,8 @@ pub fn do_math2_internal<const CODE: i32>(
 
 const TRUNC: Generic = Generic::group("Math", "trunc");
 
+/// `trunc(x, ...)`: methods may take more arguments; the default reads
+/// the first.
 // R: arithmetic.c:do_trunc
 pub fn do_trunc(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let Dispatched::Default(out) = math_dispatch(cx, &TRUNC, call, args, env, out)? else { return Ok(()) };
@@ -913,6 +925,14 @@ fn try_abs_par<'a>(cx: &mut Cx, x: Root<'_>, out: Out<'a>) -> RResult<Option<Out
 const ROUND: Generic = Generic::group("Math", "round");
 const SIGNIF: Generic = Generic::group("Math", "signif");
 
+/// `round(x, digits = 0, ...)` (`SIGNIF` false, code 10001) and
+/// `signif(x, digits = 6)` (code 10004) on their evaluated arguments,
+/// missing ones kept (robigo-rt's special evaluates them, as `do_Math2`
+/// does): `signif` matches `(x, digits)` and supplies the default digits
+/// before the "Math" group dispatch; `round` matches `(x, ...)`, so that a
+/// method (`round.POSIXt`) sees its other arguments, and `(x, digits)` only
+/// for the default method. The dispatch's call is `LCONS(CAR(call),
+/// args)`: the method sees the matched values.
 // R: arithmetic.c:do_Math2
 pub fn do_math2_special<const IS_SIGNIF: bool>(
     cx: &mut Cx,
@@ -931,6 +951,9 @@ pub fn do_math2_special<const IS_SIGNIF: bool>(
         let n = args.len();
         let obj = (n > 0 && args.get(cx, 0).is_object()) || (n > 1 && args.get(cx, 1).is_object());
         let out = if obj {
+            // DispatchGroup("Math", call2, op, args, env, &res); it
+            // returns at once unless the first or second argument is an
+            // object, so call2 is made only then
             let call2 = s.capture(cx, |cx, o| {
                 cx.build(o, |cx| {
                     let mut l = cx.nil();
@@ -971,6 +994,10 @@ pub fn do_math2_special<const IS_SIGNIF: bool>(
     })
 }
 
+/// The arguments as `(x, ...)`: `x`'s (the missing argument for none)
+/// first, untagged, then those `...` took, with their tags; the supplied
+/// ones as they are for one or two arguments, the first untagged and the
+/// second not tagged `x`.
 // R: arithmetic.c:match_round_gen_args
 fn match_round_gen_args<'s>(
     cx: &mut Cx,

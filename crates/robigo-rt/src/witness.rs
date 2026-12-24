@@ -1,3 +1,55 @@
+//! `ROBIGO_JIT_WITNESS=<file>`: the routing's witness (the council's
+//! ruling of 2026-12-01 on #1029, point 6). At each JIT compile the routing
+//! ([`crate::purity`]) keeps for robigo-rt's compiler (V2) as pure, cmp.R
+//! compiles the same closure or loop too, with the JIT off, before V2's outcome is installed, and four things are
+//! asserted of cmp.R's run:
+//!
+//! - no closure but base's and the compiler's was applied: judged by the
+//!   closure applied, not by where it was found or what binds it. Its
+//!   environment reaches base's or the compiler's namespace before the
+//!   global env, the empty env or another namespace, and its code is
+//!   theirs by provenance: its body is a cell of their code as it was
+//!   installed, marked `extra::cell::THEIRS` then ([`installed_base`] as
+//!   base is locked, before any user code; [`installed_compiler`] when the
+//!   JIT's init loads the compiler; [`installed_fetch`], each value fetched
+//!   from base's or the compiler's lazy-load database: every function's
+//!   formals, body and byte code's constants, whose function literals make
+//!   the closures they create at run time, and those of the environments
+//!   and lists they bind, cmp.R's handler tables). A closure a user made
+//!   is not theirs wherever it is put: given base's environment
+//!   (`environment(m) <- baseenv()`), registered in base's S3 methods
+//!   table, or stored as an inline handler, it runs code of the user's: a
+//!   violation;
+//! - each method a dispatch finds ([`method_found`]: usemethod's, a group
+//!   dispatch's, NextMethod's, `c`/`cbind`/`rbind`'s) is a closure of the
+//!   compiler's, or what base's environment or base's S3 methods table
+//!   bound under its name as base was locked ([`installed_base`]): the
+//!   closure applied may be base's own and still not the one cmp.R's
+//!   dispatch reaches in GNU R (`[[.implist <- base::print.default`);
+//! - cmp.R's inline handler tables bind what they bound as the routing
+//!   armed them ([`installed_table`]), and the compiler's namespace binds
+//!   those tables: a handler replaced, by base's closure or another
+//!   handler, is a violation;
+//! - no condition was signalled (a walk of the handler stack,
+//!   `crate::conditions`' `find_handler`);
+//! - no promise but cmp.R's own and a lazy-load fetch was forced, seen at
+//!   the force itself ([`robigo_rtcore::Hooks::witness_force`]: every
+//!   force that evaluates goes through `Cx::eval_promise_code`): its code
+//!   a lazy-load fetch's (`lazyLoadDBfetch(...)`), or a cell of base's or
+//!   the compiler's code (or a symbol) in an environment of theirs;
+//!   besides, code evaluated through the isolate's `eval` hooks in an
+//!   environment outside base and the compiler is a violation;
+//! - its outcome is V2's (compiled), and the translation of cmp.R's byte
+//!   code matches the code V2
+//!   kept (the closure's or the loop's, as installed:
+//!   [`crate::compile::witness_compare`], the crosscheck's comparison, an
+//!   unexpected difference a violation).
+//!
+//! cmp.R's result is dropped: the run goes on with V2's outcome, as it would
+//! without the witness. Each violation is a line of the file (`violation`,
+//! the script, the closure or loop, what was seen), and at the end each
+//! process that watched a compile writes how many (`watched`), so that a
+//! run that watched nothing shows (rt-ci's witness step).
 #![allow(unsafe_code)]
 
 use crate::prims;
@@ -139,6 +191,11 @@ fn code_theirs(x: Sexp) -> bool {
     false
 }
 
+/// Base's code as it is when base is locked (`lock_base`, before any
+/// user code runs): every function base's environment and namespace bind
+/// now, and those of the environments and lists they bind, marked theirs
+/// ([`mark_code`]). Its lazy bindings' values are marked as they are
+/// fetched ([`installed_fetch`]). Only under the witness.
 pub fn installed_base(cx: &Cx) {
     let Some(w) = &prims::state(cx).witness else { return };
     mark_code(cx, vec![cx.base_env().sexp(), cx.base_namespace().sexp()], Vec::new());
@@ -456,6 +513,12 @@ fn eval_seen(cx: &Cx, expr: Root<'_>, env: Root<'_>) {
     }
 }
 
+/// Whether `e` is a call of a function value (not a name) on constants:
+/// C code's call of a function it holds, `eval`'d in some environment
+/// (unserialize's persistent-name hook, `lazyLoadDBfetch`'s `envhook`,
+/// evaluated in the global environment, serialize.c's `CallHook`). It
+/// reads nothing of that environment; the function it applies is checked
+/// as its record is pushed.
 fn inline_call(cx: &Cx, e: Sexp) -> bool {
     let nil = cx.nil().sexp();
     // SAFETY: a live object; a call's cells are live.

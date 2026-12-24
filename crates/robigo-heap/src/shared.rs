@@ -26,6 +26,8 @@ use crate::types::*;
 use crate::{HeapId, Sexp, hash_bytes, heapsize::vec_cells, sym_hash};
 use std::sync::OnceLock;
 
+/// The address that stands for "shared" in a pseudo block header's
+/// remembered-set word: no heap's remembered set, never read.
 static SHARED_ID: u8 = 0;
 
 pub(crate) struct Shared {
@@ -51,6 +53,8 @@ unsafe impl Send for Shared {}
 
 static SHARED: OnceLock<Shared> = OnceLock::new();
 
+/// How many objects the segment holds: every heap counts them among its
+/// nodes in use, as GNU R counts its constants.
 pub(crate) const OBJECTS: usize = 5;
 
 pub(crate) const FIRST_SYMBOL_ID: u32 = 2;
@@ -84,6 +88,12 @@ pub(crate) unsafe fn is_shared(x: Sexp) -> bool {
     unsafe { x.heap_id() }.is_shared()
 }
 
+/// The shared objects, in the segment's order ([`Shared::all`]): each
+/// one's type and length (a string's bytes). Everything else about the
+/// segment is derived from this list: where each object is ([`OFFSETS`]),
+/// the segment's bytes ([`SEGMENT`]), which of its words are pointers
+/// ([`POINTER_WORDS`], what a heap image relocates), and what a heap counts
+/// for them ([`counts`]).
 pub(crate) const OBJECT_KINDS: [(u8, usize); OBJECTS] =
     [(NILSXP, 1), (CHARSXP, 2), (CHARSXP, 0), (SYMSXP, 1), (SYMSXP, 1)];
 
@@ -97,6 +107,10 @@ pub(crate) const fn object_bytes((t, len): (u8, usize)) -> usize {
     if t == CHARSXP { charsxp_bytes(len) } else { node::size(t) }
 }
 
+/// Where `make` puts each object in the segment, in [`Shared::all`]'s
+/// order: after the pseudo header, one after the other. A heap image
+/// (`crate::image`) copies the segment and names the objects by these
+/// offsets.
 pub(crate) const OFFSETS: [usize; OBJECTS] = {
     let mut o = [0; OBJECTS];
     let mut at = DATA_OFF;
@@ -143,6 +157,11 @@ pub(crate) fn made() -> bool {
     SHARED.get().is_some()
 }
 
+/// Make the process's shared objects the ones of the segment copy at `base`
+/// (a heap image's, `crate::image`), if no heap made them yet: true if they
+/// are those now. The copy's pseudo header is written here (its
+/// remembered-set word, an address of this binary).
+///
 /// # Safety
 /// `base` is 64 KiB-aligned and starts [`SEGMENT`] writable bytes, which
 /// hold a copy of a segment `make` wrote, every pointer word already
@@ -200,6 +219,8 @@ fn make() -> Shared {
         let na = string(obj(take(NA_STRING), CHARSXP), b"NA", 0);
         // R_BlankString: the cached "", which every heap's cache is seeded with
         let blank = string(obj(take(BLANK_STRING), CHARSXP), b"", gp::charsxp::ASCII | gp::charsxp::CACHED);
+        // R_UnboundValue and R_MissingArg are symbols with empty names
+        // that are not in the symbol table (names.c InitNames)
         let unbound = obj(take(UNBOUND), SYMSXP);
         symbol(unbound, nil, blank, unbound, 0);
         let missing = obj(take(MISSING_ARG), SYMSXP);

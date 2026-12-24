@@ -122,6 +122,8 @@ fn build_support(src: &Path, extra: &[String], out: &Path) {
             let _ = f.set_modified(std::time::SystemTime::now());
         }
     } else {
+        // (built under a name of this process's, then renamed: another
+        // process may build the same object at once)
         let tmp = PathBuf::from(format!("{}.{}", out.display(), std::process::id()));
         let st = std::process::Command::new(&cc)
             .args(CC_ARGS)
@@ -133,6 +135,8 @@ fn build_support(src: &Path, extra: &[String], out: &Path) {
             .status()
             .expect("running cc");
         assert!(st.success(), "building {}", src.display());
+        // (a rename that fails while another process's identical object
+        // is in place leaves a usable one)
         if let Err(e) = std::fs::rename(&tmp, out) {
             let _ = std::fs::remove_file(&tmp);
             assert!(out.exists(), "renaming {}: {e}", tmp.display());
@@ -142,6 +146,12 @@ fn build_support(src: &Path, extra: &[String], out: &Path) {
     drop(lock);
 }
 
+/// The support objects of other keys that no run has used for a day
+/// removed, once a new one is built (under the directory's lock): the
+/// directory is the target directory's, which checkouts share, and a run
+/// dates the object it uses, under the lock, before loading it, so an
+/// object another checkout uses stays. A directory of [`support_object`]'s
+/// goes with its object.
 pub fn remove_stale_objects(dir: &Path, keep: &Path) {
     let day = std::time::Duration::from_secs(24 * 60 * 60);
     let old = |p: &Path| {
@@ -169,6 +179,8 @@ pub fn remove_stale_objects(dir: &Path, keep: &Path) {
     }
 }
 
+/// `p` as an R string literal: a path that is UTF-8 and has no control
+/// character (one that is not would be another path, or no literal).
 pub fn lit(p: &Path) -> String {
     let s = p.to_str().unwrap_or_else(|| panic!("lit: {} is not UTF-8", p.display()));
     assert!(!s.chars().any(char::is_control), "lit: {s:?} has a control character");
@@ -218,10 +230,17 @@ pub fn peek_message(cx: &Cx, e: &RError) -> String {
 
 // ---- booted children ---------------------------------------------------------
 
+/// The variable that makes a process a child of [`booted`]: its value is
+/// the one test the child runs. A test binary started from that child for
+/// another test (capi.rs's death tests) does not take itself for one, and
+/// the child's other children (cc) are no test binaries.
 const BOOTED: &str = "ROBIGO_RTAPI_BOOTED";
 
 const BOOT_HOME: &str = "ROBIGO_RTAPI_BOOT_HOME";
 
+/// The variable that names, in a child of [`booted`], the process that
+/// started it: a process whose parent is another (a descendant that
+/// inherited the markers) is no child of [`booted`].
 const BOOTED_BY: &str = "ROBIGO_RTAPI_BOOTED_BY";
 
 const PATH_VARS: &[&str] = &[
@@ -234,6 +253,14 @@ const PATH_VARS: &[&str] = &[
     "CC",
 ];
 
+/// `var`'s value `v` as the child must see it to mean what it means here:
+/// a path made absolute against this process's working directory. Values
+/// that are no path stay: an empty report (none, the default), and
+/// ROBIGO_GC_PIN_REPORT's `0` (off) and `1` (to stderr: diag.rs). An empty
+/// directory (ROBIGO_ORACLE_LIBRARY, ROBIGO_RSRC, ROBIGO_RESEARCH_CACHE)
+/// names the working directory (its readers join onto it), so it becomes
+/// this one. `CC` is a path only with a `/` in it; a bare name is looked up
+/// in PATH, as here.
 fn for_child(var: &str, v: std::ffi::OsString) -> std::ffi::OsString {
     let cwd = || std::env::current_dir().expect("the working directory").into_os_string();
     match (var, v.to_str()) {
@@ -269,6 +296,20 @@ pub fn this_test() -> String {
     }
 }
 
+/// Run the calling test's body `f` with base started GNU R's way: in this
+/// process when it is the test's own child (the marker names this test),
+/// else in that child, which this starts: the test binary again with
+/// `--exact NAME --test-threads=1 --nocapture`, in a process group of its
+/// own, killed with its children after [`CHILD_SECS`], its output relayed
+/// (shown on a failure, or with `--nocapture`). The child's environment is
+/// set here, on its command: base's database tree of cargo's robigo-rt
+/// (made once per test process, [`db_tree::ensure_db_tree`], and named to
+/// the child), `R_HOME` and its directories as the front end exports them
+/// (`boot::export_r_home`), the conformance cases' settings
+/// (`R_DEFAULT_PACKAGES=NULL`, `LANGUAGE=en`, `C.UTF-8`, UTC; robigo-
+/// conformance's `command`), none of the user's start-up variables, a
+/// private `HOME`, also its working directory ([`db_tree::command_in`]).
+/// The observation modes stay: a step's torture applies to the child.
 pub fn booted(f: impl FnOnce()) {
     let name = this_test();
     if in_booted_child(&name) {
@@ -397,6 +438,9 @@ fn group_members(pgid: i32) -> Vec<i32> {
     out
 }
 
+/// The front end's environment for a start from `home`
+/// (`boot::prepare_env`: `R_HOME` and its directories, the system, site
+/// and user Renviron files), once per process, before its first isolate.
 fn prepare_env_once(home: &Path) {
     static DONE: std::sync::Once = std::sync::Once::new();
     DONE.call_once(|| {
@@ -424,6 +468,14 @@ pub struct Session {
 }
 
 impl Session {
+    /// A session in profile `p` with base started as robigo-rt starts it
+    /// for an Rscript (`--no-echo --no-restore`, not interactive; the
+    /// binary's `run`, its `boot::start` options) from base's database
+    /// tree, and the support library loaded. Only in a child of
+    /// [`booted`] (it panics elsewhere). `ROBIGO_TORTURE_AFTER_START=1`
+    /// holds the environment's torture through the start, as the binary
+    /// holds it (rt-ci's torture steps set it): the start is tortured
+    /// otherwise, as GNU R's is.
     pub fn new(p: Profile) -> Session {
         Session::start(Some(p))
     }
@@ -495,6 +547,10 @@ impl Session {
         s
     }
 
+    /// A session in profile `p` without base (the evaluator, its
+    /// primitives and internals, and the C API), the support library loaded
+    /// through `.Internal(dyn.load(...))`: anywhere, several at once. Its
+    /// isolate is not given the process environment.
     pub fn bare(p: Profile) -> Session {
         let mut iso = OwnedIsolate::new();
         let (console, out, err) = Console::capture();

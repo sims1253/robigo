@@ -1,3 +1,14 @@
+//! What a `&Cx` phase ends with (docs/g3.md §2.4; the E6 review, change 1):
+//! [`Cx::build_with`] runs a closure that reads its inputs and builds a
+//! result under `&Cx`, and the closure says how it ended. [`Built::Done`]
+//! carries the result and plain data about it (warning flags, counts),
+//! which the successful attempt returns to the caller; [`Built::Fail`]
+//! carries an error found while reading, a [`Diag`], raised once the read
+//! interval has ended (an exit takes `&mut Cx`). So a builtin needs no flag
+//! captured from the closure and reset on every attempt, no sentinel
+//! result, and no staging buffer to find its error before it allocates; and
+//! its warnings, signalled from the returned data, stay in GNU R's order
+//! after the computation.
 use crate::exit::{RError, RResult};
 use crate::handle::Ref;
 use crate::isolate::Cx;
@@ -8,6 +19,7 @@ use robigo_heap::{AllocError, NeedGc};
 pub struct Diag<'r> {
     call: DiagCall<'r>,
     msg: Vec<u8>,
+    /// `warning()`s GNU R gives before it raises the error, in order.
     before: Vec<String>,
 }
 
@@ -74,6 +86,9 @@ impl<'g, 'r, M> Built<'g, 'r, M> {
 }
 
 impl Cx {
+    /// Raise `d`: its warnings first (one that is an error, under
+    /// `options(warn = 2)` or a handler's exit, is raised instead), then
+    /// [`Cx::error`] or [`Cx::error_call`].
     pub fn raise(&mut self, d: Diag<'_>) -> RError {
         for w in &d.before {
             if let Err(e) = self.warning(w) {

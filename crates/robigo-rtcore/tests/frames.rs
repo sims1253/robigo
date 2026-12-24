@@ -1,3 +1,5 @@
+// Tests build closures and promises in the raw layer (their constructors
+// are C1's) and read frame words to check what the API keeps private.
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![allow(clippy::undocumented_unsafe_blocks)]
 
@@ -151,6 +153,11 @@ fn test_eval(cx: &mut Cx, expr: Root<'_>, _env: Root<'_>, out: Out<'_>) -> RResu
 
 // ---- listing order ----------------------------------------------------------
 
+/// GNU R lists a closure frame newest first and its arguments last in
+/// formal order; `rm` then reinsertion moves a binding to the front,
+/// reassignment does not; a missing argument is bound; a local the shape
+/// reserves but the call never defined is invisible (`exists` is FALSE).
+/// envir-frames.R, `f(1)`.
 #[test]
 fn closure_frames_list_as_gnu_r() {
     let want = oracle(include_str!("oracle/envir-frames.out"));
@@ -241,6 +248,9 @@ fn overflow_bindings_interleave_by_definition() {
     });
 }
 
+/// `function(a, b = 2, ...)` called as `h(1)`: `b` a default (delayed in the
+/// frame, MISSING 2), `...` missing; all list in formal order.
+/// envir-frames.R, `h(1)`.
 #[test]
 fn arguments_of_every_kind_list_in_formal_order() {
     let want = oracle(include_str!("oracle/envir-frames.out"));
@@ -732,6 +742,14 @@ fn slot_frames_keep_their_objects_alive() {
     });
 }
 
+/// The cost of the slot-frame paths, for the ledger: `ROBIGO_FRAME_OP=<op>
+/// ROBIGO_FRAME_N=<n>` under callgrind, N against 2N (`cargo test --release
+/// --test frames -- --ignored frame_op_cost`). Ops: `local` (a pure lookup
+/// and read of a shape slot in a four-slot closure frame), `define` (a
+/// value replaced there), `scalar` (an unboxed store there), `new` (a
+/// closure frame of three slots, two arguments), `fun` (`findFun3` through
+/// three closure frames to a base function), `super` (`<<-` two frames up:
+/// `setVar` from the enclosure).
 #[test]
 #[ignore]
 fn frame_op_cost() {
@@ -859,6 +877,11 @@ fn tagged_promises_box_once_and_are_no_function() {
     });
 }
 
+/// An environment's overflow block holds at most 2^16 bindings (what a
+/// location encodes): an unhashed environment, all of whose bindings are
+/// beyond its frame's shape, takes 2^16 and refuses one more with robigo's
+/// "not implemented yet" error. The last growth (to 2 MiB) is a large
+/// request, retried after a collection under gctorture.
 #[test]
 #[cfg_attr(miri, ignore = "65,537 symbols")]
 fn an_overflow_block_past_the_slot_limit_is_refused() {
@@ -888,6 +911,9 @@ fn an_overflow_block_past_the_slot_limit_is_refused() {
     });
 }
 
+/// A closure frame of more slots than a binding location encodes (2^16) is
+/// refused with robigo's "not implemented yet" error; one of exactly 2^16
+/// is made.
 #[test]
 #[cfg_attr(miri, ignore = "65,537 symbols")]
 fn a_frame_past_the_slot_limit_is_refused() {

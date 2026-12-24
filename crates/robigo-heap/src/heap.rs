@@ -1,3 +1,14 @@
+//! The block allocator of the mark-region heap, from the memory bake-off
+//! (`experiments/memory/mm-heap`, `docs/ledger/memory.md`).
+//!
+//! 64 KiB, 64 KiB-aligned blocks; granules of `layout::GRANULE` (16) bytes;
+//! size classes (multiples of 16 up to 256, then multiples of 64 up to 2048); objects larger than
+//! 2048 bytes get a dedicated ("large") chunk. Free objects are linked
+//! through their link word (`layout::header::OFF_LINK`), so a freed object
+//! keeps a valid type byte, which the RC variant's stale-purple validation reads.
+//!
+//! The collector (marking, conservative scanning, sweeping) is in
+//! `gc.rs`.
 use crate::layout::{GRANULE, header};
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
 
@@ -68,11 +79,20 @@ pub struct Block {
     pub bump_next: u32, // next granule to carve (data-relative)
     pub granules: u32,
     pub freelist: *mut u8,
+    /// (a 32-bit target: the high half of the pointer above, so that
+    /// every offset is the 64-bit one; written zero, never read)
     #[cfg(target_pointer_width = "32")]
     pub freelist_hi: u32,
     pub chunk_base: *mut u8,
+    /// (a 32-bit target: the high half of the pointer above, so that
+    /// every offset is the 64-bit one; written zero, never read)
     #[cfg(target_pointer_width = "32")]
     pub chunk_base_hi: u32,
+    /// objects in this block the last mark phase found live (immortal
+    /// included). The sweeper compares it with `live_objects`: equal means
+    /// nothing died here and the block's bitmap need not be walked at all.
+    /// Reset to 0 by the sweep that reads it. Large chunks use the same
+    /// pseudo-header word harmlessly (the sweeper never reads it there).
     pub marked: u32,
     /// objects in this block that never die (set once, when the manager
     /// flags the object immortal — before it can be shared). The sweeper
@@ -88,8 +108,13 @@ pub struct Block {
     /// in every block and large chunk: the store barrier's slow path
     /// finds it from the object's address alone
     pub remembered: *mut Remembered,
+    /// (a 32-bit target: the high half of the pointer above, so that
+    /// every offset is the 64-bit one; written zero, never read)
     #[cfg(target_pointer_width = "32")]
     pub remembered_hi: u32,
+    /// A boot block's `bump_next` at the boundary: an object at a granule
+    /// below it was allocated before the boundary (the free list is set
+    /// aside meanwhile, so a later one is carved above it).
     pub boot_bump: u32,
     /// The vector cells (`heapsize::object_cells`, GNU R's VECREC units)
     /// charged to the vector heap's use (`valloc`) for the objects in this
@@ -112,9 +137,13 @@ pub struct Block {
     /// at each walked block (`Core::sweep`).
     pub cells: u32,
     pub starts: [u64; START_WORDS],
+    /// one bit per granule: the object starting here was marked by the
+    /// current collection (cleared by the sweep that reads it).
     pub marks: [u64; START_WORDS],
 }
 
+// the sweeper and the conservative resolver index `starts` and the data
+// through these offsets; `marked` must not push them around
 const _: () = assert!(std::mem::offset_of!(Block, starts) == 64);
 const _: () = assert!(std::mem::offset_of!(Block, marks) == 64 + 8 * START_WORDS);
 const _: () = assert!(std::mem::size_of::<Block>() == DATA_OFF);
@@ -122,6 +151,8 @@ const _: () = assert!(std::mem::offset_of!(Block, marked) == 40);
 const _: () = assert!(std::mem::offset_of!(Block, immortals) == 44);
 const _: () = assert!(std::mem::offset_of!(Block, remembered) == REMEMBERED_OFF);
 
+/// Where a block's or a large chunk's header keeps its heap's remembered
+/// set: the object's address rounded down to [`BLOCK`], plus this.
 pub const REMEMBERED_OFF: usize = 48;
 
 /// Where a large chunk's header keeps its object's charge to the vector
@@ -137,6 +168,20 @@ pub unsafe fn large_cells(base: usize) -> *mut u64 {
     (base + LARGE_CELLS_OFF) as *mut u64
 }
 
+/// The objects a store made the collector trace on every collection (the
+/// store barrier's log): today the immortal objects something was stored
+/// into. A heap has one, in its own allocation, so that the barrier can
+/// append to it without a reference to the `Core` (which the API's callers
+/// own): the slow path finds it through the block header. Its second word
+/// holds the boot heap's freeze's two notes ([`Remembered::DIRTY`],
+/// [`Remembered::PATH_WRITTEN`]), which the frozen-reachability pass reads
+/// at the next collection (`gc/freeze.rs`). Its third, the pinned
+/// lazy-load frames (the embedder's, given at the boot boundary:
+/// `Core::freeze_boundary`), each with the number of frozen promises whose
+/// PRENV it is: a frozen promise's PRENV cleared over one of them needs no
+/// note until the last (`gc::store_slow`). Its fourth, the late freeze's
+/// queue ([`LateQueue`]). Its fifth, the generational collector's dirty-old
+/// log: mortal old objects written since the last collection.
 pub struct Remembered(
     pub std::cell::UnsafeCell<Vec<crate::Sexp>>,
     pub std::cell::Cell<u8>,
@@ -166,11 +211,18 @@ pub struct LateQueue {
 }
 
 impl LateQueue {
+    /// The queue's length past which a push is dropped (a dropped push
+    /// loses only a promotion, and is counted).
     pub const MAX: usize = 4096;
 }
 
 impl Remembered {
+    /// An edge into a frozen object left the frozen graph (a frozen value
+    /// overwritten in a frozen object or a freeze root, or an object queued
+    /// to unfreeze): the next collection runs the frozen-reachability pass.
     pub const DIRTY: u8 = 1;
+    /// An environment's ENCLOS was written: the next collection compares the
+    /// search path's frozen members with its last snapshot.
     pub const PATH_WRITTEN: u8 = 2;
 
     #[inline]
@@ -296,6 +348,11 @@ impl Default for Heap {
 }
 
 impl Drop for Heap {
+    /// A dropped heap gives its chunks back: several isolates share a
+    /// process (docs/g3.md L6), and one that ends must not keep its memory.
+    /// External payloads (EXTDATA) are their owners': `Core`'s drop has run
+    /// their release calls just before this (a `Heap` outside a `Core`
+    /// runs none).
     fn drop(&mut self) {
         for c in self.chunks.drain(..).filter(|c| !c.image) {
             // SAFETY: `try_new_chunk` allocated each chunk with this layout,
@@ -461,6 +518,8 @@ impl Heap {
         }
     }
 
+    /// [`Heap::alloc`] where a refusal cannot be answered (the debug
+    /// mover's copies, during a collection): it aborts.
     pub fn alloc_or_abort(&mut self, size: usize, cells: usize) -> *mut u8 {
         let p = self.alloc(size, cells);
         if p.is_null() {
@@ -475,6 +534,9 @@ impl Heap {
         self.alloc_fast_class(class_index(size), cells)
     }
 
+    /// [`Heap::alloc_fast`] for a slot of class `ci`, the [`class_index`]
+    /// of its size, for a caller that has the class already (a wrong `ci`
+    /// is the caller's bug).
     #[inline(always)]
     pub fn alloc_fast_class(&mut self, ci: usize, cells: usize) -> Option<std::ptr::NonNull<u8>> {
         let cs = &mut self.classes[ci];

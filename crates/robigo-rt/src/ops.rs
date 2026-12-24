@@ -1,3 +1,9 @@
+//! The VM's scalar fast paths for `+`, `<`, `!`, `&`, ...: B1's kernels
+//! (`robigo_rtbuiltins::kernel`, one implementation shared with the
+//! builtins, docs/g3.md §10) applied to two unboxed or plain length-1
+//! operands, with exactly the cases the builtins' own fast paths take
+//! (`do_arith`'s scalar block, `relop`'s numeric scalars). Everything else
+//! is the builtin's: the VM calls it with the operands boxed.
 use robigo_heap::types::*;
 use robigo_rtbuiltins::kernel::arith::{self, ArithOp};
 use robigo_rtbuiltins::kernel::logic;
@@ -30,6 +36,13 @@ pub fn plain_num(x: Ref<'_>) -> Option<Num> {
     }
 }
 
+/// `x op y` for two scalars as GNU R computes it: in byte code (`bc`) as
+/// `bcEval`'s `Arith2` (its fast path, else `cmp_arith2`'s `R_binary`), in
+/// the AST as `do_arith` (its scalar block, or `R_binary` for `^`, `%%`,
+/// `%/%` and logicals). The value, and whether the builtin must take over:
+/// an integer operation overflowed (GNU R's `naflag`), or a `%%` or `^`
+/// lost all accuracy in `myfmod` ([`arith::real_op_lost`]). Their warnings
+/// are the builtin's to signal: the caller takes the slow path then.
 // R: eval.c:Arith2, cmp_arith2; arithmetic.c:do_arith, R_binary
 #[inline(always)]
 pub fn arith2(op: u8, x: Num, y: Num, bc: bool) -> (Num, bool) {
@@ -110,6 +123,10 @@ pub fn logic2(op: u16, x: Num, y: Num) -> i32 {
     if op == 1 { logic::and(x, y) } else { logic::or(x, y) }
 }
 
+/// `==`/`!=` of two plain length-1 character vectors where it needs no
+/// translation: the same CHARSXP (every one is cached), or two ASCII
+/// strings (`Seql`: different cached strings of one known encoding
+/// differ). `Some(None)`: either is NA. None: the builtin decides.
 // R: memory.c:Seql
 #[inline(always)]
 pub fn str_eq(cx: &Cx, x: Ref<'_>, y: Ref<'_>) -> Option<Option<bool>> {

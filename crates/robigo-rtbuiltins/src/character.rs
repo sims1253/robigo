@@ -19,7 +19,9 @@ pub enum NcharType {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Nchar {
     Count(i32),
+    /// GNU R's -1: invalid multibyte string
     Invalid,
+    /// GNU R's -2: not computable in "bytes" encoding
     Bytes,
 }
 
@@ -74,6 +76,8 @@ pub fn r_nchar(s: Option<Str<'_>>, ty: NcharType, allow_na: bool, keep_na: bool,
                 let t = to_native(s, loc).expect("robigo: native");
                 match mbstowcs(&t) {
                     Some(wcs) => {
+                        // Ri18n_wcswidth, which is -1 for a character of
+                        // width -1 (then the count of characters)
                         let mut w = 0i32;
                         let mut bad = false;
                         for &c in &wcs {
@@ -185,6 +189,8 @@ pub fn do_nchar(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out:
         ty != NcharType::Width
     };
     let loc = cx.locale();
+    // allocVector(INTSXP, len), then the counts into it: an element GNU R
+    // cannot count ends the attempt with its error, raised after it
     cx.build_with(out, |cx| {
         let v = Strings::of(cx, x.bind(cx)).expect("robigo: checked");
         let mut r = cx.alloc_vector::<i32>(v.len())?;
@@ -271,6 +277,8 @@ pub fn do_strrep(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
         let times = nv.as_ints().unwrap();
         let na = cx.na_string();
         let mut buf = Vec::new();
+        // Fast cache for `nx == 1` (e.g. `strrep("x", (1:100000) %% 40)`):
+        // cache the interned CHARSXP for small non-negative repeat counts.
         let mut single_cache: [Option<Char<'_>>; 64] = [None; 64];
         for i in fill.start()..ns {
             let el = if nx == 1 { xs.get(0) } else { xs.get(i % nx) };
@@ -478,6 +486,8 @@ pub fn do_starts_with<const CODE: i32>(
     })
 }
 
+/// `nzchar(x, keepNA = FALSE)`: whether each string of `x` (coerced to
+/// character) is not empty; NA is TRUE (its "NA"), or NA with `keepNA`.
 // R: character.c:do_nzchar
 pub fn do_nzchar(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let nargs = args.len();
@@ -647,6 +657,8 @@ fn native_bytes(cx: &mut Cx, x: Root<'_>, i: usize) -> RResult<Vec<u8>> {
     r.map_err(|_| cx.error("translating strings with \"bytes\" encoding is not allowed"))
 }
 
+/// `iswctype(wc, class)` in the C library's locale (`isalpha` and the like
+/// of a byte in a single-byte locale: ASCII only, the C locale's).
 #[inline]
 fn isw(class: robigo_text::tre::Class, wc: u32, loc: robigo_text::Locale) -> bool {
     class.contains(wc, loc)
@@ -726,6 +738,11 @@ pub fn check_valid_name(locale: robigo_rtcore::Locale, name: &[u8]) -> Result<bo
     Ok(name == b"..." || !RESERVED.contains(&name))
 }
 
+/// `isValidName(name)`: whether the native string `name` is a syntactic
+/// name (a letter, or a dot not followed by a digit, then letters, digits,
+/// dots and underscores, by the C library's classes) and not a reserved
+/// word. An invalid multibyte string before the first character that
+/// disqualifies it is `Mbrtowc`'s error.
 // R: gram.y:isValidName
 pub fn is_valid_name(cx: &mut Cx, name: &[u8]) -> RResult<bool> {
     check_valid_name(cx.locale(), name).map_err(|msg| cx.error_bytes(&msg))
@@ -812,6 +829,10 @@ enum Cased {
     Text(Vec<u8>, Encoding),
 }
 
+/// `.Internal(tolower(x))` (CODE 0) and `.Internal(toupper(x))` (CODE 1):
+/// each string with its characters mapped by the C library's `towlower`
+/// or `towupper`; a UTF-8 (or latin1, in a locale that is not latin1)
+/// string comes back UTF-8, another native; the attributes are kept.
 // R: character.c:do_tolower
 pub fn do_tolower<const CODE: i32>(
     cx: &mut Cx,
@@ -832,6 +853,9 @@ pub fn do_tolower<const CODE: i32>(
         return Err(not_yet(cx, Some(call), "tolower/toupper of a package ALTREP vector"));
     }
     let n = x.bind(cx).len().unwrap();
+    // Fast path: when every element is NA or ASCII, case conversion is pure
+    // ASCII byte mapping into one reused buffer via `cx.fill_strings` (no
+    // per-string Vec allocations, no wide-char conversion, no GC restart).
     let all_ascii = {
         let xv = x.bind(cx).as_vector::<Char<'_>>().unwrap();
         let na = cx.na_string();
@@ -1070,6 +1094,11 @@ enum Tr {
     Text(Vec<u8>, Encoding),
 }
 
+/// `.Internal(chartr(old, new, x))`: each string of `x` with the
+/// characters of `old` (with ranges `a-z`) replaced by those of `new` at
+/// the same place; a character `old` names twice maps as its last place
+/// says. Wide characters in a multibyte locale or when a string is
+/// marked; the attributes of `x` are kept.
 // R: character.c:do_chartr
 pub fn do_chartr(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("chartr", true).check_arity(cx, call, args)?;
@@ -1099,6 +1128,8 @@ pub fn do_chartr(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     let n = x.bind(cx).len().unwrap();
     let rloc = cx.locale();
     let mbcs = crate::text::ctype(rloc).mbcs();
+    // marked strings are done in Unicode (IS_UTF8, or IS_LATIN1 in a
+    // locale that is not latin1: none here is)
     let marked = |e: Encoding| matches!(e, Encoding::Utf8 | Encoding::Latin1);
     let use_wc = {
         let enc0 = |r: Root<'_>, cx: &Cx| r.bind(cx).as_vector::<Char<'_>>().unwrap().get(0).enc();

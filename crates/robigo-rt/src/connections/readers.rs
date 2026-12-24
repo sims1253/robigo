@@ -53,6 +53,8 @@ pub fn do_pushback(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     if !f.text {
         return Err(cx.error("can only push back on text-mode connections"));
     }
+    // the lines, last string first (the top of the pushback is the last);
+    // a translation's error pushes none (GNU R's count is set after)
     let mut lines = Vec::new();
     {
         let Some(v) = args.get(cx, 0).as_vector::<Char<'_>>() else {
@@ -117,6 +119,10 @@ pub fn do_clearpushback(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
     Ok(())
 }
 
+/// One line of `readLines`' loop appended into `buf`: the bytes up to a
+/// newline or the end (NULs dropped when `skip_nul`), and the character that
+/// ended it. A gzip read it needs ([`FgetcErr::Need`]) leaves `buf` as it is,
+/// for the line to go on after the read.
 // R: connections.c:do_readLines (the inner loop)
 fn read_line(c: &mut Conn, buf: &mut Vec<u8>, skip_nul: bool, ours: Option<usize>) -> Result<c_int, FgetcErr> {
     loop {
@@ -235,6 +241,8 @@ pub fn do_readlines(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
             return Err(cx.error("cannot read from this connection"));
         }
         if wasopen {
+            // for a non-blocking connection, more input may have become
+            // available, so re-position
             let r = with_conn(cx, ncon, |c| {
                 if c.canseek() && !c.blocking() {
                     let pos = rconn_seek(c, -1.0, 1, 1)?;
@@ -385,6 +393,10 @@ fn read_bytes(cx: &mut Cx, ncon: i32, buf: &mut [u8]) -> RResult<c_int> {
     }
 }
 
+/// `readFixedString(con, len, useBytes)`: `len` characters (bytes when
+/// `!utf8`) from the connection, cut at the first NUL (the warning given
+/// as the NUL is read, once per call); `None` when nothing could be read.
+/// A read that fails (-1) reads a NUL: GNU R's buffer starts zeroed.
 // R: connections.c:readFixedString
 fn read_fixed_string(
     cx: &mut Cx,
@@ -826,6 +838,10 @@ fn text_bytes(cx: &Cx, c: Char<'_>, ty: i32) -> Option<Vec<u8>> {
 
 const BYTES_REFUSED: &str = "translating strings with \"bytes\" encoding is not allowed";
 
+/// `textConnection(description, object, open, env, type)`: an input text
+/// connection over the strings of `object`, each followed by a newline,
+/// already open. Output text connections (`open` "w" or "a") are not
+/// implemented yet.
 // R: connections.c:do_textconnection, newtext, text_init
 pub fn do_textconnection(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "textConnection", 5, true)?;

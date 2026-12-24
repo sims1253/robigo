@@ -86,6 +86,10 @@ pub fn is_initialized(cx: &Cx) -> bool {
     cx.ext::<GrDevicesSlot>().and_then(|s| s.0.get()).is_some()
 }
 
+/// Verify `GrDevicesState` is either uninitialized or still in the clean
+/// post-`R_init_grDevices` default state (default palette, no Cairo DLL,
+/// no active PS/PDF/Cairo fonts) so `grDevices::init` rebuilds it identically
+/// on warm start-image load.
 pub fn can_snapshot(cx: &Cx) -> Result<(), &'static str> {
     let Some(st) = cx.ext::<GrDevicesSlot>().and_then(|s| s.0.get()) else {
         return Ok(());

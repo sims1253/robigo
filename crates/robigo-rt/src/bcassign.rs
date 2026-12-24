@@ -66,6 +66,10 @@ const S_VEXPR: usize = 3;
 const S_REPORT: usize = 4;
 const S_FINAL: usize = 5;
 const S_CODES: usize = 6;
+/// A translated step's own index codes by argument after the object (code
+/// objects and R_NilValue), or R_NilValue: the codes with a RETURN
+/// ([`crate::ir::Op::Return`]'s `g` 1, theirs or a part's inside them),
+/// which only this step runs.
 const S_PARTS: usize = 7;
 const STEP_LEN: usize = 8;
 
@@ -232,6 +236,13 @@ pub unsafe fn part_args(cx: &Cx, t: Sexp, s: Sexp) -> Vec<(String, Sexp, Sexp, S
     out
 }
 
+/// cmp.R's `checkAssign` for the target `place`: a symbol, or calls whose
+/// functions are symbols (or `pkg::f`) down to a symbol. Otherwise the
+/// compiler leaves the assignment to `<-` itself (`cmpSpecial`), the AST's.
+/// Err where checkAssign stops: an empty target (`typeof(place)` reads it),
+/// a call without an argument on the way down (`place[[2]]`: "subscript out
+/// of bounds"), or one whose first argument is empty.
+///
 /// # Safety
 /// `place` is live.
 // R: cmp.R:checkAssign
@@ -338,6 +349,7 @@ pub unsafe fn inflate_assignment_call(cx: &Cx, expr: Sexp) -> Result<Sexp, NeedG
     }
 }
 
+/// A `Ref` of `x`, a live object reachable from a root for this interval.
 fn raw(cx: &Cx, x: Sexp) -> Ref<'_> {
     // SAFETY: each caller passes a cell of a rooted list, a binding's value
     // read in this interval, or a constant of the rooted plan.
@@ -671,6 +683,10 @@ pub unsafe fn run(cx: &mut Cx, act: &Act, dst: Reg, rhs: Reg, plan: Sexp, super_
 
 fn body(cx: &mut Cx, s: Scope<'_>, plan: Root<'_>, rho: Root<'_>, saverhs: Root<'_>, super_: bool) -> RResult<()> {
     let sym = s.root(cx, field(cx, plan, P_SYM));
+    // the right-hand side counts a reference meanwhile (STARTASSIGN's
+    // `if (refrhs) INCREMENT_REFCNT`, STARTASSIGN2's always;
+    // FIXUP_RHS_NAMED does nothing under reference counting), dropped on
+    // every path out as the AST's applydefine drops it here
     let refrhs = (super_ || saverhs.bind(cx).maybe_referenced()).then(|| {
         let p = std::ptr::NonNull::new(saverhs.as_ptr() as *mut robigo_rtcore::Slot).unwrap();
         // SAFETY: a slot of the caller's scope, which outlives the guard,
@@ -1026,6 +1042,9 @@ fn default_args<'s, const LOAD_CONST: bool>(
     Ok(ev)
 }
 
+/// [`default_args`]'s argument loop when the step carries its own index
+/// codes ([`S_PARTS`]). Kept out of [`default_args`] so the common
+/// no-parts path stays small.
 #[cold]
 #[inline(never)]
 fn eval_default_args_with_parts<'s, const LOAD_CONST: bool>(
@@ -1064,6 +1083,13 @@ fn args_of<'s>(cx: &Cx, s: Scope<'s>, call: Root<'_>, setter: bool) -> Vec<(Root
     v
 }
 
+/// An argument expression evaluated as compiled code does in this frame:
+/// a call by its code (compiled with the assignment), at the code's own
+/// depth; a symbol looked up (`GETVAR`, or `GETVAR_MISSOK` with
+/// `missing_ok`: a binding to the missing argument is R_MissingArg); an
+/// empty argument R_MissingArg; a constant itself. R_Visible as bcEval
+/// leaves it: a symbol's GETVAR sets it, a constant's LDCONST with
+/// `LOAD_CONST` (PUSHCONSTARG does not), a call's code sets its own.
 #[inline(always)]
 fn eval_arg<const LOAD_CONST: bool>(
     cx: &mut Cx,

@@ -357,6 +357,12 @@ fn zstd_lib() -> Option<&'static ZstdLib> {
     .as_ref()
 }
 
+/// Detect compression format from memory (`comp_type_from_memory`).
+/// Returns `(type_code, subtype)` where `type_code` matches
+/// `do_memDecompress` (`2` = gzip/zlib, `3` = bzip2, `4` = xz/lzma,
+/// `6` = zstd, `-1` = lzop, which the caller reports), or `None` for
+/// unknown. `with_zlib` also takes zlib's default header as gzip
+/// (`memDecompress`; files do not).
 // R: connections.c:comp_type_from_memory
 pub(super) fn detect_compression(p: &[u8], with_zlib: bool) -> Option<(i32, i32)> {
     // gzip

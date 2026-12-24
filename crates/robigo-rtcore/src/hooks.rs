@@ -22,10 +22,24 @@ pub type ForceFn = for<'a, 'b> fn(&mut Cx, Root<'a>, Out<'b>) -> RResult<()>;
 
 pub type ForceArgFn = for<'a, 'b> fn(&mut Cx, Root<'a>, usize, Out<'b>) -> RResult<()>;
 
+/// The counts the evaluation of a delayed argument's expression would make
+/// (`eval`'s `R_Visible`, depth and evaluation count, or `bcEval`'s entry
+/// poll count for byte code), made in place by a force that takes the value
+/// the caller computed early (docs/g3.md §6.2) instead of evaluating:
+/// `bytecode` when the slot's expression is byte code's, and the
+/// expression's SEXPTYPE (a symbol, a call, or a byte-code object: a
+/// translated call's promise code). False, with nothing counted, when the
+/// evaluation would poll (run finalizers, take an interrupt) or raise the
+/// depth error: the force then evaluates the expression as usual.
 pub type EarlyForceFn = fn(&mut Cx, bool, u8) -> bool;
 pub type WitnessFn = fn(&mut Cx, Sexp);
 pub type WitnessForceFn = fn(&mut Cx, Sexp, Sexp);
 
+/// `DispatchOrEval(call, op, generic, args, rho, &ans, dropmissing = 0,
+/// argsevald = 0)`'s evaluation of a special's arguments (the call's) for
+/// the default method: the values with their names, rooted in the scope,
+/// each value linked until all are evaluated, as `evalListKeepMissing`
+/// links them.
 pub type EvalArgsFn = for<'s, 'a, 'b> fn(&mut Cx, Scope<'s>, Root<'a>, Root<'b>) -> RResult<Args<'s>>;
 
 pub type WarningFn = for<'a> fn(&mut Cx, Option<Root<'a>>, &[u8]) -> RResult<()>;
@@ -36,6 +50,9 @@ pub type ErrorFn = for<'a> fn(&mut Cx, Option<Root<'a>>, &[u8]) -> RError;
 pub struct ErrorCond<'a> {
     pub class: &'static str,
     pub subclass: Option<&'static str>,
+    /// The message in the native encoding's bytes, verbatim (the hook cuts
+    /// it at a NUL and at `BUFSIZE`, as `Rvsnprintf_mbcs` into `emsg_buf`
+    /// does).
     pub msg: &'a [u8],
     pub fields: &'a [(&'static str, Root<'a>)],
     /// `R_signalErrorConditionEx`'s `exitOnly`: calling handlers are not
@@ -64,12 +81,19 @@ pub type WarningCondFn = for<'a, 'b> fn(&mut Cx, Option<Root<'a>>, &WarningCond<
 pub type InterruptFn = fn(&mut Cx) -> RResult<()>;
 
 pub type ExitValueFn = for<'a> fn(&mut Cx, Root<'a>);
+/// `deparse1line_ex(x, abbrev = FALSE, opts)`: the deparsed lines of `x`
+/// joined by newlines, at deparse's widest cutoff; or the message of the
+/// error to raise. Reads only (no R code runs), so a `&Cx` build phase may
+/// call it.
 pub type DeparseFn = for<'g> fn(&'g Cx, Ref<'g>, i32) -> Result<Vec<u8>, String>;
 
 pub type EncodeStringFn = fn(&Cx, &[u8], crate::Encoding) -> Vec<u8>;
 
 pub type FindSymbolFn = fn(&Cx, &[u8]) -> bool;
 
+/// What an internal generic asks the dispatcher: a static descriptor
+/// (builtins name theirs in a `const`), passed by reference so that the
+/// hook call carries one word for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Generic {
     pub name: &'static str,
@@ -111,6 +135,10 @@ pub(crate) fn noop_gettext(_: &Cx, _: &[u8], _: &[u8], _: Option<(&[u8], u64)>) 
 #[derive(Clone, Copy, Debug)]
 pub struct Hooks {
     pub eval: EvalFn,
+    /// `eval` of an expression GNU R holds as byte code: the code of a
+    /// promise that compiled code made (robigo keeps the expression and
+    /// marks the promise, `robigo_heap::extra::promise::BYTECODE`; robigo-rt's
+    /// compiler makes no BCODESXP). Defaults to `eval`'s default.
     pub eval_bytecode: EvalFn,
     pub eval_call: EvalFn,
     pub force_and_call: ForceAndCallFn,
@@ -131,6 +159,9 @@ pub struct Hooks {
     pub deparse: DeparseFn,
     pub encode_string: EncodeStringFn,
     pub has_native_symbol: FindSymbolFn,
+    /// Whether `path` names a built-in pure-Rust base package DLL (e.g.
+    /// `R_HOME/library/methods/libs/methods.so`) so `file.exists()` succeeds
+    /// in `library.dynam()` even when no `.so` file is present on disk.
     pub is_builtin_dll: FindSymbolFn,
     pub witness_closure: WitnessFn,
     pub witness_force: WitnessForceFn,

@@ -1,3 +1,10 @@
+//! envir.c's `.Internal`s over the isolate's environments (N1a's entry
+//! points on `Cx`): `assign`, `get`, `get0`, `exists` (`do_get`, one
+//! function for the three) and `mget`.
+//!
+//! Not here yet, each an error that says so: a frame number as `envir`
+//! (`R_sysframe` needs C2's contexts) and environments that are S4
+//! objects (`R_getS4DataSlot`).
 use crate::attrib::{Attr, Attrs};
 use crate::text::to_native;
 use crate::util::{as_logical, not_yet, str2type};
@@ -128,6 +135,10 @@ pub fn do_delayed(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
     })
 }
 
+/// `findVar1mode(symbol, rho, mode, wants_S4, inherits, doGet)`: the value
+/// of the first binding of `sym` from `rho` (outwards if `inherits`) whose
+/// value has the mode, forcing promises to tell; R_UnboundValue if none.
+/// With mode "any" a promise is returned unforced.
 // R: envir.c:findVar1mode
 fn find_var1_mode(
     cx: &mut Cx,
@@ -467,6 +478,11 @@ pub fn ls_internal3(
     })
 }
 
+/// GNU R's `sortVector(x, FALSE)` of a character vector with no NA (an
+/// environment's names), held as text: `isUnsorted`'s check, then Shell
+/// sort (`ssort2`) by `scmp` (`Scollate`). Scollate's first error is
+/// raised once the sort is done (nothing GNU R does between its
+/// comparisons is observable).
 // R: sort.c:sortVector, isUnsorted, ssort2, scmp
 fn sort_vector_str(cx: &mut Cx, call: Option<Root<'_>>, x: &mut [(Vec<u8>, Encoding)]) -> RResult<()> {
     // (the long vector increments, LONG_VECTOR_SUPPORT)
@@ -606,6 +622,8 @@ pub fn do_env2list(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
             })
             .collect();
         if sorted && k > 0 {
+            // orderVector1(indx, k, names, nalast, decreasing): Scollate,
+            // ties in the listing's order
             let coll = crate::text::Scollator::new(cx);
             let mut err = None;
             order.sort_by(|&i, &j| {
@@ -791,6 +809,11 @@ enum Delayed {
     Env,
 }
 
+/// `R_DelayedBindingExpression`, `R_ForcedBindingExpression` and
+/// `R_DelayedBindingEnvironment` of `sym` in `env`'s own frame: the
+/// expression of the innermost promise of the binding's chain (its source,
+/// if it is byte code: `R_PromiseExpr`), or that promise's environment. An
+/// argument robigo holds as a slot is read as GNU R's promise.
 // R: envir.c:R_DelayedBindingExpression, R_ForcedBindingExpression, R_DelayedBindingEnvironment, R_GetVarLocExpression
 fn delayed_binding(cx: &mut Cx, sym: Root<'_>, env: Root<'_>, what: Delayed, out: Out<'_>) -> RResult<()> {
     use robigo_rtcore::BindingType as B;
@@ -806,6 +829,8 @@ fn delayed_binding(cx: &mut Cx, sym: Root<'_>, env: Root<'_>, what: Delayed, out
         (Delayed::Env, _) => return Err(cx.error("not a delayed binding")),
     }
     cx.scope(|cx, s| {
+        // the binding's value, a promise (not forced: a delayed or forced
+        // binding calls no function)
         let o = s.out(cx);
         let v = o.root();
         cx.find_var_in_frame3(env, sym, true, o)?;
@@ -1046,10 +1071,13 @@ fn dots_at<'s>(cx: &mut Cx, s: Scope<'s>, env: Root<'_>, inherits: bool) -> RRes
     frame_dots(cx, s, e)
 }
 
+/// `asLogical(x)` as a C condition: NA is true.
 fn c_bool(cx: &Cx, x: Ref<'_>) -> bool {
     as_logical(cx, x) != 0
 }
 
+/// `ddfindInFrame(i, rho)`: element `i` of `rho`'s `...` (the index checked
+/// before the frame is read).
 // R: envir.c:ddfindInFrame
 fn dots_nth<'s>(cx: &mut Cx, s: Scope<'s>, rho: Root<'_>, i: i32) -> RResult<Root<'s>> {
     if i <= 0 {
@@ -1230,6 +1258,8 @@ pub fn dot_forced_expr(cx: &mut Cx, i: i32, env: Root<'_>, out: Out<'_>) -> RRes
     dot_element_in_frame(cx, i, env, DotWhat::ForcedExpr, out)
 }
 
+/// `R_GetDotType`, `R_DotDelayedExpression`, `R_DotDelayedEnvironment`,
+/// `R_DotForcedExpression` on `(i, env)` directly (without `resolveDotsEnv`).
 // R: envir.c:R_GetDotType, R_DotDelayedExpression, R_DotDelayedEnvironment, R_DotForcedExpression
 fn dot_element_in_frame(cx: &mut Cx, i: i32, env: Root<'_>, what: DotWhat, out: Out<'_>) -> RResult<()> {
     if matches!(what, DotWhat::Type) {
@@ -1311,6 +1341,12 @@ pub fn do_dot_forced_expr(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Roo
 
 // ---- eapply, builtins --------------------------------------------------------
 
+/// `.Internal(eapply(env, FUN, all.names, USE.NAMES))`, a special: `FUN`
+/// (a symbol) applied to each value of `env`'s frame in `as.list(env)`'s
+/// order (a promise forced), as `FUN(X[[i]], ...)` with `X` the list of
+/// values and `i` bound in `rho` (written in place each time, as GNU R
+/// writes `INTEGER(ind)[0]`); the names, with `USE.NAMES`, listed again
+/// after the calls.
 // R: envir.c:do_eapply, FrameValues, FrameNames
 pub fn do_eapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("eapply", true).check_arity(cx, call, args)?;

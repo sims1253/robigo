@@ -186,6 +186,9 @@ pub unsafe extern "C" fn R_altrep_inherits(x: Sexp, class: Sexp) -> c_int {
     unsafe { (x.is_altrep() && x.tag() == class) as c_int }
 }
 
+/// Write entry `off` of the method table of `class` (GNU R's
+/// `DEFINE_METHOD_SETTER`: no check of the class).
+///
 /// # Safety
 /// `class` is a class object whose table has an entry at `off`.
 unsafe fn set_method(class: Sexp, off: usize, fun: *const c_void) {

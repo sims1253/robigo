@@ -1,3 +1,26 @@
+//! eval.c's `Exec(expr, envir)` and `Tailcall(FUN, ...)` (`do_tailcall`)
+//! and the loop that runs their continuations (`handle_exec_continuation`).
+//!
+//! A call in tail position of a closure's body, in a record with no
+//! `on.exit` code, does not run inside that closure. `do_tailcall` jumps
+//! to the closure's function record with the call, its environment and its
+//! function: an [`ExitKind::Exec`] exit. It lands there as a `return`
+//! would: the jump's legs run as for any jump to that record. Since the
+//! record is the innermost one (`R_GlobalContext`, the `jump_OK` test),
+//! there are no records in between: the jump leaves only the body's
+//! evaluation (the VM's registers, its scope's slots), and the landing
+//! restores the record's saved state (the protect stack's top among it, as
+//! `R_jumpctxt` does). The record then ends as for a `return`, and the exit
+//! is pending again, with no target (robigo-rtcore's `land_exec`). The
+//! closure call that made the record ([`crate::args::apply`], every closure
+//! call's frame) finishes as `applyClosure_core` does and calls
+//! [`landed`], which runs the continuation in place of the call's value:
+//! a loop, so a chain of tail calls takes no stack.
+//!
+//! The continuation's own call is made by [`crate::args::apply_exec`],
+//! which hands a continuation landing in its record back to this loop
+//! instead of starting another. A normal return stays on `apply`'s path:
+//! the exit only ever reaches its error branch.
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Cx, ExitKind, Out, RError, RResult, Ref, Root, ctxt};
 
@@ -67,6 +90,8 @@ pub fn do_tailcall<const TAILCALL: bool>(
     cx.scope(|cx, s| {
         let missing = cx.missing_arg().sexp();
         let (expr, env) = if !TAILCALL {
+            // exec
+            // (installed here: a rare path, kept out of the shared symbols)
             let formals = [cx.install_rooted(s, b"expr")?, cx.install_rooted(s, b"envir")?];
             let formals = formals.map(|f| f.bind(cx).sexp());
             let matched = crate::args::match_builtin_args(cx, s, call, &formals)?;
@@ -163,6 +188,13 @@ pub fn do_tailcall<const TAILCALL: bool>(
     })
 }
 
+/// An `Exec`/`Tailcall` that landed in a closure call's record: the rest
+/// of `applyClosure_core` after `R_execClosure` returned the continuation
+/// (`R_CleanupEnvir(newrho, val)`, `unpromiseArgs(arglist)` when the call
+/// owns `arglist`), then `handle_exec_continuation`. For
+/// [`crate::args::apply_exec`]'s call (`EXEC`) the exit is pending again
+/// for the loop that made it; otherwise the loop runs here, its value
+/// written to `res`, the call's out slot (boxed).
 // R: eval.c:applyClosure_core, applyClosure, handle_exec_continuation
 #[cold]
 #[inline(never)]

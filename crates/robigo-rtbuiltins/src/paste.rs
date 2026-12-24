@@ -1,3 +1,11 @@
+//! paste.c's `.Internal(paste(list(...), sep, collapse, recycle0))` and
+//! `.Internal(paste0(list(...), collapse, recycle0))`: `do_paste`, with GNU
+//! R's encoding marks. Each result is built in one reused buffer and
+//! interned once (docs/g3.md §7).
+//!
+//! GNU R stores each coerced element back into the argument list
+//! (`SET_VECTOR_ELT(x, j, ...)`); here they are held in roots instead, so
+//! the list an R caller passed is never changed.
 use crate::coerce::{Strings, Uncoercible};
 use crate::text::{to_native, to_utf8};
 use crate::util::not_yet;
@@ -226,6 +234,10 @@ fn try_collapse_fast<'a>(cx: &mut Cx, x: Root<'_>, collapse: Root<'_>, out: Out<
     Ok(None)
 }
 
+/// `.Internal(file.path(list(...), fsep))`: the arguments' elements
+/// joined by `fsep`, recycled to the longest; character(0) if any is empty.
+/// Each piece is in UTF-8 in a UTF-8 locale (or when one is marked), else
+/// native; "bytes" strings are an error.
 // R: paste.c:do_filepath
 pub fn do_filepath(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("file.path", true).check_arity(cx, call, args)?;
@@ -523,8 +535,16 @@ fn strings_of<'a>(cx: &'a Cx, x: Root<'_>, elts: &[Option<Root<'_>>]) -> Vec<Str
 
 struct TooLong;
 
+/// Where [`paste_all`] puts each element, joined in a buffer: interned
+/// into the result (without `collapse`: [`Fill`]), or kept for the
+/// collapse ([`Pieces`]). Only the `Fill` can stop the loop for a
+/// collection: the collapse keeps its texts in Rust memory and allocates
+/// its one result at the end, so `paste(..., collapse =)` runs its loop in
+/// one interval, allocating no R object per element.
 trait PasteOut<'g> {
     fn start(&self) -> usize;
+    /// Element `i`, its bytes, whether ASCII, and its mark. True: stop the
+    /// loop (a collection or an interrupt is due).
     fn put(&mut self, cx: &'g Cx, i: usize, buf: &[u8], ascii: bool, enc: Enc) -> Result<bool, NeedGc>;
 }
 
@@ -558,6 +578,10 @@ impl<'g> PasteOut<'g> for Pieces {
     }
 }
 
+/// The pasting of `do_paste` (under `&Cx`: nothing here can fail but the
+/// allocation): the elements from `out.start()` on, each joined in one
+/// reused buffer and given to `out` (which may stop the loop for a
+/// collection: [`Cx::fill_strings`] runs it again from there).
 // R: paste.c:do_paste
 fn paste_all<'g, O: PasteOut<'g>>(
     cx: &'g Cx,
@@ -596,6 +620,8 @@ fn paste_all<'g, O: PasteOut<'g>>(
     let sv = strings_of(cx, x, elts);
     let loc = cx.locale();
     let sep = sep.map(crate::coerce::text);
+    // (translateChar(sep) was checked; a sep needs none in a UTF-8 locale
+    // unless latin1, which is translated per use below)
     let csep_native = sep.map(|s| to_native(s, loc).expect("robigo: sep checked")).unwrap_or_default();
     let sepw = if sep.is_some() { csep_native.len() } else { 0 };
     let (sep_ascii, sep_known, sep_utf8, sep_bytes) = match sep {
@@ -626,6 +652,9 @@ fn paste_all<'g, O: PasteOut<'g>>(
             use_utf8 = false;
         }
         buf.clear();
+        // whether every piece and separator added is ASCII, so the result
+        // is (an ASCII text is the same in every encoding, and is never
+        // ENC_KNOWN: the marks below are unchanged by it)
         let mut ascii = true;
         for (j, p) in pcs.iter().enumerate() {
             if let Some((cs, cs_ascii)) = *p {

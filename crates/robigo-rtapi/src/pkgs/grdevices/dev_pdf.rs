@@ -118,6 +118,7 @@ struct PdfDesc {
     dev_id: usize,
     /// `None` for `pdf(NULL)` (null/in-memory PDF device).
     filename: Option<String>,
+    /// Pre-opened output sink for the current file/pipe so invalid paths fail at device creation.
     sink: Option<OutputSink>,
     title: String,
     author: String,
@@ -263,6 +264,8 @@ impl PdfDesc {
         }
     }
 
+    /// Apply pattern fill if `gc.pattern_fill` is an integer pattern reference; returns true if set.
+    /// Called from leaf `DevDesc` callbacks where no `Cx` is active.
     fn apply_pattern_or_fill(&mut self, gc: &RGeGcontext) -> bool {
         let pat_idx = if !gc.pattern_fill.is_null() {
             // SAFETY: check whether `pattern_fill` is an INTSXP holding a pattern index.

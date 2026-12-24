@@ -26,8 +26,13 @@ fn fakes() -> &'static (PathBuf, PathBuf, PathBuf, PathBuf) {
     static FAKES: OnceLock<(PathBuf, PathBuf, PathBuf, PathBuf)> = OnceLock::new();
     FAKES.get_or_init(|| {
         use std::os::unix::fs::PermissionsExt;
+        // in cargo's target directory, so the fakes go with it (`cargo
+        // clean`), not in /tmp: a test process has no exit hook to remove
+        // them, so each run removes the ones of test processes that are gone
         let parent = Path::new(env!("CARGO_TARGET_TMPDIR"));
         sweep_fakes(parent);
+        // the pid for the sweep, and a time so that a reused pid never
+        // adopts (or has swept under it) another run's directory
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let dir = parent.join(format!("{FAKES_PREFIX}{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(parent).unwrap();
@@ -80,6 +85,9 @@ fn sweep_fakes(parent: &Path) {
     }
 }
 
+/// The newest modification time of `p` and everything under it, not
+/// following symbolic links; what cannot be read counts as written now (a
+/// fixture whose age is unknown stays).
 fn newest(p: &Path) -> std::time::SystemTime {
     let now = std::time::SystemTime::now();
     let Ok(m) = std::fs::symlink_metadata(p) else { return now };
@@ -118,6 +126,10 @@ fn a_gone_test_process_leaves_no_fakes_behind() {
         std::fs::create_dir_all(d).unwrap();
         std::fs::write(d.join("cat"), "x").unwrap();
     }
+    // every directory but `fresh` last touched two days ago, the live
+    // process's too (so the pid check alone keeps it); `fresh`, of another
+    // gone pid, has a file written today inside an old directory (it may be
+    // another namespace's, still in use)
     let two_days_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 24 * 3600);
     for d in [&gone, &fresh, &live, &other] {
         std::fs::File::open(d.join("cat")).unwrap().set_modified(two_days_ago).unwrap();
@@ -490,6 +502,8 @@ fn a_case_starts_with_sigint_at_its_default() {
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
     let mut o = opts(&RT, fake);
     o.filter = Some("tests/rt/smoke/sig.R".into());
+    // the process's SIGINT ignored for the run, restored on drop (a panic
+    // included: the binary's later tests must not inherit it)
     struct Restore(libc::sighandler_t);
     impl Drop for Restore {
         fn drop(&mut self) {

@@ -1,3 +1,10 @@
+//! Lazy dynamic loader for the system's ICU library (`libicui18n.so`),
+//! ported from GNU R 4.6.2 (`src/main/util.c:do_ICUset`, `do_ICUget`,
+//! `Scollate`).
+//!
+//! Only loaded on demand when `icuSetCollate` requests a tailored locale or
+//! collator attribute; default `C.UTF-8` root collation stays on ICU4X
+//! (`robigo-text`) with zero `dlopen` overhead at startup.
 #![allow(unsafe_code)]
 
 use std::cmp::Ordering;

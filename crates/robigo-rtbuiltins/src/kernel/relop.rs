@@ -22,6 +22,7 @@ pub const GEOP: u8 = 5;
 pub const GTOP: u8 = 6;
 
 impl RelOp {
+    /// The operator of `code` (a names.c `code` value). Panics on any other.
     pub const fn from_code(code: u8) -> RelOp {
         match code {
             EQOP => RelOp::Eq,
@@ -92,6 +93,7 @@ pub fn real_int(op: RelOp, x: f64, y: i32) -> i32 {
     if x.is_nan() || y == NA_INTEGER { NA_LOGICAL } else { op.test(x, y as f64) as i32 }
 }
 
+/// Complex numbers: only `==` and `!=` (the caller rejects the others).
 // R: relop.c:complex_relop
 #[inline(always)]
 pub fn complex(op: RelOp, x: Rcomplex, y: Rcomplex) -> i32 {

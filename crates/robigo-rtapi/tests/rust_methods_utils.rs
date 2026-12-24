@@ -282,6 +282,9 @@ d0 && d1 && (d2 == {flip_dispatch}) &&
     }
 }
 
+/// Issue #1274 (item 1): `Op::Not` dispatches S4 `!` methods with observable
+/// side effects; neither bytecode compilation (`enableJIT(3)`) nor the Tier 1
+/// native JIT may drop or reorder those side effects.
 #[test]
 fn op_not_s4_dispatch_side_effects_preserved_under_bytecode_and_jit() {
     let bin = Path::new(env!("CARGO_BIN_EXE_robigo-rt"));

@@ -87,6 +87,9 @@ fn call_by_name_checks_the_registered_argument_count() {
     });
 }
 
+/// Lookup settings changed after calls by name (robigo caches `.Call`'s
+/// lookups; GNU R on Linux looks up every call): the next call by name
+/// sees them.
 #[test]
 fn a_later_lookup_setting_holds_for_the_next_call() {
     booted(|| {
@@ -237,6 +240,8 @@ fn dyn_unload_calls_r_unload_and_clears_the_references() {
             assert_eq!(s.err("dyn.unload(dp[[\"path\"]])"), format!("shared object '{path}' was not loaded"), "{p:?}");
             // the copies the references held are freed once, at the unload
             s.val("rm(s1, s2, r); invisible(gc())");
+            // dl_force turned dynamic lookup off: R_dlsym does not find its
+            // R_unload_dl_force, which is not called
             s.val("dyn.unload(df[[\"path\"]])");
             assert_eq!(s.stdout(), "", "{p:?}");
             // loaded again: initialized again
@@ -305,6 +310,10 @@ impl Drop for Disarm {
     }
 }
 
+/// A library's initializers run inside `dyn.load`'s `dlopen`, and its
+/// finalizers inside `dyn.unload`'s `dlclose`, with the environment's lock
+/// held shared, so no isolate's `Sys.setenv` writes while they may read it
+/// (clib::with_env_shared).
 #[test]
 fn a_librarys_initializers_and_finalizers_hold_env() {
     booted(|| {
@@ -318,6 +327,10 @@ fn a_librarys_initializers_and_finalizers_hold_env() {
         let _disarm = Disarm { so: so.clone(), dir };
         std::fs::write(format!("{}.armed", so.display()), b"").unwrap();
         let mut s = Session::new(Profile::Eval);
+        // The two phases cannot overlap: the constructor and the destructor run
+        // on this thread, inside `dlopen` and `dlclose`, and remove their
+        // markers before they return (dlinit_test.c), so once `s.val` returns
+        // the next `.ready` can only be the next phase's.
         let joined = |t: std::thread::JoinHandle<Option<bool>>, what: &str| {
             let held = t.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
             assert!(held.is_some(), "the {what} never signalled (60 s)");
@@ -366,6 +379,10 @@ fn a_librarys_constructor_and_destructor_can_call_r_c_api() {
     });
 }
 
+/// A shared object constructor calling `date()`, `as.POSIXlt(..., tz=...)`,
+/// `Sys.setenv(...)`, or `parallel:::mcfork()` fails cleanly under the loader
+/// instead of deadlocking on `ENV` / `TzSessionLock` / atfork `prepare`, while
+/// `Sys.getenv()` reuses the outer shared `ENV` hold and succeeds.
 #[test]
 fn a_librarys_constructor_refuses_tz_env_write_and_mcfork_and_allows_getenv() {
     booted(|| {
@@ -441,6 +458,12 @@ fn a_non_home_isolates_constructor_uses_its_own_loader_and_env_hold() {
     });
 }
 
+/// The support objects' cleanup (tests/common's `remove_stale_objects`): a
+/// directory another test has just made for its object, still empty, is not
+/// stale and stays (CI's cold runs lost such a directory to a parallel test's
+/// cleanup, and the compiler then had nowhere to write, #955); an empty one
+/// whose own mtime is over a day old, left by a crashed run, goes. (Here, in
+/// one test binary, not in every one that declares `mod common`.)
 #[test]
 fn the_cleanup_keeps_a_new_empty_support_directory_and_removes_an_old_one() {
     let base = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("cleanup-test-{}", std::process::id()));

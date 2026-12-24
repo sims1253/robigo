@@ -1,3 +1,23 @@
+//! Start image capture, cache management, keyed integrity verification,
+//! forked writer, `SIGBUS` handler, and `ROBIGO_START_IMAGE=verify`
+//! (`docs/namespace-snapshot.md`, Stage 2 of #1221).
+//!
+//! Boundary 1 (`methods`, after `.OptRequireMethods` for
+//! `R_DEFAULT_PACKAGES=NULL`):
+//! - Warm hit (`ROBIGO_START_IMAGE=1`): verify the keyed header + tables
+//!   checksum and compare the embedded `StartInputs` manifest before `mmap`ing
+//!   the heap body, restore `OwnedIsolate`, extensions, `rdynload` DLLs/extptrs,
+//!   and `tcache` mappings, install the `SIGBUS` truncation guard, and resume
+//!   after boundary 1.
+//! - Cold miss (`ROBIGO_START_IMAGE=1`, single-threaded): `fork()` at boundary
+//!   1 so the child freezes, collects, writes to a `create_new(true)` (`0600`)
+//!   temp file in the user-owned (`0700`) cache directory, atomically renames
+//!   it into place, prunes stale `<build-id>` subdirectories, and `_exit(0)`s
+//!   while the parent continues immediately.
+//! - Verify (`ROBIGO_START_IMAGE=verify`): run the normal start, load the
+//!   image into a second isolate at boundary 1, and compare both `Persist`
+//!   state field-by-field and the heap graph structurally from the same roots,
+//!   failing with the first differing path on any mismatch.
 #![allow(unsafe_code)]
 
 use crate::boot::Engine;
@@ -14,6 +34,8 @@ use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Boundary {
+    /// Boundary 1 (`methods`): after `.OptRequireMethods` (profiles / `.RData`
+    /// run after load).
     Methods,
     Start,
 }
@@ -41,6 +63,7 @@ pub struct Config {
     pub build_id: String,
     /// Settled front-end inputs for `robigo_inputs::Record::compare`.
     pub given: Vec<(String, Vec<u8>)>,
+    /// Initial received process environment captured before Renviron mutations.
     pub received_env: std::sync::Arc<robigo_inputs::ReceivedEnv>,
     /// Cache root (`${XDG_CACHE_HOME:-~/.cache}/robigo/start`) resolved once
     /// from the pre-start environment so lookup and capture always agree even
@@ -93,6 +116,8 @@ pub(crate) fn build_config(
     Some(ConfigBox::new(Config { mode, build_id: build_id.to_string(), given, received_env, cache_root }))
 }
 
+/// Extra `Persist` payload stored in the start-image isolate envelope alongside
+/// `Isolate` and `Cx::ext` (shares the same relocated `Sexp` root vector).
 #[derive(Persist)]
 struct ExtraPayload {
     dlls: DllSnapshot,
@@ -251,6 +276,10 @@ pub fn is_single_threaded() -> bool {
         let Ok(mut f) = std::fs::File::open("/proc/self/status") else {
             return false;
         };
+        // Read into a stack buffer and return as soon as the `Threads:` line
+        // is seen (typically within the first ~1 KiB), avoiding heap allocation
+        // and trailing reads while still handling large `Groups:` lines up to
+        // 64 KiB if a kernel ever places `Threads:` later.
         let mut buf = [0u8; 4096];
         let mut carry = 0usize;
         let mut total = 0usize;
@@ -281,6 +310,8 @@ pub fn is_single_threaded() -> bool {
             }
             let rem = len - start;
             if rem == buf.len() {
+                // Single line longer than 4 KiB (e.g. huge `Groups:`); skip it
+                // cleanly only when it cannot start with `Threads:`.
                 if !buf.starts_with(b"Threads:") {
                     carry = 0;
                     continue;
@@ -374,6 +405,10 @@ fn gnu_build_id() -> Option<Vec<u8>> {
         unsafe {
             let st = &mut *data.cast::<State>();
             let info = &*info;
+            // Only inspect the main executable (empty `dlpi_name`). If a loader
+            // ever reports a non-empty `dlpi_name` for the main executable, all
+            // entries are skipped and `build_id_bytes` falls back cleanly to
+            // the executable-stat identity.
             if !info.dlpi_name.is_null() && *info.dlpi_name != 0 {
                 return 0;
             }
@@ -552,6 +587,9 @@ fn lookup_key_for_boundary(mut base: Hasher128, boundary: Boundary) -> String {
     hex_encode(&base.finish())
 }
 
+/// Lookup key hex string (`<key>.rsi` stem) from settled boundary inputs.
+/// Correctness is always checked against the full authenticated `StartInputs`
+/// manifest; the key keeps distinct configurations in separate files.
 #[allow(clippy::too_many_arguments)]
 fn lookup_key_hex(
     boundary: Boundary,
@@ -841,6 +879,8 @@ fn load_or_create_key(root: &Path, create: bool) -> Option<[u8; 16]> {
     if !create {
         return None;
     }
+    // If `.key` exists but failed validation (wrong mode/owner/symlink/len),
+    // do not overwrite or trust it: silently skip caching.
     #[allow(clippy::disallowed_methods)] // inputs: checking whether start-image key file already exists
     if std::fs::symlink_metadata(&key_path).is_ok() {
         return None;
@@ -917,6 +957,7 @@ static MAPPED_END: AtomicUsize = AtomicUsize::new(0);
 /// reads it without `static mut` or data races).
 static MAPPED_PATH: AtomicPtr<SigbusPath> = AtomicPtr::new(std::ptr::null_mut());
 static PREV_SIGBUS: AtomicPtr<libc::sigaction> = AtomicPtr::new(std::ptr::null_mut());
+/// 0 = not installed, 1 = installed, 2 = restored previous disposition on out-of-range fault.
 static SIGBUS_STATE: AtomicUsize = AtomicUsize::new(0);
 
 extern "C" fn sigbus_handler(sig: libc::c_int, info: *mut libc::siginfo_t, _ucontext: *mut libc::c_void) {
@@ -942,6 +983,8 @@ extern "C" fn sigbus_handler(sig: libc::c_int, info: *mut libc::siginfo_t, _ucon
             }
         }
     }
+    // Not in our mapped start-image range: restore previous disposition at most
+    // once (CAS 1 -> 2) and re-raise.
     if SIGBUS_STATE.compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire).is_ok() {
         let prev = PREV_SIGBUS.load(Ordering::Acquire);
         // SAFETY: `prev` was populated before `PREV_SIGBUS` was published; fall
@@ -1026,6 +1069,9 @@ impl Drop for SigbusScope {
     }
 }
 
+/// Rebuilt per-isolate extension installed on warm-loaded isolates so dropping
+/// the isolate (including on `StartError::ProcessRuntime` / `StartError::TempDir`
+/// or session exit) automatically clears the `SIGBUS` mapped-range guard.
 struct SigbusGuardExt(bool);
 robigo_rtcore::impl_rebuilt_ext!(SigbusGuardExt);
 
@@ -1523,6 +1569,8 @@ pub(crate) fn capture_forked(
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
 
+    // Check thread count once immediately before forking (single `/proc/self/status`
+    // read, minimizing both the TOCTOU window and cold-miss syscall/Ir overhead).
     if !is_single_threaded() {
         if debug {
             eprintln!("robigo start-image: capture skipped (process is not single-threaded)");
@@ -1710,6 +1758,9 @@ pub(crate) fn verify_at_boundary(
     }
     let manifest = encode_manifest(boundary, &record);
 
+    // Prefer an existing cached image when present and valid; otherwise write
+    // one (via a forked child when single-threaded so `cx` stays untouched, or
+    // directly in memory when multi-threaded in tests).
     let maybe_loc =
         resolve_location(boundary, cfg, home, numeric, engine, no_echo, quiet, interactive, loc_utf8, loc_names, true);
 

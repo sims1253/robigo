@@ -22,6 +22,8 @@ fn findspec(f: &[u8]) -> usize {
     p
 }
 
+/// `checkfmt(fmt, pattern)`: true (an error) unless the conversion is one
+/// of `pattern`.
 fn checkfmt(f: &[u8], pattern: &[u8]) -> bool {
     if f.first() != Some(&b'%') {
         return true;
@@ -61,6 +63,9 @@ enum CompiledPart {
     StrSpec { arg: usize, spec: Spec },
 }
 
+/// Try to compile a single ASCII format string (without `*` widths) once after
+/// row 0 has finished coercions, so rows `1..maxlen` skip re-parsing the format
+/// string, `row_use_utf8`, `tr_cow`, `checkfmt`, and `Spec::parse`.
 fn try_compile_fmt(cx: &Cx, fmt_arg: Root<'_>, a: &[Root<'_>]) -> Option<Vec<CompiledPart>> {
     let fc = fmt_arg.bind(cx).as_vector::<Char<'_>>()?.get(0);
     if !fc.is_ascii() || fc.bytes().len() > MAXLINE {
@@ -758,6 +763,8 @@ pub fn do_sprintf(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, ou
             (output, use_utf8)
         };
 
+        // Rows 0..maxlen into `out` via `Cx::fill_strings` so collections run
+        // between elements (E4).
         let compiled = if nfmt == 1 && maxlen > 1 { try_compile_fmt(cx, fmt_arg, &a) } else { None };
         let mut trunc_warns = 0usize;
         cx.fill_strings(out, maxlen, |cx, fill| {

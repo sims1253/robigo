@@ -1,6 +1,7 @@
 use robigo_rtcore::Sexp;
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 
+/// `isMethodsDispatchOn()`: leaf predicate, allocates nothing.
 // R: objects.c:isMethodsDispatchOn
 #[unsafe(no_mangle)]
 pub extern "C" fn isMethodsDispatchOn() -> c_int {
@@ -183,6 +184,9 @@ crate::entry! {
         }
     }
 
+    /// `getPRIMNAME(object)` (`names.c:getPRIMNAME`).
+    /// Returns a permanent NUL-terminated pointer for the isolate's lifetime
+    /// without allocating on the R heap.
     // R: names.c:getPRIMNAME
     [1] fn getPRIMNAME(object: Sexp) -> *const c_char => |cx, _s| {
         let Some(name) = robigo_rt::prims::prim_name(cx, object.bind(cx)) else {

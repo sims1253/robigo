@@ -26,6 +26,8 @@ use robigo_heap::types::*;
 use robigo_rtcore::{Cx, Out, RResult, Ref, Root, Scope};
 
 pub(super) enum SkipErr {
+    /// A native stream's hooked object: what follows is the hook's to
+    /// read, by its own grammar, so nothing past it can be skipped.
     Hooked,
     Msg(String),
 }
@@ -145,14 +147,30 @@ pub(super) struct Reader<'h, 'r, const V: bool, const C: bool> {
     nat2nat: Conv,
     nat2utf8: Conv,
     tkey: Option<crate::tcache::RecordKey>,
+    /// A reference callback (`PERSISTSXP`'s restore hook, `findPackageEnv`,
+    /// `..getNamespace`) returned something other than an environment: an
+    /// object the stream did not make, which a lazy-load fetch does not
+    /// offer to the late freeze ([`unserialize_keyed`]).
     foreign: bool,
     scanning: bool,
     runs_code: bool,
+    /// The scan's reference table: each item `AddReadRef` would add, in
+    /// order, a symbol's name or None (an environment, a persistent name,
+    /// ...), so that a reference in an ALTREP object's class info
+    /// ([`Reader::scan_altrep`]) is resolved, and a reference's index is
+    /// checked against the table's length.
     scan_refs: Vec<Option<Vec<u8>>>,
     scan_stack: usize,
+    /// The deepest `scan_stack` the C stack has been found to have room
+    /// for: a level no deeper is not probed again.
     scan_probed: usize,
     scan_code: Vec<i32>,
     scan_materialized: f64,
+    /// The stream's strings are in an encoding not the session's (a
+    /// version 3 header's), which [`Reader::read_char`] translates: None if
+    /// not, else whether the read knows the encoding ([`codeset`]). An
+    /// unmarked string is code where the translation can warn or fail
+    /// ([`Reader::scan_char_body`]).
     scan_foreign: Option<bool>,
 }
 
@@ -184,6 +202,10 @@ const READ_BC_LANG_LEVEL: usize = 1 << 10;
 /// record itself stays compact.
 const SCAN_MATERIALIZE_MAX: f64 = (1u64 << 24) as f64;
 
+/// Whether [`Reader::altrep`] reads an ALTREP object's serialized state of
+/// type `t` and length `len` (robigo-rt's own classes are the compact
+/// sequences: their state is `c(n, n1, inc)`, an INTSXP or a REALSXP), the
+/// check [`Reader::scan_altrep`] shares.
 fn altrep_state_readable(t: u8, len: usize) -> bool {
     matches!(t, INTSXP | REALSXP) && len >= 3
 }
@@ -369,6 +391,26 @@ fn unserialize_with<const V: bool, const C: bool>(
     })
 }
 
+/// Whether unserializing `data` (a lazy-load record, whose value
+/// `lazyLoadDBfetch` forces when it is a promise) would run R code: a
+/// persistent name's hook (`PERSISTSXP`, the fetch's `envhook`), a package
+/// environment's `findPackageEnv` (`PACKAGESXP`), `..getNamespace` for a
+/// namespace not registered (`NAMESPACESXP`: it loads it; for a registered
+/// one it returns it from `.Internal(getRegisteredNamespace(name))`, base
+/// code no user code sees), or the value a promise; and an ALTREP object
+/// the reader does not read as robigo-rt's own class ([`Reader::scan_altrep`]:
+/// GNU R would look its class up, maybe loading its package, and call the
+/// class's method). True as well for a
+/// stream the skip does not read through (whose read would signal an
+/// error), and, conservatively, for what the read takes but could run
+/// code, warn or fail over: byte code bcEval does not run (read as its
+/// first constant), an unmarked string of a foreign encoding the
+/// translation may fail or warn for ([`Reader::scan_char_body`]), compact
+/// sequences to materialize past
+/// [`SCAN_MATERIALIZE_MAX`], nesting past the C stack left
+/// ([`READ_STACK_LEVEL`]), and the scan's other conservative answers. It
+/// reads the stream's grammar only ([`Reader::skip_item`]): nothing is
+/// built, no condition signalled.
 // R: serialize.c:ReadItem (PERSISTSXP, PACKAGESXP, NAMESPACESXP),
 // R_FindNamespace1, envir.c:R_FindPackageEnv, namespace.R:..getNamespace
 pub(super) fn record_runs_code(cx: &mut Cx, data: Vec<u8>) -> RResult<bool> {
@@ -482,6 +524,10 @@ fn cx_string<'g>(cx: &'g Cx, b: &[u8]) -> Result<Ref<'g>, robigo_heap::NeedGc> {
     cx.mk_string(b, Encoding::Native)
 }
 
+/// The format a stream's first two bytes name, None for none: `InFormat`'s
+/// test, shared by [`in_format`] and [`Reader::scan_record`]. A `"\nA"`
+/// header (an ASCII stream written with a newline first) has a third byte,
+/// which the caller reads.
 // R: serialize.c:InFormat
 fn header_format(b: [u8; 2]) -> Option<Format> {
     match b {
@@ -1143,6 +1189,8 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                     return Ok(());
                 }
                 PERSISTSXP if !self.scanning && self.inp.native_has_hook() => {
+                    // what follows is the hook's to read (nanonext writes
+                    // its own bytes there): no grammar to skip it by
                     return Err(SkipErr::Hooked);
                 }
                 PERSISTSXP | PACKAGESXP | NAMESPACESXP => {
@@ -1166,6 +1214,11 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
             match t {
                 SYMSXP if self.scanning => {
                     let name = self.scan_char(cx)?;
+                    // (installTrChar errors for a name that is no string,
+                    // empty or longer than MAXIDSIZE; a name NA or not
+                    // ASCII it may translate, with a warning for what does
+                    // not translate: "runs code" for these too, more than
+                    // the read needs, as a name in base is ASCII)
                     self.runs_code |= !name.as_ref().is_some_and(|n| {
                         !n.is_empty() && n.len() <= robigo_rtbuiltins::text::MAXIDSIZE && n.is_ascii()
                     });
@@ -1173,6 +1226,11 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                     return Ok(());
                 }
                 SYMSXP => return self.skip_item(cx),
+                // (the reader's restore_env refuses frames and tables of
+                // shapes GNU R reads: an environment is the compile's to
+                // leave to cmp.R. makeLazyLoadDB writes every environment
+                // other than a namespace's or a package's as a persistent
+                // name, so a lazy-load record holds none.)
                 ENVSXP if self.scanning => return Err("an environment".into()),
                 ENVSXP => {
                     self.inp.integer(cx)?;
@@ -1190,6 +1248,8 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                     }
                     self.skip_item(cx)?;
                     flags = self.inp.integer(cx)?;
+                    // (read_iterative reads a tail that is no cell one
+                    // level down: a compact sequence there is materialized)
                     if self.scanning && !is_cell(flags) {
                         return self.scan_nested(cx, READ_STACK_LEVEL, |rd, cx| rd.skip_flags(cx, flags));
                     }
@@ -1234,12 +1294,21 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                     self.skip_vector_body(cx, t, n)?;
                 }
                 BCODESXP => {
+                    // (ReadBC's `allocVector(VECSXP, reps)`: a count no
+                    // record has the BCREPDEFs for is the scan's "runs
+                    // code", an allocation it does not promise)
                     let reps = self.inp.integer(cx)?;
                     let reps = match usize::try_from(reps) {
                         Ok(n) if !self.scanning || n <= self.inp.remaining() => n,
                         _ if self.scanning => return Err("a count of shared cells the record cannot hold".into()),
                         _ => 0,
                     };
+                    // (read_other reads byte code bcEval does not run as
+                    // its first constant, which the fetch evaluates if it
+                    // is a promise: "runs code" for any such item, more
+                    // than a constant there needs. ReadBC's frames, and
+                    // ReadBC1's and ReadBCConsts' with their scopes, are a
+                    // level of the read's stack more.)
                     let runs = self.scan_nested(cx, READ_STACK_LEVEL, |rd, cx| rd.skip_bc1(cx, reps))?;
                     if !runs && self.scanning {
                         return Err("byte code this R does not run".into());
@@ -1310,6 +1379,13 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         self.scan_char_body(cx, flags)
     }
 
+    /// A CHARSXP's length, bytes and attributes (its `flags` read), as
+    /// `read_other` takes them: None for NA; Err for a length the reader
+    /// refuses, and for bytes with a NUL (mk_char's "embedded nul in
+    /// string"). An unmarked string of a stream in a foreign encoding sets
+    /// `runs_code` where read_char's translation can fail or warn: any, for
+    /// an encoding it does not know; one not ASCII, for one it knows (more
+    /// than the read needs: latin1 to UTF-8 always converts).
     // R: serialize.c:ReadItem_Recursive (CHARSXP), envir.c:mkCharLenCE
     fn scan_char_body(&mut self, cx: &mut Cx, flags: i32) -> Result<Option<Vec<u8>>, String> {
         let len = self.inp.integer(cx)?;
@@ -1320,6 +1396,10 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         if b.as_ref().is_some_and(|b| b.contains(&0)) {
             return Err("embedded nul in string".into());
         }
+        // (read_char translates an unmarked string from a foreign encoding:
+        // an encoding it does not know is its error, and a string not
+        // ASCII may not translate, with a warning; ASCII from a known one
+        // translates as it is)
         if let Some(known) = self.scan_foreign
             && super::marked_encoding(unpack(flags).1).is_none()
             && b.as_ref().is_some_and(|b| !known || !b.is_ascii())
@@ -1332,6 +1412,15 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         Ok(b)
     }
 
+    /// [`record_runs_code`]'s `ALTREP_SXP`: what [`Reader::altrep`] reads,
+    /// checked as it checks it: the class info `list(class, package,
+    /// type)` (two symbols, or references to symbols read before, and an
+    /// integer) one of robigo-rt's own classes
+    /// ([`robigo_rtcore::altrep::own::OwnClass::from_names`], the reader's
+    /// table), and its state one [`altrep_state_readable`] admits; then the
+    /// attributes. Anything else is Err: GNU R would look the class up (and
+    /// maybe load its package) and call its method, robigo-rt's reader
+    /// raises an error; the fetch is cmp.R's to force.
     // R: serialize.c:ReadItem_Recursive (ALTREP_SXP), InRefIndex
     fn scan_altrep(&mut self, cx: &mut Cx) -> Result<(), SkipErr> {
         let refuse = || Err(SkipErr::from("an ALTREP object the reader does not read"));
@@ -1399,6 +1488,8 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
             return refuse();
         }
         if self.scan_stack > 0 {
+            // (a negative length the reader takes as 0; NaN, which it
+            // also does, is refused: a conservative answer)
             self.scan_materialized += if st[0] < 0.0 { 0.0 } else { st[0] };
             if !(self.scan_materialized <= SCAN_MATERIALIZE_MAX) {
                 return refuse();
@@ -1435,6 +1526,14 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         Ok(())
     }
 
+    /// Byte code (`reps` its shared cells' count); for the scan, Err for
+    /// what the reader refuses: code `R_bcEncode` does not encode
+    /// ([`Reader::scan_bc_code`]), a negative count of constants, a shared
+    /// cell's index outside `reps` or of another type
+    /// ([`Reader::skip_bc_lang`]).
+    ///
+    /// The scan's answer whether bcEval runs the code
+    /// ([`robigo_rtbuiltins::bytecode::encoded_runs`]); true for the skip.
     // R: serialize.c:ReadBC1, ReadBCConsts (the grammar)
     fn skip_bc1(&mut self, cx: &mut Cx, reps: usize) -> Result<bool, SkipErr> {
         let runs = if self.scanning {
@@ -1461,6 +1560,10 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         Ok(runs)
     }
 
+    /// [`Reader::skip_bc1`]'s code vector, for the scan: an integer vector
+    /// `R_bcEncode` encodes, or R_NilValue (empty code). The reader also
+    /// takes a logical or double vector, which byte code GNU R writes never
+    /// is: Err, as for the rest. Whether bcEval runs the code.
     // R: serialize.c:ReadBC1, eval.c:R_bcEncode
     fn scan_bc_code(&mut self, cx: &mut Cx) -> Result<bool, SkipErr> {
         let flags = self.inp.integer(cx)?;
@@ -2158,6 +2261,10 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         })
     }
 
+    /// `ReadBC1`: a BCODESXP, its code encoded as `R_bcEncode` encodes it
+    /// before the constants are read; its expression (TAG) R_NilValue.
+    /// (`R_registerBC` records the code for the constants check of an R
+    /// built with it, which robigo-rt does not have.)
     // R: serialize.c:ReadBC1
     fn read_bc1(&mut self, cx: &mut Cx, reps: Root<'_>) -> RResult<Sexp> {
         cx.scope(|cx, s| {
@@ -2370,6 +2477,8 @@ impl From<robigo_rtcore::RError> for CharErr {
     }
 }
 
+/// Fast path for `ReadChar` when no encoding conversion (and therefore no
+/// R warning handler) can run. Returns `Ok(None)` when conversion is needed.
 #[inline]
 fn read_char_bytes_fast(
     cx: &mut Cx,

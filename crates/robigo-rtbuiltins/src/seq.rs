@@ -1,3 +1,11 @@
+//! seq.c's `:` (`do_colon`, `seq_colon`).
+//!
+//! Not here yet, each an error that says so: two factors (`cross_colon`),
+//! a character, complex or raw operand (`asReal`'s coercions with their
+//! warnings), and an environment operand (`envlength`). The result is an ordinary integer or double vector where
+//! GNU R makes a compact ALTREP sequence (`R_compact_intrange`): the same
+//! values, type and length; only `.Internal(inspect())` and memory show
+//! the difference.
 use crate::attrib::inherits;
 use robigo_rtcore::RSym;
 use robigo_rtcore::types::*;
@@ -140,6 +148,8 @@ fn seq_colon(cx: &mut Cx, n1: f64, n2: f64, call: Root<'_>, out: Out<'_>) -> RRe
     }
     let n = c_ftoi(r + 1.0 + f32::EPSILON as f64);
     if n < 0 {
+        // allocVector of the length C's conversion gave: `Inf:Inf`, whose
+        // `r` is NaN
         return Err(cx.error("negative length vectors are not allowed"));
     }
     let mut use_int = n1 <= i32::MAX as f64 && n1 == (n1 as i32) as f64;
@@ -208,6 +218,9 @@ use crate::attrib::{self as attr, Attr, Attrs};
 use crate::coerce::vector::{as_integer, as_real as as_real_w, coerce};
 use robigo_rtcore::{Built, Char, Dispatched, Generic, NeedGc, Rcomplex, Scope, View};
 
+/// `xlengthgets(x, len)` of a vector `x` (`lenx <= len`): `x`'s elements,
+/// then NA (raw 0, list NULL) up to `len`; names likewise, padded with "".
+/// The class is not kept.
 // R: builtin.c:xlengthgets
 pub fn xlengthgets<'g>(cx: &'g Cx, x: Ref<'g>, len: usize) -> Result<Ref<'g>, NeedGc> {
     let lenx = x.len().unwrap_or(0);
@@ -657,6 +670,9 @@ fn rep_dflt(cx: &mut Cx, s: Scope<'_>, call: Root<'_>, args: Args<'_>, out: Out<
 
 const REP_INT: Generic = Generic::builtin("rep.int");
 
+/// `.Internal(rep.int(x, times))`: `x` repeated `times` times (one count),
+/// or each element its own count (`times` as long as `x`); a factor keeps
+/// its class and levels, nothing else its attributes.
 // R: seq.c:do_rep_int
 pub fn do_rep_int(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("rep.int", true).check_arity(cx, call, args)?;
@@ -719,6 +735,8 @@ pub fn do_rep_int(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, ou
         (vec![n], n * ns, "rep3")
     };
     if is_null {
+        // (allocVector(NILSXP, ...) is R_NilValue, which the copy loop's
+        // switch does not take)
         return Err(cx.error(&format!("unimplemented type 'NULL' in '{rep}'\n")));
     }
     cx.build(out, |cx| {
@@ -903,6 +921,10 @@ const SEQ: Generic = Generic::builtin("seq");
 // R: seq.c:FEPS
 const FEPS: f64 = 1e-10;
 
+/// `length(x)` as do_seq reads it (`Rf_length`, whose vector cases are the
+/// `LENGTH` macro): `None` for an environment, whose `envlength` is not
+/// ported; a package ALTREP's length is not read; C's "long vectors not
+/// supported yet" past INT_MAX has no port here.
 // R: Rinlinedfuns.h:length, Rinlinedfuns.h:LENGTH_EX, memory.c:R_BadLongVector
 fn length_seq(cx: &mut Cx, call: Root<'_>, x: Root<'_>) -> RResult<usize> {
     let (alt, n) = {
@@ -921,6 +943,9 @@ fn length_seq(cx: &mut Cx, call: Root<'_>, x: Root<'_>) -> RResult<usize> {
     Ok(n)
 }
 
+/// `asReal(x)` with its `CoercionWarning`; a raw vector with an element is
+/// `asReal`'s UNIMPLEMENTED_TYPE (a zero-length one is NA, as for every
+/// type); a package ALTREP is not read yet.
 // R: coerce.c:asReal
 fn as_real_seq(cx: &mut Cx, x: Root<'_>) -> RResult<f64> {
     let (alt, raw, r) = {
@@ -1057,6 +1082,8 @@ fn seq_int(
         }
         let del = rto - rfrom;
         if del == 0.0 && rto == 0.0 {
+            // 'to' itself, which is *not* missing in this case (its default
+            // is 1.0)
             return cx.build(out, |cx| Ok(to.bind(cx)));
         }
         let rby = as_real_seq(cx, by)?;
@@ -1092,6 +1119,8 @@ fn seq_int(
             (miss_from || f.sexptype() == INTSXP) && (miss_to || t.sexptype() == INTSXP) && b.sexptype() == INTSXP
         };
         if all_int_inputs {
+            // asInteger would read the element of a package ALTREP: not read
+            // here
             let alt = {
                 let (f, b) = (from.bind(cx), by.bind(cx));
                 f.needs_rooted_altrep() || b.needs_rooted_altrep()
@@ -1116,6 +1145,8 @@ fn seq_int(
         }
         let nn = c_ftoi32(n + FEPS) as i64;
         if nn < 0 {
+            // allocVector(REALSXP, nn + 1) of the negative length C's
+            // `(int)` conversion gave for n past INT_MAX
             return Err(cx.error("negative length vectors are not allowed"));
         }
         let nn = nn as usize;
@@ -1212,6 +1243,8 @@ fn seq_int(
                         } else if finite_del {
                             rfrom + i as f64 * rby
                         } else {
+                            // |del| = from - to is infinite: ldexp(rfrom +
+                            // i*rby, 2) after both quarters (* 2^2 is exact)
                             (rfrom / 4.0 + i as f64 * (rby / 4.0)) * 4.0
                         }
                     })?

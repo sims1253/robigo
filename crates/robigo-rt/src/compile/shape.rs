@@ -189,14 +189,20 @@ impl Handler {
             Function | If | AndOr | Repeat | While | For => Tags::Dropped,
             // each of `e[-1]` compiled, by position
             Brace => Tags::Dropped,
+            // checkAssign's `e[[2]]`, `e[[3]]`; the getters' and setters'
+            // calls keep their own tags (cmpGetterCall, cmpSetterCall)
             Assign => Tags::Dropped,
             // `break`, `next`: no argument read
             Jump => Tags::Dropped,
+            // cmpPrim1, cmpPrim2, cmpMath1: `e[[2]]`, `e[[3]]`, the op
+            // with the call's index only
             Prim => Tags::Dropped,
             // `!is.null(names(e))`: cmpSpecial; else `e[[2]]`, `e[[3]]`
             Log => Tags::Decide,
             // `e[[2]]`
             Paren | Return | Local | Is => Tags::Dropped,
+            // `e[[2]]` the inner call, which keeps its own (cmpBuiltinArgs,
+            // cmpSpecial); `.Internal`'s own tag and more arguments dropped
             DotInternal => Tags::Dropped,
             // `e[[2]]`, `e[[3]]`
             Dollar => Tags::Dropped,
@@ -210,6 +216,8 @@ impl Handler {
             MultiColon => Tags::Dropped,
             // cmpCallSymFun of `e[-1]`, tags and all
             CallSymFun => Tags::Kept,
+            // `!is.null(names(e))`: cmpDispatch (the object's tag dropped,
+            // the indices' kept); else the indices by position
             Subset => Tags::Decide,
             // cmpBuiltin, cmpSpecial: cmpBuiltinArgs, the call
             Builtin | Default => Tags::Kept,
@@ -250,6 +258,9 @@ impl Handler {
             Jump => Goto::None,
             // both operands in make.argContext
             AndOr => Goto::None,
+            // cmpPrim1, cmpMath1: `e[[2]]` kept; cmpPrim2: `e[[2]]` kept,
+            // `e[[3]]` in make.argContext; `+` and `-` either; a punt to
+            // cmpBuiltin (`...` or empty, another count): cmpBuiltinArgs
             Prim => {
                 let ok = match name {
                     b"+" | b"-" => n == 1 || n == 2,
@@ -275,6 +286,8 @@ impl Handler {
                     Goto::None
                 }
             }
+            // `.Call`'s function kept, its arguments in make.argContext;
+            // else cmpBuiltin (DOTCALL_MAX: 16 arguments)
             DotCall => {
                 if plain && !named && (1..=17).contains(&n) {
                     Goto::First
@@ -307,6 +320,8 @@ pub(super) unsafe fn verdict(cx: &Cx, st: &RtState, cenv: &Cenv<'_>, h: Handler,
     let args = unsafe { cenv::elements(cx, e, true) };
     let n = args.len();
     let empty = |i: usize| args[i].0 == missing;
+    // anyDots(e), dots.or.missing(e[-1]) (FALSE for no argument: `e[-1]`
+    // is NULL, whose `[[1]]` is NULL)
     let any_dots = args.iter().any(|&(a, _)| a == dots);
     let dots_or_missing = args.iter().any(|&(a, _)| a == dots || a == missing);
     let stop = Err(Need::Fail);
@@ -316,6 +331,10 @@ pub(super) unsafe fn verdict(cx: &Cx, st: &RtState, cenv: &Cenv<'_>, h: Handler,
     let typ = |x: Sexp| unsafe { x.typ() };
     match h {
         Handler::Function => {
+            // `forms <- e[[2]]`, `body <- e[[3]]`, both read by
+            // make.functionContext; `sref <- e[[4]]` (with four elements)
+            // read after the body is compiled, unless mayCallBrowser(body)
+            // declines first (a hand-off: [`super::Comp::nested_function`])
             if n < 2 || empty(0) || empty(1) {
                 return stop;
             }
@@ -450,15 +469,26 @@ pub(super) unsafe fn verdict(cx: &Cx, st: &RtState, cenv: &Cenv<'_>, h: Handler,
                         }
                         Ok(Go)
                     }
+                    // a list whose first element is a symbol: cmpBuiltin of
+                    // the list as its call, which robigo-rt's compiler does
+                    // not make
                     VECSXP | EXPRSXP if ee.std_len() >= 1 && typ(*(ee.std_data() as *const Sexp)) == SYMSXP => {
                         Err(Need::Handoff(crate::purity::Reason::Unported))
                     }
                     LISTSXP if typ(ee.car()) == SYMSXP => Err(Need::Handoff(crate::purity::Reason::Unported)),
+                    // NULL's `[[1]]` is NULL; another vector's first
+                    // element, or its "subscript out of bounds"; anything
+                    // else is not subsettable: none of these is a symbol
                     _ => stop,
                 }
             }
         }
         Handler::Dollar => {
+            // anyDots(e) or not two arguments: cmpSpecial. The member
+            // `e[[3]]`: a string of one element that is not "" becomes a
+            // name (`e[[3]] != ""` of NA: "missing value where TRUE/FALSE
+            // needed"); else `sym <- e[[3]]` and `is.name(sym)`, which
+            // reads it; a name: `cmp(e[[2]])`
             if any_dots || n != 2 {
                 return Ok(Call);
             }
@@ -486,6 +516,9 @@ pub(super) unsafe fn verdict(cx: &Cx, st: &RtState, cenv: &Cenv<'_>, h: Handler,
             Ok(Go)
         }
         Handler::Local => {
+            // `(function() e[[2]])()` for one argument, compiled: the
+            // `function` handler's make.functionContext reads the body;
+            // else FALSE
             if n != 1 {
                 return Ok(Decline);
             }
@@ -508,6 +541,9 @@ pub(super) unsafe fn verdict(cx: &Cx, st: &RtState, cenv: &Cenv<'_>, h: Handler,
         Handler::Builtin => Ok(builtin),
         Handler::Switch => Ok(Go),
         Handler::DotCall => {
+            // `dots.or.missing(e[-1]) || ! is.null(names(e)) || length(e) <
+            // 2 || length(e) > 18`: cmpBuiltin; else `cmp` of each argument,
+            // none of them empty
             let named = args.iter().any(|&(_, t)| t != nil);
             if dots_or_missing || named || !(1..=17).contains(&n) {
                 return Ok(builtin);
@@ -515,6 +551,9 @@ pub(super) unsafe fn verdict(cx: &Cx, st: &RtState, cenv: &Cenv<'_>, h: Handler,
             Ok(Go)
         }
         Handler::MultiColon => {
+            // two arguments, neither `...` nor empty, each a symbol or a
+            // string of one element: cmpCallSymFun with them as strings;
+            // else FALSE
             let good = |a: Sexp| {
                 // SAFETY: a live part of the call.
                 typ(a) == SYMSXP && a != missing && a != dots || typ(a) == STRSXP && unsafe { a.std_len() } == 1

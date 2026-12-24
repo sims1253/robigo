@@ -161,6 +161,13 @@ fn same_promargs(cx: &mut Cx, _call: Root<'_>, _args: Args<'_>, env: Root<'_>, o
     })
 }
 
+/// Dispatch from slot frames (the s3 row's fix 4): a method called with its
+/// generic's arguments shares the generic's promises, made from its frame's
+/// slots (a delayed argument too, unforced), with no list made; its
+/// `promargs` is made when first read, as the generic's own list, also when
+/// every argument slot is materialized (`ROBIGO_MATERIALIZE=1`). When the
+/// generic overwrote an argument before `UseMethod`, the list is made at
+/// the call, the same object.
 #[test]
 fn a_methods_promargs_is_its_generics_own_list() {
     for mut s in both() {
@@ -189,6 +196,9 @@ fn usemethod_dispatches_on_the_class_and_the_default() {
     }
 }
 
+/// R_LookupMethod's memo (g3.md §9.3) gives what a fresh search gives
+/// after each change it depends on, and never keeps an active binding's
+/// value (read at every lookup).
 #[test]
 fn the_method_lookup_memo_follows_every_change() {
     for mut s in both() {
@@ -243,6 +253,8 @@ fn the_dispatch_variables_are_bound_in_the_method() {
         s.r.val(r#"k <- function(x) UseMethod("k"); k.foo <- function(x) .Generic; k.bar <- function(x) .Method"#);
         assert_eq!(s.r.val(r#"k(setclass(1, "foo"))"#), str1("k"));
         assert_eq!(s.r.val(r#"k(setclass(1, "bar"))"#), str1("k.bar"));
+        // .GenericCallEnv is the generic's caller, which is the method's
+        // parent frame too (its sysparent is the generic's)
         s.r.val(r#"m <- function(x) UseMethod("m"); m.foo <- function(x) list(.GenericCallEnv, parent.frame())"#);
         s.r.val(r#"q <- function() { e <- .Internal(environment(NULL)); r <- m(setclass(1, "foo")); join(if (is.environment(r[[1]])) "env", "x") }"#);
         // the method's call names the method
@@ -359,6 +371,8 @@ fn a_calling_handler_runs_where_the_error_is_raised() {
     for mut s in both() {
         s.r.val(HANDLERS);
         s.r.val(r#"h <- function(e) record("called")"#);
+        // .handleSimpleError(h, msg, call) is base's: not bound here, so
+        // calling it is an error that says so
         let e = s.r.err(r#"calling("error", h, boom())"#);
         assert!(e.contains(".handleSimpleError"), "{e}");
         s.r.val(r#"wh <- function(w) record("warned")"#);
@@ -430,6 +444,8 @@ fn warnings_are_collected_and_printed() {
     }
 }
 
+/// `$`'s dispatch passes the call's own name cell (`fixSubset3Args`), so a
+/// tag on it reaches the method (GNU R 4.6.2: tests/rt/s3/dollar-name-tag.R).
 #[test]
 fn a_dollar_methods_name_keeps_its_tag() {
     for mut s in both() {
@@ -442,6 +458,10 @@ fn a_dollar_methods_name_keeps_its_tag() {
     }
 }
 
+/// A replacement method whose `value` comes after `...` gets the value by
+/// name: `$<-`'s dispatch passes the call's own cells, their tags kept
+/// (`fixSubset3Args`); so do `[<-`, `[[<-` and `names<-` (GNU R 4.6.2:
+/// tests/rt/s3/replacement-value-tag.R).
 #[test]
 fn replacement_methods_get_value_by_name_after_dots() {
     for mut s in both() {

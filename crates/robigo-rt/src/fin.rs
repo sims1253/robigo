@@ -31,6 +31,9 @@ pub fn register_finalizer(cx: &mut Cx, key: Root<'_>, fun: Root<'_>, onexit: boo
     }
 }
 
+/// `R_RunPendingFinalizers()`: `RunFinalizers()` if any are pending. A
+/// finalizer runs in a top-level context of its own, so an error in it
+/// does not reach the code that polled.
 // R: memory.c:R_RunPendingFinalizers, RunFinalizers
 pub fn run_pending_finalizers(cx: &mut Cx) {
     if !cx.finalizers_pending() {
@@ -144,6 +147,8 @@ pub fn run_weak_ref_finalizer(cx: &mut Cx, w: Root<'_>) -> RResult<()> {
     })
 }
 
+/// GNU R's `isCFinalizer(fun)` and `GetCFinalizer(fun)`: a C finalizer is
+/// kept as a raw vector holding its address (`MakeCFinalizer`).
 // R: memory.c:isCFinalizer, GetCFinalizer
 fn c_finalizer(fun: Ref<'_>) -> Option<*const std::ffi::c_void> {
     let b = fun.as_vector::<u8>()?.as_slice()?;

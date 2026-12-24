@@ -137,6 +137,9 @@ impl RawMutex {
         use std::sync::atomic::Ordering;
         let mut spins = 0usize;
         while self.0.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            // Holders run long critical sections (segment allocation,
+            // `get_or_init`, atfork callbacks): yield rather than burn a core
+            // once the short spin window is past.
             if spins >= 64 {
                 std::thread::yield_now();
             } else {
@@ -190,6 +193,12 @@ pub(crate) enum Access {
     ReadWrite,
 }
 
+/// Change the protection of whole pages of a chunk (`mprotect`); a failure
+/// (which only a corrupt address could cause) stops the process rather
+/// than let a debug check silently not check. On WebAssembly linear memory
+/// has no protection: it does nothing, and `ROBIGO_GC_MOVE`'s retired large
+/// chunks are kept out of the allocator for one collection unchecked.
+///
 /// # Safety
 /// `[base, base + len)` is a page-aligned region of a chunk this heap
 /// allocated.
@@ -291,6 +300,13 @@ pub fn cpu_times() -> [f64; 4] {
     }
 }
 
+/// See the native [`cpu_times`]. WASI has no `getrusage`: GNU R's other
+/// branch, `times()`, as wasi-libc emulates it (its
+/// `wasi-emulated-process-clocks`): the user time is the process's CPU
+/// clock, the system and children's times are 0. The clock is read
+/// directly (the emulation library is not part of Rust's WASI sysroot); a
+/// host without that clock gives 0, as the emulation does. In nanoseconds,
+/// so `clk_tck` is 1e9.
 // R: sys-unix.c:R_getProcTime (no HAVE_GETRUSAGE)
 #[cfg(target_family = "wasm")]
 pub fn cpu_times() -> [f64; 4] {
@@ -318,6 +334,10 @@ pub(crate) fn at_fork(_prepare: extern "C" fn(), _parent: extern "C" fn(), _chil
     0
 }
 
+/// The calling thread's stack: (lowest address, highest address). Miri
+/// cannot ask for it: an empty one. Nothing reads it under Miri, because a
+/// collection there panics ([`crate::Core::new`]'s collector calls the C
+/// shim, which Miri cannot run).
 #[cfg(miri)]
 pub(crate) fn thread_stack() -> (usize, usize) {
     (0, 0)
@@ -367,6 +387,8 @@ pub(crate) fn thread_stack() -> (usize, usize) {
     }
 }
 
+/// Without its bounds the stack cannot be scanned (Unix) or checked (WASI):
+/// stop rather than run with an unbounded sentinel.
 #[cfg(all(any(all(unix, not(target_vendor = "apple")), target_family = "wasm"), not(miri)))]
 #[cold]
 fn no_stack_bounds() -> ! {
@@ -374,6 +396,11 @@ fn no_stack_bounds() -> ! {
     std::process::abort();
 }
 
+/// See the Linux [`thread_stack`]. On `wasm32`, `wasm-ld`'s linear shadow
+/// stack spans `[__stack_low, __stack_high)` and grows downward toward
+/// `__stack_low`. Reporting those bounds gives `R_CheckStack` a real limit so
+/// deep R recursion raises `CStackOverflowError` instead of underflowing
+/// address 0.
 #[cfg(all(target_family = "wasm", not(miri)))]
 pub(crate) fn thread_stack() -> (usize, usize) {
     // SAFETY: `wasm-ld` defines `__stack_low` and `__stack_high` as linker
@@ -490,6 +517,8 @@ pub(crate) fn map_file(fd: i32, off: u64, len: usize, at: usize, align: usize) -
     let off = libc::off_t::try_from(off).map_err(|_| libc::EOVERFLOW)?;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let (flags, taken) = (libc::MAP_PRIVATE | libc::MAP_FIXED_NOREPLACE, libc::EEXIST);
+    // (no errno means "taken" here: a hint the kernel did not follow is no
+    // failure)
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let (flags, taken) = (libc::MAP_PRIVATE, -1);
     // SAFETY: a new private mapping of an open file. NOREPLACE fails rather
@@ -609,6 +638,11 @@ pub(crate) fn object_base(addr: usize) -> Option<usize> {
     if ok == 0 || hmod.is_null() { None } else { Some(hmod as usize) }
 }
 
+/// See the native [`object_base`]. Miri has no `dladdr`; WASI loads no
+/// binaries, and a function's "address" there is an index into the
+/// module's function table, not memory: no address is in a binary, so a
+/// heap image refuses every external pointer
+/// (`Refusal::ExternalPointer`).
 #[cfg(any(target_family = "wasm", miri))]
 pub(crate) fn object_base(_addr: usize) -> Option<usize> {
     None

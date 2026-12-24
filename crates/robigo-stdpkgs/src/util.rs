@@ -53,6 +53,10 @@ fn install_attrib_fixup(cx: &mut Cx, x: Root<'_>, name: Root<'_>, val: Root<'_>)
     })
 }
 
+/// Safe port of GNU R's `copyMostAttrib` / `copyMostAttribNoTs`.
+///
+/// The single port of this logic: `robigo-rtapi` delegates here rather than
+/// keeping a second copy in sync.
 // R: attrib.c:copyMostAttrib, copyMostAttribNoTs
 pub fn copy_most_attrib(cx: &mut Cx, s: Scope<'_>, inp: Root<'_>, ans: Root<'_>, skip_tsp: bool) -> RResult<()> {
     if ans.bind(cx).sexptype() == NILSXP {

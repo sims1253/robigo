@@ -322,6 +322,8 @@ impl Keys for StrKeys<'_> {
             return true;
         }
         match (&self.utf8, &o.utf8) {
+            // no element carries a known encoding: every CHARSXP is cached
+            // and their ENC_KNOWN agree (0), so different CHARSXPs differ
             (None, None) => false,
             _ if a == self.na || b == o.na => false,
             // asUTF8 made both sides UTF-8: equal text is equal bytes
@@ -331,6 +333,9 @@ impl Keys for StrKeys<'_> {
     }
 }
 
+/// List elements: hashed by `vhash_one`, compared by
+/// `R_compute_identical(x, y, 0)`. A comparison robigo cannot make yet is
+/// recorded and reported after the loop.
 struct ListKeys<'g> {
     v: &'g [Ref<'g>],
     cx: &'g Cx,
@@ -419,6 +424,9 @@ impl Keys for ListKeys<'_> {
     }
 }
 
+/// `duplicatedInit`'s `useUTF8`: whether any string of `x` (recursively in
+/// lists, calls and closure bodies) carries a known encoding, before the
+/// first "bytes" string.
 // R: unique.c:duplicatedInit
 fn any_known(x: Ref<'_>) -> Option<bool> {
     match x.view() {
@@ -521,6 +529,9 @@ fn duplicated_flags<'g, K: Keys>(
         }
         ans
     } else {
+        // each flag written once, in order, as the vector is made (GNU R's
+        // allocVector does not clear it either)
+        // (a full table ends the fill: no more lookups)
         cx.alloc_try_with(n, |i| t.is_dup(x, i).map(|d| Lgl(d as i32)))?.map_err(|_| Fail::Full)?
     };
     let v = ans.as_mut_slice();
@@ -914,6 +925,11 @@ fn match_transform(cx: &mut Cx, s: Root<'_>, env: Root<'_>, out: Out<'_>) -> RRe
     })
 }
 
+/// [`match5`]'s operands that did not come through `.Internal(match())`'s
+/// argument list (which delivers them expanded): the C API's and what an
+/// `mtfrm()` method returns. The key readers take slices, so own compact
+/// vectors are expanded (GNU R's INTEGER_RO/REAL_RO expand an ALTREP's
+/// data the same way) and a package's class is refused.
 fn expand_operands(cx: &mut Cx, ops: &[Root<'_>]) -> RResult<()> {
     for &v in ops {
         if v.bind(cx).needs_rooted_altrep() {
@@ -1538,6 +1554,9 @@ fn char_key(cx: &Cx, c: Char<'_>) -> CharKey {
     CharKey::Char(c.bytes().to_vec(), mark)
 }
 
+/// `.Internal(make.unique(names, sep))`: each string equal to an earlier
+/// one gets `sep` and the first count from 1 that makes it new; the counts
+/// tried go on from the last one used for the same first occurrence.
 // R: unique.c:do_makeunique
 pub fn do_make_unique(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("make.unique", true).check_arity(cx, call, args)?;

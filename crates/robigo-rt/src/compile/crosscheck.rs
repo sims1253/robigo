@@ -1,3 +1,26 @@
+//! `ROBIGO_BC_CROSSCHECK` (V3): a closure's translated byte code compared
+//! with what the from-source compiler (V2's port of cmp.R) makes of its
+//! source, the two IRs normalized: each value numbered by its definition
+//! and each read by the definition it reads (a `Move` forwards it),
+//! `Clear`s, `Nop`s and the clear flags dropped, `LdScalar` read as
+//! `LdConst`, constants compared by `identical()`, jump targets by the
+//! instructions they land on. Equal decisions give equal code; the
+//! first difference is reported, classed as a gap the plan expects (a
+//! divergence of the from-source port to fix later) or not.
+//!
+//! A closure's [`Finding`] is its [`Verdict`] and its line of the report.
+//! The report goes to the file `ROBIGO_BC_CROSSCHECK_REPORT` names (one
+//! line per closure, `same:` for one that does not differ), else to
+//! stderr: `scripts/rt-ci.py` runs the conformance suite with both set and
+//! fails on an unexpected line, and base.rdb's test counts the verdicts.
+//!
+//! Under `ROBIGO_RT_COMPILER=auto` the compile from source is routed as the
+//! JIT's is ([`crate::purity`], `crosscheck_run` in [`crate::compile`]): a
+//! closure cmp.R compiled under a state robigo-rt does not follow (options
+//! not the default, a base or compiler binding unlocked since start-up, a
+//! fold not proven pure, any other trigger) is skipped, and the crosscheck
+//! runs no code anyone can see; the lazy-load fetches its compile needs
+//! are forced, as the routing forces them.
 #![allow(unsafe_code)]
 
 use crate::code::Built;
@@ -14,6 +37,8 @@ pub enum Verdict {
     Unexpected,
     Skipped,
     Untranslated,
+    /// The translation refuses the byte code as malformed: never so for
+    /// GNU R's compiler's code, so the report's line is an error.
     Malformed,
 }
 
@@ -43,6 +68,8 @@ pub fn enabled() -> bool {
 enum K {
     R,
     W,
+    /// The first register of a window it reads (`c` values, two per
+    /// value with names).
     Win,
     C,
     C0,
@@ -150,13 +177,26 @@ fn reachable(ins: &[Ins], returns: impl Fn(usize) -> bool) -> Vec<bool> {
     live
 }
 
+/// Where control at `k` leaves the code, if it does without doing more
+/// than jump, drop (the instructions the normal form drops) and set the
+/// visibility: the register the `Ret` or `Return` it reaches returns,
+/// read through the `Move`s on the way, the visibility it leaves (the
+/// `Ret`'s, else the last `SetVis`'s: 1 visible, 2 invisible, 0 as it
+/// was), the instructions on the way, and which of the two it is: a
+/// `Ret` ends this code (cmp.R's RETURN), a `Return` searches for a
+/// function's context (RETURNJMP), which differ in a loop's code compiled
+/// at top level and in a loop's region.
 fn exit(ins: &[Ins], k: usize) -> Option<(u16, u16, Vec<usize>, Op)> {
+    // the Moves and Clears on the way, in order: (to, from) a Move, (lo, hi)
+    // the registers lo..hi a Clear clears (`from` None)
     let (mut j, mut ops, mut vis, mut path) = (k, Vec::new(), 0u16, Vec::new());
     for _ in 0..=ins.len() {
         let i = ins.get(j)?;
         path.push(j);
         match i.op {
             Op::Ret | Op::Return => {
+                // the value read back through the Moves; a Clear of it on
+                // the way returns no value of the instructions before
                 let mut r = i.b;
                 for &(a, b, mv) in ops.iter().rev() {
                     if mv && a == r {
@@ -186,6 +226,8 @@ fn exit(ins: &[Ins], k: usize) -> Option<(u16, u16, Vec<usize>, Op)> {
                 vis = if i.g != 0 { 1 } else { 2 };
                 j += 1;
             }
+            // (a `{` block's srcref save/restore, dropped by the normal
+            // form: it neither jumps nor defines a value the way out reads)
             Op::SetSrcref => j += 1,
             _ => return None,
         }
@@ -193,6 +235,19 @@ fn exit(ins: &[Ins], k: usize) -> Option<(u16, u16, Vec<usize>, Op)> {
     None
 }
 
+/// `b`'s instructions without the translation's bookkeeping for bcEval's
+/// stale `INCLNKSTK` entry ([`crate::ir::F_LINK`]), each jump's target moved
+/// to the instruction it then reaches, and the number of pieces passed
+/// over; None when it has none (the port never has any: [`walk`] reports
+/// one there, and reads only the translation's through this). A `break` or
+/// `next` leaving a complex assignment's value is a jump in both codes,
+/// compared as any; the translation also sets its loop's flag before it
+/// (an `LdConst` of a logical), clears it where the loop's region starts,
+/// and checks it at the loop's step and end (a `BrFalse` over the
+/// `ErrorCall` that raises not-implemented, to the instruction after it),
+/// where bcEval reads the loop's state with the entry above it and GNU R
+/// fails, which the port does not. Nothing else is passed over: an
+/// `F_LINK` instruction of another shape is compared, and differs.
 // R: cmp.R:cmpComplexAssign, cmpBreak, cmpNext; eval.c:bcEval (GOTO,
 // STEPFOR, ENDLOOPCNTXT)
 fn unlinked(b: &Built) -> Option<(Vec<Ins>, usize)> {
@@ -255,6 +310,15 @@ fn unlinked(b: &Built) -> Option<(Vec<Ins>, usize)> {
     Some((out, n))
 }
 
+/// `ins` with cmp.R's `for` loops laid out as the port lays them, and the
+/// number of loops so laid out ([`compare`]'s expected class "a `for`
+/// loop's step laid after its body"). cmpForBody puts the step after the
+/// body: a jump to it (`J`), the body, the step (`K`, its exit past the
+/// loop) and a jump back to the body (`K + 1`); the port puts the step at
+/// `J` and jumps back to it at `K`: the same instructions run in the same
+/// order. Then each jump whose chain ends at a back edge is that back
+/// edge (a `next`, cmp.R's `GOTO` to the step, the port's jump back to
+/// it; the end of a branch of the body).
 fn laid_out(ins: &[Ins]) -> (Vec<Ins>, usize) {
     let mut out = ins.to_vec();
     let mut laid = 0;
@@ -312,6 +376,9 @@ fn normalize(b: &Built, part: bool, translated: bool) -> (Vec<Norm>, usize, usiz
     let (ins, laid) = laid_out(unlinked.as_ref().map_or(&b.ins[..], |(u, _)| &u[..]));
     let linked = unlinked.map_or(0, |(_, n)| n);
     let ins = &ins[..];
+    // where a chain of jumps from `k` lands, past the clears before a
+    // jump (a `break`'s dead temporaries: a switch arm that is a `break`
+    // lands where the break's jump does)
     let land = |mut k: usize| {
         for _ in 0..2 * ins.len() {
             match ins.get(k) {
@@ -365,12 +432,22 @@ fn normalize(b: &Built, part: bool, translated: bool) -> (Vec<Norm>, usize, usiz
         }
     }
     let at = positions(&keep);
+    // each register's current value: a definition's number, or (never
+    // written) the register itself
     let mut defs: HashMap<u16, u32> = HashMap::new();
     let mut ndefs = 0u32;
     let read = |defs: &HashMap<u16, u32>, r: u16| defs.get(&r).copied().unwrap_or(1 << 20 | r as u32);
     let mut out: Vec<Norm> = Vec::new();
     // the instruction the last normalized one was made of
     let mut last: Option<usize> = None;
+    // the values at an instruction forward jumps land on, from each jump,
+    // and whether control falls into the next instruction, whose values
+    // are one more path's (the last, in the code's order as the jumps'):
+    // where the paths agree, the values are theirs, not those the code
+    // before left (a join only a jump reaches: `a && return(x)`'s); where
+    // they disagree, a join of them ([`join`]). An `if` arm that writes
+    // its value to another register than the arm falling in, or a short
+    // circuit's or a dispatch's path that does, so reads as different.
     let mut landing: HashMap<usize, Vec<HashMap<u16, u32>>> = HashMap::new();
     // (not where a back edge lands too: its values are the loop's)
     let back: std::collections::HashSet<usize> = (0..ins.len())
@@ -407,6 +484,11 @@ fn normalize(b: &Built, part: bool, translated: bool) -> (Vec<Norm>, usize, usiz
                 _ => None,
             };
             if let Some((r, mut vis, way)) = r {
+                // the instruction before, when only it falls through to the
+                // way out (no jump lands between) and runs no code after it
+                // sets the visibility (a load of a constant or a closure, not a
+                // variable, whose promise may be forced after): its F_VIS is the
+                // way out's visibility, unless a SetVis or the Ret sets it
                 if let Some(p) = last
                     && !(p + 1..=k).any(|j| targets.contains(&j))
                     && let Some(prev) = out.last_mut()
@@ -441,6 +523,12 @@ fn normalize(b: &Built, part: bool, translated: bool) -> (Vec<Norm>, usize, usiz
             }
             let (ks, jumps) = kinds(i.op);
             let mut fields = [i.a, i.b, i.c, i.e, i.f, i.g];
+            // an inlined simple `.Internal` wrapper (cmpSimpleInternal): the
+            // port keeps the wrapper's call, the one an error reports, in `g`
+            // beside the inlined call `e`; GNU R's byte code has the wrapper's
+            // call as the call constant itself. Both report the same call, so
+            // the call compared is the reported one (the builtin, `f`, and the
+            // arguments' registers are compared as they are).
             if i.op == Op::Internal && i.g != 0 {
                 fields[3] = i.g;
                 fields[5] = 0;
@@ -531,6 +619,12 @@ fn normalize(b: &Built, part: bool, translated: bool) -> (Vec<Norm>, usize, usiz
     (out, laid, linked, joins)
 }
 
+/// The registers' values at a join that only forward jumps reach, from
+/// each jump's: a value the jumps agree about is theirs; one they do not
+/// (a `switch`'s arms', `1 + switch(i, 10, 20, break)`: the last arm's
+/// path leaves the switch elsewhere) is the join of the definitions that
+/// reach it, numbered by them, which both codes number alike (in code
+/// order), not by the register.
 fn join(paths: Vec<HashMap<u16, u32>>, phis: &mut HashMap<Vec<u32>, u32>) -> HashMap<u16, u32> {
     const NONE: u32 = u32::MAX;
     let mut regs: Vec<u16> = paths.iter().flat_map(|p| p.keys().copied()).collect();
@@ -591,6 +685,9 @@ impl Values {
             if v != u32::MAX && v & JOIN != 0 { of.get((v & !JOIN) as usize) } else { None }
         }
         match (join(x, &self.1), join(y, &self.2)) {
+            // (joins reach only earlier ones: no loop's. Deeper than any
+            // code cmp.R makes for source, two joins are different: their
+            // numbers, each code's own, say nothing of what they join)
             (Some(_), _) | (_, Some(_)) if depth >= 64 => false,
             (Some(a), Some(b)) => a.len() == b.len() && a.iter().zip(b).all(|(&p, &q)| self.read(p, q, depth + 1)),
             (Some(a), None) => a.iter().all(|&p| self.read(p, y, depth + 1)),
@@ -624,7 +721,15 @@ struct Cover {
     s: Vec<usize>,
     pairs: Vec<(usize, usize)>,
     alias: Vec<(usize, usize)>,
+    /// Translation instructions whose definitions are those of another
+    /// translation instruction, paired before the walk reaches them
+    /// (`(covered, same_as)`: a guard's failure path, whose value joins
+    /// the guarded code's).
     same_as: Vec<(usize, usize)>,
+    /// The port's values a covered instruction redefines in place, as
+    /// (before, after): the translation's values paired with `before`
+    /// are read as `after` from here on (an `&&`'s join, the AND2ND the
+    /// translation does not have).
     renames: Vec<(u32, u32)>,
 }
 
@@ -645,6 +750,9 @@ fn generic_call_of(code: &[Norm], call: Sexp) -> bool {
 
 fn expected(cx: &Cx, v: &Values, t: &[Norm], s: &[Norm], i: usize, j: usize) -> Option<Cover> {
     let (a, b) = (t.get(i), s.get(j));
+    // a non-tail numeric switch's empty alternative: should its stop()
+    // return, the translation raises not-implemented where bcEval goes on
+    // with its stack unbalanced; the port falls into the default
     if let Some(x) = a
         && x.op == Op::ErrorCall
         && says(x, "a stack left unbalanced where the byte code joins")
@@ -655,6 +763,10 @@ fn expected(cx: &Cx, v: &Values, t: &[Norm], s: &[Norm], i: usize, j: usize) -> 
             ..Cover::default()
         });
     }
+    // a `break` or `next` leaving a complex assignment's value (`INCLNKSTK`)
+    // that cannot be guarded by a loop's `F_LINK` flag: the translation refuses
+    // it at runtime (`ErrorCall` with `F_LINK`) where bcEval leaks the link
+    // entry on `R_BCNodeStackTop`; the port emits the jump directly
     if let (Some(x), Some(y)) = (a, b)
         && x.op == Op::ErrorCall
         && x.fl & crate::ir::F_LINK != 0
@@ -718,6 +830,9 @@ fn expected(cx: &Cx, v: &Values, t: &[Norm], s: &[Norm], i: usize, j: usize) -> 
             });
         }
     }
+    // `%%` and `%/%`: bcEval has no opcode for them, so cmp.R calls the
+    // builtin (cmpBuiltin, CALLBUILTIN); the port's Arith computes
+    // do_arith's MODOP and IDIVOP, the same value and conditions
     if let (Some(x), Some(y)) = (a, b)
         && x.op == Op::CallBuiltin
         && y.op == Op::Arith
@@ -731,6 +846,10 @@ fn expected(cx: &Cx, v: &Values, t: &[Norm], s: &[Norm], i: usize, j: usize) -> 
             ..Cover::default()
         });
     }
+    // after `...` evaluated as a value (cmpSym's DOTSERR, the port's
+    // error alike, both paired): the port's code after it, up to where a
+    // jump from before it lands, never runs, and the translation drops it
+    // (the jumps in it are as dead: an `&&`'s, a `while`'s back edge)
     let dots =
         |n: Option<&Norm>| n.is_some_and(|n| n.op == Op::ErrorCall && says(n, "'...' used in an incorrect context"));
     if i > 0 && j > 0 && dots(t.get(i - 1)) && dots(s.get(j - 1)) {
@@ -742,6 +861,8 @@ fn expected(cx: &Cx, v: &Values, t: &[Norm], s: &[Norm], i: usize, j: usize) -> 
             k += 1;
         }
         if !dead.is_empty() {
+            // (a dead AndOr2 redefines its AndOr1's value in place, read at
+            // the join: the translation, with no AND2ND, reads the AndOr1's)
             let renames = dead
                 .iter()
                 .filter(|&&d| s[d].op == Op::AndOr2)
@@ -761,6 +882,12 @@ fn expected(cx: &Cx, v: &Values, t: &[Norm], s: &[Norm], i: usize, j: usize) -> 
     None
 }
 
+/// Whether the translation's `t` calls the builtin `%%` (or `%/%`) where
+/// the port's `s` computes it (`Arith` with MODOP, IDIVOP): the same
+/// primitive (the port's fallback), the same call and flags, the same
+/// two operands, the same value defined. In a tail the port's Arith carries
+/// F_VIS where the translation's CallBuiltin does not: bcEval's CALLBUILTIN
+/// sets R_Visible from the builtin's PRIMPRINT, visible for both.
 fn modulus_call(cx: &Cx, v: &Values, t: &Norm, s: &Norm) -> bool {
     use robigo_rtbuiltins::kernel::arith::{IDIVOP, MODOP};
     let name = match s.imm.as_slice() {
@@ -768,6 +895,8 @@ fn modulus_call(cx: &Cx, v: &Values, t: &Norm, s: &Norm) -> bool {
         [g] if *g == IDIVOP as u16 => "%/%",
         _ => return false,
     };
+    // (CallBuiltin: two arguments and no `g`, the call, the builtin;
+    // Arith: the call, the builtin)
     let ([e, f], [se, sf]) = (t.consts.as_slice(), s.consts.as_slice()) else { return false };
     // SAFETY: the pool's live constant.
     let prim = unsafe { robigo_rtcore::Ref::from_sexp(*f, cx) };
@@ -987,6 +1116,8 @@ fn walk(
                 let nil = robigo_heap::types::NILSXP;
                 match (code_t.typ() == nil, code_s.typ() == nil) {
                     (false, false) => (crate::code::decode(code_t), crate::code::decode(code_s)),
+                    // (the port keeps every inline index code in `S_PARTS`;
+                    // the translation's non-RETURN slices are in `parts`)
                     (true, _) => continue,
                     (_, true) => {
                         return Ok(Some(format!(
@@ -1019,6 +1150,8 @@ fn walk(
                 match super::translate_for_check(cx, bc)? {
                     Ok(mut it) => {
                         let mut is = crate::code::decode(code);
+                        // (slot indices: a promise's code is indexed for
+                        // the frame it is forced in, the translation's not)
                         for i in it.built.ins.iter_mut().chain(is.ins.iter_mut()) {
                             if matches!(i.op, Op::GetVar | Op::SetVar | Op::GetFun) {
                                 i.f = 0;
@@ -1059,6 +1192,10 @@ fn parts(
         let Some(&(_, arg_s, code_s_own)) =
             exprs.paired.iter().find(|p| p.0 == arg && p.2 != nil).or_else(|| exprs.paired.iter().find(|p| p.0 == arg))
         else {
+            // (a part of a complex assignment in dead code, which the
+            // translation drops as the port does: both arms of its value
+            // leave, `O[[i]] <- if (c) break else return(v)` outside a
+            // loop. Its code runs nowhere)
             if !exprs.kept.contains(&arg) {
                 continue;
             }
@@ -1413,6 +1550,8 @@ mod tests {
 
     #[test]
     fn a_way_out_is_a_ret_or_a_return() {
+        // cmp.R's RETURN ends the code, its RETURNJMP searches for a
+        // function's context: they differ in a loop compiled at top level
         let way = |code: &[Ins]| exit(code, 0).map(|e| e.3);
         assert_eq!(way(&[jmp(1), ins(Op::Ret, 0, 1, 0)]), Some(Op::Ret));
         assert_eq!(way(&[jmp(1), ins(Op::Return, 0, 1, 0)]), Some(Op::Return));

@@ -60,10 +60,15 @@ pub fn parse(cx: &mut Cx, src: &str, out: Out<'_>) -> RResult<()> {
     })
 }
 
+/// One expression as a language object, under `&Cx` (never collects; the
+/// caller retries the whole lowering after a refusal).
 pub(crate) fn lower(cx: &Cx, e: &Expr<'_>) -> Result<Sexp, LowerError> {
     lower_known(cx, e, cx.locale().utf8)
 }
 
+/// [`lower`] of a parse whose `known_to_be_utf8` is `known` (GNU R's
+/// mkString2 marks a string without escapes UTF-8 when the parse is known
+/// to be UTF-8, and leaves it native otherwise).
 pub(crate) fn lower_known(cx: &Cx, e: &Expr<'_>, known: bool) -> Result<Sexp, LowerError> {
     lower_in(cx, e, known, ())
 }
@@ -89,6 +94,8 @@ impl SrcCtx<'_> {
         self.files.iter().rev().find(|(from, _)| *from <= at).map_or(self.files[0].1, |&(_, f)| f)
     }
 
+    /// makeSrcref for the bytes of `span`, with the srcfile in effect at
+    /// its end.
     pub(crate) fn srcref(&self, cx: &Cx, span: robigo_syntax::Span) -> Result<Sexp, NeedGc> {
         let (first, last) = (span.start as usize, (span.end as usize).saturating_sub(1).max(span.start as usize));
         // SAFETY: the srcfiles and the class are live (the caller's roots).
@@ -262,6 +269,9 @@ pub(crate) fn constant(cx: &Cx, c: Const<'_>, known: bool) -> Result<Sexp, NeedG
     })
 }
 
+/// A character vector of one string (NA for None). A string with no
+/// declared encoding is UTF-8 when it is not ASCII and the parse is
+/// `known` to be UTF-8, native otherwise.
 // R: gram.y:mkString2
 fn string(cx: &Cx, b: Option<&[u8]>, enc: Option<Encoding>, known: bool) -> Result<Sexp, NeedGc> {
     let c = match b {

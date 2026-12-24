@@ -254,11 +254,19 @@ use robigo_rtcore::Cx;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
+    /// Through a machine entry of argument-count class `n` ([`entry!`]): it
+    /// may collect or exit.
     Entry(u8),
+    /// A plain function that neither collects nor exits (an accessor, a
+    /// print), Rust or C.
     Leaf,
+    /// C whose only collecting or exiting paths call entries (`api.c`).
     C,
 }
 
+/// One export: its C name, its address, how it is entered, and whether
+/// GNU R's function of that name may allocate (L8: then it must be an
+/// [`Kind::Entry`] or C over entries).
 #[derive(Clone, Copy, Debug)]
 pub struct Export {
     pub name: &'static str,
@@ -295,6 +303,9 @@ macro_rules! exports_table {
 macro_rules! exports {
     ($($body:tt)*) => {
         exports_table! {
+            /// Every public function export of the C API, so that the linker keeps
+            /// them all in the binaries that link this crate and `scripts/gen-exports.py`
+            /// generates the exact platform export allowlists (`rtapi-exports.{ver,exp,def}`).
             EXPORTS;
             $($body)*
         }
@@ -305,6 +316,9 @@ macro_rules! exports {
 macro_rules! internal_entries {
     ($($body:tt)*) => {
         exports_table! {
+            /// Internal C-boundary entries and leaves called only by `api.c` /
+            /// `rdynload.rs` (checked by `every_allocating_export_has_a_machine_entry`,
+            /// but hidden from the dynamic symbol table by `rtapi-exports.ver`).
             INTERNAL_ENTRIES;
             $($body)*
         }
@@ -728,6 +742,8 @@ exports! {
     (entry 1), true => Rdownload Rsockopen Rsocklisten Rsockclose Runzip do_Rprof do_Rprofmem;
     (entry 2), true => extR_HTTPDCreate Rsockconnect Rsockread Rsockwrite;
     (entry 4), true => do_edit R_EditFiles;
+    // Rdynload.c's registration API (rdynload.rs): R_registerRoutines may
+    // raise its error; the setters touch only the record
     (entry 5), true => R_registerRoutines;
     (entry 3), true => R_RegisterCCallable R_FindSymbol;
     (entry 2), true => R_GetCCallable;
@@ -871,6 +887,9 @@ pub static R_NaN: f64 = f64::NAN;
 pub static R_PosInf: f64 = f64::INFINITY;
 #[unsafe(no_mangle)]
 pub static R_NegInf: f64 = f64::NEG_INFINITY;
+/// GNU R's shared immutable sentinel `R_NilValue` (`Rinternals.h`):
+/// identical in every isolate (`robigo-heap`'s `shared.rs`), written once
+/// during `install()` before any C code runs (L6-compliant).
 #[unsafe(no_mangle)]
 pub static R_NilValue: std::sync::atomic::AtomicPtr<std::ffi::c_void> =
     std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
@@ -1147,6 +1166,9 @@ pub(crate) fn restore_after_load(
     Ok(())
 }
 
+/// One "not implemented yet" stub of a libR entry (build.rs's
+/// `libr_stubs.c`): its name, and the stub's address. The name resolves to
+/// the stub unless robigo exports a real function of that name.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct LibrStub {
@@ -1165,6 +1187,9 @@ impl LibrStub {
     }
 }
 
+/// The stubs of the libR entries GNU R 4.6.2 offers packages
+/// (`crates/robigo-rtapi/libr-4.6.tsv`), one per function an installed header
+/// declares; [`install`] touches the table so that every stub is linked.
 #[cfg(not(robigo_no_c))]
 pub fn libr_stubs() -> &'static [LibrStub] {
     #[allow(clashing_extern_declarations)]
@@ -1181,6 +1206,11 @@ pub fn libr_stubs() -> &'static [LibrStub] {
     &[]
 }
 
+/// The layout `api.c` was compiled with (the table of its
+/// `robigo_layout.h`), and the heap's (`robigo_heap::layout::TABLE`): equal,
+/// or `api.c` reads the wrong words. The header is written from the same
+/// table, so a difference is a stale build. [`install`] checks it once per
+/// process start.
 #[cfg(not(robigo_no_c))]
 pub fn check_layout() {
     #[allow(clashing_extern_declarations)]

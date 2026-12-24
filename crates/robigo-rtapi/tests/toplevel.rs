@@ -38,6 +38,8 @@ fn the_top_level_prints_visible_values_and_reports_errors() {
         // a statement left open at the end of input
         let (_, err, ok) = run(&mut s, "f <- function(x) {\n");
         assert_eq!((err.as_str(), ok), ("Error: unexpected end of input\n", false));
+        // a syntax error: the statements before it ran (the console parses
+        // from the `;`)
         let (out, err, ok) = run(&mut s, "1; 2 3\n");
         assert_eq!(
             (out.as_str(), err.as_str(), ok),

@@ -1,3 +1,14 @@
+//! subassign.c: the default methods of `[<-`, `[[<-` and `$<-`
+//! (`do_subassign_dflt`, `do_subassign2_dflt`, `R_subassign3_dflt`),
+//! shared by the VM's assignment specials, with GNU R's growth rule
+//! (`EnlargeVector`, docs/g3.md §4) and its copy-on-modify protocol: the
+//! object is written in place unless it may be shared (`MAYBE_SHARED`),
+//! or referenced at all outside a complex assignment (`IS_ASSIGNMENT_CALL`).
+//!
+//! Vectors, lists, pairlists and environments; matrices and arrays
+//! (`x[i, j] <- v`, `MatrixAssign`, and `ArrayAssign`, by any subscript
+//! along each extent) and arrays indexed by a matrix (`x[m] <- v`). `[[<-`
+//! with several subscripts on a pairlist is not ported yet and says so.
 use crate::attrib::{self, Attr, Attrs};
 use crate::coerce::coerce_vector;
 use crate::subscript::{self, NA_IDX, NewName, Sindex, Subscript, ecall, get1index, make_subscript, one_index};
@@ -12,6 +23,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const NA_INTEGER: i32 = i32::MIN;
 const NA_REAL: f64 = crate::kernel::arith::NA_REAL;
 
+/// GNU R's `R_EXPAND_FRAC` (read once): the over-allocation factor of
+/// `EnlargeVector`, 1.05 unless the environment variable sets one in
+/// [1, 2]. A value outside is the default, after the error "bad expand
+/// value" the first time.
 fn expand_frac() -> Result<f64, ()> {
     static EXPAND: OnceLock<(f64, bool)> = OnceLock::new();
     static REPORTED: AtomicBool = AtomicBool::new(false);
@@ -103,6 +118,11 @@ fn enlarged<'g>(cx: &'g Cx, x: Ref<'g>, newlen: usize, cap: usize, a: &Attrs<'g>
     })
 }
 
+/// `EnlargeVector(x, newlen)`: the vector in root `x` lengthened to
+/// `newlen` (the root then holds the result): in place when it is not
+/// shared, growable and has room; else a new vector with 5% to spare
+/// (`R_EXPAND_FRAC`), growable, its names enlarged with `""` and its other
+/// attributes copied.
 // R: subassign.c:EnlargeVector
 pub fn enlarge_vector(cx: &mut Cx, x: Root<'_>, newlen: usize) -> RResult<()> {
     if !attrib::is_vector(x.bind(cx)) {
@@ -184,6 +204,10 @@ pub fn enlarge_vector(cx: &mut Cx, x: Root<'_>, newlen: usize) -> RResult<()> {
     })
 }
 
+/// [`enlarged`] for requests of `LARGE` bytes or more: allocates the
+/// replacement vector through [`Cx::alloc_rooted`] (or
+/// [`Cx::alloc_rooted_expression`]) so any due collection runs first, then
+/// copies elements, fills the tail, and applies attributes.
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -387,6 +411,11 @@ fn coerce_root(cx: &mut Cx, r: Root<'_>, ty: u8) -> RResult<()> {
     })
 }
 
+/// `SubassignTypeFix(&x, &y, stretch, level, call, rho)`: coerce the LHS
+/// in root `x` (or the RHS in root `y`) so that one can take the other's
+/// elements, then enlarge the LHS to `stretch`; returns `100 * TYPEOF(x) +
+/// TYPEOF(y)` as they are now. Level 1 (`[<-`) coerces a non-list RHS into
+/// a list; level 2 (`[[<-`) inserts it as it is.
 // R: subassign.c:SubassignTypeFix
 pub fn subassign_type_fix(
     cx: &mut Cx,
@@ -540,6 +569,8 @@ fn clear_vector(cx: &mut Cx, x: Root<'_>) -> RResult<()> {
     Ok(())
 }
 
+/// The `MOD_ITERATE1` loop of `VectorAssign`: `f(ii, iny)` for every
+/// non-NA position `ii` (0-based) with the recycled RHS index `iny`.
 fn assign_loop(idx: &Subscript, ny: usize, mut f: impl FnMut(usize, usize)) {
     for i in 0..idx.len() {
         let ii = idx.get(i);
@@ -581,6 +612,8 @@ fn vector_assign(cx: &mut Cx, call: Root<'_>, x: Root<'_>, s: Root<'_>, y: Root<
     if x.bind(cx).sexptype() == NILSXP && y.bind(cx).sexptype() == NILSXP {
         return Ok(());
     }
+    // special matrix subscripting: a matrix with a column per extent
+    // (strmat2intmat reports against the call, mat2indsub without one)
     if subscript::is_matrix_index(x.bind(cx), s.bind(cx)) {
         return cx.scope(|cx, sc| {
             let m = sc.capture(cx, |cx, o| subscript::matrix_index(cx, x, s, Some(call), None, o))?;
@@ -759,6 +792,10 @@ fn assign_use_names(cx: &mut Cx, x: Root<'_>, s: Root<'_>, idx: &Subscript, newn
     })
 }
 
+/// The element loops `VectorAssign`, `MatrixAssign` and `ArrayAssign`
+/// share: `y`'s elements, recycled, written into `x` (of the types `which`
+/// names, after `SubassignTypeFix`) at the 1-based positions `idx` (NA
+/// skipped). `which` is one of the cases all three handle.
 // R: subassign.c:VectorAssign, MatrixAssign, ArrayAssign
 fn assign_elements(cx: &mut Cx, which: i32, x: Root<'_>, y: Root<'_>, idx: &Subscript, ny: usize) -> RResult<()> {
     if x.bind(cx).needs_rooted_altrep() || y.bind(cx).needs_rooted_altrep() {
@@ -1173,6 +1210,8 @@ fn dup_root(cx: &mut Cx, s: Scope<'_>, x: Root<'_>) -> RResult<()> {
     Ok(())
 }
 
+/// GNU R's rule before writing the object in root `x`: copy it if it may
+/// be shared, or referenced at all outside a complex assignment.
 fn make_local(cx: &mut Cx, s: Scope<'_>, call: Root<'_>, x: Root<'_>) -> RResult<()> {
     let xv = x.bind(cx);
     if cx.shared(xv) || (!call.bind(cx).is_assignment_call() && cx.referenced(xv)) {
@@ -1688,6 +1727,8 @@ fn simple_list_assign(cx: &mut Cx, x: Root<'_>, sub: Root<'_>, y: Root<'_>, ind:
                 return Err(cx.error(&format!("cannot allocate vector of length {stretch}")));
             }
             let extra = stretch - nx;
+            // the tags first, with installTrChar's warnings and errors (a
+            // "bytes" name is refused, as in GNU R; Sol S2)
             let tagged = sub.bind(cx).as_vector::<Char<'_>>().is_some_and(|v| v.len() == extra);
             let mut tags = Vec::new();
             if tagged {
@@ -1734,6 +1775,10 @@ fn simple_list_assign(cx: &mut Cx, x: Root<'_>, sub: Root<'_>, y: Root<'_>, ind:
     })
 }
 
+/// `listRemove(x, s, ind)`: the pairlist in root `x` without the cells
+/// element `ind` of the subscript in `sub` selects; the first kept cell
+/// takes `x`'s attributes and object bits. The result (NULL when none is
+/// kept) in `out`.
 // R: subassign.c:listRemove
 fn list_remove(cx: &mut Cx, x: Root<'_>, sub: Root<'_>, ind: i64, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {

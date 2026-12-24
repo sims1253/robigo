@@ -25,10 +25,16 @@ enum K {
     Any,
     Sym,
     Call,
+    /// `CALLBUILTIN`'s call: any constant (cmpBuiltin's `e`, which is a
+    /// list for `.Internal(list(f, ...))`); one that is not a call is the
+    /// translation's to refuse when the instruction runs ([`proper_call`]).
     BuiltinCall,
     Tag,
     Names,
     Offsets,
+    /// `MAKECLOSURE`'s list: the formals, the body, and the srcref if a
+    /// third (formals that are not a pairlist are the translation's to
+    /// refuse when the instruction runs: [`proper_pairlist`]).
     Closure,
     Label,
     Count,
@@ -145,6 +151,10 @@ unsafe fn misfit(x: Sexp, k: K) -> Option<&'static str> {
     }
 }
 
+/// The operand check of one code against its constants (`consts`), an
+/// instruction at a time, as the decoder makes them: why the code is
+/// malformed, or Ok. The labels are checked to be positions; whether one
+/// starts an instruction is the translation's index's to say.
 pub(super) struct Checker {
     /// Whether the constants are a list (`mkCode` takes any: code whose
     /// operands read none runs with them as in GNU R, its NULL included; a

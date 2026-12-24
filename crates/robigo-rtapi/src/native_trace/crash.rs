@@ -146,6 +146,10 @@ unsafe fn report(sig: c_int, info: *mut libc::siginfo_t, uc: *mut c_void) {
         (r[libc::REG_RIP as usize] as usize, r[libc::REG_RSP as usize] as usize, (*info).si_addr() as usize)
     };
     let mut frames = Frames::new();
+    // a fault fetching the instruction at pc (si_addr is pc): a call
+    // through a bad pointer, into no object or into data. Otherwise pc's
+    // code was running and is readable (JIT code too, which is in no
+    // object and has no unwind table: the walk ends there).
     let fetch = sig == libc::SIGSEGV && addr == pc;
     if !fetch {
         let mut g = Grab::new();
@@ -202,6 +206,7 @@ unsafe fn report(sig: c_int, info: *mut libc::siginfo_t, uc: *mut c_void) {
 #[cfg(feature = "native-trace-dwarf")]
 fn with_lines(head: &str, pcs: &[usize]) -> bool {
     unsafe extern "C" {
+        /// glibc's async-signal-safe `fork` (unistd.h, glibc 2.34).
         fn _Fork() -> libc::pid_t;
     }
     // SAFETY: _Fork is async-signal-safe; the child only reads what this
@@ -249,6 +254,10 @@ fn with_lines(head: &str, pcs: &[usize]) -> bool {
     false
 }
 
+/// Put the signal's previous disposition back and, for a signal that
+/// returning does not raise again (one sent by `kill`, `raise`, `abort`),
+/// raise it: it is blocked until the handler returns, then delivered there.
+///
 /// # Safety
 /// `info` is the kernel's for this delivery; [`install`] ran.
 unsafe fn chain(sig: c_int, info: *mut libc::siginfo_t) {

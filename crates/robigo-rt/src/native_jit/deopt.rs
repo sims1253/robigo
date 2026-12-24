@@ -55,10 +55,13 @@ pub struct DeoptFrame {
     pub resume_pc: usize,
     pub dst_reg: Option<Reg>,
     pub formals: Vec<MaterializedSlot>,
+    /// Modified local slot bindings `(slot_index, slot_value)` in exact
+    /// definition order (`slot_index >= formals.len()`).
     pub locals: Vec<(usize, Slot)>,
     pub str_locals: Vec<(usize, u32)>,
     pub regs: Vec<(Reg, Slot)>,
     pub str_regs: Vec<(Reg, u32)>,
+    /// Visibility flag to restore on resume (`0` keep, `1` visible, `2` invisible).
     pub visible: u8,
 }
 
@@ -148,6 +151,8 @@ pub unsafe fn materialize_and_resume(
                 visible: f.visible,
             });
         }
+        // Now that every raw `Sexp` is rooted in `s`, safely allocate any
+        // `STRSXP` values for constant-string formals, locals, and VM registers.
         for (fi, slot_i, str_idx) in pending_formal_strs {
             let Some(s_val) = const_strings.get(str_idx as usize) else {
                 return Err(cx.error("robigo: opt-tier deopt string constant index out of range"));

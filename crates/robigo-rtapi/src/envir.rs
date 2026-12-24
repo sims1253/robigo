@@ -152,6 +152,10 @@ fn ns_env_spec(cx: &mut Cx, s: Scope<'_>, rho: Root<'_>) -> RResult<Option<Sexp>
 crate::entry_internal! {
     // ---- an environment's cell fields, as C reads them ---------------------
 
+    /// `CAR(env)`: GNU R keeps an environment's FRAME in its CAR, and C
+    /// code walks it (nanonext's `nano_findVarInFrame`). A snapshot of the
+    /// bindings (`Cx::frame_snapshot`): R_NilValue for a hashed
+    /// environment, as GNU R's.
     // R: memory.c:CAR (an ENVSXP's frame field)
     [1] fn robigo_rtapi_env_frame(env: Sexp) -> Sexp => |cx, s| {
         let o = s.out(cx);
@@ -316,6 +320,9 @@ entry! {
         cx.define_var(sym, missing, env)
     }
 
+    /// `R_MakeActiveBinding(sym, fun, env)`: only allocates when creating a
+    /// new binding in `env` (updating an existing active binding allocates
+    /// nothing, L8).
     // R: envir.c:R_MakeActiveBinding
     [3] fn R_MakeActiveBinding(sym: Sexp, fun: Sexp, env: Sexp) -> () => |cx, _s| {
         if env.bind(cx).sexptype() == ENVSXP && sym.bind(cx).sexptype() == SYMSXP && !cx.exists_var_in_frame(env, sym)? {
@@ -640,6 +647,9 @@ entry! {
         Ok(r.bind(cx).sexp())
     }
 
+    /// `SYMVALUE(x)` (`memory.c:SYMVALUE`): the symbol's raw base-environment
+    /// cell value (`R_UnboundValue` if unbound), without invoking active
+    /// bindings.
     // R: memory.c:SYMVALUE
     [1] fn SYMVALUE(x: Sexp) -> Sexp => |cx, _s| {
         let Some(sym) = x.bind(cx).as_sym() else {

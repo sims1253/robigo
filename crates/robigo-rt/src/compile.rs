@@ -106,6 +106,9 @@ pub(crate) type PosMap<K, V> = HashMap<K, V, BuildHasherDefault<PosHasher>>;
 pub(crate) struct Name(pub &'static str);
 
 impl std::hash::Hash for Name {
+    // (the bytes in one write, the length folded in first, not `str`'s
+    // write and its 0xff terminator: one multiply fewer per name; equal
+    // names hash equal, which is all a set needs)
     #[inline]
     fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
         h.write_usize(self.0.len());
@@ -143,6 +146,13 @@ mod shape;
 #[doc(hidden)]
 pub use crosscheck::Verdict;
 
+/// Run one compile attempt under `&Cx` until it succeeds: a refused
+/// allocation collects and compiles again (the same request refused twice
+/// is an error), a lazy binding a decision needs is forced first
+/// ([`Need::Force`], with `R_Visible` kept as `R_cmpfun1` keeps it), the
+/// constant folds a try asked for are evaluated and it compiles again with
+/// their values ([`crate::fold`]). None when cmp.R would leave the code
+/// uncompiled ([`Need::Fail`]).
 fn attempt(cx: &mut Cx, mut f: impl FnMut(&Cx) -> Result<Sexp, Need>) -> RResult<Option<Sexp>> {
     let mut round = crate::fold::Round::default();
     let r = attempt_rounds(cx, &mut round, &mut f);
@@ -167,6 +177,10 @@ fn attempt_rounds(
                 retried = None;
             }
             Ok(code) => return Ok(Some(code)),
+            // (a translation handles its own malformed byte code: none
+            // gets here; a compile from source never is malformed; a
+            // compile that is not routed meets no trigger but a read that
+            // would run code, a decline as any other)
             Err(Need::Fail | Need::Handoff(_) | Need::Malformed) => return Ok(None),
             Err(Need::Force(p)) => {
                 let vis = cx.visible();
@@ -193,6 +207,16 @@ pub(crate) enum Routed {
     Handoff(crate::purity::Reason),
 }
 
+/// [`attempt`] for a routed compile: a try that meets a trigger
+/// ([`Need::Handoff`]; a decline other than the browser's, [`Need::Fail`],
+/// as [`crate::purity::Reason::Stop`]) ends the compile with it, the folds
+/// the try asked for before it evaluated first (one may drop the code that
+/// met it, `if (FALSE)`), each under its licence ([`crate::fold::Round::
+/// resolve`]: a fold not proven pure hands off). A promise a decision needs
+/// ([`Need::Force`]) or findFunDef forces ([`crate::fold::Folds::
+/// defer_force`]) is forced when it is a lazy-load fetch
+/// ([`crate::purity::lazy_load_fetch`]) whose read runs no R code
+/// ([`crate::purity::fetch_runs_code`]); any other hands off.
 fn attempt_routed(cx: &mut Cx, f: impl FnMut(&Cx) -> Result<Sexp, Need>) -> RResult<Routed> {
     attempt_routed_with(cx, true, f)
 }
@@ -457,6 +481,12 @@ pub unsafe fn compile_closure(cx: &mut Cx, op: Root<'_>) -> RResult<Sexp> {
     .map(|c| c.expect("robigo: the Eval profile always compiles"))
 }
 
+/// The expression closure `f`'s body runs under the `Eval` profile: its
+/// body, or for a BCODESXP body its first constant, the source
+/// (`bytecodeExpr`): what bcEval falls back to when it does not run the
+/// code (`R_disable_bytecode`, a version it does not know). The `Bc`
+/// profile translates the byte code ([`translate_code`]).
+///
 /// # Safety
 /// `f` is a live closure.
 // R: eval.c:bcEval (its fallback), bytecodeExpr
@@ -467,6 +497,12 @@ unsafe fn source_body(cx: &Cx, f: Sexp) -> Sexp {
     robigo_rtbuiltins::bytecode::expr(cx, unsafe { Ref::from_sexp(b, cx) }).sexp()
 }
 
+/// `cmpfun(f)` for closure `op` (rooted) under the `Bc` profile: its body
+/// compiled with cmp.R's decisions for its environment as it is now.
+/// None when cmp.R returns the closure uncompiled (it may call
+/// `browser()`, a compiler error) and when an error ends the compile
+/// (tryCmpfun's handler, [`crate::conditions::try_cmpfun`]; not around
+/// a translation of GNU R's byte code, which cmp.R does not make).
 // R: cmp.R:cmpfun, tryCmpfun, make.functionContext, funEnv
 pub(crate) fn compile_closure_bc(cx: &mut Cx, op: Root<'_>) -> RResult<Option<Sexp>> {
     // A byte-code body's translation is kept on the BCODESXP, and every
@@ -494,6 +530,8 @@ pub(crate) fn compile_closure_bc(cx: &mut Cx, op: Root<'_>) -> RResult<Option<Se
     }
     // SAFETY: a rooted closure.
     if unsafe { op.bind(cx).sexp().cdr().typ() == BCODESXP } {
+        // GNU R's byte code, which GNU R runs as it is: no cmp.R, no
+        // tryCmpfun (an error of the translation is robigo's, and shows)
         return compile_closure_body(cx, op);
     }
     crate::conditions::try_cmpfun(cx, |cx| compile_closure_body(cx, op))
@@ -561,6 +599,8 @@ fn compile_closure_body(cx: &mut Cx, op: Root<'_>) -> RResult<Option<Sexp>> {
     if let Some(c) = check {
         c.report();
     }
+    // cmp.R's warnings, given in the compile whether it compiled or not
+    // (tryCmpfun's error comes after them)
     let code = match code {
         Ok(c) => Ok(raise_compile_warnings(cx, c)?),
         e => e,
@@ -588,6 +628,14 @@ fn compile_closure_body(cx: &mut Cx, op: Root<'_>) -> RResult<Option<Sexp>> {
 /// (one hands off), so it needs no tryCmpfun: an error that leaves it is
 /// one cmp.R would not catch either (an exit of a lazy-load fetch).
 // R: eval.c:R_cmpfun1; cmp.R:tryCmpfun, cmpfun, make.functionContext
+/// `R_cmpfun`'s compile of closure `op` (rooted; its body is not byte code)
+/// after a cache miss under `ROBIGO_RT_COMPILER=auto` (the council's ruling
+/// of 2026-12-01, step 3): robigo-rt's compile with cmp.R's decisions for
+/// its environment as it is now ([`compile_closure_bc`]'s), routed
+/// ([`crate::purity`]). When `frame` is `Some`, adopts `frame`'s shape (if
+/// compatible) before indexing argument codes so a deferred first call in
+/// `check_in_call` runs the installed code directly with no temporary copy or
+/// duplicate native loop compilation (#1110).
 // R: eval.c:R_cmpfun1; cmp.R:tryCmpfun, cmpfun, make.functionContext
 pub(crate) fn compile_closure_routed_in_frame(cx: &mut Cx, op: Root<'_>, frame: Option<Root<'_>>) -> RResult<Routed> {
     compile_closure_routed_inner(cx, op, true, frame)
@@ -618,6 +666,8 @@ fn compile_closure_routed_inner(
             if !st.compile_warnings.is_empty() {
                 return Err(Need::Handoff(crate::purity::Reason::Warning));
             }
+            // (cmpfun's `return(f)`: R_cmpfun1 then collects, finalizers
+            // running, and marks it NOJIT; cmp.R's to do)
             if browser {
                 return Err(Need::Handoff(crate::purity::Reason::Browser));
             }
@@ -633,6 +683,10 @@ fn compile_closure_routed_inner(
             }
             c.add_unit_locals(&mut b);
             let code = c.build(b, body, Some(formals))?;
+            // (the call compiling it runs in a frame made for its `Eval`
+            // code: one shape object for both, when that shape holds this
+            // code's symbols, so that the code's reads and its arguments'
+            // take the frame's slots directly, crate::jit::check_in_call)
             let prior = f.aux();
             if crate::code::is_closure_code(cx, prior, Profile::Eval, formals) {
                 crate::code::adopt_shape(cx, code, crate::code::shape(prior));
@@ -912,6 +966,8 @@ pub(crate) fn crosscheck_deferred(cx: &mut Cx) -> RResult<()> {
 /// # Safety
 /// `f` is a live closure whose body is a BCODESXP; nothing collects.
 unsafe fn crosscheck_closure(cx: &Cx, f: Sexp, routed: bool) -> Result<crosscheck::Finding, Need> {
+    // (its compile from source is no compile of GNU R's: cmp.R's warnings
+    // there are not given)
     let warnings = &prims::state(cx).compile_warnings;
     let mark = warnings.len();
     // SAFETY: the caller's contract.
@@ -945,6 +1001,8 @@ unsafe fn crosscheck_closure_in(cx: &Cx, f: Sexp, routed: bool) -> Result<crossc
         let mark = st.compile_warnings.len();
         let what = crosscheck_what(cx, f);
         let source = (|| -> Result<Option<Built>, Need> {
+            // (the state cmp.R compiled under, as far as it shows now; not
+            // the JIT's entry points: no JIT compile is made)
             if routed {
                 crate::purity::source_state(cx, st)?;
             }
@@ -980,6 +1038,8 @@ unsafe fn crosscheck_closure_in(cx: &Cx, f: Sexp, routed: bool) -> Result<crossc
                 let line = format!("skipped: {what}: the from-source compiler leaves it uncompiled");
                 return Ok(Finding::new(Verdict::Skipped, line));
             }
+            // (a lazy-load fetch, which the routing forces itself: forced
+            // before the next try, crosscheck_run)
             Err(Need::Force(p)) if routed && crate::purity::lazy_load_fetch(cx, st, p) => {
                 st.folds.defer_force(p);
                 return Ok(Finding::new(Verdict::Skipped, format!("skipped: {what}: a lazy-load fetch to force")));
@@ -1042,6 +1102,11 @@ pub fn translation_gaps(cx: &mut Cx, f: Root<'_>) -> RResult<Vec<String>> {
                     )),
                     Err(e) => return Err(e),
                 }
+                // the byte code it holds: MAKEPROM's, and the functions it
+                // makes (MAKECLOSURE's list(formals, body, ...)), whose
+                // own byte code a promise's may hold in turn
+                // (`mkCode` takes any constants: only a list holds any;
+                // a translation refused as malformed may have another)
                 let consts = bc.cdr();
                 if consts.typ() != VECSXP {
                     continue;
@@ -1076,6 +1141,13 @@ pub fn crosscheck_installed(cx: &mut Cx, f: Root<'_>) -> RResult<Option<crossche
     }))
 }
 
+/// The code of the byte code `bc` evaluated as itself (`eval(bc, rho)`,
+/// bcEval at the top level, or a promise's code, `MAKEPROM`'s BCODESXP):
+/// its translation, kept on it. A promise's code is translated at its
+/// first force (its closure's translation leaves it), with the slot
+/// indices of the frame `rho` that force runs in; every later force runs
+/// that translation, and a frame of another shape has its slots read by
+/// name (`Cx::frame_slot_raw` checks the shape, then the slot's symbol).
 pub(crate) fn bytecode_code(cx: &mut Cx, bc: Root<'_>, rho: Root<'_>) -> RResult<Sexp> {
     // SAFETY: a rooted BCODESXP: its 4th word is R_NilValue or a code
     // object this module stored.
@@ -1098,6 +1170,12 @@ pub(crate) fn bytecode_code(cx: &mut Cx, bc: Root<'_>, rho: Root<'_>) -> RResult
     Ok(code)
 }
 
+/// The code of the byte code `bc` (a BCODESXP): its translation (V3,
+/// [`bctrans`]); with `formals`, a closure body's, with the frame shape of
+/// its formals and the variables it assigns. Where the translation stops
+/// at what it does not know, the code raises "not implemented yet" when it
+/// runs (AGENTS rule 6), never runs the source instead.
+///
 /// # Safety
 /// `bc` is a live BCODESXP of `cx`'s isolate, `formals` a live pairlist,
 /// `index` None or a live shape (a VECSXP of symbols) of the frames the
@@ -1110,6 +1188,8 @@ unsafe fn translate_code(cx: &Cx, bc: Sexp, formals: Option<Sexp>, index: Option
             if !crate::tcache::verify_enabled() {
                 return Ok(code);
             }
+            // compared, not trusted: a fresh translation too, the same or
+            // reported (and then the fresh one runs)
             crate::tcache::verify_begin(cx);
             let fresh = match translate_uncached(cx, bc, formals, index) {
                 Ok(c) => c,
@@ -1295,6 +1375,14 @@ pub fn translate_for_cache(cx: &mut Cx) -> RResult<()> {
     })
 }
 
+/// The install-time writer's pass over one record of an installed package's
+/// database, read back with its key ([`crate::tcache::install_record_key`]):
+/// every closure in `v` whose body is byte code, and the function literals
+/// that byte code makes, translated as [`translate_for_cache`] translates
+/// the tree's, so each translation is kept for the package's cache. A record
+/// is a binding's value or an environment's (`list(bindings = ..., enclos =
+/// ...)`): closures are found in lists and pairlists, never through an
+/// environment (each environment is a record of its own).
 pub(crate) fn translate_value_for_cache(cx: &mut Cx, v: Root<'_>) -> RResult<()> {
     const DEPTH: usize = 16;
     const VALUES: usize = 1 << 16;
@@ -1350,6 +1438,15 @@ pub(crate) fn translate_value_for_cache(cx: &mut Cx, v: Root<'_>) -> RResult<()>
     r
 }
 
+/// [`translate_for_cache`]'s translations of closure `f`, if its body is byte
+/// code: the body, then each function literal its byte code makes, depth
+/// first, each kept by the writer that runs ([`crate::tcache`]). With each
+/// body (a closure's or a literal's), the promise codes its byte code makes
+/// (a `MAKEPROM` constant, and theirs in turn), translated for the frame
+/// they are forced in, the call's: the body code's shape, as a force
+/// ([`bytecode_code`]) translates them for that frame and the cache keys
+/// them by it. A promise forced in a frame of another shape (a method's) is
+/// a miss there, translated as with no cache.
 fn translate_closure_for_cache(cx: &mut Cx, f: Root<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
         let f = f.bind(cx).sexp();
@@ -1632,6 +1729,17 @@ fn raise_compile_warnings(cx: &mut Cx, code: Option<Sexp>) -> RResult<Option<Sex
     })
 }
 
+/// Compile the call `call` of the special at `PRIMOFFSET` `off`, reached
+/// through a value rather than its name (no guard): its operands are
+/// evaluated one level below the code object's base, as the special's own
+/// `eval` calls nest. Always the `Eval` profile: GNU R calls the special,
+/// which evaluates its arguments by `eval` (bcEval's `CALLSPECIAL` too).
+/// `call` is read through its root on every attempt.
+///
+/// With `args` (a pairlist), they stand in place of the call's:
+/// `applyMethod`'s `PRIMFUN(op)(call, op, args, rho)` of a special method,
+/// `call` for its messages and its dispatch, `args` the method's promises
+/// (each forced as `eval` forces it).
 // R: objects.c:applyMethod (SPECIALSXP)
 pub(crate) fn compile_special_with(
     cx: &mut Cx,
@@ -1684,6 +1792,14 @@ struct LoopLabels {
     ret_jmp: bool,
 }
 
+/// Where a value is compiled (cmp.R's context): in the tail (`tailcall`,
+/// the shapes that RETURN and set visibility), as `return()`'s operand
+/// (`make.nonTailCallContext`: non-tail shapes, the value's visibility what
+/// bcEval leaves at RETURN), or neither. `Live`: under `Eval`, a `{`'s
+/// statement before its last while the `{` is in the tail, compiled as the
+/// tail (a write that cuts the list there makes it the last), but when
+/// the statement is an assignment its invisibility is left to its `Resume`
+/// (`c` 1), which sets it only when that cut happens.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Tail {
     No,
@@ -1701,10 +1817,15 @@ impl Tail {
         self != Tail::No
     }
 
+    /// `return()`'s operand: an LDNULL (a missing `else`, a switch's miss, a
+    /// loop's value) sets R_Visible, and an assignment leaves it as its
+    /// value's (bcEval's SETVAR, ENDASSIGN).
     fn ret(self) -> bool {
         self == Tail::Ret
     }
 
+    /// An assignment's value: `return()`'s context carries into it, the
+    /// tail's does not (cmp.R compiles the value non-tail).
     fn value(self) -> Tail {
         if self == Tail::Ret { Tail::Ret } else { Tail::No }
     }
@@ -1716,7 +1837,15 @@ impl From<bool> for Tail {
     }
 }
 
+/// A `SetVis` that falls into a `Ret` no jump lands on, through `Move`s and
+/// `Clear`s only (`moves`: under `Eval`, whose instructions keep offsets of
+/// their own, none), gives the `Ret` its visibility (`g`; cmp.R's INVISIBLE,
+/// then RETURN): the instructions after it move up one, the `Ret` with
+/// them, and the old `Ret` is left unreached.
 fn fold_vis_into_ret(ins: &mut [Ins], moves: bool) {
+    // (by IR position: a `Loop`'s end can be the code's end, and the one
+    // after it one past that; only positions before the end are asked
+    // about below, so a mark past the table changes nothing)
     let mut targets = vec![false; ins.len() + 2];
     let mut mark = |t: usize| {
         if let Some(m) = targets.get_mut(t) {
@@ -1869,15 +1998,37 @@ struct Comp<'g> {
     /// The translation's the same, between a STARTFOR and its ENDFOR.
     // R: eval.c:bcEval (ENDFOR, LDCONST, GETVAR, ...)
     vis_all: bool,
+    /// cmp.R's `cntxt$needRETURNJMP`: a `return` here is RETURNJMP, the
+    /// search for a function context (`findcontext`, [`Op::Return`]), not
+    /// RETURN, the end of the code ([`Op::Ret`]). make.promiseContext sets
+    /// it (a promise's code, [`Comp::arg_code`]) and so does a loop with a
+    /// context (its body, [`Comp::loop_begin`]). Where it is clear, RETURN
+    /// ends a function's body, and a loop's code that GNU R compiles at top
+    /// level (`R_compileAndExecute`: the loop ends, the script goes on).
     // R: cmp.R:setInlineHandler("return"), make.promiseContext; eval.c:bcEval (RETURN, RETURNJMP)
     ret_jmp: bool,
     no_r_code: bool,
+    /// This code is part of another that cmp.R compiles as one (an
+    /// argument that cmp.R compiles inline: a subassignment's index, a
+    /// `pkg::f` head), so a RETURN in it ends that other code, which this
+    /// code's [`Op::Ret`] does not.
     part: bool,
     top_loop: bool,
+    /// The RETURNs of argument codes ([`Self::part`]) with `g` 1 so far,
+    /// its parts' counted: V2's each `return` it compiles, the
+    /// translation's each RETURN in a part's byte code, reachable or not
+    /// (as V2's, which compiles dead code too): a complex
+    /// assignment whose parts add some is an [`Op::BcAssignTop`], and such
+    /// a part's code is its step's own (`bcassign::S_PARTS`), whatever the
+    /// code's formals.
     part_returns: u32,
     locals: Vec<Sexp>,
     sites: u16,
     bc: Option<Cenv<'g>>,
+    /// `Eval`: GNU R's evaluator protections at the entry of the `eval` of
+    /// the expression being compiled, above the code object's root's
+    /// (robigo_rtcore's ppacct): what `eval`'s `PROTECT(op)`, `evalList`'s
+    /// head and the specials' own `PROTECT`s add on the way down.
     pp: i32,
     ppk: Vec<i32>,
     site_save: Reg,
@@ -1887,6 +2038,10 @@ struct Comp<'g> {
     /// attempt collects nothing.
     arg_codes: Vec<Sexp>,
     bc_untranslated: Option<String>,
+    /// The assignment just compiled as a `{`'s earlier statement
+    /// ([`Tail::Live`]): its invisibility is its Resume's. Only one that is
+    /// the statement itself (`live_stmt`); one inside it (an `if`'s
+    /// branch) sets it as the tail does.
     cut_assign: Option<Sexp>,
     live_stmt: Option<Sexp>,
     cur_srcref: Option<Sexp>,
@@ -1896,6 +2051,13 @@ struct Comp<'g> {
     /// [`Comp::root`] makes the code an error that says so (AGENTS rule 6;
     /// GNU R compiles such code) instead of a panic. #976.
     too_large: Option<&'static str>,
+    /// A translation for the crosscheck or the witness
+    /// ([`translate_for_check`]): the code of each argument that cmp.R
+    /// compiles inline (a subassignment's index, [`bctrans`]'s
+    /// `slice_code`), kept here with its expression, not on the
+    /// expression, where the code V2 compiled is and stays (a witnessed
+    /// run runs what a plain one does), for the check to compare with it.
+    /// None: a translation that runs, whose codes go on the expressions.
     check_parts: Option<Vec<(Sexp, Sexp)>>,
 }
 
@@ -1961,9 +2123,22 @@ unsafe fn index_codes(cx: &Cx, code: Sexp, arg_codes: &[Sexp], shape: Option<Sex
 #[derive(Clone, Copy)]
 enum Handler {
     Known(Known),
-    SimpleInternal { inner: Sexp, internal: Sexp },
+    SimpleInternal {
+        inner: Sexp,
+        internal: Sexp,
+    },
     Local(Sexp),
-    Builtin { prim: Sexp, tags: bool, getbuiltin: bool },
+    /// `cmpBuiltin`: the builtin `prim` called with its evaluated
+    /// arguments, `tags` theirs (else none: the code of a handler that drops
+    /// them, cmpIs's `ISNULL`, cmpPrim1's `SEQLEN`, whose builtin gets the
+    /// values untagged: [`shape::Tags::Dropped`]). `getbuiltin` is true when
+    /// cmp.R emits `GETBUILTIN` (`shape::Shape::Call`) rather than a
+    /// dedicated opcode (`IS*`, `SEQLEN`, `SEQALONG`, `COLON`, `DOTCALL`).
+    Builtin {
+        prim: Sexp,
+        tags: bool,
+        getbuiltin: bool,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -2152,6 +2327,8 @@ impl<'g> Comp<'g> {
     fn alloc(&mut self) -> Reg {
         let r = self.next;
         let Some(next) = self.next.checked_add(1) else {
+            // (past the registers an operand can name: the root makes the
+            // code an error; until then a register that exists)
             self.too_large.get_or_insert("an expression of more than 65535 registers");
             return R_FIRST;
         };
@@ -2181,6 +2358,8 @@ impl<'g> Comp<'g> {
             return i;
         }
         let Ok(i) = u16::try_from(FIRST_CONST + self.consts.len()) else {
+            // (past the pool an operand can index: the root makes the code
+            // an error; until then a constant that exists)
             self.too_large.get_or_insert("a code object of more than 65535 constants");
             return FIRST_CONST as u16;
         };
@@ -2239,6 +2418,10 @@ impl<'g> Comp<'g> {
             self.emit(c);
         }
         if self.profile == Profile::Eval {
+            // where the instruction calls out, GNU R's evaluator protections
+            // minus R_EvalDepth there, less the root's: its node's offset at
+            // its `eval`, less its depth, plus what the AST adds before it
+            // runs code (robigo_rtcore's ppacct)
             let kind = match i.op {
                 Op::Call
                 | Op::CallCodes
@@ -2274,6 +2457,8 @@ impl<'g> Comp<'g> {
 
     fn at_depth(&mut self, mut i: Ins, d: u16, constant: bool) -> Ins {
         if self.profile == Profile::Bc {
+            // bcEval neither counts nor nests `eval` per operation: its code
+            // object's entry does (`vm::exec`)
             return i;
         }
         i.fl |= F_TICK;
@@ -2436,6 +2621,12 @@ impl<'g> Comp<'g> {
         r
     }
 
+    /// A self-evaluating object `v` (`cmpConst`, `eval` of a constant):
+    /// `eval`'s ENSURE_NAMEDMAX(e) does nothing under reference counting
+    /// (Defn.h:337-340); bcEval's LDCONST marks a constant that is not a
+    /// simple scalar not mutable (eval.c:7853), marked now (the mark is
+    /// permanent).
+    ///
     /// # Safety
     /// `v` is a live constant of the source or a fold.
     unsafe fn const_value(&mut self, v: Sexp, dst: Reg, d: u16, tail: Tail) {
@@ -2456,6 +2647,12 @@ impl<'g> Comp<'g> {
         self.emit(i);
     }
 
+    /// cmp.R's `constantFold(e, cntxt)` under `Bc`: the constant `e` folds
+    /// to, or None. A call of a base fold function (`foldFuns`) on
+    /// arguments that fold is evaluated between tries ([`crate::fold`]):
+    /// until its value is known it does not fold (a request for the next
+    /// try). A promise or byte code literal is a compiler error.
+    ///
     /// # Safety
     /// `e` is live.
     // R: cmp.R:constantFold, constantFoldCall, constantFoldSym, getFoldFun
@@ -2467,6 +2664,13 @@ impl<'g> Comp<'g> {
         })
     }
 
+    /// [`Comp::constant_fold`] of `e`, `depth` calls into the fold. A fold
+    /// call whose arguments fold or are themselves asked for is asked for
+    /// with them ([`Folded::Pending`]), so one round folds a whole nest
+    /// bottom-up, as cmp.R's recursive `constantFold` does in one pass. Past
+    /// [`CMP_DEPTH`] it stops, as cmp.R stops there (a compiler error: the
+    /// code is left uncompiled), and the walk stays within the stack.
+    ///
     /// # Safety
     /// `e` is live.
     unsafe fn constant_fold_at(&self, e: Sexp, depth: u16) -> Result<Folded, Need> {
@@ -2510,6 +2714,8 @@ impl<'g> Comp<'g> {
                         };
                         args.push((arg, tag));
                     }
+                    // (every argument passed checkConst, or will before
+                    // this call is evaluated: their modes are constModes)
                     match st.folds.lookup(e) {
                         Some(v) => Ok(v.map_or(No, Value)),
                         None if st.folds.may_request(st.forced.is_some()) => {
@@ -2569,6 +2775,9 @@ impl<'g> Comp<'g> {
             Known::Special(_, o) | Known::Inline(_, o) | Known::Fn(o) => o,
         };
         let prim = self.st.objs[off].bind(self.cx).sexp();
+        // eval's check_stack_balance for the builtin or special: its top
+        // saved by the guard, compared when its code is done (not for one
+        // that evaluates nothing, or never returns)
         let checked = !matches!(
             known,
             Known::Special(
@@ -2684,6 +2893,8 @@ impl<'g> Comp<'g> {
                 Handler::Known(Known::Special(s, _)) => self.special(s, e, args, dst, d, tail)?,
                 Handler::SimpleInternal { inner, internal } => {
                     self.builtin_args_call(Op::Internal, internal, inner, inner.cdr(), dst, d, false, true)?;
+                    // the expression bcEval is at: the wrapper's call
+                    // (cmpSimpleInternal sets no location of its own)
                     let ke = self.k(e);
                     self.set_internal_site(ke);
                 }
@@ -2699,6 +2910,10 @@ impl<'g> Comp<'g> {
                             self.emit_prim_trace(f, prim);
                         }
                     }
+                    // where cmp.R's handler compiles the first argument
+                    // (`.Call`'s, cmpPrim1's, cmpPrim2's: in the call's
+                    // context, where cmpBuiltinArgs puts each in an
+                    // argument context)
                     let a = self.arglist(args);
                     let name = cenv::name(self.cx, f);
                     let named = a.iter().any(|&(_, t)| t != self.nil());
@@ -2800,6 +3015,14 @@ impl<'g> Comp<'g> {
         }
     }
 
+    /// The formals of `args(def)` for primitive `def` (`do_args`): those of
+    /// the function base's `.ArgsEnv` binds to its name, else of the one
+    /// `.GenericArgsEnv` binds; None when neither binds a closure (`args()`
+    /// gives NULL or no closure: checkCall's `NA`). The two environments are
+    /// read as `R_findVarInFrame` reads them (a lazy binding's promise is
+    /// forced, as `do_args` evaluates it: a lazy-load fetch deferred to the
+    /// compile's loop, which retries; another promise hands off).
+    ///
     /// # Safety
     /// `def` is a live primitive.
     // R: builtin.c:do_args
@@ -3010,6 +3233,9 @@ impl<'g> Comp<'g> {
         let n = cases.len();
         let dflt = n;
         let labels: Vec<usize> = (0..=n).map(|i| if i < n && miss[i] { MISS } else { i }).collect();
+        // the character table: each name's label (`findActionIndex`: the
+        // first alternative from its first occurrence on that is not
+        // empty), the default "" last
         let mut table: Vec<(Sexp, usize)> = Vec::new();
         if let Some(nm) = &nm {
             let same = |a: Sexp, b: Sexp| {
@@ -3077,6 +3303,8 @@ impl<'g> Comp<'g> {
             self.k(call);
             // SAFETY: a fresh call.
             unsafe { self.expr(call, dst, d + 1, tail)? };
+            // (it does not return: the default follows, as in cmp.R; in
+            // tail position cmp.R's call RETURNs, a jump to the end)
             if tail.is_tail() {
                 ends.push(self.emit(Ins::new(Op::Jmp)));
             }
@@ -3329,6 +3557,8 @@ impl<'g> Comp<'g> {
         }
         // SAFETY: the caller's contract.
         let def = unsafe { self.bc.as_ref().unwrap().fun_def(cx, f)? };
+        // checkCall's NA for a binding that is no function: `if (NA)`, a
+        // compiler error
         let Some(def) = def else { return Err(Need::Fail) };
         // SAFETY: a live function.
         unsafe {
@@ -3609,6 +3839,14 @@ impl<'g> Comp<'g> {
         }
     }
 
+    /// The code of each argument expression of the list `args` that is a
+    /// call, compiled now with this code's compile environment (cmpCallArgs'
+    /// and cmpBuiltinArgs' `cmp` of each: `promise`, a promise's code kept
+    /// on the expression, or this code's inline index part); a promise or
+    /// byte-code literal is a compiler error. Inline index parts (`!promise`)
+    /// are returned by argument for the step's `S_PARTS`, separate from the
+    /// expression's promise cache.
+    ///
     /// # Safety
     /// `args` is a live pairlist of the source.
     unsafe fn precompile_args(&mut self, args: Sexp, promise: bool) -> Result<Option<Sexp>, Need> {
@@ -3685,6 +3923,11 @@ impl<'g> Comp<'g> {
         }
     }
 
+    /// cmpSym's `is.ddsym(sym)` for the symbol `e` (`...` aside): a
+    /// `grep` on the name, which warns twice for one that is not valid in
+    /// a multibyte locale. A compile from source hands off for cmp.R's
+    /// warnings.
+    ///
     /// # Safety
     /// `e` is a symbol.
     // R: cmp.R:cmpSym, is.ddsym; grep.c:do_grep
@@ -3699,6 +3942,15 @@ impl<'g> Comp<'g> {
         Ok(())
     }
 
+    /// cmp.R's `cmpCallArgs` for the generic call `e` under `Bc`: the code
+    /// of each argument that becomes a promise (a call) is compiled now,
+    /// with this code's compile environment (`genCode(a, pcntxt)` before
+    /// `MAKEPROM`), and kept on the argument beside any AST code
+    /// ([`crate::code::cache_on`]), so forcing the promise runs code with
+    /// the decisions of this compile. A call of `bquote` keeps its
+    /// arguments' expressions (`maybeNSESymbols`); a promise or byte-code
+    /// literal is a compiler error.
+    ///
     /// # Safety
     /// As for [`Comp::expr`].
     // R: cmp.R:cmpCallArgs, cmpCallSymFun
@@ -3712,6 +3964,8 @@ impl<'g> Comp<'g> {
                     PROMSXP | BCODESXP => return Err(Need::Fail),
                     // (a promise's code: RETURNJMP, never its own)
                     LANGSXP if !nse => drop(self.arg_code(a, true, false)?),
+                    // (a symbol's promise code is cmpSym's, which V2 does
+                    // not build: its check alone)
                     SYMSXP if !nse && a != self.cx.missing_arg().sexp() => self.check_sym(a)?,
                     _ => {}
                 }
@@ -3898,6 +4152,10 @@ impl<'g> Comp<'g> {
                             }
                         } else {
                             let r = self.alloc();
+                            // under `Eval`, a write that cuts the list after
+                            // this statement makes it the last, so its
+                            // visibility is kept as the last one's is (an
+                            // assignment's by its Resume)
                             let ctx = match tail {
                                 Tail::Yes if live => Tail::Live,
                                 _ if live => tail,
@@ -4120,6 +4378,8 @@ impl<'g> Comp<'g> {
                     let lp = self.loop_begin(e, ctx);
                     let resume = self.loop_resume(a[0].0, None, d);
                     if let Some(at) = resume {
+                        // Mark `repeat` so resume_iteration skips the body
+                        // debug prompt (GNU R's do_repeat does not prompt).
                         self.ins[at].b = 1;
                     }
                     self.loop_body(a[0].0, d, self.pp + 2, Tail::No)?;
@@ -4176,6 +4436,12 @@ impl<'g> Comp<'g> {
                     if n > 1 {
                         return self.error_op(e, "multi-argument returns are not permitted", true);
                     }
+                    // the returned value's visibility is the function's:
+                    // under `Eval`, `eval` of the `return` call sets
+                    // R_Visible, then `eval` of its operand does; under `Bc`,
+                    // cmp.R compiles the operand in a non-tail context
+                    // (make.nonTailCallContext), so it is visible as bcEval
+                    // leaves it at RETURN
                     let r = self.alloc();
                     let ctx = if self.profile == Profile::Bc { Tail::Ret } else { Tail::Yes };
                     if n == 1 && a[0].0 == self.cx.missing_arg().sexp() {
@@ -4298,6 +4564,9 @@ impl<'g> Comp<'g> {
                                 Err((msg, warning)) => {
                                     // (install's error after the warning)
                                     if compiled {
+                                        // cmpAssign's as.name fails: an error
+                                        // inside cmp.R, so no compile (run
+                                        // uncompiled, it raises both again)
                                         if let Some(w) = warning {
                                             self.st.compile_warnings.push(cenv::CompileWarning::AsName, w);
                                         }
@@ -4314,6 +4583,9 @@ impl<'g> Comp<'g> {
                             let returns = self.part_returns;
                             let plan = self.bc_assign_plan(lhs, a[1].0)?;
                             let top = !self.part && self.part_returns > returns;
+                            // (in `return()`'s operand the value's
+                            // visibility stands where no step sets it:
+                            // `x$a <- 2`)
                             self.expr(a[1].0, dst, d + 1, tail.value())?;
                             let mut i = Ins::new(if top { Op::BcAssignTop } else { Op::BcAssign });
                             i.a = dst;
@@ -4368,6 +4640,10 @@ impl<'g> Comp<'g> {
                         self.locals.push(sym);
                     }
                     self.emit(i);
+                    // do_set's R_Visible = FALSE, and cmp.R's INVISIBLE after
+                    // a tail assignment: observed only in the tail (bcEval's
+                    // SETVAR leaves R_Visible, so does `return()`'s operand);
+                    // a `{`'s earlier statement, on its Resume
                     match tail {
                         Tail::Live if self.live_stmt == Some(e) => self.cut_assign = Some(e),
                         Tail::Yes | Tail::Live => self.set_vis(false),
@@ -4446,6 +4722,9 @@ impl<'g> Comp<'g> {
                     // (cmp.R: both in make.argContext)
                     let pp = self.pp + 2;
                     self.arg_context(|c| c.expr_at(a[0].0, dst, d + 1, pp, Tail::No))?;
+                    // in the tail, the value visible on both paths (bcEval's
+                    // AND1ST and AND2ND set R_Visible), the second operand
+                    // reached or not (`a && return(x)`)
                     let vis = if self.vis(tail) { F_VIS } else { 0 };
                     let mut i1 = Ins::new(Op::AndOr1);
                     i1.a = dst;
@@ -4490,6 +4769,9 @@ impl<'g> Comp<'g> {
                     let fn_special = internal.typ() == SPECIALSXP
                         && matches!(self.st.defs[crate::prims::offset(internal)].kind, Kind::Fn(_));
                     if fn_special {
+                        // a special .Internal over its call (`NextMethod`):
+                        // do_internal calls it on the inner call, its
+                        // arguments unevaluated, R_Visible on before
                         let mut i = Ins::new(Op::SpecialFn);
                         i.a = dst;
                         i.e = self.k(inner);
@@ -4554,6 +4836,17 @@ impl<'g> Comp<'g> {
         self.error_op_kind(e, msg.as_bytes(), false, crate::prims::ERROR_KIND_RAW)
     }
 
+    /// translateToNative's warning for a name given as a string (`"x" <-
+    /// v`, `missing("x")`) that does not translate, raised when the code
+    /// runs, as GNU R's special raises it at each evaluation: the internal
+    /// `as.vector(name, "symbol")` of `names`' first element alone, whose
+    /// installTrChar gives that warning (`warning()`: the context's call),
+    /// its value dropped. A builtin call of the existing kind ([`Op::Internal`]),
+    /// so no instruction of its own; the symbol the code uses is the one
+    /// made now, with the same escapes. The expression bcEval is at is the
+    /// special's call `site`, so under `Bc` the warning names the
+    /// function's call, as GNU R's names it inside the special.
+    ///
     /// # Safety
     /// `site` and `names` are live parts of the source, `names` a character
     /// vector.
@@ -4842,6 +5135,18 @@ impl<'g> Comp<'g> {
         Some(lp)
     }
 
+    /// `f` compiles in cmp.R's argument context (`make.argContext`): the
+    /// innermost loop's `gotoOK` is clear while it runs, so a `break` or
+    /// `next` in it is a call ([`LoopLabels::goto_ok`]). The places, each
+    /// cmp.R's: `&&` and `||`'s operands, cmpPrim2's second operand,
+    /// `log`'s base, cmpBuiltinArgs (a builtin's, a simple or builtin
+    /// internal's arguments), `$`'s object, the subset getters' object and
+    /// indices. A promise's code (make.promiseContext) and an assignment's
+    /// getter and setter calls are compiled by a compile of their own,
+    /// with no loop. What keeps it: make.nonTailCallContext and
+    /// make.noValueContext (cmpPrim1's and cmpMath1's operand, the first
+    /// of cmpPrim2 and `log`, `if`'s, `while`'s, `for`'s, `switch`'s,
+    /// `return`'s, an assignment's value, a called expression).
     // R: cmp.R:make.argContext (its eleven callers)
     fn arg_context<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         let saved = self.loops.last_mut().map(|l| std::mem::replace(&mut l.goto_ok, false));
@@ -4890,6 +5195,10 @@ impl<'g> Comp<'g> {
         }
     }
 
+    /// A loop's value: invisible NULL (`for`, `while`, `repeat` are
+    /// `PRIMPRINT` 1). Not in a tail, `for`'s is its `ENDFOR`'s, which
+    /// leaves R_Visible as the loop left it; `while`'s and `repeat`'s
+    /// cmp.R's `LDNULL`, which sets it (`return()`'s operand).
     // R: cmp.R:setInlineHandler("for"), setInlineHandler("while"); eval.c:bcEval (ENDFOR, LDNULL)
     fn loop_value(&mut self, dst: Reg, tail: Tail, endfor: bool) {
         self.ld_nil(dst, !endfor && (tail.ret() || self.vis_all));
@@ -4964,6 +5273,9 @@ impl<'g> Comp<'g> {
             unsafe { self.builtin_args_call(Op::CallBuiltin, prim, e, args, dst, d, false, true)? };
             return Ok(());
         }
+        // where cmp.R's handler compiles each operand (cmpPrim1's, the
+        // first of cmpPrim2's: in the call's context; cmpPrim2's second
+        // and cmpBuiltin's in an argument context)
         let named = a.iter().any(|&(_, t)| t != self.nil());
         let goto = shape::Handler::of(name).goto(name, a.len(), plain, named);
         if let Inline::Math1(kind) = inl {
@@ -4997,6 +5309,8 @@ impl<'g> Comp<'g> {
         let r = self.alloc_n(a.len());
         let p = self.pp;
         for (i, &(v, _)) in a.iter().enumerate() {
+            // evalList: under eval's PROTECT(op), and its head's after the
+            // first value
             self.pp = p + 1 + (i > 0) as i32;
             let r = if goto.kept(i) {
                 // SAFETY: as above.
@@ -5031,6 +5345,8 @@ impl<'g> Comp<'g> {
         Ok(())
     }
 
+    /// An operand of an inlined kernel: a plain numeric scalar constant is
+    /// loaded unboxed (its identity is not observable there).
     unsafe fn operand(&mut self, v: Sexp, r: Reg, d: u16) -> Result<(), Need> {
         // a fold first (`cmp`'s), then the constant's own
         // SAFETY: the caller's contract.
@@ -5055,6 +5371,8 @@ impl<'g> Comp<'g> {
                 unsafe { self.const_value(c, r, d, Tail::No) };
                 return Ok(());
             }
+            // (an unboxed constant is no object: nothing is marked, as
+            // neither `eval` nor LDCONST marks one)
             let mut i = Ins::new(Op::LdScalar);
             i.a = r;
             i.e = k;
@@ -5066,6 +5384,13 @@ impl<'g> Comp<'g> {
         unsafe { self.expr(v, r, d, Tail::No) }
     }
 
+    /// A builtin (or a builtin `.Internal`, `op`) called with its arguments
+    /// evaluated into registers, in order, as `evalList` does; with `...`
+    /// among them the evaluation happens at run time (`CallBuiltin` with
+    /// no window: [`Op::Call`]'s builtin path). The arguments are in
+    /// cmp.R's argument context (cmpBuiltinArgs), but for the first when
+    /// `first_kept` (`.Call`'s handler compiles its function's in the
+    /// call's own context).
     #[allow(clippy::too_many_arguments)]
     unsafe fn builtin_args_call(
         &mut self,
@@ -5090,6 +5415,8 @@ impl<'g> Comp<'g> {
         i.f = self.k(fun);
         i.fl |= F_DEPTH;
         i.d = d;
+        // an .Internal of a count its checkArity refuses: the arguments
+        // evaluated, then the error (the VM's register call does not check)
         let refused = (op == Op::Internal)
             .then(|| {
                 // SAFETY: `fun` is a live primitive of this isolate (the
@@ -5099,6 +5426,10 @@ impl<'g> Comp<'g> {
             })
             .flatten();
         if a.iter().any(|&(v, _)| v == dots || v == missing) {
+            // evaluated at run time (`...` expanded, an empty argument's
+            // error in order); under `Bc` as the generic call's (cmp.R's
+            // `cmpBuiltin` declines): each call by code compiled now
+            // (`cmpCallArgs`)
             if self.bc.is_some() {
                 // SAFETY: the caller's contract.
                 unsafe { self.precompile_args(args, true)? };
@@ -5109,6 +5440,9 @@ impl<'g> Comp<'g> {
         }
         let named = tags && a.iter().any(|&(_, t)| t != nil);
         let r = self.alloc_n(if named { 2 * n } else { n });
+        // evalList under eval's PROTECT(op) (and, for `.Internal`'s inner
+        // call, do_internal's under the special's PROTECT(e)), its head's
+        // after the first value
         let base = self.pp + if op == Op::Internal { 2 } else { 1 };
         for (j, &(v, _)) in a.iter().enumerate() {
             let p = base + (j > 0) as i32;

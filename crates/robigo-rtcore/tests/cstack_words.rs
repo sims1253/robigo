@@ -21,6 +21,7 @@ unsafe extern "C" {
     safe static R_CStackLimit: AtomicUsize;
 }
 
+/// Recurse with a 2 KiB frame per level, checking the C stack at each.
 fn deep(cx: &mut Cx, depth: usize) -> RResult<usize> {
     let pad = [0u8; 2048];
     std::hint::black_box(&pad);
@@ -97,12 +98,17 @@ fn only_the_holder_of_the_process_c_stack_words_reads_them() {
     assert_eq!(inside, Some(a_limit / 3), "a call back into the isolate did not read the words");
     assert_eq!(cx.c_stack_info().limit, Some(a_limit));
 
+    // the overflow error's raise of the limit (R_SignalCStackOverflow) is
+    // in the word too, for native code that reads it, and its end restores
+    // both
     let e = deep(cx, 0).unwrap_err();
     let raised = cx.c_stack_info().limit.unwrap();
     assert!(raised > a_limit, "no raise while the error is signalled");
     assert_eq!(cx.call_out(|_| R_CStackLimit.load(Relaxed)), raised, "the raise is not in the word");
     cx.resolve_exit(e, None);
 
+    // the holder's end releases them, with GNU R's initial values
+    // (Defn.h:1616-1621), and the next home made holds them
     drop(a);
     assert_eq!(R_CStackLimit.load(Relaxed), usize::MAX, "the words outlived their holder");
     assert_eq!(R_CStackStart.load(Relaxed), usize::MAX);

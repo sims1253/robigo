@@ -1,3 +1,11 @@
+//! robigo-rt's command line as `R`'s: `-f FILE`'s transcript (each line read
+//! written after its prompt, as `Rstd_ReadConsole` does when R is not
+//! interactive) and the start-up errors, against GNU R 4.6.2's. Each case's
+//! expected output was recorded with `R` in the oracle image
+//! (`scripts/oracle-run.sh 4.6.2`), with the same arguments, in the
+//! environment the conformance suites use (`LANGUAGE=en LC_ALL=C.UTF-8
+//! TZ=UTC R_DEFAULT_PACKAGES=NULL`). The corpora in echo mode check the
+//! transcript over whole files; these cases check the reader's edges.
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -31,6 +39,9 @@ fn inputs() -> Vec<(&'static str, Vec<u8>)> {
         // --interactive against -f and -e, in either order
         ("fi-file.R", b"cat(\"file\", interactive(), \"\\n\")\nstop(\"boom\")\ncat(\"after file\\n\")\n".to_vec()),
         ("fi-stdin.R", b"cat(\"stdin\", interactive(), \"\\n\")\nstop(\"boom2\")\ncat(\"after stdin\\n\")\n".to_vec()),
+        // the interactive console (`R --no-readline --interactive`): the
+        // prompts, no echo, an error that does not end the session, warnings
+        // interactive: the line taken up to its first NUL (Rf_ReplIteration)
         ("interactive-nul.R", b"1;\x00junk\n2\n".to_vec()),
         // interactive: the error's traceback saved (jump_to_top_ex, R_Interactive)
         ("interactive-tb.R", b"options(keep.source = FALSE)\nf <- function() stop(\"boom\")\nf()\ntraceback()\n".to_vec()),
@@ -102,6 +113,10 @@ fn cases(long_src: &[u8]) -> Vec<Case> {
             b"Error: boom\nWarning message:\ncareful \nWarning message:\nIn log(-1) : NaNs produced\n",
             0,
         ),
+        // --interactive ends the unix front end's own options: a -f or -e
+        // after it is not seen, and R reads stdin interactively; one before
+        // it makes R not interactive (system.c: R_Interactive && ...).
+        // R_common_command_line's options count wherever they stand.
         (
             "interactive-then-f",
             vec!["--no-save", "--no-readline", "--quiet", "--interactive", "-f", "fi-file.R"],
@@ -247,6 +262,11 @@ fn cases(long_src: &[u8]) -> Vec<Case> {
     v
 }
 
+/// `robigo-rt ARGS` in `dir`: (stdout, stderr, status). The child inherits
+/// the verification modes scripts/rt-ci.py runs the tests under (gctorture,
+/// the moving collector, the observation modes, `ROBIGO_GC_STATS=check`'s
+/// panics), so the cases hold under each; the reports those modes write to
+/// stderr are not the program's and are left out.
 fn run(dir: &Path, args: &[&str], stdin: Option<&str>) -> (Vec<u8>, Vec<u8>, i32) {
     run_env(dir, args, stdin, &[])
 }
@@ -316,6 +336,9 @@ fn the_command_line_and_transcript_are_gnu_rs() {
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
+/// A locale the C library does not have: setup_Rmainloop's deferred
+/// warnings, one per category, "During startup - " (GNU R 4.6.2's, on the
+/// oracle), and the C locale; quiet when neither LANG nor LC_ALL is set.
 #[test]
 fn a_missing_locale_warns_during_startup_and_uses_c() {
     let expr = "cat(l10n_info()[[4]], '\\n')";
@@ -332,6 +355,14 @@ fn a_missing_locale_warns_during_startup_and_uses_c() {
     assert_eq!((String::from_utf8_lossy(&out).as_ref(), status), ("ANSI_X3.4-1968 \n", 0));
 }
 
+/// A missing locale under a profile's `options(warn = 2)`: the first
+/// deferred warning is an error on the top level, and `check_session_exit`
+/// halts a script before it runs, also when the profile unsets LC_ALL and
+/// LANG (the warnings were queued before it ran). With an `options(error)`
+/// handler R goes on: back after `.First.sys`'s `SETJMP`, it raises the
+/// warnings again from the first, which pass once the handler has lowered
+/// `warn`, after one retry or two, and the start ends as usual (GNU R
+/// 4.6.2's, on the oracle).
 #[test]
 fn a_deferred_warning_made_an_error_halts_a_script_or_is_raised_again() {
     let dir = std::env::temp_dir().join(format!("robigo-rt-cli-deferred-{}", std::process::id()));
@@ -377,6 +408,11 @@ fn a_deferred_warning_made_an_error_halts_a_script_or_is_raised_again() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Under `LC_ALL=C`, GNU R's lexer does not skip a no-break space (it
+/// raises "invalid multibyte character in parser"), with any `n`: a finite
+/// `n` must not let the port's Unicode lexer skip it into a value. The text
+/// is checked whole, so the refusal also covers bytes after the requested
+/// expressions (more than GNU R rejects).
 #[test]
 fn a_c_locale_refuses_non_ascii_outside_strings_whatever_n() {
     let refused =
@@ -424,6 +460,10 @@ fn interactive_r_without_a_save_action_starts() {
     assert!(String::from_utf8_lossy(&out).contains("> "), "stdout: {}", String::from_utf8_lossy(&out));
 }
 
+/// The console reads stdin as the session goes, a line at a time as
+/// `fgets` does: a statement's value shows while the pipe is still open
+/// (an R that read all of stdin first would wait for its end), in the
+/// interactive console and in R reading stdin as a script alike.
 #[test]
 fn the_console_answers_before_stdin_ends() {
     use std::io::{Read, Write};
@@ -463,10 +503,18 @@ fn the_console_answers_before_stdin_ends() {
     }
 }
 
+/// `options(keep.source = TRUE)` is accepted (options.c: a logical of
+/// length one, else "invalid value for 'keep.source'"), and the console
+/// keeps source references from the next statement on (R_Parse1Buffer).
+/// `R_KEEP_PKG_SOURCE=yes` starts `keep.source.pkgs` TRUE, as options.c's
+/// InitOptions does (`keep.source` is Common.R's `interactive()`), and
+/// sys.source then keeps them (loadNamespace's path).
 #[test]
 fn keep_source_true_is_accepted_and_keep_pkg_source_read() {
     let expr = "options(keep.source = TRUE); f <- function(x)  x # k\nf; cat(getOption('keep.source'), '\n')";
     let (out, err, status) = run(&std::env::temp_dir(), &["--vanilla", "-e", expr], None);
+    // (the srcref ends at the body: the comment after it is not the
+    // function's; GNU R 4.6.2's output)
     assert_eq!(String::from_utf8_lossy(&out), "function(x)  x\nTRUE \n");
     assert_eq!((String::from_utf8_lossy(&err).as_ref(), status), ("", 0));
     let expr = "cat(getOption('keep.source'), getOption('keep.source.pkgs'), '\\n')";
@@ -489,6 +537,9 @@ fn keep_source_true_is_accepted_and_keep_pkg_source_read() {
     assert!(out.starts_with("function(y)   y\n<environment: 0x") && status == 0, "{out:?} {status}");
 }
 
+/// An empty `R_TRANSLATIONS` is GNU R 4.6.2's fatal start-up error
+/// (main.c's BindDomain: `Rasprintf_malloc` of "" fails): "Fatal error:
+/// allocation failure in BindDomain" on stdout, status 2 (R_Suicide).
 #[test]
 fn an_empty_r_translations_is_fatal() {
     let (out, err, status) = run_env(&std::env::temp_dir(), &["--vanilla", "-e", "1"], None, &[("R_TRANSLATIONS", "")]);
@@ -497,6 +548,11 @@ fn an_empty_r_translations_is_fatal() {
     assert_eq!(status, 2);
 }
 
+/// R_CleanTempDir at every orderly end (repl.rs `clean_up_tail`): with
+/// `TMPDIR` a fresh directory, nothing is left in it after the end of `-e`,
+/// `quit()`, an error at the top level (the halt) or BindDomain's suicide;
+/// and an exit finalizer, which runs first, still sees the directory. (A
+/// panic or an abort removes nothing, as in GNU R.)
 #[test]
 fn the_session_temp_dir_is_removed_at_every_orderly_end() {
     let fin = "e <- new.env(); reg.finalizer(e, function(e) cat('fin', dir.exists(tempdir()), '\\n'), onexit = TRUE)";

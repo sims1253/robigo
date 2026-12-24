@@ -1,3 +1,9 @@
+//! Pure-Rust implementation of GNU R 4.6.2's `methods` package native routines
+//! (all 26 `CallEntries` from `src/library/methods/src/`).
+//!
+//! All mutable per-isolate dispatch state lives in [`MethodsState`], stored on
+//! `cx.ext` (zero `static mut`, zero `thread_local!`, 100% multi-isolate safe).
+//! All entry points are `#[cold]` so `--vanilla -e 1` faults zero extra pages.
 use super::{BuiltinEntry, BuiltinPackage};
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Char, Cx, Encoding, Global, Out, RResult, RSym, Ref, Root, Scope, Sexp, View};

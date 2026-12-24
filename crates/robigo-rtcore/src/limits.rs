@@ -36,6 +36,7 @@ impl TimeLimits {
     }
 }
 
+/// Wall-clock seconds since UNIX epoch (`times.c:currentTime`), 0.0 under Miri.
 #[track_caller]
 fn current_time_secs(why: robigo_inputs::Why) -> f64 {
     if cfg!(miri) {
@@ -146,6 +147,8 @@ impl Cx {
         self.ctxs().eval_depth.get()
     }
 
+    /// `R_Expressions`, the depth limit in force (`R_Expressions_keep + 500`
+    /// while an overflow is handled).
     pub fn expressions(&self) -> i32 {
         self.ctxs().expressions.get()
     }
@@ -156,6 +159,14 @@ impl Cx {
         st.expressions_keep.set(n);
     }
 
+    /// `R_CStackLimit` as an embedding application left it before
+    /// `setup_Rmainloop` (`Rinterface.h`'s; `None` is its `(uintptr_t)-1`,
+    /// no check), with `setup_Rmainloop`'s adjustments: a limit above
+    /// 100,000,000 bytes is none, and one kept is cut to 95% for the
+    /// error's head room. Returns the limit set, as GNU R leaves the
+    /// global: the isolate's word holds it ([`R_CStackLimit`] while it
+    /// holds the process's words). The isolate measured its own thread's
+    /// stack when it was made; this replaces that limit.
     // R: main.c:setup_Rmainloop
     pub fn set_cstack_limit(&mut self, limit: Option<usize>) -> Option<usize> {
         let limit = limit.filter(|&l| l <= 100_000_000).map(|l| (0.95 * l as f64) as usize);
@@ -163,21 +174,40 @@ impl Cx {
         limit
     }
 
+    /// `R_CStackStart` as an embedding application left it before
+    /// `setup_Rmainloop` (`Rinterface.h`'s): where the C stack's use is
+    /// measured from, written to [`R_CStackStart`] too while the isolate
+    /// holds the process's words. `None` (its `(uintptr_t)-1`, not known)
+    /// keeps the isolate's own measurement of its thread's stack.
     pub fn set_cstack_start(&mut self, start: Option<usize>) {
         if let Some(start) = start {
             self.ctxs().set_c_stack_start(start);
         }
     }
 
+    /// `R_CheckStack()`: GNU R's error when the C stack in use exceeds
+    /// `R_CStackLimit` (95% of the thread's stack). While the error is
+    /// handled the limit is divided by 0.95, back to the whole stack
+    /// (`R_SignalCStackOverflow`: "We have 5% head room because we reduced
+    /// R_CStackLimit to 95% of the initial value"), and an exit's stop
+    /// restores it.
     #[inline]
     pub fn check_c_stack(&mut self) -> RResult<()> {
         self.check_c_stack_extra(0)
     }
 
+    /// Whether `bytes` more of the C stack stay within `R_CStackLimit`: a
+    /// probe that signals nothing (a caller choosing a path that uses less
+    /// stack than one that checks).
     pub fn c_stack_headroom(&self, bytes: usize) -> bool {
         self.c_stack_headroom_checker(bytes)()
     }
 
+    /// Snapshot the current C-stack headroom predicate into a closure that does
+    /// not borrow `self` (for streaming parsers whose `getc` callback borrows
+    /// `&mut Cx`). Note that `cstack_limit` is snapshotted at creation time;
+    /// if a warning handler raises and handles a C-stack overflow mid-parse,
+    /// the checker retains the conservative pre-raise limit.
     pub fn c_stack_headroom_checker(&self, bytes: usize) -> impl Fn() -> bool + 'static {
         let st = self.ctxs();
         let limit = st.cstack_limit.get();
@@ -205,6 +235,9 @@ impl Cx {
         if usage > limit as isize { Err(self.signal_c_stack_overflow(usage)) } else { Ok(()) }
     }
 
+    /// `R_OldCStackLimit != 0`: a C stack overflow is being handled (the
+    /// limit raised by [`Cx::check_c_stack`]'s error until an exit's stop
+    /// puts it back). `jump_to_top_ex` then runs no `options(error)`.
     pub fn c_stack_overflow_pending(&self) -> bool {
         self.ctxs().old_cstack_limit.get() != 0
     }
@@ -306,6 +339,13 @@ impl Cx {
         }
     }
 
+    /// `R_CheckUserInterrupt()`: [`Cx::check_c_stack`], then, unless
+    /// interrupts are suspended (`R_interrupts_suspended`), check time limits
+    /// (`R_CheckTimeLimits`) and take a pending interrupt (a SIGINT
+    /// [`note_sigint`] noted, or [`Cx::set_interrupt_pending`]) through the
+    /// isolate's interrupt hook ([`crate::Hooks::interrupt`], `onintr`): the
+    /// condition system's handlers, then its jump to the top level, or `Ok`
+    /// when a handler invoked the `resume` restart.
     pub fn check_user_interrupt(&mut self) -> RResult<()> {
         self.check_c_stack()?;
         self.pickup_pending_interrupt();
@@ -477,12 +517,21 @@ impl Cx {
         Ok(())
     }
 
+    /// Make every poll ([`Cx::check_user_interrupt`]) run `R_ProcessEvents`'
+    /// callbacks, an embedding application's (`crate::set_front_end`), as
+    /// GNU R's `R_CheckUserInterrupt` does: the session of `libR.so`. The
+    /// executable never sets it, so its polls stay on the fast path.
     // R: errors.c:R_CheckUserInterrupt
     pub fn arm_front_end_events(&mut self) {
         let st = self.ctxs();
         st.intr_flags.set(st.intr_flags.get() | FRONT_END_EVENTS);
     }
 
+    /// Take a pending user interrupt (a SIGINT [`note_sigint`] noted, or
+    /// [`Cx::set_interrupt_pending`]) unless interrupts are suspended,
+    /// without running the hook: true when there was one, which the caller
+    /// then delivers (it is no longer pending). The console's read takes it
+    /// so (sys-std.c's `handleInterrupt`, `onintrNoResume`).
     #[inline]
     pub fn take_user_interrupt(&mut self) -> bool {
         self.pickup_pending_interrupt();
@@ -519,6 +568,10 @@ impl Cx {
                 || proc_pending)
     }
 
+    /// Whether an embedding front end is armed on this isolate, currently has
+    /// an active `R_ProcessEvents` callback (`ptr_R_ProcessEvents` or a
+    /// non-default `R_PolledEvents`), and interrupts are not suspended.
+    /// Read-only (reads pointers only; never invokes a callback).
     #[inline(always)]
     pub fn has_front_end_events(&self) -> bool {
         (self.ctxs().intr_flags.get() & FRONT_END_EVENTS) != 0
@@ -551,6 +604,9 @@ const FRONT_END_EVENTS: u8 = 1 << 2;
 #[unsafe(no_mangle)]
 pub static R_interrupts_suspended: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
+/// GNU R's `R_interrupts_pending` (`extern int R_interrupts_pending`):
+/// C packages (e.g. `rlang`'s `r_interrupt()`) set this to 1 before calling
+/// `R_CheckUserInterrupt()`.
 // SAFETY: unique C API data symbol exported for native R packages (R_ext/Error.h / Defn.h).
 #[allow(unsafe_code, non_upper_case_globals)]
 #[unsafe(no_mangle)]
@@ -560,6 +616,15 @@ static SIGINT: AtomicBool = AtomicBool::new(false);
 
 static PROCESS_RUNTIME_OWNER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Standalone process-runtime interrupt routing namespace (`#1272`).
+///
+/// By default every [`crate::OwnedIsolate`] uses strictly per-isolate interrupt
+/// flags so concurrent isolates cannot trigger or suppress each other's
+/// interrupts. A standalone front end (such as the `robigo` CLI) calls
+/// [`ProcessRuntime::claim`] on its sole isolate to bridge process-wide
+/// `SIGINT` and legacy `extern int R_interrupts_pending`/`R_interrupts_suspended`
+/// symbols; ownership is released automatically when that [`crate::OwnedIsolate`]
+/// drops (or via [`ProcessRuntime::release`]).
 pub struct ProcessRuntime;
 
 impl ProcessRuntime {
@@ -661,6 +726,10 @@ impl Slot {
 
 static CSTACK_HELD: Slot = Slot::new();
 
+/// GNU R's initial values of the words, which they have while no isolate
+/// holds them, so they never describe the stack of a thread whose isolate
+/// has ended; C that tests `R_CStackLimit != (uintptr_t) -1` (Defn.h:884,
+/// `R_CheckStack`'s callers) then skips its check.
 // R: Defn.h:1616-1621 (R_CStackLimit, R_CStackStart INI_as((uintptr_t)-1),
 // R_CStackDir INI_as(1))
 fn reset_c_stack_words() {
@@ -669,6 +738,14 @@ fn reset_c_stack_words() {
     R_CStackDir.store(1, Ordering::Relaxed);
 }
 
+/// An isolate's `R_CStackLimit` word, and whether it holds the process's
+/// C stack words. The holder is a thread's home isolate that found the
+/// words free when it became the home ([`CStackWords::claim`]); it keeps
+/// them until it ends ([`CStackWords::release`]), and no other isolate is
+/// promoted then: the next home made takes them. Every other isolate's
+/// limit word is its own, which no C code sees: C in it that reads the
+/// words sees the holder's values or the initial ones, and C there that
+/// writes `R_CStackLimit` does not change its own isolate's limit.
 pub(crate) struct CStackWords {
     own_limit: AtomicUsize,
     /// the word the isolate reads its limit back from and writes it to:
@@ -713,6 +790,10 @@ impl CStackWords {
         }
     }
 
+    /// Take the process's words over if no isolate holds them, writing this
+    /// isolate's bounds to them; called once, when the isolate becomes its
+    /// thread's home. One compare-exchange on the one slot, so of several
+    /// homes made at once exactly one holds them.
     pub(crate) fn claim(&self, start: usize, limit: usize) -> bool {
         if !CSTACK_HELD.take() {
             return false;

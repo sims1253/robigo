@@ -1,3 +1,61 @@
+//! GNU R's JIT decisions (docs/g3.md §6.1, §9.1): which closures GNU R runs
+//! as byte code, and when it compiles them. Which profile a code object is
+//! compiled for follows from them: the `Bc` profile for what GNU R runs by
+//! `bcEval`, the `Eval` profile for what its AST interpreter runs.
+//!
+//! - **Installed byte code.** GNU R byte-compiles every closure of base when
+//!   base is built (`_R_COMPILE_PKGS_=1`: `makebasedb.R` writes each closure
+//!   through `R_cmpfun1`, serialize.c:1040). The closures base's database
+//!   holds have that byte code as their bodies (BCODESXPs), which robigo-rt
+//!   translates at their first call ([`crate::compile`]).
+//! - **The JIT.** A closure GNU R has not compiled is checked at every call
+//!   (`R_CheckJIT`, eval.c:1569, from `R_execClosure`): by its score
+//!   ([`score`], `JIT_score`), its environment and `R_JIT_STRATEGY`, it is
+//!   compiled now, marked `MAYBEJIT` (compiled at its next call) or `NOJIT`
+//!   (never). Compiling (`R_cmpfun`, eval.c:1849) first looks in the JIT
+//!   cache for code of an identical body compiled for a compatible
+//!   environment ([`Cache`]).
+//! - **Code that compiled code makes.** A closure made by compiled code is
+//!   compiled (cmp.R compiles a nested `function`'s body with its creator's,
+//!   `MAKECLOSURE`); a promise made by compiled code holds byte code
+//!   (`MAKEPROM`). A top-level loop evaluated in the global environment is
+//!   compiled as it starts (`R_compileAndExecute`, eval.c:1928).
+//!
+//! # State
+//!
+//! A closure's `NOJIT` and `MAYBEJIT` are its gp bits 5 and 6 (GNU R's,
+//! which `duplicate` copies, duplicate.c:309-310). Whether GNU R holds its
+//! body as byte code is robigo's mark [`robigo_heap::extra::closure::BYTECODE`] in
+//! the header (a closure robigo-rt compiles keeps its source body, where GNU
+//! R's holds a BCODESXP): set when the closure is compiled,
+//! copied by `duplicate` with the body (GNU R's copy shares the BCODESXP),
+//! cleared by `environment<-` (builtin.c:323-325, which keeps the two gp
+//! bits). The compiled code itself is the closure's code object in its 4th
+//! word, compiled by the `Bc` profile with cmp.R's decisions at the moment
+//! GNU R compiles ([`crate::compile`]).
+//!
+//! # Settings
+//!
+//! From the variables GNU R reads: `R_ENABLE_JIT` (the JIT level, default
+//! 3; 0 is off), `R_JIT_STRATEGY` (0-4), `R_MIN_JIT_SCORE` (default 50) and
+//! `R_DISABLE_BYTECODE` (no byte code at all, installed code included),
+//! each parsed as C's `atoi`, once when the evaluator is installed (an
+//! isolate without base, a test's, keeps them). Starting R, the JIT is off
+//! while R starts ([`at_startup`]) and set up at the end of
+//! `setup_Rmainloop` ([`init_jit_enabled`]).
+//!
+//! # The compiler
+//!
+//! Which compiler a JIT compile uses is robigo's switch `ROBIGO_RT_COMPILER`
+//! ([`Compiler`], the council's ruling of 2026-12-01 on #1029): the routing
+//! (`auto`, the default: robigo-rt's Rust compiler, V2, for a compile it
+//! proves pure, GNU R's own path for any other, [`crate::purity`]),
+//! robigo-rt's Rust compiler for every compile (`v2`), or GNU R's own path
+//! for every compile (`always`): `compiler:::tryCmpfun` for a closure and
+//! `compiler:::tryCompile` for a top-level loop, whose byte code robigo-rt
+//! then translates. `ROBIGO_JIT_STATS` counts the compiles of each kind and
+//! the hand-offs by reason ([`Stats`]); `ROBIGO_JIT_HANDOFF_REPORT` writes
+//! each hand-off to a file.
 #![allow(unsafe_code)]
 
 use crate::ir::Profile;
@@ -36,6 +94,11 @@ fn check_compiler_options(cx: &mut Cx, jit_enabled: i32) -> RResult<()> {
     Ok(())
 }
 
+/// `R_cmpfun1(fun)`: `compiler:::tryCmpfun(fun)` evaluated in base, into
+/// `out` (the compiled closure, or `fun` itself where the compile failed),
+/// `R_Visible` kept; a full collection (`R_gc()`) when its body is not byte
+/// code (GNU R's remedy for a compile that failed for want of memory).
+/// What serialize's `R_compile_pkgs` compiles a closure by.
 // R: eval.c:R_cmpfun1
 pub fn cmpfun1(cx: &mut Cx, fun: Root<'_>, out: Out<'_>) -> RResult<()> {
     let vis = cx.visible();
@@ -79,6 +142,12 @@ pub fn at_startup(cx: &mut Cx) {
     st.compile_pkgs.set(0);
 }
 
+/// `R_init_jit_enabled()`, the last step of `setup_Rmainloop`: base's
+/// `.ArgsEnv` promise forced; `R_ENABLE_JIT` (default 3) read, and when it
+/// is not 0 the compiler's namespace loaded and `checkCompilerOptions`
+/// called before the level is set; then `_R_COMPILE_PKGS_` (unless
+/// `compilePKGS` set it) and `R_DISABLE_BYTECODE`. (`R_CHECK_CONSTANTS`:
+/// robigo-rt does not check byte-code constants.)
 // R: eval.c:R_init_jit_enabled
 pub fn init_jit_enabled(cx: &mut Cx) -> RResult<()> {
     cx.scope(|cx, s| {
@@ -202,6 +271,9 @@ pub enum Compiler {
 }
 
 impl Compiler {
+    /// `ROBIGO_RT_COMPILER`'s compiler: `auto` (also when unset or empty),
+    /// `v2` or `always`. Panics on any other value: a typo must not choose
+    /// a compiler silently.
     pub fn from_env() -> Compiler {
         Compiler::parse(robigo_inputs::var_os("ROBIGO_RT_COMPILER").as_deref())
     }
@@ -325,6 +397,8 @@ pub struct Stats {
     pub closures: std::cell::Cell<u64>,
     pub loops: std::cell::Cell<u64>,
     pub promise_codes: std::cell::Cell<u64>,
+    /// V2 compiles for the `Bc` profile no routing decided under `auto`
+    /// ([`count_unrouted`]): none may happen.
     pub unrouted: std::cell::Cell<u64>,
 }
 
@@ -503,6 +577,9 @@ pub unsafe fn check(cx: &Cx, cfg: &Config, f: Sexp) -> bool {
     }
 }
 
+/// Read-only predicate matching [`check`]: true iff `check(cx, cfg, f)` would
+/// return `true` for closure `f` right now, without mutating `f`'s JIT flags.
+///
 /// # Safety
 /// `f` is a live closure of `cx`'s isolate.
 // R: eval.c:R_CheckJIT
@@ -562,6 +639,18 @@ pub unsafe fn score(cx: &Cx, e: Sexp, loop_score: i32) -> i32 {
     }
 }
 
+/// The profile closure `op`'s body runs in at this call, deciding GNU R's
+/// JIT state first (`R_execClosure`'s `R_CheckJIT` and `R_cmpfun`): `Bc`
+/// for a closure whose body GNU R holds as byte code (compiled now if the
+/// JIT says so), else `Eval`. A forced profile (`ROBIGO_RT_PROFILE`) is the
+/// profile of every code object, and GNU R's state is not tracked.
+///
+/// When the JIT's compiles are cmp.R's ([`Compiler::Always`]) the decision
+/// is not made here, before the call's arguments are matched, but where
+/// GNU R makes it, in each call's record with its frame made: the closure
+/// is marked ([`extra::closure::JIT_CHECK`], which stays), and its calls
+/// run it as it is (`Eval`) unless [`check_in_call`] decides otherwise
+/// there.
 // R: eval.c:R_execClosure
 pub fn closure_profile(cx: &mut Cx, op: Root<'_>) -> RResult<Profile> {
     // the JIT state is a closure's gp bits: never another object's (NULL's

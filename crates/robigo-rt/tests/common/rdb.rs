@@ -59,6 +59,9 @@ pub fn out_hook(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     }
 }
 
+/// `..getNamespace(info, where)`: a stand-in namespace per name, which
+/// `R_IsNamespaceEnv` takes for one (its `.__NAMESPACE__.$spec` is the
+/// name), so it is written back as the same NAMESPACESXP.
 pub fn get_namespace(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let mut key = b"ns:".to_vec();
     match args.get(cx, 0).view() {
@@ -97,6 +100,8 @@ pub fn gunzip(what: &str, b: &[u8]) -> Vec<u8> {
     v
 }
 
+/// A record of an `.rdb`: its uncompressed length (4 bytes, big-endian),
+/// then the zlib stream.
 pub fn inflate_record(what: &str, b: &[u8]) -> Vec<u8> {
     assert!(b.len() >= 4, "{what}: a record of {} bytes, shorter than its length header", b.len());
     let n = u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize;

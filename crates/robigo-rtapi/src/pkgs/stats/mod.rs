@@ -1,3 +1,11 @@
+//! Pure-Rust port of GNU R 4.6.2's `stats` native library — Part 1 (28 C files,
+//! zero Fortran/LAPACK dependencies; Wave 8D-2a, M8 L4).
+//!
+//! Exports `PART1_C_ENTRIES`, `PART1_CALL_ENTRIES`, and `PART1_EXT_ENTRIES`
+//! matching `stats/src/init.c`'s exact routine names and arities so Wave 8D-2b
+//! can combine Part 1 + Part 2 directly into `builtin_dll("stats", ...)`.
+//! All entry points delegate to `#[cold]` implementations so startup
+//! (`--vanilla -e 1`) faults zero extra `.text` pages.
 mod optim;
 
 use robigo_stdpkgs::stats::{

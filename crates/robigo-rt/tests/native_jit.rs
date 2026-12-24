@@ -1046,6 +1046,9 @@ fn deferred_string_own_altrep_routes_through_rooted_tier_in_jit_loops() {
 fn code_instruction_blobs_are_immutable_after_build() {
     let mut s = jit_session(Config::disabled());
 
+    // Define three functions with `...` formals (so the closure JIT declines
+    // and the loop tier handles them) and run them once with the native JIT
+    // disabled so each closure caches its `Profile::Bc` `Code` object.
     s.val(
         r#"
         f_hot <- function(n, ...) {
@@ -1159,6 +1162,10 @@ fn op_not_s3_dispatch_side_effects_preserved_under_bytecode_and_jit() {
     assert_eq!(jv, Val::Int(vec![20, 5, 25, 3225]));
 }
 
+/// Issue #1238: arming `FRONT_END_EVENTS` on an isolate (as `boot::begin` does
+/// for embedded `libR.so` sessions) must not read as a pending interrupt or
+/// prevent native loops from compiling and running without deopts when no host
+/// `R_ProcessEvents` callback is active.
 #[test]
 fn armed_front_end_events_does_not_bail_native_loops() {
     let mut s = jit_session(eager_verify_cfg());

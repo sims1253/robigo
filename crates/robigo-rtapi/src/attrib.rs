@@ -37,6 +37,8 @@ pub(crate) fn install(cx: &mut Cx) {
     cx.set_ext(TypeRstrs(map));
 }
 
+/// Helper: format a real or complex scalar as GNU R's `asChar` does, formatting
+/// only element 0 and checking the CHARSXP cache before allocating (L8).
 // R: util.c:asChar
 pub(crate) fn as_char(cx: &mut Cx, s: Scope<'_>, x: Root<'_>) -> RResult<Sexp> {
     let r = x.bind(cx);
@@ -370,6 +372,9 @@ entry! {
         Ok(vec.bind(cx).sexp())
     }
 
+    /// `classgets(vec, klass)`: removing a class (`NULL` or `character(0)`) or
+    /// replacing an existing `class` attribute with a `STRSXP` allocates
+    /// nothing in GNU R (L8).
     // R: attrib.c:classgets
     [2] fn Rf_classgets(vec: Sexp, klass: Sexp) -> Sexp => |cx, _s| {
         let kr = klass.bind(cx);
@@ -382,6 +387,8 @@ entry! {
         Ok(vec.bind(cx).sexp())
     }
 
+    /// `dimgets(vec, val)`: removing `dim` (`NULL`) allocates nothing; setting
+    /// `dim` allocates when adding the attribute or coercing `val`.
     // R: attrib.c:dimgets
     [2] fn Rf_dimgets(vec: Sexp, val: Sexp) -> Sexp => |cx, _s| {
         let valr = val.bind(cx);
@@ -394,6 +401,8 @@ entry! {
         Ok(vec.bind(cx).sexp())
     }
 
+    /// `dimnamesgets(vec, val)`: removing `dimnames` (`NULL` or empty list)
+    /// allocates nothing in GNU R (L8).
     // R: attrib.c:dimnamesgets
     [2] fn Rf_dimnamesgets(vec: Sexp, val: Sexp) -> Sexp => |cx, _s| {
         let valr = val.bind(cx);
@@ -501,6 +510,8 @@ entry! {
         alloc(cx, s, |cx| Ok(cx.mk_char(bytes, Encoding::Native)?.as_ref()))
     }
 
+    /// `type2rstr(lt)`: preserved immutable length-1 STRSXP naming `SEXPTYPE`
+    /// (allocates nothing for valid types, matching `InitTypeTables`, L8).
     // R: util.c:type2rstr, type2ImmutableScalarString
     [1] fn Rf_type2rstr(t: c_uint) -> Sexp => |cx, _s| {
         if let Ok(t8) = u8::try_from(t)
@@ -605,6 +616,8 @@ entry! {
         Ok(out)
     }
 
+    /// `Rf_sortVector(x, decreasing)`: sort atomic vector `x` in place without
+    /// allocating an R vector (preserving L8 allocation parity).
     // R: sort.c:sortVector
     [2] fn Rf_sortVector(x: Sexp, decreasing: c_int) -> () => |cx, _s| {
         sort_vector_in_place(cx, x, decreasing != 0)
@@ -632,6 +645,7 @@ fn match_e(cx: &mut Cx, s: Scope<'_>, itable: Root<'_>, ix: Root<'_>, nmatch: c_
     Ok(res.bind(cx).sexp())
 }
 
+/// In-place `Rf_sortVector(s, decreasing)` without R heap allocation (L8).
 // R: sort.c:sortVector
 pub(crate) fn sort_vector_in_place(cx: &mut Cx, x: Root<'_>, decreasing: bool) -> RResult<()> {
     let (ty, n, sx, is_alt) = {
@@ -691,6 +705,8 @@ pub(crate) fn sort_vector_in_place(cx: &mut Cx, x: Root<'_>, decreasing: bool) -
             }) {
                 return Err(cx.error("invalid CHARSXP element in sortVector"));
             }
+            // GNU R's sortVector: isUnsorted, then ssort2 (Shell sort with
+            // scmp); Scollate's first error ends it
             let chars: Vec<robigo_rtcore::Char<'_>> = elts
                 .iter()
                 // SAFETY: live CHARSXPs of this isolate (checked above).

@@ -99,6 +99,11 @@ pub fn do_max_vsize(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>
     cx.build_scalar(out, v)
 }
 
+/// `.Internal(gctorture(on))`: the previous state, and a collection due at
+/// every allocation from now on (`TRUE`), none (`FALSE`), or every `on`th
+/// (a number; NA or negative changes nothing). A logical `on` is
+/// `asRbool`'s: NA, or more than one element, is an error. Each is served at
+/// the next safepoint.
 // R: memory.c:do_gctorture
 pub fn do_gctorture(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "gctorture", 1, true)?;
@@ -153,6 +158,8 @@ pub fn do_gctorture2(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
     cx.build_scalar(out, old)
 }
 
+/// `.Internal(memory.profile())`: after a full collection, the heap's
+/// objects counted by type, named by `type2str` (types 11 and 12 skipped).
 // R: memory.c:do_memoryprofile
 pub fn do_memoryprofile(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "memory.profile", 0, true)?;

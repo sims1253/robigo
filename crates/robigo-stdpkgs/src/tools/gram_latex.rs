@@ -219,6 +219,8 @@ impl LatexParser {
         self.byteno = self.prevbytes[self.prevpos];
         self.colno = self.prevcols[self.prevpos];
         self.prevpos = (self.prevpos + PUSHBACK_BUFSIZE - 1) % PUSHBACK_BUFSIZE;
+        // `pushback` is a growable `Vec<i32>`, so long `\end{<verbatim-env>}`
+        // pushbacks never silently drop bytes.
         self.pushback.push(c);
     }
 

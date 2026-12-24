@@ -9,6 +9,9 @@ use robigo_rtcore::{Args, Char, Cx, Lgl, NeedGc, Out, RResult, Rcomplex, Ref, Ro
 const NA_REAL: f64 = crate::kernel::arith::NA_REAL;
 const NA_INTEGER: i32 = i32::MIN;
 
+/// The arguments of a subsetting call after `ExtractArg` took out `drop`
+/// and `exact` (the first argument so named, anywhere): the window
+/// positions that remain, in order.
 pub struct SubArgs {
     pub pos: Vec<usize>,
     pub drop: Option<usize>,
@@ -16,6 +19,8 @@ pub struct SubArgs {
 }
 
 impl SubArgs {
+    /// `ExtractArg(args, R_DropSymbol)` if `drop`, then
+    /// `ExtractArg(args, R_ExactSymbol)` if `exact`.
     // R: subset.c:ExtractArg
     pub fn of(cx: &Cx, args: Args<'_>, drop: bool, exact: bool) -> SubArgs {
         let mut pos: Vec<usize> = (0..args.len()).collect();
@@ -32,6 +37,7 @@ impl SubArgs {
     }
 }
 
+/// `ExtractDropArg`: `asLogical` of the `drop` argument, NA (or none) TRUE.
 // R: subset.c:ExtractDropArg
 fn drop_arg(cx: &Cx, args: Args<'_>, a: &SubArgs) -> bool {
     match a.drop {
@@ -43,6 +49,8 @@ fn drop_arg(cx: &Cx, args: Args<'_>, a: &SubArgs) -> bool {
     }
 }
 
+/// `ExtractExactArg`: 1 exact (the default), 0 partial, -1 partial with a
+/// warning (NA).
 // R: subset.c:ExtractExactArg
 fn exact_arg(cx: &Cx, args: Args<'_>, a: &SubArgs) -> i32 {
     match a.exact {
@@ -344,6 +352,8 @@ fn vector_subset_package_altrep(
 ) -> RResult<()> {
     cx.scope(|cx, s| {
         let ansr = s.capture(cx, |cx, o| extract_subset_package_altrep(cx, x, idx, Some(call), o))?;
+        // Attach subsetted names (or 1-d array row names) and srcref if present on `x`
+        // (matching GNU R's `VectorSubset`, which applies them unconditionally after `ExtractSubset`).
         if ansr.bind(cx).sexptype() != NILSXP {
             let names = {
                 let xv = x.bind(cx);
@@ -475,6 +485,7 @@ fn list_to_call<'g>(cx: &'g Cx, l: Ref<'g>) -> Result<crate::coerce::vector::Coe
     Ok(robigo_rtcore::Built::Done(tail, w))
 }
 
+/// The symbol `name`, after a collection if the table needs room.
 pub fn install_sym<'s>(cx: &mut Cx, s: Scope<'s>, name: &[u8]) -> RResult<Root<'s>> {
     cx.install_rooted(s, name)
 }
@@ -483,6 +494,9 @@ fn scalar_type(x: Ref<'_>) -> bool {
     matches!(x.sexptype(), REALSXP | INTSXP | LGLSXP | CPLXSXP | RAWSXP) && !x.needs_rooted_altrep()
 }
 
+/// `do_subset_dflt`: `[`'s default method, the builtin `.subset`. The
+/// window holds `x`, the subscripts (`R_MissingArg` for an empty one) and
+/// `drop =`.
 // R: subset.c:do_subset_dflt
 pub fn do_subset_dflt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let n = args.len();
@@ -560,6 +574,8 @@ pub fn do_subset_dflt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
             let ndim = attrib::dims(xr.bind(cx)).map_or(0, |d| d.len());
             let sub = if nsubs == 1 { args.root(subs[0]) } else { s.root(cx, cx.missing_arg()) };
             vector_subset(cx, ax, sub, call, ans)?;
+            // one-dimensional arrays went through here: their dimension is
+            // dropped only if the result has length one and drop is TRUE
             if ndim == 1 {
                 let len = attrib::len(Some(ansr.bind(cx)));
                 if !drop || len > 1 {
@@ -746,6 +762,11 @@ fn matrix_subset(cx: &mut Cx, x: Root<'_>, si: &[Root<'_>], call: Root<'_>, drop
             }
         }
         let r = extract_rooted(cx, s, x, flat)?;
+        // When `drop` is true, at least one extent is 1, and the result is
+        // non-empty, `drop_dims` always removes `dim` and `dimnames` and leaves
+        // a 1D vector with at most a `names` attribute. Compute `names` directly
+        // instead of setting `dim`, setting `dimnames`, and tearing them down in
+        // `drop_dims`. Zero-length results fall through to `drop_dims`.
         if drop && (nrs == 1 || ncs == 1) && nrs * ncs > 0 {
             if let Some(dn) = attrib::get_value(x.bind(cx), b"dimnames")
                 && dn.sexptype() != NILSXP
@@ -860,6 +881,9 @@ fn array_subset(cx: &mut Cx, x: Root<'_>, si: &[Root<'_>], call: Root<'_>, drop:
     })
 }
 
+/// A 1-d array's subset `ans` (fresh) keeps its dimension: `dim` set to
+/// the length (with the names of `x`'s dim), and, if `x` has dimnames,
+/// those reinstated with the subset's names first and the names removed.
 // R: subset.c:do_subset_dflt
 fn one_d_array(cx: &mut Cx, ans: Root<'_>, x: Root<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
@@ -1075,6 +1099,10 @@ fn is_getter_call(cx: &Cx, call: Root<'_>) -> bool {
         .is_some_and(|s| s.name_bytes() == b"*tmp*")
 }
 
+/// `vectorIndex(x, thesub, start, stop, pok, call, dup)`: index the list
+/// or pairlist in root `x` recursively by `thesub`'s elements `start..stop`;
+/// the root ends as the element reached. With `dup` (an assignment), an
+/// element that may be shared is duplicated and stored back first.
 // R: subscript.c:vectorIndex
 #[allow(clippy::too_many_arguments)]
 pub fn vector_index(
@@ -1209,6 +1237,8 @@ pub fn subset3_dflt(cx: &mut Cx, x: Root<'_>, input: Root<'_>, call: Root<'_>, o
     };
     let inp = {
         let c = input.bind(cx).as_char().expect("robigo: '$' takes a CHARSXP name");
+        // (one copy, on the stack for a short name: the name outlives the
+        // `&mut Cx` uses below; GNU R reads translateChar(input) in place)
         match crate::text::to_native(crate::coerce::text(c), cx.locale()) {
             Ok(b) => robigo_rtcore::NameBuf::new(&b),
             Err(_) => robigo_rtcore::NameBuf::new(c.bytes()),

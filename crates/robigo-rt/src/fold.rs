@@ -1,3 +1,24 @@
+//! cmp.R's constant folding (`constantFoldCall`): the values of the calls
+//! of base functions on constants that the `Bc` compiler compiles as
+//! constants, each `tryCatch(checkConst(do.call(ffun, args)), error =
+//! function(e) NULL, warning = function(w) NULL)`.
+//!
+//! The compiler runs under `&Cx` and evaluates nothing ([`crate::cenv`]).
+//! A call whose value it does not know yet is a request
+//! ([`Folds::request`]) and is compiled as not folded for now; when the try
+//! ends, [`crate::compile`]'s retry loop evaluates the requests
+//! ([`Round::resolve`]) and compiles again with their values in view
+//! ([`Folds::lookup`]). Each round knows more values (a call folds once its
+//! arguments have), so a compile ends after as many rounds as its folds
+//! nest, and the last round's code is the code cmp.R makes.
+//!
+//! A fold is evaluated by a closure of base's namespace that establishes
+//! exiting handlers for errors and warnings (`.addCondHands`, as
+//! `tryCatch` does) and calls `.Internal(do.call(f, args, env))`: only
+//! internals and primitives, so that it works while base's own closures
+//! (`tryCatch`, `do.call`, `environment`) are lazy bindings not yet
+//! forced, being compiled, or absent. It is never JIT-compiled itself
+//! (`NOJIT`).
 #![allow(unsafe_code)]
 
 use crate::prims;
@@ -42,6 +63,8 @@ pub(crate) enum FoldArg {
 pub struct Folds {
     view: RefCell<Vec<(Sexp, Option<Sexp>)>>,
     pending: RefCell<Vec<FoldReq>>,
+    /// The folds the try asked for, each time (one call compiled twice
+    /// counts twice, though it is one request).
     asked: Cell<usize>,
     helper: RefCell<Option<Global>>,
     busy: Cell<u32>,
@@ -49,6 +72,9 @@ pub struct Folds {
 }
 
 impl Folds {
+    /// The fold of `call` in the try under way: `Some(Some(value))`,
+    /// `Some(None)` when it does not fold, None when not known yet.
+    ///
     /// # Safety
     /// `call` is a live object of the isolate the table is for (only its
     /// address is compared today; the contract keeps a read sound).
@@ -65,6 +91,10 @@ impl Folds {
         !forced || self.busy.get() == 0
     }
 
+    /// Set aside the promise `p`, which `findFunDef` would force (a
+    /// routed compile has proven it a lazy-load fetch,
+    /// [`crate::purity::lazy_load_fetch`]): the routing forces it before
+    /// the next try, the try going on without its value meanwhile.
     pub(crate) fn defer_force(&self, p: Sexp) {
         let mut f = self.forces.borrow_mut();
         if !f.contains(&p) {
@@ -92,6 +122,8 @@ impl Folds {
     }
 }
 
+/// The folds of one compile (its retry loop): the values evaluated so
+/// far, rooted until [`Round::release`].
 #[derive(Default)]
 pub struct Round {
     known: Vec<(Global, Option<Global>)>,

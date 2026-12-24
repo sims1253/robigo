@@ -1,3 +1,13 @@
+//! Deterministic fault-injection panic recovery and isolate health tests (`#1276`).
+//!
+//! Verifies:
+//! 1. Recoverable evaluation panics roll back `PendingExits`, `PPACCT`,
+//!    `RCNTXT` globals, `ValueStack` top, active sinks (`sink()` /
+//!    `with_output_to`), and `RtState` transient flags without rolling back
+//!    monotonic `scope_serial`, leaving the isolate `Healthy` for subsequent
+//!    promise re-force, GC, and finalizers (preserving `#1282`).
+//! 2. Unrecoverable heap collection panics promote `IsolateHealth::Poisoned`,
+//!    refuse reuse and start-image snapshotting, and allow clean `Drop`.
 mod common;
 
 use robigo_rt::Profile;
@@ -113,6 +123,7 @@ fn recoverable_panic_inside_promise_allows_subsequent_reforce_and_preserves_oom_
         assert_eq!(val.bind(cx).as_vector::<i32>().unwrap().get(0), 42);
     });
 
+    // Preserve #1282: an OOM allocation failure must NOT run pending finalizers mid-allocation.
     cx.scope(|cx, s| {
         let global = s.root(cx, cx.global_env());
         let parsed =

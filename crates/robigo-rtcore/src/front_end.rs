@@ -31,7 +31,14 @@ pub struct FrontEnd {
     pub clearerr_console: HostFn,
     pub busy: HostFn,
     pub process_events: HostFn,
+    /// Whether `R_ProcessEvents()` currently has a non-default host callback
+    /// installed (`ptr_R_ProcessEvents != NULL` or `R_PolledEvents != nop`).
+    /// Reads pointers only: no callback runs.
     pub has_process_events: fn() -> bool,
+    /// `R_CleanUp(saveact, status, runLast)` when the application replaced
+    /// `ptr_R_CleanUp`: its callback, then the process's end; returns when
+    /// the pointer is still `Rf_initialize_R`'s default (robigo's own
+    /// clean-up is the caller's to run). A [`CleanUpArgs`].
     pub clean_up: HostFn,
     pub reader_bypass: fn() -> Option<&'static str>,
     pub read_console: HostFn,

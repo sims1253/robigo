@@ -47,6 +47,7 @@ struct RprofSession {
     bufsize: usize,
     next_sample: Instant,
     last_gc_count: u64,
+    /// File path -> 1-based `#File` number for `line.profiling = TRUE`.
     files: HashMap<String, usize>,
     file_bytes: usize,
     overflow_error: u8,
@@ -57,9 +58,14 @@ struct RprofmemSession {
     writer: BufWriter<File>,
 }
 
+/// Per-isolate profiler state.
+///
+/// Installed lazily on the first `Rprof()` / `Rprofmem()` call; declares
+/// snapshot-blocking policy via [`robigo_rtcore::impl_blocking_ext!`].
 pub struct ProfilerState {
     rprof: RefCell<Option<RprofSession>>,
     rprofmem: RefCell<Option<RprofmemSession>>,
+    /// Re-entrancy guard while writing a sample or allocation record.
     in_callback: Cell<bool>,
 }
 
@@ -148,6 +154,12 @@ fn as_real_val(r: Ref<'_>) -> f64 {
     }
 }
 
+/// Shared implementation of `do_Rprof` (called from both `pkgs/utils.rs` and
+/// `internet.rs::do_Rprof`).
+///
+/// Argument order (GNU R `eval.c:do_Rprof`):
+/// `(filename, append, interval, mem_profiling, gc_profiling, line_profiling,
+///   filter_callframes, numfiles, bufsize, event)`.
 // R: main/eval.c:do_Rprof, R_InitProfiling, R_EndProfiling
 pub fn do_rprof(cx: &mut Cx, args: &[Root<'_>]) -> RResult<()> {
     let get = |i: usize| args.get(i).map(|r| r.bind(cx));
@@ -293,6 +305,10 @@ pub fn end_rprof(cx: &mut Cx) -> RResult<()> {
     Ok(())
 }
 
+/// Shared implementation of `do_Rprofmem` (called from both `pkgs/utils.rs`
+/// and `internet.rs::do_Rprofmem`).
+///
+/// Argument order (GNU R `memory.c:do_Rprofmem`): `(filename, append, threshold)`.
 // R: main/memory.c:do_Rprofmem, R_InitMemReporting, R_EndMemReporting
 pub fn do_rprofmem(cx: &mut Cx, args: &[Root<'_>]) -> RResult<()> {
     let get = |i: usize| args.get(i).map(|r| r.bind(cx));
@@ -646,6 +662,9 @@ fn is_filtered_callframe(name: &str) -> bool {
     matches!(name, "eval" | "tryCatch" | "tryCatchList" | "tryCatchOne" | "doTryCatch" | "withCallingHandlers")
 }
 
+/// Platform timer support: POSIX `ITIMER_PROF` + `SIGPROF` on Unix (zero
+/// threads, `fork()`-safe), no-op on non-Unix (which uses monotonic `Instant`
+/// polling).
 #[cfg(unix)]
 mod timer {
     use robigo_rtcore::Cx;

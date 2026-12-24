@@ -1,3 +1,8 @@
+//! Unix process forking and IPC for the `parallel` base package.
+//!
+//! Ported directly from GNU R 4.6.2 `src/library/parallel/src/fork.c`, with
+//! per-isolate child tables so concurrent isolates never share child records
+//! and signal handlers never traverse heap-allocated lists.
 use crate::pkgs::copy_vec;
 use robigo_heap::{NA_INTEGER, NA_LOGICAL};
 use robigo_rtcore::types::{INTSXP, LGLSXP, NILSXP, RAWSXP, REALSXP};
@@ -12,6 +17,8 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 // R: parallel/src/fork.c:MC_MAX_CHUNK
 const MC_MAX_CHUNK: usize = 0x4000_0000;
 
+/// Maximum blocking slice in `select()` loops so user interrupts (`SIGINT`)
+/// are delivered promptly.
 const SELECT_SLICE_SECS: f64 = 0.05;
 
 /// Fixed-size lock-free slot table of detached child PIDs so `parent_sig_handler`
@@ -299,6 +306,8 @@ fn release_detached_slot(idx: usize, epoch: u64, ci: &mut ChildInfo) {
         {
             return;
         }
+        // `parent_sig_handler` marked `SLOT_BUSY_RETRY` while we held the claim:
+        // reset to `SLOT_BUSY` and re-poll `waitpid(WNOHANG)` so no exit is missed.
         slot.state_gen.store(pack_slot(epoch, SLOT_BUSY), Ordering::Release);
         wait_for_child_ci(ci);
     }
@@ -1418,6 +1427,7 @@ crate::entry_internal! {
         Ok(cx.logical_value(robigo_rtbuiltins::sysutils::interactive(cx) as i32).sexp())
     }
 
+    /// `mc_affinity(req)`: get/set Linux CPU affinity (1-based indices).
     // R: parallel/src/fork.c:mc_affinity
     [1] fn robigo_rtapi_parallel_mc_affinity(req: Sexp) -> Sexp => |cx, s| {
         crate::memory::safepoint(cx)?;

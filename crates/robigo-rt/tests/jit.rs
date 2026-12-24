@@ -156,6 +156,9 @@ fn environment_assignment_returns_a_compiled_closure_to_its_source() {
 
 #[test]
 fn a_callback_from_a_compiled_internal_keeps_the_expression_it_is_at() {
+    // the internal's expression (the `.Internal` call) is saved across the
+    // activation its callback runs, and rooted there: rt-ci runs this
+    // under gctorture with the moving collector
     let mut r = Session::jit();
     r.val("g <- function() { x <- 1; x + 1 }");
     r.val("f <- function() { for (i in 1) NULL; .Internal(do.call(g, list(), globalenv())) }");
@@ -171,6 +174,12 @@ fn a_callback_from_a_compiled_internal_keeps_the_expression_it_is_at() {
 
 #[test]
 fn constant_folds_share_the_pools_identical_constants() {
+    // cmp.R's constant folding: a fold's value joins the identical()
+    // constant already in the pool (0 and -0 are one), folds nest (one
+    // compile round each), a folded test drops the branch it does not take,
+    // and a fold that errs is left to run. The rounds evaluate R code
+    // between tries of one compile: rt-ci runs this under gctorture with
+    // the moving collector.
     let mut r = Session::jit();
     let inf = real(f64::INFINITY);
     let ninf = real(f64::NEG_INFINITY);
@@ -196,6 +205,12 @@ fn constant_folds_share_the_pools_identical_constants() {
 
 #[test]
 fn the_jit_cache_keys_on_the_numeric_policy() {
+    // Code compiled under one numeric policy is never another closure's
+    // under the other: cmp.R folds `sum` of constants into the code, and
+    // the fold's value depends on the policy (`sum(c(1e16, 1, -1e16))`).
+    // Which code a closure got shows as in the test above: compiled before
+    // `+` is shadowed, the cached code adds; compiled after, it calls the
+    // shadowing `+`.
     use robigo_rtcore::NumericPolicy::{Exact, Fast};
     let mut r = Session::jit();
     r.val("f <- function(x) x + 1");

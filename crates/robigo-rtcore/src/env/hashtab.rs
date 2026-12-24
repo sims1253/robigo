@@ -81,6 +81,10 @@ pub(crate) fn grown_size(old_size: usize) -> usize {
     1 + (old_size as f64 * GROWTH_RATE) as i32 as usize
 }
 
+/// The insertion half of `R_HashSet`: put `cell` (a new binding of a
+/// symbol the table does not bind, made as `CONS(value, chain)` with its
+/// TAG set) at the head of its chain, counting it into `HASHPRI`.
+///
 /// # Safety
 /// `table` a live hash table; `cell` a live binding cell whose CDR is the
 /// current head of chain `i`, where `i` is its symbol's [`index`].

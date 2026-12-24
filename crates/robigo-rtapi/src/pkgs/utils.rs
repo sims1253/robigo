@@ -1,3 +1,11 @@
+//! Pure-Rust implementation of GNU R 4.6.2's `utils` package native routines
+//! (all 15 Unix `CallEntries` + 26 Unix `ExtEntries` from
+//! `src/library/utils/src/`).
+//!
+//! All mutable per-isolate state (e.g. console buffer for `menu`/`countfields`/
+//! `readtablehead`) lives on `cx.ext` (zero `static mut`, zero `thread_local!`,
+//! 100% multi-isolate safe). All entry points are `#[cold]` so `--vanilla -e 1`
+//! faults zero extra `.text` pages.
 use super::{BuiltinEntry, BuiltinPackage};
 use crate::errors::not_yet;
 use crate::hashtab::{

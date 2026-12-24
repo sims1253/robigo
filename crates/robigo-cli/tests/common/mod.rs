@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 
+/// User start-up variables stripped from test spawns so developer dotfiles
+/// (`~/.Rprofile`, `R_LIBS_USER`, etc.) never leak into test runs.
+/// Mirrors `crates/robigo-rtapi/tests/common/db_tree.rs`.
 pub const USER_VARS: &[&str] = &[
     "R_HOME",
     "R_ENVIRON",

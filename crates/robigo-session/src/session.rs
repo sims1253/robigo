@@ -24,6 +24,9 @@ impl Default for BootOpts {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Started {
     Ready,
+    /// An error in base's file, a profile or the rest of the start, or in
+    /// loading the compiler: R halts (`check_session_exit`'s
+    /// `R_CleanUp(SA_NOSAVE, 1, 0)`, no `.Last`), "Execution halted" written.
     Halt,
     Suicide,
 }
@@ -35,6 +38,11 @@ pub enum Engine {
     Forced(Option<robigo_rt::Profile>),
 }
 
+/// `Rinterface.h`'s `R_CStackStart` and `R_CStackLimit` as an embedding
+/// application set them (`usize::MAX` is their `(uintptr_t)-1`): applied
+/// before the start evaluates anything, as GNU R's `setup_Rmainloop` reads
+/// them first (a host disables the check with `R_CStackLimit =
+/// (uintptr_t)-1` between `Rf_initialize_R` and `setup_Rmainloop`).
 #[derive(Clone, Copy, Debug)]
 pub struct CStack {
     pub start: usize,
@@ -104,6 +112,8 @@ impl fmt::Display for StartError {
 
 impl std::error::Error for StartError {}
 
+/// A made session: its isolate, owned by the caller on this thread, and
+/// how the start ended (halt and suicide are the caller's to carry out).
 pub struct Begun {
     pub iso: OwnedIsolate,
     pub started: Started,
@@ -127,6 +137,9 @@ pub fn check_env_locale() -> Result<EnvLocale, StartError> {
     Ok(EnvLocale { utf8, names: loc.names, failed: loc.failed })
 }
 
+/// Compute the deferred `setlocale` warnings (`Rf_initialize_R`), decided
+/// before base and the profiles run: quiet when neither `LANG` nor `LC_ALL`
+/// is set and non-empty.
 // R: main.c:setup_Rmainloop
 pub fn deferred_locale_warnings(failed_locales: &[&'static str]) -> Vec<String> {
     let set = |n: &str| robigo_inputs::var_os(n).is_some_and(|v| !v.is_empty());
@@ -293,6 +306,9 @@ pub struct PreRtState {
     pub cold_boot: bool,
 }
 
+/// Apply per-process isolate state required before `robigo_rt::install` on cold
+/// starts and immediately after image restore on warm starts.
+///
 /// # Safety
 /// [`robigo_rtcore::clib::EnvWrites::assume`]'s contract holds for the life of
 /// `iso`.
@@ -336,6 +352,8 @@ pub unsafe fn apply_process_state_pre_rt(iso: &mut OwnedIsolate, state: PreRtSta
     // negation and `quiet` the second
     cx.set_no_echo(state.no_echo);
     cx.set_quiet(state.quiet);
+    // srand(TimeToSeed()), then InitTempDir, before the rest of the boot;
+    // its failure is R_Suicide's (R_CleanUp(SA_SUICIDE, 2, 0))
     robigo_rtbuiltins::sysutils::seed_rand();
     robigo_rtbuiltins::sysutils::init_temp_dir(cx, true).map_err(StartError::TempDir)?;
     Ok(())

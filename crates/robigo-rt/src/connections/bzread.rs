@@ -40,6 +40,7 @@ pub(super) struct BzRead {
     file: BufReader<File>,
     eof: bool,
     error: bool,
+    /// `bzf->buf`; the input not yet decompressed is `buf[next_in..buf_n]`
     buf: Box<[u8; BZ_MAX_UNUSED]>,
     next_in: usize,
     buf_n: usize,
@@ -63,6 +64,8 @@ impl BzRead {
         }
     }
 
+    /// `bzfile_read`'s loop. The bytes read, and whether to warn that
+    /// the file appears not to be compressed by bzip2.
     // R: connections.c:bzfile_read (the caller checks INT_MAX)
     pub(super) fn read(&mut self, out: &mut [u8]) -> (usize, bool) {
         let mut nread = 0;
@@ -124,6 +127,8 @@ impl BzRead {
         }
     }
 
+    /// `fread(bzf->buf, 1, BZ_MAX_UNUSED, bzf->handle)`, called only after
+    /// `myfeof` found more input.
     fn fread(&mut self) -> usize {
         let mut n = 0;
         while n < BZ_MAX_UNUSED {

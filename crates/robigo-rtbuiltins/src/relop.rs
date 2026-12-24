@@ -1,3 +1,10 @@
+//! relop.c's comparison operators `== != < <= >= >`: `do_relop` and
+//! `do_relop_dflt`, over the kernels in [`crate::kernel::relop`].
+//!
+//! Not here yet, each an error that says so: ordering strings under a
+//! collation other than C (GNU R collates with ICU, the root collator in the
+//! oracle's `C.UTF-8`), comparing a call (GNU R deparses it), and
+//! `_R_COMPARE_LANG_OBJECTS` other than its default.
 use crate::arith::{MISMATCH, Shape, Side, binary_shape, dim_late_error, set_ts, ts_late_error};
 use crate::attrib::{self, Attrs};
 use crate::coerce::{Strings, coerce_vector};

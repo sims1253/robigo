@@ -1,3 +1,20 @@
+//! Package ALTREP classes (docs/g3.md §8: "methods where GNU R calls them,
+//! behind `&mut Cx`, in GNU R's call order"; §2.4): the method tables of
+//! GNU R's `altrep.c`, which the C API's `R_make_alt*_class` makes
+//! (robigo-rtapi), and the dispatch of their methods to package C.
+//!
+//! A class is GNU R's class object: a RAWSXP whose data is the method
+//! table, in the field order of GNU R's `altrep_methods_t` and its type's
+//! extension ([`AltrepMethods`], [`AltvecMethods`], ...), its ATTRIB
+//! `list3(class symbol, package symbol, base type)`. An entry is the
+//! package's C function, or null for GNU R's default method, which robigo
+//! runs itself. An object of the class is a node of the class's base type
+//! with the ALTREP flag: data1 (CAR), data2 (CDR), the class (TAG), as
+//! robigo-heap lays it out.
+//!
+//! A method is C: it may allocate, re-enter R and leave by an R error. It
+//! runs as a native entry from a hidden record ([`Cx::call_native6`]),
+//! with the object an argument C has seen.
 #![allow(unsafe_code)]
 
 pub mod own;
@@ -297,6 +314,9 @@ impl Cx {
         Ok(())
     }
 
+    /// GNU R's `ALTREP_LENGTH(x)` of a package ALTREP object: its class's
+    /// Length method, C that may allocate, re-enter R or leave by an
+    /// error; GNU R's default (no method set) is an error.
     // R: altrep.c:ALTREP_LENGTH, altrep_Length_default
     #[cold]
     #[inline(never)]
@@ -1138,6 +1158,10 @@ impl Cx {
         }
     }
 
+    /// Materialize up to `limit` elements (or all if `None`) of a package ALTREP
+    /// vector into a fresh standard vector via GNU R's `ITERATE_BY_REGION` order
+    /// (`DATAPTR_OR_NULL` first, then `Get_region` for `INTSXP`, else `Elt`).
+    /// Returns the vector's full `ALTREP_LENGTH`. Attributes are NOT copied.
     #[cold]
     #[inline(never)]
     pub fn altrep_to_std_vec_region_limit(
@@ -1295,6 +1319,9 @@ impl Cx {
         Ok(total)
     }
 
+    /// Materialize a package ALTREP vector into a fresh standard vector via
+    /// GNU R's `ITERATE_BY_REGION` order (`DATAPTR_OR_NULL` first, then
+    /// `Get_region` for `INTSXP`, else `Elt`). Attributes are NOT copied.
     #[cold]
     #[inline(never)]
     pub fn altrep_to_std_vec_region(&mut self, x: Root<'_>, out: Out<'_>) -> RResult<()> {
@@ -1302,6 +1329,9 @@ impl Cx {
         Ok(())
     }
 
+    /// Write elements into a package ALTREP atomic vector via writable
+    /// `DATAPTR` (`INTEGER(x)[i] = v`, `REAL(x)[i] = v`, etc.).
+    /// Panics if `T` does not match `x`'s SEXPTYPE.
     #[cold]
     #[inline(never)]
     pub fn altvec_edit_atomic<T: AltvecAtomic>(&mut self, x: Root<'_>, f: impl FnOnce(&mut [T])) -> RResult<()> {

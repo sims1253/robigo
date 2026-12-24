@@ -13,6 +13,12 @@ fn rt_bin() -> std::path::PathBuf {
     std::fs::canonicalize(env!("CARGO_BIN_EXE_robigo-rt")).expect("resolving robigo-rt's path")
 }
 
+/// `robigo-rt` with the environment `env` adds to one without `R_HOME`, the
+/// three directories, or the runtime's own controls that change what it
+/// writes or how it starts: rt-ci runs the tests under those, and they are
+/// not the front end's to test. (cli.rs's `run` drops fewer: it keeps
+/// `ROBIGO_GC_STATS` and `ROBIGO_RT_BOOT`, filtering the `robigo gc: `
+/// report lines, so that its cases hold under the inherited modes.)
 fn front_end<V: AsRef<std::ffi::OsStr>>(env: &[(&str, V)]) -> Command {
     let mut cmd = db_tree::command_for(&rt_bin());
     for v in [
@@ -49,6 +55,10 @@ fn homes(env: &[(&str, &str)]) -> Vec<String> {
     String::from_utf8(out.stdout).unwrap().lines().map(str::to_owned).collect()
 }
 
+/// `p` with its `.` and `..` components resolved by name (no file system
+/// access). A `..` with nothing before it to remove panics: the helper
+/// compares absolute paths, and dropping it would make two different
+/// paths equal.
 fn normalized(p: &Path) -> std::path::PathBuf {
     let mut out = std::path::PathBuf::new();
     for c in p.components() {
@@ -64,6 +74,14 @@ fn normalized(p: &Path) -> std::path::PathBuf {
     out
 }
 
+/// With no checkout named (empty is unset), where every other spawn names
+/// its test tree's (db_tree.rs), `R_HOME` is the build checkout's tree.
+/// Under `ROBIGO_RT_BOOT=stage0` that is its source tree, which a test tree
+/// links to, so [`front_end`]'s tree has made it (scripts/rt-test-tree.sh
+/// runs scripts/rt-home.sh): the case holds in a fresh checkout, and reads
+/// none of the database trees the checkout's scripts write for the release
+/// binary. (The boot decides only which of the checkout's trees is the
+/// default: `main.rs`'s `default_r_home`.)
 #[test]
 fn r_home_defaults_to_the_checkout_s_tree() {
     let tree = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.robigo/rt-home");
@@ -84,6 +102,9 @@ fn r_home_defaults_to_the_checkout_s_tree() {
     }
 }
 
+/// An `R_HOME` the environment has that is not robigo-rt's own (GNU R's,
+/// say) is ignored, with GNU R's warning on stdout (R.sh.in's `echo`); one
+/// that is its own, or an empty one, says nothing.
 #[test]
 fn an_inherited_r_home_is_ignored_with_gnu_rs_warning() {
     let own = homes(&[]);
@@ -122,6 +143,9 @@ fn stage0_says_a_missing_tree_is_missing() {
     );
 }
 
+/// `--help` answers without a tree, under every boot, as R's script
+/// answers it in its argument loop before it checks R_HOME: the usage on
+/// stdout, nothing on stderr, status 0.
 #[test]
 fn help_needs_no_tree() {
     let dir = std::env::temp_dir().join(format!("robigo-rt-no-tree-help-{}", std::process::id()));
@@ -295,6 +319,9 @@ fn save_restore_and_r_cmd_batch() {
     assert!(r3.0.contains("84\n"), "BATCH did not save .RData: {r3:?}");
 }
 
+/// robigo's `etc/Renviron` gives robigo its own `R_LIBS_USER` and
+/// `R_LIBS_SITE`, apart from GNU R's `~/R/<platform>-library/4.6` and
+/// `/usr/local/lib/R/site-library`, so robigo never loads GNU R's packages.
 #[test]
 fn r_libs_user_and_site_are_robigo_s_own() {
     let dir = TempDir(db_tree::home_in(&std::env::temp_dir(), "robigo-rt-own-libs"));
@@ -329,6 +356,11 @@ fn r_libs_user_and_site_are_robigo_s_own() {
     assert!(!lines[3].contains(&format!("/R/{platform}-library/4.6")), "{lines:?}");
 }
 
+/// The numeric policy: `ROBIGO_NUMERIC` or `--numeric=` (which wins and
+/// is exported, so child processes inherit it; it is not in
+/// `commandArgs()`), `exact` unless one says `fast`; an unknown value is a
+/// start-up error naming the accepted ones. `sum(c(1e16, 1, -1e16))` is 1
+/// in long double (exact, GNU R's), 0 in double.
 #[test]
 fn the_numeric_policy_is_chosen_at_start_up() {
     let run = |env: &[(&str, &str)], args: &[&str]| {
@@ -469,6 +501,8 @@ fn the_default_boot_says_a_missing_tree_is_missing() {
     cmd.env_remove("ROBIGO_RT_BOOT");
     let out = cmd.args(["-e", "1"]).output().expect("running robigo-rt");
     let _ = std::fs::remove_dir_all(&dir);
+    // (that error alone: nothing reads the tree's Renviron first, and the
+    // command that makes the tree names this binary)
     assert_eq!(
         (
             String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -491,6 +525,10 @@ fn the_default_boot_says_a_missing_tree_is_missing() {
 #[test]
 fn a_panic_after_quit_s_context_reset_aborts_without_returning() {
     use std::os::unix::process::ExitStatusExt;
+    // quit()'s R_CleanUp after R_dot_Last's context reset runs under a
+    // guard: a panic there (ROBIGO_PANIC_AFTER_RESET=1 makes one) ends the
+    // process with abort, never unwinding into the frames the reset
+    // abandoned: f()'s on.exit does not run
     let mut cmd = front_end(&[("ROBIGO_PANIC_AFTER_RESET", "1")]);
     cmd.args(["-e", "f <- function() { on.exit(cat('on.exit\\n')); quit('no', 3) }; f()"]);
     let out = cmd.output().expect("running robigo-rt");
@@ -500,6 +538,8 @@ fn a_panic_after_quit_s_context_reset_aborts_without_returning() {
     assert!(err.contains("robigo: a panic after quit()'s context reset: aborting"), "{err}");
 }
 
+// (/dev/full is Linux's: the workspace's macOS runs, platforms.yml, would
+// not have it; robigo-heap's tests gate their Linux-only checks the same way)
 #[cfg(target_os = "linux")]
 #[test]
 fn a_panic_after_quit_s_context_reset_aborts_with_stderr_unwritable() {
@@ -512,6 +552,10 @@ fn a_panic_after_quit_s_context_reset_aborts_with_stderr_unwritable() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "");
 }
 
+/// `ROBIGO_TORTURE_AFTER_START=1`, the test hook that holds torture until
+/// the start is over: refused (exit 2) with no torture mode to hold, and
+/// gctorture read as the heap reads it (atoi: `1suffix` is a gap of 1), so
+/// the check agrees with what the heap will do.
 #[test]
 fn the_torture_hold_needs_a_mode_and_reads_gctorture_as_the_heap_does() {
     let modes = ["R_GCTORTURE", "R_GCTORTURE_WAIT", "ROBIGO_GCTORTURE", "ROBIGO_GC_MOVE", "ROBIGO_RETRY_TORTURE"];
@@ -568,6 +612,16 @@ fn a_private_home_is_one_per_process_and_never_anothers() {
     std::fs::remove_file(home.join("sentinel")).unwrap();
 }
 
+/// R CMD INSTALL from a session started in en_US.UTF-8 (`LANG`, with
+/// `scripts/locale-path.sh`'s `LOCPATH`: its en_US.UTF-8 is glibc's
+/// C.UTF-8, docs/verification.md's Locale fixtures). The session is first
+/// shown to be that locale. INSTALL installs a package under `LANG` and
+/// again under `LC_ALL` (which outranks the `LC_COLLATE=C` its front end
+/// sets, as src/scripts/INSTALL does); the package records, as its code is
+/// run at install time, the environment's `LC_COLLATE`, the session's and
+/// `R_DEFAULT_PACKAGES`, which GNU R 4.6.2 gives as `"C" "C" ""` and
+/// `"C" "en_US.UTF-8" ""`. It loads and sorts in the session's collation
+/// and, after `Sys.setlocale("LC_COLLATE", "C")`, in C's.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]
 fn r_cmd_install_runs_in_an_en_us_session() {
@@ -675,6 +729,8 @@ fn r_cmd_exports_r_ostype() {
             out.status.code(),
         )
     };
+    // (the status: `_R_INSTALL_NO_DONE_` drops the "* DONE" line; the load
+    // below shows what was installed)
     let install = run(&["CMD", "INSTALL", "-l", "lib", "pkgo"]);
     assert_eq!(install.2, Some(0), "{install:?}");
     let recorded = run(&["-e", r#".libPaths("lib"); print(pkgo::f()); print(Sys.getenv("R_OSTYPE", NA))"#]);
@@ -706,6 +762,10 @@ fn sort_vector_raises_a_collation_refusal() {
     );
 }
 
+/// `Rf_sortVector` with one string ICU cannot take (not FCD) among more
+/// than twenty, which `isUnsorted` does not reach: GNU R's `ssort2` stops
+/// at the first refusal. A comparison that answered `Equal` for the
+/// failing pairs only made Rust's `sort_by` panic (not a total order).
 #[test]
 fn sort_vector_stops_at_the_first_refusal() {
     let out = db_tree::without_modes(&mut front_end(&[("LC_ALL", "C.UTF-8")]))
@@ -727,6 +787,12 @@ fn sort_vector_stops_at_the_first_refusal() {
     );
 }
 
+/// `icuSetCollate(locale = "none")` leaves no collator, so Scollate falls
+/// to `strcoll` in LC_COLLATE: with glibc's real en_US.UTF-8 data the
+/// cases interleave ("a" "A" "b" "B", GNU R 4.6.2 with `localedef`'s
+/// en_US.UTF-8), where bytes put the capitals first. The conformance
+/// fixture's en_US.UTF-8 is C.UTF-8's data, so no recording can tell the
+/// two apart; this test needs the machine's own en_US.UTF-8.
 #[test]
 fn icu_none_collates_with_strcoll() {
     let have = std::process::Command::new("locale")

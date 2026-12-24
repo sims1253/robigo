@@ -1,3 +1,30 @@
+//! A heap image's writer and loader on the heap's side (`crate::image` has
+//! the interface, `crate::image::format` the file's bytes): which objects
+//! an image holds, where each goes in its range, the tables, and the heap a
+//! load makes of them.
+//!
+//! **What is written.** Every object the root set and the heap's own roots
+//! reach: the frozen list, the barrier's log, the pinned lazy-load frames,
+//! the precious list, the heap's installed symbols and their PRINTNAMEs,
+//! the late freeze's candidates. The process's objects among them (the
+//! shared constants, symbols with their name records) are written as
+//! copies of the process's; the heap's objects in heap blocks laid out as
+//! the allocator lays them out (size class, start bits, counts, cells):
+//! immortal objects in one segment, ordinary ones in another, each large
+//! object in a chunk of its own.
+//!
+//! **What a load makes of it.** The image's blocks become chunks of a new
+//! heap ([`crate::heap::Chunk::image`]). Its immortal objects stay
+//! immortal: never marked, and a block of them is skipped by every sweep,
+//! as a block of frozen objects is today. Its ordinary objects start
+//! unmarked with their barrier bit clear, and the first collection is a
+//! full one (a new heap's first always is), which marks them and arms the
+//! barrier of each survivor as it does any old object's. The frozen list,
+//! the barrier's log (immortal objects a store logged: their `BARRIER` bit
+//! clear), the pins, the late freeze's lists, the search path's snapshot
+//! and the notes are the writer's, relocated. A store into an image's
+//! frozen object takes the barrier's slow path as before: its block header
+//! names the new heap's log.
 use super::*;
 use crate::heap::{BLOCK_GRANULES, Chunk, LARGE_CELLS_OFF, REMEMBERED_OFF};
 use crate::image::buf::SexpBuf;
@@ -14,6 +41,10 @@ pub(crate) const BLOCK_MAGIC: u64 = 0x524f4249474f4241;
 pub(crate) const SYM_BYTES: usize = node::SIZE;
 const SYMS_PER_BLOCK: usize = (BLOCK - DATA_OFF) / SYM_BYTES;
 const STATE_WORDS: usize = 16;
+/// The shared constants' pointer words, by [`crate::shared::OFFSETS`]
+/// index: derived from the segment's one list of objects
+/// (`shared::OBJECT_KINDS`), so a constant added there is written, checked
+/// and relocated here without a copy of the list.
 const SHARED_WORDS: [&[usize]; crate::shared::OBJECTS] = crate::shared::POINTER_WORDS;
 const SYM_WORDS: [usize; 3] = [header::OFF_ATTRIB, sym::OFF_VALUE, sym::OFF_INTERNAL];
 const BLANK: usize = crate::shared::BLANK_STRING;
@@ -26,6 +57,8 @@ pub(crate) fn sym_off(i: usize) -> usize {
 
 // ---- the tables ---------------------------------------------------------
 
+/// One segment of the body: offset and length from the body's start, both
+/// multiples of a block.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Segment {
     pub(crate) kind: Kind,
@@ -46,6 +79,11 @@ struct SliceDesc {
     len: usize,
 }
 
+/// An image's compact tables, checked against its header: every segment in
+/// the body, every in-body table descriptor aligned and in bounds, every
+/// small list's address an object's slot in a segment that may hold it,
+/// every count within the tables. Lists are kept as (offset, count) into
+/// the bytes.
 pub(crate) struct Tables {
     bytes: Vec<u8>,
     link_base: u64,
@@ -338,6 +376,8 @@ impl Tables {
     pub(crate) fn meta_bytes(&self) -> &[u8] {
         &self.bytes[self.meta.0..self.meta.0 + self.meta.1]
     }
+    /// The bytes from the body's start that hold process objects (the
+    /// process segments come first).
     fn process_end(&self) -> usize {
         self.segments
             .iter()
@@ -396,6 +436,8 @@ impl Tables {
     }
 }
 
+/// What the environment allows, before anything is mapped: the moving
+/// collector refuses an image, and a frozen heap needs the freeze.
 pub(crate) fn preflight(t: &Tables) -> Result<(), Miss> {
     if mover::policy_from_env().is_some() {
         return Err(Miss::Mover);
@@ -479,6 +521,8 @@ pub(crate) unsafe fn install<'a>(
     let base = m.base() as usize;
     let delta = (base as u64).wrapping_sub(t.link_base);
     let body = m.base();
+    // (each use below: `off` is word-aligned and below the body's length,
+    // an offset the tables' checks or the writer's layout bound)
     let rd = |off: usize| -> u64 {
         // SAFETY: a word of the body (above).
         unsafe { *(body.add(off) as *const u64) }
@@ -721,6 +765,8 @@ pub(crate) unsafe fn install<'a>(
         finals = adopted.symbols;
     }
 
+    // the translation of an image word; a tag in the low bits (a slot key's
+    // kind) is kept. A word outside the image is left as it is.
     let translate = |v: u64| -> u64 {
         let tag = v & KIND_MASK;
         match t.target(v & !KIND_MASK) {
@@ -789,6 +835,8 @@ pub(crate) unsafe fn install<'a>(
             image: true,
         });
     }
+    // (uniform: every image object is where the image put it, so each
+    // list's address just moves by the delta, with no lookup)
     let tr = |a: u64| if uniform { a.wrapping_add(delta) } else { translate(a) };
     // SAFETY: a list's address was checked to name a slot of the image's
     // objects (or a process object); translated, it names that object
@@ -865,6 +913,9 @@ pub(crate) unsafe fn install<'a>(
         core.printnames =
             unsafe { SexpBuf::from_mapped(NonNull::new(body.add(t.printnames.off).cast()).unwrap(), t.printnames.len) };
     } else {
+        // Non-pristine process: existing or adopted symbols may have
+        // different ids than in the image, so rebuild `printnames` by each
+        // symbol's final id.
         let sh = crate::shared::shared();
         // SAFETY: the shared symbols and the shared "".
         unsafe {
@@ -1064,6 +1115,12 @@ pub(crate) unsafe fn for_each_weakref_field(x: Sexp, mut f: impl FnMut(usize, Se
 #[derive(Clone, Debug, Default)]
 pub struct RebuiltAdmit {
     pub extptrs: HashSet<usize, BuildFx>,
+    /// Addresses (`Sexp::addr()`) of `WEAKREFSXP`s in `Core::weak_refs` owned
+    /// by rebuilt runtime tables (e.g. `rdynload` `SymbolEptrs` and
+    /// `free_registered_symbol` C finalizers) that may be excluded from the
+    /// image rather than refused with [`Refusal::WeakReference`]. Any weak
+    /// reference reachable from the heap graph or missing from this set is
+    /// still refused.
     pub weakrefs: HashSet<usize, BuildFx>,
 }
 
@@ -1162,6 +1219,15 @@ pub(crate) unsafe fn is_slots(x: Sexp) -> bool {
 }
 
 impl Core {
+    /// The bytes of an image of this heap ([`crate::image`]) for `spec`'s
+    /// range: its frozen and other immortal objects, and every object
+    /// `roots` and the heap's own roots reach.
+    /// [`crate::image::Loaded::roots`] gives back `roots`' edges in the
+    /// order its trace shows them. The heap is not changed.
+    ///
+    /// Refused, naming the kind, when the heap holds an object an image
+    /// cannot hold ([`Refusal`]).
+    ///
     /// # Safety
     /// Outside a collection; every edge `roots` shows is null or a live
     /// object of this heap or the process's, as for [`Core::collect`].
@@ -1321,6 +1387,8 @@ impl Core {
                 }
             }
         }
+        // arena symbol table (process-kept prefix): all non-marker symbols
+        // in `w.syms`, placed by `sym_name_hash()`.
         let mut arena_syms: Vec<(Sexp, u32)> = Vec::with_capacity(w.syms.len());
         let mut sym_max_id = 0u32;
         for (i, &s) in w.syms.iter().enumerate() {
@@ -1344,6 +1412,8 @@ impl Core {
             Some(HashDesc { off, slots, len: arena_syms.len() })
         };
 
+        // heap blocks: immortal objects, then ordinary ones; by class, in
+        // the order reached
         let mut blocks: Vec<(usize, usize, Vec<usize>)> = Vec::new(); // (offset, class, objects)
         for immortal in [true, false] {
             let start = at;
@@ -1725,6 +1795,8 @@ impl Hasher {
     }
 }
 
+/// The graph walk's numbering: 0 null, 1-5 the shared constants, then
+/// objects in the order first reached.
 struct Numbering {
     shared: [Sexp; crate::shared::OBJECTS],
     ids: HashMap<usize, u64, BuildFx>,
@@ -1848,6 +1920,18 @@ pub unsafe fn graph_digest(core: &Core, roots: &[Sexp]) -> GraphDigest {
     d
 }
 
+/// Compare two live heaps structurally from paired `(path, a_sexp, b_sexp)`
+/// roots (`ROBIGO_START_IMAGE=verify`). Returns `None` when the reachable
+/// subgraphs are structurally isomorphic, or `Some(msg)` naming the first
+/// differing path and reason.
+///
+/// GC-lifecycle flag bits (`MARK`, `BARRIER`, `IMMORTAL`, `FROZEN`) are masked
+/// when comparing flags so a fresh uncollected start can be verified directly
+/// against a frozen-and-loaded start image without mutating the fresh isolate.
+///
+/// `extptr_eq` classifies pairs of non-null, non-epoch, non-binary `EXTPTRSXP`
+/// objects (e.g. rebuilt `rdynload` descriptors) for logical equality.
+///
 /// # Safety
 /// Outside a collection on both heaps; every `a` in `pairs` is null or a live
 /// object of `core_a` (or shared), and every `b` is null or a live object of
@@ -1927,6 +2011,8 @@ pub unsafe fn diff_graphs(
         }
     }
 
+    // Mask GC/freeze-lifecycle bits so an uncollected start compares equal
+    // to its frozen-and-loaded image.
     const LIFECYCLE_MASK: u8 = flags::BARRIER | flags::IMMORTAL | flags::FROZEN;
     let mut fields_a = Vec::new();
     let mut fields_b = Vec::new();
@@ -2258,6 +2344,10 @@ mod tests {
         assert_eq!(unsafe { load_bytes(&bad_reloc, &spec(0x3f)) }.err(), Some(Miss::Checksum));
     }
 
+    /// Tables re-sealed with the key (a forger's): each check of the
+    /// tables' own is a miss, never a panic. `sym_max_id` is past the
+    /// segments (a count and 3 words each), the shared offsets
+    /// (`shared::OFFSETS`), and `sym_count`.
     #[test]
     fn forged_symbol_ids_are_misses() {
         let mut c = Core::new();
@@ -2289,6 +2379,9 @@ mod tests {
             // SAFETY: a forged image: the loader's table checks are what is tested.
             assert_eq!(unsafe { load_bytes(&b, &at) }.err(), Some(Miss::Table(why)), "id {id:#x}");
         }
+        // Forged PRINTNAME length below FIRST_SYMBOL_ID (2): `printnames.len`
+        // sits after sym_max_id (1), arena_symtab (3), chars (3), core_syms (3),
+        // and printnames.off (1).
         let pn_len_at = id_at + 1 + 3 + 3 + 3 + 1;
         for bad_len in [0u64, 1u64] {
             let mut b = bytes.clone();

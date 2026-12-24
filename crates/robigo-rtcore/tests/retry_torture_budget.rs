@@ -11,6 +11,10 @@ fn the_retries_are_thinned_after_the_budget() {
     unsafe { std::env::set_var("ROBIGO_TORTURE_BUDGET", "10,4") };
     let mut iso = robigo_rtcore::OwnedIsolate::new();
     let cx = iso.cx();
+    // Hold-and-arm (ROBIGO_TORTURE_AFTER_START=1): capture the budget at
+    // install, then arm after a profile/user changes the environment; arming
+    // must keep the captured budget rather than re-reading (or panicking on)
+    // the mutated variable.
     cx.set_retry_torture(true);
     cx.set_retry_torture(false);
     // SAFETY: single-test binary, no other threads read the environment.

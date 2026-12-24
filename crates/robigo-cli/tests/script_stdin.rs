@@ -56,6 +56,8 @@ fn character_cut_short_at_chunk_start_ends_script_quietly() {
 
 #[test]
 fn stdin_script_end_prints_trailing_newline_when_echoing() {
+    // end_Rmainloop: the end of input after the last prompt is a newline in
+    // echo mode, nothing with --no-echo.
     assert_eq!(run(b"cat(1)\n", true), (Some(0), b"> cat(1)\n1> \n".to_vec(), String::new()));
     assert_eq!(run(b"cat(1)\n", false), (Some(0), b"1".to_vec(), String::new()));
     // an invalid byte in a comment is never decoded

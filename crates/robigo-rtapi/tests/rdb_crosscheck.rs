@@ -1,3 +1,21 @@
+//! V3's crosscheck on base's installed code (`ROBIGO_BC_CROSSCHECK`, CI's
+//! rdb step; docs/ledger/g3/2026-11-17-v3-bcodesxp-ir.md): every closure of
+//! GNU R 4.6.2's own base.rdb (the oracle image's, `ROBIGO_ORACLE_LIBRARY`,
+//! which `scripts/rt-rdb-roundtrip.sh` and CI's rdb-data job make; robigo-rt's
+//! tests/rdb_roundtrip.rs reads the same data) compared with what the
+//! from-source compiler makes of its source
+//! ([`robigo_rt::compile::crosscheck_installed`]), reported. No closure may
+//! differ unexpectedly, and at least [`CROSSCHECK_COMPARED`] are compared (a
+//! setup that skipped them would pass empty).
+//!
+//! The session has base started GNU R's way (`common::booted`: base's
+//! database tree of cargo's robigo-rt), every binding forced: GNU R compiled
+//! base's installed code with all of base defined (makebasedb.R), so the
+//! compile decides on base's definitions as cmp.R did (a simple `.Internal`
+//! wrapper's, a binding's kind). A definition robigo-rt cannot evaluate yet
+//! stays a promise, and the compile that needs it is skipped. (rdb_roundtrip's
+//! translation test keeps its session without base: there a missing
+//! primitive is a gap it counts, not a stub that hides it.)
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![cfg(all(target_os = "linux", not(miri)))]
 
@@ -101,6 +119,8 @@ fn crosscheck(dir: &std::path::Path) {
     assert!(closures >= CROSSCHECK_CLOSURES, "{closures} closures, fewer than {CROSSCHECK_CLOSURES}");
     assert!(failures.is_empty(), "{failures:#?}");
     assert_eq!(n("Unexpected"), 0, "unexpected differences (the report has them): {verdicts:?}");
+    // GNU R's compiler's code is never malformed: a refusal is a
+    // translator bug (#976's checks are stricter than the code they check)
     assert_eq!(n("Malformed"), 0, "byte code refused as malformed: {verdicts:?}");
     let compared = n("Same") + n("Expected");
     assert!(compared >= CROSSCHECK_COMPARED, "{compared} compared, fewer than {CROSSCHECK_COMPARED}: {verdicts:?}");

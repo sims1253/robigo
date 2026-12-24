@@ -85,6 +85,10 @@ fn an_isolate_after_the_freeze_round_trips_through_an_image() {
     let audit = unsafe { iso_ref.core().audit_image(iso_ref.roots_mut(), &spec) }
         .unwrap_or_else(|r| panic!("the isolate's heap is refused: {r}"));
     assert!(audit.body.untraced.is_empty(), "untraced words: {:?}", audit.body.untraced);
+    // On 32-bit linear memory (wasm32), writer heap chunk addresses (~2-4 MiB)
+    // overlap with 3-byte ASCII CHARSXP payloads such as "..." (0x002e2e2e) and
+    // "$<-" (0x002d3c24), producing writer-heap atomic-payload hits that
+    // byte-only `scan_body` does not see.
     let scanned = scan_body(&audit.bytes, &spec).unwrap();
     #[cfg(target_pointer_width = "64")]
     {

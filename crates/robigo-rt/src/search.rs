@@ -1,3 +1,10 @@
+//! The search path (L2; GNU R's `envir.c`): `attach`, `detach`, `search`
+//! and `mkUnbound`. The path is the global environment's chain of
+//! enclosures down to base; an attached environment is a new hashed one,
+//! named by its `name` attribute, marked a global frame (the global cache
+//! forgets what it binds).
+//!
+//! Not yet: attaching a user-defined database (an `R_ObjectTable`).
 #![allow(unsafe_code)]
 
 use robigo_heap::Sexp;
@@ -34,6 +41,8 @@ fn attach_frame<'s>(cx: &mut Cx, s: Scope<'s>, what: Root<'_>) -> RResult<Root<'
             }
         }
         ENVSXP => {
+            // the bindings in the order GNU R's walk meets them (a hashed
+            // table's chains, else FRAME), each defined onto the new frame
             let o = s.out(cx);
             let names = o.root();
             cx.env_symbols(what, o)?;

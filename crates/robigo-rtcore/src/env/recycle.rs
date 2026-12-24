@@ -74,6 +74,8 @@ impl Default for FramePool {
     }
 }
 
+/// The pool's frames are not roots: a collection drops them all. The
+/// quarantined frames are.
 impl Trace for FramePool {
     fn trace<V: Visitor + ?Sized>(&mut self, v: &mut V) {
         for l in self.lists.get_mut() {
@@ -116,6 +118,10 @@ impl FramePool {
         unsafe { (&mut *self.lists.get())[capacity].pop() }
     }
 
+    /// Offer the frame `f` of a call that returned `v` (null: no value).
+    /// `core` is the heap's, for the quarantine's poisoned frames: their
+    /// cells move with the poisoning (`Core::recharge`).
+    ///
     /// # Safety
     /// `f` is a live environment and `v` null or a live object, of the heap
     /// this pool's isolate owns (`core`); the call's `R_CleanupEnvir` and

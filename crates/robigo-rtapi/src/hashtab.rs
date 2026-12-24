@@ -196,6 +196,12 @@ fn check_cell(cx: &mut Cx, cell: Sexp) -> RResult<()> {
     Ok(())
 }
 
+/// `HT_IS_VALID(h)`: `R_ExternalPtrAddr(h)` is the heap's epoch tag for the
+/// current GC-move epoch (robigo-heap's `Sexp::set_extptr_epoch`: an odd
+/// word, flagged `extra::extptr::EPOCH_TAG`, which a heap image writes as it
+/// is). False after `unserialize()`, when `car == NULL`, after any moving GC
+/// relocated objects since the table was last hashed, and after a heap
+/// image's load that moved objects (a new epoch).
 fn ht_is_valid(cx: &Cx, h: Root<'_>) -> bool {
     let r = h.bind(cx);
     // SAFETY: `h` is a live EXTPTRSXP.

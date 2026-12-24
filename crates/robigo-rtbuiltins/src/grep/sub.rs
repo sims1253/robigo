@@ -138,6 +138,8 @@ struct Opts {
 }
 
 enum Matcher {
+    /// Fixed-string matcher (`check_buf_init` preserves `buffer_init` overflow
+    /// errors when a regex call is routed through the fixed fast path).
     Fixed(Vec<u8>, Vec<u8>, bool),
     Perl(std::rc::Rc<Pcre>, Vec<u8>),
     TreBytes(Regex, Vec<u8>),
@@ -367,11 +369,18 @@ fn string_adj<T: Unit>(target: &mut Vec<T>, orig: &[T], repl: &[T], regmatch: &[
 
 // R: grep.c:sub_buffer_check_overflow
 fn check_overflow(d: f64) -> Result<(), Fail> {
+    // 2147483647 is a length limit for R strings and 32-bit ints can be
+    // precisely represented in IEEE double (but not 64-bit ints)
     if !(d < i32::MAX as f64) { Err(Fail::Error("result string is too long".into())) } else { Ok(()) }
 }
 
+/// `sub_buffer_size_init(replen, ns, nsubs, global, &nns, &maxrep)`'s
+/// checks: `maxrep`, the most a replacement can add. (The buffer's size
+/// itself is robigo's business; only GNU R's errors on it are kept.)
 // R: grep.c:sub_buffer_size_init
 fn buffer_init(replen: usize, ns: usize, nsubs: usize, global: bool) -> Result<f64, Fail> {
+    // worst possible scenario is to put a copy of the replacement after
+    // every character, unless there are backrefs
     let maxrep = replen as f64 + (ns as f64 - 2.) * nsubs as f64;
     check_overflow(maxrep)?;
     let maxrep = maxrep as i32 as f64;
@@ -464,6 +473,10 @@ fn fixed_sub(
     Ok(Some((u, off)))
 }
 
+/// The TRE path, on bytes (`tre_regexecb`) or wide characters
+/// (`tre_regwexec`): the result up to the unmatched tail and where the tail
+/// starts, or `None` without a match. Only the bytes loop reports
+/// REG_ESPACE (`espace`).
 // R: grep.c:do_gsub (!fixed_opt && !perl_opt)
 #[allow(clippy::too_many_arguments)]
 fn tre_sub<T: Unit>(
@@ -519,6 +532,8 @@ fn tail<T>(u: Vec<T>, offset: usize, ns: usize, nmatch: usize) -> Result<Option<
     if nmatch == 0 {
         return Ok(None);
     }
+    // (GNU R checks only when it copies the tail, not for an NA
+    // replacement; this bound is far beyond the loop's anyway)
     check_overflow(u.len() as f64 + (ns - offset) as f64 + 1.)?;
     Ok(Some((u, offset)))
 }
@@ -543,6 +558,8 @@ fn perl_sub(
     let mut locs = if literal_rep { None } else { Some(re.locations()) };
     let rc = loop {
         if use_utf8 && offset < ns && s[offset] & 0xc0 == 0x80 {
+            // after a match ending inside a character (`\C`): GNU R goes on
+            // with PCRE2_NO_UTF_CHECK, which the `pcre2` crate does not pass
             return Err(Fail::NotYet("a PCRE match from inside a UTF-8 character (gsub after '\\C')".into()));
         }
         let (so, eo) = if let Some(locs) = locs.as_mut() {
@@ -616,6 +633,8 @@ fn pcre_string_adj(
         }
         match repl.get(p + 1) {
             Some(&c @ b'1'..=b'9') => {
+                // a back-reference to a group that has not been captured is
+                // an empty string
                 if let Some((so, eo)) = locs.get((c - b'0') as usize) {
                     let g = &orig[so..eo.max(so)];
                     if !g.is_empty() && use_utf8 && (upper || lower) {
@@ -629,6 +648,8 @@ fn pcre_string_adj(
                             }
                         }
                     } else {
+                        // toupper/tolower of a char: the C and UTF-8 locales
+                        // change only ASCII
                         t.extend(g.iter().map(|&b| {
                             if upper {
                                 b.to_ascii_uppercase()

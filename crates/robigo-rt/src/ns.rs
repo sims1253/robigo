@@ -1,3 +1,19 @@
+//! Namespaces (L2): GNU R's `envir.c` namespace entries over the
+//! isolate's namespace registry (`R_NamespaceRegistry`, a hashed
+//! environment binding each namespace's name to it; base's from the
+//! start): `registerNamespace`, `unregisterNamespace`,
+//! `getRegisteredNamespace`, `isRegisteredNamespace`,
+//! `getNamespaceRegistry`, `isNamespaceEnv`, `importIntoEnv`, `topenv`,
+//! `getNamespaceValue`, `::` and `:::` (`R_getNSValue`, which calls base's
+//! `loadNamespace` for a namespace not loaded yet), and version.c's
+//! `internalsID`.
+//!
+//! What a namespace is, as GNU R tests it (`R_IsNamespaceEnv`): base's, or
+//! an environment whose `.__NAMESPACE__.` binding is an environment with a
+//! `spec` binding that is a non-empty character vector. A package
+//! environment (`R_IsPackageEnv`) has a `name` attribute starting with
+//! "package:". Both read bindings without running code: an active binding
+//! or an argument slot in those places is taken as absent.
 #![allow(unsafe_code)]
 
 use robigo_heap::Sexp;
@@ -8,6 +24,8 @@ const R_INTERNALS_UUID: &[u8] = b"2fdf6c18-697a-4ba7-b8ef-11c0d92f1327";
 
 // ---- what a namespace is ----------------------------------------------------
 
+/// The object `rho`'s frame binds `name` to, read without running code
+/// (`R_findVarInFrame` of a plain binding), if any.
 fn frame_value(cx: &Cx, rho: Sexp, name: &[u8]) -> Option<Sexp> {
     let sym = cx.find_symbol(name)?;
     // SAFETY: a live object (the caller's).
@@ -85,6 +103,9 @@ fn find_in_frame(cx: &mut Cx, rho: Root<'_>, sym: Root<'_>, out: Out<'_>) -> RRe
     cx.find_var_in_frame3(rho, sym, true, out)
 }
 
+/// `getVarValInFrame(rho, sym, unbound_ok)`: the binding's value, a
+/// promise forced (in the empty environment); GNU R's error when unbound
+/// unless `unbound_ok`.
 // R: envir.c:getVarValInFrame
 fn get_var_val_in_frame(cx: &mut Cx, rho: Root<'_>, sym: Root<'_>, unbound_ok: bool, out: Out<'_>) -> RResult<()> {
     let r = out.root();
@@ -369,6 +390,8 @@ pub fn do_topenv(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out
     })
 }
 
+/// `importIntoEnv(impenv, impnames, expenv, expnames)`: copy bindings,
+/// promises unforced and active bindings kept.
 // R: envir.c:do_importIntoEnv
 pub fn do_import_into_env(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "importIntoEnv", 4, true)?;
@@ -441,6 +464,9 @@ pub fn do_import_into_env(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Roo
     Ok(())
 }
 
+/// `SYMVALUE(sym)`, base's binding as its cell holds it (a promise not
+/// forced, an active binding's function not called), and whether it is an
+/// active binding; None when unbound.
 fn symvalue<'s>(cx: &Cx, s: Scope<'s>, sym: Root<'_>) -> Option<(Root<'s>, bool)> {
     let (Some(base), Some(y)) = (crate::dispatch::env_ref(cx.base_env()), sym.bind(cx).as_sym()) else { return None };
     let Lookup::Bound(b) = cx.frame_binding(base, y) else { return None };

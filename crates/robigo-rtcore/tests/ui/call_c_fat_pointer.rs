@@ -1,3 +1,7 @@
+// A native callee's parameters and result are one C word each (`CWord`,
+// Sol's W4c review, S1): a pointer to a slice or a trait object is two
+// words, so a callee that takes or returns one is no `CFn` and `Cx::call_c`
+// refuses it.
 use robigo_rtcore::{CFn, CWord};
 
 fn word<T: CWord>() {}

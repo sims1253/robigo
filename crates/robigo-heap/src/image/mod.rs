@@ -1,3 +1,40 @@
+//! Heap images (G6's start image, stage 1: docs/namespace-snapshot.md,
+//! docs/ledger/g6/2026-12-09-heap-image.md): a heap after the boot freeze,
+//! written to a file for one fixed address range and mapped back into a
+//! new heap.
+//!
+//! The interface is three calls:
+//! - [`Core::write_image`](crate::Core::write_image) gives the bytes of an
+//!   image of the heap and the objects a set of roots reaches, or a
+//!   [`Refusal`] naming what cannot be written;
+//! - [`publish`] puts them in a file, through a temporary file and a
+//!   rename, so that no mapping ever sees a file change;
+//! - [`load`] (or [`load_bytes`], the in-memory seam) gives a new heap with
+//!   the image's objects and the roots, relocated, or a [`Miss`] naming why
+//!   the image cannot be used.
+//!
+//! What an image holds (the ledger's layout table has the bytes):
+//! - the process's objects the heap's objects point at: the shared
+//!   constants' segment and the symbols with their name records;
+//! - the heap's immortal objects (the frozen boot heap, PRINTNAMEs, ...) in
+//!   heap blocks, which a load makes the new heap's blocks: immortal, never
+//!   swept, stores into them through the barrier as before;
+//! - the ordinary objects the roots and the heap's own roots reach, in
+//!   blocks of their own that the new heap collects as any block: they
+//!   start young, and the first collection after a load is a full one;
+//! - tables: the pointer words (a bitmap), the binary-relative words (an
+//!   external pointer to a function of this binary), the symbols' names
+//!   and ids, the CHARSXP cache, the heap's root lists and the freeze's
+//!   state, the roots.
+//!
+//! A load maps the body at the link address (`MAP_FIXED_NOREPLACE` on
+//! Linux, the address as a hint elsewhere: never over another mapping)
+//! (private and file-backed: pages it does not write stay shared with
+//! other processes). In an untouched process (no shared constants nor
+//! symbols made yet) it takes over the image's constants and symbols with
+//! their ids, and a load at the link address then rewrites no object word.
+//! Otherwise (the range taken, or the process's constants or some of its
+//! names made already) every pointer word the bitmap names is rewritten.
 pub(crate) mod buf;
 pub(crate) mod format;
 pub(crate) mod map;
@@ -8,6 +45,9 @@ pub use crate::gc::audit::{
 pub use format::{BODY_ALIGN, HEADER_LEN};
 pub use robigo_numerics::policy::NumericPolicy;
 
+/// The address range an image is written for, unless the writer names
+/// another: 64 KiB-aligned, far from where Linux puts the heap, the stack,
+/// `mmap`s and a PIE binary (x86-64's 47-bit user space).
 #[cfg(target_pointer_width = "64")]
 pub const DEFAULT_BASE: usize = 0x1e00_0000_0000;
 #[cfg(target_pointer_width = "64")]
@@ -29,6 +69,10 @@ pub struct Spec {
     pub span: usize,
     pub build_id: [u8; 32],
     pub key: [u8; 16],
+    /// The runtime's numeric policy the heap is made under (the
+    /// interpreter's `Cx::numeric_policy`): compiled code in the heap folds
+    /// constants under it, so an image of the other policy is a miss
+    /// ([`Miss::NumericPolicy`]).
     pub numeric: NumericPolicy,
 }
 
@@ -187,6 +231,8 @@ pub fn publish(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
         f.sync_all()?;
         #[allow(clippy::disallowed_methods)] // inputs: publishing a heap image after a boundary, not a start input
         std::fs::rename(&tmp, path)?;
+        // the rename is durable once the directory is: a failure here is
+        // reported, though the new image is already in place
         #[cfg(unix)]
         {
             #[allow(clippy::disallowed_methods)] // inputs: sync dir after image publish
@@ -232,6 +278,8 @@ pub unsafe fn load_checked(
     accept_meta: impl FnOnce(&[u8]) -> bool,
 ) -> Result<Loaded, Miss> {
     use std::os::unix::fs::FileExt;
+    // (a read that meets the end carries no errno: the file was cut after
+    // its length was read)
     let io = |e: std::io::Error| match e.kind() {
         std::io::ErrorKind::UnexpectedEof => Miss::Truncated,
         _ => Miss::Io(e.raw_os_error().unwrap_or(0)),
@@ -246,6 +294,8 @@ pub unsafe fn load_checked(
     }
     f.read_exact_at(&mut head, 0).map_err(io)?;
     let h = format::Header::decode(&head, &format::Keys::of(spec), len)?;
+    // (the header bounds these by the file's length and 2^47, which a
+    // 32-bit target's usize may not hold)
     let fits = |w: u64| usize::try_from(w).map_err(|_| Miss::Header("its lengths do not fit this target"));
     let (tables_len, body_len, link_base, reloc_len) =
         (fits(h.tables_len)?, fits(h.body_len)?, fits(h.link_base)?, fits(h.reloc_len)?);
@@ -347,6 +397,9 @@ pub(crate) fn tables_of(bytes: &[u8], spec: &Spec) -> Result<(format::Header, cr
     Ok((h, t))
 }
 
+/// Recompute the checksum of `bytes` (an image) with `key`, in place: what
+/// a forger with the key does. The mutation script's `--rehash` mode uses
+/// it to reach the tables' own checks; nothing else should.
 pub fn reseal(bytes: &mut [u8], key: &[u8; 16]) -> bool {
     if bytes.len() < HEADER_LEN {
         return false;

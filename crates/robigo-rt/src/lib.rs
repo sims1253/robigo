@@ -1,3 +1,40 @@
+//! robigo-rt: G3's runtime (`docs/g3.md`): the evaluator and its two
+//! profiles, contexts and unwinding, S3 dispatch, the condition system and
+//! GNU R's start of base.
+//!
+//! # The evaluator (V1)
+//!
+//! One engine (§9.1): every call is compiled to the IR ([`ir`]) and run by
+//! the VM ([`vm`]) over the isolate's value stack; there is no AST
+//! interpreter. The compiler ([`compile`]) reproduces `eval.c`'s observable
+//! behaviour in the `Eval` profile (functions found at run time behind
+//! guards, GNU R's evaluation count and depth per evaluation point) and
+//! bcEval's in the `Bc` profile. [`install`] makes an isolate's evaluator:
+//! the primitives (B1's builtins and the VM's specials) bound in base, its
+//! state, and the hooks (`eval`, `apply`, `force`) that code below `rt`
+//! calls back through.
+//!
+//! # Base and the top level (L1)
+//!
+//! [`reader`] parses source text into language objects (`R_ParseVector`
+//! for C callers, no srcrefs); [`base`] is GNU R's start of base: names.c's
+//! primitives and internals robigo-rt lacks bound as "not implemented yet",
+//! then `R_HOME`'s `library/base/R/base` (baseloader.R, which binds base
+//! lazily from `base.rdb`) and the profiles; [`repl`] is Rscript's top level (the
+//! console loop, printing through [`print`], error and warning reports),
+//! which the `robigo-rt` binary runs.
+//!
+//! # Serialization and lazy-load databases (M3's L1)
+//!
+//! [`serialize`] is serialize.c: the formats, `WriteItem` and `ReadItem`,
+//! the persistent-name hooks, `saveRDS`/`readRDS`'s internals and the
+//! lazy-load database's (`lazyLoadDBfetch`, which base's databases are read
+//! through). [`connections`] is the part of connections.c they need: the
+//! isolate's connection table, `file`, `gzfile`, `gzcon` and `close`.
+//!
+//! The `robigo` binary does not depend on this crate (`scripts/rt-ci.py`
+//! checks it), which is why pull requests that touch only the runtime's
+//! crates run CI's `rt` slice.
 #![cfg_attr(test, allow(clippy::disallowed_methods))] // inputs: unit tests read the machine directly, no start
 #![deny(unsafe_code)]
 
@@ -98,6 +135,9 @@ pub fn install(cx: &mut Cx) {
     install_with(cx, forced);
 }
 
+/// `ROBIGO_NUMERIC`'s policy (`exact` when unset or empty). Panics on any
+/// other value: the CLI has refused it already (exit 2), so only an
+/// embedder that skips the CLI gets here with one.
 pub fn numeric_policy_from_env() -> robigo_rtcore::NumericPolicy {
     let v = robigo_inputs::var_os("ROBIGO_NUMERIC").unwrap_or_default();
     let v = v.as_encoded_bytes();
@@ -142,8 +182,16 @@ pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
     cx.set_no_inplace(no_inplace);
     cx.set_numeric_policy(numeric_policy_from_env());
     let retry_torture = retry_torture_from_env();
+    // (refused without its feature, and with ROBIGO_FAIL_ALLOC_AT); held
+    // with the heap's torture when the embedder holds it (robigo-rt's front
+    // end under ROBIGO_TORTURE_AFTER_START=1), armed where the program under
+    // test starts ([`arm_torture_after_start`]): never held by an embedder
+    // that does not arm
     let after_start = cx.torture_held();
     if retry_torture && after_start {
+        // held, but refused now as it would be (no feature, or
+        // ROBIGO_FAIL_ALLOC_AT too): its setter's checks, then off until
+        // arm_torture_after_start
         cx.set_retry_torture(true);
         cx.set_retry_torture(false);
     } else {
@@ -544,6 +592,10 @@ pub fn install_runtime_hooks(cx: &mut Cx, ref_eval: bool) {
     cx.set_checkpoint_hooks(Some(rt_checkpoint_hooks()));
 }
 
+/// Complete `RtState::defs` replay after `robigo-rtapi` has re-registered its
+/// builtins and `base::restore_stubs` has appended names.c stubs: verifies the
+/// table length and symbol names against the persisted `objs`/`names`, rebuilds
+/// `BySym` for this process's symbol IDs, and exits `restoring_defs` mode.
 pub fn finish_restore_defs(cx: &mut Cx) -> Result<(), robigo_rtcore::PersistError> {
     let base_len = prims::base_defs().len();
     let st = cx.ext_mut::<prims::RtState>().ok_or(robigo_rtcore::PersistError::Invalid("missing rt::RtState"))?;

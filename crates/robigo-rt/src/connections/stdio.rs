@@ -25,6 +25,8 @@ const BUFSIZ: usize = 8192;
 const STAGE: usize = 128;
 pub(crate) const EOF: i32 = -1;
 const POS_BAD: i64 = -1;
+/// `(size_t) EOF`: what `_IO_new_file_xsputn` returns when the flush of a
+/// line-buffered stream failed after every byte was taken.
 const EOF_SIZE: usize = usize::MAX;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -485,6 +487,9 @@ impl<F: SysFile> Stream<F> {
         Some(c)
     }
 
+    /// Borrow the currently buffered unread bytes, refilling once on empty.
+    /// Returns an empty slice at EOF or on error (clearing `eof_seen` just as
+    /// `file_fgetc_internal` does so appended data can be read later).
     #[inline]
     pub(crate) fn read_avail(&mut self) -> &[u8] {
         if self.read_ptr < self.read_end {
@@ -662,6 +667,14 @@ impl<F: SysFile> Stream<F> {
         self.xsgetn(out)
     }
 
+    /// `vfprintf(fp, ...)` of the bytes `parts` (what the format made, in
+    /// order): written into the stream's buffer as they come, the buffer
+    /// flushed when it is full (through `__overflow`, one more byte), never
+    /// written around it. The count, or -1 when a flush failed (what was in
+    /// the buffer is dropped, the rest of the output not written).
+    // glibc: stdio-common/vfprintf-internal.c:__vfprintf_internal,
+    //        stdio-common/printf_buffer_to_file.c (the stage is used while
+    //        the stream has no room: not writing, or no buffer yet)
     pub(crate) fn vfprintf(&mut self, parts: &[&[u8]]) -> i32 {
         // ARGCHECK
         if self.no_writes {
@@ -911,6 +924,8 @@ impl<F: SysFile> Stream<F> {
     }
 }
 
+/// A stream dropped open (its isolate's connections dropped without
+/// closing them) writes what it holds, as the process's exit would.
 impl<F: SysFile> Drop for Stream<F> {
     fn drop(&mut self) {
         self.flush_at_exit();

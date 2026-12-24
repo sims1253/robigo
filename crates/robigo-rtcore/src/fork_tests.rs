@@ -42,6 +42,8 @@ fn child_work(steps: i32) -> i32 {
         // environment while it writes.
         iso.grant_env_writes(unsafe { crate::clib::EnvWrites::assume() });
         let cx = iso.cx();
+        // other tests' isolates still count in the child: on a glibc older
+        // than MIN_GLIBC that is the writer's documented refusal
         step(b'W');
         match crate::clib::env_writer(cx) {
             Ok(w) => {
@@ -175,6 +177,11 @@ fn group_members(pgid: i32) -> Vec<i32> {
     out
 }
 
+/// Abort the whole test process if `done` is not set within `secs`: a fork
+/// that never returns (a `prepare` handler stuck on a lock) hangs before any
+/// deadline of the caller's could run.
+/// The watchdog is disarmed when its guard drops, so a test that fails
+/// (rather than hangs) ends with its own panic, not an abort later on.
 pub(crate) fn watchdog(what: &'static str, secs: u64) -> Watchdog {
     let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     if robigo_inputs::var_os(ISOLATED).is_some() {
@@ -185,6 +192,8 @@ pub(crate) fn watchdog(what: &'static str, secs: u64) -> Watchdog {
     let d = std::sync::Arc::clone(&done);
     std::thread::spawn(move || {
         let until = Instant::now() + Duration::from_secs(secs);
+        // (the flag read after the last sleep too: a guard dropped during
+        // it disarms)
         while !d.load(std::sync::atomic::Ordering::SeqCst) {
             if Instant::now() >= until {
                 abort_saying(&format!("{what}: no progress in {secs} s (a fork or its handlers hung)\n"));
@@ -201,6 +210,10 @@ pub(crate) fn watchdog(what: &'static str, secs: u64) -> Watchdog {
 /// or not it finished (a full stderr pipe can block it).
 pub(crate) fn abort_saying(msg: &str) -> ! {
     let msg = msg.to_owned();
+    // the message from a thread of its own, the abort after a short wait
+    // whether or not the write finished (a full stderr pipe can block it
+    // even after `poll` said there was room; Sol S4)
+    // (a thread the system refuses only loses the message)
     let _ = std::thread::Builder::new().spawn(move || {
         // SAFETY: a live buffer to fd 2.
         unsafe { libc::write(2, msg.as_ptr().cast(), msg.len()) };
@@ -811,6 +824,9 @@ fn a_child_forked_inside_its_threads_session_keeps_it() {
     );
 }
 
+/// A forked child shares its parent's session directory (sysutils.c's note
+/// on R_tmpnam2): its isolate's end must not remove it (the directory is
+/// removed only by the process that made it).
 #[test]
 fn a_forked_childs_end_leaves_the_parents_temp_dir() {
     if !isolated("a_forked_childs_end_leaves_the_parents_temp_dir", 120) {
@@ -861,6 +877,11 @@ fn a_child_forked_while_the_symbol_arena_is_locked_interns() {
     fork_while_held("the arena", || unsafe { robigo_heap::hold_arena_lock_for_test() });
 }
 
+/// A fork that fails still runs the `parent` handler, which releases every
+/// lock `prepare` took (glibc: `fork` returning EAGAIN runs prepare, then
+/// parent). A process limited to no processes (RLIMIT_NPROC 0; a root
+/// process drops to `nobody` first, root being exempt) fails a fork and
+/// then must still start an isolate, write the environment and intern.
 #[test]
 fn a_failed_fork_releases_the_locks() {
     if !isolated("a_failed_fork_releases_the_locks", 120) {
@@ -903,6 +924,9 @@ fn a_failed_fork_releases_the_locks() {
         unsafe { libc::_exit(s) };
     }
     let status = wait_for_child("a failed fork", pid, fds);
+    // 3, 4: the child could not drop its rights or set the limit; 5, 6: the
+    // fork it meant to fail succeeded; 7: it failed for another reason; 8:
+    // no `prepare` ran around it
     assert!(
         libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
         "a failed fork: the child failed (status {status}, exit {})",

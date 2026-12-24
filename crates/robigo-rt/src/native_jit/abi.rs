@@ -31,7 +31,9 @@ pub enum JType {
     VecReal = 3,
     VecInt = 4,
     VecLgl = 5,
+    /// Read-only `OWN_ALTREP` compact `INTSXP` sequence (`VecDesc` start/step).
     CompactInt = 6,
+    /// Read-only `OWN_ALTREP` compact `REALSXP` sequence (`VecDesc` start/step as `f64::to_bits`).
     CompactReal = 7,
     MatReal = 8,
     MatInt = 9,
@@ -75,6 +77,9 @@ impl JType {
 
 #[repr(C)]
 pub struct JitCtx {
+    /// Thin pointer to a `&Cx` on the Rust caller's stack, for read-only poll
+    /// checks (`jit_poll_check`). (`Cx` itself is a DST, so a thin indirection
+    /// keeps `JitCtx` strictly FFI-safe.)
     pub cx: *const std::ffi::c_void,
     pub poll_ptr: *const u32,
     pub bc_evalcount: i32,
@@ -83,7 +88,11 @@ pub struct JitCtx {
     pub status: u8,
     pub visible: u8,
     pub no_inplace: u8,
+    /// Set to `1` by `jit_r_pow` / `jit_myfmod` when `arith::real_op_lost`
+    /// indicates a precision-loss warning must be emitted by the VM.
     pub op_lost: u8,
+    /// `(start, len, step)` spilled by a deopt point that has a live virtual
+    /// `Seq` or `Slice` register so `run_compiled_loop` can materialize it.
     pub slice_out: [i64; 3],
 }
 
@@ -103,6 +112,8 @@ pub struct VecDesc {
     /// Pointer to inline element data (`*mut f64` or `*mut i32`), or null for compact sequences.
     pub data: *mut u8,
     pub len: i64,
+    /// `1` if the vector is unshared (`refcnt <= 1`), not traced, and
+    /// `!cx.no_inplace()`, so in-place element writes are legal; `0` otherwise.
     pub writable: u64,
     pub start: i64,
     pub step: i64,
@@ -118,14 +129,24 @@ pub const VEC_DESC_SIZE: i32 = size_of::<VecDesc>() as i32;
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct ForDesc {
+    /// For compact arithmetic sequences (`1:N` / `seq_len(N)`): current value
+    /// as `i64`; for standard vectors: current 0-based index.
     pub idx: i64,
+    /// Total number of elements in the sequence (not just the current chunk).
     pub len: i64,
+    /// For compact `INTSXP` sequences: first value (`n1` as `i64`); unused for
+    /// standard vectors (`data != null`).
     pub start: i64,
     pub step: i64,
     /// Pointer to standard vector element data, or null for compact sequence.
     pub data: *const u8,
+    /// Last loop-variable value written (low 32 bits for `INTSXP`, full 64 bits
+    /// for `REALSXP`), plus `written` flag so exit/deopt commits the exact
+    /// loop variable value.
     pub cur_val: u64,
     pub stepped: u64,
+    /// `1` if an inner virtual `for` loop is currently active (between
+    /// `ForPrep` and `ForDone`) and must be materialized into `act` on deopt.
     pub active: u64,
 }
 
@@ -190,6 +211,10 @@ pub(crate) unsafe extern "C" fn jit_r_pow(ctx: *mut JitCtx, a: f64, b: f64) -> f
     v
 }
 
+/// Helper for `a %% b` on doubles using GNU R's exact `real_op_lost`
+/// semantics; sets `ctx.op_lost = 1` when the VM must emit the precision-loss
+/// warning.
+///
 /// # Safety
 /// `ctx` must point to a valid, exclusively accessible `JitCtx` for the
 /// duration of the call.
@@ -205,10 +230,16 @@ pub(crate) extern "C" fn jit_myfloor(a: f64, b: f64) -> f64 {
     robigo_numerics::arith::myfloor(a, b)
 }
 
+/// Helper for complex modulus `abs(a + b*i) = hypot(a, b)` on non-NaN inputs
+/// (matches `robigo_rtbuiltins::math`'s `z.r.hypot(z.i)` bit-for-bit).
 pub(crate) extern "C" fn jit_hypot(a: f64, b: f64) -> f64 {
     a.hypot(b)
 }
 
+/// Helper for scalar `Op::Math1` (`exp`, `log`, and non-nmath `BC_MATH1`).
+/// Preserves input `NaN`/`NA_real_` payloads and sets `ctx.op_lost = 1` when
+/// a non-NaN input produces `NaN` (requiring GNU R's `"NaNs produced"` warning).
+///
 /// # Safety
 /// `ctx` must point to a valid, exclusively accessible `JitCtx` for the
 /// duration of the call.
@@ -321,6 +352,12 @@ pub(crate) unsafe extern "C" fn jit_list_set_scalar(
     0
 }
 
+/// Read-only fast path for `VECSXP` list element indexing `l[[idx1]]` expecting a plain
+/// length-1 scalar of `JType` `expected_ty` (`0=Real`, `1=Int`, `2=Lgl`).
+///
+/// Writes the raw 64-bit scalar bits to `*out_raw` and returns `0` on success; returns `1`
+/// to deopt on OOB, ALTREP, attributes/class, wrong `SEXPTYPE`, or length != 1.
+///
 /// # Safety
 /// `vd` and `out_raw` must point to live, valid storage for the duration of the call.
 pub(crate) unsafe extern "C" fn jit_list_get_scalar(
@@ -408,6 +445,14 @@ pub(crate) unsafe extern "C" fn jit_super_assign_scalar(
     i32::from(committed.is_ok())
 }
 
+/// Non-allocating read of a free scalar binding (`GetVar` with `slot == 0`)
+/// from `enclos_raw` for G8 optimizing-tier closures (`#1277`).
+///
+/// Writes the raw 64-bit scalar bits into `*out_raw` and returns `1` iff the
+/// binding is a plain attribute-free scalar matching `expected_jtype`
+/// (`0 = Real`, `1 = Int`, `2 = Lgl`); otherwise returns `0` so the caller
+/// deoptimizes cleanly at `pre_deopt`.
+///
 /// # Safety
 /// `cx_ptr` must be a valid `*const Cx` (or `*mut Cx`), `enclos_raw` a live
 /// `ENVSXP`, `sym_raw` an immortal `SYMSXP`, and `out_raw` a valid writable

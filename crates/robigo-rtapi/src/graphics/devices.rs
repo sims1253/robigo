@@ -631,6 +631,7 @@ entry! {
         remove_device_impl(cx, idx, true)
     }
 
+    /// `Rf_NewFrameConfirm(dd)`: in headless / non-interactive mode, no-op.
     // R: devices.c:NewFrameConfirm
     [1] fn Rf_NewFrameConfirm(dd: *mut c_void) -> () => |cx, _s| {
         let dev = dd.cast::<DevDesc>();

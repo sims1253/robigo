@@ -1,3 +1,19 @@
+//! radixsort.c's `.Internal(radixsort(na.last, decreasing, retgrp,
+//! sortstr, ...))`, data.table's `forder`.
+//!
+//! `forder`'s result is the stable order of its keys, each read through
+//! its key function: `icheck` for integers and logicals (NA first, or
+//! last as `INT_MAX`), `dtwiddle` for doubles (`-0` is `0`, every NaN one
+//! value, first or last; low bytes rounded off when grouping), `StrCmp2`
+//! for strings (`strcmp` of the bytes, the same CHARSXP equal, NA first or
+//! last), each times the key's `order`; with `na.last = NA` the rows with
+//! an NA in a key it reads are dropped.
+//!
+//! Groups are sorted with O(n) sortedness/reverse shortcuts, counting sort
+//! (`icount`) for narrow ranges, 11-bit LSD radix sort on packed
+//! `(key, pos)` words for <=32-bit ranges, and MSD radix sort with
+//! insertion-sort cutoff for wider 64-bit ranges. All passes are stable
+//! and preserve GNU R's exact tie, NA/NaN, and grouping semantics.
 use crate::util::{as_bool2, as_logical, not_yet};
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Char, Cx, Out, RResult, Root, View};
@@ -136,6 +152,8 @@ fn push_runs(runs: &mut Vec<u32>, mut keys: impl Iterator<Item = u64>) {
 
 fn sort_positions(keys: &[u64], st: &KeyStats, perm: &mut [u32], runs: Option<&mut Vec<u32>>, b: &mut SortBufs) {
     let n = keys.len();
+    // Every key minus the smallest is a multiple of 2^tz: sort the
+    // quotients (the order is unchanged), as narrow as the keys allow.
     let tz = if st.diff == 0 { 0 } else { st.diff.trailing_zeros() };
     let lo = st.lo;
     let rel = |k: u64| (k - lo) >> tz;
@@ -246,6 +264,8 @@ fn lsd_packed(b: &mut SortBufs, bits: u32) {
     }
 }
 
+/// MSD radix sort of `k` (all below `2^bits`, equal above) carrying the
+/// positions `p`, stable; `k2`/`p2` are scratch of the same length.
 fn msd_sort(k: &mut [u64], p: &mut [u32], k2: &mut [u64], p2: &mut [u32], bits: u32, count: &mut Vec<u32>) {
     let n = k.len();
     if n <= 32 {
@@ -552,6 +572,8 @@ impl<'g> Ustr<'g> {
 
 // R: radixsort.c:do_radixsort
 pub fn do_radixsort(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    // CAR, CADR, ... of the arguments: R_NilValue past the end (asLogical
+    // NA, asBool2's error)
     if args.len() < 4 {
         if args.len() >= 3 {
             // nalast, decreasing and retGrp read
@@ -628,6 +650,9 @@ pub fn do_radixsort(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
             return Err(cx.error(&format!("First arg is type '{t}', not yet supported")));
         }
     }
+    // Fast path: single integer/logical key without group return or NA dropping.
+    // Avoids allocating `o: Vec<u32>` and `keys: Vec<u64>` by scanning `&[i32]`
+    // directly and writing 1-based indices straight into the output INTSXP.
     if nkeys == 1
         && !ret_grp
         && nalast != 0

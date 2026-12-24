@@ -1,3 +1,105 @@
+//! Differential conformance against GNU R.
+//!
+//! A case is an R script. It runs under a runtime's binary and passes when
+//! its stdout, stderr and exit status equal, byte for byte, what GNU R
+//! recorded for it (`scripts/regen-expected.sh`). Every version's
+//! recordings mirror the suite under `<suite>/R-<version>/`.
+//!
+//! A [`Column`] is a runtime's view of the cases: the GNU R version it is
+//! gated on, the suites it runs and its ratchet (docs/g3.md L1, §14.3).
+//! G3's runtime ([`RT`]) is gated on 4.6.2 and ratchets into `passing-rt/`
+//! beside each suite.
+//!
+//! The ratchet is one empty marker file per case,
+//! `<suite>/<ratchet>/<script relative to the suite>.pass`, so two branches
+//! that ratchet different cases add different files. A marked case that
+//! fails fails the run. Markers are only ever added, by `ROBIGO_CONF_UPDATE`
+//! in a gated run, and never removed by the runner.
+//!
+//! Environment ([`Options::from_env`]):
+//!   ROBIGO_CONF_FILTER=substr   only run cases whose path contains it
+//!   ROBIGO_CONF_SKIP=a,b        do not run these cases (ids, as
+//!                               ROBIGO_CONF_TIMEOUTS names them): a step
+//!                               that runs the slice in a mode some cases do
+//!                               not finish in names them (scripts/rt-ci.py)
+//!   ROBIGO_CONF_REQUIRE=file    a file of case ids (repository-relative
+//!                               paths, one per line; blank lines and `#`
+//!                               comments skipped) that must pass in this
+//!                               run, as marked ones do: a step that runs
+//!                               the slice in a mode some unmarked cases
+//!                               pass only in names them (scripts/rt-ci.py,
+//!                               the JIT's compiles by cmp.R). Each must be
+//!                               a case that runs (not filtered out, not
+//!                               skipped; in a suite run only for its
+//!                               marked cases, marked, or the run a
+//!                               ROBIGO_CONF_SWEEP one); the file must name
+//!                               at least one; only a gated run takes it
+//!   ROBIGO_CONF_DIFF=1          print diffs for failures
+//!   ROBIGO_CONF_UPDATE=1        add markers for passing cases (gated runs)
+//!   ROBIGO_CONF_SWEEP=1         also run the suites a column runs only for
+//!                               its marked cases (`RT`'s `tests/r`), to see
+//!                               which pass
+//!   ROBIGO_CONF_JOBS=n          cases run at once (default 2, for a cargo
+//!                               test that shares the machine with other
+//!                               test binaries; scripts/rt-ci.py's
+//!                               conformance steps run alone and use
+//!                               every CPU)
+//!   ROBIGO_CONF_SLOTS_DIR=dir   a machine-wide pool of case slots shared by
+//!                               every run that names the same directory
+//!                               (scripts/rt-ci.py sets it for local runs:
+//!                               several checkouts' gates at once): a case
+//!                               takes a slot, a lock on one of
+//!                               `dir/slot-<i>`, before its process starts
+//!                               and holds it until the process ends, and its
+//!                               time limit counts from its start, not from
+//!                               the wait. Off when unset (CI: one run per
+//!                               runner)
+//!   ROBIGO_CONF_SLOTS=n         the pool's size (default: the machine's
+//!                               parallelism)
+//!   ROBIGO_CONF_TIMEOUT=secs    how long one case may run (default 20: a
+//!                               collector mode, gctorture or the moving
+//!                               collector, needs longer)
+//!   ROBIGO_CONF_TIMEOUTS=CASE=SECS,...
+//!                               a longer timeout for the named cases
+//!                               (repository-relative paths), each of which
+//!                               must exist: scripts/rt-ci.py's table of
+//!                               cases a collector mode makes too slow
+//!   ROBIGO_CONF_TIMES_REPORT=file
+//!                               write each case's wall time there, one
+//!                               line per case run (`secs limit status
+//!                               case`, slowest first, tab-separated), even
+//!                               when the run fails: scripts/rt-ci.py's
+//!                               conformance steps list the cases over half
+//!                               their limit from it. Off when unset or
+//!                               empty; its directory is made if missing
+//!   ROBIGO_R_VERSION=4.6.2      compare with that GNU R version's
+//!                               recordings (default: the column's gated
+//!                               version); a run against another version
+//!                               only reports: it checks no marker and
+//!                               refuses ROBIGO_CONF_UPDATE
+//!   ROBIGO_NO_INPLACE=1,        robigo-rt's observation modes (docs/g3.md
+//!   ROBIGO_MATERIALIZE=1        §15.3 E5, §16), passed on to the binary:
+//!                               the cases whose recording depends on what
+//!                               the mode changes (their `.requires` names
+//!                               `inplace-identity` or `promise-identity`),
+//!                               and under ROBIGO_NO_INPLACE=1 those whose
+//!                               loops it makes too slow (`inplace-speed`),
+//!                               are not run, and ROBIGO_CONF_UPDATE is
+//!                               refused
+//!   ROBIGO_GCTORTURE=1          a collection at every allocation (with or
+//!                               without ROBIGO_GC_MOVE), passed on to the
+//!                               binary: the cases whose `.requires` names
+//!                               `volume` or `collection-schedule` are not
+//!                               run
+//!   ROBIGO_CONF_WITHHOLD=tag,...
+//!                               features of KNOWN_FEATURES the lane's
+//!                               binary lacks though the harness or the
+//!                               caller would assume them (`glibc-locpath`
+//!                               for a wasm32 binary run by the linux-gnu
+//!                               harness): the cases whose `.requires` names
+//!                               one are not run; an unknown name is an error
+//! The binary and the results file are the caller's (each test names its
+//! own variables), so one `cargo test --workspace` can run both columns.
 #![deny(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,6 +121,10 @@ enum PinError {
     Missing,
 }
 
+/// The version `name=` pins in `text`, which has scripts/oracle-versions'
+/// format (its header): LF lines, each empty, a comment (`#` first) or
+/// `NAME=X.Y.Z` (`NAME` lowercase ASCII letters, `X`, `Y` and `Z` digits,
+/// no spaces), each `NAME` once. The whole text is checked.
 const fn pin_in<'a>(text: &'a str, name: &str) -> Result<&'a str, PinError> {
     let (t, n) = (text.as_bytes(), name.as_bytes());
     let mut found = None;
@@ -47,6 +153,8 @@ const fn pin_in<'a>(text: &'a str, name: &str) -> Result<&'a str, PinError> {
             }
             if eq - i == n.len() && same_at(t, i, n) {
                 let v = t.split_at(end).0.split_at(eq + 1).1;
+                // a const fn has no unwrap; the Err arm cannot happen:
+                // is_version found only ASCII digits and dots in v
                 found = match std::str::from_utf8(v) {
                     Ok(v) => Some(v),
                     Err(_) => return Err(PinError::Format),
@@ -287,9 +395,14 @@ fn identity_features_in(get: impl Fn(&str) -> Option<OsString>) -> (Vec<&'static
     if !materialize {
         f.push("promise-identity");
     }
+    // (each collects so often that a case of many allocations outlasts the
+    // case timeout: gctorture at every allocation, retry torture at every
+    // build's refused first attempt)
     if !on("ROBIGO_GCTORTURE") && !on("ROBIGO_RETRY_TORTURE") {
         f.push("volume");
     }
+    // both make collections GNU R's run does not have: gctorture at every
+    // allocation, retry torture at every build's refused first attempt
     if !on("ROBIGO_GCTORTURE") && !on("ROBIGO_RETRY_TORTURE") {
         f.push("collection-schedule");
     }
@@ -343,6 +456,9 @@ pub struct Options {
     pub require: BTreeSet<String>,
     pub times: Option<PathBuf>,
     pub slots: Option<(PathBuf, usize)>,
+    /// Changes to each case's environment, after [`command`]'s: a variable
+    /// set (`Some`) or removed (`None`). The runner's own environment is
+    /// left alone, so a test sets these instead of `std::env::set_var`.
     pub env: Vec<(OsString, Option<OsString>)>,
 }
 
@@ -428,6 +544,9 @@ pub fn write_times(path: &Path, times: &[(Duration, String, bool)], o: &Options)
         let limit = o.case_timeouts.get(id).copied().unwrap_or(o.timeout).as_secs();
         text.push_str(&format!("{:.1}\t{limit}\t{}\t{id}\n", d.as_secs_f64(), if *passed { "pass" } else { "fail" }));
     }
+    // (made if missing, as write_results does: a lost report would read as
+    // "no case over half its limit")
+    // (its directory's error said, not only the write's "No such file")
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty())
         && let Err(e) = std::fs::create_dir_all(dir)
     {
@@ -518,9 +637,20 @@ pub const STARTUP_VARS: &[&str] = &[
     "R_COMPILER_SUPPRESS_ALL",
     "R_COMPILER_SUPPRESS_UNDEFINED",
     "R_COMPILER_SUPPRESS_NO_SUPER_ASSIGN_VAR",
+    // `R CMD`'s forwarded `--numeric=` (cli.rs's NUMERIC_OPTION_VAR), an
+    // option, not a mode: a step sets `ROBIGO_NUMERIC` instead
     "ROBIGO_NUMERIC_OPTION",
 ];
 
+/// The command that runs `script` with `bin` as GNU R was recorded: base
+/// packages only, `LANGUAGE=en`, `C.UTF-8`, UTC, in the script's directory.
+/// A `.tzdir` sidecar names a directory relative to the script, which also
+/// scripts/regen-expected.sh resolves before setting `TZDIR`; without one,
+/// an inherited `TZDIR` is cleared. A `.locale` sidecar names the `LC_ALL`
+/// the script runs under instead of `C.UTF-8` (regen-expected.sh records it
+/// so too). A case whose `.requires` names `glibc-locpath` runs with
+/// `LOCPATH` set to `scripts/locale-path.sh`'s directory (its en_US.UTF-8 is
+/// glibc's C.UTF-8); every other case has an inherited `LOCPATH` cleared.
 pub fn command(bin: &Path, script: &Path) -> Command {
     let mut command = Command::new(bin);
     command.arg("--vanilla").arg(script);
@@ -580,6 +710,10 @@ fn locale_path() -> &'static Path {
     })
 }
 
+/// The ratchet of one suite: the repository-relative ids of the scripts
+/// its markers name. A marker for a script that does not exist is an error
+/// (a list entry naming no script used to require nothing, silently), and
+/// so is any other file in the ratchet.
 pub fn load_ratchet(root: &Path, column: &Column, suite: &str) -> Result<BTreeSet<String>, String> {
     fn markers(dir: &Path, rel: &Path, suite: &str, out: &mut BTreeSet<String>) -> Result<(), String> {
         let entries = std::fs::read_dir(dir).map_err(|e| format!("read {}: {}", dir.display(), e))?;
@@ -632,6 +766,10 @@ struct Recording {
     status: i32,
 }
 
+/// The recording at `base`, or why there is none. Every recording needs
+/// all of `.Rout`, `.Rerr`, `.Rstatus` and `.Rsha`, the last naming the
+/// script it was recorded from: a partial set is an interrupted recording
+/// and a different hash a stale one, so neither is compared.
 fn read_recording(base: &Path, script: &Path) -> Result<Recording, String> {
     let read = |ext: &str| std::fs::read(format!("{}.{}", base.display(), ext)).ok();
     let status = |s: Vec<u8>| -> Result<i32, String> {
@@ -737,6 +875,8 @@ fn slots_from_env() -> Result<Option<(PathBuf, usize)>, String> {
 fn private_dir(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    // an existing one must be private too: this user's, a directory, no
+    // group or other bits (as scripts/rt-ci.py checks the one it names)
     let m = std::fs::symlink_metadata(dir)?;
     // SAFETY: getuid() has no preconditions and cannot fail.
     #[allow(unsafe_code)]
@@ -755,6 +895,9 @@ fn private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)
 }
 
+/// A free slot of the pool, waiting for one; none without a pool. The
+/// first slot tried differs by process and thread, so that runs starting
+/// together do not all queue on slot 0.
 fn take_slot(pool: &Option<(PathBuf, usize)>) -> Slot {
     let Some((dir, n)) = pool else { return Slot(None) };
     private_dir(dir).unwrap_or_else(|e| panic!("ROBIGO_CONF_SLOTS_DIR {}: {e}", dir.display()));
@@ -817,6 +960,9 @@ fn retry_etxtbsy<T>(mut f: impl FnMut() -> std::io::Result<T>) -> std::io::Resul
     }
 }
 
+/// `cmd.spawn()`, retried past ETXTBSY ([`retry_etxtbsy`]): the child, and
+/// the moment of the attempt that started it (the retries' waits are not
+/// its time).
 pub fn spawn_retrying(cmd: &mut Command) -> std::io::Result<(std::process::Child, Instant)> {
     retry_etxtbsy(|| {
         let start = Instant::now();
@@ -930,6 +1076,9 @@ fn scratch_dir(tag: &str) -> PathBuf {
     dir
 }
 
+/// A case's id: its path from the repository root, with `/` between
+/// components (`tests/r/a/b.R`). Markers, results, the filter's report and
+/// `ROBIGO_CONF_TIMEOUTS` name cases by it.
 fn case_id(root: &Path, script: &Path) -> String {
     script.strip_prefix(root).unwrap().display().to_string()
 }
@@ -1048,6 +1197,8 @@ pub fn run(root: &Path, column: &Column, o: &Options) -> Result<Report, String> 
             }
             ids.insert(id);
         }
+        // A version without recordings: the reason says more than "not
+        // recorded" for every case would.
         let dir = root.join(suite.dir).join(format!("R-{}", o.version));
         if jobs.len() > before && !dir.is_dir() {
             return Err(format!(
@@ -1059,6 +1210,8 @@ pub fn run(root: &Path, column: &Column, o: &Options) -> Result<Report, String> 
             listed.insert(suite.dir, marks);
         }
     }
+    // `check` looks a case's timeout up by its id, so any other name, even
+    // a path to the same file, would never apply, and would stay
     if let Some(name) = o.case_timeouts.keys().find(|c| !ids.contains(c.as_str())) {
         return Err(format!(
             "ROBIGO_CONF_TIMEOUTS names {name}, which is no case's id (a path from the repository root, \
@@ -1074,6 +1227,9 @@ pub fn run(root: &Path, column: &Column, o: &Options) -> Result<Report, String> 
             suite_dirs(column)
         ));
     }
+    // Positive control: each id ROBIGO_CONF_REQUIRE names is a case this
+    // run runs (a misspelt, filtered or skipped one would require nothing,
+    // silently); known before any case runs, so a bad id costs no run
     let running: BTreeSet<String> = jobs.iter().map(|(_, p)| case_id(root, p)).collect();
     if let Some(p) = o.require.iter().find(|p| !running.contains(p.as_str())) {
         return Err(format!(
@@ -1127,6 +1283,10 @@ pub fn run(root: &Path, column: &Column, o: &Options) -> Result<Report, String> 
 
     let ran: BTreeSet<&str> = outcomes.iter().map(|r| r.id.as_str()).collect();
     let all_listed: BTreeSet<&String> = listed.values().flatten().collect();
+    // Positive control: every marker of an enabled script the filter
+    // selects, and the skips do not name, names a script that ran. A marker
+    // the results never match (ids spelled differently) would require
+    // nothing, silently.
     let expected: Vec<&&String> = all_listed
         .iter()
         .filter(|id| {
@@ -1143,9 +1303,13 @@ pub fn run(root: &Path, column: &Column, o: &Options) -> Result<Report, String> 
             unmatched[0]
         ));
     }
+    // A ratchet that lists nothing requires nothing, which is a mistake
+    // once a column has passed anything (every column has).
     if gated && o.filter.is_none() && expected.is_empty() {
         return Err("positive control: the ratchet lists no scripts, so it requires nothing".into());
     }
+    // A gated case must be judged: without a recording it would pass
+    // nothing and fail nothing.
     if gated {
         let bad: Vec<String> =
             outcomes.iter().filter_map(|r| r.unrecorded.as_ref().map(|why| format!("  {} ({why})", r.id))).collect();
@@ -1232,6 +1396,9 @@ pub fn run(root: &Path, column: &Column, o: &Options) -> Result<Report, String> 
         }
     }
     if o.update {
+        // Only add markers: no existing file is rewritten, so a filtered
+        // run can ratchet the cases it ran, and two branches never touch
+        // the same marker.
         for id in &report.pass {
             let suite = column.suites.iter().find(|s| id.starts_with(&format!("{}/", s.dir))).unwrap();
             let marker = marker_path(root, column, suite.dir, id);
@@ -1272,6 +1439,9 @@ fn required(o: &Options, id: &str) -> bool {
     o.require.contains(id)
 }
 
+/// `ROBIGO_CONF_REQUIRE=path`'s ids ([`parse_required`]). A file that
+/// holds none is an error: the list is a checked-in one (scripts/rt-ci.py),
+/// so an empty one is a mistake that would require nothing, silently.
 pub fn read_required(path: &Path) -> Result<BTreeSet<String>, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("ROBIGO_CONF_REQUIRE={}: {e}", path.display()))?;
     let ids = parse_required(&text);
@@ -1425,6 +1595,9 @@ mod boot_record_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `ROBIGO_GC_MOVE` reads as the runtime's mover reads it
+    /// (`std::env::var`): unset, empty, "0" and a non-UTF-8 value keep
+    /// address identity, "1" does not.
     #[cfg(unix)]
     #[test]
     fn gc_move_reads_as_the_mover_does() {

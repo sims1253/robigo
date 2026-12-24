@@ -330,6 +330,9 @@ enum Fill<'g> {
 }
 
 impl<'g> Fill<'g> {
+    /// `allocMatrix(mode, rows, cols)`'s vector (its `dim` set by the
+    /// caller). An atomic result's elements are all written; a list's and
+    /// a character vector's start as NULL and "".
     fn alloc(cx: &'g Cx, mode: u8, n: usize) -> Result<Fill<'g>, NeedGc> {
         Ok(match mode {
             LGLSXP => Fill::Lgl(cx.alloc_vector(n)?),

@@ -48,6 +48,9 @@ pub(crate) struct PendingForce {
     #[trace(skip = "a slot index")]
     index: u32,
     promise: Sexp,
+    /// The slot lost its binding while its expression ran ([`retire_arg`]):
+    /// GNU R's promise still completes, setting its value and releasing
+    /// its environment, which then stays with the residue or leaks.
     #[trace(skip = "a flag")]
     retired: Retired,
     env: Sexp,
@@ -96,6 +99,9 @@ impl PendingForces {
             .map(|e| e.env)
     }
 
+    /// The retired argument of a pending force became the promise `p`,
+    /// which counts the environment the force held: the force completes
+    /// `p` (and no longer holds the environment).
     fn adopt(&self, frame: Sexp, index: u32, p: Sexp) {
         // SAFETY: as in `push`.
         let v = unsafe { &mut *self.stack.get() };
@@ -188,6 +194,9 @@ pub(crate) unsafe fn pr_value(iso: &Isolate, p: Sexp) -> PrValue {
     }
 }
 
+/// `SET_PRVALUE(p, v)` for an object `v`: a tagged value's bits are
+/// dropped first (`CLEAR_BNDCELL_TAG`), then the store counts.
+///
 /// # Safety
 /// `p` a live promise, `v` a live object, of one heap.
 unsafe fn set_prvalue(p: Sexp, v: Sexp, nil: Sexp) {
@@ -306,6 +315,10 @@ impl Cx {
         !matches!(unsafe { pr_value(self.iso(), x) }, PrValue::Unevaluated)
     }
 
+    /// GNU R's `PRVALUE(p)` of the evaluated promise `p`, written to `out`:
+    /// an unboxed value (`PROMISE_TAG`) is boxed and stored back
+    /// (`R_expand_promise_value`), so it has one identity. False (nothing
+    /// written) if `p` is not evaluated.
     // R: memory.c:R_expand_promise_value
     pub fn promise_value(&mut self, p: Root<'_>, out: Out<'_>) -> RResult<bool> {
         let x = p.bind(self).sexp();
@@ -496,6 +509,9 @@ impl Cx {
         }
     }
 
+    /// `forcePromise`'s PRSEEN check: "promise already under evaluation"
+    /// for 1; the restart warning for 2 (the caller has marked it 1
+    /// already). Both are reported against `R_GlobalContext->call`.
     fn prseen_check(&mut self, seen: u16) -> RResult<()> {
         let call = self.global_context().call().sexp();
         self.scope(|cx, s| {
@@ -770,6 +786,8 @@ impl Cx {
                             set_prseen(s, PRSEEN_INTERRUPTED);
                         }
                     } else if retired == Retired::Residue && !renv.is_null() {
+                        // the interrupted promise keeps its environment in
+                        // the argument list until the call's end
                         iso.envs().residues.keep_env(s.owner, index as u32, renv);
                     }
                     Err(e)
@@ -799,6 +817,10 @@ impl Cx {
         }
     }
 
+    /// [`Cx::force_arg`] of a slot of another kind than an argument's: a
+    /// method's alias forces its generic's argument in place there (with
+    /// that slot's early value and its call site's record). Out of line,
+    /// off the arguments' path.
     #[cold]
     #[inline(never)]
     fn force_alias(&mut self, s: SlotRef, out: Out<'_>) -> RResult<()> {
@@ -814,6 +836,11 @@ impl Cx {
         })
     }
 
+    /// GNU R's `R_GetBindingType(sym, env)`: the kind of `sym`'s binding in
+    /// `env`'s own frame. A slot reports the kind GNU R's binding would have
+    /// (§6.2): a delayed argument is "delayed" until its first read, through
+    /// any chain of promises its expression is (a forwarded `...` element),
+    /// and the slot is neither materialized nor made cell-backed.
     // R: envir.c:R_GetBindingType, R_GetVarLocType, BINDING_TYPE, SYMBOL_BINDING_TYPE
     pub fn binding_type(&mut self, sym: Root<'_>, env: Root<'_>) -> RResult<BindingType> {
         let (s, r) = (sym.bind(self), env.bind(self));
@@ -880,6 +907,15 @@ impl Cx {
         t.map_err(|()| self.error("cycle detected in promise chain"))
     }
 
+    /// GNU R's `R_CleanupEnvir(rho, val)` after a closure call returned
+    /// `val` (eval.c:2132, with `ADJUST_ENVIR_REFCNTS`): if the call's frame
+    /// is unreachable (its count, less the cycles through its own bindings,
+    /// is zero), its bindings are released in listing order up to the first
+    /// shared binding cell (an argument slot as `clearPromise` releases its
+    /// promise, a promise or `...` list only it holds cleared, every other
+    /// value dropped), and its enclosure becomes the empty environment.
+    /// Unboxed values stay, as GNU R's `BNDCELL_TAG` cells do. Only slot
+    /// frames (every closure frame) are cleaned.
     // R: eval.c:R_CleanupEnvir, countCycleRefs, cleanupEnvDots
     pub fn cleanup_envir(&mut self, rho: Root<'_>, val: Option<Root<'_>>) {
         let r = rho.bind(self).sexp();
@@ -1095,6 +1131,9 @@ pub(crate) struct Residues {
     list: UnsafeCell<Vec<Residue>>,
     #[trace(skip = "a count")]
     aliases: Cell<usize>,
+    /// Promise nodes made ahead, at least one per alias entry, for
+    /// [`Cx::end_call`] to make an alias the promise without allocating
+    /// ([`Cx::reserve_alias_promises`]). Kept for the next method.
     reserve: UnsafeCell<Vec<Sexp>>,
 }
 
@@ -1140,6 +1179,9 @@ impl Residues {
         Ok(r.promise)
     }
 
+    /// The entry of slot `index` of `frame`, read only: Some(its promise),
+    /// null for a retired argument not yet made a promise (`find` makes
+    /// it); None without one.
     pub(crate) fn promise_of(&self, frame: Sexp, index: u32) -> Option<Sexp> {
         // SAFETY: as in `push`; read only.
         let v = unsafe { &*self.list.get() };
@@ -1360,6 +1402,8 @@ pub(crate) unsafe fn retire_arg(iso: &Isolate, s: SlotRef) {
         }
         s.clear_raw_val();
         s.clear_raw_aux();
+        // the promise's environment, counted once per promise in GNU R
+        // (here the frame's caller word, or nothing for a default)
         if !env.is_null() {
             env.incref();
         }
@@ -1413,6 +1457,12 @@ impl Cx {
         }
     }
 
+    /// The call in `frame` ends. `normal`: it returned (GNU R then runs
+    /// `unpromiseArgs` after [`Cx::cleanup_envir`]: every promise only the
+    /// argument list holds is cleared, and the list's references dropped);
+    /// otherwise an exit jumped past it, and the list's counts leak.
+    /// Either way, a method's aliases that its frame's cleanup did not drop
+    /// become the argument's promise ([`super::alias`]; this allocates).
     // R: eval.c:applyClosure_core (unpromiseArgs), eval.c:unpromiseArgs
     #[inline]
     pub fn end_call(&mut self, frame: Root<'_>, normal: bool) {
@@ -1441,6 +1491,8 @@ impl Cx {
                 }
             })
         };
+        // a method's aliases the cleanup did not drop become the promise
+        // (super::alias): the frame may outlive the call
         if aliases {
             self.end_aliases(frame.bind(self).sexp());
         }
@@ -1472,6 +1524,8 @@ impl Cx {
         let p = self.retry_alloc(|cx| {
             let iso = cx.iso();
             let f = frame.bind(cx).sexp();
+            // a retired argument whose own force is still running: the
+            // force holds its environment, and completes the promise
             let pending = iso.envs().pending.retired_residue(f, index as u32);
             under_force = pending.is_some();
             // SAFETY: the entry's words are live (it roots them), as is the
@@ -1560,6 +1614,11 @@ impl Cx {
         if st.early_wasted.get() == f { st.early_wasted_mask.get() } else { 0 }
     }
 
+    /// Something happened that may change what an argument expression
+    /// evaluates to, or observe that it was not evaluated: R code ran (a
+    /// closure call), a builtin ran, a binding outside the early frame was
+    /// written. The early values are dropped, and their arguments are
+    /// evaluated when forced, as GNU R evaluates them then.
     #[inline(always)]
     pub fn note_effect(&self) {
         let st = self.ctxs();

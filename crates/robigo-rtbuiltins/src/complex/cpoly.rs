@@ -15,9 +15,17 @@ const MRE: f64 = 2.0 * std::f64::consts::SQRT_2 * f64::EPSILON;
 const INFIN: f64 = f64::MAX;
 const SMALNO: f64 = f64::MIN_POSITIVE;
 const BASE: f64 = 2.0;
+/// cos 94, sin 94: the shift is rotated 94 degrees from the previous one.
 const COSR: f64 = -0.06975647374412529990;
 const SINR: f64 = 0.99756405025982424767;
 
+/// Find the zeros of the polynomial whose coefficients, in order of
+/// decreasing powers, are `opr[i] + opi[i]*I` for `i in 0..=degree`.
+///
+/// `zeror`/`zeroi` receive `degree` zeros. `relstp` carries C's `vrshft`
+/// function-static `relstp` across calls on the isolate. Returns `true`
+/// when the root finder failed (R's `fail`), which `do_polyroot` turns
+/// into the error "root finding code failed".
 // R: complex.c:R_cpolyroot
 pub fn cpolyroot(
     opr: &[f64],

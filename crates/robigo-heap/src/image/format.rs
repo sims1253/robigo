@@ -37,6 +37,7 @@ pub(crate) mod off {
     pub const FORMAT: usize = 8;
     pub const HEADER_LEN: usize = 12;
     pub const LAYOUT: usize = 16;
+    /// 32 bytes.
     pub const BUILD_ID: usize = 24;
     pub const LINK_BASE: usize = 56;
     pub const SPAN: usize = 64;
@@ -49,7 +50,9 @@ pub(crate) mod off {
     pub const NUMERIC: usize = 120;
     pub const RELOC_OFF: usize = 128;
     pub const RELOC_LEN: usize = 136;
+    /// Keyed checksum over the trailing `reloc` bitmap, 16 bytes.
     pub const RELOC_SUM: usize = 144;
+    /// The checksum over header (zeroed here) and compact tables, 16 bytes.
     pub const SUM: usize = 160;
     const _: () = assert!(
         BUILD_ID + 32 == LINK_BASE
@@ -64,12 +67,15 @@ const SUM_OFF: usize = off::SUM;
 #[repr(u8)]
 pub(crate) enum Kind {
     Shared = 1,
+    /// Symbols, 48 bytes each, packed in pseudo blocks.
     Symbols = 2,
     Names = 3,
     ArenaSymTab = 4,
     Frozen = 5,
     Ordinary = 6,
     Large = 7,
+    /// The heap's own in-body tables (CHARSXP cache, symbol table,
+    /// printnames, frozen list), unmapped when the heap drops.
     HeapTables = 8,
 }
 
@@ -396,6 +402,7 @@ impl TableWriter {
     pub(crate) fn word(&mut self, w: u64) {
         self.0.push(w);
     }
+    /// Words with no count before them.
     pub(crate) fn raw(&mut self, ws: &[u64]) {
         self.0.extend_from_slice(ws);
     }
@@ -403,6 +410,8 @@ impl TableWriter {
         self.word(ws.len() as u64);
         self.0.extend_from_slice(ws);
     }
+    /// An arbitrary byte slice, encoded as its byte length word followed by
+    /// `ceil(len / 8)` little-endian u64 words (tail padded with zero bytes).
     pub(crate) fn bytes(&mut self, b: &[u8]) {
         self.word(b.len() as u64);
         for chunk in b.chunks(8) {

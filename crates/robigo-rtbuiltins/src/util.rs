@@ -38,6 +38,11 @@ pub fn sexptype2char(t: u8) -> &'static str {
     }
 }
 
+/// GNU R's `type2char` without its warning: the first name `TypeTable`
+/// gives a type, and "unknown type #N" for a code it has no name for. Every
+/// object's type has a name; a code from outside (the C API's
+/// `allocVector`, `coerceVector`) is warned about where it comes in
+/// ([`type2char_warn`]).
 // R: util.c:TypeTable, util.c:type2char
 pub fn type2char(t: u8) -> &'static str {
     static UNKNOWN: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
@@ -87,6 +92,8 @@ pub fn type_name(t: u8) -> Option<&'static str> {
     })
 }
 
+/// GNU R's `R_typeToChar(x)`: `type2char`, but an OBJSXP that is not S4 is
+/// "object".
 // R: util.c:R_typeToChar
 pub fn type_to_char(x: Ref<'_>) -> &'static str {
     if x.sexptype() == OBJSXP && !x.is_s4() { "object" } else { type2char(x.sexptype()) }
@@ -156,6 +163,9 @@ pub fn logical_from_complex(z: Rcomplex) -> i32 {
     if z.r.is_nan() || z.i.is_nan() { logic::NA } else { (z.r != 0.0 || z.i != 0.0) as i32 }
 }
 
+/// GNU R's `asLogical2(x, checking = 0)`, i.e. `asLogical`: the first
+/// element of an atomic vector as a logical; NA for anything else (and
+/// for a package ALTREP vector, which the callers reject first).
 // R: coerce.c:asLogical2
 pub fn as_logical(cx: &Cx, x: Ref<'_>) -> i32 {
     as_logical_n(cx, x).0
@@ -199,6 +209,10 @@ pub fn mk_char_checked<'g>(cx: &'g Cx, bytes: &[u8], enc: Encoding) -> Result<Ch
     cx.mk_char(bytes, enc)
 }
 
+/// GNU R's `asLogical2(x, checking = 1, call)`: [`as_logical`], and an
+/// atomic vector of more than one element an error ("'length = %lld' in
+/// coercion to 'logical(1)'") against `call` (None: R_NilValue). The length
+/// check is for atomic vectors only and a zero-length one is NA.
 // R: coerce.c:asLogical2
 pub fn as_logical_checked(
     cx: &mut Cx,
@@ -213,6 +227,9 @@ pub fn as_logical_checked(
     Ok(v)
 }
 
+/// GNU R's `asBool2(x, call)`: [`as_logical_checked`] against `call`, NA an
+/// error ("NA in coercion to boolean") against `call` too. A list, or
+/// `logical(0)`, is "NA in coercion to boolean".
 // R: coerce.c:asBool2
 pub fn as_bool2(
     cx: &mut Cx,
@@ -249,6 +266,11 @@ pub fn match_args(
     args: robigo_rtcore::Args<'_>,
 ) -> robigo_rtcore::RResult<Matched> {
     let n = args.len();
+    // The common shape: each argument untagged or tagged with its own
+    // position's formal and no other (`match.call`'s formals are a
+    // closure's, which may repeat a name), none missing, no `...` among
+    // those formals: the three passes below give argument i to formal i,
+    // so skip them (and their allocations).
     let identity = n <= formals.len() && {
         let missing = cx.missing_arg();
         (0..n).all(|i| {
@@ -553,6 +575,8 @@ pub fn do_compare_numeric_version(
     cx.build(out, |cx| Ok(cx.alloc_copy(&ans)?.finish().into()))
 }
 
+/// `.Internal(validUTF8(x))`: whether each string is valid UTF-8 (NA's
+/// "NA" is).
 // R: util.c:do_validUTF8
 pub fn do_valid_utf8(
     cx: &mut Cx,
@@ -571,6 +595,9 @@ pub fn do_valid_utf8(
     cx.build(out, |cx| Ok(cx.alloc_copy(&ans)?.finish().into()))
 }
 
+/// `.Internal(validEnc(x))`: whether each string is valid in its
+/// encoding: "bytes" and latin1 always; UTF-8 (marked, or native in a
+/// UTF-8 locale) when it is valid UTF-8; native in the C locale always.
 // R: util.c:do_validEnc
 pub fn do_valid_enc(
     cx: &mut Cx,
@@ -600,6 +627,9 @@ pub fn do_valid_enc(
     cx.build(out, |cx| Ok(cx.alloc_copy(&ans)?.finish().into()))
 }
 
+/// `enc2native(x)` (code 0) and `enc2utf8(x)` (code 1): the strings in
+/// that encoding, `x` itself when none needs translating, else a
+/// duplicate. In a UTF-8 locale, `enc2native` is `enc2utf8`.
 // R: util.c:do_enc2
 pub fn do_enc2<const CODE: i32>(
     cx: &mut Cx,
@@ -666,6 +696,11 @@ pub fn do_enc2<const CODE: i32>(
     })
 }
 
+/// A4's planted divergences (feature `diff-plant`, scripts/builtin-diff.py
+/// plant) that a builtin the driver itself calls must not trip: whether
+/// `call` is a case's own call, whose first argument is the case's symbol
+/// `a1` (the driver's and base's calls never name it). Always false in a
+/// build without the feature.
 #[inline(always)]
 pub fn a4_plant_case(cx: &Cx, call: robigo_rtcore::Root<'_>) -> bool {
     cfg!(feature = "diff-plant")

@@ -22,6 +22,8 @@ fn session(env: &[(&str, &str)]) -> Session {
         }
     }
     let mut ses = Session::new(Profile::Eval);
+    // the boot heap's freeze, at the first collection after the boundary:
+    // what is forced before it freezes with the boundary's walk
     ses.cx().collect();
     ses
 }
@@ -64,6 +66,12 @@ fn global<'s>(cx: &mut Cx, s: Scope<'s>, name: &str) -> Root<'s> {
     x
 }
 
+/// A list read from a lazy-load database of the test's own
+/// (`lazyLoadDBfetch`, which registers it), stored into base's unforced
+/// promise of `name` as a force stores its value: `SET_PRVALUE` through the
+/// barrier, which queues the frozen promise. (No lazy base binding is a list
+/// once the session has started: base's are closures, character vectors
+/// and doubles.) The promise and the list.
 fn fetched_list<'s>(cx: &mut Cx, s: Scope<'s>, name: &str, list: &str) -> (Root<'s>, Root<'s>) {
     let fetch = format!(
         "local({{ f <- tempfile(); k <- .Internal(lazyLoadDBinsertValue({list}, f, FALSE, TRUE, NULL)); \
@@ -119,6 +127,11 @@ fn a_fetched_base_value_freezes_at_the_next_collection_unless_switched_off() {
     });
 }
 
+/// A fetch whose stream names an environment that a reference callback
+/// resolves to something else registers nothing: the persistence hook
+/// (`PERSISTSXP`) and the namespace lookup (`..getNamespace`, a registry
+/// entry that is not an environment). The same fetches with environments
+/// register their values.
 #[test]
 fn a_fetch_whose_reference_callback_returns_no_environment_registers_nothing() {
     booted(|| {
@@ -174,6 +187,16 @@ fn with_the_freeze_off_a_fetched_value_moves_and_nothing_registers() {
     });
 }
 
+/// A native's store into a C API symbol slot (`R_DeviceSymbol`, which
+/// robigo-rt's own code never reads back) is an ordinary root write (§3):
+/// overwriting the slot's original notes nothing; the stored closure
+/// late-freezes through its base binding; rebinding that binding cuts the
+/// frozen path, and the next pass thaws the closure, which lives on through
+/// the slot. Once the counters show the thaw and nothing on the Rust side
+/// holds it, a weak reference keyed on its compiled body (only the closure
+/// reaches it) watches it: a collection with the slot still set keeps it
+/// (the slot alone holds the thawed closure); with the slot's original
+/// back, it dies.
 #[test]
 fn a_closure_a_native_stored_in_a_symbol_slot_thaws_at_a_cut_and_dies_after_the_restore() {
     booted(|| {
@@ -201,6 +224,8 @@ fn a_closure_a_native_stored_in_a_symbol_slot_thaws_at_a_cut_and_dies_after_the_
             cx.check_frozen();
         });
         assert_eq!(r(cx, ".Call(\"rt_slot_watch\")"), Val::Lgl(vec![1]), "base's bitwAnd is compiled");
+        // (`gc()`: the collection readies a dead key's reference, and the
+        // pending finalizers' run after it clears the key, as GNU R's do_gc)
         r(cx, "invisible(gc())");
         assert_eq!(r(cx, ".Call(\"rt_slot_watched_dead\")"), Val::Lgl(vec![0]), "the slot keeps the closure");
         cx.check_frozen();
@@ -213,6 +238,9 @@ fn a_closure_a_native_stored_in_a_symbol_slot_thaws_at_a_cut_and_dies_after_the_
     });
 }
 
+/// C's writable `DATAPTR` of a fetched character vector (a real force of
+/// base's `month.name`) before its collection marks it C's, moving off too,
+/// so the late step leaves it ordinary and logs its promise (§6).
 #[test]
 fn dataptr_before_the_promotion_keeps_a_fetched_value_ordinary() {
     booted(|| {

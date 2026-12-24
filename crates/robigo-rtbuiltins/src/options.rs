@@ -1,3 +1,23 @@
+//! options.c: the option list `.Options` (a tagged pairlist bound in base),
+//! `.Internal(options(...))` and `.Internal(getOption(x))`.
+//!
+//! [`init_options`] is `InitOptions`: the 31 options it sets, in its order,
+//! from the C state where GNU R has one (`R_NoEcho`, `R_Quiet`, the error
+//! reports' settings, ...) and from `R_KEEP_PKG_SOURCE`,
+//! `R_KEEP_PKG_PARSE_DATA` and `R_C_BOUNDS_CHECK`. The rest of an Rscript's
+//! initial list is the system profile's (`Common.R`'s `warn`, `scipen`,
+//! `defaultPackages`, ..., `Rprofile.unix`'s `papersize`, `browser`,
+//! `useFancyQuotes`, ...), which the start runs from the tree; without a
+//! profile they are unset, as in GNU R.
+//!
+//! `options(verbose = TRUE)` is refused with "not implemented yet" after GNU
+//! R's value check (`verbose = FALSE` is accepted so saving and restoring
+//! `options()` works). `width`, `digits`, `max.print` and `deparse.cutoff`
+//! are read where GNU R reads them (robigo-rt's `PrintInit`).
+//!
+//! GNU R changes `.Options` in place (`SETCAR`, `SETCDR`); here an
+//! assignment rebinds `.Options` to an updated copy of the list, which
+//! differs only for code that holds the old list itself.
 use crate::attrib::{Attr, Attrs};
 use crate::coerce::vector::{NA_INTEGER, as_integer, as_logical};
 use crate::util::not_yet;
@@ -28,6 +48,8 @@ fn init_list(cx: &Cx) -> [(&'static str, Init); 31] {
         ("digits", Init::Int(7)),
         ("echo", Init::Lgl(!cx.no_echo() as i32)),
         ("quiet", Init::Lgl(cx.quiet() as i32)),
+        // R_Verbose: R_DefParams' FALSE (robigo-rt refuses --verbose and
+        // options(verbose = TRUE), so it stays FALSE)
         ("verbose", Init::Lgl(0)),
         // no checking
         ("check.bounds", Init::Lgl(0)),
@@ -137,8 +159,17 @@ pub fn do_get_option(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
     })
 }
 
+/// The list with `name` set to `value` (`SetOption`: replaced in place,
+/// or appended), or removed for None; and the old value.
+///
+/// INTERIM(B): a new list, not SetOption's in-place `SETCAR`. The in-place
+/// port is unblocked: with the boot freeze's frozen-reachability pass a
+/// frozen cell written in place or removed is noted, and what it held thaws
+/// (docs/ledger/g3/2026-11-23-h-frozen-pass.md).
 // R: options.c:SetOption
 fn set_option<'g>(cx: &'g Cx, l: Ref<'g>, name: &[u8], value: Option<Ref<'g>>) -> Result<(Ref<'g>, Ref<'g>), NeedGc> {
+    // sized once: the list's length, and one more for a new option (grown
+    // from empty it reallocated as the start set its ~60 options)
     let mut len = 0;
     let mut c = l.as_cons();
     while let Some(cell) = c {
@@ -323,6 +354,8 @@ pub fn do_options(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
     })
 }
 
+/// `options()`: every option, duplicated, in the order of their names
+/// (`orderVector1`: `Scollate`, ties in the list's order), visibly.
 // R: options.c:do_options (the zero argument case), sort.c:orderVector1
 fn all_options<'s>(cx: &mut Cx, s: robigo_rtcore::Scope<'s>, call: Root<'_>, l: Root<'s>, out: Out<'_>) -> RResult<()> {
     let mut names: Vec<(Vec<u8>, Encoding)> = Vec::new();
@@ -438,11 +471,15 @@ fn check_option<'s>(
                 crate::util::as_bool2(cx, call, argi)? as i32
             };
             if name == b"echo" {
+                // R_NoEcho = !k: the console reads it at each prompt (NA
+                // is true, so echoes)
                 cx.set_no_echo(k == 0);
             } else if name == b"quiet" {
                 // R_Quiet = k
                 cx.set_quiet(k != 0);
             } else if name == b"verbose" && k != 0 {
+                // R_Verbose is always FALSE in robigo; allow FALSE (no-op, needed
+                // by packages that save and restore `options()`), refuse TRUE.
                 return Err(not_yet(cx, Some(call), "options(verbose = TRUE)"));
             }
             lgl(cx, s, k)?

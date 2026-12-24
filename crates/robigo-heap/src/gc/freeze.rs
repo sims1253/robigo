@@ -133,7 +133,10 @@ struct FreezeMark<'a, E: Fn(Sexp) -> bool> {
     frozen: Vec<Sexp>,
     stopped: Vec<Sexp>,
     stopped_large: HashSet<usize, BuildFx>,
+    /// The object whose fields are shown, or null for a root.
     parent: Sexp,
+    /// The late freeze's walk ([`Core::freeze_late`]): environments are
+    /// stopped too, and every edge has a parent (no pin is counted).
     late: bool,
 }
 
@@ -189,6 +192,8 @@ impl<E: Fn(Sexp) -> bool> FreezeMark<'_, E> {
     unsafe fn freeze(&mut self, x: Sexp, b: *mut Block) {
         // SAFETY: the caller's contract.
         unsafe {
+            // (the heap's own objects only: no other isolate reads a frozen
+            // header, which the counts write, flags::FROZEN)
             debug_assert!(!crate::shared::is_shared(x), "robigo: a shared object frozen");
             x.set_flag_raw(flags::IMMORTAL | flags::BARRIER | flags::FROZEN, true);
             if x.typ() == CHARSXP && x.gp() & gp::charsxp::CACHED != 0 {
@@ -201,6 +206,9 @@ impl<E: Fn(Sexp) -> bool> FreezeMark<'_, E> {
         }
     }
 
+    /// A stopped child of the object being traced: that object, if it is
+    /// not a root, is a root from now on.
+    ///
     /// # Safety
     /// As for [`Core::remember`].
     #[inline(always)]
@@ -243,6 +251,8 @@ impl<E: Fn(Sexp) -> bool> Visitor for FreezeMark<'_, E> {
                     return;
                 }
                 self.freeze(x, b);
+                // a promise the freeze roots show directly (the late walk
+                // shows none: each of its edges has a parent)
                 if self.parent.is_null() {
                     self.core.count_pin_promise(x);
                 }
@@ -263,6 +273,11 @@ impl<E: Fn(Sexp) -> bool> Visitor for FreezeMark<'_, E> {
     }
 }
 
+/// The frozen-reachability pass's walk ([`Core::frozen_pass`]): each edge
+/// decided when it is shown. A frozen target not reached yet is reached
+/// (its mark bit, a large one's base in `large`) and queued on `kept`; an
+/// ordinary one (neither frozen nor immortal) makes the object being
+/// traced one to log.
 struct PassWalk<'a> {
     core: &'a mut Core,
     large: &'a mut HashSet<usize, BuildFx>,
@@ -321,6 +336,9 @@ pub(super) struct LateFreeze {
     pub(super) fetched: Vec<Sexp>,
     pub(super) boundary: Vec<Sexp>,
     stats: LateFreezeStats,
+    /// A batch froze objects and no check since ran I2 on a decided pass
+    /// with the freeze roots shown: every due check runs I2 and I3 until
+    /// one does (the cadence in `collect_needing`).
     pub(super) i2_pending: bool,
     #[cfg(test)]
     pub(super) probe: LateProbe,
@@ -370,11 +388,18 @@ impl<R: Trace + ?Sized> Trace for FreezeView<'_, R> {
 }
 
 impl Core {
+    /// Whether the freeze runs in this heap: `ROBIGO_GC_FREEZE` unset or `1`
+    /// (`0` turns it off). The moving collector's modes run with it: the
+    /// frozen objects are immortal, so they never move, and every edge from
+    /// one to a movable object is in the log, which the movers forward (the
+    /// freeze ledger's I1).
     pub fn freeze_enabled(&self) -> bool {
         self.freeze_on
     }
 
     pub fn set_freeze_enabled(&mut self, on: bool) {
+        // (a freeze that froze nothing still drew its boundary: Sol step 2
+        // r4 S17)
         assert!(
             !self.boundary_drawn() && self.frozen.is_empty(),
             "robigo: the freeze is switched before the boot boundary"
@@ -439,6 +464,10 @@ impl Core {
         self.boot_boundary.is_some() || self.boundary_done
     }
 
+    /// Count frozen promise `x`, one the freeze roots show directly, against
+    /// the pinned frame that is its PRENV (phase 1, the pass: the pins'
+    /// counts are rebuilt by each walk; Sol step 2 r5 S18).
+    ///
     /// # Safety
     /// `x` is a live frozen object; outside marking.
     #[inline]
@@ -456,6 +485,12 @@ impl Core {
         }
     }
 
+    /// The lazy freeze, at the start of the first collection after the
+    /// boot boundary (`collect_needing`), before it marks: the boundary's
+    /// rule, then the boundary ends (the boot blocks take allocations
+    /// again, from this collection's sweep on). A root set without freeze
+    /// roots freezes nothing, and the boundary ends all the same.
+    ///
     /// # Safety
     /// As for [`Core::collect`]: every edge `roots` shows is null or live.
     pub(super) unsafe fn freeze_at_boundary<R: Trace + ?Sized>(&mut self, roots: &mut R) {
@@ -611,11 +646,16 @@ impl Core {
                 fz.stop(k);
             }
             roots.trace(&mut fz);
+            // the frozen list is the walk's queue: each frozen object's
+            // fields once, in the order frozen
             let mut i = 0;
             while i < fz.frozen.len() {
                 let x = fz.frozen[i];
                 fz.parent = x;
                 x.trace_fields(&mut fz);
+                // (b): a promise whose value the walk stopped (made after
+                // the boundary, or a kind never frozen), small or large,
+                // whatever stopped it first
                 if candidates && x.typ() == PROMSXP && x.promise_tag() == 0 {
                     let v = x.sexp_at(crate::layout::promise::OFF_VALUE);
                     if !v.is_null() && v.flags() & flags::IMMORTAL == 0 {
@@ -628,6 +668,8 @@ impl Core {
             for x in stopped {
                 self.unreach(x);
             }
+            // a frame no counted promise uses, or that stayed ordinary (a
+            // stopped one, say), is no pin (Sol step 2 r5 S19)
             (*self.remembered.2.get()).retain(|p| p.1 != 0 && p.0.flags() & flags::FROZEN != 0);
             // (unsorted: membership is the header's FROZEN bit)
             self.frozen = frozen.into();
@@ -644,6 +686,12 @@ impl Core {
         self.frozen.len()
     }
 
+    /// Log `x` in the remembered set (a root at every collection), once: the
+    /// store barrier's slow path without a store. For an immortal object
+    /// whose fields may change without a barrier (C's writable `DATAPTR` of
+    /// a frozen vector of objects). Nothing for an object already logged
+    /// or not immortal.
+    ///
     /// # Safety
     /// `x` is a live object of this heap, on its thread, and the log is not
     /// borrowed elsewhere: outside a collection, or inside one before marking
@@ -688,6 +736,9 @@ impl Core {
         }
     }
 
+    /// Whether `x` is one of the freeze's objects: its [`flags::FROZEN`]
+    /// bit (the frozen list is not searched, nor kept sorted for it).
+    ///
     /// # Safety
     /// `x` is a live object of this heap.
     pub unsafe fn is_frozen(&self, x: Sexp) -> bool {
@@ -838,6 +889,9 @@ impl Core {
             let mut large: HashSet<usize, BuildFx> = HashSet::default();
             let mut work = Vec::new();
             if !roots.trace_freeze(&mut Edges(&mut work)) {
+                // a root set that shows no freeze roots cannot say what the
+                // frozen graph reaches: nothing is thawed, and nothing is
+                // consumed (Sol r1 S5, r2 S5)
                 return;
             }
             // the pins' counts are this walk's
@@ -853,6 +907,10 @@ impl Core {
                     self.make_mortal(x);
                 }
             }
+            // the walk does not follow a queued object: it was made ordinary
+            // above, so the roots' edges to it are ordinary ones. Each edge
+            // is decided as it is shown (step 2's direct visitor: no edge
+            // list), and the reached list is the walk's queue
             let mut pw =
                 PassWalk { core: self, large: &mut large, kept: Vec::with_capacity(work.len()), ordinary: false };
             for x in work {
@@ -868,6 +926,8 @@ impl Core {
                 let x = pw.kept[i];
                 pw.ordinary = false;
                 x.trace_fields(&mut pw);
+                // a reached object's frozen children are reached too, so
+                // whether it points to an ordinary object is known here
                 if pw.ordinary {
                     pw.core.remember(x);
                 }
@@ -887,7 +947,12 @@ impl Core {
                 self.unreach(f);
             }
             self.frozen = kept.into();
+            // a frame no counted promise uses, or thawed above (nothing reached
+            // it: as GNU R frees it), is no pin from now on (Sol step 2 r5 S19)
             (*self.remembered.2.get()).retain(|p| p.1 != 0 && p.0.flags() & flags::FROZEN != 0);
+            // an object made ordinary leaves the log (it is traced if it is
+            // reachable, and must die if it is not); the other immortal
+            // objects' entries stay
             (*self.remembered.0.get()).retain(|l| l.flags() & flags::IMMORTAL != 0);
             // (a root set without the search path keeps the old snapshot: a
             // stale one can only call a later write a loss, Sol r3 S11)
@@ -1174,6 +1239,8 @@ impl Core {
         // SAFETY: the caller's contract; frozen objects are live, and the
         // bits are the pass's, clear between pass steps (above).
         unsafe {
+            // I2: the bits are "reached from the freeze roots"; the reached
+            // list is the walk's queue
             let mut walk = CheckWalk { core: self, large: &mut large, reached: Vec::with_capacity(self.frozen.len()) };
             for mut x in work {
                 walk.edge(&mut x);
@@ -1185,6 +1252,9 @@ impl Core {
                 i += 1;
             }
             let reached = walk.reached;
+            // the first unreached frozen entry, by its place in the list (the
+            // order the old check reported in: each entry's own checks, then
+            // the next entry's)
             let unreached = if with_roots {
                 self.frozen.iter().position(|&f| f.flags() & flags::FROZEN != 0 && !self.reached(f, &large))
             } else {
@@ -1309,6 +1379,10 @@ impl Core {
         }
     }
 
+    /// Undo [`Core::make_immortal`] for a frozen object: an ordinary object
+    /// again. Its reference count, kept while it was frozen, stays.
+    /// The caller takes it out of the frozen set and the log.
+    ///
     /// # Safety
     /// `x` is a live frozen object, outside marking.
     unsafe fn make_mortal(&mut self, x: Sexp) {
@@ -1329,6 +1403,10 @@ impl Core {
         }
     }
 
+    /// The invariant outside a collection: every frozen object that points
+    /// to an ordinary one is in the remembered set (checked against the log
+    /// itself, not the `BARRIER` bit). Panics, naming both, otherwise.
+    ///
     /// # Safety
     /// Outside marking: frozen objects and their fields are live.
     pub unsafe fn check_frozen(&self) {
@@ -1350,6 +1428,14 @@ impl Core {
         }
     }
 
+    /// `ROBIGO_GC_FREEZE_CHECK`'s independent trace (the bar's (c)), at
+    /// period 1 only (its cost grows with the live set), before marking:
+    /// every ordinary object reachable from the precise roots (the
+    /// embedder's, the precious list, the weak references, the remembered
+    /// log) when frozen objects are walked as if ordinary. The production
+    /// trace's marks are compared with it after the strong trace
+    /// ([`Core::check_frozen_marked`]).
+    ///
     /// # Safety
     /// At a collection's start: every edge `roots` shows and every object
     /// reached is null or live.
@@ -1378,6 +1464,8 @@ impl Core {
             unsafe {
                 let immortal = x.flags() & flags::IMMORTAL != 0;
                 if immortal && !self.is_frozen(x) {
+                    // another immortal object (a constant, a PRINTNAME): not
+                    // traced by either trace; its logged fields are above
                     continue;
                 }
                 if !immortal {
@@ -1391,6 +1479,11 @@ impl Core {
         ordinary
     }
 
+    /// `ROBIGO_GC_FREEZE_CHECK`, at a checked collection after marking: every
+    /// ordinary object a frozen object points to is marked, which is what
+    /// the invariant must give the collector (Sol S5: the marks, not the
+    /// log's bookkeeping). Panics, naming both, otherwise.
+    ///
     /// # Safety
     /// During a collection, after marking and before the sweep.
     // (out of line: inlined, it moved `mark_rest`'s code, step 2's
@@ -1407,6 +1500,8 @@ impl Core {
                 }
             }
         }
+        // then the independent trace's objects are all marked (the bar's
+        // (c)); the direct check above names the frozen referrer first (r4 S5)
         for &x in &self.freeze_reach {
             // SAFETY: the caller's contract; reached at this collection's start.
             unsafe {
@@ -1435,6 +1530,10 @@ fn frozen_panic(f: Sexp, k: Sexp, what: &str) -> ! {
 
 pub(super) const FULL_CHECK_TALLY: &str = "robigo: ROBIGO_GC_FREEZE_CHECK: full check ";
 
+/// A full check (`Core::freeze_full`) whose last part, the comparison
+/// after marking, has returned: a tally line in
+/// `ROBIGO_GC_FREEZE_CHECK_REPORT`, written then, so a process that ends
+/// however it ends has counted the full checks it completed.
 pub(super) fn note_full_check(n: u64) {
     if let Some(path) = robigo_inputs::var_os("ROBIGO_GC_FREEZE_CHECK_REPORT").filter(|p| !p.is_empty()) {
         use std::io::Write;
@@ -1494,6 +1593,10 @@ mod tests {
         }
     }
 
+    /// A root set whose freeze roots are a part of it, as the embedder's.
+    /// A heap with the freeze on and no mover, whatever `ROBIGO_GC_MOVE`
+    /// says (rt-ci's mover step runs these tests): a test of the composed
+    /// modes chooses its own ([`composed`]).
     fn freeze_core() -> Box<Core> {
         let mut c = Core::new();
         // SAFETY: stopping the mover has no condition.
@@ -2095,6 +2198,17 @@ mod tests {
             let mut roots = WithFreeze { all: vec![head], freeze: head };
             (c.freeze_check, c.freeze_full, c.freeze_grow) = (2, 2, 6);
             c.freeze_boundary(nil.addr(), &[]);
+            // Collections 1..=21 (1-indexed):
+            // 1 (stats=0 < 6, freezing): checked, full (checks=1, full=1)
+            // 2 (stats=1 < 6): count=1 < 2
+            // 3 (stats=2 < 6): count=2 >= 2 -> checked (checks=2, full=1)
+            // 4 (stats=3 < 6): count=1 < 2
+            // 5 (stats=4 < 6): count=2 >= 2 -> checked, full (checks=3, full=2)
+            // 6 (stats=5 < 6): count=1 < 2
+            // 7..=12 (stats=6..=11 >= 6): period=8, count=2..=7 < 8
+            // 13 (stats=12 >= 6): count=8 >= 8 -> checked (checks=4, full=2)
+            // 14..=20: count=1..=7 < 8
+            // 21 (stats=20 >= 6): count=8 >= 8 -> checked, full (checks=5, full=3)
             let mut checked_at = Vec::new();
             let mut full_at = Vec::new();
             for i in 1..=21 {

@@ -1,3 +1,35 @@
+//! The condition system's internals (GNU R's `errors.c`): the handler and
+//! restart stacks' entries, `stop`, `warning` and the `.Internal`s
+//! `conditions.R` runs on (`.addCondHands`, `.signalCondition`,
+//! `.invokeRestart`, ...), and the default handlers: the error report
+//! (`verrorcall_dflt`, with its "Calls:" traceback), the warning's
+//! (`vwarningcall_dflt` under `options(warn)`), the deferred warnings'
+//! printing (`PrintWarnings`) and the jump to the top level.
+//!
+//! # Where conditions are signalled
+//!
+//! Everywhere GNU R signals them, at once (docs/g3.md §6.5): an error
+//! raised anywhere below `rt` (`Cx::error_call`, `Cx::error`) reaches
+//! [`error_hook`] through the isolate's hook table before any exit
+//! leaves the code that raised it, so calling handlers run with the stack
+//! intact, an exiting handler is a jump to its frame, and the default
+//! report is written before any `on.exit` code runs. A warning reaches
+//! [`warning_hook`] the same way. The token the error hook returns stands
+//! for the exit that leaves: the jump to the handler, a restart a handler
+//! invoked, or the jump to the top level after the report.
+//!
+//! # The stacks
+//!
+//! `R_HandlerStack` and `R_RestartStack` are the isolate's (rtcore's
+//! contexts save them in every record and restore them at every exit, as
+//! GNU R's `begincontext`/`R_restore_globals` do). A handler entry is GNU
+//! R's: a VECSXP of five (class, calling environment, handler, target
+//! environment, result) whose `LEVELS` is 1 for a calling handler.
+//!
+//! # State
+//!
+//! GNU R's statics (`errbuf`, `inError`, `inWarning`, `immediateWarning`,
+//! the two tokens) are per isolate, in [`CondState`].
 #![allow(unsafe_code)]
 
 use crate::prims;
@@ -29,16 +61,22 @@ pub struct CondState {
     pub dispatch_memo: RefCell<crate::dispatch::DispatchMemo>,
     #[persist(rebuild = "Default::default()")]
     pub group_memo: RefCell<crate::dispatch::GroupMemo>,
+    /// R_data_class2's cached implicit class vectors (marked not mutable).
     #[persist(rebuild = "Default::default()")]
     pub implicit_classes: RefCell<crate::dispatch::ImplicitClasses>,
     #[persist(rebuild = "Default::default()")]
     pub prim_names: RefCell<Vec<(String, usize)>>,
+    /// Frame shapes with neither `.packageName` nor `.__NAMESPACE__.`
+    /// among their symbols (shapes never change): a slot frame of one, with
+    /// no overflow block and no attributes, is not `topenv`'s answer.
     #[persist(rebuild = "Default::default()")]
     pub topenv_shapes: RefCell<Vec<Global>>,
     #[persist(rebuild = "Default::default()")]
     pub method_shapes: RefCell<crate::dispatch::MethodShapes>,
     #[persist(rebuild = "Default::default()")]
     pub(crate) method_plans: RefCell<crate::args::MethodPlans>,
+    /// dispatchMethod's `static int option` (R_USEMETHOD_FORWARD_LOCALS):
+    /// -1 until the first generic with a local that is not a formal.
     pub forward_locals: Cell<i8>,
     c_callbacks: RefCell<[Option<Global>; 2]>,
 }
@@ -280,6 +318,15 @@ pub fn error_hook(cx: &mut Cx, call: Option<Root<'_>>, msg: &[u8]) -> RError {
     verrorcall_dflt(cx, call, msg)
 }
 
+/// The isolate's classed-error hook: GNU R's `R_makeErrorCondition(call,
+/// class, subclass, nextra, msg)` with its fields set, then
+/// `R_signalErrorConditionEx(cond, call, exitOnly)`: the handlers for the
+/// condition's classes, the handler stack restored after them, then the
+/// default handling of its message.
+///
+/// GNU R makes the expression, node and protect stack overflows' conditions once
+/// (`R_InitConditions`, with a NULL call); one is made here per signal,
+/// with the same value.
 // R: errors.c:R_signalErrorConditionEx, R_vmakeErrorCondition
 pub fn error_condition_hook(cx: &mut Cx, call: Option<Root<'_>>, c: &robigo_rtcore::ErrorCond<'_>) -> RError {
     // Rvsnprintf_mbcs(emsg_buf, BUFSIZE, ...)
@@ -315,6 +362,11 @@ pub fn error_condition_hook(cx: &mut Cx, call: Option<Root<'_>>, c: &robigo_rtco
     })
 }
 
+/// The isolate's classed-warning hook: GNU R's `R_makeWarningCondition(
+/// call, class, subclass, nextra, msg)` with its fields set, then
+/// `R_signalWarningCondition(cond)`: base's `warning(cond)` evaluated in a
+/// new environment enclosed by the base namespace, `R_Visible` kept: the
+/// condition goes through `warning()`'s R code, as GNU R's does.
 // R: errors.c:R_vmakeWarningCondition, R_signalWarningCondition
 pub fn warning_condition_hook(cx: &mut Cx, call: Option<Root<'_>>, c: &robigo_rtcore::WarningCond<'_>) -> RResult<()> {
     // Rvsnprintf_mbcs(emsg_buf, BUFSIZE, ...)
@@ -468,6 +520,8 @@ fn signal_error(cx: &mut Cx, call: Option<Root<'_>>, msg: &[u8]) -> Option<RErro
                     // go to default error handling
                     return Some(None);
                 }
+                // while a C stack overflow is handled (R_OldCStackLimit),
+                // every calling handler counts as failed
                 if cx.c_stack_overflow_pending() {
                     return Some(Some(None));
                 }
@@ -811,6 +865,8 @@ pub fn verrorcall_dflt(cx: &mut Cx, call: Option<Root<'_>>, msg: &[u8]) -> RErro
     if let Some(c) = callr {
         let head = cx.tr_r_bytes(b"Error in ").into_owned();
         let tail = b"\n  ";
+        // (show.error.locations: robigo-rt keeps no srcrefs, so there is
+        // never a location to show)
         let dcall = dcall(cx, c);
         let tmp = trunc(msg, msg_len.saturating_sub(head.len()).saturating_sub(1));
         if head.len() + tail.len() + tmp.len() < BUFSIZE {
@@ -876,6 +932,13 @@ pub fn verrorcall_dflt(cx: &mut Cx, call: Option<Root<'_>>, msg: &[u8]) -> RErro
     e
 }
 
+/// `jump_to_top_ex(traceback, tryUserHandler, processWarnings,
+/// resetConsole, ignoreRestartContexts)`: `options(error)`, the deferred
+/// warnings, a jump to a `browser`/`tryRestart`/`abort` restart if one is
+/// established, else the jump to the top-level context: for an error
+/// (`error` is its call and message, which the exit records for embedders,
+/// `R_tryEval`'s caller), an error exit to the top level; otherwise a
+/// plain jump there.
 // R: errors.c:jump_to_top_ex
 fn jump_to_top_ex(
     cx: &mut Cx,
@@ -933,6 +996,9 @@ fn jump_to_top_ex(
     if process_warnings && !cx.collected_warnings().is_empty() {
         print_warnings(cx);
     }
+    // R_ResetConsole(), R_FlushConsole(), R_ClearerrConsole()
+    // (an error a callback raised jumps on its own, as it would from GNU
+    // R's: it replaces this one)
     if reset_console && let Err(e) = cx.reset_console() {
         restore(cx);
         return e;
@@ -1859,6 +1925,10 @@ pub fn do_interrupts_suspended(
 
 // ---- embedders (A1) ---------------------------------------------------------------
 
+/// `R_tryEval(e, env, &errorOccurred)`: `eval(e, env)` in a top-level
+/// context, the error (reported as GNU R reports it) turned into `None`;
+/// `R_tryEvalSilent` with `silent` (no report: `R_ShowErrorMessages`
+/// off). `R_Visible` is kept.
 // R: context.c:R_tryEval, R_tryEvalSilent
 pub fn try_eval(cx: &mut Cx, e: Root<'_>, env: Root<'_>, silent: bool, out: Out<'_>) -> RResult<bool> {
     let oldshow = cx.report_options().show_error_messages.get();
@@ -1977,6 +2047,12 @@ pub fn push_calling_error_handler<'s>(cx: &mut Cx, s: Scope<'s>, addr: Root<'_>)
 
 // ---- user interrupts ---------------------------------------------------------
 
+/// The isolate's interrupt hook, GNU R's `onintr()` (`onintrEx(TRUE)`): the
+/// `interrupt` condition signalled in a restart context that offers the
+/// internal restart `resume`; a handler that invokes it lets evaluation go
+/// on (`Ok`). Otherwise the console's newline, then the jump to the top
+/// level, which `options(error)` sees only while `options(interrupt)` is
+/// NULL ("as a transition").
 // R: errors.c:onintrEx
 pub fn onintr_hook(cx: &mut Cx) -> RResult<()> {
     let resumed = cx.scope(|cx, s| {

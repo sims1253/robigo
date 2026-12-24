@@ -14,6 +14,8 @@ fn an_isolate_whose_construction_panics_is_not_left_counted() {
         assert_eq!(live_isolate_count(), 1);
     }
     assert_eq!(live_isolate_count(), 0);
+    // a vector memory limit below the heap's size: with_options panics
+    // after the isolate was counted
     let r =
         std::panic::catch_unwind(|| OwnedIsolate::with_options(Options { max_vsize: Some(0), ..Options::default() }));
     assert!(r.is_err(), "a limit of 0 was accepted");

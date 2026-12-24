@@ -1,3 +1,31 @@
+//! The pin diagnostics (docs/g3.md §3 item 3, §15.1; m1-plan H3), ported
+//! from experiment A's robigo-core versions (`docs/ledger/g3/2026-11-13-
+//! experiment-a-runs.md`). Off by default; read once, when the core is
+//! made, or set by [`Core::set_pin_report`] and [`Core::set_strong_dll`]:
+//!
+//! - `ROBIGO_GC_PIN_REPORT=1` (stderr) or `=<path>` (appended to): every
+//!   weak reference decided on the precise marks alone (its key unmarked
+//!   after the weak-reference fixed point, so it is ready to finalize) whose
+//!   key a C word reaches: the word, its address, and the native routine
+//!   whose frames hold it (`dladdr`: library and symbol, or `library+offset`
+//!   for a routine without a dynamic symbol). Under pins that key is
+//!   finalized while pinned: a candidate missing `PROTECT`, or a stale word
+//!   (the scan cannot tell them apart; `ROBIGO_GC_STRONG_DLL` can). Once per
+//!   weak reference, key and routine.
+//! - `ROBIGO_GC_STRONG_DLL=<name>`: the words of the segments whose routine
+//!   is in library `<name>` (`lib<name>` too) are scanned before weak
+//!   references are decided, as strong roots, to confirm a report. A
+//!   diagnostic only: never a default, never set by robigo for a package.
+//!
+//! Which routine a word belongs to is its segment's: a native entry records
+//! its callee with the segment's top (`Core::scan_top_slot`), and a segment
+//! holds one routine's frames, from the entry down to the export the
+//! routine (or C code it called) entered. Experiment A kept a C stack of
+//! running routines instead; the isolate rule (L6) allows no C thread-local.
+//!
+//! The marks a collection leaves are those of the plain path: marking is
+//! monotone, so scanning the segments between the classification of the
+//! weak references and the keeping of their fields changes nothing.
 use super::*;
 use std::collections::HashSet;
 use std::io::Write;
@@ -18,6 +46,7 @@ struct Hit {
 
 pub(super) struct Diag {
     to: Option<PinReportTo>,
+    /// `None`: no report (the strong library only); `Some(None)`: stderr
     report: Option<Option<std::fs::File>>,
     strong: Option<String>,
     // (BuildFx, not std's RandomState: seeding that can reach a process-global
@@ -131,6 +160,12 @@ impl Core {
         self.diag = Diag::new(to, dll.filter(|s| !s.is_empty()).map(str::to_string));
     }
 
+    /// The weak-reference pass and the segment scan of
+    /// [`Core::mark_rest`], with the diagnostics: the strong library's
+    /// segments first, then the fixed point, the candidates, the
+    /// classification, every segment word by word with its routine, and the
+    /// fields kept last.
+    ///
     /// # Safety
     /// As for [`Core::process_weak_refs`] and the segment scan, where
     /// `mark_rest` runs them.
@@ -148,6 +183,8 @@ impl Core {
             }
             self.weak_fixpoint::<false>();
             if d.report.is_some() {
+                // R_weak_refs' order, newest first (the list is kept oldest
+                // first: `register_weak_ref`)
                 d.cand = self
                     .weak_refs
                     .iter()

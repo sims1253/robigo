@@ -109,6 +109,8 @@ pub fn namesgets(cx: &mut Cx, x: Root<'_>, val: Root<'_>) -> RResult<()> {
         let o = s.out(cx);
         let v = o.root();
         if val.bind(cx).sexptype() == LISTSXP {
+            // isVectorizable: up to the first element that is not a vector
+            // of length at most 1 (LENGTH: a package class's Length method)
             let ok = {
                 let cur = s.root(cx, val.bind(cx));
                 let e = s.root(cx, cx.nil());
@@ -172,6 +174,8 @@ pub fn namesgets(cx: &mut Cx, x: Root<'_>, val: Root<'_>) -> RResult<()> {
         }
         let (xt, s4) = (x.bind(cx).sexptype(), x.bind(cx).is_s4());
         let checked = is_vector(x.bind(cx)) || matches!(xt, LISTSXP | LANGSXP);
+        // (`len` is None for a package ALTREP vector, whose length is its
+        // Length method, and for the objects xlength counts as 1)
         let (lx, lv) = (x.bind(cx).len(), v.bind(cx).len());
         if (lx.is_none() && x.bind(cx).needs_rooted_altrep()) || (lv.is_none() && v.bind(cx).needs_rooted_altrep()) {
             names_lengths_altrep(cx, x, v, checked)?;
@@ -269,6 +273,9 @@ pub fn dimgets(cx: &mut Cx, x: Root<'_>, val: Root<'_>) -> RResult<()> {
         let o = s.out(cx);
         let d = o.root();
         coerce_vector(cx, val, INTSXP, o)?;
+        // INTEGER(val): one of robigo's sequences (which coerceVector
+        // returns as it is) expands, as its Dataptr does. A value from C's
+        // setAttrib reaches here unexpanded; `dim<-`'s is expanded at entry
         cx.materialize(d)?;
         let total = {
             let Some(dv) = d.bind(cx).as_ints() else {
@@ -361,6 +368,8 @@ pub fn dimnamesgets(cx: &mut Cx, x: Root<'_>, val: Root<'_>) -> RResult<()> {
     if xlength_mut(cx, val)? == 0 {
         return remove_named(cx, x, RSym::DimNames);
     }
+    // lengthgets, shallow_duplicate and VECTOR_ELT read the list's
+    // elements (its Elt and Duplicate methods)
     if val.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, None, "a package ALTREP list as dimnames"));
     }
@@ -509,6 +518,8 @@ fn tspgets(cx: &mut Cx, x: Root<'_>, val: Root<'_>) -> RResult<()> {
     if val.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, None, "a package ALTREP 'tsp' attribute"));
     }
+    // REAL(val) or INTEGER(val): one of robigo's sequences expands (from
+    // C's setAttrib it arrives unexpanded)
     cx.materialize(val)?;
     let vv = val.bind(cx);
     let p: [f64; 3] = match vv.view() {
@@ -558,8 +569,13 @@ fn commentgets(cx: &mut Cx, x: Root<'_>, comment: Root<'_>) -> RResult<()> {
     }
 }
 
+/// `row_names_gets(vec, val)`: character or integer row names; `1:n` (or
+/// `c(NA, n)`, or a double `c(NA, n)` a careless `dput` leaves) is stored
+/// in the compact form `c(NA_integer_, n)`.
 // R: attrib.c:row_names_gets
 fn row_names_gets(cx: &mut Cx, x: Root<'_>, val: Root<'_>) -> RResult<()> {
+    // a package class's double vector of length 2: REAL(val)[0] is its
+    // Dataptr method
     if val.bind(cx).sexptype() == REALSXP && val.bind(cx).needs_rooted_altrep() && xlength_mut(cx, val)? == 2 {
         return Err(not_yet(cx, None, "row names from a package ALTREP double vector"));
     }
@@ -577,6 +593,9 @@ fn row_names_gets(cx: &mut Cx, x: Root<'_>, val: Root<'_>) -> RResult<()> {
     }
     // isInteger: not a factor
     if vv.sexptype() == INTSXP && !inherits(vv, b"factor") {
+        // INTEGER_ELT: one of robigo's sequences is read as it is (from C's
+        // setAttrib it arrives unexpanded, and GNU R leaves it so)
+        // any ALTREP but a compact 1:n is installed as it is
         let Some(iv) = vv.as_vector::<i32>() else {
             return install_named(cx, x, RSym::RowNames, val);
         };
@@ -608,9 +627,15 @@ fn row_names_gets(cx: &mut Cx, x: Root<'_>, val: Root<'_>) -> RResult<()> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Copy {
+    /// `if (MAYBE_SHARED(x) || (!IS_ASSIGNMENT_CALL(call) &&
+    /// MAYBE_REFERENCED(x))) x = shallow_duplicate(x)`: the setters'
+    /// rule (`R_shallow_duplicate_attr` is a shallow duplicate here).
     Setter,
+    /// The same rule with a deep `duplicate` (`levels<-`).
     SetterDeep,
+    /// `if (MAYBE_SHARED(x)) x = duplicate(x)` (`comment<-`).
     SharedDeep,
+    /// `if (MAYBE_REFERENCED(x)) x = shallow_duplicate(x)` (`unclass`).
     Referenced,
 }
 
@@ -770,6 +795,8 @@ pub fn do_classgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     })
 }
 
+/// `if (length(v) == 0) v = R_NilValue`, rooted (a package ALTREP
+/// vector's length is its Length method).
 fn generic_length_zero<'s>(cx: &mut Cx, s: Scope<'s>, v: Root<'_>) -> RResult<Root<'s>> {
     match crate::builtin::length_mut(cx, v)? {
         Some(0) => Ok(s.root(cx, cx.nil())),
@@ -970,6 +997,9 @@ const DIM_GETS: Generic = Generic::builtin("dim<-");
 const DIMNAMES_GETS: Generic = Generic::builtin("dimnames<-");
 const LEVELS_GETS: Generic = Generic::builtin("levels<-");
 
+/// `names(x) <- value`: an internal generic; a value other than NULL or a
+/// character vector without attributes goes through `as.character` (R's,
+/// which dispatches) first.
 // R: attrib.c:do_namesgets
 pub fn do_namesgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("names<-").check_arity(cx, call, args)?;
@@ -1033,6 +1063,9 @@ fn has_names(x: Ref<'_>) -> bool {
     super::names(x).is_some()
 }
 
+/// `dim(x) <- value`: an internal generic; the dim set (dropping the
+/// dimnames), then the names removed. Removing a dim from an object with
+/// neither dim nor names copies nothing.
 // R: attrib.c:do_dimgets
 pub fn do_dimgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("dim<-").check_arity(cx, call, args)?;

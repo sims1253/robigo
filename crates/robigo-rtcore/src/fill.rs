@@ -162,6 +162,12 @@ impl<'a> Fill<'a> {
         self.start
     }
 
+    /// Element `i` (each in turn from `start()`) is `c`, the CHARSXP made
+    /// for it: stored, then the poll word read. `Ok(true)`: stop the pass
+    /// now and return `Ok(Ok(()))` (a collection or an interrupt is due);
+    /// the fill serves it and runs the loop again from `i + 1`. `Err`: the
+    /// heap refused `c`'s allocation; return it (`?`), and the fill collects
+    /// and runs the loop again from `i`.
     #[inline(always)]
     pub fn put(&mut self, i: usize, c: Result<Char<'a>, NeedGc>) -> Result<bool, NeedGc> {
         let c = match c {
@@ -230,7 +236,11 @@ pub struct FillList<'a> {
 }
 
 enum IntoList<'a> {
+    /// The first pass: the fresh list/expression vector (no BARRIER/FROZEN
+    /// bit; every unfilled slot holds immortal `R_NilValue`).
     Fresh(FreshVec<'a, Ref<'a>>),
+    /// A pass after a serve: the vector, read again from its root (may be
+    /// old under `young:16`, so stores go through `set_elt`).
     Rooted(Sexp),
 }
 
@@ -240,6 +250,12 @@ impl<'a> FillList<'a> {
         self.start
     }
 
+    /// Element `i` (each in turn from `start()`) is `v`, the completed
+    /// element made for it (Rule 2): stored, then the poll word read.
+    /// `Ok(true)`: stop the pass now and return `Ok(Ok(()))`; the fill
+    /// serves the safepoint and runs the loop again from `i + 1`. `Err`:
+    /// the heap refused `v`'s allocation; return it (`?`), and the fill
+    /// collects and runs the loop again from `i`.
     #[inline(always)]
     pub fn put(&mut self, i: usize, v: Result<Ref<'a>, NeedGc>) -> Result<bool, NeedGc> {
         let v = match v {
@@ -322,6 +338,14 @@ impl<'a> FillPairlist<'a> {
         self.start
     }
 
+    /// Append element `i` (each in turn from `start()`): `(value, tag,
+    /// warning)`. The cons cell is allocated and linked onto the tail through
+    /// the write barrier (`set_cdr`). If `elt` or the cell allocation is
+    /// refused (`Err(NeedGc)`), neither the cell nor its warning is kept and
+    /// the fill retries from `i`. If a warning is present or a poll bit is
+    /// set, returns `Ok(true)` so the pass ends: the fill roots `head` and
+    /// `tail`, raises the warning (if any) once at `i`, serves the safepoint
+    /// (if due), and resumes at `i + 1`.
     #[inline(always)]
     pub fn put(
         &mut self,
@@ -564,6 +588,8 @@ impl Cx {
                     out.set(cx, unsafe { Ref::from_sexp(h, cx) });
                     return Ok(());
                 }
+                // Root the partial chain before raising a warning, collecting,
+                // or serving a safepoint (any of which may move objects).
                 if let Some(h) = new_head {
                     let o = head_root.reset(cx);
                     // SAFETY: `h` is a live cons cell of this isolate and

@@ -1,3 +1,12 @@
+//! Supporting C API exports for `grDevices.so` and `graphics.so`:
+//! per-isolate globals (`R_Home`, `R_TempDir`, `R_Visible`, `OutDec`,
+//! `R_print`, `utf8locale`, `known_to_be_latin1`, `R_interrupts_*`,
+//! `max_contour_segments`), file/pipe/gz/temp helpers, UTF-8/MBCS/iconv
+//! helpers, numeric sorting, `formatReal`/`EncodeReal0` formatting, and
+//! headless X11/Cairo stubs.
+//!
+//! All mutable state is isolate-local in [`SupportState`] (`Cx::ext`, L6),
+//! initialized lazily on first call so `--vanilla -e 1` pays zero overhead.
 use crate::entry;
 use robigo_rtcore::clib::{os_bytes, os_from_bytes};
 use robigo_rtcore::{Cx, Encoding, Rcomplex, Sexp};
@@ -49,6 +58,8 @@ fn intern_gettext_cstr(cx: &Cx, bytes: &[u8]) -> *mut c_char {
     ptr
 }
 
+/// Lazy per-isolate slot so `SupportState` is only allocated on first use
+/// (zero startup cost on `--vanilla -e 1`) and accessible from `&Cx` leaves.
 struct SupportSlot(OnceCell<Box<SupportState>>);
 robigo_rtcore::impl_rebuilt_ext!(SupportSlot);
 
@@ -922,6 +933,8 @@ entry! {
     [1] fn R_ShowMessage(s: *const c_char) -> () => |cx, _s| {
         // SAFETY: C's contract: NULL or a NUL-terminated message.
         let msg = (!s.is_null()).then(|| unsafe { CStr::from_ptr(s) });
+        // (a NULL message reaches the application's callback, as GNU R's
+        // R_ShowMessage passes it on; Rstd_ShowMessage shows nothing)
         if cx.front_end_show_message(msg)? {
             return Ok(());
         }
@@ -996,6 +1009,14 @@ pub(crate) fn cairo_cdynload(cx: &mut robigo_rtcore::Cx, local: bool, now: bool)
     }
 }
 
+// ---- Native gettext / bindtextdomain interposition (leaf) ------------------
+//
+// Packages compiled against `<libintl.h>` call `dgettext`/`dcgettext`/
+// `dngettext`/`dcngettext`/`gettext`/`ngettext`/`bindtextdomain`/`textdomain`.
+// Exporting these from the runtime bridges native code to the active isolate's
+// `TextDomains`, `LC_MESSAGES`, and `LANGUAGE` without touching process-global
+// libc state. Calls outside a native isolate entry fall through to libc via
+// `dlsym(RTLD_NEXT, ...)`.
 #[cfg(unix)]
 const LC_MESSAGES_VAL: c_int = libc::LC_MESSAGES;
 #[cfg(not(unix))]

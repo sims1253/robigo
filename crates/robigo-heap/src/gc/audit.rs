@@ -1,3 +1,29 @@
+//! Diagnostic audit for untraced heap-address words in written heap images
+//! and live heaps (G6 #1235).
+//!
+//! A heap image's relocation rewrites only words named in the pointer bitmap
+//! (which [`Core::write_image`] populates from [`Sexp::trace_fields`], slot
+//! frame keys, symbol words, and shared-constant words) plus binary-relative
+//! external pointers. Any 8-byte-aligned word inside a heap object that holds
+//! a heap, shared-constant, or symbol address without being traced would either:
+//! - remain a raw address from the writer's live heap/shared/arena (never
+//!   remapped into the image's range), or
+//! - land inside `[link_base, link_base + body_len)` without a set bitmap bit
+//!   (never relocated when loaded away from `link_base`).
+//!
+//! This module provides three diagnostic checks:
+//! - [`scan_body`]: pure byte-level scan of a written image body for any
+//!   8-byte-aligned word falling in `[link_base, link_base + body_len)` (masked
+//!   with `!KIND_MASK` for tagged slot keys) that is missing from the pointer
+//!   relocation bitmap.
+//! - [`Core::audit_image`]: writes an image and runs [`scan_body`] plus a
+//!   stale-writer-address check against the live heap's chunks, shared
+//!   constants, and symbol arena.
+//! - [`Core::audit_heap`]: walks every reachable object in a live heap (even if
+//!   the heap contains image-refused kinds such as weak references or external
+//!   pointers outside the binary) and reports any untraced word holding a live
+//!   heap, shared-constant, or symbol-arena address, together with the refusal
+//!   inventory.
 use super::image::{
     BLOCK_MAGIC, ObjectRefusal, SYM_BYTES, classify_object_refusal, defined_bytes, for_each_weakref_field, is_slots,
     slot_keys, sym_off,
@@ -80,6 +106,8 @@ pub struct HeapAudit {
     pub traced_words: usize,
     pub refusals: HeapRefusalCounts,
     pub untraced: Vec<UntracedWord>,
+    /// Untraced words inside atomic numeric/string payloads (kept separate to
+    /// avoid reporting arbitrary user bits as pointer bugs).
     pub atomic_payload_hits: Vec<UntracedWord>,
 }
 
@@ -131,6 +159,9 @@ fn rd_u16(b: &[u8], off: usize) -> u16 {
     u16::from_le_bytes(b[off..off + 2].try_into().unwrap())
 }
 
+/// Whether `field_off` is a known non-pointer header/metadata word of an object
+/// of `(sexptype, flags)` (so hash/counter bit patterns are never confused with
+/// addresses).
 fn is_metadata_word(sexptype: u8, obj_flags: u8, field_off: usize) -> bool {
     if field_off == 0 {
         return true;
@@ -317,6 +348,9 @@ fn scan_body_impl(
                 }
             }
             Kind::ArenaSymTab => {
+                // Active entries are relocated directly by `install` from
+                // `Tables::arena_symtab`; verify no entry still holds a raw
+                // writer address, and scan any unused/trailing padding as raw.
                 let seg_end = seg.off + seg.len;
                 let mut cursor = seg.off;
                 if let Some((start, end)) = t.arena_symtab_range() {
@@ -335,6 +369,10 @@ fn scan_body_impl(
                 }
             }
             Kind::HeapTables => {
+                // Active slices (`chars`, `core_syms`, `printnames`, `frozen`,
+                // ordered and non-overlapping per `Tables::parse`) are
+                // relocated directly by `install`; verify no slot holds a raw
+                // writer address and scan any gaps/padding as raw.
                 let seg_end = seg.off + seg.len;
                 let mut cursor = seg.off;
                 for (start, end) in t.heap_tables_ranges() {

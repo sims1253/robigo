@@ -1,3 +1,14 @@
+//! Native entries on a target that compiles no C (`robigo_no_c`:
+//! `wasm32-wasip1`, `wasm32-unknown-unknown`): there is no `dlopen`, no
+//! conservative C stack scan, and no C `setjmp`/`longjmp`.
+//!
+//! Built-in pure-Rust base packages (`tools`, `graphics`, `grDevices`, `grid`,
+//! `splines`, `parallel`, `stats`) are still dispatched through [`try_call65`]
+//! and [`try_call6`] by exact WebAssembly function signature (`(i32, ...) ->
+//! i32 | ()`, etc.). When an export body raises an R error, it marks the
+//! innermost landing's [`JmpBuf`] via [`mark_jumped`] and returns a sentinel
+//! value cleanly through normal Rust/Wasm return, so every frame drops cleanly
+//! with zero SJLJ overhead.
 use super::{Ret6, Ret65};
 use std::cell::Cell;
 use std::ffi::{c_int, c_void};
@@ -315,6 +326,9 @@ pub unsafe fn try_call6(
     c_int::from(unsafe { (*jb).jumped.get() })
 }
 
+/// Never reached on `robigo_no_c`: Rust exports leave via [`mark_jumped`] and
+/// normal return instead of `longjmp`.
+///
 /// # Safety
 /// None needed: it refuses.
 pub unsafe fn jump(_jb: *mut JmpBuf) -> ! {

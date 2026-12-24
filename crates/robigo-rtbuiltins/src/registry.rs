@@ -5,12 +5,25 @@ use crate::{
 };
 use robigo_rtcore::{Args, Cx, Out, RResult, Ref, Root, View};
 
+/// A builtin (`.Primitive` or `.Internal`): GNU R's `do_*` signature on the
+/// isolate (docs/g3.md §2.4). `call` is the call as written (for
+/// `errorcall`/`warningcall`), `args` the arguments (values for a
+/// builtin, the call's argument expressions for a special), `env` the
+/// caller's environment; the result goes to `out`. A builtin that serves
+/// several names (`do_arith`) is one Rust function per name, generic over
+/// its names.c `code`.
 pub type BuiltinFn = for<'a, 'b, 'c, 'd> fn(&mut Cx, Root<'a>, Args<'b>, Root<'c>, Out<'d>) -> RResult<()>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Visibility {
     On,
     Off,
+    /// X = 2: the builtin decides: it sets `R_Visible` itself with
+    /// [`Cx::set_visible`] before it returns (GNU R's `do_invisible` sets it
+    /// off), and [`Builtin::invoke`] leaves what it set. (A special or an
+    /// `.Internal` starts with it on, as GNU R's `eval` and `do_internal`
+    /// set it before the call; a primitive builtin finds what evaluating its
+    /// arguments left.)
     Custom,
 }
 
@@ -72,6 +85,10 @@ pub struct PpInfo {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Effect {
+    /// The result, warnings and errors depend only on the argument values
+    /// and the isolate's locale. It may dispatch (an internal generic) or
+    /// coerce through R code when an input is an object or package ALTREP:
+    /// those inputs are what makes a call callback-capable.
     Pure,
     Env,
     Calls,
@@ -107,6 +124,12 @@ impl Builtin {
         self.eval % 10 == 1
     }
 
+    /// Call the builtin as GNU R's `eval` does (the dispatch boundary): set
+    /// `R_Visible` from names.c's eval column before the call (a special or
+    /// an `.Internal` always, a primitive builtin unless the column says it
+    /// decides) and after it (unless it decides), and check that a call that
+    /// returned `Ok` wrote `out`: panics otherwise, since an unwritten result
+    /// is the builtin's bug, not a NULL one.
     // R: eval.c:eval (SPECIALSXP, BUILTINSXP), names.c:do_internal
     pub fn invoke(&self, cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
         // a builtin may change what an argument expression evaluates to
@@ -128,6 +151,9 @@ impl Builtin {
         Ok(())
     }
 
+    /// `checkArity(op, args)` / `Rf_checkArityCall`: GNU R's message when
+    /// the number of arguments is not [`Builtin::arity`] (an `.Internal`'s
+    /// with the context's call, a primitive's with its own).
     // R: errors.c:Rf_checkArityCall
     #[inline(always)]
     pub fn check_arity(&self, cx: &mut Cx, call: Root<'_>, args: Args<'_>) -> RResult<()> {
@@ -219,6 +245,8 @@ use crate::kernel::relop::{EQOP, GEOP, GTOP, LEOP, LTOP, NEOP};
 use Effect::{Calls, Env, External, Pure, Rng};
 use PpKind::{Binary, Binary2, Unary};
 
+/// The registry: names.c's rows for the builtins of this crate, in names.c's
+/// order.
 // R: names.c:R_FunTab
 pub static BUILTINS: &[Builtin] = &[
     // subset.c
@@ -866,6 +894,14 @@ pub fn by_name(name: &str) -> Option<&'static Builtin> {
     BUILTINS.iter().find(|b| b.name == name)
 }
 
+/// The `PPINFO` of names.c's primitive `name`, for deparse
+/// (`PPINFO(SYMVALUE(op))`): the rows whose kind is not `PP_FUNCALL`, every
+/// primitive of R 4.6.2's table; any other name is `PP_FUNCALL`, `PREC_FN`.
+/// (Some `PP_FUNCALL` rows carry `PREC_LEFT`, the replacement functions;
+/// deparse never reads a `PP_FUNCALL` row's precedence.) The `.Internal`
+/// rows of other kinds (`as.function.default`, `is.loaded`,
+/// `recordGraphics`) are not here: deparse reads the PPINFO of a symbol's
+/// base binding, which for an `.Internal` is its closure.
 // R: names.c:R_FunTab (the PPinfo column)
 pub fn pp_info(name: &str) -> PpInfo {
     use PpKind::*;
@@ -960,6 +996,9 @@ mod tests {
         });
     }
 
+    /// On entry to an X = 2 `.Internal`, `R_Visible` is on (names.c's
+    /// `do_internal` sets it before every internal); an X = 2 primitive
+    /// builtin finds what came before (here off).
     #[test]
     fn invoke_sets_r_visible_on_entry_as_gnu_r_does() {
         let mut iso = OwnedIsolate::new();

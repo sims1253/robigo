@@ -77,6 +77,9 @@ fn amatch_bounds(cx: &mut Cx, r: Root<'_>, what: &str) -> RResult<[f64; 5]> {
     }
 }
 
+/// Determine `(use_bytes, use_wide)` for approximate matching, matching
+/// `agrep.c`'s `useBytes` / `useWC` selection. When `first_pat_only` is true,
+/// only element 0 of `vecs[0]` is inspected (as `do_agrep` and `do_aregexec` do).
 fn amatch_mode(cx: &Cx, use_bytes: bool, vecs: &[Root<'_>], first_pat_only: bool) -> (bool, bool) {
     let na = cx.na_string();
     let mut bytes = use_bytes;

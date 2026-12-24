@@ -38,6 +38,8 @@ unsafe extern "C" {
 
 const RTLD_DL_LINKMAP: c_int = 2;
 
+/// A C string copied into a buffer of `N` bytes (cut there), so a record
+/// does not hold the loader's own strings.
 struct Text<const N: usize> {
     b: [u8; N],
     n: usize,

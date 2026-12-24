@@ -1,3 +1,9 @@
+//! The lazy-load and save/load internals GNU R's build reaches (L4):
+//! builtin.c's `makeLazy` (each lazy-load binding a promise of the fetch),
+//! saveload.c's `loadInfoFromConn2` (a saved file's serialization header)
+//! and the file pair `save.to.file` / `load.from.file` (cmp.R's
+//! `cmpfile`/`loadcmp`), in formats 2 and 3. GNU R's version 1 and older
+//! formats say they are not implemented yet.
 use super::{Format, read, write};
 use crate::connections;
 use robigo_heap::types::*;
@@ -18,6 +24,11 @@ pub fn do_makelazy(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
         return Err(cx.error("invalid 'assign.env' argument"));
     }
     let n = names.bind(cx).len().unwrap_or(0);
+    // Fast-path: when `expr` is a plain attribute-free LANGSXP call with >= 2
+    // cells whose elements are all symbols/NULL (e.g.
+    // `lazyLoadDBfetch(key, datafile, compressed, envhook)`), we can clone its
+    // shallow cons spine directly in `cx.build` instead of running full
+    // recursive `cx.duplicate` on every binding.
     let mut plain_call_len = plain_sym_call_len(cx, expr.bind(cx));
     for i in 0..n {
         cx.scope(|cx, s| {
@@ -412,6 +423,8 @@ fn rc_name(cx: &mut Cx, x: Root<'_>) -> RResult<Option<std::path::PathBuf>> {
     Ok(Some(robigo_rtcore::clib::path_from_bytes(&e).into_owned()))
 }
 
+/// `defaultSaveVersion()`: `R_DEFAULT_SAVE_VERSION` when it is 2 or 3,
+/// else 3, read once (GNU R's static).
 // R: saveload.c:defaultSaveVersion
 fn default_save_version() -> i32 {
     static DFLT: std::sync::OnceLock<i32> = std::sync::OnceLock::new();

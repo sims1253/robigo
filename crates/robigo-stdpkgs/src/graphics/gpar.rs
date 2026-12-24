@@ -251,6 +251,8 @@ impl SnapshotField for c_ushort {
     }
 }
 
+// The snapshot codec stores each `GUnit` field as a 4-byte `c_int` at its
+// `repr(C)` offset; pin the size so a repr change cannot corrupt `GPar` snapshots.
 const _: () = assert!(std::mem::size_of::<GUnit>() == std::mem::size_of::<c_int>());
 
 impl SnapshotField for GUnit {

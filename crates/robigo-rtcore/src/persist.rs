@@ -11,6 +11,18 @@ use std::ptr::NonNull;
 
 pub const ISOLATE_PERSIST_VERSION: u32 = 1;
 
+/// Compile-time persistence contract for every per-isolate extension installed
+/// via [`Cx::set_ext`].
+///
+/// Requiring `T: PersistExt` on `Cx::set_ext` guarantees that no extension can
+/// be added anywhere in `robigo-rtcore`, `robigo-rtbuiltins`, `robigo-rt`, or
+/// `robigo-rtapi` without explicitly choosing one of:
+/// - **persisted** (`PERSIST_TAG = Some("crate::Type")`, encoding and diffing
+///   via `#[derive(Persist)]`),
+/// - **rebuilt** (`PERSIST_TAG = None`, recreated empty or by its layer's load
+///   rebuild hook), or
+/// - **blocking** (`BLOCKS_SNAPSHOT = true`, e.g. Tier 1 `native_jit::Engine`
+///   if native code was already compiled before a boundary).
 pub trait PersistExt: 'static {
     /// Unique stable tag name for persisted extensions (`None` for rebuilt
     /// extensions that are recreated on load).
@@ -117,6 +129,8 @@ pub(crate) fn build_sym_by_id(core: &Core) -> Vec<Sexp> {
         }
     }
     let mut table = vec![Sexp::NULL; max_id + 1];
+    // Pre-allocated shared symbols not in the symbol arena: id 0 = R_UnboundValue,
+    // id 1 = R_MissingArg (`robigo-heap/src/shared.rs`).
     table[0] = core.unbound();
     table[1] = core.missing_arg();
     for s in core.symbols() {
@@ -162,6 +176,8 @@ pub(crate) mod roots_field {
     }
 }
 
+/// Placeholder `HeapId` used while decoding `Isolate` before `OwnedIsolate::from_image`
+/// fills `iso.heap` from the loaded `Core::id()`.
 pub(crate) fn placeholder_heap_id() -> HeapId {
     // SAFETY: immediately overwritten by `core.id()` before the isolate is
     // returned from `OwnedIsolate::from_image`.
@@ -216,6 +232,11 @@ impl Trace for RootVec {
     }
 }
 
+/// Split the top-level authenticated metadata blob embedded in a start image's
+/// `tables` section into `(embedder_header, isolate_payload)`.
+///
+/// The embedder's `accept_meta` callback can inspect `embedder_header` (for
+/// example, the `StartInputs` manifest) BEFORE `robigo-heap` maps the body.
 pub fn split_image_meta(meta: &[u8]) -> Result<(&[u8], &[u8]), PersistError> {
     if meta.len() < 12 {
         return Err(PersistError::Truncated);
@@ -319,6 +340,11 @@ impl Cx {
 
         let (raw_bytes, roots) = body_enc.into_parts();
 
+        // Assemble final `meta`:
+        //   [version: u32][header_len: u64][header bytes]
+        //   [iso_len: u64][iso bytes]
+        //   [ext_count: u64] { [tag_len: u64][tag][payload_len: u64][payload] }*
+        //   [extra_len: u64][extra bytes]
         let mut meta = Vec::with_capacity(12 + header.len() + raw_bytes.len() + 64 + ext_spans.len() * 32);
         meta.extend_from_slice(&ISOLATE_PERSIST_VERSION.to_le_bytes());
         meta.extend_from_slice(&(header.len() as u64).to_le_bytes());

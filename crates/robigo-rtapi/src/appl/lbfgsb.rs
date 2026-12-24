@@ -1,3 +1,8 @@
+//! Pure-Rust port of GNU R 4.6.2 `src/appl/lbfgsb.c` (L-BFGS-B v2.3).
+//!
+//! All state that GNU R kept in function-local `static` variables (`setulb`,
+//! `mainlb`, `dcsrch`) is stored in [`LbfgsbState`] on the caller's stack,
+//! keeping L-BFGS-B 100% isolate-safe (L6) and re-entrant.
 use super::Rprintf;
 use crate::linpack::{dpofa_, dtrsl_};
 use std::ffi::c_int;

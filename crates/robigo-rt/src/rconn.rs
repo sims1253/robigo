@@ -1,7 +1,18 @@
+//! GNU R's public `struct Rconn` (`R_ext/Connections.h`, version 1, the A5
+//! note's decision C): a connection's state as C reads and writes it through
+//! `Rconnection` (`getConnection`, `R_GetConnection`). A robigo connection
+//! holds one as its own state ([`crate::connections::Conn`]), so what C
+//! writes there (`con->isopen`, `con->mode`, ...) is what R sees.
+//!
+//! The layout is GNU R's on x86-64 (LP64), measured against GNU R 4.6.2's
+//! header and asserted here and in robigo's `Rconnections.h`
+//! (`crates/robigo-rtapi/internal`). The method pointers are robigo-rtapi's
+//! entries ([`CMethods`]), which call the runtime.
 use std::ffi::{c_char, c_int, c_void};
 
 pub type Rboolean = c_int;
 
+/// `struct Rconn`, GNU R's field order and types.
 #[repr(C)]
 pub struct RconnC {
     pub class: *mut c_char,
@@ -38,6 +49,7 @@ pub struct RconnC {
     pub save: c_int,
     pub save2: c_int,
     pub encname: [c_char; 101],
+    /// iconv_t, NULL if not in use
     pub inconv: *mut c_void,
     pub outconv: *mut c_void,
     pub iconvbuff: [c_char; 25],

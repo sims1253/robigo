@@ -1,3 +1,11 @@
+//! T2: code made from R objects stays current until a cell it was made
+//! from is written through a setter (docs/g3.md §9.3; robigo-rtcore's code
+//! floors). R code never writes a call or a formals cell in place, so
+//! ordinary evaluation, in each profile and under GNU R's JIT decisions,
+//! leaves the floors at zero: no code is ever made stale by robigo's own
+//! writes. The writes from C, and what runs after them, are checked against
+//! GNU R 4.6.2 by `tests/rt/capi/closure-mutation.R` and
+//! `callback-mutation.R`.
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 
@@ -22,6 +30,11 @@ fn ordinary_evaluation_makes_no_tracked_write() {
     }
 }
 
+/// Marking walks a worklist, not the native stack: a call nested 200,000
+/// deep (data C can build and quote) is marked when a write puts it under a
+/// marked `quote()`, on a test thread's 2 MiB stack. Allocating it under
+/// gctorture or the moving collector would take a collection per cell, so
+/// the test skips there.
 #[test]
 fn deeply_nested_calls_are_marked_without_recursion() {
     if std::env::var("ROBIGO_GCTORTURE").as_deref() == Ok("1") {

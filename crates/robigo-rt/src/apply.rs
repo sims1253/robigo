@@ -107,6 +107,13 @@ pub fn apply_special_args(
     }
 }
 
+/// The isolate's `force_and_call` hook: `R_forceAndCall(call, n, rho)`
+/// (`lapply`'s and `vapply`'s `FUN(X[[i]], ...)` with `n` 1, `mapply`'s
+/// call, `forceAndCall`), under its PROTECT(fun) and the arguments' or
+/// the call's: the function is `findFun` of a symbol head, else the head
+/// evaluated; a primitive is called as `eval` calls it but with no
+/// `check_stack_balance`; a closure is applied to the call's promised
+/// arguments, the first `n` forced before its body runs.
 // R: eval.c:R_forceAndCall
 pub fn force_and_call(cx: &mut Cx, call: Root<'_>, n: i32, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     force_and_call_with(cx, call, n, rho, None, out)
@@ -427,6 +434,13 @@ pub fn do_force_and_call(
     })
 }
 
+/// `eval(call, rho)` for a call made at run time (complex assignment's
+/// getter and setter calls, `do.call`'s): `eval`'s LANGSXP case, the
+/// function found from `rho` and applied, without the call compiler or
+/// its cache (the call is new each time; its arguments are evaluated as
+/// compiled code, and a language special such as `quote` or `<-` still
+/// compiles its own form). Byte code is inactive while it runs, as in
+/// `eval`.
 // R: eval.c:eval (LANGSXP)
 pub fn eval_call(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     if prims::state(cx).ref_eval.get() {

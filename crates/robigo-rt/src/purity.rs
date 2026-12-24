@@ -149,6 +149,7 @@ pub enum Reason {
 }
 
 impl Reason {
+    /// Every reason, in [`Reason::index`] order.
     pub const ALL: [Reason; 16] = [
         Reason::Fold,
         Reason::FoldCondition,
@@ -201,6 +202,10 @@ pub struct PureFold {
     _sealed: (),
 }
 
+/// The licence to evaluate a fold whose purity is not proven: only a
+/// compile that is not routed has one (`v2`'s and `always`' own V2
+/// compiles, robigo-rt's today: the observable-fold path that step 4 of
+/// the ruling deletes).
 pub struct Unproven {
     _sealed: (),
 }
@@ -215,6 +220,12 @@ pub fn routes(st: &RtState) -> bool {
     st.compiler.get() == crate::jit::Compiler::Auto
 }
 
+/// The classifier of a fold `fun(args)` named `sym`, which the compile
+/// asked for ([`crate::fold::FoldReq`]), with `args` its argument values as
+/// they come to it (constants of the source, earlier folds' values): a
+/// [`PureFold`], or why not. Outside a routed compile every fold is
+/// [`Licence::Unproven`].
+///
 /// # Safety
 /// `sym`, `fun` and `args` are live objects of `cx`'s isolate.
 // R: cmp.R:getFoldFun, constantFoldCall (cmp.R:446-483)
@@ -385,6 +396,25 @@ pub fn fetch_runs_code(cx: &mut Cx, p: robigo_rtcore::Root<'_>) -> robigo_rtcore
     })
 }
 
+/// What every routed compile reads first, as cmp.R's `cmpfun` and
+/// `compile` do before anything else: the compiler's entry points are its
+/// own (no function of base or value of it a compile reads written, and
+/// no binding of the compiler's namespace unlocked, since the routing
+/// began watching them, [`watch`], the compiler's namespace
+/// loaded, and the one registered now the one watched, [`watched`]), no
+/// write into the handler tables cmp.R reads ([`WATCHED_TABLES`]), no
+/// method cmp.R's S3 dispatches may find defined since then
+/// ([`WATCHED_METHODS`]), `attr()` gives no partial match's warning, an
+/// assignment that extends a vector none (`check.bounds`), and
+/// `compilerOptions`, as
+/// `make.toplevelContext`'s four `getCompilerOption` reads see it, is the
+/// default: the binding of `compilerOptions` an environment, its four
+/// bindings plain (a lazy binding's promise reported as [`Need::Force`],
+/// forced by the caller when it is a lazy-load fetch) and `optimize = 2`,
+/// `suppressAll = TRUE`, `suppressNoSuperAssignVar = FALSE`,
+/// `suppressUndefined = c(".Generic", ".Method", ".Random.seed", ".self")`,
+/// none with attributes.
+///
 /// # Safety
 /// Nothing collects while it runs (it reads raw bindings).
 // R: eval.c:R_cmpfun1; cmp.R:24-36 (compilerOptions, getCompilerOption),
@@ -399,6 +429,8 @@ pub unsafe fn entry(cx: &Cx, st: &RtState) -> Result<(), Need> {
     if cx.method_defs() != base.defs {
         return Err(Need::Handoff(Reason::Dispatch));
     }
+    // (cmp.R's `attr()` reads would warn of a partial match: the `srcref`
+    // of code, a frame's `name`; FALSE by default)
     if cx.warn_partial_match_attr() {
         return Err(Need::Handoff(Reason::Warning));
     }
@@ -519,6 +551,9 @@ pub(crate) mod watched_fetches_persist {
 
     pub(crate) fn decode(dec: &mut PersistDecoder<'_>) -> Result<RefCell<Vec<(u64, &'static [u8])>>, PersistError> {
         let len = dec.read_usize()?;
+        // `watch()` records at most one unfetched lazy-load binding per
+        // `WATCHED_TABLES` entry, so the list never exceeds
+        // `WATCHED_TABLES.len()`; reject longer lengths as corrupt.
         if len > WATCHED_TABLES.len() {
             return Err(PersistError::LengthOverflow);
         }
@@ -692,6 +727,16 @@ pub fn watch(cx: &mut Cx, fresh: bool) -> robigo_rtcore::RResult<()> {
     Ok(())
 }
 
+/// A value `v` that `lazyLoadDBfetch` read from record `off` of the
+/// compiler's database ([`crate::serialize`]): when it is one of the handler tables
+/// [`watch`] left to be fetched, its writes are counted from now on, as
+/// [`watch`] counts a table fetched before it. A table that cannot be
+/// watched (not hashed) hands every compile off. Its record leaves the
+/// list (a copy of the binding's promise fetched again makes a table that
+/// cmp.R does not read). A fetch of any other record compares its offset
+/// with the ones left, and looks for its package only on a match: in a
+/// session where cmp.R never runs the three stay listed, and every fetch
+/// pays that compare.
 pub fn watch_fetched(cx: &mut Cx, off: u64, v: robigo_rtcore::Root<'_>) {
     let name = {
         let mut records = crate::prims::state(cx).watched_fetches.borrow_mut();
@@ -708,6 +753,17 @@ pub fn watch_fetched(cx: &mut Cx, off: u64, v: robigo_rtcore::Root<'_>) {
     }
 }
 
+/// [`entry`] for a compile from source that no JIT compile asked for (the
+/// crosscheck's, [`crate::compile`]), which compares with code cmp.R made
+/// earlier, maybe at GNU R's build: no function of base or value of it a
+/// compile reads written, no binding of the compiler's namespace
+/// unlocked, nothing written into the handler
+/// tables and no watched method defined, since the routing began watching
+/// them (one may have held another value when cmp.R compiled; before then,
+/// the changes are base's start-up's own), and the options
+/// are the default, or the compiler is not loaded, or is loading and has
+/// not bound them yet (they are then the default cmp.R starts with).
+///
 /// # Safety
 /// As for [`entry`].
 pub unsafe fn source_state(cx: &Cx, st: &RtState) -> Result<(), Need> {

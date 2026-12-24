@@ -5,6 +5,16 @@ use std::process::Command;
 #[path = "common/db_tree.rs"]
 mod db_tree;
 
+/// The start-up variables the fixture's process must not inherit, each
+/// with a value that would change the result if it leaked in (the second
+/// test sets them all): GNU R's JIT, byte-code and dispatch settings
+/// (eval.c's R_init_jit_enabled and R_CheckJIT, objects.c's usemethod
+/// read them), and robigo's switches that change what runs (the boot, a
+/// planted clear) or write reports to stderr (`ROBIGO_GC_STATS`, whose
+/// `check`, rt-ci's gctorture step's, writes the collector's report at
+/// exit: no setting checks without it; the translation cache's `verify`,
+/// as scripts/rt-home-db.sh exports it). The torture and collector modes
+/// rt-ci's steps set for the crate tests stay: they change no output.
 const CLEARED: &[(&str, &str)] = &[
     ("R_ENABLE_JIT", "0"),
     ("R_JIT_STRATEGY", "2"),
@@ -53,6 +63,9 @@ fn check(cmd: &mut Command) {
     assert_eq!(out.status.code(), Some(status), "exit status");
 }
 
+/// R_CheckJIT never compiles a closure whose BODY is byte code, even of a
+/// version bcEval runs as its source (eval.c:1589): under strategy 4 the
+/// replaced tryCmpfun is called once and every call runs the fallback.
 #[test]
 fn a_byte_code_body_is_never_compiled_again_under_strategy_4() {
     check(&mut db_tree::rt_command());

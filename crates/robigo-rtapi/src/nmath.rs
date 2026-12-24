@@ -223,6 +223,10 @@ pub extern "C" fn Rf_dpois_raw(x: f64, lambda: f64, give_log: c_int) -> f64 {
     pgamma::dpois_raw(x, lambda, give_log != 0)
 }
 
+/// `Rf_dpsifn(x, n, kode, m, ans, nz, ierr)`: the derivatives of the
+/// digamma function, `m` of them into `ans`; it neither warns nor errs
+/// (`ierr` says what went wrong), so a leaf.
+///
 /// # Safety
 /// `ans` holds `m` doubles, `nz` and `ierr` one int each.
 // R: nmath/polygamma.c:dpsifn

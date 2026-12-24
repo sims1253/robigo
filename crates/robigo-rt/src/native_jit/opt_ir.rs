@@ -64,6 +64,9 @@ impl OptType {
 pub enum EffectKind {
     Pure,
     MayDeopt,
+    /// Commits an observable R side effect (store, `<<-`, call, warning,
+    /// allocation, visibility change). Never reordered across other effects or
+    /// replayed after deoptimization.
     Effectful,
 }
 
@@ -78,6 +81,10 @@ pub enum OptSlotValue {
     DelayedArg(u16),
     Missing,
     Unbound,
+    /// Deferred `Op::GetFun` result: resolve immortal symbol `sym` as a
+    /// function in this frame's enclosing environment on deoptimization (keeps
+    /// compiled code moving-GC safe while restoring the callee register if a
+    /// forced deopt lands right on `Op::Call`).
     FunLookup(Sexp),
 }
 
@@ -85,6 +92,9 @@ pub enum OptSlotValue {
 pub struct FrameSnapshot {
     pub code_stamp: u64,
     pub depth: u16,
+    /// Bytecode PC where the VM will resume this frame.
+    /// For non-innermost frames (`depth < innermost`), this is the continuation
+    /// PC right after the inlined `Op::Call`.
     pub vm_pc: u32,
     pub dst_reg: Option<u16>,
     pub nargs: u16,
@@ -110,6 +120,7 @@ impl DeoptState {
 
 #[derive(Clone, Debug)]
 pub struct OptInst {
+    /// Resulting SSA value (always unique within the function).
     pub id: ValueId,
     pub ty: OptType,
     pub vm_pc: u32,
@@ -126,6 +137,7 @@ pub enum OptOp {
     ConstNil,
     ConstStr(u32),
     Param(u16),
+    /// Read local/formal slot `slot` (0-based in `shape`).
     ReadSlot(u16),
     Arith {
         op: u8,
@@ -537,6 +549,11 @@ impl OptFunction {
             }
         }
 
+        // 4. Effect-ordering zero-replay verification (forward dataflow):
+        //    Track the highest committed effect `vm_pc` per frame depth along
+        //    every reachable CFG path. At every deopt reachable after an effect
+        //    in frame `d` at `effect_pc`, that frame's resume PC MUST satisfy
+        //    `resume_pc > effect_pc`.
         let mut in_eff: Vec<Option<HashMap<u16, u32>>> = vec![None; n];
         in_eff[0] = Some(HashMap::new());
         let mut work = vec![0usize];
@@ -641,6 +658,13 @@ impl OptFunction {
         }
     }
 
+    /// Run effect-preserving optimizing passes on this IR function:
+    /// 1. Redundant `GuardBase` elimination within basic blocks (reset across
+    ///    any `Effectful` super-assign/call boundary).
+    /// 2. Pure constant folding (unary/binary scalar arithmetic & comparisons
+    ///    that cannot overflow or warn).
+    /// 3. Dead pure instruction elimination (never removing any value captured
+    ///    by a live `DeoptState` or any `MayDeopt`/`Effectful` instruction).
     pub fn optimize(&mut self) {
         // Pass 1: intra-block redundant `GuardBase` elimination (respects effect barriers).
         for blk in &mut self.blocks {

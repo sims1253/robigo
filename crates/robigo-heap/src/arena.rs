@@ -63,6 +63,11 @@ pub(crate) fn unlock_after_fork() {
     unsafe { LOCK.unlock() };
 }
 
+/// The arena's lock, held by the caller until the guard drops: a fork
+/// test's stand-in for a thread inside `install` (not for other uses). The
+/// guard is neither `Send` nor `Sync`, so it unlocks on the thread that
+/// locked.
+///
 /// # Safety
 /// The caller interns nothing (no `install`, no new heap) while it holds the
 /// guard, and drops it on this thread.
@@ -100,6 +105,7 @@ fn segment_bytes(need: usize) -> usize {
 }
 
 impl Inner {
+    /// `size` granule-aligned bytes for a new object.
     fn take(&mut self, size: usize) -> *mut u8 {
         debug_assert!(size.is_multiple_of(GRANULE));
         if (self.end as usize).saturating_sub(self.next as usize) < size {
@@ -154,6 +160,8 @@ impl Inner {
         id
     }
 
+    /// A new symbol named by `name` (a CHARSXP of the arena, or the shared
+    /// ""), complete: published by the caller.
     fn new_symbol(&mut self, name: Sexp, bits: (u8, u16)) -> Sexp {
         let sh = crate::shared::shared();
         let id = self.next_id();
@@ -203,6 +211,9 @@ impl Inner {
     }
 }
 
+/// The header flags a symbol rule (`gc::set_symbol_bits`) may give a new
+/// symbol: GNU R's `DISABLE_REFCNT(R_LastvalueSymbol)`. Any other bit is
+/// refused before the symbol is made.
 pub(crate) const SYMBOL_RULE_FLAGS: u8 = flags::NO_TRACKREFS;
 
 /// The symbol named `name`, whose [`hash_bytes`] is `h`, made if no heap of
@@ -244,6 +255,11 @@ pub(crate) fn is_pristine() -> bool {
     locked(|a| a.names.is_none() && a.next_id == crate::shared::FIRST_SYMBOL_ID)
 }
 
+/// Adopt a heap image's pre-built symbol table into a pristine process
+/// arena in O(1), without touching individual symbols. Returns `true` if
+/// the arena was pristine and took the table; `false` if another thread or
+/// heap already initialized the arena (caller falls back to [`adopt`]).
+///
 /// # Safety
 /// - If `table` is `Some((ptr, slots, len))`, `ptr..ptr+slots` satisfies
 ///   [`SymTable::from_mapped`] and lives in memory that is never freed for
@@ -283,6 +299,14 @@ pub(crate) struct Adopted {
     pub(crate) ids_changed: bool,
 }
 
+/// Take an image's symbols into the process, under the arena's lock: a name
+/// the process has is its symbol (the copy is not used); any other copy is
+/// published as the process's symbol of that name. In a process whose
+/// arena is untouched (no symbol made yet: a start that maps an image
+/// before anything installs) every copy keeps its image id, and the next
+/// symbol made takes the id after the largest. Otherwise an adopted copy
+/// takes the next free id, written into its 4th word.
+///
 /// # Safety
 /// Each `copy` is a complete symbol in memory that is never freed nor
 /// written by the caller once this returns (the arena publishes it): its
@@ -347,6 +371,8 @@ pub(crate) unsafe fn adopt(syms: &[ImageSymbol<'_>]) -> Adopted {
     })
 }
 
+/// GNU R's `mkSymMarker(mkChar(""))`: a new symbol named "" that is in no
+/// table (`R_RestartToken`, one per isolate).
 pub(crate) fn new_marker() -> Sexp {
     let blank = crate::shared::shared().blank_string;
     locked(|a| a.new_symbol(blank, (0, 0)))

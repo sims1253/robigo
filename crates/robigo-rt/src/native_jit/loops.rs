@@ -1,3 +1,18 @@
+//! Tier 1 Cranelift Hot Loop Compiler (`for`, `while`, `repeat`).
+//!
+//! Compiles hot `Profile::Bc` loop regions (`head..=backjmp_pc`, including
+//! nested loops) to native machine code using Cranelift 0.138, with:
+//! - unboxed scalar variables and registers (`Real`, `Int`, `Lgl`) in machine
+//!   registers;
+//! - plain `REALSXP` / `INTSXP` vector indexing (`x[i]`, `x[[i]]`), in-place
+//!   subassignment (`x[i] <- v` when unshared and `!cx.no_inplace()`), and
+//!   `length(x)`;
+//! - compact (`1:N` / `seq_len`) and standard `for` loop induction;
+//! - exact op-granularity deoptimization: any guard failure (NA/NaN condition,
+//!   integer overflow, OOB/NA index, shared vector on subassign, `poll != 0` /
+//!   `GC_DUE`, pending finalizer or user interrupt) writes back all modified
+//!   locals and live VM registers and resumes `vm::run` at the exact `deopt_pc`
+//!   without replaying any visible store, warning, or callback.
 #![allow(unsafe_code)]
 
 use super::abi::{
@@ -166,6 +181,10 @@ pub(crate) fn on_backjmp(cx: &mut Cx, act: &mut Act, target: usize, backjmp_pc: 
     if st.native_hot.is_rejected(hot_key) {
         return Ok(target);
     }
+    // In non-eager mode, cold sites enter `on_backjmp` only when
+    // `(bc_evalcount & native_loop_mask) == 0` (at least 16 back-edges);
+    // already-promoted hot sites re-enter on every back-edge via
+    // `native_hot_bloom`.
     let _ = LOOP_THRESHOLD;
 
     // Out-of-line: compile (if needed) and execute natively.
@@ -229,6 +248,9 @@ fn summarize_code_loops(
     (hot_bits, all_decided, all_rejected)
 }
 
+/// Record a compiled hot loop in the per-isolate [`crate::feedback::FeedbackVector`]
+/// so subsequent back-edges re-enter natively without mutating the `Code`
+/// instruction blob (`#1274`).
 fn mark_loop_hot(cx: &Cx, act: &Act, v: &View, stamp: u64, backjmp_pc: usize, fresh_compile: bool) {
     // SAFETY: `backjmp_pc` is a validated `Op::BackJmp` index in `v`.
     let loop_bit = unsafe { v.at(backjmp_pc).c };
@@ -247,6 +269,9 @@ fn mark_loop_hot(cx: &Cx, act: &Act, v: &View, stamp: u64, backjmp_pc: usize, fr
     fb.mark_loop_hot(cx, stamp, backjmp_pc, hot_bits, all_decided);
 }
 
+/// Record a permanently rejected `Op::BackJmp` in the per-isolate
+/// [`crate::feedback::FeedbackVector`] without mutating `Code` instruction or
+/// header memory (`#1274`).
 fn mark_loop_rejected(cx: &Cx, v: &View, stamp: u64, backjmp_pc: usize) {
     let fb = &crate::prims::state(cx).feedback;
     let (hot_bits, all_decided, all_rejected) =
@@ -290,6 +315,11 @@ fn enter_loop(
         return Ok(None);
     }
 
+    // Fast path: if this `(stamp, head, end)` already has a compiled loop for
+    // its most recent type specialization, try `run_compiled_loop` directly
+    // WITHOUT re-running `analyze_loop` (which allocates HashMaps/Vecs).
+    // `run_compiled_loop` validates every runtime variable type and guard,
+    // returning `Ok(None)` if types changed so we fall through to `analyze_loop`.
     let fast_key = cx.ext::<super::Engine>().and_then(|eng| {
         let inner = eng.inner.borrow();
         let key = inner.loop_sites.get(&(stamp, head, end, cx.numeric_policy()))?;
@@ -559,6 +589,7 @@ enum GetFunTarget {
 #[derive(Clone, Debug)]
 struct CalleePlan {
     sym: Sexp,
+    /// Live `CLOSXP` during `analyze_loop` / `compile_loop` (non-allocating).
     fun: Sexp,
     code: Sexp,
     code_stamp: u64,
@@ -612,6 +643,9 @@ struct LoopPlan {
     reg_types_before: Vec<Vec<Option<RegValKind>>>,
     exit_reg_types: HashMap<usize, Vec<Option<RegValKind>>>,
     reachable: Vec<bool>,
+    /// Cold-exit boundary PCs in `head..=end`: reachable from `head` on paths
+    /// that can never reach `end` again (e.g., `if (done) return(c(a, b))`).
+    /// Compiled as clean exits (`STATUS_OK`, `deopt_pc = pc`) to `vm::run`.
     cold_exit: Vec<bool>,
 }
 
@@ -1081,6 +1115,11 @@ fn analyze_loop(
     if v.nregs > 128 || end - head > 512 {
         return Err(RejectReason::SizeOrArity);
     }
+    // Zero-allocation fast pre-scan of the loop's unconditional entry path
+    // (`head`, falling through `ForStep`/`BaseGuard`/`StartSubset` until the
+    // first intra-loop branch or `end`). Rejects obviously-unsupported loops
+    // (e.g. `for (i in 1:N) invisible(.Call(...))`) in ~30 instructions without
+    // allocating 6 SipHash `HashMap`s and `Vec`s.
     {
         let mut pc = head;
         let mut first = true;
@@ -1200,6 +1239,12 @@ fn analyze_loop(
         Some(idx)
     };
 
+    // Pass 0: compute PCs in `head..=end` reachable from `head` when `BaseGuard`
+    // and `StartSubset` take their fast (non-dispatch) fallthrough paths. This
+    // skips dead `Op::EvalConst` fallback blocks inside `head..=end`!
+    // Also compute `can_reach_end` via reverse BFS from `end`: any reachable PC
+    // that cannot reach `end` again (e.g., `if (r == n) return(c(a, b))`) is a
+    // cold exit and does not need to be compiled natively.
     let len = end - head + 1;
     let mut reachable = vec![false; len];
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); len];
@@ -1441,6 +1486,8 @@ fn analyze_loop(
                     reg_getfun[r as usize] = None;
                 }
             }
+            // `Op::Loop` / `Op::LoopEnd` push/pop a `CTXT_LOOP` frame via
+            // `call::loop_region` and cannot be elided across deopts or cold exits.
             Op::SetVis | Op::Nop => {}
             // Pre-argument primitive trace check (`emit_prim_trace`): a no-op
             // because `on_backjmp` guards `!cx.any_fun_trace()` on entry.
@@ -1830,6 +1877,8 @@ fn analyze_loop(
         vars[idx].written = true;
         vars[idx].super_assign = true;
     }
+    // Mark `<<-` subassign targets as `super_assign` (in-place vector write; not scalar `written`).
+    // Reject if mixed with local `SetVar` or local subassignment for the same target variable.
     for idx in super_subassign_vars {
         if vars[idx].written || local_subassign_vars.contains(&idx) {
             return Err(RejectReason::UnsupportedType);
@@ -2053,6 +2102,10 @@ fn analyze_loop(
                         let mut changed = false;
                         for k in 0..existing.len() {
                             if existing[k] != st[k] {
+                                // If a register is live on one path and dead on another (or holds
+                                // `LdConst NULL`, which is commonly a dead loop-result value),
+                                // drop it to `None` at internal joins; if two non-Nil value paths
+                                // disagree on type, reject the loop.
                                 if existing[k].is_some()
                                     && st[k].is_some()
                                     && existing[k] != Some(RegValKind::Nil)
@@ -3438,6 +3491,8 @@ fn compile_loop(
         let vis_init = fb.ins().iconst(types::I8, VIS_KEEP as i64);
         fb.def_var(vis_var, vis_init);
 
+        // Keep `bc_evalcount` in an SSA register for the duration of the loop,
+        // spilling to `ctx.bc_evalcount` only across calls and at exit/deopt.
         let bc_cnt_var = fb.declare_var(types::I32);
         let bc_init = fb.ins().load(types::I32, MemFlagsData::trusted(), ctx_ptr, OFF_CTX_BC_EVALCOUNT);
         fb.def_var(bc_cnt_var, bc_init);
@@ -3457,6 +3512,8 @@ fn compile_loop(
             vec_step.push(fb.ins().load(types::I64, MemFlagsData::trusted(), vecs_ptr, voff + OFF_VEC_STEP));
         }
 
+        // Keep `ForDesc` fields in SSA variables for the duration of the loop,
+        // spilling to `fors_ptr` only at exit/deopt.
         let n_fors = plan.fors.len();
         let mut for_idx: Vec<Variable> = Vec::with_capacity(n_fors);
         let mut for_len: Vec<Variable> = Vec::with_capacity(n_fors);
@@ -5824,6 +5881,9 @@ fn emit_complex_arith(
     (rr, ri)
 }
 
+/// Coerce a `Real` scalar to `i32` for `bitw*` matching GNU R's `IntegerFromReal`:
+/// `NaN -> NA_INTEGER` without warning; out-of-range (`> 2147483647.0 || <= -2147483648.0`)
+/// deopts so the VM emits `"NAs introduced by coercion to integer range"` (`#486`).
 fn emit_real_to_i32_bitw(fb: &mut FunctionBuilder, v: CValue, deopt: Block) -> CValue {
     let na = fb.ins().iconst(types::I32, NA_INTEGER as i64);
     let is_nan = fb.ins().fcmp(FloatCC::Unordered, v, v);
@@ -5877,6 +5937,7 @@ fn emit_bitw(fb: &mut FunctionBuilder, op: BitwOp, aa: CValue, bb_opt: Option<CV
     }
 }
 
+/// Emit 1-based R index bounds check -> 0-based `i64` index, or branch to `deopt`.
 fn emit_bounds_check(fb: &mut FunctionBuilder, idx: CValue, idx_ty: JType, vlen: CValue, deopt: Block) -> CValue {
     let idx64 = match idx_ty {
         JType::Int => fb.ins().sextend(types::I64, idx),
@@ -6326,6 +6387,10 @@ fn run_compiled_loop(
                             (b_val, false)
                         }
                     };
+                    // S2: Writable ONLY if not an expanded ALTREP, the binding lives in
+                    // `rho`'s own writable local frame (or a writable enclosing binding
+                    // for `<<-` subassign), is not promise-backed, is unshared
+                    // (`refcnt <= 1` with stack links committed), not traced, and `!cx.no_inplace()`.
                     let binding_writable = if vs.super_assign {
                         // SAFETY: `rho` and `vs.sym` are live.
                         unsafe { super_binding_writable(cx, rho, vs.sym) }
@@ -6441,6 +6506,8 @@ fn run_compiled_loop(
             }
         }
 
+        // 3. Populate `ForDesc`s from `act`'s `for` loop state registers (outer `for` loops only;
+        // inner `for` loops are initialized by `Op::ForPrep` inside native code).
         for (fi, fspec) in fors.iter().enumerate() {
             if fspec.is_inner {
                 continue;
@@ -6619,6 +6686,10 @@ fn run_compiled_loop(
         crate::links::release(cx, old);
     }
 
+    // Record `LoopState::Hot` in `FeedbackVector` (and the site's bit in
+    // `Cx::native_hot_bloom`) for immediate re-entry only once this loop
+    // demonstrates meaningful trip count (>= 16 iterations in one entry),
+    // avoiding re-entry overhead on tiny 2-3 iteration loops (e.g. `fannkuch`).
     let ran_iters = (jctx.bc_evalcount - start_evalcount).abs() >= 16
         || (n_fors > 0 && (for_descs[0].idx - start_for0_idx) >= 16)
         || (fresh_compile && jctx.status == STATUS_OK && n_fors > 1);
@@ -6789,6 +6860,8 @@ fn run_compiled_loop(
         }
     }
 
+    // 7. Commit `for` loop state back to `act` (loop variable values are
+    // committed in chronological order by step 8 via `dirty`).
     for (fi, fspec) in fors.iter().enumerate() {
         let fd = for_descs[fi];
         let a = fspec.state_reg;
@@ -6859,6 +6932,8 @@ fn materialize_inner_for(cx: &mut Cx, act: &Act, a: Reg, sym: Sexp, fd: ForDesc)
     const FOR_CHUNK: usize = 1024;
     let end_val = fd.start + fd.step * (fd.len - 1);
     let nil = cx.nil().sexp();
+    // 1. Allocate the sequence (`compact_intrange` returns a plain length-1 INTSXP
+    //    for singletons like `i:i`, or an ALTREP compact intseq for `len >= 2`).
     cx.compact_intrange(fd.start, end_val, act.out(a + 5))?;
     // SAFETY: `act.obj(a + 5)` is the freshly allocated sequence.
     let seq = act.obj(a + 5);

@@ -321,6 +321,11 @@ pub fn closure_code(cx: &mut Cx, op: Root<'_>) -> RResult<Sexp> {
     closure_code_slow(cx, op)
 }
 
+/// Like [`closure_code`], for [`crate::args::prepare`] before argument
+/// matching: returns `R_NilValue` when `op` is a fresh uncompiled closure
+/// under `ROBIGO_RT_COMPILER=auto` with no cached `Eval` code yet, deferring
+/// compilation until after matching so a first-call V2 compile never builds
+/// discarded `Eval` code (#1110).
 #[inline(always)]
 pub(crate) fn closure_code_or_defer(cx: &mut Cx, op: Root<'_>) -> RResult<Sexp> {
     let f = op.bind(cx).sexp();
@@ -373,6 +378,16 @@ fn closure_code_or_defer_slow(cx: &mut Cx, op: Root<'_>) -> RResult<Sexp> {
     closure_code_slow(cx, op)
 }
 
+/// Resolves a closure deferred by [`closure_code_or_defer`], after argument
+/// matching and partial-match warnings have finished and before frame
+/// creation. When `R_CheckJIT` says compile now and the compile stays in pure
+/// Rust (cache hit or routed V2 without R code or GC), compiles directly to
+/// `Bc` without building `Eval` code. When `R_CheckJIT` says compile now but
+/// the compile must run inside the callee's context (constant fold, lazy-load
+/// force, bytecode cache hit, GC retry, or `cmp.R` hand-off), returns
+/// `Ok(None)` so the caller builds a formals-only frame and defers to
+/// `check_in_call` without building discarded `Eval` code (#1110). Otherwise
+/// falls back to [`closure_code`].
 #[cold]
 #[inline(never)]
 pub(crate) fn resolve_deferred_closure_code(cx: &mut Cx, op: Root<'_>, allow_pure_jit: bool) -> RResult<Option<Sexp>> {
@@ -715,6 +730,20 @@ unsafe fn call_builtin_list_codes(cx: &mut Cx, act: &Act, dst: Reg, fun: Sexp, c
     })
 }
 
+/// `evalList` over the call's arguments in order, each `...` looked up
+/// when reached and expanded, the values gathered in an uncounted pairlist
+/// as GNU R's `CONS_NR` list, each holding a link until all are evaluated
+/// (`INCREMENT_LINKS`, then `DECREMENT_LINKS` of all), then the builtin
+/// `fun` called with them as a window, `R_Visible` as `PRIMPRINT` says, a
+/// safepoint on return.
+///
+/// With `bc`, as compiled code's generic call of a builtin evaluates them
+/// (bcEval's `MAKEPROM`, `DOMISSING`, `DODOTS`, then `checkForMissings`):
+/// an argument call by its compiled code (`bcEval(code, rho)`: a
+/// translated call's own promise code from `codes`), an empty argument
+/// R_MissingArg, reported ("argument %d is empty") only once all are
+/// evaluated. `codes` is read only with `bc` (the AST's evaluation has no
+/// promise codes), so a caller passes it only with `bc`.
 // R: eval.c:evalList, eval.c:eval (BUILTINSXP), eval.c:bcEval MAKEPROM, checkForMissings, signalMissingArgError
 pub fn builtin_evallist(
     cx: &mut Cx,
@@ -879,6 +908,8 @@ fn evallist_for<const WRAPPED: bool>(
         }
         linked.release();
         if bc {
+            // checkForMissings: an empty argument of the call is an error
+            // now (a computed R_MissingArg is not)
             let mut c = head.bind(cx);
             let mut found = false;
             while let Some(cell) = c.as_cons() {
@@ -922,6 +953,10 @@ fn invoke_builtin_root(
     run_builtin(cx, &def, call, args, rho, out)
 }
 
+/// `eval`'s call of a builtin: `R_Visible` set from `PRIMPRINT` before and
+/// after the call (unless the builtin decides), and the safepoint every
+/// builtin's return is (docs/g3.md §3 item 2). Every builtin call of the
+/// evaluator goes through here.
 // R: eval.c:eval (BUILTINSXP)
 #[inline(always)]
 pub(crate) fn run_builtin(
@@ -992,6 +1027,13 @@ const OWN_ARITY_CHECK: &[&str] = &[
     "recordGraphics",
 ];
 
+/// Whether an `.Internal` builtin called with `n` arguments passes its
+/// own `checkArity(op, args)`, the first thing it does: always for a
+/// primitive, a row of any arity, or a row of [`OWN_ARITY_CHECK`]. Both
+/// compilers (from source, and the byte-code translation) ask this for a
+/// call with a known count, and compile one that fails as its arguments
+/// followed by checkArity's error, so that the VM's register path needs no
+/// check.
 pub(crate) fn internal_arity_ok(def: &prims::PrimDef, n: usize) -> bool {
     !(def.arity >= 0 && n != def.arity as usize && def.internal() && !OWN_ARITY_CHECK.contains(&def.name))
 }

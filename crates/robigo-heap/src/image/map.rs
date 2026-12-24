@@ -35,6 +35,9 @@ impl Mapping {
 
     #[cfg(all(unix, not(miri)))]
     pub(crate) fn file(fd: std::os::fd::RawFd, off: u64, len: usize, at: usize) -> Result<(Mapping, bool), Miss> {
+        // (the body's offset, length and addresses are multiples of a
+        // block; a page larger than that could not map them: a miss that
+        // says so rather than mmap's EINVAL)
         let page = crate::os::page_size();
         if page == 0 || !BLOCK.is_multiple_of(page) {
             return Err(Miss::PageSize(page));
@@ -82,6 +85,11 @@ impl Drop for Mapping {
     }
 }
 
+/// The base address of the binary (executable or shared object) this crate
+/// is in: what binary-relative words are relative to. 0 where no binary has
+/// an address ([`crate::os::object_base`]: Miri, whose tests write and load
+/// in one process, where absolute addresses are the same; WebAssembly,
+/// where every external pointer is refused).
 pub(crate) fn binary_base() -> usize {
     let f: fn() -> usize = binary_base;
     crate::os::object_base(f as usize).unwrap_or(0)

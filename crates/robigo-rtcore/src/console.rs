@@ -1,3 +1,14 @@
+//! The isolate's console (docs/g3.md §11): where GNU R's `Rprintf` and
+//! `REprintf` write. Per isolate, so two sessions in one process print to
+//! their own streams; the embedder (the `robigo-rt` binary, a test, A1's
+//! C API) chooses them with [`Cx::replace_console`].
+//!
+//! GNU R writes `Rprintf` through `R_WriteConsoleEx(buf, len, 0)` (Rscript:
+//! the C library's buffered `stdout`) and `REprintf` to `stderr`
+//! unbuffered. Here an `REprintf` flushes the output stream first, so a
+//! terminal or a merged pipe sees the order the program wrote in; the two
+//! streams' contents are GNU R's either way. Write errors are ignored, as
+//! GNU R ignores them.
 use crate::isolate::Cx;
 use std::io::Write;
 

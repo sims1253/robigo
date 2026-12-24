@@ -340,6 +340,13 @@ fn an_uncaught_error_reaches_the_top_level() {
 
 // ---- the chain is a precise root -------------------------------------------
 
+/// E9 (A1, 2026-11-17): `endcontext` at an intermediate stop clears the
+/// record's `conexit` and then runs `R_FixupExitingHandlerResult`, which
+/// may allocate, so a collection there (a refused allocation's) found the
+/// `on.exit` list unreferenced: it was freed, its cells reused, and the code
+/// then run from them (a hang or a segfault in
+/// `tests/rt/conditions/onexit-unwind.R` at `ROBIGO_FAIL_ALLOC_AT=1249`;
+/// a moved list under the moving collector). GNU R protects `s` there.
 #[cfg(not(miri))]
 #[test]
 fn the_on_exit_list_survives_a_collection_in_the_stops_fixup() {

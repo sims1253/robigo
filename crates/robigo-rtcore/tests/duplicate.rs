@@ -1,3 +1,10 @@
+//! `Cx::duplicate` of pairlists and calls, against `duplicate1`'s result
+//! (duplicate.c): a new spine with the same tags and the head's type; each
+//! car duplicated unless `duplicate1` shares its type (symbols, NULL,
+//! environments, promises, ...); each cell's attributes copied deeply.
+//! A copy whose cars are all shared and whose cells carry no attributes
+//! skips the per-cell pass (S3y P1): these cases pin that its result is the
+//! same as the full pass's on both sides of that test.
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Cx, OwnedIsolate, Ref, Root};

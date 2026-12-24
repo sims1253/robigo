@@ -32,6 +32,8 @@ pub(crate) const MAX_DEPTH: usize = 16;
 pub struct Key {
     pub offset: u64,
     pub ordinal: u32,
+    /// The forcing frame's shape hash (a promise's code); 0 for code
+    /// translated with no frame shape (a closure body).
     pub shape: u64,
 }
 
@@ -42,10 +44,15 @@ pub enum KRef {
     Imm(Imm),
     List(Vec<KRef>),
     Prim(u32),
+    /// A CHARSXP (a message the translation made), by its encoding
+    /// ([`robigo_rtcore::Encoding`]'s order) and bytes.
     Char(u8, Vec<u8>),
     Ints(Vec<i32>),
     Reals(Vec<u64>),
     Lgls(Vec<i32>),
+    /// A call or pairlist the translation made: its cells' CARs and TAGs
+    /// (a TAG R_NilValue or a symbol), a LANGSXP first cell when `lang`,
+    /// ended by R_NilValue, no attributes.
     Cells(bool, Vec<(KRef, KRef)>),
 }
 
@@ -78,6 +85,12 @@ impl Imm {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
+    /// The checksum of the record the translated byte code was read from
+    /// (its bytes as stored in the `.rdb`, which `lazyLoadDBfetch` reads
+    /// before it decompresses them): an entry applies
+    /// to that record's byte code only, so a database changed under an
+    /// unchanged stamp makes it a miss, never other code. 0 in an argument
+    /// code (its entry's own record is the one).
     pub source: u64,
     pub ins: Vec<Ins>,
     pub consts: Vec<KRef>,
@@ -256,6 +269,11 @@ pub fn checksum(b: &[u8]) -> u64 {
     h ^ (h >> 32)
 }
 
+/// An entry's checksum over its key and data, so that damage to its
+/// table row (another ordinal, say) is a miss too, not another
+/// BCODESXP's well-formed entry.
+/// Computes the exact same hash as `checksum(&[key_bytes, data].concat())`
+/// without allocating a temporary `Vec<u8>`.
 pub fn keyed_checksum(k: Key, data: &[u8]) -> u64 {
     const K: u64 = 0x9e37_79b9_7f4a_7c15;
     let total_len = 20usize + data.len();

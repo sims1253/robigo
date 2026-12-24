@@ -25,6 +25,7 @@ pub const MODOP: u8 = 6;
 pub const IDIVOP: u8 = 7;
 
 impl ArithOp {
+    /// The operator of `code` (a names.c `code` value). Panics on any other.
     pub const fn from_code(code: u8) -> ArithOp {
         match code {
             PLUSOP => ArithOp::Plus,
@@ -257,6 +258,8 @@ pub fn x_is_dest(int_operand: bool, n1: usize, n2: usize) -> bool {
     }
 }
 
+/// A double operand of `real_binary`: doubles, or integers it reads with
+/// `R_INTEGER` (logicals are coerced to doubles first).
 #[derive(Clone, Copy, Debug)]
 pub enum RealArg<'a> {
     Real(&'a [f64]),
@@ -276,6 +279,9 @@ impl RealArg<'_> {
     }
 }
 
+/// Cold NaN repair for `real_binary` when any element in a SIMD-friendly
+/// fast loop produced NaN: recomputes only NaN outputs with exact SSE
+/// payload semantics (`nan::add`/`sub`/`mul`/`div`).
 #[cold]
 #[inline(never)]
 pub fn repair_real_binary_eq(op: ArithOp, xs: &[f64], ys: &[f64], out: &mut [f64], x_dest: bool) {

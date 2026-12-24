@@ -1,3 +1,20 @@
+//! Complex assignment (eval.c's `applydefine` and `evalseq`): `f(x) <-
+//! value`, `x[i] <- value`, `names(x)[2] <- value`, `x$a <<- value`.
+//!
+//! As GNU R's AST interpreter does it (docs/g3.md §4: "`applydefine`/
+//! `evalseq` (with `DISABLE_REFCNT` on `*tmp*`) ... ported as written"):
+//! the target is made local (`EnsureLocal`), the getter calls are
+//! evaluated with `*tmp*` bound to the value one level in, then each
+//! replacement function is called as `` `f<-`(`*tmp*`, args..., value =
+//! <promise>) `` (marked an assignment call), inside a `CTXT_CCODE` record
+//! whose call is the assignment (so `error()` reports it) and whose
+//! cleanup removes `*tmp*`. The right-hand side is evaluated first, by the
+//! compiled code; the values on the stack hold links while the assignment
+//! runs ([`crate::links`]).
+//!
+//! The calls built here are new each time, so they are evaluated without
+//! compiling them ([`crate::call::eval_call`]); their arguments are the
+//! source's expressions, compiled once.
 #![allow(unsafe_code)]
 
 use crate::apply::eval_call;
@@ -45,6 +62,11 @@ fn assign_fcn_symbol(cx: &mut Cx, fun: Sexp) -> RResult<Sexp> {
     Ok(v)
 }
 
+/// cmp.R's `getAssignFun` of a function symbol: `as.name(paste0(fun,
+/// "<-"))`, under `&Cx` (the compiler's). A name past `install`'s limit
+/// is as.name's error in cmp.R ("variable names are limited to 10000
+/// bytes"), so no compile ([`crate::cenv::Need::Fail`]): the symbol's
+/// name is native, so installTrChar translates nothing.
 // R: cmp.R:getAssignFun; names.c:install
 pub(crate) fn assign_fun_symbol_raw(cx: &Cx, fun: Sexp) -> Result<Sexp, crate::cenv::Need> {
     // SAFETY: an immortal symbol.
@@ -383,6 +405,8 @@ pub(crate) fn applydefine_body(
         }
         None
     };
+    // a CTXT_CCODE record, so that error() reports the assignment; its
+    // cleanup (tmp_cleanup) removes `*tmp*` when an exit passes it
     let base = s.root(cx, cx.base_env());
     let body = cx.with_context(ctxt::CCODE, call, base, base, None, |cx, _id| {
         cx.scope(|cx, s| assign_in_context(cx, s, call, rho, saverhs, tmploc, code))

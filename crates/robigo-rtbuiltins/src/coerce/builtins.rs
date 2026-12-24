@@ -54,6 +54,8 @@ pub fn do_asfunction(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
     })
 }
 
+/// `DispatchOrEval(call, op, generic, args, rho, &ans, dropmissing, 1)` for
+/// a builtin: a method runs only when the first argument is an object.
 pub fn dispatch_or_eval<'o>(
     cx: &mut Cx,
     g: &'static Generic,
@@ -124,6 +126,9 @@ pub fn copy_with<'g>(cx: &'g Cx, x: Ref<'g>, a: &Attrs<'g>) -> Result<Ref<'g>, N
     })
 }
 
+/// `ascommon(call, u, type)` then (`clear`) `CLEAR_ATTRIB`, using
+/// [`coerce_vector_with`] so character/list/pairlist coercions collect
+/// between elements. `CLOSXP` (`asFunction`) is not ported.
 // R: coerce.c:ascommon
 pub(crate) fn ascommon(cx: &mut Cx, call: Root<'_>, u: Root<'_>, ty: u8, clear: bool, out: Out<'_>) -> RResult<()> {
     let uv = u.bind(cx);
@@ -138,6 +143,8 @@ pub(crate) fn ascommon(cx: &mut Cx, call: Root<'_>, u: Root<'_>, ty: u8, clear: 
         } else {
             out.set(cx, uv);
         }
+        // as.pairlist of an atomic vector drops its attributes (the tags
+        // stay: they are the pairlist's names)
         let rv = res.bind(cx);
         if clear && !matches!(rv.sexptype(), NILSXP | LISTSXP | LANGSXP) && attrib::has_attrib(rv) {
             strip_attrib_in_place(cx, res)?;
@@ -260,6 +267,8 @@ pub fn do_asvector(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, o
                 SYMSXP | LGLSXP | INTSXP | REALSXP | CPLXSXP | STRSXP | EXPRSXP | VECSXP | LISTSXP | CLOSXP | RAWSXP
             ) || t == ANYSXP
         }) else {
+            // "any" and the type itself are taken before this check in GNU R;
+            // an unknown mode reaches it
             let same = ty.is_some_and(|t| t == x.bind(cx).sexptype());
             if same {
                 out.set(cx, x.bind(cx));
@@ -459,6 +468,9 @@ pub fn xlength(x: Ref<'_>) -> usize {
     }
 }
 
+/// [`xlength`] where a package ALTREP vector's length is its class's Length
+/// method (`XLENGTH` and `LENGTH` call `ALTREP_LENGTH`: C that may allocate
+/// or re-enter R).
 // R: Rinlinedfuns.h:xlength, altrep.c:ALTREP_LENGTH
 pub fn xlength_mut(cx: &mut Cx, x: Root<'_>) -> RResult<usize> {
     if x.bind(cx).needs_rooted_altrep() {
@@ -657,6 +669,8 @@ pub fn do_storage_mode(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
             Ok(())
         });
     }
+    // coerceVector then SHALLOW_DUPLICATE_ATTRIB(ans, obj): an atomic
+    // coercion keeps every attribute already
     coerce_vector(cx, obj, ty, out)
 }
 
@@ -724,6 +738,8 @@ pub fn do_docall(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
                 cx.lcons(froot.bind(cx), l)
             })
         })?;
+        // under PROTECT(names) and PROTECT(c) (robigo_rtcore's ppacct); the
+        // call is new each time, so it is evaluated without being compiled
         if crate::util::a4_plant_case(cx, call) && args.get(cx, 1).len() == Some(2) {
             // PLANT(A4, log): the function called one more time, its value dropped
             let o2 = s.out(cx);

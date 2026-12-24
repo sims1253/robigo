@@ -1,3 +1,14 @@
+//! Where collections happen (docs/g3.md §3 items 2 to 4): safepoints, the
+//! per-chunk poll of a Rust loop, and allocation that may collect first.
+//! Every one takes `&mut Cx`, so no `Ref`, view or slice is alive across it,
+//! and collects with the isolate's precise roots.
+//!
+//! Allocation under `&Cx` never collects (H2's poll-only path): when it
+//! crosses GNU R's trigger it sets `GC_DUE` in the isolate's poll word, and
+//! the next safepoint serves it. A request of [`LARGE`] bytes or more goes
+//! through [`Cx::alloc_rooted`] instead, which collects before allocating as
+//! GNU R does; a `&Cx` one made while a collection is due is counted
+//! (`GcStats::large_while_due`) and panics under `ROBIGO_GC_STATS=check`.
 #![allow(unsafe_code)]
 
 use crate::exit::RResult;
@@ -7,6 +18,12 @@ use crate::isolate::Cx;
 use robigo_heap::{GC_DUE, GcStats, JIT_RETIRE_DUE, LARGE, PROF_DUE, Safepoint, Sexp};
 use std::sync::atomic::Ordering;
 
+/// [`Cx::refuse_first`]'s guard.
+///
+/// Attempts cannot nest: a build's closure gets `&Cx`, and
+/// [`Cx::build_with`] and [`Cx::retry_alloc`] take `&mut Cx`, so no attempt
+/// starts while another's guard lives, and this drop's disarm ends only
+/// its own attempt's refusal.
 #[cfg(feature = "retry-torture")]
 #[must_use = "the refusal ends when this guard drops; dropping it at once makes it a no-op"]
 pub(crate) struct RefuseFirst<'c>(&'c Cx);
@@ -162,6 +179,10 @@ impl Cx {
         Ok(())
     }
 
+    /// `ROBIGO_GC_STATS`'s report as the heap prints it when it is dropped
+    /// (None while the mode is off), for an end of the process that drops
+    /// nothing: `quit()` ends R from inside the call, as GNU R's `exit`
+    /// does, and its caller prints this last.
     pub fn gc_stats_report(&self) -> Option<String> {
         // SAFETY: one read of the core, which calls nothing of ours.
         let core = unsafe { self.iso().core() };
@@ -198,6 +219,31 @@ impl Cx {
         self.safepoint(Safepoint::PollAlloc)
     }
 
+    /// A vector of `n` elements allocated where a collection may run first
+    /// (docs/g3.md §3 item 3): collect if one is due or if this request makes
+    /// one due, check GNU R's limits, then allocate, as GNU R's
+    /// `allocVector3` collects before it allocates. For requests of [`LARGE`]
+    /// bytes or more; any size works. Plain data is zeroed, CHARSXP elements
+    /// are `""`, list elements R_NilValue. `Err` is GNU R's error ("vector
+    /// memory limit ... reached", "cannot allocate vector of size ...").
+    ///
+    /// The capability stays borrowed while the vector is filled:
+    /// [`FreshVec::cx`] gives the shared one for the `&Cx` reads of the fill.
+    ///
+    /// ```
+    /// # use robigo_rtcore::OwnedIsolate;
+    /// # let mut iso = OwnedIsolate::new();
+    /// # let cx = iso.cx();
+    /// cx.scope(|cx, s| {
+    ///     let out = s.out(cx);
+    ///     let mut v = cx.alloc_rooted::<f64>(1 << 18)?; // 2 MiB: may collect first
+    ///     let cx = v.cx();
+    ///     v.as_mut_slice().iter_mut().enumerate().for_each(|(i, e)| *e = i as f64);
+    ///     out.set(cx, v.finish());
+    ///     Ok::<_, robigo_rtcore::RError>(())
+    /// })
+    /// .unwrap();
+    /// ```
     pub fn alloc_rooted<'g, T: Elt<'g>>(&'g mut self, n: usize) -> RResult<FreshVec<'g, T>> {
         self.assert_healthy();
         let r = {
@@ -240,6 +286,10 @@ impl Cx {
         unsafe { self.iso().core() }.reset_maxused()
     }
 
+    /// GNU R's `R_gc_torture(gap, wait, FALSE)`: a collection due every
+    /// `gap` allocations, the first after `wait` of them (`gap` 0 turns it
+    /// off); each is served at the next safepoint (allocation never
+    /// collects).
     // R: memory.c:R_gc_torture
     pub fn gc_torture(&mut self, gap: i32, wait: i32) {
         // SAFETY: one call into the core, which calls nothing of ours.
@@ -276,6 +326,10 @@ impl Cx {
         unsafe { self.iso().core() }.arm_after_start()
     }
 
+    /// Start E9's allocation-failure knob (`ROBIGO_FAIL_ALLOC_AT=n`) if
+    /// the environment set it: from here the `n`th allocation is refused
+    /// once, and every refusal takes the retry path of the code that made it
+    /// (docs/g3.md §3 item 5: no committed effect is replayed).
     pub fn arm_fail_alloc(&mut self) {
         // SAFETY: one call into the core, which calls nothing of ours.
         unsafe { self.iso().core() }.arm_fail_alloc()
@@ -371,6 +425,11 @@ impl Cx {
         unsafe { self.iso().core() }.stats.clone()
     }
 
+    /// The heap's move epoch (robigo-heap's `Core::move_epoch`): it changes
+    /// whenever objects may have moved: at each moving collection, and a
+    /// heap loaded from an image starts a new one.
+    /// Address-hashed structures compare against it to rehash after
+    /// objects relocate.
     #[inline(always)]
     pub fn gc_move_epoch(&self) -> u64 {
         // SAFETY: one read of the core's epoch.

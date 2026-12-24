@@ -72,6 +72,9 @@ pub use persist::{Persist, PersistDecoder, PersistDiff, PersistEncoder, PersistE
 pub use robigo_heap_derive::{Persist, Trace};
 pub use trace::{Trace, Visitor};
 
+/// Which heap an object belongs to ([`Sexp::heap_id`], [`Core::id`]): the
+/// owner checks of G3's runtime compare the two (docs/g3.md §2.3), so that
+/// no isolate roots or stores another isolate's object.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct HeapId(usize);
 
@@ -242,6 +245,7 @@ pub struct Rcomplex {
 
 pub const NA_INTEGER: i32 = i32::MIN;
 pub const NA_LOGICAL: i32 = i32::MIN;
+/// GNU R's NA_real_: a NaN with payload 1954 (arithmetic.c R_ValueOfNA).
 pub const NA_REAL: f64 = f64::from_bits(0x7FF0_0000_0000_07A2);
 
 #[inline]
@@ -260,6 +264,11 @@ impl Sexp {
         return Sexp(p, 0);
     }
 
+    /// The handle of the object at `p`: a `SEXP` C handed back, the object
+    /// word of a value-stack slot, a code object's constant, a symbol's
+    /// address in a slot key. A word that is not an object's address is
+    /// [`Sexp::from_word`]'s.
+    ///
     /// # Safety
     /// `p` is null or the address of an object of some heap, whose
     /// collections decide its liveness. The result may be read through
@@ -271,6 +280,12 @@ impl Sexp {
     pub const unsafe fn from_ptr(p: *mut u8) -> Sexp {
         Sexp::of(p)
     }
+    /// A `Sexp` of a word that need not be an object's address, for
+    /// identity only: a primitive's car (its table index), an external
+    /// pointer's car (its address), a tagged slot location, a test's fake.
+    /// (An object's address handed somewhere that reads it, even a test's
+    /// restored one, is [`Sexp::from_ptr`]'s.)
+    ///
     /// # Safety
     /// The result is never read through: not passed to an accessor, nor to
     /// a function whose contract asks for an object. It is compared,
@@ -317,6 +332,9 @@ impl Sexp {
         // 16-byte aligned, so a field at a multiple of 8 is aligned.
         unsafe { Sexp::of(*(self.word(off) as *const *mut u8)) }
     }
+    /// Store into the pointer field at byte offset `off`, with no reference
+    /// count and no barrier.
+    ///
     /// # Safety
     /// As for [`Sexp::sexp_at`]. If the collector traces that field, `v`
     /// must be null or live, and on an immortal `self` the store needs
@@ -359,6 +377,10 @@ impl Sexp {
             self.store_counted(slot, v);
         }
     }
+    /// [`Sexp::store`] without counts: the barrier and the write. For a
+    /// traced word whose reference counts nothing (an argument alias's
+    /// frame, robigo-rtcore's `env::alias`).
+    ///
     /// # Safety
     /// As for [`Sexp::store`]; the old value counted nothing either.
     #[inline(always)]
@@ -392,6 +414,12 @@ impl Sexp {
     }
 
     // -- reference counts (copy-on-modify, GNU R's REFCNT protocol)
+    /// GNU R's `MARK_NOT_MUTABLE`: the count at its maximum, so every
+    /// writer copies first. The count is the encoding: an object whose
+    /// count is the maximum is not counted any more ([`Sexp::incref`]), and
+    /// the process's shared objects (`shared.rs`, `arena.rs`) are made
+    /// with it, so this never writes one of them.
+    ///
     /// # Safety
     /// `self` must be live, and an object of the calling thread's heap or
     /// one of the process's shared objects (whose count, the maximum, this
@@ -405,6 +433,12 @@ impl Sexp {
             }
         }
     }
+    /// One more reference; a saturated count stays put (GNU R's REFCNTMAX).
+    /// Every object of a heap is counted, the immortal and frozen ones too.
+    /// The objects of the process (the shared constants, the symbols and
+    /// their names) hold the maximum from their creation, so no isolate
+    /// writes their headers (docs/ledger/g3/2026-12-03-h-frozen-counts.md).
+    ///
     /// # Safety
     /// `self` must be live, and an object of the calling thread's heap or
     /// one of the process's shared objects (whose count, the maximum, this
@@ -438,6 +472,23 @@ impl Sexp {
     }
 }
 
+/// An environment's body (council item 20): only ENCLOS has a fixed
+/// offset ([`layout::env::OFF_ENCLOS`]). FRAME and HASHTAB are shims over the frame
+/// words (the others of [`layout::env`]), so the runtime is free to change what those contain
+/// (G3's slot frames): then `frame` builds the pairlist of bindings that C
+/// expects, and `hashtab` the hashed frame, from it. No package imports
+/// FRAME or HASHTAB (`tests/capi/symbols.tsv`); C reaches an environment's
+/// bindings through `Rf_findVarInFrame` & co.
+///
+/// A hashed environment's frame words contain GNU R's representation:
+/// `OFF_FRAME` the frame (R_NilValue), `OFF_HASHTAB` the hash table (a VECSXP of chains), `OFF_VERSION` the
+/// runtime's version box or R_NilValue. An unhashed one is a slot frame
+/// ([`crate::flags::SLOTS`], [`crate::slots`]): `frame` and `hashtab` do not
+/// apply to it (the runtime builds FRAME's snapshot from the slots), and
+/// debug builds assert so.
+///
+/// Every function here takes a live, node-shaped ENVSXP (from
+/// [`Core::alloc_node`]) and, for a store, a live value.
 pub mod env {
     use crate::Sexp;
     use crate::layout::env::{OFF_ENCLOS, OFF_FRAME, OFF_HASHTAB};

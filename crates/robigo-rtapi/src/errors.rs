@@ -1,3 +1,7 @@
+//! errors.c and printutils.c for C code: the entries `api.c`'s variadic
+//! `Rf_error`, `Rf_errorcall`, `Rf_warning`, `Rf_warningcall`, `Rprintf`
+//! and `REprintf` hand their formatted text to, and those of its accessors'
+//! error paths. Each error entry exits: its body never returns `Ok`.
 use crate::entry;
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Cx, RError, Ref, Root, Sexp};
@@ -186,6 +190,9 @@ entry! {
     }
 }
 
+/// `R_WarnLength` (`options(warning.length)`, the isolate's), which bounds
+/// `error()`'s and `warning()`'s messages. Cannot collect or exit.
+///
 /// # Safety
 /// Called from C code a native entry runs.
 pub(crate) unsafe extern "C" fn robigo_rtapi_warn_length() -> c_int {
@@ -193,6 +200,9 @@ pub(crate) unsafe extern "C" fn robigo_rtapi_warn_length() -> c_int {
     unsafe { robigo_rtcore::enter_leaf(|cx| cx.report_options().warn_length.get() as c_int) }
 }
 
+/// `R_WriteConsole` (or its error stream) of `n` bytes `Rprintf` formatted:
+/// the isolate's console. Cannot collect or exit.
+///
 /// # Safety
 /// `buf` holds `n` bytes; called from C code a native entry runs.
 pub(crate) unsafe extern "C" fn robigo_rtapi_print(to_stderr: c_int, buf: *const c_char, n: usize) {

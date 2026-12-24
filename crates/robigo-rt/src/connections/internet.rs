@@ -1,3 +1,7 @@
+//! `url()`, `libcurlVersion()` (`curlVersion`), and `download.file(method = "libcurl")`
+//! (`curlDownload`): GNU R's `src/main/connections.c:do_url` and
+//! `src/modules/internet/libcurl.c`, over the system's `libcurl` loaded
+//! lazily with `dlopen` (no link-time dependency, no thread-locals).
 use super::{
     Conn, FileConn, Imp, NA_INTEGER, OpenResult, checked_open, expand_file_name, next_connection, publish, strerror,
 };
@@ -50,6 +54,8 @@ const CURLE_ABORTED_BY_CALLBACK: c_int = 42;
 const CURL_GLOBAL_DEFAULT: c_long = 3;
 const CURLVERSION_NOW: c_int = 11;
 
+/// Sentinel prefix returned by `url_open` for GNU R's `REprintf` (not
+/// `warning`) on non-read `url()` open modes.
 pub(crate) const REPRINTF_PREFIX: &str = "\x01REPRINTF:";
 
 #[repr(C)]

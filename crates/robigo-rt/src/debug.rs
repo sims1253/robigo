@@ -1,3 +1,13 @@
+//! GNU R's debugger, `browser()`, and AST-stepping evaluator (`RDEBUG`/`RSTEP`).
+//!
+//! Ported from GNU R 4.6.2 `src/main/main.c` (`do_browser`, `ParseBrowser`,
+//! `printwhere`, `printBrowserHelp`, `PrintCall`, `R_ReplConsole` browser
+//! mode) and `src/main/eval.c` (`SrcrefPrompt`, `do_begin`, `do_if`, `do_for`,
+//! `do_while`, `do_repeat` stepping hooks, `RTRACE` printing).
+//!
+//! All stepping paths here are `#[cold]` and only entered when `RDEBUG(rho)`,
+//! `RDEBUG(op)`, `RSTEP(op)`, or `RTRACE(op)` is set, keeping non-debugged
+//! hot paths untouched.
 use crate::print::print_value_env;
 use crate::repl::{Input, Read, StdinBuf, print_warnings, read_browser_console};
 use robigo_heap::types::*;
@@ -648,6 +658,10 @@ fn as_logical_no_na(cx: &mut Cx, cond: Root<'_>, call: Root<'_>) -> RResult<bool
     Ok(v != 0)
 }
 
+/// AST-stepping evaluator for `{`, `if`, `for`, `while`, `repeat` when
+/// `RDEBUG(rho)` is set in `Profile::Eval`. Returns `Ok(None)` if `e` was
+/// one of those 5 base control-flow specials and was executed here;
+/// `Ok(Some(out))` if the caller should evaluate `e` normally.
 // R: eval.c:do_begin, do_if, do_for, do_while, do_repeat
 #[cold]
 #[inline(never)]

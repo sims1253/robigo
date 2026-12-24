@@ -1,3 +1,38 @@
+//! L4's makeLazy and lazyLoadDBfetch through base's own `lazyLoad`
+//! (lazyLoadDBexec, then `.Internal(makeLazy(...))`), on GNU R 4.6.2's own
+//! lazy-load databases of base, compiler and tools, against GNU R's own
+//! `lazyLoad` of the same files:
+//! - every variable the `.rdx` names is bound, and only those, and there
+//!   are as many as the oracle's databases hold (a truncated or empty map
+//!   fails);
+//! - each value forces, and its serialization agrees with GNU R's
+//!   (`PKG.lazyload`, written beside the database by GNU R in the oracle
+//!   image: a checksum per variable, and one with every closure in the
+//!   value replaced by its formals, body and attributes and every
+//!   environment by its sorted contents).
+//!
+//! One class of difference is expected, and only while one of its two
+//! reasons holds: **closures' environments** (and environments'
+//! enclosures). GNU R's closures of compiler and tools have the package's
+//! namespace, `c(name, "4.6.2")` in its reference, as environment.
+//! robigo-rt's have instead
+//! - `R_GlobalEnv`, while the namespace cannot load from source
+//!   (`loadNamespace(PKG)` fails: base's `..getNamespace` falls back to it);
+//! - a namespace whose spec is `c(name, R.version's strings)`, while the
+//!   tree lacks the package's `Meta/package.rds` (its mkdesc step, L4):
+//!   `loadNamespace` then never sets `version`, and `makeNamespace(name,
+//!   version = version)` finds base's `version`, `R.version`, as GNU R
+//!   does without that file.
+//!
+//! A value whose checksum differs but whose closures-aside checksum agrees
+//! is that class while either holds; once the namespace loads and the tree
+//! has the file, the class is no longer allowed and such a value fails.
+//!
+//! The databases and GNU R's checksums are not in the repository:
+//! `ROBIGO_ORACLE_LIBRARY` names the copy `scripts/rt-rdb-roundtrip.sh`
+//! makes (CI's rt job restores it from its rdb-data job). Without the
+//! variable the test says so and passes; with it set and a file missing, it
+//! fails.
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #[path = "common/db_tree.rs"]
 mod db_tree;
@@ -8,6 +43,11 @@ mod db_tree;
 // they move with the oracle image
 const PACKAGES: [(&str, usize); 3] = [("base", 1179), ("compiler", 289), ("tools", 915)];
 
+/// robigo-rt's side, as rt-rdb-roundtrip.sh's GNU R side computes it: the
+/// database (RT_LAZYLOAD_FILE, without its extension) lazy-loaded, then per
+/// variable in sorted order its name and the two checksums; then whether
+/// the package's namespace loads.
+/// `ck` and `nz` come from scripts/lazyload-ck.R, the GNU R side's too.
 const SCRIPT: &str = concat!(
     include_str!("../../../scripts/lazyload-ck.R"),
     r#"
@@ -48,6 +88,9 @@ fn oracle_databases_lazy_load() {
     let mut failures = Vec::new();
     for (pkg, count) in PACKAGES {
         let file = lib.join(pkg).join("R").join(pkg);
+        // (the default boot, from the binary's database tree; rt-ci runs the
+        // tests under its observation modes, which scripts/rt-ci.py inherits:
+        // this oracle run is not their subject)
         let o = db_tree::without_modes(&mut db_tree::rt_command())
             .args(["--vanilla", "-e", SCRIPT])
             .env("RT_LAZYLOAD_FILE", &file)
@@ -55,6 +98,8 @@ fn oracle_databases_lazy_load() {
             .env("LC_ALL", "C")
             .env("R_DEFAULT_PACKAGES", "NULL")
             .env_remove("R_HOME")
+            // (the default boot, whatever the caller exports: its tree is
+            // the one rt_command made)
             .env_remove("ROBIGO_RT_BOOT")
             .output()
             .unwrap_or_else(|e| panic!("running robigo-rt: {e}"));
@@ -74,6 +119,8 @@ fn oracle_databases_lazy_load() {
         );
         let loadable = lines.iter().any(|l| l.as_slice() == ["loadable", "TRUE"]);
         let described = lines.iter().any(|l| l.as_slice() == ["described", "TRUE"]);
+        // the class's reasons: the namespace does not load, or its spec's
+        // version is R.version's (no Meta/package.rds)
         let expected_class = !loadable || !described;
         let ours: std::collections::BTreeMap<&str, (&str, &str, &str, &str)> =
             lines.iter().filter(|l| l.len() == 5).map(|l| (l[0], (l[1], l[2], l[3], l[4]))).collect();

@@ -59,8 +59,11 @@ struct NameSlot {
     /// Raw identity of the `STRSXP` vector (compared against a live `Ref`, never dereferenced).
     sexp: usize,
     len: usize,
+    /// Power-of-two open-addressed table of 0-based indices (`u32::MAX` = empty).
+    /// Empty (`Vec::new()`) on first sight unless `hash_now` was requested.
     table: Vec<u32>,
     count: usize,
+    /// First `NA_STRING` index (for `OneIndex`, where `"NA"` matches `NA_STRING`).
     first_na: Option<u32>,
     unindexable: bool,
 }
@@ -501,6 +504,10 @@ impl Cx {
         Some(hit)
     }
 
+    /// Batch lookup for `string_subscript`: fills `out[i]` with the 1-based
+    /// position of `queries[i]` in `names[..nx.min(names.len())]` (0 if not
+    /// found). Returns `true` if all queries were resolved via the fast UTF-8
+    /// cache, `false` if the caller should fall back to the general path.
     pub fn name_cache_lookup_batch<'g>(
         &self,
         names_obj: Ref<'g>,

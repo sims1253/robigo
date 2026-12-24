@@ -261,6 +261,13 @@ fn policy_salt(cx: &Cx) -> u64 {
 
 // ---- R_cmpfun --------------------------------------------------------------------
 
+/// Pure-Rust half of [`cmpfun`] under [`jit::Compiler::Auto`]: checks the JIT
+/// cache and, on a miss, attempts a routed V2 compile without running any R
+/// code. Returns `Ok(true)` if the compile (or cache hit / `NOJIT` decision)
+/// completed cleanly and cleared `MAYBEJIT`; returns `Ok(false)` without
+/// mutating `op`'s JIT state when the closure requires `cmp.R` hand-off (or
+/// when the bytecode witness is enabled, which runs `cmp.R`), so the caller
+/// can defer to [`jit::check_in_call`] inside the call's context.
 pub fn try_cmpfun_pure(cx: &mut Cx, op: Root<'_>, strategy: i32) -> RResult<bool> {
     assert_eq!(op.bind(cx).sexptype(), CLOSXP, "robigo: compiling an object that is not a closure");
     if crate::witness::enabled(cx) {
@@ -519,6 +526,8 @@ fn lookup(cx: &mut Cx, op: Root<'_>, h: u64) -> Hit {
         if !same {
             return Hit::None;
         }
+        // "if function body has a srcref, all srcrefs compiled in that
+        // function only depend on the body srcref"
         if srcref(cx, f.cdr()).is_none() {
             let nil = cx.nil().sexp();
             let a = el(E_SRCREF);
@@ -614,6 +623,9 @@ unsafe fn make_entry(cx: &Cx, f: Sexp) -> Result<Sexp, NeedGc> {
         };
         let e = cx.alloc_vector_raw(VECSXP, E_LEN)?;
         if f.cdr().typ() == BCODESXP {
+            // GNU R's entry: the byte code, whose expression
+            // (`jit_cache_expr`: bytecodeExpr, its first constant) a lookup
+            // compares, kept here as the body
             let src = robigo_rtbuiltins::bytecode::expr(cx, Ref::from_sexp(f.cdr(), cx)).sexp();
             e.set_elt(E_BODY, src);
             e.set_elt(E_CODE, f.cdr());

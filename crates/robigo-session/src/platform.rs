@@ -51,6 +51,10 @@ pub fn stack_bounds() -> Option<(usize, usize)> {
     }
 }
 
+/// Populate `robigo_rtcore`'s process C-stack globals (`R_CStackStart`,
+/// `R_CStackLimit`) from the calling thread's stack bounds and (on Unix) soft
+/// `RLIMIT_STACK`. Called by embedding front ends during `Rf_initialize_R` so
+/// the host can inspect or override them before `setup_Rmainloop`.
 pub fn init_cstack_globals() {
     #[cfg(unix)]
     {
@@ -100,6 +104,10 @@ unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> i32 {
     }
 }
 
+/// `setup_Rmainloop`'s `if (signal(SIGINT, handleInterrupt) == SIG_IGN)
+/// signal(SIGINT, SIG_IGN)`: `SIGINT` is the user interrupt, unless the
+/// process started with it ignored. On Windows, also register a console
+/// Ctrl-C / Ctrl-Break handler via `SetConsoleCtrlHandler`.
 // R: main.c:setup_Rmainloop
 pub fn install_sigint() {
     #[cfg(windows)]

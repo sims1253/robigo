@@ -1,3 +1,9 @@
+//! The ALTREP dispatch behind altrep.c's typed region, sortedness and NA
+//! accessors (`REAL_GET_REGION`, `LOGICAL_GET_REGION`, `RAW_GET_REGION`,
+//! `COMPLEX_GET_REGION`, `*_IS_SORTED`, `*_NO_NA`): api.c reads a standard
+//! vector itself, as GNU R's accessors do, and calls these for an ALTREP
+//! one. robigo's own classes answer as altclasses.c's compact sequences do,
+//! a package's through its class's methods (robigo-rtcore's `altrep`).
 #![allow(unsafe_code)]
 
 use robigo_rtcore::altrep::UNKNOWN_SORTEDNESS;

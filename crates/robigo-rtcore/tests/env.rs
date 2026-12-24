@@ -1,3 +1,5 @@
+// Tests build closures and promises in the raw layer (their constructors
+// are C1's) and read exit records.
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![allow(clippy::undocumented_unsafe_blocks)]
 
@@ -276,6 +278,9 @@ fn listing_order_and_profiles_are_gnu_rs() {
     });
 }
 
+/// The base environment lists its bindings in GNU R's symbol-table walk:
+/// chain `R_Newhashpjw(name) % 49157` ascending, newest symbol first within
+/// a chain (`nqz9500` and `nqz104` share chain 25405). envir-base.R.
 #[test]
 fn base_lists_in_symbol_table_order() {
     let want = oracle(include_str!("oracle/envir-base.out"));
@@ -840,6 +845,13 @@ fn a_walk_that_reaches_null_is_defunct() {
     });
 }
 
+/// The cost of the main paths, for the ledger: `ROBIGO_ENV_OP=<op>
+/// ROBIGO_ENV_N=<n>` under callgrind, N against 2N (`cargo test --release
+/// --test env -- --ignored env_op_cost`). Ops: `frame` (a pure lookup and
+/// read in a hashed frame of 100 bindings), `define` (replacing a value
+/// there), `global` (a pure lookup of a base binding from the global
+/// environment: a cache hit), `fun` (`findFun3` from three unhashed frames
+/// to a base function).
 #[test]
 #[ignore]
 fn env_op_cost() {

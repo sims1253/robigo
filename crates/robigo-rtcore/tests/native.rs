@@ -1,3 +1,9 @@
+//! Package code through native entries (docs/g3.md §6.5): E8's cases 2
+//! and 3 (an `R_UnwindProtect` cleanup that catches an error resumes the
+//! original continuation; a C context's `cend` runs before the jump), with
+//! C stand-ins for package code in `src/test_routines.c` that reach the API
+//! through `Hooks`, the tests' stand-ins for robigo-rtapi's exports, which
+//! jump as export wrappers do. Not under Miri or on a target without C (`robigo_no_c`).
 #![cfg(not(any(miri, robigo_no_c)))]
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![allow(clippy::undocumented_unsafe_blocks)]
@@ -55,6 +61,8 @@ unsafe extern "C" {
     fn rt_test_exec_fun(d: *mut c_void) -> Sexp;
     fn rt_test_exec_cleanup(d: *mut c_void);
     fn rt_test_toplevel_fun(d: *mut c_void);
+    // (addresses only: `double f(long, long)` and `Rcomplex f(long, long)`,
+    // called through `call_native6`)
     fn rt_test_half();
     fn rt_test_cplx();
 }
@@ -67,6 +75,8 @@ struct ExecData {
     cleanups: c_int,
 }
 
+/// An export wrapper: run `f` with a capability; an exit leaves by
+/// `longjmp` from here, once the capability has ended.
 fn export<R>(f: impl FnOnce(&mut Cx) -> RResult<R>) -> R {
     let r = unsafe { enter_raw(ISO.get(), |cx| f(cx).map_err(|e| cx.prepare_jump(e))) };
     match r {
@@ -79,6 +89,9 @@ fn cstr(p: *const c_char) -> String {
     unsafe { CStr::from_ptr(p) }.to_str().unwrap().to_owned()
 }
 
+// (The hooks that jump own nothing in their own frames: what needs a
+// destructor lives in the export's callback, which has returned when the
+// export jumps.)
 extern "C" fn h_error(msg: *const c_char) {
     export(|cx| {
         let msg = cstr(msg);
@@ -273,6 +286,9 @@ fn a_cend_that_raises_supersedes_the_jump() {
     assert_eq!(cx.context_depth(), 1);
 }
 
+/// The superseding exit's leg decides `R_Visible`: a `cend` that makes
+/// the result invisible and then raises leaves it invisible (GNU R never
+/// returns to the `R_jumpctxt` that would restore the first exit's).
 #[test]
 fn a_superseding_cends_visibility_stands() {
     let mut iso = iso();
@@ -344,6 +360,9 @@ fn toplevel_exec_lands_errors_and_restores() {
     assert_eq!(take_log(), ["toplevel fun", "toplevel fun"]);
 }
 
+/// `R_ExecWithCleanup`: the cleanup runs once on a normal return, once
+/// (in the jump's walk) when `fun` fails, and twice when the cleanup
+/// itself fails (it is the record's `cend` too), as in GNU R.
 #[test]
 fn exec_with_cleanup_runs_its_cleanup_as_gnu_r_does() {
     let mut iso = iso();
@@ -388,6 +407,8 @@ fn exec_with_cleanup_runs_its_cleanup_as_gnu_r_does() {
     }
 }
 
+/// `error()` from a routine reports the closure's call: the `.Call`'s
+/// `CTXT_BUILTIN` record is skipped, as GNU R's `Rf_error` skips it.
 #[test]
 fn error_reports_the_call_below_a_foreign_record() {
     let mut iso = iso();

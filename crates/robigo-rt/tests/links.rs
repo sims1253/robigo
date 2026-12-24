@@ -1,3 +1,24 @@
+//! Link counts of pending values during a complex assignment (C1c,
+//! `crate::links`; GNU R's `INCLNK_stack_commit`, eval.c:997-1016): what
+//! GNU R's node stack holds is linked, and nothing else.
+//!
+//! The R-level case is `tests/rt/assign/link-walk.R` (a builtin's C local,
+//! `vapply`'s `X`). This file covers what no ported builtin shows from R
+//! yet: a builtin's own arguments, which GNU R links while it evaluates the
+//! later ones and drops before the call (`evalList`, byte code's
+//! `BUILTIN_CALL_FRAME_ARGS`). GNU R's `rapply`, a builtin that walks its
+//! argument across `FUN`'s calls, shows the effect on the 4.6.2 oracle,
+//! JIT on and off, and byte-compiled with `compiler::cmpfun`:
+//!
+//! ```r
+//! x <- list(1, 2, 3)
+//! f <- function(e) { x[[3]] <<- 99; e }
+//! g <- function(...) .Internal(rapply(x, f, "ANY", NULL, "list"))
+//! unlist(g())  # 1 2 99: x was written in place
+//! ```
+//!
+//! `hold(x, f)` below is that shape: an `.Internal` builtin (its arguments
+//! in the caller's registers) that calls `f()` and then reads its own `x`.
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 
@@ -25,6 +46,11 @@ fn session(p: Profile) -> Session {
     r
 }
 
+/// A builtin's arguments hold no links while it runs: `f`'s `x[[3]] <<- 99`
+/// on an `x` only its binding holds is written in place, and the builtin
+/// sees it, as GNU R's `rapply` does. A production identity (docs/g3.md
+/// §15.3 E5), so `ROBIGO_NO_INPLACE` is off whatever the environment says;
+/// with it on, every write copies and the builtin keeps the old value.
 #[test]
 fn a_running_builtins_arguments_are_not_linked() {
     for (no_inplace, written) in [(false, 99.0), (true, 3.0)] {

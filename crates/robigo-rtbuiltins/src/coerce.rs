@@ -1,3 +1,11 @@
+//! The coercions to character these builtins need (coerce.c's
+//! `coerceToString` and the `StringFrom*` functions, printutils.c's
+//! `StringFromReal`), formatting numbers with `robigo-text`, without making
+//! a CHARSXP per element: `paste` concatenates the bytes and `==` compares
+//! them.
+//!
+//! `PrintDefaults()` reads `options(scipen)`; options do not exist in the
+//! runtime yet (B2b), so the formatting is that of the default options.
 pub(crate) mod builtins;
 pub mod vector;
 
@@ -270,6 +278,8 @@ impl<'g> Strings<'g> {
         }
     }
 
+    /// Element `i` as the CHARSXP holds it: NA is `NA_STRING`'s text, "NA"
+    /// (what `paste` uses).
     #[inline]
     pub fn get_or_na(&self, i: usize) -> Str<'_> {
         self.get(i).unwrap_or(Str::ascii(b"NA"))
@@ -292,6 +302,8 @@ impl<'g> Strings<'g> {
         }
     }
 
+    /// Element `i` is a CHARSXP that is this one (`c1 == c2` in
+    /// string_relop): only when both are a character vector's.
     #[inline]
     pub fn same_char(&self, i: usize, other: &Strings<'_>, j: usize) -> bool {
         match (&self.kind, &other.kind) {

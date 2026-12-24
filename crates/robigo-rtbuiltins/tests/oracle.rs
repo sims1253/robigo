@@ -107,6 +107,11 @@ fn run(cx: &mut Cx, case: &Case) -> Vec<String> {
     })
 }
 
+/// Replay every case of `name.out`; the C-collation cases (tags starting
+/// "C.") run with `LC_COLLATE=C`, as the script sets it. `not_yet` lists
+/// the cases robigo answers with its "not implemented yet" error instead
+/// (AGENTS rule 6): exactly those, so a new gap fails as surely as a wrong
+/// value, and a closed one asks for its removal.
 fn replay(name: &str, text: &str, not_yet: &[&str]) {
     replay_with(name, text, not_yet, Hooks { dispatch: no_methods, ..Hooks::default() });
 }
@@ -207,6 +212,10 @@ fn dispatch_collecting<'o>(
     Ok(Dispatched::Default(out))
 }
 
+/// Every case again with a full collection at every call a builtin makes
+/// out of itself (each warning, each dispatch): what a builtin holds across
+/// one must be rooted. Under `ROBIGO_GCTORTURE=1` (CI's rt job) freed
+/// memory is poisoned, so a missed root shows as a wrong value.
 #[test]
 fn every_case_survives_collections_at_its_calls_out() {
     let h = Hooks { dispatch: dispatch_collecting, warning: warn_collecting, ..Hooks::default() };

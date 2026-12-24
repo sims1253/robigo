@@ -93,8 +93,11 @@ pub fn is_ts(x: Ref<'_>) -> bool {
     is_vector(x) && get(x, b"tsp").is_some()
 }
 
+/// The `dim` attribute's extents (it is always an integer vector).
 #[inline(always)]
 pub fn dims<'g>(x: Ref<'g>) -> Option<&'g [i32]> {
+    // (a `dim` that is one of robigo's sequences is expanded: `dim<-` and
+    // `attributes<-` expand their values, and unserialize what it nests)
     get_value(x, b"dim")?.std_or_expanded_ints()
 }
 
@@ -103,6 +106,9 @@ pub fn conformable(x: Ref<'_>, y: Ref<'_>) -> bool {
     dims(x).unwrap_or(&[]) == dims(y).unwrap_or(&[])
 }
 
+/// `getAttrib(x, R_NamesSymbol)` for a vector: a one-dimensional array's
+/// names are its `dimnames[[1]]` (when that is not NULL), as GNU R's
+/// `getAttrib0` says.
 // R: attrib.c:getAttrib0
 pub fn names<'g>(x: Ref<'g>) -> Option<Ref<'g>> {
     if let Some(d) = dims(x)
@@ -187,6 +193,8 @@ impl<'g> Attrs<'g> {
         }
     }
 
+    /// `dimgets(vec, dims)` with a valid `dim` (the caller's checks): drop
+    /// dimnames, install dim.
     // R: attrib.c:dimgets
     pub fn set_dim(&mut self, dim: Attr<'g>) {
         self.remove(b"dimnames");
@@ -246,6 +254,10 @@ impl<'g> Attrs<'g> {
 use crate::coerce::dispatch_or_eval;
 use robigo_rtcore::{Args, Char, Dispatched, Encoding, Generic, Out, RResult, Root};
 
+/// GNU R's `getAttrib(x, name)`: a pairlist's or call's names from its
+/// tags, compact `c(NA, n)` row names as `1:n`, any other attribute's
+/// value. (GNU R also marks the value not mutable: here a value read is
+/// counted by the binding that receives it.)
 // R: attrib.c:getAttrib, getAttrib0
 pub fn get_attrib<'g>(cx: &'g Cx, x: Ref<'g>, name: &[u8]) -> Result<Option<Ref<'g>>, NeedGc> {
     if name == b"names" && matches!(x.sexptype(), LISTSXP | LANGSXP | DOTSXP) {
@@ -270,6 +282,8 @@ pub fn get_attrib<'g>(cx: &'g Cx, x: Ref<'g>, name: &[u8]) -> Result<Option<Ref<
         return Ok(names(x));
     }
     let v = get_value(x, name);
+    // (GNU R makes `1:n` a compact sequence, R_compact_intrange: here, in a
+    // `&Cx` build, a standard vector of the same elements)
     if name == b"row.names"
         && let Some(s) = v
         && !s.is_altrep()
@@ -358,6 +372,8 @@ pub fn do_attr(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
         out.set(cx, cx.nil());
         return Ok(());
     }
+    // Fast path via AttrCache (O(1) exact hit, and O(1) miss when `exact` or
+    // when `which.len() >= max_tag_len`, since no attribute can strictly extend `which`).
     {
         let wb = which.bytes();
         let xv = x.bind(cx);
@@ -441,6 +457,9 @@ pub fn do_attr(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
     cx.build(out, |cx| Ok(get_attrib(cx, x.bind(cx), &tag)?.unwrap_or(cx.nil())))
 }
 
+/// `do_attr`'s partial-match warning: `R_makePartialMatchWarningCondition(
+/// call, install(str), tag)`, `install`'s errors first (an empty or too
+/// long name, against the context's call, as `error()`).
 // R: attrib.c:do_attr (1554, 1581), names.c:installNoTrChar
 fn partial_attr_warning(cx: &mut Cx, call: Root<'_>, str: &[u8], tag: &[u8]) -> RResult<()> {
     if let Err(m) = crate::text::check_install_name(str) {
@@ -559,6 +578,9 @@ pub fn do_short_row_names(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Roo
         }
         let n = match s {
             None => 0,
+            // INTEGER(s)[0] only for an integer vector of length 2: one of
+            // robigo's sequences there expands (row names from C's setAttrib
+            // are kept as they are); the rest is LENGTH(s)
             Some(r) if r.bind(cx).sexptype() == INTSXP && r.bind(cx).len() == Some(2) => {
                 cx.materialize(r)?;
                 let v = r.bind(cx).as_ints().expect("robigo: an expanded integer vector");
@@ -603,6 +625,9 @@ pub fn do_copy_df_attr(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
 
 const NAMES: Generic = Generic::builtin("names");
 
+/// `do_names`: `names(x)`: an environment's binding names (unsorted, all),
+/// a vector's or pairlist's names (`getAttrib(x, R_NamesSymbol)`, which
+/// marks the attribute not mutable), else NULL.
 // R: attrib.c:do_names
 pub fn do_names(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("names").check_arity(cx, call, args)?;

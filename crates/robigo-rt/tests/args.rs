@@ -1,3 +1,16 @@
+//! Arguments (C1, docs/g3.md §6.2-6.4): binding kinds, the §6.3 transition
+//! table with GNU R's reference counts per cell, forcing (recursive
+//! defaults, interrupted promises), `...`, matching and its memoized plans
+//! (partial-match warnings replayed), `promargs`, and `ROBIGO_MATERIALIZE=1`.
+//!
+//! Every expectation is GNU R 4.6.2's, recorded on the oracle image
+//! (`scripts/oracle-run.sh 4.6.2`): binding types with the JIT off (the
+//! `Eval` profile) and from byte-compiled callers (the `Bc` profile:
+//! constant arguments are values, `PUSHCONSTARG`), reference counts from
+//! `.Internal(inspect(v))`'s `REF(n)` with the JIT off. The same cases run
+//! in both binding modes: argument slots, and `ROBIGO_MATERIALIZE=1`
+//! (every argument a PROMSXP at call entry, GNU R's representation), which
+//! must agree on every observable.
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 
@@ -192,6 +205,10 @@ y <- 2
     }
 }
 
+/// Through `...`: an argument forwarded by `g(...)` is GNU R's double
+/// promise, whose kind is its inner promise's (`promiseUnwrap`); `..1`
+/// forced in the forwarding frame makes the callee's binding forced
+/// before its first read.
 #[test]
 fn binding_types_through_dots() {
     let src = format!(
@@ -380,6 +397,13 @@ fn define_wide(r: &mut Session, name: &str, n: usize, body: &str) {
     });
 }
 
+/// A match index is a u16 with u16::MAX for none, and an argument's position
+/// among the call's arguments a u16 too: past them, robigo's "not
+/// implemented yet" error against the call (GNU R runs these). At the
+/// boundary the match is made; past it, a function of 65,536 formals, a
+/// call of 65,536 arguments, and a call whose last argument follows 65,536
+/// empty `...`s (no actuals, so only its position is past the limit) are
+/// refused.
 #[test]
 #[cfg_attr(miri, ignore = "65,536 formals")]
 fn matching_past_the_index_limit_is_refused() {
@@ -427,9 +451,16 @@ fn matching_follows_gnu_r() {
     }
 }
 
+/// With `options(warnPartialMatchArgs = TRUE)`, each partial match warns,
+/// in `matchArgs`' order, on every call: a memoized plan replays them, and
+/// the option in force at each call decides.
 #[test]
 fn partial_match_warnings_are_replayed_from_the_plan() {
     for (p, m, mut r) in sessions() {
+        // a partial match is a partialMatchWarning, signalled by base's
+        // warning(cond) (R_signalWarningCondition); these sessions load no
+        // base R code, so a warning() that reports its message stands in
+        // (found from base through the global environment)
         r.val("warning <- function(cond) .Internal(warning(FALSE, FALSE, FALSE, cond$message))");
         r.val("f <- function(alpha, beta) alpha + beta; g <- function() f(be = 1, al = 2)");
         assert_eq!(r.val("g()"), real(3.0), "{p:?} {m}");
@@ -486,6 +517,12 @@ fn dots_are_shared_and_forced_once() {
 
 // ---- promargs ------------------------------------------------------------------------
 
+/// The function record's `promargs` is GNU R's argument list, made when
+/// read: one element per supplied argument in call order (`...` expanded),
+/// each the very promise the frame's binding is (forcing one forces the
+/// other), the `...` list's promises, R_MissingArg for an empty argument,
+/// and a constant as itself under the `Bc` profile. `nargs()` counts it
+/// without making it.
 #[test]
 fn promargs_is_the_argument_list_made_when_read() {
     for (p, m, mut r) in sessions() {
@@ -525,6 +562,12 @@ fn reentrant_warning(cx: &mut Cx, call: Option<Root<'_>>, msg: &[u8]) -> RResult
     cx.collect_warning(call, msg)
 }
 
+/// GNU R marks an interrupted promise under evaluation (PRSEEN 1) before it
+/// signals "restarting interrupted promise evaluation", so a handler that
+/// forces it again gets "promise already under evaluation"; an exit out of
+/// the warning leaves it so (the promise was not pending yet), and the
+/// expression is never run again. Through a promise object (`get`) and
+/// through an argument slot read in place.
 #[test]
 fn a_handler_forcing_a_restarting_promise_errs() {
     for (p, m, mut r) in sessions() {

@@ -103,6 +103,8 @@ pub fn do_regexpr<const CODE: u8>(
     }
 }
 
+/// True if `h` allocates any vector of `>= LARGE` bytes (so its `st`, `ml`,
+/// `cs`, `cl` vectors must be built in separate `&Cx` intervals for Rule 1).
 fn hits_has_large_vec(h: &Hits) -> bool {
     let int_bytes = std::mem::size_of::<i32>();
     h.st.len().saturating_mul(int_bytes) >= LARGE
@@ -232,6 +234,8 @@ fn build_large_hits(cx: &mut Cx, out: Out<'_>, common: &CommonRoots<'_>, h: &Hit
     })
 }
 
+/// Build a `gregexpr` or `regexec` list through [`Cx::fill_list`] so
+/// collections run between elements (E4).
 fn fill_hits_list(
     cx: &mut Cx,
     out: Out<'_>,
@@ -558,6 +562,9 @@ fn get_nc(s: &[u8], st: usize) -> i32 {
     nc
 }
 
+/// `ovector_extract_start_length`: a group's start from one and length,
+/// in characters with `use_UTF8`. An unset group (`PCRE2_UNSET`, -1 as an
+/// `int`) is 0 and 0.
 // R: grep.c:ovector_extract_start_length
 fn extract(use_utf8: bool, s: &[u8], g: Option<(usize, usize)>) -> (i32, i32) {
     let Some((so, eo)) = g else { return (0, 0) };
@@ -643,6 +650,8 @@ fn pcre_gregexpr(re: &Pcre, s: &[u8], use_utf8: bool, cc: usize, i: usize, rep: 
     let mut caps: Vec<(Vec<i32>, Vec<i32>)> = vec![(Vec::new(), Vec::new()); cc];
     loop {
         if use_utf8 && start < slen && s[start] & 0xc0 == 0x80 {
+            // GNU R matches from inside a character with PCRE2_NO_UTF_CHECK,
+            // which the `pcre2` crate does not pass
             return Err(Fail::NotYet(
                 "a PCRE match from inside a UTF-8 character (gregexpr after an empty match)".into(),
             ));
@@ -877,6 +886,8 @@ fn regexec(
                 ..Hits::default()
             }
         } else {
+            // No match (or could there be an error?).
+            // AFAICS the only possible error report is REG_ESPACE
             if rc == Err(tre::Status::Espace) {
                 rep.warn(format!("Out-of-memory error in regexp matching for element {}", i + 1));
             }

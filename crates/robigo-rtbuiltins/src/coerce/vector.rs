@@ -1,3 +1,17 @@
+//! coerce.c's `coerceVector` and what it is made of: the element
+//! conversions (`LogicalFromString`, `IntegerFromReal`, ...), the
+//! `coerceTo*` loops, the list and pairlist coercions, `asLogical`,
+//! `asInteger`, `asReal` and `asComplex`, and `CoercionWarning`.
+//!
+//! A coercion is built under `&Cx` ([`coerce`]); the warnings GNU R gives
+//! along the way are recorded in order ([`Warns`]) and signalled after the
+//! build ([`Warns::signal`]), where GNU R calls `warning()` (reported
+//! against the context's call).
+//!
+//! GNU R makes an integer or double vector without attributes into a
+//! deferred string ALTREP (`R_deferred_coerceToString`); robigo has no
+//! robigo ALTREP classes yet (docs/g3.md §8), so the strings are made at
+//! once: the same values, only `.Internal(inspect())` tells.
 use crate::attrib::{self, Attr, Attrs};
 use crate::coerce::{complex_string_scipen, int_string, lgl_string, raw_string, real_string_scipen};
 use crate::util::{is_vector_atomic, type_to_char, type2char};
@@ -403,9 +417,18 @@ fn coerce_error(v: Ref<'_>, ty: u8) -> String {
     format!("cannot coerce type '{}' to vector of type '{}'", type_to_char(v), type2char(ty))
 }
 
-// R: coerce.c:coerceVector
+/// allocVector's `intCHARSXP` (memory.c), a type it allocates although no
+/// object has it.
 const INTCHARSXP: u8 = 73;
 
+/// The error of `coercePairList`'s and `coerceVectorList`'s vectorizable
+/// branch (`fun`) for a target other than the atomic types it fills, or None
+/// for those. GNU R allocates `allocVector(type, n)` first, so:
+/// - a type it cannot allocate gets its "invalid type/length" error (an
+///   unnamed code's name is type2char's "unknown type #N");
+/// - CHARSXP gets its defunct error;
+/// - a type it allocates but the switch does not fill (a call, NULL,
+///   intCHARSXP) gets UNIMPLEMENTED_TYPE.
 // R: coerce.c:coercePairList, coerce.c:coerceVectorList, memory.c:allocVector3
 fn vectorizable_refusal(ty: u8, n: usize, fun: &str, v: Ref<'_>) -> Option<String> {
     Some(match ty {
@@ -454,6 +477,11 @@ pub fn error_names_target(v: Ref<'_>, ty: u8) -> bool {
     true
 }
 
+/// `coerceVector(v, type)` under `&Cx`: the result (`v` itself when it has
+/// the type) with its warnings, or the error GNU R raises. `keep_attrs`
+/// false skips the `SHALLOW_DUPLICATE_ATTRIB` of the atomic conversions,
+/// for a caller that clears them after (`CLEAR_ATTRIB`).
+// R: coerce.c:coerceVector
 pub fn coerce<'g>(cx: &'g Cx, v: Ref<'g>, ty: u8, keep_attrs: bool) -> Result<Coerced<'g>, NeedGc> {
     let t = v.sexptype();
     if t == ty {
@@ -481,6 +509,8 @@ pub fn coerce<'g>(cx: &'g Cx, v: Ref<'g>, ty: u8, keep_attrs: bool) -> Result<Co
         NILSXP | LISTSXP => coerce_pairlist(cx, v, ty),
         LANGSXP if ty != STRSXP => coerce_pairlist(cx, v, ty),
         LANGSXP => {
+            // the first element of a call to a symbol is its name, not
+            // backquoted
             let mut items = Vec::new();
             let mut c = v.as_cons();
             let mut first = true;
@@ -534,7 +564,11 @@ pub fn as_character_factor<'g>(cx: &'g Cx, x: Ref<'g>) -> Result<Result<Ref<'g>,
     let Some(labels) = labels.and_then(|l| l.as_vector::<Char<'g>>()) else {
         return Ok(Err("malformed factor".into()));
     };
+    // INTEGER_ELT: a logical vector's codes too (GNU R reads any other
+    // type's bytes as integers, unchecked)
     let codes: Vec<i32> = match x.view() {
+        // (by element: one of robigo's sequences stays as it is, as GNU R's
+        // INTEGER_ELT leaves it)
         View::Int(v) => v.elements().into_owned(),
         View::Lgl(v) => (0..v.len()).map(|i| v.get(i).0).collect(),
         _ if crate::coerce::xlength(x) == 0 => Vec::new(),
@@ -628,6 +662,9 @@ pub fn coerce_vector_with(cx: &mut Cx, v: Root<'_>, ty: u8, keep_attrs: bool, ou
     Ok(())
 }
 
+/// Coerce a package ALTREP vector: try `ALTREP_COERCE(v, ty)` first (copying
+/// attributes shallowly on success, matching `coerce.c:1182-1190`); if NULL,
+/// materialize into a temporary standard vector via `Elt` and coerce that.
 // R: coerce.c:coerceVector (ALTREP_COERCE)
 #[cold]
 #[inline(never)]
@@ -904,6 +941,8 @@ pub fn list_or_pairlist_to_strings_fill(cx: &mut Cx, v: Root<'_>, keep_names: bo
     Ok(())
 }
 
+/// [`deparsed_or_string`] with H's Rule 1 check before a `LARGE` CHARSXP
+/// allocation inside a fill loop.
 fn deparsed_or_string_checked<'g>(cx: &'g Cx, e: Ref<'g>, opts: i32) -> Result<Result<Char<'g>, String>, NeedGc> {
     if e.sexptype() == STRSXP && e.len() == Some(1) {
         return Ok(Ok(e.as_vector::<Char<'g>>().unwrap().get(0)));
@@ -920,10 +959,21 @@ fn deparsed_or_string_checked<'g>(cx: &'g Cx, e: Ref<'g>, opts: i32) -> Result<R
     }
 }
 
+/// Whether `coerceVector(v, STRSXP)` of `v` is what [`atomic_to_strings`]
+/// makes: a logical, integer, double, complex or raw vector (one of
+/// robigo's compact sequences among them: their coercion to strings is the
+/// element loop's too), not a package ALTREP, whose coercion is its class's.
 pub fn to_strings_fills(v: Ref<'_>) -> bool {
     matches!(v.sexptype(), LGLSXP | INTSXP | REALSXP | CPLXSXP | RAWSXP) && !v.needs_rooted_altrep()
 }
 
+/// `coerceToString(v)` of a vector [`to_strings_fills`] takes: a CHARSXP
+/// per element (`StringFromLogical`, `StringFromInteger`, ...) made with
+/// GNU R's collections between elements ([`Cx::fill_strings`]; the loop
+/// only makes CHARSXPs from the elements' text, so it rides on
+/// tests/rt/strings/paste-collect.R by fill.rs's rule), then, with
+/// `keep_attrs`, `SHALLOW_DUPLICATE_ATTRIB(ans, v)` (as [`coerce`]'s own
+/// path, which [`Attrs::apply`] does). No element raises or warns.
 // R: coerce.c:coerceToString
 pub fn atomic_to_strings(cx: &mut Cx, v: Root<'_>, keep_attrs: bool, out: Out<'_>) -> RResult<()> {
     let n = v.bind(cx).len().unwrap_or(0);
@@ -1114,6 +1164,11 @@ fn atomic_to_list<'g>(cx: &'g Cx, v: Ref<'g>, ty: u8) -> Result<Ref<'g>, NeedGc>
     Ok(r.finish().into())
 }
 
+/// Translate names `0..n` in forward order via `installTrChar`, skipping
+/// empty strings (and `NA_STRING` when `skip_na` is true). Any
+/// `unable to translate` warnings are collected in order; on an error,
+/// earlier warnings are prepended to the returned `Diag` so `Cx::raise`
+/// signals them first.
 // R: coerce.c:VectorToPairList, attrib.c:namesgets
 pub(crate) fn pairlist_tags<'g>(
     cx: &'g Cx,

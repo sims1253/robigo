@@ -96,6 +96,8 @@ fn native(c: Char<'_>, loc: robigo_rtcore::Locale) -> Result<Option<Vec<u8>>, St
     robigo_rtbuiltins::text::to_native(robigo_rtbuiltins::coerce::text(c), loc).map(owned).map_err(|e| e.to_string())
 }
 
+/// What a translation gives C: `CHAR(x)` when nothing changes, else a copy
+/// on the R_alloc stack (`copyAndFreeStringBuffer`).
 fn hand_out(
     cx: &mut Cx,
     s: robigo_rtcore::Scope<'_>,
@@ -168,6 +170,8 @@ entry! {
         robigo_rt::print::print_value_env(cx, x, global)
     }
 
+    /// `R_ExpandFileName(s)`: expand leading `~` into a stable per-isolate
+    /// buffer; returns `s` directly when no tilde expansion is needed.
     // R: unix/sys-unix.c:R_ExpandFileName
     [1] fn R_ExpandFileName(s: *const c_char) -> *const c_char => |cx, _s| {
         if s.is_null() {
@@ -202,6 +206,12 @@ entry! {
         cx.check_c_stack_extra(extra)
     }
 
+    /// `Mbrtowc(wc, s, n, ps)`: one character of `s` (at most `n` bytes)
+    /// as a wide character in `*wc` (when `wc` is not null): the bytes it
+    /// took, 0 at the end. An invalid or incomplete character is GNU R's
+    /// error, the string shown with `<xx>` for the bytes that are not
+    /// characters. robigo models UTF-8 and C `LC_CTYPE`s (a byte is a
+    /// character in C); `ps` keeps no state between calls in either.
     // R: util.c:Mbrtowc
     [4] fn Rf_mbrtowc(wc: *mut c_void, s: *const c_char, n: usize, ps: *mut c_void) -> usize => |cx, _s| {
         let _ = ps;
@@ -309,6 +319,9 @@ entry! {
         })
     }
 
+    /// `Rf_EncodeChar(x)` (`printutils.c:EncodeChar`).
+    /// Reuses an isolate-local formatting buffer (matching GNU R's `R_StringBuffer`
+    /// in `printutils.c`) without allocating on the R heap.
     // R: printutils.c:EncodeChar
     [1] fn Rf_EncodeChar(x: Sexp) -> *const c_char => |cx, _s| {
         check_charsxp(cx, x, "EncodeChar")?;
@@ -895,6 +908,8 @@ pub unsafe extern "C" fn Rf_AdobeSymbol2utf8(
 }
 
 entry! {
+    /// `Rf_reEnc(x, ce_in, ce_out, subst)`: re-encode a C string (returns `x`
+    /// unchanged without allocating when no conversion is needed or possible).
     // R: sysutils.c:reEnc, reEncode
     [4] fn Rf_reEnc(x: *const c_char, ce_in: c_int, ce_out: c_int, subst: c_int) -> *const c_char => |cx, s| {
         if ce_in == ce_out || ce_out == CE_SYMBOL || ce_in == CE_ANY || ce_out == CE_ANY {

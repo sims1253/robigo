@@ -142,6 +142,10 @@ unsafe fn store_program(cx: &Cx, code: Sexp) {
     }
 }
 
+/// The fused-step table of qualifying `code` ([`store_program`]): its
+/// bytes (one per instruction: 0, or a step's index and one) and its steps
+/// (after the bytes, 8-aligned), or nulls.
+///
 /// # Safety
 /// `code` is live closure code; the table is read before anything can
 /// move it.
@@ -195,6 +199,8 @@ unsafe fn qualifies(cx: &Cx, code: Sexp, op: Sexp) -> Option<usize> {
         }
         let shape_syms = shape.std_data() as *const Sexp;
         let dots = crate::prims::state(cx).syms.dots;
+        // the shape's first slots are the formals, in order (`make_shape`),
+        // and `...` is not one
         let mut f = op.car();
         let mut nf = 0;
         while f.typ() == LISTSXP {
@@ -235,7 +241,12 @@ unsafe fn qualifies(cx: &Cx, code: Sexp, op: Sexp) -> Option<usize> {
                 // still binds (eval.c:R_CleanupEnvir), so the counts would
                 // differ after an inline run
                 Op::SetVar => v.k(i.e).gp() & robigo_rtcore::DDVAL == 0 && (i.f as usize) > nf && (i.f as usize) <= n,
+                // a function the shape does not name, looked up from the
+                // enclosure (with no formals the shape names none, and the
+                // compiler marks none)
                 Op::GetFun => i.f != 0 || n == 0,
+                // a guard's symbol must not be a formal (the frame binds
+                // nothing else)
                 Op::Guard => !in_shape(v.k(i.e)),
                 Op::Resume | Op::PpCheck => eval,
                 Op::SetVar2 => v.k(i.e).gp() & robigo_rtcore::DDVAL == 0,
@@ -263,6 +274,12 @@ unsafe fn qualifies(cx: &Cx, code: Sexp, op: Sexp) -> Option<usize> {
     }
 }
 
+/// Whether every `Call` of the `Eval` code `v` names a builtin
+/// [`pure_builtin`] knows, or a function one of the code's guards checks
+/// (that call is the guard's generic path, reached only when the name is
+/// rebound). An `Eval` body never calls a closure inline, so code that
+/// calls one by name would give up at each call.
+///
 /// # Safety
 /// `v` is the view of live code.
 unsafe fn eval_calls_qualify(cx: &Cx, v: &View) -> bool {
@@ -307,6 +324,8 @@ trait Scope {
 
 struct Real {
     rho: Sexp,
+    /// The isolate's state, whose write log the run keeps ([`WriteLog`]):
+    /// it outlives the run.
     st: *const crate::prims::RtState,
     limit: i32,
 }
@@ -406,6 +425,8 @@ impl Scope for Frame<'_> {
             return None;
         }
         match self.formal(sym, slot, shape) {
+            // (an argument not forced yet: forcing it from here would be a
+            // force nested in another, given up)
             Some(k) => match self.args[k] {
                 Arg::Value(s) => Some(s),
                 Arg::Expr(_) | Arg::Default(_) => None,
@@ -606,6 +627,8 @@ pub(crate) unsafe fn site(cx: &mut Cx, act: &Act, dst: Reg, f: Sexp, call: Sexp,
     unsafe {
         let st: *const crate::prims::RtState = crate::prims::state(cx);
         let Some(code) = inline_code_site(cx, &*st, f) else {
+            // a closure whose attached byte code is judged not inlinable
+            // (code the JIT has not compiled yet is not judged)
             if is_judged_no(cx, f) {
                 f.set_extra(f.extra() | extra::closure::NO_INLINE);
             }
@@ -631,6 +654,8 @@ pub(crate) unsafe fn site(cx: &mut Cx, act: &Act, dst: Reg, f: Sexp, call: Sexp,
                 if !(*log).is_empty() {
                     WriteLog::commit(cx)?;
                 }
+                // the caller's register: compiled code takes an unboxed
+                // value there (`Act::unboxed`)
                 act.set(dst, x);
                 (*st).inline_runs.set((*st).inline_runs.get() + 1);
                 Ok(true)
@@ -664,6 +689,7 @@ struct Write {
 #[derive(Default)]
 pub(crate) struct WriteLog {
     writes: std::cell::RefCell<Vec<Write>>,
+    /// `writes`' length, read without a borrow on every enclosure read
     len: std::cell::Cell<usize>,
 }
 
@@ -682,6 +708,10 @@ impl WriteLog {
         !self.is_empty() && self.writes.borrow().iter().any(|w| w.sym == sym)
     }
 
+    /// A read of `sym` from `rho`: Some(the logged value) when `sym` was
+    /// written from `rho` (the read finds the binding the write found:
+    /// nothing in the run binds names), Some(None) when it was written
+    /// from elsewhere (the run gives up), None when it was not written.
     #[inline(always)]
     fn read(&self, sym: Sexp, rho: Sexp) -> Option<Option<Slot>> {
         if self.is_empty() {
@@ -695,6 +725,10 @@ impl WriteLog {
         Some((w.rho == rho).then(|| unsafe { Slot::object(w.value) }))
     }
 
+    /// Log `setVar(sym, value, rho)`: a write of `sym` from `rho` again
+    /// replaces its value; None (give up) for a write of it from elsewhere,
+    /// a binding `setVar` would not just store into, or too many writes.
+    ///
     /// # Safety
     /// `sym` is a live symbol, `rho` a live environment and `value` a live
     /// object of `cx`'s isolate; nothing collects until the commit.
@@ -800,6 +834,13 @@ unsafe fn base_guard(cx: &Cx, log: &WriteLog, call: Sexp, rho: Sexp) -> Option<b
     }
 }
 
+/// `setVar(sym, x, rho)` (`<<-`, `rho` the frame's enclosure), buffered:
+/// `x` boxed as the VM's `set_var` boxes it (no collection: a box refused
+/// gives up), the binding found, the write logged ([`WriteLog`]);
+/// R_Visible as the value left it (bcEval's SETVAR2: a tail `<<-`'s
+/// invisibility is the code's `SetVis` or `Ret`). The box, which the
+/// register holds from then on.
+///
 /// # Safety
 /// `sym` is a symbol constant of live code and `rho` a live environment.
 #[cold]
@@ -880,6 +921,8 @@ unsafe fn is_judged_no(cx: &Cx, f: Sexp) -> bool {
 }
 
 enum GiveUp {
+    /// The call's arguments do not match the callee's formals as an inline
+    /// run binds them: so for every call from this site.
     Unmatched,
     Run,
 }
@@ -1139,6 +1182,8 @@ unsafe fn body_loop<const FUSED: bool>(
     let mut regs = [Slot::EMPTY; MAX_REGS];
     let slack = fr.limit - fr.depth;
     let mut pc = 0;
+    // (ROBIGO_POISON_DEAD: the instruction just run, whose deaths are made
+    // before the next reads; no fused steps, which make none)
     let mut last = None;
     loop {
         if let Some((li, at)) = last.take() {
@@ -1464,6 +1509,8 @@ unsafe fn body_loop<const FUSED: bool>(
             }
             _ => return None,
         };
+        // (the ops whose F_VIS the VM honours after their value; GetVar's
+        // is set before its read)
         if vis
             && matches!(
                 i.op,
@@ -1513,6 +1560,13 @@ pub(crate) unsafe fn inline_code(cx: &Cx, st: &crate::prims::RtState, f: Sexp) -
     }
 }
 
+/// The code of closure `f` when it is the code a site judged with
+/// [`inline_code`] and remembered by its stamp (`stamp`; 0: none): `f`
+/// compiled, not debugged, traced or stepped, not marked
+/// [`extra::closure::NO_INLINE`], inline runs allowed, and its code that code, still
+/// current for its formals. What else `inline_code` judges does not change
+/// for a code object ([`candidate`]'s verdict, its profile and shape).
+///
 /// # Safety
 /// `f` is live.
 #[inline(always)]
@@ -1541,6 +1595,12 @@ unsafe fn memo_code(cx: &Cx, st: &crate::prims::RtState, f: Sexp, stamp: u64) ->
     }
 }
 
+/// The profile of the code a closure runs inline: byte code once GNU R's
+/// JIT compiled it; its `Eval` code (GNU R's AST) when the JIT will never
+/// compile it (`NOJIT`, or the JIT off), so that skipping the real call's
+/// `R_CheckJIT` changes nothing. None while the JIT may still decide (its
+/// next real call does).
+///
 /// # Safety
 /// `f` is a live closure.
 #[inline(always)]
@@ -1559,6 +1619,12 @@ unsafe fn attached_profile(st: &crate::prims::RtState, f: Sexp) -> Option<Profil
 
 // ---- decoded once: fused steps -------------------------------------------
 
+/// A fused group of instructions an inline run takes as one step, decoded
+/// once per code object at its verdict ([`decode`]) into a table indexed by
+/// the group's first instruction. A step whose run-time precondition fails
+/// (an argument not forced yet, an operand that is no plain number) runs
+/// its instructions one by one instead, so the step is a shortcut through
+/// the same semantics and never a second definition of them.
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
 struct Fused {
@@ -1583,6 +1649,10 @@ const F_CALL_FUN: u8 = 2;
 const F_RET_ARG: u8 = 3;
 const F_ARITH_RET: u8 = 4;
 
+/// The fused groups of the qualifying code `v`, one entry per instruction
+/// (most of them [`F_NONE`]). Only instructions with no evaluation-point
+/// flags are fused, and only where no jump lands inside a group.
+///
 /// # Safety
 /// `v` is the view of live code.
 unsafe fn decode(v: &View) -> Vec<Fused> {
@@ -1719,6 +1789,12 @@ fn slot_of_bits(t: u8, bits: u64) -> Slot {
     }
 }
 
+/// `x op y` of two registers, as the VM's `Arith` computes it
+/// (`ops::arith2` over `vm::num`) in code of profile `bc` (byte code, or
+/// GNU R's AST). Two unboxed doubles, the common case (`fib`'s operands),
+/// go straight to the kernel's double arm; any other pair goes through
+/// `vm::num`. None: an operand no kernel takes, an integer overflow, or a
+/// `%%` or `^` that lost all accuracy (their warnings are the real call's).
 #[inline(always)]
 fn arith_slots(cx: &Cx, op: u8, x: Slot, y: Slot, bc: bool) -> Option<Slot> {
     if let (Some(a), Some(b)) = (x.as_real(), y.as_real()) {
@@ -1973,6 +2049,8 @@ unsafe fn shape_of(v: &View) -> ArgShape {
     // SAFETY: the caller's contract: instructions and constants of the code.
     unsafe {
         let none = ArgShape { kind: A_NONE, ..ArgShape::default() };
+        // (ROBIGO_POISON_DEAD: a shape drops the code's clears; `pure` runs
+        // it with them)
         if v.profile != Profile::Bc || v.nregs > MAX_ARG_REGS || robigo_rtcore::poison_dead() {
             return none;
         }
@@ -2074,6 +2152,10 @@ unsafe fn arg_value<S: Scope + ?Sized>(cx: &Cx, code: Sexp, scope: &S) -> Option
     }
 }
 
+/// Decode argument code `code`'s shape and keep it on the code (a one-cell
+/// pairlist whose CAR is a RAWSXP), allocated without collecting: nothing
+/// is kept when that is refused (the next force decodes again).
+///
 /// # Safety
 /// `code` is live argument code; nothing collects meanwhile.
 #[cold]

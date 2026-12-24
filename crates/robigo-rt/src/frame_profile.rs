@@ -1,3 +1,29 @@
+//! Opt-in per-closure promise and frame-event profiler (`#5`, `ROBIGO_FRAME_PROFILE=out.json`).
+//!
+//! Records, without ever forcing any promise or altering observable R output:
+//! - Per closure (keyed by `function` literal source span + `code_stamp`,
+//!   sharing frame identity with `#1330` [`crate::framestate`]):
+//!   - For each formal: whether it was forced, its forcing order, whether it
+//!     was forced before the first side effect, whether its expression was
+//!     inspected (`substitute`, `match.call`, `sys.call`), and whether it was
+//!     missing or defaulted.
+//!   - Frame events: `environment()`, `sys.function`, `sys.frame`,
+//!     `parent.frame` from callees, `eval*`/`assign`/`get`/`exists`/`rm`
+//!     targeting the frame, active bindings, and whether the frame escaped
+//!     (captured closure or returned environment).
+//!   - Callee-to-caller attribution: effects a callee causes on a caller's
+//!     frame (via `parent.frame()`, `sys.frame()`, `eval()`, `assign()`,
+//!     `substitute()`, callbacks, etc.) are attributed to the affected frame
+//!     via GC-safe [`ContextId`] lookup.
+//!
+//! # Post-G6 contracts
+//! - **Start Image persistence**: [`FrameProfileState`] declares
+//!   [`robigo_rtcore::impl_blocking_ext!`] (refuses snapshotting while active;
+//!   never installed during normal startup). The `ROBIGO_FRAME_PROFILE`
+//!   environment variable is read through `robigo-inputs`.
+//! - **Zero disabled-mode overhead**: when disabled, `RtState::frame_profile_active`
+//!   is `false` and `Cx::has_frame_event_hook()` is `false` (single `Cell` read).
+//! - **Single-session no-thread invariant**: spawns zero background threads.
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;

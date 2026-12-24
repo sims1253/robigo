@@ -25,6 +25,12 @@ use robigo_heap::{Core, Persist, PersistDecoder, PersistDiff, PersistEncoder, Pe
 
 macro_rules! rsyms {
     ($($(#[$doc:meta])* $v:ident = $name:literal,)*) => {
+        /// GNU R's pre-installed symbols that builtins name (`R_NamesSymbol`,
+        /// `R_DimSymbol`, ...: names.c's `InitNames`), read with
+        /// [`crate::Cx::sym`]; the C API's symbol shortcuts are among them
+        /// (`crate::capi`). They are interned when the isolate is made and
+        /// symbols are immortal, so reading one allocates nothing and cannot
+        /// fail (no `NeedGc`).
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         #[repr(usize)]
         pub enum RSym {
@@ -32,6 +38,8 @@ macro_rules! rsyms {
         }
 
         impl RSym {
+            /// Every symbol, in the order of the table (an index is its
+            /// discriminant).
             pub const ALL: [RSym; [$(RSym::$v),*].len()] = [$(RSym::$v),*];
 
             pub const fn name(self) -> &'static [u8] {
@@ -95,12 +103,24 @@ rsyms! {
     DotGeneric = b".Generic",
 }
 
+/// [`RSym::ALL`] interned in `core`, in that order. Panics if the new heap
+/// has no room for them.
+///
+/// `.Last.value` is made to count no reference on its base binding, as
+/// GNU R's `DISABLE_REFCNT(R_LastvalueSymbol)`: the value of the last
+/// top-level expression is not duplicated at its next change.
 // R: names.c:R_initAssignSymbols
 pub(crate) fn install_rsyms(core: &mut Core) -> [Sexp; RSym::ALL.len()] {
     // (`.Last.value`'s NO_TRACKREFS comes with it: `symbol_bits`)
     RSym::ALL.map(|s| core.install(s.name()).expect("robigo: no room for the pre-installed symbols"))
 }
 
+/// The bits a new symbol is made with, from its name alone
+/// (`robigo_heap::set_symbol_bits`, registered when an isolate is made):
+/// GNU R's `SPECIAL_SYMBOL` for names.c's `Spec_name`, `DDVAL` for `..N`
+/// (`mkSYMSXP`), and no reference counting on `.Last.value`'s binding
+/// (`DISABLE_REFCNT(R_LastvalueSymbol)`). Nothing writes a symbol after it
+/// is made (H5: symbols become process-shared and immutable).
 // R: names.c:InitNames, names.c:mkSYMSXP, names.c:R_initAssignSymbols
 pub(crate) fn symbol_bits(name: &[u8]) -> (u8, u16) {
     let mut gp = 0;
@@ -114,6 +134,12 @@ pub(crate) fn symbol_bits(name: &[u8]) -> (u8, u16) {
     (flags, gp)
 }
 
+/// Whether `name` is one of [`SPEC_NAME`]. The arena calls the symbol-bits
+/// rule under its lock for every new symbol, so the common answer, no, is
+/// one table load: [`SPEC_SHAPES`] has, per first byte, the lengths of the
+/// special names that start with it. Only a name of such a shape is
+/// compared with the list. Exact by construction (both come from
+/// `SPEC_NAME`).
 #[inline]
 pub(crate) fn is_spec_name(name: &[u8]) -> bool {
     let (Some(&b), n @ 1..16) = (name.first(), name.len()) else {
@@ -122,6 +148,8 @@ pub(crate) fn is_spec_name(name: &[u8]) -> bool {
     SPEC_SHAPES[b as usize] & (1 << n) != 0 && SPEC_NAME.iter().any(|s| s.as_bytes() == name)
 }
 
+/// Per first byte, a bit per length (below 16) of the [`SPEC_NAME`]s that
+/// start with it.
 const SPEC_SHAPES: [u16; 256] = {
     let mut t = [0u16; 256];
     let mut i = 0;
@@ -148,9 +176,17 @@ const CELLS: usize = 2048;
 /// its bindings in the order of a walk over that many chains.
 pub(crate) const HSIZE: u32 = 49157;
 
+/// GNU R's binding bits (`Defn.h`, "use the same bits (15 and 14) in symbols
+/// and bindings"): on a binding cell's gp, and in a [`SymCell`] for a base
+/// binding.
+/// `ASSIGNMENT_PENDING_MASK` (Defn.h): a complex assignment to this
+/// binding is in progress, and the next store keeps the old value's count.
 pub(crate) use robigo_heap::gp::cell::{ACTIVE_BINDING, ASSIGNMENT_PENDING, BINDING_LOCK};
 pub(crate) use robigo_heap::gp::sym::SPECIAL_SYMBOL;
 
+/// names.c's `Spec_name`: the symbols marked `SPECIAL_SYMBOL` when the
+/// symbol table is made. Closure frames that never bound one are skipped
+/// when a function named by one is looked up (`findFun3`).
 // R: names.c:Spec_name
 pub(crate) const SPEC_NAME: &[&str] = &[
     "if", "while", "repeat", "for", "break", "next", "return", "function", "(", "{", "+", "-", "*", "/", "^", "%%",

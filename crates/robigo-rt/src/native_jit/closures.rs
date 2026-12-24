@@ -92,6 +92,7 @@ pub(crate) struct SubCalleeGuard {
     pub sub_callees: Vec<SubCalleeGuard>,
 }
 
+/// Probe a free scalar binding of `sym` in `cloenv` (no allocation, no promise forcing).
 unsafe fn probe_free_scalar(cx: &Cx, sym: Sexp, cloenv: Sexp) -> Option<(JType, u64)> {
     // SAFETY: `sym` is immortal, `cloenv` is a live environment.
     unsafe {
@@ -176,7 +177,10 @@ pub(crate) struct CompiledClosure {
     pub(crate) meta_idx: u32,
     pub(crate) code_stamp: u64,
     pub(crate) ret_ty: JType,
+    /// If self-recursive, the symbol that must still resolve to `fun` in `fun`'s enclosure.
     pub(crate) self_sym: Option<Sexp>,
+    /// Operator symbols lowered in recursive argument expressions (`+`, `-`, `*`, `/`, `(`)
+    /// that must still resolve to base's bindings in `fun`'s enclosure.
     pub(crate) guard_syms: Vec<Sexp>,
     pub(crate) free_scalars: Vec<FreeScalarGuard>,
     pub(crate) sub_callees: Vec<SubCalleeGuard>,
@@ -610,6 +614,9 @@ pub(crate) unsafe fn emit_inline_leaf_into_loop(
 /// # Safety
 /// `fun` and `code` are live objects of this isolate.
 #[cold]
+/// Compile a pure scalar sub-callee directly into `inner.active_gen` so it
+/// stays co-located with its parent generation (`#1332`).
+///
 /// # Safety
 /// `fun` and `code` must be live objects of `cx`'s isolate, and the caller must
 /// already have run `inner.prepare_for_compile(cx)` for the enclosing compile.
@@ -739,6 +746,9 @@ pub(crate) unsafe fn try_call(
     let stamp = unsafe { (*hdr).stamp };
     let hot_key = stamp ^ 0x517c_c1b7_2722_0a95;
     let tier1_rejected = marks & crate::ir::MARK_TIER1_REJECT != 0;
+    // Fast O(1) contextual dispatch hit gated on `MARK_OPT_READY` (zero
+    // `FeedbackVector` or second `prims::state` lookup on closures without an
+    // opt-tier version, `#1299`).
     let tried_contextual = marks & crate::ir::MARK_OPT_READY != 0;
     let hot_count = if tried_contextual {
         // SAFETY: `fun`, `code`, `call`, `act`, and `out_slot` are live.
@@ -810,6 +820,9 @@ pub(crate) unsafe fn try_call(
     }
 }
 
+/// Stamp permanent static-rejection flags on `fun` and `code` so subsequent
+/// calls skip `try_call` in a single 16-bit header load, and clear the entry
+/// from `HotTable` so its slot stays free for active warmup counters.
 #[inline]
 unsafe fn reject_closure_permanently(cx: &Cx, fun: Sexp, code: Sexp, hot_key: u64) {
     // SAFETY: `fun` and `code` are live objects.
@@ -821,6 +834,8 @@ unsafe fn reject_closure_permanently(cx: &Cx, fun: Sexp, code: Sexp, hot_key: u6
     crate::prims::state(cx).native_hot.clear(hot_key);
 }
 
+/// Stamp `MARK_TIER1_REJECT` on `code` so subsequent calls skip Tier-1
+/// analysis and only enter `try_call_hot` once `OPT_CLOSURE_THRESHOLD` is hit.
 #[inline]
 unsafe fn mark_tier1_rejected(code: Sexp) {
     // SAFETY: `code` is a live code object.
@@ -976,6 +991,8 @@ unsafe fn try_call_hot(
     }
 
     let key = ClosureKey { stamp, nargs: nargs as u8, arg_types, policy: cx.numeric_policy() };
+    // Check existing engine cache (if `Engine` is already initialized) BEFORE
+    // lazily allocating `JITModule`!
     let need_compile = if let Some(eng) = cx.ext::<super::Engine>() {
         let inner = eng.inner.borrow();
         match inner.closures.get(&key) {
@@ -1552,6 +1569,12 @@ pub(crate) unsafe fn try_call_apply_scalars(
     Some((resolved.ret_ty, raw_res, resolved.eval_ticks))
 }
 
+/// Quick static structural scan: true iff `fun`/`code` has 1..=MAX_ARGS
+/// non-dots formals, only ops Tier 1 closures support, and at least one
+/// `Op::Call` or `Op::BackJmp`. Runs BEFORE `ensure_engine` so ineligible
+/// closures (`unlist`, `paste`, `paste0`, `area`, `make`, `check`, ...) are
+/// permanently marked `MARK_NATIVE_REJECT` without allocating a `JITModule`.
+///
 /// # Safety
 /// `fun` is a live closure and `code` is its live code object.
 unsafe fn code_can_ever_be_native(cx: &Cx, fun: Sexp, code: Sexp) -> bool {
@@ -2013,6 +2036,8 @@ unsafe fn analyze_closure(
     let mut sub_calls: HashMap<usize, SubCallPlan> = HashMap::new();
     let mut sub_callee_guards: Vec<SubCalleeGuard> = Vec::new();
 
+    // Pass 0: compute reachable PCs assuming `Op::BaseGuard` takes its fast
+    // fallthrough path (skipping dead `Op::EvalConst` fallback blocks).
     let mut reachable = vec![false; v.nins];
     if v.nins > 0 {
         let mut stack = vec![0usize];
@@ -2245,6 +2270,8 @@ unsafe fn analyze_closure(
         return Err(RejectReason::NoLoopOrRec);
     }
 
+    // Second pass: fixed-point type inference over registers, locals, and return type.
+    // For self-recursive calls, iterate assuming `ret_ty` starts as `arg_types[0]` (or inferred from base case).
     let mut ret_ty: Option<JType> = None;
     let infer = (|| -> Option<ClosurePlan> {
         for _pass in 0..2 {
@@ -2651,6 +2678,9 @@ fn cl_type(ty: JType) -> Type {
     }
 }
 
+/// Compile `plan` directly into `inner.active_gen` without rolling over the
+/// generation (so nested sub-callees stay co-located in the caller's generation).
+///
 /// # Safety
 /// `fun`, `code`, and `call` must be live objects of `cx`'s isolate, and the
 /// top-level caller must have run `inner.prepare_for_compile(cx)` before

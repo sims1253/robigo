@@ -1,3 +1,9 @@
+//! Per-isolate Graphics Engine state (L6: stored lazily in `Cx::ext`).
+//!
+//! All mutable graphics state — the device table (`R_MaxDevices = 64`),
+//! registered graphics systems (`MAX_GRAPHICS_SYSTEMS = 24`), `baseRegisterIndex`,
+//! color function pointers (`Rg_set_col_ptrs`), and GC roots for SEXPs held
+//! inside `calloc`'d `GEDevDesc` / `DevDesc` structs — lives here.
 use super::abi::{GEDevDesc, GEcallback, MAX_GRAPHICS_SYSTEMS, R_MAX_DEVICES};
 use robigo_rtcore::{CSexp, Cx, Global, Ref, Sexp};
 use std::cell::{Cell, OnceCell, RefCell};
@@ -8,6 +14,8 @@ pub type FnCol2Name = unsafe extern "C" fn(c_uint) -> *const c_char;
 pub type FnStr2Col = unsafe extern "C" fn(*const c_char) -> c_uint;
 pub type FnSavePalette = unsafe extern "C" fn(c_int) -> CSexp;
 
+/// Per-device metadata & GC roots (so SEXPs stored in C `GEDevDesc`/`DevDesc`
+/// stay rooted across GC and under `ROBIGO_GC_MOVE=1`).
 pub struct DeviceSlot {
     pub dd: *mut GEDevDesc,
     pub name: String,
@@ -65,6 +73,8 @@ impl GraphicsState {
     }
 }
 
+/// Lazy per-isolate slot so `GraphicsState` is only allocated on first graphics call
+/// (zero startup cost on `--vanilla -e 1`) and accessible from `&Cx` leaves.
 struct GraphicsSlot(OnceCell<Box<GraphicsState>>);
 robigo_rtcore::impl_rebuilt_ext!(GraphicsSlot);
 
@@ -78,6 +88,11 @@ pub fn is_initialized(cx: &Cx) -> bool {
     cx.ext::<GraphicsSlot>().and_then(|s| s.0.get()).is_some()
 }
 
+/// Verify `GraphicsState` is either uninitialized or holds only clean
+/// post-`R_init_grDevices` / post-`R_init_graphics` state (no open non-null
+/// devices, no display list replay, at most `graphics`'s base system callback
+/// and `grDevices`'s default color callbacks) so re-running those built-in
+/// DLL `init` hooks on warm load restores it identically.
 pub fn can_snapshot(cx: &Cx) -> Result<(), &'static str> {
     let Some(gs) = cx.ext::<GraphicsSlot>().and_then(|s| s.0.get()) else {
         return Ok(());

@@ -1,3 +1,7 @@
+//! eval.c's `.Internal(setNumMathThreads(n))` and
+//! `.Internal(setMaxNumMathThreads(n))`: the isolate's `R_num_math_threads`
+//! and `R_max_num_math_threads` (Defn.h: both 1 at startup). robigo-rt runs
+//! no math in parallel, so nothing reads them but these setters.
 use robigo_rtcore::{Args, Cx, Out, RResult, Root};
 use std::cell::Cell;
 

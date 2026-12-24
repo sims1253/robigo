@@ -1,3 +1,14 @@
+//! scan.c's `scan()` for character data (L4): `scanchar` (comments,
+//! escapes), `fillBuffer` (white space or a separator, quotes, stripping),
+//! `scanVector` and `scanFrame` (fill, flush, multi.line), and `do_scan`'s
+//! arguments. `what` is an atomic vector (logical, integer, double,
+//! complex, character or raw) or a list of them and NULLs.
+//!
+//! The reading runs with the connection borrowed (`Rconn_fgetc` per
+//! character), scan's own warnings given after it in the order they arose,
+//! then its error if it stopped at one; or, for a gzip stream, whose fills
+//! may warn, borrowed per character ([`super::Shared`]), scan's warnings
+//! given as they arise.
 use super::{Direct, Getc, IoErr, NA_INTEGER, R_EOF, Shared, close_conn, close_quiet, flags, our_fgetc, with_conn};
 use robigo_heap::types::{LGLSXP, NILSXP, STRSXP, VECSXP};
 use robigo_rtbuiltins::util::as_logical;
@@ -15,6 +26,7 @@ enum Ty {
     Nil,
 }
 
+/// Flat byte arena for scanned character columns (`len == u32::MAX` means NA).
 struct StrCol {
     data: Vec<u8>,
     spans: Vec<(usize, u32)>,
@@ -217,10 +229,13 @@ fn in_set(set: &[u8], c: c_int) -> bool {
     b == 0 || set.contains(&b)
 }
 
+/// `Rspace(c)` (not a Latin-1 locale: robigo has none).
 fn rspace(c: c_int) -> bool {
     c == b' ' as c_int || c == b'\t' as c_int || c == b'\n' as c_int || c == b'\r' as c_int
 }
 
+/// White space and then exactly two hex digits: the byte and the bytes
+/// used (the value 0 at the first byte that is not a hex digit).
 // R: scan.c:strtoraw
 fn strtoraw(b: &[u8]) -> (u8, usize) {
     let mut p = b.iter().position(|&c| !rspace(c as c_int)).unwrap_or(b.len());
@@ -246,6 +261,8 @@ fn strlen(b: &[u8]) -> usize {
 }
 
 impl Local<'_> {
+    /// scan.c's `warning(msg)`: in the read where the connection is not
+    /// borrowed ([`Getc::warning`]), else after it, in order.
     fn warn(&mut self, con: &mut impl Getc, msg: &'static str) -> Result<(), IoErr> {
         if !con.warning(msg)? {
             self.warnings.push(msg);
@@ -331,6 +348,8 @@ impl Local<'_> {
                         }
                         val
                     }
+                    // any other character, and even EOF, escapes to itself,
+                    // but \" etc. inside quotes are kept
                     _ => {
                         if in_quote && in_set(&self.quoteset, next) {
                             self.save = next;
@@ -345,6 +364,9 @@ impl Local<'_> {
         Ok(next)
     }
 
+    /// `fillBuffer(type, strip, &bch, d, buffer)`: fills `self.scratch` with
+    /// the next item's bytes (up to the first NUL, as C reads them later) and
+    /// returns `bch`.
     // R: scan.c:fillBuffer
     fn fill_buffer(&mut self, ty: Ty, strip: bool, con: &mut impl Getc) -> Result<c_int, IoErr> {
         let mut buf = std::mem::take(&mut self.scratch);
@@ -770,6 +792,7 @@ fn scan_all(d: &mut Local<'_>, con: &mut impl Getc, p: &Params<'_>) -> Result<Re
     })
 }
 
+/// `asXLength(x)`: -999 for what is not a length.
 // R: coerce.c:asXLength
 fn as_xlength(cx: &mut Cx, x: Root<'_>) -> RResult<i64> {
     let r = x.bind(cx);
@@ -1070,6 +1093,8 @@ pub fn do_scan(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
         };
         cx.reprintf(msg.as_bytes());
     }
+    // an unscanchar-ed character goes back on a connection left open
+    // (not on the console stdin(), where GNU R's ttyflag has con == NULL)
     if d.save != 0 && wasopen && ii != 0 {
         let line = [d.save as u8];
         let r = with_conn(cx, ii, |c| c.push_back_line(&line, false))?;

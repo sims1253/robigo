@@ -13,6 +13,11 @@ use robigo_heap::Sexp;
 
 pub(crate) use robigo_heap::gp::cell::MISSING as MISSING_MASK;
 
+/// Store `v` as a binding cell's value: GNU R's `SETCAR` on a binding,
+/// whose `FIX_BINDING_REFCNT` keeps the old value's count while the
+/// cell's `ASSIGNMENT_PENDING` is set (a complex assignment in progress,
+/// C1), clearing the bit instead.
+///
 /// # Safety
 /// `cell` is a live binding cell, `v` a live object.
 // R: memory.c:SETCAR (FIX_BINDING_REFCNT)

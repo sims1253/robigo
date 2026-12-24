@@ -122,6 +122,8 @@ mod tests {
                 in_session_tx.send(()).unwrap();
                 let _ = done_rx.recv();
             });
+            // On glibc < 2.41 with two isolates `with_tz` may return SeveralIsolates;
+            // still notify peer so the test cannot hang either way.
             if r.is_err() {
                 let _ = in_session_tx.send(());
             }

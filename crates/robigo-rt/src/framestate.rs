@@ -9,6 +9,8 @@ use std::collections::HashMap;
 
 pub const NO_INDEX: u32 = u32::MAX;
 
+/// Compact source location span referencing an interned filename ID in
+/// [`FrameStateRegistry`] (`file_id == 0` means unknown/no `srcfile`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct SourceSpan {
     pub file_id: u32,
@@ -124,6 +126,8 @@ pub struct NativeCodeMeta {
 }
 
 impl NativeCodeMeta {
+    /// Binary-search the Layer 1 `pc_map` for a native instruction pointer `ip`
+    /// inside `start_pc..end_pc` (lock-free, allocation-free).
     #[inline]
     pub fn lookup_offset(&self, offset: u32) -> Option<&PcSpanEntry> {
         if self.pc_map.is_empty() {
@@ -149,6 +153,10 @@ pub struct ResolvedNativePc<'a> {
     pub entry: Option<&'a PcSpanEntry>,
 }
 
+/// Per-isolate `FrameState` & PC-mapping side-table registry.
+///
+/// Rebuilt empty on Start Image load (zero startup cost, never blocks
+/// snapshots, holds no heap `Sexp`s).
 pub struct FrameStateRegistry {
     /// Lock-free sorted range slice pointer for allocation-free / signal-safe
     /// binary search in [`Self::lookup_native_pc`].
@@ -415,6 +423,9 @@ pub struct ActiveNativeFrame {
     pub kind: NativeCodeKind,
     pub code_stamp: u64,
     pub entry_pc: usize,
+    /// Initial `JitCtx::depth_budget` at entry; for self-recursive closures,
+    /// `initial_depth - current_depth_budget` gives the active recursion depth
+    /// without pushing any `RCNTXT` or `Act`.
     pub initial_depth: i32,
     pub depth_budget_ptr: *const i32,
     pub deopt_pc_ptr: *const u32,

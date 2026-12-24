@@ -1,3 +1,14 @@
+//! The isolate holds all mutable runtime state (`docs/g3.md` §11, L6): no
+//! `thread_local!` and no `static mut` in the runtime's crates, except the one
+//! thread-local the C API exports read. That one carries the marker
+//! `L6: the isolate thread-local` in a comment anywhere from the line above
+//! the `thread_local!` to the macro's closing delimiter.
+//!
+//! Scans the library and build sources (`src/**/*.rs`, `build.rs`) of each
+//! crate in `RT_CRATES` under `crates/`.
+//! Test code may keep fixture state where it likes. Comments, string and
+//! character literals are blanked before matching, so neither a `//` inside
+//! a string nor a mention of the macro in a message changes the verdict.
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -5,6 +16,8 @@ use std::path::{Path, PathBuf};
 // Built by concatenation so that this file does not match itself.
 const MARKER: &str = concat!("L6: the isolate", " thread-local");
 
+/// The crates that exist today; each must be scanned (a rename that moves
+/// one out of the scan fails here instead of shrinking it silently).
 const KNOWN: &[&str] =
     &["robigo-rt", "robigo-rtapi", "robigo-rtbuiltins", "robigo-rtcore", "robigo-session", "robigo-stdpkgs"];
 
@@ -31,6 +44,8 @@ fn rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
     for e in entries {
         let e = e.unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
         let p = e.path();
+        // file_type does not follow symlinks: a linked directory is not
+        // walked (no cycles); a linked .rs file is still read.
         let ty = e.file_type().unwrap_or_else(|e| panic!("{}: {e}", p.display()));
         if ty.is_dir() {
             rust_sources(&p, out);

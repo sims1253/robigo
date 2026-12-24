@@ -51,6 +51,8 @@ impl Lines for Resolver {
     }
 }
 
+/// The process's [`Resolver`], kept across records (a diagnostic's cache
+/// of files read, not R state: process-wide, as the trace stream is).
 static RESOLVER: std::sync::Mutex<Option<Resolver>> = std::sync::Mutex::new(None);
 
 pub(crate) struct SharedLines;

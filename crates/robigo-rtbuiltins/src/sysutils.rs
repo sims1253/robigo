@@ -4,6 +4,10 @@ use robigo_rtcore::clib::category as lc;
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Char, Cx, Encoding, Lgl, Out, RResult, Ref, Root};
 
+/// The session's `R_Interactive`, which the front end sets
+/// ([`set_interactive`]) as `Rf_initialize_R` computes it; FALSE until then.
+/// In an embedding application's session it is the application's global
+/// ([`bind_interactive`]), read and written where GNU R reads and writes it.
 enum Interactive {
     Own(bool),
     Host(HostFlag),
@@ -33,6 +37,9 @@ pub fn set_interactive(cx: &mut Cx, on: bool) {
     cx.set_ext(Interactive::Own(on));
 }
 
+/// Make the embedding application's global the session's `R_Interactive`
+/// (robigo-libr's `setup_Rmainloop`): GNU R reads it at every use, so the
+/// application's later writes take effect.
 pub fn bind_interactive(cx: &mut Cx, host: HostFlag) {
     cx.set_ext(Interactive::Host(host));
 }
@@ -455,6 +462,8 @@ pub fn do_iconv(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
             Ok(r) => r,
             Err(what) => return Err(crate::util::not_yet(cx, Some(call), what)),
         };
+        // mkCharLenCE as each element is done: its error for an embedded
+        // NUL comes before the next element is looked at
         if !to_raw && let Some(b) = &r {
             cx.scope(|cx, s| s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.mk_char(b, ienc)?.into()))).map(|_| ()))?;
         }
@@ -470,6 +479,8 @@ pub fn do_iconv(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
             for (i, r) in results.iter().enumerate() {
                 let v = match r {
                     Some(b) => cx.alloc_copy(b)?.finish().into(),
+                    // (a raw list's duplicate keeps the input; a character
+                    // vector's new list has NULL)
                     None if raw_list => xv.as_vector::<Ref<'_>>().unwrap().get(i),
                     None => cx.nil(),
                 };
@@ -505,6 +516,13 @@ fn string_buffer_size(cur: usize, blen: usize) -> usize {
     if b < blen1 { b + BSIZE } else { b }
 }
 
+/// One element through `obj`, do_iconv's loop from `top_of_loop` with its
+/// string buffer of `*bufsize` bytes (kept from element to element, as
+/// `cbuff` is): a full buffer is doubled and the element converted again
+/// from the start, after the reset of the descriptor's state (whose shift
+/// sequence then starts the output, as in GNU R). The converted bytes, None
+/// when the conversion stopped with no `sub`, or the not-implemented case
+/// GNU R loops on for ever.
 // R: sysutils.c:do_iconv
 fn convert_one(
     obj: &mut Conv,
@@ -645,6 +663,9 @@ fn c_like(name: &[u8]) -> bool {
     matches!(name, b"C" | b"POSIX" | b"C.UTF-8" | b"C.utf8" | b"UTF-8")
 }
 
+/// `R_check_locale`'s `known_to_be_utf8` for the `LC_CTYPE` locale `name`:
+/// `None` for a codeset robigo-rt does not model (neither UTF-8 nor
+/// ASCII), or a name the C library does not have.
 // R: platform.c:R_check_locale
 fn ctype_utf8(name: &[u8]) -> Option<bool> {
     let cs = robigo_rtcore::clib::ctype_codeset(name)?;
@@ -657,6 +678,12 @@ fn ctype_utf8(name: &[u8]) -> Option<bool> {
     }
 }
 
+/// `.Internal(Sys.setlocale(category, locale))`: set the category's
+/// locale; the new name ("" with a warning when the C library has no such
+/// locale). robigo-rt models a change to a C-like locale and back to the
+/// name the session started with (for `LC_CTYPE`, its codeset; for
+/// `LC_COLLATE`, `Scollate`'s choice by name); any other change is
+/// refused.
 // R: platform.c:do_setlocale
 pub fn do_setlocale(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("Sys.setlocale", true).check_arity(cx, call, args)?;
@@ -680,6 +707,8 @@ pub fn do_setlocale(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
         })
     } else {
         if c == lc::LC_NUMERIC && l != b"C" {
+            // do not complain about C locale - that's the only reliable way
+            // to restore sanity
             cx.warning("setting 'LC_NUMERIC' may cause R to function strangely")?;
         }
         new.set(c, &l)
@@ -718,6 +747,8 @@ pub fn do_setlocale(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
         loc_changed = true;
     }
     if c == lc::LC_COLLATE || (c == lc::LC_ALL && p.is_some()) {
+        // resetICUcollator(!strcmp(l, "C")): "C" disables ICU (strcoll),
+        // anything else leaves the choice to Scollate's next call
         loc.collation = if l == b"C" { robigo_rtcore::Collation::C } else { robigo_rtcore::Collation::Unset };
         loc_changed = true;
         cx.set_icu_override(false);
@@ -736,6 +767,8 @@ pub fn do_setlocale(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
 
 // ---- the session's temporary directory --------------------------------------
 
+/// `srand(TimeToSeed())`: the C library's `rand()` (which `tempfile` names
+/// read) seeded as GNU R's startup seeds it, before `InitTempDir`.
 // R: main.c:setup_Rmainloop
 pub fn seed_rand() {
     robigo_rtcore::clib::srand(crate::rng::time_to_seed(robigo_inputs::Why::process(
@@ -805,6 +838,8 @@ pub fn clean_temp_dir(cx: &Cx) {
 pub fn do_tempdir(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("tempdir", true).check_arity(cx, call, args)?;
     let check = crate::util::as_bool2(cx, call, args.root(0))?;
+    // (an embedder's isolate that ran no InitTempDir gets one now: GNU R's
+    // session always has one)
     let none = cx.temp_dir().is_none();
     if none || (check && !robigo_rtcore::clib::is_writeable_dir(cx.temp_dir().as_deref())) {
         cx.set_temp_dir(None);
@@ -1447,6 +1482,9 @@ pub fn do_system(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
             };
             let mut pipe = child.stdout.take();
             let mut err_pipe = child.stderr.take();
+            // Both piped streams drain into the shared capture buffer as whole
+            // per-stream chunks on a 10 ms poll (approximate interleaving;
+            // GNU R's single capture pipe `m == 3` sees exact arrival order).
             let mut buf = Vec::new();
             let start = robigo_inputs::instant(SYSTEM_TIMEOUT);
             let limit = std::time::Duration::from_secs(timeout as u64);

@@ -1,7 +1,54 @@
+//! `ROBIGO_GC_MOVE=1` (docs/g3.md §3 "Checks", §16; m1-plan H3): a debug
+//! collector that moves every object it may at every collection and poisons
+//! the old copy, so a raw `Sexp` kept across a safepoint outside the roots
+//! (the bug the borrow checker cannot see in the raw layer, §2.2) reads
+//! poison or faults at its next use instead of silently reading a live
+//! object.
+//!
+//! A collection marks as always (precise roots, weak references, C
+//! segments as pins); then, before the sweep:
+//!
+//! 1. **evacuate**: every marked object that may move gets a new copy, and
+//!    the old one a forwarding header ([`FORWARDED`] and the new address in
+//!    its link word, `layout::header::OFF_LINK`). What may not move: immortal objects and every object ever handed
+//!    to C (the sticky [`crate::extra::SEEN_BY_C`], which a C word's pin
+//!    sets too: C may keep any of them where no collection looks);
+//! 2. **forward** every edge through the same [`Visitor`] the marker uses:
+//!    the embedder's roots, the heap's own lists (precious set, weak
+//!    references and their fields, the barrier's
+//!    log), the CHARSXP cache (in place: a slot's position is its content
+//!    hash, which moving does not change), and the fields of every live
+//!    object, immortal ones included;
+//! 3. **retire** the old copies: a small one is poisoned ([`POISON_TYPE`],
+//!    no flags, `0xDB` everywhere) and freed by the sweep that follows; a
+//!    large one keeps its chunk out of the heap, `mprotect`ed to no access,
+//!    until the next collection, so a stale access faults.
+//!
+//! The heap sizes do not change: a copy is the object, not an allocation
+//! (its cells stay counted once, and the poisoned old copy counts none).
+//!
+//! `ROBIGO_GC_MOVE=young:N` (H8) is the same check at a torture
+//! collection's cost: every N-th moving collection moves everything as
+//! above, and the others move only the **young** objects, those no
+//! collection has moved yet ([`OLD`] clear: every fresh object). Such a
+//! collection takes the pins first ([`Core::pin_segments`]), then marks as
+//! always, but the marker itself copies each young object that may move the
+//! first time it reaches it and rewrites the edge it came through, and every
+//! later edge to the old copy ([`Core::mark_young`]): one pass over the live
+//! heap, which visits every edge, so no barrier and no second (forwarding)
+//! pass are needed. The heap's own lists get the new addresses as they are
+//! marked, the CHARSXP cache the copied strings'; then the old copies are
+//! retired. A stale `Sexp` to a young object reads poison at the next
+//! collection; one to an older object, at the next full one.
 use super::*;
 
+/// The type byte of an old copy while a collection forwards edges: the new
+/// address is in its link word (`layout::header::OFF_LINK`). Never seen outside a collection.
 pub(super) const FORWARDED: u8 = 0xFE;
 
+/// The type byte of a retired old copy (and, under gctorture, of a freed
+/// slot): no SEXPTYPE has it, and the rest of the object is `0xDB` bytes,
+/// so a stale `Sexp` reads garbage types and pointers and fails loudly.
 pub const POISON_TYPE: u8 = 0xDB;
 
 /// Under `ROBIGO_GC_MOVE=young:N`: a moving collection copied this object
@@ -23,6 +70,12 @@ unsafe fn set_old(q: *mut u8) {
     unsafe { *(q.add(header::OFF_EXTRA) as *mut u16) |= OLD }
 }
 
+/// `ROBIGO_GC_MOVE`: off (unset, empty or `0`), `Some(0)` for `1` (every
+/// collection moves everything), `Some(n)` for `young:n` (every n-th moving
+/// collection moves everything, the others the young objects).
+///
+/// # Panics
+/// On any other value: a mistyped check must not silently not check.
 pub(super) fn policy_from_env() -> Option<u32> {
     let v = robigo_inputs::var("ROBIGO_GC_MOVE").ok()?;
     match v.as_str() {
@@ -36,6 +89,8 @@ pub(super) fn policy_from_env() -> Option<u32> {
 }
 
 pub(super) struct Young {
+    /// Every `full_every`-th moving collection moves everything it may, the
+    /// others only the young objects; 0 (`=1`): every one moves everything.
     full_every: u32,
     collections: u64,
     pub(super) young_only: u64,
@@ -120,11 +175,15 @@ impl Core {
     /// is on, so such an object would move under C. Turn it on before
     /// anything is handed to C.
     pub unsafe fn set_gc_move(&mut self, on: bool) {
+        // (after the boot boundary: its pinned freeze roots are not
+        // forwarded, Sol step 2 r2 S6)
         assert!(
             !on || (!self.boundary_drawn() && self.frozen.is_empty()),
             "robigo: the moving collector cannot start after the boot heap's freeze"
         );
         super::freeze::refuse_check_under_mover(self.freeze_on, self.freeze_check, on);
+        // (an image's blocks are a mapping, not the allocator's: nothing
+        // there may move, `crate::image`)
         assert!(!on || self.image.is_none(), "robigo: the moving collector cannot run on a heap loaded from an image");
         if !on && self.gc_move {
             // a heap that stops moving keeps none of OLD (Sol r1 S3): a
@@ -159,6 +218,12 @@ impl Core {
         self.young.young_only
     }
 
+    /// The heap's move epoch: it changes whenever an object may be at
+    /// another address than before, at each moving collection, and a heap
+    /// loaded from an image starts one past its writer's (`crate::image`:
+    /// the writer lays every object out anew). Address-keyed tables (the C API's
+    /// `R_hashtab`, which keeps it in an external pointer's tag word:
+    /// [`crate::Sexp::set_extptr_epoch`]) compare it to rehash.
     #[inline(always)]
     pub fn move_epoch(&self) -> u64 {
         self.young.collections + self.move_epoch_base
@@ -168,6 +233,8 @@ impl Core {
     /// counts the moving collections. Not while the pin report watches: its
     /// scan is the full collection's.
     pub(super) fn young_collection(&mut self) -> bool {
+        // (before the moves are armed nothing moves, and no collection
+        // counts towards young:N's full ones)
         if !self.gc_move || !self.moves_armed {
             return false;
         }
@@ -225,6 +292,13 @@ impl Core {
         }
     }
 
+    /// Mark `p` in a young collection and return where it is now: an old
+    /// copy gives its copy's address; a young object that may move is
+    /// copied first (the copy marked and queued for tracing); anything else
+    /// is marked where it is. The marker's fast path is `mark_obj`'s: a
+    /// null, immortal or marked object returns at once, and only an object
+    /// seen for the first time takes [`Core::mark_young_first`]'s call.
+    ///
     /// # Safety
     /// As for [`Core::mark_obj`], during a young collection's marking, after
     /// [`Core::pin_segments`].
@@ -241,6 +315,9 @@ impl Core {
             if f & flags::IMMORTAL != 0 || self.is_marked(p) {
                 return p;
             }
+            // most first visits are to old objects: marked here, as
+            // `mark_obj` marks; only a young object or an old copy takes the
+            // call
             if p.extra() & OLD != 0 {
                 self.set_mark(p);
                 return p;
@@ -287,6 +364,11 @@ impl Core {
         }
     }
 
+    /// Copy the young, unmarked object `p`: the copy is marked, [`OLD`] and
+    /// queued for tracing, the old copy forwards to it and waits for
+    /// [`Core::retire_young`]. None if the system refuses a large copy (it
+    /// stays where it is: a debug collector degrades).
+    ///
     /// # Safety
     /// `p` is an unmarked object of this heap that may move, during a young
     /// collection's marking.
@@ -323,6 +405,9 @@ impl Core {
         }
     }
 
+    /// The CHARSXP cache's entries of the strings a young collection
+    /// copied take their copies (the cache is pruned on the marks next).
+    ///
     /// # Safety
     /// After a young collection's marking, before the prune.
     pub(super) unsafe fn forward_young_chars(&mut self) {
@@ -362,6 +447,10 @@ impl Core {
         unsafe { self.retire_large(moved.large) };
     }
 
+    /// Under `gc_move`, record a C word's object as one C has seen (the
+    /// sticky [`crate::extra::SEEN_BY_C`]): it stays where it is, in this
+    /// collection and every later one, since C may keep its address.
+    ///
     /// # Safety
     /// During a collection's segment scan; `p` an allocated object.
     #[inline]
@@ -386,6 +475,9 @@ impl Core {
         }
     }
 
+    /// Copy every marked object that may move, leaving a forwarding header
+    /// in its old copy; the copies are marked, so the sweep keeps them.
+    ///
     /// # Safety
     /// During a collection, after every mark (precise, weak, pins) and the
     /// CHARSXP prune, before any forwarding or the sweep.
@@ -489,6 +581,8 @@ impl Core {
         unsafe { !x.has_flag(flags::IMMORTAL) && !x.seen_by_c() }
     }
 
+    /// Mark a copy without tracing it (its fields are forwarded instead).
+    ///
     /// # Safety
     /// `q` is a fresh small object of this heap.
     unsafe fn mark_copy(&mut self, q: *mut u8) {
@@ -523,6 +617,9 @@ impl Core {
                     return;
                 }
                 if x.flags() & (flags::FROZEN | flags::BARRIER) == flags::FROZEN | flags::BARRIER {
+                    // a frozen object not in the log names no movable object
+                    // (the freeze's I1): an edge to an old copy is a breach,
+                    // reported, not repaired
                     x.trace_fields(&mut UnloggedFrozen(x));
                 }
                 x.trace_fields(f);

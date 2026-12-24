@@ -65,6 +65,9 @@ fn r_parse_vector_statuses() {
     assert_eq!(out, 42.0);
 }
 
+/// gram.y's classed parse errors are signalled from inside the parse, as
+/// raiseParseError/raiseLexError signal them: R_ParseVector's caller gets
+/// the error, not a status.
 #[test]
 fn r_parse_vector_signals_parse_error_conditions() {
     let mut iso = OwnedIsolate::new();
@@ -81,6 +84,8 @@ fn r_parse_vector_signals_parse_error_conditions() {
     assert_eq!(strings(cx, &["x y"], -1).0, ParseStatus::Error);
 }
 
+/// The lexer's warnings of the tokens R_Parse reads: none past the n-th
+/// expression, and those before a syntax error.
 #[test]
 fn r_parse_vector_warns_for_what_it_reads() {
     let mut iso = OwnedIsolate::new();
@@ -100,6 +105,9 @@ fn r_parse_vector_warns_for_what_it_reads() {
     assert_eq!(parse("1.1L; f(2.5L,", -1), (ParseStatus::Incomplete, 2));
 }
 
+/// An isolate the embedder gave no `clib::EnvWrites` (as here) refuses
+/// `Sys.setenv` and `Sys.unsetenv` before writing anything (their
+/// `.Internal`s, which base's closures call).
 #[test]
 fn sys_setenv_refuses_in_an_isolate_not_given_the_environment() {
     let mut iso = OwnedIsolate::new();

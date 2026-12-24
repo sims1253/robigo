@@ -1,3 +1,5 @@
+// (Linux only: scripts/libr.sh links an ELF libR.so; Cargo.toml's
+// dev-dependencies for it are Linux's)
 #![cfg(target_os = "linux")]
 
 mod common;
@@ -168,6 +170,9 @@ fn case_command(f: &Fixture, program: &Path, dir: &Path) -> Command {
 
 const STUB_TRAP: &str = "(ROBIGO_LIBR_STUB_ABORT)";
 
+/// How long a case may run: a program that waits at a prompt (the
+/// terminal never sends a line) or loops must not hang the test. A case
+/// takes about a second on an 8-core VM, and one under valgrind about 30.
 const CASE_DEADLINE: Duration = Duration::from_secs(120);
 const VALGRIND_DEADLINE: Duration = Duration::from_secs(600);
 
@@ -316,6 +321,8 @@ fn hosts_use_no_libr_stub() {
     let lib: std::collections::HashMap<String, String> =
         nm(&f.lib.join("libR.so"), &["--defined-only"]).into_iter().collect();
     let stub = |name: &str| lib.get(&format!("robigo_libr_stub_{name}")).is_some_and(|a| lib.get(name) == Some(a));
+    // (the stubs are there to be told apart: a libR.so without them would
+    // pass this test for nothing)
     assert!(lib.keys().any(|n| n.starts_with("robigo_libr_stub_")), "libR.so has no robigo_libr_stub_* symbols");
     let mut hosts: Vec<(String, Vec<String>)> = Vec::new();
     let mut linked: Vec<PathBuf> = GNUR_PROGRAMS.iter().map(|p| f.bin.join(p)).collect();

@@ -1,3 +1,7 @@
+//! `Persist` and `#[derive(Persist)]` without a heap: round-trip encoding,
+//! `#[persist(rebuild = ...)]`, `#[persist(skip = ...)]`, `#[persist(with = ...)]`,
+//! `Sexp` root collection, and `PersistDiff` path reporting. No FFI: Miri runs
+//! this file.
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use robigo_heap::{Persist, PersistDecoder, PersistDiff, PersistEncoder, PersistError, Sexp};
 use std::cell::{Cell, RefCell};

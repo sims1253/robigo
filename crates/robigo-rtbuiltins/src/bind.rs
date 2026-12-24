@@ -136,6 +136,8 @@ fn mode(flags: u32) -> u8 {
     }
 }
 
+/// The top-level input to `c()` or `unlist()`, held as roots/`Args` so
+/// each pass of `fill_strings` / `fill_list` re-walks it under a fresh `&Cx`.
 #[derive(Clone, Copy)]
 enum BindInput<'a> {
     /// `c(...)`'s arguments (`recursive` and `use.names` skipped).
@@ -162,6 +164,7 @@ fn visit_top<'g, E>(cx: &'g Cx, input: BindInput<'_>, f: &mut impl FnMut(Item<'g
     }
 }
 
+/// Compute `Bind { flags, len, nnames }` for `input` without allocating.
 // R: bind.c:do_c_dflt, do_unlist, AnswerType
 fn compute_bind(cx: &Cx, input: BindInput<'_>, recurse: bool, usenames: bool) -> Bind {
     let mut d = Bind::default();
@@ -368,6 +371,11 @@ fn plain_answer<'g>(cx: &'g Cx, input: BindInput<'_>, ty: u8, n: usize) -> Resul
     })
 }
 
+/// `StringAnswer`: coerce every atomic leaf element to a CHARSXP through
+/// [`Cx::fill_strings`], skipping leaves before `fill.start()`.
+/// When `all_str` is true (every leaf is already a `STRSXP`), bulk-copy the
+/// `Char` elements directly in a single allocation without per-element
+/// coercion.
 // R: bind.c:StringAnswer
 fn string_answer(
     cx: &mut Cx,
@@ -445,6 +453,7 @@ fn string_answer(
     })
 }
 
+/// A scalar of element `i` of an atomic vector (16–32 bytes, never `LARGE`).
 fn scalar<'g>(cx: &'g Cx, v: Ref<'g>, i: usize) -> Result<Ref<'g>, NeedGc> {
     Ok(match v.view() {
         View::Lgl(x) => cx.alloc_copy(&[x.get(i)])?.finish().into(),
@@ -461,6 +470,9 @@ fn scalar<'g>(cx: &'g Cx, v: Ref<'g>, i: usize) -> Result<Ref<'g>, NeedGc> {
     })
 }
 
+/// `ListAnswer(x, recurse, data, call)` into `fill`, skipping elements
+/// before `start`. Each atomic element is made whole as a 1-element scalar
+/// (Rule 2) and stored through `fill.put`.
 // R: bind.c:ListAnswer
 fn walk_list<'g>(
     cx: &'g Cx,
@@ -577,6 +589,8 @@ impl<'g> Base<'g> {
     }
 }
 
+/// The names builder over one pass of [`Cx::fill_strings`], skipping
+/// elements before `start` without allocating.
 struct Names<'g, 'f> {
     cx: &'g Cx,
     fill: &'f mut StringFill<'g>,
@@ -586,6 +600,7 @@ struct Names<'g, 'f> {
 }
 
 impl<'g> Names<'g, '_> {
+    /// `NewBase(base, tag)` without allocating any GC object.
     // R: bind.c:NewBase
     fn new_base(&self, base: Option<&Base<'g>>, tag: Option<Char<'g>>) -> Option<Base<'g>> {
         let b = base.map(|b| b.utf8(self.cx)).unwrap_or(std::borrow::Cow::Borrowed(b""));
@@ -783,6 +798,13 @@ fn fill_names(cx: &mut Cx, input: BindInput<'_>, recurse: bool, n: usize, nm_out
     })
 }
 
+/// The result of `c()` or `unlist()` from the top-level items: GNU R's
+/// shared tail of `do_c_dflt` and `do_unlist`.
+///
+/// `StringAnswer` and `Names` run through [`Cx::fill_strings`] and
+/// `ListAnswer` through [`Cx::fill_list`], keeping the result in `out` and
+/// the names vector in a scope root so collections can run inside each loop
+/// with no unrooted fresh objects (`list`, `nm`, `base`).
 fn bind_result(
     cx: &mut Cx,
     s: Scope<'_>,

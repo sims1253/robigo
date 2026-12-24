@@ -17,6 +17,11 @@ use std::os::unix::fs::MetadataExt;
 #[cfg(target_os = "wasi")]
 pub(crate) use std::os::wasi::ffi::OsStrExt;
 
+/// Byte-slice view of `OsStr` on Windows (`as_encoded_bytes()` WTF-8).
+/// Note this differs from `std::os::unix::ffi::OsStrExt` (WTF-8 keeps unpaired
+/// surrogates, which do not round-trip through `path_of`'s lossy UTF-8 decode)
+/// and from `std::os::windows::ffi::OsStrExt` (`encode_wide`). Only used when
+/// recording is active (never on Windows) or for `note_*`.
 #[cfg(windows)]
 pub(crate) trait OsStrExt {
     fn as_bytes(&self) -> &[u8];
@@ -89,12 +94,18 @@ pub(crate) fn capture_received_env() -> (Vec<u8>, Vec<(u32, u32, u32, u32)>) {
     (buf, spans)
 }
 
+/// An observation only a recording or a comparison makes, on a platform
+/// where neither runs: [`crate::StartInputs::from_env`] turns neither on there, so
+/// no call reaches this.
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 #[track_caller]
 pub(crate) fn unrecorded() -> ! {
     panic!("robigo: a start's inputs are recorded and compared only on glibc Linux")
 }
 
+/// Run `f` without letting any OS calls inside `f` overwrite the thread's
+/// `errno` (used by post-call hooks like `note_fopen` whose C callers inspect
+/// `errno` after a failure).
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub(crate) fn preserving_errno<T>(f: impl FnOnce() -> T) -> T {
     // SAFETY: `__errno_location` returns a valid thread-local pointer.
@@ -167,6 +178,11 @@ pub(crate) fn access(path: &[u8], mode: libc::c_int) -> bool {
     unsafe { libc::access(c.as_ptr(), mode) == 0 }
 }
 
+/// Windows `_waccess(path, mode) == 0` (`mode`: 0=exists, 2=write, 4=read,
+/// 6=read+write; like GNU R's Windows `winAccessW`, `X_OK` (1) always passes
+/// for directories and checks `.exe`/`.com`/`.bat`/`.cmd` for regular files).
+/// Uses `path_of(path)` so non-ASCII paths resolve identically to
+/// `std::fs::metadata`.
 #[cfg(windows)]
 pub(crate) fn access(path: &[u8], mode: libc::c_int) -> bool {
     use std::os::windows::ffi::OsStrExt as _;
@@ -419,6 +435,10 @@ pub(crate) fn mask_categories(mask: libc::c_int) -> impl Iterator<Item = (libc::
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
+/// Digest the `nl_langinfo_l` / `localeconv` values R code observes for `cat`
+/// from `l`, so an in-place change to a locale definition is caught even if
+/// the locale's name did not change.
+///
 /// # Safety
 /// `l` is a live locale object.
 unsafe fn cat_values_suffix(l: libc::locale_t, cat: libc::c_int, out: &mut Vec<u8>) {
@@ -855,6 +875,8 @@ pub(crate) unsafe fn glob_paths(buf: &libc::glob_t, from: usize) -> Vec<Vec<u8>>
 }
 
 #[cfg(unix)]
+/// `glob(pattern, flags)` into a buffer of its own: its matches' count and
+/// digest, or the error it returned (no match is no error).
 pub(crate) fn glob_matches(pattern: &[u8], flags: libc::c_int) -> Result<(usize, u64), i32> {
     let pat = CString::new(pattern).map_err(|_| libc::EINVAL)?;
     // SAFETY: a zeroed glob_t is what glob's first call (no GLOB_APPEND)
@@ -881,6 +903,10 @@ pub(crate) fn shell(cmd: &[u8]) -> std::process::Command {
 }
 
 #[cfg(unix)]
+/// `system(cmd, intern)` run again for a comparison, in `env`: its status
+/// (`intern`: the exit code, else the code or the raw wait status) and,
+/// when `intern`, its output's length and digest. A command that cannot
+/// be run has status 127, as `system()` reports it.
 pub(crate) fn run_command(cmd: &[u8], intern: bool, env: &[(Vec<u8>, Vec<u8>)]) -> (i32, (usize, u64)) {
     use std::os::unix::process::ExitStatusExt;
     use std::process::Stdio;
@@ -891,6 +917,8 @@ pub(crate) fn run_command(cmd: &[u8], intern: bool, env: &[(Vec<u8>, Vec<u8>)]) 
         .stderr(Stdio::null())
         .stdout(if intern { Stdio::piped() } else { Stdio::null() });
     match c.output() {
+        // (killed by a signal is not a success: keep the raw wait status,
+        // as the non-intern branch does)
         Ok(o) if intern => {
             (o.status.code().unwrap_or_else(|| o.status.into_raw()), crate::record::bytes_digest(&o.stdout))
         }

@@ -35,12 +35,19 @@ use std::ptr::NonNull;
 pub struct Act {
     base: NonNull<Slot>,
     nregs: u32,
+    /// Where the value goes: an empty object slot of the caller.
     out: NonNull<Slot>,
     depth: i32,
     body: bool,
     unboxed: bool,
     left_unboxed: bool,
+    /// `Eval` code: GNU R's evaluator protections at the root's `eval`
+    /// minus `depth` (robigo_rtcore's ppacct): an instruction calling out
+    /// sets the excess to this plus its offset ([`View::ppk`]).
     e0: i32,
+    /// `Bc` code: per-activation back-edge mask cached for [`Op::BackJmp`]'s
+    /// fast path (`1023` once every loop in this code object is hot or
+    /// rejected, else `Cx::native_loop_mask()`).
     backjmp_mask: u16,
     backjmp_hot: u16,
 }
@@ -211,16 +218,26 @@ fn not_an_object(r: Reg) -> ! {
     panic!("robigo: VM register {r} holds an unboxed value where an object is needed")
 }
 
+/// Run `code` (rooted) in `rho` (rooted), its value written to the empty
+/// slot `out`. `body`: the body of a closure call; `unboxed`: the value may
+/// go to `out` unboxed ([`Act::unboxed`]). True when it did.
+///
 /// # Safety
 /// `code` is a live code object and `rho` a live environment, both rooted
 /// by the caller for the call; `out` is an empty value-stack slot of this
 /// isolate that stays live.
 pub unsafe fn exec(cx: &mut Cx, code: Sexp, rho: Sexp, out: NonNull<Slot>, body: bool, unboxed: bool) -> RResult<bool> {
+    // (`Ret` leaves a scalar unboxed on `unboxed` alone: only a closure's
+    // body may have it)
     debug_assert!(body || !unboxed, "robigo: an unboxed result for code that is not a closure's body");
     // SAFETY: the caller's contract.
     let v = unsafe { View::of(code) };
     let entry = cx.eval_depth();
     cx.check_value_stack(crate::links::FRAME_HEAD + v.nregs)?;
+    // an `Eval` activation's protections at its root: the caller's excess,
+    // and a closure's `newrho` (applyClosure_core's PROTECT); a promise's
+    // PROTECT(e) is forcePromise's (`Cx::eval_promise_code`). Byte code
+    // keeps the excess: its `eval` nests a level for that protection.
     let excess = cx.pp_excess();
     let r = cx.scope(|cx, s| {
         let frame = s.frame(cx, crate::links::FRAME_HEAD + v.nregs);
@@ -346,6 +363,9 @@ pub unsafe fn exec_from_pc(
     r
 }
 
+/// An `Eval` instruction's call out (`pc`, its index): the protect
+/// excess where GNU R's AST runs code there (robigo_rtcore's ppacct). Byte
+/// code keeps the excess its activation started with.
 #[inline(always)]
 fn pp_point(cx: &Cx, act: &Act, v: &View, pc: usize) {
     if v.profile == Profile::Eval {
@@ -359,6 +379,8 @@ fn is_unboxed(s: Slot) -> bool {
     matches!(s.tag(), Tag::Real | Tag::Int | Tag::Logical)
 }
 
+/// Box register `r` if it holds an unboxed scalar (the box is written back,
+/// so later reads see the one object); its object.
 pub fn boxed(cx: &mut Cx, act: &Act, r: Reg) -> RResult<Sexp> {
     let s = act.get(r);
     if let Some(x) = s.as_object() {
@@ -635,6 +657,8 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                 Op::GetFun => {
                     // SAFETY: as above.
                     let (sym, call) = unsafe { (v.k(i.e), v.k(i.c)) };
+                    // (`f` 1: the code's shape lacks the name, so a frame of that
+                    // shape binding nothing else is passed over)
                     let shape = if i.f != 0 { v.shape } else { cx.nil().sexp() };
                     // SAFETY: as above; `shape` (if not R_NilValue) lacks `sym`.
                     match unsafe { cx.fun_lookup_skip_raw(sym, act.rho(), shape) } {
@@ -1176,6 +1200,12 @@ fn clear_operands(act: &Act, i: &Ins, pc: usize) {
     }
 }
 
+/// bcEval's scalar math ([`Op::Math1`]) of kind `kind` on the operands
+/// `x` (and `y`), read as bcStackScalar reads them: the value and whether
+/// it warns "NaNs produced"; None for the builtin. `SQRT` and `EXP` take a
+/// double or a non-NA integer; `MATH1`, `LOG` and `LOGBASE` a double or an
+/// integer as a double, NA too (bcStackScalarReal). A NaN of a NaN operand
+/// is that operand; of others it warns.
 // R: eval.c:FastMath1, DO_MATH1, DO_LOG, DO_LOGBASE, bcStackScalarReal
 fn math1_fast(kind: u16, x: Option<Num>, y: Option<Num>) -> Option<(f64, bool)> {
     use robigo_rtbuiltins::kernel::arith::{NA_INTEGER, NA_REAL};
@@ -1234,6 +1264,8 @@ fn math1(cx: &mut Cx, act: &mut Act, pc_after: &mut usize) -> RResult<()> {
     let i = unsafe { v.at(pc) };
     // SAFETY: registers of the running activation: their objects are live, rooted.
     let (x, y) = unsafe { (num(cx, act.get(i.b)), if i.c == 2 { num(cx, act.get(i.b + 1)) } else { None }) };
+    // nmath's functions queue their warnings (ML_WARNING): those of this
+    // number only
     let nmath = robigo_rtbuiltins::math::BC_MATH1.get(i.g as usize).is_some_and(|e| e.2);
     if nmath {
         robigo_rtbuiltins::math::take_nmath_warnings();
@@ -1923,6 +1955,10 @@ pub fn inherits(cx: &Cx, x: Ref<'_>, what: &[u8]) -> bool {
     false
 }
 
+/// MkClosure's srcref (keep.source = TRUE): the new closure in register
+/// `a` gets the "srcref" attribute `consts[ks]` when that is not NULL, as
+/// do_function and MAKECLOSURE set it. The very constant, no copy (the
+/// translation cache replays it from the record's own pool).
 // R: eval.c:do_function, MAKECLOSURE
 #[cold]
 #[inline(never)]
@@ -2209,6 +2245,8 @@ fn mat_subset_fast(cx: &mut Cx, act: &Act, dst: Reg, base: Reg, sub2: bool) -> R
     }
     // SAFETY: a register's object is live, of this isolate.
     let xr = unsafe { Ref::from_sexp(x, cx) };
+    // For `[`, require only `dim` attribute (so `drop = TRUE` produces an unnamed scalar);
+    // for `[[`, any attributes are fine as long as `dim` is a 2-element INTSXP.
     let dim_ref = if !sub2 {
         match xr.attrib().filter(|a| a.sexptype() != NILSXP) {
             Some(a) => match a.as_cons() {
@@ -2263,6 +2301,8 @@ fn dflt_subset(
     names: bool,
     sub2: bool,
 ) -> RResult<()> {
+    // VECSUBSET's and VECSUBSET2's fast path: one index, no names (cmp.R
+    // compiles any other form to MATSUBSET, SUBSET_N or DFLTSUBSET)
     if n == 2 && !names && vec_subset_fast(cx, act, dst, base, sub2)? {
         return Ok(());
     }
@@ -2415,6 +2455,8 @@ unsafe fn bc_assign_top(cx: &mut Cx, act: &mut Act, dst: Reg, rhs: Reg, plan: Se
         let value = s.out(cx);
         let landed = value.root();
         let r = {
+            // (the outer record restored on every path out, a panic's
+            // unwinding too, as rtcore restores the record chain)
             let _outer = PartHost::save(cx);
             cx.with_hidden_target(act.root(R_ENV), Some(value), |cx, id| {
                 crate::prims::state(cx).part_host.set(Some(id));
@@ -2454,6 +2496,15 @@ impl Drop for PartHost {
     }
 }
 
+/// A RETURN in an argument's code ([`crate::compile::Comp::part`]: a
+/// complex assignment's index; [`Op::Return`]'s `g` 1): bcEval's RETURN,
+/// inline in the code the argument's is part of, ends that code, at the
+/// record its [`Op::BcAssignTop`] runs the plan in: the innermost one with
+/// the code's environment (a plan another such code runs inside the index
+/// has ended by the time this RETURN runs; a function's frame is a new
+/// environment). Such a code is its step's own (`bcassign::S_PARTS`), V2's
+/// and the translation's, which only that plan runs, so there is always
+/// one; none is malformed code, raised loudly.
 // R: eval.c:bcEval (RETURN)
 #[cold]
 #[inline(never)]
@@ -2487,6 +2538,9 @@ fn for_prep_factor(cx: &mut Cx, act: &Act, a: Reg) -> RResult<()> {
     })
 }
 
+/// `do_for`'s set-up: the sequence is in register `a`; registers `a..a+5`
+/// become (sequence or pairlist node, index, length, loop value, binding
+/// cell).
 // R: eval.c:do_for
 #[inline(never)]
 fn for_prep(cx: &mut Cx, act: &Act, a: Reg, sym: Sexp, call: Sexp) -> RResult<()> {
@@ -2573,6 +2627,12 @@ fn for_prep(cx: &mut Cx, act: &Act, a: Reg, sym: Sexp, call: Sexp) -> RResult<()
 /// (`BC_CHECK_SIGINT_LOOP`) exactly when the sequence's index does.
 const FOR_CHUNK: usize = 1024;
 
+/// [`for_prep`] of one of robigo's compact sequences: the sequence moves to
+/// the loop's register `a + 5` (where [`for_refill`] reads it, and the loop's
+/// count of it is dropped), and the loop reads a buffer of its elements
+/// instead, one chunk at a time, through [`for_step`]'s standard path (no
+/// expansion and nothing of the sequence's length allocated). One already
+/// expanded is read in place: INTEGER_ELT reads the expansion.
 // R: eval.c:bcEval (STARTFOR, STEPFOR), R_ext/Itermacros.h:ITERATE_BY_REGION
 #[cold]
 #[inline(never)]
@@ -2612,6 +2672,8 @@ fn for_refill(act: &Act, a: Reg) -> bool {
             return false;
         }
         if let Some(e) = robigo_rtcore::altrep::own::expanded(seq) {
+            // expanded since (C's DATAPTR): the rest read in place, by the
+            // sequence's own index
             act.set(a, Slot::object(e));
             act.set(a + 1, Slot::real(base as f64));
             act.set(a + 2, Slot::real(total as f64));
@@ -2794,6 +2856,9 @@ fn for_step_in<const FIRST: bool>(
     Ok(true)
 }
 
+/// One step of a `for` loop over a package ALTREP vector: reads element `idx`
+/// via the class's `Elt` method (which may run R code, collect, or error),
+/// then binds `sym` in `rho` reusing the scalar cell when unshared.
 // R: eval.c:do_for, bcEval (STEPFOR)
 #[cold]
 #[inline(never)]

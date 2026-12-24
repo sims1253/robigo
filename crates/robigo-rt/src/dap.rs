@@ -27,6 +27,8 @@ use robigo_rtcore::{Cx, RResult, Ref, ctxt};
 
 use crate::framestate::{LogicalFrame, LogicalFrameKind, SourceSpan};
 
+/// Reserved multi-target identity header emitted on every DAP event so
+/// post-G8 `#147` multi-isolate/task debugging extends without breaking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TargetIds {
     pub task_id: u64,
@@ -302,6 +304,9 @@ pub fn attach_stdio(cx: &mut Cx) {
     attach_io(cx, reader, writer);
 }
 
+/// Attach a DAP session over a single accepted TCP connection (`--dap=HOST:PORT`).
+/// Prints `ROBIGO_DAP_ADDR=<local_addr>` to stderr before waiting for the client
+/// so editors and test harnesses can connect when port `0` is requested.
 pub fn attach_tcp(cx: &mut Cx, addr: &str) -> std::io::Result<()> {
     let listener = std::net::TcpListener::bind(addr)?;
     let local = listener.local_addr()?;
@@ -788,6 +793,8 @@ fn handle_dap_request(cx: &mut Cx, msg: &Json, paused: bool) -> RResult<bool> {
         "continue" => {
             let mut inner = sess.inner.borrow_mut();
             inner.step_mode = StepMode::Continue;
+            // Clear `last_stop_loc` so hitting the same breakpoint on a
+            // subsequent loop iteration always stops.
             inner.last_stop_loc = None;
             let mut body = BTreeMap::new();
             body.insert("allThreadsContinued".into(), Json::Bool(true));

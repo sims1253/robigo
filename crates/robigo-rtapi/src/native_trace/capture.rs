@@ -74,6 +74,9 @@ core::arch::global_asm!(
     ".popsection",
 );
 
+/// A record's frames: return addresses (or a fault's pc first), with
+/// [`GAP`] between the walks of two native calls, and [`CUT`] last if the
+/// walk stopped early.
 pub(crate) struct Frames {
     pcs: [usize; MAX_FRAMES + 1],
     n: usize,
@@ -93,6 +96,8 @@ impl Frames {
         &self.pcs[..self.n]
     }
 
+    /// Add a frame; one past [`MAX_FRAMES`] (or a [`CUT`] pushed) marks
+    /// the record cut, in the slot kept for it, and nothing is added after.
     pub(crate) fn push(&mut self, pc: usize) {
         if self.n > 0 && self.pcs[self.n - 1] == CUT {
             return;
@@ -251,6 +256,10 @@ fn stub_block(lo: usize, stack: (usize, usize)) -> Option<Block> {
     Some(Block { r15: w(0), r14: w(1), r13: w(2), r12: w(3), rbx: w(4), rbp: w(5), ra: w(6), cfa: lo + 56 })
 }
 
+/// The C frames of every export running, innermost first, each after a
+/// [`GAP`]; [`CUT`] last if the chain was not walked to its end. `sp` is
+/// the stack pointer the live frames are above: the caller's, or in a
+/// signal handler the interrupted one.
 pub(crate) fn segments(f: &mut Frames, sp: usize) {
     let mut segs = [(0usize, 0usize); 32];
     let c = robigo_rtcore::closed_scan_segments(sp, &mut segs);

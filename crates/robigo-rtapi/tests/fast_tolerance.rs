@@ -1,3 +1,24 @@
+//! Fast-mode numeric tolerance suite (G5 track N, N3; #1192).
+//!
+//! `robigo-rt --numeric=fast` (or `ROBIGO_NUMERIC=fast`) replaces GNU R's
+//! 80-bit `LDOUBLE` accumulators with `f64` (4-lane reassociating sums for
+//! `sum`, `mean`, `colSums`, `rowSums`, internal `%*%`, and `cov`/`cor`, and
+//! sequential `f64` scans for `cumsum`/`cumprod`). Exact mode stays
+//! bit-identical to GNU R; fast mode is verified here by two layers:
+//!
+//! 1. **Per-kernel ULP / relative-error bounds** (`fast_reduction_kernels_obey_ulp_bounds`):
+//!    runs every policy-routed reduction family over diverse sizes, signs,
+//!    types, and NA/NaN/Inf edge cases under `--numeric=exact` and
+//!    `--numeric=fast`, asserting each finite value lies within its documented
+//!    ULP ceiling (and confirming that the catastrophic-cancellation control
+//!    probe actually diverges under fast mode).
+//! 2. **Computing conformance sweep** (`fast_mode_conformance_cases_within_tolerance`):
+//!    runs ratcheted numeric conformance scripts under both `--numeric=exact`
+//!    and `--numeric=fast`, asserting identical exit status, stderr, and
+//!    non-numeric output, with numeric tokens matching within documented
+//!    tolerance (`rel <= 1e-12` or `abs <= 1e-12`). Scripts whose explicit
+//!    purpose is probing 80-bit cancellation or NaN-payload tie-breaking are
+//!    listed with their reason and checked for clean exit.
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 
 use std::path::{Path, PathBuf};
@@ -276,6 +297,10 @@ emit("special.na", 0L, c(sum(c(1, NA_real_)), mean(c(1, NA_real_)), prod(c(1, NA
     assert!(failures.is_empty(), "fast-mode tolerance failures ({}):\n{}", failures.len(), failures.join("\n"));
 }
 
+/// Scripts whose explicit purpose is testing 80-bit `LDOUBLE` catastrophic
+/// cancellation (`1e16 + 1 - 1e16`, condition number ~1e16) or exact `NA`/`NaN`
+/// payload tie-breaking across reductions. Fast mode is expected to diverge on
+/// these by design; they are still run under fast mode to verify clean exit.
 const LDOUBLE_EXACT_ONLY_PROBES: &[&str] = &[
     "tests/r/linalg/crossprod-sym.R",
     "tests/r/math/complex-nan-payloads.R",

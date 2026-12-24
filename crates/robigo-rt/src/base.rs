@@ -1,3 +1,25 @@
+//! GNU R's start of base (`setup_Rmainloop`, L5's boot): [`stage0`] reads
+//! `R_HOME`'s `library/base/R/base` into the base namespace as
+//! `R_ReplFile` does, then the system profile, and locks base; what the
+//! file is decides the boot. The tree with base's database
+//! (`scripts/rt-home-db.sh`, the default) has `baseloader.R` there, whose
+//! `..lazyLoad` binds every name of base lazily from `base.rdb`, each a
+//! promise of `lazyLoadDBfetch` as GNU R's are; the source tree
+//! (`scripts/rt-home.sh`, `ROBIGO_RT_BOOT=stage0`) has base's whole R
+//! code, every name bound eagerly. [`after_profile`] is the rest of
+//! `setup_Rmainloop` (`.OptRequireMethods`, the site and user profiles,
+//! `.RData`, `.First`, `.First.sys`), [`init_jit`] its last step;
+//! robigo-rtapi's `boot::start` runs them in order.
+//!
+//! Before base's file, as `InitNames` and `InitGraphics` do: every primitive
+//! and `.Internal` of names.c that robigo-rt does not implement bound to a
+//! builtin that raises "robigo: ... is not implemented yet" (AGENTS rule
+//! 6), so that reaching one says so instead of "could not find function",
+//! and `.Device`/`.Devices`.
+//!
+//! [`source_dir`] is the extracted tree of the pinned GNU R 4.6.2 sources,
+//! which the C API's tests compile their support code against
+//! (robigo-rtapi's `tests/common`); nothing the start reads.
 use crate::prims::{Kind, PrimDef};
 use robigo_rtcore::{Args, Cx, Out, RResult, Ref, Root};
 use std::path::{Path, PathBuf};
@@ -56,9 +78,17 @@ fn failed(cx: &mut Cx, e: robigo_rtcore::RError) -> String {
     m.trim_end().to_owned()
 }
 
+/// Bind the primitives and internals of these that robigo-rt does not
+/// define to the not-implemented builtins; how many. Each stub has names.c's
+/// `eval` column: a special's stub is a SPECIALSXP (its arguments not
+/// evaluated), as `typeof()` and cmp.R see it.
 fn stubs_for(cx: &mut Cx, primitives: &[&'static str], internals: &[&'static str]) -> usize {
     use robigo_rtbuiltins::names::{internal_eval, primitive_eval};
     let st = crate::prims::state(cx);
+    // (the defined names once, not a scan of the definitions per name:
+    // names.c has some 1,500 entries; a NameSet, not SipHash: the keys are
+    // compiled-in names, never R's; sized at once, so it does not rehash
+    // while it fills)
     let mut defined = crate::compile::NameSet::with_capacity_and_hasher(st.defs.len(), Default::default());
     defined.extend(st.defs.iter().map(|d| (crate::compile::Name(d.name), d.internal())));
     let have = |name: &'static str, internal: bool| defined.contains(&(crate::compile::Name(name), internal));
@@ -186,6 +216,9 @@ mod tests {
         assert!(sh.contains(&format!("sha256={RSRC_SHA256}\n")), "scripts/r-src.sh pins another tarball");
     }
 
+    /// `R_OpenLibraryFile("base") == NULL` is `R_Suicide("unable to open the
+    /// base package\n")`: runs under root too (CI's containers can read a
+    /// mode-000 file, and `has_base` stops a missing file before `stage0`).
     #[test]
     fn stage0_suicides_when_base_file_does_not_open() {
         let dir = robigo_inputs::temp_dir().join(format!(
@@ -248,6 +281,8 @@ pub fn stage0(cx: &mut Cx, home: &Path) -> Result<Stage0, String> {
         cx.reprintf(b"Fatal error: unable to open the base package\n\n");
         return Ok(Stage0::Suicide);
     };
+    // (base's lazy-load frame is recorded while this file runs, and only
+    // then: robigo-rtcore's Cx::note_lazy_load_frame)
     if !cx.while_reading_base_file(|cx| repl_file(cx, &bytes, |cx| cx.base_namespace(), &mut exprs)) {
         return Ok(Stage0::Halt);
     }
@@ -297,6 +332,18 @@ pub struct AfterProfile {
     pub restore: bool,
 }
 
+/// `setup_Rmainloop` after the system profile and the locks: the call of
+/// `.OptRequireMethods()`, the site profile (`R_PROFILE`, else
+/// `R_HOME/etc/Rprofile.site`) in the global environment, `.Library.site`
+/// removed from it, the user's profile (`R_PROFILE_USER`, else
+/// `./.Rprofile`, else `$HOME/.Rprofile`), `R_InitialData` (`.RData`
+/// restored), then `.First()` and `.First.sys()`. Each runs inside its
+/// own `SETJMP`: an error (in a profile, its parse too: R_ReplFile has no
+/// jump of its own) is `check_session_exit`'s, false when R halts; with
+/// `options(error)` or `options(catch.script.errors)` R goes on to the next
+/// step, the rest of that profile not read. The greeting (unless
+/// `R_Quiet`) comes before the site profile; the JIT's start is
+/// [`init_jit`], after the deferred warnings.
 // R: main.c:setup_Rmainloop, startup.c:R_OpenSiteFile, sys-unix.c:R_OpenInitFile,
 // startup.c:R_RestoreGlobalEnv, saveload.c:R_RestoreGlobalEnvFromFile
 /// Result of [`after_boundary1`]: whether the startup succeeded (`ok`) and
@@ -432,6 +479,9 @@ pub fn after_boundary1(cx: &mut Cx, home: &Path, a: AfterProfile) -> AfterBounda
 pub enum JitStart {
     Done,
     Halt,
+    /// An error that `check_session_exit` let pass: `R_Suicide("unable
+    /// to initialize the JIT\n")`, its message printed here (the caller
+    /// exits with status 2, R_CleanUp(SA_SUICIDE, 2, 0): no warnings).
     Suicide,
 }
 
@@ -529,6 +579,12 @@ pub fn restore_global_env_from_file(cx: &mut Cx, name: &[u8], quiet: bool) -> RR
     })
 }
 
+/// `R_RestoreGlobalEnvFromFile(".RData", quiet)` inside its top-level
+/// `SETJMP`: `sys.load.image(".RData", quiet)` evaluated in the global
+/// environment, the call built as saveload.c builds it (base binds
+/// `sys.load.image`, so GNU R's `R_LoadSavedData` branch is not taken
+/// here; without it robigo-rt says so). False when an error ended it and
+/// `check_session_exit` says R halts.
 // R: saveload.c:R_RestoreGlobalEnvFromFile
 fn restore_global_env(cx: &mut Cx, quiet: bool) -> bool {
     let ok = cx.scope(|cx, s| {
@@ -540,8 +596,17 @@ fn restore_global_env(cx: &mut Cx, quiet: bool) -> bool {
     ok || crate::repl::check_session_exit(cx)
 }
 
+/// `R_ReplFile(fp, rho)` under its caller's top-level `SETJMP`
+/// (`R_LoadProfile`'s, or `setup_Rmainloop`'s for base's file): the file's
+/// statements one after another as `R_Parse1File` reads them (those before
+/// a syntax error run), each evaluated in `rho` at the top level and
+/// printed if visible, `exprs` counting them. An error, the parse's
+/// included, lands on the `SETJMP`: the rest of the file is not read, and
+/// the result is `check_session_exit`'s (false: R halts).
 // R: main.c:R_LoadProfile, R_ReplFile
 fn repl_file(cx: &mut Cx, bytes: &[u8], rho: for<'g> fn(&'g Cx) -> Ref<'g>, exprs: &mut usize) -> bool {
+    // R_Parse1File reads the file with R_fgetc, which drops the CR of a
+    // CR LF (a lone CR stays, and the lexer rejects it)
     let bytes = robigo_syntax::r_fgetc_lines(bytes);
     let bytes = &bytes[..];
     let text = robigo_syntax::lexable(bytes);
@@ -601,6 +666,10 @@ fn repl_file(cx: &mut Cx, bytes: &[u8], rho: for<'g> fn(&'g Cx) -> Ref<'g>, expr
     true
 }
 
+/// `setup_Rmainloop`'s locks right after the system profile: base's
+/// namespace and its bindings (one set, shared with `baseenv()`), then
+/// `baseenv()` itself, then `.Device` and `.Devices` unlocked again for
+/// graphics.
 // R: main.c:setup_Rmainloop
 pub fn lock_base(cx: &mut Cx) -> RResult<()> {
     cx.scope(|cx, s| {
@@ -618,6 +687,15 @@ pub fn lock_base(cx: &mut Cx) -> RResult<()> {
     crate::purity::watch_base(cx)
 }
 
+/// The PARSE_OK body `R_ReplFile` and `Rf_ReplIteration` share, for one
+/// parsed top-level expression: `R_PPStackTop = savestack`, then at the top
+/// level `R_Visible = FALSE`, `eval(expr, rho)`, `.Last.value`, the value
+/// printed by `PrintValueEnv(value, rho)` if visible, then the deferred
+/// warnings (`PrintWarnings`). `warnings` are the parse's (the lexer's),
+/// raised first. `pp` is the protections GNU R's loop holds
+/// during the evaluation and during the print (robigo-rtcore's ppacct).
+/// False when an error or top-level jump ended it (reported where it was
+/// raised).
 // R: main.c:Rf_ReplIteration, R_ReplFile
 pub(crate) fn repl_eval_toplevel(
     cx: &mut Cx,
@@ -639,8 +717,15 @@ pub(crate) fn repl_eval_toplevel(
         let o = s.out(cx);
         let or = o.root();
         let mut was_displayed = false;
+        // R_Toplevel, the session's record: the handler and restart stacks
+        // kept (the global calling handlers last from one expression to the
+        // next), and an error's jump lands on it
         let done = cx
             .repl_toplevel(g, base, |cx| {
+                // the parse's objects are made at the top level
+                // (R_Parse1Buffer, R_Parse1File), so an error there lands on it;
+                // so are the lexer's warnings (`warning()`, no call), which
+                // print with the statement's own
                 warnings.iter().try_for_each(|w| cx.warning(w))?;
                 match src {
                     Some(b) => {

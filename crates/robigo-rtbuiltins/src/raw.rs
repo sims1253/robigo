@@ -26,6 +26,9 @@ pub fn do_char_to_raw(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
     cx.build(out, |cx| Ok(cx.alloc_copy(&bytes)?.finish().into()))
 }
 
+/// `.Internal(rawToChar(x, multiple))`: the bytes as one native string
+/// (trailing nuls dropped; an embedded one is mkCharLenCE's error), or one
+/// string per byte.
 // R: raw.c:do_rawToChar
 pub fn do_raw_to_char(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("rawToChar", true).check_arity(cx, call, args)?;
@@ -59,6 +62,9 @@ pub fn do_raw_to_char(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
     })
 }
 
+/// `mbrtoint(&w, s)`: the code point at the start of `s` and its length in
+/// bytes; 0 at the end (a nul), -1 for an invalid sequence, -2 for one cut
+/// short.
 // R: raw.c:mbrtoint
 fn mbrtoint(s: &[u8]) -> (i32, i32) {
     let at = |k: usize| s.get(k).copied().unwrap_or(0);
@@ -135,6 +141,9 @@ pub fn do_utf8_to_int(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
     cx.build(out, |cx| Ok(cx.alloc_copy(&ans)?.finish().into()))
 }
 
+/// `inttomb(s, wc)`: the UTF-8 bytes of `wc` (none for 0), in the
+/// original UTF-8's up-to-six-byte forms. Also util.c's `Rwcrtomb32`
+/// (`wcrtomb` in a UTF-8 locale), the same algorithm.
 // R: raw.c:inttomb, util.c:Rwcrtomb32
 pub(crate) fn inttomb(wc: i32, out: &mut Vec<u8>) {
     const TABLE1: [u32; 6] = [0x7f, 0x7ff, 0xffff, 0x1fffff, 0x3ffffff, 0x7fffffff];
@@ -486,6 +495,8 @@ pub fn do_pack_bits(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     Ok(())
 }
 
+/// `.Internal(bitwiseAnd/Not/Or/Xor/ShiftL/ShiftR(...))` (`relop.c:do_bitwise`).
+/// `OP`: 1=And, 2=Not, 3=Or, 4=Xor, 5=ShiftL, 6=ShiftR.
 // R: relop.c:do_bitwise
 pub fn do_bitwise<const OP: u8>(
     cx: &mut Cx,

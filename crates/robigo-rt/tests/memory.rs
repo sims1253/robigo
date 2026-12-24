@@ -4,6 +4,13 @@ mod common;
 use common::*;
 use robigo_rt::Profile;
 
+/// `do_gctorture`: a logical `on` is `asRbool`'s, anything else
+/// `asInteger`'s, and `R_gc_torture` leaves the state alone for NA or a
+/// negative gap. GNU R 4.6.2 (the oracle image), through `gctorture(on)`:
+/// `c(TRUE, FALSE)` is "'length = 2' in coercion to 'logical(1)'", `NA` and
+/// `logical(0)` are "NA in coercion to boolean", both against the
+/// internal's call; `-1`, `NA_real_` and a function return the previous
+/// state and change nothing.
 #[test]
 fn gctorture_reads_on_as_gnu_r_does() {
     let mut s = Session::new(Profile::Eval);

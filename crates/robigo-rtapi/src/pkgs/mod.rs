@@ -53,6 +53,9 @@ pub(crate) fn call_def(name: &[u8], fun: *const c_void, num_args: i32) -> Routin
     Routine { name: name.to_vec(), fun, num_args, types: None, rust_fn: None }
 }
 
+/// Signature of a pure-Rust `.Call` or `.External`/`.External2` routine.
+/// `args` holds the rooted positional arguments after `.NAME` (with any
+/// `PACKAGE` argument already removed).
 pub type RustNativeFn = fn(&mut Cx, Root<'_>, &[Root<'_>], Root<'_>, Out<'_>) -> RResult<()>;
 
 #[derive(Clone, Copy)]

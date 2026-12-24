@@ -237,25 +237,91 @@ impl Disposition {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Entry {
-    Env { name: Vec<u8>, value: Option<Vec<u8>> },
-    EnvAll { count: usize, digest: u64 },
-    File { path: Vec<u8>, follow: bool, probe: Probe },
-    Owner { path: Vec<u8>, atime: bool, probe: OwnerProbe },
-    Test { test: Test, path: Vec<u8>, yes: bool },
-    Lib { path: Vec<u8>, probe: Probe },
-    Dir { path: Vec<u8>, listing: Result<(usize, u64), i32> },
-    Glob { pattern: Vec<u8>, flags: i32, matches: Result<(usize, u64), i32> },
-    Cwd { path: Option<Vec<u8>> },
-    Exe { path: Option<Vec<u8>> },
-    Realpath { path: Vec<u8>, result: Result<Vec<u8>, i32> },
-    Readlink { path: Vec<u8>, result: Result<Vec<u8>, i32> },
-    Tty { fd: i32, is: bool },
-    Fact { key: String, value: Vec<u8> },
-    Locale { mask: i32, name: Vec<u8>, result: Option<Vec<u8>> },
-    Given { key: String, value: Option<Vec<u8>> },
-    Dlopen { name: Vec<u8>, found: Option<Vec<u8>> },
-    Command { cmd: Vec<u8>, intern: bool, status: i32, output: (usize, u64) },
-    Volatile { kind: Kind, what: String, site: String, disposition: Disposition },
+    Env {
+        name: Vec<u8>,
+        value: Option<Vec<u8>>,
+    },
+    EnvAll {
+        count: usize,
+        digest: u64,
+    },
+    File {
+        path: Vec<u8>,
+        follow: bool,
+        probe: Probe,
+    },
+    Owner {
+        path: Vec<u8>,
+        atime: bool,
+        probe: OwnerProbe,
+    },
+    Test {
+        test: Test,
+        path: Vec<u8>,
+        yes: bool,
+    },
+    Lib {
+        path: Vec<u8>,
+        probe: Probe,
+    },
+    Dir {
+        path: Vec<u8>,
+        listing: Result<(usize, u64), i32>,
+    },
+    Glob {
+        pattern: Vec<u8>,
+        flags: i32,
+        matches: Result<(usize, u64), i32>,
+    },
+    Cwd {
+        path: Option<Vec<u8>>,
+    },
+    Exe {
+        path: Option<Vec<u8>>,
+    },
+    Realpath {
+        path: Vec<u8>,
+        result: Result<Vec<u8>, i32>,
+    },
+    Readlink {
+        path: Vec<u8>,
+        result: Result<Vec<u8>, i32>,
+    },
+    Tty {
+        fd: i32,
+        is: bool,
+    },
+    Fact {
+        key: String,
+        value: Vec<u8>,
+    },
+    Locale {
+        mask: i32,
+        name: Vec<u8>,
+        result: Option<Vec<u8>>,
+    },
+    Given {
+        key: String,
+        value: Option<Vec<u8>>,
+    },
+    Dlopen {
+        name: Vec<u8>,
+        found: Option<Vec<u8>>,
+    },
+    /// `system(cmd, intern)`: `/bin/sh -c cmd` run, its status and, when
+    /// `intern`, its output's length and digest (else 0 and 0).
+    Command {
+        cmd: Vec<u8>,
+        intern: bool,
+        status: i32,
+        output: (usize, u64),
+    },
+    Volatile {
+        kind: Kind,
+        what: String,
+        site: String,
+        disposition: Disposition,
+    },
 }
 
 impl Entry {
@@ -733,6 +799,9 @@ impl Entry {
     }
 }
 
+/// Fast non-cryptographic hasher for internal start-inputs tables (keys are
+/// local file paths / env names from this process, not attacker-controlled
+/// hash-flooding inputs).
 #[derive(Clone, Default)]
 pub(crate) struct BuildFx;
 
@@ -1053,6 +1122,9 @@ impl Now {
         Now { env, given, allow_exec: false, tree_roots: Vec::new() }
     }
 
+    /// Opt in (or out) of re-running recorded `Entry::Command` and
+    /// `Entry::Dlopen` entries during [`Record::compare`]. Only enable this
+    /// for trusted or authenticated records.
     pub fn with_allow_exec(mut self, allow: bool) -> Now {
         self.allow_exec = allow;
         self
@@ -1095,6 +1167,8 @@ impl Now {
     }
 }
 
+/// The recorder's and start-image harness's own variables, which control
+/// instrumentation/caching, never what a start computes.
 pub const INSTRUMENT_VARS: [&str; 6] = [
     "ROBIGO_START_INPUTS",
     "ROBIGO_START_INPUTS_COMPARE",
@@ -1142,6 +1216,8 @@ pub(crate) fn fnv(bytes: &[u8], mut h: u64) -> u64 {
     h
 }
 
+/// A field's escape: `%HH` for a byte below `!`, above `~`, `%` and `"`;
+/// `""` for no bytes.
 pub fn esc(b: &[u8]) -> String {
     if b.is_empty() {
         return "\"\"".to_string();

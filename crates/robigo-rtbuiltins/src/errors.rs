@@ -1,3 +1,10 @@
+//! errors.c's `.Internal(gettext(domain, string, trim))`,
+//! `.Internal(ngettext(n, msg1, msg2, domain))` and
+//! `.Internal(bindtextdomain(domain, dirname))`.
+//!
+//! Each isolate keeps its own domain-to-directory bindings and parsed `.mo`
+//! catalog cache ([`TextDomains`]), looked up through [`gettext_hook`] using
+//! the isolate's `LC_MESSAGES` and the `LANGUAGE` environment variable.
 use robigo_rtcore::clib::{os_bytes, os_from_bytes, path_from_bytes};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -244,6 +251,8 @@ pub struct TextDomains {
     /// `None`: the C library answered NULL (`do_bindtextdomain`'s NULL).
     default: Option<Vec<u8>>,
     current_domain: RefCell<Vec<u8>>,
+    /// `(resolved_dir, lang, domain) -> Option<Arc<MoCatalog>>` (caches misses
+    /// too until `bindtextdomain(NULL, NULL)` or a rebind clears the cache).
     #[persist(rebuild = "Default::default()")]
     cache: RefCell<HashMap<CacheKey, Option<Arc<MoCatalog>>>>,
     #[persist(rebuild = "Default::default()")]
@@ -311,6 +320,11 @@ fn norm_charset(s: &str) -> String {
     s.bytes().filter(|b| b.is_ascii_alphanumeric()).map(|b| (b as char).to_ascii_lowercase()).collect()
 }
 
+/// Convert a complete NUL-separated catalog entry from its declared `charset=`
+/// to `output_codeset` (from `bind_textdomain_codeset`) or the session's native
+/// encoding (`UTF-8//TRANSLIT` or `ANSI_X3.4-1968//TRANSLIT`), matching glibc
+/// `dcigettext.c:_nl_find_msg`. Returns `None` when conversion fails so the
+/// entire entry is rejected and the caller falls back.
 // R: src/extra/intl/dcigettext.c:_nl_find_msg
 fn convert_translation(
     tr: &[u8],
@@ -382,6 +396,13 @@ pub fn native_textdomain(cx: &Cx, domain: Option<&[u8]>) -> Option<Vec<u8>> {
     }
 }
 
+/// Read or update a domain directory in the isolate's `TextDomains` (for native
+/// C `bindtextdomain()` and R's `.Internal(bindtextdomain())`).
+///
+/// Mirrors glibc `bindtextdom.c:set_binding_values`: rebinding a domain to its
+/// existing directory is a no-op (preserving cached translations); adding a new
+/// binding or changing an existing one invalidates the global translation cache
+/// (`++_nl_msg_cat_cntr`).
 pub fn native_bindtextdomain(cx: &Cx, domain: &[u8], dirname: Option<&[u8]>) -> Option<Vec<u8>> {
     if domain.is_empty() {
         return None;
@@ -414,6 +435,11 @@ pub fn native_bindtextdomain(cx: &Cx, domain: &[u8], dirname: Option<&[u8]>) -> 
     }
 }
 
+/// Read or update a domain's output codeset in the isolate's `TextDomains`
+/// (for native C `bind_textdomain_codeset()`).
+///
+/// Mirrors glibc `bindtextdom.c`: only invalidates the global translation cache
+/// when a binding is added or its codeset actually changes.
 pub fn native_bind_textdomain_codeset(cx: &Cx, domain: &[u8], codeset: Option<&[u8]>) -> Option<Vec<u8>> {
     if domain.is_empty() {
         return None;
@@ -442,6 +468,9 @@ pub fn native_bind_textdomain_codeset(cx: &Cx, domain: &[u8], codeset: Option<&[
     }
 }
 
+/// Shared lookup path for both R-level `gettext_hook` (`allow_header = false`)
+/// and native C `dcgettext`/`dcngettext` (`allow_header = true`, so
+/// `dgettext(domain, "")` returns the catalog header).
 fn lookup_translated(
     cx: &Cx,
     domain: &[u8],

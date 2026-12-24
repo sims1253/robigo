@@ -1,3 +1,12 @@
+//! Guarded fast paths for hot base-R closures whose R bodies are dominated by
+//! argument-checking and dispatch boilerplate (`base::rank`, `base::structure`,
+//! `base::%in%`, `base::stop`).
+//!
+//! Each fast path runs only when the callee is base's own untraced closure in
+//! a locked base namespace, no debugging/tracing/materialization is active,
+//! and the arguments are plain non-object values that cannot trigger side
+//! effects. Anything else returns `Ok(Some(out))` and runs the ordinary R
+//! closure unchanged.
 #![allow(unsafe_code)]
 
 use crate::args::Source;
@@ -108,6 +117,14 @@ fn frame_binding_val<'g>(cx: &'g Cx, env: Ref<'g>, name: &[u8]) -> Option<Ref<'g
     frame_binding_sym(cx, env, sym)
 }
 
+/// Try to answer a call to a base-namespace closure directly.
+///
+/// Returns `Ok(None)` when handled (having written the result into `out`), or
+/// `Ok(Some(out))` to fall through to the ordinary R closure call.
+///
+/// Called from `args::apply_out_of_line` when `NO_INTRINSIC` is not yet set on
+/// `op`. Non-base closures are stamped with `NO_INTRINSIC` on first call so
+/// subsequent calls pay a single bit test with no `CLOENV` load.
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -203,6 +220,8 @@ pub(crate) fn seq_s3_clean_in(cx: &Cx, rho: Ref<'_>) -> bool {
         return false;
     }
 
+    // Hoist optional override `find_symbol` lookups OUTSIDE every env walk:
+    // if a symbol is not interned, no environment can possibly bind it.
     let mut extra_syms = [robigo_heap::Sexp::NULL; 4];
     let mut n_extra = 0usize;
     for name in OPTIONAL_OVERRIDES {
@@ -935,6 +954,9 @@ fn try_base_in<'s>(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'s>) -> 
     Ok(None)
 }
 
+/// Fast path for `base::stop("literal")` when an exiting `"error"` handler is
+/// already on `R_HandlerStack` before any calling handler (so skipping `stop`'s
+/// own closure frame is unobservable).
 // R: base/R/stop.R:stop
 fn try_base_stop<'s>(cx: &mut Cx, call: Root<'_>, out: Out<'s>) -> RResult<Option<Out<'s>>> {
     // When NLS is active, `base::stop` resolves the caller's package domain
@@ -1254,6 +1276,10 @@ fn extract_const_choices(cx: &Cx, expr: Ref<'_>, rho: Ref<'_>) -> Option<ChoiceB
     if out.is_empty() { None } else { Some(out) }
 }
 
+/// Exact ASCII `pmatch(needle, choices, nomatch = 0L, duplicates.ok = TRUE)`
+/// for a single non-NA length-1 string `needle`. Returns `Some(idx)` for a
+/// unique match, or `None` for no match / ambiguous prefix (so R's `match.arg`
+/// produces the verbatim error message).
 fn ascii_pmatch_one(cx: &Cx, needle: &[u8], choices: &[robigo_heap::Sexp]) -> Option<usize> {
     let na_str = cx.na_string().as_ref().sexp();
     let mut partial: Option<usize> = None;
@@ -1602,6 +1628,10 @@ fn pure_scalar_num(cx: &Cx, expr: Ref<'_>, rho: Ref<'_>) -> Option<f64> {
     None
 }
 
+/// Evaluate a guaranteed-pure `stopifnot(...)` predicate without allocations or
+/// side effects. Returns `Some(true)` iff the predicate definitely evaluates to
+/// all-`TRUE` plain logical; returns `None` on ANY false/NA/object/shadowed/
+/// unrecognized expression so R's `base::stopifnot` runs cleanly from scratch.
 fn eval_stopifnot_pure_true(cx: &Cx, expr: Ref<'_>, rho: Ref<'_>) -> Option<bool> {
     if expr.sexptype() == LGLSXP && !expr.is_object() {
         let lv = expr.as_vector::<Lgl>()?;

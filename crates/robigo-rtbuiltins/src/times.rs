@@ -6,6 +6,8 @@ use robigo_rtcore::{Args, Char, Cx, Encoding, Out, RResult, RSym, Root};
 pub fn current_time(why: robigo_inputs::Why) -> f64 {
     match robigo_inputs::system_time(why).duration_since(std::time::UNIX_EPOCH) {
         Ok(d) => d.as_secs() as f64 + 1e-9 * d.subsec_nanos() as f64,
+        // a clock before 1970: timespec's tv_sec is negative and tv_nsec in
+        // [0, 1e9)
         Err(e) => {
             let d = e.duration();
             if d.subsec_nanos() == 0 {

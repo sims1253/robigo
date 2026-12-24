@@ -124,6 +124,10 @@ fn is(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>, 
     cx.build_scalar(out, Lgl(ans as i32))
 }
 
+/// A call from the list `args[[idx]]`'s elements, its tags the non-blank
+/// names installed via `installTrChar` in forward order (`allocList`
+/// filled, then `SET_TYPEOF(LANGSXP)`), the first element's tag dropped
+/// afterwards (`SET_TAG(ans, R_NilValue)`).
 // R: coerce.c:do_ascall
 fn call_from_list(cx: &mut Cx, args: Args<'_>, idx: usize, n: usize, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {

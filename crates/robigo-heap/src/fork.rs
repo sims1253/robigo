@@ -141,6 +141,9 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 static EMBEDDER_TAKE: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
 static EMBEDDER_RELEASE: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
 
+/// Whether the current fork's `prepare` took the embedder's locks: `parent`
+/// and `child` release only what it took. `FORK` serializes forks, so one
+/// fork's handlers alone read and write it.
 static TOOK_EMBEDDER: AtomicBool = AtomicBool::new(false);
 
 static FORK: crate::os::RawMutex = crate::os::RawMutex::new();
@@ -181,6 +184,7 @@ pub fn set_fork_locks(take: fn(), release: fn()) {
 /// `FORK` and clears it before releasing.
 static FORK_HOLDER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// This thread's id for [`FORK_HOLDER`] (never 0).
 fn this_thread() -> usize {
     crate::os::this_thread_id()
 }
@@ -226,6 +230,10 @@ pub fn once_excluding_fork<T: Send + Sync>(cell: &'static std::sync::OnceLock<T>
     cell.get_or_init(f)
 }
 
+/// `FORK` held by the caller until the guard drops, as a fork's `prepare`
+/// holds it: a test's stand-in for a fork between its handlers. The guard is
+/// neither `Send` nor `Sync`.
+///
 /// # Safety
 /// The caller forks nothing, and starts no lazy initialization of its own,
 /// while it holds the guard; it drops it on this thread.
@@ -312,12 +320,17 @@ pub(crate) fn register() {
         // `release` serves parent and child
         let r = crate::os::at_fork(prepare, release, release);
         if r != 0 {
+            // not registered. On the `Core::new` path a later `Core::new`
+            // tries again; on the constructor's path the panic aborts the
+            // process before `main` (a panic cannot unwind out of it)
             REGISTERED.store(false, Ordering::SeqCst);
             panic!("robigo: pthread_atfork failed ({r})");
         }
     }
 }
 
+/// The constructor: [`register`] before `main`, while the process has one
+/// thread, so no fork can race the registration.
 #[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
 extern "C" fn register_at_load() {
     register();

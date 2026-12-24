@@ -2,6 +2,8 @@ use crate::entry;
 use robigo_rtcore::{CParseState, PARSE_CONTEXT_SIZE, Sexp};
 use std::ffi::c_int;
 
+/// `getParseContext()`: the context buffer's lines, oldest first (an empty
+/// last line dropped, `R_ParseContextLine` one less), and the line number.
 // R: source.c:getParseContext
 fn parse_context(st: &CParseState) -> (Vec<Vec<u8>>, c_int) {
     let mut last = PARSE_CONTEXT_SIZE;
@@ -43,6 +45,8 @@ fn parse_context(st: &CParseState) -> (Vec<Vec<u8>>, c_int) {
     (lines, line_no)
 }
 
+/// `tabExpand(strings)`: each tab to the next multiple of 8 columns, at
+/// most 192 bytes of each line.
 // R: source.c:tabExpand
 fn tab_expand(line: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();

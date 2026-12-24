@@ -252,6 +252,8 @@ fn split_chars(cx: &Cx, m: &Mode, xi: Char<'_>, i: usize, rep: &mut Report) -> P
     let buf = input(xi, i, m.use_bytes, m.use_utf8, m.loc, rep)?;
     let mut t = Vec::with_capacity(buf.len());
     if !m.use_bytes && (m.use_utf8 || m.loc.utf8) && !xi.is_ascii() {
+        // split into individual characters (not bytes); in a UTF-8 locale
+        // mbrtowc's characters are utf8clen's (the string is valid)
         let enc = if m.use_utf8 { Encoding::Utf8 } else { mark_known(xi, m.loc) };
         let mut p = 0;
         while p < buf.len() {
@@ -341,6 +343,8 @@ fn split_perl(
         while p < buf.len() {
             let rest = &buf[p..];
             if m.use_utf8 && rest[0] & 0xc0 == 0x80 {
+                // after a match ending inside a character (`\C`): GNU R goes
+                // on with PCRE2_NO_UTF_CHECK, which the `pcre2` crate does not pass
                 return Err(Fail::NotYet("a PCRE match from inside a UTF-8 character (strsplit after '\\C')".into()));
             }
             match re.find_at(rest, 0) {

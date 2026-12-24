@@ -1,3 +1,24 @@
+//! The C API's per-isolate state (docs/g3.md §11, L6; §3 "What a collection
+//! marks", item 1): the globals GNU R keeps for C code (`R_NilValue`,
+//! `R_GlobalEnv`, the symbol shortcuts, the protect stack `R_PPStack` with
+//! `R_PPStackTop`, `R_alloc`'s stack `R_VStack`) in one block per isolate,
+//! [`CGlobals`], the layout robigo's `include/robigo_capi.h` declares.
+//!
+//! C reaches the block through the C API's one thread-local, `robigo_cg`
+//! (`capi.c`, initial-exec): every native entry makes it the block of the
+//! isolate whose code it calls and restores the previous one when the code
+//! returns or is left ([`Cx::call_out`]), so several isolates may run on
+//! one thread, one at a time, and on several threads at once. Between
+//! native calls it names the isolate made on the thread ([`adopt_home`]),
+//! so C that interrupts R code there (a signal handler) finds the globals,
+//! as it finds GNU R's.
+//!
+//! The protect stack and `R_VStack` are precise roots; a context saves
+//! their tops when it is pushed and an exit restores them at its stop, as
+//! GNU R's `begincontext` and `R_restore_globals` do (`context.rs`). The
+//! objects the block names directly are this isolate's constants, fixed
+//! environments and symbols, marked as seen by C when the isolate is made:
+//! `ROBIGO_GC_MOVE=1` never moves them, so C's copies stay right.
 #![allow(unsafe_code)]
 
 use crate::isolate::{Cx, Isolate};
@@ -82,6 +103,9 @@ pub static utf8locale: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI
 const INITIAL_MBCSLOCALE: c_int = 0;
 const INITIAL_MB_CUR_MAX: c_int = 0;
 
+/// `(mbcslocale, R_MB_CUR_MAX)` for a locale, given the C library's
+/// `MB_CUR_MAX` in it (`max`). Without one (a C library without the locale,
+/// or Miri) glibc's, the oracle image's: 6 in a UTF-8 `LC_CTYPE`, 1 in `C`.
 // R: platform.c:R_check_locale (mbcslocale = MB_CUR_MAX > 1,
 // R_MB_CUR_MAX = MB_CUR_MAX: the Solaris correction is not Linux's)
 fn locale_pair(utf8: bool, max: Option<usize>) -> (c_int, c_int) {
@@ -121,6 +145,10 @@ unsafe extern "C" {
     fn robigo_rtcore_set_home(g: *mut CGlobals);
 }
 
+/// The symbol shortcuts, in `ROBIGO_CAPI_SYMBOLS`' order (their names
+/// checked against C's list by [`check_layout`]): pre-installed symbols, so
+/// the isolate interns each name once (`R_baseSymbol` and `R_BaseSymbol`
+/// are both `base`).
 const CAPI_SYMBOLS: [RSym; SYMBOLS] = [
     RSym::AsCharacter,
     RSym::Atsign,
@@ -165,6 +193,9 @@ const CAPI_SYMBOLS: [RSym; SYMBOLS] = [
     RSym::Srcref,
 ];
 
+/// The layout table's length: size, alignment, the ten constants' offsets,
+/// the symbols', and the fourteen fields after them (`capi.c` exports its own
+/// length, checked against this before the table is read).
 #[cfg_attr(any(miri, robigo_no_c), allow(dead_code))]
 const LAYOUT_LEN: usize = 2 + 10 + SYMBOLS + 14;
 
@@ -263,6 +294,9 @@ fn tls_set(g: *mut CGlobals) {
 #[cfg(not(any(miri, robigo_no_c)))]
 static FALLBACK_SHARED_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+/// Sentinel stored in [`FALLBACK_OWNER`] while updating or clearing the 6
+/// per-isolate fields of `robigo_cg_fallback`. Never equals any valid aligned
+/// `*const CGlobals` address.
 #[cfg(not(any(miri, robigo_no_c)))]
 const FALLBACK_BUSY: usize = 1;
 
@@ -458,6 +492,11 @@ pub(crate) struct CApi {
 }
 
 impl CApi {
+    /// The block of a new isolate. `isolate` is filled in once the isolate
+    /// has its address ([`CApi::set_isolate`]). `ppsize` is `R_PPStackSize`
+    /// (`0` selects [`PPSTACK_SIZE`]; non-zero values are clamped to
+    /// `1..=MAX_PPSTACK_SIZE` so `ppsize + PP_REDZONE` cannot overflow and
+    /// fits in `c_int`, matching `R_PPStackSize`).
     pub(crate) fn new(consts: [Sexp; 11], symbols: [Sexp; SYMBOLS], logicals: [Sexp; 3], ppsize: usize) -> CApi {
         let [
             nil,
@@ -474,6 +513,8 @@ impl CApi {
         ] = consts;
         let ppsize = if ppsize == 0 { PPSTACK_SIZE } else { ppsize.clamp(1, MAX_PPSTACK_SIZE) };
         let ppsize_c = c_int::try_from(ppsize).expect("robigo: protect stack size exceeds c_int");
+        // one zeroed allocation (the null SEXP is zero bits): no loop over
+        // the slots, which only C below the top ever reads
         let len = ppsize.checked_add(PP_REDZONE).expect("robigo: protect stack size overflows storage length");
         let _ = c_int::try_from(len).expect("robigo: protect stack storage length exceeds c_int");
         let stack = Box::<[Cell<Sexp>]>::new_zeroed_slice(len);
@@ -704,6 +745,8 @@ impl Cx {
         }
     }
 
+    /// Set `R_ParseContextLine` (GNU R's `getParseContext` drops an empty
+    /// last line).
     pub fn set_c_parse_context_line(&self, line: c_int) {
         self.cglobals().parse_context_line.set(line);
     }
@@ -728,6 +771,10 @@ impl Cx {
         c_int::try_from(self.iso().capi_stack_len()).expect("robigo: protect stack storage length exceeds c_int")
     }
 
+    /// Open the protect stack's red zone: `R_PPStackSize` set to
+    /// [`Cx::pp_real_size`], for a protect stack overflow's handlers
+    /// (`R_signal_protect_error`; the context it runs in restores the
+    /// size, `reset_pp_stack`).
     #[inline(always)]
     pub fn open_pp_red_zone(&mut self) {
         let real = self.pp_real_size();
@@ -777,6 +824,9 @@ impl Cx {
         self.cglobals().gc_move.get() != 0
     }
 
+    /// Mark `x` as handed to C if the moving debug collector is on: it then
+    /// never moves (C may keep its address where no collection looks).
+    ///
     /// # Safety
     /// `x` is null or a live object of this isolate: under the moving
     /// collector its header is written.

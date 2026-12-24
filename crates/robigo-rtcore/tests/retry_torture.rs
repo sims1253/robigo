@@ -1,3 +1,10 @@
+//! `ROBIGO_RETRY_TORTURE=1` ([`robigo_rtcore::Cx::retry_torture`],
+//! docs/g3.md §16, E9): the first allocation of every `build_with` and
+//! `retry_alloc` call is refused once, so each one's retry runs; nothing
+//! else is refused, and with the mode off nothing is. The mode is compiled
+//! in with the crate's `retry-torture` feature (`cargo test -p
+//! robigo-rtcore --features retry-torture`); without it, turning it on is
+//! refused.
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #[cfg(feature = "retry-torture")]
 mod on {
@@ -8,6 +15,8 @@ mod on {
         cx.gc_stats().collections_by_kind[Safepoint::Retry as usize]
     }
 
+    // (a refused allocation is retried after a collection, which Miri does
+    // not run)
     #[cfg(not(miri))]
     #[test]
     fn each_build_and_retry_alloc_runs_its_retry_once() {

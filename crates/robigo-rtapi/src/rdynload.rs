@@ -1,3 +1,19 @@
+//! Rdynload.c: one isolate's table of loaded shared objects (`LoadedDLL`,
+//! base first, as `InitDynload` makes it), the routines registered in them
+//! (`R_init_base`'s, registration.c, and a package's `R_init_<pkg>` through
+//! `R_registerRoutines`), `dyn.load` and `dyn.unload` with GNU R's `dlopen`
+//! flags, symbol lookup (`R_FindSymbol`, `R_dlsym`: registered routines
+//! first, then `dlsym` when the object allows dynamic lookup) and the R
+//! objects that describe them: `getLoadedDLLs()`, `getRegisteredRoutines`
+//! and `getSymbolInfo` (`getNativeSymbolInfo`).
+//!
+//! As GNU R does (`DLLInfoEptrs`), each object's `DLLInfoReference` is made
+//! once and kept rooted while the object is loaded, and the weak list
+//! `SymbolEptrs` holds the other external pointers handed out for it (its
+//! handle's, its routines'): `dyn.unload` clears them all before it frees
+//! the record, so a reference kept past the unload reads a null address.
+//! A record is boxed: its address, which C holds as `DllInfo *` and the
+//! references hold, does not move while it is loaded.
 use crate::errors::not_yet;
 use robigo_rt::prims::{Inline, Kind, PrimDef};
 use robigo_rtcore::types::*;
@@ -49,6 +65,8 @@ pub struct DllInfo {
     /// and a lookup's result may still point into one; they go with the
     /// record.
     retired: RefCell<Vec<Tables>>,
+    /// Its `DLLInfoReference`, made once and rooted while it is loaded
+    /// (GNU R's `DLLInfoEptrs`): every `DLLInfo` of it shares the object.
     eref: OnceCell<robigo_rtcore::Global>,
 }
 
@@ -268,6 +286,12 @@ pub(crate) fn prepare_snapshot(
         }
     }
 
+    // Admit ONLY `free_registered_symbol` C-finalizer weakrefs belonging to our
+    // known `RegisteredNativeSymbol` extptrs (or already-dead ones). Any other
+    // weakref in `Core::weak_refs` stays un-admitted and will cause
+    // `Core::write_image_with_rebuilt` to refuse with `Refusal::WeakReference`.
+    // Note: `MakeCFinalizer` stores the function pointer in a `RAWSXP` of
+    // `size_of::<usize>()` native-endian bytes (`memory.rs:c_finalizer`).
     let free_fn_bytes = (free_registered_symbol as *const () as usize).to_ne_bytes();
     for w in cx.weak_refs_raw() {
         if admit.weakrefs.contains(&w.addr()) {
@@ -308,6 +332,12 @@ pub(crate) fn detach_symbol_eptrs_for_child(cx: &mut Cx) {
     });
 }
 
+/// Rebuild `Dlls`, re-initialize every persisted built-in package DLL in load
+/// order (populating routine tables, built-in `R_RegisterCCallable`s, and
+/// `grDevices`/`graphics` callbacks), patch every persisted `DLLInfoReference`,
+/// `DLLHandle`, `RegisteredNativeSymbol`, and `NativeSymbol` external pointer,
+/// and re-register their C finalizers and `SymbolEptrs` weak references on a
+/// loaded start image.
 pub(crate) fn restore_after_load(cx: &mut Cx, snap: DllSnapshot) -> Result<(), robigo_rtcore::PersistError> {
     // Re-install the fresh `"base"` DLL table, hooks, and replay `define_builtins`.
     install(cx);
@@ -619,6 +649,13 @@ pub(crate) fn install(cx: &mut Cx) {
     );
 }
 
+// --- base's routines ----------------------------------------------------
+//
+// R_init_base registers main.c's task-callback entries for `.Call` and
+// LINPACK's QR routines (`dqrdc2`, `dqrcf`, `dqrqty`, `dqrqy`, `dqrrsd`,
+// `dqrxb`, `dtrco`) for `.Fortran`. Task callbacks are not yet implemented
+// and raise "not implemented" when called; the LINPACK routines delegate to
+// `robigo_numerics::linpack`.
 crate::entry_internal! {
     // R: main.c:R_addTaskCallback
     [4] fn robigo_rtapi_base_R_addTaskCallback(f: Sexp, data: Sexp, use_data: Sexp, name: Sexp) -> Sexp => |cx, s| {
@@ -660,6 +697,8 @@ crate::entry! {
         Ok(())
     }
 
+    /// `R_GetCCallable(package, name)`: hits in the registry allocate nothing
+    /// (L8 allocation parity).
     // R: Rdynload.c:R_GetCCallable
     [2] fn R_GetCCallable(package: *const c_char, name: *const c_char) -> *mut c_void => |cx, _s| {
         // SAFETY: C's contract: NUL-terminated strings.
@@ -782,6 +821,9 @@ impl Found {
     }
 }
 
+/// `R_getDLLRegisteredSymbol(info, name, symbol)`: the routine `name`
+/// registered in `info` for the interface `symbol.ty` (any interface for
+/// `Any`, in GNU R's order .C, .Call, .Fortran, .External).
 // R: Rdynload.c:R_getDLLRegisteredSymbol, Rf_lookupRegistered*Symbol
 fn registered_symbol(info: &DllInfo, name: &[u8], symbol: &mut Found) -> *const c_void {
     for t in [SymType::C, SymType::Call, SymType::Fortran, SymType::External] {
@@ -797,6 +839,9 @@ fn registered_symbol(info: &DllInfo, name: &[u8], symbol: &mut Found) -> *const 
     std::ptr::null()
 }
 
+/// `R_dlsym(info, name, symbol)`: a registered routine, else (when `info`
+/// allows dynamic lookup) `dlsym`'s, with Fortran's trailing underscore
+/// (HAVE_F77_UNDERSCORE; ELF symbols have no leading one).
 // R: Rdynload.c:R_dlsym, unix/dynload.c:R_local_dlsym
 fn dlsym(info: &DllInfo, name: &[u8], symbol: &mut Found) -> *const c_void {
     let f = registered_symbol(info, name, symbol);
@@ -826,6 +871,9 @@ fn dlsym(info: &DllInfo, name: &[u8], symbol: &mut Found) -> *const c_void {
     f
 }
 
+/// `R_FindSymbol(name, pkg, symbol)`: the newest loaded object (only the one
+/// named `pkg` when it is not empty) that has `name`, skipping objects that
+/// force symbols.
 // R: Rdynload.c:R_FindSymbol
 fn find_symbol_in(list: &[Box<DllInfo>], name: &[u8], pkg: &str, symbol: &mut Found) -> *const c_void {
     let all = pkg.is_empty();
@@ -900,6 +948,10 @@ fn matches_builtin_under_libs(libs: &std::path::Path, pkg: &str, path: &[u8]) ->
     false
 }
 
+/// Match `path` against `<base>/library/<pkg>/libs[/<arch>]/<pkg>.(so|dll)`,
+/// trying the zero-syscall lexical path first and falling back to
+/// `canonicalize(<base>/library/<pkg>/libs)` on a lexical miss so symlinks
+/// anywhere below `R_HOME` resolve without stale caching.
 #[cold]
 fn matches_builtin_root(base: &std::path::Path, pkg: &str, path: &[u8]) -> bool {
     let libs = base.join("library").join(pkg).join("libs");
@@ -911,6 +963,11 @@ fn matches_builtin_root(base: &std::path::Path, pkg: &str, path: &[u8]) -> bool 
         .is_some_and(|canon| canon != libs && matches_builtin_under_libs(&canon, pkg, path))
 }
 
+/// If `path` names a built-in pure-Rust base package's virtual `.so`/`.dll` under
+/// `<R_HOME>/library/<pkg>/libs[/<arch>]/<pkg>.(so|dll)`, return its unified descriptor.
+/// Always keeps the boot tree eligible (even if user code unsets or overrides
+/// `R_HOME`), and restricts any runtime `R_HOME` override to an installed package
+/// layout (`<R_HOME>/library/<pkg>/DESCRIPTION` exists).
 #[cold]
 #[inline(never)]
 fn lookup_builtin_pkg(cx: &Cx, path: &[u8]) -> Option<&'static crate::pkgs::BuiltinPkg> {
@@ -935,6 +992,8 @@ fn lookup_builtin_pkg(cx: &Cx, path: &[u8]) -> Option<&'static crate::pkgs::Buil
         return Some(pkg);
     }
 
+    // 2. Also check a runtime `R_HOME` override (if different from boot) ONLY when
+    //    that tree actually has the package installed (`library/<pkg>/DESCRIPTION`).
     let env_raw = robigo_inputs::var_os("R_HOME").filter(|h| !h.is_empty())?;
     if boot_r_home == Some(&env_raw) {
         return None;
@@ -948,6 +1007,11 @@ fn lookup_builtin_pkg(cx: &Cx, path: &[u8]) -> Option<&'static crate::pkgs::Buil
     None
 }
 
+/// Whether `path` names a built-in pure-Rust base package DLL (`pkgs/`), so
+/// `file.exists()` in `library.dynam()` succeeds even when the `.so`/`.dll` file
+/// is absent from `R_HOME/library/<pkg>/libs/`.
+///
+/// Suffix-gated before any env/fs checks so non-DLL paths pay zero overhead.
 #[inline]
 fn is_builtin_dll(cx: &Cx, path: &[u8]) -> bool {
     let has_ext = if cfg!(windows) {
@@ -1198,6 +1262,8 @@ fn dll_info<'g>(cx: &'g Cx, info: &DllInfo, made: &mut Made) -> Result<Ref<'g>, 
     list_with(cx, &elts, &[(RSym::Names, names), (RSym::Class, class)])
 }
 
+/// The address of a `RegisteredNativeSymbol`: GNU R's malloc'd copy of the
+/// lookup's result, freed by the reference's C finalizer.
 // R: Rdynload.c:freeRegisteredNativeSymbolCopy
 extern "C" fn free_registered_symbol(r: Sexp) {
     // SAFETY: the collector runs this once, on the external pointer
@@ -1210,6 +1276,13 @@ extern "C" fn free_registered_symbol(r: Sexp) {
     }
 }
 
+/// `createRSymbolObject(sname, f, symbol, withRegistrationInfo)`: a list
+/// `name`, `address`, `dll` and, for a registered routine, `numParameters`,
+/// of class "NativeSymbolInfo" (after "CallRoutine", ... for a registered
+/// one). Its address is a "RegisteredNativeSymbol" holding a copy of
+/// `symbol` when registration information is asked for, else a
+/// "NativeSymbol" holding `f`. `copy` is that copy's address, once
+/// allocated (the C finalizer is registered after the object is built).
 // R: Rdynload.c:createRSymbolObject, Rf_MakeNativeSymbolRef,
 // Rf_MakeRegisteredNativeSymbol
 fn symbol_object<'g>(
@@ -1858,6 +1931,8 @@ pub(crate) fn add_dll(cx: &mut Cx, path: &str, local: bool, now: bool) -> RResul
                     base.strip_suffix(".so")
                 };
                 let name = stripped.filter(|n| !n.is_empty()).unwrap_or(base).to_owned();
+                // R_RegisterDLL: old-style dynamic lookup until the
+                // object's R_init_<name> says otherwise
                 dlls(cx).list.borrow_mut().push(Box::new(DllInfo::new(name, path.to_owned(), h, true, false)));
                 Ok(usize::MAX)
             }
@@ -1946,6 +2021,11 @@ fn call_dll_unload(cx: &mut Cx, rec: *const DllInfo) -> RResult<()> {
     Ok(())
 }
 
+/// `DeleteDLL(path)`: the object loaded from `path` unloaded (its
+/// `R_unload_<name>` called, its ALTREP classes reset, the library closed)
+/// and its record freed, after every reference handed out for it is
+/// cleared (`DLLInfoEptrs`, `SymbolEptrs`). False if no object was loaded
+/// from `path`.
 // R: Rdynload.c:DeleteDLL
 fn delete_dll(cx: &mut Cx, path: &str) -> RResult<bool> {
     let rec: *const DllInfo = {
@@ -1994,6 +2074,8 @@ fn delete_dll(cx: &mut Cx, path: &str) -> RResult<bool> {
     } else {
         None
     };
+    // zero the pointers to the record and its handle: its DLLInfoReference,
+    // then each reference SymbolEptrs holds for it (infallible; no allocations)
     let e = info.eref.get().map(|g| g.bind(cx).sexp());
     if let Some(e) = e {
         let nil = cx.nil().sexp();
@@ -2123,6 +2205,10 @@ unsafe fn copy_table<T>(
 }
 
 crate::entry! {
+    /// `R_registerRoutines(info, croutines, callRoutines, fortranRoutines,
+    /// externalRoutines)`: the tables copied into the record (a table given
+    /// before is kept until the record goes, as GNU R leaks it), dynamic
+    /// lookup on when the object has a handle, symbols not forced.
     // R: Rdynload.c:R_registerRoutines, R_addCRoutine, R_addCallRoutine,
     // R_addFortranRoutine, R_addExternalRoutine
     [5] fn R_registerRoutines(
@@ -2230,6 +2316,8 @@ pub extern "C" fn R_forceSymbols(info: *mut c_void, value: c_int) -> c_int {
     old as c_int
 }
 
+/// The cached `.Call` lookups dropped: a record's lookup settings changed,
+/// which may change what any lookup finds (GNU R caches none on Linux).
 fn forget_lookups() {
     // SAFETY: called from C code a native entry of the thread's isolate
     // runs (the setters' contract, as GNU R's: `R_init_<name>`'s).

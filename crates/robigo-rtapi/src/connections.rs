@@ -1,3 +1,8 @@
+//! connections.c's C view (the A5 note's decision C): `getConnection`,
+//! `R_GetConnection` and `Rconn_fgetc`, and the methods a connection's
+//! `struct Rconn` points at (`con->open(con)`, ...), which call
+//! robigo-rt's connections. The struct is the connection's own state
+//! (`robigo_rt::rconn`), so what C writes there is what R sees.
 use crate::entry;
 use crate::errors::not_yet;
 use robigo_rt::rconn::{CMethods, RconnC};

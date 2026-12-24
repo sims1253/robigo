@@ -39,6 +39,9 @@ impl Cx {
         // SAFETY: immortal, of this isolate's heap.
         unsafe { Ref::from_sexp(self.iso().missing_arg, self) }
     }
+    /// `R_RestartToken`: a symbol named "" outside the symbol table, which
+    /// no R code can make; a function an internal restart jumps to returns
+    /// it.
     #[inline(always)]
     pub fn restart_token(&self) -> Ref<'_> {
         // SAFETY: immortal, of this isolate's heap.
@@ -329,6 +332,12 @@ impl Cx {
         Ok(unsafe { Ref::from_sexp(s, self) }.as_sym().unwrap())
     }
 
+    /// GNU R's `installTrChar(c)`, given `name`, `c`'s translation to the
+    /// native encoding: the symbol named `name`. When no translation was
+    /// needed (`name` is `c`'s bytes) and `c` is ASCII or UTF-8 in a UTF-8
+    /// locale, a new symbol's PRINTNAME is `c` itself, mark and all;
+    /// otherwise it is `install(name)`'s, unmarked. GNU R's name rules are
+    /// the caller's, as for [`Cx::install`].
     // R: sysutils.c:installTrChar, names.c:installNoTrChar
     pub fn install_tr<'g>(&'g self, c: Char<'_>, name: &[u8]) -> Result<Sym<'g>, NeedGc> {
         let keep = name == c.bytes()
@@ -348,6 +357,15 @@ impl Cx {
         Ok(unsafe { Ref::from_sexp(s, self) }.as_sym().unwrap())
     }
 
+    /// Take `sym`, a symbol this isolate may not have installed (symbols
+    /// are the process's: another isolate's handle can carry one here), as
+    /// `install` of its name would: this isolate's PRINTNAME of it, from its
+    /// own cache. The one way besides `install` for an isolate to take a
+    /// symbol it did not make; the boundaries where one enters (a frozen
+    /// segment's attach, a hand-over between workers: docs/core.md §10,
+    /// A.2) call it. Its identity (bindings, tags, comparisons) needs no
+    /// adoption; its name ([`Sym::name`]) and a base binding of it do. A
+    /// symbol this isolate already has costs a table read. Never collects.
     pub fn adopt_symbol<'g>(&'g self, sym: Sym<'_>) -> Result<Sym<'g>, NeedGc> {
         let s = sym.as_ref().sexp();
         // SAFETY: one call into the core, which calls nothing of ours; a
@@ -430,6 +448,12 @@ impl<'g, T> FreshVec<'g, T> {
         self.n == 0
     }
 
+    /// GNU R's `SET_ATTRIB` on the unpublished vector: `attrs` is a
+    /// pairlist or R_NilValue (panics otherwise, or if it is another
+    /// isolate's), stored as is (shared, counted), as `shallow_duplicate`
+    /// shares its source's. The caller keeps attrib.c's rules for what the
+    /// list holds; OBJECT and the S4 bit are [`FreshVec::set_object`] and
+    /// [`FreshVec::set_s4`].
     pub fn set_attrib(&mut self, attrs: Ref<'g>) {
         assert!(
             matches!(attrs.sexptype(), LISTSXP | NILSXP),
@@ -507,6 +531,11 @@ impl<T: Plain> FreshVec<'_, T> {
 }
 
 impl<'g, T: Plain> FreshVec<'g, T> {
+    /// The vector as working storage that is never published: GNU R's
+    /// `allocVector` for a C function's own buffer, kept by `PROTECT` for
+    /// the call (unique.c's hash table). The elements stay valid for the
+    /// `&Cx` interval the vector was made in, through which nothing
+    /// collects; the next collection frees it.
     #[inline(always)]
     pub fn into_mut_slice(mut self) -> &'g mut [T] {
         let s = self.as_mut_slice();
@@ -609,6 +638,11 @@ impl<T> FreshVec<'_, T> {
     }
 }
 
+/// The writable handle of an existing vector of plain data that no one
+/// else references: what [`Cx::unique_mut`] returns (GNU R's
+/// `if (MAYBE_SHARED(x)) x = shallow_duplicate(x)`, then `REAL(x)`). It
+/// borrows the capability exclusively, so no `Ref` or slice of any object
+/// coexists with it, and nothing collects or runs code while it lives.
 pub struct Unique<'u, T> {
     x: Sexp,
     n: usize,

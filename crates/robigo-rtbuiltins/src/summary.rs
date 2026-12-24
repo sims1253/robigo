@@ -27,6 +27,9 @@ fn split_na_rm(cx: &mut Cx, args: Args<'_>) -> RResult<(Vec<usize>, Option<usize
     Ok((rest, narm))
 }
 
+/// GNU R's `fixup_NaRm` + `DispatchGroup("Summary", ...)`: when the first
+/// argument is an object, ensures `na.rm` is last (defaulting to `FALSE`)
+/// before dispatching.
 // R: summary.c:fixup_NaRm, do_summary, do_range
 fn summary_dispatch<'o>(
     cx: &mut Cx,
@@ -131,6 +134,9 @@ pub fn do_summary<const CODE: i32>(
         if args.any_package_altrep() {
             return summary_package_altrep::<CODE>(cx, call, args, &rest, narm, out);
         }
+        // an ALTREP first argument alone (na.rm the only other one): its
+        // class's Sum (a compact sequence has no Min or Max method, so those
+        // read it as GNU R's region iteration does: here, materialized)
         if CODE == 0
             && rest == [0]
             && let Some(s) = args.get(cx, 0).own_sum()
@@ -140,6 +146,9 @@ pub fn do_summary<const CODE: i32>(
                 Err(d) => cx.build(out, |cx| Ok(cx.alloc_copy(&[d])?.finish().into())),
             };
         }
+        // the rest read a compact sequence by element, as GNU R's
+        // ITERATE_BY_REGION reads it (a compact sequence has no Min or Max
+        // method): not expanded
     }
     let iop = CODE;
     summary_items(cx, call, iop, ArgsItems(args, &rest), narm, out)
@@ -400,6 +409,8 @@ fn sum_with<S: SummarySource, A: Accumulator>(cx: &mut Cx, items: S, narm: bool,
         match a.view() {
             View::Lgl(_) | View::Int(_) => {
                 let xs = &*int_data(a);
+                // isum: NA (unless na.rm) is the answer; 42 is an
+                // impending overflow (then risum)
                 let r = isum(xs, narm);
                 match r {
                     Isum::Na => {
@@ -492,6 +503,9 @@ enum Isum {
     Value(i64, bool),
 }
 
+/// `isum(sx, &value, narm, call)` with `LONG_INT`: the 64-bit sum and
+/// whether any element counted; the overflow check every 1000 elements
+/// past the first 2^32 is unreachable for vectors robigo can hold.
 // R: summary.c:isum
 fn isum(xs: &[i32], narm: bool) -> Isum {
     let mut s: i64 = 0;
@@ -680,6 +694,8 @@ fn minmax<S: SummarySource>(cx: &mut Cx, call: Root<'_>, items: S, narm: bool, m
     let mut empty = true;
     let mut scum: Option<Option<(Vec<u8>, Encoding)>> = None;
     let coll = crate::text::Scollator::new(cx);
+    // Scollate's first error, raised once the arguments are read (nothing
+    // GNU R does between its comparisons is observable)
     let mut collate_err = None;
     let mut cmp = |a: robigo_text::Str<'_>, b: robigo_text::Str<'_>| -> std::cmp::Ordering {
         match coll.cmp(a, b) {
@@ -1130,6 +1146,12 @@ pub fn do_which(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     })
 }
 
+/// `.Internal(which.min(x))` (CODE 0) and `.Internal(which.max(x))` (1):
+/// the 1-based position of the first minimum (maximum) of `x`, NA and NaN
+/// skipped, named by the element's name; `integer(0)` when there is none.
+/// An object other than a data frame is compared by `xtfrm(x)`, evaluated
+/// in the caller's environment; anything else not numeric is coerced to
+/// double first.
 // R: summary.c:do_first_min
 pub fn do_first_min<const CODE: i32>(
     cx: &mut Cx,

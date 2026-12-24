@@ -1,3 +1,11 @@
+//! `eval` (GNU R's, eval.c:1081): the evaluator's entry point, what the
+//! isolate's `eval` hook calls (`cx.eval`), and the parts of it the
+//! VM's instructions share: variable lookup, promise forcing, the polls.
+//!
+//! A call is evaluated by compiling it (once: the code object hangs off the
+//! call, as GNU R's byte code hangs off a closure's body) and running the
+//! code; a symbol, a promise or a constant is evaluated directly. There is
+//! no AST interpreter (docs/g3.md §9.1).
 #![allow(unsafe_code)]
 
 use crate::ir::Profile;
@@ -9,6 +17,9 @@ use robigo_heap::types::*;
 use robigo_rtcore::{Cx, Out, RResult, RawBinding, Ref, Root, Slot};
 use std::ptr::NonNull;
 
+/// GNU R's `eval(e, rho)`, the value written to `out`: the isolate's
+/// evaluator ([`crate::install`] registers it). Objects are read through
+/// the roots after every call that may collect.
 // R: eval.c:eval
 pub fn eval(cx: &mut Cx, e: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     let st = prims::state(cx);
@@ -29,6 +40,10 @@ pub fn eval_bytecode(cx: &mut Cx, e: Root<'_>, rho: Root<'_>, out: Out<'_>) -> R
     eval_in(cx, e, rho, profile, true, out)
 }
 
+/// An expression of compiled code evaluated in place, as bcEval runs the
+/// code compiled into its own (a subscript, an argument of a builtin
+/// called by a complex assignment): no evaluation of its own, so the
+/// depth is the code's ([`vm::exec`] adds one level, taken off here).
 pub fn eval_bytecode_inline(cx: &mut Cx, e: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     match e.bind(cx).sexptype() {
         LANGSXP => {}
@@ -61,6 +76,14 @@ fn run_inline(cx: &mut Cx, code: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResu
     r
 }
 
+/// `bcEval(e, rho)` of byte code `e` called by compiled code itself, with
+/// no `eval` of its own: `MAKEPROM`'s for a builtin's argument (a
+/// translated call's promise code). The translation kept on `e`
+/// ([`crate::compile::bytecode_code`]) at the code's own depth
+/// ([`vm::exec`] adds one level, taken off here), bcEval's entry poll
+/// counted; byte code disabled, of a version bcEval does not run, or a
+/// forced `Eval` profile evaluates its source (bcEval's fallback,
+/// `eval(bytecodeExpr(body), rho)`).
 // R: eval.c:bcEval
 fn bc_eval_inline(cx: &mut Cx, e: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     let st = prims::state(cx);
@@ -250,6 +273,8 @@ fn eval_in(cx: &mut Cx, e: Root<'_>, rho: Root<'_>, profile: Profile, promise: b
         cx.set_eval_depth(depthsave);
         return Ok(());
     }
+    // C's `eval` runs it with byte code inactive (`R_BCIntActive = 0`,
+    // saved and restored); byte code's own promise code keeps its flag
     let bc_saved = if profile == Profile::Bc { None } else { Some(cx.bc_deactivate()) };
     // one level deeper, no protection more (robigo_rtcore's ppacct)
     let r = cx.with_pp_excess(-1, |cx| match t {
@@ -401,6 +426,8 @@ pub fn expr_code(cx: &mut Cx, e: Root<'_>, rho: Root<'_>, profile: Profile) -> R
         let code = crate::compile::compile(cx, e, rho, profile)?;
         let x = e.bind(cx).sexp();
         if x.typ() == LANGSXP {
+            // the code object counts in the call's 4th word (a traced
+            // field), not in any R-visible count
             crate::code::cache_on(x, code);
         }
         Ok(code)
@@ -526,6 +553,10 @@ fn bc_tick_backjmp_slow(
         cx.bc_evalcount().set(0);
         poll(cx)?;
     }
+    // Fast path for steady-state hot re-entry: when this `loop_bit` (not the
+    // overflow bucket `HOT_BIT_OVERFLOW`) is already set in `act.backjmp_hot()`,
+    // skip `FeedbackVector::loop_state` completely (zero HashMap lookups) and
+    // only refresh `act` if `on_backjmp` bumped `feedback.generation()`.
     let exact_hot = loop_bit != crate::feedback::HOT_BIT_OVERFLOW && (act.backjmp_hot() & loop_bit) != 0;
     if !exact_hot {
         // SAFETY: `R_CODE` holds the activation's rooted code object (reloaded
@@ -778,6 +809,8 @@ unsafe fn get_var_in<const KEEPMISS: bool, P: ReadPlace>(
     if !dd && sym != prims::state(cx).syms.dots {
         // SAFETY: an immortal symbol and the rooted environment.
         match unsafe { cx.var_lookup_raw(sym, place.rho()) } {
+            // an argument's first read (the common slow path): its slot
+            // forced in place, no promise made
             RawBinding::Thunk(loc) => {
                 // SAFETY: the frame holding the slot, reachable from the
                 // rooted environment.
@@ -954,6 +987,9 @@ fn finish_value(
     Ok(())
 }
 
+/// A symbol's name where GNU R's C has `CHAR(PRINTNAME(sym))`: its
+/// bytes as they are ([`sym_name_encoded`] where it has `EncodeChar`).
+///
 /// # Safety
 /// `sym` is a live symbol of `cx`'s isolate: its PRINTNAME is read.
 pub unsafe fn sym_name(cx: &Cx, sym: Sexp) -> String {
@@ -1070,6 +1106,8 @@ fn force_arg_eval_polled(cx: &mut Cx, frame: Root<'_>, index: usize, out: Out<'_
 fn force_arg_eval_counted(cx: &mut Cx, frame: Root<'_>, index: usize, out: Out<'_>) -> RResult<()> {
     let depthsave = cx.eval_depth();
     cx.eval_depth_at(depthsave + 1)?;
+    // (one level deeper, no protection more: robigo_rtcore's ppacct;
+    // byte code inactive, as `eval` runs it)
     let bc = cx.bc_deactivate();
     let r = cx.with_pp_excess(-1, |cx| cx.force_arg(frame, index, out));
     cx.bc_restore(bc);

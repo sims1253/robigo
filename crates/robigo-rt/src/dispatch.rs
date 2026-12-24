@@ -1,3 +1,30 @@
+//! S3 dispatch (GNU R's `objects.c`, and `eval.c`'s `DispatchOrEval` and
+//! `DispatchGroup`): `UseMethod` (a special), `NextMethod` (a special
+//! `.Internal`), the method lookup (`R_LookupMethod`: the calling
+//! environment up to its top environment, the S3 methods table of the
+//! generic's defining namespace, then the search path), the dispatch
+//! variables (`.Generic`, `.Class`, `.Method`, `.Group`,
+//! `.GenericCallEnv`, `.GenericDefEnv`) bound in the method's frame, and
+//! the isolate's dispatch hook for the internal generics below `rt`.
+//!
+//! # The VM's hand-off
+//!
+//! `UseMethod` runs as a special over its call in the generic's body: the
+//! innermost record is the generic's function record (or the record a
+//! dispatcher pushed for an internal generic), the method runs with that
+//! record marked `CTXT_GENERIC` (so the method's `sysparent` is the
+//! generic's caller), and its value leaves the generic by
+//! `findcontext(CTXT_RETURN, env, ans)`: a jump that lands at the
+//! generic's record, through its `on.exit` code, as GNU R's does.
+//!
+//! # Not yet
+//!
+//! S4 objects (no `methods` package), the `R_USEMETHOD_FORWARD_LOCALS`
+//! modes other than the default `none` (when a generic has a local that is
+//! not a formal), internal restarts, and two
+//! different `Ops` methods for the two operands that are not the same
+//! closure (`R_compute_identical`, `chooseOpsMethod`) raise "not
+//! implemented yet".
 #![allow(unsafe_code)]
 
 use crate::args::{Buf, GenericArg};
@@ -125,6 +152,9 @@ fn implicit_parts(t: u8) -> &'static [&'static [u8]] {
     }
 }
 
+/// Cached implicit class vectors for `R_data_class2`, indexed by
+/// `dim_kind * 12 + type_slot` (each marked not mutable, as GNU R's
+/// `attrib.c:R_data_class2` caches them).
 pub struct ImplicitClasses([Option<Global>; 36]);
 
 impl Default for ImplicitClasses {
@@ -272,6 +302,8 @@ pub fn data_class2(cx: &mut Cx, obj: Root<'_>, out: Out<'_>) -> RResult<()> {
     })
 }
 
+/// `installS3Signature(generic, class)`: the symbol `generic.class`
+/// (symbols are immortal, so [`SigMemo`] keeps the last few by name).
 // R: names.c:installS3Signature
 fn install_s3_signature<'s>(cx: &mut Cx, s: Scope<'s>, generic: &[u8], class: &[u8]) -> RResult<Root<'s>> {
     if generic.len() + 1 + class.len() >= SIG_MAX_LENGTH {
@@ -338,6 +370,8 @@ pub struct Assoc<E> {
 }
 
 impl<E> Assoc<E> {
+    /// Up to `sets` sets (a power of two). Backing storage is allocated lazily
+    /// on the first [`Assoc::put`] and grows by doubling up to `sets`.
     pub fn new(sets: usize) -> Assoc<E> {
         assert!(sets.is_power_of_two(), "robigo: a memo's sets are a power of two");
         Assoc { ways: Vec::new(), sets: 0, max_sets: sets, clock: std::cell::Cell::new(0) }
@@ -350,6 +384,8 @@ impl<E> Assoc<E> {
         s * WAYS..(s + 1) * WAYS
     }
 
+    /// The ways of the set of `key`. The key is spread first (Fibonacci
+    /// hashing), so dense keys, such as symbols' ids, fill every set.
     #[cfg(test)]
     fn set(&self, key: u32) -> std::ops::Range<usize> {
         let sets = if self.ways.is_empty() { self.max_sets } else { self.sets };
@@ -432,6 +468,8 @@ fn string_suffix(cx: &mut Cx, klass: Root<'_>, from: usize, out: Out<'_>) -> RRe
 // R: sysutils.c:translateChar
 #[inline(always)]
 fn class_elt(cx: &mut Cx, klass: Root<'_>, i: usize) -> RResult<Vec<u8>> {
+    // (an ASCII string is its own translation: needsTranslation's first
+    // test, inline on dispatch's path)
     let k = klass.bind(cx).as_vector::<Char<'_>>().unwrap().get(i);
     if k.is_ascii() {
         return Ok(k.bytes().to_vec());
@@ -552,6 +590,12 @@ const TOPENV_SHAPES: usize = 16;
 
 const TOPENV_SHORT_SHAPE: usize = 8;
 
+/// Whether `topenv` passes over `env` for its shape: a slot frame with no
+/// overflow block and no attributes, whose shape has neither
+/// `.packageName` nor `.__NAMESPACE__.`, binds neither and has no `name`
+/// attribute, so it is not a package environment, a namespace or a frame
+/// defining `.packageName`. Shapes never change; the ones found so are
+/// remembered (compared by identity).
 fn passed_by_shape(cx: &Cx, env: Ref<'_>) -> bool {
     let Some((shape, overflow)) = cx.slot_frame_shape(env) else { return false };
     if overflow || env.attrib().is_some_and(|a| a.sexptype() != NILSXP) {
@@ -559,6 +603,8 @@ fn passed_by_shape(cx: &Cx, env: Ref<'_>) -> bool {
     }
     let sy = syms(cx);
     let lacks = |shape| shape_lacks(shape, |x| x == sy.package_name || x == sy.namespace);
+    // (a short shape is read at once: fewer words than a search of the
+    // remembered ones, which a boot may have filled with its own)
     if shape.as_vector::<Ref<'_>>().is_some_and(|v| v.len() <= TOPENV_SHORT_SHAPE) {
         return lacks(shape);
     }
@@ -603,6 +649,14 @@ fn fun_in_frame(cx: &mut Cx, sym: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RRes
     Ok(is_function(r.bind(cx)))
 }
 
+/// `R_LookupMethod(method, rho, callrho, defrho)`: the method's function
+/// from the calling environment to its top environment, then in the S3
+/// methods table of the generic's defining environment, then from the top
+/// environment's enclosure (base after the global environment). `out`
+/// holds R_UnboundValue (or a non-function) when there is none.
+///
+/// The search from the top environment on is memoized ([`MethodMemo`]);
+/// the frames below it, the calls' frames, are searched every time.
 // R: objects.c:R_LookupMethod
 pub fn lookup_method(
     cx: &mut Cx,
@@ -699,6 +753,11 @@ struct Rec<'s> {
     found: Found,
 }
 
+/// R_LookupMethod's search from the top environment on (`top` itself only
+/// when `visit_top`: the range search reached it), its result in `out`.
+/// With `visit_top`, what it saw ([`Rec`]) when the memo may keep it: no
+/// active binding of `method` met, no table or method that is a promise
+/// still, no box that moved meanwhile.
 #[allow(clippy::too_many_arguments)]
 fn lookup_from_top<'s>(
     cx: &mut Cx,
@@ -731,6 +790,8 @@ fn lookup_from_top<'s>(
     let o = table.reset(cx);
     find_var_in_frame(cx, defrho, tsym, o)?;
     if table.bind(cx).sexptype() == PROMSXP {
+        // a forced promise's value runs no code (base's table is one,
+        // bound lazily): the memo may keep it
         if let Some(v) = forced(cx, table.bind(cx)) {
             let v = v.sexp();
             let o = table.reset(cx);
@@ -832,6 +893,9 @@ fn still(cx: &Cx, boxes: &[(Root<'_>, u32)]) -> bool {
     boxes.iter().all(|&(b, v)| cx.box_version(b.bind(cx)) == v)
 }
 
+/// Whether `env`'s binding of `sym`, if any, is one the version box
+/// tracks: not an active binding (whose value changes with no write), and
+/// a frame robigo reads itself.
 fn plain_binding(cx: &Cx, env: Root<'_>, sym: Root<'_>) -> bool {
     let (Some(e), Some(y)) = (env_ref(env.bind(cx)), sym.bind(cx).as_sym()) else { return false };
     match cx.frame_binding(e, y) {
@@ -890,6 +954,11 @@ fn same_search(cx: &Cx, e: &MethodEntry, method: SymId, top: Sexp, def: Sexp) ->
     e.method == method && e.top.bind(cx).sexp() == top && e.def.bind(cx).sexp() == def
 }
 
+/// The defining environment's S3 methods table as the memo compares it:
+/// Some(None) when unbound or not an environment, Some(Some(table)) an
+/// environment (or a forced promise of one: base's table is bound lazily),
+/// None when it cannot tell without running code (a promise not forced,
+/// an active binding, a frame robigo does not read).
 fn s3_table_now<'g>(cx: &'g Cx, def: Ref<'g>) -> Option<Option<Ref<'g>>> {
     let e = env_ref(def)?;
     let tsym = symref(cx, syms(cx).s3_table).as_sym()?;
@@ -910,6 +979,9 @@ fn s3_table_now<'g>(cx: &'g Cx, def: Ref<'g>) -> Option<Option<Ref<'g>>> {
     }
 }
 
+/// The value of `p`, a promise, when it is forced and its value an object:
+/// what `eval(p)` returns, with no code run. None when not forced yet, or
+/// its value unboxed (a scalar, read through `Cx::promise_value`).
 fn forced<'g>(cx: &Cx, p: Ref<'g>) -> Option<Ref<'g>> {
     let robigo_rtcore::View::Promise(pr) = p.view() else { return None };
     if pr.is_unboxed() {
@@ -1194,6 +1266,13 @@ fn class_list(cx: &Cx, klass: Root<'_>) -> String {
     cl
 }
 
+/// `GetObject(cptr)`: the object dispatched on when `UseMethod` names
+/// none: the generic's argument matching its first formal (exactly, then
+/// partially, else the first untagged, else the first), forced. GNU R walks
+/// `cptr->promargs`; its elements are read from the generic's record and
+/// frame where they can be ([`args::generic_args`]: a delayed argument is
+/// forced in its slot, which is the promise the list would hold), else the
+/// list is made.
 // R: objects.c:GetObject
 fn get_object(cx: &mut Cx, cptr: ContextId, out: Out<'_>) -> RResult<()> {
     let mut cells: Buf<(Sexp, GenericArg)> = Buf::new();
@@ -1397,6 +1476,8 @@ fn resolved_hit<'g>(
 
 pub(crate) struct Search<'s> {
     klass: Root<'s>,
+    /// The method found (its index, function and symbol), Some(None) for
+    /// none; None when only the full search can tell.
     quick: Option<Option<(usize, Root<'s>, Sexp)>>,
     /// The methods to try, for the full search (None when `quick` told).
     methods: Option<Vec<Option<Sexp>>>,
@@ -1606,6 +1687,11 @@ fn sort_list_kludge(cx: &Cx, method: Sexp, f: Ref<'_>) -> bool {
         && unsafe { f.sexp().tag() } == cx.base_namespace().sexp()
 }
 
+/// The first of `methods` that `R_LookupMethod` finds as a function, with
+/// its index and symbol (Some(None): none is one), when that can be told
+/// without running code; None when it cannot. `shapes`, an entry's, are
+/// the frame shapes known to have none of `methods`: a slot frame of one
+/// with no overflow block binds none of them and is passed over.
 // R: objects.c:usemethod, R_LookupMethod, findFunInEnvRange
 fn quick_search<'g>(
     cx: &'g Cx,
@@ -1638,6 +1724,8 @@ fn quick_search_proof<'g>(
     } else {
         return None;
     };
+    // topenv(R_NilValue, callrho) runs no code, and nothing below does: one
+    // for all the lookups
     let top = topenv(cx, None, callrho);
     // the frames below the top that may bind a method: at most a few
     let mut below: [Option<Ref<'g>>; 4] = [None; 4];
@@ -1801,6 +1889,10 @@ fn passed_for_methods(
     true
 }
 
+/// `env`'s binding of `method` as `findFunInEnvRange` sees it, when that
+/// needs no code run: Some(Some(f)) a function, Some(None) none (unbound,
+/// or not a function: passed over); None for a promise, an active binding
+/// or an argument slot not read yet, which the full search forces or reads.
 fn frame_function<'g>(cx: &'g Cx, env: Ref<'g>, method: Sym<'g>) -> Option<Option<Ref<'g>>> {
     match cx.frame_binding(env_ref(env)?, method) {
         Lookup::Unbound => Some(None),
@@ -1813,6 +1905,14 @@ fn frame_function<'g>(cx: &'g Cx, env: Ref<'g>, method: Sym<'g>) -> Option<Optio
     }
 }
 
+/// The symbols usemethod tries for `generic` on the classes `klass`
+/// (`installS3Signature(generic, class)` for each, then `generic.default`),
+/// made and kept in the memo under `key`, with `mkString(generic)` (the
+/// method's `.Generic`, marked not mutable: shared by every dispatch of
+/// the entry, a method that changes its `.Generic` changes a copy). None
+/// for a signature `installS3Signature` refuses (too long) or a class
+/// `translateChar` refuses: its error is raised where the search reaches
+/// it.
 fn dispatch_methods<'s>(
     cx: &mut Cx,
     s: Scope<'s>,
@@ -1883,6 +1983,11 @@ fn dispatch_methods<'s>(
     Ok((methods, gstr_r))
 }
 
+/// usemethod's methods for one (generic, class vector, defining
+/// environment): the symbols it tries, class by class, then the default.
+/// The class vector is a copy, so no change to the object's class
+/// attribute reaches it; its elements (CHARSXPs, which never change) are
+/// compared by identity.
 pub struct DispatchEntry {
     hash: u32,
     generic: Vec<u8>,
@@ -1930,6 +2035,11 @@ fn same_dispatch(cx: &Cx, e: &DispatchEntry, generic: &[u8], klass: Ref<'_>, def
     a.len() == b.len() && (0..a.len()).all(|i| a.get(i).as_ref().sexp() == b.get(i).as_ref().sexp())
 }
 
+/// `createS3Vars(...)`'s variables, in GNU R's order: `.Generic`,
+/// `.Class`, `.Method`, `.Group`, `.GenericCallEnv`, `.GenericDefEnv`.
+/// GNU R makes them a tagged pairlist that `applyClosure` puts at the head
+/// of the method's frame (`addMissingVarsToNewEnv`); here they bind slots
+/// of the method frame's shape ([`method_shape`], [`bind_s3_vars`]).
 pub struct S3Vars<'a> {
     vals: [Root<'a>; 6],
     count: u8,
@@ -2202,6 +2312,10 @@ fn dispatch_method(
     })
 }
 
+/// dispatchMethod's forwarding of the generic's locals that are not its
+/// formals: the option read once, when the first such local is met
+/// (`static int option`); "none" forwards nothing, the other modes are
+/// not implemented yet.
 // R: objects.c:dispatchMethod
 fn forward_locals(cx: &mut Cx, op: Root<'_>, cptr: ContextId) -> RResult<()> {
     let has_local = {
@@ -2324,6 +2438,9 @@ fn invoke_builtin(
 
 // ---- NextMethod ------------------------------------------------------------------------
 
+/// `readS3VarsFromFrame(rho, ...)`: the dispatch variables bound in
+/// `rho`'s frame (R_UnboundValue for each one missing), in the order
+/// generic, group, class, method, callenv, defenv.
 // R: envir.c:readS3VarsFromFrame
 fn read_s3_vars<'s>(cx: &mut Cx, s: Scope<'s>, rho: Root<'_>) -> RResult<[Root<'s>; 6]> {
     let sy = syms(cx);
@@ -2357,6 +2474,9 @@ fn read_s3_vars<'s>(cx: &mut Cx, s: Scope<'s>, rho: Root<'_>) -> RResult<[Root<'
     ])
 }
 
+/// `patchArgsByActuals(formals, supplied, cloenv)`: a copy of the method's
+/// argument list whose matched arguments are promises of their formal's
+/// symbol in the method's frame (so that changes there are seen).
 // R: match.c:patchArgsByActuals
 fn patch_args_by_actuals(
     cx: &mut Cx,
@@ -2657,6 +2777,9 @@ fn class_elt_buf(cx: &mut Cx, klass: Root<'_>, i: usize) -> RResult<robigo_rtcor
     Ok(robigo_rtcore::NameBuf::from(class_elt_slow(cx, klass, i)?))
 }
 
+/// Fast `R_LookupMethod` for a single symbol using [`MethodMemo`], returning
+/// `Some(Some(fn))` on a function hit, `Some(None)` on a proven non-function
+/// miss, or `None` when the full [`lookup_method`] must run.
 fn quick_lookup_one<'g>(cx: &'g Cx, sym: Sym<'g>, callrho: Ref<'g>, defrho: Ref<'g>) -> Option<Option<Ref<'g>>> {
     if callrho.sexptype() != ENVSXP {
         return None;
@@ -3132,6 +3255,9 @@ pub fn dispatch_hook<'o>(
     }
 }
 
+/// The function name of `call`'s head ends in `suffix` after its last
+/// (`DispatchOrEval`: `.default`) or first (`DispatchGroup`: `default`)
+/// dot.
 fn call_is_default(cx: &Cx, call: Root<'_>, last_dot: bool) -> bool {
     let Some(f) = call.bind(cx).as_cons().and_then(|c| c.car().as_sym()) else { return false };
     let n = f.name_bytes();
@@ -3176,6 +3302,8 @@ fn promise_values<'s>(
         }
         Ok(l)
     })?;
+    // IF_PROMSXP_SET_PRVALUE: the first (DispatchOrEval) or every
+    // (DispatchGroup) promise's value is its argument
     let mut cells: Buf<Root<'_>> = Buf::new();
     {
         let mut l = r.bind(cx);
@@ -3289,6 +3417,8 @@ fn dispatch_or_eval<'o>(
     }
 }
 
+/// `classForGroupDispatch(obj)`: the class attribute (S4 objects are not
+/// dispatched here).
 fn class_for_group<'g>(cx: &'g Cx, x: Ref<'g>) -> Ref<'g> {
     get_attrib(x, syms(cx).class_attr).unwrap_or(cx.nil())
 }

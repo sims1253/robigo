@@ -1,3 +1,9 @@
+//! dotcode.c's `.Call`, `.External` and `.External2` (docs/g3.md §14.2 M1):
+//! the routine `resolveNativeRoutine` finds (a native symbol reference, or a
+//! name in the table of loaded objects: rdynload.rs's `R_FindSymbol`,
+//! registered routines first, then `dlsym`), called through the heap's
+//! 65-argument native entry (robigo-rtcore's `call_native65`) from a
+//! `CTXT_BUILTIN` record, as GNU R's `eval` gives `PP_FOREIGN` builtins one.
 use crate::errors::not_yet;
 use crate::rdynload::{Found, SymType};
 use robigo_rt::prims::{Inline, Kind, PrimDef};
@@ -52,6 +58,9 @@ pub(crate) fn install(cx: &mut Cx) {
     );
 }
 
+/// dotcode.c's `pkgtrim`: the `PACKAGE` argument's DLL name (or none),
+/// and the indices of the arguments the routine gets (`None`: all after the
+/// name, the usual case).
 // R: dotcode.c:pkgtrim, setDLLname
 fn pkgtrim(cx: &mut Cx, args: Args<'_>) -> RResult<(Option<String>, Option<Vec<usize>>)> {
     let named = (1..args.len()).any(|i| args.name(cx, i).is_some_and(|n| n.name_bytes() == b"PACKAGE"));
@@ -94,6 +103,9 @@ struct Resolved {
 }
 
 impl Resolved {
+    /// Name of the resolved routine for error messages: uses `self.name` when
+    /// resolved by string, otherwise reads the registered routine's name on demand
+    /// (avoiding a `Vec<u8>` clone on the `.Call(C_foo, ...)` happy path).
     fn display_name(&self) -> &[u8] {
         if !self.name.is_empty() {
             &self.name

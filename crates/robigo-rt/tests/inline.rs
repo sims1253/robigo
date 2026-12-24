@@ -1,3 +1,10 @@
+//! Pure-closure inlining (docs/g3.md §9.2, §12): calls from compiled code
+//! that run inline keep everything the real calls make that R can see. The
+//! sessions take GNU R's JIT decisions (no forced profile, which turns the
+//! inliner off), so the closures are compiled after their first calls, and
+//! each program runs again with `ROBIGO_NO_INLINE`'s switch off: values,
+//! errors, `R_Visible`, `eval`'s and `bcEval`'s counts, and the depth limit
+//! must not differ.
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 
@@ -129,6 +136,16 @@ fn debugged_closures_are_not_inlined() {
 
 #[test]
 fn and2nd_or2nd_keep_the_first_operand_inline_as_the_vm_does() {
+    // byte code from `mkCode` (#976, #1003's seed 7 case): OR2ND and AND2ND
+    // with no OR1ST or AND1ST before them, and below them an integer, 5L,
+    // that ADD computed: an unboxed integer, as the second operand (LT or
+    // GT's) is an unboxed logical, which an inline run takes. bcEval
+    // (eval.c's AND2ND/OR2ND) writes the second operand over the first only
+    // where it decides (`||`: not FALSE; `&&`: FALSE or NA): `or2` (3 < 0)
+    // and `and2` (3 > 0) keep the 5L, `or2t` and `and2f` give TRUE and
+    // FALSE. The inline run must leave what the VM leaves.
+    // LDCONST 0, LDCONST 1, ADD 2, LDCONST 1, LDCONST 3, LT/GT 4,
+    // OR2ND/AND2ND 5, RETURN
     let mut r = jit_isolated();
     r.val(
         r#"
@@ -206,6 +223,10 @@ fn code_reshaped_for_new_formals_is_judged_again() {
     assert_eq!(runs, 0, "f ran inline with five formals");
 }
 
+/// A body that assigns a local runs inline; one that reassigns a formal
+/// does not: the real call's promise for the formal, dropped from the
+/// frame by the store, keeps references that an inline run would not make
+/// (tests/rt/capi/inline-reshape.R shows them).
 #[test]
 fn bodies_that_reassign_a_formal_are_not_inlined() {
     let mut r = jit_isolated();
@@ -220,6 +241,12 @@ fn bodies_that_reassign_a_formal_are_not_inlined() {
     }
 }
 
+/// Closures GNU R's JIT never compiles (small, defined in a function: their
+/// `Eval` code, GNU R's AST) that write their enclosure with `<<-` and
+/// return `invisible(...)`. Their calls from compiled code run inline,
+/// with each `<<-` buffered and committed at the end. A run that gives up
+/// after a write, at an overflow warning or an error, drops it, and the
+/// real call writes once.
 const SUPER: &str = r#"
 acct <- function() { bal <- 0; list(dep = function(x) { bal <<- bal + x; invisible(bal) }, get = function() bal) }
 pair <- function() { n <- 0L; s <- 0; list(add = function(x) { n <<- n + 1L; s <<- s + x; invisible(s) }, get = function() c(n, s)) }
@@ -237,6 +264,8 @@ r7 <- function() { g <- fresh(); for (i in 1:5) g(i); newglob }
 vis <- function() { a <- acct(); for (i in 1:3) a$dep(1); a$dep(1) }
 "#;
 
+/// Whether every allocation collects (rt-ci's gctorture step): a `<<-`
+/// value's box is then refused in every inline run, which gives up.
 fn gctorture() -> bool {
     std::env::var("ROBIGO_GCTORTURE").as_deref() == Ok("1")
 }
@@ -254,6 +283,8 @@ fn superassigning_eval_bodies_leave_what_real_calls_leave() {
         ("vis()", true),
         ("r5()", false),
         ("r6()", false),
+        // (the first `<<-` defines the global, in a real call; later ones
+        // write it inline)
         ("r7()", true),
     ] {
         let (on, off, n) = both(&mut r, src);
@@ -391,6 +422,10 @@ fn double_operands_leave_what_the_general_path_leaves() {
                             for (k in 1:2) { p <- id(a + 1); q <- id(b + 1); m <- id(a - b); n <- id(b - a); \
                                              s <- id(z * 1); v <- list(e(p), e(q), e(m), e(n), 1 / s) }; v }",
     );
+    // the inline runs each program must make: t1 the operators' callees
+    // (11 per loop iteration, 5 operand pairs), t2 the fused steps and
+    // arithmetic returns, t4 the argument shapes; t3 gives up (NaN in the
+    // fused branch: `if`'s error is the real call's)
     for (src, least) in [("t1()", 80), ("t2()", 8), ("t3()", 0), ("t4()", 8)] {
         let (on, off, n) = both(&mut r, src);
         assert_eq!(on, off, "{src}");
@@ -409,6 +444,9 @@ fn list_reads_leave_what_the_real_calls_leave() {
          p2 <- function() { s <- 0; for (k in 1:5) s <- s + isn(l); s }; \
          p3 <- function() { s <- 0; for (k in 1:5) s <- s + check(tr); s }",
     );
+    // (each loop's calls: one run per iteration, `check`'s recursion
+    // nested inside its run; under gctorture a due collection makes some
+    // give up)
     for src in ["p1()", "p2()", "p3()"] {
         let (on, off, n) = both(&mut r, src);
         assert_eq!(on, off, "{src}");

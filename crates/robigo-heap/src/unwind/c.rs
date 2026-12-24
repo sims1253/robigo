@@ -1,7 +1,16 @@
+//! The native entries on a target that runs C (every target but build.rs's
+//! `robigo_no_c`): the trampolines of `shim.c`, their jump records, and the
+//! conservative scan's C loads. Linux and Apple only: `JmpBuf`'s word is
+//! named for those two C libraries.
 use super::{Ret6, Ret65};
 use std::ffi::{c_int, c_void};
 use std::mem::MaybeUninit;
 
+/// The C library's `sigjmp_buf` (GNU R's `JMP_BUF` under
+/// `HAVE_POSIX_SETJMP`, `Defn.h`), set with `sigsetjmp(x, 0)`: a context's
+/// jump record. Opaque; only the trampolines write it. Its size and
+/// alignment are the platform's, asserted against C in `shim.c` and by
+/// `jmpbuf_is_the_c_library_one`.
 #[repr(C)]
 pub struct JmpBuf([MaybeUninit<JmpWord>; JMPBUF_WORDS]);
 
@@ -80,6 +89,11 @@ unsafe extern "C" {
         nargs: c_int,
     ) -> c_int;
 
+    /// `*out = f(a[0], ..., a[5])` as a native entry with jump record `jb`;
+    /// 1 if an exit jumped to `jb` (`*out` is then not written). The entry
+    /// of package ALTREP methods, `R_ToplevelExec`'s and `R_UnwindProtect`'s
+    /// `fun`, C finalizers and `cend` cleanups.
+    ///
     /// # Safety
     /// `jb` as for [`robigo_heap_try_call65`]. `a` must point at 6
     /// readable words. `f` must take at most six integer or pointer
@@ -139,6 +153,12 @@ pub fn c_jmpbuf_layout() -> (usize, usize) {
     unsafe { (robigo_heap_jmpbuf_size(), robigo_heap_jmpbuf_align()) }
 }
 
+/// `*out = f(args[0], ..., args[nargs - 1])` as a native entry: the
+/// trampoline [`robigo_heap_try_call65`], which returns 1 if an exit jumped
+/// to `jb`. `ret` is how `f` returns; on a target with C the trampoline
+/// calls every routine through one pointer-returning type, so it is not
+/// passed on (a `void` routine leaves a meaningless word in `*out`).
+///
 /// # Safety
 /// As [`robigo_heap_try_call65`], with `f` returning as `ret` says.
 #[inline(always)]
@@ -158,6 +178,12 @@ pub unsafe fn try_call65(
     unsafe { robigo_heap_try_call65(jb, f, args, out, scan_top, plain, nargs) }
 }
 
+/// `*out = f(a[0], ..., a[n - 1])` as a native entry: the trampoline
+/// [`robigo_heap_try_call6`], which returns 1 if an exit jumped to `jb`.
+/// `n` is `f`'s arity, at most 6; on a target with C the trampoline passes
+/// all six words (`f` ignores those it does not declare), so it is not
+/// passed on.
+///
 /// # Safety
 /// As [`robigo_heap_try_call6`], with `f` taking exactly `n` integer or
 /// pointer arguments and `a[n..]` zero.

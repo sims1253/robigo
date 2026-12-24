@@ -93,6 +93,8 @@ pub unsafe fn object_cells(x: Sexp) -> usize {
         }
         let t = x.typ();
         if t == ENVSXP && x.has_flag(flags::SLOTS) {
+            // a slot frame or overflow block: the cells `alloc_slot_frame`
+            // charged for its capacity (the meta word's low half)
             let capacity = *(x.0.add(crate::slots::OFF_META) as *const u64) as u32 as usize;
             return crate::slots::frame_cells(capacity);
         }
@@ -120,6 +122,12 @@ pub struct HeapSizes {
     pub valloc: usize,
     pub n_maxused: usize,
     pub v_maxused: usize,
+    /// The poll-only allocator's fast test (`Core`'s `retrigger` sets
+    /// them): it takes its slow path once `nodes_in_use` reaches
+    /// `n_trigger` or `valloc` would pass `v_trigger`. They are `n_size` and
+    /// `v_size` until a collection is due, the limits while one is, and 0
+    /// when every allocation must take the slow path (gctorture, the
+    /// allocation statistics).
     pub n_trigger: usize,
     pub v_trigger: usize,
     // AdjustHeapSize's statics
@@ -210,6 +218,8 @@ fn size_from_env() -> (usize, usize, usize) {
     (vsize, nsize, max_vsize)
 }
 
+/// R_MaxVSize without R_MAX_VSIZE: unlimited, except on macOS, where it is
+/// the larger of the physical memory and 16 Gb.
 // R: startup.c:R_SizeFromEnv (the `__APPLE__` branch)
 #[cfg(target_os = "macos")]
 fn default_max_vsize() -> usize {
@@ -346,6 +356,8 @@ impl HeapSizes {
         ]
     }
 
+    /// Restore [`HeapSizes::image_words`] (the triggers are the caller's
+    /// to recompute). A size is kept within this process's limits.
     pub(crate) fn set_image_words(&mut self, w: [u64; 6]) {
         let clamp = |v: u64, lo: usize, hi: usize| (v.min(usize::MAX as u64) as usize).clamp(lo, hi.max(lo));
         self.n_size = clamp(w[0], self.orig_n_size, self.max_n_size);
@@ -477,6 +489,13 @@ impl HeapSizes {
         (self.orig_n_size as f64 * self.min_free_frac) as usize
     }
 
+    /// Could the collection GNU R makes before this request (its vector
+    /// heap is short of `cells`) leave it short? `AdjustHeapSize` grows the
+    /// vector heap to the need only while what is in use, the request and
+    /// `R_MinVFree` stay below `R_MaxVSize`; `valloc`, garbage included,
+    /// bounds what GNU R would have in use. Only near a vector limit: the
+    /// caller then refuses the request, and the retry collects and decides
+    /// as GNU R does (`Core::make_room`).
     // R: memory.c:allocVector3 (VHEAP_FREE() < size: R_gc_internal, then
     // mem_err_heap), AdjustHeapSize (VNeeded < R_MaxVSize)
     #[inline]
@@ -498,6 +517,9 @@ impl HeapSizes {
         self.max_v_size.saturating_sub(min_v_free).saturating_sub(1).max(self.v_size).min(self.max_v_size)
     }
 
+    /// Does an object of `cells` VECRECs stay within the vector limit,
+    /// counting everything allocated since the last collection? (GNU R's
+    /// postponed collection checks only this limit.)
     // R: memory.c:R_gc_internal, the `!R_GCEnabled` branch's mem_err_heap
     #[inline]
     pub fn within_vector_limit(&self, cells: usize) -> bool {
@@ -509,6 +531,8 @@ impl HeapSizes {
         (self.max_v_size != usize::MAX).then(|| self.max_v_size.saturating_mul(VSFAC))
     }
 
+    /// `R_SetMaxVSize(bytes)` once the heap is initialized: refused (false)
+    /// below the current vector heap size. None lifts the limit.
     // R: memory.c:R_SetMaxVSize (vsfac is sizeof(VECREC))
     pub fn set_max_vsize(&mut self, bytes: Option<usize>) -> bool {
         let Some(size) = bytes.filter(|&b| b != usize::MAX) else {

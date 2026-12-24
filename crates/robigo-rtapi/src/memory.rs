@@ -17,11 +17,17 @@ const R_XLEN_T_MAX: isize = 4503599627370496;
 #[cfg(not(target_pointer_width = "64"))]
 const R_XLEN_T_MAX: isize = i32::MAX as isize;
 
+/// The collection an allocating export makes on entry when one is due
+/// (docs/g3.md §3 item 6): before its first allocation, where GNU R's
+/// allocation could collect.
 #[inline(always)]
 pub(crate) fn safepoint(cx: &mut Cx) -> RResult<()> {
     cx.safepoint(Safepoint::Export)
 }
 
+/// Build an export's result under `&Cx` (rerun after a collection if the
+/// heap refused an allocation, then GNU R's "cannot allocate" error) and
+/// hand it back raw: C holds it from here.
 #[inline]
 pub(crate) fn build<'s>(
     cx: &mut Cx,
@@ -103,6 +109,8 @@ fn alloc_list(cx: &mut Cx, s: Scope<'_>, n: usize, lang: bool) -> RResult<Sexp> 
     })
 }
 
+/// `mkCharLenCE(name, len, enc)`: the cached CHARSXP, allocating (and
+/// collecting first if due) only for a string the cache lacks.
 // R: envir.c:mkCharLenCE
 fn mk_char_len_ce(cx: &mut Cx, s: Scope<'_>, name: *const c_char, len: c_int, enc: c_int) -> RResult<Sexp> {
     let enc = match enc {
@@ -119,6 +127,9 @@ fn mk_char_len_ce(cx: &mut Cx, s: Scope<'_>, name: *const c_char, len: c_int, en
         unsafe { std::slice::from_raw_parts(name.cast::<u8>(), len as usize) }
     };
     if bytes.contains(&0) {
+        // GNU R's EncodeString(c, 0, 0, Rprt_adj_none): a NUL is "\0",
+        // printable ASCII itself; robigo has the rest of it for printing
+        // only (robigo-text's needs print parameters)
         if !bytes.iter().all(|&b| b == 0 || (0x20..0x7f).contains(&b) && b != b'\\') {
             return Err(not_yet(cx, "the message of an embedded nul in a string with other escapes"));
         }
@@ -138,6 +149,8 @@ fn c_len(cx: &mut Cx, name: *const c_char) -> RResult<c_int> {
     c_int::try_from(n).map_err(|_| cx.error("R character strings are limited to 2^31-1 bytes"))
 }
 
+/// `install(name)`: the symbol, allocating (and collecting first if due)
+/// only for a name the isolate has not interned.
 // R: names.c:install
 pub(crate) fn install(cx: &mut Cx, s: Scope<'_>, name: &[u8]) -> RResult<Sexp> {
     if let Some(y) = cx.find_symbol(name) {
@@ -211,6 +224,9 @@ pub(crate) fn new_weak_ref<'s>(
         // the collector's list once made (and by C, which gets it).
         match unsafe { cx.new_weak_ref_raw(k, v, f, onexit) } {
             Ok(w) => return Ok(w),
+            // (need_gc raises GNU R's error when a collection cannot make
+            // the room; a second refusal after one that did is GNU R's error
+            // for its cause)
             Err(e) if retried == Some(e) => return Err(cx.refused_again(e)),
             Err(e) => {
                 cx.need_gc(e)?;
@@ -236,6 +252,8 @@ pub(crate) fn register_c_finalizer_ex<'s>(
     Ok(s.root(cx, unsafe { Ref::from_sexp(wr, cx) }))
 }
 
+/// `MakeCFinalizer(fun)`: GNU R keeps a C finalizer's address in a raw
+/// vector, which `R_RunWeakRefFinalizer` recognizes.
 // R: memory.c:MakeCFinalizer
 fn c_finalizer<'s>(cx: &mut Cx, s: Scope<'s>, fun: *const c_void) -> RResult<Root<'s>> {
     // (a code address kept in the heap, as an external pointer's)
@@ -267,6 +285,9 @@ fn register_finalizer(cx: &mut Cx, s: Root<'_>, fun: Root<'_>, onexit: bool) -> 
     robigo_rt::fin::register_finalizer(cx, s, fun, onexit)
 }
 
+/// `R_alloc(nelem, eltsize)` from Rust: a block of the R_alloc stack, which
+/// C keeps until `vmaxset` frees it. An empty request (`nelem * eltsize`
+/// not above 0) is null, as GNU R's is.
 // R: memory.c:R_alloc (LONG_VECTOR_SUPPORT)
 pub(crate) fn r_alloc(cx: &mut Cx, s: Scope<'_>, nelem: usize, eltsize: c_int) -> RResult<*mut c_void> {
     // GNU R's dsize, in doubles against overflow
@@ -637,6 +658,8 @@ entry! {
         Ok(r.bind(cx).sexp())
     }
 
+    /// `R_PreserveObject(x)`: GNU R conses onto its precious list, so this
+    /// collects first if due.
     // R: memory.c:R_PreserveObject
     [1] fn R_PreserveObject(x: Sexp) -> () => |cx, _s| {
         safepoint(cx)?;
@@ -646,6 +669,8 @@ entry! {
         Ok(())
     }
 
+    /// `R_alloc(nelem, eltsize)`: a block of the R_alloc stack, freed by
+    /// `vmaxset` (a `.Call`'s end, an exit's stop).
     // R: memory.c:R_alloc
     [2] fn R_alloc(nelem: usize, eltsize: c_int) -> *mut c_void => |cx, s| {
         r_alloc(cx, s, nelem, eltsize)
@@ -860,6 +885,10 @@ pub(crate) unsafe extern "C" fn robigo_rtapi_alloc_vector_quiet(
     unsafe { robigo_rtcore::alloc_vector_for_c(g, t, n as usize) }.unwrap_or(Sexp::NULL)
 }
 
+/// `ScalarLogical(x)` for api.c's `Rf_ScalarLogical`: GNU R's shared
+/// `R_TrueValue`, `R_FalseValue` or `R_LogicalNAValue`, allocating nothing
+/// ([`robigo_rtcore::logical_for_c`]).
+///
 /// # Safety
 /// As [`robigo_rtapi_alloc_vector_quiet`].
 // R: Rinlinedfuns.h:ScalarLogical
@@ -868,6 +897,9 @@ pub(crate) unsafe extern "C" fn robigo_rtapi_scalar_logical(g: *mut robigo_rtcor
     unsafe { robigo_rtcore::logical_for_c(g, x) }
 }
 
+/// `R_ReleaseObject(x)`: cannot collect (GNU R's `DeleteFromList` allocates
+/// nothing).
+///
 /// # Safety
 /// C code of the thread's isolate calls it, with an isolate current, and
 /// `x` is null or one of its objects that the caller preserved

@@ -4,6 +4,8 @@ pub const R_ENV: Reg = 0;
 /// The running code object (rooted here; the VM reloads its instruction
 /// pointer from it after every safepoint).
 pub const R_CODE: Reg = 1;
+/// A scratch register for the raw layer's root arguments (a symbol, a
+/// call), written just before the call that reads it and cleared after.
 pub const R_SCRATCH: Reg = 2;
 pub const R_SCRATCH2: Reg = 3;
 pub const R_FIRST: Reg = 4;
@@ -14,10 +16,17 @@ pub const F_CLR_B: u8 = 4;
 pub const F_CLR_C: u8 = 8;
 pub const F_VIS: u8 = 16;
 pub const F_NAMES: u8 = 32;
+/// The translation's own bookkeeping, which runs as the op says and which
+/// the crosscheck passes over: the flag of a loop a `break` or `next` left
+/// `INCLNKSTK`'s entry under (bcEval's stale stack entry), set
+/// (`LdConst`), and its check at the loop's step or end (`BrFalse` over
+/// the `ErrorCall`) (`compile::bctrans`).
 pub const F_LINK: u8 = 64;
 
 pub const SPECIAL_INTERNAL: u16 = u16::MAX - 1;
 
+/// Declare [`Op`] and [`Op::ALL`] from one list of its operations, so
+/// [`Op::from_u8`]'s decode table cannot miss one (#979's bot).
 macro_rules! operations {
     ($(#[$m:meta])* pub enum Op { $($(#[$vm:meta])* $v:ident,)* }) => {
         $(#[$m])*
@@ -46,20 +55,47 @@ pub enum Op {
     SetVar2,
     Jmp,
     BrFalse,
+    /// The guard of an inlined base function: `consts[e]` (a symbol) names
+    /// `consts[f2]` (`c` holds that index) from `rho` (`findFun3`, run no
+    /// code); otherwise jump to the generic call. With `a` (not 0) it is
+    /// a check site's (`eval`'s `int save = R_PPStackTop` for a builtin or
+    /// special): the protect stack's top into register `a` as an integer,
+    /// for its [`Op::PpCheck`].
     Guard,
     GetFun,
     Call,
+    /// A builtin `consts[f]` called with the evaluated arguments in
+    /// registers `b..b+c` (and their names after them with [`F_NAMES`]),
+    /// for the call `consts[e]`.
     CallBuiltin,
+    /// Binary arithmetic `a <- b OP c` (`OP` in `g`: arith.c's codes), the
+    /// scalar kernel inline, else the builtin `consts[f]` for the call
+    /// `consts[e]` (`b`, `c` consecutive).
     Arith,
     Arith1,
     Relop,
     Not,
     Logic,
+    /// `&&` (`c` = 1) / `||` (2), first operand: `a <- asLogical2(b)` with
+    /// do_logic2's checks for the call `consts[e]`; jump to `(f, g)` when it
+    /// decides the result (`&&` FALSE, `||` TRUE). [`F_VIS`] on either
+    /// path, as bcEval's AND1ST sets R_Visible jumping or not.
     AndOr1,
     AndOr2,
+    /// `a <- function(formals = consts[e]) body = consts[f]` in `rho`
+    /// (`mkCLOSXP`). With `c` (not 0) the closure is compiled code made by
+    /// compiled code (`MAKECLOSURE`): its code is `consts[c]`. With
+    /// `b` (not 0) its "srcref" attribute is `consts[b]` (keep.source = TRUE:
+    /// the `function` call's 4th element, MAKECLOSURE's constant's third).
     MkClosure,
+    /// `quote(consts[e])`: `a <- consts[e]`, marked not mutable.
     Quote,
     Missing,
+    /// `.Internal(consts[e])`: `a <-` the internal named by the call's
+    /// function, its arguments evaluated as a builtin's. With `g` (not 0)
+    /// it stands for the call `consts[g]` of a wrapper the `Bc` profile
+    /// inlined (cmp.R's `cmpSimpleInternal`): the expression `error()`
+    /// reports.
     Internal,
     /// `return(b)`: leave the closure whose body this is, or jump to the
     /// function context of `rho` (`findcontext`). With `g` 1, the RETURN of
@@ -69,12 +105,20 @@ pub enum Op {
     /// a loop's compiled at top level, `eval` of byte code, a closure's
     /// body code run bare).
     Return,
+    /// The end of a code object: its value is `b`. `g`: the visibility of
+    /// the value (0 keep, 1 visible, 2 invisible).
     Ret,
     Loop,
     LoopEnd,
+    /// `for`'s set-up for the call `consts[c]`: the sequence in `a`
+    /// (checked, link count raised), `defineVar(consts[e], R_NilValue)`;
+    /// `a..a+5` become the loop's state (the sequence or the pairlist node,
+    /// the index, the length, the loop variable's value, its binding cell).
     ForPrep,
     ForStep,
     BackJmp,
+    /// `break`/`next` in code whose loop is not lexically enclosing
+    /// (`g` = CTXT_BREAK or CTXT_NEXT): `findcontext(g, rho)`.
     BreakJump,
     Clear,
     ClearRange,
@@ -87,10 +131,20 @@ pub enum Op {
     SetSrcref,
     Nop,
     EvalConst,
+    /// Raise GNU R's error `consts[f]` (a CHARSXP) for the call `consts[e]`
+    /// (`errorcall` if `g` != 0, else `error`): a static error of a
+    /// special's arguments, raised when the special runs, or an `.Internal`'s
+    /// checkArity error. Under byte code an `error` is reported as at the
+    /// expression `consts[c]` when `c` is not 0 (the site's, as
+    /// [`Op::Internal`]'s `g`).
     ErrorCall,
     ForDone,
     SpecialFn,
     ComplexAssign,
+    /// bcEval's `BASEGUARD` for the call `consts[e]` of an inlined base
+    /// function: unless `findFun(CAR(call), rho)` is base's binding of it
+    /// (`SymbolValue`), jump to `(f, g)`, where the call is evaluated as
+    /// `eval` does ([`Op::EvalConst`]).
     BaseGuard,
     BcAssign,
     /// bcEval's `SWITCH` for the call `consts[e]` (cmp.R's `switch`
@@ -106,15 +160,54 @@ pub enum Op {
     /// other arguments the call's, promised) leaves the method's value in
     /// `a` and jumps to `(f, g)`.
     StartSubset,
+    /// The default subset after [`Op::StartSubset`]: `a <-
+    /// do_subset_dflt` (`g` = 1) or `do_subset2_dflt` (2) for the call
+    /// `consts[e]` with the `c` arguments in `b..` (the object first; names
+    /// after them with [`F_NAMES`]); `R_Visible` on.
     DfltSubset,
     Dollar,
     GetVarMissOk,
     TopLoop,
+    /// `eval`'s `check_stack_balance(op, save)` in the `Eval` profile, at
+    /// the end of an inlined builtin's or special's code: the protect
+    /// stack's top against register `b` (its guard saved it), reported
+    /// for the primitive `consts[e]` with GNU R's top at the site, the
+    /// activation's root protections plus the instruction's protect
+    /// offset (robigo_rtcore's ppacct).
     PpCheck,
+    /// `break` and `next` in the `Eval` profile: the `longjmp` to the
+    /// loop's context restores the protect stack's top it saved
+    /// (`R_restore_globals`; the VM jumps there instead).
     PpRestore,
     PpSave,
+    /// A statement boundary of a `{` in the `Eval` profile (docs/g3.md
+    /// §9.3): GNU R's `do_begin` reads each next statement from the live
+    /// list, so when a write into the code's source has made this code
+    /// stale, the rest of the `{` is `do_begin`'s from the cell after
+    /// `consts[e]` (the `{` call at its start, else the cell of the
+    /// statement just done), with the value so far in `b` ([`NO_REG`]:
+    /// none, NULL), each statement evaluated by `eval` at depth `d`: `a <-`
+    /// its value, and a jump to `(f, g)`, past the `{`'s own code; `c` 1:
+    /// the statement done was an assignment, invisible should it be the
+    /// last. Byte code has none: GNU R's keeps running.
     Resume,
+    /// A loop iteration boundary in the `Eval` profile (§9.3): when a write
+    /// into the code's source has made this code stale, the iteration is
+    /// GNU R's: for `while` (`c` its call, else [`NO_CONST`]) the condition
+    /// `CAR(consts[b])` (`do_while`'s `args`, read at each iteration)
+    /// evaluated into `a`, FALSE ending the loop (the instruction after
+    /// `(f, g)`); then the body `consts[e]` (the object the loop read when
+    /// it started) evaluated into `a`, and a jump to the back-edge `(f, g)`.
+    /// Both at depth `d`.
     LoopResume,
+    /// bcEval's scalar math (`MATH1`, `SQRT`, `EXP`, `LOG`, `LOGBASE`;
+    /// eval.c's `FastMath1`, `DO_MATH1`, `DO_LOG`, `DO_LOGBASE`): `c`
+    /// operands from `b` (1, or 2 for `LOGBASE`), kind `g` ([`MATH_SQRT`]
+    /// ..., or a `math1funs` index), the call `consts[e]`. A plain scalar
+    /// operand's value is the C function's, its NaN of a non-NaN operand
+    /// warning "NaNs produced" against the call; anything else calls the
+    /// builtin `consts[f]` (0: `log`'s, `do_log_builtin`) on the window.
+    /// The value into `a`, visible.
     Math1,
     /// [`Op::Call`] of a translated call whose promises hold their own
     /// code: `consts[f]`, its arguments' `MAKEPROM` BCODESXPs (a list by
@@ -156,12 +249,23 @@ pub const NO_CONST: u16 = u16::MAX;
 /// [`Ins::effect`] so those flag-driven effects are never dropped or reordered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Effect {
+    /// No intrinsic effect beyond its destination register (barring `F_TICK` /
+    /// `F_DEPTH` / `F_VIS` flags on the enclosing [`Ins`]): may be moved or
+    /// redone when its flags are clear.
     Pure,
+    /// May raise an error (an exit) or depend on mutable runtime state
+    /// (`Op::Guard` reads frame bindings and protect-stack depth; `Op::Quote`
+    /// bumps `NAMED` on its constant), without running user code or allocating.
     Fails,
+    /// May run code, signal, store or collect: committed exactly once, in
+    /// order.
     Any,
 }
 
 impl Op {
+    /// The operation whose discriminant is `x`, or None: how an
+    /// instruction read from outside the process (the translation cache,
+    /// `crate::tcache`) is decoded, never by reinterpreting its bytes.
     pub const fn from_u8(x: u8) -> Option<Op> {
         if (x as usize) < Op::ALL.len() { Some(Op::ALL[x as usize]) } else { None }
     }
@@ -238,7 +342,17 @@ pub enum Profile {
     Bc = 1,
 }
 
+/// A code object's header, the first bytes of its instruction blob.
+/// [`Header::marks`]: the code is one variable read and its return,
+/// nothing else, `[GetVar a=R_FIRST, Ret b=R_FIRST]` of the `Bc` profile (a
+/// byte-code promise of a plain symbol). [`crate::eval`]'s single-read path
+/// runs it with no activation ([`crate::code::single_read`]).
 pub const MARK_SINGLE_READ: u8 = 1;
+/// [`Header::marks`]: every instruction is one `crate::early`'s evaluator
+/// runs without running code (constant loads, variable reads, arithmetic,
+/// `Ret`), within its registers: an argument of this code may be computed
+/// early ([`crate::code::early_pure`]); without the mark it never is, and
+/// nothing is read to find that out.
 pub const MARK_EARLY_PURE: u8 = 2;
 pub const MARK_NATIVE_REJECT: u8 = 4;
 pub const MARK_HAS_BACKJMP: u8 = 8;
@@ -257,6 +371,10 @@ pub const MARK_TIER1_REJECT: u8 = 64;
 pub struct Header {
     pub magic: u32,
     pub profile: Profile,
+    /// Whether a compiled caller may run this closure code inline
+    /// ([`crate::inline`]): 0 not yet decided, then [`crate::inline`]'s
+    /// verdict, decided once for the code's formals (a copy for other
+    /// formals, [`crate::code::reshape`], starts at 0 again).
     pub inline: u8,
     pub inline_formals: u8,
     pub marks: u8,
