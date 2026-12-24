@@ -2274,7 +2274,27 @@ fn fork_release() {
 /// Read `ROBIGO_THREADS` and `ROBIGO_PAR_MIN` through `robigo-inputs` and
 /// apply them to `robigo-kernels`. Returns `Err(msg)` on an invalid setting.
 pub fn configure_kernels_from_env() -> Result<(), String> {
-    let threads_raw = robigo_inputs::var_os("ROBIGO_THREADS").unwrap_or_default();
+    let threads_raw = robigo_inputs::var_os("ROBIGO_THREADS");
+    let par_min_raw = robigo_inputs::var_os("ROBIGO_PAR_MIN");
+    // Fast path for the default unset case: avoids faulting `.text.cold`
+    // (`robigo_kernels`) into RSS on single-threaded startups.
+    if threads_raw.as_ref().is_none_or(|v| v.is_empty())
+        && par_min_raw.as_ref().is_none_or(|v| v.is_empty())
+        && robigo_kernels::effective_threads() == 1
+        && robigo_kernels::par_min_override() == 0
+    {
+        return Ok(());
+    }
+    configure_kernels_from_env_slow(threads_raw, par_min_raw)
+}
+
+#[cold]
+#[inline(never)]
+fn configure_kernels_from_env_slow(
+    threads_raw: Option<std::ffi::OsString>,
+    par_min_raw: Option<std::ffi::OsString>,
+) -> Result<(), String> {
+    let threads_raw = threads_raw.unwrap_or_default();
     let threads = robigo_kernels::parse_threads_spec(threads_raw.as_encoded_bytes(), || {
         robigo_inputs::available_parallelism(robigo_inputs::Why::process(
             "available_parallelism",
@@ -2283,7 +2303,7 @@ pub fn configure_kernels_from_env() -> Result<(), String> {
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(1)
     })?;
-    let par_min_raw = robigo_inputs::var_os("ROBIGO_PAR_MIN").unwrap_or_default();
+    let par_min_raw = par_min_raw.unwrap_or_default();
     let par_min = robigo_kernels::parse_par_min(par_min_raw.as_encoded_bytes())?;
     robigo_kernels::configure(robigo_kernels::Config { threads, par_min });
     Ok(())
