@@ -68,3 +68,8 @@ warning: the standard deviation is zero
 warning: the standard deviation is zero 
 0x1p+0 NA NA NA NA NA NA NA 0x1p+0 NA NA NA NA NA NA NA 0x1p+0 NA NA NA NA NA NA NA 0x1p+0 NA NA NA NA NA NA NA 0x1p+0 NA NA NA NA NA NA NA 0x1p+0 NA NA NA NA NA NA NA 0x1p+0 
 NA 
+[1] "imaginary parts discarded in coercion"
+[1] 4 6
+[1] "m+n(2.14748e+09) > INT_MAX"
+[1] TRUE
+[1] 11 NA  7

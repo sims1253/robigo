@@ -1,0 +1,2 @@
+Warning message:
+In rwilcox(3, c(5, NA), 4) : NAs produced

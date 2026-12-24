@@ -33,3 +33,10 @@ for (method in c("pearson", "kendall"))
     q(cor(z, method = method))
   }
 q(cor(c(1, NA, 3), c(NA, 2, 3), use = "pairwise"))
+# the length is converted once, and an error leaves the generator alone
+set.seed(1)
+withCallingHandlers(rwilcox(2 + 1i, 3, 4), warning = function(w) { print(conditionMessage(w)); invokeRestart("muffleWarning") })
+set.seed(1); before <- .Random.seed
+tryCatch(rwilcox(3, c(5, 2^31), 4), error = conditionMessage)
+identical(before, .Random.seed)
+rwilcox(3, c(5, NA), 4)
