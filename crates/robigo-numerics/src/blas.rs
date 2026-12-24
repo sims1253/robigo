@@ -452,8 +452,39 @@ mod avx2_blas {
     //! using separate `vmulpd` and `vaddpd` (no FMA contraction), producing
     //! bit-for-bit identical results to netlib reference BLAS on every finite
     //! input. In fast mode (`use_fma == true`), uses `vfmadd231pd`.
+    //!
+    //! Exactness relies on the toolchain not contracting `vmulpd`+`vaddpd`
+    //! into FMA (true for rustc's default codegen and `#[target_feature(enable = "avx2")]`
+    //! without `fma`; builds overriding LLVM's fp-contract settings void it).
     use super::Trans;
     use core::arch::x86_64::*;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static PACK_SCRATCH: RefCell<(Vec<f64>, Vec<f64>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+    }
+
+    /// Borrow thread-local packing buffers of at least `(pa_len, pb_len)` without
+    /// per-call heap allocation or repeated zero-fill; falls back to fresh `Vec`s
+    /// on reentrant borrow.
+    fn with_pack_buffers<R>(pa_len: usize, pb_len: usize, f: impl FnOnce(&mut [f64], &mut [f64]) -> R) -> R {
+        PACK_SCRATCH.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                let (pa, pb) = &mut *guard;
+                if pa.len() < pa_len {
+                    pa.resize(pa_len, 0.0);
+                }
+                if pb.len() < pb_len {
+                    pb.resize(pb_len, 0.0);
+                }
+                f(&mut pa[..pa_len], &mut pb[..pb_len])
+            } else {
+                let mut pa = vec![0.0f64; pa_len];
+                let mut pb = vec![0.0f64; pb_len];
+                f(&mut pa, &mut pb)
+            }
+        })
+    }
 
     const MR: usize = 8;
     const NR: usize = 6;
@@ -661,56 +692,78 @@ mod avx2_blas {
         let max_mc = m.min(MC).next_multiple_of(MR);
         let max_nc = n.min(NC).next_multiple_of(NR);
         let max_kc = k.min(KC);
-        let mut pa_buf = vec![0.0f64; max_mc * max_kc];
-        let mut pb_buf = vec![0.0f64; max_nc * max_kc];
-        let mut edge = [0.0f64; MR * NR];
+        with_pack_buffers(max_mc * max_kc, max_nc * max_kc, |pa_buf, pb_buf| {
+            let mut edge = [0.0f64; MR * NR];
 
-        let mut jc = 0usize;
-        while jc < n {
-            let nc = (n - jc).min(NC);
-            let mut pc = 0usize;
-            while pc < k {
-                let kc = (k - pc).min(KC);
-                let first_k = pc == 0;
-                pack_b(t, b, ldb, pc, kc, jc, nc, &mut pb_buf);
+            let mut jc = 0usize;
+            while jc < n {
+                let nc = (n - jc).min(NC);
+                let mut pc = 0usize;
+                while pc < k {
+                    let kc = (k - pc).min(KC);
+                    let first_k = pc == 0;
+                    pack_b(t, b, ldb, pc, kc, jc, nc, pb_buf);
 
-                let m_lim = if upper_only { (jc + nc).min(m) } else { m };
-                let mut ic = 0usize;
-                while ic < m_lim {
-                    let mc = (m_lim - ic).min(MC);
-                    pack_a(t, a, lda, ic, mc, pc, kc, &mut pa_buf);
+                    let m_lim = if upper_only { (jc + nc).min(m) } else { m };
+                    let mut ic = 0usize;
+                    while ic < m_lim {
+                        let mc = (m_lim - ic).min(MC);
+                        pack_a(t, a, lda, ic, mc, pc, kc, pa_buf);
 
-                    let mut jr = 0usize;
-                    let mut pb_off = 0usize;
-                    while jr < nc {
-                        let nr = (nc - jr).min(NR);
-                        let col_start = jc + jr;
-                        let col_end = col_start + nr - 1;
-                        let mut ir = 0usize;
-                        let mut pa_off = 0usize;
-                        while ir < mc {
-                            let mr = (mc - ir).min(MR);
-                            let row_start = ic + ir;
-                            if upper_only && row_start > col_end {
-                                break;
-                            }
-                            let row_end = row_start + mr - 1;
-                            let full_tile = mr == MR && nr == NR && (!upper_only || row_end <= col_start);
-                            if full_tile {
-                                // SAFETY: `avx2` (and `fma` when `use_fma`) checked by caller;
-                                // `pa_buf`/`pb_buf`/`c` bounds verified above and `ldc >= m >= 8`.
-                                unsafe {
-                                    let pa_ptr = pa_buf.as_ptr().add(pa_off);
-                                    let pb_ptr = pb_buf.as_ptr().add(pb_off);
-                                    let c_ptr = c.as_mut_ptr().add(row_start + col_start * ldc);
-                                    if use_fma {
-                                        micro_8x6_fma(kc, pa_ptr, pb_ptr, c_ptr, ldc, first_k);
-                                    } else {
-                                        micro_8x6_exact(kc, pa_ptr, pb_ptr, c_ptr, ldc, first_k);
-                                    }
+                        let mut jr = 0usize;
+                        let mut pb_off = 0usize;
+                        while jr < nc {
+                            let nr = (nc - jr).min(NR);
+                            let col_start = jc + jr;
+                            let col_end = col_start + nr - 1;
+                            let mut ir = 0usize;
+                            let mut pa_off = 0usize;
+                            while ir < mc {
+                                let mr = (mc - ir).min(MR);
+                                let row_start = ic + ir;
+                                if upper_only && row_start > col_end {
+                                    break;
                                 }
-                            } else {
-                                if !first_k {
+                                let row_end = row_start + mr - 1;
+                                let full_tile = mr == MR && nr == NR && (!upper_only || row_end <= col_start);
+                                if full_tile {
+                                    // SAFETY: `avx2` (and `fma` when `use_fma`) checked by caller;
+                                    // `pa_buf`/`pb_buf`/`c` bounds verified above and `ldc >= m >= 8`.
+                                    unsafe {
+                                        let pa_ptr = pa_buf.as_ptr().add(pa_off);
+                                        let pb_ptr = pb_buf.as_ptr().add(pb_off);
+                                        let c_ptr = c.as_mut_ptr().add(row_start + col_start * ldc);
+                                        if use_fma {
+                                            micro_8x6_fma(kc, pa_ptr, pb_ptr, c_ptr, ldc, first_k);
+                                        } else {
+                                            micro_8x6_exact(kc, pa_ptr, pb_ptr, c_ptr, ldc, first_k);
+                                        }
+                                    }
+                                } else {
+                                    if !first_k {
+                                        for jj in 0..nr {
+                                            let gcol = col_start + jj;
+                                            let i_lim = if upper_only {
+                                                if gcol < row_start { 0 } else { (gcol - row_start + 1).min(mr) }
+                                            } else {
+                                                mr
+                                            };
+                                            for ii in 0..i_lim {
+                                                edge[ii + jj * MR] = c[row_start + ii + gcol * ldc];
+                                            }
+                                        }
+                                    }
+                                    // SAFETY: `edge` is `[f64; 48]` (`8 × 6`, stride `MR = 8`);
+                                    // `pa_buf`/`pb_buf` bounds verified above.
+                                    unsafe {
+                                        let pa_ptr = pa_buf.as_ptr().add(pa_off);
+                                        let pb_ptr = pb_buf.as_ptr().add(pb_off);
+                                        if use_fma {
+                                            micro_8x6_fma(kc, pa_ptr, pb_ptr, edge.as_mut_ptr(), MR, first_k);
+                                        } else {
+                                            micro_8x6_exact(kc, pa_ptr, pb_ptr, edge.as_mut_ptr(), MR, first_k);
+                                        }
+                                    }
                                     for jj in 0..nr {
                                         let gcol = col_start + jj;
                                         let i_lim = if upper_only {
@@ -719,45 +772,23 @@ mod avx2_blas {
                                             mr
                                         };
                                         for ii in 0..i_lim {
-                                            edge[ii + jj * MR] = c[row_start + ii + gcol * ldc];
+                                            c[row_start + ii + gcol * ldc] = edge[ii + jj * MR];
                                         }
                                     }
                                 }
-                                // SAFETY: `edge` is `[f64; 48]` (`8 × 6`, stride `MR = 8`);
-                                // `pa_buf`/`pb_buf` bounds verified above.
-                                unsafe {
-                                    let pa_ptr = pa_buf.as_ptr().add(pa_off);
-                                    let pb_ptr = pb_buf.as_ptr().add(pb_off);
-                                    if use_fma {
-                                        micro_8x6_fma(kc, pa_ptr, pb_ptr, edge.as_mut_ptr(), MR, first_k);
-                                    } else {
-                                        micro_8x6_exact(kc, pa_ptr, pb_ptr, edge.as_mut_ptr(), MR, first_k);
-                                    }
-                                }
-                                for jj in 0..nr {
-                                    let gcol = col_start + jj;
-                                    let i_lim = if upper_only {
-                                        if gcol < row_start { 0 } else { (gcol - row_start + 1).min(mr) }
-                                    } else {
-                                        mr
-                                    };
-                                    for ii in 0..i_lim {
-                                        c[row_start + ii + gcol * ldc] = edge[ii + jj * MR];
-                                    }
-                                }
+                                pa_off += MR * kc;
+                                ir += MR;
                             }
-                            pa_off += MR * kc;
-                            ir += MR;
+                            pb_off += NR * kc;
+                            jr += NR;
                         }
-                        pb_off += NR * kc;
-                        jr += NR;
+                        ic += MC;
                     }
-                    ic += MC;
+                    pc += KC;
                 }
-                pc += KC;
+                jc += NC;
             }
-            jc += NC;
-        }
+        });
     }
 
     macro_rules! define_gemv_n {
@@ -1473,6 +1504,14 @@ mod tests {
                             c_got[idx].to_bits(),
                             c_ref[idx].to_bits(),
                             "dsyrk trans={trans} ({n}x{k}) mismatch at ({i},{j})"
+                        );
+                    }
+                    for i in (j + 1)..n {
+                        let idx = i + j * n;
+                        assert_eq!(
+                            c_got[idx].to_bits(),
+                            f64::NAN.to_bits(),
+                            "dsyrk trans={trans} ({n}x{k}) clobbered lower entry ({i},{j})"
                         );
                     }
                 }

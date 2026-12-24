@@ -472,6 +472,7 @@ mod avx2 {
                             i += 4;
                         }
                         if _mm256_movemask_pd(nan_acc) != 0 {
+                            // SAFETY: elements `0..i` were just written by `_mm256_storeu_pd`.
                             let init_prefix = core::slice::from_raw_parts_mut(op_p, i);
                             repair_scalar_l(op, s, &ys[..i], init_prefix, x_dest);
                         }
