@@ -925,10 +925,17 @@ jobs:
           target=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
           mkdir -p .robigo/bin
           .robigo/wasmtime/wasmtime compile -o .robigo/bin/robigo.cwasm "$target/wasm32-wasip1/quick/robigo.wasm"
+          # Warm the host conformance test harness in key: rt-wasm so rt-wasm
+          # (which runs scripts/wasi-conformance.py) gets an instant cache hit.
+          cargo test --profile quick --locked -p robigo-cli --test conformance --no-run
       - uses: actions/upload-artifact@v7
         with:
           name: robigo-wasm
-          path: .robigo/bin/robigo.cwasm
+          # Ship wasmtime alongside robigo.cwasm so rt-wasm always runs the
+          # exact Wasmtime binary that AOT-compiled the module (no duplicated pin).
+          path: |
+            .robigo/bin/robigo.cwasm
+            .robigo/wasmtime/wasmtime
           retention-days: 1
 
   rt-wasm:
@@ -937,7 +944,7 @@ jobs:
     if: ${{ !cancelled() && needs.select.outputs.rt == 'true' && (needs.build.result == 'success' || needs.build.result == 'skipped') && needs.rt-wasm-build.result == 'success' }}
     runs-on: ubuntu-24.04
     container:
-      image: ${{ needs.select.outputs.image_base }}
+      image: ${{ needs.select.outputs.image_rust }}
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
@@ -945,33 +952,20 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
-        with:
-          rust: "false"
-      - uses: actions/cache/restore@v6
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         if: needs.build.result == 'success'
-        id: wasmtime-cache
         with:
-          path: .robigo/wasmtime
-          key: wasmtime-v51.0.2-x86_64-linux
-      - name: Install Wasmtime v51.0.2
-        if: needs.build.result == 'success' && steps.wasmtime-cache.outputs.cache-hit != 'true'
-        run: |
-          set -euo pipefail
-          ver=v51.0.2
-          sha=e612cc8230a5c48671944e35d5f49ebe485c4280ab5caed201ec52b6e5f6ebfe
-          tmp=$(mktemp -d)
-          trap 'rm -rf "$tmp"' EXIT
-          curl -fsSL "https://github.com/bytecodealliance/wasmtime/releases/download/${ver}/wasmtime-${ver}-x86_64-linux.tar.xz" -o "$tmp/wasmtime.tar.xz"
-          printf '%s  %s\n' "$sha" "$tmp/wasmtime.tar.xz" | sha256sum -c -
-          tar -xJf "$tmp/wasmtime.tar.xz" -C "$tmp"
-          mkdir -p .robigo/wasmtime
-          install -m 755 "$tmp/wasmtime-${ver}-x86_64-linux/wasmtime" .robigo/wasmtime/wasmtime
-      - name: Download precompiled robigo.cwasm
+          key: rt-wasm
+          save-if: false
+      - name: Download precompiled robigo.cwasm and Wasmtime
         if: needs.build.result == 'success'
         uses: actions/download-artifact@v8
         with:
           name: robigo-wasm
-          path: .robigo/bin
+          path: .robigo
+      - name: Mark downloaded Wasmtime executable
+        if: needs.build.result == 'success'
+        run: chmod +x .robigo/wasmtime/wasmtime
       - name: Download prebuilt R_HOME database trees
         if: needs.build.result == 'success'
         uses: actions/download-artifact@v8
@@ -1241,7 +1235,7 @@ jobs:
       # <1 s test binary.
       - name: Heap under gctorture (collect on every allocation)
         run: |
-          mapfile -t bins < <(python3 -c '
+          bins_out=$(python3 -c '
           import json, sys
           seen = []
           for line in open(sys.argv[1]):
@@ -1254,6 +1248,7 @@ jobs:
           assert seen, "no robigo-heap test binaries found"
           print("\n".join(seen))
           ' "$RUNNER_TEMP/quick-tests.jsonl")
+          mapfile -t bins <<< "$bins_out"
           for b in "${bins[@]}"; do
             ROBIGO_GCTORTURE=1 "$b"
           done

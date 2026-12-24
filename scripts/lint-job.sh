@@ -61,26 +61,40 @@ done
 log_dir=$(mktemp -d)
 trap 'rm -rf "$log_dir"' EXIT
 if [ -n "${LINT_JOB_JOBS:-}" ]; then
-  jobs=$LINT_JOB_JOBS
+  max_jobs=$LINT_JOB_JOBS
 elif command -v nproc >/dev/null 2>&1; then
-  jobs=$(nproc)
+  max_jobs=$(nproc)
 else
-  jobs=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
+  max_jobs=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
 fi
-[ "$jobs" -ge 1 ] 2>/dev/null || jobs=1
+[ "$max_jobs" -ge 1 ] 2>/dev/null || max_jobs=1
 
-pids=()
-running=()
+run_pids=()
+run_idxs=()
+reap_done() {
+  local next_pids=() next_idxs=() j p idx c
+  for ((j = 0; j < ${#run_pids[@]}; j++)); do
+    p=${run_pids[$j]}
+    idx=${run_idxs[$j]}
+    if kill -0 "$p" 2>/dev/null; then
+      next_pids+=("$p")
+      next_idxs+=("$idx")
+    else
+      wait "$p" || true
+      c=${CHECKS[$idx]}
+      echo "::group::$c"
+      cat "$log_dir/$idx.log"
+      echo "::endgroup::"
+    fi
+  done
+  run_pids=("${next_pids[@]+"${next_pids[@]}"}")
+  run_idxs=("${next_idxs[@]+"${next_idxs[@]}"}")
+}
+
 for ((i = 2; i < ${#CHECKS[@]}; i++)); do
-  while [ "${#running[@]}" -ge "$jobs" ]; do
-    next=()
-    for p in "${running[@]}"; do
-      if kill -0 "$p" 2>/dev/null; then
-        next+=("$p")
-      fi
-    done
-    running=("${next[@]+"${next[@]}"}")
-    if [ "${#running[@]}" -ge "$jobs" ]; then
+  while [ "${#run_pids[@]}" -ge "$max_jobs" ]; do
+    reap_done
+    if [ "${#run_pids[@]}" -ge "$max_jobs" ]; then
       sleep 0.05
     fi
   done
@@ -90,22 +104,22 @@ for ((i = 2; i < ${#CHECKS[@]}; i++)); do
     $c >"$log_dir/$i.log" 2>&1
     echo $? >"$log_dir/$i.rc"
   ) &
-  pids+=($!)
-  running+=($!)
+  run_pids+=($!)
+  run_idxs+=("$i")
 done
-for p in "${pids[@]}"; do
-  wait "$p" || true
+while [ "${#run_pids[@]}" -gt 0 ]; do
+  reap_done
+  if [ "${#run_pids[@]}" -gt 0 ]; then
+    sleep 0.05
+  fi
 done
 
 for ((i = 2; i < ${#CHECKS[@]}; i++)); do
   c=${CHECKS[$i]}
-  echo "::group::$c"
-  cat "$log_dir/$i.log"
   rc=$(cat "$log_dir/$i.rc" 2>/dev/null || echo 1)
   if [ "$rc" -ne 0 ]; then
     failed+=("$c")
   fi
-  echo "::endgroup::"
 done
 
 if [ ${#failed[@]} -gt 0 ]; then
