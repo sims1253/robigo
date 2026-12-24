@@ -9,7 +9,7 @@ authors.workspace = true
 publish = false
 
 [dependencies]
-robigo-numerics = { path = "../robigo-numerics" }
+robigo-numerics.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

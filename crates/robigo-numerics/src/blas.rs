@@ -225,9 +225,11 @@ pub fn dgemm_fast(
 /// Compute columns `jc..jc+nc` of `DGEMM(transa, transb, m, n, k, 1, a, lda, b, ldb, 0, c, ldc)`
 /// into `c_panel` (whose column `0` corresponds to column `jc` of `C`, stride `ldc`).
 ///
-/// Produces bit-for-bit identical results to [`dgemm`]/[`dgemm_finite`]/[`dgemm_fast`]
-/// for every element in those columns because each `(i, j)` still accumulates
-/// `l = 0..k` strictly sequentially in ascending order.
+/// Produces bit-for-bit identical results to the full-matrix entry point of the
+/// same mode ([`dgemm`] for [`BlasMode::Full`], [`dgemm_finite`] for
+/// [`BlasMode::Finite`], [`dgemm_fast`] for [`BlasMode::Fast`]) for every
+/// element in those columns because each `(i, j)` still accumulates `l = 0..k`
+/// strictly sequentially in ascending order.
 #[allow(clippy::too_many_arguments)]
 pub fn dgemm_cols(
     mode: BlasMode,
@@ -516,8 +518,10 @@ pub fn dsyrk_upper_fast(trans: bool, n: usize, k: usize, a: &[f64], lda: usize, 
 /// `DSYRK('U', trans, n, k, 1, a, lda, 0, c, ldc)` into `c_panel` (whose column
 /// `0` corresponds to column `jc` of `C`, stride `ldc`).
 ///
-/// Produces bit-for-bit identical results to [`dsyrk_upper`]/[`dsyrk_upper_finite`]/
-/// [`dsyrk_upper_fast`] for every upper-triangle entry `(i, j)` with `j in jc..jc+nc`.
+/// Produces bit-for-bit identical results to the full-matrix entry point of the
+/// same mode ([`dsyrk_upper`] for [`BlasMode::Full`], [`dsyrk_upper_finite`]
+/// for [`BlasMode::Finite`], [`dsyrk_upper_fast`] for [`BlasMode::Fast`]) for
+/// every upper-triangle entry `(i, j)` with `j in jc..jc+nc`.
 #[allow(clippy::too_many_arguments)]
 pub fn dsyrk_upper_cols(
     mode: BlasMode,

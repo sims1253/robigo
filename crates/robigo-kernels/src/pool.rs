@@ -18,9 +18,33 @@
 use crate::Config;
 use crate::fp::FpEnv;
 use std::any::Any;
+use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
+
+thread_local! {
+    /// Tracks whether the current thread is already inside a `parallel_scope`
+    /// job (either as worker 0 or as a pool worker). Const-initialized with no
+    /// TLS destructor so it never acquires glibc's `__cxa_thread_atexit_impl`.
+    static IN_PARALLEL_SCOPE: Cell<bool> = const { Cell::new(false) };
+}
+
+struct ScopeGuard;
+
+impl ScopeGuard {
+    #[inline]
+    fn enter() -> Self {
+        IN_PARALLEL_SCOPE.with(|f| f.set(true));
+        Self
+    }
+}
+
+impl Drop for ScopeGuard {
+    fn drop(&mut self) {
+        IN_PARALLEL_SCOPE.with(|f| f.set(false));
+    }
+}
 
 const MAX_THREADS: usize = 1024;
 
@@ -212,6 +236,7 @@ fn worker_loop(worker_id: usize) {
         drop(guard);
 
         let res = catch_unwind(AssertUnwindSafe(|| {
+            let _in_scope = ScopeGuard::enter();
             job.fp_env.apply_and_verify();
             // SAFETY: dispatching thread holds `DISPATCH_GATE` and blocks on
             // `workers_running == 0` before returning, keeping `job.env` alive.
@@ -264,12 +289,16 @@ fn ensure_workers(needed: usize) -> usize {
 /// Run `f(worker_id, num_workers)` across up to `max_workers` threads (with
 /// `worker_id == 0` executing on the calling thread and `1..num_workers` on
 /// lazy background pool workers).
+///
+/// Re-entrant calls from inside a running job (on either the dispatching thread
+/// or a worker thread) fall back to sequential `f(0, 1)` rather than
+/// deadlocking on the non-reentrant `DISPATCH_GATE` mutex.
 pub fn parallel_scope<F>(max_workers: usize, f: F)
 where
     F: Fn(usize, usize) + Sync,
 {
     let target = effective_threads().min(max_workers);
-    if target <= 1 {
+    if target <= 1 || IN_PARALLEL_SCOPE.with(Cell::get) {
         f(0, 1);
         return;
     }
@@ -314,7 +343,10 @@ where
         JOB_CV.notify_all();
     }
 
-    let main_res = catch_unwind(AssertUnwindSafe(|| f(0, num_workers)));
+    let main_res = catch_unwind(AssertUnwindSafe(|| {
+        let _in_scope = ScopeGuard::enter();
+        f(0, num_workers);
+    }));
 
     {
         let mut guard = POOL_STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -325,10 +357,13 @@ where
     }
     drop(gate);
 
-    if let Err(payload) = main_res {
+    // Both a worker and worker 0 can panic in the same scope; `resume_unwind`
+    // does not return, so surface the worker payload deterministically first
+    // instead of silently dropping it.
+    if let Some(payload) = panic_slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
         resume_unwind(payload);
     }
-    if let Some(payload) = panic_slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
+    if let Err(payload) = main_res {
         resume_unwind(payload);
     }
 }

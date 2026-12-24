@@ -474,3 +474,24 @@ fn interrupt_cancellation_stops_parallel_kernels() {
     cancel.store(false, Ordering::Relaxed);
     assert!(!colsum::col_sums_real::<LDouble>(&m, 64, 64, true, false, &mut cs, Some(&cancel)));
 }
+
+#[test]
+fn reentrant_parallel_scope_falls_back_sequentially() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let _g = CFG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    robigo_kernels::configure(Config { threads: 4, par_min: Some(1) });
+
+    let outer_calls = AtomicUsize::new(0);
+    let inner_calls = AtomicUsize::new(0);
+    robigo_kernels::pool::parallel_scope(4, |_wid, nw| {
+        assert_eq!(nw, 4);
+        outer_calls.fetch_add(1, Ordering::Relaxed);
+        robigo_kernels::pool::parallel_scope(4, |inner_wid, inner_nw| {
+            assert_eq!(inner_wid, 0);
+            assert_eq!(inner_nw, 1);
+            inner_calls.fetch_add(1, Ordering::Relaxed);
+        });
+    });
+    assert_eq!(outer_calls.load(Ordering::Relaxed), 4);
+    assert_eq!(inner_calls.load(Ordering::Relaxed), 4);
+}

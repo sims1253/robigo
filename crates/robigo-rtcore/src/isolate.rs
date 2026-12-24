@@ -2241,7 +2241,8 @@ static FORK_GUARDS: ForkGuards = ForkGuards(std::cell::UnsafeCell::new(None));
 
 /// The fork handlers' `prepare` for this crate's locks, in the process's
 /// order (robigo-heap's `fork.rs`): the live isolates, the environment's
-/// lock exclusive, the time zone session's, then the kernel worker pool's.
+/// lock exclusive, the time zone session's, then the kernel worker pool's
+/// (`DISPATCH_GATE` -> `POOL_STATE`, leaf with respect to locks 0–4).
 fn fork_take() {
     let live = live_isolates();
     let env = crate::clib::env_write_lock();
@@ -2387,10 +2388,24 @@ pub struct OwnedIsolate {
 }
 
 impl OwnedIsolate {
+    /// Create an isolate with default [`Options`].
+    ///
+    /// # Panics
+    /// Panics if `ROBIGO_THREADS` or `ROBIGO_PAR_MIN` is set to a value that
+    /// [`configure_kernels_from_env`] rejects; callers that want a typed error
+    /// (as the CLI does before exiting with status 2) can call
+    /// [`configure_kernels_from_env`] first.
     pub fn new() -> OwnedIsolate {
         OwnedIsolate::with_options(Options::default())
     }
 
+    /// Create an isolate with explicit [`Options`].
+    ///
+    /// # Panics
+    /// Panics if `ROBIGO_THREADS` or `ROBIGO_PAR_MIN` is set to a value that
+    /// [`configure_kernels_from_env`] rejects (call
+    /// [`configure_kernels_from_env`] first to handle invalid values without
+    /// panicking), or if `opts.max_vsize` is below the initial vector heap size.
     pub fn with_options(opts: Options) -> OwnedIsolate {
         // the fork handlers know this crate's locks before this isolate
         // takes one. The constructor did it before `main`; this repeats it

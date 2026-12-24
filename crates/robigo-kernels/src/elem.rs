@@ -36,7 +36,9 @@ struct ChunkSlot<'a, T> {
     slice: UnsafeCell<&'a mut [T]>,
 }
 
-// SAFETY: worker `wid` exclusively accesses `slots[wid]`.
+// SAFETY: the dispatch loops hand out slots by strided index (`wid + k *
+// actual_nw`), which partitions `0..slots.len()` uniquely across workers so
+// each slot's `UnsafeCell` is accessed by at most one worker at a time.
 unsafe impl<T: Send> Sync for ChunkSlot<'_, T> {}
 
 fn split_chunks<'a, T>(buf: &'a mut [T], num_workers: usize) -> Vec<ChunkSlot<'a, T>> {
@@ -540,6 +542,7 @@ fn chunk_inplace_eq(op: VecOp, dst: &mut [f64], other: &[f64], dst_is_x: bool, x
 
 fn chunk_recycle_basic(op: VecOp, xs: &[f64], ys: &[f64], start: usize, out: &mut [f64], x_dest: bool) {
     let (n1, n2) = (xs.len(), ys.len());
+    debug_assert!(n1 > 0 && n2 > 0, "recycled operands must be non-empty (got {n1} and {n2})");
     let mut i1 = start % n1;
     let mut i2 = start % n2;
     for o in out.iter_mut() {
@@ -557,6 +560,7 @@ fn chunk_recycle_basic(op: VecOp, xs: &[f64], ys: &[f64], start: usize, out: &mu
 
 fn chunk_pow(xs: &[f64], ys: &[f64], start: usize, out: &mut [f64]) -> usize {
     let (n1, n2, n) = (xs.len(), ys.len(), out.len());
+    debug_assert!(n == 0 || (n1 > 0 && n2 > 0), "pow operands must be non-empty (got {n1} and {n2})");
     let mut lost = 0usize;
     if n1 == n && start == 0 && n2 == n {
         for ((o, &a), &b) in out.iter_mut().zip(xs).zip(ys) {
@@ -1212,6 +1216,7 @@ fn chunk_math3(
     f: impl Fn(f64, f64, f64) -> f64,
 ) -> bool {
     let (na, nb, nc) = (a.len(), b.len(), c.len());
+    debug_assert!(na > 0 && nb > 0 && nc > 0, "math3 operands must be non-empty (got {na}, {nb}, {nc})");
     let mut ia = start % na;
     let mut ib = start % nb;
     let mut ic = start % nc;

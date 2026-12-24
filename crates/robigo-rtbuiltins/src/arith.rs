@@ -371,8 +371,8 @@ fn try_r_binary_par<'a>(
     }
     {
         let (xv, yv) = (x.bind(cx), y.bind(cx));
-        if xv.as_vector::<f64>().and_then(|v| v.as_slice()).is_none()
-            || yv.as_vector::<f64>().and_then(|v| v.as_slice()).is_none()
+        if xv.as_vector::<f64>().and_then(|v| v.dataptr_or_null()).is_none()
+            || yv.as_vector::<f64>().and_then(|v| v.dataptr_or_null()).is_none()
         {
             return Ok(Some(out));
         }
@@ -413,8 +413,8 @@ fn try_r_binary_par<'a>(
     let lost = loop {
         let (lost, cancelled) = cx.build_with(out, |cx| {
             let (xv, yv) = (x.bind(cx), y.bind(cx));
-            let xs = xv.as_vector::<f64>().and_then(|v| v.as_slice()).unwrap();
-            let ys = yv.as_vector::<f64>().and_then(|v| v.as_slice()).unwrap();
+            let xs = xv.as_vector::<f64>().and_then(|v| v.dataptr_or_null()).unwrap();
+            let ys = yv.as_vector::<f64>().and_then(|v| v.dataptr_or_null()).unwrap();
             let (n1, n2) = (xs.len(), ys.len());
             let (v, lost, cancelled) = if op == ArithOp::Pow {
                 let mut v = cx.alloc_vector::<f64>(n)?;

@@ -25,7 +25,9 @@ struct OutSlot<'a> {
     im: UnsafeCell<&'a mut [f64]>,
 }
 
-// SAFETY: worker `wid` exclusively accesses `slots[wid]`.
+// SAFETY: the dispatch loops hand out slots by strided index (`wid + k *
+// actual_nw`), which partitions `0..slots.len()` uniquely across workers so
+// each slot's `UnsafeCell` is accessed by at most one worker at a time.
 unsafe impl Sync for OutSlot<'_> {}
 
 fn split_out<'a>(out_re: &'a mut [f64], out_im: &'a mut [f64], nw: usize) -> Vec<OutSlot<'a>> {

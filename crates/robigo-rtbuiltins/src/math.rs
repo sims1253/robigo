@@ -918,7 +918,10 @@ pub fn do_abs(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: O
 #[inline(never)]
 fn try_abs_par<'a>(cx: &mut Cx, x: Root<'_>, out: Out<'a>) -> RResult<Option<Out<'a>>> {
     let min_n = robigo_kernels::threshold(robigo_kernels::elem::Math1Op::Abs.default_min());
-    let eligible = matches!(x.bind(cx).view(), View::Real(v) if v.len() >= min_n && v.len() >= 2);
+    let eligible = matches!(
+        x.bind(cx).view(),
+        View::Real(v) if v.dataptr_or_null().is_some_and(|s| s.len() >= min_n && s.len() >= 2)
+    );
     if !eligible {
         return Ok(Some(out));
     }
@@ -940,7 +943,7 @@ fn try_abs_par<'a>(cx: &mut Cx, x: Root<'_>, out: Out<'a>) -> RResult<Option<Out
             let mut a = Attrs::new();
             a.copy_all(xv);
             let View::Real(v) = xv.view() else { unreachable!() };
-            let v = v.as_slice().unwrap();
+            let v = v.dataptr_or_null().unwrap();
             let mut cancelled = false;
             let mut r = cx.alloc_init_slice::<f64>(v.len(), |buf| {
                 let (init, _, c) =
