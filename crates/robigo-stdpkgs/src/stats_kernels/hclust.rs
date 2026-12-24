@@ -166,6 +166,9 @@ pub fn hclust(
     }
 }
 
+/// Convert raw agglomeration sequence `(ia, ib)` into R's `hclust$merge`
+/// `(iia, iib)` (negative entries are leaves) and dendrogram leaf order
+/// `iorder` (`hclust.f:HCASS2`). All indices are 1-based.
 // R: hclust.f:HCASS2
 #[cold]
 pub fn hcass2(n: usize, ia: &[i32], ib: &[i32], iorder: &mut [i32], iia: &mut [i32], iib: &mut [i32]) {

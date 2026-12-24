@@ -464,6 +464,8 @@ fn compute_identical_altrep_inner(cx: &mut Cx, x: Root<'_>, y: Root<'_>, flags: 
             if nx != ny {
                 return Ok(false);
             }
+            // Compare elements via read-only DATAPTR (atomics) or ALTSTRING_ELT (STRSXP),
+            // without attributes (already compared above).
             cx.scope(|cx, s| {
                 let mx = if x.bind(cx).needs_rooted_altrep() {
                     s.capture(cx, |cx, o| cx.altrep_to_std_vec_dataptr(x, false, o))?

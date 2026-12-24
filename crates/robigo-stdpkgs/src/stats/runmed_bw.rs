@@ -225,6 +225,7 @@ fn tr_downoutupperin(
     }
 }
 
+// R: Trunmed.c:Trunmed
 #[cold]
 fn trunmed(
     cx: &mut Cx,

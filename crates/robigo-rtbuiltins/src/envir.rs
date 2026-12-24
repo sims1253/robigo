@@ -784,6 +784,9 @@ pub fn do_active_bnd_fun(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root
     cx.active_binding_function(args.root(0), args.root(1), out)
 }
 
+/// The innermost promise of the chain `p` (`promiseUnwrap`: a promise
+/// whose code is a promise is followed), or None for a cycle (Floyd's
+/// detection, as GNU R's: "cycle detected in promise chain").
 // R: envir.c:promiseUnwrap
 fn promise_unwrap(p: Ref<'_>) -> Option<Ref<'_>> {
     fn code_of(x: Ref<'_>) -> Option<Ref<'_>> {
