@@ -111,6 +111,9 @@ impl Cx {
         Ok(self.nth_function(n, c)?.unwrap_or_else(|| last(c)))
     }
 
+    /// `R_sysparent(n, cptr)`: the frame number of the `n`th parent
+    /// (`sys.parent`, `sys.parents`). `global_env` is `R_GlobalEnv`, the
+    /// parent of frame 0 (environments are N1's).
     pub fn sys_parent(&self, n: i32, c: CtxRef<'_>, global_env: Ref<'_>) -> Result<i32, WalkError> {
         // R: context.c:R_sysparent
         if n <= 0 {
@@ -176,6 +179,8 @@ impl Cx {
         None
     }
 
+    /// `R_findParentContext(cptr, n)`: the record `parent.frame(n)` reads
+    /// the `sysparent` of (None: the parent is `R_GlobalEnv`).
     pub fn parent_context<'g>(&'g self, c: CtxRef<'g>, n: i32) -> Option<CtxRef<'g>> {
         // R: context.c:R_findParentContext
         let mut c = c;

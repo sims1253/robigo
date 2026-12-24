@@ -37,6 +37,8 @@ pub struct Act {
     nregs: u32,
     /// Where the value goes: an empty object slot of the caller.
     out: NonNull<Slot>,
+    /// `R_EvalDepth` when the activation began: an evaluation point of depth
+    /// `d` runs at `depth + d`.
     depth: i32,
     body: bool,
     unboxed: bool,
@@ -49,6 +51,8 @@ pub struct Act {
     /// fast path (`1023` once every loop in this code object is hot or
     /// rejected, else `Cx::native_loop_mask()`).
     backjmp_mask: u16,
+    /// `Bc` code: one-hot bitset of compiled hot loops (matching `Op::BackJmp`'s
+    /// immutable pre-shifted `Ins::c` bit mask).
     backjmp_hot: u16,
 }
 
@@ -240,6 +244,8 @@ pub unsafe fn exec(cx: &mut Cx, code: Sexp, rho: Sexp, out: NonNull<Slot>, body:
     // keeps the excess: its `eval` nests a level for that protection.
     let excess = cx.pp_excess();
     let r = cx.scope(|cx, s| {
+        // the registers, headed by the marks that put them on the node
+        // stack while the activation runs (`crate::links`)
         let frame = s.frame(cx, crate::links::FRAME_HEAD + v.nregs);
         // SAFETY: fresh empty slots of this scope; the registers follow the
         // head.
@@ -2721,6 +2727,7 @@ unsafe fn fill_chunk(act: &Act, a: Reg, base: usize, len: usize) {
     }
 }
 
+/// `do_for`'s iteration: bind the next element; false when done.
 // R: eval.c:do_for
 fn for_step(cx: &mut Cx, act: &Act, a: Reg, sym: Sexp, call: Sexp, profile: Profile) -> RResult<bool> {
     for_step_in::<true>(cx, act, a, sym, call, profile)

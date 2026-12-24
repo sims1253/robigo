@@ -547,6 +547,8 @@ unsafe fn setup_r_mainloop_inner() {
         // (an R error from the application's ptr_R_CleanUp, which then did
         // not end the process: robigo's clean-up does)
         Started::Halt => robigo_rt::repl::start_clean_up(cx, SaveAction::NoSave, 1),
+        // R_Suicide's R_CleanUp(SA_SUICIDE, 2, 0), the application's
+        // ptr_R_CleanUp included (the message is the start's)
         Started::Suicide => robigo_rt::repl::start_clean_up(cx, SaveAction::Suicide, 2),
     }
     // (R_CStackLimit with setup_Rmainloop's adjustments is the isolate's
@@ -624,6 +626,7 @@ extern "C" fn robigo_libr_sync_save_action(save: c_int) {
     });
 }
 
+/// Called by `embed.c`'s `R_common_command_line` for `--version`.
 extern "C" fn robigo_libr_print_version() {
     contain_c_panic("R_common_command_line(--version)", || {
         let v = robigo_session::r_version_banner();

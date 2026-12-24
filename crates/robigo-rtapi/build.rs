@@ -1,3 +1,7 @@
+// robigo-rtapi's C half (src/api.c: accessors, variadic functions,
+// R_UnwindProtect), and the link flags that export the API from the
+// binaries: packages loaded with dlopen resolve GNU R's symbols against the
+// executable (docs/g3.md §14.1).
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(robigo_no_c)");

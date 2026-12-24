@@ -86,6 +86,8 @@ impl BzRead {
                     }
                 }
                 BzErr::Ok => {}
+                // "bzlib docs say in this case n is invalid": BZ2_bzRead
+                // returns 0 on an error
                 err => return (nread + n, err == BzErr::DataMagic),
             }
             nread += n;
@@ -172,6 +174,8 @@ impl BzRead {
                 Ok(Status::Ok) => BzErr::Ok,
                 Ok(Status::StreamEnd) => BzErr::StreamEnd,
                 Ok(Status::MemNeeded) => BzErr::Mem,
+                // (BZ2_bzDecompress returns none of the compressor's
+                // statuses)
                 Ok(_) => BzErr::Sequence,
                 Err(bzip2::Error::Sequence) => BzErr::Sequence,
                 Err(bzip2::Error::Data) => BzErr::Data,

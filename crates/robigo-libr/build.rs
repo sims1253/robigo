@@ -37,6 +37,11 @@ fn main() {
 
     match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
         Ok("linux") => {
+            // `rustc` passes its own anonymous `--version-script` for a `cdylib`;
+            // `lld` merges multiple anonymous version scripts cleanly while GNU
+            // `ld.bfd` rejects them. On x86_64 Linux `rustc` already links with
+            // its self-contained `rust-lld`; on other Linux arches (e.g. aarch64),
+            // opt into `rust-lld` when present in the sysroot.
             if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("x86_64") {
                 println!("cargo:rerun-if-env-changed=PATH");
                 let target = std::env::var("TARGET").unwrap_or_default();

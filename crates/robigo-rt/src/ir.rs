@@ -15,6 +15,8 @@ pub const F_DEPTH: u8 = 2;
 pub const F_CLR_B: u8 = 4;
 pub const F_CLR_C: u8 = 8;
 pub const F_VIS: u8 = 16;
+/// `CallBuiltin`: the argument window is followed by one name slot per
+/// argument.
 pub const F_NAMES: u8 = 32;
 /// The translation's own bookkeeping, which runs as the op says and which
 /// the crosscheck passes over: the flag of a loop a `break` or `next` left
@@ -23,6 +25,8 @@ pub const F_NAMES: u8 = 32;
 /// the `ErrorCall`) (`compile::bctrans`).
 pub const F_LINK: u8 = 64;
 
+/// `Op::Internal`'s `c` for a special `.Internal`: its arguments are the
+/// inner call's expressions, unevaluated (names.c's eval column Z = 0).
 pub const SPECIAL_INTERNAL: u16 = u16::MAX - 1;
 
 /// Declare [`Op`] and [`Op::ALL`] from one list of its operations, so
@@ -41,6 +45,9 @@ macro_rules! operations {
 }
 
 operations! {
+/// The operations. Operand fields of [`Ins`]: `a` is the destination (or
+/// the source of a store), `b` and `c` operands, `e`, `f` constant-pool
+/// indices; a jump target is `(f, g)` as one `u32` ([`Ins::target`]).
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
@@ -139,13 +146,26 @@ pub enum Op {
     /// [`Op::Internal`]'s `g`).
     ErrorCall,
     ForDone,
+    /// A special that is a function over its call (`[`, `$<-`, `switch`,
+    /// `on.exit`, ...): `a <- PRIMFUN(consts[c])(consts[e], rho)`, as
+    /// `eval`'s SPECIALSXP case calls it (its guard emitted). With `g` 1
+    /// it is an `.Internal` (`NextMethod`): `do_internal` calls it, under
+    /// its PROTECT(args) and with its `check_stack_balance`.
     SpecialFn,
+    /// A complex assignment (`f(x) <- value`, `x[i] <- value`, `x$a <<-
+    /// value`): `a <- applydefine(consts[e])` with the right-hand side's
+    /// value in `b` (`g`: do_set's code, 1 `<-`, 2 `<<-`, 3 `=`).
     ComplexAssign,
     /// bcEval's `BASEGUARD` for the call `consts[e]` of an inlined base
     /// function: unless `findFun(CAR(call), rho)` is base's binding of it
     /// (`SymbolValue`), jump to `(f, g)`, where the call is evaluated as
     /// `eval` does ([`Op::EvalConst`]).
     BaseGuard,
+    /// A complex assignment compiled as cmp.R compiles it
+    /// (`cmpComplexAssign`): the right-hand side's value in `b`, the plan
+    /// `consts[e]` ([`crate::bcassign`]) run as bcEval's `STARTASSIGN`,
+    /// getter calls, setter calls and `ENDASSIGN` do (`g` 1: `<<-`'s
+    /// `STARTASSIGN2`, `ENDASSIGN2`); `a <-` the value, invisible.
     BcAssign,
     /// bcEval's `SWITCH` for the call `consts[e]` (cmp.R's `switch`
     /// handler): the value of `EXPR` in `b` (cleared) selects an entry of
@@ -360,6 +380,9 @@ pub const MARK_HAS_BACKJMP: u8 = 8;
 /// `Engine::closures`. Cleared by [`crate::code::copy_closure_code`] when it
 /// copies the code under a new stamp (the copy has no entry yet).
 pub const MARK_NATIVE_READY: u8 = 16;
+/// [`Header::marks`]: closure has at least one compiled G8 optimizing-tier
+/// contextual version in `Engine::opt_closures` (`#1299`). Cleared by
+/// [`crate::code::copy_closure_code`] when copied under a new stamp.
 pub const MARK_OPT_READY: u8 = 32;
 /// [`Header::marks`]: Tier 1 pure closure JIT rejected this code, while the G8
 /// optimizing tier may still specialize it once it reaches
@@ -393,6 +416,7 @@ pub const NO_SITE: u16 = u16::MAX;
 
 const _: () = assert!(size_of::<Header>() == 32 && size_of::<Header>() <= INS_OFFSET);
 
+/// The instructions start at this byte offset of the blob (16-aligned).
 pub const INS_OFFSET: usize = 32;
 
 #[cfg(test)]

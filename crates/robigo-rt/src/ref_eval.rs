@@ -683,6 +683,7 @@ fn do_function(cx: &mut Cx, args: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RRes
     })
 }
 
+/// `do_set` (`<-` = 1, `<<-` = 2, `=` = 3; eval.c:3565).
 // R: eval.c:do_set
 fn do_set(cx: &mut Cx, call: Root<'_>, args: Root<'_>, rho: Root<'_>, code: u16, out: Out<'_>) -> RResult<()> {
     let n = args.bind(cx).len().unwrap_or(0);
@@ -746,6 +747,7 @@ fn do_quote(cx: &mut Cx, call: Root<'_>, args: Root<'_>, out: Out<'_>) -> RResul
     })
 }
 
+/// `do_logic2` (`&&` = 1, `||` = 2; logic.c:269).
 // R: logic.c:do_logic2
 fn do_logic2(cx: &mut Cx, call: Root<'_>, args: Root<'_>, rho: Root<'_>, op: u16, out: Out<'_>) -> RResult<()> {
     let n = args.bind(cx).len().unwrap_or(0);

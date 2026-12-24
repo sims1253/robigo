@@ -75,10 +75,12 @@ pub struct PrimDef {
     pub name: &'static str,
     pub kind: Kind,
     pub eval: i32,
+    /// names.c's `arity` (-1: any).
     pub arity: i32,
 }
 
 impl PrimDef {
+    /// `PRIMPRINT`: 0 visible, 1 invisible, 2 the function decides.
     pub fn print(&self) -> i32 {
         (self.eval / 100) % 10
     }
@@ -443,6 +445,10 @@ pub(crate) fn resolve_error_call_msg(cx: &Cx, kind: u16, raw: &[u8]) -> Vec<u8> 
     }
 }
 
+/// `checkArity(op, args)` for the primitive `name` of arity `arity` given
+/// `n` arguments: an `.Internal`'s error is `error()`'s, reported against
+/// the context's call; a primitive's is `errorcall`'s, against its own
+/// `call`.
 // R: util.c:Rf_checkArityCall
 #[inline(always)]
 pub fn check_arity(cx: &mut Cx, call: Root<'_>, n: usize, name: &str, arity: usize, internal: bool) -> RResult<()> {
@@ -602,6 +608,9 @@ pub struct RtState {
     /// `R_compile_pkgs` (`compilePKGS`, `_R_COMPILE_PKGS_`): a logical,
     /// NA included.
     pub compile_pkgs: std::cell::Cell<i32>,
+    /// `(R_InitReadItemDepth, R_ReadItemDepth)` (`saveload.c:do_loadFromConn2`):
+    /// `(0, 0)` normally, or `(-verbose, depth)` while `load(verbose = ...)` runs
+    /// (persists if `load` errors, matching GNU R's globals, #1094).
     pub read_item_depth: std::cell::Cell<(i32, i32)>,
     #[persist(rebuild = "Default::default()")]
     pub jit_cache: std::cell::RefCell<crate::jitcache::Cache>,
@@ -614,6 +623,11 @@ pub struct RtState {
     pub by_sym: BySym,
     #[persist(rebuild = "std::cell::Cell::new(false)")]
     pub running_finalizers: std::cell::Cell<bool>,
+    /// `ROBIGO_RETRY_TORTURE=1` held through the start by
+    /// `ROBIGO_TORTURE_AFTER_START=1`, both read at install (a profile's
+    /// `Sys.setenv` changes neither): [`crate::arm_torture_after_start`]
+    /// turns it on. Re-derived from the environment in
+    /// [`crate::restore_after_load`] alongside `compiler`/`witness`.
     #[persist(rebuild = "std::cell::Cell::new(false)")]
     pub retry_held: std::cell::Cell<bool>,
     pub materialize: std::cell::Cell<bool>,

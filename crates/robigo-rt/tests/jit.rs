@@ -94,6 +94,8 @@ fn the_jit_cache_shares_code_and_refuses_other_environments() {
     assert_eq!(r.val("jitstate(t2)"), s("maybe"));
     assert_eq!(r.val("t2()"), s("delayed"));
     assert_eq!(r.val("jitstate(t2)"), s("nojit"));
+    // the same body and environment, other formals objects: the cached
+    // code, with the decisions it was compiled with (`+` was base's)
     r.val("f <- function(x) x + 1");
     r.val("f(1)");
     r.val("f(1)");
@@ -234,6 +236,9 @@ fn the_jit_cache_keys_on_the_numeric_policy() {
     r.val("k <- function(x) x + 1");
     assert_eq!(r.val("k(1)"), real(99.0));
     assert_eq!(r.val("k(1)"), real(99.0));
+    // `try_cmpfun_pure` and `cmpfun_in_frame` share the same salted key under
+    // Fast: an identical body in a frame binding an extra name hits
+    // `EnvMismatch` and is marked NOJIT (as in `tests/rt/jit/cache.R`).
     r.val("t1 <- function() { for (i in 1) NULL; 1L }");
     r.val("t1()");
     assert_eq!(r.val("jitstate(t1)"), s("compiled"));

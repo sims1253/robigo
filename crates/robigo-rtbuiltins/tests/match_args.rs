@@ -44,5 +44,7 @@ fn match_args_fast_path_and_repeated_formals() {
     );
     // fewer arguments than formals, `...` after them
     assert_eq!(matched(cx, &["x", "y", "..."], &[None, Some("y")]), Ok(vec![Some(0), Some(1), None]));
+    // a closure's formals may repeat a name (`formals(f) <- alist(x=, x=)`):
+    // GNU R 4.6.2's match.call(f, quote(f(x = 1))) gives this error
     assert_eq!(matched(cx, &["x", "x"], &[Some("x")]), Err("argument 1 matches multiple formal arguments".to_owned()));
 }

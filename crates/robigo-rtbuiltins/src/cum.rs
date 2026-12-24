@@ -23,6 +23,7 @@ const GENERIC: [Generic; 4] = [
     Generic::group("Math", "cummin"),
 ];
 
+/// `cumsum(x)` (`CODE` 1), `cumprod` (2), `cummax` (3), `cummin` (4).
 // R: cum.c:do_cum
 pub fn do_cum<const CODE: i32>(
     cx: &mut Cx,

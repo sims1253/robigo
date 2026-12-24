@@ -8,6 +8,8 @@ use robigo_rt::Profile;
 use robigo_rtcore::types::PROMSXP;
 use robigo_rtcore::{Cx, Root, Scope, View};
 
+/// `R_DeviceSymbol`'s index among the C API's symbol slots (robigo_capi.h's
+/// `ROBIGO_CAPI_SYMBOLS`; checked by name where it is read).
 const DEVICE_SLOT: usize = 8;
 
 fn session(env: &[(&str, &str)]) -> Session {

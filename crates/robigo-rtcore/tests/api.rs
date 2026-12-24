@@ -219,6 +219,9 @@ fn args_are_a_window_with_names() {
         assert!(panic_message(|| unnamed.get(cx, 1)).contains("argument 1 of 1"));
         assert_eq!(s.args(cx, &[], None).len(), 0);
 
+        // a package ALTREP argument (the flag is all a builtin branches on),
+        // in an ALTREP object's shape: node-sized, its data1, data2, class
+        // and 4th word the R_NilValue `cons` wrote
         let alt = cx.cons(cx.nil(), cx.nil()).unwrap();
         // SAFETY: `alt` is fresh and node-sized. Flagged ALTREP first, then
         // typed INTSXP, it is a well-formed ALTREP vector at every step: the

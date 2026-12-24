@@ -232,6 +232,7 @@ fn pow_lost(x: f64, y: f64) -> (f64, bool) {
     r_pow_lost(x, y)
 }
 
+/// `%%`, out of line as [`pow_lost`] is.
 #[inline(never)]
 fn mod_lost(x: f64, y: f64) -> (f64, bool) {
     (myfmod(x, y), fmod_warns(x, y))

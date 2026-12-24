@@ -1046,6 +1046,8 @@ pub fn do_strptime(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     let nn = if n > 0 { m.max(n) } else { 0 };
     let loc = cx.locale();
     let wide = loc.utf8;
+    // the conversions run in the zone set_tz set; their warnings and errors
+    // are raised there, as R_strptime raises them (R code may see TZ)
     let (tzone, rows) = in_tz(cx, &tz, is_utc, "strptime()", |cx, mut sess| {
         // SET_TZONE: now, in case the conversions change it
         let tzone: Vec<Vec<u8>> = match sess.as_deref() {
@@ -1477,6 +1479,8 @@ pub fn do_as_posixct(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
                 View::Real(v) => v,
                 _ => unreachable!("coerced"),
             };
+            // the integer components mktime reads, with their positions
+            // (wday and yday, 6 and 7, it ignores)
             let int_of = |k: usize| match comps[k].bind(cx).view() {
                 View::Int(v) => (v, k),
                 _ => unreachable!("coerced"),
@@ -1813,6 +1817,8 @@ pub fn do_format_posixlt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root
             let v = t.as_vector::<Char<'_>>().unwrap();
             (0..v.len()).map(|i| v.get(i).bytes().to_vec()).collect()
         });
+        // (valid_POSIXlt checked the tzone attribute is a character vector)
+        // translateChar(STRING_ELT(sformat, i)), read where GNU R reads it
         let loc = cx.locale();
         let tr_format = |cx: &Cx, i: usize| -> Result<Vec<u8>, String> {
             let f = sformat.bind(cx).as_vector::<Char<'_>>().unwrap().get(i);

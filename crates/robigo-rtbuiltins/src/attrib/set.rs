@@ -64,6 +64,8 @@ fn set_attrib_sym(cx: &mut Cx, x: Root<'_>, name: Root<'_>, val: Root<'_>) -> RR
     }
 }
 
+/// `installAttrib(vec, name, val)`: a value replacing another goes through
+/// `R_FixupRHS` (copied if it contains the object).
 // R: attrib.c:installAttrib
 fn install_attrib(cx: &mut Cx, x: Root<'_>, name: Root<'_>, val: Root<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
@@ -700,6 +702,8 @@ pub fn do_attributesgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root
         return Err(cx.error("attributes must be a list or NULL"));
     }
     let nattrs = xlength(attrs.bind(cx));
+    // each value is set as `attr<-`'s value argument is (a `dim` read
+    // through INTEGER)
     cx.materialize_nested(attrs, Some(1))?;
     cx.scope(|cx, s| {
         let names = if nattrs > 0 {
@@ -817,6 +821,8 @@ pub fn do_set_class(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     })
 }
 
+/// coerce.c's `classTable`: the basic classes, their types, and whether
+/// assigning one coerces the object.
 const CLASS_TABLE: &[(&[u8], u8, bool)] = &[
     (b"logical", LGLSXP, true),
     (b"integer", INTSXP, true),

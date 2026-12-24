@@ -72,6 +72,7 @@ pub fn rgb_to_gray(r: f64, g: f64, b: f64) -> f64 {
     0.213 * r + 0.715 * g + 0.072 * b
 }
 
+/// Single-byte character metrics from an AFM file (in 1/1000 em units).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CharMetric {
     pub width: f64,
@@ -86,6 +87,7 @@ pub struct FontMetrics {
     pub font_name: String,
     pub bbox: [f64; 4],
     pub chars: [CharMetric; 256],
+    /// Kerning pairs: `(code1, code2) -> kern_adjustment` (in 1/1000 em).
     pub kerns: HashMap<(u8, u8), f64>,
 }
 
@@ -96,6 +98,7 @@ impl FontMetrics {
         Self { font_name: font_name.to_owned(), bbox: [-166.0, -225.0, 1000.0, 931.0], chars, kerns: HashMap::new() }
     }
 
+    /// Measure string width in points for `size` points (including optional kerning).
     pub fn str_width(&self, bytes: &[u8], size: f64, use_kern: bool) -> f64 {
         let mut w = 0.0;
         let mut prev: Option<u8> = None;
@@ -112,6 +115,7 @@ impl FontMetrics {
         w * size / 1000.0
     }
 
+    /// Metric info (ascent, descent, width) in points for character code `c`.
     pub fn metric_info(&self, c: i32, size: f64) -> (f64, f64, f64) {
         if c == 0 {
             let ascent = self.bbox[3] * size / 1000.0;
@@ -213,6 +217,7 @@ pub enum OutputSink {
 }
 
 impl OutputSink {
+    /// Open a regular file or spawn `sh -c <cmd>` when `target` starts with `'|'`.
     pub fn open(target: &str) -> Result<Self, String> {
         if let Some(cmd) = target.strip_prefix('|') {
             Self::open_pipe(cmd)
@@ -347,6 +352,8 @@ pub fn load_encoding_or_default(cx: &Cx, enc_name: &str) -> EncodingInfo {
     EncodingInfo { glyphs }
 }
 
+/// Load and parse an AFM (or `.afm.gz`) font metric file, mapping glyph names
+/// through `enc` (or using raw AFM `C` codes when `use_raw_codes` is true, e.g. Symbol).
 pub fn load_afm(cx: &Cx, afm_name: &str, enc: &EncodingInfo, use_raw_codes: bool) -> FontMetrics {
     let candidates = [
         grdevices_data_path(cx, "afm", afm_name),
@@ -512,6 +519,7 @@ pub fn load_font_family(cx: &Cx, family: &str, custom_afms: Option<&[String; 5]>
     FontFamily { faces }
 }
 
+/// Convert UTF-8 string to single-byte encoding (ISO-8859-1 / Latin1 approximation).
 pub fn utf8_to_sbcs(s: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.len());
     for ch in s.chars() {

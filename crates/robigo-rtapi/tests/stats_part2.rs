@@ -773,6 +773,8 @@ fn group4_lm_influence_wishart_parity() {
 #[test]
 fn group5_loess_port_and_fortran_abi() {
     with_iso(|cx, s| {
+        // loess_raw (.C) on y = 2*x + 1, passing scalar `1.0` for the unused weight vector
+        // just as `loess.R` does on every fit.
         let n_pts = 20usize;
         let x: Vec<f64> = (1..=n_pts).map(|i| i as f64).collect();
         let y: Vec<f64> = x.iter().map(|&v| 2.0 * v + 1.0).collect();

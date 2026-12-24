@@ -57,6 +57,8 @@ static SHARED: OnceLock<Shared> = OnceLock::new();
 /// nodes in use, as GNU R counts its constants.
 pub(crate) const OBJECTS: usize = 5;
 
+/// The symbols among them (`R_UnboundValue` and `R_MissingArg`) take ids 0
+/// and 1: a heap's own symbols start here.
 pub(crate) const FIRST_SYMBOL_ID: u32 = 2;
 
 #[inline]
@@ -125,6 +127,9 @@ pub(crate) const OFFSETS: [usize; OBJECTS] = {
 
 pub(crate) const SEGMENT: usize = OFFSETS[OBJECTS - 1] + object_bytes(OBJECT_KINDS[OBJECTS - 1]);
 
+/// Each object's words that hold an object (by [`OBJECT_KINDS`]' type):
+/// `R_NilValue`'s node words, a symbol's but its 4th (its id), a string's
+/// none. A heap image relocates these words of its segment's copy.
 pub(crate) const POINTER_WORDS: [&[usize]; OBJECTS] = {
     const NODE: &[usize] = &[header::OFF_ATTRIB, node::OFF_CAR, node::OFF_CDR, node::OFF_TAG, node::OFF_AUX];
     const SYMBOL: &[usize] = &[header::OFF_ATTRIB, node::OFF_CAR, node::OFF_CDR, node::OFF_TAG];

@@ -717,6 +717,9 @@ struct LinkMap {
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
+/// What `dlopen(name, RTLD_LAZY)` finds now: the file, or `None`. The
+/// object is closed again (its constructors and destructors run, as at any
+/// load).
 pub(crate) fn dlopen_found(name: &[u8]) -> Option<Vec<u8>> {
     let n = CString::new(name).ok()?;
     let h = dlopen(&n, libc::RTLD_LAZY | libc::RTLD_LOCAL);

@@ -1,3 +1,9 @@
+//! The builtin registry: GNU R's `R_FunTab` (names.c) for the builtins this
+//! crate implements, one row per builtin with names.c's columns, plus the
+//! effect class differential mode needs (docs/g3.md §10).
+//!
+//! A row's index in [`BUILTINS`] is its `PRIMOFFSET`: the builtin objects
+//! `rt` makes (`.Primitive("+")`, the `.Internal` table) hold it.
 use crate::{
     apply, arith, array, attrib, bind, builtin, bytecode, character, coerce, complex, context, cum, datetime, debug,
     dist, envir, errors, glob, grep, identical, is, lapack, logic, math, maththreads, options, paste, platform, random,
@@ -102,6 +108,7 @@ pub struct Builtin {
     pub fun: BuiltinFn,
     pub code: i32,
     pub eval: u16,
+    /// `PRIMARITY`: the number of arguments, -1 for any.
     pub arity: i32,
     pub pp: PpInfo,
     pub effect: Effect,
@@ -415,6 +422,8 @@ pub static BUILTINS: &[Builtin] = &[
     op!("any", 2, summary::do_logic3, 1, -1, FUNCALL, Pure),
     op!("pmin", 0, summary::do_pmin, 11, -1, FUNCALL, Pure),
     op!("pmax", 1, summary::do_pmin, 11, -1, FUNCALL, Pure),
+    // arithmetic.c's mathematical functions
+    // (log is robigo-rt's special, on math::do_log_builtin)
     op!("log10", 10010, math::do_log1arg, 1, 1, FUNCALL, Pure),
     op!("log2", 10002, math::do_log1arg, 1, 1, FUNCALL, Pure),
     row("abs", math::do_abs, 6, 1, 1, FUNCALL, Pure),

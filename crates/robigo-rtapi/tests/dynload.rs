@@ -34,6 +34,8 @@ fn r_init_registers_the_routines() {
     booted(|| {
         for p in PROFILES {
             let mut s = session(p);
+            // R_registerRoutines turns dynamic lookup on for an object with a
+            // handle; dl_force's init then turns it off and forces symbols
             assert_eq!(s.val("dp[[\"dynamicLookup\"]]"), lgl(true), "{p:?}");
             assert_eq!(s.val("dp[[\"forceSymbols\"]]"), lgl(false), "{p:?}");
             assert_eq!(s.val("df[[\"dynamicLookup\"]]"), lgl(false), "{p:?}");

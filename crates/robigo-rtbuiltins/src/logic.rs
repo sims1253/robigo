@@ -6,6 +6,7 @@ use crate::util::{is_number, logical_from_complex, not_yet};
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Cx, Dispatched, Generic, Lgl, NeedGc, Out, RResult, Ref, Root, View};
 
+/// `do_logic`: `&` (code 1), `|` (2) and `!` (3).
 // R: logic.c:do_logic
 pub fn do_logic<const CODE: u8>(
     cx: &mut Cx,
@@ -211,6 +212,7 @@ fn lunary(cx: &mut Cx, call: Root<'_>, x: Root<'_>, out: Out<'_>) -> RResult<()>
     })
 }
 
+/// The `Ops` group generic of `&` (code 1), `|` (2) or `!` (3).
 struct Ops<const CODE: u8>;
 
 impl<const CODE: u8> Ops<CODE> {

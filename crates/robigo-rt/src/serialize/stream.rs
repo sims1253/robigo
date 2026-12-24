@@ -40,6 +40,8 @@ pub struct OutStream {
     pub fmt: Format,
     pub version: i32,
     pub buf: Vec<u8>,
+    /// Optional per-write chunk lengths recorded for `R_Serialize` `OutBytes`
+    /// callback fidelity (e.g. `digest`'s `OutBytesSpooky`).
     pub chunks: Option<Vec<usize>>,
 }
 
@@ -278,6 +280,8 @@ impl OutStream {
 pub enum Source {
     Memory,
     File,
+    /// A connection, read as needed: its number, and whether it is in text
+    /// mode (`con->text`: `Rconn_fgetc` per byte, here a read of each).
     Conn(i32, bool),
     /// A C API stream (`R_InitInPStream`'s), read as needed: exactly the
     /// bytes each read takes, through the stream's own `InBytes`, or
@@ -306,6 +310,9 @@ pub trait NativeIn {
 
 struct NativeState {
     io: Box<dyn NativeIn>,
+    /// The error the stream's read exited with: every later read fails
+    /// with it, and [`InStream::error`] gives it (GNU R's longjmp has left
+    /// the reader at the failed read).
     error: Option<RError>,
 }
 
@@ -647,6 +654,8 @@ impl InStream {
         Ok(&self.data[p..p + n])
     }
 
+    /// `stream->InChar(stream)`: a byte, or None at the end of a memory
+    /// stream for GNU R's EOF.
     #[inline]
     pub fn in_char(&mut self, cx: &mut Cx) -> InResult<Option<u8>> {
         if self.pos >= self.data.len() && matches!(self.src, Source::Native) && !self.native_fill_char(cx)? {

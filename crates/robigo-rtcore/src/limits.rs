@@ -58,6 +58,7 @@ fn current_time_secs(why: robigo_inputs::Why) -> f64 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CStackInfo {
     pub limit: Option<usize>,
+    /// The C stack in use, measured at the caller's frame.
     pub usage: isize,
     pub dir: isize,
 }
@@ -66,6 +67,8 @@ pub struct CStackInfo {
 pub struct EvalDepth(i32);
 
 pub const EXPR_SO_MSG: &str = "evaluation nested too deeply: infinite recursion / options(expressions=)?";
+/// GNU R's message for its node stack (errors.c, `NODE_SO_MSG`), which
+/// robigo's value stack reports.
 pub const NODE_SO_MSG: &str = "node stack overflow";
 
 pub const EXPR_SO: crate::ErrorCond<'static> = crate::ErrorCond {
@@ -153,6 +156,8 @@ impl Cx {
         self.ctxs().expressions.get()
     }
 
+    /// `options(expressions = n)`: `R_Expressions = R_Expressions_keep = n`
+    /// (the option's own checks are `options`').
     pub fn set_expressions(&mut self, n: i32) {
         let st = self.ctxs();
         st.expressions.set(n);
@@ -300,6 +305,8 @@ impl Cx {
             || (self.iso().process_interrupts.get() && R_interrupts_suspended.load(Ordering::Relaxed) != 0)
     }
 
+    /// Suspend or resume interrupts (`BEGIN_SUSPEND_INTERRUPTS`); a record
+    /// saves the state when it is pushed and an exit's stop restores it.
     pub fn set_interrupts_suspended(&mut self, on: bool) {
         self.ctxs().intr_suspended.set(std::ffi::c_int::from(on));
         if self.iso().process_interrupts.get() {
@@ -388,6 +395,7 @@ impl Cx {
         hook(self)
     }
 
+    /// `R_getProcTime(data)`: `[user.self, sys.self, elapsed, user.child, sys.child]`.
     // R: unix/sys-unix.c:R_getProcTime
     pub fn proc_time(&self) -> [f64; 5] {
         let start = self.iso().time_limits.get().start_time;
@@ -599,6 +607,9 @@ const INTR_PENDING: u8 = 1 << 0;
 const TIME_LIMIT_ACTIVE: u8 = 1 << 1;
 const FRONT_END_EVENTS: u8 = 1 << 2;
 
+/// GNU R's `R_interrupts_suspended` (`extern Rboolean R_interrupts_suspended`):
+/// mirrored from the active isolate's `intr_suspended` for C packages that read
+/// the symbol directly (e.g. `rlang`).
 // SAFETY: unique C API data symbol exported for native R packages (R_ext/Error.h / Defn.h).
 #[allow(unsafe_code, non_upper_case_globals)]
 #[unsafe(no_mangle)]
@@ -614,6 +625,9 @@ pub static R_interrupts_pending: std::sync::atomic::AtomicI32 = std::sync::atomi
 
 static SIGINT: AtomicBool = AtomicBool::new(false);
 
+/// Address of the single `Isolate` that currently owns standalone process
+/// interrupt routing (`SIGINT` and the legacy C data symbols
+/// `R_interrupts_pending` / `R_interrupts_suspended`), or `0` when unclaimed.
 static PROCESS_RUNTIME_OWNER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Standalone process-runtime interrupt routing namespace (`#1272`).
@@ -672,6 +686,8 @@ pub fn sigint_pending() -> bool {
     SIGINT.load(Ordering::Relaxed)
 }
 
+/// `R_CStackDir * (R_CStackStart - (uintptr_t) &dummy)`: the C stack in
+/// use, measured at the caller's frame.
 #[inline(always)]
 fn c_stack_usage(start: usize, dir: isize) -> isize {
     let dummy = 0u8;
@@ -806,6 +822,9 @@ impl CStackWords {
         true
     }
 
+    /// Give the process's words back, if this isolate holds them: they get
+    /// GNU R's initial values, and its limit word is its own again. Called
+    /// when the isolate ends.
     pub(crate) fn release(&self) {
         if !self.holder.get() {
             return;
@@ -819,6 +838,9 @@ impl CStackWords {
 }
 
 impl crate::context::Contexts {
+    /// Read back the C stack words native code may have written, where a
+    /// native call returns: a holder's `R_CStackStart` and `R_CStackLimit`
+    /// (`R_CStackDir` is fixed at 1).
     #[inline(always)]
     pub(crate) fn sync_c_stack(&self) {
         self.cstack_limit.set(self.cstack_words.limit_word().load(Ordering::Relaxed));

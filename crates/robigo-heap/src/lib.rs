@@ -313,6 +313,8 @@ impl Sexp {
     pub fn addr(self) -> usize {
         self.0 as usize
     }
+    /// The word at byte offset `off`: 64 bits on every target (D1).
+    ///
     /// # Safety
     /// `self` must be live, `off` a multiple of 8, and the word's bytes
     /// `[off, off + 8)` inside its allocation.
@@ -354,6 +356,10 @@ impl Sexp {
         HeapId(unsafe { heap::remembered_of(self.0) } as usize)
     }
 
+    /// Store `v` into the field `slot` of `self`: the barrier, then GNU R's
+    /// reference counts (`FIX_REFCNT`: the new value gains a reference, the
+    /// old one loses it, if `self` tracks references), then the write.
+    ///
     /// # Safety
     /// `self` must be live, and `slot` a traced pointer field of its body
     /// (an attribute slot that is not a CHARSXP's hash, a node field that

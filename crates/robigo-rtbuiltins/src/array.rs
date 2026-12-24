@@ -286,6 +286,9 @@ pub fn do_lengths(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, ou
             }
         }
     }
+    // setAttrib(ans, R_DimSymbol, dim), then with use.names the names and
+    // dimnames (a one-dimensional result's names are its dimnames:
+    // namesgets, which the dimnames step then replaces)
     let x = args.root(0);
     let mut which: Vec<&[u8]> = vec![b"dim"];
     if use_names {
@@ -372,6 +375,10 @@ fn dispatch_subset2<'s>(
     }
 }
 
+/// `.Internal(colSums(x, n, p, na.rm))` (`CODE` 0), `colMeans` (1),
+/// `rowSums` (2), `rowMeans` (3): over the `n` by `p` matrix in `x`'s
+/// first `n * p` elements, in long double (or double under the fast
+/// numeric policy).
 // R: array.c:do_colsum
 pub fn do_colsum<const CODE: i32>(
     cx: &mut Cx,
@@ -952,6 +959,8 @@ pub fn do_aperm(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     })
 }
 
+/// `.Internal(row(dim))` (`CODE` 1) and `.Internal(col(dim))` (2): the
+/// integer matrix of the row or column number of each element.
 // R: array.c:do_rowscols, allocMatrix
 pub fn do_rowscols<const CODE: i32>(
     cx: &mut Cx,
@@ -1108,6 +1117,8 @@ pub fn do_transpose(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
         // !isNull(dimnames): the names of a vector, a 1-d or 2-d array's
         // dimnames
         let any_dimnames = if ldim == 0 { rnames.is_some() } else { dn.is_some() };
+        // filling in columnwise, "accessing row-wise"
+        // (the element read now, then j += nrow wrapped past len - 1)
         let order = |j: &mut usize| {
             let r = *j;
             *j += nrow;
@@ -1656,6 +1667,7 @@ fn complex_product(
     }
 }
 
+/// `x %*% y` (`OP` 0), `crossprod(x, y)` (1), `tcrossprod(x, y)` (2).
 // R: array.c:do_matprod
 pub fn do_matprod<const OP: i32>(
     cx: &mut Cx,
@@ -1783,10 +1795,14 @@ pub fn do_matprod<const OP: i32>(
     })
 }
 
+/// The extents do_matprod gives x and y: (nrx, ncx, nry, ncy), a vector
+/// taking the shape that makes the product conformable where GNU R lets it.
 // R: array.c:do_matprod
 fn dims(op: i32, xd: &[i32], yd: &[i32], lx: usize, ly: usize) -> (usize, usize, usize, usize) {
     let d = |v: &[i32], i: usize| v[i] as usize;
     if xd.len() != 2 && yd.len() != 2 {
+        // x and y non-matrices; for crossprod, allow two cases: n x n ==>
+        // (1,n) x (n,1); 1 x n = (n, 1) x (1, n)
         if op == 1 && lx == 1 {
             (1, 1, 1, ly)
         } else {

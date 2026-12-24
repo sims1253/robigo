@@ -321,6 +321,9 @@ impl Cx {
         unsafe { self.iso().core() }.torture_held()
     }
 
+    /// Arm the torture `ROBIGO_TORTURE_AFTER_START=1` held through the
+    /// start (robigo-heap's `Core::arm_after_start`): call it where the
+    /// program under test starts, beside [`Cx::arm_fail_alloc`].
     pub fn arm_torture_after_start(&mut self) {
         // SAFETY: one call into the core, which calls nothing of ours.
         unsafe { self.iso().core() }.arm_after_start()

@@ -76,6 +76,9 @@ pub const fn stamp_bloom(stamp: u64) -> u64 {
 
 #[derive(Clone, Copy, Default)]
 struct CodeFeedback {
+    /// One-hot bit (`Op::BackJmp`'s immutable `Ins::c`: `1 << idx` for loops
+    /// `0..15`, [`HOT_BIT_OVERFLOW`] for loops `>= 15`) is set iff at least
+    /// one loop mapping to that bit is [`LoopState::Hot`].
     hot_bits: u16,
     all_decided: bool,
     all_rejected: bool,

@@ -58,7 +58,10 @@ pub(crate) fn kind_from_u8(k: u8) -> ExitKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExitInfo {
     pub kind: ExitKind,
+    /// GNU R's jump mask (`CTXT_*`), 0 for none.
     pub mask: i32,
+    /// The target context's address ([`crate::ContextId::addr`]). Recording
+    /// an exit with 0 targets `R_ToplevelContext` as it is then.
     pub target: usize,
 }
 
@@ -296,6 +299,9 @@ impl Cx {
         })
     }
 
+    /// The expression the byte code of the innermost activation evaluates
+    /// (R_NilValue: none known), for [`Cx::error_context_call`].
+    ///
     /// # Safety
     /// `e` is R_NilValue or a live object reachable from the running code
     /// object; it is traced while set.
@@ -306,6 +312,9 @@ impl Cx {
         c.bc_expr_final.set(false);
     }
 
+    /// [`Cx::set_bc_expression`], with `fin`: `e` is reported as it is
+    /// (`R_getBCInterpreterExpression`'s inflated assignment call).
+    ///
     /// # Safety
     /// As for [`Cx::set_bc_expression`].
     #[inline(always)]
@@ -445,6 +454,8 @@ impl Cx {
         (self.raw_ref(r.value), self.raw_ref(r.condition), self.raw_ref(r.call))
     }
 
+    /// The call the innermost pending exit reports (`errorcall`'s call;
+    /// R_NilValue for none): `e`'s, under the rule of [`Cx::exit_info`].
     pub fn exit_call<'g>(&'g self, e: &RError) -> crate::Ref<'g> {
         let _ = e; // (zero-sized: it names no record)
         let iso = self.iso();

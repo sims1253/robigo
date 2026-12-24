@@ -76,6 +76,9 @@ fn deferred_warnings_print_after_the_value() {
     });
 }
 
+/// A booted isolate is given the process environment (as the binary's is):
+/// `Sys.setenv` and `Sys.unsetenv` write it, which the test reads back
+/// from the process (its own child's, `common::booted`).
 #[test]
 fn sys_setenv_writes_the_environment_in_a_booted_session() {
     booted(|| {

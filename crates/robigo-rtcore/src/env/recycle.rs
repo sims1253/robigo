@@ -45,6 +45,7 @@ use robigo_heap::extra::env::ESCAPED;
 use robigo_heap::{Sexp, Trace, Visitor, flags};
 use std::cell::UnsafeCell;
 
+/// Mark `x` [`ESCAPED`] if it is a slot frame (any object may be passed).
 pub(crate) fn mark_escaped(x: Sexp) {
     // SAFETY: a context record's environment words are live objects or
     // R_NilValue (records are precise roots); the bit is a header field.

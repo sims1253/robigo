@@ -152,6 +152,8 @@ impl Landing {
         self.rec
     }
 
+    /// `LONGJMP` to the record: its native entry returns 1.
+    ///
     /// # Safety
     /// The isolate's capability was obtained by the export wrapper this is
     /// called from ([`crate::enter_raw`]) and has ended, and every frame
@@ -691,6 +693,9 @@ impl Cx {
         })
     }
 
+    /// `R_ContinueUnwind(cont)`: the exit `cont` owns is pending again, its
+    /// next leg starting from the innermost record (`R_jumpctxt`). An
+    /// export wrapper then [`Cx::prepare_jump`]s and jumps.
     pub fn continue_unwind(&mut self, cont: Root<'_>) -> RError {
         let x = cont.bind(self).sexp();
         if !is_cont(x) {
@@ -745,6 +750,8 @@ impl Cx {
             // nothing collected since.
             out.set(cx, unsafe { Ref::from_sexp(Sexp::from_ptr(res as *mut u8), cx) });
             if let Err(e) = cx.call_cend(cleanfun, cleandata) {
+                // the record is the innermost again; its cend runs in the
+                // leg (GNU R's R_run_onexits)
                 return Err(match cx.arrive(c, e) {
                     Arrival::Pass(e) | Arrival::Stop(e) | Arrival::Landed(e) => e,
                 });

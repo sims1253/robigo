@@ -35,6 +35,9 @@ pub const PPSTACK_SIZE: usize = 50_000;
 pub const MAX_PPSTACK_SIZE: usize = 500_000;
 pub const PP_REDZONE: usize = 1000;
 
+/// The per-isolate C globals, as `robigo_capi.h` declares them. C reads and
+/// writes the cells while the isolate's capability is suspended; Rust code
+/// reads them through `Cx`.
 #[repr(C)]
 pub struct CGlobals {
     pub(crate) nil: Sexp,
@@ -96,6 +99,7 @@ const _: () = {
 pub static mbcslocale: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(INITIAL_MBCSLOCALE);
 #[unsafe(no_mangle)]
 pub static R_MB_CUR_MAX: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(INITIAL_MB_CUR_MAX);
+/// See [`mbcslocale`]: `utils`'s `utils.c` declares `extern Rboolean utf8locale;`.
 #[unsafe(no_mangle)]
 #[allow(non_upper_case_globals)]
 pub static utf8locale: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
@@ -300,6 +304,11 @@ static FALLBACK_SHARED_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::A
 #[cfg(not(any(miri, robigo_no_c)))]
 const FALLBACK_BUSY: usize = 1;
 
+/// Address of the single healthy isolate whose per-isolate fields
+/// (`R_GlobalEnv`, `R_EmptyEnv`, `R_BaseEnv`, `R_BaseNamespace`,
+/// `R_BlankScalarString`, `R_NamespaceRegistry`, `mbcslocale`,
+/// `R_MB_CUR_MAX`) currently populate `robigo_cg_fallback`, or `0` if
+/// unclaimed (matching `limits::CStackWords`).
 #[cfg(not(any(miri, robigo_no_c)))]
 static FALLBACK_OWNER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -351,6 +360,8 @@ pub(crate) fn register_fallback(g: *const CGlobals) {
                     FALLBACK_OWNER.store(addr, Release);
                     break;
                 }
+                // Previous owner's teardown is momentarily clearing its fields:
+                // wait for the slot to transition back to 0 and claim it.
                 Err(FALLBACK_BUSY) => std::hint::spin_loop(),
                 // Another live isolate already owns the fallback slot.
                 Err(_) => break,
@@ -488,6 +499,7 @@ pub(crate) fn release_home(g: *mut CGlobals) {
 pub(crate) struct CApi {
     pub(crate) g: CGlobals,
     stack: Box<[Cell<Sexp>]>,
+    /// `R_FalseValue`, `R_TrueValue`, `R_LogicalNAValue`
     pub(crate) logicals: [Sexp; 3],
 }
 
@@ -781,6 +793,8 @@ impl Cx {
         self.cglobals().ppsize.set(real);
     }
 
+    /// Set `R_PPStackTop` (a native call's balance restored, an exit's
+    /// stop). `top` is at most the current top or a top saved earlier.
     #[inline(always)]
     pub fn set_pp_top(&mut self, top: i32) {
         self.cglobals().pptop.set(top);
@@ -799,6 +813,9 @@ impl Cx {
         self.cglobals().vstack.set(v);
     }
 
+    /// Push the block `x` onto `R_alloc`'s stack (linked through its
+    /// attribute slot, as memory.c's `R_alloc` does).
+    ///
     /// # Safety
     /// `x` is a fresh, unpublished vector of this heap with no attributes.
     pub unsafe fn push_vmax(&mut self, x: Sexp) {

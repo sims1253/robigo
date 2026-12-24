@@ -624,6 +624,8 @@ pub fn dd7mlp(n: usize, x: &mut [f64], y: &[f64], z: &[f64], k: i32) {
     }
 }
 
+/// `y = R * x` where `R` has diagonal `d` and strict upper triangle in `u(n, p)`
+/// (`portsrc.f:DR7TVM`).
 // R: portsrc.f:DR7TVM
 pub fn dr7tvm(n: usize, p: usize, y: &mut [f64], d: &[f64], u: &[f64], x: &[f64]) {
     let pl = n.min(p);

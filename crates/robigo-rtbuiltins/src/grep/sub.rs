@@ -11,6 +11,7 @@ use robigo_rtcore::{Args, Built, Char, Cx, Encoding, Locale, Out, RResult, Root}
 use robigo_text::tre::{self, Match, Regex};
 use std::borrow::Cow;
 
+/// `sub` (`CODE` 0) and `gsub` (1).
 // R: grep.c:do_gsub
 pub fn do_gsub<const CODE: u8>(
     cx: &mut Cx,
@@ -81,6 +82,8 @@ pub fn do_gsub<const CODE: u8>(
         None => cx.build_with(out, |cx| {
             let mut ans = cx.alloc_vector::<Char<'_>>(n)?;
             (0..n).for_each(|i| ans.set(i, cx.na_string()));
+            // SHALLOW_DUPLICATE_ATTRIB(ans, text): this also copies the class,
+            // if any
             let mut a = Attrs::new();
             a.copy_all(text.bind(cx));
             a.apply(cx, &mut ans)?;
@@ -96,6 +99,8 @@ pub fn do_gsub<const CODE: u8>(
                 }
                 Ok(Ok(()))
             })?;
+            // SHALLOW_DUPLICATE_ATTRIB(ans, text): this also copies the class,
+            // if any
             if attrib::has_attrib(text.bind(cx)) {
                 cx.scope(|cx, s| {
                     let (object, s4) = {
@@ -166,6 +171,8 @@ fn substitute(
     }
     let mut use_utf8 = false;
     if !use_bytes {
+        // if we have non-ASCII text in a DBCS locale, we need to use wchar
+        // in TRE
         if !fixed && loc.utf8 {
             use_utf8 = true;
         }

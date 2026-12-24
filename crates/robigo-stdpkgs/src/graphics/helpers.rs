@@ -406,6 +406,7 @@ pub(crate) fn fixup_font(cx: &mut Cx, param: Root<'_>, dflt: c_int) -> RResult<V
     Ok(vals.into_iter().map(|f| if f == robigo_heap::NA_INTEGER || !(1..=5).contains(&f) { dflt } else { f }).collect())
 }
 
+/// `plot.c:FixupVFont(SEXP vfont)` -> `Option<(i32, i32)>` (`typeface`, `fontindex`).
 // R: plot.c:FixupVFont
 pub(crate) fn fixup_vfont(cx: &mut Cx, vfont: Root<'_>) -> RResult<Option<(c_int, c_int)>> {
     let r = vfont.bind(cx);

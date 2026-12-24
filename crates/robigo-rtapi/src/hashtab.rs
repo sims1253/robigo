@@ -169,6 +169,7 @@ fn write_meta(cx: &Cx, h: Root<'_>, idx: usize, val: c_int) {
     }
 }
 
+/// Read `HT_TABLE(h)` (protected slot = cdr of EXTPTRSXP).
 fn ht_table<'g>(cx: &'g Cx, h: Root<'_>) -> Ref<'g> {
     let r = h.bind(cx);
     // SAFETY: `h` is a live EXTPTRSXP; its cdr is the protected VECSXP table.
@@ -208,6 +209,7 @@ fn ht_is_valid(cx: &Cx, h: Root<'_>) -> bool {
     unsafe { r.sexp().extptr_epoch() == Some(cx.gc_move_epoch()) }
 }
 
+/// `HT_VALIDATE(h)`: record the current GC-move epoch in `R_ExternalPtrAddr(h)`.
 fn ht_validate(cx: &Cx, h: Root<'_>) {
     let r = h.bind(cx);
     // SAFETY: `h` is a live EXTPTRSXP.

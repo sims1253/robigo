@@ -59,6 +59,8 @@ pub fn do_split(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
 }
 
 fn split<'s>(cx: &mut Cx, s: Scope<'s>, x: Root<'_>, f: Root<'_>, out: Out<'_>) -> RResult<()> {
+    // (a compact sequence, as split.default makes with seq_along, read as
+    // its elements)
     cx.materialize(x)?;
     cx.materialize(f)?;
     // nlevels(f): length(getAttrib(f, R_LevelsSymbol))

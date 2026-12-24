@@ -46,6 +46,8 @@ pub(crate) fn time_to_seed(why: robigo_inputs::Why) -> u32 {
     robigo_numerics::rng::time_to_seed(now, pid)
 }
 
+/// `RNG_Init(kind, seed)`: the generator seeded; Knuth-TAOCP (1997) by the
+/// R function `.TAOCP1997init(seed)` of base.
 // R: RNG.c:RNG_Init, RNG_Init_R_KT
 fn rng_init(cx: &mut Cx, kind: RngKind, seed: u32) -> RResult<()> {
     if kind == RngKind::UserUnif {
@@ -122,6 +124,8 @@ fn get_rng_kind(cx: &mut Cx, seeds: Option<Root<'_>>) -> RResult<bool> {
             cx.warning(&msg)?;
             return Ok(Some(None));
         }
+        // INTEGER(seeds): an ALTREP vector's data (a compact sequence
+        // expanded), as copy_seeds_in reads it too
         if v.needs_rooted_altrep() {
             return Err(not_yet(cx, None, "a package ALTREP '.Random.seed'"));
         }
@@ -208,6 +212,8 @@ pub fn get_rng_state(cx: &mut Cx) -> RResult<()> {
         if len == 1 && kind != RngKind::UserUnif {
             return randomize(cx, kind);
         }
+        // copy_seeds_in: INTEGER(seeds)[1..=len_seed] (past a shorter
+        // vector's end in C)
         let words: Vec<u32> = seeds.bind(cx).as_ints().unwrap()[1..].iter().take(len_seed).map(|&w| w as u32).collect();
         if words.len() < len_seed {
             return Err(not_yet(cx, None, "a '.Random.seed' shorter than its generator's seed"));
@@ -263,6 +269,8 @@ pub fn put_rng_state(cx: &mut Cx) -> RResult<()> {
     })
 }
 
+/// `RNGkind(newkind)`: a new generator, seeded from the old one's next
+/// uniform.
 // R: RNG.c:RNGkind
 fn rng_kind(cx: &mut Cx, newkind: i32) -> RResult<()> {
     let newkind = if newkind == -1 { RNG_DEFAULT as i32 } else { newkind };

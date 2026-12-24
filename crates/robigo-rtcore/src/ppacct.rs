@@ -29,6 +29,8 @@ pub struct PpSave {
 }
 
 impl Cx {
+    /// `E`, GNU R's evaluator protections at the current point minus
+    /// `R_EvalDepth`.
     #[inline(always)]
     pub fn pp_excess(&self) -> i32 {
         self.ctxs().pp_excess.get()

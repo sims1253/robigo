@@ -54,6 +54,8 @@ pub struct ApplyBatch {
         start: usize,
         n: usize,
     ) -> RResult<usize>,
+    /// Run `lapply` elements `start..n` directly into list `ans`, returning
+    /// `next_i` (`start..=n`).
     #[allow(clippy::type_complexity)]
     pub lapply: fn(
         cx: &mut Cx,
@@ -302,6 +304,9 @@ impl<'s> Loop<'s> {
                 }
             };
             if differs || cx.shared(self.ind.bind(cx)) {
+                // ind has been captured or removed by FUN: fix it up
+                // REPROTECT(ind = duplicate(ind)): the current index, which
+                // an active `i`'s setter receives from defineVar
                 let fresh = s.capture(cx, |cx, o| cx.duplicate(self.ind, o))?;
                 self.ind.replace_from(cx, fresh);
                 cx.define_var(self.isym, self.ind, self.rho)?;
@@ -358,6 +363,8 @@ pub fn do_lapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out
                 Ok(ans.finish().into())
             })
         })?;
+        // PROTECT(XX), PROTECT(ans), PROTECT(tmp), PROTECT(R_fcall),
+        // PROTECT_WITH_INDEX(ind), PROTECT_WITH_INDEX(loc.cell)
         let lp = Loop::new(cx, s, Which::Lapply, x, xx, fun, rho, 6)?;
         let mut i = 0;
         let mut allow_batch = true;
@@ -457,6 +464,9 @@ pub fn do_vapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out
             (s.root(cx, cx.nil()), s.root(cx, cx.nil()))
         };
         let fun_sym = fun;
+        // PROTECT(X), PROTECT(XX), PROTECT(value), PROTECT(ans), with
+        // names PROTECT(names) and PROTECT_WITH_INDEX(rowNames), then
+        // PROTECT(ind), PROTECT(tmp), PROTECT(R_fcall)
         let lp = Loop::new(cx, s, Which::Vapply, x, xx, fun_sym, rho, 7 + 2 * use_names as i32)?;
         // each value goes into `ans` as FUN returns it: its data copied, its
         // elements linked (SET_STRING_ELT, SET_VECTOR_ELT), so a later call
@@ -852,7 +862,11 @@ pub fn do_mapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out
                 }
             }
             cx.scope(|cx, t| {
+                // (under PROTECT(varyingArgs)?, vnames, mindex, nindex,
+                // fcall and ans: robigo_rtcore's ppacct)
                 let r = t.capture(cx, |cx, o| cx.with_pp_excess(5, |cx| cx.force_and_call(fcall, m as i32, rho, o)))?;
+                // lazy_duplicate of a referenced value: the value itself
+                // under reference counting
                 cx.owned_list(ans)?.set(i, r);
                 Ok(())
             })?;

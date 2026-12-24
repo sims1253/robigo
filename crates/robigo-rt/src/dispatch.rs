@@ -330,6 +330,8 @@ fn install_s3_signature<'s>(cx: &mut Cx, s: Scope<'s>, generic: &[u8], class: &[
     Ok(r)
 }
 
+/// installS3Signature's buffer (`MAXIDSIZE + 1`): a signature this long or
+/// longer is an error.
 const SIG_MAX_LENGTH: usize = 512;
 
 /// installS3Signature's memo: `generic.class` by its two parts (the
@@ -636,6 +638,8 @@ fn find_var_in_frame(cx: &mut Cx, rho: Root<'_>, sym: Root<'_>, out: Out<'_>) ->
     cx.find_var_in_frame3(rho, sym, true, out)
 }
 
+/// A function binding of `sym` in `rho`'s frame: a promise is forced (in
+/// `rho`), a non-function skipped. True when `out` holds a function.
 fn fun_in_frame(cx: &mut Cx, sym: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<bool> {
     let r = out.root();
     find_var_in_frame(cx, rho, sym, out)?;
@@ -816,6 +820,8 @@ fn lookup_from_top<'s>(
         let o = res.reset(cx);
         find_var_in_frame(cx, table, method, o)?;
         if res.bind(cx).sexptype() == PROMSXP {
+            // (registerS3method's and base's registrations are promises:
+            // forced, each is its value for good)
             if let Some(v) = forced(cx, res.bind(cx)) {
                 let v = v.sexp();
                 let o = res.reset(cx);
@@ -929,6 +935,8 @@ struct MethodEntry {
     top_box: (Global, u32),
     def: Global,
     table: Option<Global>,
+    /// The version of the table's box (`Rec::table_box`): the table is
+    /// held, and its box is its own for good.
     table_version: Option<u32>,
     chain: Vec<(Global, u32)>,
     found: Found,
@@ -1154,6 +1162,8 @@ pub fn do_usemethod(
         }
         let generic = s.out(cx).root();
         let o = generic.reset(cx);
+        // (GNU R's protections: PROTECT(argList), then PROTECT(generic),
+        // PROTECT(obj); robigo_rtcore's ppacct)
         cx.with_pp_excess(1, |cx| crate::eval(cx, arg_list[0], env, o))?;
         let g = generic.bind(cx);
         let gname = match g.as_vector::<Char<'_>>().filter(|v| g.sexptype() == STRSXP && v.len() == 1) {
@@ -2076,6 +2086,8 @@ const NO_SLOT: u32 = u32::MAX;
 
 const METHOD_SHAPES: usize = 16;
 
+/// A method frame shape: the code's shape, then the dispatch variables it
+/// lacks; `slots`, each variable's slot ([`NO_SLOT`] for a formal's name).
 pub struct MethodShape {
     code: Global,
     nformals: usize,
@@ -2298,6 +2310,11 @@ fn dispatch_method(
         let o = newcall.reset(cx);
         clone_call_with_head(cx, gcall, method, o)?;
         cx.set_context_callflag(cptr, ctxt::GENERIC);
+        // cptr->promargs: a closure method reads the generic's arguments
+        // from its record and frame where it can (call::apply_closure_generic);
+        // a builtin gets the list, made now if the generic's record has it
+        // lazy. Under the PROTECTs of the generic's and method's names,
+        // newvars, newcall and matchedarg.
         let r = if sxp.bind(cx).sexptype() == CLOSXP {
             cx.with_pp_excess(5, |cx| call::apply_closure_generic(cx, newcall, sxp, cptr, rho, &newvars, out))
         } else {
@@ -2931,6 +2948,8 @@ pub fn do_nextmethod(
             };
             let tv = t.bind(cx);
             if tv.sexptype() != NILSXP && tv.sexp() != cx.missing_arg().sexp() {
+                // SET_TYPEOF(t, LISTSXP): the `...` list as a pairlist (a
+                // copy: the frame's own DOTSXP is NextMethod's, unshared)
                 let l = s.out(cx).root();
                 let o = l.reset(cx);
                 cx.build(o, |cx| {
@@ -2963,6 +2982,8 @@ pub fn do_nextmethod(
         let klass = if klass.bind(cx).sexp() == unbound {
             let obj = s.out(cx).root();
             let o = obj.reset(cx);
+            // (under PROTECT(newcall), PROTECT(matchedarg): robigo_rtcore's
+            // ppacct)
             cx.with_pp_excess(2, |cx| get_object(cx, cptr, o))?;
             if !obj.bind(cx).is_object() {
                 return Err(cx.error("object not specified"));
@@ -3235,6 +3256,9 @@ pub fn do_nextmethod(
         // applyMethod expects that the parent of the caller is the caller
         // of the generic, so fixup by brute force (PR#15267)
         cx.set_context_sysparent(me, callenv);
+        // under PROTECT(newcall), PROTECT(matchedarg), PROTECT(generic),
+        // PROTECT(group), PROTECT(nextfun), PROTECT(s), PROTECT(method),
+        // PROTECT(newvars)
         cx.with_pp_excess(8, |cx| apply_method(cx, newcall, nextfun, matched, env, &newvars, out))
     })
 }
@@ -3393,6 +3417,8 @@ fn dispatch_or_eval<'o>(
             cx.scope(|cx, s2| {
                 let r = s2.out(cx).root();
                 let oo = r.reset(cx);
+                // under DispatchOrEval's PROTECT(x), PROTECT(pargs),
+                // PROTECT(rho1) (robigo_rtcore's ppacct)
                 hit = cx.with_pp_excess(3, |cx| usemethod(cx, gname, x, call, rho1, rho, b, id, pre.take(), oo))?;
                 if hit {
                     o.set(cx, r.bind(cx));
@@ -4051,6 +4077,8 @@ fn dispatch_group<'o>(
         }
         let res = s.out(cx).root();
         let o = res.reset(cx);
+        // under DispatchGroup's PROTECTs: lclass, rclass, lgr, rgr, m, the
+        // generic's and the suffix's strings, newvars, t and s
         cx.with_pp_excess(10, |cx| call::apply_closure(cx, t, sxp, pargs, rho, Some(&newvars), o))?;
         Ok(Some(res.bind(cx).sexp()))
     })?;
@@ -4389,6 +4417,9 @@ pub fn dispatch_special_tagged(
             cx.scope(|cx, s2| {
                 let r = s2.out(cx).root();
                 let oo = r.reset(cx);
+                // under R_DispatchOrEvalSP's PROTECT(args), then
+                // DispatchOrEval's PROTECT(x), PROTECT(pargs), PROTECT(rho1)
+                // (robigo_rtcore's ppacct)
                 hit = cx.with_pp_excess(4, |cx| usemethod(cx, gname, x, call, rho1, rho, b, id, pre.take(), oo))?;
                 o.set(cx, if hit { r.bind(cx) } else { cx.nil() });
                 Ok(())

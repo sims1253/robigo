@@ -67,6 +67,7 @@ pub struct Connections {
     c_methods: Cell<Option<CMethods>>,
     conn_finalizer: Cell<Option<RegisterConnFinalizer>>,
     sinks: RefCell<Vec<SinkEntry>>,
+    /// `R_ErrorCon`: connection index receiving `REprintf` (default `2` = stderr).
     error_con: Cell<i32>,
     error_con_pin: RefCell<Option<Global>>,
     /// True if any output `textConnection` received bytes via a `&Cx` sink
@@ -194,6 +195,7 @@ fn table(cx: &Cx) -> &Connections {
 struct InConv {
     cd: robigo_rtcore::clib::Iconv,
     inbuf: [u8; 25],
+    /// Negative values encode pending BOM checks (`-2`, `-3`, `-21`, `-31`, `-32`).
     inavail: i16,
     outbuf: [u8; 50],
     outpos: usize,
@@ -210,8 +212,10 @@ pub struct Conn {
     pub c: RconnC,
     pub class: &'static str,
     pub description: Vec<u8>,
+    /// `c.class` and `c.description` point into these.
     class_c: CString,
     description_c: CString,
+    /// `c.buff` points into this (`buff_init`'s buffer).
     buff: Vec<u8>,
     pub id: usize,
     /// `ex_ptr`: the `conn_id` external pointer (strong root for built-in connections).
@@ -228,6 +232,8 @@ pub struct Conn {
     inconv: Option<InConv>,
     outconv: Option<robigo_rtcore::clib::Iconv>,
     iconv_err: Option<String>,
+    /// What the gzip read an fgetc asked for gave ([`FgetcErr::Need`],
+    /// [`drive_need`]): the character, or `R_EOF`, the next fgetc returns.
     ready: Option<c_int>,
     cr_pending: bool,
 }
@@ -581,6 +587,8 @@ struct ConnReader {
 struct ConnWriter(*mut Conn);
 
 impl GzSrc for ConnReader {
+    /// `icon->read(buf, 1, buf.len(), icon)`: one read, its C count (a
+    /// damaged gzfile's [`GZ_NEG`] as it is).
     fn src_read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         assert!(!self.con.is_null(), "robigo: a gzcon's reader used without its connection");
         // SAFETY: `con` was made from the `&mut Box<Conn>` of the gzcon that
@@ -621,6 +629,9 @@ impl Write for ConnWriter {
 }
 
 impl Conn {
+    /// Whether reading the connection may warn, print, or wait on an
+    /// interruptible stream: its reads are made outside the connection table's
+    /// borrow.
     pub(crate) fn needs_cx_read(&self) -> bool {
         self.inconv.is_some()
             || matches!(
@@ -1235,6 +1246,7 @@ fn gzcon_open(c: &mut Conn, allow_intr: bool, temp_dir: Option<&[u8]>, utf8local
     Ok(())
 }
 
+/// `con->open(con)`: false with the warning GNU R gives.
 fn open_conn(c: &mut Conn, allow_intr: bool, temp_dir: Option<&[u8]>, utf8locale: bool) -> OpenResult {
     // R: connections.c:file_open/gzfile_open/text_open/etc.: reset con->save on open (#1094).
     c.c.save = crate::rconn::NO_SAVE;
@@ -1645,6 +1657,10 @@ pub(crate) fn read_cx(cx: &mut Cx, n: i32, buf: &mut [u8]) -> RResult<std::io::R
     read_items(cx, n, buf, 1)
 }
 
+/// [`read_cx`] as `con->read(buf, size, buf.len() / size, con)`: the
+/// `size`-byte items read. Every reader divides its byte count, R_gzread's
+/// -1 ([`GZ_NEG`]) too, but for gzcon_read's two counts returned as they
+/// are ([`GzStep::Whole`]).
 // R: connections.c:file_read, gzfile_read, gzcon_read
 pub(crate) fn read_items(cx: &mut Cx, n: i32, buf: &mut [u8], size: usize) -> RResult<std::io::Result<usize>> {
     if let Some((con_ptr, canread, read_fn)) =
@@ -1784,6 +1800,9 @@ fn raise_held(cx: &mut Cx, n: i32, id: usize, held: Vec<Held>) -> RResult<()> {
     for h in held {
         match h {
             Held::Warn { msg, z, depth, undo } => {
+                // the reader in the state it warned in while the handlers
+                // run (one may read the connection), then as the read
+                // left it
                 let mine = |c: &mut Conn| c.id == id;
                 let now = with_conn_quiet(cx, n, |c| {
                     mine(c).then(|| {
@@ -2734,6 +2753,8 @@ pub fn c_fgetc_internal(cx: &mut Cx, con: *mut RconnC) -> RResult<c_int> {
     fgetc_cx_r(cx, n, fgetc_internal)
 }
 
+/// `con->read(ptr, size, nitems, con)`: the items read whole (a damaged
+/// gzfile's -1 as `SIZE_MAX / size`, gzfile_read's).
 // R: connections.c:file_read (fread), gzfile_read
 pub fn c_read(cx: &mut Cx, buf: &mut [u8], size: usize, con: *mut RconnC) -> RResult<usize> {
     let n = slot_c(cx, con)?;
@@ -3357,6 +3378,8 @@ pub(crate) enum Cont {
 enum Act {
     Warn(&'static str),
     Print(String),
+    /// gzcon_read's return of a wrapped connection's negative count as
+    /// `(uInt) avail_in`, undivided ([`GzStep::Whole`]).
     Whole(usize),
     Err(std::io::Error),
     Pause,
@@ -3515,6 +3538,9 @@ impl<R: GzSrc> GzReader<R> {
         Ok(())
     }
 
+    /// `get_byte(s)` / `gzcon_byte(priv)`: the next input byte, `EOF` (-1)
+    /// at the end of the source. A file's failed read sets `*z` to
+    /// `Z_ERRNO`; a wrapped connection's is GNU R's error.
     // R: gzio.h:get_byte, connections.c:gzcon_byte
     fn get_byte(&mut self, z: &mut Zerr) -> std::io::Result<c_int> {
         if self.src_eof {
@@ -3628,6 +3654,10 @@ impl<R: GzSrc> GzReader<R> {
         Ok(x.wrapping_add((c as i64 as u64) << 24))
     }
 
+    /// A member's end (`inflate` returned `Z_STREAM_END`): its trailer
+    /// checked and the next member's header read, as R_gzread or gzcon_read
+    /// does. Where the loop stops (`Ok`, nothing to do: the next member is
+    /// under way).
     // R: gzio.h:R_gzread, connections.c:gzcon_read
     fn member_end(&mut self) -> std::io::Result<Stop> {
         let sum = self.crc.sum() as u64;
@@ -3753,6 +3783,9 @@ impl<R: GzSrc> GzReader<R> {
         let stop = match r {
             Err(_) => Stop::at(Zerr::DataError),
             Ok(Status::StreamEnd) => {
+                // the member's end reads the source: what it held, and an
+                // error GNU R raises there (the state Z_STREAM_END), are
+                // the stop's, met by the read that reaches it
                 let from = self.src.held().map_or(0, |h| h.len());
                 let mut stop = match self.member_end() {
                     Ok(stop) => stop,
@@ -3819,6 +3852,9 @@ impl<R: GzSrc> GzReader<R> {
         }
     }
 
+    /// Copy what the block holds into `out[n..]`: the new count, and the
+    /// stop found ahead ([`GzReader::ahead`]) if the copy reached it, which
+    /// a read reaching the block's boundary does.
     fn from_block(&mut self, out: &mut [u8], n: usize) -> (usize, Option<Stop>) {
         let left = self.oend - self.opos;
         let want = out.len() - n;
@@ -4441,6 +4477,8 @@ fn rconn_printf(c: &mut Conn, parts: &[&[u8]], allow_intr: bool) -> Result<(), W
         parts
     };
     let parts = parts_slice;
+    // errno = 0, then con->vfprintf: file_vfprintf's move to the write
+    // position is inside the call, and its errno is the message's
     robigo_rtcore::clib::set_errno(0);
     let (res, errno) = match &mut c.imp {
         Imp::File(f) => {
@@ -4486,6 +4524,8 @@ fn rconn_printf(c: &mut Conn, parts: &[&[u8]], allow_intr: bool) -> Result<(), W
 }
 
 // R: connections.c:Rconn_printf, stdout_vfprintf, stderr_vfprintf
+/// `dummy_vfprintf` for a custom connection: calls `con->write`, ignores its
+/// numeric return value, and propagates errors raised by the callback.
 fn custom_printf_bytes(cx: &mut Cx, n: i32, buf: &[u8]) -> RResult<()> {
     let (con_ptr, isopen, canwrite, write_fn) =
         with_conn(cx, n, |c| (&mut c.c as *mut RconnC, c.isopen(), c.canwrite(), c.c.write))?;
@@ -5368,6 +5408,8 @@ fn new_xzfile(desc: &[u8], mode: &str, compress: i32, alone: bool) -> Conn {
     c
 }
 
+/// `gzfile(description, open, encoding, compression)` (`bzfile`, `xzfile`
+/// and `zstdfile` share it: `CODE`).
 // R: connections.c:do_gzfile
 pub fn do_gzfile<const CODE: i32>(
     cx: &mut Cx,
@@ -6152,6 +6194,8 @@ pub fn do_sumconnection(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
     })
 }
 
+/// `con->open(con)` in the connection's own mode: false and the warning on
+/// failure (do_parse's `if(!con->open(con)) error(...)`).
 pub fn open(cx: &mut Cx, n: i32) -> RResult<bool> {
     let allow_intr = !cx.interrupts_suspended();
     let temp_dir = cx.temp_dir();
@@ -6234,6 +6278,9 @@ pub fn read_to_end(cx: &mut Cx, n: i32) -> RResult<(Vec<u8>, Vec<u8>)> {
     loop {
         match conn_read_cx(cx, n, &mut buf)? {
             Ok(0) => return Ok((all, raw)),
+            // a count past what was asked for, a negative int (a damaged
+            // gzfile's -1): Rconn_fgetc's buff_fill error, or (unbuffered)
+            // gzfile_fgetc_internal's R_EOF
             Ok(k) if k > buf.len() && buffered => return Err(cx.error("error reading from the connection")),
             Ok(k) if k > buf.len() => return Ok((all, raw)),
             Ok(k) => raw.extend_from_slice(&buf[..k]),
@@ -6859,6 +6906,8 @@ mod gz_reader_tests {
         let mut b = [0u8; 100];
         assert_eq!(r.read(&mut b).unwrap(), GzStep::Done(4));
         assert_eq!(&b[..4], b"plai");
+        // nothing left: len is (uInt) -1, which gzcon_read divides
+        // (`(size_t) len/size`)
         assert_eq!(r.read(&mut b).unwrap(), GzStep::Done(u32::MAX as usize));
         // the main loop: (uInt) avail_in, returned as it is (not divided)
         let mut r = GzReader::new(ThenNeg(gz(b"abc")[..10].to_vec(), false), GzKind::Con, true);
@@ -6971,6 +7020,8 @@ mod gz_conn_tests {
 
     #[test]
     fn a_member_end_that_goes_on_keeps_what_its_read_held() {
+        // member A fills the gzcon's input to its end: its end reads the
+        // gzfile, which warns there, and member B goes on
         let a = member(&vec![7u8; 16361]);
         assert_eq!(a.len(), 16384);
         let mut c = gzcon(gzfile(&bad_crc(&[a, gz(b"second member")].concat()), "rb"));

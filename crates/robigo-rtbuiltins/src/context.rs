@@ -47,6 +47,9 @@ enum Walked<'s> {
     List(Vec<Walked<'s>>),
 }
 
+/// `do_sys`: the `sys.*` family; `CODE` is names.c's (1 `sys.parent`, ...,
+/// 9 `sys.function`). The record they are evaluated in is the one the
+/// calling closure runs in (`getLexicalContext(R_GlobalContext->sysparent)`).
 // R: context.c:do_sys
 pub fn do_sys<const CODE: i32>(
     cx: &mut Cx,
@@ -125,6 +128,8 @@ pub fn do_sys<const CODE: i32>(
             }
             Walked::OnExit(id) => cx.sys_on_exit(id, out),
             Walked::Function(id) => {
+                // R_sysfunction's duplicate(cptr->callfun): the closure
+                // itself (module docs)
                 let c = cx.context(id).expect("robigo: a record on the chain");
                 if cx.has_frame_event_hook() {
                     cx.emit_frame_event(robigo_rtcore::FrameEvent::FrameReflect {
@@ -212,6 +217,8 @@ pub fn do_parentframe(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
     }
 }
 
+/// `.Internal(browserText(n))` (1), `.Internal(browserCondition(n))` (2),
+/// `.Internal(browserSetDebug(n))` (3).
 // R: context.c:do_sysbrowser
 #[cold]
 #[inline(never)]

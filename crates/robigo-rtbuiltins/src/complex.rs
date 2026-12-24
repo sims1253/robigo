@@ -10,6 +10,8 @@ const G_MOD: Generic = Generic::group("Complex", "Mod");
 const G_ARG: Generic = Generic::group("Complex", "Arg");
 const G_CONJ: Generic = Generic::group("Complex", "Conj");
 
+/// `Re`, `Im`, `Mod`, `Arg`, `Conj` (`complex.c:do_cmathfuns`).
+/// `OP`: 1=Re, 2=Im, 3=Mod, 4=Arg, 5=Conj.
 // R: complex.c:do_cmathfuns
 pub fn do_cmathfuns<const OP: u8>(
     cx: &mut Cx,

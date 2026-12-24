@@ -121,6 +121,8 @@ unsafe fn store_program(cx: &Cx, code: Sexp) {
         if !steps.iter().any(|f| matches!(f.kind, F_CMP_BR | F_CALL_FUN)) || steps.len() > u8::MAX as usize {
             return;
         }
+        // one byte per instruction (its step's index and one, or 0), then
+        // the steps, 8-aligned
         let n = table.len();
         let head = n.next_multiple_of(8);
         let bytes = head + steps.len() * size_of::<Fused>();
@@ -259,6 +261,8 @@ unsafe fn qualifies(cx: &Cx, code: Sexp, op: Sexp) -> Option<usize> {
                         f.typ() == BUILTINSXP && matches!(crate::prims::def(cx, f).name, "invisible" | "is.null")
                     }
                 }
+                // byte code's `x[[i]]` of one unnamed index: the object's
+                // dispatch check, then the default (`list_elt`'s fast path)
                 Op::StartSubset => !eval && i.c == 2,
                 Op::DfltSubset => !eval && i.g == 2 && i.c == 2 && i.fl & F_NAMES == 0,
                 _ => false,
@@ -392,6 +396,8 @@ struct Frame<'a> {
     caller: &'a dyn Scope,
     nslots: usize,
     args: [Arg; MAX_SLOTS],
+    /// The depth its evaluation points count from (an activation's
+    /// `depth`: the call's depth and one).
     depth: i32,
     st: *const crate::prims::RtState,
     limit: i32,
@@ -978,8 +984,12 @@ unsafe fn enter(
     unsafe {
         let v = View::of(code);
         let nslots = v.shape.std_len() as usize;
+        // (the verdict's bound, for this shape: code::reshape starts a
+        // copy's verdict again)
         debug_assert!(nslots <= MAX_SLOTS);
         let bc = v.profile == Profile::Bc;
+        // (byte code's `eval` raises the depth for its BCODESXP; an `Eval`
+        // body's own evaluations raise it, as their instructions say)
         let depth = at + bc as i32;
         let mut fr = Frame {
             code,
@@ -1168,6 +1178,8 @@ unsafe fn body(cx: &mut Cx, v: &View, fr: &mut Frame<'_>, nest: u32) -> Option<S
     }
 }
 
+/// [`body`]'s loop; `FUSED`: `kinds` and `steps` are the code's table.
+///
 /// # Safety
 /// As for [`body`].
 #[inline(always)]
@@ -1252,6 +1264,8 @@ unsafe fn body_loop<const FUSED: bool>(
                 }
                 // SAFETY: a symbol constant.
                 let sym = unsafe { v.k(i.e) };
+                // (as [`slot_read`], written out here: the hot path's code is
+                // tighter this way, by about 30 instructions a call)
                 match fr.formal(sym, i.f, v.shape) {
                     Some(k) => match fr.args[k] {
                         Arg::Value(s) => s,
@@ -1860,7 +1874,9 @@ unsafe fn list_elt(cx: &Cx, x: Slot, i: Slot) -> Option<Slot> {
 
 enum Step {
     Next(usize),
+    /// The run ends: its value, or None (it gives up).
     Done(Option<Slot>),
+    /// Its precondition failed: run its instructions one by one.
     Each,
 }
 

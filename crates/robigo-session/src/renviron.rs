@@ -81,6 +81,9 @@ fn warn(msg: &[u8]) {
     let _ = out.flush();
 }
 
+/// `process_Renviron(filename)`: each line of the file put in the
+/// environment; whether the file could be opened.
+///
 /// # Safety
 /// No other thread reads or writes the environment meanwhile.
 // R: Renviron.c:process_Renviron

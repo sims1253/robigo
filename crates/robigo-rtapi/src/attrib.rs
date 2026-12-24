@@ -960,6 +960,8 @@ fn ncols(cx: &mut Cx, x: Root<'_>) -> RResult<c_int> {
 
 // ---- pure leaf predicates & helpers (no allocation, no exit) ----------------
 
+/// `str2type(s)`: SEXPTYPE code for a type name, or -1.
+///
 /// # Safety
 /// `s` is a NUL-terminated C string.
 // R: util.c:str2type

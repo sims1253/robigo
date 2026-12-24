@@ -155,6 +155,8 @@ impl Cx {
                 count += 1;
             }
         }
+        // GNU R stores FRAME as read (R_NilValue for a hashed environment
+        // GNU R wrote)
         if f != nil {
             // SAFETY: `f` is rooted and live.
             if !unsafe { is_binding_list(f, nil) } {
@@ -253,6 +255,8 @@ impl Cx {
         }
         // SAFETY: as above, now checked to be a pairlist of binding cells.
         let cells = unsafe { binding_cells(f, nil) };
+        // a slot's location holds an index below MAX_SLOTS: MAX_SLOTS slots
+        // at most
         let n = cells.len();
         if n > MAX_SLOTS {
             return Err(env_error(
@@ -519,6 +523,8 @@ mod tests {
                 .unwrap();
             let r = cx.restore_env(u, twice, nil);
             assert_eq!(err(cx, r), "robigo: a serialized frame that binds a variable twice is not implemented yet");
+            // (a table that is an ALTREP list: robigo-rtcore makes none to
+            // test with)
         });
     }
 

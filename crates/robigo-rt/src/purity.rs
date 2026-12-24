@@ -1032,6 +1032,8 @@ pub unsafe fn scan(cx: &Cx, exprs: &[Sexp]) -> Result<(), Need> {
             }
             let mut a = e;
             while a != nil && matches!(a.typ(), LISTSXP | LANGSXP | DOTSXP) {
+                // (an argument list's cell too: cmp.R walks the argument
+                // lists as objects, `as.list()` and `[[`)
                 if a != e && a.attrib_raw() != nil && dispatches(Ref::from_sexp(a, cx)) {
                     return Err(Need::Handoff(Reason::Dispatch));
                 }

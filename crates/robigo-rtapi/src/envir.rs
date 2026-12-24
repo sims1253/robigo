@@ -164,6 +164,8 @@ crate::entry_internal! {
         Ok(r.bind(cx).sexp())
     }
 
+    /// `SETCDR(env, enclos)`: an environment's CDR is its ENCLOS (nanonext's
+    /// `NANO_SET_ENCLOS`).
     // R: memory.c:SETCDR (an ENVSXP's enclos field)
     [2] fn robigo_rtapi_env_set_enclos(env: Sexp, enclos: Sexp) -> () => |cx, _s| {
         if !matches!(enclos.bind(cx).sexptype(), ENVSXP | NILSXP) {

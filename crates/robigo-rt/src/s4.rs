@@ -25,6 +25,8 @@ pub type QuickMethodRustFn = fn(&mut Cx, Root<'_>, Root<'_>, Root<'_>, Out<'_>) 
 pub enum StdGenPtr {
     Unset,
     NonGeneric,
+    /// Native C dispatch function registered by `methods` via
+    /// `R_set_standardGeneric_ptr(val, envir)`: `SEXP (*)(SEXP, SEXP, SEXP)`.
     Native(*const c_void),
     Rust(StdGenRustFn),
 }
@@ -1282,6 +1284,9 @@ pub fn has_methods(cx: &Cx, op: Ref<'_>) -> bool {
     matches!(table.get(offset).map(|e| e.state), Some(PrimMethodState::HasMethods | PrimMethodState::NeedsReset))
 }
 
+/// `R_possible_dispatch(call, op, args, rho, promisedArgs)`: attempts S4
+/// primitive dispatch for `op`. Returns `Ok(true)` if dispatched (result
+/// written to `out`), or `Ok(false)` to fall through to S3 / default.
 // R: objects.c:R_possible_dispatch
 pub fn possible_dispatch(
     cx: &mut Cx,

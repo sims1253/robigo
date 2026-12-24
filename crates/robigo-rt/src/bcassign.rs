@@ -676,6 +676,8 @@ pub unsafe fn run(cx: &mut Cx, act: &Act, dst: Reg, rhs: Reg, plan: Sexp, super_
         let r = body(cx, s, plan, rho, saverhs, super_);
         links::release(cx, old);
         r?;
+        // (R_Visible as the setter calls left it: bcEval's ENDASSIGN; a
+        // tail assignment's invisibility is the code's, cmp.R's INVISIBLE)
         act.out(dst).set(cx, saverhs.bind(cx));
         Ok(())
     })

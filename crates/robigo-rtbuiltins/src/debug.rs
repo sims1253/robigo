@@ -23,6 +23,8 @@ fn find_char_fun(cx: &mut Cx, arg0: Root<'_>, env: Root<'_>, out: Out<'_>) -> RR
     }
 }
 
+/// `.Internal(debug(fun, text, condition))` (0), `.Internal(undebug(fun))` (1),
+/// `.Internal(isdebugged(fun))` (2), `.Internal(debugonce(fun, text, condition))` (3).
 // R: debug.c:do_debug
 #[cold]
 #[inline(never)]
@@ -72,6 +74,7 @@ pub fn do_debug<const CODE: i32>(
     })
 }
 
+/// `.Primitive(".primTrace")` (0) and `.Primitive(".primUntrace")` (1).
 // R: debug.c:do_trace
 #[cold]
 #[inline(never)]
@@ -96,6 +99,7 @@ pub fn do_trace<const CODE: i32>(
     })
 }
 
+/// `.Internal(traceOnOff(on))` (0) and `.Internal(debugOnOff(on))` (1).
 // R: debug.c:do_traceOnOff
 #[cold]
 #[inline(never)]

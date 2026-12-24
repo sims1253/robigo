@@ -236,6 +236,8 @@ pub(crate) fn landed<const EXEC: bool>(
     })
 }
 
+/// One continuation of [`landed`]'s loop, `val`'s: its value in `res` and
+/// true, or false with the next continuation in `val`.
 // R: eval.c:handle_exec_continuation
 fn step(cx: &mut Cx, s: robigo_rtcore::Scope<'_>, val: Root<'_>, res: Root<'_>) -> RResult<bool> {
     let (call, rho, op) = {
@@ -247,6 +249,9 @@ fn step(cx: &mut Cx, s: robigo_rtcore::Scope<'_>, val: Root<'_>, res: Root<'_>) 
     let nil = s.root(cx, cx.nil());
     cx.owned_list(val)?.set(ENV, nil);
     if op.bind(cx).sexptype() != CLOSXP {
+        // Ideally this should handle BUILTINSXP/SPECIALSXP calls in the
+        // standard way as in eval() or bceval(). For now, just build a new
+        // call and eval.
         let expr = s.capture(cx, |cx, o| {
             cx.build(o, |cx| {
                 let rest = call.bind(cx).as_cons().map_or(cx.nil(), |c| c.cdr());

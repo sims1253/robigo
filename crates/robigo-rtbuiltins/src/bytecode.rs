@@ -18,6 +18,7 @@ use robigo_rtcore::{Args, Cx, Out, RResult, Ref, Root, View};
 
 pub const VERSION: i32 = 12;
 pub const MIN_VERSION: i32 = 9;
+/// `BCMISMATCH_OP`: the code of a version mismatch is the version and this.
 pub const BCMISMATCH_OP: i32 = 0;
 pub const OPCOUNT: usize = 129;
 

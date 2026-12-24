@@ -71,6 +71,8 @@ pub(crate) fn record_graphic_op_impl(cx: &mut Cx, op: Root<'_>, args: Root<'_>, 
         return Ok(());
     }
     let new_elt = cx.scope(|cx, s| {
+        // GNU R's `GErecordGraphicOperation`: each entry is `list2(op, args)`
+        // = `CONS(op, CONS(args, R_NilValue))`.
         let entry = s.capture(cx, |cx, o| {
             cx.build(o, |cx| {
                 let tail = cx.cons(args.bind(cx), cx.nil())?;
@@ -281,6 +283,8 @@ fn play_snapshot_impl(cx: &mut Cx, snapshot: Root<'_>, dd: *mut GEDevDesc) -> RR
         };
         let dup = s.capture(cx, |cx, o| cx.duplicate(dl_r, o))?;
         let snap_sexp = snapshot.bind(cx).sexp();
+        // Restore each graphics system's state from snapshot (passing the whole snapshot list,
+        // matching GNU R's `GEplaySnapshot` -> `callback(GE_RestoreSnapshotState, dd, snapshot)`).
         for i in 0..MAX_GRAPHICS_SYSTEMS {
             // SAFETY: live GEDevDesc.
             let sd = unsafe { (*dd).gesd[i] };
@@ -1439,6 +1443,7 @@ pub unsafe extern "C" fn GESymbol(
     }
 }
 
+/// Arguments packed by `api.c:GEXspline` for `robigo_rtapi_ge_xspline`.
 #[repr(C)]
 pub struct XsplineArgs {
     pub n: c_int,

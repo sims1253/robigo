@@ -777,6 +777,10 @@ pub(crate) unsafe fn install<'a>(
         }
     };
 
+    // -- the heap segments' pointer words, by the bitmap. When the process
+    // took over the image's constants and symbols where they are (a fresh
+    // process), every word into the image moves by the same delta, and by
+    // none at the link address: nothing to rewrite then.
     let uniform =
         fast_arena || (shared_adopted && (0..t.sym_count).all(|i| finals[i].addr() == base + t.syms_off + sym_off(i)));
     let need_reloc = !(uniform && delta == 0 && !cfg!(miri));

@@ -77,6 +77,7 @@ struct Table {
 }
 
 impl Clone for Witness {
+    /// (a new isolate state's copy: nothing under watch)
     fn clone(&self) -> Witness {
         Witness::new(self.report.clone())
     }
@@ -177,6 +178,9 @@ fn theirs(x: Sexp) -> bool {
     unsafe { matches!(x.typ(), LANGSXP | LISTSXP | BCODESXP) && x.extra() & robigo_heap::extra::cell::THEIRS != 0 }
 }
 
+/// Whether code `x` (a body, a promise's code) is theirs: the cell, or
+/// for byte code its source (constant 0: a function cmp.R compiled at run
+/// time, the JIT's, holds the source of theirs).
 fn code_theirs(x: Sexp) -> bool {
     if theirs(x) {
         return true;
@@ -436,6 +440,22 @@ fn body_theirs(body: Sexp) -> bool {
     !matches!(unsafe { body.typ() }, LANGSXP | BCODESXP) || code_theirs(body)
 }
 
+/// [`robigo_rtcore::Hooks::witness_force`]: a promise's force, its code
+/// `expr` about to be evaluated in `env`. GNU R forces these too, and their
+/// evaluation runs nothing of the user's that the other checks miss:
+///
+/// - a value, a symbol or a promise (a constant evaluates to itself; a
+///   lookup that runs code forces a promise or applies an active
+///   binding's function, and a promise's own force, each seen on its own),
+///   and `quote(x)` (`R_compileExpr`'s argument);
+/// - a lazy-load fetch (`lazyLoadDBfetch(...)` in `lazyLoadDBexec`'s
+///   frame, an environment of base's);
+/// - in an environment of base's or the compiler's: their code
+///   ([`code_theirs`]: cmp.R's and base's calls' arguments), or a call
+///   whose function and arguments are names and constants (one C code
+///   builds: `lapply`'s `X[[i]]`; what it calls is seen as it is applied).
+///
+/// Any other is a violation.
 fn witness_force(cx: &mut Cx, expr: Sexp, env: Sexp) {
     if !is_code(expr) || quoted(cx, expr) {
         return;

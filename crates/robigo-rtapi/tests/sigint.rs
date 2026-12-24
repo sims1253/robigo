@@ -43,6 +43,8 @@ fn run(name: &str, script: &str, markers: usize) -> (Vec<u8>, Vec<u8>, i32) {
     std::fs::write(&file, script).unwrap();
     let mut cmd = db_tree::rt_command();
     cmd.arg(&file).env("LANGUAGE", "en").env("LC_ALL", "C.UTF-8").env("TZ", "UTC");
+    // (an inherited R_HOME, GNU R's, robigo-rt ignores with a warning on
+    // stdout)
     cmd.env("R_DEFAULT_PACKAGES", "NULL")
         .env_remove("R_HOME")
         .env_remove("ROBIGO_FAIL_ALLOC_AT")

@@ -248,6 +248,8 @@ pub fn do_readbin(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
             return Err(cx.error("cannot open the connection"));
         }
     }
+    // the read; an error in it closes a connection readBin opened (the
+    // context's cend, con_cleanup's checkClose)
     let id = match ncon {
         Some(ncon) => with_conn(cx, ncon, |c| c.id)?,
         None => 0,

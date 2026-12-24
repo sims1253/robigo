@@ -98,6 +98,7 @@ unsafe impl Send for ProcessForkState {}
 
 static PROCESS_FORK_STATE: Mutex<ProcessForkState> = Mutex::new(ProcessForkState::new());
 
+/// One child entry (or cleanup mark with `pid == -1`) owned by one isolate.
 // R: parallel/src/fork.c:child_info_t
 struct ChildInfo {
     pid: libc::pid_t,
@@ -135,6 +136,7 @@ pub(super) fn install(cx: &mut Cx) {
 const PARENT_PID: robigo_inputs::Why =
     robigo_inputs::Why::process("parallel's children table", "the parent's id, compared with the children's");
 
+/// A wait's clock: a timeout measured, never kept.
 const WAIT: robigo_inputs::Why = robigo_inputs::Why::process("parallel's waits", "a timeout measured, never kept");
 
 fn state(cx: &Cx) -> &ParallelState {
@@ -353,6 +355,7 @@ fn kill_and_detach_child_ci(ci: &mut ChildInfo, sig: c_int) -> Option<c_int> {
     kill_err
 }
 
+/// Kill an unwaited detached child. Returns `Some(errno)` if `kill` failed.
 // R: parallel/src/fork.c:kill_detached_child_ci
 fn kill_detached_child_ci(ci: &mut ChildInfo, sig: c_int) -> Option<c_int> {
     if ci.waitedfor || ci.pid <= 0 {
@@ -827,6 +830,8 @@ crate::entry_internal! {
 
         let res_vals: [i32; 3];
         if pid == 0 {
+            // Child process: restore parent's pre-parallel SIGCHLD disposition and close
+            // every inherited master-side pipe fd across all isolates while owning `pstate`.
             let old_sig = pstate.old_sigchld.take();
             pstate.sigchld_refcount = 0;
             let inherited_fds = std::mem::take(&mut pstate.open_pipe_fds);

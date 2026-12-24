@@ -220,6 +220,8 @@ y <- 2
     );
     for (p, m, mut r) in sessions() {
         r.val(&src);
+        // (a constant forwarded through `...` is a promise under both
+        // profiles: DODOTS makes one)
         assert_eq!(r.val("g(1, y)"), strs(&["delayed", "delayed", "forced", "delayed"]), "{p:?} materialize={m}");
         assert_eq!(r.val("k(y, y)"), strs(&["forced", "delayed", "forced", "delayed"]), "{p:?} materialize={m}");
     }
@@ -342,6 +344,8 @@ fn recursive_and_interrupted_promises() {
 fn find_fun_forces_an_argument() {
     for (p, m, mut r) in sessions() {
         r.val(BT);
+        // `c(...)` looks `c` up from f's frame: findFun forces the
+        // argument `c` (a constant is a value under `Bc`)
         let want = if p == Profile::Eval {
             strs(&["delayed", "forced", "delayed"])
         } else {

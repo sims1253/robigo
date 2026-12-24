@@ -416,6 +416,18 @@ impl PdfDesc {
         write_bytes(&mut w, &mut pos, header.as_bytes())?;
         write_bytes(&mut w, &mut pos, b"%\xe2\xe3\xcf\xd3\n")?;
 
+        // Object numbering:
+        // 1: Catalog
+        // 2: Info
+        // 3: Pages
+        // 4: Resources
+        // 5..=9: Fonts F1..F5
+        // next: ExtGState objects (stroke_alphas, fill_alphas, blend_modes, masks)
+        // next: Mask Form XObjects
+        // next: Group Form XObjects
+        // next: Pattern / Shading / Function objects
+        // next: Raster XObjects (and SMasks)
+        // next: Page + Contents pairs
         let n_fonts = 5usize;
         let first_font_obj = 5usize;
         let first_gs_obj = first_font_obj + n_fonts;

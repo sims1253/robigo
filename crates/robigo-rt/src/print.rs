@@ -40,6 +40,7 @@ pub struct PrintData {
     pub right: bool,
     pub digits: i32,
     pub scipen: i32,
+    /// `max`: at most `max + 1` elements are printed.
     pub max: usize,
     pub gap: i32,
     pub width: i32,
@@ -585,6 +586,8 @@ pub fn print_value_rec(cx: &mut Cx, s: Root<'_>, data: &PrintData) -> RResult<()
             );
             b.extend_from_slice(b">\n");
             cx.rprintf(&b);
+            // skip attribute printing for CHARSXP; they are used in
+            // managing the CHARSXP cache.
             return Ok(());
         }
         EXPRSXP | LANGSXP => print_language(cx, s, data)?,
@@ -2025,6 +2028,8 @@ pub fn do_prmatrix(
         let r = args.root(4);
         as_integer(cx, r)?
     };
+    // R_print.right = (Rprt_adj) asInteger(right): a string's adjustment
+    // (centre and none too); any other non-zero value pads as right does
     let just = match right {
         0 => Justify::Left,
         2 => Justify::Centre,
@@ -2194,6 +2199,9 @@ fn printdefault(cx: &mut Cx, x: Root<'_>, pargs: Root<'_>, missings: &[bool], da
             return Err(cx.error("invalid 'useSource' argument"));
         }
         data.use_source = if us != 0 { USESOURCE } else { 0 };
+        // the arguments forwarded: the supplied settings, then `...`
+        // (GNU R relinks print.default's own pairlist; a new one is the
+        // same list)
         let keep: Vec<usize> =
             (0..cells.len()).filter(|&i| i >= 8 || !missings.get(i).copied().unwrap_or(false)).collect();
         let fwd = sc.out(cx);

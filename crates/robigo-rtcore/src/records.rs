@@ -188,6 +188,11 @@ fn poison(p: NonNull<Slot>) {
     }
 }
 
+/// A slot reserved for the next record its holder pushes
+/// ([`crate::Cx::with_reserved`], [`crate::Cx::function_context_raw`]), and
+/// its fill area, which holds a `T` for the record's owner while the
+/// reservation lasts (`'r`). One record is pushed in it at most: pushing
+/// consumes the reservation.
 pub struct Reserved<'r, T> {
     pub(crate) slot: NonNull<Slot>,
     _r: PhantomData<(&'r mut (), *mut T)>,

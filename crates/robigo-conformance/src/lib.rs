@@ -409,6 +409,8 @@ fn identity_features_in(get: impl Fn(&str) -> Option<OsString>) -> (Vec<&'static
     if get("R_VSIZE").is_none() && get("R_MAX_VSIZE").is_none() {
         f.push("default-vsize");
     }
+    // (std::env::var's read: a non-UTF-8 value counts as unset, as the
+    // runtime's mover reads it, robigo-heap gc/mover.rs policy_from_env)
     if get("ROBIGO_GC_MOVE").and_then(|v| v.into_string().ok()).is_none_or(|v| v.is_empty() || v == "0") {
         f.push("address-identity");
     }
@@ -429,6 +431,9 @@ fn withhold(features: &[&'static str], withhold: &str) -> Result<Vec<&'static st
     Ok(f)
 }
 
+/// The architecture feature of the build under test ([`KNOWN_FEATURES`]):
+/// the conformance runner and the binary it tests are built for the same
+/// target.
 const ARCH_FEATURE: Option<&str> = if cfg!(target_arch = "x86_64") {
     Some("arch-x86_64")
 } else if cfg!(target_arch = "aarch64") {

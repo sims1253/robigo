@@ -517,6 +517,8 @@ pub fn do_browser(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, ou
     })
 }
 
+/// Returns `Ok(true)` if `return(val)` landed on `CTXT_BROWSER` (writing `ret`),
+/// `Ok(false)` if `browser_repl` exited normally (`c`/`n`/`s`/`f`/empty/EOF).
 #[cold]
 #[inline(never)]
 fn run_browser_core_inner(
@@ -716,6 +718,8 @@ pub(crate) fn try_eval_debug_special<'o>(
                 _ => unreachable!(),
             }
         } else {
+            // `(` is a builtin whose argument is evaluated via `eval` (which
+            // dispatches inner debugged control-flow forms through us).
             let exact = crate::prims::prim_name(cx, fun.bind(cx)) == Some("(");
             let one_arg = e
                 .bind(cx)

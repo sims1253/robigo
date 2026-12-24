@@ -32,6 +32,8 @@ pub const SORTED_INCR_NA_1ST: i32 = 2;
 pub const SORTED_DECR: i32 = -1;
 pub const SORTED_DECR_NA_1ST: i32 = -2;
 
+/// GNU R's `Registry`: a preserved pairlist whose CDR lists the classes'
+/// entries, `list4(class, psym, stype, iptr)` tagged by the class symbol.
 #[derive(robigo_heap::Persist)]
 struct AltrepRegistry(Global);
 crate::impl_persist_ext!(AltrepRegistry, "rtcore::AltrepRegistry");
@@ -721,6 +723,8 @@ impl Cx {
         let f = x.bind(self).altvec_elt_method();
         if f.is_null() {
             self.check_package_altrep_elt(x, &[INTSXP, LGLSXP], i, true, "altinteger_elt")?;
+            // GNU R's default Elt is `INTEGER(x)[i]` and the like: the
+            // writable DATAPTR
             let p = self.altvec_dataptr(x, true)? as *const i32;
             // SAFETY: `p` is the materialized INTSXP/LGLSXP data pointer and `i < len`.
             return Ok(unsafe { *p.add(i) });
@@ -748,6 +752,8 @@ impl Cx {
         let f = x.bind(self).altvec_elt_method();
         if f.is_null() {
             self.check_package_altrep_elt(x, &[REALSXP], i, true, "altreal_elt")?;
+            // GNU R's default Elt is `INTEGER(x)[i]` and the like: the
+            // writable DATAPTR
             let p = self.altvec_dataptr(x, true)? as *const f64;
             // SAFETY: `p` is the materialized REALSXP data pointer and `i < len`.
             return Ok(unsafe { *p.add(i) });
@@ -768,6 +774,8 @@ impl Cx {
         self.check_package_altrep_elt(x, &[RAWSXP], i, true, "altraw_elt")?;
         let f = x.bind(self).altvec_elt_method();
         if f.is_null() {
+            // GNU R's default Elt is `INTEGER(x)[i]` and the like: the
+            // writable DATAPTR
             let p = self.altvec_dataptr(x, true)? as *const u8;
             // SAFETY: `p` is the materialized RAWSXP data pointer and `i < len`.
             return Ok(unsafe { *p.add(i) });
@@ -788,6 +796,8 @@ impl Cx {
         self.check_package_altrep_elt(x, &[CPLXSXP], i, true, "altcomplex_elt")?;
         let f = x.bind(self).altvec_elt_method();
         if f.is_null() {
+            // GNU R's default Elt is `INTEGER(x)[i]` and the like: the
+            // writable DATAPTR
             let p = self.altvec_dataptr(x, true)? as *const Rcomplex;
             // SAFETY: `p` is the materialized CPLXSXP data pointer and `i < len`.
             return Ok(unsafe { *p.add(i) });
@@ -801,6 +811,8 @@ impl Cx {
         Ok(v)
     }
 
+    /// GNU R's `ALTSTRING_ELT(x, i)` for a package ALTREP object.
+    /// Runs with GC inhibited, matching GNU R's `R_GCEnabled = FALSE`.
     // R: altrep.c:ALTSTRING_ELT
     #[cold]
     #[inline(never)]
@@ -848,6 +860,8 @@ impl Cx {
         Ok(())
     }
 
+    /// GNU R's `ALTSTRING_SET_ELT(x, i, v)` for a package ALTREP object.
+    /// Runs with GC inhibited, matching GNU R's `R_GCEnabled = FALSE`.
     // R: altrep.c:ALTSTRING_SET_ELT
     #[cold]
     #[inline(never)]
@@ -870,6 +884,8 @@ impl Cx {
         Ok(())
     }
 
+    /// GNU R's `ALTLIST_ELT(x, i)` for a package ALTREP object, stored in `out`.
+    /// Runs with GC inhibited, matching GNU R's `R_GCEnabled = FALSE`.
     // R: altrep.c:ALTLIST_ELT
     #[cold]
     #[inline(never)]
@@ -900,6 +916,8 @@ impl Cx {
         Ok(())
     }
 
+    /// GNU R's `ALTLIST_SET_ELT(x, i, v)` for a package ALTREP object.
+    /// Runs with GC inhibited, matching GNU R's `R_GCEnabled = FALSE`.
     // R: altrep.c:ALTLIST_SET_ELT
     #[cold]
     #[inline(never)]
@@ -1492,6 +1510,9 @@ impl AltvecAtomic for Rcomplex {
     const SEXPTYPE: u8 = CPLXSXP;
 }
 
+/// A class object's base type (`ALTREP_CLASS_BASE_TYPE`): the third
+/// element of its ATTRIB.
+///
 /// # Safety
 /// `class` is a live class object made by [`methods_size`]'s caller, its
 /// ATTRIB `list3(csym, psym, stype)`.

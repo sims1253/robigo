@@ -109,6 +109,8 @@ fn the_fetch_check_follows_the_readers_grammar() {
             runs_code(ses, &format!("{H3}19\n2\n249\n0\n2\n262665\n4\nbase\n254\n262153\n3\n1.0\n{UNREGISTERED}")),
             "a namespace's name with attributes"
         );
+        // (alone, base's namespace with an attributed name is registered:
+        // the attribute item read is what finds it)
         assert!(
             !runs_code(ses, &format!("{H3}249\n0\n2\n262665\n4\nbase\n254\n262153\n3\n1.0\n")),
             "base's namespace, its name with attributes"
@@ -223,6 +225,8 @@ fn the_fetch_check_refuses_what_the_reader_refuses() {
         assert!(runs_code(ses, &format!("{H3}1\n262153\n3\na\\000b\n")), "a symbol's name with a NUL");
         assert!(runs_code(ses, &format!("{H3}9\n3\na\\000b\n")), "a CHARSXP with a NUL");
 
+        // compact sequences: an increment other than 1 or -1; one inside
+        // a list is materialized
         assert!(!runs_code(ses, &format!("{H3}{}", compact(10, 1))), "1:10");
         assert!(!runs_code(ses, &format!("{H3}{}", compact(10, -1))), "a decreasing sequence");
         assert!(runs_code(ses, &format!("{H3}{}", compact(10, 2))), "an increment of 2");

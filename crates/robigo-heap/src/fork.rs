@@ -153,6 +153,8 @@ static PREPARES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 
 static REGISTERED: AtomicBool = AtomicBool::new(false);
 
+// The callbacks travel as data pointers: a `fn()` is one on every target
+// this crate builds for, and the conversion back is a transmute.
 const _: () = assert!(std::mem::size_of::<fn()>() == std::mem::size_of::<*mut ()>());
 
 /// Give the fork handlers the embedder's locks, taken before the arena's

@@ -92,6 +92,10 @@ impl SearchKind {
     }
 }
 
+/// Note a dispatch of `generic` (`kind`) on the classes `klass` (a
+/// character vector; `explicit`: from a class attribute), its search
+/// trying `klass[from..]` (`from` > 0: the class field's `skipped;tried`),
+/// called from `callrho`, when cmp.R is on the stack.
 #[cold]
 pub fn note(cx: &Cx, kind: SearchKind, generic: &[u8], klass: Ref<'_>, from: usize, explicit: bool, callrho: Ref<'_>) {
     let Some(path) = file() else { return };

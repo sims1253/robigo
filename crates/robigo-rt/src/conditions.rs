@@ -64,6 +64,8 @@ pub struct CondState {
     /// R_data_class2's cached implicit class vectors (marked not mutable).
     #[persist(rebuild = "Default::default()")]
     pub implicit_classes: RefCell<crate::dispatch::ImplicitClasses>,
+    /// The internal generics' primitives by name (`DispatchOrEval`'s `op`),
+    /// as offsets into the primitive table.
     #[persist(rebuild = "Default::default()")]
     pub prim_names: RefCell<Vec<(String, usize)>>,
     /// Frame shapes with neither `.packageName` nor `.__NAMESPACE__.`
@@ -165,6 +167,9 @@ fn dcall(cx: &Cx, call: Ref<'_>) -> Vec<u8> {
     }
 }
 
+/// Force the unforced promises `call` holds, as deparsing it for a
+/// message does (`deparse2buff`'s PROMSXP case evaluates the promise):
+/// NextMethod's `fixcall` puts its `...` promises into the method's call.
 // R: deparse.c:deparse2buff (PROMSXP)
 fn force_call_promises(cx: &mut Cx, call: Root<'_>) -> RResult<()> {
     fn walk<'g, 's>(cx: &'g Cx, s: Scope<'s>, x: Ref<'g>, acc: &mut Vec<Root<'s>>) {
@@ -1068,6 +1073,8 @@ fn save_traceback(cx: &mut Cx) -> RResult<()> {
         for (c, sr) in &calls {
             let o = s.out(cx);
             let r = o.root();
+            // (GNU R duplicates deeply; a shallow copy shares the
+            // arguments, which nothing here writes)
             cx.shallow_duplicate(*c, o)?;
             if sr.bind(cx).sexptype() != NILSXP {
                 let sro = s.out(cx);
@@ -1177,6 +1184,8 @@ fn invoke_restart(cx: &mut Cx, r: Root<'_>, arglist: Root<'_>) -> RError {
             if this == exit.bind(cx).sexp() {
                 cx.set_restart_stack(rest);
                 if let robigo_rtcore::View::ExtPtr(p) = exit.bind(cx).view() {
+                    // R_JumpToContext(c, CTXT_RESTART, R_RestartToken): an
+                    // internal restart's exit is its record's address
                     let addr = p.addr() as usize;
                     let Some(target) = context_at(cx, addr) else {
                         return cx.error("target context is not on the stack");

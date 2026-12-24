@@ -1220,6 +1220,8 @@ fn make_local(cx: &mut Cx, s: Scope<'_>, call: Root<'_>, x: Root<'_>) -> RResult
     Ok(())
 }
 
+/// `do_subassign_dflt`: `[<-`'s default method. The window holds `x`, the
+/// subscripts and the value (last).
 // R: subassign.c:do_subassign_dflt, SubAssignArgs
 pub fn do_subassign_dflt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let n = args.len();
@@ -1294,6 +1296,8 @@ fn delete_one(cx: &mut Cx, x: Root<'_>, which: i64, out: Out<'_>) -> RResult<()>
     delete_list_elements(cx, x, &Subscript::of(vec![which + 1]), out)
 }
 
+/// `do_subassign2_dflt`: `[[<-`'s default method. The window holds `x`,
+/// the subscripts and the value (last).
 // R: subassign.c:do_subassign2_dflt
 pub fn do_subassign2_dflt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let n = args.len();
@@ -1948,6 +1952,8 @@ fn pairlist_assign(cx: &mut Cx, s: Scope<'_>, x: Root<'_>, nlist: Root<'_>, val:
     };
     if head_match {
         if is_null {
+            // the rest of the list takes the head's attributes, OBJECT and
+            // S4 bits; the head's car is released; the rest is the result
             let rest = s.root(cx, x.bind(cx).as_cons().unwrap().cdr());
             if rest.bind(cx).sexptype() != NILSXP {
                 let attrib = s.root(cx, x.bind(cx).attrib().unwrap());

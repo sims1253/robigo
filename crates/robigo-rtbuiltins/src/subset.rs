@@ -406,6 +406,8 @@ fn set_attrs<'g>(cx: &'g Cx, r: Ref<'g>, a: &Attrs<'g>) -> Result<Ref<'g>, NeedG
             Ok(v.finish().into())
         }};
     }
+    // the fresh result is re-made with its attributes: a builder applies
+    // them to an unpublished vector
     match r.view() {
         View::Lgl(_) => with!(Lgl),
         View::Int(_) => with!(i32),
@@ -751,6 +753,8 @@ fn matrix_subset(cx: &mut Cx, x: Root<'_>, si: &[Root<'_>], call: Root<'_>, drop
         return Err(cx.error_call(Some(call), "matrix subscripting not handled for this type"));
     }
     cx.scope(|cx, s| {
+        // MATRIX_SUBSET_LOOP: column by column (the positions are in range:
+        // int_arraySubscript checked them)
         let mut flat = Vec::with_capacity(nrs * ncs);
         for &jj in &sc {
             for &ii in &sr {
@@ -1201,6 +1205,9 @@ pub fn env_value(cx: &mut Cx, env: Root<'_>, name: &[u8], out: Out<'_>) -> RResu
     })
 }
 
+/// [`env_value`] of the symbol `sym`. `R_subset3_dflt` of an environment
+/// and an ASCII symbol's name is this: `installTrChar(PRINTNAME(sym))` is
+/// `sym` itself.
 pub fn env_value_sym(cx: &mut Cx, env: Root<'_>, sym: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
         let v = s.out(cx);
@@ -1373,6 +1380,9 @@ pub fn subset3_dflt(cx: &mut Cx, x: Root<'_>, input: Root<'_>, call: Root<'_>, o
             Ok(())
         }
         ENVSXP => {
+            // installTrChar(input): a name that needs translating is
+            // translated with its warning (translateChar's, for a list or
+            // pairlist above, gives none)
             let c = input.bind(cx).as_char().expect("robigo: '$' takes a CHARSXP name");
             if c.is_ascii() {
                 // (install's checks: an empty name, one past 10000 bytes)

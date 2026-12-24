@@ -228,6 +228,8 @@ extern "C" fn collect_body(lo: usize) {
     collect_closing(|seg| (seg, lo));
 }
 
+/// Elsewhere: the registers are spilled into the node, whose address is the
+/// segment's low end (the body's frame above it is scanned too).
 #[cfg(not(target_arch = "x86_64"))]
 extern "C" fn routine_collect() {
     collect_closing(|seg| {

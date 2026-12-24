@@ -203,6 +203,9 @@ fn record_checksum(data: &[u8]) -> u64 {
 
 // ---- the databases' caches -------------------------------------------------------
 
+/// One package's cache, opened: the file, mapped (`MADV_RANDOM`: a start's
+/// lookups bring in the table's and its entries' pages as file-backed
+/// memory, alone; nothing is copied into anonymous memory).
 struct Db {
     bytes: &'static [u8],
     header: format::Header<'static>,
@@ -407,6 +410,9 @@ fn package_stamp(file: &[u8]) -> Option<String> {
     Some(format!("\nrdx {:016x} {}", format::checksum(&b), b.len()))
 }
 
+/// Open the cache of database `file` (package `pkg`'s, at `home`), if its
+/// file is there and matches the running binary and its stamp; leaked, as
+/// it lives as long as the process.
 fn open(file: &[u8], pkg: &[u8], home: Home, policy: robigo_rtcore::NumericPolicy) -> Option<&'static Db> {
     let path = cache_path(file, pkg, home)?;
     // (mapped, not read: the bytes still pass every check an entry has,
@@ -1196,6 +1202,9 @@ unsafe fn typed_ok(b: &Built) -> bool {
 #[derive(Default)]
 struct Writer {
     entries: Vec<Vec<(Key, Vec<u8>)>>,
+    /// The argument codes of the translation under way: one at a time (a
+    /// translation makes none inside another), restarted when an attempt
+    /// of it starts again.
     args: Vec<(Sexp, Built)>,
     skipped: HashMap<&'static str, usize>,
     verified: Option<Result<Entry, &'static str>>,
@@ -1707,6 +1716,8 @@ pub fn write_files(cx: &Cx) -> bool {
     };
     let policy = cx.numeric_policy();
     let id = compat_id_for(policy);
+    // (the tree's databases: an installed package's, read by the writer's
+    // start, has none written here)
     let pkgs: Vec<(usize, Vec<u8>)> = registry()
         .lock()
         .map(|r| {

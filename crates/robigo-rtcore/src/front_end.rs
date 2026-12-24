@@ -29,6 +29,7 @@ pub struct FrontEnd {
     pub reset_console: HostFn,
     pub flush_console: HostFn,
     pub clearerr_console: HostFn,
+    /// `R_Busy(which)`: `which` as the word.
     pub busy: HostFn,
     pub process_events: HostFn,
     /// Whether `R_ProcessEvents()` currently has a non-default host callback
@@ -52,6 +53,10 @@ pub struct CleanUpArgs {
     pub run_last: c_int,
 }
 
+/// [`FrontEnd::read_console`]'s data (robigo-libr's `embed.c` declares the
+/// same struct): `R_ReadConsole`'s arguments, then what the callback
+/// returned (`n`) and whether it ran (`used`, 0 when `ptr_R_ReadConsole`
+/// is the default).
 #[repr(C)]
 pub struct ReadConsoleArgs {
     pub prompt: *const c_char,
@@ -124,6 +129,9 @@ impl Cx {
         self.front_end_call(|fe| fe.busy, which as isize as *mut c_void).map(drop)
     }
 
+    /// `R_ProcessEvents()`'s callbacks (`ptr_R_ProcessEvents`,
+    /// `R_PolledEvents`), when there is a front end with an active callback;
+    /// the time limits are [`Cx::check_user_interrupt`]'s.
     // R: unix/sys-unix.c:R_ProcessEvents
     pub fn process_events(&mut self) -> RResult<()> {
         if front_end().is_none_or(|fe| !(fe.has_process_events)()) {

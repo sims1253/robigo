@@ -220,6 +220,8 @@ pub fn make<'g>(cx: &'g Cx, v: &V) -> Result<Ref<'g>, NeedGc> {
         Core::Sym(n) => cx.install(n)?.into(),
         Core::Other(ENVSXP) => cx.new_env(cx.empty_env(), false, 0)?,
         Core::Other(t) => {
+            // a node retyped in the raw layer (C1 makes closures; the
+            // registry's builtin objects are rt's): its fields are nil
             let f = cx.lcons(cx.nil(), cx.nil())?;
             unsafe { f.sexp().set_typ(*t) };
             f

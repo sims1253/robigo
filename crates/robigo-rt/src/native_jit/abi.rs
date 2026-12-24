@@ -35,10 +35,15 @@ pub enum JType {
     CompactInt = 6,
     /// Read-only `OWN_ALTREP` compact `REALSXP` sequence (`VecDesc` start/step as `f64::to_bits`).
     CompactReal = 7,
+    /// Plain 2D `REALSXP` matrix (`dim = c(nrow, ncol)` in `VecDesc` `start`/`step`).
     MatReal = 8,
+    /// Plain 2D `INTSXP` matrix (`dim = c(nrow, ncol)` in `VecDesc` `start`/`step`).
     MatInt = 9,
+    /// Plain 2D `LGLSXP` matrix (`dim = c(nrow, ncol)` in `VecDesc` `start`/`step`).
     MatLgl = 10,
+    /// Plain `VECSXP` list (`VecDesc.start = truelen capacity`, `VecDesc.step = Sexp ptr`).
     VecList = 11,
+    /// Unboxed 128-bit complex scalar (`CPLXSXP`, two `f64`s `re`, `im` in consecutive slots).
     Complex = 12,
 }
 
@@ -115,7 +120,9 @@ pub struct VecDesc {
     /// `1` if the vector is unshared (`refcnt <= 1`), not traced, and
     /// `!cx.no_inplace()`, so in-place element writes are legal; `0` otherwise.
     pub writable: u64,
+    /// Compact sequence start (`i64` for `CompactInt`, `f64::to_bits() as i64` for `CompactReal`).
     pub start: i64,
+    /// Compact sequence step (`i64` for `CompactInt`, `f64::to_bits() as i64` for `CompactReal`).
     pub step: i64,
 }
 
@@ -137,6 +144,8 @@ pub struct ForDesc {
     /// For compact `INTSXP` sequences: first value (`n1` as `i64`); unused for
     /// standard vectors (`data != null`).
     pub start: i64,
+    /// For compact `INTSXP` sequences: step (`+1` or `-1`); `0` for standard
+    /// vector backed by `data`.
     pub step: i64,
     /// Pointer to standard vector element data, or null for compact sequence.
     pub data: *const u8,

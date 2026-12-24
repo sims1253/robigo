@@ -36,6 +36,9 @@ impl Scalar {
 
 #[derive(Clone, Copy, Debug)]
 pub enum SlotInit<'s> {
+    /// Supplied, with this value: a constant under the byte-code profile, a
+    /// promise object (from `...`, from C), or another object. MISSING 0
+    /// (1 if the value is R_MissingArg).
     Value(Root<'s>),
     Missing,
     Default(Root<'s>),
@@ -48,6 +51,9 @@ pub enum SlotInit<'s> {
         expr: Root<'s>,
         value: Root<'s>,
     },
+    /// This value with this `MISSING`: GNU R's `...` formal that gobbled
+    /// nothing is R_MissingArg with MISSING 0 (`matchArgs`'
+    /// `SET_MISSING(dots, 0)`).
     Bound {
         value: Root<'s>,
         missing: u16,
@@ -141,6 +147,8 @@ impl Cx {
                 // one's empty slots; the formals stamped from the last, so
                 // they list in formal order
                 let m = args.len();
+                // (whether a bound name is a special symbol: the frame binds
+                // the formals alone)
                 let mut special = false;
                 for i in 0..n {
                     let sym = syms.get(i);
@@ -180,6 +188,8 @@ impl Cx {
                             continue;
                         }
                     };
+                    // (what set_meta(stamp), set_missing, and the two flags
+                    // wrote, in one word)
                     let stamp = (m - i) as u64;
                     let mut meta = stamp | ((missing as u64 & 3) << robigo_heap::slots::META_MISSING_SHIFT);
                     if origin_self {

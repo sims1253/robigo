@@ -462,6 +462,7 @@ crate::entry_internal! {
     // R: Rinlinedfuns.h:ScalarReal
     [0] fn robigo_rtapi_scalar_real(x: f64) -> Sexp => |cx, s| { scalar(cx, s, x) }
 
+    /// `ScalarComplex(x)` body (api.c unpacks the 16-byte `Rcomplex`).
     // R: Rinlinedfuns.h:ScalarComplex
     [0] fn robigo_rtapi_scalar_complex(r: f64, i: f64) -> Sexp => |cx, s| {
         scalar(cx, s, robigo_rtcore::Rcomplex { r, i })

@@ -9,6 +9,8 @@ use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::ptr::NonNull;
 
+/// Format version of `robigo-rtcore`'s isolate/extension persistence envelope.
+/// Bumped whenever the top-level encoding changes.
 pub const ISOLATE_PERSIST_VERSION: u32 = 1;
 
 /// Compile-time persistence contract for every per-isolate extension installed
@@ -191,6 +193,9 @@ pub struct RestoredExts {
 }
 
 impl RestoredExts {
+    /// Decode and remove the persisted extension stored under `tag`, if it was
+    /// present in the image. Every `Global` decoded inside `T` is automatically
+    /// bound to the restored isolate.
     pub fn take<T: Persist>(&mut self, tag: &str) -> Result<Option<T>, PersistError> {
         let Some(bytes) = self.payloads.remove(tag) else {
             return Ok(None);

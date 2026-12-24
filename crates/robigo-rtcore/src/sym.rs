@@ -49,6 +49,8 @@ macro_rules! rsyms {
             }
         }
 
+        // (`capi::symbols` and `Cx::sym` index the interned table with the
+        // discriminant)
         const _: () = {
             let mut i = 0;
             while i < RSym::ALL.len() {
@@ -182,6 +184,8 @@ pub(crate) const HSIZE: u32 = 49157;
 /// `ASSIGNMENT_PENDING_MASK` (Defn.h): a complex assignment to this
 /// binding is in progress, and the next store keeps the old value's count.
 pub(crate) use robigo_heap::gp::cell::{ACTIVE_BINDING, ASSIGNMENT_PENDING, BINDING_LOCK};
+/// `SPECIAL_SYMBOL_MASK` on a symbol's gp (and, on an environment,
+/// `NO_SPECIAL_SYMBOLS`).
 pub(crate) use robigo_heap::gp::sym::SPECIAL_SYMBOL;
 
 /// names.c's `Spec_name`: the symbols marked `SPECIAL_SYMBOL` when the
@@ -301,6 +305,7 @@ impl SymCells {
         self.cells.resize(n, SymCell::EMPTY);
     }
 
+    /// `INTERNAL(sym)`: null for none.
     pub(crate) fn internal(&self, id: SymId) -> Sexp {
         self.internals.get(id.0 as usize).copied().unwrap_or(Sexp::NULL)
     }
@@ -321,6 +326,7 @@ impl SymCells {
         self.internals.iter().copied().filter(|x| !x.is_null())
     }
 
+    /// The cells that exist (ids at or past it have none).
     pub(crate) fn len(&self) -> usize {
         self.cells.len()
     }

@@ -105,6 +105,8 @@ struct DeoptPoint {
 
 #[derive(Clone, Copy, Debug)]
 enum DeoptReg {
+    /// Unboxed scalar stored in `regs_out[vm_reg]` (plus `regs_out[nregs + vm_reg]`
+    /// for `JType::Complex`) with type `ty`.
     Scalar(JType),
     VecVar(usize),
     Callee(usize),
@@ -6896,6 +6898,9 @@ fn run_compiled_loop(
     Ok(Some(next_pc))
 }
 
+/// Refill a compact `for` loop's 1024-element chunk buffer and position
+/// registers (`a + 1`, `a + 2`, `a + 6`) to match `fd.idx`.
+///
 /// # Safety
 /// `act.obj(a)` is the live `INTSXP` chunk buffer of at least `chunk_len` elements.
 unsafe fn sync_compact_for_chunk(act: &Act, a: Reg, fd: ForDesc) {

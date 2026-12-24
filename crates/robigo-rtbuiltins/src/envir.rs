@@ -33,6 +33,8 @@ fn str2mode(s: &[u8]) -> Option<Mode> {
     }
 }
 
+/// `findVar1mode`'s type classes: integer counts as double, every function
+/// as a closure.
 fn mode_class(t: u8) -> u8 {
     match t {
         INTSXP => REALSXP,
@@ -225,6 +227,9 @@ fn bad_mode(cx: &mut Cx, mode: &[u8]) -> RError {
     cx.error_bytes(&m)
 }
 
+/// `.Internal(exists(x, envir, mode, inherits))` (`CODE` 0),
+/// `.Internal(get(x, envir, mode, inherits))` (1) and
+/// `.Internal(get0(x, envir, mode, inherits, value_if_not_exists))` (2).
 // R: envir.c:do_get
 pub fn do_get<const CODE: u8>(
     cx: &mut Cx,
@@ -368,6 +373,9 @@ pub fn do_mget(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: 
         if nifnfnd != nvals && nifnfnd != 1 {
             return Err(cx.error("wrong length for 'ifnotfound' argument"));
         }
+        // each value stored as it comes (SET_VECTOR_ELT's link: code a later
+        // lookup runs, an active binding, a promise or an ifnotfound
+        // function, copies a value it writes)
         let ans = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_vector::<Ref<'_>>(nvals)?.finish().into())))?;
         for i in 0..nvals {
             let m = mode.bind(cx).as_vector::<Char<'_>>().unwrap().get(i % nmode).bytes().to_vec();
@@ -737,6 +745,7 @@ pub fn do_lock_bnd(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     Ok(())
 }
 
+/// `.Internal(unlockBinding(sym, env))`.
 // R: envir.c:do_lockBnd (PRIMVAL 1)
 pub fn do_unlock_bnd(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("unlockBinding", true).check_arity(cx, call, args)?;
@@ -949,6 +958,8 @@ pub fn do_list2env(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
         for i in 0..n {
             cx.scope(|cx, s| {
                 let name = crate::text::install_tr_char(cx, s, xnms, i)?;
+                // lazy_duplicate(VECTOR_ELT(x, i)): the element itself under
+                // reference counting
                 let v = s.root(cx, x.bind(cx).as_vector::<Ref<'_>>().unwrap().get(i));
                 cx.define_var(name, v, envir)
             })?;
@@ -1213,6 +1224,7 @@ enum DotWhat {
     ForcedExpr,
 }
 
+/// How a `...` element classifies (values match `R_DotType_t`).
 #[repr(i32)]
 enum DotKind {
     Value = 0,
@@ -1238,6 +1250,8 @@ fn dot_kind(cx: &mut Cx, i: i32, env: Root<'_>) -> RResult<DotKind> {
     })
 }
 
+/// C API `R_GetDotType(i, env)`: returns `R_DotType_t` (`0` = Value,
+/// `1` = Missing, `2` = Delayed, `3` = Forced).
 // R: envir.c:R_GetDotType
 pub fn dot_type(cx: &mut Cx, i: i32, env: Root<'_>) -> RResult<i32> {
     dot_kind(cx, i, env).map(|k| k as i32)
@@ -1448,6 +1462,9 @@ pub fn do_eapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out
     })
 }
 
+/// `.Internal(builtins(internal))`: the names of the symbols with a base
+/// binding (with `internal`, of those with an `.Internal`), sorted
+/// decreasing by `Scollate` (`sortVector(ans, TRUE)`).
 // R: envir.c:do_builtins, BuiltinNames, sort.c:sortVector
 pub fn do_builtins(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("builtins", true).check_arity(cx, call, args)?;

@@ -71,6 +71,9 @@ impl SessionHooks {
         b
     }
 
+    /// Merge the attached hook layers into `cx`'s existing table (preserving
+    /// layers already installed, such as `robigo-rtapi`'s native-DLL hooks) and
+    /// install the gettext and checkpoint hooks when present.
     pub fn install(&self, cx: &mut Cx) {
         cx.update_hooks(|b| self.apply_to_builder(b));
         if let Some(gettext) = self.gettext {

@@ -362,6 +362,8 @@ entry! {
         robigo_rtbuiltins::util::as_bool(cx, x)
     }
 
+    /// `findVar(sym, rho)`: the value bound to `sym` in `rho` or an
+    /// enclosure (a promise as it is: unforced), R_UnboundValue if none.
     // R: envir.c:findVar
     [2] fn Rf_findVar(sym: Sexp, rho: Sexp) -> Sexp => |cx, s| {
         let o = s.out(cx);

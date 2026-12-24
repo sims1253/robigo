@@ -689,6 +689,8 @@ pub(crate) fn integer_subscript(ps: &[i32], nx: usize, stretch: &mut usize) -> R
 }
 
 pub enum IntErr {
+    /// The largest position, past the end (`ECALL_OutOfBounds(x, -1, max,
+    /// call)`).
     OutOfBounds(f64),
     Negative,
     Msg(SubErr),
@@ -981,7 +983,9 @@ fn make_subscript_with_nx(
 ) -> RResult<Subscript> {
     enum E {
         Msg(SubErr),
+        /// past the end: the largest position
         Bounds(f64),
+        /// a name `x` lacks: its index in the subscript
         BoundsName(usize),
         PackageAltrep,
         Negative(usize),
@@ -1200,6 +1204,13 @@ pub fn is_matrix_index(x: Ref<'_>, s: Ref<'_>) -> bool {
         && attrib::dims(s).unwrap()[1] as usize == attrib::dims(x).unwrap().len()
 }
 
+/// The matrix index `s` of the array `x` ([`is_matrix_index`]) as the
+/// vector subscript GNU R makes of it, into `out`: a character matrix
+/// matched against `dimnames(x)` (`strmat2intmat`), then a numeric one
+/// made positions in `x` unravelled (`mat2indsub`). Any other matrix (a
+/// logical one, a factor) is `s` itself. The two report errors against
+/// `call` and `num_call` (`[` passes its call to both, `[<-` none to
+/// `mat2indsub`).
 // R: subset.c:VectorSubset, subassign.c:VectorAssign,
 // subscript.c:strmat2intmat, mat2indsub
 pub fn matrix_index(

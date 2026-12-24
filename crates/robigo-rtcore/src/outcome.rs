@@ -26,6 +26,7 @@ pub struct Diag<'r> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DiagCall<'r> {
     Context,
+    /// `errorcall(call, ...)`; None is `errorcall(R_NilValue, ...)`.
     Call(Option<Root<'r>>),
 }
 

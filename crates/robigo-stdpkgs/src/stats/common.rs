@@ -435,6 +435,7 @@ fn first_altrep_scalar<'s>(cx: &mut Cx, s: Scope<'s>, x: Root<'_>) -> RResult<Ro
     }
 }
 
+/// `asInteger(x)` matching GNU R (ALTREP-aware, emits coercion warnings).
 #[cold]
 pub fn as_integer(cx: &mut Cx, x: Root<'_>) -> RResult<i32> {
     if matches!(x.bind(cx).view(), View::Alt(_)) {

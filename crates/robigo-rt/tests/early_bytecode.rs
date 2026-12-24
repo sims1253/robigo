@@ -106,6 +106,8 @@ fn the_early_path_declines_where_the_force_would_poll_or_overflow() {
         let took = force(cx, true, kind);
         (took, cx.evalcount().get(), cx.bc_evalcount().get())
     };
+    // a byte-code object: eval's count (polls past 1000) and bcEval's (past
+    // 1023), both or neither
     assert_eq!(check(cx, BCODESXP, 999, 1022), (true, 1000, 1023));
     assert_eq!(check(cx, BCODESXP, 1000, 0), (false, 1000, 0));
     assert_eq!(check(cx, BCODESXP, 0, 1023), (false, 0, 1023));

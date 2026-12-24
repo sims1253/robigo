@@ -63,6 +63,8 @@ impl Cx {
         &self.ctxs().bc_evalcount
     }
 
+    /// Bitmask for Tier 1 native loop back-edge probing (`127` default, `0`
+    /// eager, `1023` loops disabled; see `native_jit::loop_mask`).
     #[inline(always)]
     pub fn native_loop_mask(&self) -> i32 {
         self.ctxs().native_loop_mask.get()
@@ -415,6 +417,9 @@ impl Cx {
         unsafe { self.iso().core().preserve(x) }
     }
 
+    /// `R_ReleaseObject(x)`: the most recent preservation of `x` ends (none:
+    /// nothing happens, as in GNU R).
+    ///
     /// # Safety
     /// As for [`robigo_heap::Core::release`].
     pub unsafe fn release_raw(&mut self, x: Sexp) {
@@ -465,6 +470,9 @@ impl Cx {
         unsafe { self.iso().stack().slots(from, to) }
     }
 
+    /// GNU R's `ASSIGNMENT_PENDING(cell)` of a binding cell from
+    /// [`Cx::find_var_loc_in_frame`] (a symbol: a base binding, whose bits
+    /// are the isolate's symbol table's).
     pub fn assignment_pending(&self, cell: crate::Ref<'_>) -> bool {
         assert!(matches!(cell.sexptype(), types::LISTSXP | types::SYMSXP), "robigo: not a binding cell");
         let x = cell.sexp();

@@ -13,6 +13,8 @@ pub(crate) struct Resolver {
 impl Lines for Resolver {
     fn write(&mut self, obj: &[u8], svma: u64, w: &mut dyn Write) {
         let path = OsStr::from_bytes(obj);
+        // (by file identity too: dyn.unload, a rebuild and dyn.load of the
+        // same path in one session is another object)
         #[allow(clippy::disallowed_methods)] // inputs: the trace's DWARF cache key, a diagnostic
         let id = std::fs::metadata(path).map(|m| (m.dev(), m.ino(), m.mtime(), m.mtime_nsec())).unwrap_or_default();
         let loader = self.objects.entry((obj.to_vec(), id)).or_insert_with(|| addr2line::Loader::new(path).ok());

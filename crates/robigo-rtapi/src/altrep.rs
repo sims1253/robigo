@@ -128,6 +128,8 @@ fn make_class(
 }
 
 entry! {
+    /// `R_make_altinteger_class(cname, pname, dll)`: an `R_altrep_class_t`
+    /// is a struct of one SEXP, returned as the SEXP.
     // R: altrep.c:R_make_altinteger_class
     [3] fn R_make_altinteger_class(cname: *const c_char, pname: *const c_char, dll: *mut c_void) -> Sexp => |cx, s| {
         make_class(cx, s, INTSXP, cname, pname, dll)
@@ -157,6 +159,8 @@ entry! {
         make_class(cx, s, VECSXP, cname, pname, dll)
     }
 
+    /// `R_new_altrep(class, data1, data2)`: `CONS(data1, data2)` of the
+    /// class's base type, the ALTREP bit set and the class its TAG.
     // R: altrep.c:R_new_altrep
     [3] fn R_new_altrep(class: Sexp, data1: Sexp, data2: Sexp) -> Sexp => |cx, s| {
         // SAFETY: a class R_make_alt*_class made (C's contract).
@@ -327,11 +331,17 @@ crate::entry_internal! {
         }
     }
 
+    /// `ALTINTEGER_ELT(x, i)` of a package's ALTREP class; api.c has checked
+    /// the type and the bounds as `CHECK_VECTOR_INT_ELT` does and reads
+    /// robigo's own compact sequences itself (`compact_intseq_Elt`).
     // R: altrep.c:ALTINTEGER_ELT
     [2] fn robigo_rtapi_altinteger_elt(x: Sexp, i: isize) -> c_int => |cx, _s| {
         cx.altinteger_elt(x, i as usize)
     }
 
+    /// `ALTREAL_ELT(x, i)` of a package's ALTREP class; api.c has checked
+    /// the type and the bounds as `CHECK_VECTOR_REAL_ELT` does and reads
+    /// robigo's own compact sequences itself (`compact_realseq_Elt`).
     // R: altrep.c:ALTREAL_ELT
     [2] fn robigo_rtapi_altreal_elt(x: Sexp, i: isize) -> f64 => |cx, _s| {
         cx.altreal_elt(x, i as usize)

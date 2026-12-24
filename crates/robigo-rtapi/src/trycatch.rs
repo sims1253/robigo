@@ -1,6 +1,9 @@
 use robigo_rtcore::{Args, Cx, Out, RResult, Ref, Ret6, Root, Sexp, View};
 use std::ffi::{c_int, c_void};
 
+/// `api.c`'s `robigo_trycatch_t`, errors.c's `tryCatchData_t`: the C
+/// functions and data of one `R_tryCatch` or `R_withCallingErrorHandler`,
+/// in that call's frame.
 #[repr(C)]
 struct TryCatchData {
     body: *const c_void,

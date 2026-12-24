@@ -89,6 +89,9 @@ pub enum StartError {
 }
 
 impl StartError {
+    /// Format this error for `R_Suicide` (embedding hosts like `libR`):
+    /// `TempDir` already carries GNU R's verbatim fatal message; all other
+    /// errors are prefixed with `"robigo: "`.
     pub fn format_for_suicide(&self) -> String {
         match self {
             StartError::TempDir(m) => m.clone(),

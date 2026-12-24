@@ -525,6 +525,8 @@ pub fn apply_hook(
             let def = *unsafe { prims::def(cx, f) };
             run_builtin(cx, &def, call, args, env, out)
         }
+        // R_forceAndCall: a special takes the call's own arguments, under
+        // its PROTECT(fun) and PROTECT(e)
         SPECIALSXP => cx.with_pp_excess(2, |cx| crate::apply::apply_special(cx, call, fun, env, out)),
         _ => Err(cx.error("attempt to apply non-function")),
     }
@@ -594,6 +596,8 @@ pub unsafe fn call_fn_regs(
     }
     // SAFETY: `n` object slots from `base`, rooted by the activation.
     let args = unsafe { Args::from_raw(act.slot(base), None, n as u32, any_alt) };
+    // an argument that is one of robigo's compact sequences expanded, as
+    // a builtin's ([`run_builtin`]: GNU R reads it through `REAL()`)
     if any_alt {
         cx.materialize_args(args)?;
     }
@@ -1129,6 +1133,11 @@ pub(crate) unsafe fn call_special(cx: &mut Cx, act: &Act, dst: Reg, fun: Sexp, c
     })
 }
 
+/// A loop's region in its `CTXT_LOOP` record (`do_for`, `do_while`,
+/// `do_repeat`): run from `start` to the region's end; a `break` jump
+/// landing here ends the loop, a `next` restarts the region (a back-edge:
+/// its safepoint, and bcEval's poll in the `Bc` profile). Either way the
+/// region's temporaries, registers `regs..nregs`, are dead (D9).
 pub fn loop_region(cx: &mut Cx, act: &mut Act, start: usize, regs: Reg, nregs: Reg, profile: Profile) -> RResult<Flow> {
     // R: eval.c:do_for, do_while, do_repeat: save RDEBUG(rho) on entry and
     // restore on exit (normal or break) in the Eval profile.

@@ -40,6 +40,9 @@ pub(crate) fn not_yet(cx: &mut Cx, what: &str) -> RError {
 }
 
 crate::entry_internal! {
+    /// GNU R's `error()` of a message `Rf_error` formatted: `errorcall`
+    /// against the current context's call (the one below a foreign call's
+    /// `CTXT_BUILTIN` record).
     // R: errors.c:error
     [1] fn robigo_rtapi_error(msg: *const c_char) -> () => |cx, _s| {
         // SAFETY: C's contract: NUL-terminated strings, kept for the call.

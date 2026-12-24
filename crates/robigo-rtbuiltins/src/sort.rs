@@ -179,6 +179,7 @@ impl CmpErr {
     }
 }
 
+/// `UNIMPLEMENTED_TYPE(func, x)`: `error()`'s message, newline and all.
 // R: util.c:UNIMPLEMENTED_TYPEt
 fn unimplemented_type(cx: &mut Cx, t: &str, func: &str) -> RError {
     cx.error(&format!("unimplemented type '{t}' in '{func}'\n"))
@@ -892,6 +893,8 @@ fn rank_strings(x: &[Char<'_>], na: Char<'_>, coll: &Scollator<'_>) -> Result<Ve
     Ok(uid.into_iter().map(|id| if id == u32::MAX { NA_INTEGER } else { urank[id as usize] }).collect())
 }
 
+/// `orderVector(indx, n, key, nalast, decreasing, listgreater)`: the
+/// keys in turn (`nalast ^ decreasing` placing NAs), the index last.
 // R: sort.c:orderVector, listgreater
 #[allow(clippy::too_many_arguments)]
 fn order_vector(

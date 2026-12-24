@@ -563,6 +563,9 @@ pub fn do_dimnames(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, o
     dim_or_dimnames(cx, crate::row!("dimnames"), &DIMNAMES, call, args, env, out)
 }
 
+/// `.Internal(shortRowNames(x, type))`: the row.names attribute as stored
+/// (type 0), or the number of rows it says, negative for automatic compact
+/// row names (1), its absolute value (2).
 // R: attrib.c:do_shortRowNames
 pub fn do_short_row_names(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("shortRowNames", true).check_arity(cx, call, args)?;

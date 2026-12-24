@@ -229,10 +229,15 @@ fn make(bin: &Path) -> Result<PathBuf, String> {
     for v in USER_VARS {
         cmd.env_remove(v);
     }
+    // (the script runs in the checkout: a relative cache resolves where
+    // this process, and its booted children, resolve it; an empty one is
+    // r-src.sh's default, `${ROBIGO_RESEARCH_CACHE:-...}`)
     if let Some(c) = std::env::var_os("ROBIGO_RESEARCH_CACHE").filter(|c| !c.is_empty()) {
         let c = std::path::absolute(&c).map_err(|e| format!("ROBIGO_RESEARCH_CACHE: {e}"))?;
         cmd.env("ROBIGO_RESEARCH_CACHE", c);
     }
+    // (and a compiler named by a path, which the script runs: a bare name
+    // is looked up in PATH there as here)
     if let Some(cc) = std::env::var_os("CC").filter(|c| cc_is_path(c)) {
         cmd.env("CC", std::path::absolute(&cc).map_err(|e| format!("CC: {e}"))?);
     }

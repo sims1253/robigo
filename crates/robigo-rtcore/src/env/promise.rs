@@ -60,6 +60,7 @@ pub(crate) struct PendingForce {
 enum Retired {
     No,
     Residue,
+    /// Its promise is dead: its counts leak.
     Leaked,
 }
 
@@ -802,6 +803,9 @@ impl Cx {
                     } else if still {
                         force_slot(iso, s, val);
                     } else if retired != Retired::No {
+                        // the promise lost its binding during its own
+                        // evaluation: it completes all the same, its value
+                        // counted and its environment released
                         if retired == Retired::Residue {
                             iso.envs().residues.complete(s.owner, index as u32, val);
                         } else {
@@ -1188,6 +1192,8 @@ impl Residues {
         v.iter().find(|r| r.frame == frame && r.index == index && r.target.is_null()).map(|r| r.promise)
     }
 
+    /// A retired argument's promise completed with `val` (its environment
+    /// already released by the force).
     fn complete(&self, frame: Sexp, index: u32, val: Sexp) {
         // SAFETY: as in `push`; `val` is live.
         let v = unsafe { &mut *self.list.get() };
@@ -1409,6 +1415,8 @@ pub(crate) unsafe fn retire_arg(iso: &Isolate, s: SlotRef) {
         }
         let default = s.missing() == 2;
         let how = if !default && call_live(f) {
+            // while the residue holds `env`, the completing force releases
+            // it there
             iso.envs().residues.push(Residue {
                 val,
                 expr,
@@ -1430,6 +1438,11 @@ pub(crate) unsafe fn retire_arg(iso: &Isolate, s: SlotRef) {
     }
 }
 
+/// A supplied argument slot was materialized into the promise `p` while
+/// its call runs: `p` gets the argument list's reference (a ghost entry).
+/// If `p` was under evaluation by a [`Cx::force_arg`], that force
+/// completes `p`.
+///
 /// # Safety
 /// `s` is the delayed or forced slot (still in that state) of a live frame;
 /// `p` its new promise, of `iso`'s heap.

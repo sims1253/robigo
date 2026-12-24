@@ -1,5 +1,7 @@
 use robigo_rtcore::clib::path_from_bytes;
 
+/// `fgets`' buffer (`BUF_SIZE`): a line longer than this, less one, is read
+/// in pieces.
 pub const BUF_SIZE: usize = 100000;
 const MSG_SIZE: usize = 2048;
 

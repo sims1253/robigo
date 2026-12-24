@@ -166,6 +166,7 @@ fn read_apply_elem(cx: &Cx, xx: Ref<'_>, k: usize, ty0: super::abi::JType) -> Op
     }
 }
 
+/// Chunk size for batch native `vapply`/`lapply` (matches `1000 / 4 = 250` eval ticks).
 const APPLY_BATCH_CHUNK: usize = 250;
 
 fn prepare_apply_batch<'s>(

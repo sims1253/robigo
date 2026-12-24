@@ -479,6 +479,8 @@ impl Cx {
         (self.iso().hooks.get().force)(self, prom, out)
     }
 
+    /// `eval(p, rho)` of the promise `p` through the hook: C code's
+    /// evaluation of a promise, a level deeper than [`Cx::force`].
     // R: eval.c:eval (PROMSXP)
     #[inline]
     pub fn eval_promise(&mut self, prom: Root<'_>, out: Out<'_>) -> RResult<()> {
@@ -550,6 +552,9 @@ impl Cx {
         (self.iso().hooks.get().warning)(self, call, msg)
     }
 
+    /// GNU R's `warning(msg)`: translates `msg` in domain `"R"` when NLS is
+    /// active, then reports against the context's call, one trailing newline
+    /// removed.
     // R: errors.c:Rf_warning
     pub fn warning(&mut self, msg: &str) -> RResult<()> {
         if self.nls_active()

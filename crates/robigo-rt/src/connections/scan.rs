@@ -210,8 +210,10 @@ struct Local<'a> {
     dec: u8,
     ttyflag: bool,
     quoteset: Vec<u8>,
+    /// `NO_COMCHAR` is `None`.
     comchar: Option<c_int>,
     escapes: bool,
+    /// an unscanchar-ed character (0: none)
     save: c_int,
     at_start: bool,
     embed_warn: bool,
@@ -1056,6 +1058,10 @@ pub fn do_scan(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
     } else {
         with_conn(cx, ii, |c| scan_all(&mut d, &mut Direct { c, ours }, &p))?
     };
+    // the warnings as they arose, then the error; a connection scan opened
+    // is closed (scan_cleanup)
+    // (scan_cleanup: an error from here on, a warning made one included,
+    // closes a connection scan opened)
     let close_on_error = |cx: &mut Cx, e: robigo_rtcore::RError| -> robigo_rtcore::RError {
         if !wasopen {
             close_quiet(cx, ii, id);

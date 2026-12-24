@@ -234,6 +234,10 @@ pub fn do_readlines(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     }
     let ours = our_fgetc(cx);
     let utf8locale = cx.locale().utf8;
+    // the loop; an error in it closes a connection readLines opened (the
+    // context's cend, checkClose)
+    // (the connection the cleanup closes: a handler may close it, and
+    // another take its slot)
     let id = with_conn(cx, ncon, |c| c.id)?;
     let body = (|| -> RResult<(Vec<u8>, Vec<(usize, usize)>, Encoding, Option<Vec<u8>>)> {
         let f = flags(cx, ncon)?;
@@ -440,6 +444,8 @@ fn read_fixed_string(
         if len > 0 && m == 0 {
             return Ok(None);
         }
+        // buf[m] = '\0': -1 reads nothing, and `strlen(buf) < m` (m as
+        // size_t) holds
         let failed = m < 0;
         buf.truncate(m.max(0) as usize);
         if (failed || buf.contains(&0)) && *warn_on_nul {
@@ -543,10 +549,15 @@ pub fn do_readchar(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
             return Err(cx.error("cannot open the connection"));
         }
     }
+    // (mbcslocale && !utf8locale: robigo-rt's locales are UTF-8 or ASCII)
+    // the loop; an error in it closes a connection readChar opened (the
+    // context's cend, con_cleanup's checkClose)
     let id = if raw.is_none() { with_conn(cx, ncon, |c| c.id)? } else { 0 };
     let body = (|| -> RResult<Vec<Vec<u8>>> {
         if raw.is_none() {
             let (canread, warn) = with_conn(cx, ncon, |c| {
+                // (nPushBack starts at 0 in GNU R too, connections.c:init_con: the
+                // condition holds for every text connection)
                 (c.canread(), c.text() && (!c.c.buff.is_null() || c.c.n_push_back >= 0 || !c.c.inconv.is_null()))
             })?;
             if !canread {

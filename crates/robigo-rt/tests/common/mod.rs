@@ -385,6 +385,8 @@ fn bindingtype(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, env: Root<'_>, out:
     })
 }
 
+/// `refcnt(x)` (a test probe): GNU R's REFCNT of `x` (the argument window
+/// counts none).
 fn refcnt(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let n = args.get(cx, 0).refcnt() as i32;
     cx.build(out, |cx| Ok(cx.alloc_with(1, |_| n)?.finish().into()))

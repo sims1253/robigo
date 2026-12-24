@@ -798,6 +798,9 @@ impl Stdio {
         ok
     }
 
+    /// `fwrite(data, 1, n, fp) == n`: fill the buffer; when more is left,
+    /// flush it (a failure loses what was buffered), write whole blocks
+    /// directly and buffer the rest.
     // R: glibc libio/fileops.c:_IO_new_file_xsputn
     fn fwrite(&mut self, mut data: &[u8]) -> bool {
         if data.is_empty() {

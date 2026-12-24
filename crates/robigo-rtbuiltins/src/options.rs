@@ -79,6 +79,8 @@ fn init_list(cx: &Cx) -> [(&'static str, Init); 31] {
         ("showNCalls", Init::Int(r.n_show_calls.get() as i32)),
         // R_DisableNLinBrowser
         ("browserNLdisabled", Init::Lgl(0)),
+        // HAVE_RL_COMPLETION_MATCHES (the oracle build has readline): the
+        // value from Rf_initialize_R
         ("rl_word_breaks", Init::Str(b" \t\n\"\\'`><=;,|&{()}")),
     ]
 }
@@ -146,6 +148,8 @@ pub fn get_option<'s>(cx: &mut Cx, s: robigo_rtcore::Scope<'s>, name: &[u8]) -> 
     }
 }
 
+/// `.Internal(getOption(x))`: the option's value (GNU R a duplicate of
+/// it; the value is shared and copied on its next modification here).
 // R: options.c:do_getOption
 pub fn do_get_option(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("getOption", true).check_arity(cx, call, args)?;

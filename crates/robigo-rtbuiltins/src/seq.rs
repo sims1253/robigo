@@ -1102,6 +1102,8 @@ fn seq_int(
             }
             return Err(cx.error_call(Some(call), "invalid '(to - from)/by'"));
         }
+        // inherited from seq.default() but "fudgy" (fmax2 of finite values,
+        // which is f64::max)
         if finite_del && del.abs() / f64::max(rto.abs(), rfrom.abs()) < 100.0 * f64::EPSILON {
             return cx.build(out, |cx| {
                 if miss_from { Ok(cx.alloc_copy::<f64>(&[rfrom])?.finish().into()) } else { Ok(from.bind(cx)) }

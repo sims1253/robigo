@@ -221,6 +221,8 @@ impl PosIndex {
 // R: eval.c:bcEval (GETTER_CALL, SETTER_CALL, LDCONST, GETVAR, ...)
 #[inline]
 fn returns_after(code: &[BcIns], j: usize) -> bool {
+    // (the translation asks at every instruction, whose next one is
+    // seldom one the walk goes on through or ends at: one load then)
     code.get(j).is_some_and(|n| WALKS_TO_RETURN[n.op as usize]) && returns_after_walk(code, j)
 }
 
@@ -656,6 +658,8 @@ fn reserve_at(at: &mut [At]) {
             at[s].res_at.push(c);
         }
     }
+    // of two consumers whose operands begin at one instruction, the later
+    // one's encloses the other's: its register is the lower
     for a in at.iter_mut() {
         a.res_at.sort_unstable_by(|a, b| b.cmp(a));
     }
@@ -938,6 +942,9 @@ unsafe fn successors(i: &BcIns, next: Option<usize>, consts: Sexp) -> Result<Vec
 
 struct Reach {
     live: Vec<bool>,
+    /// The instructions a reached jump goes back to (a loop's head, a for
+    /// body), ascending, each once: none in code without a loop, which then
+    /// allocates nothing.
     back: Vec<usize>,
     has_for: bool,
     has_link: bool,
@@ -1967,6 +1974,8 @@ impl<'g> Comp<'g> {
                 let r = self.push(t);
                 let mut g = Ins::new(match i.op {
                     DDVAL => Op::GetDdVar,
+                    // (a `..n` too, as the from-source code's missing-OK
+                    // read)
                     GETVAR_MISSOK | DDVAL_MISSOK => Op::GetVarMissOk,
                     _ => Op::GetVar,
                 });
@@ -2611,6 +2620,8 @@ impl<'g> Comp<'g> {
                 let Some(Item { what: What::LoopCtx { at, flag }, .. }) = t.stack.pop() else {
                     return Err(Need::Fail);
                 };
+                // (a `break` from other code lands past the end: its
+                // findcontext restored the stack)
                 if let Some(f) = flag {
                     self.link_check(f)?;
                 }
@@ -2825,6 +2836,8 @@ impl<'g> Comp<'g> {
                 a.c = if i.op == AND2ND { 1 } else { 2 };
                 a.e = self.k(call);
                 a.fl |= F_CLR_B;
+                // (bcEval's AND2ND sets R_Visible; its AND1ST's jump the
+                // same, above)
                 if tail || self.vis_all {
                     a.fl |= F_VIS;
                 }
@@ -3119,11 +3132,16 @@ mod tests {
                 assert!(matches!(e, crate::compile::Need::Fail), "{code:?}");
             }
         }
+        // a slice's positions start where it does (an argument's code):
+        // positions below and past it miss
         let slice = [BcIns { at: 40, op: RETURN, a: [0; 4] }];
         let ix = PosIndex::of(&slice);
         assert_eq!((ix.get(39), ix.get(40), ix.get(41), ix.get(1000)), (None, Some(0), None, None));
     }
 
+    /// A consumer whose operand begins at the code's end (an `open` start
+    /// equal to the instruction count) is reserved there, as the hashed
+    /// plan keyed it, in bounds.
     #[test]
     fn a_start_at_the_codes_end_is_reserved_there() {
         // three instructions: consumers 0 and 2 begin at 3 (the end), 1 at 1

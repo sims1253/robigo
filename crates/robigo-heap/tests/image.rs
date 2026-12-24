@@ -139,6 +139,9 @@ fn writer() -> Option<(Box<Core>, bool)> {
     Some((c, freeze))
 }
 
+/// `image::load` of a test's image; with the freeze off in the environment
+/// (`freeze` false), the check that it is `Miss::FreezeOff`, the file
+/// removed (the test ends there), and `None`.
 fn load(path: &std::path::Path, spec: &Spec, freeze: bool) -> Option<Loaded> {
     // SAFETY: the image is `write_image`'s of this build, unchanged (or it fails the keyed checksum, a miss).
     let r = unsafe { image::load(path, spec) };

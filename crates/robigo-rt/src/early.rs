@@ -268,6 +268,9 @@ pub(crate) unsafe fn run(cx: &Cx, code: Sexp, rho: Sexp) -> Option<Slot> {
                     if sym.gp() & robigo_rtcore::DDVAL != 0 {
                         return None;
                     }
+                    // the slot the index names in a frame of the code's
+                    // index shape; a name the shape lacks from the
+                    // enclosure of such a frame (the VM's GetVar)
                     let b = if i.f != 0 { cx.frame_slot_raw(rho, v.shape, i.f as usize - 1) } else { None };
                     read(
                         cx,
@@ -356,6 +359,9 @@ pub(crate) fn early_force_ast(cx: &mut Cx, bytecode: bool, call: bool) -> bool {
     true
 }
 
+/// [`early_force`] for a byte-code object (a translated call's promise
+/// code, byte code's slot): `eval`'s count and then `bcEval`'s entry poll
+/// count, both made or neither.
 #[cold]
 #[inline(never)]
 fn early_force_bc(cx: &mut Cx, bytecode: bool) -> bool {

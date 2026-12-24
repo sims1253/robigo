@@ -830,6 +830,8 @@ impl<F: SysFile> Stream<F> {
                     self.setg(0, (offset - start_offset) as usize, self.read_end);
                     self.setp(0, 0);
                     self.eof_seen = false;
+                    // resync: the kernel's offset may have been changed
+                    // behind our back
                     if self.offset >= 0 {
                         self.sys_seek(self.offset, Whence::Set);
                     }

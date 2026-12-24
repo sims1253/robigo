@@ -252,6 +252,8 @@ fn conn_in_stream(cx: &mut Cx, n: i32) -> RResult<InStream> {
 
 // ---- the builtins -------------------------------------------------------------
 
+/// `serialize(object, connection, type, version, hook)` (CODE 0),
+/// `serializeb(...)` (1) and `unserialize(connection, hook)` (2).
 // R: serialize.c:do_serialize, R_serialize, R_serializeb, R_unserialize
 pub fn do_serialize<const CODE: i32>(
     cx: &mut Cx,
@@ -395,6 +397,8 @@ pub fn do_serialize_to_conn(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: R
     Ok(())
 }
 
+/// `unserializeFromConn(conn, hook)` (CODE 0, readRDS's) and
+/// `serializeInfoFromConn(conn)` (1).
 // R: serialize.c:do_unserializeFromConn
 pub fn do_unserialize_from_conn<const CODE: i32>(
     cx: &mut Cx,

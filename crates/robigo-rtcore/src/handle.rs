@@ -36,6 +36,7 @@ use std::ptr::NonNull;
 #[cfg_attr(target_pointer_width = "32", repr(C, align(8)))]
 pub struct Ref<'g> {
     p: NonNull<u8>,
+    /// The word's high half on a 32-bit target: 0.
     #[cfg(target_pointer_width = "32")]
     hi: u32,
     /// the brand: covariant in `'g`, a `fn` type so that only the lifetime
@@ -227,6 +228,7 @@ impl<'g> Ref<'g> {
             && unsafe { self.sexp().gp() } & gp::vector::GROWABLE != 0
     }
 
+    /// GNU R's XTRUELENGTH of a standard vector (0 when unset).
     #[inline(always)]
     pub fn truelength(self) -> usize {
         let t = self.sexptype();
@@ -680,6 +682,7 @@ impl<'g, T> From<Vector<'g, T>> for Ref<'g> {
 pub struct StdVec<'g>(Ref<'g>);
 
 impl<'g> StdVec<'g> {
+    /// GNU R's `XLENGTH` (0 for NULL).
     #[inline(always)]
     pub fn len(self) -> usize {
         if self.0.sexptype() == NILSXP {
@@ -780,6 +783,8 @@ impl<'g> From<Char<'g>> for Ref<'g> {
     }
 }
 
+/// A symbol. Immortal in its heap (M2's shared symbol arena makes symbols
+/// unbranded).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[repr(transparent)]
 pub struct Sym<'g>(Ref<'g>);

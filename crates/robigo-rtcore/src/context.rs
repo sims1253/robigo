@@ -123,6 +123,8 @@ pub(crate) struct Ext {
     pub(crate) nargs: c_int,
     pub(crate) fillargs: Option<PromargsFill>,
     pub(crate) filldata: usize,
+    /// a parked exit: present (0/1), kind, mask, target, value, condition,
+    /// call
     pub(crate) parked: u32,
     pub(crate) parkedkind: u32,
     pub(crate) parkedmask: c_int,
@@ -376,6 +378,7 @@ impl Rec {
         unsafe { addr_of!((*self.ext()).fillkind).read() }
     }
 
+    /// `returnValue`'s object (null: undefined).
     pub(crate) fn return_value(self) -> Sexp {
         // SAFETY: the invariant; the record's returnValue is always tag 0
         // (written only by `set_return_value` and `begin`).
@@ -530,6 +533,9 @@ pub(crate) struct Contexts {
     pub(crate) pp_excess: Cell<i32>,
     pub(crate) expressions: Cell<i32>,
     pub(crate) expressions_keep: Cell<i32>,
+    /// R_CStackStart, R_CStackLimit (usize::MAX: -1, none), R_CStackDir,
+    /// the isolate's limit word and whether it holds the process's words
+    /// ([`crate::limits::R_CStackLimit`]), and R_OldCStackLimit
     #[persist(rebuild = "Cell::new(0)")]
     pub(crate) cstack_start: Cell<usize>,
     #[persist(rebuild = "Cell::new(usize::MAX)")]
@@ -875,7 +881,11 @@ impl Init {
 }
 
 pub(crate) enum Arrival {
+    /// The record is above this leg's stop: the exit passes it (the owner
+    /// pops the record and returns the `Err`).
     Pass(RError),
+    /// The record is the exit's target: GNU R's globals are restored; the
+    /// owner resolves it.
     Landed(RError),
     Stop(RError),
 }
@@ -902,6 +912,8 @@ pub enum Promargs<'s> {
     Lazy { nargs: i32, fill: PromargsFill, data: usize, kind: u32 },
 }
 
+/// [`FunctionContext`] as raw objects ([`Cx::function_context_raw`]);
+/// `promargs` is the list, or (`nargs`, filler, data, kind) for a lazy one.
 #[derive(Clone, Copy, Debug)]
 pub struct RawFunctionContext {
     pub callflag: i32,
@@ -2040,6 +2052,10 @@ impl Cx {
         })
     }
 
+    /// Run `step` repeatedly inside a single `CTXT_LOOP` record (for debugged
+    /// `for`, `while`, `repeat` loops where `f` sets `browserfinish` on the
+    /// loop record and `break`/`next` land on it across iterations).
+    /// `step` returns `Ok(true)` to continue, `Ok(false)` to exit normally.
     // R: eval.c:do_for, do_while, do_repeat (CTXT_LOOP)
     pub fn with_loop_context(
         &mut self,
@@ -2319,6 +2335,8 @@ impl Cx {
         rec.set_sysparent(e);
     }
 
+    /// Whether records fill `promargs` when they are pushed (set when
+    /// compiled C that reads the field as a field is loaded).
     pub fn set_eager_promargs(&mut self, on: bool) {
         self.set_record_mode(record_mode::EAGER_PROMARGS, on);
     }

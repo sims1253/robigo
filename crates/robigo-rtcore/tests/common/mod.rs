@@ -1,3 +1,7 @@
+//! The test language and harness the context tests share (see
+//! `contexts.rs`): R code as calls of `fn`, `catch`, `stop`, `onexit`,
+//! `return`, `log`, `seq`, `gc`, `fresh` and `peek`, evaluated over the
+//! real context API.
 #![allow(clippy::undocumented_unsafe_blocks, dead_code)]
 
 use robigo_rtcore::types::*;

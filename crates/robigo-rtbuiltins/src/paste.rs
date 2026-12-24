@@ -14,6 +14,7 @@ use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Built, Char, Cx, Diag, Encoding, Fill, NeedGc, Out, RResult, Ref, Root, View};
 use robigo_text::{Enc, Str};
 
+/// `do_paste`: `paste` (`CODE` 0, with `sep`) and `paste0` (1).
 // R: paste.c:do_paste
 pub fn do_paste<const CODE: u8>(
     cx: &mut Cx,
@@ -685,6 +686,8 @@ fn paste_all<'g, O: PasteOut<'g>>(
                 }
             }
         }
+        // (a translation of a non-ASCII piece may come out ASCII: an
+        // escape in a non-UTF-8 locale)
         let ascii = ascii || buf.is_ascii();
         if buf.len() > i32::MAX as usize {
             return Ok(Err(TooLong));

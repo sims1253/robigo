@@ -737,6 +737,10 @@ pub(crate) unsafe fn no_inline_at(code: Sexp, site: u16, stamp: u64) -> bool {
     }
 }
 
+/// Mark site `site`'s plan of the callee code stamped `stamp` (if it has
+/// one) for [`no_inline_at`]. A plan made again for the site starts
+/// unmarked.
+///
 /// # Safety
 /// As for [`no_inline_at`].
 pub(crate) unsafe fn mark_no_inline_at(code: Sexp, site: u16, stamp: u64) {
@@ -984,6 +988,10 @@ unsafe fn is_constant(a: Sexp) -> bool {
     !matches!(unsafe { a.typ() }, SYMSXP | LANGSXP | PROMSXP | BCODESXP | DOTSXP)
 }
 
+/// `mkPROMISE(expr, rho)`: PRVALUE R_UnboundValue, PRSEEN 0; PRCODE and
+/// PRENV counted (memory.c:2607; `ENSURE_NAMEDMAX(expr)` does nothing
+/// under reference counting).
+///
 /// # Safety
 /// `expr` and `rho` are live objects of `cx`'s isolate, reachable from roots.
 // R: memory.c:mkPROMISE
@@ -1319,6 +1327,8 @@ pub(crate) fn apply(
             return Ok(());
         }
     }
+    // (a method called with its generic's arguments has its own instance:
+    // every other call's has none of that code)
     match src {
         Source::Generic(_) => {
             apply_with::<true, false>(cx, call, op, src, arglist, rho, caller, supplied, unpromise, out)
@@ -1352,6 +1362,8 @@ fn apply_with<const GENERIC: bool, const EXEC: bool>(
     // arguments are dropped (crate::early)
     cx.note_effect();
     cx.safepoint(Safepoint::Entry)?;
+    // (moved into the scope's closure, and from there to [`apply_in`], where
+    // [`prepare`] reads them through one reference)
     let a = CallIn { call, op, rho, caller, supplied, src, arglist, unpromise };
     cx.scope(move |cx, s| {
         // (a method's call stays inline in its one caller, `dispatch_method`:
@@ -2127,6 +2139,8 @@ fn prepare_inner<'s: 'r, 'r, 'a, const GENERIC: bool, const DEFERRED: bool>(
     if GENERIC && let (Source::List, Some(l)) = (src, arglist) {
         st.generic_list = Some(l);
     }
+    // (`new_closure_frame` marks NO_SPECIAL_SYMBOLS: R_envHasNoSpecialSymbols
+    // of a frame binding the formals alone)
     drop(inits);
     // R: eval.c:addMissingVarsToNewEnv (usemethod's variables)
     if let Some(sv) = supplied

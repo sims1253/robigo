@@ -654,6 +654,9 @@ impl Cx {
         true
     }
 
+    /// Set element `idx` of a `STRSXP` names vector to `ch` (a `CHARSXP`),
+    /// copying `names` if shared, and incrementally updating any cached
+    /// `NameSlot` when overwriting `""` (`R_BlankString`).
     pub fn set_name_elt(&mut self, names: crate::Root<'_>, idx: usize, ch: crate::Root<'_>) -> crate::RResult<()> {
         self.make_unique(names, |t| t == robigo_heap::types::STRSXP)?;
         let (sx, n, old_blank, ch_sexp) = {
@@ -778,6 +781,8 @@ impl Cx {
         Some((val, max_len))
     }
 
+    /// Fast-path lookup in `AttrCache` for `Cx::install_attrib`:
+    /// returns `Some((existing_cell, tail_cell))` if `x` is cached.
     pub(crate) fn attr_cache_find_for_install(&self, owner: Sexp, tag: Sexp) -> Option<(Option<Sexp>, Sexp)> {
         let iso = self.iso();
         if !iso.has_attr_cache.get() {

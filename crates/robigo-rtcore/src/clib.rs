@@ -136,6 +136,7 @@ impl Tm {
     }
 }
 
+/// `tm_gmtoff` (wasi-libc's `__tm_gmtoff`, an `int`: offsets fit).
 #[cfg(not(target_os = "windows"))]
 fn gmtoff(t: &libc::tm) -> i64 {
     #[cfg(not(target_os = "wasi"))]
@@ -184,6 +185,8 @@ pub fn localtime(t: i64) -> Option<Tm> {
     // between its set and its reset
     in_process_zone(tz_lock, || {
         robigo_inputs::note_time_zone();
+        // (wasi-libc converts in UTC whatever TZ says; TZ read under ENV,
+        // as every read of it is)
         #[cfg(target_os = "wasi")]
         if !wasi_zone_is_utc(robigo_inputs::var_os("TZ").as_deref().map(|v| v.as_bytes())) {
             return None;
@@ -622,6 +625,7 @@ pub fn euid() -> u32 {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GlobRes {
+    /// 0, or `GLOB_NOMATCH`
     Ok,
     Aborted,
     NoSpace,
@@ -890,6 +894,8 @@ pub const SIGTERM: i32 = libc::SIGTERM;
 pub const SIGKILL: i32 = libc::SIGKILL;
 
 #[cfg(unix)]
+/// Send `sig` (plus `SIGCONT` when `sig != SIGKILL`) to `pid` and its process
+/// group `-pid`, matching `unix/sys-unix.c:timeout_handler`.
 // R: unix/sys-unix.c:timeout_handler
 pub fn signal_pg(pid: i32, sig: i32) {
     if pid > 0 {
@@ -998,6 +1004,9 @@ pub fn getrusage_times(why: robigo_inputs::Why) -> (f64, f64, f64, f64) {
     (u, s, cu, cs)
 }
 
+/// `CHAR_MAX` as `Sys.localeconv()` reports an unspecified field: 127, the
+/// value of x86-64's signed `char`, on every target (GNU R on aarch64 Linux,
+/// whose `char` is unsigned, prints 255).
 const CHAR_MAX: i32 = i8::MAX as i32;
 
 // R: platform.c:do_localeconv
@@ -2314,6 +2323,7 @@ const CATEGORIES: [(libc::c_int, &str); 7] = [
 #[cfg(not(target_os = "windows"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocaleNames {
+    /// By the C library's category number (the `LC_ALL` slot unused).
     names: Vec<Vec<u8>>,
 }
 

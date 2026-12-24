@@ -182,6 +182,7 @@ impl NeedGc {
         (self.0 >> 56) as u8
     }
 
+    /// The number of elements requested (2^56 - 1 for any larger number).
     pub const fn length(self) -> usize {
         (self.0 & Self::LENGTH) as usize
     }
@@ -939,6 +940,9 @@ pub struct ScanSegment {
     regs: [usize; 12],
 }
 
+/// The C segments' state as a context saves it ([`Core::scan_state`]): the
+/// open segment's top and routine and the innermost closed segment, three
+/// words a record stores as plain data.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScanState {
@@ -951,6 +955,8 @@ impl ScanState {
     pub const NONE: ScanState = ScanState { top: 0, routine: 0, chain: std::ptr::null() };
 }
 
+/// The open C segment's state, which a native entry writes through
+/// [`Core::scan_top_slot`] (C's `uintptr_t[2]`).
 #[repr(C)]
 struct OpenSegment {
     top: usize,
@@ -2598,6 +2604,8 @@ impl Core {
     /// a native CHARSXP of `name`.
     #[inline(never)]
     fn install_named(&mut self, name: &[u8], printname: Sexp) -> Result<Sexp, NeedGc> {
+        // one hash for the heap's table, the arena's, its name record and
+        // this heap's PRINTNAME
         let h = hash_bytes(name);
         if let Some(s) = self.syms.find(h, name) {
             return Ok(s);
@@ -2771,6 +2779,7 @@ impl Core {
         std::mem::replace(&mut self.open.top, top)
     }
 
+    /// The open C segment's top (0: none; see [`Core::set_scan_top`]).
     pub fn scan_top(&self) -> usize {
         self.open.top
     }
@@ -2829,6 +2838,9 @@ impl Core {
         self.open.top = 0;
     }
 
+    /// Undo [`Core::close_scan_segment`] of `seg`, as the export returns
+    /// to the C code.
+    ///
     /// # Safety
     /// `seg` must be the innermost closed segment.
     #[inline(always)]
@@ -3587,6 +3599,8 @@ impl Core {
             self.freeze_reach.clear();
             self.freeze_checking = false;
             self.freeze_full_now = false;
+            // (with the freeze on, an empty frozen list is checked too: a stray
+            // FROZEN bit is an I3 failure, Sol r1 S6)
             let mut due = false;
             if self.freeze_check != 0 && (!self.frozen.is_empty() || self.freeze_enabled()) {
                 self.freeze_check_count = self.freeze_check_count.saturating_add(1);
@@ -5288,6 +5302,7 @@ mod tests {
         }
     }
 
+    /// Counts a release: `owner` is the address of its counter.
     unsafe extern "C" fn release(owner: usize) {
         // SAFETY: the test passes the address of an `AtomicU32` that
         // outlives the heap.

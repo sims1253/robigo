@@ -562,6 +562,8 @@ fn parse_cmd(name: &str, args: &[std::ffi::OsString]) -> i32 {
 #[inline(never)]
 fn list_builtins() -> i32 {
     let mut iso = OwnedIsolate::new();
+    // Standalone CLI isolate owns process-wide SIGINT and legacy
+    // R_interrupts_pending / R_interrupts_suspended C symbols (#1272).
     robigo_rtcore::ProcessRuntime::claim(&mut iso);
     let cx = iso.cx();
     robigo_rt::install(cx);
@@ -640,6 +642,8 @@ fn r_sh_args_with(args: &[std::ffi::OsString], front: FrontEnd, mut home: impl F
     let mut debugger: Option<&'static str> = None;
     let mut gui: Option<std::ffi::OsString> = None;
     let mut i = 0;
+    // `while test -n "${1}"`: an empty word ends the loop, as `--args` and
+    // (robigo's) a FILE, `-e` or `-f` do; the rest goes to R as it is
     while let Some(a) = args.get(i).filter(|a| !a.is_empty()) {
         let b = a.as_encoded_bytes();
         match b {
@@ -1646,6 +1650,9 @@ fn run(
         cx.reprintf(&halted);
         halt(cx);
     }
+    // end_Rmainloop's R_CleanUp(SA_DEFAULT, 0, 1): save-ask, .Last, and
+    // workspace saving already ran in run_session's interactive recovery loop;
+    // finish with exit finalizers, devices, tempdir, deferred warnings, and exit(0).
     match robigo_rt::repl::clean_up(cx, robigo_rt::repl::SaveAction::NoSave, 0, false) {
         Ok(never) => match never {},
         Err(_) => unreachable!("robigo: SA_NOSAVE saves nothing"),

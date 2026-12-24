@@ -36,6 +36,9 @@ fn rt_bin() -> PathBuf {
 #[test]
 fn rt_conformance() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
+    // the package C of tests/rt/capi, built for robigo-rt (the cases load it
+    // from RT_CAPI_LIBS; scripts/regen-expected.sh builds GNU R's), in a
+    // directory of this checkout's: checkouts share the target directory
     let mut h = std::hash::DefaultHasher::new();
     std::hash::Hash::hash(&root, &mut h);
     let libs = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("rt-capi-{:016x}", std::hash::Hasher::finish(&h)));
@@ -68,6 +71,11 @@ fn rt_conformance() {
     conf::run(&root, &conf::RT, &o).unwrap_or_else(|e| panic!("{e}"));
 }
 
+/// Whether `bin`'s linked PCRE2 library is older than 10.49. PCRE2 10.49
+/// resolved `PCRE2Project/pcre2#549` (switching `ERR9`/`ERR22` compile
+/// `erroffset` from `FAILED_BACK` to `FAILED`), shifting `at '...'` in
+/// `tests/r/strings/regex-errors.R` relative to the Ubuntu 24.04 (10.42)
+/// oracle recording.
 fn has_pcre2_pre_10_49(bin: &Path, checkout: &Path) -> Result<bool, String> {
     let out = conf::output_retrying(
         db_tree::command_in(bin, checkout).env_remove("ROBIGO_GC_FREEZE_CHECK_REPORT").env_remove("R_HOME").args([

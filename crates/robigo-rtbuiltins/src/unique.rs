@@ -595,6 +595,8 @@ pub fn duplicated(cx: &mut Cx, x: Root<'_>, from_last: bool, out: Out<'_>) -> RR
     })
 }
 
+/// `.Internal(duplicated(x, incomparables, fromLast, nmax))` (`CODE` 0),
+/// `unique(...)` (1), `anyDuplicated(x, incomparables, fromLast)` (2).
 // R: unique.c:do_duplicated
 pub fn do_duplicated<const CODE: i32>(
     cx: &mut Cx,
@@ -959,6 +961,8 @@ fn match5(
     if crate::coerce::xlength(itable.bind(cx)) == 0 {
         return cx.build(out, |cx| Ok(cx.alloc_with(n, |_| nmatch)?.finish().into()));
     }
+    // Hot path: non-objects already of the same non-coerced type (`<= STRSXP`)
+    // and no incomparables — skip scope/coercion overhead completely.
     let (ix_obj, it_obj, ix_ty, it_ty) = {
         let (a, b) = (ix.bind(cx), itable.bind(cx));
         (a.is_object(), b.is_object(), a.sexptype(), b.sexptype())
@@ -1126,6 +1130,9 @@ fn is_valid_string(x: Ref<'_>) -> bool {
     x.as_vector::<Char<'_>>().is_some_and(|v| !v.is_empty())
 }
 
+/// `match5`'s scalar case: a linear scan of the table.
+// (out of line, as when match5 called it too: inlined into match5_lookup's
+// build closure it costs about 24 instructions more per call, callgrind)
 #[inline(never)]
 fn scalar_match(cx: &Cx, table: Ref<'_>, x: Ref<'_>, nmatch: i32) -> Result<i32, NeedGc> {
     let pos = match (x.view(), table.view()) {
@@ -1342,6 +1349,9 @@ pub fn do_matchcall(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
             return Err(cx.error("'envir' must be an environment"));
         }
         if cx.has_frame_event_hook() {
+            // `match.call()` is typically invoked from inside a closure whose
+            // own call is being matched (`sys.call(sys.parent())`); attribute
+            // to both `sysp` (if it's an active frame) and the calling closure.
             cx.emit_frame_event(robigo_rtcore::FrameEvent::ExprInspect {
                 env: sysp.bind(cx),
                 sym: None,

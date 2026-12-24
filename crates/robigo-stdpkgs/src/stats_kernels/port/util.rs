@@ -1,5 +1,9 @@
 use robigo_numerics::linpack::{ddot, dnrm2};
 
+/// Callbacks for PORT optimizer trace output and user-interrupt checks.
+///
+/// Corresponds to `ditsum`, `dn2cvp`, `dn2rdp`, `ds7cpr`, and `stopx` in
+/// GNU R's `port.c` / `portsrc.f`.
 pub trait PortCallbacks {
     fn ditsum(&mut self, _d: &[f64], _g: &[f64], _iv: &mut [i32], _v: &mut [f64], _x: &[f64]) {}
     fn dn2cvp(&mut self, _iv: &[i32], _p: usize, _v: &[f64]) {}
@@ -75,6 +79,7 @@ pub fn dv7cpy(n: usize, dest: &mut [f64], src: &[f64]) {
     }
 }
 
+/// Apply forward permutation: `x[i] = x_old[ip[i] - 1]` (`port.c:dv7ipr`).
 // R: port.c:dv7ipr
 #[cold]
 pub fn dv7ipr(n: usize, ip: &[i32], x: &mut [f64]) {
@@ -85,6 +90,7 @@ pub fn dv7ipr(n: usize, ip: &[i32], x: &mut [f64]) {
     x[..n].copy_from_slice(&xcp);
 }
 
+/// Apply reverse permutation: `x[ip[i] - 1] = x_old[i]` (`port.c:dv7prm`).
 // R: port.c:dv7prm
 #[cold]
 pub fn dv7prm(n: usize, ip: &[i32], x: &mut [f64]) {
@@ -152,6 +158,8 @@ pub fn dv7shf(n: usize, k: usize, x: &mut [f64]) {
     x[n - 1] = t;
 }
 
+/// Shift `x[k-1..n]` left circularly if `k > 0`, or `x[-k-1..n]` right circularly if `k < 0`
+/// (`portsrc.f:I7SHFT`).
 // R: portsrc.f:I7SHFT
 pub fn i7shft(n: usize, k: i32, x: &mut [i32]) {
     if k < 0 {
@@ -177,6 +185,7 @@ pub fn i7shft(n: usize, k: i32, x: &mut [i32]) {
     }
 }
 
+/// Set `x[i] = y[i] * z[i]^k` for `k = 1` or `-1` (`portsrc.f:DV7VMP`).
 // R: portsrc.f:DV7VMP
 #[inline]
 pub fn dv7vmp(n: usize, x: &mut [f64], y: &[f64], z: &[f64], k: i32) {

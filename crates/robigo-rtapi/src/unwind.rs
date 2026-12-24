@@ -20,6 +20,11 @@ entry! {
 }
 
 crate::entry_internal! {
+    /// `R_UnwindProtect`'s context and protected call (context.c, from
+    /// `begincontext` to `endcontext`): 0 and `*result` set if `fun`
+    /// returned; 1 if an exit stopped at the context, which `cont` now
+    /// owns. `api.c`'s `R_UnwindProtect` then calls the cleanup and
+    /// `R_ContinueUnwind`.
     // R: context.c:R_UnwindProtect
     [4] fn robigo_rtapi_unwind_protect(fun: *const c_void, data: *mut c_void, cont: Sexp, result: *mut Sexp) -> c_int => |cx, s| {
         let global = s.root(cx, cx.global_env());

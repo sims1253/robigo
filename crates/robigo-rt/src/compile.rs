@@ -68,6 +68,8 @@ fn mix_bytes(mut h: u64, bytes: &[u8]) -> u64 {
 impl std::hash::Hasher for PosHasher {
     #[inline]
     fn finish(&self) -> u64 {
+        // (the low bits pick the bucket: the rotate brings the multiply's
+        // well-mixed high bits down, as rustc-hash 2 does)
         self.0.rotate_left(26)
     }
     #[inline]
@@ -1194,6 +1196,8 @@ unsafe fn translate_code(cx: &Cx, bc: Sexp, formals: Option<Sexp>, index: Option
             let fresh = match translate_uncached(cx, bc, formals, index) {
                 Ok(c) => c,
                 Err(e) => {
+                    // a retryable stop (Need::Gc, Need::Force): the attempt
+                    // runs again and verifies then; this one compares nothing
                     crate::tcache::verify_abort(cx);
                     return Err(e);
                 }
@@ -2423,6 +2427,9 @@ impl<'g> Comp<'g> {
             // its `eval`, less its depth, plus what the AST adds before it
             // runs code (robigo_rtcore's ppacct)
             let kind = match i.op {
+                // `eval`'s PROTECT(op), then evalList's result (a builtin)
+                // or PROTECT(e) (a special): the primitive's entry, or a
+                // closure's arguments promised (`newrho` is the body's)
                 Op::Call
                 | Op::CallCodes
                 | Op::CallBuiltin
@@ -2433,11 +2440,22 @@ impl<'g> Comp<'g> {
                 | Op::Relop
                 | Op::Logic
                 | Op::Not => 2,
+                // `.Internal`'s PROTECT(op) and PROTECT(e), then do_internal's
+                // PROTECT(args) of a builtin internal's evaluated arguments
+                // (a special internal's is call_special_internal's)
                 Op::Internal if i.c != SPECIAL_INTERNAL => 3,
                 Op::Internal => 2,
+                // do_for's PROTECT(op), PROTECT(e), then R_compileAndExecute's
+                // PROTECT(call), PROTECT(rho), PROTECT(code)
                 Op::TopLoop => 5,
+                // `eval` of a constant one level up (the VM sets the depth
+                // below the node's)
                 Op::EvalConst => 1,
+                // a resumed statement's `eval` (the VM sets the depth below
+                // its own), under `do_begin`'s four
                 Op::Resume => 5,
+                // a resumed iteration's (`while`'s and `repeat`'s two;
+                // `for` adds do_for's other five)
                 Op::LoopResume => 3,
                 _ => 0,
             };
@@ -2543,6 +2561,8 @@ impl<'g> Comp<'g> {
                 // error): GNU R leaves the code uncompiled
                 return Err(Need::Fail);
             }
+            // the rest evaluated when it runs, at this depth (`eval`
+            // counts on from `d`, and raises GNU R's error past the limit)
             let mut i = Ins::new(Op::EvalConst);
             i.a = dst;
             i.e = self.k(e);
@@ -2750,6 +2770,8 @@ impl<'g> Comp<'g> {
         let off = unsafe { self.st.by_sym.get(f) }?;
         match self.st.defs[off].kind {
             Kind::Special(s) => Some(Known::Special(s, off)),
+            // (bcEval's scalar math is the `Bc` profile's alone: `eval` calls
+            // the builtin)
             Kind::Builtin(_, Inline::None | Inline::Math1(_)) => None,
             Kind::Builtin(_, inl) => Some(Known::Inline(inl, off)),
             Kind::Fn(_) => Some(Known::Fn(off)),
@@ -2927,6 +2949,8 @@ impl<'g> Comp<'g> {
             let j = self.emit(Ins::new(Op::Jmp));
             let generic = self.pc();
             self.patch(g, generic);
+            // the guard failed: `eval(expr, rho)`, the AST's call (its
+            // arguments the AST's promises)
             let mut ev = Ins::new(Op::EvalConst);
             ev.a = dst;
             ev.e = self.k(e);
@@ -3177,6 +3201,9 @@ impl<'g> Comp<'g> {
         Ok(None)
     }
 
+    /// Whether `ee` (`.Internal`'s argument) is a call of a builtin internal
+    /// by names.c, whatever robigo-rt's object (`cbind`'s is a special
+    /// there, eval 10): cmp.R's `.Internal(is.builtin.internal(sym))`.
     // R: cmp.R:cmpDotInternalCall, names.c:do_is_builtin_internal
     fn builtin_internal_call(&self, ee: Sexp) -> bool {
         // SAFETY: a live part of the source; a symbol's internal is
@@ -3562,6 +3589,8 @@ impl<'g> Comp<'g> {
         let Some(def) = def else { return Err(Need::Fail) };
         // SAFETY: a live function.
         unsafe {
+            // (its checkCall's match.call: what it can show, in a routed
+            // compile)
             if self.bc.as_ref().unwrap().routes() && def.typ() == CLOSXP {
                 self.check_call(def, e)?;
             }
@@ -3764,6 +3793,8 @@ impl<'g> Comp<'g> {
             let acall = with_value(st.syms.tmpval, second_tag, &args)?;
             // R: cmp.R:cmpSetterCall (cexpr from origplace[-1])
             let cexpr = with_value(origplace.cdr().car(), origplace.cdr().tag(), &orig_args)?;
+            // R_getBCInterpreterExpression's inflation of a setter call:
+            // `f(x, args) <- vexpr`, what error() reports
             let (report, fin) =
                 if afun.typ() == SYMSXP { (ba::inflate_assignment_call(cx, cexpr)?, true) } else { (cexpr, false) };
             let mut kind = ba::K_GENERIC;
@@ -4127,6 +4158,8 @@ impl<'g> Comp<'g> {
                     if n == 0 {
                         self.ld_nil(dst, self.vis(tail));
                     }
+                    // each statement under PROTECT(op), PROTECT(e),
+                    // PROTECT(srcrefs), PROTECT(R_Srcref)
                     let p = self.pp + 4;
                     let mut cell = args;
                     for (i, &(st, _)) in a.iter().enumerate() {
@@ -4294,6 +4327,8 @@ impl<'g> Comp<'g> {
                     // observes; bcEval's LDCONST, GETVAR, ... set it)
                     // R: eval.c:bcEval (ENDFOR, LDCONST, GETVAR)
                     let inner = if tail.ret() { Tail::Ret } else { Tail::No };
+                    // the sequence under PROTECT(op), PROTECT(e), then
+                    // do_for's PROTECT(args), PROTECT(rho)
                     self.expr_at(a[1].0, state, d + 1, self.pp + 4, inner)?;
                     let mut prep = Ins::new(Op::ForPrep);
                     prep.a = state;
@@ -4405,6 +4440,8 @@ impl<'g> Comp<'g> {
                     match goto {
                         Some((regs, start)) => {
                             if self.bc.is_none() {
+                                // do_break's longjmp to the loop's context
+                                // restores the protect stack's top
                                 self.emit(Ins::new(Op::PpRestore));
                             }
                             if self.next > regs {
@@ -4478,6 +4515,10 @@ impl<'g> Comp<'g> {
                         // of: the translation's (`Op::BcAssignTop`)
                         return Err(Need::Handoff(crate::purity::Reason::Unported));
                     } else {
+                        // a part of a function's body: RETURN ends the
+                        // body's code, at the record of its complex
+                        // assignment (`g` 1: a part's, as the translation's,
+                        // [`Op::BcAssignTop`])
                         self.part_returns += 1;
                         (Op::Return, true)
                     };
@@ -4582,6 +4623,9 @@ impl<'g> Comp<'g> {
                         LANGSXP if self.bc.is_some() && crate::bcassign::check_assign(self.cx, lhs) == Ok(true) => {
                             let returns = self.part_returns;
                             let plan = self.bc_assign_plan(lhs, a[1].0)?;
+                            // (its parts' RETURNs end this code, at the
+                            // record of its own op: the translation's rule;
+                            // a loop's context makes them RETURNJMP)
                             let top = !self.part && self.part_returns > returns;
                             // (in `return()`'s operand the value's
                             // visibility stands where no step sets it:
@@ -4803,6 +4847,13 @@ impl<'g> Comp<'g> {
                         self.builtin_args_call(Op::Internal, internal, inner, inner.cdr(), dst, d, false, true)?;
                         let at = self.ins.len() - 1;
                         if self.ins[at].op == Op::Internal && self.ins[at].c == u16::MAX {
+                            // evaluated at run time (`...` or an empty
+                            // argument): through call_special_internal, over
+                            // the `.Internal` call itself, which evalList's
+                            // errors name (do_internal's `evalList(args, env,
+                            // call, 0)`); the builtin `f` tells it from a
+                            // special. (Its protect weight was taken when it
+                            // was emitted, as a builtin internal's.)
                             self.ins[at].c = SPECIAL_INTERNAL;
                             self.ins[at].e = self.k(e);
                         }
@@ -4812,6 +4863,9 @@ impl<'g> Comp<'g> {
                         self.set_internal_site(ke);
                     }
                     if site_save != 0 && internal.typ() == BUILTINSXP {
+                        // do_internal's own check_stack_balance, its save
+                        // taken under eval's PROTECT(op), PROTECT(e) (a
+                        // special internal's is the VM's, in both profiles)
                         self.pp_check(site_save, self.pp + 2, internal);
                     }
                 }
@@ -4900,6 +4954,10 @@ impl<'g> Comp<'g> {
         self.bc.as_ref().is_some_and(|c| !c.is_translation())
     }
 
+    /// The arguments a special's cmp.R handler reads, from a call of `n`:
+    /// cmp.R's handlers index `e[[2]]` to `e[[k + 1]]` and ignore the rest
+    /// (fewer were stopped by [`shape::verdict`]); elsewhere `n` itself,
+    /// for the arity error eval gives.
     fn source_arity(&self, n: usize, k: usize) -> usize {
         if n > k && self.from_source() { k } else { n }
     }
@@ -5085,6 +5143,8 @@ impl<'g> Comp<'g> {
         Some(self.emit(i))
     }
 
+    /// [`Comp::loop_resume`]'s target: the loop's back-edge, the
+    /// instruction [`Comp::loop_body`] emitted last.
     fn patch_loop_resume(&mut self, at: Option<usize>) {
         if let Some(at) = at {
             let back = self.pc() - 1;
@@ -5120,6 +5180,8 @@ impl<'g> Comp<'g> {
         }
         let mut i = Ins::new(Op::Loop);
         i.e = self.k(e);
+        // registers from here on are the body's temporaries, dead when a
+        // `break` or `next` jump lands at the loop's context
         i.a = self.next;
         let lp = self.emit(i);
         self.loops.push(LoopLabels {

@@ -66,6 +66,8 @@ impl HotTable {
         (((h ^ (h >> 32)) as usize) & (HOT_SLOTS - 1)) & !1
     }
 
+    /// Increment the counter for `key` and return the new count (or `REJECTED`
+    /// if this key was already marked permanently ineligible).
     #[inline(always)]
     pub(crate) fn bump(&self, key: u64) -> u32 {
         let i0 = Self::set_base(key);

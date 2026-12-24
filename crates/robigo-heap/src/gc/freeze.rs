@@ -1528,6 +1528,9 @@ fn frozen_panic(f: Sexp, k: Sexp, what: &str) -> ! {
     ))
 }
 
+/// The prefix of `ROBIGO_GC_FREEZE_CHECK_REPORT`'s tally lines, one per
+/// full check (rt-ci counts them and fails a step that ran none); every
+/// other line is a failure.
 pub(super) const FULL_CHECK_TALLY: &str = "robigo: ROBIGO_GC_FREEZE_CHECK: full check ";
 
 /// A full check (`Core::freeze_full`) whose last part, the comparison
@@ -2483,6 +2486,10 @@ mod tests {
         }
     }
 
+    /// A store into a frozen object over an ordinary value, and a store into
+    /// an ordinary object over a frozen value, note nothing: neither removes
+    /// an edge of the frozen graph. A frozen value overwritten in a frozen
+    /// object does (the pass's bar, table (b)).
     #[test]
     fn only_a_frozen_value_overwritten_in_a_frozen_object_is_dirty() {
         let mut c = freeze_core();

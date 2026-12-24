@@ -587,6 +587,8 @@ fn any_na(cx: &mut Cx, call: Root<'_>, x: Root<'_>, recursive: bool, env: Root<'
     let xv = x.bind(cx);
     let na = cx.na_string();
     Ok(match xv.view() {
+        // (INTEGER_NO_NA, then ITERATE_BY_REGION: one of robigo's compact
+        // sequences, reached in a list, is read by element)
         View::Real(v) => v.elements().iter().any(|x| x.is_nan()),
         View::Int(v) => v.elements().contains(&i32::MIN),
         View::Lgl(v) => v.elements().iter().any(|x| x.0 == i32::MIN),

@@ -81,6 +81,9 @@ fn hot_while_and_repeat_loops() {
     "#;
     assert_eq!(jit.val(code), int(5050));
     assert_eq!(jit.val(code), vm.val(code));
+    // Pure scalar closures containing `while` loops now compile as whole native
+    // closures (`closures_compiled`), bypassing the VM loop tier; check that
+    // native code ran, and separately exercise the loop tier via a top-level loop.
     let st = native_jit::stats(jit.cx());
     assert!(st.loops_compiled >= 1 || st.closures_compiled >= 1);
     assert!(st.loop_entries >= 1 || st.closure_entries >= 1);

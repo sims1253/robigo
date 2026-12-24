@@ -50,6 +50,7 @@ struct RprofSession {
     /// File path -> 1-based `#File` number for `line.profiling = TRUE`.
     files: HashMap<String, usize>,
     file_bytes: usize,
+    /// Error code matching GNU R's `R_Profiling_Error` (1 = numfiles, 2 = bufsize).
     overflow_error: u8,
     armed_itimer: bool,
 }

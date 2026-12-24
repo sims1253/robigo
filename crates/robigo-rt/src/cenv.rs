@@ -221,6 +221,8 @@ impl<'g> Cenv<'g> {
                     if e == empty || e.typ() != ENVSXP {
                         return Err(Need::Fail);
                     }
+                    // a namespace's imports frame is a namespace frame too:
+                    // its `name` attribute starts with "imports:"
                     if !is_ns(e) && !is_imports_frame(cx, e)? {
                         return Err(Need::Fail);
                     }
@@ -858,6 +860,8 @@ unsafe fn find_home_ns(cx: &Cx, sym: Sexp, ns: Sexp, seen: &mut Vec<Sexp>) -> Re
             }
             let Some(enames) = attr_value(cx, entry, b"names")?.filter(|v| v.typ() == STRSXP && !v.is_altrep()) else {
                 if entry.typ() == ENVSXP && exists_in_frame(cx, entry, sym) {
+                    // (names() of an environment is ls(), and `[` of one
+                    // an error)
                     return Err(Need::Fail);
                 }
                 continue;
@@ -2049,6 +2053,8 @@ pub unsafe fn simple_internal(cx: &Cx, st: &RtState, def: Sexp, routes: bool) ->
         if b.typ() != LANGSXP || b.car() != st.syms.dot_internal {
             return Ok(None);
         }
+        // `icall <- b[[2]]`: out of bounds for `.Internal()`, a compiler
+        // error (a routed compile's hand-off as `stop`)
         let Some(&(icall, _)) = elements(cx, b, true).first() else { return Err(Need::Fail) };
         // (`icall[[1]]` before its type is looked at; `icall[-1]` after)
         generic_on(icall)?;

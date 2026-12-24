@@ -19,6 +19,8 @@ enum Matcher {
     Tre(Regex),
 }
 
+/// The matches of one string (`gregexpr`) or of all of them (`regexpr`):
+/// starts from one and lengths, and the groups' (`perl = TRUE`) by column.
 #[derive(Default)]
 struct Hits {
     st: Vec<i32>,
@@ -45,6 +47,7 @@ struct Res {
     names: Option<Vec<String>>,
 }
 
+/// `regexpr` (`CODE` 0) and `gregexpr` (1).
 // R: grep.c:do_regexpr
 pub fn do_regexpr<const CODE: u8>(
     cx: &mut Cx,
@@ -380,6 +383,8 @@ fn regexpr(cx: &Cx, p0: Char<'_>, xs: &[Char<'_>], o: Opts, rep: &mut Report) ->
     }
     let mut use_utf8 = false;
     if !use_bytes {
+        // As from R 2.10.0 we use UTF-8 mode in PCRE in all MBCS locales,
+        // and as from 2.11.0 in TRE too.
         if !fixed && loc.utf8 {
             use_utf8 = true;
         }

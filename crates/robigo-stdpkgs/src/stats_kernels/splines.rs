@@ -2,6 +2,7 @@ use robigo_numerics::linpack::{daxpy, ddot};
 
 pub trait SplinesCallbacks {
     fn warn(&mut self, _msg: &str) {}
+    /// Called for `sbart` trace output when `ispar < 0`.
     fn printf(&mut self, _msg: &str) {}
     fn eprintf(&mut self, _msg: &str) {}
 }

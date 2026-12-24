@@ -346,6 +346,8 @@ pub(crate) unsafe fn robigo_heap_spill(cb: unsafe extern "C" fn(*mut c_void), ct
     unsafe { cb(ctx) }
 }
 
+/// The conservative scan's loads of a C segment: there are none to scan.
+///
 /// # Safety
 /// None needed: it refuses.
 pub(crate) unsafe fn robigo_heap_scan_words(

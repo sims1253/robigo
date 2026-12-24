@@ -121,6 +121,9 @@ impl Cx {
         Ok(FreshVec { x, n: xs.len(), cx: self, _t: PhantomData })
     }
 
+    /// A vector of `n` plain elements, `xs`'s and then `fill` (`n` at least
+    /// `xs.len()`): a block copy and a fill, as `EnlargeVector` copies a
+    /// vector into its larger replacement.
     pub fn alloc_copy_fill<'g, T: Plain>(&'g self, xs: &[T], n: usize, fill: T) -> Result<FreshVec<'g, T>, NeedGc> {
         assert!(n >= xs.len(), "robigo: alloc_copy_fill of {} elements into {n}", xs.len());
         let x = self.alloc_raw(T::SEXPTYPE, n)?;
@@ -231,6 +234,9 @@ impl Cx {
         Ok(unsafe { Ref::from_sexp(x, self) })
     }
 
+    /// GNU R's `mkPROMISE(expr, env)`: an unforced promise (PRVALUE
+    /// R_UnboundValue, PRSEEN 0) of `expr` in `env`, both counted
+    /// (`ENSURE_NAMEDMAX(expr)` does nothing under reference counting).
     // R: memory.c:mkPROMISE
     pub fn mk_promise<'g>(&'g self, expr: Ref<'g>, env: Ref<'g>) -> Result<Ref<'g>, NeedGc> {
         let iso = self.iso();

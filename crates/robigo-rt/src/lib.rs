@@ -267,6 +267,9 @@ pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
     robigo_rtbuiltins::platform::set_soft_versions(cx, env!("ROBIGO_LIBDEFLATE_VERSION"), pcre2_version_string);
     if let Err(msg) = robigo_rtbuiltins::errors::bind_domain(cx) {
         println!("Fatal error: {msg}");
+        // R_Suicide's R_CleanUp(SA_SUICIDE, 2, 0): an embedding
+        // application's ptr_R_CleanUp, and the temporary directory
+        // InitTempDir made goes too
         repl::start_clean_up(cx, repl::SaveAction::Suicide, 2);
     }
 }
@@ -400,6 +403,8 @@ fn take_state(cx: &mut Cx, more: usize) -> prims::RtState {
         part_host: Default::default(),
         native_jit_cfg: st.native_jit_cfg.clone(),
         native_hot: Default::default(),
+        // (`Cx::native_hot_bloom` lives on `Contexts` outside `RtState`;
+        // `define_builtins` clears it in tandem when installing this state.)
         feedback: feedback::FeedbackVector::new(),
         restoring_defs: std::cell::Cell::new(st.restoring_defs.get()),
         intrinsics: crate::intrinsic::Cache::new(),

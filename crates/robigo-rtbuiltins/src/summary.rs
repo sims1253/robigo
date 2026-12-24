@@ -110,6 +110,8 @@ fn int_data(a: Ref<'_>) -> std::borrow::Cow<'_, [i32]> {
 
 const RANGE_GENERIC: Generic = Generic::group("Summary", "range");
 
+/// `sum(..., na.rm = FALSE)` (`CODE` 0), `.Internal(mean(x))` (1), `min` (2),
+/// `max` (3), `prod` (4).
 // R: summary.c:do_summary
 pub fn do_summary<const CODE: i32>(
     cx: &mut Cx,
@@ -497,8 +499,11 @@ fn sum_with<S: SummarySource, A: Accumulator>(cx: &mut Cx, items: S, narm: bool,
     })
 }
 
+/// `isum`'s outcome.
 enum Isum {
+    /// an NA without na.rm
     Na,
+    /// the running sum left the range `isum` checks (`return 42`)
     Overflow,
     Value(i64, bool),
 }
@@ -692,6 +697,8 @@ fn minmax<S: SummarySource>(cx: &mut Cx, call: Root<'_>, items: S, narm: bool, m
     let mut icum: i32 = if max { i32::MIN + 1 } else { i32::MAX };
     let mut zr: f64 = if max { f64::NEG_INFINITY } else { f64::INFINITY };
     let mut empty = true;
+    // the string answer, a CHARSXP's bytes and mark (None: NA), kept
+    // outside the reads
     let mut scum: Option<Option<(Vec<u8>, Encoding)>> = None;
     let coll = crate::text::Scollator::new(cx);
     // Scollate's first error, raised once the arguments are read (nothing
@@ -902,6 +909,7 @@ fn minmax<S: SummarySource>(cx: &mut Cx, call: Root<'_>, items: S, narm: bool, m
 
 const ALL_ANY: [Generic; 2] = [Generic::group("Summary", "all"), Generic::group("Summary", "any")];
 
+/// `all(..., na.rm = FALSE)` (`CODE` 1), `any` (2).
 // R: logic.c:do_logic3, checkValues
 pub fn do_logic3<const CODE: i32>(
     cx: &mut Cx,
@@ -980,6 +988,7 @@ pub fn do_logic3<const CODE: i32>(
     cx.build_scalar(out, Lgl(ans))
 }
 
+/// `.Internal(pmin(na.rm, ...))` (`CODE` 0), `pmax` (1).
 // R: summary.c:do_pmin
 pub fn do_pmin<const CODE: i32>(
     cx: &mut Cx,
@@ -1189,6 +1198,8 @@ pub fn do_first_min<const CODE: i32>(
         }
         let mut indx: Option<usize> = None;
         match x.view() {
+            // with only (TRUE, FALSE, NA): the first FALSE (TRUE) ends the
+            // search, else the first non-NA
             View::Lgl(v) => {
                 let want = if CODE == 0 { 0 } else { 1 };
                 for (i, l) in v.as_slice().unwrap().iter().enumerate() {

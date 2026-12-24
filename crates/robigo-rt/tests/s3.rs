@@ -301,6 +301,8 @@ fn next_method() {
         // NextMethod's .Class drops the classes already tried
         s.r.val(r#"t2 <- function(x) UseMethod("t2"); t2.a <- function(x) NextMethod(); t2.b <- function(x) .Class"#);
         assert_eq!(s.r.val(r#"t2(setclass(1, chr("a", "b", "c")))"#), strs(&["b", "c"]));
+        // a named argument NextMethod adds is appended to the method's call
+        // (fixcall), which the error report deparses
         s.r.val(r#"t3 <- function(x, ...) UseMethod("t3"); t3.a <- function(x, ...) NextMethod(n = 3, m = 4); t3.default <- function(x) x"#);
         s.r.err(r#"t3(setclass(1, "a"))"#);
         let e = s.stderr();

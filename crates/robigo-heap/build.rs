@@ -118,6 +118,8 @@ fn main() {
     if std::fs::read_to_string(&header).ok().as_deref() != Some(text.as_str()) {
         std::fs::write(&header, text).expect("robigo-heap: writing robigo_layout.h");
     }
+    // the directory, for the build scripts of the crates that depend on
+    // this one (`links`): DEP_ROBIGO_HEAP_INCLUDE
     println!("cargo:include={}", include.display());
     println!("cargo:rerun-if-changed=src/shim.c");
     println!("cargo:rerun-if-changed=src/test_routines.c");
@@ -161,6 +163,9 @@ fn main() {
     if std::env::var_os("CARGO_FEATURE_TEST_SUPPORT").is_some() {
         cc::Build::new().file("src/test_routines.c").compile("robigo_heap_test_routines");
     }
+    // A package of its own for the pin report's tests: a shared library in
+    // OUT_DIR, which they load with dlopen (Linux, where the report's tests
+    // run).
     println!("cargo:rerun-if-changed=src/test_probe.c");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
         let mut cmd = cc::Build::new().pic(true).get_compiler().to_command();

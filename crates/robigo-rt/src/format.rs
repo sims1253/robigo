@@ -309,6 +309,8 @@ fn fill_format_elements(
             Ok(warnings)
         }
         STRSXP => {
+            // (this has to be different from formatString/EncodeString as we
+            // don't actually want to encode here)
             let mut tr_buf = Vec::new();
             let (w, err) = {
                 let pp = pd.params(cx);

@@ -58,6 +58,7 @@ pub const DEFAULT_SPAN: usize = 1 << 32;
 /// `NA_INTEGER`/`NA_LOGICAL` (`i32::MIN`) in atomic vector payloads.)
 #[cfg(target_pointer_width = "32")]
 pub const DEFAULT_BASE: usize = 0x9000_0000;
+/// (A 32-bit target: see [`DEFAULT_BASE`].)
 #[cfg(target_pointer_width = "32")]
 pub const DEFAULT_SPAN: usize = 1 << 30;
 

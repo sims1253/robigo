@@ -297,6 +297,9 @@ impl Cpoly {
             let mut stalled = false;
             if i != 1 {
                 if !b && mp >= omp && relstp < 0.05 {
+                    // The iteration has stalled: probably a cluster of
+                    // zeros. Do 5 fixed-shift steps into the cluster to
+                    // force one zero to dominate.
                     let mut tp = relstp;
                     b = true;
                     if relstp < ETA {

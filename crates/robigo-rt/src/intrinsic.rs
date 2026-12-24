@@ -540,6 +540,8 @@ fn parse_ties_method(cx: &Cx, v: Option<Ref<'_>>) -> Option<TiesMethod> {
     }
 }
 
+/// Whether `x` has any attributes (note: `Ref::attrib()` returns `Some(R_NilValue)`
+/// for attribute-free non-CHARSXP objects).
 #[inline]
 fn has_attrib(x: Ref<'_>) -> bool {
     x.attrib().is_some_and(|a| a.sexptype() != NILSXP)

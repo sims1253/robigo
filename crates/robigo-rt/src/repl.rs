@@ -22,6 +22,8 @@ use robigo_rtcore::{Cx, RError, RResult, Ref, Root};
 
 const LONGWARN: usize = 75;
 const WARN_LENGTH: usize = 1000;
+/// `CONSOLE_BUFFER_SIZE`: the console reader's buffer, of which `fgets`
+/// fills at most all but one byte.
 const CONSOLE_BUFFER_SIZE: usize = 4096;
 
 /// Where the console reads: a FILE's or `-e`'s text, held whole, or the
@@ -250,6 +252,8 @@ fn run_console_inner(cx: &mut Cx, input: &mut Input<'_>, reset_last_value: bool)
     let savestack = cx.pp_top();
     let arena = robigo_syntax::Arena::new();
     let mut iob: Vec<u8> = Vec::new();
+    // R_ReplState: whether the last parse was PARSE_INCOMPLETE, and the
+    // prompt the next read shows (1: a new statement, 2: inside one)
     let mut incomplete = false;
     let mut prompt_type = 1;
     // Rf_ReplIteration: the next line is read once the last is used up
@@ -1092,6 +1096,9 @@ fn eval_statement_with_input(
     eval_statement(guard.cx, expr, src, warnings, savestack)
 }
 
+/// `Rf_ReplIteration`'s PARSE_OK branch: evaluate in the global
+/// environment at the top level, set `.Last.value`, print a visible value,
+/// then the deferred warnings. False when an error ended the statement.
 // R: main.c:Rf_ReplIteration
 fn eval_statement(
     cx: &mut Cx,
@@ -1475,6 +1482,8 @@ fn at_top_val<T>(cx: &mut Cx, f: fn(&mut Cx) -> RResult<T>) -> Option<T> {
     if ok { val } else { None }
 }
 
+/// `f` at a REPL top-level record: false when an error ended it (reported
+/// where it was raised).
 fn at_top(cx: &mut Cx, f: fn(&mut Cx) -> RResult<()>) -> bool {
     cx.scope(|cx, s| {
         let g = s.root(cx, cx.global_env());
@@ -1523,6 +1532,8 @@ fn exit(cx: &mut Cx, status: i32, suicide: bool) -> ! {
         crate::tcache::write_installed(cx);
     }
     clean_up_tail(cx, suicide);
+    // exit's flush of the C library's streams: the file connections left
+    // open write what their buffers hold
     crate::connections::flush_at_exit(cx);
     if let Some(r) = crate::jit::stats_report(cx) {
         eprint!("{r}");

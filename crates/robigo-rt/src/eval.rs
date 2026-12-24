@@ -65,6 +65,8 @@ pub fn eval_code_inline(cx: &mut Cx, code: Root<'_>, rho: Root<'_>, out: Out<'_>
     run_inline(cx, code, rho, out)
 }
 
+/// Run `code` at the code's own depth ([`vm::exec`] adds one level, taken
+/// off here).
 #[inline(always)]
 fn run_inline(cx: &mut Cx, code: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     let depth = cx.eval_depth();
@@ -223,6 +225,11 @@ unsafe fn run_single_read(
     r
 }
 
+/// [`eval`] with a call compiled for `profile`. `promise`: a byte-code
+/// promise's code, which `forcePromise` evaluates under its PROTECT(e):
+/// byte code's own `eval` nests the level the protection goes with, any
+/// other code starts one protection deeper (robigo_rtcore's ppacct; the
+/// AST's promises get theirs from `Cx::eval_promise_code`).
 fn eval_in(cx: &mut Cx, e: Root<'_>, rho: Root<'_>, profile: Profile, promise: bool, out: Out<'_>) -> RResult<()> {
     cx.set_visible(true);
     let t = e.bind(cx).sexptype();
@@ -260,6 +267,8 @@ fn eval_in(cx: &mut Cx, e: Root<'_>, rho: Root<'_>, profile: Profile, promise: b
     match t {
         NILSXP | LISTSXP | LGLSXP | INTSXP | REALSXP | STRSXP | CPLXSXP | RAWSXP | OBJSXP | SPECIALSXP | BUILTINSXP
         | ENVSXP | CLOSXP | VECSXP | EXTPTRSXP | WEAKREFSXP | EXPRSXP => {
+            // (ENSURE_NAMEDMAX(e) does nothing under reference counting,
+            // Defn.h:337-340)
             let x = e.bind(cx);
             out.set(cx, x);
             return Ok(());
@@ -1364,6 +1373,8 @@ pub fn do_eval(cx: &mut Cx, call: Root<'_>, args: robigo_rtcore::Args<'_>, rho: 
             });
         }
         let t = expr.bind(cx).sexptype();
+        // do_eval evaluates under PROTECT(env) and, but for a promise,
+        // PROTECT(expr) (robigo_rtcore's ppacct)
         if t == PROMSXP {
             return cx.with_pp_excess(1, |cx| eval(cx, expr, rho, out));
         }

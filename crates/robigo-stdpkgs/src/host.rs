@@ -53,6 +53,7 @@ pub trait StdPkgsHost: Sync {
 
     fn conn_close(&self, cx: &mut Cx, con: ConnHandle) -> RResult<()>;
 
+    /// Read one byte (`Rconn_fgetc(con)`), returning `-1` on EOF.
     fn conn_fgetc(&self, cx: &mut Cx, con: ConnHandle) -> RResult<i32>;
 
     fn conn_push_back(&self, cx: &mut Cx, con: ConnHandle, new_line: bool, bytes: &[u8]) -> RResult<()>;

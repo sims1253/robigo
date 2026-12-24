@@ -228,6 +228,9 @@ fn force_and_call_with(
 /// limit the general path runs, and is exact there.
 pub(crate) const X_I_DEPTH: i32 = 3;
 
+/// C stack a general force of `X[[i]]` may use, at least: below this
+/// headroom the general path runs (its `R_CheckStack` raises where GNU R's
+/// does).
 pub(crate) const X_I_STACK: usize = 256 * 1024;
 
 /// `forcePromise` of lapply's `X[[i]]` promise `p` with its value computed
@@ -492,6 +495,9 @@ pub(crate) fn apply_resolved(cx: &mut Cx, call: Root<'_>, fr: Root<'_>, rho: Roo
     if fr_ref.rtrace() && matches!(fr_ref.sexptype(), SPECIALSXP | CLOSXP) {
         crate::debug::trace_call(cx, call, rho, false)?;
     }
+    // the function's entry: eval's PROTECT(op), then evalList's result
+    // (a builtin), PROTECT(e) (a special) or the promised arguments (a
+    // closure)
     cx.with_pp_excess(2, |cx| {
         // SAFETY: a rooted object.
         let t = unsafe { fr.bind(cx).sexp().typ() };

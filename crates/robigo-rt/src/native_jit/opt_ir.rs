@@ -108,6 +108,7 @@ pub struct FrameSnapshot {
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeoptState {
     pub frames: Vec<FrameSnapshot>,
+    /// Visibility flag at the deopt point (`VIS_KEEP = 0`, `VIS_TRUE = 1`, `VIS_FALSE = 2`).
     pub visible: u8,
 }
 
@@ -290,6 +291,8 @@ pub struct OptFunction {
     pub blocks: Vec<OptBlock>,
     pub deopts: Vec<DeoptState>,
     pub inlined_callees: Vec<InlinedCalleeMeta>,
+    /// Interned constant ASCII strings referenced by `OptSlotValue::ConstStr(idx)`
+    /// (zero movable heap pointers!).
     pub const_strings: Vec<String>,
     next_val: u32,
 }

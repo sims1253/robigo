@@ -460,6 +460,8 @@ struct State<'g> {
     inlist: i32,
     startline: bool,
     indent: i32,
+    /// the precedence of the operator whose left operand is being
+    /// deparsed (`d->left`), 0 elsewhere
     left: u8,
     buffer: Vec<u8>,
     cutoff: usize,
@@ -1450,6 +1452,8 @@ impl<'g> State<'g> {
                     }
                 }
             } else {
+                // a closure, or unbound in base: a regular call (`::` and
+                // `:::`, the special cases here, are primitives in 4.6.2)
                 if d_opts_in & S_COMPAT != 0 {
                     self.quotify(sym_name(self.cx, op), b'\'')?;
                 } else {

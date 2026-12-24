@@ -242,6 +242,11 @@ pub(crate) unsafe fn store_value(s: SlotRef, v: Sexp) {
     }
 }
 
+/// Write an unboxed scalar (`kind` REAL, INT or LGL, `bits` its value)
+/// into the bound or unbound slot `s` whose kind is a value or unbound:
+/// the VM's store of a local (V1). Any object the slot held loses its
+/// count.
+///
 /// # Safety
 /// `s` a slot of a live frame, of kind VALUE, REAL, INT, LGL or UNBOUND
 /// (an unbound one already stamped by the caller); `kind` one of the three.

@@ -90,6 +90,7 @@ pub struct SlotRecipe {
 pub struct DeoptRecipe {
     pub vm_pc: u32,
     pub frame: LogicalFrameId,
+    /// Visibility state (`VIS_KEEP = 0`, `VIS_TRUE = 1`, `VIS_FALSE = 2`).
     pub visible: u8,
     pub slots: Box<[SlotRecipe]>,
 }
@@ -172,8 +173,12 @@ pub struct FrameStateRegistry {
     /// generations replace their slots with `None` at safepoints (`#1332`).
     #[allow(clippy::vec_box)]
     metas: RefCell<Vec<Option<Box<NativeCodeMeta>>>>,
+    /// Number of active profiler/debugger PC-map pins preventing safepoint
+    /// reclamation of retired native code generations (`#1332`).
     pc_map_pins: std::rc::Rc<Cell<u32>>,
+    /// Interned source filenames (`0` = `""` / unknown).
     files: RefCell<InternTable>,
+    /// Interned frame/function names (`0` = `"<anonymous>"`).
     names: RefCell<InternTable>,
 }
 

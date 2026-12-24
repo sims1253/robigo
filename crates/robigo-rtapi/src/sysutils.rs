@@ -356,6 +356,8 @@ entry! {
         let text = String::from_utf8_lossy(&utf8);
         let mut wide: Vec<u8> = Vec::with_capacity((text.chars().count() + 1) * std::mem::size_of::<libc::wchar_t>());
         for ch in text.chars() {
+            // (a code point, at most 0x10FFFF, fits wchar_t's 32 bits: i32
+            // on x86-64, u32 on aarch64)
             let w = u32::from(ch) as libc::wchar_t;
             wide.extend_from_slice(&w.to_ne_bytes());
         }
@@ -586,6 +588,9 @@ pub unsafe extern "C" fn robigo_rtapi_r_print() -> *mut RPrintDataC {
     unsafe { robigo_rtcore::enter_leaf(r_print_ptr) }
 }
 
+/// `Ri18n_wctype(name)` (`rlocale.c`): character-class descriptor in the
+/// isolate's `LC_CTYPE` (`C.UTF-8` or `C`), independent of ambient C locale.
+///
 /// # Safety
 /// `name` is a NUL-terminated C string; called from C code of the thread's isolate.
 // R: main/rlocale.c:Ri18n_wctype

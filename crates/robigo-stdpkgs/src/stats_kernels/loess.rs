@@ -779,6 +779,10 @@ fn ehg127<Cb: LoessCallbacks>(
             u[i9 * 15 + i3] = 0.0;
         }
     }
+    // Note: when nf < kk, GNU R's loessf.f:377 accesses b(i, j) and eta(i)
+    // across the contiguous (eta, b, ...) workspace in wv. We model those
+    // offsets safely with checked indexing into `eb` (defaulting to 0.0 past
+    // the slice end) under #[forbid(unsafe_code)].
     for i in 0..kk {
         for j in i..kk {
             u[j * 15 + i] = eb.get(nf + j * nf + i).copied().unwrap_or(0.0);

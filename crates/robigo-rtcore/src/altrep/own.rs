@@ -48,6 +48,8 @@ const CLASS_LEN: usize = 24;
 pub enum OwnClass {
     CompactIntseq,
     CompactRealseq,
+    /// `deferred_string` (base): lazily formatted character vector backed by
+    /// a source vector (`data1`) and optional materialized `STRSXP` (`data2`).
     DeferredString,
 }
 
@@ -74,6 +76,9 @@ impl OwnClass {
         }
     }
 
+    /// The storage representation carried by instances of this own ALTREP
+    /// class (`#1273`). Fast paths across Rust, Tier 1 JIT, and C branch on
+    /// this layout-generated discriminator rather than `OWN_ALTREP` alone.
     pub const fn storage(self) -> AltrepStorage {
         match self {
             OwnClass::CompactIntseq | OwnClass::CompactRealseq => AltrepStorage::CompactSeq,

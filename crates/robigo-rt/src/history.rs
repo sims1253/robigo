@@ -90,6 +90,9 @@ fn expand_tilde(path: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
+/// Load the startup history file (`R_HISTFILE`, default `.Rhistory`) when
+/// interactive history is active. Missing or unreadable files are silently
+/// ignored, matching GNU R's `Rstd_read_history`.
 // R: unix/system.c:Rf_initialize_R, unix/sys-std.c:Rstd_read_history
 pub fn restore_startup_history(cx: &mut Cx) {
     if !is_active(cx) {
@@ -106,6 +109,8 @@ pub fn restore_startup_history(cx: &mut Cx) {
     }
 }
 
+/// Append an executed interactive console line to the history buffer (ignoring
+/// blank lines, matching GNU R's `add_history` call in `Rstd_ReadConsole`).
 // R: unix/sys-std.c:Rstd_ReadConsole
 pub fn record_line(cx: &mut Cx, line: &[u8]) {
     if !is_active(cx) {

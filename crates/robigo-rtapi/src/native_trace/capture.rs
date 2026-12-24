@@ -22,6 +22,7 @@ use std::ffi::{c_int, c_void};
 
 unsafe extern "C" {
     fn backtrace(buffer: *mut *mut c_void, size: c_int) -> c_int;
+    /// Call `f(arg)` with `rbx` = `block`, under the unwind table below.
     fn robigo_native_trace_thunk(block: *const Block, f: unsafe extern "C" fn(*mut c_void), arg: *mut c_void);
 }
 
@@ -41,6 +42,11 @@ pub(crate) struct Block {
     pub(crate) cfa: usize,
 }
 
+// DWARF register numbers (x86-64 SysV psABI): rbx 3, rbp 6, r12-r15
+// 12-15, the return address 16. `.cfi_escape 0x0f, 3, 0x73, 56, 0x06`:
+// DW_CFA_def_cfa_expression, DW_OP_breg3 56, DW_OP_deref (CFA = the word at
+// rbx + 56); `.cfi_escape 0x10, R, 2, 0x73, N`: DW_CFA_expression,
+// register R saved at rbx + N. Every N < 64, a one-byte SLEB128.
 core::arch::global_asm!(
     ".pushsection .text.robigo_native_trace_thunk,\"ax\",@progbits",
     ".p2align 4",
@@ -78,6 +84,7 @@ core::arch::global_asm!(
 /// [`GAP`] between the walks of two native calls, and [`CUT`] last if the
 /// walk stopped early.
 pub(crate) struct Frames {
+    /// MAX_FRAMES frames and a slot for [`CUT`].
     pcs: [usize; MAX_FRAMES + 1],
     n: usize,
 }
@@ -223,6 +230,8 @@ pub(crate) fn walk(b: &Block, f: &mut Frames) {
     }
 }
 
+/// What every `entry!` stub's `call` returns to (entry.rs, `__entry_one!`):
+/// `add rsp, 8`, the six pops, `ret`.
 const STUB_EPILOGUE: [u8; 15] =
     [0x48, 0x83, 0xc4, 0x08, 0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5b, 0x5d, 0xc3];
 

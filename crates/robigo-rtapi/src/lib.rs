@@ -877,6 +877,8 @@ internal_entries! {
     (entry 1), true => robigo_rtapi_ge_xspline;
 }
 
+/// GNU R's numeric constants (`R_ext/Arith.h`): immutable process data,
+/// the same in every isolate (L6 allows them: nothing writes them).
 #[unsafe(no_mangle)]
 pub static R_NaReal: f64 = robigo_heap::NA_REAL;
 #[unsafe(no_mangle)]

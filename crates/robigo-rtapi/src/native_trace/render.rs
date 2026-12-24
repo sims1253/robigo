@@ -6,6 +6,8 @@ use std::fmt::Write;
 
 use super::capture::{CUT, GAP};
 
+/// Source lines for a frame: `obj` is the object's file, `svma` the
+/// address in it (the pc less the object's load bias).
 pub(crate) trait Lines {
     fn write(&mut self, obj: &[u8], svma: u64, w: &mut dyn Write);
 }

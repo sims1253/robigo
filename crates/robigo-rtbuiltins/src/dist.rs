@@ -341,6 +341,7 @@ fn alloc_bessel_work(cx: &mut Cx, b: &[f64], max_alpha: f64) -> RResult<Vec<f64>
     Ok(work)
 }
 
+/// R 4.6.2: nmath/signrank.c:psignrank floors `x + 1e-7`.
 fn psignrank_462(x: f64, n: f64, lower_tail: bool, log_p: bool) -> f64 {
     let x = if x.is_finite() { (x + 1e-7).floor() } else { x };
     signrank::psignrank(x, n, lower_tail, log_p)

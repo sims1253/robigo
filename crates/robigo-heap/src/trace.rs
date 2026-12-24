@@ -433,6 +433,9 @@ impl Sexp {
                 }
                 // fields are the weak-reference pass's
                 WEAKREFSXP => {}
+                // the car is an address (EXTPTRSXP) or primitive table offset
+                // (BUILTINSXP, SPECIALSXP); cdr, tag and the 4th word hold
+                // objects (`Core::init_node` initializes them to R_NilValue)
                 EXTPTRSXP | BUILTINSXP | SPECIALSXP => {
                     const _: () = assert!(extptr::OFF_PROT == node::OFF_CDR && extptr::OFF_TAG == node::OFF_TAG);
                     for off in [node::OFF_CDR, node::OFF_TAG] {
@@ -448,6 +451,9 @@ impl Sexp {
                     }
                 }
                 ENVSXP if self.flags() & flags::SLOTS != 0 => self.trace_slots(v),
+                // a promise whose PRVALUE holds an unboxed value's raw bits
+                // (GNU R's PROMISE_TAG, IMMEDIATE_PROMISE_VALUES): PRCODE,
+                // PRENV and the 4th word
                 PROMSXP if self.promise_tag() != 0 => {
                     for off in [promise::OFF_CODE, promise::OFF_ENV] {
                         v.edge(self.edge_at(off));

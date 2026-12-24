@@ -8,6 +8,8 @@ pub fn ctype(loc: Locale) -> robigo_text::Locale {
     if loc.utf8 { robigo_text::Locale::Utf8 } else { robigo_text::Locale::C }
 }
 
+/// GNU R's `ENC_KNOWN`: marked latin1 or UTF-8 (the mask, so two marks
+/// compare).
 fn enc_known(s: Str<'_>) -> u8 {
     match s.enc() {
         Enc::Latin1 => 1,
@@ -233,16 +235,23 @@ pub fn seql(a: Str<'_>, b: Str<'_>, loc: Locale) -> bool {
     }
 }
 
+/// Why `Scollate` failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CollateError {
+    /// `translateChar` of a "bytes" string.
     Bytes,
     /// A string ICU's root collator would read without normalizing, which
     /// ICU4X cannot (not in FCD form; robigo_text::collate).
     NotFcd,
     /// `R_ICU_LOCALE` names an ICU locale: robigo has the root collation only.
     IcuLocale,
+    /// The environment's `LC_COLLATE` is a locale whose ICU collation may
+    /// tailor the root one (not C, `C.UTF-8` or English).
     EnvLocale,
+    /// The C library has no locale of the session's `LC_COLLATE` name
+    /// (which it had when the name was set).
     Strcoll,
+    /// `ucol_strcollUTF8` returned an ICU error status (e.g. invalid UTF-8).
     IcuFailed,
 }
 
@@ -270,12 +279,22 @@ impl CollateError {
     }
 }
 
+/// What `Scollate` compares with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Collation {
+    /// `strcoll` of the native translations (`collator == NULL`) in C or
+    /// C.UTF-8: `strcmp` (code point order).
     C,
+    /// ICU's root collator, `C.UTF-8`'s.
     Root,
+    /// ICU's collator of the locale `R_ICU_LOCALE` names.
     Other,
+    /// ICU's collator of the session's `LC_COLLATE`, a locale that may
+    /// tailor the root collation.
     OtherEnv,
+    /// `strcoll` (no collator) in an `LC_COLLATE` locale that is not C or
+    /// C.UTF-8 (the environment's `LC_ALL` or `R_ICU_LOCALE` is "C", or
+    /// `icuSetCollate(locale = "none")`).
     Strcoll,
 }
 

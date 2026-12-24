@@ -518,6 +518,9 @@ impl Entry {
                 Entry::Fact { key: key.clone(), value: crate::sys::fact(key).unwrap_or_else(|| b"?".to_vec()) }
             }
             Entry::Locale { mask, name, .. } => {
+                // (a locale named "" is the environment's, which the C
+                // library reads through getenv: made again from the name
+                // `now`'s environment gives each category)
                 let result = if name.is_empty() {
                     crate::sys::locale_names_with(*mask, |cat| now.env_locale_name(cat))
                 } else {
@@ -1117,6 +1120,9 @@ pub struct Now {
 }
 
 impl Now {
+    /// `env` the process's environment as it was received, `given` the
+    /// front end's settled values. Re-executing recorded `cmd` and `dlopen`
+    /// entries is off by default; call [`Now::with_allow_exec`] to opt in.
     pub fn new(mut env: Vec<(Vec<u8>, Vec<u8>)>, given: Vec<(String, Vec<u8>)>) -> Now {
         env.sort();
         Now { env, given, allow_exec: false, tree_roots: Vec::new() }

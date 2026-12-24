@@ -15,6 +15,7 @@ enum Matcher {
     Tre(Regex),
 }
 
+/// `grep` (`CODE` 0) and `grepl` (1).
 // R: grep.c:do_grep
 pub fn do_grep<const CODE: u8>(
     cx: &mut Cx,

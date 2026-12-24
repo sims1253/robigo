@@ -43,6 +43,8 @@ pub enum KRef {
     Sym(Vec<u8>),
     Imm(Imm),
     List(Vec<KRef>),
+    /// A primitive, by its index in the binary's primitive table (the
+    /// file is the binary's own: its build ID).
     Prim(u32),
     /// A CHARSXP (a message the translation made), by its encoding
     /// ([`robigo_rtcore::Encoding`]'s order) and bytes.
@@ -557,6 +559,8 @@ impl Header<'_> {
         self.table_at + self.n * ROW
     }
 
+    /// Entry `i`'s data: where it is in the file, how long, and its
+    /// checksum. `b` holds at least the header and the table.
     pub fn place(&self, b: &[u8], i: u32) -> Option<(Key, u64, usize, u64)> {
         let i = i as usize;
         if i >= self.n {

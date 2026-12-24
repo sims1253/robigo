@@ -26,6 +26,8 @@ impl Trace for List {
 fn an_isolate_after_the_freeze_round_trips_through_an_image() {
     let mut iso = OwnedIsolate::new();
     let cx = iso.cx();
+    // (the default range, which a 32-bit target can name too: a load from
+    // memory relocates whatever the range; the isolate's numeric policy)
     let spec = Spec::new([1; 32], [2; 16], cx.numeric_policy());
     // SAFETY: one read of the core.
     if unsafe { cx.iso().core() }.gc_move() {
@@ -58,6 +60,10 @@ fn an_isolate_after_the_freeze_round_trips_through_an_image() {
         let g = o.root();
         cx.build(o, |cx| cx.mk_string(b"in the global environment", Encoding::Native))?;
         cx.define_var(gsym, g, global)?;
+        // an external pointer stamped with the move epoch, as the C
+        // API's R_hashtab stamps its table (HT_VALIDATE), bound in the
+        // global environment: the writer takes the tag as it is (the
+        // graph digest hashes the word and the extra bits as written)
         let tsym = cx.install_rooted(s, b"image_test_hashtab")?;
         let o = s.out(cx);
         let t = o.root();

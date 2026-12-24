@@ -603,6 +603,7 @@ enum At {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Held {
+    /// An object (R_UnboundValue for an unbound base binding).
     Obj(Sexp),
     Unboxed,
     Thunk,
@@ -804,6 +805,10 @@ impl Loc {
         }
     }
 
+    /// Whether the location holds a binding: a base binding may be unbound
+    /// (`findGlobalVarLoc` names the symbol either way); a cell or slot a
+    /// lookup found is bound.
+    ///
     /// # Safety
     /// As for [`Loc::bits`].
     #[inline(always)]
@@ -817,6 +822,9 @@ impl Loc {
         }
     }
 
+    /// Whether a change of this binding may change what a function lookup
+    /// finds ([`fn_like`]): an argument slot counts as a promise.
+    ///
     /// # Safety
     /// As for [`Loc::bits`].
     unsafe fn holds_fn_like(self, iso: &Isolate) -> bool {
@@ -989,6 +997,8 @@ unsafe fn install_object(iso: &Isolate, s: SlotRef, obj: Sexp) {
         let sym = s.sym();
         let was_caller = s.kind() == DELAYED && !s.has(META_ORIGIN_SELF);
         if matches!(s.kind(), DELAYED | FORCED) {
+            // a force under way completes this promise; a live call's
+            // argument list holds it too
             promise::note_materialized(iso, s, obj);
         }
         if s.kind() == DELAYED && !s.val().is_null() {
@@ -1122,6 +1132,10 @@ pub enum Lookup<'g> {
     Special,
 }
 
+/// Whether a binding change from or to `x` may change what a function
+/// lookup finds: a function, a promise (it may evaluate to one), or
+/// `R_MissingArg` (`findFun` errors on it).
+///
 /// # Safety
 /// `x` is null or live.
 #[inline(always)]
@@ -2144,6 +2158,8 @@ impl Cx {
             assert!(s.typ() == SYMSXP, "robigo: SET_SYMVALUE of a non-symbol");
             flush_global_cache(iso, s);
             let l = Loc::base(s);
+            // base's version, as a function binding's change bumps it in
+            // `set_binding_value` (the S3 method memo reads it)
             if l.holds_fn_like(iso) || fn_like(iso, v) {
                 bump(iso, iso.envs().base, s);
             }
@@ -2598,6 +2614,8 @@ impl Cx {
         if r == e.base {
             return Err(env_error(self, "unbind in the base environment is unimplemented"));
         }
+        // the rest is RemoveVariable's frame half (the empty environment
+        // binds nothing: nothing to remove)
         if r == e.empty {
             return Ok(());
         }
@@ -3404,6 +3422,8 @@ impl Cx {
         // SAFETY: the caller's contract: a frame of this shape has a slot at
         // `index` (`keyed_as` checks any other frame's slots).
         unsafe {
+            // (an object frame, a user database's, is read by the full
+            // lookup, which raises its error)
             if !layout::is_slots(rho) || rho.is_object() {
                 return None;
             }
@@ -3552,6 +3572,8 @@ impl Cx {
         // SAFETY: the caller's contract: `rho` is a live environment.
         unsafe { self.note_write(rho) };
         let iso = self.iso();
+        // (R_UnboundValue, which a native routine can return: define_var's
+        // error, envir.c:defineVar)
         if value == iso.unbound {
             return false;
         }
@@ -3663,6 +3685,8 @@ impl Cx {
         unsafe {
             let iso = self.iso();
             let e = iso.envs();
+            // (a special symbol's walk skips frames by their mark: the full
+            // lookup)
             if rho == e.global_untraced.get() && !sym::is_special(sym) {
                 let c = e.cell(sym).cache;
                 if !c.is_null() {

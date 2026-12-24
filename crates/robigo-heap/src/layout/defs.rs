@@ -400,6 +400,7 @@ pub mod gp {
         /// value's count.
         pub const ASSIGNMENT_PENDING: u16 = 1 << 11;
         pub const BINDING_LOCK: u16 = 1 << 14;
+        /// `ACTIVE_BINDING_MASK` (Defn.h:1308).
         pub const ACTIVE_BINDING: u16 = 1 << 15;
         /// robigo's: a binding cell of an environment whose writes
         /// robigo-rt's JIT routing counts ([`crate::extra::env::WATCH_WRITE`]).
@@ -442,6 +443,9 @@ pub mod gp {
         const _: () = assert!(super::super::disjoint(&[super::S4 as u64, NOJIT as u64, MAYBEJIT as u64]));
     }
 
+    // GNU R reads these as one bit on either type: the binding bits of
+    // symbols and cells (Defn.h:1305), SPECIAL_SYMBOL_MASK on an
+    // environment (NO_SPECIAL_SYMBOLS), ASSIGNMENT_PENDING_MASK on a call.
     const _: () = assert!(
         sym::ACTIVE_BINDING == cell::ACTIVE_BINDING
             && sym::BINDING_LOCK == cell::BINDING_LOCK
@@ -563,6 +567,8 @@ pub mod extra {
         /// so a copy (`duplicate`, `body<-`) and code a user wrote are
         /// not theirs.
         pub const THEIRS: u16 = 1 << 10;
+        // `access.rs` (`rtrace`/`set_rtrace`) and `gc.rs` rely on `cell::TRACE`,
+        // `vector::TRACE`, and `closure::TRACE` occupying the same bit.
         const _: () = assert!(super::vector::TRACE == TRACE && super::closure::TRACE == TRACE);
         const _: () = assert!(super::super::disjoint(&[
             super::SEEN_BY_C as u64,
@@ -576,6 +582,8 @@ pub mod extra {
 
     pub mod env {
         pub const DEBUG: u16 = 1 << 0;
+        // `access.rs` (`rdebug`/`set_rdebug`) and `vm.rs` rely on `env::DEBUG`
+        // matching `closure::DEBUG`.
         const _: () = assert!(super::closure::DEBUG == DEBUG);
         /// robigo-rt's JIT routing watches the environment's bindings: an
         /// `unlockBinding` in it is counted (robigo-rtcore's
@@ -584,6 +592,13 @@ pub mod extra {
         /// so is a change of its enclosure. Base's bindings are watched by
         /// their writes instead ([`super::sym::WATCH_BASE`]).
         pub const WATCH_UNLOCK: u16 = 1 << 8;
+        /// robigo-rt's JIT routing watches every write into the
+        /// environment, a hashed one (an unlocked environment cmp.R reads,
+        /// such as the compiler's `inlineHandlers`): a binding created,
+        /// changed or removed, and a change of its enclosure, is counted
+        /// (robigo-rtcore's `Cx::watched_changes`). Its binding cells carry
+        /// [`crate::gp::cell::WATCHED`], which sends a store into one
+        /// to the path that counts.
         pub const WATCH_WRITE: u16 = 1 << 9;
         /// On a slot frame: the closure call that made the frame is still
         /// running, so its supplied arguments are also held by the call's
@@ -605,6 +620,11 @@ pub mod extra {
     }
 
     pub mod sym {
+        /// robigo-rt's JIT routing watches the definitions of the method
+        /// name the symbol is (`as.list.call`, ...: one cmp.R's S3
+        /// dispatches may find): a function-like binding of it created,
+        /// changed or removed in any environment is counted
+        /// (robigo-rtcore's `Cx::method_defs`).
         pub const WATCH_DEF: u16 = 1 << 0;
         /// robigo-rt's JIT routing watches base's binding of the symbol, a
         /// value cmp.R or robigo-rt's compiler reads that is no function
@@ -649,6 +669,10 @@ pub mod extra {
         /// boot, so that its replacement writes over no frozen object. C1's
         /// translation-cache stub sets it. The freeze tests it on RAWSXPs only.
         pub const NO_FREEZE: u16 = 1 << 3;
+        /// 2-bit ALTREP storage representation discriminator (bits 5..=6, `#1273`),
+        /// decoupled from [`OWN_ALTREP`] class ownership and exported to C via
+        /// [`super::super::TABLE`]. Zero means standard contiguous storage (when
+        /// `!flags::ALTREP`) or a package C ALTREP class (when `flags::ALTREP`).
         pub const ALTREP_STORAGE_SHIFT: u32 = 5;
         pub const ALTREP_STORAGE_MASK: u16 = 0b11 << ALTREP_STORAGE_SHIFT;
         pub const ALTREP_STORAGE_PACKAGE: u16 = 0;

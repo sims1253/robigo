@@ -39,11 +39,15 @@ const fn is_name(code: i32) -> &'static str {
     }
 }
 
+/// `do_is` for the names.c code `CODE` (`STRSXP` for `is.character`,
+/// 100 for `is.numeric`, ...). `is.name` is `is.symbol`'s code under its
+/// own row.
 // R: coerce.c:do_is
 pub fn do_is<const CODE: i32>(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     is(cx, call, args, env, out, CODE, is_name(CODE))
 }
 
+/// `is.name`: `is.symbol` under its own name (for `checkArity`'s message).
 pub fn do_is_name(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     is(cx, call, args, env, out, SYMSXP as i32, "is.name")
 }

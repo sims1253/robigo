@@ -40,6 +40,9 @@ pub struct Options {
     pub locale: Locale,
 }
 
+/// What GNU R reads from the C library's locale (`LC_CTYPE`,
+/// `LC_COLLATE`). Per isolate (L6); GNU R reads it at startup and
+/// `Sys.setlocale` changes it. The default is `C.UTF-8`, the oracle's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Persist)]
 pub struct Locale {
     /// A UTF-8 `LC_CTYPE`: GNU R's `utf8locale`, `mbcslocale` and
@@ -756,6 +759,7 @@ pub type Cx = Capability<[()]>;
 /// The storage of a [`Cx`]; only this crate makes one, always with an
 /// empty array tail, and hands it out unsized.
 pub struct Capability<T: ?Sized> {
+    /// (a raw pointer: this also makes `Cx` `!Send` and `!Sync`)
     iso: NonNull<Isolate>,
     _unsized: T,
 }
@@ -1112,6 +1116,8 @@ impl Cx {
         self.iso().stack().headroom()
     }
 
+    /// The value stack's reserved slot range `[lo, hi)`; the guard page
+    /// starts at `hi`.
     pub fn stack_bounds(&self) -> (usize, usize) {
         self.iso().stack().bounds()
     }
@@ -2047,6 +2053,8 @@ pub(crate) fn live_isolates_try_lock() -> Option<std::sync::MutexGuard<'static, 
     LIVE_ISOLATES.try_lock().ok()
 }
 
+/// How many isolates the process has now (constructions under way
+/// included).
 pub fn live_isolate_count() -> usize {
     *live_isolates()
 }

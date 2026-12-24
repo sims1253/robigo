@@ -311,6 +311,8 @@ fn print_typed_matrix(
                                 warnings.push((out.len(), m));
                                 warnings.push((out.len(), m));
                             }
+                            // the label may have widened w[j]: the real part
+                            // takes w[j] - wi - 2
                             let (fr, fi) = f[j];
                             encode_complex(out, z, RealFormat { w: w[j] - fi.w - 2, ..fr }, fi, dec, pp);
                         }

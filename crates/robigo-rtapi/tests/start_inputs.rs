@@ -498,6 +498,8 @@ fn untrusted_record_command_is_not_executed_without_opt_in() {
     assert_differs(&err, "start", "recorded%20command");
 }
 
+/// `file.copy()` tests destination existence using a `test` entry rather than
+/// recording a full `stat` entry for the destination path.
 #[test]
 fn file_copy_destination_checks_record_test_entries_not_stat() {
     let d = Dirs::new("filecopy");

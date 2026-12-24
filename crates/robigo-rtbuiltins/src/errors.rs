@@ -526,6 +526,7 @@ fn lookup_translated(
     None
 }
 
+/// Native C `dcgettext`/`dcngettext` lookup (preserves empty-msgid header lookup).
 pub fn native_dgettext(cx: &Cx, domain: &[u8], msg1: &[u8], plural: Option<(&[u8], u64)>) -> Option<Vec<u8>> {
     lookup_translated(cx, domain, msg1, plural, true)
 }

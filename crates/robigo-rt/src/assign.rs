@@ -199,6 +199,8 @@ pub(crate) fn ensure_local<'s>(
         // (for promises)
         eval(cx, sym, rho, vl)?;
         if cx.shared(vr.bind(cx)) {
+            // GNU R's R_shallow_duplicate_attr may defer the data's copy in
+            // an ALTREP wrapper; the copy is made here
             dup(cx, s, vr)?;
             cx.define_var(sym, vr, rho)?;
         }
@@ -305,6 +307,8 @@ fn evalseq<'s>(
             let o = s.out(cx);
             let nval = o.root();
             eval_call(cx, nexpr, rho, o)?;
+            // duplicate if it may be shared, or if the container has become
+            // possibly shared by going through a closure
             let nv = nval.bind(cx);
             if cx.referenced(nv) && (cx.shared(nv) || cx.shared(inner_val.bind(cx))) {
                 dup(cx, s, nval)?;

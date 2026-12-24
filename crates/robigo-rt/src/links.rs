@@ -46,6 +46,7 @@ use robigo_rtcore::{Cx, Slot};
 use std::cell::Cell;
 use std::ptr::NonNull;
 
+/// `R_BCProtTop` and `R_BCProtCommitted`, as value-stack depths.
 #[derive(Clone, Debug, Default)]
 pub struct Marks {
     top: Cell<usize>,
@@ -65,6 +66,9 @@ impl Marks {
     }
 }
 
+/// The marked slots below an activation's registers: the head (its
+/// register count), then the registers a builtin it runs holds its
+/// arguments in (empty while it runs none).
 pub const FRAME_HEAD: usize = 2;
 
 /// The head's word: this bit and the register count. (The second slot's
@@ -255,6 +259,9 @@ pub unsafe fn has_uncommitted_ref(cx: &Cx, target: Sexp) -> bool {
     st[from..to].iter().any(|&s| s.as_object() == Some(target))
 }
 
+/// `INCREMENT_BCSTACK_LINKS(); INCLNK_stack_commit();`: every value on the
+/// stack now holds a link. Returns the old protection mark, for
+/// [`release`].
 // R: eval.c:INCREMENT_BCSTACK_LINKS, eval.c:INCLNK_stack_commit
 pub fn commit(cx: &Cx) -> usize {
     let m = &crate::prims::state(cx).links;

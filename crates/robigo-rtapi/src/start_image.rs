@@ -393,6 +393,9 @@ fn hex_encode(bytes: &[u8]) -> String {
     s
 }
 
+/// Read the main executable's ELF `NT_GNU_BUILD_ID` note directly from its
+/// mapped `PT_NOTE` program headers via `dl_iterate_phdr` (zero filesystem
+/// syscalls, identical across `cp` / `tar -xzf`, unique per linked binary).
 #[cfg(target_os = "linux")]
 #[cold]
 #[inline(never)]
@@ -629,6 +632,9 @@ pub fn tree_cache_root(home: &Path) -> PathBuf {
     PathBuf::from(base).join("start")
 }
 
+/// Verify `<R_HOME>` itself is a real (non-symlink), non-group/world-writable
+/// directory and return its owner UID. This owner UID (along with `geteuid()`
+/// and `0`) defines the trust boundary for `<R_HOME>-cache/start/`.
 fn trusted_tree_home_uid(home: &Path) -> Option<u32> {
     #[allow(clippy::disallowed_methods)] // inputs: tree start-image R_HOME trust check
     let meta = std::fs::symlink_metadata(home).ok()?;

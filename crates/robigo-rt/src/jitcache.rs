@@ -51,6 +51,8 @@ pub const JIT_CACHE_SIZE: usize = 1024;
 const E_BODY: usize = 0;
 const E_CODE: usize = 1;
 const E_TOP: usize = 2;
+/// A VECSXP of the snapshot's names, or R_NilValue when the snapshot is
+/// the top environment itself (`make_cached_cmpenv`'s `cmpenv == top`).
 const E_LOCALS: usize = 3;
 const E_SRCREF: usize = 4;
 const E_LEN: usize = 5;
@@ -201,6 +203,8 @@ unsafe fn cached_cmpenv(cx: &Cx, f: Sexp) -> (Sexp, Option<Vec<Sexp>>) {
         let mut names: Vec<Sexp> = crate::cenv::elements(cx, formals, false).iter().map(|a| a.1).collect();
         let mut env = cmpenv;
         while env != top && env.typ() == ENVSXP {
+            // (hashed frames are listed too; a frame of unsupported type
+            // makes the top environment the conservative answer)
             match frame_names(cx, env) {
                 Some(v) => names.extend(v),
                 None => return (top, None),

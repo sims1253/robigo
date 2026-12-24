@@ -712,6 +712,8 @@ fn glob_expand(pattern: &[u8], mark: bool) -> Vec<Vec<u8>> {
 
 // ---- Locales ---------------------------------------------------------------
 
+/// Windows CRT locale categories (`<locale.h>`): `LC_ALL=0..LC_TIME=5` plus a
+/// synthetic `LC_MESSAGES=6` slot for R's `Sys.getlocale("LC_MESSAGES")`.
 pub mod category {
     pub use libc::{LC_ALL, LC_COLLATE, LC_CTYPE, LC_MONETARY, LC_NUMERIC, LC_TIME, c_int};
     pub const LC_MESSAGES: c_int = 6;

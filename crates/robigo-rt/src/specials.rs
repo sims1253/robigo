@@ -1930,6 +1930,9 @@ fn substitute_in(cx: &mut Cx, call: Root<'_>, ac: Root<'_>, rho: Root<'_>, out: 
     })
 }
 
+/// `expression(...)`: the arguments, unevaluated, as an expression vector
+/// (each duplicated if referenced: they are the call's), named if any
+/// argument is.
 // R: builtin.c:do_expression
 pub fn do_expression(
     cx: &mut Cx,

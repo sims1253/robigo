@@ -91,6 +91,7 @@ impl Elt {
         }
     }
 
+    /// The CHARSXP, upholding H's Rule 1 for `fill_strings` (`LARGE` check).
     pub(crate) fn make_checked<'g>(&self, cx: &'g Cx) -> Result<Char<'g>, robigo_rtcore::NeedGc> {
         match self {
             Elt::Na => Ok(cx.na_string()),
@@ -859,6 +860,8 @@ fn jit_stack_size() -> (usize, bool) {
 
 fn pcre_message(e: &pcre2::Error) -> String {
     let s = e.to_string();
+    // the crate's Display: "PCRE2: error <what>: <message>", with
+    // " at offset N" in a compile error's <what>
     match s.split_once(": ").and_then(|(_, rest)| rest.split_once(": ")) {
         Some((_, m)) => m.to_string(),
         None => s,
@@ -1266,6 +1269,8 @@ pub(crate) fn pcre_exec_error(msg: &str, i: usize) -> String {
     format!("PCRE error\n\t'{buf}'\n\tfor element {}", i + 1)
 }
 
+/// grep.c's `to_native(str, use_UTF8)`: `reEnc(str, CE_UTF8, CE_NATIVE, 1)`
+/// for UTF-8 (what the native encoding lacks as `<xx>`).
 // R: grep.c:to_native
 fn pcre_native(s: &[u8], use_utf8: bool, loc: Locale) -> String {
     if use_utf8 && !loc.utf8 {

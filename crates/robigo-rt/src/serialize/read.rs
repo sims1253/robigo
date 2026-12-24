@@ -135,12 +135,18 @@ enum Conv {
     Open(Codeset, Codeset),
 }
 
+/// `V`: a verbose load's reader (`loadFromConn2(verbose = TRUE)`), which
+/// prints what it reads; the plain reader (`V = false`) has none of that
+/// code in its loops.
 pub(super) struct Reader<'h, 'r, const V: bool, const C: bool> {
     pub inp: InStream,
     refs: Root<'r>,
     nrefs: usize,
     hook: Option<Root<'h>>,
     depth: i32,
+    /// `R_InitReadItemDepth`: 0, or `-verbose` for `loadFromConn2`, whose
+    /// reader prints the tags and list positions it reads while the
+    /// depth is at most 0.
     init_depth: i32,
     lastname: Vec<u8>,
     native: Vec<u8>,
@@ -984,6 +990,8 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                     if t == CLOSXP && c.tag() == nil {
                         c.set_tag(cx.base_env().sexp());
                     } else if t == PROMSXP && c.tag() == nil {
+                        // (a forced promise's PRENV is R_NilValue, which
+                        // GNU R's reader also replaces)
                         c.set_tag(cx.base_env().sexp());
                     }
                 }
@@ -1023,6 +1031,8 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
             }
             self.depth -= 1;
             let (enclos, frame, table, attrib) = (parts[0], parts[1], parts[2], parts[3]);
+            // (a hashed shell the look-ahead guessed for an unhashed
+            // environment takes FRAME's bindings into its table)
             cx.restore_env(env, frame, table)?;
             let a = attrib.bind(cx).sexp();
             // SAFETY: the rooted environment and attributes.
@@ -1175,6 +1185,8 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                     return Ok(());
                 }
                 NAMESPACESXP if self.scanning => {
+                    // (..getNamespace(info): a registered namespace, by
+                    // info[1], runs nothing a user sees)
                     let names = self.scan_string_vec(cx)?;
                     let registered = names.as_ref().and_then(|n| n.first()).is_some_and(|name| {
                         // SAFETY: the registry is a live environment, its
@@ -1325,6 +1337,8 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
 
     fn skip_vector_body(&mut self, cx: &mut Cx, t: u8, n: usize) -> Result<(), SkipErr> {
         match (t, self.inp.fmt) {
+            // by GNU R's blocks: a C stream's reads are its InBytes calls,
+            // which the reader then takes from the look-ahead's buffer
             (LGLSXP | INTSXP | REALSXP | CPLXSXP | RAWSXP, Format::Xdr | Format::Binary) => {
                 let mut left = n;
                 while left > 0 {
@@ -1480,6 +1494,9 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         if !altrep_state_readable(t, n) {
             return refuse();
         }
+        // c(n, n1, inc), as the reader takes them: compact_unserialize's
+        // error for an increment other than 1 or -1; a sequence inside
+        // another object is materialized (SCAN_MATERIALIZE_MAX)
         let mut st = [0.0; 3];
         for x in &mut st {
             *x = if t == INTSXP { self.inp.integer(cx)? as f64 } else { self.inp.real(cx)? };
@@ -2217,6 +2234,8 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
             unsafe {
                 let o = x.bind(cx).sexp();
                 if o.gp() != levs {
+                    // (a vector's GROWABLE bit from the stream changes its
+                    // cells: through the heap, which moves the charge)
                     cx.set_levels(o, levs);
                 }
                 if o.is_object() != objf {

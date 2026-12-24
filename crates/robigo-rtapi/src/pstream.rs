@@ -34,6 +34,8 @@ struct ROutPStreamSt {
     out_persist_hook_data: Sexp,
 }
 
+// (the callbacks' stream argument is C's `R_outpstream_t`, this struct;
+// typed by address as `R_InitOutPStream` receives them)
 type OutCharFn = unsafe extern "C" fn(*mut c_void, c_int);
 type OutBytesFn = unsafe extern "C" fn(*mut c_void, *mut c_void, c_int);
 
@@ -55,6 +57,8 @@ struct RInPStreamSt {
 type InCharFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 type InBytesFn = unsafe extern "C" fn(*mut c_void, *mut c_void, c_int);
 
+/// `R_pstream_format_t`: `R_pstream_any_format` (0), `ascii` (1),
+/// `binary` (2), `xdr` (3), `asciihex` (4).
 fn format(kind: c_int) -> Option<Format> {
     Some(match kind {
         0 => Format::Any,

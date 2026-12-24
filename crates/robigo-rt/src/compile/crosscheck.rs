@@ -341,6 +341,8 @@ fn laid_out(ins: &[Ins]) -> (Vec<Ins>, usize) {
         out[k + 1] = Ins::new(Op::Nop);
         laid += 1;
     }
+    // (a chain of `Jmp`s ending at a back edge: that back edge; but a
+    // switch's jump tables, which [`reachable`] reads as its `Jmp`s)
     let mut table = vec![false; out.len()];
     for k in 0..out.len() {
         if out[k].op == Op::Switch {
@@ -393,12 +395,16 @@ fn normalize(b: &Built, part: bool, translated: bool) -> (Vec<Norm>, usize, usiz
     let ret = |k: usize| exit(ins, k).map(|(r, vis, _, op)| (r, vis, op));
     let live = reachable(ins, |k| ret(k).is_some());
     let mut keep: Vec<bool> = ins.iter().zip(&live).map(|(i, &l)| l && !dropped(i)).collect();
+    // the instructions a jump lands on (one that leaves the code lands
+    // nowhere: it is read as the way out)
     let mut targets = std::collections::HashSet::new();
     for (k, i) in ins.iter().enumerate() {
         if live[k] && kinds(i.op).1 && !(i.op == Op::Jmp && ret(k).is_some()) {
             targets.insert(i.target());
         }
     }
+    // a `SetVis` on its way out is read as the `Ret`: the instructions it
+    // falls through to on the way are its, but for one a jump lands on
     let mut vis_exit = vec![None; ins.len()];
     for (k, i) in ins.iter().enumerate() {
         if live[k]
@@ -1477,6 +1483,8 @@ mod tests {
         let linked = built(vec![ins(Op::Nop, 0, 0, 0), flag, ins(Op::Ret, 0, 1, 0)]);
         let got = linked_from_source(&linked);
         assert!(got.is_some_and(|d| d.contains("F_LINK instruction at 1")));
+        // the comparison's walk reports it: the translation's flag is its
+        // bookkeeping, the code from source's a difference
         let mut iso = robigo_rtcore::OwnedIsolate::new();
         let cx = iso.cx();
         let walked = |t: &Built, s: &Built| {

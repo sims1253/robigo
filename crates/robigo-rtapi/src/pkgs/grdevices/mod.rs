@@ -16,6 +16,9 @@ use crate::rdynload::{DllInfo, Routine};
 use robigo_rtcore::{Cx, RResult, ScanSegment};
 use std::ffi::c_void;
 
+/// Run a pure-Rust `grDevices` native routine body inside the isolate's `Cx`,
+/// closing the native scan segment and jumping on R error via `entry::run`.
+///
 /// # Safety
 /// Must be called on the isolate's thread from inside a native entry (e.g.
 /// `.Call`, `.External`, `.External2`, or a `DevDesc` / `Rg_set_col_ptrs` callback),

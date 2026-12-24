@@ -2,6 +2,7 @@ use robigo_heap::NA_LOGICAL;
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Char, Cx, Encoding, Lgl, RResult, Root, Scope, Sexp};
 
+/// Advance one UTF-8 character (or 1 byte on invalid UTF-8) in `s[idx..]`.
 #[cold]
 fn next_char_len(s: &[u8], idx: usize, utf8: bool) -> usize {
     if !utf8 {

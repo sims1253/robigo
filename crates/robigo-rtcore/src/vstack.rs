@@ -16,6 +16,9 @@ use robigo_heap::{Sexp, Trace, Visitor};
 use std::cell::Cell;
 use std::ptr::NonNull;
 
+/// A slot's tag. [`Slot::mark`]'s tag word lies past the last variant
+/// (a compile-time assert checks it against `Logical`: a new variant moves
+/// the assert).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u64)]
 pub enum Tag {
@@ -23,7 +26,9 @@ pub enum Tag {
     Empty = 0,
     Object = 1,
     Real = 2,
+    /// An unboxed integer (low 32 bits).
     Int = 3,
+    /// An unboxed logical (low 32 bits, GNU R's int encoding).
     Logical = 4,
 }
 
@@ -248,6 +253,7 @@ const _: () = assert!(size_of::<Slot>().is_power_of_two() && size_of::<Slot>() =
 
 pub(crate) struct ValueStack {
     base: NonNull<Slot>,
+    /// one past the last slot (a guard page starts here, if there is one)
     limit: NonNull<Slot>,
     nslots: usize,
     top: Cell<NonNull<Slot>>,
@@ -275,6 +281,8 @@ impl ValueStack {
         self.top.get() == self.base
     }
 
+    /// Restore the top to `t`, which an earlier [`ValueStack::top`] of this
+    /// stack returned: every slot from `t` up dies.
     #[inline(always)]
     #[cfg(not(feature = "poison-dead"))]
     pub(crate) fn restore(&self, t: NonNull<Slot>) {

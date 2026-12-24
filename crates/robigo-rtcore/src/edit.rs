@@ -407,6 +407,8 @@ impl Cx {
             return Err(self.error_call(None, "robigo: 'reading an ALTREP vector in place' is not implemented yet"));
         }
         self.make_unique(x, |t| t == T::SEXPTYPE)?;
+        // GNU R's kernels read `y` through INTEGER_RO / REAL_RO, which
+        // expand one of robigo's classes (DATAPTR): its expansion is read
         if y_own {
             self.materialize(y)?;
         }
@@ -638,6 +640,14 @@ fn shared_by_duplicate(t: u8) -> bool {
 }
 
 impl Cx {
+    /// GNU R's `duplicate(x)` (deep), written to `out`: a vector's or a
+    /// pairlist's elements are duplicated in turn, attributes too; a
+    /// closure is a new closure of the same formals, body and environment
+    /// with its JIT state; the types `duplicate1` shares (symbols,
+    /// environments, promises, ...) are `x` itself.
+    ///
+    /// Made as the shallow copy and then each child replaced by its own
+    /// duplicate: the result and the counts are `duplicate1`'s.
     // R: duplicate.c:duplicate1 (deep = TRUE)
     pub fn duplicate(&mut self, x: Root<'_>, out: Out<'_>) -> RResult<()> {
         let res = out.root();

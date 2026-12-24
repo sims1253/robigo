@@ -202,6 +202,8 @@ pub unsafe extern "C" fn robigo_rtapi_R_interrupts_pending() -> *mut c_int {
     unsafe { robigo_rtcore::enter_leaf(|cx| cx.intr_pending_ptr()) }
 }
 
+/// Whether `x` is one of the process-shared immutable objects (`shared.rs`),
+/// guarded by header-mutating C writers in `api.c` (`#1272`).
 pub(crate) unsafe extern "C" fn robigo_rtapi_is_shared(x: robigo_rtcore::Sexp) -> c_int {
     if x.is_null() {
         return 0;

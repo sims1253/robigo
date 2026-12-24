@@ -151,6 +151,11 @@ pub fn smart<Cb: PprCallbacks>(
     let (f, rest) = rest.split_at_mut(n * m);
     let (t, asr) = rest.split_at_mut(n * m);
 
+    // Partition sp:
+    // r:  sp[0 .. q*n]
+    // sc: sp[q*n .. n*(q+15)]
+    // bt: sp[n*(q+15) .. n*(q+15) + q]
+    // g:  sp[n*(q+15) + q ..]
     let (r, rest_sp) = sp.split_at_mut(q * n);
     let (sc, rest_sp) = rest_sp.split_at_mut(15 * n);
     let (bt, g) = rest_sp.split_at_mut(q);

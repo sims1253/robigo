@@ -184,7 +184,12 @@ pub(crate) struct CompiledClosure {
     pub(crate) guard_syms: Vec<Sexp>,
     pub(crate) free_scalars: Vec<FreeScalarGuard>,
     pub(crate) sub_callees: Vec<SubCalleeGuard>,
+    /// True when the closure is guaranteed to compute a fresh scalar result
+    /// rather than forwarding an input argument (preserving `tracemem` / object
+    /// identity in `lapply`).
     pub(crate) fresh_result: bool,
+    /// Number of `eval()` ticks the closure body performs in `Profile::Eval`
+    /// (`0` for `Profile::Bc`, which ticks `bc_evalcount` inside native code).
     pub(crate) eval_ticks: i32,
     /// Conservative extra `eval_depth` headroom required by a `Profile::Eval`
     /// AST body (`0` for `Profile::Bc`), so `options(expressions = ...)`
@@ -688,6 +693,11 @@ pub(crate) unsafe fn may_be_native(fun: Sexp) -> bool {
     unsafe { fun.extra() & BITS == extra::closure::BYTECODE }
 }
 
+/// Fast-path hook called from `crate::args::apply` for a `CLOSXP`.
+///
+/// Returns `Ok(true)` if the closure ran natively and wrote its unboxed result
+/// into `out_slot`; returns `Ok(false)` to fall through to `args::apply_with`.
+///
 /// # Safety
 /// `fun` is a live `CLOSXP`, `call` is a live `LANGSXP` call, and `out_slot` is
 /// a live empty value-stack slot of this isolate.
@@ -2593,6 +2603,8 @@ unsafe fn parse_self_arg_expr_bounded(
                 if head.typ() != SYMSXP {
                     return None;
                 }
+                // Static reject if the operator is shadowed by a formal/local.
+                // Dynamic enclosure shadowing is checked as a retryable guard in `try_call_hot`.
                 if shape_syms.contains(&head) {
                     return None;
                 }

@@ -498,6 +498,8 @@ pub fn do_log_builtin(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>
     })
 }
 
+/// `log2(x)` (code 10002) and `log10(x)` (code 10010): `logbase` with
+/// the base 2 or 10.
 // R: arithmetic.c:do_log1arg
 pub fn do_log1arg<const CODE: i32>(
     cx: &mut Cx,
@@ -668,6 +670,8 @@ impl<const CODE: i32> Math1<CODE> {
     };
     const GENERIC: Generic = Generic::group("Math", Self::NAME);
     const ROW: &'static Builtin = crate::registry::find(Self::NAME, None);
+    /// The element function (`MATH1(f)` or a `math1_ari` row's), and
+    /// whether it is nmath's, which may warn (`ML_WARNING`).
     const KERNEL: (fn(f64) -> f64, bool) = match CODE {
         1 => (f64::floor, false),
         2 => (f64::ceil, false),
@@ -1196,6 +1200,8 @@ fn z_rround(x: Rcomplex, p: Rcomplex) -> Rcomplex {
     Rcomplex { r: fround(x.r, p.r), i: fround(x.i, p.r) }
 }
 
+/// `signif(x, digits)` of a complex number: both parts to the digits of
+/// the larger finite one's magnitude.
 // R: complex.c:z_prec_r
 fn z_prec_r(x: Rcomplex, digits: f64) -> Rcomplex {
     use robigo_numerics::fround::fround;

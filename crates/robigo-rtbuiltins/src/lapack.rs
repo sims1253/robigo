@@ -289,6 +289,7 @@ fn svd_ldu_info(job: u8, n: usize, p: usize, ldu: usize, ldvt: usize) -> i32 {
     0
 }
 
+/// Elements `dgesdd`/`zgesdd` writes into `u` and `vt` for `job`.
 fn svd_writes(job: u8, n: usize, p: usize, ldu: usize, ldvt: usize) -> (usize, usize) {
     let extent = |rows: usize, cols: usize, ld: usize| {
         if rows == 0 || cols == 0 { 0 } else { (cols - 1) * ld + rows }

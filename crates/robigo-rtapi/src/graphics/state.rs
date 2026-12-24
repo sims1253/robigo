@@ -43,6 +43,7 @@ pub struct GraphicsState {
     pub current_device: Cell<c_int>,
     pub systems: RefCell<[Option<GEcallback>; MAX_GRAPHICS_SYSTEMS]>,
     pub num_systems: Cell<c_int>,
+    /// Stable address for `baseRegisterIndex` (initialized to -1).
     pub base_register_index: Box<Cell<c_int>>,
     pub replaying: Cell<bool>,
     pub ptr_rgb_par3: Cell<Option<FnRgbPar3>>,

@@ -14,6 +14,8 @@ enum Interactive {
 }
 robigo_rtcore::impl_rebuilt_ext!(Interactive);
 
+/// An embedding application's C global (`Rinterface.h`'s `R_Interactive`),
+/// read and written at each use.
 #[derive(Clone, Copy)]
 pub struct HostFlag {
     pub get: fn() -> bool,
@@ -369,6 +371,8 @@ pub fn do_iconv(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
         return Err(crate::util::not_yet(cx, Some(call), "iconv() of a package ALTREP vector"));
     }
     let n = xv.len().unwrap();
+    // each element's result: Some(bytes) converted, None failed or NA/NULL
+    // (the input's own value kept: see below)
     let ienc = if !mark {
         Encoding::Native
     } else if is_latin1 {
@@ -407,6 +411,8 @@ pub fn do_iconv(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
             results.push(None);
             continue;
         };
+        // With 'from = ""', encoding flags are used in preference of native
+        // encoding
         let unsupported = |cx: &mut Cx, f: &[u8], t: &[u8]| {
             let m = format!(
                 "unsupported conversion from '{}' to '{}'",
@@ -560,6 +566,8 @@ fn convert_one(
                 }
                 (Some(_), None) => return Ok(None),
                 (Some(_), Some(sub)) => {
+                    // (EILSEQ or EINVAL: it seems this gets thrown for
+                    // non-convertible input too)
                     let left = inp.len() - pos;
                     if obj.from_utf8 && (sub == b"Unicode" || sub == b"c99") {
                         if outb < if sub == b"Unicode" { 13 } else { 11 } {
@@ -623,6 +631,8 @@ fn convert_one(
     }
 }
 
+/// R's locale category numbers (`Sys.getlocale`'s `category` index):
+/// 1 `LC_ALL`, 2 `LC_COLLATE`, ... 9 `LC_MEASUREMENT`.
 fn r_category(cat: i32) -> Option<lc::c_int> {
     Some(match cat {
         1 => lc::LC_ALL,
@@ -948,6 +958,8 @@ pub fn set_command_args(cx: &mut Cx, args: Vec<Vec<u8>>) {
 pub fn do_command_args(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("commandArgs", true).check_arity(cx, call, args)?;
     let cli = cx.ext::<CommandArgs>().map(|c| c.0.clone()).unwrap_or_default();
+    // the command line, an input of a start that reads it (robigo-inputs;
+    // the front end gives the same `argv` to a comparison)
     if robigo_inputs::recording() {
         robigo_inputs::given("argv", &cli.join(&0u8));
     }
@@ -1053,6 +1065,8 @@ fn raise_cmd_error(cx: &mut Cx, cmd: &[u8], msg: &str, errno: Option<i32>) -> ro
 }
 
 // R: unix/sys-unix.c:do_system
+/// `system(timeout = )`'s clock: the command's run and its grace period,
+/// measured in this process only.
 const SYSTEM_TIMEOUT: robigo_inputs::Why =
     robigo_inputs::Why::process("system(timeout = ): the command's elapsed time", "a duration within this process");
 

@@ -182,6 +182,8 @@ fn load_from_conn2(cx: &mut Cx, args: Args<'_>, _env: Root<'_>, out: Out<'_>, in
         if info {
             return read::serialize_info(cx, st, out);
         }
+        // R_InitReadItemDepth = R_ReadItemDepth = -verbose: while the depth
+        // is at most 0 the reader prints the tags and list positions it reads
         let verbose = robigo_rtbuiltins::coerce::vector::as_integer_warn(cx, args.root(2))?;
         if verbose == i32::MIN {
             // (-NA_INTEGER overflows in GNU R's C)

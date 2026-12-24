@@ -20,6 +20,8 @@ pub(crate) const MISMATCH: &str = "longer object length is not a multiple of sho
 const OVERFLOW: &str = "NAs produced by integer overflow";
 const LOST: &str = "probable complete loss of accuracy in modulus";
 
+/// `do_arith`: the `+`, `-`, `*`, `/`, `^`, `%%` and `%/%` builtins, one
+/// instance per operator (`OP` is its names.c code).
 // R: arithmetic.c:do_arith
 pub fn do_arith<const OP: u8>(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let op = ArithOp::from_code(OP);
@@ -122,6 +124,7 @@ struct Plan {
 
 #[derive(Clone, Copy)]
 pub(crate) enum Shape {
+    /// `xarray || yarray`: dim from this argument (None: R_NilValue)
     Array(Option<Side>),
     Vector,
 }

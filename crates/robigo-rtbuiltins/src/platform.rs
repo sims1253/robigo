@@ -151,6 +151,8 @@ pub fn do_fileaccess(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
     cx.build(out, |cx| Ok(cx.alloc_copy(&ans)?.finish().into()))
 }
 
+/// Set a file's atime and mtime from an R double timestamp (`ftime`), matching
+/// GNU R's 32-bit `int` cast (`platform.c:do_setFileTime`, `copyFileTime`).
 fn set_file_time_f64(path: &[u8], ftime: f64) -> bool {
     if !ftime.is_finite() {
         return false;

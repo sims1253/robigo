@@ -262,10 +262,12 @@ pub unsafe extern "C" fn Rf_dpsifn(
     }
 }
 
+/// `signrank_free()`: robigo-numerics uses stack/per-call buffers, nothing to free.
 // R: nmath/signrank.c:signrank_free
 #[unsafe(no_mangle)]
 pub extern "C" fn signrank_free() {}
 
+/// `wilcox_free()`: robigo-numerics uses stack/per-call buffers, nothing to free.
 // R: nmath/wilcox.c:wilcox_free
 #[unsafe(no_mangle)]
 pub extern "C" fn wilcox_free() {}

@@ -446,6 +446,7 @@ pub fn do_substr(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     })
 }
 
+/// `.Internal(startsWith(x, prefix))` (`CODE` 0), `endsWith` (1).
 // R: character.c:do_startsWith
 pub fn do_starts_with<const CODE: i32>(
     cx: &mut Cx,
@@ -1195,6 +1196,8 @@ pub fn do_chartr(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
             if !utf8 && !mbcs && !cbuf.is_ascii() {
                 return Err(not_yet(cx, None, "chartr() to a non-ASCII character in a single-byte locale"));
             }
+            // mkCharCE(cbuf, CE_UTF8), or markKnown(cbuf, el): a marked
+            // string comes back UTF-8 in a UTF-8 locale
             let e = if utf8 || (marked(enc) && rloc.utf8) { Encoding::Utf8 } else { Encoding::Native };
             ys.push(Tr::Text(cbuf, e));
         }
@@ -1643,6 +1646,8 @@ fn stripchars(inchar: &[u8], minlen: i32, usecl: bool) -> Vec<u8> {
     s
 }
 
+/// `character.c:wstripchars`: Unicode abbreviation over raw UCS-4 code points
+/// (preserving values > U+10FFFF that `utf8towcs` decodes from 4–6 byte UTF-8).
 // R: character.c:wstripchars
 fn wstripchars(inchar: &[u32], minlen: i32, usecl: bool) -> Vec<u8> {
     let mut wc = inchar.to_vec();
@@ -1948,6 +1953,9 @@ pub fn do_strtrim(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
                 }
             }
         }
+        // markKnown(buf, el): any known encoding (UTF-8 or Latin-1) is marked
+        // with the native locale's encoding (UTF-8 in a UTF-8 locale, Latin-1
+        // in a Latin-1 locale).
         let enc = if buf.is_ascii() {
             Encoding::Native
         } else if matches!(el_enc, Encoding::Utf8 | Encoding::Latin1) {

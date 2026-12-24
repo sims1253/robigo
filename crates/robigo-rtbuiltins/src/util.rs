@@ -252,6 +252,9 @@ pub fn as_bool(cx: &mut Cx, x: robigo_rtcore::Root<'_>) -> robigo_rtcore::RResul
     Ok(v != 0)
 }
 
+/// What [`match_args`] matched: for each formal, the index of the
+/// supplied argument bound to it (None: missing); and the arguments that
+/// went to `...`, in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Matched {
     pub formals: Vec<Option<usize>>,
@@ -468,6 +471,8 @@ pub fn do_setencoding(
     if enc.bind(cx).len().unwrap_or(0) == 0 {
         return Err(cx.error("'value' must be of positive length"));
     }
+    // (GNU R writes x, or its duplicate when referenced: a new vector with
+    // x's attributes is the same value)
     cx.build(out, |cx| {
         let xv = x.bind(cx);
         let v = xv.as_vector::<Char<'_>>().unwrap();

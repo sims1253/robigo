@@ -243,6 +243,10 @@ const BOOT_HOME: &str = "ROBIGO_RTAPI_BOOT_HOME";
 /// inherited the markers) is no child of [`booted`].
 const BOOTED_BY: &str = "ROBIGO_RTAPI_BOOTED_BY";
 
+/// The variables whose values are paths the parent's working directory
+/// resolves (the compiler's too: the support objects are built in the
+/// child), made absolute for the child, which runs in a private home
+/// ([`for_child`]).
 const PATH_VARS: &[&str] = &[
     "ROBIGO_ORACLE_LIBRARY",
     "ROBIGO_BC_CROSSCHECK_REPORT",
@@ -347,6 +351,8 @@ fn run_child(name: &str) {
     let checkout = db_tree::ensure_db_tree(Path::new(env!("CARGO_BIN_EXE_robigo-rt")));
     let home = checkout.join(".robigo/rt-home-db");
     let exe = std::env::current_exe().expect("the test binary");
+    // (in a directory of its own: a fixed name in the temporary directory
+    // could meet another run's)
     let logs = RemoveOnDrop(db_tree::unique_dir(Path::new(env!("CARGO_TARGET_TMPDIR")), "booted-log"));
     let log = logs.0.join("out.log");
     let out = std::fs::File::create(&log).expect("the booted test's log");

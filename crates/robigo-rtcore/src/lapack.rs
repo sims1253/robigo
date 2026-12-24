@@ -737,6 +737,8 @@ pub fn ilaver() -> Result<(i32, i32, i32), &'static str> {
     Ok((major, minor, patch))
 }
 
+/// Resolved filesystem path of the bound LAPACK library (via `dladdr` +
+/// `realpath`), or `""` if unavailable.
 pub fn library_path() -> Result<String, &'static str> {
     let addr = lib()?.ilaver_addr;
     if addr == 0 {

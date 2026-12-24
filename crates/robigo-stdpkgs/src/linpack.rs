@@ -595,6 +595,8 @@ pub fn dqrdc(
     }
 }
 
+/// `dpofa` (`appl/dpofa.f`): Cholesky factorization of a symmetric positive
+/// definite matrix. Returns `info` (`0` on success, or failing column `1..=n`).
 // R: appl/dpofa.f
 pub fn dpofa(a: &mut [f64], lda: usize, n: usize) -> i32 {
     let n = i32::try_from(n).expect("dpofa: n exceeds i32::MAX");
@@ -621,6 +623,8 @@ pub fn dpofa(a: &mut [f64], lda: usize, n: usize) -> i32 {
     0
 }
 
+/// `dtrsl` (`appl/dtrsl.f`): solve triangular system `T x = b` or `T' x = b`.
+/// Returns `info` (`0` on success, or index `1..=n` of zero diagonal).
 // R: appl/dtrsl.f
 pub fn dtrsl(t: &[f64], ldt: usize, n: usize, b: &mut [f64], job: i32) -> i32 {
     let n = i32::try_from(n).expect("dtrsl: n exceeds i32::MAX");

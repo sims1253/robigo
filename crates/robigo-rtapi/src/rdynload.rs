@@ -21,6 +21,8 @@ use robigo_rtcore::{Args, Char, Cx, NeedGc, Out, RResult, RSym, Ref, Root, Sexp,
 use std::cell::{Cell, OnceCell, RefCell};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 
+/// Rdynload.c's `MaxNumDLLs` default (`R_MAX_NUM_DLLS` unset, a large
+/// enough file descriptor limit).
 const MAX_NUM_DLLS: usize = 614;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, robigo_rtcore::Persist)]
@@ -33,6 +35,8 @@ pub enum SymType {
     External = 4,
 }
 
+/// A registered routine (`Rf_DotCSymbol`, `Rf_DotCallSymbol`, ...): its
+/// name, address and declared number of arguments (-1: any).
 #[derive(Clone, Debug)]
 pub struct Routine {
     pub name: Vec<u8>,
@@ -56,6 +60,7 @@ struct Tables {
 pub struct DllInfo {
     pub name: String,
     pub path: String,
+    /// `dlopen`'s handle (null for base).
     pub handle: *mut c_void,
     dynamic_lookup: Cell<bool>,
     force_symbols: Cell<bool>,
@@ -117,6 +122,9 @@ struct Dlls {
     /// must not move when the list grows.
     #[allow(clippy::vec_box)]
     list: RefCell<Vec<Box<DllInfo>>>,
+    /// `SymbolEptrs`: a cons whose cdr is the list of weak references, each
+    /// keyed by an external pointer handed out (a handle's, a routine's)
+    /// with the `DLLInfoReference` of its object as value.
     symbol_eptrs: robigo_rtcore::Global,
     clean_count: Cell<u32>,
     /// `R_FindSymbol`'s `.Call` results by (name, `PACKAGE`): what the
@@ -155,6 +163,8 @@ pub(crate) struct DllSnapshot {
     pub(crate) eptrs: Vec<DllExtPtrSnap>,
 }
 
+/// Global-table indices owned by `Dlls` (`symbol_eptrs` and `eref`s) that are
+/// rebuilt on image load and excluded from `Globals` persistence/diffing.
 pub(crate) fn rebuilt_global_indices(cx: &Cx) -> Vec<u32> {
     let Some(d) = cx.ext::<Dlls>() else { return Vec::new() };
     let mut out = vec![cx.global_index(&d.symbol_eptrs)];
@@ -582,6 +592,8 @@ pub(crate) fn install(cx: &mut Cx) {
         types: None,
         rust_fn: None,
     };
+    // R_registerRoutines sets useDynamicLookup from the handle; R_init_base's
+    // R_useDynamicSymbols(dll, FALSE) and R_forceSymbols(dll, TRUE)
     let base = DllInfo::new("base".into(), "base".into(), std::ptr::null_mut(), false, true);
     *base.tables.borrow_mut() = Tables {
         c: Box::default(),
@@ -807,6 +819,9 @@ pub(crate) unsafe extern "C" fn base_fortran_dtrco(
 
 // --- symbol lookup ------------------------------------------------------
 
+/// What a lookup found (GNU R's `R_RegisteredNativeSymbol`): the routine's
+/// interface (`Any` when found by `dlsym`), the registered routine, and the
+/// object it is in.
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
 pub struct Found {
@@ -1847,9 +1862,14 @@ unsafe extern "C" fn dlclose_trampoline(_handle: *mut c_void) -> libc::c_int {
 #[inline(never)]
 pub(crate) fn add_dll(cx: &mut Cx, path: &str, local: bool, now: bool) -> RResult<Result<*const DllInfo, String>> {
     enum Plan {
+        /// A record is in the list: at this index if loaded already, or
+        /// `usize::MAX` for a built-in package's record just pushed.
         Listed(usize),
         Refused(String),
-        Open { cpath: CString, flags: libc::c_int },
+        Open {
+            cpath: CString,
+            flags: libc::c_int,
+        },
     }
     let builtin_pkg = lookup_builtin_pkg(cx, path.as_bytes());
     let plan = {
@@ -2152,6 +2172,8 @@ pub struct CallMethodDef {
     pub num_args: c_int,
 }
 
+// GNU R's layout on x86-64 (LP64): the C API tests assert the same numbers
+// with `static_assert` against R_ext/Rdynload.h
 #[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(std::mem::size_of::<CMethodDef>() == 32);
@@ -2296,6 +2318,7 @@ crate::entry! {
     }
 }
 
+/// `R_useDynamicSymbols(info, value)`: the old setting.
 // R: Rdynload.c:R_useDynamicSymbols
 #[unsafe(no_mangle)]
 pub extern "C" fn R_useDynamicSymbols(info: *mut c_void, value: c_int) -> c_int {
@@ -2306,6 +2329,7 @@ pub extern "C" fn R_useDynamicSymbols(info: *mut c_void, value: c_int) -> c_int 
     old as c_int
 }
 
+/// `R_forceSymbols(info, value)`: the old setting.
 // R: Rdynload.c:R_forceSymbols
 #[unsafe(no_mangle)]
 pub extern "C" fn R_forceSymbols(info: *mut c_void, value: c_int) -> c_int {

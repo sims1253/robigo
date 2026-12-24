@@ -24,6 +24,9 @@ mod tests {
     use super::*;
     use crate::types::*;
 
+    /// Today's layout (X3's cell h32-n48): the numbers docs/g3.md §8 and
+    /// the measured variants start from. A variant changes these with the
+    /// definitions.
     #[test]
     fn the_layout_is_h32_n48() {
         assert_eq!((header::SIZE, vector::OFF_LEN, vector::OFF_TRUELEN, vector::OFF_DATA), (16, 16, 24, 32));

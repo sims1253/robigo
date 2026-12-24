@@ -70,6 +70,9 @@ pub const INT_ARG_REGS: usize = 8;
 #[cfg(target_arch = "wasm32")]
 pub const INT_ARG_REGS: usize = 8;
 
+// SEH exception handler defined in `robigo-heap/src/shim.c` that lets
+// `longjmp` (`RtlUnwindEx`) unwind freely across stubs while aborting if a
+// C++ exception attempts to unwind across the FFI boundary.
 #[cfg(all(target_arch = "x86_64", windows))]
 unsafe extern "C" {
     #[doc(hidden)]
@@ -187,6 +190,9 @@ pub unsafe trait CRet {
 // SAFETY: `CSexp` is a single pointer word returned in the integer return register.
 unsafe impl CRet for Sexp {
     type C = CSexp;
+    /// A result object is C's from here (held by a C local, pinned by the
+    /// conservative scan, protected by C if it lives on): marked as seen by
+    /// C under `ROBIGO_GC_MOVE=1`.
     #[inline(always)]
     fn to_c(self, cx: &Cx) -> CSexp {
         // SAFETY: an export's result, a live object of this isolate (or
@@ -691,6 +697,9 @@ impl SpilledArgs {
     }
 }
 
+/// Win64 positional spilled arguments: slots 0..3 read from `regs[slot]`
+/// (for integer/pointer `T::INT`) or `xmm[slot]` (for `f64`), and slots 4+
+/// read from 8-byte slots at `stack[(slot - 4) * 8]`.
 #[cfg(all(target_arch = "x86_64", windows))]
 #[doc(hidden)]
 pub struct SpilledArgs {
@@ -798,6 +807,8 @@ macro_rules! __entry_one_impl {
                  (entry_spilled! takes more)"
             )
         );
+        // the stub hands `lo` over in a register: every argument and the
+        // result fit one, and the SSE arguments the eight xmm registers
         const _: () = assert!(
             true $(&& ::core::mem::size_of::<<$t as $crate::entry::CArg<'static>>::C>() <= 8)*
                 && ::core::mem::size_of::<<$ret as $crate::entry::CRet>::C>() <= 8

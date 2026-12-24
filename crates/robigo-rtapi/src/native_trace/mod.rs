@@ -300,6 +300,13 @@ fn write_all(fd: c_int, bytes: &[u8]) -> bool {
     rest.is_empty()
 }
 
+/// An exit leaving C code through an export: the record of its kind, its
+/// message (an error's), and the C frames that called the export.
+///
+/// `lo` is the export's `lo` ([`crate::entry::run`]): the callee-saved
+/// registers its machine entry pushed, then the return address into C.
+/// Its segment is the innermost closed one, which [`capture::segments`]
+/// walks with the outer ones.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[cold]
 #[inline(never)]
@@ -308,6 +315,8 @@ pub(crate) fn export_exit(cx: &Cx, e: &RError, lo: usize) {
     // callback's error shows the package code around the API call that
     // ran it (R_UnwindProtect's, R_ToplevelExec's) too
     let mut frames = capture::Frames::new();
+    // (this frame's address: the live frames, the chain's nodes among
+    // them, are above it)
     let here = 0u8;
     capture::segments(&mut frames, std::hint::black_box(&raw const here) as usize);
     if frames.as_slice().is_empty() {

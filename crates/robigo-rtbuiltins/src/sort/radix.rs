@@ -190,6 +190,8 @@ fn sort_positions(keys: &[u64], st: &KeyStats, perm: &mut [u32], runs: Option<&m
             perm[*c as usize] = i as u32;
         }
     } else if range <= u32::MAX as u64 {
+        // Key and position packed in one word: an unstable sort of the
+        // words is a stable sort of the keys.
         let p = &mut b.packed;
         p.clear();
         p.extend(keys.iter().enumerate().map(|(i, &k)| (rel(k) << 32) | i as u64));
@@ -227,6 +229,8 @@ fn sort_positions(keys: &[u64], st: &KeyStats, perm: &mut [u32], runs: Option<&m
     }
 }
 
+/// LSD radix sort of `b.packed` (keys in the high 32 bits, `bits` wide)
+/// in 11-bit digits, skipping digits that all keys share.
 fn lsd_packed(b: &mut SortBufs, bits: u32) {
     const W: u32 = 11;
     const B: usize = 1 << W;
@@ -721,6 +725,8 @@ pub fn do_radixsort(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
                 return cx.build(out, |cx| {
                     let mut out_v = cx.alloc_vector::<i32>(n)?;
                     let dst = out_v.as_mut_slice();
+                    // Slot 4 is the same INT/LGL key validated by `x0.as_ints()` above;
+                    // `build`'s `for<'g>` bound prevents capturing the outer slice.
                     let xs = args.get(cx, 4).as_ints().expect("slot 4 is the validated INT/LGL key");
                     if order > 0 {
                         for (i, &v) in xs.iter().enumerate().rev() {
