@@ -705,6 +705,37 @@ class RtRuns(unittest.TestCase):
         self.assertIn("no cargo on PATH", str(e.exception.code))
         self.assertIn("--robigo-rt BIN", str(e.exception.code))
 
+    def test_ci_builds_planted_binary_with_quick_profile(self):
+        # cmd_ci builds the plain binary in release and the planted-divergence
+        # verification binary in quick (avoiding a second single-CGU thin-LTO link).
+        import types
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        for prof in ("release", "quick"):
+            os.makedirs(os.path.join(d, prof), exist_ok=True)
+            with open(os.path.join(d, prof, "robigo-rt"), "wb") as f:
+                f.write(prof.encode())
+        cmds = []
+
+        def fake_run(cmd, cwd=None):
+            cmds.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0)
+
+        a = types.SimpleNamespace(data=d, seed=0, boot=bd.DEFAULT_BOOT, jobs=2, no_docker=True)
+        with unittest.mock.patch.object(bd, "cargo_target", return_value=d), \
+                unittest.mock.patch.object(bd.subprocess, "run", fake_run), \
+                unittest.mock.patch.object(bd, "cmd_check_rows", return_value=0), \
+                unittest.mock.patch.object(bd, "cmd_run", return_value=0), \
+                unittest.mock.patch.object(bd, "cmd_plant", return_value=0):
+            self.assertEqual(bd.cmd_ci(a), 0)
+        self.assertEqual(len(cmds), 2)
+        self.assertIn("--release", cmds[0])
+        self.assertNotIn(bd.PLANT_FEATURE, cmds[0])
+        self.assertEqual(cmds[1][:4], ["cargo", "build", "--profile", "quick"])
+        self.assertIn(bd.PLANT_FEATURE, cmds[1])
+        with open(a.plant_rt, "rb") as f:
+            self.assertEqual(f.read(), b"quick")
+
 
 if __name__ == "__main__":
     unittest.main()

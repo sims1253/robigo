@@ -1069,9 +1069,14 @@ def cmd_plant(a):
     rt_trees.ensure(base_rt)
     ok = True
     try:
-        for row in rows:
+        def run_pair(row):
             base = (getattr(a, "reuse", None) or {}).get(row.name) or run_rt(a, row, "off", base_rt, prefix)
             plant = run_rt(a, row, "off", a.plant_rt, prefix)
+            return row, base, plant
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=a.jobs) as ex:
+            pairs = list(ex.map(run_pair, rows))
+        for row, base, plant in pairs:
             changed = sorted(i for i in base["res"] if base["res"][i] != plant["res"][i])
             if row.name in CONTROL:
                 good = not changed
@@ -1169,10 +1174,15 @@ def cmd_ci(a):
     a.reuse = {}    # run's results for the plant rows, so plant need not run them again
     status = cmd_check_rows(a)
     status = cmd_run(a) or status
-    if subprocess.run([*build, "--features", PLANT_FEATURE], cwd=ROOT).returncode != 0:
+    # The planted-divergence binary only verifies semantic failure detection
+    # across each compared record field; building it in `quick` (opt-level 3,
+    # no thin LTO, 256 CGUs) avoids a second full single-CGU release link.
+    plant_build = ["cargo", "build", "--profile", "quick", "--locked", "-p", "robigo-rtapi", "--bin", "robigo-rt",
+                   "--features", PLANT_FEATURE]
+    if subprocess.run(plant_build, cwd=ROOT).returncode != 0:
         return 1
     plant = os.path.join(work, "robigo-rt-plant")
-    shutil.copy2(rel, plant)
+    shutil.copy2(os.path.join(target, "quick", "robigo-rt"), plant)
     a.plant_rt = plant
     print("builtin-diff: the planted divergences", flush=True)
     return status or cmd_plant(a)
@@ -1185,7 +1195,7 @@ def main(argv):
     def common(p):
         p.add_argument("--data", default=os.environ.get("ROBIGO_BUILTIN_DIFF_DATA", DEFAULT_DATA))
         p.add_argument("--seed", type=int, default=0)
-        p.add_argument("--jobs", type=int, default=4)
+        p.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
         p.add_argument("--robigo-rt", help="the robigo-rt binary (default: the release build)")
         p.add_argument("--no-docker", action="store_true", help="fail instead of making GNU R's side")
         p.add_argument("--boot", choices=BOOTS, default=DEFAULT_BOOT,
