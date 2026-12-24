@@ -872,77 +872,297 @@ mod avx2_blas {
         };
     }
 
-    macro_rules! define_gemv_t {
-        ($name:ident, $feat:literal, $acc_op:ident) => {
-            /// # Safety
-            /// Caller guarantees CPU supports `$feat` and slice bounds hold.
-            #[target_feature(enable = $feat)]
-            unsafe fn $name(m: usize, n: usize, a: &[f64], lda: usize, x: &[f64], y: &mut [f64]) {
-                let ap = a.as_ptr();
-                let xp = x.as_ptr();
-                let mut j = 0usize;
-                while j + 4 <= n {
-                    // SAFETY: `j + 4 <= n` and `a`/`x`/`y` bounds validated by caller.
-                    unsafe {
-                        let c0 = ap.add(j * lda);
-                        let c1 = ap.add((j + 1) * lda);
-                        let c2 = ap.add((j + 2) * lda);
-                        let c3 = ap.add((j + 3) * lda);
-                        let mut acc = _mm256_setzero_pd();
-                        let mut i = 0usize;
-                        while i + 4 <= m {
-                            let a0 = _mm256_loadu_pd(c0.add(i));
-                            let a1 = _mm256_loadu_pd(c1.add(i));
-                            let a2 = _mm256_loadu_pd(c2.add(i));
-                            let a3 = _mm256_loadu_pd(c3.add(i));
-                            let t0 = _mm256_unpacklo_pd(a0, a1);
-                            let t1 = _mm256_unpackhi_pd(a0, a1);
-                            let t2 = _mm256_unpacklo_pd(a2, a3);
-                            let t3 = _mm256_unpackhi_pd(a2, a3);
-                            let r0 = _mm256_permute2f128_pd::<0x20>(t0, t2);
-                            let r1 = _mm256_permute2f128_pd::<0x20>(t1, t3);
-                            let r2 = _mm256_permute2f128_pd::<0x31>(t0, t2);
-                            let r3 = _mm256_permute2f128_pd::<0x31>(t1, t3);
-                            acc = $acc_op!(r0, _mm256_broadcast_sd(&*xp.add(i)), acc);
-                            acc = $acc_op!(r1, _mm256_broadcast_sd(&*xp.add(i + 1)), acc);
-                            acc = $acc_op!(r2, _mm256_broadcast_sd(&*xp.add(i + 2)), acc);
-                            acc = $acc_op!(r3, _mm256_broadcast_sd(&*xp.add(i + 3)), acc);
-                            i += 4;
-                        }
-                        let mut lane = [0.0f64; 4];
-                        _mm256_storeu_pd(lane.as_mut_ptr(), acc);
-                        while i < m {
-                            let xv = *xp.add(i);
-                            lane[0] += *c0.add(i) * xv;
-                            lane[1] += *c1.add(i) * xv;
-                            lane[2] += *c2.add(i) * xv;
-                            lane[3] += *c3.add(i) * xv;
-                            i += 1;
-                        }
-                        y[j] = 0.0 + lane[0];
-                        y[j + 1] = 0.0 + lane[1];
-                        y[j + 2] = 0.0 + lane[2];
-                        y[j + 3] = 0.0 + lane[3];
-                    }
-                    j += 4;
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn hsum256(v: __m256d) -> f64 {
+        let hi = _mm256_extractf128_pd::<1>(v);
+        let lo = _mm256_castpd256_pd128(v);
+        let sum2 = _mm_add_pd(lo, hi);
+        let hi64 = _mm_unpackhi_pd(sum2, sum2);
+        _mm_cvtsd_f64(_mm_add_sd(sum2, hi64))
+    }
+
+    /// Process 4 consecutive rows `i..i+4` of 4 consecutive columns starting at
+    /// `p0` in strictly ascending `i` order with separate `vmulpd` + `vaddpd`
+    /// (no FMA contraction), matching `dgemv_with::<Bare>` bit-for-bit.
+    ///
+    /// # Safety
+    /// Caller guarantees CPU supports `avx2` and `p0.add(k * lda + 0..4)` is
+    /// readable for `k in 0..4`.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn gemv_t_exact_step4(
+        p0: *const f64,
+        lda: usize,
+        lda2: usize,
+        lda3: usize,
+        vx0: __m256d,
+        vx1: __m256d,
+        vx2: __m256d,
+        vx3: __m256d,
+        mut acc: __m256d,
+    ) -> __m256d {
+        // SAFETY: caller's contract on readable column slices.
+        unsafe {
+            let a0 = _mm256_loadu_pd(p0);
+            let a1 = _mm256_loadu_pd(p0.add(lda));
+            let a2 = _mm256_loadu_pd(p0.add(lda2));
+            let a3 = _mm256_loadu_pd(p0.add(lda3));
+            let t0 = _mm256_unpacklo_pd(a0, a1);
+            let t1 = _mm256_unpackhi_pd(a0, a1);
+            let t2 = _mm256_unpacklo_pd(a2, a3);
+            let t3 = _mm256_unpackhi_pd(a2, a3);
+            let r0 = _mm256_permute2f128_pd::<0x20>(t0, t2);
+            acc = _mm256_add_pd(acc, _mm256_mul_pd(r0, vx0));
+            let r1 = _mm256_permute2f128_pd::<0x20>(t1, t3);
+            acc = _mm256_add_pd(acc, _mm256_mul_pd(r1, vx1));
+            let r2 = _mm256_permute2f128_pd::<0x31>(t0, t2);
+            acc = _mm256_add_pd(acc, _mm256_mul_pd(r2, vx2));
+            let r3 = _mm256_permute2f128_pd::<0x31>(t1, t3);
+            acc = _mm256_add_pd(acc, _mm256_mul_pd(r3, vx3));
+            acc
+        }
+    }
+
+    /// Exact `y = A^T x` (`ROBIGO_NUMERIC=exact`, 0-ULP bit-for-bit identical
+    /// to `dgemv_with::<Bare>`). Tiles across 16 output columns simultaneously
+    /// (4 independent `ymm` accumulators) to hide `vaddpd` latency while
+    /// keeping `i = 0..m` strictly sequential per output column.
+    ///
+    /// # Safety
+    /// Caller guarantees CPU supports `avx2` and slice bounds hold.
+    #[target_feature(enable = "avx2")]
+    unsafe fn gemv_t_exact(m: usize, n: usize, a: &[f64], lda: usize, x: &[f64], y: &mut [f64]) {
+        let ap = a.as_ptr();
+        let xp = x.as_ptr();
+        let lda2 = 2 * lda;
+        let lda3 = 3 * lda;
+        let mut j = 0usize;
+        while j + 16 <= n {
+            // SAFETY: `j + 16 <= n` and `a`/`x`/`y` bounds validated by caller.
+            unsafe {
+                let base = ap.add(j * lda);
+                let g0 = base;
+                let g1 = base.add(4 * lda);
+                let g2 = base.add(8 * lda);
+                let g3 = base.add(12 * lda);
+                let mut acc0 = _mm256_setzero_pd();
+                let mut acc1 = _mm256_setzero_pd();
+                let mut acc2 = _mm256_setzero_pd();
+                let mut acc3 = _mm256_setzero_pd();
+                let mut i = 0usize;
+                while i + 4 <= m {
+                    let vx0 = _mm256_broadcast_sd(&*xp.add(i));
+                    let vx1 = _mm256_broadcast_sd(&*xp.add(i + 1));
+                    let vx2 = _mm256_broadcast_sd(&*xp.add(i + 2));
+                    let vx3 = _mm256_broadcast_sd(&*xp.add(i + 3));
+                    acc0 = gemv_t_exact_step4(g0.add(i), lda, lda2, lda3, vx0, vx1, vx2, vx3, acc0);
+                    acc1 = gemv_t_exact_step4(g1.add(i), lda, lda2, lda3, vx0, vx1, vx2, vx3, acc1);
+                    acc2 = gemv_t_exact_step4(g2.add(i), lda, lda2, lda3, vx0, vx1, vx2, vx3, acc2);
+                    acc3 = gemv_t_exact_step4(g3.add(i), lda, lda2, lda3, vx0, vx1, vx2, vx3, acc3);
+                    i += 4;
                 }
-                while j < n {
-                    let mut temp = 0.0;
-                    let col = j * lda;
-                    for i in 0..m {
-                        temp += a[col + i] * x[i];
+                let mut lane = [0.0f64; 16];
+                _mm256_storeu_pd(lane.as_mut_ptr(), acc0);
+                _mm256_storeu_pd(lane.as_mut_ptr().add(4), acc1);
+                _mm256_storeu_pd(lane.as_mut_ptr().add(8), acc2);
+                _mm256_storeu_pd(lane.as_mut_ptr().add(12), acc3);
+                while i < m {
+                    let xv = *xp.add(i);
+                    for k in 0..16 {
+                        lane[k] += *base.add(k * lda + i) * xv;
                     }
-                    y[j] = 0.0 + temp;
-                    j += 1;
+                    i += 1;
+                }
+                for k in 0..16 {
+                    *y.get_unchecked_mut(j + k) = 0.0 + lane[k];
                 }
             }
-        };
+            j += 16;
+        }
+        while j + 4 <= n {
+            // SAFETY: `j + 4 <= n` and `a`/`x`/`y` bounds validated by caller.
+            unsafe {
+                let base = ap.add(j * lda);
+                let mut acc = _mm256_setzero_pd();
+                let mut i = 0usize;
+                while i + 4 <= m {
+                    let vx0 = _mm256_broadcast_sd(&*xp.add(i));
+                    let vx1 = _mm256_broadcast_sd(&*xp.add(i + 1));
+                    let vx2 = _mm256_broadcast_sd(&*xp.add(i + 2));
+                    let vx3 = _mm256_broadcast_sd(&*xp.add(i + 3));
+                    acc = gemv_t_exact_step4(base.add(i), lda, lda2, lda3, vx0, vx1, vx2, vx3, acc);
+                    i += 4;
+                }
+                let mut lane = [0.0f64; 4];
+                _mm256_storeu_pd(lane.as_mut_ptr(), acc);
+                while i < m {
+                    let xv = *xp.add(i);
+                    for k in 0..4 {
+                        lane[k] += *base.add(k * lda + i) * xv;
+                    }
+                    i += 1;
+                }
+                for k in 0..4 {
+                    *y.get_unchecked_mut(j + k) = 0.0 + lane[k];
+                }
+            }
+            j += 4;
+        }
+        while j < n {
+            let mut temp = 0.0;
+            let col = j * lda;
+            for i in 0..m {
+                temp += a[col + i] * x[i];
+            }
+            y[j] = 0.0 + temp;
+            j += 1;
+        }
+    }
+
+    /// Fast `y = A^T x` (`ROBIGO_NUMERIC=fast`): contiguous column dot products
+    /// with multi-accumulator AVX2+FMA (no 4x4 transpose shuffles). Processes 4
+    /// columns at a time (8 independent `ymm` FMA accumulators, reusing `x`
+    /// loads from L1 across 4 columns), then 1 column at a time with 8
+    /// independent `ymm` FMA accumulators.
+    ///
+    /// # Safety
+    /// Caller guarantees CPU supports `avx2` and `fma`, and slice bounds hold.
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn gemv_t_fma(m: usize, n: usize, a: &[f64], lda: usize, x: &[f64], y: &mut [f64]) {
+        let ap = a.as_ptr();
+        let xp0 = x.as_ptr();
+        let mut j = 0usize;
+        while j + 4 <= n {
+            // SAFETY: `j + 4 <= n` and `a`/`x`/`y` bounds validated by caller.
+            unsafe {
+                let mut p0 = ap.add(j * lda);
+                let mut p1 = ap.add((j + 1) * lda);
+                let mut p2 = ap.add((j + 2) * lda);
+                let mut p3 = ap.add((j + 3) * lda);
+                let mut xp = xp0;
+                let mut rem = m;
+                let z = _mm256_setzero_pd();
+                let mut a00 = z;
+                let mut a01 = z;
+                let mut a10 = z;
+                let mut a11 = z;
+                let mut a20 = z;
+                let mut a21 = z;
+                let mut a30 = z;
+                let mut a31 = z;
+
+                while rem >= 8 {
+                    let x0 = _mm256_loadu_pd(xp);
+                    let x1 = _mm256_loadu_pd(xp.add(4));
+                    a00 = _mm256_fmadd_pd(_mm256_loadu_pd(p0), x0, a00);
+                    a01 = _mm256_fmadd_pd(_mm256_loadu_pd(p0.add(4)), x1, a01);
+                    a10 = _mm256_fmadd_pd(_mm256_loadu_pd(p1), x0, a10);
+                    a11 = _mm256_fmadd_pd(_mm256_loadu_pd(p1.add(4)), x1, a11);
+                    a20 = _mm256_fmadd_pd(_mm256_loadu_pd(p2), x0, a20);
+                    a21 = _mm256_fmadd_pd(_mm256_loadu_pd(p2.add(4)), x1, a21);
+                    a30 = _mm256_fmadd_pd(_mm256_loadu_pd(p3), x0, a30);
+                    a31 = _mm256_fmadd_pd(_mm256_loadu_pd(p3.add(4)), x1, a31);
+                    p0 = p0.add(8);
+                    p1 = p1.add(8);
+                    p2 = p2.add(8);
+                    p3 = p3.add(8);
+                    xp = xp.add(8);
+                    rem -= 8;
+                }
+                if rem >= 4 {
+                    let x0 = _mm256_loadu_pd(xp);
+                    a00 = _mm256_fmadd_pd(_mm256_loadu_pd(p0), x0, a00);
+                    a10 = _mm256_fmadd_pd(_mm256_loadu_pd(p1), x0, a10);
+                    a20 = _mm256_fmadd_pd(_mm256_loadu_pd(p2), x0, a20);
+                    a30 = _mm256_fmadd_pd(_mm256_loadu_pd(p3), x0, a30);
+                    p0 = p0.add(4);
+                    p1 = p1.add(4);
+                    p2 = p2.add(4);
+                    p3 = p3.add(4);
+                    xp = xp.add(4);
+                    rem -= 4;
+                }
+                let mut s0 = hsum256(_mm256_add_pd(a00, a01));
+                let mut s1 = hsum256(_mm256_add_pd(a10, a11));
+                let mut s2 = hsum256(_mm256_add_pd(a20, a21));
+                let mut s3 = hsum256(_mm256_add_pd(a30, a31));
+                while rem > 0 {
+                    let xv = *xp;
+                    s0 = (*p0).mul_add(xv, s0);
+                    s1 = (*p1).mul_add(xv, s1);
+                    s2 = (*p2).mul_add(xv, s2);
+                    s3 = (*p3).mul_add(xv, s3);
+                    p0 = p0.add(1);
+                    p1 = p1.add(1);
+                    p2 = p2.add(1);
+                    p3 = p3.add(1);
+                    xp = xp.add(1);
+                    rem -= 1;
+                }
+                *y.get_unchecked_mut(j) = 0.0 + s0;
+                *y.get_unchecked_mut(j + 1) = 0.0 + s1;
+                *y.get_unchecked_mut(j + 2) = 0.0 + s2;
+                *y.get_unchecked_mut(j + 3) = 0.0 + s3;
+            }
+            j += 4;
+        }
+        while j < n {
+            // SAFETY: `j < n` and `a`/`x`/`y` bounds validated by caller.
+            unsafe {
+                let mut p = ap.add(j * lda);
+                let mut xp = xp0;
+                let mut rem = m;
+                let z = _mm256_setzero_pd();
+                let mut a0 = z;
+                let mut a1 = z;
+                let mut a2 = z;
+                let mut a3 = z;
+                let mut a4 = z;
+                let mut a5 = z;
+                let mut a6 = z;
+                let mut a7 = z;
+
+                while rem >= 32 {
+                    a0 = _mm256_fmadd_pd(_mm256_loadu_pd(p), _mm256_loadu_pd(xp), a0);
+                    a1 = _mm256_fmadd_pd(_mm256_loadu_pd(p.add(4)), _mm256_loadu_pd(xp.add(4)), a1);
+                    a2 = _mm256_fmadd_pd(_mm256_loadu_pd(p.add(8)), _mm256_loadu_pd(xp.add(8)), a2);
+                    a3 = _mm256_fmadd_pd(_mm256_loadu_pd(p.add(12)), _mm256_loadu_pd(xp.add(12)), a3);
+                    a4 = _mm256_fmadd_pd(_mm256_loadu_pd(p.add(16)), _mm256_loadu_pd(xp.add(16)), a4);
+                    a5 = _mm256_fmadd_pd(_mm256_loadu_pd(p.add(20)), _mm256_loadu_pd(xp.add(20)), a5);
+                    a6 = _mm256_fmadd_pd(_mm256_loadu_pd(p.add(24)), _mm256_loadu_pd(xp.add(24)), a6);
+                    a7 = _mm256_fmadd_pd(_mm256_loadu_pd(p.add(28)), _mm256_loadu_pd(xp.add(28)), a7);
+                    p = p.add(32);
+                    xp = xp.add(32);
+                    rem -= 32;
+                }
+                while rem >= 4 {
+                    a0 = _mm256_fmadd_pd(_mm256_loadu_pd(p), _mm256_loadu_pd(xp), a0);
+                    p = p.add(4);
+                    xp = xp.add(4);
+                    rem -= 4;
+                }
+                let s01 = _mm256_add_pd(a0, a1);
+                let s23 = _mm256_add_pd(a2, a3);
+                let s45 = _mm256_add_pd(a4, a5);
+                let s67 = _mm256_add_pd(a6, a7);
+                let s03 = _mm256_add_pd(s01, s23);
+                let s47 = _mm256_add_pd(s45, s67);
+                let mut s = hsum256(_mm256_add_pd(s03, s47));
+                while rem > 0 {
+                    s = (*p).mul_add(*xp, s);
+                    p = p.add(1);
+                    xp = xp.add(1);
+                    rem -= 1;
+                }
+                *y.get_unchecked_mut(j) = 0.0 + s;
+            }
+            j += 1;
+        }
     }
 
     define_gemv_n!(gemv_n_exact, "avx2", mul_add_exact);
     define_gemv_n!(gemv_n_fma, "avx2,fma", mul_add_fma);
-    define_gemv_t!(gemv_t_exact, "avx2", mul_add_exact);
-    define_gemv_t!(gemv_t_fma, "avx2,fma", mul_add_fma);
 
     pub(super) fn gemv(
         trans: bool,
@@ -1518,19 +1738,55 @@ mod tests {
             }
         }
 
-        // Test dgemv (both trans = false and true).
-        for &(m, n) in &[(17, 19), (65, 73)] {
+        // Test dgemv (both trans = false and true) across sizes crossing
+        // 4/8/12/16-column tile boundaries, `m` remainders, and `lda > m`.
+        for &(m, n, extra_lda) in &[(17, 19, 0), (31, 37, 0), (65, 73, 0), (129, 25, 0), (35, 39, 5)] {
+            let lda = m + extra_lda;
             for &trans in &[false, true] {
-                let a: Vec<f64> = (0..m * n).map(|_| rnd()).collect();
+                let a: Vec<f64> = (0..lda * n).map(|_| rnd()).collect();
                 let x: Vec<f64> = (0..if trans { m } else { n }).map(|_| rnd()).collect();
                 let leny = if trans { n } else { m };
                 let mut y_ref = vec![0.0; leny];
                 let mut y_got = vec![0.0; leny];
-                dgemv_with::<Bare>(trans, m, n, &a, m, &x, &mut y_ref);
-                dgemv_finite(trans, m, n, &a, m, &x, &mut y_got);
+                dgemv_with::<Bare>(trans, m, n, &a, lda, &x, &mut y_ref);
+                dgemv_finite(trans, m, n, &a, lda, &x, &mut y_got);
                 for i in 0..leny {
-                    assert_eq!(y_got[i].to_bits(), y_ref[i].to_bits(), "dgemv trans={trans} ({m}x{n}) mismatch at {i}");
+                    assert_eq!(
+                        y_got[i].to_bits(),
+                        y_ref[i].to_bits(),
+                        "dgemv trans={trans} ({m}x{n}, lda={lda}) mismatch at {i}"
+                    );
                 }
+
+                // Fast mode (`dgemv_fast`) must match within <= 1e-12 relative error.
+                let mut y_fast = vec![0.0; leny];
+                dgemv_fast(trans, m, n, &a, lda, &x, &mut y_fast);
+                for i in 0..leny {
+                    let denom = y_ref[i].abs().max(1.0);
+                    let rel = (y_fast[i] - y_ref[i]).abs() / denom;
+                    assert!(
+                        rel <= 1e-12,
+                        "dgemv_fast trans={trans} ({m}x{n}, lda={lda}) rel err {rel:e} at {i}: got {} vs ref {}",
+                        y_fast[i],
+                        y_ref[i]
+                    );
+                }
+            }
+        }
+
+        // Exact signed-zero behavior for `dgemv_finite` and `dgemv_fast` on all -0.0 / 0.0 inputs.
+        for &(m, n) in &[(17, 19), (33, 35)] {
+            let a = vec![-0.0f64; m * n];
+            let x = vec![1.0f64; m];
+            let mut y_ref = vec![-0.0; n];
+            let mut y_exact = vec![-0.0; n];
+            let mut y_fast = vec![-0.0; n];
+            dgemv_with::<Bare>(true, m, n, &a, m, &x, &mut y_ref);
+            dgemv_finite(true, m, n, &a, m, &x, &mut y_exact);
+            dgemv_fast(true, m, n, &a, m, &x, &mut y_fast);
+            for j in 0..n {
+                assert_eq!(y_exact[j].to_bits(), y_ref[j].to_bits(), "signed-zero exact mismatch at {j}");
+                assert_eq!(y_fast[j].to_bits(), 0.0f64.to_bits(), "signed-zero fast mismatch at {j}");
             }
         }
 
@@ -1557,6 +1813,19 @@ mod tests {
                 let idx = i + j * m;
                 assert_eq!(s_got[idx].to_bits(), s_ref[idx].to_bits(), "nonfinite dsyrk mismatch at ({i},{j})");
             }
+        }
+        // Non-finite `dgemv(true, ...)` across 16-col tile + 1-col tail with Inf*0.0 and NaN payload.
+        let mut x_nf: Vec<f64> = (0..m).map(|_| rnd()).collect();
+        x_nf[0] = 0.0;
+        let mut a_nf = a[..m * n].to_vec();
+        a_nf[0] = f64::INFINITY;
+        a_nf[17 * m + 3] = f64::from_bits(0x7ff8_0000_0000_07a2);
+        let mut y_nf_ref = vec![0.0; n];
+        let mut y_nf_got = vec![0.0; n];
+        dgemv_x86(true, m, n, &a_nf, m, &x_nf, &mut y_nf_ref);
+        dgemv(true, m, n, &a_nf, m, &x_nf, &mut y_nf_got);
+        for j in 0..n {
+            assert_eq!(y_nf_got[j].to_bits(), y_nf_ref[j].to_bits(), "nonfinite dgemv T mismatch at {j}");
         }
     }
 
