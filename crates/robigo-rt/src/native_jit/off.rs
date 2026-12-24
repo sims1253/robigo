@@ -49,6 +49,11 @@ impl Tier for Off {
     }
 
     #[inline(always)]
+    fn try_fuse_vec(_cx: &mut Cx, _act: &mut Act, _pc: usize) -> RResult<Option<usize>> {
+        Ok(None)
+    }
+
+    #[inline(always)]
     fn stats(_cx: &Cx) -> Stats {
         Stats::default()
     }

@@ -17,7 +17,7 @@
 //!   does), and validated against `Cx::watched_changes()` and
 //!   `Cx::code_is_current()` before every entry (`docs/g3.md` §9.3).
 
-use super::{Config, Stats, abi, apply, closures, loops};
+use super::{Config, Stats, abi, apply, closures, fusion, loops};
 use crate::vm::Act;
 use cranelift_codegen::ir::{AbiParam, Signature, types};
 use cranelift_codegen::settings::{self, Configurable};
@@ -110,6 +110,43 @@ impl HotTable {
         1
     }
 
+    /// Add `delta` to the counter for `key` (capped below [`REJECTED`]) and
+    /// return the updated total, or [`REJECTED`] if already rejected.
+    #[inline(always)]
+    pub(crate) fn bump_by(&self, key: u64, delta: u32) -> u32 {
+        let cap = REJECTED - 1;
+        let i0 = Self::set_base(key);
+        let i1 = i0 + 1;
+        let e0 = self.entries[i0].get();
+        if e0.key == key {
+            if e0.count == REJECTED {
+                return REJECTED;
+            }
+            let c = e0.count.saturating_add(delta).min(cap);
+            self.entries[i0].set(HotEntry { key, count: c, _pad: 0 });
+            return c;
+        }
+        let e1 = self.entries[i1].get();
+        if e1.key == key {
+            if e1.count == REJECTED {
+                return REJECTED;
+            }
+            let c = e1.count.saturating_add(delta).min(cap);
+            self.entries[i1].set(HotEntry { key, count: c, _pad: 0 });
+            return c;
+        }
+        let c = delta.min(cap);
+        let victim = if e1.key == 0 || e1.count == REJECTED {
+            i1
+        } else if e0.key == 0 || e0.count == REJECTED || e0.count <= e1.count {
+            i0
+        } else {
+            i1
+        };
+        self.entries[victim].set(HotEntry { key, count: c, _pad: 0 });
+        c
+    }
+
     /// Remove `key` from the table so a closure that just stamped permanent
     /// header flags (`NO_NATIVE` / `MARK_NATIVE_REJECT`) frees its slot.
     #[inline(always)]
@@ -160,6 +197,7 @@ impl HotTable {
 /// Helper `FuncId`s imported into the isolate's `JITModule`.
 pub(crate) struct Helpers {
     pub poll_check: FuncId,
+    pub interrupt_check: FuncId,
     pub r_pow: FuncId,
     pub myfmod: FuncId,
     pub myfloor: FuncId,
@@ -203,6 +241,7 @@ impl CodeGeneration {
             .expect("robigo: cranelift ISA finish");
         let mut jb = JITBuilder::with_isa(isa, default_libcall_names());
         jb.symbol("robigo_jit_poll_check", abi::jit_poll_check as *const u8);
+        jb.symbol("robigo_jit_interrupt_check", abi::jit_interrupt_check as *const u8);
         jb.symbol("robigo_jit_r_pow", abi::jit_r_pow as *const u8);
         jb.symbol("robigo_jit_myfmod", abi::jit_myfmod as *const u8);
         jb.symbol("robigo_jit_myfloor", abi::jit_myfloor as *const u8);
@@ -221,6 +260,9 @@ impl CodeGeneration {
         sig_poll.returns.push(AbiParam::new(types::I32));
         let poll_check =
             module.declare_function("robigo_jit_poll_check", Linkage::Import, &sig_poll).expect("declare poll_check");
+        let interrupt_check = module
+            .declare_function("robigo_jit_interrupt_check", Linkage::Import, &sig_poll)
+            .expect("declare interrupt_check");
 
         let mut sig_ctx_f64_2 = Signature::new(module.target_config().default_call_conv);
         sig_ctx_f64_2.params.push(AbiParam::new(ptr_ty));
@@ -298,6 +340,7 @@ impl CodeGeneration {
             module: Some(module),
             helpers: Helpers {
                 poll_check,
+                interrupt_check,
                 r_pow,
                 myfmod,
                 myfloor,
@@ -357,6 +400,7 @@ pub(crate) struct EngineInner {
     pub(crate) closures: HashMap<closures::ClosureKey, closures::ClosureEntry>,
     pub(crate) opt_closures:
         crate::feedback::FastMap<super::opt_tier::OptClosureKey, std::rc::Rc<super::opt_tier::CompiledOptClosure>>,
+    pub(crate) fused_vecs: crate::feedback::FastMap<(u64, usize), fusion::FusedEntry>,
     pub(crate) stats: Stats,
 }
 
@@ -451,13 +495,18 @@ impl EngineInner {
             closures::ClosureEntry::Rejected | closures::ClosureEntry::ApplyRejected => true,
         });
         self.opt_closures.retain(|_, oc| oc.gen_id != gen_id);
+        self.fused_vecs.retain(|_, entry| match entry {
+            fusion::FusedEntry::Compiled(cf) => cf.gen_id != gen_id,
+            fusion::FusedEntry::Rejected => true,
+        });
     }
 
-    /// True if any currently live compiled loop or closure references `gen_id`.
+    /// True if any currently live compiled loop, closure, or fused vector kernel references `gen_id`.
     fn has_live_entries(&self, gen_id: u64) -> bool {
         self.loops.values().any(|e| matches!(e, loops::LoopEntry::Compiled(cl) if cl.gen_id == gen_id))
             || self.closures.values().any(|e| matches!(e, closures::ClosureEntry::Compiled(cc) if cc.gen_id == gen_id))
             || self.opt_closures.values().any(|oc| oc.gen_id == gen_id)
+            || self.fused_vecs.values().any(|e| matches!(e, fusion::FusedEntry::Compiled(cf) if cf.gen_id == gen_id))
     }
 
     /// Sweep entries invalidated by `watched != cur_watched` and move any
@@ -474,6 +523,10 @@ impl EngineInner {
             closures::ClosureEntry::Rejected | closures::ClosureEntry::ApplyRejected => true,
         });
         self.opt_closures.retain(|_, oc| oc.watched == cur_watched);
+        self.fused_vecs.retain(|_, entry| match entry {
+            fusion::FusedEntry::Compiled(cf) => cf.watched == cur_watched,
+            fusion::FusedEntry::Rejected => true,
+        });
 
         // Retire any sealed generation with zero remaining live entries.
         let mut keep_sealed = Vec::with_capacity(self.sealed_gens.len());
@@ -590,6 +643,7 @@ impl Drop for Engine {
         inner.loop_sites.clear();
         inner.closures.clear();
         inner.opt_closures.clear();
+        inner.fused_vecs.clear();
         inner.active_gen.free_memory();
         for g in &mut inner.sealed_gens {
             g.free_memory();
@@ -629,6 +683,7 @@ impl Engine {
                 loop_sites: HashMap::new(),
                 closures: HashMap::new(),
                 opt_closures: crate::feedback::FastMap::default(),
+                fused_vecs: crate::feedback::FastMap::default(),
                 stats: Stats::default(),
             }),
         }
@@ -756,6 +811,11 @@ impl super::Tier for Cranelift {
     #[inline(always)]
     fn apply_batch() -> Option<robigo_rtbuiltins::apply::ApplyBatch> {
         Some(robigo_rtbuiltins::apply::ApplyBatch { vapply: apply::batch_vapply, lapply: apply::batch_lapply })
+    }
+
+    #[inline(always)]
+    fn try_fuse_vec(cx: &mut Cx, act: &mut Act, pc: usize) -> RResult<Option<usize>> {
+        fusion::try_fuse_vec(cx, act, pc)
     }
 
     fn stats(cx: &Cx) -> Stats {

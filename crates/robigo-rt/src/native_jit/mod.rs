@@ -33,6 +33,8 @@ pub mod deopt;
 #[cfg(feature = "jit")]
 mod engine;
 #[cfg(feature = "jit")]
+pub mod fusion;
+#[cfg(feature = "jit")]
 pub mod loops;
 #[cfg(not(feature = "jit"))]
 mod off;
@@ -60,6 +62,9 @@ pub type Active = off::Off;
 
 /// Whether this build has a native tier (robigo-rt's `jit` feature).
 pub const COMPILED_IN: bool = cfg!(feature = "jit");
+
+/// Minimum vector length to attempt single-expression guarded vector fusion (`#380`).
+pub(crate) const FUSION_MIN_LEN: usize = 64;
 
 /// The per-isolate hotness state `RtState` holds for the active tier.
 pub type Hot = <Active as Tier>::Hot;
@@ -106,6 +111,11 @@ pub trait Tier {
     /// The batch hooks robigo-rtbuiltins' `lapply`/`vapply` run whole
     /// stretches of elements with, if the tier has them.
     fn apply_batch() -> Option<robigo_rtbuiltins::apply::ApplyBatch>;
+
+    /// Try single-expression guarded vector fusion (`#380`) starting at `pc`.
+    /// Returns `Ok(Some(next_pc))` if fused and executed, `Ok(None)` to run
+    /// the unfused op normally.
+    fn try_fuse_vec(cx: &mut Cx, act: &mut Act, pc: usize) -> RResult<Option<usize>>;
 
     /// The isolate's statistics so far (zeros before any compilation).
     fn stats(cx: &Cx) -> Stats;
@@ -199,6 +209,10 @@ pub struct Stats {
     pub closures_rejected: u64,
     pub closure_entries: u64,
     pub closure_bails: u64,
+    /// Number of single-expression fused vector kernels compiled (`#380`).
+    pub fused_compiled: u64,
+    /// Number of single-expression fused vector kernel invocations (`#380`).
+    pub fused_entries: u64,
     /// Total finalized machine-code bytes emitted across all native compiles.
     pub total_code_bytes: u64,
     /// Currently live (active + sealed) native machine-code bytes (`#1332`).
@@ -341,6 +355,7 @@ pub fn report_at_exit(cx: &Cx) {
     eprintln!(
         "robigo: ROBIGO_JIT_OPT=report: loops compiled={} rejected={} entries={} deopts={}; \
          closures compiled={} rejected={} entries={} bails={}; \
+         fused compiled={} entries={}; \
          code_bytes={} live_bytes={} reclaimed_bytes={} reclaimed_gens={} \
          compile_ns={} (analyze={} clif={} codegen={} finalize={})",
         s.loops_compiled,
@@ -351,6 +366,8 @@ pub fn report_at_exit(cx: &Cx) {
         s.closures_rejected,
         s.closure_entries,
         s.closure_bails,
+        s.fused_compiled,
+        s.fused_entries,
         s.total_code_bytes,
         s.live_code_bytes,
         s.reclaimed_code_bytes,

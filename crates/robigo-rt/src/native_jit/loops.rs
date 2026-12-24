@@ -5208,7 +5208,7 @@ pub(crate) fn emit_logic(fb: &mut FunctionBuilder, is_and: bool, a: CValue, b: C
 /// QNaN indefinite. Branch-free; emitted off x86-64 only, whose hardware
 /// gives that NaN itself (aarch64's gives the positive default NaN, and a
 /// signalling NaN, R's NA, wins over a quiet one there).
-fn emit_x86_nan(fb: &mut FunctionBuilder, r: CValue, a: CValue, b: CValue) -> CValue {
+pub(crate) fn emit_x86_nan(fb: &mut FunctionBuilder, r: CValue, a: CValue, b: CValue) -> CValue {
     const QUIET: i64 = 0x0008_0000_0000_0000;
     let indefinite = robigo_numerics::sse::INDEFINITE.to_bits() as i64;
     let ai = fb.ins().bitcast(types::I64, MemFlagsData::new(), a);
