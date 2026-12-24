@@ -216,11 +216,12 @@ fn fast_reductions_match_scalar_across_lengths_init_and_nonfinite() {
         let xm = 0.375;
         let ym = -0.625;
 
-        let ref_sum = xs.iter().fold(init_sum, |a, &x| a + x);
-        let ref_prod = factors.iter().fold(init_prod, |a, &x| a * x);
-        let ref_dev = xs.iter().fold(0.0, |a, &x| a + (x - xm));
-        let ref_sq = xs.iter().fold(0.0, |a, &x| a + (x - xm) * (x - xm));
-        let ref_cross = xs.iter().zip(&ys).fold(0.0, |a, (&x, &y)| a + (x - xm) * (y - ym));
+        let ld = LDouble::from_f64;
+        let ref_sum = ld(init_sum).sum_from(&xs).to_f64();
+        let ref_prod = ld(init_prod).prod_from(&factors).to_f64();
+        let ref_dev = ld(xm).sum_dev(&xs).to_f64();
+        let ref_sq = ld(xm).sum_sq_dev(&xs).to_f64();
+        let ref_cross = ld(xm).sum_cross_dev(&xs, ld(ym), &ys).to_f64();
 
         let scale_sum = init_sum.abs() + xs.iter().map(|x| x.abs()).sum::<f64>();
         close("sum_from", ref_sum, init_sum.sum_from(&xs), gamma(2 * n + 8) * scale_sum);

@@ -55,7 +55,7 @@
 use crate::ldouble::LDouble;
 use std::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Sub};
 
-mod fast;
+pub(crate) mod fast;
 
 /// Interpreter-owned mode, also suitable as a compiler cache-key component.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Debug)]

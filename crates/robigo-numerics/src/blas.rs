@@ -457,6 +457,7 @@ mod avx2_blas {
     //! into FMA (true for rustc's default codegen and `#[target_feature(enable = "avx2")]`
     //! without `fma`; builds overriding LLVM's fp-contract settings void it).
     use super::Trans;
+    use crate::policy::fast::avx2::{hsum256, tree_sum8};
     use core::arch::x86_64::*;
     use std::cell::RefCell;
 
@@ -872,14 +873,45 @@ mod avx2_blas {
         };
     }
 
+    /// Drain `accs` (`COLS = 4 * accs.len()`) through the scalar row remainder
+    /// `i..m` into `y[j..j + COLS]`, keeping the exact-mode invariant (strictly
+    /// ascending `i`, separate mul/add, `0.0 +` zero normalization) in one place.
+    ///
+    /// # Safety
+    /// Caller guarantees CPU supports `avx2`, `4 * accs.len() == COLS`,
+    /// `base.add(k * lda + i..m)` is readable for `k in 0..COLS`, `xp.add(i..m)`
+    /// is readable, and `j + COLS <= y.len()`.
     #[target_feature(enable = "avx2")]
     #[inline]
-    fn hsum256(v: __m256d) -> f64 {
-        let hi = _mm256_extractf128_pd::<1>(v);
-        let lo = _mm256_castpd256_pd128(v);
-        let sum2 = _mm_add_pd(lo, hi);
-        let hi64 = _mm_unpackhi_pd(sum2, sum2);
-        _mm_cvtsd_f64(_mm_add_sd(sum2, hi64))
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn gemv_t_exact_tail<const COLS: usize>(
+        accs: &[__m256d],
+        base: *const f64,
+        lda: usize,
+        xp: *const f64,
+        m: usize,
+        mut i: usize,
+        y: &mut [f64],
+        j: usize,
+    ) {
+        debug_assert_eq!(4 * accs.len(), COLS);
+        // SAFETY: caller's contract on readable slices and `y[j..j + COLS]` bounds.
+        unsafe {
+            let mut lane = [0.0f64; COLS];
+            for (g, &acc) in accs.iter().enumerate() {
+                _mm256_storeu_pd(lane.as_mut_ptr().add(4 * g), acc);
+            }
+            while i < m {
+                let xv = *xp.add(i);
+                for (k, slot) in lane.iter_mut().enumerate() {
+                    *slot += *base.add(k * lda + i) * xv;
+                }
+                i += 1;
+            }
+            for (k, &val) in lane.iter().enumerate() {
+                *y.get_unchecked_mut(j + k) = 0.0 + val;
+            }
+        }
     }
 
     /// Process 4 consecutive rows `i..i+4` of 4 consecutive columns starting at
@@ -962,21 +994,7 @@ mod avx2_blas {
                     acc3 = gemv_t_exact_step4(g3.add(i), lda, lda2, lda3, vx0, vx1, vx2, vx3, acc3);
                     i += 4;
                 }
-                let mut lane = [0.0f64; 16];
-                _mm256_storeu_pd(lane.as_mut_ptr(), acc0);
-                _mm256_storeu_pd(lane.as_mut_ptr().add(4), acc1);
-                _mm256_storeu_pd(lane.as_mut_ptr().add(8), acc2);
-                _mm256_storeu_pd(lane.as_mut_ptr().add(12), acc3);
-                while i < m {
-                    let xv = *xp.add(i);
-                    for k in 0..16 {
-                        lane[k] += *base.add(k * lda + i) * xv;
-                    }
-                    i += 1;
-                }
-                for k in 0..16 {
-                    *y.get_unchecked_mut(j + k) = 0.0 + lane[k];
-                }
+                gemv_t_exact_tail::<16>(&[acc0, acc1, acc2, acc3], base, lda, xp, m, i, y, j);
             }
             j += 16;
         }
@@ -994,18 +1012,7 @@ mod avx2_blas {
                     acc = gemv_t_exact_step4(base.add(i), lda, lda2, lda3, vx0, vx1, vx2, vx3, acc);
                     i += 4;
                 }
-                let mut lane = [0.0f64; 4];
-                _mm256_storeu_pd(lane.as_mut_ptr(), acc);
-                while i < m {
-                    let xv = *xp.add(i);
-                    for k in 0..4 {
-                        lane[k] += *base.add(k * lda + i) * xv;
-                    }
-                    i += 1;
-                }
-                for k in 0..4 {
-                    *y.get_unchecked_mut(j + k) = 0.0 + lane[k];
-                }
+                gemv_t_exact_tail::<4>(&[acc], base, lda, xp, m, i, y, j);
             }
             j += 4;
         }
@@ -1043,26 +1050,26 @@ mod avx2_blas {
                 let mut xp = xp0;
                 let mut rem = m;
                 let z = _mm256_setzero_pd();
-                let mut a00 = z;
-                let mut a01 = z;
-                let mut a10 = z;
-                let mut a11 = z;
-                let mut a20 = z;
-                let mut a21 = z;
-                let mut a30 = z;
-                let mut a31 = z;
+                let mut c0_lo = z;
+                let mut c0_hi = z;
+                let mut c1_lo = z;
+                let mut c1_hi = z;
+                let mut c2_lo = z;
+                let mut c2_hi = z;
+                let mut c3_lo = z;
+                let mut c3_hi = z;
 
                 while rem >= 8 {
                     let x0 = _mm256_loadu_pd(xp);
                     let x1 = _mm256_loadu_pd(xp.add(4));
-                    a00 = _mm256_fmadd_pd(_mm256_loadu_pd(p0), x0, a00);
-                    a01 = _mm256_fmadd_pd(_mm256_loadu_pd(p0.add(4)), x1, a01);
-                    a10 = _mm256_fmadd_pd(_mm256_loadu_pd(p1), x0, a10);
-                    a11 = _mm256_fmadd_pd(_mm256_loadu_pd(p1.add(4)), x1, a11);
-                    a20 = _mm256_fmadd_pd(_mm256_loadu_pd(p2), x0, a20);
-                    a21 = _mm256_fmadd_pd(_mm256_loadu_pd(p2.add(4)), x1, a21);
-                    a30 = _mm256_fmadd_pd(_mm256_loadu_pd(p3), x0, a30);
-                    a31 = _mm256_fmadd_pd(_mm256_loadu_pd(p3.add(4)), x1, a31);
+                    c0_lo = _mm256_fmadd_pd(_mm256_loadu_pd(p0), x0, c0_lo);
+                    c0_hi = _mm256_fmadd_pd(_mm256_loadu_pd(p0.add(4)), x1, c0_hi);
+                    c1_lo = _mm256_fmadd_pd(_mm256_loadu_pd(p1), x0, c1_lo);
+                    c1_hi = _mm256_fmadd_pd(_mm256_loadu_pd(p1.add(4)), x1, c1_hi);
+                    c2_lo = _mm256_fmadd_pd(_mm256_loadu_pd(p2), x0, c2_lo);
+                    c2_hi = _mm256_fmadd_pd(_mm256_loadu_pd(p2.add(4)), x1, c2_hi);
+                    c3_lo = _mm256_fmadd_pd(_mm256_loadu_pd(p3), x0, c3_lo);
+                    c3_hi = _mm256_fmadd_pd(_mm256_loadu_pd(p3.add(4)), x1, c3_hi);
                     p0 = p0.add(8);
                     p1 = p1.add(8);
                     p2 = p2.add(8);
@@ -1072,10 +1079,10 @@ mod avx2_blas {
                 }
                 if rem >= 4 {
                     let x0 = _mm256_loadu_pd(xp);
-                    a00 = _mm256_fmadd_pd(_mm256_loadu_pd(p0), x0, a00);
-                    a10 = _mm256_fmadd_pd(_mm256_loadu_pd(p1), x0, a10);
-                    a20 = _mm256_fmadd_pd(_mm256_loadu_pd(p2), x0, a20);
-                    a30 = _mm256_fmadd_pd(_mm256_loadu_pd(p3), x0, a30);
+                    c0_lo = _mm256_fmadd_pd(_mm256_loadu_pd(p0), x0, c0_lo);
+                    c1_lo = _mm256_fmadd_pd(_mm256_loadu_pd(p1), x0, c1_lo);
+                    c2_lo = _mm256_fmadd_pd(_mm256_loadu_pd(p2), x0, c2_lo);
+                    c3_lo = _mm256_fmadd_pd(_mm256_loadu_pd(p3), x0, c3_lo);
                     p0 = p0.add(4);
                     p1 = p1.add(4);
                     p2 = p2.add(4);
@@ -1083,10 +1090,10 @@ mod avx2_blas {
                     xp = xp.add(4);
                     rem -= 4;
                 }
-                let mut s0 = hsum256(_mm256_add_pd(a00, a01));
-                let mut s1 = hsum256(_mm256_add_pd(a10, a11));
-                let mut s2 = hsum256(_mm256_add_pd(a20, a21));
-                let mut s3 = hsum256(_mm256_add_pd(a30, a31));
+                let mut s0 = hsum256(_mm256_add_pd(c0_lo, c0_hi));
+                let mut s1 = hsum256(_mm256_add_pd(c1_lo, c1_hi));
+                let mut s2 = hsum256(_mm256_add_pd(c2_lo, c2_hi));
+                let mut s3 = hsum256(_mm256_add_pd(c3_lo, c3_hi));
                 while rem > 0 {
                     let xv = *xp;
                     s0 = (*p0).mul_add(xv, s0);
@@ -1142,13 +1149,7 @@ mod avx2_blas {
                     xp = xp.add(4);
                     rem -= 4;
                 }
-                let s01 = _mm256_add_pd(a0, a1);
-                let s23 = _mm256_add_pd(a2, a3);
-                let s45 = _mm256_add_pd(a4, a5);
-                let s67 = _mm256_add_pd(a6, a7);
-                let s03 = _mm256_add_pd(s01, s23);
-                let s47 = _mm256_add_pd(s45, s67);
-                let mut s = hsum256(_mm256_add_pd(s03, s47));
+                let mut s = tree_sum8(a0, a1, a2, a3, a4, a5, a6, a7);
                 while rem > 0 {
                     s = (*p).mul_add(*xp, s);
                     p = p.add(1);

@@ -23,15 +23,19 @@ fn reduce4(xs: &[f64], init: f64, identity: f64, op: impl Fn(f64, f64) -> f64, t
 
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
-mod avx2 {
+pub(crate) mod avx2 {
     //! Multi-accumulator (`U = 8`, 32 lanes) AVX2 / AVX2+FMA reductions for
     //! `NumericPolicy::Fast`. Eight independent `ymm` dependency chains saturate
     //! L1/L2 load bandwidth instead of stalling on 4-cycle add/FMA latency.
     use core::arch::x86_64::*;
 
+    /// Minimum slice length for the kernels below; equal to the 8x4 unrolled
+    /// main loop's width.
+    pub(super) const MIN_LEN: usize = 32;
+
     #[target_feature(enable = "avx2")]
     #[inline]
-    fn hsum256(v: __m256d) -> f64 {
+    pub(crate) fn hsum256(v: __m256d) -> f64 {
         let hi = _mm256_extractf128_pd::<1>(v);
         let lo = _mm256_castpd256_pd128(v);
         let sum2 = _mm_add_pd(lo, hi);
@@ -51,7 +55,8 @@ mod avx2 {
 
     #[target_feature(enable = "avx2")]
     #[inline]
-    fn tree_sum8(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn tree_sum8(
         a0: __m256d,
         a1: __m256d,
         a2: __m256d,
@@ -407,7 +412,7 @@ impl Accumulator for f64 {
     #[inline]
     fn sum_from(self, xs: &[f64]) -> Self {
         #[cfg(target_arch = "x86_64")]
-        if xs.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+        if xs.len() >= avx2::MIN_LEN && std::arch::is_x86_feature_detected!("avx2") {
             #[allow(unsafe_code)]
             // SAFETY: `is_x86_feature_detected!("avx2")` verified above.
             return unsafe { avx2::sum_from(self, xs) };
@@ -417,7 +422,7 @@ impl Accumulator for f64 {
     #[inline]
     fn prod_from(self, xs: &[f64]) -> Self {
         #[cfg(target_arch = "x86_64")]
-        if xs.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+        if xs.len() >= avx2::MIN_LEN && std::arch::is_x86_feature_detected!("avx2") {
             #[allow(unsafe_code)]
             // SAFETY: `is_x86_feature_detected!("avx2")` verified above.
             return unsafe { avx2::prod_from(self, xs) };
@@ -427,7 +432,7 @@ impl Accumulator for f64 {
     #[inline]
     fn sum_dev(self, xs: &[f64]) -> Self {
         #[cfg(target_arch = "x86_64")]
-        if xs.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+        if xs.len() >= avx2::MIN_LEN && std::arch::is_x86_feature_detected!("avx2") {
             #[allow(unsafe_code)]
             // SAFETY: `is_x86_feature_detected!("avx2")` verified above.
             return unsafe { avx2::sum_dev(self, xs) };
@@ -437,7 +442,10 @@ impl Accumulator for f64 {
     #[inline]
     fn sum_sq_dev(self, xs: &[f64]) -> Self {
         #[cfg(target_arch = "x86_64")]
-        if xs.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        if xs.len() >= avx2::MIN_LEN
+            && std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
             #[allow(unsafe_code)]
             // SAFETY: `avx2` and `fma` verified above.
             return unsafe { avx2::sum_sq_dev(self, xs) };
@@ -457,7 +465,10 @@ impl Accumulator for f64 {
     fn sum_cross_dev(self, xs: &[f64], ym: Self, ys: &[f64]) -> Self {
         assert_eq!(xs.len(), ys.len());
         #[cfg(target_arch = "x86_64")]
-        if xs.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        if xs.len() >= avx2::MIN_LEN
+            && std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
             #[allow(unsafe_code)]
             // SAFETY: `avx2` and `fma` verified above and `xs.len() == ys.len()` asserted.
             return unsafe { avx2::sum_cross_dev(self, xs, ym, ys) };
