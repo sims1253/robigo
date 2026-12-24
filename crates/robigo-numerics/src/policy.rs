@@ -25,10 +25,10 @@
 //!
 //! # Fast-mode error bounds
 //!
-//! Fast uses binary64 and four independent lanes for reductions (LLVM SLP
-//! vectorizes the lanes on SIMD targets). Prefix scans retain sequential
-//! dependencies. No target-specific instructions or unstable features are
-//! required; the same Rust loops are the scalar fallback.
+//! Fast uses binary64 and multi-accumulator SIMD reductions (runtime-dispatched
+//! 8x4 AVX2/FMA on x86-64 for slices of 32+ elements, falling back to four
+//! independent lanes for short slices and other targets). Prefix scans retain
+//! sequential dependencies.
 //!
 //! Bounds below compare fast with exact for finite inputs, round-to-nearest,
 //! and no overflow or underflow in either computation. Let `u = 2^-53`,
@@ -55,7 +55,7 @@
 use crate::ldouble::LDouble;
 use std::ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign, Sub};
 
-mod fast;
+pub(crate) mod fast;
 
 /// Interpreter-owned mode, also suitable as a compiler cache-key component.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Debug)]

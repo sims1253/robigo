@@ -202,3 +202,80 @@ fn length_contracts_are_checked_for_both_policies() {
     check::<LDouble>();
     check::<f64>();
 }
+
+#[test]
+fn fast_reductions_match_scalar_across_lengths_init_and_nonfinite() {
+    let mut rng = Rng(0x3141_5926_5358_9793);
+    let lengths = [0usize, 1, 3, 4, 15, 16, 31, 32, 33, 63, 64, 65, 257, 1025];
+    for &n in &lengths {
+        let xs: Vec<f64> = (0..n).map(|_| rng.unit() * 2.0 - 1.0).collect();
+        let ys: Vec<f64> = (0..n).map(|_| rng.unit() * 2.0 - 1.0).collect();
+        let factors: Vec<f64> = (0..n).map(|_| 1.0 + (rng.unit() - 0.5) * 0.002).collect();
+        let init_sum = 13.75;
+        let init_prod = -2.5;
+        let xm = 0.375;
+        let ym = -0.625;
+
+        let ld = LDouble::from_f64;
+        let ref_sum = ld(init_sum).sum_from(&xs).to_f64();
+        let ref_prod = ld(init_prod).prod_from(&factors).to_f64();
+        let ref_dev = ld(xm).sum_dev(&xs).to_f64();
+        let ref_sq = ld(xm).sum_sq_dev(&xs).to_f64();
+        let ref_cross = ld(xm).sum_cross_dev(&xs, ld(ym), &ys).to_f64();
+
+        let scale_sum = init_sum.abs() + xs.iter().map(|x| x.abs()).sum::<f64>();
+        close("sum_from", ref_sum, init_sum.sum_from(&xs), gamma(2 * n + 8) * scale_sum);
+        close("prod_from", ref_prod, init_prod.prod_from(&factors), gamma(2 * n + 8) * ref_prod.abs().max(1.0));
+        let scale_dev = xs.iter().map(|x| x.abs() + xm.abs()).sum::<f64>();
+        close("sum_dev", ref_dev, xm.sum_dev(&xs), gamma(3 * n + 8) * scale_dev);
+        let scale_sq = xs.iter().map(|x| (x.abs() + xm.abs()).powi(2)).sum::<f64>();
+        close("sum_sq_dev", ref_sq, xm.sum_sq_dev(&xs), gamma(4 * n + 8) * scale_sq);
+        let scale_cross = xs.iter().zip(&ys).map(|(x, y)| (x.abs() + xm.abs()) * (y.abs() + ym.abs())).sum::<f64>();
+        close("sum_cross_dev", ref_cross, xm.sum_cross_dev(&xs, ym, &ys), gamma(5 * n + 8) * scale_cross);
+    }
+
+    // Empty slice preserves exact init bits.
+    bits((-3.25f64).sum_from(&[]), -3.25);
+    bits((-3.25f64).prod_from(&[]), -3.25);
+    bits(5.0f64.sum_dev(&[]), 0.0);
+    bits(5.0f64.sum_sq_dev(&[]), 0.0);
+    bits(5.0f64.sum_cross_dev(&[], 7.0, &[]), 0.0);
+
+    // Non-finite propagation in both the main 32-wide loop and the 4-wide/scalar tails.
+    for &n in &[32usize, 33, 67, 100] {
+        for &pos in &[0usize, 17, n - 1] {
+            let mut xs = vec![1.0; n];
+            let ys = vec![2.0; n];
+
+            // NaN propagation
+            xs[pos] = f64::NAN;
+            assert!(0.0f64.sum_from(&xs).is_nan(), "sum_from NaN n={n} pos={pos}");
+            assert!(1.0f64.prod_from(&xs).is_nan(), "prod_from NaN n={n} pos={pos}");
+            assert!(0.5f64.sum_dev(&xs).is_nan(), "sum_dev NaN n={n} pos={pos}");
+            assert!(0.5f64.sum_sq_dev(&xs).is_nan(), "sum_sq_dev NaN n={n} pos={pos}");
+            assert!(0.5f64.sum_cross_dev(&xs, 0.25, &ys).is_nan(), "sum_cross_dev NaN n={n} pos={pos}");
+
+            // +Inf propagation
+            xs[pos] = f64::INFINITY;
+            assert_eq!(0.0f64.sum_from(&xs), f64::INFINITY, "sum_from Inf n={n} pos={pos}");
+            assert_eq!(1.0f64.prod_from(&xs), f64::INFINITY, "prod_from Inf n={n} pos={pos}");
+            assert_eq!(0.5f64.sum_dev(&xs), f64::INFINITY, "sum_dev Inf n={n} pos={pos}");
+            assert_eq!(0.5f64.sum_sq_dev(&xs), f64::INFINITY, "sum_sq_dev Inf n={n} pos={pos}");
+            assert_eq!(0.5f64.sum_cross_dev(&xs, 0.25, &ys), f64::INFINITY, "sum_cross_dev Inf n={n} pos={pos}");
+
+            // Inf + (-Inf) -> NaN and 0.0 * Inf -> NaN
+            xs[pos] = f64::INFINITY;
+            let other = if pos == 0 { n - 1 } else { 0 };
+            xs[other] = f64::NEG_INFINITY;
+            assert!(0.0f64.sum_from(&xs).is_nan(), "sum_from Inf-Inf n={n}");
+            xs[other] = 0.0;
+            assert!(1.0f64.prod_from(&xs).is_nan(), "prod_from 0*Inf n={n}");
+        }
+        // Non-finite init
+        let ones = vec![1.0; n];
+        assert!(f64::NAN.sum_from(&ones).is_nan());
+        assert!(f64::NAN.prod_from(&ones).is_nan());
+        assert_eq!(f64::INFINITY.sum_from(&ones), f64::INFINITY);
+        assert_eq!(f64::NEG_INFINITY.prod_from(&ones), f64::NEG_INFINITY);
+    }
+}
