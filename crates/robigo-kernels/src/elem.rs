@@ -788,6 +788,12 @@ pub fn real_binary_inplace(
     if n == 0 {
         return false;
     }
+    assert!(
+        other.len() == n || other.len() == 1,
+        "real_binary_inplace requires other.len() == dst.len() or 1 (got {} vs {})",
+        other.len(),
+        n
+    );
     let threads = pool::effective_threads();
     let min_n = pool::threshold(FAST_ELEM_DEFAULT_MIN);
     if threads <= 1 || n < min_n || n < 2 {

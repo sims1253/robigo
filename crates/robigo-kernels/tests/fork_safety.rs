@@ -85,8 +85,19 @@ fn fork_after_parallel_work_runs_child_sequentially_without_deadlock() {
             unsafe { libc::_exit(if ok { 0 } else { 1 }) };
         }
         let mut status: libc::c_int = 0;
-        // SAFETY: `pid` is our child from `fork()`.
-        let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let waited = loop {
+            // SAFETY: `pid` is our child from `fork()`.
+            let w = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+            if w == pid || (w < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)) {
+                break w;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "child {pid} did not exit within 30s (forked child deadlocked?)"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
         assert_eq!(waited, pid);
         assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "child failed (status={status:#x})");
 

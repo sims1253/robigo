@@ -238,38 +238,36 @@ fn r_binary(cx: &mut Cx, op: ArithOp, call: Root<'_>, x: Root<'_>, y: Root<'_>, 
         let x_dest = k::x_is_dest(false, plan.nx, plan.ny);
         let par = robigo_kernels::effective_threads() > 1
             && n >= robigo_kernels::threshold(robigo_kernels::elem::FAST_ELEM_DEFAULT_MIN);
-        let cancel = if par { cx.interrupt_cancel_flag() } else { None };
+        // In-place reuse cannot retry after a cancel (the input buffer is left
+        // half-transformed if an interrupt handler invokes `resume`), so pass
+        // `cancel = None`; only the allocating paths below poll `cancel`.
         if plan.nx == n
             && (plan.ny == n || plan.ny == 1)
-            && let Some(cancelled) = cx.with_reused_pair::<f64, f64, bool>(x, y, |dst, other| {
-                if par {
-                    robigo_kernels::elem::real_binary_inplace(k::to_vec_op(op), dst, other, true, x_dest, cancel)
-                } else {
-                    k::real_binary_inplace(op, dst, other, true, x_dest);
-                    false
-                }
-            })
+            && cx
+                .with_reused_pair::<f64, f64, ()>(x, y, |dst, other| {
+                    if par {
+                        robigo_kernels::elem::real_binary_inplace(k::to_vec_op(op), dst, other, true, x_dest, None);
+                    } else {
+                        k::real_binary_inplace(op, dst, other, true, x_dest);
+                    }
+                })
+                .is_some()
         {
-            if cancelled {
-                cx.check_user_interrupt()?;
-            }
             out.set(cx, x.bind(cx));
             return Ok(());
         }
         if plan.ny == n
             && (plan.nx == n || plan.nx == 1)
-            && let Some(cancelled) = cx.with_reused_pair::<f64, f64, bool>(y, x, |dst, other| {
-                if par {
-                    robigo_kernels::elem::real_binary_inplace(k::to_vec_op(op), dst, other, false, x_dest, cancel)
-                } else {
-                    k::real_binary_inplace(op, dst, other, false, x_dest);
-                    false
-                }
-            })
+            && cx
+                .with_reused_pair::<f64, f64, ()>(y, x, |dst, other| {
+                    if par {
+                        robigo_kernels::elem::real_binary_inplace(k::to_vec_op(op), dst, other, false, x_dest, None);
+                    } else {
+                        k::real_binary_inplace(op, dst, other, false, x_dest);
+                    }
+                })
+                .is_some()
         {
-            if cancelled {
-                cx.check_user_interrupt()?;
-            }
             out.set(cx, y.bind(cx));
             return Ok(());
         }
@@ -473,6 +471,68 @@ fn alloc_real_scalar_l<'g>(
     Ok(v)
 }
 
+/// Cold out-of-line parallel double binary arithmetic when `ROBIGO_THREADS > 1`.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn try_alloc_real_binary_par<'g>(
+    cx: &'g Cx,
+    op: ArithOp,
+    xs: &[f64],
+    ys: &[f64],
+    n: usize,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Option<(FreshVec<'g, f64>, usize, bool)>, NeedGc> {
+    let (n1, n2) = (xs.len(), ys.len());
+    if matches!(op, ArithOp::Plus | ArithOp::Minus | ArithOp::Times | ArithOp::Div)
+        && n >= robigo_kernels::threshold(robigo_kernels::elem::FAST_ELEM_DEFAULT_MIN)
+        && n >= 2
+    {
+        let x_dest = k::x_is_dest(false, n1, n2);
+        let vec_op = k::to_vec_op(op);
+        let mut cancelled = false;
+        if n1 == n && n2 == n {
+            let (xs, ys) = (&xs[..n], &ys[..n]);
+            let v = cx.alloc_init_slice::<f64>(n, |buf| {
+                let (init, c) = robigo_kernels::elem::real_binary_eq_uninit(vec_op, xs, ys, buf, x_dest, cancel);
+                cancelled = c;
+                init
+            })?;
+            return Ok(Some((v, 0, cancelled)));
+        } else if n2 == 1 {
+            let xs = &xs[..n];
+            let s = ys[0];
+            let v = cx.alloc_init_slice::<f64>(n, |buf| {
+                let (init, c) = robigo_kernels::elem::real_binary_scalar_r_uninit(vec_op, xs, s, buf, x_dest, cancel);
+                cancelled = c;
+                init
+            })?;
+            return Ok(Some((v, 0, cancelled)));
+        } else if n1 == 1 {
+            let ys = &ys[..n];
+            let s = xs[0];
+            let v = cx.alloc_init_slice::<f64>(n, |buf| {
+                let (init, c) = robigo_kernels::elem::real_binary_scalar_l_uninit(vec_op, s, ys, buf, x_dest, cancel);
+                cancelled = c;
+                init
+            })?;
+            return Ok(Some((v, 0, cancelled)));
+        } else {
+            let mut v = cx.alloc_vector::<f64>(n)?;
+            let c = robigo_kernels::elem::real_binary_recycle(vec_op, xs, ys, v.as_mut_slice(), x_dest, cancel);
+            return Ok(Some((v, 0, c)));
+        }
+    } else if op == ArithOp::Pow
+        && n >= robigo_kernels::threshold(robigo_kernels::elem::COMPUTE_ELEM_DEFAULT_MIN)
+        && n >= 2
+    {
+        let mut v = cx.alloc_vector::<f64>(n)?;
+        let (lost, c) = robigo_kernels::elem::real_pow(xs, ys, v.as_mut_slice(), cancel);
+        return Ok(Some((v, lost, c)));
+    }
+    Ok(None)
+}
+
 /// Allocate and compute a double binary vector result without zero-initializing
 /// the payload on `+ - * /` over two `REALSXP` slices.
 #[allow(clippy::too_many_arguments)]
@@ -490,56 +550,9 @@ fn alloc_real_binary<'g>(
         && plain_double
         && robigo_kernels::effective_threads() > 1
         && let (RealArg::Real(xs), RealArg::Real(ys)) = (x, y)
+        && let Some(res) = try_alloc_real_binary_par(cx, op, xs, ys, n, cancel)?
     {
-        let (n1, n2) = (xs.len(), ys.len());
-        if matches!(op, ArithOp::Plus | ArithOp::Minus | ArithOp::Times | ArithOp::Div)
-            && n >= robigo_kernels::threshold(robigo_kernels::elem::FAST_ELEM_DEFAULT_MIN)
-            && n >= 2
-        {
-            let x_dest = k::x_is_dest(false, n1, n2);
-            let vec_op = k::to_vec_op(op);
-            let mut cancelled = false;
-            if n1 == n && n2 == n {
-                let (xs, ys) = (&xs[..n], &ys[..n]);
-                let v = cx.alloc_init_slice::<f64>(n, |buf| {
-                    let (init, c) = robigo_kernels::elem::real_binary_eq_uninit(vec_op, xs, ys, buf, x_dest, cancel);
-                    cancelled = c;
-                    init
-                })?;
-                return Ok((v, 0, cancelled));
-            } else if n2 == 1 {
-                let xs = &xs[..n];
-                let s = ys[0];
-                let v = cx.alloc_init_slice::<f64>(n, |buf| {
-                    let (init, c) =
-                        robigo_kernels::elem::real_binary_scalar_r_uninit(vec_op, xs, s, buf, x_dest, cancel);
-                    cancelled = c;
-                    init
-                })?;
-                return Ok((v, 0, cancelled));
-            } else if n1 == 1 {
-                let ys = &ys[..n];
-                let s = xs[0];
-                let v = cx.alloc_init_slice::<f64>(n, |buf| {
-                    let (init, c) =
-                        robigo_kernels::elem::real_binary_scalar_l_uninit(vec_op, s, ys, buf, x_dest, cancel);
-                    cancelled = c;
-                    init
-                })?;
-                return Ok((v, 0, cancelled));
-            } else {
-                let mut v = cx.alloc_vector::<f64>(n)?;
-                let c = robigo_kernels::elem::real_binary_recycle(vec_op, xs, ys, v.as_mut_slice(), x_dest, cancel);
-                return Ok((v, 0, c));
-            }
-        } else if op == ArithOp::Pow
-            && n >= robigo_kernels::threshold(robigo_kernels::elem::COMPUTE_ELEM_DEFAULT_MIN)
-            && n >= 2
-        {
-            let mut v = cx.alloc_vector::<f64>(n)?;
-            let (lost, c) = robigo_kernels::elem::real_pow(xs, ys, v.as_mut_slice(), cancel);
-            return Ok((v, lost, c));
-        }
+        return Ok(res);
     }
     if n > 0
         && matches!(op, ArithOp::Plus | ArithOp::Minus | ArithOp::Times | ArithOp::Div)

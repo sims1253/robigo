@@ -211,8 +211,8 @@ fn worker_loop(worker_id: usize) {
         }
         drop(guard);
 
-        job.fp_env.apply_and_verify();
         let res = catch_unwind(AssertUnwindSafe(|| {
+            job.fp_env.apply_and_verify();
             // SAFETY: dispatching thread holds `DISPATCH_GATE` and blocks on
             // `workers_running == 0` before returning, keeping `job.env` alive.
             unsafe { (job.run)(job.env, worker_id, job.num_workers) };

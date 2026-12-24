@@ -16,6 +16,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const DGEMM_DEFAULT_MIN_WORK: u128 = 1_000_000;
 const DSYRK_DEFAULT_MIN_WORK: u128 = 2_000_000;
+/// Finer panel cap for `dsyrk_upper`: half of `DGEMM_PANEL_NC` and a multiple
+/// of `DGEMM_PANEL_NR`, giving descending-`jc` LPT scheduling ~2x more
+/// NR-aligned panels for triangular work balance.
+const DSYRK_PANEL_NC_CAP: usize = 60;
 
 /// One disjoint column-panel output slice owned by the unique worker that
 /// claims its index via an atomic counter.
@@ -159,7 +163,7 @@ pub fn dsyrk_upper(
     // triangular per-column work across workers.
     let target_panels = threads * 6;
     let panel_w = if n >= 2 * DGEMM_PANEL_NR {
-        (n.div_ceil(target_panels).div_ceil(DGEMM_PANEL_NR) * DGEMM_PANEL_NR).min(60)
+        (n.div_ceil(target_panels).div_ceil(DGEMM_PANEL_NR) * DGEMM_PANEL_NR).min(DSYRK_PANEL_NC_CAP)
     } else {
         (n / threads).max(1)
     };

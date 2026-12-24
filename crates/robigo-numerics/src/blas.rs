@@ -45,7 +45,7 @@ pub const DGEMM_PANEL_NC: usize = 120;
 
 /// Reusable packing scratch buffers for repeated calls to [`dgemm_cols`] or
 /// [`dsyrk_upper_cols`] on one worker thread.
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub struct GemmScratch {
     #[cfg(target_arch = "x86_64")]
     pa: Vec<f64>,

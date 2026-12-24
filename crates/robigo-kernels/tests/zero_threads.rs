@@ -7,8 +7,8 @@ use robigo_numerics::sse::VecOp;
 use std::mem::MaybeUninit;
 
 #[cfg(target_os = "linux")]
-fn os_thread_count() -> usize {
-    std::fs::read_dir("/proc/self/task").map(|it| it.count()).unwrap_or(1)
+fn os_thread_count() -> Option<usize> {
+    std::fs::read_dir("/proc/self/task").ok().map(|it| it.count())
 }
 
 #[test]
@@ -56,5 +56,7 @@ fn default_config_spawns_zero_worker_threads() {
 
     assert_eq!(robigo_kernels::spawned_worker_count(), 0);
     #[cfg(target_os = "linux")]
-    assert_eq!(os_thread_count(), threads_before, "default config must not spawn OS threads");
+    if let (Some(before), Some(after)) = (threads_before, os_thread_count()) {
+        assert_eq!(after, before, "default config must not spawn OS threads");
+    }
 }
