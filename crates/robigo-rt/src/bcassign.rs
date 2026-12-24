@@ -730,36 +730,16 @@ unsafe fn can_fast_subassign(cx: &Cx, plan: Sexp) -> bool {
 // R: eval.c: STARTASSIGN, STARTASSIGN2, ENDASSIGN, ENDASSIGN2 (bcEval)
 // (never inlined into the VM loop: its body would shape the loop's code)
 #[inline(never)]
-pub unsafe fn run(cx: &mut Cx, act: &mut Act, dst: Reg, rhs: Reg, plan: Sexp, super_: bool) -> RResult<()> {
-    act.protect_callers(cx);
-    // SAFETY: caller's contract; callers are now protected.
-    unsafe { run_protected(cx, act, dst, rhs, plan, super_) }
-}
-
-/// As [`run`], after `act.protect_callers(cx)` has already run (used by
-/// `Op::BcAssignTop`, which borrows `act.root(R_ENV)` across the call).
-///
-/// # Safety
-/// As [`run`].
-#[inline]
-pub(crate) unsafe fn run_protected(
-    cx: &mut Cx,
-    act: &Act,
-    dst: Reg,
-    rhs: Reg,
-    plan: Sexp,
-    super_: bool,
-) -> RResult<()> {
-    if !super_ {
+pub unsafe fn run(cx: &mut Cx, act: &Act, dst: Reg, rhs: Reg, plan: Sexp, super_: bool) -> RResult<()> {
+    cx.scope(|cx, s| {
+        // SAFETY: a constant of the rooted code. (Rooted first: the attempt
+        // below may collect before it gives up.)
+        let planr = s.root(cx, unsafe { Ref::from_sexp(plan, cx) });
         // SAFETY: `plan` is a live assignment plan constant of this isolate (caller's contract).
-        let fast = unsafe { can_fast_subassign(cx, plan) && try_simple_subassign_fast(cx, act, dst, rhs, plan)? };
-        if fast {
+        if !super_ && unsafe { can_fast_subassign(cx, plan) && try_simple_subassign_fast(cx, act, dst, rhs, plan)? } {
             return Ok(());
         }
-    }
-    cx.scope(|cx, s| {
-        // SAFETY: a constant of the rooted code; a register's value.
-        let plan = s.root(cx, unsafe { Ref::from_sexp(plan, cx) });
+        let plan = planr;
         let saverhs = {
             let v = crate::vm::boxed(cx, act, rhs)?;
             // SAFETY: a register's live object.

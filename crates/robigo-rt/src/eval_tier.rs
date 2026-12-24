@@ -17,9 +17,12 @@
 //! as a loop of its own. `error()` and `warning()` still report the
 //! function's call, as from the AST ([`crate::vm::exec_as_eval`]).
 //!
-//! Not kept: a handler, finalizer or interrupt that runs in the middle of
-//! the loop and rebinds one of the loop's operators, or gives one of its
-//! variables a class, is seen by byte code's rules.
+//! R code that a warning or an interrupt runs in the middle of the loop
+//! could rebind an operator or give a variable a class, so a loop under a
+//! calling handler stays ([`crate::conditions::may_call_back`]).
+//!
+//! Not kept: a finalizer that does the same, at whichever collection runs
+//! it, is seen by byte code's rules.
 
 use crate::code::View;
 use crate::ir::{Op, R_CODE, R_ENV, Reg};
@@ -357,7 +360,7 @@ pub fn enter(cx: &mut Cx, act: &Act, head: usize) -> RResult<Option<usize>> {
         if !scan(cx, call.bind(cx), &mut names) {
             return Ok(Err(No::Never));
         }
-        if !holds(cx, &names, act.rho()) {
+        if !holds(cx, &names, act.rho()) || crate::conditions::may_call_back(cx)? {
             return Ok(Err(No::Now));
         }
         let call = match &rest {

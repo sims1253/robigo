@@ -400,14 +400,15 @@ unsafe fn applydefine_element(cx: &mut Cx, act: &Act, dst: Reg, rhs: Reg, call: 
 // (never inlined into the VM loop: its body would shape the loop's code)
 #[inline(never)]
 pub unsafe fn applydefine(cx: &mut Cx, act: &Act, dst: Reg, rhs: Reg, call: Sexp, code: u16) -> RResult<()> {
-    // SAFETY: the caller's contract.
-    if code != 2 && unsafe { applydefine_element(cx, act, dst, rhs, call) }? {
-        cx.set_visible(false);
-        return Ok(());
-    }
     cx.scope(|cx, s| {
-        // SAFETY: a constant of the rooted code; a register's value.
+        // SAFETY: a constant of the rooted code. (Rooted first: the attempt
+        // below may collect before it gives up.)
         let callr = s.root(cx, unsafe { Ref::from_sexp(call, cx) });
+        // SAFETY: the caller's contract.
+        if code != 2 && unsafe { applydefine_element(cx, act, dst, rhs, call) }? {
+            cx.set_visible(false);
+            return Ok(());
+        }
         let rho = act.root(R_ENV);
         let saverhs = {
             let v = crate::vm::boxed(cx, act, rhs)?;

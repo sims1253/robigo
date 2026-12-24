@@ -61,3 +61,5 @@ set
 [1] 1 2 3
 c(1L, 3L, 6L, 10L, 15L)
 c("abcd", "bcd", "cd", "d")
+list(NULL, NULL, 2)
+list(NULL, NULL, 2)

@@ -68,3 +68,8 @@ e <- new.env(parent = globalenv()); xx <- 1:3; evalq({ xx[1] <- 5L; xx }, e); xx
 x <- 1:3; local({ x[2] <- 0L; x }); x
 str(Reduce(`+`, 1:5, accumulate = TRUE))
 str(Reduce(function(a, b) paste0(a, b), letters[1:4], accumulate = TRUE, right = TRUE))
+# a scalar boxed for a store that then takes the long way
+x <- list(NULL); x[[3]] <- 1 + 1; str(x)
+f <- function() { x <- list(NULL); x[[3]] <- 1 + 1; x }
+for (i in 1:3) r <- f()
+str(r)

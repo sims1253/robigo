@@ -40,3 +40,5 @@ forced
 simpleError | object 'nosuch' not found | u(2000) 
 simpleWarning | number of items to replace is not a multiple of replacement length | x[1:2] = 1:3 
 simpleWarning | NAs introduced by coercion | x[as.integer("a")] <- 1L 
+[1] -100
+[1] -100

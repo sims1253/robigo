@@ -283,6 +283,20 @@ fn entry_elt<'g>(e: Ref<'g>, i: usize) -> Ref<'g> {
     e.as_vector::<Ref<'_>>().expect("robigo: a handler entry that is not a list").get(i)
 }
 
+/// Whether a warning or an interrupt would run R code and then go on where
+/// it came from: a calling handler is established, or the option
+/// `warning.expression` is set.
+pub(crate) fn may_call_back(cx: &mut Cx) -> RResult<bool> {
+    let mut stack = cx.handler_stack();
+    while let Some(c) = stack.as_cons() {
+        if is_calling(c.car()) {
+            return Ok(true);
+        }
+        stack = c.cdr();
+    }
+    cx.scope(|cx, s| Ok(get_option1(cx, s, b"warning.expression")?.bind(cx).sexptype() != NILSXP))
+}
+
 fn is_calling(e: Ref<'_>) -> bool {
     // SAFETY: a live object; gp is a header field.
     unsafe { e.sexp().gp() != 0 }
