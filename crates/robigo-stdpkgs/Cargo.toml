@@ -12,6 +12,7 @@ publish = false
 flate2.workspace = true
 robigo-heap = { path = "../robigo-heap" }
 robigo-inputs.workspace = true
+robigo-kernels.workspace = true
 robigo-numerics = { path = "../robigo-numerics" }
 robigo-rtbuiltins = { path = "../robigo-rtbuiltins" }
 robigo-rtcore = { path = "../robigo-rtcore" }

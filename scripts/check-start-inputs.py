@@ -78,6 +78,7 @@ GATED = [
     "robigo-rtapi",
     "robigo-syntax",
     "robigo-numerics",
+    "robigo-kernels",
     "robigo-text",
 ]
 

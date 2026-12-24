@@ -740,6 +740,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "robigo-kernels"
+version = "0.0.1"
+dependencies = [
+ "libc",
+ "robigo-numerics",
+]
+
+[[package]]
 name = "robigo-libr"
 version = "0.0.1"
 dependencies = [
@@ -809,6 +817,7 @@ dependencies = [
  "memchr",
  "pcre2",
  "robigo-inputs",
+ "robigo-kernels",
  "robigo-numerics",
  "robigo-rtcore",
  "robigo-text",
@@ -822,6 +831,7 @@ dependencies = [
  "libc",
  "robigo-heap",
  "robigo-inputs",
+ "robigo-kernels",
  "robigo-numerics",
  "robigo-rtcore",
  "trybuild",
@@ -846,6 +856,7 @@ dependencies = [
  "flate2",
  "robigo-heap",
  "robigo-inputs",
+ "robigo-kernels",
  "robigo-numerics",
  "robigo-rtbuiltins",
  "robigo-rtcore",

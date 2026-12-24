@@ -779,6 +779,109 @@ pub fn do_math2<const CODE: i32>(
 // ----------------------------------------------------------------------
 // math3_1, math3_2, math3B (arithmetic.c)
 
+/// Parallel-capable `dnorm` (`math3_1`, flag-only: never queues nmath warnings).
+fn dnorm_par(cx: &mut Cx, sa: Root<'_>, sb: Root<'_>, sc: Root<'_>, si: Root<'_>, out: Out<'_>) -> RResult<()> {
+    if robigo_kernels::effective_threads() <= 1 {
+        return math3_1(cx, sa, sb, sc, si, norm::dnorm, out);
+    }
+    let lens = check_numeric_args(cx, &[sa, sb, sc])?;
+    let (na, nb, nc) = (lens[0], lens[1], lens[2]);
+    if na == 0 || nb == 0 || nc == 0 {
+        return empty_math_result(cx, sa, na, out);
+    }
+    let n = na.max(nb).max(nc);
+    if n < robigo_kernels::threshold(robigo_kernels::elem::COMPUTE_ELEM_DEFAULT_MIN) || n < 2 {
+        return math3_1(cx, sa, sb, sc, si, norm::dnorm, out);
+    }
+    let a = read_reals(cx, sa)?;
+    let b = read_reals(cx, sb)?;
+    let c = read_reals(cx, sc)?;
+    let i_1 = as_integer_warn(cx, si)? != 0;
+
+    let ans = out.root();
+    let mut out = out;
+    let mut cancel = cx.interrupt_cancel_flag();
+    let naflag = loop {
+        let mut r = cx.alloc_rooted::<f64>(n)?;
+        let (naflag, cancelled) = robigo_kernels::elem::dnorm_real(&a, &b, &c, i_1, r.as_mut_slice(), cancel);
+        let cx_ref = r.cx();
+        out.set(cx_ref, r.finish());
+        if !cancelled {
+            break naflag;
+        }
+        cx.check_user_interrupt()?;
+        out = ans.reset(cx);
+        cancel = None;
+    };
+    if naflag {
+        cx.warning("NaNs produced")?;
+    }
+    if n == na {
+        shallow_duplicate_attrib(cx, ans, sa)?;
+    } else if n == nb {
+        shallow_duplicate_attrib(cx, ans, sb)?;
+    } else if n == nc {
+        shallow_duplicate_attrib(cx, ans, sc)?;
+    }
+    Ok(())
+}
+
+/// Parallel-capable `pnorm` (`math3_2`, flag-only: never queues nmath warnings).
+fn pnorm_par(
+    cx: &mut Cx,
+    sa: Root<'_>,
+    sb: Root<'_>,
+    sc: Root<'_>,
+    si: Root<'_>,
+    sj: Root<'_>,
+    out: Out<'_>,
+) -> RResult<()> {
+    if robigo_kernels::effective_threads() <= 1 {
+        return math3_2(cx, sa, sb, sc, si, sj, norm::pnorm, out);
+    }
+    let lens = check_numeric_args(cx, &[sa, sb, sc])?;
+    let (na, nb, nc) = (lens[0], lens[1], lens[2]);
+    if na == 0 || nb == 0 || nc == 0 {
+        return empty_math_result(cx, sa, na, out);
+    }
+    let n = na.max(nb).max(nc);
+    if n < robigo_kernels::threshold(robigo_kernels::elem::COMPUTE_ELEM_DEFAULT_MIN) || n < 2 {
+        return math3_2(cx, sa, sb, sc, si, sj, norm::pnorm, out);
+    }
+    let a = read_reals(cx, sa)?;
+    let b = read_reals(cx, sb)?;
+    let c = read_reals(cx, sc)?;
+    let i_1 = as_integer_warn(cx, si)? != 0;
+    let i_2 = as_integer_warn(cx, sj)? != 0;
+
+    let ans = out.root();
+    let mut out = out;
+    let mut cancel = cx.interrupt_cancel_flag();
+    let naflag = loop {
+        let mut r = cx.alloc_rooted::<f64>(n)?;
+        let (naflag, cancelled) = robigo_kernels::elem::pnorm_real(&a, &b, &c, i_1, i_2, r.as_mut_slice(), cancel);
+        let cx_ref = r.cx();
+        out.set(cx_ref, r.finish());
+        if !cancelled {
+            break naflag;
+        }
+        cx.check_user_interrupt()?;
+        out = ans.reset(cx);
+        cancel = None;
+    };
+    if naflag {
+        cx.warning("NaNs produced")?;
+    }
+    if n == na {
+        shallow_duplicate_attrib(cx, ans, sa)?;
+    } else if n == nb {
+        shallow_duplicate_attrib(cx, ans, sb)?;
+    } else if n == nc {
+        shallow_duplicate_attrib(cx, ans, sc)?;
+    }
+    Ok(())
+}
+
 /// `math3_1`: 3 numeric arguments + 1 integer flag (`give_log`).
 // R: arithmetic.c:math3_1
 fn math3_1(
@@ -1070,8 +1173,8 @@ pub fn do_math3<const CODE: i32>(
         22 => math3_1(cx, sa, sb, sc, args.root(3), nbinom::dnbinom, out),
         23 => math3_2(cx, sa, sb, sc, args.root(3), args.root(4), nbinom::pnbinom, out),
         24 => math3_2(cx, sa, sb, sc, args.root(3), args.root(4), nbinom::qnbinom, out),
-        25 => math3_1(cx, sa, sb, sc, args.root(3), norm::dnorm, out),
-        26 => math3_2(cx, sa, sb, sc, args.root(3), args.root(4), norm::pnorm, out),
+        25 => dnorm_par(cx, sa, sb, sc, args.root(3), out),
+        26 => pnorm_par(cx, sa, sb, sc, args.root(3), args.root(4), out),
         27 => math3_2(cx, sa, sb, sc, args.root(3), args.root(4), norm::qnorm, out),
         28 => math3_1(cx, sa, sb, sc, args.root(3), nd::dunif, out),
         29 => math3_2(cx, sa, sb, sc, args.root(3), args.root(4), nd::punif, out),

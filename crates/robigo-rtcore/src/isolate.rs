@@ -2224,6 +2224,7 @@ type ForkHeld = (
     std::sync::MutexGuard<'static, usize>,
     std::sync::RwLockWriteGuard<'static, ()>,
     (std::sync::MutexGuard<'static, ()>, u32),
+    robigo_kernels::ForkGuard,
 );
 
 struct ForkGuards(std::cell::UnsafeCell<Option<ForkHeld>>);
@@ -2240,31 +2241,52 @@ static FORK_GUARDS: ForkGuards = ForkGuards(std::cell::UnsafeCell::new(None));
 
 /// The fork handlers' `prepare` for this crate's locks, in the process's
 /// order (robigo-heap's `fork.rs`): the live isolates, the environment's
-/// lock exclusive, then the time zone session's (a leaf).
+/// lock exclusive, the time zone session's, then the kernel worker pool's.
 fn fork_take() {
     let live = live_isolates();
     let env = crate::clib::env_write_lock();
     let tz = crate::clib::tz_session_fork_take();
+    let kernels = robigo_kernels::fork_prepare();
     // SAFETY: as for `ForkGuards`: this fork alone, under `FORK`; the slot
     // is empty (the previous fork's `fork_release` took it). That relies on
     // the C library running `parent` after every `prepare`, a fork that
     // fails included: glibc does (verified on 2.44: a fork refused with
     // EAGAIN runs prepare, then parent; `fork_tests`'
     // `a_failed_fork_releases_the_locks`).
-    unsafe { *FORK_GUARDS.0.get() = Some((live, env, tz)) };
+    unsafe { *FORK_GUARDS.0.get() = Some((live, env, tz, kernels)) };
 }
 
 /// The fork handlers' `parent` and `child` for this crate's locks: the
-/// reverse order (the time zone session's, `ENV`, then the live isolates).
-/// In the child the forking thread is the guards' owner, so unlocking is
-/// its own.
+/// reverse order (the kernel worker pool's, the time zone session's, `ENV`,
+/// then the live isolates). In the child the forking thread is the guards'
+/// owner, so unlocking is its own, and the kernel pool marks the child
+/// permanently sequential.
 fn fork_release() {
     // SAFETY: as for `ForkGuards`.
-    if let Some((live, env, (tz, pid))) = unsafe { (*FORK_GUARDS.0.get()).take() } {
+    if let Some((live, env, (tz, pid), kernels)) = unsafe { (*FORK_GUARDS.0.get()).take() } {
+        robigo_kernels::fork_release(kernels);
         crate::clib::tz_session_fork_release(tz, pid);
         drop(env);
         drop(live);
     }
+}
+
+/// Read `ROBIGO_THREADS` and `ROBIGO_PAR_MIN` through `robigo-inputs` and
+/// apply them to `robigo-kernels`. Returns `Err(msg)` on an invalid setting.
+pub fn configure_kernels_from_env() -> Result<(), String> {
+    let threads_raw = robigo_inputs::var_os("ROBIGO_THREADS").unwrap_or_default();
+    let threads = robigo_kernels::parse_threads_spec(threads_raw.as_encoded_bytes(), || {
+        robigo_inputs::available_parallelism(robigo_inputs::Why::process(
+            "available_parallelism",
+            "kernel pool thread count only; outputs are bit-identical",
+        ))
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+    })?;
+    let par_min_raw = robigo_inputs::var_os("ROBIGO_PAR_MIN").unwrap_or_default();
+    let par_min = robigo_kernels::parse_par_min(par_min_raw.as_encoded_bytes())?;
+    robigo_kernels::configure(robigo_kernels::Config { threads, par_min });
+    Ok(())
 }
 
 /// The constructor: this crate's locks given to the fork handlers before
@@ -2356,6 +2378,9 @@ impl OwnedIsolate {
         // best-effort: another thread that already held one of these locks
         // before this first call could still be caught by a fork.
         robigo_heap::set_fork_locks(fork_take, fork_release);
+        if let Err(m) = configure_kernels_from_env() {
+            panic!("robigo: {m}");
+        }
         // counted before it can run anything (an environment write waits);
         // a panic below takes the count back
         let registration = Registration::new();
@@ -2507,6 +2532,9 @@ impl OwnedIsolate {
     /// value stack capacity, and `adopt_home`.
     pub(crate) fn finish_from_decoded(mut iso: Isolate, opts: Options) -> OwnedIsolate {
         robigo_heap::set_fork_locks(fork_take, fork_release);
+        if let Err(m) = configure_kernels_from_env() {
+            panic!("robigo: {m}");
+        }
         let registration = Registration::new();
         robigo_heap::set_symbol_bits(crate::sym::symbol_bits);
         crate::capi::check_layout();

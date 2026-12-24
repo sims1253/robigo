@@ -514,7 +514,7 @@ impl Accumulator for f64 {
             return;
         }
         for (a, &x) in acc.iter_mut().zip(xs) {
-            *a += x;
+            *a = crate::sse::add(*a, x);
         }
     }
 }

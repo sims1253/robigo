@@ -89,6 +89,80 @@ fn apply_math1_inplace(vals: &mut [f64], f: impl Fn(f64) -> f64) -> bool {
     naflag
 }
 
+/// Parallel-capable `math1` fast path for compute-bound / large flag-only
+/// `REALSXP` kernels (`sqrt`, `exp`, `log`, `log1p`). Falls back to [`math1`]
+/// when `effective_threads() == 1` or for non-double / non-contiguous inputs.
+fn math1_par(
+    cx: &mut Cx,
+    call: Root<'_>,
+    x: Root<'_>,
+    op: robigo_kernels::elem::Math1Op,
+    f: fn(f64) -> f64,
+    out: Out<'_>,
+) -> RResult<()> {
+    if robigo_kernels::effective_threads() <= 1 {
+        return math1(cx, call, x, f, false, out);
+    }
+    if !is_numeric(x.bind(cx)) {
+        return Err(cx.error_call(Some(call), NONNUM));
+    }
+    if x.bind(cx).needs_rooted_altrep() {
+        return Err(not_yet(cx, Some(call), "a math function of a package ALTREP vector"));
+    }
+    let min_n = robigo_kernels::threshold(op.default_min());
+    let is_par_real = matches!(
+        x.bind(cx).view(),
+        View::Real(v) if v.dataptr_or_null().is_some_and(|s| s.len() >= min_n && s.len() >= 2)
+    );
+    if !is_par_real {
+        return math1(cx, call, x, f, false, out);
+    }
+    let cancel = cx.interrupt_cancel_flag();
+    if let Some((naflag, cancelled)) =
+        cx.with_reused::<f64, (bool, bool)>(x, true, |s| robigo_kernels::elem::math1_inplace(op, s, cancel))
+    {
+        if cancelled {
+            cx.check_user_interrupt()?;
+        }
+        out.set(cx, x.bind(cx));
+        if naflag {
+            cx.warning_call(Some(call), "NaNs produced")?;
+        }
+        return Ok(());
+    }
+    let slot = out.root();
+    let mut out = out;
+    let mut cancel = cancel;
+    let naflag = loop {
+        let (naflag, cancelled) = cx.build_with(out, |cx| {
+            let xv = x.bind(cx);
+            let mut a = Attrs::new();
+            a.copy_all(xv);
+            let View::Real(v) = xv.view() else { unreachable!() };
+            let src = v.dataptr_or_null().unwrap();
+            let (mut naflag, mut cancelled) = (false, false);
+            let mut r = cx.alloc_init_slice::<f64>(src.len(), |buf| {
+                let (init, na, c) = robigo_kernels::elem::math1_uninit(op, src, buf, cancel);
+                naflag = na;
+                cancelled = c;
+                init
+            })?;
+            a.apply(cx, &mut r)?;
+            Ok(Built::done(r.finish()).with((naflag, cancelled)))
+        })?;
+        if !cancelled {
+            break naflag;
+        }
+        cx.check_user_interrupt()?;
+        out = slot.reset(cx);
+        cancel = None;
+    };
+    if naflag {
+        cx.warning_call(Some(call), "NaNs produced")?;
+    }
+    Ok(())
+}
+
 /// `math1(sa, f, lcall)` (and `math1_ari`, whose `x == arg` test is in
 /// `f`): `f` over the double coercion of a numeric vector, its attributes
 /// kept, "NaNs produced" against `lcall` when a NaN appears from a number.
@@ -374,7 +448,7 @@ pub fn do_log_builtin(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>
                 if x.sexptype() == CPLXSXP {
                     return complex_math1(cx, call, args.root(0), "log", out);
                 }
-                return math1(cx, call, args.root(0), r_log, false, out);
+                return math1_par(cx, call, args.root(0), robigo_kernels::elem::Math1Op::Log, r_log, out);
             }
         } else if n == 2 && args.name(cx, 0).is_none() && (args.name(cx, 1).is_none() || tag_is(cx, 1, b"base")) {
             // log(x, y) or log(x, base = y)
@@ -401,7 +475,7 @@ pub fn do_log_builtin(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>
             if args.get(cx, 0).sexptype() == CPLXSXP {
                 return complex_math1(cx, call, args.root(0), "log", out);
             }
-            return math1(cx, call, args.root(0), r_log, false, out);
+            return math1_par(cx, call, args.root(0), robigo_kernels::elem::Math1Op::Log, r_log, out);
         }
         // match the names if supplied: after it, the arguments are
         // (x, base), untagged
@@ -663,9 +737,9 @@ pub fn do_math1<const CODE: i32>(
     match CODE {
         1 => math1(cx, call, args.root(0), f64::floor, false, out),
         2 => math1(cx, call, args.root(0), f64::ceil, false, out),
-        3 => math1(cx, call, args.root(0), rsqrt, false, out),
-        10 => math1(cx, call, args.root(0), rexp, false, out),
-        12 => math1(cx, call, args.root(0), rlog1p, false, out),
+        3 => math1_par(cx, call, args.root(0), robigo_kernels::elem::Math1Op::Sqrt, rsqrt, out),
+        10 => math1_par(cx, call, args.root(0), robigo_kernels::elem::Math1Op::Exp, rexp, out),
+        12 => math1_par(cx, call, args.root(0), robigo_kernels::elem::Math1Op::Log1p, rlog1p, out),
         20 => math1(cx, call, args.root(0), rcos, false, out),
         21 => math1(cx, call, args.root(0), rsin, false, out),
         _ => {
@@ -754,18 +828,30 @@ pub fn do_abs(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: O
         !(cfg!(feature = "diff-plant") && x.bind(cx).sexptype() == INTSXP && x.bind(cx).len() == Some(3)),
         "robigo: A4 planted crash"
     );
+    let abs_par = robigo_kernels::effective_threads() > 1
+        && matches!(
+            x.bind(cx).view(),
+            View::Real(v) if v.len() >= robigo_kernels::threshold(robigo_kernels::elem::Math1Op::Abs.default_min()) && v.len() >= 2
+        );
     match x.bind(cx).sexptype() {
-        REALSXP
-            if cx
-                .with_reused::<f64, ()>(x, true, |s| {
+        REALSXP => {
+            let cancel = if abs_par { cx.interrupt_cancel_flag() } else { None };
+            if let Some(cancelled) = cx.with_reused::<f64, bool>(x, true, |s| {
+                if abs_par {
+                    robigo_kernels::elem::math1_inplace(robigo_kernels::elem::Math1Op::Abs, s, cancel).1
+                } else {
                     for v in s.iter_mut() {
                         *v = v.abs();
                     }
-                })
-                .is_some() =>
-        {
-            out.set(cx, x.bind(cx));
-            return Ok(());
+                    false
+                }
+            }) {
+                if cancelled {
+                    cx.check_user_interrupt()?;
+                }
+                out.set(cx, x.bind(cx));
+                return Ok(());
+            }
         }
         INTSXP
             if cx
@@ -783,35 +869,56 @@ pub fn do_abs(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: O
         }
         _ => {}
     }
-    cx.build(out, |cx| {
-        let xv = x.bind(cx);
-        let mut a = Attrs::new();
-        a.copy_all(xv);
-        match xv.view() {
-            View::Real(v) => {
-                let v = v.as_slice().unwrap();
-                let mut r = cx.alloc_with(v.len(), |i| v[i].abs())?;
-                a.apply(cx, &mut r)?;
-                Ok(r.finish().into())
+    let slot = out.root();
+    let mut out = out;
+    let mut cancel = if abs_par { cx.interrupt_cancel_flag() } else { None };
+    loop {
+        let cancelled = cx.build_with(out, |cx| {
+            let xv = x.bind(cx);
+            let mut a = Attrs::new();
+            a.copy_all(xv);
+            match xv.view() {
+                View::Real(v) => {
+                    let v = v.as_slice().unwrap();
+                    let mut cancelled = false;
+                    let mut r = if abs_par {
+                        cx.alloc_init_slice::<f64>(v.len(), |buf| {
+                            let (init, _, c) =
+                                robigo_kernels::elem::math1_uninit(robigo_kernels::elem::Math1Op::Abs, v, buf, cancel);
+                            cancelled = c;
+                            init
+                        })?
+                    } else {
+                        cx.alloc_with(v.len(), |i| v[i].abs())?
+                    };
+                    a.apply(cx, &mut r)?;
+                    Ok(Built::done(r.finish()).with(cancelled))
+                }
+                View::Cplx(v) => {
+                    let na = crate::kernel::arith::NA_REAL;
+                    let xs = v.as_slice().unwrap();
+                    let mut r = cx.alloc_with(xs.len(), |i| {
+                        let z = xs[i];
+                        if robigo_text::is_na(z.r) || robigo_text::is_na(z.i) { na } else { z.r.hypot(z.i) }
+                    })?;
+                    a.apply(cx, &mut r)?;
+                    Ok(Built::done(r.finish()).with(false))
+                }
+                _ => {
+                    let v = xv.as_ints().unwrap();
+                    let mut r = cx.alloc_with(v.len(), |i| if v[i] == i32::MIN { v[i] } else { v[i].abs() })?;
+                    a.apply(cx, &mut r)?;
+                    Ok(Built::done(r.finish()).with(false))
+                }
             }
-            View::Cplx(v) => {
-                let na = crate::kernel::arith::NA_REAL;
-                let xs = v.as_slice().unwrap();
-                let mut r = cx.alloc_with(xs.len(), |i| {
-                    let z = xs[i];
-                    if robigo_text::is_na(z.r) || robigo_text::is_na(z.i) { na } else { z.r.hypot(z.i) }
-                })?;
-                a.apply(cx, &mut r)?;
-                Ok(r.finish().into())
-            }
-            _ => {
-                let v = xv.as_ints().unwrap();
-                let mut r = cx.alloc_with(v.len(), |i| if v[i] == i32::MIN { v[i] } else { v[i].abs() })?;
-                a.apply(cx, &mut r)?;
-                Ok(r.finish().into())
-            }
+        })?;
+        if !cancelled {
+            return Ok(());
         }
-    })
+        cx.check_user_interrupt()?;
+        out = slot.reset(cx);
+        cancel = None;
+    }
 }
 
 const ROUND: Generic = Generic::group("Math", "round");

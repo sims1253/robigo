@@ -1468,6 +1468,10 @@ fn run(
         eprintln!("{bin_name}: {m}");
         return 2;
     }
+    if let Err(m) = robigo_rtcore::configure_kernels_from_env() {
+        eprintln!("{bin_name}: {m}");
+        return 2;
+    }
     // a forwarded option (taken as `numeric`) is this session's alone, and
     // an Renviron's is none
     // SAFETY: as for the Renviron files above.

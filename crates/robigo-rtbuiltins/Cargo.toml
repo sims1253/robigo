@@ -13,6 +13,7 @@ autotests = false
 
 [dependencies]
 robigo-inputs.workspace = true
+robigo-kernels.workspace = true
 robigo-numerics = { path = "../robigo-numerics" }
 robigo-rtcore = { path = "../robigo-rtcore" }
 robigo-text = { path = "../robigo-text" }

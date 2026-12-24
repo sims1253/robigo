@@ -593,6 +593,8 @@ fn lookup_key_base(
         "ROBIGO_MATERIALIZE",
         "ROBIGO_RT_COMPILER",
         "ROBIGO_OPT_LEVEL",
+        "ROBIGO_THREADS",
+        "ROBIGO_PAR_MIN",
     ] {
         h.write_bytes(var.as_bytes());
         if let Some(v) = received_env.get(var.as_bytes()) {

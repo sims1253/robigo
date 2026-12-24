@@ -662,6 +662,14 @@ impl Cx {
             && crate::front_end().is_some_and(|fe| (fe.has_process_events)())
     }
 
+    /// Optional process-wide interrupt flag for cancelling parallel slice/BLAS
+    /// kernels between chunks/panels when standalone `SIGINT` routing is active
+    /// and interrupts are not suspended.
+    #[inline(always)]
+    pub fn interrupt_cancel_flag(&self) -> Option<&'static AtomicBool> {
+        if self.iso().process_interrupts.get() && !self.interrupts_suspended() { Some(&SIGINT) } else { None }
+    }
+
     /// The interrupt hook's default ([`crate::Hooks::interrupt`]): an exit
     /// of kind [`ExitKind::Interrupt`] to the top level, with no condition
     /// signalled.
