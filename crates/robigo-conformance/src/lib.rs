@@ -18,6 +18,8 @@
 //!
 //! Environment ([`Options::from_env`]):
 //!   ROBIGO_CONF_FILTER=substr   only run cases whose path contains it
+//!   ROBIGO_CONF_SHARD=K/N       only run shard K of N (1-based round-robin
+//!                               after slow-case ordering, e.g. 1/4)
 //!   ROBIGO_CONF_SKIP=a,b        do not run these cases (ids, as
 //!                               ROBIGO_CONF_TIMEOUTS names them): a step
 //!                               that runs the slice in a mode some cases do
@@ -449,6 +451,7 @@ pub struct Options {
     pub bin: PathBuf,
     pub version: String,
     pub filter: Option<String>,
+    pub shard: Option<(usize, usize)>,
     pub diff: bool,
     pub update: bool,
     pub sweep: bool,
@@ -481,12 +484,29 @@ pub fn parse_case_timeouts(v: &str) -> Result<BTreeMap<String, Duration>, String
     Ok(out)
 }
 
+pub fn parse_shard(v: &str) -> Result<(usize, usize), String> {
+    let (k, n) = v.trim().split_once('/').ok_or_else(|| format!("ROBIGO_CONF_SHARD={v:?} must be K/N (e.g. 1/4)"))?;
+    let k: usize = k.trim().parse().map_err(|_| format!("ROBIGO_CONF_SHARD={v:?} must be K/N (e.g. 1/4)"))?;
+    let n: usize = n.trim().parse().map_err(|_| format!("ROBIGO_CONF_SHARD={v:?} must be K/N (e.g. 1/4)"))?;
+    if n == 0 || k == 0 || k > n {
+        return Err(format!("ROBIGO_CONF_SHARD={v:?} out of range (need 1 <= K <= N)"));
+    }
+    Ok((k, n))
+}
+
 impl Options {
     pub fn from_env(column: &Column, bin: PathBuf) -> Result<Options, String> {
         let flag = |name: &str| std::env::var_os(name).is_some();
         let filter = match std::env::var_os("ROBIGO_CONF_FILTER") {
             None => None,
             Some(f) => Some(f.into_string().map_err(|f| format!("ROBIGO_CONF_FILTER={f:?} is not UTF-8"))?),
+        };
+        let shard = match std::env::var_os("ROBIGO_CONF_SHARD").filter(|v| !v.is_empty()) {
+            None => None,
+            Some(s) => {
+                let s = s.into_string().map_err(|s| format!("ROBIGO_CONF_SHARD={s:?} is not UTF-8"))?;
+                Some(parse_shard(&s)?)
+            }
         };
         let (mut features, mode) = identity_features();
         features.extend(ARCH_FEATURE);
@@ -524,6 +544,7 @@ impl Options {
             bin,
             version: r_version(std::env::var_os("ROBIGO_R_VERSION").as_deref(), column)?,
             filter,
+            shard,
             diff: flag("ROBIGO_CONF_DIFF"),
             update: flag("ROBIGO_CONF_UPDATE"),
             sweep: flag("ROBIGO_CONF_SWEEP"),
@@ -1256,6 +1277,18 @@ pub fn run(root: &Path, column: &Column, o: &Options) -> Result<Report, String> 
     // (ROBIGO_CONF_TIMEOUTS) are the slow ones, so they go last and start
     // first, and the run does not wait on one that began late
     jobs.sort_by_key(|(_, p)| o.case_timeouts.contains_key(&case_id(root, p)));
+    // Partition after validation and slow-case ordering so every shard
+    // validates the full id set and receives an even share of slow cases.
+    let shard_ids: Option<BTreeSet<String>> = if let Some((k, n)) = o.shard
+        && n > 1
+    {
+        let total = jobs.len();
+        jobs = jobs.into_iter().enumerate().filter(|(i, _)| i % n == k - 1).map(|(_, j)| j).collect();
+        eprintln!("shard (ROBIGO_CONF_SHARD={k}/{n}): {} of {total} case(s)", jobs.len());
+        Some(jobs.iter().map(|(_, p)| case_id(root, p)).collect())
+    } else {
+        None
+    };
     // no more workers than cases
     let workers = o.jobs.min(jobs.len()).max(1);
     let record = std::sync::OnceLock::new();
@@ -1296,7 +1329,10 @@ pub fn run(root: &Path, column: &Column, o: &Options) -> Result<Report, String> 
         .iter()
         .filter(|id| {
             let p = root.join(id.as_str());
-            filtered(&p) && enabled(&p, &features) && !o.skip.contains(id.as_str())
+            filtered(&p)
+                && enabled(&p, &features)
+                && !o.skip.contains(id.as_str())
+                && shard_ids.as_ref().is_none_or(|s| s.contains(id.as_str()))
         })
         .collect();
     let unmatched: Vec<&&&String> = expected.iter().filter(|id| !ran.contains(id.as_str())).collect();
@@ -1310,7 +1346,7 @@ pub fn run(root: &Path, column: &Column, o: &Options) -> Result<Report, String> 
     }
     // A ratchet that lists nothing requires nothing, which is a mistake
     // once a column has passed anything (every column has).
-    if gated && o.filter.is_none() && expected.is_empty() {
+    if gated && o.filter.is_none() && shard_ids.is_none() && expected.is_empty() {
         return Err("positive control: the ratchet lists no scripts, so it requires nothing".into());
     }
     // A gated case must be judged: without a recording it would pass
@@ -1391,7 +1427,7 @@ pub fn run(root: &Path, column: &Column, o: &Options) -> Result<Report, String> 
             o.version
         ));
     }
-    if let (Some(path), None) = (&o.results, &o.filter) {
+    if let (Some(path), None, None) = (&o.results, &o.filter, o.shard) {
         write_results(path, column, &outcomes, &report.pass, &o.version);
     }
     if !report.new_passes.is_empty() {
@@ -1646,6 +1682,7 @@ mod boot_record_tests {
             bin,
             version: RT.gated.to_string(),
             filter: None,
+            shard: None,
             diff: false,
             update: false,
             sweep: false,
@@ -1682,6 +1719,7 @@ mod boot_record_tests {
             bin: bin.clone(),
             version: RT.gated.to_string(),
             filter: None,
+            shard: None,
             diff: false,
             update: false,
             sweep: false,
@@ -1701,5 +1739,15 @@ mod boot_record_tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(t.elapsed() < Duration::from_secs(10), "the probe was not killed");
         assert!(r.contains("its probe timed out after 1 s"), "{r}");
+    }
+
+    #[test]
+    fn parse_shard_validates_bounds_and_format() {
+        assert_eq!(super::parse_shard("1/4"), Ok((1, 4)));
+        assert_eq!(super::parse_shard(" 4 / 4 "), Ok((4, 4)));
+        assert_eq!(super::parse_shard("1/1"), Ok((1, 1)));
+        for bad in ["0/4", "5/4", "1/0", "1", "a/b", "1/2/3", ""] {
+            assert!(super::parse_shard(bad).is_err(), "expected error for {bad:?}");
+        }
     }
 }
