@@ -30,7 +30,7 @@ use std::cmp::Ordering;
 pub(crate) struct Cache {
     epoch: Cell<u64>,
     base_locked: Cell<bool>,
-    /// `[exists, get0, assign, rank, structure, %in%, stop, get, match.arg, stopifnot, seq, seq.default]`
+    /// `[rank, structure, %in%, stop, get, match.arg, stopifnot, seq, seq.default, exists, get0, assign]`
     /// (each may be a `CLOSXP` or its lazy-load `PROMSXP` whose forced `prvalue`
     /// is the `CLOSXP`).
     slots: RefCell<[Option<Global>; 12]>,
@@ -39,17 +39,13 @@ pub(crate) struct Cache {
     seq_default_sym: Cell<Option<robigo_heap::Sexp>>,
     s3_methods_tbl_sym: Cell<Option<robigo_heap::Sexp>>,
     c_sym: Cell<Option<robigo_heap::Sexp>>,
-    /// Warmup latches: let the first cold call run R's closure once (keeping
-    /// `next_code_stamp()` and `HotTable` slots aligned with un-intrinsified
-    /// startup) before enabling the fast path on subsequent calls.
+    /// Warmup latch for `try_base_match_arg`: let the first cold call run R's
+    /// `match.arg` (matching GNU R's call-2 compilation threshold) before
+    /// enabling the fast path on subsequent calls.
     match_arg_seen: Cell<bool>,
-    exists_seen: Cell<bool>,
 }
 
 const NAMES: [&[u8]; 12] = [
-    b"exists",
-    b"get0",
-    b"assign",
     b"rank",
     b"structure",
     b"%in%",
@@ -59,6 +55,9 @@ const NAMES: [&[u8]; 12] = [
     b"stopifnot",
     b"seq",
     b"seq.default",
+    b"exists",
+    b"get0",
+    b"assign",
 ];
 
 impl Cache {
@@ -71,7 +70,6 @@ impl Cache {
             s3_methods_tbl_sym: Cell::new(None),
             c_sym: Cell::new(None),
             match_arg_seen: Cell::new(false),
-            exists_seen: Cell::new(false),
         }
     }
 
@@ -182,18 +180,18 @@ pub(crate) fn try_base_intrinsic<'s>(
         return Ok(Some(out));
     };
     match which {
-        0 => try_base_exists(cx, call, src, arglist, rho, caller, out),
-        1 => try_base_get0(cx, call, src, arglist, rho, caller, out),
-        2 if matches!(src, Source::Site(..)) => try_base_assign(cx, call, src, rho, caller, out),
-        3 => try_base_rank(cx, call, src, arglist, rho, out),
-        4 if matches!(src, Source::Site(..)) => try_base_structure(cx, call, rho, out),
-        5 if matches!(src, Source::Site(..)) => try_base_in(cx, call, rho, out),
-        6 if matches!(src, Source::Site(..)) => try_base_stop(cx, call, out),
-        7 => try_base_get(cx, call, src, arglist, rho, caller, out),
-        8 if matches!(src, Source::Site(..)) => try_base_match_arg(cx, call, rho, out),
-        9 if matches!(src, Source::Site(..)) => try_base_stopifnot(cx, call, rho, out),
-        10 if matches!(src, Source::Site(..)) => try_base_seq(cx, call, rho, true, out),
-        11 if matches!(src, Source::Site(..)) => try_base_seq(cx, call, rho, false, out),
+        0 => try_base_rank(cx, call, src, arglist, rho, out),
+        1 if matches!(src, Source::Site(..)) => try_base_structure(cx, call, rho, out),
+        2 if matches!(src, Source::Site(..)) => try_base_in(cx, call, rho, out),
+        3 if matches!(src, Source::Site(..)) => try_base_stop(cx, call, out),
+        4 => try_base_get(cx, call, src, arglist, rho, caller, out),
+        5 if matches!(src, Source::Site(..)) => try_base_match_arg(cx, call, rho, out),
+        6 if matches!(src, Source::Site(..)) => try_base_stopifnot(cx, call, rho, out),
+        7 if matches!(src, Source::Site(..)) => try_base_seq(cx, call, rho, true, out),
+        8 if matches!(src, Source::Site(..)) => try_base_seq(cx, call, rho, false, out),
+        9 => try_base_exists(cx, call, src, arglist, rho, caller, out),
+        10 => try_base_get0(cx, call, src, arglist, rho, caller, out),
+        11 if matches!(src, Source::Site(..)) => try_base_assign(cx, call, src, rho, caller, out),
         _ => Ok(Some(out)),
     }
 }
@@ -403,10 +401,28 @@ fn peek_value<'g>(cx: &'g Cx, mut v: Ref<'g>) -> Option<Ref<'g>> {
     None
 }
 
-/// Read a simple argument expression (literal scalar, `NULL`, or already-forced
-/// lexical binding — including forced formal-argument slots and unboxed logical
-/// scalars — reachable from `rho`) without running R code.
+/// Read a simple argument expression (literal scalar, `NULL`, or already-bound
+/// local variable in `rho`) without running R code.
 fn read_simple_arg<'g>(cx: &'g Cx, raw: Ref<'g>, rho: Ref<'g>) -> Option<Ref<'g>> {
+    match raw.sexptype() {
+        NILSXP | STRSXP | LGLSXP | INTSXP | REALSXP => Some(raw),
+        SYMSXP => {
+            let sym = raw.as_sym()?;
+            if sym == cx.sym(RSym::Dots) {
+                return None;
+            }
+            frame_binding_sym(cx, rho, sym)
+        }
+        _ => None,
+    }
+}
+
+/// Read an argument expression for the base environment intrinsics (`exists`,
+/// `get`, `get0`, `assign`), resolving already-forced bindings across `rho`'s
+/// enclosing chain (including unboxed logical scalars) without running R code.
+#[cold]
+#[inline(never)]
+fn read_env_arg<'g>(cx: &'g Cx, raw: Ref<'g>, rho: Ref<'g>) -> Option<Ref<'g>> {
     match raw.sexptype() {
         NILSXP | STRSXP | LGLSXP | INTSXP | REALSXP => Some(raw),
         SYMSXP => {
@@ -1109,9 +1125,70 @@ fn is_mode_any(cx: &Cx, v: Ref<'_>) -> bool {
 /// when already an `ENVSXP`) is a plain non-object environment, `mode == "any"`,
 /// and the binding is found without running R code (`#1223`).
 // R: base/R/get.R:get
+fn try_base_get<'s>(
+    cx: &mut Cx,
+    call: Root<'_>,
+    src: Source,
+    arglist: Option<Root<'_>>,
+    rho: Root<'_>,
+    caller: Option<&Act>,
+    out: Out<'s>,
+) -> RResult<Option<Out<'s>>> {
+    // Fast inline 1-arg `get(x)` path (hot in S3 `get(.Generic)` dispatch):
+    // avoids calling out-of-line `parse_env_args` / `arg_force_ticks` / `intrinsic_ticks`.
+    if matches!(src, Source::Site(..))
+        && !cx.has_frame_event_hook()
+        && let Some(a1) = call.bind(cx).as_cons().and_then(|c| c.cdr().as_cons())
+        && a1.cdr().as_cons().is_none()
+    {
+        let found = {
+            if let Some(t1) = a1.tag().as_sym()
+                && t1.name(cx).bytes() != b"x"
+            {
+                return Ok(Some(out));
+            }
+            let Some(xv) = read_simple_arg(cx, a1.car(), rho.bind(cx)) else {
+                return Ok(Some(out));
+            };
+            let Some(name) = plain_ascii_name(cx, xv) else {
+                return Ok(Some(out));
+            };
+            let Some(sym) = cx.find_symbol(name) else {
+                return Ok(Some(out));
+            };
+            let View::Env(env) = rho.bind(cx).view() else {
+                return Ok(Some(out));
+            };
+            let val = match cx.var_binding(sym, env) {
+                Lookup::Bound(b) => match b.get(cx) {
+                    BindingValue::Value(v)
+                        if v.sexptype() != PROMSXP
+                            && v.sexp() != cx.missing_arg().sexp()
+                            && v.sexp() != cx.unbound().sexp() =>
+                    {
+                        Some(v)
+                    }
+                    _ => None,
+                },
+                Lookup::Special | Lookup::Unbound => None,
+            };
+            let Some(v) = val else {
+                return Ok(Some(out));
+            };
+            v.sexp()
+        };
+        // SAFETY: `found` is a live object bound in `rho`'s chain (no GC occurred).
+        out.set(cx, unsafe { Ref::from_sexp(found, cx) });
+        cx.set_visible(true);
+        crate::eval::bc_tick(cx)?;
+        return Ok(None);
+    }
+    try_base_get_multi(cx, call, src, arglist, rho, caller, out)
+}
+
 #[cold]
 #[inline(never)]
-fn try_base_get<'s>(
+fn try_base_get_multi<'s>(
     cx: &mut Cx,
     call: Root<'_>,
     src: Source,
@@ -2300,7 +2377,7 @@ fn parse_env_args<'g>(
         let raw = cell.car();
         let val = match src {
             Source::List => peek_value(cx, raw)?,
-            Source::Site(..) => read_simple_arg(cx, raw, rho)?,
+            Source::Site(..) => read_env_arg(cx, raw, rho)?,
             Source::Generic(_) => return None,
         };
         let mut is_immediate = false;
@@ -2402,11 +2479,6 @@ fn try_base_exists<'s>(
     out: Out<'s>,
 ) -> RResult<Option<Out<'s>>> {
     if cx.has_frame_event_hook() {
-        return Ok(Some(out));
-    }
-    let seen = &prims::state(cx).intrinsics.exists_seen;
-    if !seen.get() {
-        seen.set(true);
         return Ok(Some(out));
     }
     let (exists_res, extra_ticks) = {

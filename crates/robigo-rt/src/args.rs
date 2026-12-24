@@ -1508,8 +1508,6 @@ fn apply_with<const GENERIC: bool, const EXEC: bool>(
             apply_in::<GENERIC, false>(cx, s, a, out)
         } else if EXEC {
             apply_exec_out_of_line(cx, s, a, out)
-        } else if cx.g6_probe_active() {
-            apply_out_of_line_g6probe(cx, s, a, out)
         } else {
             apply_out_of_line(cx, s, a, out)
         }
@@ -1558,6 +1556,9 @@ fn apply_out_of_line_g6probe(cx: &mut Cx, s: Scope<'_>, a: CallIn<'_, '_>, out: 
 /// an iteration although it makes no call through here, X9-1c).
 #[inline(never)]
 fn apply_out_of_line(cx: &mut Cx, s: Scope<'_>, a: CallIn<'_, '_>, out: Out<'_>) -> RResult<()> {
+    if cx.g6_probe_active() {
+        return apply_out_of_line_g6probe(cx, s, a, out);
+    }
     let op_sexp = a.op.bind(cx).sexp();
     // SAFETY: `op_sexp` is a live rooted CLOSXP.
     let out = if unsafe { op_sexp.extra() & robigo_heap::extra::closure::NO_INTRINSIC == 0 } {

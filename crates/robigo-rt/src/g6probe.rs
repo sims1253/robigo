@@ -181,8 +181,9 @@ pub fn snapshot(cx: &Cx) -> Vec<(String, u64, u64, u64)> {
 
 /// Enable the phase/fetch probe from environment variables (`G6_MARK`,
 /// `G6_MARK_REPORT`, `G6_FETCH_LOG`), read through `robigo-inputs`.
-#[cold]
-#[inline(never)]
+///
+/// The fast check returns `false` without entering the cold setup path so
+/// unprofiled sessions do not fault `g6probe`'s cold code pages into RSS.
 pub fn enable_from_env(cx: &mut Cx) -> bool {
     let mark_env = robigo_inputs::var_os("G6_MARK");
     let fetch_env = robigo_inputs::var_os("G6_FETCH_LOG");
@@ -191,7 +192,16 @@ pub fn enable_from_env(cx: &mut Cx) -> bool {
     if !has_mark && !has_fetch {
         return false;
     }
+    enable_from_env_slow(cx, mark_env, fetch_env)
+}
 
+#[cold]
+#[inline(never)]
+fn enable_from_env_slow(
+    cx: &mut Cx,
+    mark_env: Option<std::ffi::OsString>,
+    fetch_env: Option<std::ffi::OsString>,
+) -> bool {
     let mut marks: Vec<MarkSlot> = Vec::new();
     if let Some(val) = mark_env {
         let s = val.to_string_lossy();
