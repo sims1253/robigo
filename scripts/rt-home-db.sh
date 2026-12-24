@@ -265,29 +265,31 @@ for f in utils.rdb utils.rdx; do
 done
 if [ -n "${RT_HOME_DB_JOBS:-}" ]; then
   db_jobs=$RT_HOME_DB_JOBS
-elif command -v nproc >/dev/null 2>&1; then
-  db_jobs=$(nproc)
-elif command -v sysctl >/dev/null 2>&1; then
-  db_jobs=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
+  if ! [ "$db_jobs" -ge 1 ] 2>/dev/null; then
+    echo "rt-home-db.sh: ignoring invalid RT_HOME_DB_JOBS=$RT_HOME_DB_JOBS, using 1" >&2
+    db_jobs=1
+  fi
 else
-  db_jobs=4
+  if command -v nproc >/dev/null 2>&1; then
+    db_jobs=$(nproc)
+  elif command -v sysctl >/dev/null 2>&1; then
+    db_jobs=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
+  else
+    db_jobs=4
+  fi
+  [ "$db_jobs" -ge 1 ] 2>/dev/null || db_jobs=1
+  # Each worker is a full robigo-rt runtime process: cap the auto-detected
+  # default so many-core machines do not multiply peak memory; RT_HOME_DB_JOBS overrides.
+  if [ "$db_jobs" -gt 8 ]; then db_jobs=8; fi
 fi
-[ "$db_jobs" -ge 1 ] 2>/dev/null || db_jobs=1
-
-wait_all() {
-  local rc=0 p
-  for p in "$@"; do
-    wait "$p" || rc=1
-  done
-  return "$rc"
-}
 
 # Run a list of items in parallel with up to $db_jobs concurrent workers,
 # invoking `fn item` for each. Compatible with macOS bash 3.2 (no `wait -n`).
 run_pool() {
   local fn=$1
   shift
-  local pids=() running=() item p rc=0
+  [ "$#" -gt 0 ] || return 0
+  local pids=() items=() running=() item p i rc=0
   for item in "$@"; do
     while [ "${#running[@]}" -ge "$db_jobs" ]; do
       local next=()
@@ -303,9 +305,19 @@ run_pool() {
     done
     "$fn" "$item" &
     pids+=($!)
+    items+=("$item")
     running+=($!)
   done
-  wait_all "${pids[@]}" || rc=1
+  local failed=()
+  for i in "${!pids[@]}"; do
+    if ! wait "${pids[i]}"; then
+      failed+=("${items[i]}")
+    fi
+  done
+  if [ "${#failed[@]}" -gt 0 ]; then
+    printf 'rt-home-db.sh: %s failed: %s\n' "$fn" "${failed[*]}" >&2
+    rc=1
+  fi
   return "$rc"
 }
 
@@ -360,6 +372,7 @@ build_wave1_item() {
       echo 'options(warn=1); saveRDS(tools:::prepare_Rd(tools::parse_Rd(Sys.getenv("RT_NEWS_RD"), macros = Sys.getenv("RT_MACROS")), stages = "install", warningCalls = FALSE), Sys.getenv("RT_OUT"))' |
         rexe rdb RT_NEWS_RD="$rsrc/doc/$1.Rd" RT_MACROS="$tmp/lib/robigo/share/Rd/macros/system.Rd" RT_OUT="$tmp/lib/robigo/doc/$1.rds" R_DEFAULT_PACKAGES=NULL LC_ALL=C
       [ -s "$tmp/lib/robigo/doc/$1.rds" ] || { echo "rt-home-db.sh: $1.rds build failed" >&2; return 1; } ;;
+    *) echo "rt-home-db.sh: build_wave1_item: unknown item '$1'" >&2; return 1 ;;
   esac
 }
 
@@ -367,6 +380,7 @@ build_wave4_item() {
   case "$1" in
     methods) build_methods ;;
     splines | parallel) build_pkg_lazy "$1" ;;
+    *) echo "rt-home-db.sh: build_wave4_item: unknown item '$1'" >&2; return 1 ;;
   esac
 }
 
@@ -412,6 +426,18 @@ echo 'tools:::.vinstall_package_namespaces_as_RDS(Sys.getenv("RT_OUT"), Sys.gete
 # R: src/library/Makefile.in docs (Rdobjects, metadata, help-indices) for all base packages
 # Largest packages first so workers finish with minimal tail straggler.
 rd_pkgs=(base stats utils methods tools graphics grDevices grid parallel datasets splines stats4 compiler)
+for p in $base_pkgs; do
+  case " ${rd_pkgs[*]} " in
+    *" $p "*) ;;
+    *) echo "rt-home-db.sh: $p is in base_pkgs but missing from rd_pkgs (no Rd objects/indices built)" >&2; exit 1 ;;
+  esac
+done
+for p in "${rd_pkgs[@]}"; do
+  case " $base_pkgs " in
+    *" $p "*) ;;
+    *) echo "rt-home-db.sh: $p is in rd_pkgs but missing from base_pkgs" >&2; exit 1 ;;
+  esac
+done
 run_pool build_rd_pkg "${rd_pkgs[@]}"
 echo 'tools:::.vinstall_package_indices(Sys.getenv("RT_SRC"), Sys.getenv("RT_OUT"), Sys.getenv("RT_PKGS"))' |
   rexe rdb RT_SRC="$rsrc/src/library" RT_OUT="$lib" RT_PKGS="$base_pkgs" R_DEFAULT_PACKAGES=tools LC_ALL=C
@@ -502,17 +528,25 @@ if [ "$(uname -s)" = Linux ] && [ "${ROBIGO_BUILD_TREE_START_IMAGES:-1}" != 0 ];
       LC_ALL=C.UTF-8 LANG=C.UTF-8
       ROBIGO_START_IMAGE=1 ROBIGO_START_IMAGE_WRITE_TREE=1
     )
-    # Build the 3 canonical start images in parallel (each writes to its own
-    # content-hashed .rsi path via atomic temp-file rename).
-    "${tree_img_cmd[@]}" "$bin" --vanilla -e 1 > /dev/null &
-    pid_def=$!
-    "${tree_img_cmd[@]}" R_DEFAULT_PACKAGES=utils,stats "$bin" --vanilla -e 1 > /dev/null &
-    pid_us=$!
-    "${tree_img_cmd[@]}" R_DEFAULT_PACKAGES=NULL "$bin" --vanilla -e 1 > /dev/null &
-    pid_null=$!
-    wait "$pid_def" || { echo "rt-home-db.sh: writing default-6 tree start image failed" >&2; exit 1; }
-    wait "$pid_us" || { echo "rt-home-db.sh: writing utils,stats tree start image failed" >&2; exit 1; }
-    wait "$pid_null" || { echo "rt-home-db.sh: writing NULL tree start image failed" >&2; exit 1; }
+    build_tree_start_image() {
+      case "$1" in
+        default-6)
+          "${tree_img_cmd[@]}" "$bin" --vanilla -e 1 > /dev/null ||
+            { echo "rt-home-db.sh: writing default-6 tree start image failed" >&2; return 1; } ;;
+        utils,stats)
+          "${tree_img_cmd[@]}" R_DEFAULT_PACKAGES=utils,stats "$bin" --vanilla -e 1 > /dev/null ||
+            { echo "rt-home-db.sh: writing utils,stats tree start image failed" >&2; return 1; } ;;
+        NULL)
+          "${tree_img_cmd[@]}" R_DEFAULT_PACKAGES=NULL "$bin" --vanilla -e 1 > /dev/null ||
+            { echo "rt-home-db.sh: writing NULL tree start image failed" >&2; return 1; } ;;
+        *)
+          echo "rt-home-db.sh: build_tree_start_image: unknown image '$1'" >&2; return 1 ;;
+      esac
+    }
+    # Build the 3 canonical start images in parallel, bounded by $db_jobs
+    # (each writes to its own content-hashed .rsi path via atomic temp-file
+    # rename; run_pool waits for every worker before returning on failure).
+    run_pool build_tree_start_image default-6 utils,stats NULL
   fi
 fi
 echo "$out"
