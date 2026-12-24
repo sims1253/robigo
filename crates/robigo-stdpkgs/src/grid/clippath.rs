@@ -1,5 +1,3 @@
-//! Pure-Rust port of GNU R 4.6.2's `grid/src/clippath.c`.
-
 use super::state::{GSS_RESOLVINGPATH, set_grid_state_element};
 use super::util::{call_grid_fn, inherits, scalar_logical};
 use crate::ge::GeDevice;

@@ -1,9 +1,3 @@
-//! altrep.c's class API (docs/g3.md §8, §15.3 E6): the class constructors
-//! (`R_make_alt*_class`, with GNU R's class registry), `R_new_altrep`, the
-//! method setters and `R_altrep_inherits`. The tables and the dispatch of
-//! their methods are robigo-rtcore's (`altrep`); data1, data2 and the class
-//! are read by api.c.
-
 #![allow(unsafe_code)]
 
 use crate::entry;
@@ -14,20 +8,17 @@ use robigo_rtcore::{Cx, RResult, Ref, Root, Scope, Sexp};
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::mem::offset_of;
 
-/// `R_reinit_altrep_classes(dll)`: delegates to `robigo-rtcore`'s registry.
 // R: altrep.c:R_reinit_altrep_classes, reinit_altrep_class
 pub(crate) fn reinit_classes(cx: &mut Cx, dll: *mut c_void) -> RResult<()> {
     cx.reinit_altrep_classes(dll)
 }
 
-/// `install(name)` of a C string.
 fn install<'s>(cx: &mut Cx, s: Scope<'s>, name: *const c_char) -> RResult<Root<'s>> {
     // SAFETY: C's contract: a NUL-terminated string.
     let bytes = unsafe { CStr::from_ptr(name) }.to_bytes().to_vec();
     s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(&bytes)?.into())))
 }
 
-/// A list cell `CONS(car, cdr)`, tagged `tag`.
 fn cons<'s>(cx: &mut Cx, s: Scope<'s>, car: Root<'_>, cdr: Root<'_>, tag: Root<'_>) -> RResult<Root<'s>> {
     s.capture(cx, |cx, o| {
         cx.build(o, |cx| {
@@ -38,9 +29,6 @@ fn cons<'s>(cx: &mut Cx, s: Scope<'s>, car: Root<'_>, cdr: Root<'_>, tag: Root<'
     })
 }
 
-/// `RegisterClass(class, type, cname, pname, dll)`: the class entered in
-/// the registry (an entry of the same names updated), and its ATTRIB set
-/// to `list3(csym, psym, stype)`.
 // R: altrep.c:RegisterClass
 fn register_class(
     cx: &mut Cx,
@@ -191,9 +179,7 @@ entry! {
     }
 }
 
-/// `R_altrep_inherits(x, class)`: `x` is an ALTREP object of `class`.
 // R: altrep.c:R_altrep_inherits
-///
 /// # Safety
 /// C's contract: `x` is a live object of the calling isolate; `class` is
 /// only compared (by address), so any word will do.
@@ -218,7 +204,6 @@ unsafe fn set_method(class: Sexp, off: usize, fun: *const c_void) {
 macro_rules! setters {
     ($($name:ident => $ty:ident . $($field:ident).+;)*) => {$(
         // R: altrep.c:DEFINE_METHOD_SETTER
-        ///
         /// # Safety
         /// C's contract: `class` is a class object of a type whose method
         /// table has this entry (GNU R casts the table the same way), and
@@ -276,10 +261,7 @@ setters! {
     R_set_altlist_Set_elt_method => AltlistMethods.set_elt;
 }
 
-// The class methods api.c reaches for an ALTREP vector: `DATAPTR` (and
-// `INTEGER`, `REAL`, ... over it), `DATAPTR_OR_NULL` and the elements.
 entry! {
-    /// `ALTVEC_DATAPTR(x)` (writable).
     // R: altrep.c:ALTVEC_DATAPTR, ALTVEC_DATAPTR_EX
     [1] fn ALTVEC_DATAPTR(x: Sexp) -> *mut c_void => |cx, s| {
         if !x.bind(cx).is_own_altrep() {
@@ -296,7 +278,6 @@ entry! {
         }
     }
 
-    /// `ALTVEC_DATAPTR_RO(x)` (read-only).
     // R: altrep.c:ALTVEC_DATAPTR_RO, ALTVEC_DATAPTR_EX
     [1] fn ALTVEC_DATAPTR_RO(x: Sexp) -> *mut c_void => |cx, s| {
         if !x.bind(cx).is_own_altrep() {
@@ -313,7 +294,6 @@ entry! {
         }
     }
 
-    /// `ALTREP_LENGTH(x)`.
     // R: altrep.c:ALTREP_LENGTH
     [1] fn ALTREP_LENGTH(x: Sexp) -> isize => |cx, _s| {
         let r = x.bind(cx);
@@ -323,7 +303,6 @@ entry! {
         Ok(cx.altrep_length(x)? as isize)
     }
 
-    /// `ALTSTRING_ELT(x, i)`.
     // R: altrep.c:ALTSTRING_ELT
     [2] fn ALTSTRING_ELT(x: Sexp, i: isize) -> Sexp => |cx, _s| {
         if i < 0 {
@@ -334,8 +313,6 @@ entry! {
 }
 
 crate::entry_internal! {
-    /// `ALTVEC_DATAPTR_OR_NULL(x)`: the expansion's data, or NULL before
-    /// one is made (`compact_intseq_Dataptr_or_null`).
     // R: altrep.c:ALTVEC_DATAPTR_OR_NULL, altclasses.c:compact_intseq_Dataptr_or_null
     [1] fn robigo_rtapi_altvec_dataptr_or_null(x: Sexp) -> *mut c_void => |cx, _s| {
         let r = x.bind(cx);
@@ -370,7 +347,6 @@ crate::entry_internal! {
         cx.altreal_elt(x, i as usize)
     }
 
-    /// `ALTLOGICAL_ELT(x, i)`.
     // R: altrep.c:ALTLOGICAL_ELT
     [2] fn robigo_rtapi_altlogical_elt(x: Sexp, i: isize) -> c_int => |cx, _s| {
         if i < 0 {
@@ -379,7 +355,6 @@ crate::entry_internal! {
         cx.altlogical_elt(x, i as usize)
     }
 
-    /// `ALTRAW_ELT(x, i)`.
     // R: altrep.c:ALTRAW_ELT
     [2] fn robigo_rtapi_altraw_elt(x: Sexp, i: isize) -> c_int => |cx, _s| {
         if i < 0 {
@@ -403,7 +378,6 @@ crate::entry_internal! {
         Ok(0)
     }
 
-    /// `ALTSTRING_SET_ELT(x, i, v)`.
     // R: altrep.c:ALTSTRING_SET_ELT
     [3] fn robigo_rtapi_altstring_set_elt(x: Sexp, i: isize, v: Sexp) -> c_int => |cx, _s| {
         if i < 0 {
@@ -413,7 +387,6 @@ crate::entry_internal! {
         Ok(0)
     }
 
-    /// `ALTLIST_ELT(x, i)`.
     // R: altrep.c:ALTLIST_ELT
     [2] fn robigo_rtapi_altlist_elt(x: Sexp, i: isize) -> Sexp => |cx, s| {
         if i < 0 {
@@ -423,7 +396,6 @@ crate::entry_internal! {
         Ok(el.bind(cx).sexp())
     }
 
-    /// `ALTLIST_SET_ELT(x, i, v)`.
     // R: altrep.c:ALTLIST_SET_ELT
     [3] fn robigo_rtapi_altlist_set_elt(x: Sexp, i: isize, v: Sexp) -> c_int => |cx, _s| {
         if i < 0 {
@@ -433,7 +405,6 @@ crate::entry_internal! {
         Ok(0)
     }
 
-    /// `inspect_subtree(x, pre, deep, pvec)` trampoline for `ALTREP_INSPECT`.
     // R: inspect.c:inspect_subtree
     [4] fn robigo_rtapi_inspect_subtree(x: Sexp, pre: c_int, deep: c_int, pvec: c_int) -> () => |cx, _s| {
         robigo_rt::inspect::inspect_subtree_entry(cx, x, pre, deep, pvec)

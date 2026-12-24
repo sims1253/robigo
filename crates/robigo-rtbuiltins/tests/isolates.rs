@@ -2,13 +2,10 @@
 //! PRINTNAME each isolate's own, so `match` in an isolate that adopted
 //! another's symbol finds the name, as GNU R's one CHARSXP per string
 //! requires (unique.c hashes strings by address).
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use robigo_rtbuiltins::registry;
 use robigo_rtcore::{Char, Cx, Encoding, OwnedIsolate, Ref, Sexp};
 
-/// `match(x, table)` with both as character vectors of one element:
-/// `x` from this isolate's `mkChar`, `table` as.character of the symbol.
 fn match_name(cx: &mut Cx, name: &[u8], sym: Sexp) -> i32 {
     let m = registry::by_name("match").unwrap();
     cx.scope(|cx, s| {

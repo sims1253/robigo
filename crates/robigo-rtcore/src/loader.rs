@@ -16,14 +16,11 @@
 //! OS-error formatter must go through [`crate::clib::strerror`] or
 //! [`crate::clib::strerror_code`] rather than displaying `std::io::Error`
 //! directly.
-
 #![allow(unsafe_code)]
 
 use crate::isolate::{Cx, Isolate};
 use std::ptr::NonNull;
 
-/// Whether the current thread is inside a `dlopen` / `dlclose` loader entry
-/// started on its isolate.
 #[inline]
 pub fn under_loader() -> bool {
     let g = crate::capi::current();
@@ -36,8 +33,6 @@ pub fn under_loader() -> bool {
     iso.loader_depth.get() > 0
 }
 
-/// Run `f` with this isolate marked as running under glibc's dynamic-loader
-/// lock (`dlopen` / `dlclose`). Unwind-safe: decrements depth on drop.
 pub fn with_loader<R>(cx: &mut Cx, f: impl FnOnce(&mut Cx) -> R) -> R {
     struct Guard(NonNull<Isolate>);
     impl Drop for Guard {
@@ -171,11 +166,6 @@ mod tests {
             crate::clib::with_env_shared_for(cx, |cx| {
                 entered_tx.send(()).unwrap();
                 writer_started_rx.recv().unwrap();
-                // Probe across the window in which `writer` queues on
-                // `ENV.write()` so reentrant `env_read()`, `with_env_shared()`
-                // (used by `native_dgettext`), and nested `with_env_shared_for()`
-                // run while a writer is queued and reuse the outer hold instead
-                // of deadlocking behind `writer`.
                 for _ in 0..20 {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                     let vars = crate::clib::env_vars();
@@ -199,8 +189,6 @@ mod tests {
 
         // First isolate owns the thread's home `robigo_cg`.
         let mut _home = OwnedIsolate::new();
-        // Second isolate is non-home on the same thread; `capi::current()` still
-        // names `_home` until `other.cx().call_out` switches it.
         let mut other = OwnedIsolate::new();
         // SAFETY: test-only grant.
         other.grant_env_writes(unsafe { crate::clib::EnvWrites::assume() });
@@ -226,10 +214,6 @@ mod tests {
                     assert!(under_loader());
                     entered_tx.send(()).unwrap();
                     writer_started_rx.recv().unwrap();
-                    // Inside `call_out`, `capi::current()` is `other`, whose
-                    // `env_shared_depth` is 1; probe across the window while
-                    // `writer` queues on `ENV.write()` so `env_read()` and
-                    // `with_env_shared()` reuse the hold instead of deadlocking.
                     for _ in 0..20 {
                         std::thread::sleep(std::time::Duration::from_millis(5));
                         assert!(!crate::clib::env_vars().is_empty());

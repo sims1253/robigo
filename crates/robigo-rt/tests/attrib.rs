@@ -1,8 +1,3 @@
-//! B2a: the attribute setters (`attr<-`, `attributes<-`, `class<-`,
-//! `oldClass<-`, `unclass`, `dim<-`, `dimnames<-`, `names<-`, `levels<-`)
-//! write their object in place exactly when GNU R 4.6.2's do, in both
-//! profiles. Their values and messages are checked by `tests/rt/attrib`.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 
@@ -42,8 +37,6 @@ fn setters_write_in_place_when_gnu_r_does() {
     }
 }
 
-/// `ROBIGO_NO_INPLACE=1` (docs/g3.md §16): every setter step copies its
-/// object, and the values are production's.
 #[test]
 fn no_inplace_copies_every_setter() {
     if gc_move_on() {
@@ -60,8 +53,6 @@ fn no_inplace_copies_every_setter() {
     }
 }
 
-/// Each setter step on `x`, checking whether `x` stays at its address
-/// against `expect(GNU R's answer)`, then the values.
 fn run_steps(s: &mut Session, expect: impl Fn(bool) -> bool) {
     let steps: &[(&str, bool)] = &[
         ("attr(x, 'foo') <- 1", true),

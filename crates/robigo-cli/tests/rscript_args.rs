@@ -1,6 +1,3 @@
-//! `Rscript`'s command line, which the conformance runner has no way to
-//! vary.
-
 mod common;
 
 use std::process::Command;

@@ -1,50 +1,27 @@
-//! GNU R's frame walks over the context chain (`R462/main/context.c`,
-//! `builtin.c:do_onexit`, `util.c:do_nargs`), as R code sees the chain
-//! (hidden records skipped): what `sys.call`, `sys.function`, `sys.frame`,
-//! `sys.nframe`, `sys.calls`, `sys.frames`, `sys.parents`, `sys.on.exit`,
-//! `parent.frame`, `nargs`, `on.exit` and `returnValue` are built on.
-//!
-//! The walks read under `&Cx` and report GNU R's failures as a
-//! [`WalkError`], which [`Cx::walk_error`] raises with GNU R's message and
-//! call. The builtins (B2) shape the results: `sys.call` copies the call
-//! and attaches its srcref (`getCallWithSrcref`), `sys.function`
-//! duplicates the closure, `returnValue` marks its value not mutable.
-
 use crate::context::{CtxRef, ctxt};
 use crate::exit::{RError, RResult};
 use crate::handle::Ref;
 use crate::isolate::Cx;
 use crate::root::{Out, Root};
 
-/// A frame `sys.frame` and `parent.frame` return: `R_GlobalEnv` (which the
-/// caller supplies: environments are N1's), or a record's environment.
 #[derive(Clone, Copy, Debug)]
 pub enum Frame<'g> {
     Global,
     Env(Ref<'g>),
 }
 
-/// A walk's failure, with GNU R's message ([`Cx::walk_error`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WalkError {
-    /// "not that many frames on the stack" (`error()`)
     NotThatMany,
-    /// "NA argument is invalid" (`error()`)
     NaArgument,
-    /// "only positive values of 'n' are allowed" (`errorcall` with
-    /// `R_ToplevelContext`'s call)
     OnlyPositive,
-    /// "invalid '%s' argument" (`error()`), for `n` or `which`
     InvalidArgument(&'static str),
-    /// "invalid '%s' value" (`error()`), for `n` or `which`
     InvalidValue(&'static str),
 }
 
-/// GNU R's `NA_INTEGER`.
 const NA_INTEGER: i32 = i32::MIN;
 
 impl Cx {
-    /// Raise a walk's failure as GNU R does.
     pub fn walk_error(&mut self, e: WalkError) -> RError {
         match e {
             WalkError::NotThatMany => self.error("not that many frames on the stack"),
@@ -59,9 +36,6 @@ impl Cx {
         }
     }
 
-    /// `getLexicalContext(rho)`: the first function record (from the
-    /// innermost) whose environment is `rho`, or `R_ToplevelContext` if
-    /// none comes before it.
     pub fn lexical_context(&self, rho: Ref<'_>) -> CtxRef<'_> {
         // R: context.c:getLexicalContext
         let top = self.toplevel_context().id();
@@ -75,15 +49,10 @@ impl Cx {
         self.toplevel_context()
     }
 
-    /// The record `do_sys` counts from: `getLexicalContext` of the
-    /// innermost record's `sysparent` (the frame `sys.call` & co. were
-    /// called from).
     pub fn sys_context(&self) -> CtxRef<'_> {
         self.lexical_context(self.global_context().sysparent())
     }
 
-    /// `framedepth(cptr)`: the function records from `c` down, the base
-    /// excluded.
     pub fn framedepth(&self, c: CtxRef<'_>) -> i32 {
         // R: context.c:framedepth
         let mut n = 0;
@@ -118,7 +87,6 @@ impl Cx {
         if n == 0 { Ok(None) } else { Err(WalkError::NotThatMany) }
     }
 
-    /// `R_sysframe(n, cptr)`: frame `n` (`sys.frame`). 0 is `R_GlobalEnv`.
     pub fn sys_frame<'g>(&'g self, n: i32, c: CtxRef<'g>) -> Result<Frame<'g>, WalkError> {
         // R: context.c:R_sysframe
         if n == 0 {
@@ -133,16 +101,11 @@ impl Cx {
         })
     }
 
-    /// The record whose call `R_syscall(n, cptr)` returns (`sys.call`):
-    /// the base's when `n` reaches it. The builtin copies the call with its
-    /// srcref (`getCallWithSrcref`).
     pub fn sys_call_context<'g>(&'g self, n: i32, c: CtxRef<'g>) -> Result<CtxRef<'g>, WalkError> {
         // R: context.c:R_syscall
         Ok(self.nth_function(n, c)?.unwrap_or_else(|| last(c)))
     }
 
-    /// The record whose closure `R_sysfunction(n, cptr)` returns
-    /// (`sys.function`; the builtin duplicates it).
     pub fn sys_function_context<'g>(&'g self, n: i32, c: CtxRef<'g>) -> Result<CtxRef<'g>, WalkError> {
         // R: context.c:R_sysfunction
         Ok(self.nth_function(n, c)?.unwrap_or_else(|| last(c)))
@@ -188,8 +151,6 @@ impl Cx {
         Ok((j - n + 1).max(0))
     }
 
-    /// `do_sys`'s `sys.parent(n)`: `n` parents up from the frame `sys.parent`
-    /// was called from (the "awful kludge").
     pub fn sys_parent_n(&self, n: i32, global_env: Ref<'_>) -> Result<i32, WalkError> {
         // R: context.c:do_sys, case 1
         if n == NA_INTEGER {
@@ -206,8 +167,6 @@ impl Cx {
         Ok(i)
     }
 
-    /// `R_findExecContext(cptr, envir)`: the first function record from
-    /// `c` (included) down whose environment is `env`, the base excluded.
     pub fn exec_context<'g>(&'g self, c: CtxRef<'g>, env: Ref<'_>) -> Option<CtxRef<'g>> {
         // R: context.c:R_findExecContext
         let mut c = c;
@@ -235,7 +194,6 @@ impl Cx {
         }
     }
 
-    /// `parent.frame(n)` (`do_parentframe`), from the innermost record.
     pub fn parent_frame(&self, n: i32) -> Result<Frame<'_>, WalkError> {
         // R: context.c:do_parentframe
         if n == NA_INTEGER || n < 1 {
@@ -247,8 +205,6 @@ impl Cx {
         })
     }
 
-    /// `R_GetCurrentEnv()`: the innermost function record's environment,
-    /// or `R_GlobalEnv`.
     pub fn current_env(&self) -> Frame<'_> {
         // R: context.c:R_GetCurrentEnv
         let mut c = self.global_context();
@@ -261,10 +217,6 @@ impl Cx {
         Frame::Global
     }
 
-    /// `nargs()` evaluated in `rho` (`do_nargs`): the number of arguments
-    /// supplied to the call whose frame is `rho` (GNU R's
-    /// `length(promargs)`, counted without making a lazy `promargs`), or
-    /// `NA_integer_` outside a function.
     pub fn nargs(&self, rho: Ref<'_>) -> i32 {
         // R: util.c:do_nargs
         let mut c = Some(self.global_context());
@@ -277,13 +229,6 @@ impl Cx {
         NA_INTEGER
     }
 
-    /// `on.exit(code, add, after)` evaluated in `rho` (`do_onexit` after
-    /// its argument matching): attach `code` to the first function record
-    /// whose environment is `rho`, if one comes before `R_ToplevelContext`.
-    /// `add` and `after` are the evaluated `add` and `after` arguments as
-    /// GNU R's logicals (`asLogical`; None: missing), whose NA is
-    /// `errorcall(call, ...)`'s "invalid 'add' argument" or "invalid 'lifo'
-    /// argument". `code` is R_NilValue for a missing `expr`.
     pub fn on_exit(
         &mut self,
         call: Root<'_>,
@@ -346,9 +291,6 @@ impl Cx {
         })
     }
 
-    /// `sys.on.exit()` (`do_sys` case 7) for record `c`: its `on.exit` code
-    /// as one expression (NULL, the one expression, or `{` around
-    /// several), written to `out`.
     pub fn sys_on_exit(&mut self, c: crate::ContextId, out: Out<'_>) -> RResult<()> {
         let rec = self.context(c).expect("robigo: a context that is not on the chain").rec();
         self.build(out, |cx| {
@@ -367,7 +309,6 @@ impl Cx {
     }
 }
 
-/// The base record below `c` (`R_syscall`'s `cptr` after its loop).
 fn last(c: CtxRef<'_>) -> CtxRef<'_> {
     let mut c = c;
     while let Some(n) = c.next() {
@@ -376,10 +317,6 @@ fn last(c: CtxRef<'_>) -> CtxRef<'_> {
     c
 }
 
-/// A copy of the cells of the pairlist `x` (CARs shared, as
-/// `shallow_duplicate` copies a list of expressions; `on.exit` lists have no
-/// tags or attributes), ending in `tail` instead of R_NilValue:
-/// `listAppend(shallow_duplicate(x), tail)`.
 fn copy_list_onto<'g>(cx: &'g Cx, x: Ref<'g>, tail: Ref<'g>) -> Result<Ref<'g>, robigo_heap::NeedGc> {
     let mut items = Vec::new();
     let mut c = x;

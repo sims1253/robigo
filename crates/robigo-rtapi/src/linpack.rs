@@ -1,10 +1,3 @@
-//! Thin Fortran/C ABI shims for GNU R 4.6.2's LINPACK routines
-//! (`src/appl/*.f`), `d1mach` (`src/nmath/d1mach.c`), `interv`
-//! (`src/appl/interv.c`), and Fortran printing/interrupt/error helpers
-//! (`src/main/xxxpr.f`, `src/main/util.c`).
-//!
-//! All pure numerical algorithms live in `robigo_stdpkgs::linpack`.
-
 use crate::entry;
 use robigo_rtcore::{Cx, RResult};
 use robigo_stdpkgs::linpack::{self, QrUtil, Qrsl};
@@ -26,7 +19,6 @@ fn us(n: c_int) -> usize {
 
 // ---- Exported LINPACK routines (Fortran ABI, pure leaves) -------------------
 
-/// `dqrdc2_` (`appl/dqrdc2.f`).
 // R: appl/dqrdc2.f
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dqrdc2_(
@@ -51,7 +43,6 @@ pub unsafe extern "C" fn dqrdc2_(
     }
 }
 
-/// `dqrsl_` (`appl/dqrsl.f`).
 // R: appl/dqrsl.f
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dqrsl_(
@@ -112,7 +103,6 @@ pub unsafe extern "C" fn dqrsl_(
     }
 }
 
-/// `dqrls_` (`appl/dqrls.f`).
 // R: appl/dqrls.f
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dqrls_(
@@ -181,7 +171,6 @@ unsafe fn qrutl_c(
     }
 }
 
-/// `dqrcf_` (`appl/dqrutl.f`).
 // R: appl/dqrutl.f:dqrcf
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dqrcf_(
@@ -200,7 +189,6 @@ pub unsafe extern "C" fn dqrcf_(
     }
 }
 
-/// `dqrqty_` (`appl/dqrutl.f`).
 // R: appl/dqrutl.f:dqrqty
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dqrqty_(
@@ -218,7 +206,6 @@ pub unsafe extern "C" fn dqrqty_(
     }
 }
 
-/// `dqrqy_` (`appl/dqrutl.f`).
 // R: appl/dqrutl.f:dqrqy
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dqrqy_(
@@ -236,7 +223,6 @@ pub unsafe extern "C" fn dqrqy_(
     }
 }
 
-/// `dqrrsd_` (`appl/dqrutl.f`).
 // R: appl/dqrutl.f:dqrrsd
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dqrrsd_(
@@ -254,7 +240,6 @@ pub unsafe extern "C" fn dqrrsd_(
     }
 }
 
-/// `dqrxb_` (`appl/dqrutl.f`).
 // R: appl/dqrutl.f:dqrxb
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dqrxb_(
@@ -272,7 +257,6 @@ pub unsafe extern "C" fn dqrxb_(
     }
 }
 
-/// `dqrdc_` (`appl/dqrdc.f`).
 // R: appl/dqrdc.f
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dqrdc_(
@@ -294,7 +278,6 @@ pub unsafe extern "C" fn dqrdc_(
     }
 }
 
-/// `dpofa_` (`appl/dpofa.f`).
 // R: appl/dpofa.f
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dpofa_(a: *mut f64, lda: *const c_int, n: *const c_int, info: *mut c_int) {
@@ -305,7 +288,6 @@ pub unsafe extern "C" fn dpofa_(a: *mut f64, lda: *const c_int, n: *const c_int,
     }
 }
 
-/// `dtrsl_` (`appl/dtrsl.f`).
 // R: appl/dtrsl.f
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dtrsl_(
@@ -323,7 +305,6 @@ pub unsafe extern "C" fn dtrsl_(
     }
 }
 
-/// `dpbfa_` (`appl/dpbfa.f`).
 // R: appl/dpbfa.f
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dpbfa_(abd: *mut f64, lda: *const c_int, n: *const c_int, m: *const c_int, info: *mut c_int) {
@@ -334,7 +315,6 @@ pub unsafe extern "C" fn dpbfa_(abd: *mut f64, lda: *const c_int, n: *const c_in
     }
 }
 
-/// `dpbsl_` (`appl/dpbsl.f`).
 // R: appl/dpbsl.f
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dpbsl_(abd: *mut f64, lda: *const c_int, n: *const c_int, m: *const c_int, b: *mut f64) {
@@ -345,7 +325,6 @@ pub unsafe extern "C" fn dpbsl_(abd: *mut f64, lda: *const c_int, n: *const c_in
     }
 }
 
-/// `dsvdc_` (`appl/dsvdc.f`).
 // R: appl/dsvdc.f
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dsvdc_(
@@ -391,14 +370,12 @@ pub unsafe extern "C" fn dsvdc_(
 
 // ---- d1mach & interv (pure leaves) ------------------------------------------
 
-/// `Rf_d1mach(i)` (`nmath/d1mach.c`).
 // R: nmath/d1mach.c:Rf_d1mach
 #[unsafe(no_mangle)]
 pub extern "C" fn Rf_d1mach(i: c_int) -> f64 {
     linpack::d1mach(i)
 }
 
-/// `d1mach_(i)` (`nmath/d1mach.c`).
 // R: nmath/d1mach.c:d1mach_
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn d1mach_(i: *const c_int) -> f64 {
@@ -406,7 +383,6 @@ pub unsafe extern "C" fn d1mach_(i: *const c_int) -> f64 {
     linpack::d1mach(unsafe { *i })
 }
 
-/// `findInterval2` (`appl/interv.c`).
 // R: appl/interv.c:findInterval2
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn findInterval2(
@@ -428,7 +404,6 @@ pub unsafe extern "C" fn findInterval2(
     }
 }
 
-/// `findInterval` (`appl/interv.c`).
 // R: appl/interv.c:findInterval
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn findInterval(
@@ -444,7 +419,6 @@ pub unsafe extern "C" fn findInterval(
     unsafe { findInterval2(xt, n, x, rightmost_closed, all_inside, 0, ilo, mflag) }
 }
 
-/// `interv_` (`appl/interv.c:F77_SUB(interv)`).
 // R: appl/interv.c:F77_SUB(interv)
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn interv_(
@@ -532,13 +506,11 @@ unsafe fn fortran_msg(cx: &mut Cx, msg: *const c_char, nchar: c_int, what: &str)
 }
 
 entry! {
-    /// `rchkusr_()` (`util.c:F77_SUB(rchkusr)`).
     // R: util.c:F77_SUB(rchkusr)
     [0] fn rchkusr_() -> () => |cx, _s| {
         cx.check_user_interrupt()
     }
 
-    /// `intpr_` (`main/xxxpr.f`).
     // R: main/xxxpr.f:intpr
     [5] fn intpr_(l: *const c_char, nchar: *const c_int, data: *const c_int, ndata: *const c_int, len: usize) -> () => |cx, _s| {
         // SAFETY: caller guarantees valid pointers and array dimensions per R_ext/Linpack.h / Fortran ABI.
@@ -548,7 +520,6 @@ entry! {
         }
     }
 
-    /// `dblepr_` (`main/xxxpr.f`).
     // R: main/xxxpr.f:dblepr
     [5] fn dblepr_(l: *const c_char, nchar: *const c_int, data: *const f64, ndata: *const c_int, len: usize) -> () => |cx, _s| {
         // SAFETY: caller guarantees valid pointers and array dimensions per R_ext/Linpack.h / Fortran ABI.
@@ -558,7 +529,6 @@ entry! {
         }
     }
 
-    /// `realpr_` (`main/xxxpr.f`).
     // R: main/xxxpr.f:realpr
     [5] fn realpr_(l: *const c_char, nchar: *const c_int, data: *const f32, ndata: *const c_int, len: usize) -> () => |cx, _s| {
         // SAFETY: caller guarantees valid pointers and array dimensions per R_ext/Linpack.h / Fortran ABI.
@@ -568,7 +538,6 @@ entry! {
         }
     }
 
-    /// `rexit_` (`util.c:F77_SUB(rexit)`).
     // R: util.c:F77_SUB(rexit)
     [2] fn rexit_(msg: *const c_char, len: usize) -> () => |cx, _s| {
         // SAFETY: caller guarantees valid pointers and array dimensions per R_ext/Linpack.h / Fortran ABI.
@@ -576,7 +545,6 @@ entry! {
         Err(cx.error(&m))
     }
 
-    /// `rwarn_` (`util.c:F77_SUB(rwarn)`).
     // R: util.c:F77_SUB(rwarn)
     [2] fn rwarn_(msg: *const c_char, len: usize) -> () => |cx, _s| {
         // SAFETY: caller guarantees valid pointers and array dimensions per R_ext/Linpack.h / Fortran ABI.
@@ -584,7 +552,6 @@ entry! {
         cx.warning(&m)
     }
 
-    /// `rexitc_` (`util.c:F77_SUB(rexitc)`).
     // R: util.c:F77_SUB(rexitc)
     [3] fn rexitc_(msg: *const c_char, nchar: *const c_int, _len: usize) -> () => |cx, _s| {
         // SAFETY: caller guarantees valid pointers and array dimensions per R_ext/Linpack.h / Fortran ABI.
@@ -592,7 +559,6 @@ entry! {
         Err(cx.error(&m))
     }
 
-    /// `rwarnc_` (`util.c:F77_SUB(rwarnc)`).
     // R: util.c:F77_SUB(rwarnc)
     [3] fn rwarnc_(msg: *const c_char, nchar: *const c_int, _len: usize) -> () => |cx, _s| {
         // SAFETY: caller guarantees valid pointers and array dimensions per R_ext/Linpack.h / Fortran ABI.

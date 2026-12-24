@@ -17,15 +17,12 @@
 //! consumed. That is exact because the end-of-stream states read one byte
 //! at a time (earlier states read up to 7 bytes ahead into the bit
 //! buffer).
-
 use bzip2::{Decompress, Status};
 use std::fs::File;
 use std::io::{BufRead, BufReader, ErrorKind, Read};
 
-/// `BZ_MAX_UNUSED`: the size of a `BZFILE`'s input buffer.
 const BZ_MAX_UNUSED: usize = 5000;
 
-/// The `bzerror` a `BZ2_bzRead` call ends with (the ones it can return).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum BzErr {
     Ok,
@@ -39,13 +36,9 @@ enum BzErr {
     UnexpectedEof,
 }
 
-/// An open `bzfile` for reading: the `FILE *` and the `BZFILE *` on it.
 pub(super) struct BzRead {
-    /// the `FILE *` (`fread`, `feof`, `ferror`, and `myfeof`'s `fgetc`)
     file: BufReader<File>,
-    /// `feof(fp)`: a read reached the end of the file
     eof: bool,
-    /// `ferror(fp)`
     error: bool,
     /// `bzf->buf`; the input not yet decompressed is `buf[next_in..buf_n]`
     buf: Box<[u8; BZ_MAX_UNUSED]>,
@@ -102,9 +95,6 @@ impl BzRead {
         (nread, false)
     }
 
-    /// `BZ2_bzReadClose` then `BZ2_bzReadOpen(&bzerror, fp, 0, 0,
-    /// unused, nUnused)`: a new stream whose input starts with the bytes
-    /// the old one left.
     // R: bzlib.c:BZ2_bzReadOpen
     fn reopen_with_unused(&mut self) {
         let (from, to) = (self.next_in, self.buf_n);
@@ -160,7 +150,6 @@ impl BzRead {
         n
     }
 
-    /// `BZ2_bzRead(&bzerror, bfp, out, len)` for a `len` of at least 1.
     // R: bzlib.c:BZ2_bzRead
     fn bz_read(&mut self, out: &mut [u8]) -> (usize, BzErr) {
         let len = out.len();

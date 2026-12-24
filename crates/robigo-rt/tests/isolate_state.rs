@@ -9,7 +9,6 @@
 //! Test code may keep fixture state where it likes. Comments, string and
 //! character literals are blanked before matching, so neither a `//` inside
 //! a string nor a mention of the macro in a message changes the verdict.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -56,7 +55,6 @@ fn rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// (crate directory name, its source files) for every rt crate.
 fn rt_crate_sources() -> Vec<(String, Vec<PathBuf>)> {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut out = Vec::new();
@@ -82,9 +80,6 @@ fn rt_crate_sources() -> Vec<(String, Vec<PathBuf>)> {
     out
 }
 
-/// `src` with string and character literals, and unless `keep_comments`
-/// comments too, replaced by spaces; newlines are kept, so byte offsets map
-/// to the same lines.
 fn blank_non_code(src: &str, keep_comments: bool) -> String {
     let b = src.as_bytes();
     let mut out = b.to_vec();
@@ -185,7 +180,6 @@ fn blank_non_code(src: &str, keep_comments: bool) -> String {
     String::from_utf8(out).expect("only ASCII bytes were written")
 }
 
-/// The identifier tokens of blanked code, with their byte offsets.
 fn idents(code: &str) -> Vec<(usize, &str)> {
     let b = code.as_bytes();
     let mut out = Vec::new();
@@ -204,8 +198,6 @@ fn idents(code: &str) -> Vec<(usize, &str)> {
     out
 }
 
-/// The offset just past the delimiter that closes the one opening at or
-/// after `from` (`{`, `(` or `[`), or the end of `code`.
 fn macro_end(code: &str, from: usize) -> usize {
     let b = code.as_bytes();
     let mut depth = 0usize;
@@ -224,7 +216,6 @@ fn macro_end(code: &str, from: usize) -> usize {
     b.len()
 }
 
-/// (offending sites, marked thread-locals) of one file, as `label:line`.
 fn scan_text(label: &str, src: &str) -> (Vec<String>, Vec<String>) {
     let code = blank_non_code(src, false);
     // the marker must be in a comment: search with literals blanked, comments kept
@@ -408,8 +399,6 @@ fn the_scan_finds_what_it_rejects() {
     assert_eq!(marked, ["a.rs:9", "a.rs:14"], "{marked:#?}");
 }
 
-/// `RT_CRATES` lists G3's runtime crates by exact name: non-runtime crates
-/// and look-alikes stay out of the scan, and every entry exists under `crates/`.
 #[test]
 fn rt_crate_list_excludes_non_rt_crates() {
     for other in ["robigo-runtime", "robigo-core", "robigo-capi", "robigo-rtx", "robigo-rt-extra", "robigo-heapster"] {

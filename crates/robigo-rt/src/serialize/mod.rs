@@ -21,7 +21,6 @@
 //! `robigo_rtcore::altrep::own`, written and read as GNU R writes them),
 //! bzip2 and xz compressed databases, and native encodings other than
 //! UTF-8, Latin-1 and ASCII.
-
 #![allow(unsafe_code)]
 
 mod inflate;
@@ -37,7 +36,6 @@ use stream::{InStream, OutStream};
 
 pub mod saveload;
 
-/// `R_pstream_format_t`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Format {
     Any,
@@ -72,21 +70,16 @@ pub(crate) const HAS_ATTR_BIT_MASK: i32 = 1 << 9;
 pub(crate) const HAS_TAG_BIT_MASK: i32 = 1 << 10;
 pub(crate) const MAX_PACKED_INDEX: i32 = i32::MAX >> 8;
 
-/// `R_Version(v, p, s)`.
 pub(crate) const fn r_version(v: i32, p: i32, s: i32) -> i32 {
     v * 65536 + p * 256 + s
 }
 
-/// `R_VERSION`: 4.6.2.
 pub(crate) const R_VERSION: i32 = r_version(4, 6, 2);
 
-/// `R_nativeEncoding()`: the locale's codeset (`nl_langinfo(CODESET)`).
 pub(crate) fn native_encoding(cx: &Cx) -> &'static str {
     if cx.locale().utf8 { "UTF-8" } else { "ANSI_X3.4-1968" }
 }
 
-/// `defaultSerializeVersion()`: `R_DEFAULT_SERIALIZE_VERSION` if 2 or 3,
-/// else 3.
 // R: serialize.c:defaultSerializeVersion
 pub(crate) fn default_serialize_version() -> i32 {
     robigo_inputs::var("R_DEFAULT_SERIALIZE_VERSION")
@@ -107,13 +100,10 @@ fn atoi(b: &[u8]) -> i32 {
     s[..end].parse().unwrap_or(0)
 }
 
-/// Whether `s` is one of the environments `SaveSpecialHook` names (and
-/// `GetPersistentName` passes over).
 fn special_env(cx: &Cx, s: Sexp) -> bool {
     s == cx.global_env().sexp() || s == cx.base_env().sexp() || s == cx.empty_env().sexp()
 }
 
-/// `SaveSpecialHook(item)`.
 // R: serialize.c:SaveSpecialHook
 fn save_special_hook(cx: &Cx, s: Sexp) -> Option<i32> {
     Some(if s == cx.nil().sexp() {
@@ -135,20 +125,14 @@ fn save_special_hook(cx: &Cx, s: Sexp) -> Option<i32> {
     })
 }
 
-// What a namespace or package environment is: robigo-rt's `ns`
-// (envir.c's R_IsNamespaceEnv, R_NamespaceEnvSpec, R_IsPackageEnv).
 use crate::ns::{is_namespace_env, is_package_env, name_attr, namespace_spec};
 
-/// `R_NamespaceEnvSpec(rho)` of a namespace other than base's.
-///
 /// # Safety
 /// `s` is a live namespace environment (not base's).
 unsafe fn namespace_env_spec(cx: &Cx, s: Sexp) -> Sexp {
     namespace_spec(cx, s).expect("robigo: not a namespace environment")
 }
 
-/// `R_PackageEnvName(rho)`.
-///
 /// # Safety
 /// `s` is a live package environment.
 // R: envir.c:R_PackageEnvName
@@ -178,8 +162,6 @@ pub(crate) fn conn_unread_gz(cx: &Cx, n: i32, count: usize) {
     connections::unread_gz(cx, n, count)
 }
 
-/// Give R what the connection stream's reads held
-/// ([`connections::raise_pending`]).
 pub(crate) fn conn_raise_pending(cx: &mut Cx, n: i32, held: Vec<connections::Held>) -> RResult<()> {
     connections::raise_pending(cx, n, held)
 }
@@ -202,12 +184,10 @@ fn hook_arg<'s>(cx: &Cx, f: Root<'s>) -> Option<Root<'s>> {
     (f.bind(cx).sexptype() != NILSXP).then_some(f)
 }
 
-/// The raw vector of `bytes`.
 fn raw_vector(cx: &mut Cx, bytes: &[u8], out: Out<'_>) -> RResult<()> {
     cx.build(out, |cx| Ok(cx.alloc_copy(bytes)?.finish().into()))
 }
 
-/// `R_InitConnOutPStream`'s checks, then `R_Serialize` to connection `n`.
 // R: serialize.c:R_InitConnOutPStream, CheckOutConn
 pub(super) fn serialize_to_conn(
     cx: &mut Cx,
@@ -245,9 +225,6 @@ pub(super) fn serialize_to_conn(
     write_conn(cx, n, f.text, &bytes)
 }
 
-/// The connection stream's write: on a text-mode connection
-/// `Rconn_printf` (`connections::printf_write`), else `con->write`,
-/// checked.
 // R: serialize.c:OutCharConn, OutBytesConn
 fn write_conn(cx: &mut Cx, n: i32, text: bool, buf: &[u8]) -> RResult<()> {
     if text {
@@ -257,7 +234,6 @@ fn write_conn(cx: &mut Cx, n: i32, text: bool, buf: &[u8]) -> RResult<()> {
     }
 }
 
-/// `R_InitConnInPStream`'s checks: the stream over connection `n`.
 // R: serialize.c:R_InitConnInPStream, CheckInConn
 fn conn_in_stream(cx: &mut Cx, n: i32) -> RResult<InStream> {
     let f = connections::flags(cx, n)?;
@@ -343,7 +319,6 @@ pub fn do_serialize<const CODE: i32>(
     Ok(())
 }
 
-/// `R_unserialize(icon, fun)`: from a raw vector or a connection.
 // R: serialize.c:R_unserialize
 fn unserialize_from(cx: &mut Cx, icon: Root<'_>, hook: Option<Root<'_>>, out: Out<'_>) -> RResult<()> {
     let r = icon.bind(cx);
@@ -365,7 +340,6 @@ fn unserialize_from(cx: &mut Cx, icon: Root<'_>, hook: Option<Root<'_>>, out: Ou
     }
 }
 
-/// `serializeToConn(object, conn, ascii, version, hook)`, saveRDS's.
 // R: serialize.c:do_serializeToConn
 pub fn do_serialize_to_conn(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "serializeToConn", 5, true)?;
@@ -483,7 +457,6 @@ robigo_rtcore::impl_rebuilt_ext!(RdbCache);
 const NC: usize = 100;
 const LEN_LIMIT: u64 = 10 * 1048576;
 
-/// `IS_PROPER_STRING(file)`'s first element, translated (`translateCharFP`).
 fn proper_file(cx: &mut Cx, file: Root<'_>) -> RResult<Vec<u8>> {
     let c = match file.bind(cx).view() {
         View::Str(v) if !v.is_empty() => Some(v.get(0)),
@@ -500,7 +473,6 @@ fn rdb_cache(cx: &Cx) -> &RdbCache {
     cx.ext::<RdbCache>().expect("robigo: the lazy-load cache is not installed (robigo_rt::install)")
 }
 
-/// `readRawFromFile(file, key)`: the bytes at `key`'s offset and length.
 // R: serialize.c:readRawFromFile
 fn read_raw_from_file(cx: &mut Cx, file: Root<'_>, key: Root<'_>) -> RResult<Vec<u8>> {
     let cfile = proper_file(cx, file)?;
@@ -515,8 +487,6 @@ fn read_raw_from_file(cx: &mut Cx, file: Root<'_>, key: Root<'_>) -> RResult<Vec
     read_raw(cx, &cfile, offset as i64, len as usize).map_err(|m| cx.error(&m))
 }
 
-/// [`read_raw_from_file`]'s read of file `cfile` (translated), the error's
-/// message for its caller to signal.
 fn read_raw(cx: &Cx, cfile: &[u8], offset: i64, len: usize) -> Result<Vec<u8>, String> {
     let shown = String::from_utf8_lossy(cfile).into_owned();
     let path = robigo_rtcore::clib::path_from_bytes(cfile);
@@ -605,13 +575,11 @@ fn decompress1(cx: &mut Cx, data: &[u8]) -> RResult<Option<Vec<u8>>> {
     }
 }
 
-/// Why [`inflate1`] failed: the warning's code, or no decompressor.
 enum Inflate {
     Warning(i32),
     NoDecompressor,
 }
 
-/// [`decompress1`]'s work, its conditions left to the caller.
 fn inflate1(cx: &mut Cx, data: &[u8]) -> Result<Vec<u8>, Inflate> {
     if data.len() < 4 {
         return Err(Inflate::Warning(1));
@@ -641,8 +609,6 @@ fn inflate1(cx: &mut Cx, data: &[u8]) -> Result<Vec<u8>, Inflate> {
     }
 }
 
-/// `R_compress1(in)`: the length, big-endian, then the zlib stream at
-/// level 6.
 // R: connections.c:R_compress1
 fn compress1(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() / 2 + 64);
@@ -731,8 +697,6 @@ fn decompress3(cx: &mut Cx, data: &[u8]) -> RResult<Option<Vec<u8>>> {
     }
 }
 
-/// `lazyLoadDBfetch(key, file, compressed, hook)`: the value stored at
-/// `key`, unserialized (a promise forced).
 // R: serialize.c:do_lazyLoadDBfetch
 pub fn do_lazyload_dbfetch(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let probe_start = crate::g6probe::fetch_start(cx);
@@ -871,8 +835,6 @@ pub(crate) fn fetch_runs_code(cx: &mut Cx, key: Root<'_>, file: Root<'_>, compre
     read::record_runs_code(cx, data)
 }
 
-/// A lazy-load key's offset (`c(offset, length)`, an integer vector, as
-/// [`read_raw_from_file`] takes it).
 fn record_offset(cx: &Cx, key: Root<'_>) -> Option<u64> {
     match key.bind(cx).view() {
         View::Int(v) if v.len() == 2 => u64::try_from(v.get(0)).ok(),
@@ -880,7 +842,6 @@ fn record_offset(cx: &Cx, key: Root<'_>) -> Option<u64> {
     }
 }
 
-/// `lazyLoadDBflush(file)`: forget the cached file.
 // R: serialize.c:do_lazyLoadDBflush
 pub fn do_lazyload_dbflush(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "lazyLoadDBflush", 1, true)?;
@@ -901,8 +862,6 @@ pub fn do_lazyload_dbflush(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Ro
     Ok(())
 }
 
-/// `lazyLoadDBinsertValue(value, file, ascii, compsxp, hook)`: serialize,
-/// compress, append to `file`; the key `c(offset, length)`.
 // R: serialize.c:do_lazyLoadDBinsertValue, R_lazyLoadDBinsertValue, appendRawToFile
 pub fn do_lazyload_dbinsert_value(
     cx: &mut Cx,
@@ -950,8 +909,6 @@ pub fn do_lazyload_dbinsert_value(
     }
     drop(f);
     let len = bytes.len();
-    // an installed package's database (`R CMD INSTALL`'s lazy-load step,
-    // tools:::makeLazyLoading): the record's translations, for its cache
     if let Some(key) = crate::tcache::install_record_key(cx, &cfile, pos, bytes) {
         drop(stored);
         translate_record_for_cache(cx, raw, key);
@@ -983,8 +940,6 @@ fn translate_record_for_cache(cx: &mut Cx, raw: Vec<u8>, key: crate::tcache::Rec
     });
 }
 
-/// `getVarsFromFrame(vars, env, force)`: the bindings' values as a named
-/// list, promises forced if `force`.
 // R: serialize.c:do_getVarsFromFrame, R_getVarsFromFrame
 pub fn do_get_vars_from_frame(
     cx: &mut Cx,
@@ -1051,8 +1006,6 @@ pub fn do_get_vars_from_frame(
     })
 }
 
-/// The `Encoding` a CHARSXP read with gp `levs` is marked with, when the
-/// marks decide it (`ReadChar`'s first tests).
 fn marked_encoding(levs: u16) -> Option<Encoding> {
     use robigo_heap::gp::charsxp as gp;
     if levs & gp::UTF8 != 0 {
@@ -1070,15 +1023,10 @@ fn marked_encoding(levs: u16) -> Option<Encoding> {
 
 // ---- for Rust callers ---------------------------------------------------------
 
-/// `R_Unserialize` of `data` (a memory stream) with `hook` as the
-/// persistent-name restore function (`unserialize(raw, refhook = hook)`),
-/// written to `out`.
 pub fn unserialize_bytes(cx: &mut Cx, data: Vec<u8>, hook: Option<Root<'_>>, out: Out<'_>) -> RResult<()> {
     read::unserialize(cx, InStream::memory(data), hook, out)
 }
 
-/// `R_Serialize` of `object` in `fmt` and `version` with `hook` as the
-/// persistent-name function (`serialize(object, NULL, ..., refhook = hook)`).
 pub fn serialize_bytes(
     cx: &mut Cx,
     object: Root<'_>,
@@ -1089,8 +1037,6 @@ pub fn serialize_bytes(
     write::serialize(cx, object, OutStream::new(fmt, version), hook)
 }
 
-/// `R_Serialize(object, stream)` to a C API stream (`R_InitOutPStream`'s):
-/// its writes, by the pieces GNU R writes, and its persistent-name hook.
 // R: serialize.c:R_Serialize
 pub fn serialize_native(
     cx: &mut Cx,
@@ -1102,9 +1048,6 @@ pub fn serialize_native(
     write::serialize_to(cx, object, OutStream::new_chunked(fmt, version), None, Some(stream)).map(|_| ())
 }
 
-/// `R_Unserialize(stream)` from a C API stream (`R_InitInPStream`'s) of
-/// format `fmt` (`Format::Any`: the stream's own): its reads, and its
-/// persistent-name hook. Written to `out`.
 // R: serialize.c:R_Unserialize
 pub fn unserialize_native(cx: &mut Cx, stream: Box<dyn stream::NativeIn>, fmt: Format, out: Out<'_>) -> RResult<()> {
     let mut inp = InStream::native(stream);

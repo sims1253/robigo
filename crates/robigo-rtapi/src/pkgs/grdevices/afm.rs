@@ -1,7 +1,3 @@
-//! Thin C-ABI shims and re-exports for `grDevices::afm`.
-//!
-//! Pure-Rust AFM/encoding/papersize implementation lives in `robigo_stdpkgs::grdevices::afm`.
-
 use super::run_native;
 use robigo_rtcore::{CSexp, Cx, RResult, Ref, Sexp};
 
@@ -38,13 +34,11 @@ fn font_in_use_common(name: CSexp, is_pdf: CSexp, is_cid: bool) -> CSexp {
     }
 }
 
-/// `.Call(C_Type1FontInUse, name, isPDF)`.
 // R: devPS.c:Type1FontInUse
 pub(super) extern "C" fn type1_font_in_use(name: CSexp, is_pdf: CSexp) -> CSexp {
     font_in_use_common(name, is_pdf, false)
 }
 
-/// `.Call(C_CIDFontInUse, name, isPDF)`.
 // R: devPS.c:CIDFontInUse
 pub(super) extern "C" fn cid_font_in_use(name: CSexp, is_pdf: CSexp) -> CSexp {
     font_in_use_common(name, is_pdf, true)

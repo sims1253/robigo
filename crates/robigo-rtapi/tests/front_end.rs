@@ -1,6 +1,3 @@
-//! The `robigo-rt` front end's environment (m2m3-plan F7b): `R_HOME` and the
-//! directories under it, as GNU R's `R` script exports them.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use std::path::Path;
 use std::process::Command;
@@ -50,8 +47,6 @@ fn front_end<V: AsRef<std::ffi::OsStr>>(env: &[(&str, V)]) -> Command {
     cmd
 }
 
-/// `R.home()` and the three directories, one per line, from `robigo-rt -e`
-/// under [`front_end`]'s environment.
 fn homes(env: &[(&str, &str)]) -> Vec<String> {
     let mut cmd = front_end(env);
     cmd.args(["-e", r#"cat(R.home(), Sys.getenv(c("R_SHARE_DIR", "R_INCLUDE_DIR", "R_DOC_DIR")), sep = "\n")"#]);
@@ -120,18 +115,12 @@ fn an_inherited_r_home_is_ignored_with_gnu_rs_warning() {
     assert_eq!(homes(&[("R_HOME", "")]), own);
 }
 
-/// The three directories are always the tree's (the script assigns them),
-/// set or empty in the environment.
 #[test]
 fn the_directories_are_the_tree_s() {
     let own = homes(&[]);
     assert_eq!(homes(&[("R_DOC_DIR", "/d"), ("R_SHARE_DIR", ""), ("R_INCLUDE_DIR", "/i")]), own);
 }
 
-/// Stage 0 reads base's source under robigo-rt's own tree: with none in
-/// the default place (no install's, and a checkout, `ROBIGO_RT_CHECKOUT`,
-/// whose tree is not made), it fails at start-up with GNU R's script's
-/// message and the way to make the tree, not with a file error deeper in.
 #[test]
 fn stage0_says_a_missing_tree_is_missing() {
     let dir = std::env::temp_dir().join(format!("robigo-rt-no-home-{}", std::process::id()));
@@ -174,7 +163,6 @@ fn help_needs_no_tree() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// RAII temporary directory removed on drop (even when an assertion panics).
 struct TempDir(std::path::PathBuf);
 
 impl std::ops::Deref for TempDir {
@@ -281,8 +269,6 @@ fn unimplemented_start_up_options_are_refused() {
     }
 }
 
-/// `--save`, `--restore`, and `R CMD BATCH`: saving the workspace to `.RData`
-/// on clean exit and restoring it on startup, including `R CMD BATCH` end to end.
 #[test]
 fn save_restore_and_r_cmd_batch() {
     let dir = TempDir(db_tree::home_in(&std::env::temp_dir(), "robigo-rt-save-restore"));
@@ -319,8 +305,6 @@ fn save_restore_and_r_cmd_batch() {
     assert_eq!(r2.2, Some(0), "{r2:?}");
     assert!(r2.0.contains("42\n"), "error exit should not have overwritten .RData: {r2:?}");
 
-    // 3. `R CMD BATCH` end to end: restores saved_val, computes next_val,
-    // writes transcript + proc.time() to `.Rout`, and saves `.RData`.
     std::fs::write(dir.join("job.R"), "next_val <- saved_val * 2L\ncat('next=', next_val, '\\n', sep = '')\n").unwrap();
     let batch = run(&["--r-front", "CMD", "BATCH", "job.R"]);
     assert_eq!(batch.2, Some(0), "{batch:?}");
@@ -404,8 +388,6 @@ fn the_numeric_policy_is_chosen_at_start_up() {
     assert_eq!(run(&[], &["--numeric=Fast", "-e", "1"]), bad(r#"--numeric="Fast""#));
     assert_eq!(run(&[], &["--numeric=", "-e", "1"]), ok("[1] 1\n"));
     assert_eq!(run(&[("ROBIGO_NUMERIC", "x87")], &["-e", "1"]), bad(r#"ROBIGO_NUMERIC="x87""#));
-    // `--list-builtins` installs the runtime too: refused the same way, not
-    // a panic
     assert_eq!(run(&[("ROBIGO_NUMERIC", "x87")], &["--list-builtins"]), bad(r#"ROBIGO_NUMERIC="x87""#));
     // a user Renviron's value counts, and the option wins over it
     let dir = db_tree::home_in(&std::env::temp_dir(), "robigo-rt-numeric-renviron");
@@ -432,21 +414,10 @@ fn the_numeric_policy_is_chosen_at_start_up() {
     assert_eq!(outs, [ok("0 fast FALSE \n"), ok("0 fast FALSE \n"), bad(r#"ROBIGO_NUMERIC="bogus""#)]);
 }
 
-/// `R CMD`'s `--numeric=` outranks the Renviron files of the sessions its
-/// tool runs (R_HOME's `bin/R`), as the option does in a session's own
-/// command line (`ROBIGO_NUMERIC_OPTION` carries it there and each session
-/// removes it; its child processes inherit `ROBIGO_NUMERIC`). Each case
-/// runs in a copy of the checkout's database tree (symbolic links, with
-/// its own `etc/Renviron` and a `bin/session` tool) that
-/// `ROBIGO_RT_CHECKOUT` names.
 #[test]
 fn r_cmd_forwards_the_numeric_option_past_the_renviron_files() {
     let tree = db_tree::ensure_db_tree(&rt_bin()).join(".robigo/rt-home-db");
     let dir = db_tree::home_in(&std::env::temp_dir(), "robigo-rt-numeric-cmd");
-    // a checkout whose tree's system Renviron ends with `renviron`, with a
-    // tool `R CMD session` (bin/Rcmd runs it) that runs R_HOME's bin/R
-    // --no-echo on its arguments, as INSTALL runs it, in a session that
-    // reads the user Renviron (as INSTALL's --vanilla one does not)
     let checkout = |name: &str, renviron: &str, stand_in: bool| {
         let home = dir.join(name).join(".robigo/rt-home-db");
         for sub in ["etc", "bin"] {
@@ -503,12 +474,8 @@ fn r_cmd_forwards_the_numeric_option_past_the_renviron_files() {
     let probe = r#"cat(sum(c(1e16, 1, -1e16)), Sys.getenv("ROBIGO_NUMERIC"), Sys.getenv("ROBIGO_NUMERIC_OPTION", "unset"), "\n")"#;
     let child = r#"cat(system2(Sys.getenv("ROBIGO_RT_BIN"), c("--no-environ", "-e", shQuote("cat(sum(c(1e16, 1, -1e16)))")), stdout = TRUE), "\n")"#;
     let outs = [
-        // the tree's INSTALL: its system Renviron's unknown value does not
-        // stop a valid option
         run(&real_bogus, false, &["--numeric=fast", "CMD", "INSTALL", "--help"]),
         run(&real_bogus, false, &["CMD", "INSTALL", "--help"]),
-        // a session that reads the user Renviron: the option outranks it,
-        // and without the option the Renviron's value counts
         run(&stand_in, true, &["--numeric=fast", "CMD", "session", "-e", probe]),
         run(&stand_in, true, &["CMD", "session", "-e", probe]),
         run(&stand_in_bogus, false, &["--numeric=fast", "CMD", "session", "-e", probe]),
@@ -525,9 +492,6 @@ fn r_cmd_forwards_the_numeric_option_past_the_renviron_files() {
     assert_eq!(rest, [ok("0 fast unset \n"), ok("1 exact unset \n"), ok("0 fast unset \n"), ok("0 \n")]);
 }
 
-/// The default boot (ROBIGO_RT_BOOT unset or empty: base from its
-/// database) without a tree says so at start-up as stage 0 does, naming
-/// the database tree's script.
 #[test]
 fn the_default_boot_says_a_missing_tree_is_missing() {
     let dir = std::env::temp_dir().join(format!("robigo-rt-no-db-home-{}", std::process::id()));
@@ -551,8 +515,6 @@ fn the_default_boot_says_a_missing_tree_is_missing() {
                 "robigo-rt: R_HOME ('{}') not found: no installed tree (<prefix>/lib/robigo) has library/base/R/base, \
                  and the checkout's is not made (scripts/rt-home-db.sh --robigo-rt {})\n",
                 dir.join(".robigo/rt-home-db").display(),
-                // (the path it was started by, rt_bin's; BIN for one that is
-                // not text, as the binary prints it)
                 rt_bin().to_str().map_or_else(|| "BIN".into(), db_tree::shell_word)
             ),
             Some(2)
@@ -582,8 +544,6 @@ fn a_panic_after_quit_s_context_reset_aborts_without_returning() {
 #[test]
 fn a_panic_after_quit_s_context_reset_aborts_with_stderr_unwritable() {
     use std::os::unix::process::ExitStatusExt;
-    // the same with stderr on /dev/full: the guard's own report cannot be
-    // written, and still nothing unwinds (f()'s on.exit writes to stdout)
     let mut cmd = front_end(&[("ROBIGO_PANIC_AFTER_RESET", "1")]);
     cmd.args(["-e", "f <- function() { on.exit(cat('on.exit\\n')); quit('no', 3) }; f()"]);
     cmd.stderr(std::fs::File::options().write(true).open("/dev/full").expect("opening /dev/full"));
@@ -620,11 +580,6 @@ fn the_torture_hold_needs_a_mode_and_reads_gctorture_as_the_heap_does() {
     assert_eq!(off.status.code(), Some(2));
 }
 
-/// The spawns' private `HOME` is one per test process, so two runs of one
-/// test binary at once (two checkouts, one cargo target directory) never
-/// share or empty each other's: a new directory skips a name another
-/// process has, and the process's own is one path, made once, for every
-/// spawn.
 #[test]
 fn a_private_home_is_one_per_process_and_never_anothers() {
     let parent = db_tree::unique_dir(Path::new(env!("CARGO_TARGET_TMPDIR")), "unique-dir-test");
@@ -643,8 +598,6 @@ fn a_private_home_is_one_per_process_and_never_anothers() {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(&a).unwrap().permissions().mode() & 0o777, 0o700, "the owner's alone");
     }
-    // a parent that takes no directory: an error, and a HOME falls back to
-    // cargo's temporary directory
     assert!(db_tree::try_unique_dir(Path::new("/proc"), "home").is_err());
     let fallback = db_tree::home_in(Path::new("/proc"), "unique-dir-test-fallback");
     assert_eq!(fallback.parent(), Some(std::path::absolute(env!("CARGO_TARGET_TMPDIR")).unwrap().as_path()));
@@ -721,9 +674,6 @@ fn r_cmd_install_runs_in_an_en_us_session() {
     let recorded = run(&["-e", &format!(".libPaths(\"lib\"); {at_install}")]);
     let install_all = run_in("LC_ALL", &["CMD", "INSTALL", "-l", "lib", "pkgt"]);
     let recorded_all = run(&["-e", &format!(".libPaths(\"lib\"); {at_install}")]);
-    // the package's sort in the session's collation, then in C's after
-    // Sys.setlocale (the change INSTALL makes where its front end did not
-    // set LC_COLLATE)
     let load = run(&[
         "-e",
         r#"library(pkgt, lib.loc = "lib"); print(f()); invisible(Sys.setlocale("LC_COLLATE", "C")); print(f())"#,
@@ -740,10 +690,6 @@ fn r_cmd_install_runs_in_an_en_us_session() {
     assert_eq!(load, ("[1] \"a\" \"A\" \"b\"\n[1] \"A\" \"a\" \"b\"\n".to_owned(), String::new(), Some(0)));
 }
 
-/// R CMD exports `R_OSTYPE=unix` (src/scripts/Rcmd.in:16-17) for what it
-/// runs: a package's `configure` writes it into the package's R code and
-/// the package's code records it at install time; GNU R 4.6.2 gives both
-/// as `"unix"`. A session outside R CMD has none (NA).
 #[test]
 fn r_cmd_exports_r_ostype() {
     // (cargo's own scratch directory: the configure script must be
@@ -796,9 +742,6 @@ fn r_cmd_exports_r_ostype() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// sortVector (a factor's levels) raises `Scollate`'s refusal, as `sort`
-/// does, rather than ordering the bytes: under `R_ICU_LOCALE=de` (set after
-/// startup, then a reset), whose ICU collator robigo does not have.
 #[test]
 fn sort_vector_raises_a_collation_refusal() {
     let out = db_tree::without_modes(&mut front_end(&[("LC_ALL", "C.UTF-8")]))

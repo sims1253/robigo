@@ -20,15 +20,11 @@
 //!
 //! GNU R's logical top at a point is then `R_EvalDepth + E` plus robigo's
 //! real top ([`Cx::pp_top`]), C's protections.
-
 use crate::isolate::Cx;
 
-/// What a check site saved: GNU R's top (`save`) and C's own top then.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PpSave {
-    /// GNU R's `R_PPStackTop` at the site.
     pub save: i32,
-    /// robigo's protect stack's top at the site (C's protections).
     pub cpp: i32,
 }
 
@@ -40,16 +36,11 @@ impl Cx {
         self.ctxs().pp_excess.get()
     }
 
-    /// Set `E` (the VM at an evaluation point it knows the offset of; an
-    /// activation restoring the value it was entered with).
     #[inline(always)]
     pub fn set_pp_excess(&self, e: i32) {
         self.ctxs().pp_excess.set(e);
     }
 
-    /// Run `f` with `delta` more of GNU R's evaluator protections at the
-    /// current point (a builtin's `PROTECT`s before it evaluates), `E`
-    /// restored after on every path (including Rust panic unwinds).
     #[inline]
     pub fn with_pp_excess<R>(&mut self, delta: i32, f: impl FnOnce(&mut Cx) -> R) -> R {
         struct RestorePpExcess {
@@ -74,18 +65,12 @@ impl Cx {
         f(self)
     }
 
-    /// GNU R's `R_PPStackTop` at the current point with `off` more of its
-    /// evaluator's protections, and C's own top: what a check site saves
-    /// (`int save = R_PPStackTop`).
     #[inline]
     pub fn pp_save(&self, off: i32) -> PpSave {
         let cpp = self.pp_top();
         PpSave { save: self.eval_depth() + self.pp_excess() + off + cpp, cpp }
     }
 
-    /// eval.c's `check_stack_balance(op, save)` for the primitive named
-    /// `name`: C's protections since the site saved `s`, reported with
-    /// GNU R's depths (its evaluator's part balanced by then).
     // R: eval.c:check_stack_balance
     #[inline]
     pub fn check_stack_balance(&self, name: &[u8], s: PpSave) {

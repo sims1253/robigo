@@ -1,8 +1,3 @@
-//! Pure-Rust port of GNU R's `tools/src/gramLatex.y`: `parseLatex`.
-//!
-//! All parser state is stack-allocated per call (no `static mut` or
-//! `thread_local!`), making it completely reentrant and isolate-safe.
-
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Char, Cx, Encoding, NeedGc, RResult, RSym, Ref, Root, Scope, Sexp};
 
@@ -932,7 +927,6 @@ fn build_node<'g>(cx: &'g Cx, node: &LatexNode, srcfile: Ref<'g>, tag_sym: Ref<'
     }
 }
 
-/// `.External2(C_parseLatex, text, srcfile, verbose, verbatim, kwd_list, kwd_type)`
 // R: tools/src/gramLatex.y:parseLatex
 #[cold]
 pub fn parse_latex(

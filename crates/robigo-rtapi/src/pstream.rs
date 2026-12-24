@@ -12,7 +12,6 @@
 //! ([`robigo_rt::serialize::stream::NativeOut`]); its reader takes exactly
 //! the bytes each read needs, so the hook's reads find the bytes after the
 //! ones the reader has taken.
-
 #![allow(unsafe_code)]
 
 use crate::entry;
@@ -24,7 +23,6 @@ use std::ffi::{c_char, c_int, c_void};
 
 type PHook = unsafe extern "C" fn(CSexp, CSexp) -> CSexp;
 
-/// GNU R's `struct R_outpstream_st` (`Rinternals.h`).
 #[repr(C)]
 struct ROutPStreamSt {
     data: *mut c_void,
@@ -41,10 +39,8 @@ struct ROutPStreamSt {
 type OutCharFn = unsafe extern "C" fn(*mut c_void, c_int);
 type OutBytesFn = unsafe extern "C" fn(*mut c_void, *mut c_void, c_int);
 
-/// `R_CODESET_MAX`.
 const R_CODESET_MAX: usize = 63;
 
-/// GNU R's `struct R_inpstream_st` (`Rinternals.h`).
 #[repr(C)]
 struct RInPStreamSt {
     data: *mut c_void,
@@ -74,8 +70,6 @@ fn format(kind: c_int) -> Option<Format> {
     })
 }
 
-/// `R_DefaultSerializeVersion()`: `R_DEFAULT_SERIALIZE_VERSION` if 2 or
-/// 3, else 3.
 // R: serialize.c:defaultSerializeVersion
 fn default_version() -> c_int {
     robigo_inputs::var("R_DEFAULT_SERIALIZE_VERSION")
@@ -85,7 +79,6 @@ fn default_version() -> c_int {
         .unwrap_or(3)
 }
 
-/// `hook(x, data)`, a stream's persistent-name hook, to `out`.
 fn call_hook(cx: &mut Cx, f: PHook, x: Root<'_>, data: Sexp, out: Out<'_>) -> RResult<()> {
     let a = [x.bind(cx).sexp().as_ptr() as usize, data.as_ptr() as usize];
     // SAFETY: `f` is `SEXP (*)(SEXP, SEXP)`; `x` is rooted, and `data` is
@@ -100,7 +93,6 @@ fn call_hook(cx: &mut Cx, f: PHook, x: Root<'_>, data: Sexp, out: Out<'_>) -> RR
     Ok(())
 }
 
-/// The stream of `R_Serialize(s, stream)`.
 struct COut(*mut ROutPStreamSt);
 
 impl NativeOut for COut {
@@ -150,7 +142,6 @@ impl NativeOut for COut {
     }
 }
 
-/// The stream of `R_Unserialize(stream)`.
 struct CIn(*mut RInPStreamSt);
 
 impl NativeIn for CIn {
@@ -209,7 +200,6 @@ impl NativeIn for CIn {
 }
 
 entry! {
-    /// `R_Serialize(object, stream)`.
     // R: serialize.c:R_Serialize, OutFormat
     [2] fn R_Serialize(object: Sexp, stream: *mut c_void) -> () => |cx, _s| {
         if stream.is_null() {
@@ -225,7 +215,6 @@ entry! {
         robigo_rt::serialize::serialize_native(cx, object, fmt, version, &mut out)
     }
 
-    /// `R_Unserialize(stream)`.
     // R: serialize.c:R_Unserialize, InFormat
     [1] fn R_Unserialize(stream: *mut c_void) -> Sexp => |cx, s| {
         if stream.is_null() {
@@ -254,8 +243,6 @@ entry! {
     }
 }
 
-/// `R_InitOutPStream(stream, data, type, version, outchar, outbytes, phook, pdata)`.
-///
 /// # Safety
 /// `stream` must point to a writable `struct R_outpstream_st`.
 // R: serialize.c:R_InitOutPStream
@@ -286,8 +273,6 @@ pub unsafe extern "C" fn R_InitOutPStream(
     }
 }
 
-/// `R_InitInPStream(stream, data, type, inchar, inbytes, phook, pdata)`.
-///
 /// # Safety
 /// `stream` must point to a writable `struct R_inpstream_st`.
 // R: serialize.c:R_InitInPStream

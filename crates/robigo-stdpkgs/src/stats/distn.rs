@@ -1,7 +1,3 @@
-//! Pure-Rust port of GNU R 4.6.2's `stats/src/distn.c`:
-//! `[dpq]<dist>()` vectorized distribution wrappers plus `stats_signrank_free`
-//! and `stats_wilcox_free`.
-
 use super::common::*;
 use robigo_numerics::{
     beta, binom, dist as nd, fdist, hyper, nbeta, nbinom, nchisq, nf, norm, nt, pgamma, signrank, tdist, tukey, wilcox,

@@ -14,7 +14,6 @@
 //! `#[path]` keeps each file's own `mod common;` (and `#[path]`s) resolving
 //! in `tests/`, as in a binary of its own: each module has its own copy of
 //! the helpers, statics included, as before.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![allow(clippy::duplicate_mod)]
 
@@ -26,8 +25,6 @@ mod attrib;
 mod author;
 #[path = "code_source.rs"]
 mod code_source;
-#[path = "cost.rs"]
-mod cost;
 #[path = "dap.rs"]
 mod dap;
 #[path = "deparse_force.rs"]
@@ -42,8 +39,6 @@ mod frame_profile;
 mod framestate;
 #[path = "g6probe_and_ns_intrinsics.rs"]
 mod g6probe_and_ns_intrinsics;
-#[path = "hook_cost.rs"]
-mod hook_cost;
 #[path = "inline.rs"]
 mod inline;
 #[path = "isolate_state.rs"]

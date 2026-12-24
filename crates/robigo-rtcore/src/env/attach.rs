@@ -1,6 +1,3 @@
-//! `attach`'s environment (robigo-rt's `search`): `R_HashFrame` over the
-//! binding cells `do_attach` made, then the resize loop.
-
 #![allow(unsafe_code)]
 
 use super::{Kind, env_error, hashtab, kind};
@@ -78,7 +75,6 @@ mod tests {
     use super::super::{Kind, kind};
     use crate::{Cx, OwnedIsolate, Ref, Root, Scope};
 
-    /// A pairlist of binding cells `a = 1`, `b = 2`, `c = 3`, in that order.
     fn cells<'s>(cx: &mut Cx, s: Scope<'s>) -> Root<'s> {
         s.capture(cx, |cx, o| {
             cx.build(o, |cx| {
@@ -104,8 +100,6 @@ mod tests {
         let mut iso = OwnedIsolate::new();
         let cx = iso.cx();
         cx.scope(|cx, s| {
-            // a one-chain table: all three cells in it, the last first,
-            // one chain counted, then 1 > 0.85 * 1 grows it
             let env = s.capture(cx, |cx, o| cx.build(o, |cx| cx.new_env(cx.nil(), true, 1))).unwrap();
             let f = cells(cx, s);
             cx.hash_frame(env, f).unwrap();
@@ -133,7 +127,6 @@ mod tests {
         });
     }
 
-    /// HASHTAB(env), for this module's tests.
     fn hashtab_of<'g>(cx: &'g Cx, env: crate::Ref<'g>) -> crate::Ref<'g> {
         // SAFETY: a live environment of this isolate; its table is live.
         unsafe {

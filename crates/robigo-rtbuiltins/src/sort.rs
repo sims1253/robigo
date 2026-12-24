@@ -10,7 +10,6 @@
 //! and `psort` move values that compare equal (`-0` and `0`, strings that
 //! collate equal), and a comparison that calls R (`.gt`, `rank` of an
 //! object) is observable call by call: only the same algorithm agrees.
-
 use crate::text::{CollateError, Scollator};
 use crate::util::{as_logical, not_yet};
 use robigo_rtcore::types::*;
@@ -19,12 +18,8 @@ use std::borrow::Cow;
 
 pub mod radix;
 
-// ------------------------------------------------------------------
-// Part I: comparison
-
 const NA_INTEGER: i32 = i32::MIN;
 
-/// `icmp`.
 // R: sort.c:icmp
 fn icmp(x: i32, y: i32, nalast: bool) -> i32 {
     if x == NA_INTEGER && y == NA_INTEGER {
@@ -69,7 +64,6 @@ fn ccmp(x: Rcomplex, y: Rcomplex, nalast: bool) -> i32 {
     }
 }
 
-/// `scmp`: NA, the same CHARSXP, then `Scollate`.
 // R: sort.c:scmp
 fn scmp(x: Char<'_>, y: Char<'_>, nalast: bool, na: Char<'_>, coll: &Scollator<'_>) -> Result<i32, CollateError> {
     if x == na && y == na {
@@ -121,18 +115,15 @@ pub fn ssort_native(x: &mut [Vec<u8>], coll: &Scollator<'_>) -> Result<(), Colla
     Ok(())
 }
 
-/// `Scollate(x, y)` as -1, 0 or 1.
 fn collate(x: Char<'_>, y: Char<'_>, coll: &Scollator<'_>) -> Result<i32, CollateError> {
     Ok(coll.cmp(crate::coerce::text(x), crate::coerce::text(y))? as i32)
 }
 
-/// A key's data as the comparisons read it (a logical's as its ints).
 enum Key<'g> {
     Int(Cow<'g, [i32]>),
     Real(&'g [f64]),
     Cplx(&'g [Rcomplex]),
     Str(&'g [Char<'g>]),
-    /// Another type, named as `UNIMPLEMENTED_TYPE` names it.
     Other(&'static str),
 }
 
@@ -148,8 +139,6 @@ impl<'g> Key<'g> {
         }
     }
 
-    /// `x[i]` against `x[j]` with `icmp`, `rcmp`, `ccmp` or `scmp`;
-    /// `UNIMPLEMENTED_TYPE(func)` for another type.
     #[allow(clippy::too_many_arguments)]
     fn cmp(
         &self,
@@ -170,8 +159,6 @@ impl<'g> Key<'g> {
     }
 }
 
-/// A comparison's failure: Scollate's, or `UNIMPLEMENTED_TYPE`'s (the
-/// type, the function).
 pub(crate) enum CmpErr {
     Collate(CollateError),
     Type(&'static str, &'static str),
@@ -197,9 +184,6 @@ impl CmpErr {
 fn unimplemented_type(cx: &mut Cx, t: &str, func: &str) -> RError {
     cx.error(&format!("unimplemented type '{t}' in '{func}'\n"))
 }
-
-// ------------------------------------------------------------------
-// is.unsorted
 
 /// `isUnsorted(x, strictly)` of an atomic vector without NAs (the R code
 /// removes them): GNU R's loops over one region, its `INT_MIN` and `-Inf`
@@ -252,8 +236,6 @@ fn is_unsorted(x: Ref<'_>, strictly: bool, na: Char<'_>, coll: &Scollator<'_>) -
     })
 }
 
-/// `.Internal(is.unsorted(x, na.rm, strictly))`: an internal generic; for
-/// an object that is not atomic, `.gtn(x, strictly)`.
 // R: sort.c:do_isunsorted
 pub fn do_isunsorted(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     if args.len() == 2 {
@@ -272,7 +254,6 @@ pub fn do_isunsorted(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>,
     isunsorted3(cx, call, args, env, out)
 }
 
-/// `do_isunsorted` after the two-argument form's insertion.
 fn isunsorted3(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("is.unsorted", true).check_arity(cx, call, args)?;
     let robigo_rtcore::Dispatched::Default(out) =
@@ -367,10 +348,6 @@ fn is_unsorted_package_altrep(cx: &mut Cx, call: Root<'_>, x: Root<'_>, strictly
 
 static IS_UNSORTED: robigo_rtcore::Generic = robigo_rtcore::Generic::builtin("is.unsorted");
 
-// ------------------------------------------------------------------
-// Part II: complete sorting
-
-/// Sedgewick's increments, `incs` (long vectors: from 2^38 down).
 // R: sort.c:incs
 const INCS: &[usize] = &[
     #[cfg(target_pointer_width = "64")]
@@ -400,8 +377,6 @@ const INCS: &[usize] = &[
     0,
 ];
 
-/// `sort2_body`: Shell sort of `x` with `incs`, moving `x[j - h]` up while
-/// `gt(x[j - h], v)` (`>`, or `<` when decreasing).
 // R: sort.c:sort2_body
 fn sort2<T: Copy, E>(x: &mut [T], mut gt: impl FnMut(&T, &T) -> Result<bool, E>) -> Result<(), E> {
     let n = x.len();
@@ -471,8 +446,6 @@ enum Vals {
     Str(Vec<usize>),
 }
 
-/// `sortVector(s, decreasing)`: nothing for fewer than two values or,
-/// increasing, when `isUnsorted(s, FALSE)` says it is sorted.
 // R: sort.c:sortVector, R_isort2, R_rsort2, R_csort2, ssort2
 fn sort_vector(x: Ref<'_>, decreasing: bool, na: Char<'_>, coll: &Scollator<'_>) -> Result<Vals, CmpErr> {
     let n = crate::coerce::xlength(x);
@@ -663,8 +636,6 @@ fn sort_f64_slice(v: &mut [f64], decreasing: bool) {
     }
 }
 
-/// `.Internal(sort(x, decreasing))`: a copy of `x` without attributes,
-/// sorted.
 // R: sort.c:do_sort
 pub fn do_sort(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("sort", true).check_arity(cx, call, args)?;
@@ -751,9 +722,6 @@ pub fn do_sort(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
     })
 }
 
-// ------------------------------------------------------------------
-// Part III: partial sorting
-
 /// `psort_body`: quickselect, so that `x[k]` is in its place, the smaller
 /// to its left and the larger to its right (0-based, `lo <= k <= hi`).
 // R: sort.c:psort_body
@@ -830,16 +798,11 @@ fn psort0(
     psort0(v, cmp_str, z as isize + 1, hi, &ind[this + 1..])
 }
 
-// ------------------------------------------------------------------
-// Part IV: rank and order
-
-/// `sincs`: the increments of the index sorts.
 // R: sort.c:sincs
 const SINCS: [usize; 17] = [
     1073790977, 268460033, 67121153, 16783361, 4197377, 1050113, 262913, 65921, 16577, 4193, 1073, 281, 77, 23, 8, 1, 0,
 ];
 
-/// The first increment for `n` elements (`for (t = 0; sincs[t] > n; t++)`).
 fn first_inc(n: usize) -> usize {
     let mut t = 0;
     while SINCS[t] > n {
@@ -848,8 +811,6 @@ fn first_inc(n: usize) -> usize {
     t
 }
 
-/// `sort2_with_index` over `indx[lo..=hi]`, from increment `t`, moving up
-/// while `less(indx[j - h], itmp)`.
 // R: sort.c:sort2_with_index
 fn sort2_with_index<E>(
     indx: &mut [usize],
@@ -1025,9 +986,6 @@ fn order_vector(
     Ok(())
 }
 
-/// `orderVector1(indx, n, key, nalast, decreasing, R_NilValue)` for an
-/// atomic `key`: the NAs to one end first, then the rest by value, the
-/// index breaking ties.
 // R: sort.c:orderVector1
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn order_vector1(
@@ -1103,7 +1061,6 @@ fn order_values(
     }
 }
 
-/// `.Internal(order(na.last, decreasing, ...))`.
 // R: sort.c:do_order
 pub fn do_order(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     // GNU R reads CAR and CADR of what it has (asLogical(NULL) is NA)
@@ -1287,8 +1244,6 @@ pub fn do_rank(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: 
     })
 }
 
-/// `.Internal(psort(x, partial))`: a copy of `x` without attributes, the
-/// positions `partial` (1-based) each in their place.
 // R: sort.c:do_psort
 pub fn do_psort(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("psort", true).check_arity(cx, call, args)?;
@@ -1339,7 +1294,6 @@ pub fn do_psort(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     build_vals(cx, out, vals, t, args.root(0))
 }
 
-/// A copy of `x` (type `t`) holding `vals`, without attributes.
 fn build_vals(cx: &mut Cx, out: Out<'_>, vals: Vals, t: u8, x: Root<'_>) -> RResult<()> {
     cx.build(out, |cx| {
         Ok(match vals {
@@ -1382,8 +1336,6 @@ fn r_qsort<T: Copy + PartialOrd>(v: &mut [T], mut ix: Option<&mut [i32]>, i: usi
     let ii = i;
     let mut m = 1usize;
     let (mut k, mut l);
-    // the labels: L10 (a segment), L20 (partition), L80 (pop), L100
-    // (insertion sort of a short segment)
     #[derive(PartialEq)]
     enum At {
         L10,
@@ -1519,8 +1471,6 @@ fn r_qsort<T: Copy + PartialOrd>(v: &mut [T], mut ix: Option<&mut [i32]>, i: usi
     }
 }
 
-/// `.Internal(qsort(x, index.return))`: a numeric `x` without attributes,
-/// sorted by Singleton's quicksort; with the index, `list(x =, ix =)`.
 // R: qsort.c:do_qsort
 pub fn do_qsort(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("qsort", true).check_arity(cx, call, args)?;
@@ -1601,8 +1551,6 @@ pub fn do_sorted_fpass(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
 
 const XTFRM: robigo_rtcore::Generic = robigo_rtcore::Generic::builtin("xtfrm");
 
-/// `xtfrm(x)`: an internal generic whose default is the closure
-/// `xtfrm.default`.
 // R: sort.c:do_xtfrm
 pub fn do_xtfrm(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("xtfrm").check_arity(cx, call, args)?;
@@ -1652,7 +1600,6 @@ fn as_char_bytes(x: Ref<'_>) -> Vec<u8> {
     }
 }
 
-/// `coerceVector(p, INTSXP)`'s values, its warnings given.
 fn as_int_vec(cx: &mut Cx, p: Root<'_>) -> RResult<Vec<i32>> {
     let (v, w) = cx.scope(|cx, s| {
         let o = s.out(cx);

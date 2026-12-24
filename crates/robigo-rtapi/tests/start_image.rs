@@ -1,7 +1,3 @@
-//! Start image capture, warm load, `ROBIGO_START_IMAGE=verify`, cache trust
-//! checks, invalidation, pruning, `ROBIGO_GC_MOVE` refusal, and multi-thread
-//! no-fork guard (G6 stage 2, #1221).
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![cfg(all(target_os = "linux", not(miri)))]
 
@@ -549,8 +545,6 @@ fn stage3_boundary1_with_profile_and_boundary2_without_profile() {
     assert!(v1.status.success(), "b1 verify failed: {}", String::from_utf8_lossy(&v1.stderr));
     assert_eq!(String::from_utf8_lossy(&v1.stdout), "B1: 777 6 TRUE \n");
 
-    // 2. Non-vanilla start (site_file=true, init_file=true, restore=false, like `Rscript`)
-    //    with NO profile present -> captures Boundary 2 (`start`) and invalidates if `.Rprofile` appears!
     let tmp2 = TempDir::new("stage3-rscript-b2");
     let fake_home = tmp2.path().join("home");
     std::fs::create_dir_all(&fake_home).unwrap();
@@ -690,8 +684,6 @@ fn stage4_tree_cache_hit_and_moved_tree_fallback() {
         String::from_utf8_lossy(&hit.stderr)
     );
 
-    // 3. Copy the tree to a DIFFERENT path (`tree-b`): run 1 must miss the tree image
-    //    (R_HOME differs!) and capture into the user cache; run 2 must hit the user cache!
     let tree_b = tmp.path().join("tree-b");
     copy_dir_all(&tree_a, &tree_b);
     let user_xdg = tmp.path().join("user-xdg");

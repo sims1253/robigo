@@ -1,15 +1,3 @@
-//! End-to-end OpenMP package test (#1306): builds and installs a real R
-//! source package via `robigo CMD INSTALL` using `$(SHLIB_OPENMP_CFLAGS)` from
-//! `etc/Makeconf`, verifying that:
-//! - OpenMP `#pragma omp parallel for` worker threads safely read C API
-//!   constants (`NA_STRING`, `R_BlankString`, `R_NilValue`) and read-only
-//!   accessors (`STRING_PTR_RO`, `CHAR`, `LENGTH`, `XLENGTH`, `DATAPTR_RO`,
-//!   `INTEGER`, `REAL`, `LOGICAL`, `IS_ASCII`, `IS_UTF8`, `getCharCE`,
-//!   `charIsASCII`);
-//! - When `SHLIB_OPENMP_CFLAGS` is absent/empty (non-OpenMP platforms or
-//!   compilers), the same package still builds cleanly and returns identical
-//!   results.
-
 #![cfg(all(unix, not(miri)))]
 
 mod common;
@@ -200,8 +188,6 @@ fn cmd_install_openmp_package_and_serial_fallback() {
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work).unwrap();
 
-    // Check what R_HOME's robigo-probe reports for SHLIB_OPENMP_CFLAGS (what
-    // etc/Makeconf expands for `$(SHLIB_OPENMP_CFLAGS)`).
     let home = common::ensure_db_tree(&bin).join(".robigo/rt-home-db");
     let probe = home.join("bin/robigo-probe");
     let probed =

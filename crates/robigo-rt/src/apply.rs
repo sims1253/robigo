@@ -1,10 +1,3 @@
-//! Applying a function to a call object (GNU R's `eval` of a LANGSXP once
-//! the function is found, and `R_forceAndCall`'s): a special applied to its
-//! call, and a call made at run time evaluated without compiling it
-//! (complex assignment's getter and setter calls). A closure goes through
-//! [`crate::call::apply_closure`] (C1's seam), a builtin through `evalList`
-//! ([`crate::call::builtin_evallist`]).
-
 #![allow(unsafe_code)]
 
 use crate::call::{builtin_evallist, call_special};
@@ -18,9 +11,6 @@ use robigo_heap::types::*;
 use robigo_rtcore::{Cx, Out, RResult, Ref, Root, Slot, ctxt};
 use std::ptr::NonNull;
 
-/// The special `fun` (a function over its call) for the call `call`, its
-/// guard passed: [`crate::ir::Op::SpecialFn`].
-///
 /// # Safety
 /// `fun` is a live SPECIALSXP and `call` a live call of `cx`'s isolate
 /// (constants of `act`'s code, or rooted).
@@ -36,18 +26,11 @@ pub unsafe fn special_fn(cx: &mut Cx, act: &Act, dst: Reg, fun: Sexp, call: Sexp
     unsafe { call_special(cx, act, dst, fun, call) }
 }
 
-/// A special applied to its call in `rho` (`eval`'s SPECIALSXP case,
-/// `R_forceAndCall`'s): a language special's call compiled (with the
-/// special inlined) and run; a special that is a function over its call
-/// run directly. `R_Visible` as `PRIMPRINT` says.
 // R: eval.c:eval (SPECIALSXP)
 pub fn apply_special(cx: &mut Cx, call: Root<'_>, fun: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     apply_special_args(cx, call, None, fun, rho, out)
 }
 
-/// [`apply_special`] with the arguments `args` (a pairlist) in place of the
-/// call's: `applyMethod`'s special method, its arguments the method's
-/// promises.
 // R: objects.c:applyMethod (SPECIALSXP)
 pub fn apply_special_args(
     cx: &mut Cx,
@@ -61,9 +44,6 @@ pub fn apply_special_args(
     let off = unsafe { prims::offset(fun.bind(cx).sexp()) };
     let def = prims::state(cx).defs[off];
     match def.kind {
-        // PRIMFUN(op)(call, op, args, rho): `args` the method's promises
-        // (`applyMethod`), `call` the method's `newcall`, which its messages
-        // name; None for the call's own arguments
         Kind::Fn(f) => {
             let flag = def.print();
             // a builtin may change what an argument expression evaluates to or
@@ -95,8 +75,6 @@ pub fn apply_special_args(
                 })
             })
         }
-        // a special of the builtin registry (`rep`): its function gets the
-        // call's argument expressions (eval.c's SPECIALSXP case)
         Kind::Builtin(f, _) => cx.scope(|cx, s| {
             let (vals, names) = {
                 let c = call.bind(cx);
@@ -141,10 +119,6 @@ pub fn force_and_call(cx: &mut Cx, call: Root<'_>, n: i32, rho: Root<'_>, out: O
     force_and_call_with(cx, call, n, rho, None, out)
 }
 
-/// The isolate's `force_and_call_indexed` hook: [`force_and_call`] of base's
-/// lapply/vapply call `FUN(X[[i]], ...)` with `n` 1, `x` the vector `X`
-/// evaluated to and `ind` the one `i` binds, whose first argument's promise
-/// may get its value directly ([`force_x_i`]).
 pub fn force_and_call_indexed(
     cx: &mut Cx,
     call: Root<'_>,
@@ -328,9 +302,6 @@ fn force_x_i(
     let depth = cx.eval_depth();
     cx.set_eval_depth(depth + 2);
     let r: RResult<()> = (|| {
-        // Fast path: direct element extraction for plain unclassed vectors
-        // (standard storage or robigo's compact_intseq) with in-bounds scalar
-        // integer `ind`, bypassing `do_subset2_dflt` and `materialize_subset_args`.
         let mut v = Some(v);
         {
             let (xv, iv) = (x.bind(cx), ind.bind(cx));
@@ -389,8 +360,6 @@ fn force_x_i(
     Ok(true)
 }
 
-/// [`force_x_i`]'s guards: `X` in `rho` is `x` without a class, `i` is
-/// `ind`, and `[[` from `rho` is base's primitive.
 pub(crate) fn x_i_guards(cx: &Cx, call: Root<'_>, rho: Root<'_>, x: Root<'_>, ind: Root<'_>) -> bool {
     let tmp = call.bind(cx).as_cons().and_then(|c| c.cdr().as_cons()).map(|c| c.car());
     let Some(t) = tmp.and_then(|t| t.as_cons()) else { return false };
@@ -433,8 +402,6 @@ pub(crate) fn x_i_guards(cx: &Cx, call: Root<'_>, rho: Root<'_>, x: Root<'_>, in
     }
 }
 
-/// `forceAndCall(n, FUN, ...)`: the call `FUN(...)` made of the rest of
-/// the call, its first `n` arguments forced before a closure's body runs.
 // R: eval.c:do_forceAndCall
 pub fn do_force_and_call(
     cx: &mut Cx,
@@ -502,8 +469,6 @@ pub fn eval_call(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RR
                     // SAFETY: a function bound in a live frame.
                     Some(fun) => f.set(cx, unsafe { Ref::from_sexp(fun, cx) }),
                     None => {
-                        // "This picks the correct/better error expression for
-                        // replacement calls running in the AST interpreter."
                         let g = cx.global_context();
                         let ecall = if g.callflag() == ctxt::CCODE { s.root(cx, g.call()) } else { call };
                         cx.find_fun3(head, rho, Some(ecall), f)?;
@@ -550,9 +515,6 @@ pub(crate) fn apply_resolved(cx: &mut Cx, call: Root<'_>, fr: Root<'_>, rho: Roo
             return Ok(());
         }
         match t {
-            // the arguments from the call in rho, as promiseArgs makes
-            // them; a call made at run time has no call site (no match
-            // plan)
             CLOSXP => crate::args::apply(
                 cx,
                 call,

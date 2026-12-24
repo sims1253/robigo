@@ -16,15 +16,12 @@
 //!   two appenders to one file leave the second's line first, unless the
 //!   first was closed and opened again; a `gzcon`'s file is flushed too
 //!   (its gzip header, written at open).
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use std::process::Command;
 
 #[path = "common/db_tree.rs"]
 mod db_tree;
 
-/// A per-test directory under the temporary one, removed when the guard
-/// drops, so a failed assertion does not leave it behind.
 struct TempDir(std::path::PathBuf);
 
 impl TempDir {
@@ -134,7 +131,6 @@ fn a_connection_left_open_is_written_at_exit() {
     }
 }
 
-/// `robigo-rt FILE` for `src` written to `dir/name.R`: (stdout, status).
 fn run_script(dir: &std::path::Path, name: &str, src: &str) -> (String, Option<i32>) {
     let script = dir.join(format!("{name}.R"));
     std::fs::write(&script, src).unwrap();

@@ -14,18 +14,12 @@ use common::*;
 use robigo_rt::Profile;
 use robigo_rtcore::types::PROMSXP;
 
-/// A version 3 header, the session's encoding (`UTF-8`).
 const H3: &str = "A\n3\n263682\n197888\n5\nUTF-8\n";
-/// A character vector `"abc"`.
 const ABC: &str = "16\n1\n262153\n3\nabc\n";
 /// A namespace reference to a namespace no session registers: its read
 /// calls `..getNamespace`, which runs `loadNamespace`.
 const UNREGISTERED: &str = "249\n0\n2\n262153\n14\nrobigoNoSuchNs\n262153\n3\n1.0\n";
 
-/// Whether the routing's check says that forcing a lazy-load binding of
-/// the record `record` runs code. A record it calls code-free is then
-/// forced, and the read must signal no condition: the scan's answer
-/// checked against the reader's.
 fn runs_code(ses: &mut Session, record: &str) -> bool {
     let lit = record.replace('\\', "\\\\").replace('\n', "\\n");
     let src = format!(
@@ -147,8 +141,6 @@ fn the_fetch_check_follows_the_readers_grammar() {
         // range, as get_read_ref has it, not an overflow
         assert!(runs_code(ses, &format!("{H3}238\n2\n255\nNA\n")), "a reference index of NA");
 
-        // a long length's upper part over 65536 ("invalid upper part of
-        // serialized vector length")
         assert!(runs_code(ses, &format!("{H3}16\n-1\n65537\n0\n")), "a long length over the limit");
     });
 }
@@ -157,8 +149,6 @@ fn the_fetch_check_follows_the_readers_grammar() {
 /// TRUE)`, after the header: one shared cell (none used), the code
 /// `LDCONST 0; RETURN`, two constants.
 const BC_5L: &str = "21\n1\n13\n4\n12\n16\n0\n1\n2\n13\n13\n1\n5\n13\n781\n4\nNA\n0\n0\n0\n1026\n1\n262153\n5\nclass\n16\n1\n262153\n16\nexpressionsIndex\n254\n";
-/// The same of `quote(f(x, x))`: a BCREPDEF, a BCREPREF, and references
-/// to symbols read before (`511`, `767`).
 const BC_FXX: &str = "21\n2\n13\n10\n12\n23\n1\n29\n2\n29\n2\n38\n0\n1\n4\n244\n0\n6\n254\n0\n1\n262153\n1\nf\n2\n254\n0\n1\n262153\n1\nx\n2\n254\n0\n767\n0\n254\n1\n511\n21\n13\n4\n12\n20\n0\n1\n3\n1\n767\n243\n0\n13\n781\n4\nNA\n1\n1\n1\n1026\n1\n262153\n5\nclass\n16\n1\n262153\n16\nexpressionsIndex\n254\n13\n781\n10\nNA\n0\n0\n0\n0\n0\n0\n0\n0\n0\n1026\n1023\n16\n1\n262153\n16\nexpressionsIndex\n254\n";
 /// `1:n` as GNU R writes it: a compact_intseq, its state `c(n, 1, inc)`.
 fn compact(n: u64, inc: i32) -> String {
@@ -167,10 +157,6 @@ fn compact(n: u64, inc: i32) -> String {
     )
 }
 
-/// What the reader refuses past the strings and symbols: byte code
-/// R_bcEncode does not encode or whose shared cells are out of range,
-/// references out of range, environments, string vectors' elements,
-/// compact sequences, and nesting deeper than the C stack has room for.
 #[test]
 fn the_fetch_check_refuses_what_the_reader_refuses() {
     booted(|| {
@@ -262,8 +248,6 @@ fn the_fetch_check_refuses_what_the_reader_refuses() {
         let nest = |d: usize| format!("{H3}{}254\n{}", "6\n".repeat(d), "254\n".repeat(d));
         assert!(!runs_code(ses, &nest(50)), "50 levels");
         assert!(runs_code(ses, &nest(20000)), "20000 levels");
-        // a symbol whose name is a symbol, 100000 deep: refused at the
-        // first, a name that is no CHARSXP
         assert!(runs_code(ses, &format!("{H3}{}254\n", "1\n".repeat(100000))), "symbols named by symbols");
     });
 }

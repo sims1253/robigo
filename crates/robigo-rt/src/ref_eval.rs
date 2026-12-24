@@ -1,16 +1,3 @@
-//! Naive AST reference evaluator over `LANGSXP` (`ROBIGO_REF_EVAL=1`;
-//! `docs/g3.md` §9.1, §16).
-//!
-//! Direct port of GNU R 4.6.2's `eval.c:eval`, `applyClosure`, and the 17
-//! language specials (`if`, `while`, `for`, `repeat`, `break`, `next`,
-//! `return`, `function`, `<-`, `=`, `<<-`, `{`, `.Internal`, `quote`,
-//! `missing`, `&&`, `||`) without compiling expressions to VM IR or bytecode.
-//! Every other special (`[`, `[[`, `$`, `switch`, `on.exit`, `substitute`,
-//! `UseMethod`, `NextMethod`, `Recall`, ...) and every builtin runs through
-//! `robigo-rt`'s real handlers, which call back into `eval` here.
-//!
-//! Activated per isolate at [`crate::install`] time when `ROBIGO_REF_EVAL=1`.
-
 #![allow(unsafe_code)]
 
 use crate::ops;
@@ -22,7 +9,6 @@ use robigo_rtcore::{
 
 // ---- entry points ---------------------------------------------------------------
 
-/// Naive AST `eval(e, rho)` over `LANGSXP` (GNU R 4.6.2 `eval.c:eval`).
 // R: eval.c:eval
 #[cold]
 pub fn eval(cx: &mut Cx, e: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
@@ -52,9 +38,6 @@ pub fn eval(cx: &mut Cx, e: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()
                 unsafe { crate::eval::symbol_value(cx, e.bind(cx).sexp(), rho, out) }
             }
             PROMSXP => crate::eval::force(cx, e, out),
-            // In reference AST mode, unwrap any BCODESXP (e.g. pre-compiled
-            // base-library closures) to its source expression and evaluate it
-            // through the AST interpreter.
             BCODESXP => cx.scope(|cx, s| {
                 let src = s.root(cx, robigo_rtbuiltins::bytecode::expr(cx, e.bind(cx)));
                 eval(cx, src, rho, out)
@@ -72,7 +55,6 @@ pub fn eval(cx: &mut Cx, e: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()
     r
 }
 
-/// The isolate's `eval_call` hook under `ROBIGO_REF_EVAL=1`.
 // R: eval.c:eval (LANGSXP)
 pub fn eval_call(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     eval(cx, call, rho, out)
@@ -93,7 +75,6 @@ pub fn force_and_call_indexed(
 
 // ---- LANGSXP dispatch -----------------------------------------------------------
 
-/// Evaluate a `LANGSXP` call directly over the AST (`eval.c:1209-1286`).
 // R: eval.c:eval (LANGSXP)
 fn eval_lang(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
@@ -136,8 +117,6 @@ fn eval_lang(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResul
 
 // ---- closures -------------------------------------------------------------------
 
-/// Naive AST `applyClosure(call, op, arglist, rho, supplied, unpromise)`
-/// (`eval.c:2292-2403`).
 // R: eval.c:applyClosure, applyClosure_core, R_execClosure
 #[cold]
 #[allow(clippy::too_many_arguments)]
@@ -154,8 +133,6 @@ pub fn apply_closure(
     apply_closure_in::<false>(cx, call, op, arglist, rho, supplied, unpromise, out)
 }
 
-/// [`apply_closure`] for `Exec`/`Tailcall` continuation steps
-/// ([`crate::tailcall`]).
 pub fn apply_closure_exec(
     cx: &mut Cx,
     call: Root<'_>,
@@ -167,8 +144,6 @@ pub fn apply_closure_exec(
     apply_closure_in::<true>(cx, call, op, arglist, rho, None, true, out)
 }
 
-/// [`apply_closure`] for an S3 method whose arguments are the generic
-/// record's `promargs`.
 // R: objects.c:dispatchMethod, applyMethod
 #[cold]
 pub fn apply_closure_generic(
@@ -267,8 +242,6 @@ fn apply_closure_in<const EXEC: bool>(
 
 // ---- language specials ----------------------------------------------------------
 
-/// Evaluate one of the 17 language specials (`prims::Special`) directly over
-/// `LANGSXP` without compiling to VM IR.
 #[cold]
 #[allow(clippy::too_many_arguments)]
 pub fn run_special(
@@ -319,7 +292,6 @@ pub fn run_special(
     Ok(())
 }
 
-/// `do_if` (eval.c:2695).
 // R: eval.c:do_if
 fn do_if(cx: &mut Cx, call: Root<'_>, args: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
@@ -345,7 +317,6 @@ fn do_if(cx: &mut Cx, call: Root<'_>, args: Root<'_>, rho: Root<'_>, out: Out<'_
     })
 }
 
-/// `do_begin` (`{`, eval.c:2978).
 // R: eval.c:do_begin
 fn do_begin(cx: &mut Cx, call: Root<'_>, args: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     if args.bind(cx).sexptype() == NILSXP {
@@ -394,7 +365,6 @@ fn do_begin(cx: &mut Cx, call: Root<'_>, args: Root<'_>, rho: Root<'_>, out: Out
     })
 }
 
-/// `do_while` (eval.c:2888).
 // R: eval.c:do_while
 fn do_while(cx: &mut Cx, call: Root<'_>, args: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     let n = args.bind(cx).len().unwrap_or(0);
@@ -436,7 +406,6 @@ fn do_while(cx: &mut Cx, call: Root<'_>, args: Root<'_>, rho: Root<'_>, out: Out
     })
 }
 
-/// `do_repeat` (eval.c:2935).
 // R: eval.c:do_repeat
 fn do_repeat(cx: &mut Cx, call: Root<'_>, args: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     let n = args.bind(cx).len().unwrap_or(0);
@@ -467,8 +436,6 @@ fn do_repeat(cx: &mut Cx, call: Root<'_>, args: Root<'_>, rho: Root<'_>, out: Ou
     })
 }
 
-/// Drop guard that releases the sequence link count (`DECREMENT_LINKS(val)`)
-/// on every exit from `do_for`.
 struct ForSeqGuard<'a>(Root<'a>);
 
 impl Drop for ForSeqGuard<'_> {
@@ -484,7 +451,6 @@ impl Drop for ForSeqGuard<'_> {
     }
 }
 
-/// `do_for` (eval.c:2751).
 // R: eval.c:do_for
 fn do_for(cx: &mut Cx, call: Root<'_>, args: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     let nargs = args.bind(cx).len().unwrap_or(0);
@@ -567,8 +533,6 @@ fn do_for(cx: &mut Cx, call: Root<'_>, args: Root<'_>, rho: Root<'_>, out: Out<'
     })
 }
 
-/// Extract element `i` of `for` sequence `val` (advancing `list_cur` for
-/// `LISTSXP`).
 fn for_element<'s>(
     cx: &mut Cx,
     s: Scope<'s>,
@@ -648,7 +612,6 @@ fn for_element<'s>(
     }
 }
 
-/// `do_break` (`break` and `next`, eval.c:2965).
 // R: eval.c:do_break
 fn do_break(cx: &mut Cx, call: Root<'_>, args: Root<'_>, rho: Root<'_>, mask: i32, name: &str) -> RResult<()> {
     let n = args.bind(cx).len().unwrap_or(0);
@@ -656,7 +619,6 @@ fn do_break(cx: &mut Cx, call: Root<'_>, args: Root<'_>, rho: Root<'_>, mask: i3
     Err(cx.find_context(mask, rho, None))
 }
 
-/// `do_return` (eval.c:3003).
 // R: eval.c:do_return
 fn do_return(cx: &mut Cx, call: Root<'_>, args: Root<'_>, rho: Root<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
@@ -672,7 +634,6 @@ fn do_return(cx: &mut Cx, call: Root<'_>, args: Root<'_>, rho: Root<'_>) -> RRes
     })
 }
 
-/// `do_function` (eval.c:3133).
 // R: eval.c:do_function
 fn do_function(cx: &mut Cx, args: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     let n = args.bind(cx).len().unwrap_or(0);
@@ -773,7 +734,6 @@ fn do_set(cx: &mut Cx, call: Root<'_>, args: Root<'_>, rho: Root<'_>, code: u16,
     })
 }
 
-/// `do_quote` (coerce.c:2930).
 // R: coerce.c:do_quote
 fn do_quote(cx: &mut Cx, call: Root<'_>, args: Root<'_>, out: Out<'_>) -> RResult<()> {
     let n = args.bind(cx).len().unwrap_or(0);
@@ -838,7 +798,6 @@ fn do_logic2(cx: &mut Cx, call: Root<'_>, args: Root<'_>, rho: Root<'_>, op: u16
     })
 }
 
-/// `do_missing` (envir.c:2782).
 // R: envir.c:do_missing
 fn do_missing(cx: &mut Cx, call: Root<'_>, args: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     let n = args.bind(cx).len().unwrap_or(0);
@@ -860,7 +819,6 @@ fn do_missing(cx: &mut Cx, call: Root<'_>, args: Root<'_>, rho: Root<'_>, out: O
     })
 }
 
-/// `do_internal` (names.c:1370).
 // R: names.c:do_internal
 fn do_internal(cx: &mut Cx, call: Root<'_>, _op: Root<'_>, args: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     let n = args.bind(cx).len().unwrap_or(0);
@@ -888,8 +846,6 @@ fn do_internal(cx: &mut Cx, call: Root<'_>, _op: Root<'_>, args: Root<'_>, rho: 
         if op_type == BUILTINSXP {
             crate::call::internal_evallist(cx, call, internal_op, rho, out)?;
         } else {
-            // SPECIALSXP `.Internal` (e.g. `lapply`, `vapply`, `cbind`, `rbind`,
-            // `Recall`, `NextMethod`, `withVisible`).
             cx.with_pp_excess(1, |cx| {
                 let flag = def.print();
                 cx.set_visible(true);
@@ -959,7 +915,6 @@ fn check_env_call(cx: &mut Cx, rho: Sexp, call: Root<'_>, who: &str) -> RResult<
     Err(cx.error_call(Some(call), &msg))
 }
 
-/// `asLogicalNoNA(x, call)` (eval.c:2701).
 fn as_logical_no_na(cx: &mut Cx, x: Root<'_>, call: Root<'_>) -> RResult<bool> {
     let len = robigo_rtbuiltins::builtin::length_mut(cx, x)?.unwrap_or(1);
     if len > 1 {
@@ -982,7 +937,6 @@ fn as_logical_no_na(cx: &mut Cx, x: Root<'_>, call: Root<'_>) -> RResult<bool> {
     Ok(cond != 0)
 }
 
-/// Type check + `asLogical2(s, 1, call)` for `&&`/`||` (logic.c:283-296).
 fn logic2_operand(cx: &mut Cx, x: Root<'_>, call: Root<'_>, opname: &str, first: bool) -> RResult<i32> {
     let number = {
         let r = x.bind(cx);
@@ -1012,7 +966,6 @@ fn logic2_operand(cx: &mut Cx, x: Root<'_>, call: Root<'_>, opname: &str, first:
     Ok(crate::vm::as_logical(cx, r))
 }
 
-/// `check1arg(args, call, formal)` on a pairlist cell (util.c:Rf_check1arg).
 fn check1arg_cell(cx: &mut Cx, args: Root<'_>, call: Root<'_>, formal: &str) -> RResult<()> {
     let tag = args.bind(cx).as_cons().and_then(|c| c.tag().as_sym());
     let Some(t) = tag else { return Ok(()) };

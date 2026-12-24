@@ -18,7 +18,6 @@
 //! `robigo_conformance` documents. The binary variable is rt's own: CI's
 //! `test` job points `ROBIGO_CONF_BIN` at the old runtime's binary for the
 //! whole workspace.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use robigo_conformance as conf;
 use std::path::{Path, PathBuf};
@@ -137,9 +136,6 @@ fn has_rt_home_tools(bin: &Path, checkout: &Path) -> Result<bool, String> {
     }
 }
 
-/// The probe's verdicts, with fake binaries: what it printed when it ran,
-/// a skip for a binary with no tree, and an error (not a skip) for any
-/// other failure.
 #[test]
 fn the_r_home_tools_probe_fails_on_a_failing_probe() {
     use std::os::unix::fs::PermissionsExt;

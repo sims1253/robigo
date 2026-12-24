@@ -2,7 +2,6 @@
 //! environment writer's rule reads: an isolate whose construction panics
 //! is not left counted. Its own test binary, so that no other test's
 //! isolates change the count meanwhile.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use robigo_rtcore::{Options, OwnedIsolate, live_isolate_count};
 

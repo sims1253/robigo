@@ -5,7 +5,6 @@
 //! closure to drop its `srcref` and the expansion of compact row names,
 //! are avoided: robigo-rt keeps no srcrefs, and compact row names are
 //! compared as the sequences they stand for).
-
 use crate::attrib::{Attr, attrs};
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Char, Cx, Lgl, Out, RResult, Ref, Root, View};
@@ -35,7 +34,6 @@ fn keep_src_attrs(t: u8, ignore_srcref: bool, strip_body_src: bool, name: &[u8])
     !(strip_body_src && matches!(name, b"srcref" | b"srcfile" | b"wholeSrcref"))
 }
 
-/// What `identical` cannot compare yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NotYet(pub &'static str);
 
@@ -52,8 +50,6 @@ pub fn seql(cx: &Cx, a: Char<'_>, b: Char<'_>) -> bool {
     a != na && b != na && crate::text::seql(crate::coerce::text(a), crate::coerce::text(b), cx.locale())
 }
 
-/// `neWithNaN(x, y, str)`: whether two doubles differ under the
-/// strictness `NUM_EQ | (SINGLE_NA << 1)`.
 // R: identical.c:neWithNaN
 fn ne_with_nan(x: f64, y: f64, num_eq: bool, single_na: bool) -> bool {
     if single_na {
@@ -76,8 +72,6 @@ fn ne_with_nan(x: f64, y: f64, num_eq: bool, single_na: bool) -> bool {
     x.to_bits() != y.to_bits()
 }
 
-/// The value `getAttrib(x, R_RowNamesSymbol)` would give, as a sequence
-/// of integers if it is compact `c(NA, n)` (`1:|n|`), else the value.
 enum RowNames<'g> {
     Seq(usize),
     Value(Ref<'g>),
@@ -95,8 +89,6 @@ fn row_names(v: Ref<'_>) -> RowNames<'_> {
     RowNames::Value(v)
 }
 
-/// `R_compute_identical` of two row names values (each as `getAttrib`
-/// expands it).
 fn row_names_identical(cx: &Cx, x: Ref<'_>, y: Ref<'_>, flags: u32) -> Result<bool, NotYet> {
     let is_seq = |v: Ref<'_>, n: usize| {
         v.sexptype() == INTSXP
@@ -113,7 +105,6 @@ fn row_names_identical(cx: &Cx, x: Ref<'_>, y: Ref<'_>, flags: u32) -> Result<bo
     }
 }
 
-/// `R_compute_identical(x, y, flags)`.
 // R: identical.c:R_compute_identical
 pub fn compute_identical(cx: &Cx, x: Ref<'_>, y: Ref<'_>, flags: u32) -> Result<bool, NotYet> {
     compute_identical_inner(cx, x, y, flags & IDENT_KNOWN_FLAGS)
@@ -294,7 +285,6 @@ fn compute_identical_inner(cx: &Cx, x: Ref<'_>, y: Ref<'_>, flags: u32) -> Resul
     })
 }
 
-/// One step of the in-order attribute walk.
 fn attr_pair(cx: &Cx, x: Ref<'_>, y: Ref<'_>, a: &Attr<'_>, b: &Attr<'_>, flags: u32) -> Result<bool, NotYet> {
     let _ = (x, y);
     let same = if a.tag.name_bytes() == b"row.names" {
@@ -305,7 +295,6 @@ fn attr_pair(cx: &Cx, x: Ref<'_>, y: Ref<'_>, a: &Attr<'_>, b: &Attr<'_>, flags:
     Ok(same && seql(cx, a.tag.name(cx), b.tag.name(cx)))
 }
 
-/// `asFlag(x, name)`: a logical that is not NA.
 fn as_flag(cx: &mut Cx, args: Args<'_>, i: usize, name: &str) -> RResult<bool> {
     let v = crate::util::as_logical(cx, args.get(cx, i));
     if v == i32::MIN {
@@ -475,8 +464,6 @@ fn compute_identical_altrep_inner(cx: &mut Cx, x: Root<'_>, y: Root<'_>, flags: 
             if nx != ny {
                 return Ok(false);
             }
-            // Compare elements via read-only DATAPTR (atomics) or ALTSTRING_ELT (STRSXP),
-            // without attributes (already compared above).
             cx.scope(|cx, s| {
                 let mx = if x.bind(cx).needs_rooted_altrep() {
                     s.capture(cx, |cx, o| cx.altrep_to_std_vec_dataptr(x, false, o))?
@@ -572,8 +559,6 @@ fn compute_identical_altrep_inner(cx: &mut Cx, x: Root<'_>, y: Root<'_>, flags: 
     }
 }
 
-/// `.Internal(identical(x, y, num.eq, single.NA, attrib.as.set,
-/// ignore.bytecode, ignore.environment, ignore.srcref, extptr.as.ref))`.
 // R: identical.c:do_identical
 pub fn do_identical(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let nargs = args.len();

@@ -1,5 +1,3 @@
-//! `.Internal(strsplit(x, split, fixed, perl, useBytes))`.
-
 use super::{
     Elt, Fail, Pcre, Report, Subj, bytes_new, have, input, mark_bytes_old, mark_known, only_ascii, pattern,
     pcre_exec_error, strings, tr_char, tre_comp_native, tre_exec, tre_fail, utf8clen, wide_input, wide_utf8, wtrans,
@@ -10,11 +8,8 @@ use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Char, Cx, Encoding, LARGE, ListKind, Out, RResult, RSym, Ref, Root, Safepoint};
 use robigo_text::tre::{self, Match, Regex};
 
-/// The result for one string: NA (`ScalarString(NA_STRING)`), or its
-/// pieces.
 type Pieces = Option<Vec<Elt>>;
 
-/// How the strings are matched (do_strsplit's flags).
 #[derive(Clone, Copy)]
 struct Mode {
     fixed: bool,
@@ -25,8 +20,6 @@ struct Mode {
     loc: robigo_rtcore::Locale,
 }
 
-/// The mark of a piece of `x`'s string `xi` cut by the fixed, PCRE or
-/// byte-ERE paths.
 fn piece_mark(m: &Mode, xi: Char<'_>) -> Encoding {
     if m.use_bytes {
         bytes_new(m.have_bytes_input)
@@ -191,7 +184,6 @@ pub fn do_strsplit(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     Ok(())
 }
 
-/// Phase 2: every string split.
 #[allow(clippy::too_many_arguments)]
 fn split_all(
     cx: &Cx,
@@ -253,8 +245,6 @@ fn split_all(
     Ok(ans)
 }
 
-/// `split = ""`: the string's characters (bytes when `useBytes`, or when
-/// it is ASCII or in a single-byte locale and not UTF-8).
 fn split_chars(cx: &Cx, m: &Mode, xi: Char<'_>, i: usize, rep: &mut Report) -> Pieces {
     if xi == cx.na_string() {
         return None;
@@ -386,14 +376,11 @@ fn split_perl(
     Ok(())
 }
 
-/// The first match of `re` in `s`: `Ok(None)` for none, `Err` the status
-/// the loop stops at.
 fn tre_first(re: &Regex, s: Subj<'_>) -> Result<Result<Option<Match>, tre::Status>, Fail> {
     let mut pm = [Match::UNSET];
     Ok(tre_exec(re, s, &mut pm, 0)?.map(|m| m.then_some(pm[0])))
 }
 
-/// ERE in wchar_t.
 #[allow(clippy::too_many_arguments)]
 fn split_wide(
     cx: &Cx,
@@ -445,7 +432,6 @@ fn split_wide(
     Ok(())
 }
 
-/// ERE in normal chars -- single byte.
 #[allow(clippy::too_many_arguments)]
 fn split_bytes(
     cx: &Cx,

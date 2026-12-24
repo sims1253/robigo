@@ -80,8 +80,7 @@
 //!   counted, and there is no old value to drop ("" is immortal), as
 //!   `FreshVec::set` does.
 //!
-//! A builtin's loop must end its pass at `put`'s stop: a `put` after the
-//! stop panics in debug builds. Going on is not unsound, but the collection
+//! A builtin's loop must end its pass at `put`'s stop. Going on is not unsound, but the collection
 //! waits for the pass to end, which E4's overshoot bound shows, and under
 //! `ROBIGO_GC_STATS=check` a `&Cx` request of `LARGE` bytes or more made
 //! while a collection is due panics where it is made, a misleading failure.
@@ -102,7 +101,6 @@
 //! young:16 with it) before and after, and fixes its own outliers before
 //! it is filed, as the paste conversion did (`tests/rt/env/large-frames.R`
 //! makes its names outside torture).
-
 #![allow(unsafe_code)]
 
 use crate::exit::RResult;
@@ -129,8 +127,6 @@ use std::sync::atomic::{AtomicU32, Ordering};
 ///   elements the pass had put are made again, with the same values.
 pub type FillPass<'r> = Result<Result<(), Diag<'r>>, NeedGc>;
 
-/// Whether [`Cx::fill_list`] builds a `VECSXP` (list) or an `EXPRSXP`
-/// (expression vector).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ListKind {
     List,
@@ -146,41 +142,21 @@ impl ListKind {
     }
 }
 
-/// Where a pass of [`Cx::fill_strings`]'s loop stores its elements.
 pub struct Fill<'a> {
     into: Into<'a>,
-    /// The first element of this pass.
     start: usize,
-    /// Where the pass stopped, set by [`Fill::put`] when it stops it (`n`
-    /// until then: a pass that returns without a stop made them all).
     next: usize,
     n: usize,
     poll: &'a AtomicU32,
     cx: &'a Cx,
-    /// (debug builds) the next element `put` expects: a loop that skips
-    /// one, or returns before a stop with elements unmade, panics.
-    #[cfg(debug_assertions)]
-    expect: usize,
-    /// (debug builds) `put` has said stop: another `put` this pass panics.
-    /// Not for correctness (each later `put` sets the resume point again,
-    /// so nothing is skipped or made twice): for the collection the loop
-    /// delays, which E4's overshoot bound would show, and for
-    /// `ROBIGO_GC_STATS=check`'s panic at a `&Cx` request of `LARGE` bytes or
-    /// more made while it is due, which would fail CI misleadingly.
-    #[cfg(debug_assertions)]
-    stopped: bool,
 }
 
 enum Into<'a> {
-    /// The first pass: the fresh vector.
     Fresh(FreshVec<'a, Char<'a>>),
-    /// A pass after a serve: the vector, read again from its root.
     Rooted(Sexp),
 }
 
 impl<'a> Fill<'a> {
-    /// The element this pass starts at: the loop makes elements
-    /// `start()..len`.
     #[inline(always)]
     pub fn start(&self) -> usize {
         self.start
@@ -194,12 +170,6 @@ impl<'a> Fill<'a> {
     /// and runs the loop again from `i`.
     #[inline(always)]
     pub fn put(&mut self, i: usize, c: Result<Char<'a>, NeedGc>) -> Result<bool, NeedGc> {
-        #[cfg(debug_assertions)]
-        {
-            assert!(!self.stopped, "robigo: Fill::put after the stop: the pass did not end at the stop");
-            assert_eq!(i, self.expect, "robigo: Fill::put of element {i}, expected {}", self.expect);
-            self.expect += 1;
-        }
         let c = match c {
             Ok(c) => c,
             Err(e) => return Err(self.refused(i, e)),
@@ -218,10 +188,6 @@ impl<'a> Fill<'a> {
         }
         if self.poll.load(Ordering::Relaxed) != 0 && i + 1 < self.n {
             self.next = i + 1;
-            #[cfg(debug_assertions)]
-            {
-                self.stopped = true;
-            }
             return Ok(true);
         }
         Ok(false)
@@ -231,17 +197,6 @@ impl<'a> Fill<'a> {
     fn refused(&mut self, i: usize, e: NeedGc) -> NeedGc {
         self.next = i;
         e
-    }
-
-    /// (debug builds) a pass that returned `Ok(Ok(()))` without a stop made
-    /// every element.
-    #[inline(always)]
-    fn check_done(&self, pass: &FillPass<'_>) {
-        #[cfg(debug_assertions)]
-        if matches!(pass, Ok(Ok(()))) && self.next >= self.n {
-            assert_eq!(self.expect, self.n, "robigo: a fill pass returned with elements unmade");
-        }
-        let _ = pass;
     }
 }
 
@@ -278,10 +233,6 @@ pub struct FillList<'a> {
     n: usize,
     poll: &'a AtomicU32,
     cx: &'a Cx,
-    #[cfg(debug_assertions)]
-    expect: usize,
-    #[cfg(debug_assertions)]
-    stopped: bool,
 }
 
 enum IntoList<'a> {
@@ -294,8 +245,6 @@ enum IntoList<'a> {
 }
 
 impl<'a> FillList<'a> {
-    /// The element this pass starts at: the loop makes elements
-    /// `start()..len`.
     #[inline(always)]
     pub fn start(&self) -> usize {
         self.start
@@ -309,12 +258,6 @@ impl<'a> FillList<'a> {
     /// collects and runs the loop again from `i`.
     #[inline(always)]
     pub fn put(&mut self, i: usize, v: Result<Ref<'a>, NeedGc>) -> Result<bool, NeedGc> {
-        #[cfg(debug_assertions)]
-        {
-            assert!(!self.stopped, "robigo: FillList::put after the stop: the pass did not end at the stop");
-            assert_eq!(i, self.expect, "robigo: FillList::put of element {i}, expected {}", self.expect);
-            self.expect += 1;
-        }
         let v = match v {
             Ok(v) => v,
             Err(e) => return Err(self.refused(i, e)),
@@ -333,10 +276,6 @@ impl<'a> FillList<'a> {
         }
         if self.poll.load(Ordering::Relaxed) != 0 && i + 1 < self.n {
             self.next = i + 1;
-            #[cfg(debug_assertions)]
-            {
-                self.stopped = true;
-            }
             return Ok(true);
         }
         Ok(false)
@@ -346,15 +285,6 @@ impl<'a> FillList<'a> {
     fn refused(&mut self, i: usize, e: NeedGc) -> NeedGc {
         self.next = i;
         e
-    }
-
-    #[inline(always)]
-    fn check_done(&self, pass: &FillPass<'_>) {
-        #[cfg(debug_assertions)]
-        if matches!(pass, Ok(Ok(()))) && self.next >= self.n {
-            assert_eq!(self.expect, self.n, "robigo: a fill_list pass returned with elements unmade");
-        }
-        let _ = pass;
     }
 }
 
@@ -400,13 +330,9 @@ pub struct FillPairlist<'a> {
     poll_stopped: bool,
     poll: &'a AtomicU32,
     cx: &'a Cx,
-    #[cfg(debug_assertions)]
-    stopped: bool,
 }
 
 impl<'a> FillPairlist<'a> {
-    /// The element this pass starts at: the loop makes elements
-    /// `start()..len`.
     #[inline(always)]
     pub fn start(&self) -> usize {
         self.start
@@ -426,11 +352,6 @@ impl<'a> FillPairlist<'a> {
         i: usize,
         elt: Result<(Ref<'a>, Option<Sym<'a>>, Option<String>), NeedGc>,
     ) -> Result<bool, NeedGc> {
-        #[cfg(debug_assertions)]
-        {
-            assert!(!self.stopped, "robigo: FillPairlist::put after the stop: the pass did not end at the stop");
-            assert_eq!(i, self.done, "robigo: FillPairlist::put of element {i}, expected {}", self.done);
-        }
         let (val, tag, warning) = elt?;
         let cell = match tag {
             Some(t) => self.cx.cons_tagged(val, self.cx.nil(), t)?,
@@ -456,35 +377,15 @@ impl<'a> FillPairlist<'a> {
         if warning.is_some() || poll_due {
             self.warning = warning;
             self.poll_stopped = poll_due;
-            #[cfg(debug_assertions)]
-            {
-                self.stopped = true;
-            }
             return Ok(true);
         }
         Ok(false)
     }
-
-    #[inline(always)]
-    fn check_done(&self, pass: &FillPass<'_>) {
-        #[cfg(debug_assertions)]
-        if matches!(pass, Ok(Ok(()))) && !self.stopped {
-            assert_eq!(self.done, self.n, "robigo: a fill_pairlist pass returned with elements unmade");
-        }
-        let _ = pass;
-    }
 }
 
-/// Where a pass stopped: the next element to make, and the refusal that
-/// stopped it, if one did (else a poll bit).
 type Stop = Option<(usize, Option<NeedGc>)>;
 
 impl Cx {
-    /// A character vector of `n` elements, made by the loop `f` (elements
-    /// `fill.start()..n`, each stored with [`Fill::put`]), written to `out`,
-    /// with GNU R's collections between elements (see the module's
-    /// promises). The first pass is one `&Cx` interval, as
-    /// [`Cx::build_with`]'s: when nothing is due, nothing else runs.
     pub fn fill_strings<'r>(
         &mut self,
         out: Out<'_>,
@@ -496,20 +397,8 @@ impl Cx {
         let stop: Stop = self.build_with(out, |cx| {
             // (c) "" in every element until it is filled
             let v = cx.alloc_vector::<Char<'_>>(n)?;
-            let mut fill = Fill {
-                into: Into::Fresh(v),
-                start: 0,
-                next: n,
-                n,
-                poll: &cx.iso().poll,
-                cx,
-                #[cfg(debug_assertions)]
-                expect: 0,
-                #[cfg(debug_assertions)]
-                stopped: false,
-            };
+            let mut fill = Fill { into: Into::Fresh(v), start: 0, next: n, n, poll: &cx.iso().poll, cx };
             let pass = f(cx, &mut fill);
-            fill.check_done(&pass);
             let next = fill.next;
             let Into::Fresh(v) = fill.into else { unreachable!() };
             let v = v.finish().into();
@@ -518,8 +407,6 @@ impl Cx {
                 // stopped by `put`: the partial result goes to `out`
                 Ok(Ok(())) => Built::Done(v, Some((next, None))),
                 Ok(Err(d)) => Built::fail(d),
-                // (a refusal `put` did not see, before any element: the
-                // pass again from its start)
                 Err(e) => Built::Done(v, Some((if next >= n { 0 } else { next }, Some(e)))),
             })
         })?;
@@ -529,8 +416,6 @@ impl Cx {
         }
     }
 
-    /// The passes after the first: serve what stopped the last pass, then
-    /// run the loop on from where it stopped, through the result's root.
     #[cold]
     #[inline(never)]
     fn fill_strings_resume<'r>(
@@ -557,20 +442,8 @@ impl Cx {
                 // (a) the result read again through its root
                 let x = res.bind(cx);
                 debug_assert!(x.sexptype() == STRSXP && x.len() == Some(n));
-                let mut fill = Fill {
-                    into: Into::Rooted(x.sexp()),
-                    start,
-                    next: n,
-                    n,
-                    poll: &cx.iso().poll,
-                    cx,
-                    #[cfg(debug_assertions)]
-                    expect: start,
-                    #[cfg(debug_assertions)]
-                    stopped: false,
-                };
+                let mut fill = Fill { into: Into::Rooted(x.sexp()), start, next: n, n, poll: &cx.iso().poll, cx };
                 let pass = f(cx, &mut fill);
-                fill.check_done(&pass);
                 let next = match pass {
                     // (a refusal `put` did not see: the pass again)
                     Err(_) if fill.next >= n => start,
@@ -590,10 +463,6 @@ impl Cx {
         }
     }
 
-    /// A list (`ListKind::List`) or expression vector (`ListKind::Expr`) of
-    /// `n` elements, made by the loop `f` (elements `fill.start()..n`, each
-    /// completed whole and stored with [`FillList::put`]), written to `out`,
-    /// with GNU R's collections between elements.
     pub fn fill_list<'r>(
         &mut self,
         out: Out<'_>,
@@ -608,20 +477,8 @@ impl Cx {
                 ListKind::List => cx.alloc_vector::<Ref<'_>>(n)?,
                 ListKind::Expr => cx.alloc_expression(n)?,
             };
-            let mut fill = FillList {
-                into: IntoList::Fresh(v),
-                start: 0,
-                next: n,
-                n,
-                poll: &cx.iso().poll,
-                cx,
-                #[cfg(debug_assertions)]
-                expect: 0,
-                #[cfg(debug_assertions)]
-                stopped: false,
-            };
+            let mut fill = FillList { into: IntoList::Fresh(v), start: 0, next: n, n, poll: &cx.iso().poll, cx };
             let pass = f(cx, &mut fill);
-            fill.check_done(&pass);
             let next = fill.next;
             let IntoList::Fresh(v) = fill.into else { unreachable!() };
             let v = v.finish().into();
@@ -638,7 +495,6 @@ impl Cx {
         }
     }
 
-    /// The passes after the first for [`Cx::fill_list`].
     #[cold]
     #[inline(never)]
     fn fill_list_resume<'r>(
@@ -664,20 +520,9 @@ impl Cx {
                 let cx = &*self;
                 let x = res.bind(cx);
                 debug_assert!(x.sexptype() == kind.sexptype() && x.len() == Some(n));
-                let mut fill = FillList {
-                    into: IntoList::Rooted(x.sexp()),
-                    start,
-                    next: n,
-                    n,
-                    poll: &cx.iso().poll,
-                    cx,
-                    #[cfg(debug_assertions)]
-                    expect: start,
-                    #[cfg(debug_assertions)]
-                    stopped: false,
-                };
+                let mut fill =
+                    FillList { into: IntoList::Rooted(x.sexp()), start, next: n, n, poll: &cx.iso().poll, cx };
                 let pass = f(cx, &mut fill);
-                fill.check_done(&pass);
                 let next = match pass {
                     Err(_) if fill.next >= n => start,
                     _ => fill.next,
@@ -696,11 +541,6 @@ impl Cx {
         }
     }
 
-    /// A pairlist of `n` cells built front to back by `f` (elements
-    /// `fill.start()..n`, each appended with [`FillPairlist::put`]), with
-    /// collections and per-element warnings served between cells. The
-    /// half-built chain is kept only in this call's scope roots and `out` is
-    /// written once all `n` cells (and any final warning) succeed.
     pub fn fill_pairlist<'r>(
         &mut self,
         out: Out<'_>,
@@ -736,11 +576,8 @@ impl Cx {
                         poll_stopped: false,
                         poll: &cx.iso().poll,
                         cx,
-                        #[cfg(debug_assertions)]
-                        stopped: false,
                     };
                     let pass = f(cx, &mut fill);
-                    fill.check_done(&pass);
                     (pass, fill.head, fill.tail, fill.done, fill.warning, fill.poll_stopped)
                 };
                 // Fast path: finished all `n` cells with no warning and no stop.

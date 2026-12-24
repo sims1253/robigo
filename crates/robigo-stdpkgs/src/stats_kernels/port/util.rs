@@ -1,6 +1,3 @@
-//! PORT optimizer core utilities, machine constants, callbacks, and parameter
-//! checking (`port.c`, `portsrc.f:divset/dv7dfl/dr7mdc/dparck/drldst/...`).
-
 use robigo_numerics::linpack::{ddot, dnrm2};
 
 /// Callbacks for PORT optimizer trace output and user-interrupt checks.
@@ -8,13 +5,9 @@ use robigo_numerics::linpack::{ddot, dnrm2};
 /// Corresponds to `ditsum`, `dn2cvp`, `dn2rdp`, `ds7cpr`, and `stopx` in
 /// GNU R's `port.c` / `portsrc.f`.
 pub trait PortCallbacks {
-    /// Iteration summary hook (`port.c:ditsum`).
     fn ditsum(&mut self, _d: &[f64], _g: &[f64], _iv: &mut [i32], _v: &mut [f64], _x: &[f64]) {}
-    /// Covariance matrix print hook (`port.c:dn2cvp`).
     fn dn2cvp(&mut self, _iv: &[i32], _p: usize, _v: &[f64]) {}
-    /// Regression diagnostics print hook (`port.c:dn2rdp`).
     fn dn2rdp(&mut self, _iv: &[i32], _n: usize, _rd: &[f64], _v: &[f64]) {}
-    /// Linear parameters print hook (`port.c:ds7cpr`).
     fn ds7cpr(&mut self, _c: &[f64], _iv: &[i32], _l: usize) {}
     /// User-interrupt hook (`portsrc.f:stopx`); return `true` to stop early.
     fn stopx(&mut self) -> bool {
@@ -22,7 +15,6 @@ pub trait PortCallbacks {
     }
 }
 
-/// Default no-op callbacks for PORT optimizer routines.
 #[derive(Default, Debug, Clone, Copy)]
 pub struct NoopPortCallbacks;
 impl PortCallbacks for NoopPortCallbacks {}
@@ -52,14 +44,12 @@ pub fn dr7mdc(k: i32) -> f64 {
     }
 }
 
-/// Inner product of two vectors (`port.c:dd7tpr`).
 // R: port.c:dd7tpr
 #[cold]
 pub fn dd7tpr(p: usize, x: &[f64], y: &[f64]) -> f64 {
     ddot(p, x, y)
 }
 
-/// `w[i] = a * x[i] + y[i]` (`port.c:dv2axy`).
 // R: port.c:dv2axy
 #[cold]
 pub fn dv2axy(n: usize, w: &mut [f64], a: f64, x: &[f64], y: &[f64]) {
@@ -68,7 +58,6 @@ pub fn dv2axy(n: usize, w: &mut [f64], a: f64, x: &[f64], y: &[f64]) {
     }
 }
 
-/// In-place `y[i] = a * x[i] + y[i]` (when `w` aliases `y` in `dv2axy`).
 #[inline]
 pub fn dv2axy_inplace_y(n: usize, a: f64, x: &[f64], y: &mut [f64]) {
     for i in 0..n {
@@ -76,14 +65,12 @@ pub fn dv2axy_inplace_y(n: usize, a: f64, x: &[f64], y: &mut [f64]) {
     }
 }
 
-/// Euclidean 2-norm of a vector (`port.c:dv2nrm`).
 // R: port.c:dv2nrm
 #[cold]
 pub fn dv2nrm(n: usize, x: &[f64]) -> f64 {
     dnrm2(n, x)
 }
 
-/// Copy `n` doubles from `src` to `dest` (`port.c:dv7cpy`).
 // R: port.c:dv7cpy
 #[cold]
 pub fn dv7cpy(n: usize, dest: &mut [f64], src: &[f64]) {
@@ -114,7 +101,6 @@ pub fn dv7prm(n: usize, ip: &[i32], x: &mut [f64]) {
     x[..n].copy_from_slice(&xcp);
 }
 
-/// Scale `src` by `scal` into `dest` (`port.c:dv7scl`).
 // R: port.c:dv7scl
 #[cold]
 pub fn dv7scl(n: usize, dest: &mut [f64], scal: f64, src: &[f64]) {
@@ -123,7 +109,6 @@ pub fn dv7scl(n: usize, dest: &mut [f64], scal: f64, src: &[f64]) {
     }
 }
 
-/// In-place scale `x[i] *= scal` (when `dest` aliases `src` in `dv7scl`).
 #[inline]
 pub fn dv7scl_inplace(n: usize, x: &mut [f64], scal: f64) {
     for v in x.iter_mut().take(n) {
@@ -131,21 +116,18 @@ pub fn dv7scl_inplace(n: usize, x: &mut [f64], scal: f64) {
     }
 }
 
-/// Fill `dest[..n]` with constant `c` (`port.c:dv7scp`).
 // R: port.c:dv7scp
 #[cold]
 pub fn dv7scp(n: usize, dest: &mut [f64], c: f64) {
     dest[..n].fill(c);
 }
 
-/// Swap `x[..n]` and `y[..n]` (`port.c:dv7swp`).
 // R: port.c:dv7swp
 #[cold]
 pub fn dv7swp(n: usize, x: &mut [f64], y: &mut [f64]) {
     x[..n].swap_with_slice(&mut y[..n]);
 }
 
-/// Copy `n` integers from `src` to `dest` (`port.c:i7copy`).
 // R: port.c:i7copy
 #[cold]
 pub fn i7copy(n: usize, dest: &mut [i32], src: &[i32]) {
@@ -218,7 +200,6 @@ pub fn dv7vmp(n: usize, x: &mut [f64], y: &[f64], z: &[f64], k: i32) {
     }
 }
 
-/// In-place `x[i] = x[i] * z[i]^k` (when `x` aliases `y` in `dv7vmp`).
 #[inline]
 pub fn dv7vmp_inplace_y(n: usize, x: &mut [f64], z: &[f64], k: i32) {
     if k < 0 {
@@ -232,7 +213,6 @@ pub fn dv7vmp_inplace_y(n: usize, x: &mut [f64], z: &[f64], k: i32) {
     }
 }
 
-/// Relative difference between `x` and `x0` scaled by `d` (`portsrc.f:DRLDST`).
 // R: portsrc.f:DRLDST
 pub fn drldst(p: usize, d: &[f64], x: &[f64], x0: &[f64]) -> f64 {
     let mut emax = 0.0;
@@ -373,7 +353,6 @@ pub fn divset(alg: i32, iv: &mut [i32], liv: usize, lv: usize, v: &mut [f64]) ->
     Ok(())
 }
 
-/// Check PORT parameters (`portsrc.f:DPARCK`).
 // R: portsrc.f:DPARCK
 pub fn dparck(alg: i32, d: &[f64], iv: &mut [i32], liv: usize, lv: usize, n: usize, v: &mut [f64]) {
     const ALGSAV: usize = 51;

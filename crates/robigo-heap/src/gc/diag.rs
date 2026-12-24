@@ -26,21 +26,16 @@
 //! The marks a collection leaves are those of the plain path: marking is
 //! monotone, so scanning the segments between the classification of the
 //! weak references and the keeping of their fields changes nothing.
-
 use super::*;
 use std::collections::HashSet;
 use std::io::Write;
 
-/// Where the pin report goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PinReportTo {
     Stderr,
-    /// A file, appended to (stderr if it cannot be opened).
     Path(std::path::PathBuf),
 }
 
-/// A report: a weak reference decided on precise marks whose key a C word
-/// reached.
 struct Hit {
     weak: Sexp,
     key: Sexp,
@@ -50,7 +45,6 @@ struct Hit {
 }
 
 pub(super) struct Diag {
-    /// where the report goes, as asked
     to: Option<PinReportTo>,
     /// `None`: no report (the strong library only); `Some(None)`: stderr
     report: Option<Option<std::fs::File>>,
@@ -58,13 +52,9 @@ pub(super) struct Diag {
     // (BuildFx, not std's RandomState: seeding that can reach a process-global
     // lazy cell, `/dev/urandom`'s, that a fork could catch mid-way; Sol r8 S14)
     seen: HashSet<(usize, usize, usize), BuildFx>,
-    /// `dladdr` per routine: (library, symbol)
     names: HashMap<usize, (String, String), BuildFx>,
     // this collection's
-    /// scanning only the strong library's segments
     strong_phase: bool,
-    /// weak references whose key is unmarked on the precise marks, and
-    /// whether a word reached it yet
     cand: Vec<(Sexp, Sexp, bool)>,
     open: usize,
     hits: Vec<Hit>,
@@ -106,7 +96,6 @@ impl Diag {
         }))
     }
 
-    /// The routine's library (without `lib` and `.so`) and symbol.
     fn name(&mut self, f: usize) -> &(String, String) {
         self.names.entry(f).or_insert_with(|| crate::os::routine_name(f))
     }
@@ -154,8 +143,6 @@ impl Diag {
     }
 }
 
-/// What `scan_words_diag` hands its callback: the core, the report and the
-/// segment's routine.
 struct DiagScan {
     core: *mut Core,
     d: *mut Diag,
@@ -163,15 +150,11 @@ struct DiagScan {
 }
 
 impl Core {
-    /// Report weak references decided dead while a C word reaches their key
-    /// (`ROBIGO_GC_PIN_REPORT`), to `to`, or stop with None.
     pub fn set_pin_report(&mut self, to: Option<PinReportTo>) {
         let strong = self.diag.as_mut().and_then(|d| d.strong.take());
         self.diag = Diag::new(to, strong);
     }
 
-    /// Scan the segments of library `dll`'s routines as strong roots
-    /// (`ROBIGO_GC_STRONG_DLL`), or stop with None.
     pub fn set_strong_dll(&mut self, dll: Option<&str>) {
         let to = self.diag.as_mut().and_then(|d| d.to.take());
         self.diag = Diag::new(to, dll.filter(|s| !s.is_empty()).map(str::to_string));
@@ -229,9 +212,6 @@ impl Core {
         }
     }
 
-    /// [`Core::scan_segments`] for the diagnostics: segment by segment, each
-    /// with its routine, word by word.
-    ///
     /// # Safety
     /// As for [`Core::scan_segments`].
     unsafe extern "C" fn scan_segments_diag(ctx: *mut c_void) {
@@ -256,9 +236,6 @@ impl Core {
         }
     }
 
-    /// [`Core::scan_words`] for the diagnostics: after each word that marks
-    /// something, what it reaches, and which candidates' keys that marked.
-    ///
     /// # Safety
     /// As for [`Core::scan_words`].
     unsafe fn scan_words_diag(&mut self, d: &mut Diag, routine: usize, from: usize, to: usize) {
@@ -278,9 +255,6 @@ impl Core {
         }
     }
 
-    /// `scan_words_diag`'s answer to a word `v` at `at` in the heap's
-    /// address range.
-    ///
     /// # Safety
     /// `ctx` is the `DiagScan` `scan_words_diag` passed, marking.
     unsafe extern "C" fn diag_hit(ctx: *mut c_void, at: usize, v: usize) {

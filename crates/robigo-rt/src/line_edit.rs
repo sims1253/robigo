@@ -5,24 +5,16 @@
 //! enabled (not `--no-readline`, not overridden by `ptr_R_ReadConsole`, and
 //! not piped stdin). Restores original `termios` via an RAII guard on every
 //! return, error, interrupt, or unwind.
-
 use robigo_rtcore::Cx;
 
-/// Outcome of reading a single line with the terminal line editor.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) enum LineEditResult {
-    /// Complete line ending in `\n`.
     Line(Vec<u8>),
-    /// End of file (Ctrl-D on an empty line or closed TTY).
     Eof,
-    /// User interrupt (Ctrl-C / `SIGINT`).
     Interrupt,
-    /// Terminal could not be placed in raw mode; caller should fall back to
-    /// plain canonical `fgets`.
     Fallback,
 }
 
-/// Read one line from TTY fd 0 with line editing and history navigation.
 #[cfg(unix)]
 pub(crate) fn read_line_interactive(cx: &mut Cx, prompt: &[u8], history: &[String]) -> LineEditResult {
     unix::read_line_interactive(cx, prompt, history)
@@ -38,8 +30,6 @@ mod unix {
     use super::LineEditResult;
     use robigo_rtcore::Cx;
 
-    /// RAII guard restoring stdin `termios` on drop (including early return,
-    /// interrupt, or panic).
     struct RawModeGuard {
         fd: i32,
         orig: libc::termios,
@@ -88,7 +78,6 @@ mod unix {
         history: &'a [String],
         /// `None` when editing the fresh line; `Some(idx)` when viewing `history[idx]`.
         hist_pos: Option<usize>,
-        /// Draft buffer saved when first stepping up into history.
         draft: Vec<char>,
     }
 
@@ -221,7 +210,6 @@ mod unix {
         chars.map(|c| robigo_text::ri18n_wcwidth(c as u32).max(0) as usize).sum()
     }
 
-    /// Read one byte from fd 0 while observing `SIGINT` via `wait_readable_or`.
     fn read_byte_interruptible(cx: &mut Cx) -> ByteRead {
         if cx.take_user_interrupt() {
             return ByteRead::Interrupt;
@@ -247,7 +235,6 @@ mod unix {
         }
     }
 
-    /// Poll fd 0 with a short timeout for follow-up bytes of an ESC sequence.
     #[allow(unsafe_code)]
     fn read_esc_byte_timeout(timeout_ms: i32) -> Option<u8> {
         let mut pfd = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
@@ -269,7 +256,6 @@ mod unix {
         Interrupt,
     }
 
-    /// Decode a UTF-8 character starting with lead byte `first`.
     fn read_utf8_char(cx: &mut Cx, first: u8) -> Option<char> {
         if first < 0x80 {
             return Some(first as char);
@@ -293,7 +279,6 @@ mod unix {
         std::str::from_utf8(&bytes[..expected]).ok().and_then(|s| s.chars().next())
     }
 
-    /// Find the newest history entry at or before `start_from` containing `needle`.
     fn find_reverse_match(history: &[String], needle: &str, start_from: usize) -> Option<usize> {
         if history.is_empty() {
             return None;

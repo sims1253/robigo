@@ -5,7 +5,6 @@
 //! Not here yet, each an error that says so: a frame number as `envir`
 //! (`R_sysframe` needs C2's contexts) and environments that are S4
 //! objects (`R_getS4DataSlot`).
-
 use crate::attrib::{Attr, Attrs};
 use crate::text::to_native;
 use crate::util::{as_logical, not_yet, str2type};
@@ -13,11 +12,8 @@ use robigo_rtcore::RSym;
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Char, Cx, Encoding, Out, RError, RResult, Ref, Root, Scope, View};
 
-/// GNU R's `FUNSXP`: the mode "function" (closures and primitives).
 const FUNSXP: u8 = 99;
 
-/// The `mode` of a lookup (`str2mode`): any value, or values of a type
-/// (`FUNSXP` for functions), an S4 object being `OBJSXP` with `s4`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Mode {
     ty: u8,
@@ -28,8 +24,6 @@ impl Mode {
     const ANY: Mode = Mode { ty: ANYSXP, s4: false };
 }
 
-/// `str2mode(modestr, &wants_S4)`: None for a name `str2type` does not
-/// know.
 // R: envir.c:str2mode
 fn str2mode(s: &[u8]) -> Option<Mode> {
     match s {
@@ -49,7 +43,6 @@ fn mode_class(t: u8) -> u8 {
     }
 }
 
-/// `.Internal(assign(x, value, envir, inherits))`.
 // R: envir.c:do_assign
 pub fn do_assign(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let def = crate::row!("assign", true);
@@ -113,8 +106,6 @@ pub fn do_assign(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     })
 }
 
-/// `.Internal(delayedAssign(x, value, eval.env, assign.env))`: `x` bound
-/// in `assign.env` to a promise of the expression `value` in `eval.env`.
 // R: builtin.c:do_delayed
 pub fn do_delayed(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let def = crate::row!("delayedAssign", true);
@@ -212,7 +203,6 @@ fn find_var1_mode(
     })
 }
 
-/// The mode argument of `get`/`exists` (`CADDR(args)`), checked.
 fn mode_arg(cx: &mut Cx, m: Root<'_>) -> RResult<Mode> {
     let s: Option<Vec<u8>> = m
         .bind(cx)
@@ -229,8 +219,6 @@ fn mode_arg(cx: &mut Cx, m: Root<'_>) -> RResult<Mode> {
     }
 }
 
-/// str2mode's "invalid 'mode' argument '%s'" of `CHAR(mode)`: the string's
-/// bytes as they are.
 // R: envir.c:str2mode
 fn bad_mode(cx: &mut Cx, mode: &[u8]) -> RError {
     let mut m = b"invalid 'mode' argument '".to_vec();
@@ -336,7 +324,6 @@ pub fn do_get<const CODE: u8>(
     })
 }
 
-/// `GET_VALUE`: a promise is evaluated (`eval(rval, genv)`).
 fn get_value(cx: &mut Cx, rval: Root<'_>, out: Out<'_>) -> RResult<()> {
     if rval.bind(cx).sexptype() == PROMSXP {
         return cx.eval_promise(rval, out);
@@ -345,8 +332,6 @@ fn get_value(cx: &mut Cx, rval: Root<'_>, out: Out<'_>) -> RResult<()> {
     Ok(())
 }
 
-/// `.Internal(mget(x, envir, mode, ifnotfound, inherits))`: a list of the
-/// values, named by `x`.
 // R: envir.c:do_mget, envir.c:gfind
 pub fn do_mget(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("mget", true).check_arity(cx, call, args)?;
@@ -411,9 +396,6 @@ pub fn do_mget(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: 
     })
 }
 
-/// `gfind(name, env, mode, wants_S4, ifnotfound, inherits, enclos)`: the
-/// value, `ifnotfound` (called with the name when it is a function) if
-/// there is none; a promise is forced.
 // R: envir.c:gfind
 #[allow(clippy::too_many_arguments)]
 fn gfind<'s>(
@@ -461,8 +443,6 @@ fn gfind<'s>(
     Ok(rval)
 }
 
-/// `.Internal(ls(envir, all.names, sorted))`: the names `envir` binds,
-/// in listing order or sorted (`sortVector`, the string collation).
 // R: envir.c:do_ls, R_lsInternal3
 pub fn do_ls(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("ls", true).check_arity(cx, call, args)?;
@@ -475,8 +455,6 @@ pub fn do_ls(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: O
     ls_internal3(cx, args.root(0), all, sorted, Some(call), out)
 }
 
-/// `R_lsInternal3(env, all, sorted)`: binding names of `env`, optionally
-/// including dot-names and sorted with `sortVector` collation.
 // R: envir.c:R_lsInternal3
 pub fn ls_internal3(
     cx: &mut Cx,
@@ -585,9 +563,6 @@ fn sort_vector_str(cx: &mut Cx, call: Option<Root<'_>>, x: &mut [(Vec<u8>, Encod
     }
 }
 
-/// `.Internal(env2list(x, all.names, sorted))`: `as.list.environment`, the
-/// values of `x`'s bindings (a promise forced, an active binding called)
-/// named in listing order, or ordered by name (`orderVector1`).
 // R: envir.c:do_env2list, FrameValues
 pub fn do_env2list(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("env2list", true).check_arity(cx, call, args)?;
@@ -708,8 +683,6 @@ pub fn do_env2list(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     })
 }
 
-/// `do_globalenv`, `do_baseenv`, `do_emptyenv`: the three fixed
-/// environments.
 // R: envir.c:do_globalenv, do_baseenv, do_emptyenv
 fn fixed_env(
     cx: &mut Cx,
@@ -754,7 +727,6 @@ pub fn do_binding_type(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
 
 // ---- locks, active bindings, env.profile, list2env -------------------------
 
-/// `.Internal(lockEnvironment(env, bindings))`.
 // R: envir.c:do_lockEnv
 pub fn do_lock_env(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("lockEnvironment", true).check_arity(cx, call, args)?;
@@ -765,7 +737,6 @@ pub fn do_lock_env(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     Ok(())
 }
 
-/// `.Internal(lockBinding(sym, env))`.
 // R: envir.c:do_lockBnd (PRIMVAL 0)
 pub fn do_lock_bnd(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("lockBinding", true).check_arity(cx, call, args)?;
@@ -783,7 +754,6 @@ pub fn do_unlock_bnd(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
     Ok(())
 }
 
-/// `.Internal(bindingIsLocked(sym, env))`.
 // R: envir.c:do_bndIsLocked
 pub fn do_bnd_is_locked(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("bindingIsLocked", true).check_arity(cx, call, args)?;
@@ -792,7 +762,6 @@ pub fn do_bnd_is_locked(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
     Ok(())
 }
 
-/// `.Internal(makeActiveBinding(sym, fun, env))`.
 // R: envir.c:do_mkActiveBnd
 pub fn do_mk_active_bnd(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("makeActiveBinding", true).check_arity(cx, call, args)?;
@@ -801,7 +770,6 @@ pub fn do_mk_active_bnd(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
     Ok(())
 }
 
-/// `.Internal(bindingIsActive(sym, env))`.
 // R: envir.c:do_bndIsActive, R_BindingIsActive
 pub fn do_bnd_is_active(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("bindingIsActive", true).check_arity(cx, call, args)?;
@@ -810,16 +778,12 @@ pub fn do_bnd_is_active(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
     Ok(())
 }
 
-/// `.Internal(activeBindingFunction(sym, env))`.
 // R: envir.c:do_activeBndFun, R_ActiveBindingFunction
 pub fn do_active_bnd_fun(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("activeBindingFunction", true).check_arity(cx, call, args)?;
     cx.active_binding_function(args.root(0), args.root(1), out)
 }
 
-/// The innermost promise of the chain `p` (`promiseUnwrap`: a promise
-/// whose code is a promise is followed), or None for a cycle (Floyd's
-/// detection, as GNU R's: "cycle detected in promise chain").
 // R: envir.c:promiseUnwrap
 fn promise_unwrap(p: Ref<'_>) -> Option<Ref<'_>> {
     fn code_of(x: Ref<'_>) -> Option<Ref<'_>> {
@@ -847,14 +811,10 @@ fn promise_unwrap(p: Ref<'_>) -> Option<Ref<'_>> {
     }
 }
 
-/// What the binding accessors read of a delayed or forced binding.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Delayed {
-    /// `R_DelayedBindingExpression`
     Expr,
-    /// `R_ForcedBindingExpression`
     Forced,
-    /// `R_DelayedBindingEnvironment`
     Env,
 }
 
@@ -897,25 +857,21 @@ fn delayed_binding(cx: &mut Cx, sym: Root<'_>, env: Root<'_>, what: Delayed, out
     })
 }
 
-/// C API `R_DelayedBindingExpression(sym, env)`.
 // R: envir.c:R_DelayedBindingExpression
 pub fn delayed_binding_expr(cx: &mut Cx, sym: Root<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     delayed_binding(cx, sym, env, Delayed::Expr, out)
 }
 
-/// C API `R_DelayedBindingEnvironment(sym, env)`.
 // R: envir.c:R_DelayedBindingEnvironment
 pub fn delayed_binding_env(cx: &mut Cx, sym: Root<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     delayed_binding(cx, sym, env, Delayed::Env, out)
 }
 
-/// C API `R_ForcedBindingExpression(sym, env)`.
 // R: envir.c:R_ForcedBindingExpression
 pub fn forced_binding_expr(cx: &mut Cx, sym: Root<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     delayed_binding(cx, sym, env, Delayed::Forced, out)
 }
 
-/// `.Internal(delayedBindingExpression(sym, env))`.
 // R: envir.c:do_delayedBindingExpr
 pub fn do_delayed_binding_expr(
     cx: &mut Cx,
@@ -928,7 +884,6 @@ pub fn do_delayed_binding_expr(
     delayed_binding(cx, args.root(0), args.root(1), Delayed::Expr, out)
 }
 
-/// `.Internal(delayedBindingEnvironment(sym, env))`.
 // R: envir.c:do_delayedBindingEnv
 pub fn do_delayed_binding_env(
     cx: &mut Cx,
@@ -941,7 +896,6 @@ pub fn do_delayed_binding_env(
     delayed_binding(cx, args.root(0), args.root(1), Delayed::Env, out)
 }
 
-/// `.Internal(forcedBindingExpression(sym, env))`.
 // R: envir.c:do_forcedBindingExpr
 pub fn do_forced_binding_expr(
     cx: &mut Cx,
@@ -954,8 +908,6 @@ pub fn do_forced_binding_expr(
     delayed_binding(cx, args.root(0), args.root(1), Delayed::Forced, out)
 }
 
-/// `.Internal(env.profile(env))`: a hashed environment's table as
-/// `list(size, nchains, counts)`; NULL for one without a table.
 // R: envir.c:do_envprofile, R_HashProfile
 pub fn do_envprofile(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("env.profile", true).check_arity(cx, call, args)?;
@@ -986,8 +938,6 @@ pub fn do_envprofile(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
     })
 }
 
-/// `.Internal(list2env(x, envir))`: each element of the named list `x`
-/// defined in `envir` under its name; `envir` is the result.
 // R: envir.c:do_list2env
 pub fn do_list2env(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("list2env", true).check_arity(cx, call, args)?;
@@ -1021,7 +971,6 @@ pub fn do_list2env(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
 
 // ---- new.env, `...` (B2b) ---------------------------------------------------
 
-/// `.Internal(new.env(hash, parent, size))`.
 // R: envir.c:do_newenv
 pub fn do_newenv(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("new.env", true).check_arity(cx, call, args)?;
@@ -1046,9 +995,6 @@ pub fn do_newenv(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     })
 }
 
-/// `R_findDotsEnv(env)` then the frame's `...` value: the first
-/// environment outwards whose frame binds `...` to a `...` list or the
-/// missing argument, and that value; None if there is none.
 // R: envir.c:R_findDotsEnv
 fn dots_value<'s>(cx: &mut Cx, s: Scope<'s>, env: Root<'_>) -> RResult<Option<Root<'s>>> {
     // the frame found, then its `...` read again (an active binding runs
@@ -1057,12 +1003,10 @@ fn dots_value<'s>(cx: &mut Cx, s: Scope<'s>, env: Root<'_>) -> RResult<Option<Ro
     frame_dots(cx, s, e)
 }
 
-/// `length_DOTS(vl)`: a `...` list's length, 0 for the missing argument.
 fn dots_len(x: Ref<'_>) -> usize {
     if x.sexptype() == DOTSXP { crate::coerce::xlength(x) } else { 0 }
 }
 
-/// `...length()`.
 // R: envir.c:do_dotsLength, R_DotsLength
 pub fn do_dots_length(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("...length").check_arity(cx, call, args)?;
@@ -1075,7 +1019,6 @@ pub fn do_dots_length(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>
     })
 }
 
-/// `...names()`.
 // R: envir.c:do_dotsNames, R_DotsNames
 pub fn do_dots_names(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("...names").check_arity(cx, call, args)?;
@@ -1087,7 +1030,6 @@ pub fn do_dots_names(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>,
     })
 }
 
-/// `...elt(n)`: the `n`th element of `...`, evaluated.
 // R: envir.c:do_dotsElt, R_DotsElt, ddfindInFrame
 pub fn do_dots_elt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("...elt").check_arity(cx, call, args)?;
@@ -1104,8 +1046,6 @@ pub fn do_dots_elt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, o
     })
 }
 
-/// `R_DotsElt(i, env)`: element `i` of `env`'s `...`, evaluated in `env` if
-/// it is a promise or the missing argument.
 // R: envir.c:R_DotsElt
 fn dots_elt_value(cx: &mut Cx, s: Scope<'_>, env: Root<'_>, i: i32, out: Out<'_>) -> RResult<()> {
     let elt = dots_nth(cx, s, env, i)?;
@@ -1120,16 +1060,11 @@ fn dots_elt_value(cx: &mut Cx, s: Scope<'_>, env: Root<'_>, i: i32, out: Out<'_>
 
 // ---- the `...` accessors with an environment and `inherits` --------------------
 
-/// `resolveDotsEnv(env, inherits)`: with `inherits` the first environment
-/// outwards whose `...` is a `...` list or the missing argument
-/// (`R_findDotsEnv`), else `env` itself.
 // R: envir.c:resolveDotsEnv
 fn resolve_dots_env<'s>(cx: &mut Cx, s: Scope<'s>, env: Root<'_>, inherits: bool) -> RResult<Root<'s>> {
     if inherits { dots_env(cx, s, env) } else { Ok(s.root(cx, env.bind(cx))) }
 }
 
-/// `R_findVarInFrame(env, R_DotsSymbol)`: the frame's `...` value, None
-/// when it has none (`R_UnboundValue`).
 fn frame_dots<'s>(cx: &mut Cx, s: Scope<'s>, env: Root<'_>) -> RResult<Option<Root<'s>>> {
     if !matches!(env.bind(cx).view(), View::Env(_)) {
         // (GNU R's R_findVarInFrame reads it as an environment and crashes)
@@ -1142,7 +1077,6 @@ fn frame_dots<'s>(cx: &mut Cx, s: Scope<'s>, env: Root<'_>) -> RResult<Option<Ro
     Ok((v.bind(cx) != cx.unbound()).then_some(v))
 }
 
-/// [`resolve_dots_env`], then that frame's `...` value.
 fn dots_at<'s>(cx: &mut Cx, s: Scope<'s>, env: Root<'_>, inherits: bool) -> RResult<Option<Root<'s>>> {
     let e = resolve_dots_env(cx, s, env, inherits)?;
     frame_dots(cx, s, e)
@@ -1182,7 +1116,6 @@ fn dots_nth<'s>(cx: &mut Cx, s: Scope<'s>, rho: Root<'_>, i: i32) -> RResult<Roo
     Ok(s.root(cx, c.car()))
 }
 
-/// `.Internal(dotsExist(env, inherits))`.
 // R: envir.c:do_dotsExist, R_DotsExist
 pub fn do_dots_exist(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("dotsExist", true).check_arity(cx, call, args)?;
@@ -1198,7 +1131,6 @@ pub fn do_dots_exist(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
     Ok(())
 }
 
-/// `.Internal(dotsLength(env, inherits))`.
 // R: envir.c:do_CDotsLength, R_DotsLength
 pub fn do_cdots_length(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("dotsLength", true).check_arity(cx, call, args)?;
@@ -1212,7 +1144,6 @@ pub fn do_cdots_length(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
     })
 }
 
-/// `.Internal(dotsNames(env, inherits))`.
 // R: envir.c:do_CDotsNames, R_DotsNames
 pub fn do_cdots_names(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("dotsNames", true).check_arity(cx, call, args)?;
@@ -1225,8 +1156,6 @@ pub fn do_cdots_names(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
     })
 }
 
-/// `R_DotsNames` of the `...` value `v`: the tags, "" where there is none;
-/// NULL if none has one.
 // R: envir.c:R_DotsNames
 fn dots_names_of(cx: &mut Cx, v: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.build(out, |cx| {
@@ -1253,8 +1182,6 @@ fn dots_names_of(cx: &mut Cx, v: Root<'_>, out: Out<'_>) -> RResult<()> {
     })
 }
 
-/// `.Internal(dotsElt(i, env, inherits))`: the element, evaluated in `env`'s
-/// resolved frame if it is a promise or the missing argument.
 // R: envir.c:do_CDotsElt, R_DotsElt
 pub fn do_cdots_elt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("dotsElt", true).check_arity(cx, call, args)?;
@@ -1267,8 +1194,6 @@ pub fn do_cdots_elt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     })
 }
 
-/// `R_findDotsEnv(env)`: the first environment outwards whose `...` is a
-/// `...` list or the missing argument, else R_EmptyEnv.
 // R: envir.c:R_findDotsEnv
 fn dots_env<'s>(cx: &mut Cx, s: Scope<'s>, env: Root<'_>) -> RResult<Root<'s>> {
     let dots = s.root(cx, cx.sym(RSym::Dots));
@@ -1291,7 +1216,6 @@ fn dots_env<'s>(cx: &mut Cx, s: Scope<'s>, env: Root<'_>) -> RResult<Root<'s>> {
     }
 }
 
-/// What the element accessors read of a `...` element.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DotWhat {
     Type,
@@ -1333,19 +1257,16 @@ pub fn dot_type(cx: &mut Cx, i: i32, env: Root<'_>) -> RResult<i32> {
     dot_kind(cx, i, env).map(|k| k as i32)
 }
 
-/// C API `R_DotDelayedExpression(i, env)`.
 // R: envir.c:R_DotDelayedExpression
 pub fn dot_delayed_expr(cx: &mut Cx, i: i32, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     dot_element_in_frame(cx, i, env, DotWhat::DelayedExpr, out)
 }
 
-/// C API `R_DotDelayedEnvironment(i, env)`.
 // R: envir.c:R_DotDelayedEnvironment
 pub fn dot_delayed_env(cx: &mut Cx, i: i32, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     dot_element_in_frame(cx, i, env, DotWhat::DelayedEnv, out)
 }
 
-/// C API `R_DotForcedExpression(i, env)`.
 // R: envir.c:R_DotForcedExpression
 pub fn dot_forced_expr(cx: &mut Cx, i: i32, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     dot_element_in_frame(cx, i, env, DotWhat::ForcedExpr, out)
@@ -1398,8 +1319,6 @@ fn dot_element_in_frame(cx: &mut Cx, i: i32, env: Root<'_>, what: DotWhat, out: 
     })
 }
 
-/// `R_GetDotType`, `R_DotDelayedExpression`, `R_DotDelayedEnvironment`,
-/// `R_DotForcedExpression` of `(i, env, inherits)`.
 // R: envir.c:R_GetDotType, R_DotDelayedExpression, R_DotDelayedEnvironment, R_DotForcedExpression
 fn dot_element(cx: &mut Cx, args: Args<'_>, what: DotWhat, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
@@ -1410,28 +1329,24 @@ fn dot_element(cx: &mut Cx, args: Args<'_>, what: DotWhat, out: Out<'_>) -> RRes
     })
 }
 
-/// `.Internal(getDotType(i, env, inherits))`.
 // R: envir.c:do_dotType
 pub fn do_dot_type(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("getDotType", true).check_arity(cx, call, args)?;
     dot_element(cx, args, DotWhat::Type, out)
 }
 
-/// `.Internal(dotDelayedExpression(i, env, inherits))`.
 // R: envir.c:do_dotDelayedExpr
 pub fn do_dot_delayed_expr(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("dotDelayedExpression", true).check_arity(cx, call, args)?;
     dot_element(cx, args, DotWhat::DelayedExpr, out)
 }
 
-/// `.Internal(dotDelayedEnvironment(i, env, inherits))`.
 // R: envir.c:do_dotDelayedEnv
 pub fn do_dot_delayed_env(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("dotDelayedEnvironment", true).check_arity(cx, call, args)?;
     dot_element(cx, args, DotWhat::DelayedEnv, out)
 }
 
-/// `.Internal(dotForcedExpression(i, env, inherits))`.
 // R: envir.c:do_dotForcedExpr
 pub fn do_dot_forced_expr(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("dotForcedExpression", true).check_arity(cx, call, args)?;
@@ -1594,9 +1509,6 @@ pub fn do_builtins(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     })
 }
 
-/// `.Internal(remove(list, envir, inherits))`: each named variable removed
-/// from `envir` (or, with `inherits`, the first frame outwards that has
-/// it); a warning for each not found.
 // R: envir.c:do_remove
 pub fn do_remove(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("remove", true).check_arity(cx, call, args)?;
@@ -1663,8 +1575,6 @@ pub fn do_remove(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     })
 }
 
-/// `as.environment(x)`: an environment itself; a search-list name; a
-/// position (`pos2env`).
 // R: envir.c:do_as_environment, matchEnvir, pos2env
 pub fn do_as_environment(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("as.environment").check_arity(cx, call, args)?;
@@ -1793,7 +1703,6 @@ fn arg_len(cx: &Cx, args: Args<'_>) -> usize {
     args.get(cx, 0).len().unwrap_or(0)
 }
 
-/// `.Internal(environmentIsLocked(env))`.
 // R: envir.c:do_envIsLocked, R_EnvironmentIsLocked
 pub fn do_env_is_locked(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("environmentIsLocked", true).check_arity(cx, call, args)?;

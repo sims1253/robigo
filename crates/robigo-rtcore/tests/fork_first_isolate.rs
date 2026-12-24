@@ -11,7 +11,6 @@
 //! `Registration::new` takes the first lock (`isolate.rs`), so no
 //! interleaving lets a fork find one of them held before the handlers know
 //! it. The sibling tests in `src/fork_tests.rs` observe their overlap.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #[test]
 #[cfg(all(target_os = "linux", not(miri)))]

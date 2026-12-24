@@ -17,7 +17,6 @@
 //! - Replacing a root's value takes `&mut Cx` ([`Root::reset`],
 //!   [`Root::replace_from`], [`Root::replace_with`]), which ends every `Ref`
 //!   and slice read from it.
-
 #![allow(unsafe_code)]
 
 use crate::exit::RResult;
@@ -39,8 +38,6 @@ pub struct Scope<'s> {
 }
 
 impl Cx {
-    /// Open a root scope for `f`: roots pushed into it live until `f`
-    /// returns, unwinds or errs, and cannot be named after that.
     #[cfg_attr(feature = "poison-dead", track_caller)]
     // (`inline` for the quick profile, which has 256 codegen units and no
     // LTO: without it, a caller's instance of a generic `Cx` method was
@@ -60,8 +57,6 @@ impl Cx {
         f(self, s)
     }
 
-    /// Root `v` until [`Cx::release_global`]: the isolate's global table
-    /// (GNU R's precious list and API globals live there).
     pub fn global<'g>(&'g self, v: impl Into<Ref<'g>>) -> Global {
         let x = v.into().sexp();
         let iso = self.iso();
@@ -69,7 +64,6 @@ impl Cx {
         Global { iso: self.iso_ptr(), idx: iso.global_add(x) }
     }
 
-    /// Unroot a global. Takes `&mut Cx`: no `Ref` read through it survives.
     pub fn release_global(&mut self, g: Global) {
         if g.iso != self.iso_ptr() {
             foreign_handle();
@@ -78,7 +72,6 @@ impl Cx {
     }
 }
 
-/// Ends a scope: restores the value-stack top and the innermost scope.
 struct EndScope {
     iso: NonNull<Isolate>,
     frame: Frame,
@@ -108,7 +101,6 @@ impl<'s> Scope<'s> {
         iso
     }
 
-    /// Root `v` in this scope.
     #[inline]
     pub fn root<'g>(&self, cx: &'g Cx, v: impl Into<Ref<'g>>) -> Root<'s> {
         let iso = self.open(cx);
@@ -129,8 +121,6 @@ impl<'s> Scope<'s> {
         iso.stack().push_empty(n)
     }
 
-    /// An empty slot in this scope, for a callee to write its result into.
-    /// [`Out::root`] reads it afterwards (R_NilValue until written).
     #[inline]
     pub fn out(&self, cx: &Cx) -> Out<'s> {
         let iso = self.open(cx);
@@ -163,9 +153,6 @@ impl<'s> Scope<'s> {
         Ok(r)
     }
 
-    /// An argument window in this scope: `values`, then (if given) one
-    /// name per value, R_NilValue for none. Panics if the names do not
-    /// match the values one for one.
     pub fn args<'g>(&self, cx: &'g Cx, values: &[Ref<'g>], names: Option<&[Option<Sym<'g>>]>) -> Args<'s> {
         let iso = self.open(cx);
         let n = u32::try_from(values.len()).expect("robigo: too many arguments");
@@ -201,8 +188,6 @@ fn not_innermost() -> ! {
     panic!("robigo: rooting into a scope that is not the innermost open one")
 }
 
-/// A root: a value-stack slot of an open scope. `Copy`, 8 bytes; survives
-/// `&mut Cx` calls; cannot leave its scope.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
 pub struct Root<'s> {
@@ -228,9 +213,6 @@ impl<'s> Root<'s> {
         unsafe { (*self.slot.as_ptr()).as_object().expect("robigo: root slot does not hold an object") }
     }
 
-    /// The object rooted here, readable for the `&Cx` interval `'g`
-    /// (R_NilValue if the slot is still empty). Panics if the root is of
-    /// another isolate, or holds an unboxed value.
     #[inline(always)]
     pub fn bind<'g>(self, cx: &'g Cx) -> Ref<'g> {
         let iso = cx.iso();
@@ -251,9 +233,6 @@ impl<'s> Root<'s> {
         unsafe { Ref::from_sexp(x, cx) }
     }
 
-    /// Empty this root and return the slot as an `Out` to write it again.
-    /// Takes `&mut Cx`, so no `Ref` or slice read from the old value is
-    /// still in use.
     #[inline]
     pub fn reset(self, cx: &mut Cx) -> Out<'s> {
         let iso = cx.iso();
@@ -265,10 +244,6 @@ impl<'s> Root<'s> {
         Out { slot: self.slot, _s: PhantomData }
     }
 
-    /// Replace this root's object with `from`'s (`current = next`, both
-    /// roots) in one step: under `&mut Cx`, so no `Ref` or slice read from
-    /// the old object is still in use, and the slot holds an object
-    /// throughout. Panics if either root is of another isolate.
     #[inline]
     pub fn replace_from(self, cx: &mut Cx, from: Root<'_>) {
         let x = from.bind(cx).sexp();
@@ -342,14 +317,11 @@ impl<'s> Root<'s> {
         unsafe { iso.stack().read(self.slot) != Slot::EMPTY }
     }
 
-    /// The slot, for the raw layer (the VM, the collector's tests).
     #[inline(always)]
     pub fn as_ptr(self) -> *const Slot {
         self.slot.as_ptr()
     }
 
-    /// A root for a slot the raw layer owns (a VM register).
-    ///
     /// # Safety
     /// `slot` is a live value-stack slot of the isolate the root is bound
     /// with, and stays live for `'s`; it holds an object or is empty.
@@ -414,14 +386,11 @@ impl<'s> Out<'s> {
         unsafe { iso.stack().write(self.slot, Slot::object(x)) };
     }
 
-    /// The same slot as a root, to read the result once it is written.
     #[inline(always)]
     pub fn root(&self) -> Root<'s> {
         Root { slot: self.slot, _s: PhantomData }
     }
 
-    /// An `Out` for a slot the raw layer owns (the VM's destination).
-    ///
     /// # Safety
     /// `slot` is a live value-stack slot of the isolate that will be written
     /// through this `Out`, and stays live for `'s`. It should be empty:
@@ -432,9 +401,6 @@ impl<'s> Out<'s> {
     }
 }
 
-/// A call's arguments: a window of value-stack slots the caller rooted for
-/// `'a`, with optional names, and whether any argument is a package ALTREP
-/// object (so a builtin takes one branch for the common case, §2.4).
 #[derive(Clone, Copy)]
 pub struct Args<'a> {
     base: NonNull<Slot>,
@@ -461,7 +427,6 @@ impl<'a> Args<'a> {
         self.n == 0
     }
 
-    /// Argument `i` as a root. Panics if `i` is out of range.
     #[inline(always)]
     pub fn root(&self, i: usize) -> Root<'a> {
         assert!(i < self.len(), "robigo: argument {i} of {}", self.n);
@@ -469,14 +434,11 @@ impl<'a> Args<'a> {
         Root { slot: unsafe { self.base.add(i) }, _s: PhantomData }
     }
 
-    /// Argument `i`, readable for `'g`. Panics if `i` is out of range or
-    /// the window is of another isolate.
     #[inline(always)]
     pub fn get<'g>(&self, cx: &'g Cx, i: usize) -> Ref<'g> {
         self.root(i).bind(cx)
     }
 
-    /// The name of argument `i`, if it has one.
     pub fn name<'g>(&self, cx: &'g Cx, i: usize) -> Option<Sym<'g>> {
         assert!(i < self.len(), "robigo: argument {i} of {}", self.n);
         let names = self.names?;
@@ -485,23 +447,16 @@ impl<'a> Args<'a> {
         r.as_sym()
     }
 
-    /// Whether any argument is an ALTREP object (a package class's, or
-    /// one of robigo's own: [`Ref::own_class`]). One branch for the common
-    /// case (§2.4).
     #[inline(always)]
     pub fn any_altrep(&self) -> bool {
         self.any_alt
     }
 
-    /// Whether any argument is an allocating ALTREP vector that needs rooted
-    /// `&mut Cx` access (`AltrepStorage::DeferredString` or
-    /// `AltrepStorage::PackageAltrep`).
     #[inline(always)]
     pub fn any_rooted_altrep(&self) -> bool {
         self.any_alt && self.any_rooted_altrep_slow()
     }
 
-    /// Backwards-compatible alias for [`Args::any_rooted_altrep`].
     #[inline(always)]
     pub fn any_package_altrep(&self) -> bool {
         self.any_rooted_altrep()
@@ -519,8 +474,6 @@ impl<'a> Args<'a> {
         })
     }
 
-    /// The window the VM's dispatcher built.
-    ///
     /// # Safety
     /// `base` (and `names`, if given) start `n` live object slots of the
     /// isolate the window is read with, rooted for `'a`; `names` hold
@@ -543,8 +496,6 @@ pub struct Global {
 }
 
 impl Global {
-    /// The object, readable for `'g`. Panics if the global is of another
-    /// isolate.
     #[inline]
     pub fn bind<'g>(&self, cx: &'g Cx) -> Ref<'g> {
         if self.iso != cx.iso_ptr() {
@@ -704,8 +655,6 @@ impl Persist for Globals {
         } else {
             &[]
         };
-        // Compare live (non-excluded, non-null) slots by index where both
-        // exist; rebuilt-only excluded slots are skipped.
         let max_len = self.slots.len().max(other.slots.len());
         for i in 0..max_len {
             let idx = i as u32;

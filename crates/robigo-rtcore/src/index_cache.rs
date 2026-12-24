@@ -13,21 +13,16 @@
 //! (`call_out` / `call_native*` clears both caches). In-place mutations in
 //! Rust (`UniqueList`, `grow_in_place`, `remove_attrib`, `set_attrib_list`)
 //! invalidate or incrementally update the affected slot.
-
 #![allow(unsafe_code)]
 
 use crate::handle::{Char, Encoding, Ref};
 use crate::isolate::Cx;
 use robigo_heap::Sexp;
 
-/// Names vectors shorter than this are scanned linearly.
 pub(crate) const NAME_MIN_LEN: usize = 16;
-/// Maximum number of named vectors indexed concurrently.
 const NAME_SLOTS: usize = 4;
 
-/// Attribute lists shorter than this are scanned linearly.
 pub(crate) const ATTR_MIN_LEN: usize = 32;
-/// Maximum number of attribute lists indexed concurrently.
 const ATTR_SLOTS: usize = 2;
 
 #[inline(always)]
@@ -63,16 +58,13 @@ fn char_eq_fast(a: Char<'_>, b: Char<'_>) -> bool {
 struct NameSlot {
     /// Raw identity of the `STRSXP` vector (compared against a live `Ref`, never dereferenced).
     sexp: usize,
-    /// Length of the `STRSXP` vector when indexed.
     len: usize,
     /// Power-of-two open-addressed table of 0-based indices (`u32::MAX` = empty).
     /// Empty (`Vec::new()`) on first sight unless `hash_now` was requested.
     table: Vec<u32>,
-    /// Number of distinct non-empty non-NA entries in `table`.
     count: usize,
     /// First `NA_STRING` index (for `OneIndex`, where `"NA"` matches `NA_STRING`).
     first_na: Option<u32>,
-    /// True if `names` contains any non-fast-UTF8 element (e.g. Latin1/Bytes).
     unindexable: bool,
 }
 
@@ -358,8 +350,6 @@ impl Cx {
         unsafe { self.iso().core().stats.collections }
     }
 
-    /// Invalidate any cached `NameSlot` for `x` (called when a `STRSXP` is
-    /// mutated in place).
     #[inline(always)]
     pub(crate) fn invalidate_name_cache(&self, x: Sexp) {
         let iso = self.iso();
@@ -383,8 +373,6 @@ impl Cx {
         }
     }
 
-    /// Invalidate any cached `AttrSlot` for `x` (called on `remove_attrib` /
-    /// `set_attrib_list`).
     #[inline(always)]
     pub(crate) fn invalidate_attr_cache(&self, x: Sexp) {
         let iso = self.iso();
@@ -407,13 +395,6 @@ impl Cx {
         }
     }
 
-    /// Look up one `Char` in `names` (of `names_obj`) using the per-isolate
-    /// `NameCache`.
-    ///
-    /// Returns `Some(hit)` when resolved via the hash table (`Some(Some(i))`
-    /// for 0-based match `i`, `Some(None)` for definite miss). Returns `None`
-    /// when the caller should fall back to scanning (first sight without
-    /// `hash_now`, or non-fast-UTF8 encoding).
     pub fn name_cache_lookup<'g>(
         &self,
         names_obj: Ref<'g>,
@@ -634,8 +615,6 @@ impl Cx {
         true
     }
 
-    /// Grow a `STRSXP` names vector in place, filling new slots with `""`
-    /// (`R_BlankString`) and keeping any cached `NameSlot` intact.
     pub fn grow_names_in_place(&mut self, names: crate::Root<'_>, newlen: usize) -> bool {
         let r = names.bind(self);
         if r.sexptype() != robigo_heap::types::STRSXP || r.is_altrep() {
@@ -733,9 +712,6 @@ impl Cx {
         Ok(())
     }
 
-    /// Look up an attribute on `x` by symbol `tag` using `AttrCache`.
-    /// Returns `Some(Some(val))` on hit, `Some(None)` on definite miss, or
-    /// `None` if `x` is not in `AttrCache`.
     #[inline(always)]
     pub fn get_attrib_cached<'g>(&'g self, x: Ref<'g>, tag: Ref<'g>) -> Option<Option<Ref<'g>>> {
         if !self.iso().has_attr_cache.get() {
@@ -768,8 +744,6 @@ impl Cx {
         Some(hit.map(|cell| unsafe { Ref::from_sexp(cell.car(), self) }))
     }
 
-    /// Look up an attribute on `x` by exact byte name `which` using `AttrCache`.
-    /// Returns `Some((hit_val, max_tag_len))` if `x` is cached, or `None` if not.
     #[inline(always)]
     pub fn lookup_attr_exact<'g>(&'g self, x: Ref<'g>, which: &[u8]) -> Option<(Option<Ref<'g>>, usize)> {
         if !self.iso().has_attr_cache.get() {
@@ -832,7 +806,6 @@ impl Cx {
         Some((slot.find(tag), slot.tail))
     }
 
-    /// Record a newly appended attribute cell in `AttrCache` (if `owner` is cached).
     pub(crate) fn attr_cache_note_append(&self, owner: Sexp, tag: Sexp, cell: Sexp, tag_len: usize) {
         let iso = self.iso();
         if !iso.has_attr_cache.get() {
@@ -848,8 +821,6 @@ impl Cx {
         }
     }
 
-    /// Populate an `AttrSlot` for `owner` whose attribute list has grown large.
-    ///
     /// # Safety
     /// `owner` is a live object of this isolate with a non-empty attribute list.
     pub(crate) unsafe fn attr_cache_populate(&self, owner: Sexp) {

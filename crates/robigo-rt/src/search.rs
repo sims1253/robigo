@@ -5,7 +5,6 @@
 //! forgets what it binds).
 //!
 //! Not yet: attaching a user-defined database (an `R_ObjectTable`).
-
 #![allow(unsafe_code)]
 
 use robigo_heap::Sexp;
@@ -110,8 +109,6 @@ fn enclos(_cx: &Cx, e: Sexp) -> Sexp {
     unsafe { robigo_heap::env::enclos(e) }
 }
 
-/// `attach(what, pos, name)`: a new environment of `what`'s bindings at
-/// position `pos` of the search path.
 // R: envir.c:do_attach
 pub fn do_attach(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "attach", 3, true)?;
@@ -163,7 +160,6 @@ fn set_name_attr(cx: &mut Cx, s: Scope<'_>, env: Root<'_>, name: Root<'_>) -> RR
     Ok(())
 }
 
-/// `detach(pos)`: take the environment at `pos` off the search path.
 // R: envir.c:do_detach
 pub fn do_detach(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "detach", 1, true)?;
@@ -208,8 +204,6 @@ pub fn do_detach(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     })
 }
 
-/// `search()`: ".GlobalEnv", the attached environments' names
-/// ("(unknown)" for one without), "package:base".
 // R: envir.c:do_search
 pub fn do_search(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "search", 0, true)?;
@@ -238,7 +232,6 @@ pub fn do_search(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     })
 }
 
-/// `mkUnbound(sym)`.
 // R: envir.c:do_mkUnbound
 pub fn do_mkunbound(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "mkUnbound", 1, true)?;

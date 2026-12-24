@@ -1,7 +1,3 @@
-//! PicTeX LaTeX graphics device driver (`PicTeX`).
-//!
-//! Ported from GNU R 4.6.2 `src/library/grDevices/src/devPicTeX.c`.
-
 use super::run_native;
 use crate::graphics::abi::{DevDesc, RGeGcontext};
 use crate::graphics::devices::{add_device_impl, create_dd_impl, create_dev_desc_impl};
@@ -617,7 +613,6 @@ fn pictex_driver(
     Ok(true)
 }
 
-/// `.External(C_PicTeX, file, bg, fg, width, height, debug)`.
 // R: devPicTeX.c:PicTeX
 pub(super) extern "C" fn pictex(args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.

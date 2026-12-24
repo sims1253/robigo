@@ -3,7 +3,6 @@
 //! (robigo-rt's front end holds, then arms). A core made with the variable
 //! set and no explicit hold tortures from its first collection. (A test of
 //! its own, in a binary of its own: it sets the process's environment.)
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #[test]
 fn the_environment_alone_holds_nothing() {

@@ -6,7 +6,6 @@
 //! writes. The writes from C, and what runs after them, are checked against
 //! GNU R 4.6.2 by `tests/rt/capi/closure-mutation.R` and
 //! `callback-mutation.R`.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 

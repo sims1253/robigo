@@ -1,9 +1,3 @@
-// The C shim: setjmp-based contexts and the register spill for the
-// conservative stack scan (Rust cannot call setjmp); and robigo_layout.h,
-// the object layout for C, written from the layout module's table.
-
-// The layout's definitions, as a module of this script: constants only,
-// over the SEXPTYPE numbers (src/layout/mod.rs).
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #[allow(dead_code)]
 #[path = "src/layout/defs.rs"]
@@ -12,9 +6,6 @@ mod layout;
 #[path = "src/types.rs"]
 mod types;
 
-/// `robigo_layout.h`: one `#define ROBIGO_<name> <value>` per entry of
-/// `layout::TABLE`, and the list of them as an X-macro, which C turns into
-/// the table robigo-rtapi compares with the heap's at run time.
 fn layout_header() -> String {
     let mut h = String::from(
         "/* robigo_layout.h: robigo's object layout for C (docs/g3.md §8).\n \

@@ -9,16 +9,12 @@
 //! result, and no staging buffer to find its error before it allocates; and
 //! its warnings, signalled from the returned data, stay in GNU R's order
 //! after the computation.
-
 use crate::exit::{RError, RResult};
 use crate::handle::Ref;
 use crate::isolate::Cx;
 use crate::root::{Out, Root};
 use robigo_heap::{AllocError, NeedGc};
 
-/// An error found under `&Cx`, as plain data, to raise once the read
-/// interval has ended ([`Cx::raise`]): GNU R's `error(msg)` or
-/// `errorcall(call, msg)`, with the message verbatim.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diag<'r> {
     call: DiagCall<'r>,
@@ -29,62 +25,42 @@ pub struct Diag<'r> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DiagCall<'r> {
-    /// `error()`: the context's call.
     Context,
     /// `errorcall(call, ...)`; None is `errorcall(R_NilValue, ...)`.
     Call(Option<Root<'r>>),
 }
 
 impl<'r> Diag<'r> {
-    /// GNU R's `error(msg)`: reported against the context's call
-    /// ([`Cx::error`]).
     pub fn error(msg: impl Into<String>) -> Diag<'r> {
         Diag { call: DiagCall::Context, msg: msg.into().into_bytes(), before: Vec::new() }
     }
 
-    /// GNU R's `error(msg)` with raw (possibly non-UTF-8) message bytes
-    /// ([`Cx::error_bytes`]).
     pub fn error_bytes(msg: Vec<u8>) -> Diag<'r> {
         Diag { call: DiagCall::Context, msg, before: Vec::new() }
     }
 
-    /// GNU R's `errorcall(call, msg)`; `None` is `errorcall(R_NilValue,
-    /// msg)`, no call ([`Cx::error_call`]).
     pub fn error_call(call: Option<Root<'r>>, msg: impl Into<String>) -> Diag<'r> {
         Diag { call: DiagCall::Call(call), msg: msg.into().into_bytes(), before: Vec::new() }
     }
 
-    /// The same error, raised after the warnings `before` (GNU R's
-    /// `warning(msg)` each, against the context's call).
     pub fn after_warnings(mut self, before: Vec<String>) -> Diag<'r> {
         self.before = before;
         self
     }
 
-    /// Prepend `before` warnings ahead of any warnings already on `self`.
     pub fn prepend_warnings(mut self, mut before: Vec<String>) -> Diag<'r> {
         before.extend(self.before);
         self.before = before;
         self
     }
 
-    /// The same error as GNU R's `error(msg)` (the context's call), its
-    /// warnings kept.
-    pub fn into_error(self) -> Diag<'r> {
-        Diag { call: DiagCall::Context, ..self }
-    }
-
-    /// The message (lossy UTF-8 if constructed from raw bytes).
     pub fn message(&self) -> std::borrow::Cow<'_, str> {
         String::from_utf8_lossy(&self.msg)
     }
 }
 
-/// How one attempt of [`Cx::build_with`] ends.
 #[derive(Debug)]
 pub enum Built<'g, 'r, M> {
-    /// The result, which `build_with` writes to its `out`, and plain data
-    /// about it, which `build_with` returns.
     Done(Ref<'g>, M),
     /// An error found while reading the inputs: `build_with` raises it once
     /// the read interval has ended, and writes nothing to `out`.
@@ -92,14 +68,12 @@ pub enum Built<'g, 'r, M> {
 }
 
 impl<'g, 'r> Built<'g, 'r, ()> {
-    /// The result, with no data about it.
     pub fn done(r: impl Into<Ref<'g>>) -> Self {
         Built::Done(r.into(), ())
     }
 }
 
 impl<'g, 'r, M> Built<'g, 'r, M> {
-    /// The same outcome, a result carrying `meta` instead.
     pub fn with<N>(self, meta: N) -> Built<'g, 'r, N> {
         match self {
             Built::Done(r, _) => Built::Done(r, meta),
@@ -107,7 +81,6 @@ impl<'g, 'r, M> Built<'g, 'r, M> {
         }
     }
 
-    /// An error to raise after the read interval.
     pub fn fail(d: Diag<'r>) -> Self {
         Built::Fail(d)
     }
@@ -150,8 +123,6 @@ impl Cx {
         mut f: impl for<'g> FnMut(&'g Cx) -> Result<Built<'g, 'r, M>, NeedGc>,
     ) -> RResult<M> {
         let mut retried = None;
-        // ROBIGO_RETRY_TORTURE: the first attempt's first allocation refused
-        // (compiled in with the retry-torture feature only)
         #[cfg(feature = "retry-torture")]
         let mut first = self.retry_torture();
         loop {
@@ -175,9 +146,6 @@ impl Cx {
         }
     }
 
-    /// A scalar result in one call (GNU R's `ScalarReal(x)`,
-    /// `ScalarInteger`, `ScalarLogical`, `ScalarRaw`, `ScalarComplex`):
-    /// `cx.build_scalar(out, 1.5)`, `cx.build_scalar(out, Lgl(1))`.
     pub fn build_scalar<T: crate::Plain>(&mut self, out: Out<'_>, x: T) -> RResult<()> {
         self.build(out, |cx| Ok(cx.alloc_copy(&[x])?.finish().into()))
     }
@@ -191,8 +159,6 @@ impl Cx {
     /// collect.
     pub fn retry_alloc<T>(&mut self, mut f: impl FnMut(&Cx) -> Result<T, NeedGc>) -> RResult<T> {
         let mut retried = None;
-        // ROBIGO_RETRY_TORTURE, as in build_with
-        // (compiled in with the retry-torture feature only)
         #[cfg(feature = "retry-torture")]
         let mut first = self.retry_torture();
         loop {
@@ -212,11 +178,6 @@ impl Cx {
         }
     }
 
-    /// GNU R's error for a request refused again after a collection
-    /// ([`Cx::need_gc`]): the limit it was refused at (`mem_err_heap`,
-    /// `mem_err_cons`), "memory exhausted" for a page the system refused
-    /// (`mem_err_malloc`), else "cannot allocate vector of size ...". For
-    /// every retry loop of the form `build_with`'s.
     pub fn refused_again(&mut self, e: NeedGc) -> RError {
         let a = self.take_refusal().unwrap_or(AllocError::CannotAllocate { vecrecs: e.vecrecs() });
         self.error_call(None, &a.message())

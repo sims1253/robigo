@@ -6,7 +6,6 @@
 //! call, as GNU R's byte code hangs off a closure's body) and running the
 //! code; a symbol, a promise or a constant is evaluated directly. There is
 //! no AST interpreter (docs/g3.md §9.1).
-
 #![allow(unsafe_code)]
 
 use crate::ir::Profile;
@@ -31,11 +30,6 @@ pub fn eval(cx: &mut Cx, e: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()
     eval_in(cx, e, rho, profile, false, out)
 }
 
-/// `eval(e, rho)` of an expression GNU R holds as byte code (the code of a
-/// promise compiled code made): a call runs its `Bc` code, compiled with
-/// cmp.R's decisions for `rho`; anything else is evaluated as `eval` does
-/// (a symbol's or a constant's byte code is the lookup or the constant).
-/// The isolate's `eval_bytecode` hook.
 // R: eval.c:eval (BCODESXP), bcEval
 pub fn eval_bytecode(cx: &mut Cx, e: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     let st = prims::state(cx);
@@ -66,9 +60,6 @@ pub fn eval_bytecode_inline(cx: &mut Cx, e: Root<'_>, rho: Root<'_>, out: Out<'_
     })
 }
 
-/// The code object `code` (a complex assignment step's own index code,
-/// [`crate::bcassign`]) run in place in `rho`, as
-/// [`eval_bytecode_inline`] runs a call's code.
 pub fn eval_code_inline(cx: &mut Cx, code: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     check_env(cx, rho.bind(cx).sexp())?;
     run_inline(cx, code, rho, out)
@@ -345,9 +336,6 @@ fn eval_in(cx: &mut Cx, e: Root<'_>, rho: Root<'_>, profile: Profile, promise: b
     r
 }
 
-/// `eval`'s SYMSXP case when the binding holds a plain value or an
-/// evaluated promise (no `...`, `..N`, active binding or error): written
-/// to `out`. False: the full path must run.
 fn symbol_fast(cx: &Cx, sym: Sexp, rho: Sexp, out: &Out<'_>) -> bool {
     // SAFETY: `sym` and `rho` are rooted by `eval`'s caller; the value
     // found is written to a root at once.
@@ -389,7 +377,6 @@ fn symbol_fast(cx: &Cx, sym: Sexp, rho: Sexp, out: &Out<'_>) -> bool {
     true
 }
 
-/// `eval`'s check of its environment argument.
 fn check_env(cx: &mut Cx, rho: Sexp) -> RResult<()> {
     // SAFETY: rooted by the caller of eval.
     let t = unsafe { rho.typ() };
@@ -401,7 +388,6 @@ fn check_env(cx: &mut Cx, rho: Sexp) -> RResult<()> {
     Err(cx.error(&msg))
 }
 
-/// `R_typeToChar`'s names for the types `eval` reports.
 pub(crate) fn type_name(t: u8) -> &'static str {
     match t {
         NILSXP => "NULL",
@@ -432,16 +418,11 @@ pub(crate) fn type_name(t: u8) -> &'static str {
     }
 }
 
-/// The slot an `Out` writes.
 fn out_slot(out: &Out<'_>) -> NonNull<Slot> {
     // SAFETY: an `Out`'s slot is a live value-stack slot.
     unsafe { NonNull::new_unchecked(out.root().as_ptr() as *mut Slot) }
 }
 
-/// The code object that evaluates `e` under `profile` (in `rho`, whose
-/// compile environment the `Bc` profile's decisions read): for a call,
-/// cached in its 4th word (compiled on first use, again when the profile
-/// it holds is the other one); for anything else, compiled for this use.
 pub fn expr_code(cx: &mut Cx, e: Root<'_>, rho: Root<'_>, profile: Profile) -> RResult<Sexp> {
     let x = e.bind(cx).sexp();
     // SAFETY: rooted; a call's 4th word is R_NilValue or a code object.
@@ -462,8 +443,6 @@ pub fn expr_code(cx: &mut Cx, e: Root<'_>, rho: Root<'_>, profile: Profile) -> R
     }
 }
 
-/// GNU R's `ENSURE_NAMEDMAX` / `MARK_NOT_MUTABLE`.
-///
 /// # Safety
 /// `x` is live, and an object of the calling thread's isolate or a
 /// process-shared one ([`Sexp::mark_not_mutable`]).
@@ -492,8 +471,6 @@ pub fn tick(cx: &mut Cx) -> RResult<bool> {
     Ok(false)
 }
 
-/// The poll of [`tick`]: `R_CheckUserInterrupt()`, then
-/// `R_RunPendingFinalizers()`.
 // R: eval.c:eval (the evalcount block)
 #[cold]
 #[inline(never)]
@@ -506,8 +483,6 @@ fn poll(cx: &mut Cx) -> RResult<()> {
     Ok(())
 }
 
-/// `bcEval`'s `BC_CHECK_SIGINT()` (eval.c:6252): the `Bc` profile's count,
-/// polled past `BC_COUNT_DELTA` (1023).
 #[inline(always)]
 pub fn bc_tick(cx: &mut Cx) -> RResult<bool> {
     let c = cx.bc_evalcount().get() + 1;
@@ -520,11 +495,6 @@ pub fn bc_tick(cx: &mut Cx) -> RResult<bool> {
     Ok(false)
 }
 
-/// Initialize per-activation `backjmp_mask` and `backjmp_hot` for a `Bc` code
-/// object with `stamp`: when `Cx::native_hot_bloom()` indicates `stamp` may
-/// contain hot compiled loops, loads the exact per-loop hot bitset and mask
-/// from `FeedbackVector` once at activation entry; otherwise sets
-/// `(Cx::native_loop_mask(), 0)` without touching `RtState`.
 #[inline(always)]
 pub fn init_backjmp_state(cx: &Cx, act: &mut crate::vm::Act, stamp: u64) {
     let bloom = cx.native_hot_bloom();
@@ -630,8 +600,6 @@ fn bc_tick_backjmp_slow(
     Ok(next_pc)
 }
 
-/// `BC_CHECK_SIGINT_LOOP(i)` (eval.c:6261): a `for` loop's poll every
-/// 1024 iterations by its index.
 #[inline(always)]
 pub fn bc_tick_loop(cx: &mut Cx, i: usize) -> RResult<()> {
     if i & 1023 == 0 {
@@ -645,10 +613,6 @@ pub fn bc_tick_loop(cx: &mut Cx, i: usize) -> RResult<()> {
 
 // ---- variables -------------------------------------------------------------------
 
-/// The fast path of `eval(sym)` into register `a`: a bound value that is
-/// not a promise to force, `R_MissingArg` or an active binding. False when
-/// the slow path ([`get_var`]) must run.
-///
 /// # Safety
 /// `sym` is a live symbol and `shape` R_NilValue or a live frame shape of
 /// `cx`'s isolate.
@@ -661,8 +625,6 @@ pub unsafe fn get_var_fast(cx: &Cx, act: &Act, a: crate::ir::Reg, sym: Sexp, slo
         let found = if slot != 0 { cx.frame_slot_raw(act.rho(), shape, slot as usize - 1) } else { None };
         let found = match found {
             Some(b) => b,
-            // a name the shape lacks: a frame of that shape binding nothing
-            // else is passed over
             None if slot == 0 => cx.var_lookup_skip_raw(sym, act.rho(), shape),
             // (an S3 method's argument, an alias, read through)
             None => cx.slot_lookup_raw(sym, act.rho(), shape, slot as usize - 1),
@@ -705,11 +667,6 @@ pub unsafe fn get_var_fast(cx: &Cx, act: &Act, a: crate::ir::Reg, sym: Sexp, slo
     true
 }
 
-/// Whether bcEval's `getvar(symbol, rho, dd, keepmiss = TRUE)` reads `sym`
-/// as R_MissingArg: bound to it, or to a promise not yet forced that
-/// `R_isMissing` finds missing; for a `..N` symbol, the element
-/// `ddfindVar` finds (whose errors it raises).
-///
 /// # Safety
 /// `sym` is a live symbol of `cx`'s isolate.
 // R: eval.c:getvar
@@ -748,11 +705,6 @@ pub unsafe fn keepmiss_missing(cx: &mut Cx, sym: Sexp, rho: Root<'_>) -> RResult
     unsafe { crate::missing::r_is_missing(cx, sym, rho.bind(cx).sexp()) }
 }
 
-/// GETVAR_MISSOK (DDVAL_MISSOK for a `..N` symbol): a missing argument is
-/// R_MissingArg ([`keepmiss_missing`]); any other read is
-/// [`get_var_keepmiss`]'s, `get_var`'s with a force past the depth limit
-/// run with byte code inactive (`getvar`'s `forcePromise`).
-///
 /// # Safety
 /// `sym` is a live symbol of `cx`'s isolate.
 // R: eval.c:getvar
@@ -770,27 +722,16 @@ pub unsafe fn get_var_missok(cx: &mut Cx, act: &Act, a: crate::ir::Reg, sym: Sex
     unsafe { get_var_keepmiss(cx, act, a, sym, dd, bc) }
 }
 
-/// Where a variable read takes its environment, puts its value, and keeps
-/// an object rooted while a force runs: a VM activation's registers
-/// ([`ActPlace`]), or a rooted environment and an out slot ([`OutPlace`],
-/// the single-read fast path's, which has no activation).
 pub(crate) trait ReadPlace {
-    /// The environment, raw (rooted by the place).
     fn rho(&self) -> Sexp;
-    /// The environment, rooted.
     fn rho_root(&self) -> Root<'_>;
-    /// Where the value goes.
     fn out(&self) -> Out<'_>;
-    /// `f` with `x` rooted for its run (a frame or promise being forced).
-    ///
     /// # Safety
     /// `x` is a live object of `cx`'s isolate, reachable from the place's
     /// environment.
     unsafe fn with_root<T>(&self, cx: &mut Cx, x: Sexp, f: impl FnOnce(&mut Cx, Root<'_>) -> T) -> T;
 }
 
-/// A VM activation's read into register `a`: the environment register, the
-/// register's out slot, the scratch register for the forced object.
 pub(crate) struct ActPlace<'a> {
     pub act: &'a Act,
     pub a: crate::ir::Reg,
@@ -819,9 +760,6 @@ impl ReadPlace for ActPlace<'_> {
     }
 }
 
-/// A read with no activation: a rooted environment (and its object, read
-/// once while rooted), an empty out slot, the forced object rooted in a
-/// scope of its own.
 pub(crate) struct OutPlace<'a> {
     pub rho: Root<'a>,
     pub rho_raw: Sexp,
@@ -874,8 +812,6 @@ unsafe fn get_var_in<const KEEPMISS: bool, P: ReadPlace>(
     dd: bool,
     bc: bool,
 ) -> RResult<()> {
-    // a missing argument's error: byte code's (`getvar`) or the AST
-    // interpreter's (`eval`)
     let subclass = if bc { "getvarError" } else { "evalError" };
     // (a value, an unboxed scalar or a forced slot: the read forces nothing)
     let mut plain = false;
@@ -970,9 +906,6 @@ fn forced_as<const KEEPMISS: bool, T>(cx: &mut Cx, f: impl FnOnce(&mut Cx) -> T)
     f(cx)
 }
 
-/// `eval(sym, rho)` into register `a` (`..N` when `dd`), the slow path:
-/// [`get_var_in`] for GETVAR's reads.
-///
 /// # Safety
 /// `sym` is a live symbol of `cx`'s isolate.
 pub unsafe fn get_var(cx: &mut Cx, act: &Act, a: crate::ir::Reg, sym: Sexp, dd: bool, bc: bool) -> RResult<()> {
@@ -980,9 +913,6 @@ pub unsafe fn get_var(cx: &mut Cx, act: &Act, a: crate::ir::Reg, sym: Sexp, dd: 
     unsafe { get_var_in::<false, _>(cx, &ActPlace { act, a }, sym, dd, bc) }
 }
 
-/// `eval`'s SYMSXP case: `R_findVar`, then GNU R's errors, a promise
-/// forced.
-///
 /// # Safety
 /// `sym` is a live symbol of `cx`'s isolate.
 // R: eval.c:eval (SYMSXP)
@@ -991,10 +921,6 @@ pub unsafe fn symbol_value(cx: &mut Cx, sym: Sexp, rho: Root<'_>, out: Out<'_>) 
     unsafe { symbol_value_as(cx, sym, rho, out, "evalError") }
 }
 
-/// [`symbol_value`] whose missing argument raises the `missingArgError`
-/// of subclass `subclass` (`evalError` from `eval`, `getvarError` from
-/// byte code's `getvar`).
-///
 /// # Safety
 /// `sym` is a live symbol of `cx`'s isolate.
 pub unsafe fn symbol_value_as(
@@ -1041,8 +967,6 @@ fn unbound_object_error(cx: &mut Cx, sym: Sexp, rho: Root<'_>, s: robigo_rtcore:
     cx.error_call_bytes(Some(call), &msg)
 }
 
-/// The rest of `eval`'s SYMSXP case once the value is in `res`: an unbound
-/// or missing value is GNU R's error, a promise is forced.
 fn finish_value(
     cx: &mut Cx,
     sym: Sexp,
@@ -1083,9 +1007,6 @@ pub unsafe fn sym_name(cx: &Cx, sym: Sexp) -> String {
     String::from_utf8_lossy(s.name_bytes()).into_owned()
 }
 
-/// `EncodeChar(PRINTNAME(sym))` ([`Cx::encode_sym_name`]): a symbol's name
-/// where GNU R's message encodes it.
-///
 /// # Safety
 /// `sym` is a live symbol of `cx`'s isolate: its PRINTNAME is read.
 pub unsafe fn sym_name_encoded(cx: &Cx, sym: Sexp) -> String {
@@ -1094,7 +1015,6 @@ pub unsafe fn sym_name_encoded(cx: &Cx, sym: Sexp) -> String {
     cx.encode_sym_name(s)
 }
 
-/// `ddfindVar(sym, rho)` and the rest of `eval`'s SYMSXP case.
 // R: envir.c:ddfindVar
 fn dd_value(cx: &mut Cx, sym: Sexp, rho: Root<'_>, out: Out<'_>, subclass: &'static str) -> RResult<()> {
     let res = out.root();
@@ -1104,8 +1024,6 @@ fn dd_value(cx: &mut Cx, sym: Sexp, rho: Root<'_>, out: Out<'_>, subclass: &'sta
     })
 }
 
-/// `ddfindVar(sym, rho)`: the element of `...` a `..N` symbol names, as
-/// bound (a promise is not forced), or GNU R's errors.
 // R: envir.c:ddfindVar, ddfindInFrame
 fn dd_find(cx: &mut Cx, sym: Sexp, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     // SAFETY: `dd_find`'s callers (this module) pass a live symbol.
@@ -1153,19 +1071,11 @@ fn dd_find(cx: &mut Cx, sym: Sexp, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
 
 // ---- promises ----------------------------------------------------------------------
 
-/// `forcePromise(e)` and the value (`PRVALUE`) written to `out`: the
-/// isolate's `force` hook (rtcore's port, `Cx::force_promise`, with the
-/// pending-promise protocol and immediate values).
 // R: eval.c:forcePromise
 pub fn force(cx: &mut Cx, p: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.force_promise(p, out)
 }
 
-/// `eval(p, rho)` of a promise `p` (C code's evaluation of a promise):
-/// eval's `case PROMSXP` alone, without its dispatch on the type:
-/// `R_Visible`, the evaluation count, one level deeper (with
-/// `R_CheckStack`), byte code inactive, `forcePromise`. The isolate's
-/// `eval_promise` hook.
 // R: eval.c:eval (PROMSXP)
 pub fn eval_promise(cx: &mut Cx, p: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.set_visible(true);
@@ -1180,10 +1090,6 @@ pub fn eval_promise(cx: &mut Cx, p: Root<'_>, out: Out<'_>) -> RResult<()> {
     r
 }
 
-/// `eval(p, rho)` of the promise GNU R's binding in slot `index` of
-/// `frame` holds (the `force_arg` hook: `findFun3` forcing an argument):
-/// `eval`'s evaluation count and depth for the promise, then the slot
-/// forced in place.
 // R: eval.c:eval (PROMSXP)
 pub fn force_arg_eval(cx: &mut Cx, frame: Root<'_>, index: usize, out: Out<'_>) -> RResult<()> {
     cx.set_visible(true);
@@ -1197,7 +1103,6 @@ pub fn force_arg_eval(cx: &mut Cx, frame: Root<'_>, index: usize, out: Out<'_>) 
     force_arg_eval_counted(cx, frame, index, out)
 }
 
-/// [`force_arg_eval`] after a count past 1000: eval's poll, then the rest.
 #[cold]
 #[inline(never)]
 fn force_arg_eval_polled(cx: &mut Cx, frame: Root<'_>, index: usize, out: Out<'_>) -> RResult<()> {
@@ -1206,8 +1111,6 @@ fn force_arg_eval_polled(cx: &mut Cx, frame: Root<'_>, index: usize, out: Out<'_
     force_arg_eval_counted(cx, frame, index, out)
 }
 
-/// [`force_arg_eval`] past its evaluation count: one level deeper (with
-/// `R_CheckStack`), byte code inactive, the slot forced.
 #[inline(always)]
 fn force_arg_eval_counted(cx: &mut Cx, frame: Root<'_>, index: usize, out: Out<'_>) -> RResult<()> {
     let depthsave = cx.eval_depth();
@@ -1221,15 +1124,10 @@ fn force_arg_eval_counted(cx: &mut Cx, frame: Root<'_>, index: usize, out: Out<'
     r
 }
 
-/// The profile `ROBIGO_RT_PROFILE` forces, if any (for tests).
 pub fn profile(cx: &Cx) -> Option<Profile> {
     prims::state(cx).forced
 }
 
-/// `.Internal(returnValue(default))`: the value the function whose
-/// `on.exit` code is running returns (`R_ExitContext`'s), marked not
-/// mutable; `default` when no exit is under way or it carries no value (an
-/// error, a jump through the function).
 // R: eval.c:do_returnValue
 pub fn do_return_value(
     cx: &mut Cx,
@@ -1253,8 +1151,6 @@ pub fn do_return_value(
     })
 }
 
-/// `.Internal(withVisible(x))`, a special: `x` evaluated in `rho`, and
-/// `list(value =, visible =)` with `R_Visible` as that evaluation left it.
 // R: eval.c:do_withVisible
 /// `args` is GNU R's: None for the call's own arguments, or `applyMethod`'s
 /// promise list (run again on the call over it, `specials::rerun_apart`).
@@ -1295,10 +1191,6 @@ pub fn do_with_visible(
     })
 }
 
-/// `.Internal(Recall(...))`, in `Recall <- function(...)`: the function
-/// that called `Recall` called again with `Recall`'s arguments (the
-/// promises of its record), from the environment that function was called
-/// from. A special: `rho` is `Recall`'s frame.
 // R: eval.c:do_recall
 pub fn do_recall(
     cx: &mut Cx,
@@ -1313,8 +1205,6 @@ pub fn do_recall(
     use robigo_rtcore::ctxt;
     cx.scope(|cx, s| {
         let outside = "'Recall' called from outside a closure";
-        // the record of the closure whose frame is rho (Recall's): its
-        // arguments
         let me = {
             let r = rho.bind(cx).sexp();
             let mut c = Some(cx.global_context());
@@ -1326,8 +1216,6 @@ pub fn do_recall(
             }
             c.map(|x| x.id())
         };
-        // the env Recall was called from, and the record of the closure
-        // whose frame it is (searched from Recall's)
         let sp = cx.global_context().sysparent().sexp();
         let cptr = me.and_then(|me| {
             let mut c = cx.context(me);
@@ -1351,8 +1239,6 @@ pub fn do_recall(
         };
         let ccall = s.root(cx, ccall);
         let sysparent = s.root(cx, sysparent);
-        // the function recorded in the record, else the call's function
-        // found by name or evaluated
         let fun = if callfun != cx.nil() {
             s.root(cx, callfun)
         } else {
@@ -1374,11 +1260,6 @@ pub fn do_recall(
     })
 }
 
-/// `.Internal(eval(expr, envir, enclos))`: `expr` (a call or symbol, or
-/// each element of an expression vector) evaluated in `envir` (an
-/// environment, a list or pairlist made into one under `enclos`, or a
-/// frame number), inside a `CTXT_RETURN` record so that `return()` and
-/// `sys.function()` see the evaluation as GNU R's do.
 // R: eval.c:do_eval
 pub fn do_eval(cx: &mut Cx, call: Root<'_>, args: robigo_rtcore::Args<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     use robigo_rtcore::{Frame, FunctionContext, Promargs, View, ctxt};

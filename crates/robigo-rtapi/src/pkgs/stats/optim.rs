@@ -8,7 +8,6 @@
 //! The `appl`-calling entry points (`optim`, `optimhess`, `call_dqags`,
 //! `call_dqagi`, `nlm`) stay in C mode (no Rust `Drop` values on the stack
 //! across `R_alloc`/`Rf_eval`/`Rf_error`/`appl::*` calls), matching `crate::appl`.
-
 #[cfg(not(robigo_no_c))]
 mod c_optim {
     use robigo_heap::{NA_INTEGER, NA_LOGICAL};
@@ -99,10 +98,6 @@ mod c_optim {
         // SAFETY: active isolate.
         unsafe { R_alloc(n, std::mem::size_of::<c_int>() as c_int).cast::<c_int>() }
     }
-
-    // =========================================================================
-    // optim.c
-    // =========================================================================
 
     use crate::appl::OptStruct;
 
@@ -310,7 +305,6 @@ mod c_optim {
         }
     }
 
-    /// `.External2(C_optim, par, fn, gr, method, control, lower, upper)`
     // R: stats/src/optim.c:optim
     #[cold]
     pub unsafe extern "C" fn optim_ext(_call: Sexp, _op: Sexp, mut args: Sexp, rho: Sexp) -> Sexp {
@@ -638,7 +632,6 @@ mod c_optim {
         }
     }
 
-    /// `.External2(C_optimhess, par, fn, gr, control)`
     // R: stats/src/optim.c:optimhess
     #[cold]
     pub unsafe extern "C" fn optimhess_ext(_call: Sexp, _op: Sexp, mut args: Sexp, rho: Sexp) -> Sexp {
@@ -745,10 +738,6 @@ mod c_optim {
         }
     }
 
-    // =========================================================================
-    // integrate.c
-    // =========================================================================
-
     #[repr(C)]
     struct IntStruct {
         f: Sexp,
@@ -787,7 +776,6 @@ mod c_optim {
         }
     }
 
-    /// `.External(C_call_dqags, f, env, lower, upper, epsabs, epsrel, limit)`
     // R: stats/src/integrate.c:call_dqags
     #[cold]
     pub unsafe extern "C" fn call_dqags_ext(mut args: Sexp) -> Sexp {
@@ -857,7 +845,6 @@ mod c_optim {
         }
     }
 
-    /// `.External(C_call_dqagi, f, env, bound, inf, epsabs, epsrel, limit)`
     // R: stats/src/integrate.c:call_dqagi
     #[cold]
     pub unsafe extern "C" fn call_dqagi_ext(mut args: Sexp) -> Sexp {
@@ -923,10 +910,6 @@ mod c_optim {
             ans
         }
     }
-
-    // =========================================================================
-    // optimize.c: nlm (C-mode wrapper over appl::optif9 & appl::fdhess)
-    // =========================================================================
 
     const FT_SIZE: c_int = 5;
 
@@ -1232,7 +1215,6 @@ mod c_optim {
         }
     }
 
-    /// `.External2(C_nlm, f, p, hessian, typsize, fscale, msg, ndigit, gradtol, stepmax, steptol, iterlim)`
     // R: stats/src/optimize.c:nlm
     #[cold]
     pub unsafe extern "C" fn nlm_ext(_call: Sexp, _op: Sexp, mut args: Sexp, rho: Sexp) -> Sexp {
@@ -1516,10 +1498,6 @@ use robigo_rtcore::types::*;
 use robigo_rtcore::{Cx, RResult, Root, Scope, Sexp};
 use robigo_stdpkgs::stats::common::*;
 
-// =========================================================================
-// optimize.c (Brent_fmin / do_fmin) & zeroin.c (R_zeroin2 / zeroin2)
-// =========================================================================
-
 #[cold]
 fn eval_scalar_fn(cx: &mut Cx, f_fn: Root<'_>, rho: Root<'_>, x: f64, err_msg: &str) -> RResult<f64> {
     cx.scope(|cx, s| {
@@ -1564,7 +1542,6 @@ fn eval_scalar_fn(cx: &mut Cx, f_fn: Root<'_>, rho: Root<'_>, x: f64, err_msg: &
     })
 }
 
-/// Brent's 1-D minimization (`stats/src/optimize.c:Brent_fmin`).
 // R: stats/src/optimize.c:Brent_fmin
 #[cold]
 fn brent_fmin(ax: f64, bx: f64, tol: f64, mut f: impl FnMut(f64) -> RResult<f64>) -> RResult<f64> {
@@ -1661,7 +1638,6 @@ fn brent_fmin(ax: f64, bx: f64, tol: f64, mut f: impl FnMut(f64) -> RResult<f64>
     Ok(x)
 }
 
-/// `.External2(C_do_fmin, f, lower, upper, tol)`
 // R: stats/src/optimize.c:do_fmin
 #[cold]
 pub(super) fn do_fmin(
@@ -1699,7 +1675,6 @@ pub(super) fn do_fmin(
     Ok(sexp(cx, ans))
 }
 
-/// Brent's root finder (`stats/src/zeroin.c:R_zeroin2`).
 // R: stats/src/zeroin.c:R_zeroin2
 #[cold]
 #[allow(clippy::too_many_arguments)]
@@ -1792,7 +1767,6 @@ fn r_zeroin2(
     Ok(b)
 }
 
-/// `.External2(C_zeroin2, f, ax, bx, f.ax, f.bx, tol, maxiter)`
 // R: stats/src/optimize.c:zeroin2
 #[cold]
 pub(super) fn zeroin2(

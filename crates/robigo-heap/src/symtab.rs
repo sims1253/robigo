@@ -22,7 +22,6 @@
 //! written there.
 //!
 //! Symbols are immortal and are never removed: the table only grows.
-
 use crate::Sexp;
 use crate::image::buf::SexpSlice;
 use std::ptr::NonNull;
@@ -48,8 +47,6 @@ pub(crate) struct SymTable {
 }
 
 impl SymTable {
-    /// A table with `slots` slots (a power of two): room for three
-    /// quarters of that before it grows.
     pub(crate) fn with_slots(slots: usize) -> SymTable {
         assert!(slots.is_power_of_two(), "robigo: a symbol table's size is not a power of two");
         SymTable { slots: SexpSlice::zeroed(slots), len: 0 }
@@ -61,11 +58,6 @@ impl SymTable {
         SymTable { slots: SexpSlice::empty(), len: 0 }
     }
 
-    /// A table backed directly by a heap image's mapping (`crate::image`):
-    /// `slots` is a power of two, `len` is the number of non-null entries,
-    /// and every non-null entry is already placed by its `sym_name_hash()`
-    /// with load factor at most 3/4.
-    ///
     /// # Safety
     /// `ptr..ptr+slots` satisfies [`SexpSlice::from_mapped`], and every
     /// non-null slot is a published symbol whose name record is complete and
@@ -81,7 +73,6 @@ impl SymTable {
         self.len
     }
 
-    /// The symbol named `name`, whose [`crate::hash_bytes`] is `h`.
     #[inline]
     pub(crate) fn find(&self, h: u32, name: &[u8]) -> Option<Sexp> {
         debug_assert!(self.slots.len().is_power_of_two(), "robigo: a symbol table's size is not a power of two");
@@ -130,7 +121,6 @@ impl SymTable {
         self.slots = slots;
     }
 
-    /// Every symbol in the table.
     pub(crate) fn iter(&self) -> impl Iterator<Item = Sexp> + '_ {
         self.slots.iter().copied().filter(|s| !s.is_null())
     }

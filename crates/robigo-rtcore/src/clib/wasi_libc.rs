@@ -1,12 +1,3 @@
-//! The libc crate's WASI module and what it leaves out of wasi-libc, as one
-//! module that `clib` names `libc` on WASI (so its calls read the same on
-//! both targets). Each item is wasi-libc's (wasi-sdk 34,
-//! `share/wasi-sysroot/include/wasm32-wasip1`), defined in its `libc.a`:
-//! musl's glob, iconv, uname, strftime_l and locale masks. What wasi-libc
-//! does not have at all (the password and group databases, user ids,
-//! `umask`, signals, `tzset`, `mkdtemp`, `getlogin_r`, `bindtextdomain`,
-//! `wcstod_l`) is not declared here: `clib` has a WASI arm for each.
-
 pub use ::libc::*;
 
 // <locale.h>

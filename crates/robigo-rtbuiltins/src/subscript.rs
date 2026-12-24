@@ -13,7 +13,6 @@
 //! not-subsettable errors are condition objects of their own class, with
 //! the object, the subscript and the index as fields
 //! ([`out_of_bounds`], [`missing_subscript`], [`not_subsettable`]).
-
 use crate::attrib;
 use crate::text;
 use crate::util::type_to_char;
@@ -21,23 +20,16 @@ use robigo_rtcore::types::*;
 use robigo_rtcore::{Char, Cx, Out, RError, RResult, Ref, Root, View};
 use std::borrow::Cow;
 
-/// An NA position.
 pub const NA_IDX: i64 = i64::MIN;
 
-/// GNU R's `NA_INTEGER`.
 const NA_INTEGER: i32 = i32::MIN;
 
-/// GNU R's `NA_REAL`.
 const NA_REAL: f64 = crate::kernel::arith::NA_REAL;
 
-/// A subscript made into positions ([`make_subscript`]).
 #[derive(Debug)]
 pub struct Subscript {
     idx: Idx,
-    /// The length `x` must grow to (0: no growth).
     pub stretch: usize,
-    /// For each position, the subscript element whose string is a new
-    /// name (GNU R's `use.names` attribute), if any position has one.
     pub use_names: Option<Vec<Option<usize>>>,
 }
 
@@ -56,7 +48,6 @@ impl Subscript {
         Subscript { idx: Idx::Many(v), stretch: 0, use_names: None }
     }
 
-    /// Every position of a vector of length `n` (`nullSubscript(n)`).
     pub fn all(n: usize) -> Subscript {
         Subscript::many((1..=n as i64).collect())
     }
@@ -66,7 +57,6 @@ impl Subscript {
         Subscript::many(idx)
     }
 
-    /// The number of positions.
     #[inline]
     pub fn len(&self) -> usize {
         match &self.idx {
@@ -80,7 +70,6 @@ impl Subscript {
         self.len() == 0
     }
 
-    /// Position `i`, 1-based, or [`NA_IDX`].
     #[inline]
     pub fn get(&self, i: usize) -> i64 {
         match &self.idx {
@@ -89,13 +78,11 @@ impl Subscript {
         }
     }
 
-    /// The positions.
     pub fn iter(&self) -> impl Iterator<Item = i64> + '_ {
         (0..self.len()).map(|i| self.get(i))
     }
 }
 
-/// A subscript error: its message, raised as GNU R's `ECALL` does.
 pub type SubErr = String;
 
 /// GNU R's `ECALL(call, msg)`: `error(msg)` (the context's call) when the
@@ -107,21 +94,15 @@ pub fn ecall(cx: &mut Cx, call: Option<Root<'_>>, msg: &str) -> RError {
     }
 }
 
-/// The subscript's message for a type it cannot be.
 fn invalid_type(s: Ref<'_>) -> SubErr {
     format!("invalid subscript type '{}'", type_to_char(s))
 }
 
-/// GNU R's `R_MSG_subs_o_b`.
 pub const OUT_OF_BOUNDS: &str = "subscript out of bounds";
 
-/// What a `subscriptOutOfBoundsError` reports as its `index` field.
 pub enum Sindex<'a> {
-    /// `ScalarReal((double) index)`: a position.
     Real(f64),
-    /// `ScalarString(STRING_ELT(s, i))`: a name of the subscript `s`.
     StrElt(Root<'a>, usize),
-    /// The subscript itself (`errorcallOutOfBoundsSEXP`).
     Value(Root<'a>),
 }
 
@@ -205,9 +186,6 @@ pub fn out_of_bounds(
     })
 }
 
-/// `R_makeMissingSubscriptError(x, call)` (with the field `object`), or
-/// `R_makeMissingSubscriptError1(call)` without `x`, signalled against
-/// `call` (None: the current call).
 // R: errors.c:R_makeMissingSubscriptError[1]; subscript.c:ECALL_MissingSubs;
 // subset.c:errorcallMissingSubs; subassign.c:errorMissingSubscript
 pub fn missing_subscript(cx: &mut Cx, call: Option<Root<'_>>, x: Option<Root<'_>>) -> RError {
@@ -222,9 +200,6 @@ pub fn missing_subscript(cx: &mut Cx, call: Option<Root<'_>>, x: Option<Root<'_>
     signal_sub_cond(cx, call, &cond)
 }
 
-/// `R_makeNotSubsettableError(x, call)`: "object of type '...' is not
-/// subsettable" with the field `object`, signalled against `call` (None:
-/// the current call, as subassign.c's `errorNotSubsettable`).
 // R: errors.c:R_makeNotSubsettableError; subset.c:errorcallNotSubsettable;
 // subassign.c:errorNotSubsettable
 pub fn not_subsettable(cx: &mut Cx, call: Option<Root<'_>>, x: Root<'_>) -> RError {
@@ -240,14 +215,10 @@ pub fn not_subsettable(cx: &mut Cx, call: Option<Root<'_>>, x: Root<'_>) -> RErr
     signal_sub_cond(cx, call, &cond)
 }
 
-/// A [`get1index`] error raised: `ECALL_MissingSubs` for a missing
-/// subscript, else `ECALL(call, msg)`.
 pub fn raise_get1(cx: &mut Cx, call: Option<Root<'_>>, e: SubErr) -> RError {
     if e == MISSING_SUBSCRIPT { missing_subscript(cx, call, None) } else { ecall(cx, call, &e) }
 }
 
-/// The names `getAttrib(x, R_NamesSymbol)` gives: a vector's names (a 1-d
-/// array's `dimnames[[1]]`), a pairlist's tags.
 pub enum Names<'g> {
     None,
     Str(Ref<'g>, &'g [Char<'g>]),
@@ -279,7 +250,6 @@ impl<'g> Names<'g> {
         }
     }
 
-    /// The names in `v`: a character vector, or none (NULL, anything else).
     pub fn of_vector(v: Ref<'g>) -> Names<'g> {
         match v.as_vector::<Char<'g>>().and_then(|vec| vec.as_slice()) {
             Some(s) => Names::Str(v, s),
@@ -299,7 +269,6 @@ impl<'g> Names<'g> {
         self.len() == 0
     }
 
-    /// Element `i` (a pairlist's untagged cell: `""`).
     pub fn get(&self, cx: &'g Cx, i: usize) -> Char<'g> {
         match self {
             Names::None => cx.blank_string(),
@@ -309,7 +278,6 @@ impl<'g> Names<'g> {
     }
 }
 
-/// `translateChar(s)`'s bytes.
 #[inline(always)]
 fn native<'a>(cx: &Cx, s: Char<'a>) -> Cow<'a, [u8]> {
     if s.is_ascii() || (s.enc() == robigo_rtcore::Encoding::Native && cx.locale().utf8) {
@@ -318,7 +286,6 @@ fn native<'a>(cx: &Cx, s: Char<'a>) -> Cow<'a, [u8]> {
     text::to_native(crate::coerce::text(s), cx.locale()).unwrap_or(Cow::Borrowed(s.bytes()))
 }
 
-/// GNU R's `NonNullStringMatch(s, t)`: neither NA nor `""`, and `Seql`.
 // R: match.c:NonNullStringMatch
 pub fn non_null_string_match(cx: &Cx, s: Char<'_>, t: Char<'_>) -> bool {
     let na = cx.na_string();
@@ -330,7 +297,6 @@ pub fn non_null_string_match(cx: &Cx, s: Char<'_>, t: Char<'_>) -> bool {
         && text::seql(crate::coerce::text(s), crate::coerce::text(t), cx.locale())
 }
 
-/// `integerOneIndex(i, len, call)`, 0-based.
 // R: subscript.c:integerOneIndex
 fn integer_one_index(i: i32, len: usize) -> Result<i64, SubErr> {
     if i > 0 {
@@ -495,11 +461,8 @@ pub fn get1index(
     Ok((indx, warnings))
 }
 
-/// GNU R's `R_MSG_miss_subs`.
 pub const MISSING_SUBSCRIPT: &str = "missing subscript";
 
-/// What [`one_index`] found: the 0-based position (`nx` for a new name)
-/// and the new name, if the subscript is a string or symbol.
 pub enum NewName<'g> {
     None,
     Char(Char<'g>),
@@ -597,7 +560,6 @@ pub fn one_index<'g>(
     Ok((indx, newname))
 }
 
-/// `logicalSubscript(s, ns, nx, &stretch, call)`.
 // R: subscript.c:logicalSubscript
 pub(crate) fn logical_subscript(ps: &[i32], nx: usize, stretch: &mut usize) -> Result<Vec<i64>, SubErr> {
     let ns = ps.len();
@@ -692,7 +654,6 @@ fn negative_subscript_cx(cx: &mut Cx, s: Root<'_>, nx: usize) -> RResult<Vec<i64
     })
 }
 
-/// `integerSubscript(s, ns, nx, &stretch, call, x)`.
 // R: subscript.c:integerSubscript, positiveSubscript
 pub(crate) fn integer_subscript(ps: &[i32], nx: usize, stretch: &mut usize) -> Result<Vec<i64>, IntErr> {
     let canstretch = *stretch > 0;
@@ -727,18 +688,14 @@ pub(crate) fn integer_subscript(ps: &[i32], nx: usize, stretch: &mut usize) -> R
     }
 }
 
-/// An integer or real subscript's failure: GNU R's out-of-bounds condition
-/// (`ECALL_OutOfBounds`), negative subscript (handled via R allocator), or a message.
 pub enum IntErr {
     /// The largest position, past the end (`ECALL_OutOfBounds(x, -1, max,
     /// call)`).
     OutOfBounds(f64),
-    /// Negative subscript: allocate `LGLSXP(nx)` mask via the R allocator.
     Negative,
     Msg(SubErr),
 }
 
-/// `realSubscript(s, ns, nx, &stretch, call, x)`.
 // R: subscript.c:realSubscript
 fn real_subscript(ps: &[f64], nx: usize, stretch: &mut usize) -> Result<Vec<i64>, IntErr> {
     let canstretch = *stretch > 0;
@@ -776,10 +733,6 @@ fn real_subscript(ps: &[f64], nx: usize, stretch: &mut usize) -> Result<Vec<i64>
     }
 }
 
-/// `stringSubscript(s, ns, nx, names, &stretch, call, x, dim)`: positions
-/// by name; a name `x` lacks is a new position past the end (when it may
-/// stretch), the same new position for a repeated new name, recorded in
-/// `use_names`.
 // R: subscript.c:stringSubscript
 fn string_subscript(
     cx: &Cx,
@@ -793,8 +746,6 @@ fn string_subscript(
     *stretch = 0;
     let na = cx.na_string();
     let usable = |c: Char<'_>| c != na && !c.bytes().is_empty();
-    // the first matching name, by Seql (using the per-isolate NameCache when
-    // available, or a one-off hash when large and ns >= 16)
     let mut pindx: Vec<usize> = vec![0; ns];
     let resolved = match names {
         Names::Str(nobj, nslice) => cx.name_cache_lookup_batch(*nobj, nslice, s, nx, &mut pindx),
@@ -892,10 +843,6 @@ fn match_self(cx: &Cx, s: &[Char<'_>]) -> Vec<usize> {
         .collect()
 }
 
-/// `makeSubscript(x, s, &stretch, call)`: the positions the subscript in
-/// `s` selects in `x` (a vector, pairlist or call). `can_stretch`: whether
-/// positions past the end are allowed (assignment), reported as
-/// [`Subscript::stretch`].
 // R: subscript.c:makeSubscript
 /// Package ALTREP slow path for [`make_subscript`]: computes `nx` via
 /// `altrep_length` and materializes a package ALTREP subscript `s`.
@@ -1040,9 +987,7 @@ fn make_subscript_with_nx(
         Bounds(f64),
         /// a name `x` lacks: its index in the subscript
         BoundsName(usize),
-        /// either `x` or `s` is a package ALTREP vector
         PackageAltrep,
-        /// negative subscript mask allocation through R's allocator
         Negative(usize),
     }
     let r = {

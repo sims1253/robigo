@@ -1,35 +1,20 @@
-//! Pure-Rust port of GNU R 4.6.2's `src/library/stats/src/ppr.f`.
-//!
-//! Projection Pursuit Regression (`setppr`, `smart`, `pppred`) and
-//! Friedman's SuperSmoother (`setsmu`, `supsmu`).
-//!
-//! Fortran `COMMON` blocks (`/pprpar/`, `/pprz01/`, `/spsmooth/`, `/spans/`,
-//! `/consts/`) are replaced by explicit per-isolate parameter structs
-//! [`PprParams`] and [`SupsmuParams`].
-
 use crate::stats_kernels::splines::{SplinesCallbacks, rbart};
 
-/// Callbacks for PPR / SuperSmoother trace output and user-interrupt checks.
 pub trait PprCallbacks: SplinesCallbacks {
     /// Called at each term in `subfit` (`rchkusr`); return `true` to abort on interrupt.
     fn check_interrupt(&mut self) -> bool {
         false
     }
-    /// Called in `smooth` when `trace` is true (`smoothprt`).
     fn smooth_prt(&mut self, _span: f64, _iper: i32, _var: f64, _cvar: f64) {}
-    /// Called in `splineAA` when `ier > 0` (`intpr("spline(.) TROUBLE:", ...)`).
     fn spline_trouble(&mut self, _ier: i32) {}
-    /// Called in `splineAA` when `trace` is true (`splineprt`).
     fn spline_prt(&mut self, _df: f64, _gcvpen: f64, _ismethod: i32, _lambda: f64, _edf: f64) {}
 }
 
-/// Default no-op callbacks for PPR / SuperSmoother.
 #[derive(Default, Debug, Clone, Copy)]
 pub struct NoopPprCallbacks;
 impl SplinesCallbacks for NoopPprCallbacks {}
 impl PprCallbacks for NoopPprCallbacks {}
 
-/// State replacing Fortran `/spans/`, `/consts/`, and `/spsmooth/` COMMON blocks.
 // R: ppr.f:bksupsmu, ppr.f:bkppr
 #[derive(Debug, Clone, Copy)]
 pub struct SupsmuParams {
@@ -58,7 +43,6 @@ impl Default for SupsmuParams {
     }
 }
 
-/// State replacing Fortran `/pprpar/`, `/pprz01/`, and `/spsmooth/` COMMON blocks.
 // R: ppr.f:bkppr
 #[derive(Debug, Clone, Copy)]
 pub struct PprParams {
@@ -97,7 +81,6 @@ impl Default for PprParams {
     }
 }
 
-/// Set PPR parameters (`ppr.f:setppr`).
 // R: ppr.f:setppr
 #[cold]
 pub fn setppr(params: &mut PprParams, span1: f64, alpha1: f64, optlevel: i32, ism: i32, df1: f64, gcvpen1: f64) {
@@ -115,7 +98,6 @@ pub fn setppr(params: &mut PprParams, span1: f64, alpha1: f64, optlevel: i32, is
     params.supsmu.gcvpen = gcvpen1;
 }
 
-/// Set SuperSmoother parameters (`ppr.f:setsmu`).
 // R: ppr.f:setsmu
 #[cold]
 pub fn setsmu(params: &mut SupsmuParams, tr: i32) {
@@ -1086,7 +1068,6 @@ fn fsort(mu: usize, n: usize, f: &mut [f64], t: &mut [f64], sp: &mut [f64]) {
     }
 }
 
-/// Predict from a fitted PPR model (`ppr.f:pppred`).
 // R: ppr.f:pppred
 #[cold]
 pub fn pppred(np: usize, x: &[f64], smod: &mut [f64], y: &mut [f64], sc: &mut [f64]) {
@@ -1161,7 +1142,6 @@ pub fn pppred(np: usize, x: &[f64], smod: &mut [f64], y: &mut [f64], sc: &mut [f
     }
 }
 
-/// Friedman's SuperSmoother (`ppr.f:supsmu`).
 // R: ppr.f:supsmu
 #[cold]
 #[allow(clippy::too_many_arguments)]
@@ -1534,7 +1514,6 @@ fn ppr_sort(v: &mut [f64], a: &mut [f64], ii: usize, jj: usize) {
     let mut i = ii;
     let mut j = jj;
 
-    // State machine faithfully reproducing the GOTO structure of CACM #347.
     #[derive(Clone, Copy)]
     enum Label {
         L10,

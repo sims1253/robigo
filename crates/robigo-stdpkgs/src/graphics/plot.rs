@@ -1,7 +1,3 @@
-//! High- and low-level 2D plotting primitives (`plot.c`).
-//!
-//! Ported from GNU R 4.6.2 `src/library/graphics/src/plot.c`.
-
 use super::engine::{
     g_arrow, g_box, g_check_state, g_circle, g_clip, g_convert, g_convert_x, g_convert_x_units, g_convert_y,
     g_convert_y_units, g_expression_height, g_expression_width, g_line, g_locator, g_map_win2fig, g_math_text,
@@ -29,7 +25,6 @@ fn char_ce(_ch: Char<'_>) -> c_int {
     0
 }
 
-/// Extract `(x: Vec<f64>, y: Vec<f64>)` from `xy` list/pairlist.
 fn extract_xy(cx: &mut Cx, sxy: Root<'_>, subname: &str) -> RResult<(Vec<f64>, Vec<f64>)> {
     cx.scope(|cx, s| {
         let (sx, sy) = if sexp_type(sxy.bind(cx)) == VECSXP && sxy.bind(cx).len().unwrap_or(0) >= 2 {
@@ -56,7 +51,6 @@ fn extract_xy(cx: &mut Cx, sxy: Root<'_>, subname: &str) -> RResult<(Vec<f64>, V
     })
 }
 
-/// Extract 4 numeric vectors `(x0, y0, x1, y1)` and max length `n` (with R's zero-length check).
 #[allow(clippy::type_complexity)]
 fn extract_xypoints(cx: &mut Cx, args: Root<'_>) -> RResult<(Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, usize)> {
     cx.scope(|cx, s| {
@@ -266,7 +260,6 @@ fn get_inline_par<'s>(cx: &Cx, s: robigo_rtcore::Scope<'s>, list: Root<'_>, name
     s.root(cx, result)
 }
 
-/// `plot.c:GetTextArg(spec, pt, pcol, pcex, pfont)`.
 fn get_text_arg<'s>(
     cx: &mut Cx,
     s: robigo_rtcore::Scope<'s>,
@@ -311,7 +304,6 @@ fn get_text_arg<'s>(
 
 // ---- C_plot_new -------------------------------------------------------------
 
-/// `plot.c:C_plot_new(call, op, args, rho)`.
 // R: plot.c:C_plot_new
 pub fn c_plot_new(cx: &mut Cx, call: Root<'_>, op: Root<'_>, args: Root<'_>, _rho: Root<'_>) -> RResult<Sexp> {
     let dd = ge_host(cx).current_device(cx)?;
@@ -335,7 +327,6 @@ pub fn c_plot_new(cx: &mut Cx, call: Root<'_>, op: Root<'_>, args: Root<'_>, _rh
 
 // ---- C_plot_window ----------------------------------------------------------
 
-/// `plot.c:C_plot_window(args)`.
 // R: plot.c:C_plot_window
 pub fn c_plot_window(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
     cx.scope(|cx, s| {
@@ -465,7 +456,6 @@ pub fn c_plot_window(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
 
 // ---- C_axis -----------------------------------------------------------------
 
-/// `plot.c:C_axis(args)`.
 // R: plot.c:C_axis
 pub fn c_axis(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
     let dd = ge_host(cx).current_device(cx)?;
@@ -922,7 +912,6 @@ pub fn c_axis(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
 
 // ---- C_plotXY ---------------------------------------------------------------
 
-/// `plot.c:C_plotXY(args)`.
 // R: plot.c:C_plotXY
 pub fn c_plot_xy(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
     let dd = ge_host(cx).current_device(cx)?;
@@ -2140,7 +2129,6 @@ pub fn c_box(cx: &mut Cx, args: Root<'_>) -> RResult<Sexp> {
 
 // ---- C_locator, C_identify --------------------------------------------------
 
-/// `plot.c:drawPointsLines`.
 // R: plot.c:drawPointsLines
 fn draw_points_lines(
     cx: &mut Cx,
@@ -2162,7 +2150,6 @@ fn draw_points_lines(
     Ok(())
 }
 
-/// `plot.c:C_locator(call, op, args, rho)`.
 // R: plot.c:C_locator
 pub fn c_locator(cx: &mut Cx, call: Root<'_>, op: Root<'_>, args: Root<'_>, _rho: Root<'_>) -> RResult<Sexp> {
     let dd = ge_host(cx).current_device(cx)?;
@@ -2256,7 +2243,6 @@ pub fn c_locator(cx: &mut Cx, call: Root<'_>, op: Root<'_>, args: Root<'_>, _rho
     })
 }
 
-/// `plot.c:drawLabel`.
 // R: plot.c:drawLabel
 fn draw_label(cx: &mut Cx, xi: f64, yi: f64, pos: i32, offset: f64, label: &str, dd: GeDevice) -> RResult<()> {
     let y_char_offset = ge_host(cx).dev_metrics(cx, dd).y_char_offset;
@@ -2270,7 +2256,6 @@ fn draw_label(cx: &mut Cx, xi: f64, yi: f64, pos: i32, offset: f64, label: &str,
     }
 }
 
-/// `plot.c:C_identify(call, op, args, rho)`.
 // R: plot.c:C_identify
 pub fn c_identify(cx: &mut Cx, call: Root<'_>, op: Root<'_>, args: Root<'_>, _rho: Root<'_>) -> RResult<Sexp> {
     let dd = ge_host(cx).current_device(cx)?;

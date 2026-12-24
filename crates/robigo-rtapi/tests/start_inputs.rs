@@ -1,9 +1,3 @@
-//! A start's inputs (`ROBIGO_START_INPUTS`, G6 stage 0, #1219): the three
-//! canonical `--vanilla` starts record every input they read, a second
-//! start with the same inputs compares equal, and each change that must
-//! make a start differ (an environment variable, a file, a start-up file
-//! that was absent, the working directory, the locale) does.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![cfg(all(target_os = "linux", not(miri)))]
 use std::path::{Path, PathBuf};
@@ -19,19 +13,13 @@ fn rt_bin() -> PathBuf {
     std::fs::canonicalize(env!("CARGO_BIN_EXE_robigo-rt")).expect("resolving robigo-rt's path")
 }
 
-/// The three canonical starts' `R_DEFAULT_PACKAGES` (`None`: unset, the
-/// default six).
 const STARTS: [(&str, Option<&str>); 3] =
     [("none", Some("NULL")), ("utils-stats", Some("utils,stats")), ("default", None)];
 
-/// `robigo-rt --vanilla -e 1` (or, not `vanilla`, `--no-echo --restore -e 1`) in `cwd`, with `HOME` `home`, the packages
-/// `pkgs`, and `env` on top: none of the runtime's modes, and none of the
-/// recorder's variables but what `env` names.
 fn start(cwd: &Path, home: &Path, pkgs: Option<&str>, vanilla: bool, env: &[(&str, &str)]) -> Output {
     start_e(cwd, home, pkgs, vanilla, env, "1")
 }
 
-/// [`start`] with the expression `expr` for `-e`.
 fn start_e(cwd: &Path, home: &Path, pkgs: Option<&str>, vanilla: bool, env: &[(&str, &str)], expr: &str) -> Output {
     let mut cmd = db_tree::command_for(&rt_bin());
     db_tree::without_modes(&mut cmd);
@@ -78,13 +66,11 @@ fn stderr(o: &Output) -> String {
     String::from_utf8_lossy(&o.stderr).into_owned()
 }
 
-/// A start's record: its boundaries in order, each with its record.
 fn read_record(file: &Path) -> Vec<(String, Record)> {
     let text = std::fs::read_to_string(file).unwrap_or_else(|e| panic!("reading {}: {e}", file.display()));
     robigo_inputs::record::parse(&text).unwrap_or_else(|e| panic!("{}: {e}", file.display()))
 }
 
-/// The directories one case works in: its own working directory and home.
 struct Dirs {
     root: PathBuf,
     work: PathBuf,
@@ -111,7 +97,6 @@ impl Drop for Dirs {
     }
 }
 
-/// The verdict line the comparing start wrote for `boundary`.
 fn verdict(err: &str, boundary: &str) -> String {
     let head = format!("robigo: start inputs {boundary}: ");
     err.lines()
@@ -125,8 +110,6 @@ fn assert_same(err: &str, boundary: &str) {
     assert!(v.contains(": same ("), "{v}\n{err}");
 }
 
-/// The comparing start found `boundary` different, naming a changed
-/// input whose line contains `what`.
 fn assert_differs(err: &str, boundary: &str, what: &str) {
     let v = verdict(err, boundary);
     assert!(v.contains(": differ ("), "{v}\n{err}");
@@ -136,9 +119,6 @@ fn assert_differs(err: &str, boundary: &str, what: &str) {
     );
 }
 
-/// Each canonical start records both boundaries, names nothing it cannot
-/// compare as blocking, and a second start with the same inputs compares
-/// equal and writes the same record.
 #[test]
 fn the_canonical_starts_compare_equal() {
     for (name, pkgs) in STARTS {
@@ -211,7 +191,6 @@ fn the_canonical_starts_compare_equal() {
     }
 }
 
-/// `--vanilla`'s default start against a record, with `env` changed.
 fn compare_vanilla(d: &Dirs, rec: &Path, cwd: &Path, env: &[(&str, &str)]) -> String {
     let mut all =
         vec![("ROBIGO_START_INPUTS_COMPARE", rec.to_str().unwrap()), ("ROBIGO_START_INPUTS_COMPARE_EXEC", "1")];
@@ -219,7 +198,6 @@ fn compare_vanilla(d: &Dirs, rec: &Path, cwd: &Path, env: &[(&str, &str)]) -> St
     stderr(&start(cwd, &d.home, None, true, &all))
 }
 
-/// A recorded environment variable, set or unset, changed; and the locale.
 #[test]
 fn a_changed_variable_or_locale_differs() {
     let d = Dirs::new("env");
@@ -259,9 +237,6 @@ fn a_changed_variable_or_locale_differs() {
     assert!(err.lines().any(|l| l.starts_with("robigo:   - locale ")), "the locale's own entry differs too:\n{err}");
 }
 
-/// A non-vanilla start reads the user's start-up files: each one it found
-/// absent, created, makes it differ; so does one it read, touched; and the
-/// working directory it looked in, changed.
 #[test]
 fn a_start_up_file_created_or_touched_or_another_directory_differs() {
     let d = Dirs::new("files");
@@ -558,8 +533,6 @@ fn file_copy_destination_checks_record_test_entries_not_stat() {
     );
 }
 
-/// A start whose `.Renviron` sets a locale variable compares equal with its
-/// own record (record-side and compare-side env_written filtering agree).
 #[test]
 fn renviron_locale_variable_compares_equal() {
     let d = Dirs::new("renv-locale");

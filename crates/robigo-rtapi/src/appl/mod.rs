@@ -10,7 +10,6 @@
 //! `R_CheckUserInterrupt`, so a `longjmp` on error or interrupt unwinds
 //! cleanly with zero leaks (scratch memory uses `R_alloc`/`S_alloc` or stack
 //! arrays of `Copy` types, matching GNU R).
-
 mod integrate;
 mod lbfgsb;
 mod optim;

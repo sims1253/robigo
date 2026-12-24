@@ -1,20 +1,8 @@
-//! Pure-Rust port of GNU R 4.6.2's exact & permutation test C routines:
-//! - `rcont.c` (`rcont2` helper used by `chisqsim.c` and `ks.c`)
-//! - `d2x2xk.c` (`d2x2xk`)
-//! - `chisqsim.c` (`Fisher_sim`, `chisq_sim`)
-//! - `permdist.c` (`dpermdist1`, `dpermdist2`)
-//! - `ks.c` (`pkolmogorov_two_exact`, `pkolmogorov_two_limit`, `psmirnov_exact`, `Smirnov_sim`)
-//! - `fexact.c` (`Fexact`)
-
 use super::helpers::{
     alloc_real_vec, as_int, as_real, coerce_int_vec, coerce_real_vec, ncols, nrows, read_int_vec, read_real_vec,
 };
 use robigo_rtcore::types::NILSXP;
 use robigo_rtcore::{Cx, RResult, Root, Scope, Sexp};
-
-// =========================================================================
-// rcont.c: rcont2 (internal helper for chisqsim, fisher_sim, Smirnov_sim)
-// =========================================================================
 
 // R: stats/src/rcont.c:rcont2
 #[cold]
@@ -135,11 +123,6 @@ pub fn rcont2(
     Ok(())
 }
 
-// =========================================================================
-// d2x2xk.c: d2x2xk
-// =========================================================================
-
-/// `.Call(C_d2x2xk, K, m, n, t, rn)`
 // R: stats/src/d2x2xk.c:d2x2xk
 #[cold]
 pub fn d2x2xk(
@@ -186,11 +169,6 @@ pub fn d2x2xk(
     alloc_real_vec(cx, &d)
 }
 
-// =========================================================================
-// chisqsim.c: Fisher_sim, chisq_sim
-// =========================================================================
-
-/// `.Call(C_Fisher_sim, sr, sc, B)`
 // R: stats/src/chisqsim.c:Fisher_sim
 #[cold]
 pub fn fisher_sim(cx: &mut Cx, s: Scope<'_>, sr: Root<'_>, sc: Root<'_>, sb: Root<'_>) -> RResult<Sexp> {
@@ -231,7 +209,6 @@ pub fn fisher_sim(cx: &mut Cx, s: Scope<'_>, sr: Root<'_>, sc: Root<'_>, sb: Roo
     alloc_real_vec(cx, &results)
 }
 
-/// `.Call(C_chisq_sim, sr, sc, B, E)`
 // R: stats/src/chisqsim.c:chisq_sim
 #[cold]
 pub fn chisq_sim(cx: &mut Cx, s: Scope<'_>, sr: Root<'_>, sc: Root<'_>, sb: Root<'_>, se: Root<'_>) -> RResult<Sexp> {
@@ -275,11 +252,6 @@ pub fn chisq_sim(cx: &mut Cx, s: Scope<'_>, sr: Root<'_>, sc: Root<'_>, sb: Root
     alloc_real_vec(cx, &results)
 }
 
-// =========================================================================
-// permdist.c: dpermdist1, dpermdist2
-// =========================================================================
-
-/// `.Call(C_dpermdist2, x, m)`
 // R: stats/src/permdist.c:dpermdist2
 #[cold]
 pub fn dpermdist2(cx: &mut Cx, _s: Scope<'_>, x: Root<'_>, m: Root<'_>) -> RResult<Sexp> {
@@ -338,7 +310,6 @@ pub fn dpermdist2(cx: &mut Cx, _s: Scope<'_>, x: Root<'_>, m: Root<'_>) -> RResu
     alloc_real_vec(cx, &dret)
 }
 
-/// `.Call(C_dpermdist1, x)`
 // R: stats/src/permdist.c:dpermdist1
 #[cold]
 pub fn dpermdist1(cx: &mut Cx, _s: Scope<'_>, x: Root<'_>) -> RResult<Sexp> {
@@ -379,10 +350,6 @@ pub fn dpermdist1(cx: &mut Cx, _s: Scope<'_>, x: Root<'_>) -> RResult<Sexp> {
     alloc_real_vec(cx, &dh)
 }
 
-// =========================================================================
-// ks.c: pkolmogorov_two_limit, psmirnov_exact, pkolmogorov_two_exact, Smirnov_sim
-// =========================================================================
-
 // R: stats/src/ks.c:K2l
 fn k2l(x: f64, lower: bool, tol: f64) -> f64 {
     if x <= 0.0 {
@@ -413,7 +380,6 @@ fn k2l(x: f64, lower: bool, tol: f64) -> f64 {
     }
 }
 
-/// `.Call(C_pkolmogorov_two_limit, sq, slower, stol)`
 // R: stats/src/ks.c:pkolmogorov_two_limit
 #[cold]
 pub fn pkolmogorov_two_limit(
@@ -530,7 +496,6 @@ fn psmirnov_exact_ties_upper(q: f64, m: usize, n: usize, z: &[i32], two: bool) -
     u[n]
 }
 
-/// `.Call(C_psmirnov_exact, sq, sm, sn, sz, stwo, slower)`
 // R: stats/src/ks.c:psmirnov_exact
 #[cold]
 pub fn psmirnov_exact(
@@ -648,7 +613,6 @@ fn k2x(n: i32, d: f64) -> f64 {
     s * robigo_numerics::r_pow_di(10.0, eq)
 }
 
-/// `.Call(C_pkolmogorov_two_exact, sq, sn)`
 // R: stats/src/ks.c:pkolmogorov_two_exact
 #[cold]
 pub fn pkolmogorov_two_exact(cx: &mut Cx, _s: Scope<'_>, sq: Root<'_>, sn: Root<'_>) -> RResult<Sexp> {
@@ -659,7 +623,6 @@ pub fn pkolmogorov_two_exact(cx: &mut Cx, _s: Scope<'_>, sq: Root<'_>, sn: Root<
     alloc_real_vec(cx, &ans)
 }
 
-/// `.Call(C_Smirnov_sim, sr, sc, B, twosided)`
 // R: stats/src/ks.c:Smirnov_sim
 #[cold]
 pub fn smirnov_sim(
@@ -723,10 +686,6 @@ pub fn smirnov_sim(
     res?;
     alloc_real_vec(cx, &results)
 }
-
-// =========================================================================
-// fexact.c: Fexact (ACM TOMS 643)
-// =========================================================================
 
 #[cold]
 fn prterr(cx: &mut Cx, icode: i32, mes: &str) -> robigo_rtcore::RError {
@@ -936,7 +895,6 @@ fn f7xact(nrow: usize, iro: &[i32], idif: &mut [i32], k: &mut usize, ks: &mut us
     }
 }
 
-/// Replaces `static int itmp, ird, ipn, itp` in `f5xact`.
 #[derive(Default)]
 struct F5State {
     itp: usize,
@@ -2033,7 +1991,6 @@ fn fexact_impl(
     }
 }
 
-/// `.Call(C_Fexact, x, pars, work, mult)`
 // R: stats/src/fexact.c:Fexact
 #[cold]
 pub fn fexact(

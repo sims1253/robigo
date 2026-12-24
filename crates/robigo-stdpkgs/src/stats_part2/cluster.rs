@@ -1,19 +1,9 @@
-//! Pure-Rust port of GNU R 4.6.2's clustering & distance C routines:
-//! - `distance.c` (`Cdist`)
-//! - `dblcen.c` (`DoubleCentre`)
-//! - `hclust-utils.c` (`cutree`)
-//! - `kmeans.c` (`kmeans_Lloyd`, `kmeans_MacQueen`)
-
 use super::helpers::{
     alloc_int_matrix, alloc_real_root, as_int, as_real, coerce_int_vec, coerce_real_vec, ncols, nrows, read_real_vec,
 };
 use robigo_numerics::NA_REAL;
 use robigo_rtcore::types::REALSXP;
 use robigo_rtcore::{Char, Cx, RResult, Ref, Root, Scope, Sexp};
-
-// =========================================================================
-// distance.c: Cdist
-// =========================================================================
 
 const EUCLIDEAN: i32 = 1;
 const MAXIMUM: i32 = 2;
@@ -176,7 +166,6 @@ fn r_minkowski(x: &[f64], nr: usize, nc: usize, mut i1: usize, mut i2: usize, p:
     dist.powf(1.0 / p)
 }
 
-/// `.Call(C_Cdist, x, method, attrs, p)`
 // R: stats/src/distance.c:Cdist
 #[cold]
 pub fn cdist(
@@ -241,10 +230,6 @@ pub fn cdist(
     Ok(ans.bind(cx).sexp())
 }
 
-// =========================================================================
-// dblcen.c: DoubleCentre
-// =========================================================================
-
 /// `.Call(C_DoubleCentre, A)` — mutates `A` in place, matching GNU R.
 // R: stats/src/dblcen.c:DoubleCentre
 #[cold]
@@ -278,11 +263,6 @@ pub fn double_centre(cx: &mut Cx, _s: Scope<'_>, sa: Root<'_>) -> RResult<Sexp> 
     Ok(sa.bind(cx).sexp())
 }
 
-// =========================================================================
-// hclust-utils.c: cutree
-// =========================================================================
-
-/// `.Call(C_cutree, merge, which)`
 // R: stats/src/hclust-utils.c:cutree
 #[cold]
 pub fn cutree(cx: &mut Cx, s: Scope<'_>, smerge: Root<'_>, swhich: Root<'_>) -> RResult<Sexp> {
@@ -371,10 +351,6 @@ pub fn cutree(cx: &mut Cx, s: Scope<'_>, smerge: Root<'_>, swhich: Root<'_>) -> 
     let mat = alloc_int_matrix(cx, s, n, nw, &i_ans)?;
     Ok(mat.bind(cx).sexp())
 }
-
-// =========================================================================
-// kmeans.c: kmeans_Lloyd, kmeans_MacQueen (.C entries)
-// =========================================================================
 
 // R: stats/src/kmeans.c:kmeans_Lloyd
 #[allow(clippy::too_many_arguments)]

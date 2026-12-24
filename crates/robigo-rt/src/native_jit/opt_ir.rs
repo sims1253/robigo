@@ -18,23 +18,18 @@
 //!    non-innermost frame specifies the exact caller register (`dst_reg`) and
 //!    post-call continuation PC (`vm_pc`) where the inner callee's result lands
 //!    when materialized via [`super::deopt::materialize_and_resume`].
-
 use robigo_heap::Sexp;
 use std::collections::{HashMap, HashSet};
 
-/// Unique SSA value identifier within an [`OptFunction`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ValueId(pub u32);
 
-/// Unique basic-block identifier within an [`OptFunction`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BlockId(pub u32);
 
-/// Index into [`OptFunction::deopts`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DeoptId(pub u32);
 
-/// Value type tracked by the optimizing IR.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum OptType {
@@ -44,7 +39,6 @@ pub enum OptType {
     Nil = 3,
     Boxed = 4,
     Void = 5,
-    /// Constant length-1 ASCII string literal (`index` into `OptFunction::const_strings`).
     Str = 6,
 }
 
@@ -66,13 +60,9 @@ impl OptType {
     }
 }
 
-/// Effect classification of an [`OptOp`] (`docs/g3.md` §9.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EffectKind {
-    /// Side-effect free: may be folded, CSE'd, or eliminated if unused.
     Pure,
-    /// Pure up to a speculative check that exits to the VM before committing
-    /// any observable effect.
     MayDeopt,
     /// Commits an observable R side effect (store, `<<-`, call, warning,
     /// allocation, visibility change). Never reordered across other effects or
@@ -80,28 +70,16 @@ pub enum EffectKind {
     Effectful,
 }
 
-/// How a single logical slot or VM register value is reconstructed at a
-/// [`DeoptState`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum OptSlotValue {
-    /// Value comes from an SSA [`ValueId`] defined in a dominating block.
     Val(ValueId),
-    /// Known double constant.
     ConstReal(f64),
-    /// Known integer constant.
     ConstInt(i32),
-    /// Known logical constant.
     ConstLgl(i32),
-    /// Known `NULL`.
     ConstNil,
-    /// Known length-1 ASCII string constant (index into `OptFunction::const_strings`).
     ConstStr(u32),
-    /// Formal parameter `formal_idx` remained an unforced delayed argument from
-    /// the call site (preserves `substitute()`, `missing()`, `getBindingType()`).
     DelayedArg(u16),
-    /// Formal parameter was omitted with no default (`R_MissingArg`).
     Missing,
-    /// Local slot has not been assigned yet (unbound in the materialized frame).
     Unbound,
     /// Deferred `Op::GetFun` result: resolve immortal symbol `sym` as a
     /// function in this frame's enclosing environment on deoptimization (keeps
@@ -110,34 +88,23 @@ pub enum OptSlotValue {
     FunLookup(Sexp),
 }
 
-/// Logical state of one closure frame in a (possibly multi-frame inlined)
-/// [`DeoptState`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct FrameSnapshot {
-    /// Stable code stamp of the `Code` object for this frame.
     pub code_stamp: u64,
-    /// Logical frame depth inside the inlined call stack (`0` = root).
     pub depth: u16,
     /// Bytecode PC where the VM will resume this frame.
     /// For non-innermost frames (`depth < innermost`), this is the continuation
     /// PC right after the inlined `Op::Call`.
     pub vm_pc: u32,
-    /// For non-innermost frames: the VM register receiving the inlined callee's
-    /// return value before resuming at `vm_pc`. `None` for the innermost frame.
     pub dst_reg: Option<u16>,
-    /// Number of formal parameters (`0..nargs`).
     pub nargs: u16,
-    /// Total number of slots in this closure's frame shape.
     pub nslots: u16,
     /// Slot bindings `(slot_index, value)` for formals and any modified locals
     /// (in exact definition order for GNU R `ls(sorted = FALSE)` fidelity).
     pub slots: Vec<(u16, OptSlotValue)>,
-    /// Live VM registers `(vm_reg, value)` needed at `vm_pc`.
     pub regs: Vec<(u16, OptSlotValue)>,
 }
 
-/// Complete multi-frame OSR/deoptimization state captured at a guard or effect
-/// boundary (`outermost -> innermost`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeoptState {
     pub frames: Vec<FrameSnapshot>,
@@ -146,29 +113,22 @@ pub struct DeoptState {
 }
 
 impl DeoptState {
-    /// Innermost logical frame snapshot.
     #[inline]
     pub fn innermost(&self) -> Option<&FrameSnapshot> {
         self.frames.last()
     }
 }
 
-/// One typed SSA instruction in the G8 optimizing IR.
 #[derive(Clone, Debug)]
 pub struct OptInst {
     /// Resulting SSA value (always unique within the function).
     pub id: ValueId,
-    /// Static type of `id`.
     pub ty: OptType,
-    /// Source bytecode PC (for Layer 1 `FrameState` PC mapping).
     pub vm_pc: u32,
-    /// Inline frame depth (`0` = outermost compiled closure).
     pub frame_depth: u16,
-    /// The operation itself.
     pub op: OptOp,
 }
 
-/// Operations of the G8 effectful optimizing IR.
 #[derive(Clone, Debug)]
 pub enum OptOp {
     // ---- Pure value ops ----
@@ -176,34 +136,26 @@ pub enum OptOp {
     ConstInt(i32),
     ConstLgl(i32),
     ConstNil,
-    /// Index into `OptFunction::const_strings`.
     ConstStr(u32),
-    /// Incoming specialized argument `k` (`0..nargs`).
     Param(u16),
     /// Read local/formal slot `slot` (0-based in `shape`).
     ReadSlot(u16),
-    /// Binary scalar arithmetic (`arith.c` opcode in `op`, deopts on int overflow
-    /// or precision-loss warning via `deopt`).
     Arith {
         op: u8,
         lhs: ValueId,
         rhs: ValueId,
         deopt: DeoptId,
     },
-    /// Unary scalar arithmetic (`+` or `-`).
     Arith1 {
         op: u8,
         val: ValueId,
     },
-    /// Scalar comparison (`relop.c` opcode in `op`).
     Relop {
         op: u8,
         lhs: ValueId,
         rhs: ValueId,
     },
-    /// Logical negation (`!x`).
     Not(ValueId),
-    /// Elementwise scalar logic (`&` = 1, `|` = 2).
     Logic {
         op: u8,
         lhs: ValueId,
@@ -211,31 +163,23 @@ pub enum OptOp {
     },
 
     // ---- Speculative guards (MayDeopt) ----
-    /// Guard that base symbol `sym` still resolves to base's binding in `rho`.
     GuardBase {
         sym: Sexp,
         deopt: DeoptId,
     },
-    /// Guard that value `val` matches expected [`OptType`].
     GuardType {
         val: ValueId,
         expected: OptType,
         deopt: DeoptId,
     },
-    /// Read a free scalar binding (`GetVar` with `slot == 0`) from the closure's
-    /// enclosure; deopts at `deopt` if the binding changed type, is missing, or
-    /// became an active binding/unforced promise.
     ReadFreeScalar {
         sym: Sexp,
         expected: OptType,
         deopt: DeoptId,
     },
-    /// Explicit forced-deopt point injected by `ROBIGO_JIT_OPT=force_deopt=N`
-    /// oracle verification (`#1277`).
     ForceDeopt(DeoptId),
 
     // ---- Effectful ops (never reordered across effects, never replayed) ----
-    /// Store `val` into local/formal slot `slot` (0-based in `shape`).
     WriteSlot {
         slot: u16,
         val: ValueId,
@@ -251,12 +195,10 @@ pub enum OptOp {
         pre_deopt: DeoptId,
         post_deopt: DeoptId,
     },
-    /// Set visibility flag (`R_Visible`).
     SetVis(bool),
 }
 
 impl OptOp {
-    /// Classify this operation's effect discipline.
     #[inline]
     pub const fn effect(&self) -> EffectKind {
         match self {
@@ -280,7 +222,6 @@ impl OptOp {
         }
     }
 
-    /// Invoke `f` for every operand [`ValueId`] read by this operation.
     pub fn for_each_operand(&self, mut f: impl FnMut(ValueId)) {
         match *self {
             OptOp::ConstReal(_)
@@ -305,43 +246,16 @@ impl OptOp {
             | OptOp::WriteSuperVar { val, .. } => f(val),
         }
     }
-
-    /// Rewrite operand [`ValueId`]s in place.
-    pub fn map_operands(&mut self, mut f: impl FnMut(ValueId) -> ValueId) {
-        match self {
-            OptOp::Arith { lhs, rhs, .. } | OptOp::Relop { lhs, rhs, .. } | OptOp::Logic { lhs, rhs, .. } => {
-                *lhs = f(*lhs);
-                *rhs = f(*rhs);
-            }
-            OptOp::Arith1 { val, .. }
-            | OptOp::Not(val)
-            | OptOp::GuardType { val, .. }
-            | OptOp::WriteSlot { val, .. }
-            | OptOp::WriteSuperVar { val, .. } => *val = f(*val),
-            _ => {}
-        }
-    }
 }
 
-/// Basic-block terminator in [`OptFunction`].
 #[derive(Clone, Debug)]
 pub enum OptTerm {
     Jump(BlockId),
-    Branch {
-        cond: ValueId,
-        then_blk: BlockId,
-        else_blk: BlockId,
-        /// Deopt when `cond` is `NA_logical_` (`missing value where TRUE/FALSE needed`).
-        deopt_na: DeoptId,
-    },
-    Return {
-        val: ValueId,
-        visible: u8,
-    },
+    Branch { cond: ValueId, then_blk: BlockId, else_blk: BlockId, deopt_na: DeoptId },
+    Return { val: ValueId, visible: u8 },
     Deopt(DeoptId),
 }
 
-/// One basic block in an [`OptFunction`].
 #[derive(Clone, Debug)]
 pub struct OptBlock {
     pub id: BlockId,
@@ -367,7 +281,6 @@ pub struct InlinedCalleeMeta {
     pub nslots: u16,
 }
 
-/// A complete verified effectful optimizing-IR function.
 #[derive(Clone, Debug)]
 pub struct OptFunction {
     pub code_stamp: u64,
@@ -384,42 +297,17 @@ pub struct OptFunction {
     next_val: u32,
 }
 
-/// Structural, SSA, or effect-ordering verification failure in [`OptFunction::verify`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VerifyError {
     EmptyFunction,
     DuplicateValueId(ValueId),
-    UndefinedValue {
-        blk: BlockId,
-        val: ValueId,
-    },
-    NonDominatingUse {
-        blk: BlockId,
-        val: ValueId,
-        def_blk: BlockId,
-    },
-    InvalidBlockTarget {
-        blk: BlockId,
-        target: BlockId,
-    },
-    InvalidDeoptId {
-        blk: BlockId,
-        deopt: DeoptId,
-    },
+    UndefinedValue { blk: BlockId, val: ValueId },
+    NonDominatingUse { blk: BlockId, val: ValueId, def_blk: BlockId },
+    InvalidBlockTarget { blk: BlockId, target: BlockId },
+    InvalidDeoptId { blk: BlockId, deopt: DeoptId },
     EmptyDeoptFrames(DeoptId),
-    MissingOuterDstReg {
-        deopt: DeoptId,
-        frame_idx: usize,
-    },
-    /// A deoptimization point reachable after an `Effectful` operation at
-    /// `effect_pc` attempted to resume at `resume_pc <= effect_pc`, which
-    /// would replay an observable side effect (`docs/g3.md` §9.2).
-    EffectReplayViolation {
-        deopt: DeoptId,
-        frame_depth: u16,
-        effect_pc: u32,
-        resume_pc: u32,
-    },
+    MissingOuterDstReg { deopt: DeoptId, frame_idx: usize },
+    EffectReplayViolation { deopt: DeoptId, frame_depth: u16, effect_pc: u32, resume_pc: u32 },
 }
 
 impl OptFunction {
@@ -438,7 +326,6 @@ impl OptFunction {
         }
     }
 
-    /// Intern an ASCII string literal into `const_strings` and return its stable index.
     pub fn intern_const_str(&mut self, s: &str) -> u32 {
         if let Some(pos) = self.const_strings.iter().position(|x| x == s) {
             return pos as u32;
@@ -448,8 +335,6 @@ impl OptFunction {
         idx
     }
 
-    /// True if at least one block terminates in a native `OptTerm::Return`
-    /// (i.e. this compiled version has a genuine non-deopting fast path).
     pub fn has_native_return(&self) -> bool {
         self.blocks.iter().any(|b| matches!(b.term, OptTerm::Return { .. }))
     }
@@ -478,8 +363,6 @@ impl OptFunction {
         id
     }
 
-    /// Compute exact dominator sets for every reachable block (`dom[b]` = set
-    /// of block indices dominating `b`).
     fn compute_dominators(&self) -> Vec<HashSet<usize>> {
         let n = self.blocks.len();
         let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -530,8 +413,6 @@ impl OptFunction {
         dom
     }
 
-    /// Verify CFG validity, SSA dominance, multi-frame `DeoptState`
-    /// well-formedness, and the zero-replay effect-ordering invariant.
     pub fn verify(&self) -> Result<(), VerifyError> {
         let n = self.blocks.len();
         if n == 0 {
@@ -585,8 +466,6 @@ impl OptFunction {
             }
         }
 
-        // 3. SSA dominance check for all instruction operands, terminators, and
-        //    values referenced by reachable DeoptStates.
         let dom = self.compute_dominators();
         let check_val = |use_blk: usize, use_idx: usize, v: ValueId| -> Result<(), VerifyError> {
             let Some(&(def_blk, def_idx)) = def_loc.get(&v) else {

@@ -59,7 +59,6 @@ fn file() -> Option<&'static std::path::Path> {
     .as_deref()
 }
 
-/// Whether the log is on.
 #[inline(always)]
 pub fn enabled() -> bool {
     file().is_some()
@@ -70,15 +69,10 @@ pub fn enabled() -> bool {
 /// (which searches try `default`, which look up two names).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SearchKind {
-    /// usemethod, from `UseMethod`
     UseMethod,
-    /// usemethod, from an internal generic's DispatchOrEval
     Internal,
-    /// DispatchGroup's findmethod
     Group,
-    /// do_nextmethod
     NextMethod,
-    /// `cbind`/`rbind`'s own dispatch (bind.c)
     Bind,
 }
 
@@ -87,7 +81,6 @@ impl SearchKind {
     pub const ALL: [SearchKind; 5] =
         [SearchKind::UseMethod, SearchKind::Internal, SearchKind::Group, SearchKind::NextMethod, SearchKind::Bind];
 
-    /// The kind's spelling in the log.
     pub fn as_str(self) -> &'static str {
         match self {
             SearchKind::UseMethod => "UseMethod",
@@ -156,11 +149,6 @@ fn escape(c: &str) -> String {
     out
 }
 
-/// `("cmp" | "user", f)` with `f` the innermost closure of the compiler's
-/// namespace on the context stack (by its call's function name): "cmp"
-/// when `callrho`'s top environment is the compiler's namespace, or base's
-/// and no closure but base's is above `f`; None when cmp.R is not on the
-/// stack.
 fn cmp_frame(cx: &Cx, callrho: Ref<'_>) -> Option<(&'static str, String)> {
     // SAFETY: the registry, a live environment; a read allocates nothing.
     let ns = unsafe { crate::cenv::binding_value(cx, cx.namespace_registry().sexp(), b"compiler") }.ok()??;
@@ -206,8 +194,6 @@ fn head_name(cx: &Cx, call: Ref<'_>) -> String {
 mod tests {
     use super::SearchKind;
 
-    /// A class name the log writes splits back into itself: the
-    /// separators and the empty name are escaped.
     #[test]
     fn a_class_name_is_escaped_to_one_field() {
         assert_eq!(super::escape("srcref"), "srcref");
@@ -216,8 +202,6 @@ mod tests {
         assert_eq!(super::escape("é"), "é");
     }
 
-    /// The kinds the log writes are the ones the checker reads: its
-    /// `KINDS` line lists [`SearchKind::ALL`]'s spellings, in order.
     #[test]
     fn the_checker_reads_every_kind_the_log_writes() {
         let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/rt-cmp-dispatch.py");

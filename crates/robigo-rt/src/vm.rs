@@ -14,7 +14,6 @@
 //! in that Rust frame (C2's model), and the perf-vm ledger measured a
 //! non-recursive VM call as no faster (`docs/ledger/perf-vm.md`, "VM-to-VM
 //! calls").
-
 #![allow(unsafe_code)]
 
 use crate::code::View;
@@ -28,29 +27,21 @@ use robigo_rtbuiltins::kernel::relop::{EQOP, NEOP};
 use robigo_rtcore::{Cx, Lgl, Out, RResult, Ref, Root, Slot, Tag, ctxt};
 use std::ptr::NonNull;
 
-/// An activation of a code object.
-///
 /// # Safety invariant
 /// `base` points to `nregs` (at least [`R_FIRST`]) value-stack slots of this
 /// isolate that stay live as long as the activation, and the code it runs
 /// names no register at or past `nregs` ([`Act::new`]'s contract). The
 /// compiler keeps that today; #738's verifier (C1, V3) is to prove it.
 pub struct Act {
-    /// The registers.
     base: NonNull<Slot>,
-    /// How many there are.
     nregs: u32,
     /// Where the value goes: an empty object slot of the caller.
     out: NonNull<Slot>,
     /// `R_EvalDepth` when the activation began: an evaluation point of depth
     /// `d` runs at `depth + d`.
     depth: i32,
-    /// The body of a closure call: `return` leaves it directly.
     body: bool,
-    /// The value may go to `out` unboxed: the body of a closure that
-    /// compiled code called, whose register takes it (`args::apply`).
     unboxed: bool,
-    /// The value went to `out` unboxed ([`exec`]'s result).
     left_unboxed: bool,
     /// `Eval` code: GNU R's evaluator protections at the root's `eval`
     /// minus `depth` (robigo_rtcore's ppacct): an instruction calling out
@@ -65,21 +56,14 @@ pub struct Act {
     backjmp_hot: u16,
 }
 
-/// How a run of instructions ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Flow {
-    /// [`Op::Ret`]: the value is in the activation's out slot.
     Ret,
-    /// [`Op::LoopEnd`]: a loop's region is done.
     RegionEnd,
-    /// `return()` left the closure body: the value is in the out slot.
     Return,
 }
 
 impl Act {
-    /// An activation of code with `nregs` registers at `base`, its value
-    /// going to `out`.
-    ///
     /// # Safety
     /// `base` points to `nregs` (at least [`R_FIRST`]) value-stack slots of
     /// this isolate, live and initialized for as long as the activation is
@@ -113,26 +97,22 @@ impl Act {
         }
     }
 
-    /// Cached back-edge probe/poll mask for this activation (`Bc` profile).
     #[inline(always)]
     pub(crate) fn backjmp_mask(&self) -> u16 {
         self.backjmp_mask
     }
 
-    /// One-hot bitset of hot `Op::BackJmp` loops for this activation (`Bc` profile).
     #[inline(always)]
     pub(crate) fn backjmp_hot(&self) -> u16 {
         self.backjmp_hot
     }
 
-    /// Update the cached back-edge mask and hot-loop bitset for this activation.
     #[inline(always)]
     pub(crate) fn set_backjmp_state(&mut self, mask: u16, hot_bits: u16) {
         self.backjmp_mask = mask;
         self.backjmp_hot = hot_bits;
     }
 
-    /// The registers' first slot (the links walk's view of the frame).
     #[inline(always)]
     pub(crate) fn base(&self) -> NonNull<Slot> {
         self.base
@@ -163,8 +143,6 @@ impl Act {
         unsafe { self.base.add(base as usize) }
     }
 
-    /// Read register `r` (a panic on a dead register's poison under
-    /// `ROBIGO_POISON_DEAD`: [`Act::kill`]).
     #[inline(always)]
     pub fn get(&self, r: Reg) -> Slot {
         // SAFETY: a live slot of this activation.
@@ -173,8 +151,6 @@ impl Act {
         s
     }
 
-    /// Write register `r`.
-    ///
     /// # Safety
     /// An object written is a live object of this isolate.
     #[inline(always)]
@@ -183,7 +159,6 @@ impl Act {
         unsafe { self.slot(r).write(s) }
     }
 
-    /// Empty register `r`, to be written again (an `Out`, a window).
     #[inline(always)]
     pub fn clear(&self, r: Reg) {
         // SAFETY: EMPTY holds no object.
@@ -205,7 +180,6 @@ impl Act {
         unsafe { self.set(r, Slot::dead(r, pc)) }
     }
 
-    /// The object in register `r`. Panics if it holds an unboxed value.
     #[inline(always)]
     pub fn obj(&self, r: Reg) -> Sexp {
         match self.get(r).as_object() {
@@ -214,15 +188,12 @@ impl Act {
         }
     }
 
-    /// Register `r` as a root, for as long as the activation is borrowed.
     #[inline(always)]
     pub fn root(&self, r: Reg) -> Root<'_> {
         // SAFETY: a live slot of this activation, which outlives the borrow.
         unsafe { Root::from_raw(self.slot(r)) }
     }
 
-    /// Register `r`, emptied, as the `Out` of a callee, for as long as the
-    /// activation is borrowed.
     #[inline(always)]
     pub fn out(&self, r: Reg) -> Out<'_> {
         self.clear(r);
@@ -230,15 +201,11 @@ impl Act {
         unsafe { Out::from_raw(self.slot(r)) }
     }
 
-    /// The environment.
     #[inline(always)]
     pub fn rho(&self) -> Sexp {
         self.obj(R_ENV)
     }
 
-    /// Put `x` in the scratch register `r` (for a root argument of the
-    /// raw layer's callee).
-    ///
     /// # Safety
     /// `x` is a live object of this isolate.
     #[inline(always)]
@@ -413,7 +380,6 @@ fn pp_point(cx: &Cx, act: &Act, v: &View, pc: usize) {
     }
 }
 
-/// Whether `s` holds an unboxed scalar (a double, integer or logical).
 #[inline(always)]
 fn is_unboxed(s: Slot) -> bool {
     matches!(s.tag(), Tag::Real | Tag::Int | Tag::Logical)
@@ -432,8 +398,6 @@ pub fn boxed(cx: &mut Cx, act: &Act, r: Reg) -> RResult<Sexp> {
     Ok(x)
 }
 
-/// A new length-1 vector holding the unboxed `s` (an object slot's object
-/// itself, not read).
 pub fn box_slot(cx: &Cx, s: Slot) -> Result<Sexp, NeedGc> {
     Ok(match s.tag() {
         Tag::Real => cx.alloc_with(1, |_| s.as_real().unwrap())?.finish().as_ref().sexp(),
@@ -444,9 +408,6 @@ pub fn box_slot(cx: &Cx, s: Slot) -> Result<Sexp, NeedGc> {
     })
 }
 
-/// A register's value as a scalar number, if it is one the kernels take
-/// (an unboxed scalar, or a plain length-1 vector without attributes).
-///
 /// # Safety
 /// If `s` holds an object, that object is live while `num` reads its
 /// header and payload: it was live when `s` was read, and nothing has
@@ -472,8 +433,6 @@ pub unsafe fn num(cx: &Cx, s: Slot) -> Option<Num> {
             // read; a vector that is not ALTREP has its length and payload in
             // its own words.
             unsafe {
-                // a plain vector, read from its words (`ops::plain_num`'s
-                // answer without its view)
                 let t = x.typ();
                 if matches!(t, REALSXP | INTSXP | LGLSXP) && !x.is_altrep() {
                     if x.std_len() != 1 || x.attrib_raw() != cx.nil().sexp() {
@@ -530,7 +489,6 @@ fn exec_set_srcref(cx: &mut Cx, act: &mut Act, v: &View, i: Ins) {
     }
 }
 
-/// Run `act`'s code from `pc` until it returns or its region ends.
 #[inline(always)]
 pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
     (|| {
@@ -594,9 +552,6 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                     if !unsafe { crate::eval::get_var_fast(cx, act, i.a, sym, i.f, v.shape) } {
                         cx.set_eval_depth(act.depth + i.d as i32);
                         pp_point(cx, act, &v, pc - 1);
-                        // a formal's first read: its slot (the index compiled
-                        // in) forced in place, as `get_var` would find and force
-                        // it, without the lookup
                         let at = i.f as usize;
                         let thunk = at != 0 && {
                             // SAFETY: the activation's rooted environment and the
@@ -1131,8 +1086,6 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                     }
                 }
                 Op::BackJmp => {
-                    // a VM back-edge: a safepoint (docs/g3.md §3 item 2), and
-                    // bcEval's back-branch poll + M6 OSR in the `Bc` profile
                     let mut moved = false;
                     if cx.safepoint_pending() {
                         cx.safepoint(Safepoint::Loop)?;
@@ -1232,8 +1185,6 @@ fn exec_error_call(cx: &mut Cx, act: &mut Act, v: &View, i: crate::ir::Ins) -> r
     }
 }
 
-/// [`Op::PpCheck`]'s warning: the primitive `prim`'s site saved C's top
-/// `cpp`, `off` protections above the activation's root.
 // R: eval.c:check_stack_balance
 #[cold]
 #[inline(never)]
@@ -1244,7 +1195,6 @@ fn pp_imbalance(cx: &Cx, act: &Act, prim: Sexp, off: i32, cpp: i32) {
     cx.check_stack_balance(name.as_bytes(), robigo_rtcore::PpSave { save, cpp });
 }
 
-/// Clear the operand registers an instruction reads for the last time.
 #[inline(always)]
 #[track_caller]
 fn clear_operands(act: &Act, i: &Ins, pc: usize) {
@@ -1388,10 +1338,6 @@ fn math1_warnings(cx: &mut Cx, act: &Act, call: Sexp, queued: &[String], nan: bo
     r
 }
 
-/// [`Op::Math1`]'s slow path: the builtin `consts[f]` (or, 0, `log`'s
-/// evaluated form, `do_log_builtin`) on the window, for the call
-/// `consts[e]`, as bcEval's `Builtin1(do_math1, ...)` and
-/// `do_log_builtin(call, ...)` call them.
 fn math1_slow(cx: &mut Cx, act: &mut Act, v: &View, i: &Ins, pc: usize) -> RResult<()> {
     // SAFETY: constants of the code.
     let call = unsafe { v.k(i.e) };
@@ -1537,12 +1483,7 @@ unsafe fn store_object_slot(cx: &Cx, rho: Sexp, shape: Sexp, index: usize, sym: 
     unsafe { cx.frame_store_object_raw(rho, shape, index, sym, o) }
 }
 
-/// `asLogicalNoNA(s, call)` for register `r`: the condition of `if` and
-/// `while`.
 // R: eval.c:asLogicalNoNA
-/// [`Op::Resume`] and [`Op::LoopResume`] when the running code is stale:
-/// the rest of the `{` or the iteration as GNU R's AST runs it, and the
-/// instruction to go on at.
 #[cold]
 #[inline(never)]
 fn boundary(cx: &mut Cx, act: &Act, i: Ins, pc: usize) -> RResult<usize> {
@@ -1734,11 +1675,6 @@ fn resume_begin(
     })
 }
 
-/// [`Op::LoopResume`]: one iteration as GNU R's loop runs it: for `while`
-/// (`cond`: its `args` and call) the condition `CAR(args)` evaluated and
-/// tested as `asLogicalNoNA` does (false: the loop ends), then `body`
-/// evaluated. Register `r` takes each value and is cleared. True: the
-/// iteration ran (go to the back-edge).
 // R: eval.c:do_for, do_while, do_repeat
 #[cold]
 #[inline(never)]
@@ -1851,7 +1787,6 @@ fn as_logical_no_na(cx: &mut Cx, act: &Act, r: Reg, call: Sexp) -> RResult<bool>
     Ok(cond != 0)
 }
 
-/// `asLogical(x)` for an object of length at least 1: its first element.
 // R: coerce.c:asLogical2 (checking = 0)
 pub(crate) fn as_logical(cx: &Cx, x: Ref<'_>) -> i32 {
     use robigo_rtcore::View as V;
@@ -1870,7 +1805,6 @@ pub(crate) fn as_logical(cx: &Cx, x: Ref<'_>) -> i32 {
     }
 }
 
-/// Package-ALTREP slow path for [`as_logical_no_na`].
 #[cold]
 #[inline(never)]
 fn as_logical_no_na_package_altrep(cx: &mut Cx, act: &Act, r: Reg, call: Sexp) -> RResult<bool> {
@@ -1897,7 +1831,6 @@ fn as_logical_no_na_package_altrep(cx: &mut Cx, act: &Act, r: Reg, call: Sexp) -
     Ok(cond != 0)
 }
 
-/// Package-ALTREP slow path for [`and_or_operand`].
 #[cold]
 #[inline(never)]
 fn and_or_operand_package_altrep(cx: &mut Cx, act: &Act, r: Reg, call: Sexp) -> RResult<i32> {
@@ -1914,8 +1847,6 @@ fn and_or_operand_package_altrep(cx: &mut Cx, act: &Act, r: Reg, call: Sexp) -> 
     as_logical_package_altrep(cx, act.root(r))
 }
 
-/// `asLogical(x)` for a package ALTREP vector of length >= 1, reading element
-/// 0 through its `Elt` method.
 // R: coerce.c:asLogical2
 #[cold]
 #[inline(never)]
@@ -1940,7 +1871,6 @@ fn as_logical_package_altrep(cx: &mut Cx, x: Root<'_>) -> RResult<i32> {
     }
 }
 
-/// `LogicalFromString`: `StringTrue`/`StringFalse`.
 // R: coerce.c:LogicalFromString, util.c:StringTrue
 fn logical_from_string(cx: &Cx, c: robigo_rtcore::Char<'_>) -> i32 {
     if c == cx.na_string() {
@@ -1953,8 +1883,6 @@ fn logical_from_string(cx: &Cx, c: robigo_rtcore::Char<'_>) -> i32 {
     }
 }
 
-/// An operand of `&&`/`||`: do_logic2's type check and
-/// `asLogical2(s, 1, call)`.
 // R: logic.c:do_logic2
 fn and_or_operand(cx: &mut Cx, act: &Act, r: Reg, call: Sexp, op: u16, first: bool) -> RResult<i32> {
     let s = act.get(r);
@@ -2011,8 +1939,6 @@ fn and_or_operand_boxed(cx: &mut Cx, act: &Act, r: Reg, call: Sexp, op: u16, fir
     Ok(as_logical(cx, x))
 }
 
-/// Whether `x`'s class attribute contains `what` (`inherits` for an S3
-/// class; S4 classes are S1's).
 pub fn inherits(cx: &Cx, x: Ref<'_>, what: &[u8]) -> bool {
     if !x.is_object() {
         return false;
@@ -2097,9 +2023,6 @@ fn mk_closure(cx: &mut Cx, act: &Act, i: Ins) -> RResult<()> {
     Ok(())
 }
 
-/// bcEval's `BASEGUARD` for the call `call`: whether `findFun(CAR(call),
-/// rho)` is base's binding of the symbol (`SymbolValue`). Register `r` is
-/// scratch.
 // R: eval.c:DO_BASEGUARD, SymbolValue
 fn base_guard(cx: &mut Cx, act: &Act, r: Reg, call: Sexp, trace_builtin: bool) -> RResult<bool> {
     // SAFETY: a constant call of the rooted code: its head is a symbol.
@@ -2152,9 +2075,6 @@ fn base_guard_slow(cx: &mut Cx, act: &Act, r: Reg, sym: Sexp, call: Sexp, trace_
     Ok(same)
 }
 
-/// bcEval's `STARTSUBSET_N` (`STARTSUBSET`): an object in register `r`
-/// dispatches on `[` or `[[` (`tryDispatch`); true when a method ran, its
-/// value in `dst` (register `r` cleared).
 // R: eval.c:DO_STARTDISPATCH_N, DO_STARTDISPATCH, tryDispatch
 fn start_subset(cx: &mut Cx, act: &Act, dst: Reg, r: Reg, call: Sexp, sub2: bool) -> RResult<bool> {
     // SAFETY: a constant of the rooted code, kept where a collection
@@ -2178,11 +2098,8 @@ fn start_subset(cx: &mut Cx, act: &Act, dst: Reg, r: Reg, call: Sexp, sub2: bool
     done
 }
 
-/// GNU R's `NA_INTEGER`.
 const NA_INTEGER: i32 = i32::MIN;
 
-/// `bcStackIndex(si)`: register `r`'s scalar index, -1 for none (NA, a
-/// logical, not a scalar number, not above 0 for a double).
 // R: eval.c:bcStackIndex
 fn stack_index(act: &Act, r: Reg) -> i64 {
     let s = act.get(r);
@@ -2214,8 +2131,6 @@ fn stack_index(act: &Act, r: Reg) -> i64 {
     }
 }
 
-/// bcStackIndex's double: `(R_xlen_t) val` when not NaN, at most
-/// `R_XLEN_T_MAX` and above 0; else -1.
 fn real_index(d: f64) -> i64 {
     const R_XLEN_T_MAX: f64 = 4503599627370496.0;
     if !d.is_nan() && d <= R_XLEN_T_MAX && d > 0.0 { d as i64 } else { -1 }
@@ -2319,8 +2234,6 @@ fn clear_subset_operands(cx: &mut Cx, act: &Act, base: Reg) {
     cx.set_visible(true);
 }
 
-/// Fast path for 2D matrix scalar indexing `x[i, j]` and `x[[i, j]]` (no
-/// named arguments, standard non-ALTREP atomic vector with 2-element `dim`).
 #[inline(never)]
 fn mat_subset_fast(cx: &mut Cx, act: &Act, dst: Reg, base: Reg, sub2: bool) -> RResult<bool> {
     use robigo_rtcore::View as V;
@@ -2380,10 +2293,6 @@ fn mat_subset_fast(cx: &mut Cx, act: &Act, dst: Reg, base: Reg, sub2: bool) -> R
     Ok(true)
 }
 
-/// bcEval's default subset (`VECSUBSET`, `MATSUBSET`, `SUBSET_N`, their
-/// `[[` forms, `DFLTSUBSET`): `do_subset_dflt` or `do_subset2_dflt` for
-/// the call `call` with the `n` arguments in registers `base..` (their
-/// names after them if `names`), the value in `dst`; `R_Visible` on.
 // R: eval.c:VECSUBSET_PTR, DO_SUBSET_N, DO_DFLTDISPATCH
 #[cold]
 #[inline(never)]
@@ -2445,8 +2354,6 @@ fn dflt_subset(
     r
 }
 
-/// bcEval's `DOLLAR`: `dst <- x$member` for the call `call`, the object in
-/// register `r` (cleared), the member the symbol `sym`.
 // R: eval.c:bcEval DOLLAR
 fn dollar(cx: &mut Cx, act: &Act, dst: Reg, r: Reg, call: Sexp, sym: Sexp) -> RResult<()> {
     // SAFETY: constants of the rooted code, kept where a collection
@@ -2576,8 +2483,6 @@ unsafe fn bc_assign_top(cx: &mut Cx, act: &mut Act, dst: Reg, rhs: Reg, plan: Se
     })
 }
 
-/// The running [`Op::BcAssignTop`]'s record (`RtState::part_host`) as it
-/// was, set back when this drops.
 struct PartHost {
     cell: std::rc::Rc<std::cell::Cell<Option<robigo_rtcore::ContextId>>>,
     outer: Option<robigo_rtcore::ContextId>,
@@ -2660,11 +2565,7 @@ fn for_prep(cx: &mut Cx, act: &Act, a: Reg, sym: Sexp, call: Sexp) -> RResult<()
             Some(n) => n,
             None => cx.altrep_length(act.root(a))?,
         },
-        _ => {
-            // XLENGTH of a non-vector: GNU R's error comes at the first
-            // step ("invalid for() loop sequence"), with n = its length
-            1
-        }
+        _ => 1,
     };
     let _ = call;
     // defineVar(sym, R_NilValue, rho)
@@ -2761,10 +2662,6 @@ fn compact_prep(cx: &mut Cx, act: &Act, a: Reg) -> RResult<()> {
     Ok(())
 }
 
-/// The next chunk of a compact sequence's loop, when [`for_step`] has read
-/// the last one: true with the loop's registers on it, false when the
-/// sequence is done (or the loop's sequence is not a compact one: the
-/// standard loop's end).
 #[cold]
 #[inline(never)]
 fn for_refill(act: &Act, a: Reg) -> bool {
@@ -2798,9 +2695,6 @@ fn for_refill(act: &Act, a: Reg) -> bool {
     true
 }
 
-/// Elements `base..base + len` of the compact sequence in register `a + 5`
-/// into the buffer in register `a` (`Get_region`).
-///
 /// # Safety
 /// Register `a + 5` holds a live compact sequence of at least `base + len`
 /// elements and register `a` a standard vector of its type, at least `len`
@@ -2839,9 +2733,6 @@ fn for_step(cx: &mut Cx, act: &Act, a: Reg, sym: Sexp, call: Sexp, profile: Prof
     for_step_in::<true>(cx, act, a, sym, call, profile)
 }
 
-/// [`for_step`] at the end of the loop's vector: the end, or a compact
-/// sequence's next chunk ([`for_refill`]), whose first element this binds
-/// (the step's code is then the standard loop's, unchanged).
 #[cold]
 #[inline(never)]
 fn for_next_chunk(cx: &mut Cx, act: &Act, a: Reg, sym: Sexp, call: Sexp, profile: Profile) -> RResult<bool> {
@@ -3088,7 +2979,6 @@ fn for_step_package_altrep(cx: &mut Cx, act: &Act, a: Reg, idx: usize, sym: Sexp
     Ok(true)
 }
 
-/// `defineVar(sym, value, rho)` for the loop variable.
 fn define_loop_var(cx: &mut Cx, act: &Act, sym: Sexp, value: Sexp) -> RResult<()> {
     // SAFETY: an immortal symbol, and an object reachable from the rooted
     // sequence (or rooted in a register).

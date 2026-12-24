@@ -1,6 +1,3 @@
-//! builtin.c's `.Internal(vector(mode, length))` and
-//! `.Internal(environment(fun))`, and util.c's `nargs()`.
-
 use crate::attrib;
 use crate::coerce::vector::{as_real, coerce_vector, coercion_warning};
 use crate::util::{is_vector_atomic, not_yet, str2type};
@@ -44,7 +41,6 @@ pub fn as_vec_size_signed(cx: &mut Cx, args: Args<'_>, i: usize) -> RResult<Resu
     })
 }
 
-/// [`as_vec_size`]'s size, and `asReal`'s warning bits.
 fn vec_size(cx: &Cx, x: Ref<'_>) -> Result<(Result<Option<usize>, &'static str>, u8), Vec<u8>> {
     if !is_vector_atomic(x) || x.len().unwrap_or(0) < 1 {
         return Ok((Ok(None), 0));
@@ -64,7 +60,6 @@ fn vec_size(cx: &Cx, x: Ref<'_>) -> Result<(Result<Option<usize>, &'static str>,
     Ok((vec_size_of(d), warn))
 }
 
-/// The rest of `asVecSize`, on the size as a double.
 fn vec_size_of(d: f64) -> Result<Option<usize>, &'static str> {
     if d.is_nan() {
         return Err("vector size cannot be NA/NaN");
@@ -79,7 +74,6 @@ fn vec_size_of(d: f64) -> Result<Option<usize>, &'static str> {
     Ok(if d <= -1.0 { None } else { Some(d as usize) })
 }
 
-/// `.Internal(vector(mode, length))`.
 // R: builtin.c:do_makevector
 pub fn do_makevector(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("vector", true).check_arity(cx, call, args)?;
@@ -137,8 +131,6 @@ pub fn do_makevector(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
     })
 }
 
-/// `.Internal(environment(fun))`: a closure's environment, the calling
-/// frame for NULL, else the `.Environment` attribute.
 // R: builtin.c:do_envir
 pub fn do_envir(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("environment", true).check_arity(cx, call, args)?;
@@ -161,9 +153,6 @@ pub fn do_envir(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     Ok(())
 }
 
-/// `.Internal(body(fun))`: a closure's body expression (`BODY_EXPR`: byte
-/// code's source); for a primitive NULL, for anything else NULL with a
-/// warning.
 // R: builtin.c:do_body
 pub fn do_body(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("body", true).check_arity(cx, call, args)?;
@@ -182,8 +171,6 @@ pub fn do_body(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
     }
 }
 
-/// `.Internal(bodyCode(fun))`: a closure's BODY as it is (its byte code
-/// when compiled), else NULL.
 // R: builtin.c:do_bodyCode
 pub fn do_bodycode(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("bodyCode", true).check_arity(cx, call, args)?;
@@ -196,7 +183,6 @@ pub fn do_bodycode(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     Ok(())
 }
 
-/// `.Internal(parent.env(env))`: an environment's enclosure.
 // R: builtin.c:do_parentenv
 pub fn do_parentenv(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("parent.env", true).check_arity(cx, call, args)?;
@@ -216,8 +202,6 @@ pub fn do_parentenv(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     Ok(())
 }
 
-/// `nargs()`: the number of arguments supplied to the call whose frame is
-/// the caller's environment.
 // R: util.c:do_nargs
 pub fn do_nargs(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("nargs").check_arity(cx, call, args)?;
@@ -337,9 +321,6 @@ pub fn do_formals(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
 
 const LENGTH_GETS: robigo_rtcore::Generic = robigo_rtcore::Generic::builtin("length<-");
 
-/// `length(x) <- value`: an internal generic; else `xlengthgets(x,
-/// asVecSize(value))`: the first elements, padded with NA (`raw(0)`'s 0, a
-/// list's NULL), names alike; no other attribute.
 // R: builtin.c:do_lengthgets, xlengthgets, asVecSize
 pub fn do_lengthgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("length<-").check_arity(cx, call, args)?;
@@ -478,8 +459,6 @@ pub fn do_lengthgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>,
     })
 }
 
-/// `.Internal(all.names(expr, functions, max.names, unique))` (also backs
-/// `all.vars` with `functions = FALSE`).
 // R: list.c:do_allnames, namewalk
 pub fn do_allnames(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("all.names", true).check_arity(cx, call, args)?;

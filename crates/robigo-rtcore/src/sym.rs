@@ -19,13 +19,10 @@
 //! The heap keeps the isolate's PRINTNAME of each symbol (`Core::printname`,
 //! [`crate::Sym::name`]). The tables grow on demand, since another isolate
 //! may have made a symbol this one has never seen.
-
 #![allow(unsafe_code)]
 
 use robigo_heap::{Core, Persist, PersistDecoder, PersistDiff, PersistEncoder, PersistError, Sexp, Trace};
 
-/// The enum of the pre-installed symbols, its [`RSym::ALL`] and names, from
-/// one list.
 macro_rules! rsyms {
     ($($(#[$doc:meta])* $v:ident = $name:literal,)*) => {
         /// GNU R's pre-installed symbols that builtins name (`R_NamesSymbol`,
@@ -45,8 +42,6 @@ macro_rules! rsyms {
             /// discriminant).
             pub const ALL: [RSym; [$(RSym::$v),*].len()] = [$(RSym::$v),*];
 
-
-            /// The symbol's name.
             pub const fn name(self) -> &'static [u8] {
                 match self {
                     $(RSym::$v => $name,)*
@@ -67,87 +62,46 @@ macro_rules! rsyms {
 }
 
 rsyms! {
-    /// `names` (`R_NamesSymbol`)
     Names = b"names",
-    /// `dim` (`R_DimSymbol`)
     Dim = b"dim",
-    /// `dimnames` (`R_DimNamesSymbol`)
     DimNames = b"dimnames",
-    /// `class` (`R_ClassSymbol`)
     Class = b"class",
-    /// `tsp` (`R_TspSymbol`)
     Tsp = b"tsp",
-    /// `levels` (`R_LevelsSymbol`)
     Levels = b"levels",
-    /// `row.names` (`R_RowNamesSymbol`)
     RowNames = b"row.names",
-    /// `comment` (`R_CommentSymbol`)
     Comment = b"comment",
-    /// `srcref` (`R_SrcrefSymbol`)
     Srcref = b"srcref",
-    /// `srcfile` (`R_SrcfileSymbol`)
     Srcfile = b"srcfile",
-    /// `...` (`R_DotsSymbol`)
     Dots = b"...",
-    /// `as.character` (`R_AsCharacterSymbol`)
     AsCharacter = b"as.character",
-    /// `@` (`R_AtsignSymbol`)
     Atsign = b"@",
-    /// `base` (`R_BaseSymbol, R_baseSymbol`)
     Base = b"base",
-    /// `{` (`R_BraceSymbol`)
     Brace = b"{",
-    /// `[[` (`R_Bracket2Symbol`)
     Bracket2 = b"[[",
-    /// `[` (`R_BracketSymbol`)
     Bracket = b"[",
-    /// `.Device` (`R_DeviceSymbol`)
     Device = b".Device",
-    /// `$` (`R_DollarSymbol`)
     Dollar = b"$",
-    /// `::` (`R_DoubleColonSymbol`)
     DoubleColon = b"::",
-    /// `drop` (`R_DropSymbol`)
     Drop = b"drop",
-    /// `eval` (`R_EvalSymbol`)
     Eval = b"eval",
-    /// `function` (`R_FunctionSymbol`)
     Function = b"function",
-    /// `.Last.value` (`R_LastvalueSymbol`)
     LastValue = b".Last.value",
-    /// `mode` (`R_ModeSymbol`)
     Mode = b"mode",
-    /// `na.rm` (`R_NaRmSymbol`)
     NaRm = b"na.rm",
-    /// `name` (`R_NameSymbol`)
     Name = b"name",
-    /// `.__NAMESPACE__.` (`R_NamespaceEnvSymbol`)
     NamespaceEnv = b".__NAMESPACE__.",
-    /// `package` (`R_PackageSymbol`)
     Package = b"package",
-    /// `previous` (`R_PreviousSymbol`)
     Previous = b"previous",
-    /// `quote` (`R_QuoteSymbol`)
     Quote = b"quote",
-    /// `.Random.seed` (`R_SeedsSymbol`)
     Seeds = b".Random.seed",
-    /// `sort.list` (`R_SortListSymbol`)
     SortList = b"sort.list",
-    /// `source` (`R_SourceSymbol`)
     Source = b"source",
-    /// `spec` (`R_SpecSymbol`)
     Spec = b"spec",
-    /// `:::` (`R_TripleColonSymbol`)
     TripleColon = b":::",
-    /// `.defined` (`R_dot_defined`)
     DotDefined = b".defined",
-    /// `.Method` (`R_dot_Method`)
     DotMethod = b".Method",
-    /// `.packageName` (`R_dot_packageName`)
     DotPackageName = b".packageName",
-    /// `.target` (`R_dot_target`)
     DotTarget = b".target",
-    /// `.Generic` (`R_dot_Generic`)
     DotGeneric = b".Generic",
 }
 
@@ -244,13 +198,9 @@ pub(crate) const SPEC_NAME: &[&str] = &[
     "!", "<-", "<<-", "=", "$", "[", "[[", "$<-", "[<-", "[[<-",
 ];
 
-/// A symbol's id: dense per heap in M1 (the order the heap made its
-/// symbols), global in M2 (the arena's arithmetic).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct SymId(pub u32);
 
-/// The id of symbol `s`.
-///
 /// # Safety
 /// `s` is a live SYMSXP.
 #[inline(always)]
@@ -259,9 +209,6 @@ pub(crate) unsafe fn id_of(s: Sexp) -> SymId {
     SymId(unsafe { s.sym_id() })
 }
 
-/// GNU R's `R_Newhashpjw` of `s`'s name (what `HASHVALUE(PRINTNAME(s))`
-/// holds once `HASHASH` is set).
-///
 /// # Safety
 /// `s` is a live SYMSXP.
 #[inline(always)]
@@ -270,8 +217,6 @@ pub(crate) unsafe fn hash_of(s: Sexp) -> u32 {
     unsafe { s.sym_hash() }
 }
 
-/// GNU R's `IS_SPECIAL_SYMBOL`.
-///
 /// # Safety
 /// `s` is a live SYMSXP.
 #[inline(always)]
@@ -300,7 +245,6 @@ pub(crate) fn for_each_installed(core: &Core, mut f: impl FnMut(Sexp)) {
     }
 }
 
-/// One symbol's per-isolate state.
 #[derive(Clone, Copy, Debug, Trace)]
 pub(crate) struct SymCell {
     /// The base binding's value (GNU R's `SYMVALUE`); null when unbound,
@@ -311,8 +255,6 @@ pub(crate) struct SymCell {
     /// the base one: GNU R's `BASE_SYM_CACHED`), or a binding cell of a
     /// global frame.
     pub(crate) cache: Sexp,
-    /// [`ACTIVE_BINDING`], [`BINDING_LOCK`] and [`ASSIGNMENT_PENDING`] of
-    /// the base binding (GNU R keeps them on the symbol's gp).
     #[trace(skip = "binding bits, no object")]
     pub(crate) bits: u16,
 }
@@ -321,10 +263,6 @@ impl SymCell {
     const EMPTY: SymCell = SymCell { value: Sexp::NULL, cache: Sexp::NULL, bits: 0 };
 }
 
-/// The isolate's symbol cells, indexed by [`SymId`]. A symbol without a
-/// cell yet is unbound in base, uncached and has no bits.
-///
-/// The first growth makes [`CELLS`] cells at once.
 #[derive(Default, Trace)]
 pub(crate) struct SymCells {
     cells: Vec<SymCell>,
@@ -372,7 +310,6 @@ impl SymCells {
         self.internals.get(id.0 as usize).copied().unwrap_or(Sexp::NULL)
     }
 
-    /// `SET_INTERNAL(sym, x)`.
     pub(crate) fn set_internal(&mut self, id: SymId, x: Sexp) {
         let i = id.0 as usize;
         if i >= self.internals.len() {
@@ -385,7 +322,6 @@ impl SymCells {
         self.internals[i] = x;
     }
 
-    /// Every `.Internal` function the table holds.
     pub(crate) fn internals(&self) -> impl Iterator<Item = Sexp> + '_ {
         self.internals.iter().copied().filter(|x| !x.is_null())
     }
@@ -395,7 +331,6 @@ impl SymCells {
         self.cells.len()
     }
 
-    /// Cell `i < len()`.
     pub(crate) fn at(&self, i: usize) -> SymCell {
         self.cells[i]
     }
@@ -574,10 +509,6 @@ impl Persist for SymCells {
 mod tests {
     use super::{SPEC_NAME, is_spec_name};
 
-    /// The filter answers as the linear compare it replaced, over every
-    /// special name and its near misses: the same first byte and length
-    /// with another byte changed (each position, each byte value), and one
-    /// byte longer or shorter.
     #[test]
     fn the_special_name_filter_is_the_linear_compare() {
         let linear = |name: &[u8]| SPEC_NAME.iter().any(|n| n.as_bytes() == name);

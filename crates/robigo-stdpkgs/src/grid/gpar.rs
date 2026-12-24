@@ -1,5 +1,3 @@
-//! Pure-Rust port of GNU R 4.6.2's `grid/src/gpar.c`.
-
 use super::grid::get_device;
 use super::state::{GSS_GPAR, GSS_SCALE, grid_state_element, set_grid_state_element};
 use super::util::{

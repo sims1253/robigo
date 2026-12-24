@@ -2,15 +2,12 @@
 //! passes): each level's elements of `x` in order (the factor recycled),
 //! their names with them, each piece of `x`'s type carrying `x`'s `levels`
 //! attribute, the list named by the factor's levels.
-
 use crate::util::not_yet;
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Char, Cx, Lgl, Out, RResult, Rcomplex, Ref, Root, Scope};
 
 const NA_INTEGER: i32 = i32::MIN;
 
-/// A vector of `x`'s type whose elements are `x`'s at `idx`; None for a
-/// type split-incl.c's switch does not take.
 fn pick<'g>(cx: &'g Cx, x: Ref<'g>, idx: &[usize]) -> Result<Option<Ref<'g>>, robigo_rtcore::NeedGc> {
     macro_rules! plain {
         ($ty:ty) => {{
@@ -44,7 +41,6 @@ fn pick<'g>(cx: &'g Cx, x: Ref<'g>, idx: &[usize]) -> Result<Option<Ref<'g>>, ro
     })
 }
 
-/// `.Internal(split(x, f))`.
 // R: split.c:do_split, split-incl.c
 pub fn do_split(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("split", true).check_arity(cx, call, args)?;

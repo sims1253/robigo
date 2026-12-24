@@ -24,10 +24,9 @@ members = [
     # libR.so (scripts/libr.sh): the runtime for applications that embed R.
     "crates/robigo-libr",
 ]
-# experiments: the memory bake-off is its own workspace
-# (docs/workstreams.md, track memory). fuzz: the cargo-fuzz harnesses are
-# a nightly-only crate built outside the workspace (docs/profiling.md).
-exclude = ["experiments", "fuzz"]
+# fuzz: the cargo-fuzz harnesses are a nightly-only crate built outside the
+# workspace (docs/profiling.md).
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.0.1"

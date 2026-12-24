@@ -6,16 +6,13 @@
 //! GNU R makes a compact ALTREP sequence (`R_compact_intrange`): the same
 //! values, type and length; only `.Internal(inspect())` and memory show
 //! the difference.
-
 use crate::attrib::inherits;
 use robigo_rtcore::RSym;
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Cx, Lgl, Out, RResult, Ref, Root};
 
-/// `R_XLEN_T_MAX`.
 const XLEN_MAX: f64 = 4503599627370496.0;
 
-/// `from:to`.
 // R: seq.c:do_colon
 pub fn do_colon(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!(":").check_arity(cx, call, args)?;
@@ -132,7 +129,6 @@ fn cross_colon(cx: &mut Cx, call: Root<'_>, s: Root<'_>, t: Root<'_>, out: Out<'
     })
 }
 
-/// `asReal(x)` for `do_colon`, including character/complex/raw with warnings.
 fn as_real_colon(cx: &mut Cx, x: Root<'_>) -> RResult<f64> {
     let xv = x.bind(cx);
     if xv.sexptype() == RAWSXP && xv.len().unwrap_or(0) > 0 {
@@ -192,15 +188,11 @@ fn c_ftoi32(x: f64) -> i32 {
     if x.is_nan() || x >= 2147483648.0 || x < -2147483648.0 { i32::MIN } else { x as i32 }
 }
 
-/// `R_compact_intrange(n1, n2)`: a compact integer sequence when both ends
-/// are integers, else a compact real one (the scalar for one element).
 // R: altclasses.c:R_compact_intrange
 fn intrange(cx: &mut Cx, n1: i64, n2: i64, _call: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.compact_intrange(n1, n2, out)
 }
 
-/// `length(x)` as `do_colon` reads it: a vector's length, a pairlist's,
-/// 1 for anything else; `None` for an environment (`envlength`).
 // R: memory.c:Rf_length
 fn length(x: Ref<'_>) -> Option<usize> {
     Some(match x.sexptype() {
@@ -278,8 +270,6 @@ pub fn xlengthgets<'g>(cx: &'g Cx, x: Ref<'g>, len: usize) -> Result<Ref<'g>, Ne
     })
 }
 
-/// The element-index function of a replication: element `k` of the
-/// result is element `src(k)` of `x`.
 fn replicate<'g>(
     cx: &'g Cx,
     x: Ref<'g>,
@@ -418,8 +408,6 @@ fn plain_rep_typed<'g, T: robigo_rtcore::Plain + robigo_rtcore::Elt<'g>>(
     Ok(r.finish().into())
 }
 
-/// `rep4(x, times, len, each, nt)` (`rep3` when `each == 1 && nt == 1`):
-/// `times` per element (after `each`), or recycled to `len`.
 // R: seq.c:rep4, seq.c:rep3
 fn rep4<'g>(
     cx: &'g Cx,
@@ -461,15 +449,11 @@ fn rep4<'g>(
             }
         }
     }
-    // (a `times` that sums below len leaves the rest at its zero value,
-    // as GNU R's unfilled allocVector does: never, len is the sum)
     replicate(cx, x, idx.len(), |k| idx[k], a)
 }
 
 const REP: Generic = Generic { name: "rep", group: None, drop_missing: false, args_evaluated: true };
 
-/// `rep(x, ...)`: a special that evaluates its arguments, dispatches on
-/// the first, and matches `(x, times, length.out, each, ...)` itself.
 // R: seq.c:do_rep
 pub fn do_rep(cx: &mut Cx, call: Root<'_>, raw_args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
@@ -501,8 +485,6 @@ pub fn do_rep(cx: &mut Cx, call: Root<'_>, raw_args: Args<'_>, env: Root<'_>, ou
     })
 }
 
-/// The integer or double `times`, `length.out` or `each` argument's
-/// value, as do_rep reads it (`asReal` for a non-integer: its warnings).
 fn rep_count(cx: &mut Cx, v: Option<Root<'_>>) -> RResult<Option<f64>> {
     let Some(v) = v else { return Ok(None) };
     let x = v.bind(cx);
@@ -722,8 +704,6 @@ pub fn do_rep_int(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, ou
     let is_null = sv.sexptype() == NILSXP;
     let nc = crate::coerce::xlength(ncopy.bind(cx));
     let ns = crate::coerce::xlength(sv);
-    // the source element of each result element: rep2's counts, or rep3's
-    // copies of the whole vector
     let (times, len, rep) = if nc == ns {
         let (times, na) = rep2_counts(cx, ncopy)?;
         (times, na, "rep2")
@@ -787,9 +767,6 @@ pub fn do_rep_int(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, ou
     })
 }
 
-/// `rep2`'s counts: `times` as integers (doubles truncated), each checked
-/// ("invalid 'times' value" for NA, a negative or a too large one), and
-/// their sum, the result's length.
 // R: seq.c:rep2
 fn rep2_counts(cx: &mut Cx, ncopy: Root<'_>) -> RResult<(Vec<usize>, usize)> {
     let r = if ncopy.bind(cx).sexptype() != INTSXP {
@@ -839,7 +816,6 @@ fn rep2_counts(cx: &mut Cx, ncopy: Root<'_>) -> RResult<(Vec<usize>, usize)> {
 
 const REP_LEN: Generic = Generic::builtin("rep_len");
 
-/// `.Internal(rep_len(x, length.out))`.
 // R: seq.c:do_rep_len
 pub fn do_rep_len(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("rep_len", true).check_arity(cx, call, args)?;
@@ -942,7 +918,6 @@ pub fn do_rep_len(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, ou
 
 const SEQ: Generic = Generic::builtin("seq");
 
-/// do_seq's `FEPS`, "to match seq.default".
 // R: seq.c:FEPS
 const FEPS: f64 = 1e-10;
 
@@ -988,26 +963,17 @@ fn as_real_seq(cx: &mut Cx, x: Root<'_>) -> RResult<f64> {
     Ok(val)
 }
 
-/// `seq.int(from, to, by, length.out, along.with, ...)`: a primitive with
-/// internal argument matching, an internal generic (`seq`) for objects,
-/// and the one-argument `seq.int(5)` and `along.with` forms.
 // R: seq.c:do_seq
 pub fn do_seq(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     // `One`, counted before anything messes with the arguments
     let one = args.len() == 1;
-    // DispatchOrEval(call, op, "seq", args, rho, &ans, 0, 1): a `seq`
-    // method for an object
     let Dispatched::Default(out) = crate::coerce::dispatch_or_eval(cx, &SEQ, call, args, env, out)? else {
         return Ok(());
     };
-    // a primitive: match seq.int(from, to, by, length.out, along.with, ...)
-    // ourselves
     let m = crate::util::match_args(cx, call, &["from", "to", "by", "length.out", "along.with", "..."], args)?;
     cx.scope(|cx, s| seq_int(cx, s, call, one, &m, args, out))
 }
 
-/// The body of [`do_seq`] after the dispatch and the matching: each formal
-/// rooted, `R_MissingArg` when unmatched or empty.
 // R: seq.c:do_seq
 fn seq_int(
     cx: &mut Cx,
@@ -1352,7 +1318,6 @@ fn seq_int(
     }
 }
 
-/// `seq_len(length.out)`: `1:n`, a compact sequence.
 // R: seq.c:do_seq_len
 pub fn do_seq_len(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("seq_len").check_arity(cx, call, args)?;
@@ -1377,8 +1342,6 @@ pub fn do_seq_len(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
     seq_1_to(cx, call, d as usize, out)
 }
 
-/// `1:n` as GNU R's `R_compact_intrange(1, n)` makes it (a compact
-/// sequence, double past the integer range), or `integer(0)`.
 fn seq_1_to(cx: &mut Cx, _call: Root<'_>, n: usize, out: Out<'_>) -> RResult<()> {
     if n == 0 {
         return cx.build(out, |cx| Ok(cx.alloc_copy::<i32>(&[])?.finish().into()));
@@ -1388,8 +1351,6 @@ fn seq_1_to(cx: &mut Cx, _call: Root<'_>, n: usize, out: Out<'_>) -> RResult<()>
 
 const LENGTH: Generic = Generic::builtin("length");
 
-/// `seq_along(along.with)`: `1:length(along.with)`, the length from a
-/// `length` method for an object.
 // R: seq.c:do_seq_along
 pub fn do_seq_along(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("seq_along").check_arity(cx, call, args)?;
@@ -1420,7 +1381,6 @@ pub fn do_seq_along(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, 
     seq_1_to(cx, call, len, out)
 }
 
-/// `.Internal(sequence(nvec, from, by, recycle))` (`seq.c:do_sequence`, R 4.6.2).
 // R: seq.c:do_sequence
 pub fn do_sequence(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("sequence", true).check_arity(cx, call, args)?;

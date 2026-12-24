@@ -4,7 +4,6 @@
 //! `R_qsort`, `R_qsort_int`, `R_qsort_I`, `R_qsort_int_I`.
 //!
 //! All of these are pure in-place array operations (no R heap allocation, no exit).
-
 use robigo_heap::Rcomplex;
 use std::ffi::c_int;
 
@@ -95,7 +94,6 @@ unsafe fn slice_mut<'a, T>(x: *mut T, n: c_int) -> &'a mut [T] {
     if n <= 0 || x.is_null() { &mut [] } else { unsafe { std::slice::from_raw_parts_mut(x, n as usize) } }
 }
 
-/// `R_isort` (`sort.c`).
 // R: sort.c:R_isort
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn R_isort(x: *mut c_int, n: c_int) {
@@ -103,7 +101,6 @@ pub unsafe extern "C" fn R_isort(x: *mut c_int, n: c_int) {
     shell_sort(unsafe { slice_mut(x, n) }, icmp);
 }
 
-/// `R_rsort` (`sort.c`).
 // R: sort.c:R_rsort
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn R_rsort(x: *mut f64, n: c_int) {
@@ -111,7 +108,6 @@ pub unsafe extern "C" fn R_rsort(x: *mut f64, n: c_int) {
     shell_sort(unsafe { slice_mut(x, n) }, rcmp);
 }
 
-/// `R_csort` (`sort.c`).
 // R: sort.c:R_csort
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn R_csort(x: *mut Rcomplex, n: c_int) {
@@ -119,7 +115,6 @@ pub unsafe extern "C" fn R_csort(x: *mut Rcomplex, n: c_int) {
     shell_sort(unsafe { slice_mut(x, n) }, ccmp);
 }
 
-/// `rsort_with_index` (`sort.c`).
 // R: sort.c:rsort_with_index
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rsort_with_index(x: *mut f64, indx: *mut c_int, n: c_int) {
@@ -146,14 +141,12 @@ pub unsafe extern "C" fn rsort_with_index(x: *mut f64, indx: *mut c_int, n: c_in
     }
 }
 
-/// `Rf_revsort` (`R_ext/Utils.h` remapping of `revsort`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Rf_revsort(a: *mut f64, ib: *mut c_int, n: c_int) {
     // SAFETY: caller guarantees valid pointers and lengths per R_ext/Utils.h.
     unsafe { revsort(a, ib, n) };
 }
 
-/// `revsort`: heapsort into descending order, permuting `ib` alongside (`sort.c`).
 // R: sort.c:revsort
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn revsort(a: *mut f64, ib: *mut c_int, n: c_int) {
@@ -234,7 +227,6 @@ fn psort<T: Copy>(x: &mut [T], k: usize, cmp: fn(T, T, bool) -> i32) {
     }
 }
 
-/// `iPsort` (`sort.c`).
 // R: sort.c:iPsort
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn iPsort(x: *mut c_int, n: c_int, k: c_int) {
@@ -244,14 +236,12 @@ pub unsafe extern "C" fn iPsort(x: *mut c_int, n: c_int, k: c_int) {
     }
 }
 
-/// `Rf_iPsort` (`sort.c`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Rf_iPsort(x: *mut c_int, n: c_int, k: c_int) {
     // SAFETY: caller guarantees valid pointers and lengths per R_ext/Utils.h.
     unsafe { iPsort(x, n, k) };
 }
 
-/// `rPsort` (`sort.c`).
 // R: sort.c:rPsort
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rPsort(x: *mut f64, n: c_int, k: c_int) {
@@ -261,14 +251,12 @@ pub unsafe extern "C" fn rPsort(x: *mut f64, n: c_int, k: c_int) {
     }
 }
 
-/// `Rf_rPsort` (`sort.c`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Rf_rPsort(x: *mut f64, n: c_int, k: c_int) {
     // SAFETY: caller guarantees valid pointers and lengths per R_ext/Utils.h.
     unsafe { rPsort(x, n, k) };
 }
 
-/// `cPsort` (`sort.c`).
 // R: sort.c:cPsort
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cPsort(x: *mut Rcomplex, n: c_int, k: c_int) {
@@ -278,7 +266,6 @@ pub unsafe extern "C" fn cPsort(x: *mut Rcomplex, n: c_int, k: c_int) {
     }
 }
 
-/// `Rf_cPsort` (`sort.c`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Rf_cPsort(x: *mut Rcomplex, n: c_int, k: c_int) {
     // SAFETY: caller guarantees valid pointers and lengths per R_ext/Utils.h.
@@ -447,28 +434,24 @@ unsafe fn qsort_body<T: Copy + PartialOrd>(v: *mut T, idx: *mut c_int, mut i: is
     }
 }
 
-/// `R_qsort` (`qsort.c`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn R_qsort(v: *mut f64, i: usize, j: usize) {
     // SAFETY: caller guarantees valid pointers and lengths per R_ext/Utils.h.
     unsafe { qsort_body(v, std::ptr::null_mut(), i as isize, j as isize) };
 }
 
-/// `R_qsort_int` (`qsort.c`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn R_qsort_int(v: *mut c_int, i: usize, j: usize) {
     // SAFETY: caller guarantees valid pointers and lengths per R_ext/Utils.h.
     unsafe { qsort_body(v, std::ptr::null_mut(), i as isize, j as isize) };
 }
 
-/// `R_qsort_I` (`qsort.c`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn R_qsort_I(v: *mut f64, idx: *mut c_int, i: c_int, j: c_int) {
     // SAFETY: caller guarantees valid pointers and lengths per R_ext/Utils.h.
     unsafe { qsort_body(v, idx, i as isize, j as isize) };
 }
 
-/// `R_qsort_int_I` (`qsort.c`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn R_qsort_int_I(v: *mut c_int, idx: *mut c_int, i: c_int, j: c_int) {
     // SAFETY: caller guarantees valid pointers and lengths per R_ext/Utils.h.

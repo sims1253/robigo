@@ -1,12 +1,9 @@
-//! Pure-Rust port of GNU R's `tools/src/getfmts.c`: `getfmts`.
-
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Char, Cx, Encoding, RResult, Root, Scope, Sexp};
 
 const MAXLINE: usize = 8192; // MAXELTSIZE
 const MAXNARGS: usize = 100;
 
-/// `.Call(C_getfmts, format)`
 // R: tools/src/getfmts.c:getfmts
 #[cold]
 pub fn getfmts(cx: &mut Cx, s: Scope<'_>, format: Root<'_>) -> RResult<Sexp> {

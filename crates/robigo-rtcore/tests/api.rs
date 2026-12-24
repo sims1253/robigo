@@ -1,9 +1,3 @@
-//! The rt-core API, tested as its users see it (docs/g3.md §2). The owner
-//! and scope checks are enforced in every build, so CI runs these in
-//! release too (§2.3: "M1 tests cross-isolate operations in release
-//! builds, root reset with a live view, scope escape and nested native
-//! re-entry"; the compile-time halves are in `compile_fail.rs`).
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use robigo_rtcore::types::*;
 use robigo_rtcore::{
@@ -18,7 +12,6 @@ fn roots(cx: &Cx) -> Vec<Sexp> {
     v
 }
 
-/// The message of the panic `f` raises.
 fn panic_message<R>(f: impl FnOnce() -> R) -> String {
     let Err(p) = catch_unwind(AssertUnwindSafe(f)) else { panic!("expected a panic") };
     p.downcast_ref::<&str>()
@@ -67,8 +60,6 @@ fn views_read_what_was_allocated() {
     let e = cx.mk_char("é".as_bytes(), Encoding::Utf8).unwrap();
     assert_eq!(e.enc(), Encoding::Utf8);
     assert_eq!(cx.mk_char(b"abc", Encoding::Native), Ok(a), "CHARSXPs are cached");
-    // an embedded NUL is a refusal need_gc raises as GNU R's error
-    // (tests/author.rs), not an allocation request
     let e = cx.mk_char(b"a\0b", Encoding::Native).unwrap_err();
     assert_eq!(e.sexptype(), robigo_rtcore::EMBEDDED_NUL);
     assert_eq!(cx.blank_string().bytes(), b"");
@@ -126,8 +117,6 @@ fn roots_are_precise_roots_until_their_scope_ends() {
         let r = s.root(cx, x);
         let addr = x.as_ref().sexp();
         assert!(roots(cx).contains(&addr));
-        // the root survives a call that suspends the capability, and binds
-        // afterwards to the same object (`x` itself cannot be used here)
         cx.call_out(|_| ());
         assert_eq!(r.bind(cx).sexp(), addr);
         cx.scope(|cx, inner| {
@@ -347,9 +336,6 @@ fn handles_and_objects_of_another_isolate_are_refused() {
             assert!(panic_message(|| ob.set(ca, ca.nil())).contains("another isolate"));
             // and the right capability still works
             assert_eq!(sb.root(cb, cb.nil()).bind(cb), cb.nil());
-            // registering A's object as B's fetched value, with B's late
-            // freeze on and its boundary drawn (the late freeze's ownership
-            // check: docs/ledger/g3/2026-12-04-h-late-freeze.md)
             cb.enable_late_freeze();
             cb.freeze_boot_heap();
             // (A's object as a `Ref`, bound with A's capability: the
@@ -388,8 +374,6 @@ fn only_the_innermost_scope_takes_roots() {
             assert!(panic_message(|| outer.out(cx)).contains("not the innermost"));
         });
         cx.scope(|_, _| ());
-        // with no inner scope open, it takes roots again (nested scopes
-        // opened at the same top are told apart)
         outer.root(cx, cx.nil());
     });
 }
@@ -514,8 +498,6 @@ fn a_full_value_stack_panics_and_recovers() {
     assert_eq!(cx.stack_headroom(), slots);
 }
 
-/// The guard page after the reservation faults (in a child process, which
-/// it kills with SIGSEGV).
 #[cfg(all(target_os = "linux", not(miri)))]
 #[test]
 fn the_guard_page_faults() {
@@ -561,8 +543,6 @@ fn roots_are_exactly_the_live_object_slots() {
 
 // ---- review regressions ----
 
-/// A second `Out` for one slot, made by `Root::reset`, cannot replace the
-/// value the first wrote (Sol R1a S3).
 #[test]
 #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
 fn an_out_writes_its_slot_once() {
@@ -612,10 +592,6 @@ fn build_writes_the_result_or_records_the_failure() {
     });
 }
 
-/// `need_gc` collects with the isolate's roots: under a vector memory limit
-/// (80 MiB; GNU R's vector heap starts at 64) a refused allocation is served
-/// after the garbage goes, and a rooted vector survives the collection. (Not under Miri: the collector calls the
-/// heap's C shim.)
 #[cfg(not(miri))]
 #[test]
 fn need_gc_collects_the_garbage_and_keeps_the_roots() {

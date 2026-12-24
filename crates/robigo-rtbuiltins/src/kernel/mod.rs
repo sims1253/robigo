@@ -12,17 +12,12 @@
 //! - [`complex`]: complex.c's operations over libgcc's `__muldc3`/`__divdc3`
 //!   and glibc's `clog`/`cexp`.
 //! - [`relop`] and [`logic`]: relop.c's and logic.c's element rules.
-
 pub mod arith;
 pub mod complex;
 pub mod logic;
 pub mod nan;
 pub mod relop;
 
-/// GNU R's `MOD_ITERATE2` (R_ext/Itermacros.h): `out[i] = f(xs[i1], ys[i2])`
-/// with both operands recycled to `out.len()`, which is the longer length
-/// (or 0). Equal lengths and a scalar operand take loops without index
-/// wrapping; the result is the same.
 #[inline(always)]
 pub fn zip2<A: Copy, B: Copy, T>(xs: &[A], ys: &[B], out: &mut [T], mut f: impl FnMut(A, B) -> T) {
     let (n1, n2, n) = (xs.len(), ys.len(), out.len());
@@ -60,15 +55,11 @@ pub fn zip2<A: Copy, B: Copy, T>(xs: &[A], ys: &[B], out: &mut [T], mut f: impl 
     }
 }
 
-/// The length of a binary operation's result: the longer operand's, or 0
-/// when either is empty (arithmetic.c's "S4-compatibility change").
 #[inline(always)]
 pub fn result_len(n1: usize, n2: usize) -> usize {
     if n1 == 0 || n2 == 0 { 0 } else { n1.max(n2) }
 }
 
-/// Whether recycling `n1` against `n2` leaves a remainder: GNU R's
-/// "longer object length is not a multiple of shorter object length".
 #[inline(always)]
 pub fn mismatch(n1: usize, n2: usize) -> bool {
     n1 > 0 && n2 > 0 && (if n1 > n2 { n1 % n2 } else { n2 % n1 }) != 0

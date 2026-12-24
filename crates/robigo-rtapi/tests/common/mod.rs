@@ -12,7 +12,6 @@
 //! again alone in a child of the test binary (the council's ruling 3 on
 //! deleting M1's loader, 2026-11-29). A [`Session::bare`] has no base and
 //! runs anywhere.
-
 #![allow(dead_code)]
 
 #[path = "db_tree.rs"]
@@ -24,22 +23,18 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-/// The repository root.
 pub fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
 }
 
-/// The pinned GNU R tree (`scripts/r-src.sh`; `ROBIGO_RSRC` overrides).
 pub fn rsrc() -> PathBuf {
     robigo_rt::base::source_dir().unwrap_or_else(|e| panic!("{e} (run scripts/r-src.sh)"))
 }
 
-/// Directory containing the staged `robigo_layout.h` written by `build.rs`.
 fn layout_include() -> PathBuf {
     Path::new(env!("OUT_DIR")).join("include")
 }
 
-/// The include path a package is built with.
 pub fn include_flags() -> Vec<String> {
     let r = root();
     vec![
@@ -51,10 +46,6 @@ pub fn include_flags() -> Vec<String> {
     ]
 }
 
-/// `tests/support/capi_test.c` built into a shared object, named by what
-/// goes into it (the source, robigo's headers, the flags): the test
-/// binaries' processes and later runs reuse one file, and a change builds
-/// a new one.
 pub fn support_so() -> &'static Path {
     static SO: OnceLock<PathBuf> = OnceLock::new();
     SO.get_or_init(|| {
@@ -81,12 +72,8 @@ pub fn support_object(src: &str, name: &str, defines: &[&str]) -> PathBuf {
     out
 }
 
-/// The compiler's own arguments, before the output's name.
 const CC_ARGS: [&str; 4] = ["-fPIC", "-shared", "-O1", "-g"];
 
-/// What a support object is built from, hashed: the source, robigo's
-/// headers, the flags, the compiler (as named and as it reports itself) and
-/// the pinned GNU R tree whose headers the flags name (its stamp).
 fn support_key(src: &Path, extra: &[String]) -> u64 {
     use std::hash::{Hash, Hasher};
     let flags = include_flags();
@@ -113,7 +100,6 @@ fn support_key(src: &Path, extra: &[String]) -> u64 {
     h.finish()
 }
 
-/// Build `src` with `extra` flags into `out` unless it is there.
 fn build_support(src: &Path, extra: &[String], out: &Path) {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
     let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
@@ -201,7 +187,6 @@ pub fn lit(p: &Path) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// A described value.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Val {
     Null,
@@ -235,7 +220,6 @@ pub fn str1(x: &str) -> Val {
     Val::Str(vec![x.to_owned()])
 }
 
-/// The message of the pending error `e`.
 pub fn peek_message(cx: &Cx, e: &RError) -> String {
     let (v, _, _) = cx.exit_objects(e);
     match v.as_vector::<robigo_rtcore::Char<'_>>() {
@@ -252,8 +236,6 @@ pub fn peek_message(cx: &Cx, e: &RError) -> String {
 /// the child's other children (cc) are no test binaries.
 const BOOTED: &str = "ROBIGO_RTAPI_BOOTED";
 
-/// The variable that names, in a child of [`booted`], the `R_HOME` tree the
-/// parent made: base's database tree of cargo's robigo-rt.
 const BOOT_HOME: &str = "ROBIGO_RTAPI_BOOT_HOME";
 
 /// The variable that names, in a child of [`booted`], the process that
@@ -294,7 +276,6 @@ fn for_child(var: &str, v: std::ffi::OsString) -> std::ffi::OsString {
     }
 }
 
-/// A directory removed when this goes, a panic's unwinding included.
 struct RemoveOnDrop(PathBuf);
 
 impl Drop for RemoveOnDrop {
@@ -312,9 +293,6 @@ impl Drop for RemoveOnDrop {
 /// `ROBIGO_TORTURE_AFTER_START` takes seconds per session).
 const CHILD_SECS: u64 = 600;
 
-/// The running test's name: libtest runs every test on a thread named for
-/// it, whatever `--test-threads` (library/test's `run_test`), and its main
-/// thread waits for it.
 pub fn this_test() -> String {
     match std::thread::current().name() {
         Some(n) if n != "main" => n.to_owned(),
@@ -358,8 +336,6 @@ fn in_booted_child(name: &str) -> bool {
         && args == ["--exact", name, "--test-threads=1", "--nocapture"]
 }
 
-/// The tree a [`Session::new`] starts from; panics outside a child of
-/// [`booted`] (or on another thread than its test's).
 pub fn boot_home() -> PathBuf {
     let name = this_test();
     assert!(
@@ -451,8 +427,6 @@ fn run_child(name: &str) {
     print!("{text}");
 }
 
-/// The processes of process group `pgid` other than `pgid` itself, from
-/// `/proc/<pid>/stat` (its 5th field).
 fn group_members(pgid: i32) -> Vec<i32> {
     let mut out = Vec::new();
     for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
@@ -512,8 +486,6 @@ impl Session {
         Session::start(Some(p))
     }
 
-    /// [`Session::new`] whose profiles are GNU R's JIT decisions (none
-    /// forced), as the binary's.
     pub fn jit() -> Session {
         Session::start(None)
     }
@@ -522,8 +494,6 @@ impl Session {
         let home = boot_home();
         prepare_env_once(&home);
         let (console, out, err) = Console::capture();
-        // the binary's start (boot::begin) for an Rscript: --no-echo
-        // --no-restore, not interactive, the console captured
         let setup = robigo_rtapi::boot::Setup {
             home: &home,
             no_echo: true,
@@ -604,7 +574,6 @@ impl Session {
         self.iso.cx()
     }
 
-    /// [`run_in`] this session's isolate.
     pub fn run(&mut self, src: &str) -> Result<Val, String> {
         run_in(self.iso.cx(), src)
     }
@@ -623,7 +592,6 @@ impl Session {
         }
     }
 
-    /// What the support library logged since the last call (`rt_log_take`).
     pub fn log(&mut self) -> Vec<String> {
         match self.val(".Call(\"rt_log_take\")") {
             Val::Str(v) => v[0].split(';').filter(|s| !s.is_empty()).map(str::to_owned).collect(),
@@ -631,23 +599,17 @@ impl Session {
         }
     }
 
-    /// The console's output stream since the last call.
     pub fn stdout(&mut self) -> String {
         self.iso.cx().flush_console();
         String::from_utf8_lossy(&self.out.take()).into_owned()
     }
 
-    /// The console's error stream since the last call.
     pub fn stderr(&mut self) -> String {
         self.iso.cx().flush_console();
         String::from_utf8_lossy(&self.err.take()).into_owned()
     }
 }
 
-/// Evaluate every expression of `src` in `cx`'s global environment, each in
-/// a top-level context as the REPL does: the last value, or the first
-/// error's message. ([`Session::run`]; with a `Cx`, inside a test's own
-/// scope.)
 pub fn run_in(cx: &mut Cx, src: &str) -> Result<Val, String> {
     cx.scope(|cx, s| {
         let ex = s.out(cx);

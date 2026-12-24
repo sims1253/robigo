@@ -5,14 +5,12 @@
 //! in with the crate's `retry-torture` feature (`cargo test -p
 //! robigo-rtcore --features retry-torture`); without it, turning it on is
 //! refused.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #[cfg(feature = "retry-torture")]
 mod on {
     use robigo_rtcore::{Cx, OwnedIsolate, Safepoint};
     use std::cell::Cell;
 
-    /// The collections made for a refused allocation's retry.
     fn retries(cx: &Cx) -> u64 {
         cx.gc_stats().collections_by_kind[Safepoint::Retry as usize]
     }
@@ -50,10 +48,6 @@ mod on {
         });
     }
 
-    /// A build that allocates nothing runs once and leaves no refusal behind:
-    /// the next allocation, outside any build, is not refused (no collection,
-    /// so Miri runs this too). With the mode off, an allocating build runs
-    /// once.
     #[test]
     fn nothing_else_is_refused() {
         let mut iso = OwnedIsolate::new();
@@ -83,9 +77,6 @@ mod on {
         });
     }
 
-    /// An attempt that panics before it allocates leaves the knob off: the
-    /// next allocation, after the panic is caught, is not refused (no
-    /// collection, so Miri runs this too).
     #[test]
     fn a_panicking_attempt_leaves_the_knob_off() {
         let mut iso = OwnedIsolate::new();
@@ -102,7 +93,6 @@ mod on {
     }
 }
 
-/// A build without the feature cannot honor the mode, so it refuses it.
 #[cfg(not(feature = "retry-torture"))]
 #[test]
 #[should_panic(expected = "ROBIGO_RETRY_TORTURE needs robigo-rtcore built with its retry-torture feature")]

@@ -1,9 +1,3 @@
-//! coerce.c's builtins over [`super::vector`]: `as.character`,
-//! `as.integer`, `as.double`, `as.complex`, `as.logical`, `as.raw`
-//! (`do_asatomic`), `.Internal(as.vector(x, mode))`, `typeof`,
-//! `.Internal(is.vector(x, mode))`, `is.na`, `is.nan`, `is.finite`,
-//! `is.infinite`, `anyNA` and `storage.mode<-`.
-
 use super::vector::{coerce_vector, coerce_vector_with};
 use crate::attrib::{self, Attrs};
 use crate::registry;
@@ -14,9 +8,6 @@ use robigo_rtcore::{
     Args, Char, Cx, Dispatched, Encoding, FreshVec, Generic, Lgl, NeedGc, Out, RResult, Ref, Root, View,
 };
 
-/// `.Internal(as.function.default(x, envir))`: the closure whose formals
-/// are the list's elements but the last (tagged by its names), its body the
-/// last, in `envir`.
 // R: coerce.c:do_asfunction
 pub fn do_asfunction(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("as.function.default", true).check_arity(cx, call, args)?;
@@ -80,9 +71,6 @@ pub fn dispatch_or_eval<'o>(
     }
 }
 
-/// `x` without its attributes: itself when it has none, else a copy
-/// (`duplicate` then `CLEAR_ATTRIB`, or `CLEAR_ATTRIB` in place when not
-/// referenced: the copy is the same value).
 fn without_attrib<'g>(cx: &'g Cx, x: Ref<'g>) -> Result<Ref<'g>, NeedGc> {
     if !attrib::has_attrib(x) && !x.is_object() && !x.is_s4() {
         return Ok(x);
@@ -101,7 +89,6 @@ fn strip_attrib_in_place(cx: &mut Cx, res: Root<'_>) -> RResult<()> {
     })
 }
 
-/// A copy of the vector `x` with the attributes `a` (none of `x`'s own).
 pub fn copy_with<'g>(cx: &'g Cx, x: Ref<'g>, a: &Attrs<'g>) -> Result<Ref<'g>, NeedGc> {
     macro_rules! plain {
         ($t:ty, $v:expr) => {{
@@ -252,7 +239,6 @@ fn without_attrib_altrep(cx: &mut Cx, x: Root<'_>, out: Out<'_>) -> RResult<()> 
 
 const AS_VECTOR: Generic = Generic::builtin("as.vector");
 
-/// `.Internal(as.vector(x, mode))`.
 // R: coerce.c:do_asvector
 pub fn do_asvector(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let Dispatched::Default(out) = dispatch_or_eval(cx, &AS_VECTOR, call, args, env, out)? else { return Ok(()) };
@@ -331,7 +317,6 @@ pub fn do_asvector(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, o
     })
 }
 
-/// `.Internal(typeof(x))`.
 // R: coerce.c:do_typeof
 pub fn do_typeof(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("typeof", true).check_arity(cx, call, args)?;
@@ -342,7 +327,6 @@ pub fn do_typeof(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     })
 }
 
-/// `.Internal(is.vector(x, mode))`.
 // R: coerce.c:do_isvector
 pub fn do_isvector(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("is.vector", true).check_arity(cx, call, args)?;
@@ -365,8 +349,6 @@ pub fn do_isvector(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     cx.build_scalar(out, Lgl(ans as i32))
 }
 
-/// `copyDimAndNames(x, ans)`'s attributes for a fresh result: `dim`, then
-/// `dimnames` for an array or `names` otherwise.
 // R: coerce.c:copyDimAndNames
 fn dim_and_names<'g>(x: Ref<'g>) -> Attrs<'g> {
     let mut a = Attrs::new();
@@ -383,7 +365,6 @@ fn dim_and_names<'g>(x: Ref<'g>) -> Attrs<'g> {
     a
 }
 
-/// A logical vector of `n` from `f`, with `x`'s `copyDimAndNames`.
 fn lgl_like<'g>(cx: &'g Cx, x: Ref<'g>, n: usize, f: impl FnMut(usize) -> bool) -> Result<Ref<'g>, NeedGc> {
     let mut f = f;
     let mut r: FreshVec<'g, Lgl> = cx.alloc_with(n, |i| Lgl(f(i) as i32))?;
@@ -391,7 +372,6 @@ fn lgl_like<'g>(cx: &'g Cx, x: Ref<'g>, n: usize, f: impl FnMut(usize) -> bool) 
     Ok(r.finish().into())
 }
 
-/// The element-wise NA test of `is.na` for a list element (`LIST_VEC_NA`).
 fn list_elt_na(cx: &Cx, s: Ref<'_>) -> bool {
     if !attrib::is_vector(s) || s.len() != Some(1) {
         return false;
@@ -411,7 +391,6 @@ const IS_NAN: Generic = Generic { name: "is.nan", group: None, drop_missing: tru
 const IS_FINITE: Generic = Generic::builtin("is.finite");
 const IS_INFINITE: Generic = Generic::builtin("is.infinite");
 
-/// The arity and `check1arg` of the `is.na` family, then their dispatch.
 fn is_family<'o>(
     cx: &mut Cx,
     row: &'static registry::Builtin,
@@ -435,7 +414,6 @@ fn is_family<'o>(
     }
 }
 
-/// `is.na(x)`.
 // R: coerce.c:do_isna
 pub fn do_isna(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let Some(out) = is_family(cx, crate::row!("is.na"), &IS_NA, call, args, env, out)? else { return Ok(()) };
@@ -467,7 +445,6 @@ pub fn do_isna(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: 
     })
 }
 
-/// A pairlist's or call's elements.
 fn cars(x: Ref<'_>) -> Vec<Ref<'_>> {
     let mut v = Vec::new();
     let mut c = x.as_cons();
@@ -502,21 +479,18 @@ pub fn xlength_mut(cx: &mut Cx, x: Root<'_>) -> RResult<usize> {
     Ok(xlength(x.bind(cx)))
 }
 
-/// `is.nan(x)`.
 // R: coerce.c:do_isnan
 pub fn do_isnan(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let Some(out) = is_family(cx, crate::row!("is.nan"), &IS_NAN, call, args, env, out)? else { return Ok(()) };
     finite_family(cx, call, args.root(0), out, |v| v.is_nan() && !robigo_text::is_na(v), false)
 }
 
-/// `is.finite(x)`.
 // R: coerce.c:do_isfinite
 pub fn do_isfinite(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let Some(out) = is_family(cx, crate::row!("is.finite"), &IS_FINITE, call, args, env, out)? else { return Ok(()) };
     finite_family(cx, call, args.root(0), out, f64::is_finite, true)
 }
 
-/// `is.infinite(x)`.
 // R: coerce.c:do_isinfinite
 pub fn do_isinfinite(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let Some(out) = is_family(cx, crate::row!("is.infinite"), &IS_INFINITE, call, args, env, out)? else {
@@ -525,10 +499,6 @@ pub fn do_isinfinite(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>,
     finite_family(cx, call, args.root(0), out, f64::is_infinite, false)
 }
 
-/// The shared loop of `is.nan`, `is.finite`, `is.infinite`: `real` tests a
-/// double (both parts of a complex: all for finite, any otherwise); an
-/// integer or logical is `int_finite` when not NA (is.finite) and FALSE
-/// otherwise.
 fn finite_family(
     cx: &mut Cx,
     call: Root<'_>,
@@ -559,7 +529,6 @@ fn finite_family(
 
 const ANY_NA: Generic = Generic::builtin("anyNA");
 
-/// `anyNA(x, recursive = FALSE)`.
 // R: coerce.c:do_anyNA
 pub fn do_any_na(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     if args.is_empty() || args.len() > 2 {
@@ -585,8 +554,6 @@ pub fn do_any_na(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out
     cx.build_scalar(out, Lgl(ans as i32))
 }
 
-/// `anyNA(call, op, args, env)`: an object, or a list not searched
-/// recursively, through R's `any(is.na(x))`.
 // R: coerce.c:anyNA
 fn any_na(cx: &mut Cx, call: Root<'_>, x: Root<'_>, recursive: bool, env: Root<'_>) -> RResult<bool> {
     let (t, obj) = {
@@ -651,7 +618,6 @@ fn any_na(cx: &mut Cx, call: Root<'_>, x: Root<'_>, recursive: bool, env: Root<'
     })
 }
 
-/// Element `i` of a list or pairlist.
 fn nth(x: Ref<'_>, i: usize) -> Ref<'_> {
     match x.view() {
         View::List(v) | View::Expr(v) => v.get(i),
@@ -659,7 +625,6 @@ fn nth(x: Ref<'_>, i: usize) -> Ref<'_> {
     }
 }
 
-/// `storage.mode(x) <- value`.
 // R: coerce.c:do_storage_mode
 pub fn do_storage_mode(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("storage.mode<-").check_arity(cx, call, args)?;
@@ -711,9 +676,6 @@ pub fn do_storage_mode(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
     coerce_vector(cx, obj, ty, out)
 }
 
-/// `.Internal(do.call(what, args, envir))`: the call of `what` (a function,
-/// or a name) with the list's elements as its arguments, their non-empty
-/// names as tags, evaluated in `envir`.
 // R: coerce.c:do_docall
 pub fn do_docall(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("do.call", true).check_arity(cx, call, args)?;

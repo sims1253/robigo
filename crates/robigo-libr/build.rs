@@ -98,11 +98,7 @@ fn main() {
             println!("cargo:rustc-cdylib-link-arg=-Wl,-headerpad_max_install_names");
             println!("cargo:rustc-cdylib-link-arg=-Wl,-exported_symbols_list,{}", exp.display());
         }
-        Ok("windows") => {
-            // Windows R.dll uses `scripts/windows-dist.sh` (`--crate-type staticlib`)
-            // to synthesize PE/COFF strong definitions for unimplemented weak stubs
-            // before linking with `libr-exports.def`.
-        }
+        Ok("windows") => {}
         _ => {}
     }
 }

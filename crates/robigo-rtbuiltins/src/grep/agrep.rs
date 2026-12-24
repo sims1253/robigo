@@ -1,12 +1,8 @@
-//! agrep.c (`agrep`, `agrepl`, `adist`, `aregexec`) and grep.c (`grepRaw`,
-//! `pcre_config`).
-
 use super::{Fail, Report, ctype, exec_fail, tre_comp_native};
 use crate::attrib::{self, Attr, Attrs};
 use robigo_rtcore::{Args, Char, Cx, Encoding, Lgl, Locale, Out, RResult, RSym, Ref, Root, View};
 use robigo_text::tre::{self, AMatch, AParams, Match, Regex};
 
-/// `asLogical(x)` with a default for `NA_LOGICAL` (`agrep.c`).
 fn amatch_flag(cx: &Cx, x: Ref<'_>, na_default: bool) -> bool {
     match crate::util::as_logical(cx, x) {
         i32::MIN => na_default,
@@ -107,8 +103,6 @@ fn amatch_mode(cx: &Cx, use_bytes: bool, vecs: &[Root<'_>], first_pat_only: bool
     if bytes { (true, false) } else { (false, non_ascii || cx.locale().utf8) }
 }
 
-/// Validate `pat` elements against `"chars"` mode when `!use_bytes`, matching
-/// `agrep.c`'s `do_nchar(pat, ...)` call.
 fn validate_pat_chars(cx: &mut Cx, pat: Root<'_>, use_bytes: bool) -> RResult<()> {
     if use_bytes {
         return Ok(());
@@ -212,8 +206,6 @@ fn amatch_compile(
     }
 }
 
-/// `.Internal(agrep(pattern, x, ignore.case, value, costs, bounds, useBytes, fixed))`
-/// and `.Internal(agrepl(...))`.
 // R: agrep.c:do_agrep
 pub fn do_agrep<const GREPL: bool>(
     cx: &mut Cx,
@@ -365,7 +357,6 @@ pub fn do_agrep<const GREPL: bool>(
     }
 }
 
-/// Extract element `i` of a list as an integer code vector (`adist_full`).
 fn adist_elt(cx: &mut Cx, r: Root<'_>, i: usize) -> RResult<Vec<i32>> {
     let rv = r.bind(cx);
     let elt = match rv.view() {
@@ -386,7 +377,6 @@ fn adist_elt(cx: &mut Cx, r: Root<'_>, i: usize) -> RResult<Vec<i32>> {
     }
 }
 
-/// Set `dim` and optional `dimnames` on a 2D matrix, plus `counts`/`trafos` or `offsets`.
 #[allow(clippy::too_many_arguments)]
 fn adist_attach_matrix(cx: &mut Cx, ans: Root<'_>, x: Root<'_>, y: Root<'_>, nx: usize, ny: usize) -> RResult<()> {
     cx.scope(|cx, s| {
@@ -640,7 +630,6 @@ fn adist_full(cx: &mut Cx, x: Root<'_>, y: Root<'_>, costs: Root<'_>, opt_counts
     Ok(())
 }
 
-/// `.Internal(adist(x, y, costs, counts, fixed, partial, ignore.case, useBytes))`.
 // R: agrep.c:do_adist
 pub fn do_adist(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("adist", true).check_arity(cx, call, args)?;
@@ -784,7 +773,6 @@ pub fn do_adist(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     Ok(())
 }
 
-/// `.Internal(aregexec(pattern, text, bounds, costs, ignore.case, fixed, useBytes))`.
 // R: agrep.c:do_aregexec
 pub fn do_aregexec(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("aregexec", true).check_arity(cx, call, args)?;
@@ -924,7 +912,6 @@ pub fn do_aregexec(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     })
 }
 
-/// Fixed binary search in `text[offset..]`; `None` = no match.
 // R: grep.c:fgrepraw1
 fn fgrepraw1(pat: &[u8], text: &[u8], offset: usize) -> Option<usize> {
     let n = text.len();
@@ -935,7 +922,6 @@ fn fgrepraw1(pat: &[u8], text: &[u8], offset: usize) -> Option<usize> {
     (offset..=n - nc).find(|&i| &text[i..i + nc] == pat)
 }
 
-/// `.Internal(grepRaw(pattern, x, offset, ignore.case, fixed, value, all, invert))`.
 // R: grep.c:do_grepraw
 pub fn do_grepraw(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("grepRaw", true).check_arity(cx, call, args)?;
@@ -1189,7 +1175,6 @@ pub fn do_grepraw(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
     Ok(())
 }
 
-/// `.Internal(pcre_config())`: PCRE2 capabilities.
 // R: grep.c:do_pcre_config
 pub fn do_pcre_config(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("pcre_config", true).check_arity(cx, call, args)?;

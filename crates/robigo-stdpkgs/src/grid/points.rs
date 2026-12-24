@@ -1,6 +1,3 @@
-//! Pure-Rust port of GNU R 4.6.2's `grid/src/grid.c` (`symbolCoords`,
-//! `symbolNumCoords`, `gridSymbol`, `gridPoints`, `L_points`, `L_pointsPoints`).
-
 use super::gpar::{GP_CEX, GP_FILL, GP_FONTSIZE, GP_LINEHEIGHT, gp_cex, init_gcontext, update_gcontext};
 use super::grid::{get_device, get_viewport_transform};
 use super::state::{GSS_GPAR, GSS_RESOLVINGPATH, GSS_VP, grid_state_element};

@@ -1,7 +1,3 @@
-//! Numerical conformance tests for `robigo_rtapi::stats_kernels` against GNU R 4.6.2.
-//!
-//! Reference values were recorded from GNU R 4.6.2 via `scripts/oracle-run.sh 4.6.2`.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use robigo_rtapi::stats_kernels::{
     eureka::eureka,
@@ -988,8 +984,6 @@ fn test_supsmu_small_samples_no_panic() {
     supsmu(4, &x4, &y4, &w4, 2, 0.5, 0.0, &mut smo4, &mut sc4, &mut edf, &sm_params, &mut cb);
     assert!(smo4.iter().all(|v| v.is_finite()), "supsmu.n4.periodic non-finite: {smo4:?}");
 
-    // n = 4 periodic smooth on an evenly spaced grid: shifting y by one quarter-period
-    // must rotate the fitted values identically (gap-free periodic window)
     let xg = [0.125, 0.375, 0.625, 0.875];
     let yg = [1.0, 2.0, 4.0, 3.0];
     let yg_rot = [2.0, 4.0, 3.0, 1.0];

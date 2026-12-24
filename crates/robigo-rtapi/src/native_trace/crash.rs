@@ -45,7 +45,6 @@
 //! for the report to end; a crash inside the report, or on another thread
 //! meanwhile, is not reported (it finds the report busy and chains). Forked children inherit the handlers
 //! and report with their own pid.
-
 use super::capture::{self, Block, Frames, Grab};
 use super::render::{self, Fixed};
 use std::cell::UnsafeCell;
@@ -54,17 +53,13 @@ use std::fmt::Write;
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// The signals handled.
 const SIGNALS: [c_int; 4] = [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGABRT];
 
-/// The alternate signal stack's size (pages are touched only as used).
 const ALT_STACK: usize = 1 << 20;
 
-/// The longest the handler waits for the child that reads the DWARF.
 #[cfg(feature = "native-trace-dwarf")]
 const CHILD_WAIT_MS: u32 = 10_000;
 
-/// Each signal's disposition before [`install`].
 struct Old(UnsafeCell<[MaybeUninit<libc::sigaction>; 4]>);
 
 // SAFETY: written only by install, each slot before its handler is set;
@@ -73,12 +68,8 @@ unsafe impl Sync for Old {}
 
 static OLD: Old = Old(UnsafeCell::new([MaybeUninit::uninit(); 4]));
 
-/// A report is being (or was) written: a later crash only chains.
 static BUSY: AtomicBool = AtomicBool::new(false);
 
-/// Map an alternate signal stack for this thread unless it has one as big,
-/// and handle the crash signals that are not ignored.
-///
 /// # Safety
 /// As [`super::init`]'s.
 pub(super) unsafe fn install() {
@@ -136,7 +127,6 @@ extern "C" fn handler(sig: c_int, info: *mut libc::siginfo_t, uc: *mut c_void) {
     unsafe { *libc::__errno_location() = errno };
 }
 
-/// The signal's name, as `kill -l` has it.
 fn name(sig: c_int) -> &'static str {
     match sig {
         libc::SIGSEGV => "SIGSEGV",
@@ -147,9 +137,6 @@ fn name(sig: c_int) -> &'static str {
     }
 }
 
-/// Write the record: the signal, the fault address, the frames from the
-/// interrupted pc up.
-///
 /// # Safety
 /// `info` and `uc` are the kernel's for this delivery.
 unsafe fn report(sig: c_int, info: *mut libc::siginfo_t, uc: *mut c_void) {
@@ -216,8 +203,6 @@ unsafe fn report(sig: c_int, info: *mut libc::siginfo_t, uc: *mut c_void) {
     let _ = super::emit(w.bytes());
 }
 
-/// The record with source lines, by a child of `_Fork` (see the module
-/// docs); false if it did not write it.
 #[cfg(feature = "native-trace-dwarf")]
 fn with_lines(head: &str, pcs: &[usize]) -> bool {
     unsafe extern "C" {

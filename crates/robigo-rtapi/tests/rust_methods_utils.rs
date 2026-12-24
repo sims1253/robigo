@@ -1,20 +1,3 @@
-//! Integration tests for M8 L4 Phase 1: pure-Rust `methods` and `utils`
-//! base-package native libraries (`crates/robigo-rtapi/src/pkgs/`).
-//!
-//! Verifies:
-//! 1. `library(methods)` and `library(utils)` load and pass all core routines
-//!    even when `methods.so` and `utils.so` are completely absent from
-//!    `R_HOME/library/*/libs/`.
-//! 2. Exact `getLoadedDLLs()`, `getRegisteredRoutines()`, `getNativeSymbolInfo()`,
-//!    `dyn.unload()` semantics.
-//! 3. Exact `utils` (`object.size`, `crc64`, `octsize`, `charClass`,
-//!    `tzcode_type`, `type.convert`, `write.table`, `count.fields`, `hashtab`)
-//!    and `methods` (`setClass`, `setGeneric`, `setMethod`, `callNextMethod`,
-//!    `substituteDirect`, `getGeneric`, `slot`, `R_set_method_dispatch`)
-//!    semantics.
-//! 4. Multi-isolate safety (concurrent isolates on separate threads using
-//!    `methods` and `utils` simultaneously without interference).
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![cfg(all(target_os = "linux", not(miri)))]
 
@@ -25,9 +8,6 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Create a temporary checkout whose `.robigo/rt-home-db` mirrors `src_home`
-/// via symlinks, except `library/methods/libs` and `library/utils/libs` are
-/// empty real directories containing NO `.so` files.
 fn make_so_free_checkout(src_checkout: &Path) -> PathBuf {
     let uniq = format!(
         "robigo-no-so-{}-{}",

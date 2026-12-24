@@ -6,13 +6,11 @@
 //! Every function here is raw: it takes live objects and stores through
 //! `Sexp::store` (the barrier and GNU R's reference counts), and it neither
 //! allocates nor collects.
-
 #![allow(unsafe_code)]
 
 use crate::sym::{ACTIVE_BINDING, ASSIGNMENT_PENDING, BINDING_LOCK};
 use robigo_heap::Sexp;
 
-/// GNU R's `MISSING_MASK` on a binding cell's gp.
 pub(crate) use robigo_heap::gp::cell::MISSING as MISSING_MASK;
 
 /// Store `v` as a binding cell's value: GNU R's `SETCAR` on a binding,
@@ -37,8 +35,6 @@ pub(crate) unsafe fn set_value(cell: Sexp, v: Sexp) {
     }
 }
 
-/// The cell binding `sym` in `chain`, if any.
-///
 /// # Safety
 /// `chain` is a live chain of binding cells ending in `nil`.
 #[inline]
@@ -55,9 +51,6 @@ pub(crate) unsafe fn find(mut chain: Sexp, sym: Sexp, nil: Sexp) -> Option<Sexp>
     None
 }
 
-/// GNU R's `MARK_NOT_MUTABLE`: the count saturated, so the value is
-/// duplicated before any change.
-///
 /// # Safety
 /// `x` is live.
 #[inline]
@@ -66,9 +59,6 @@ pub(crate) unsafe fn mark_not_mutable(x: Sexp) {
     unsafe { x.mark_not_mutable() }
 }
 
-/// GNU R's `LOCK_BINDING` on a cell: the value is marked not mutable
-/// unless the binding is active, then the lock bit is set.
-///
 /// # Safety
 /// `cell` is a live binding cell.
 // R: Defn.h:LOCK_BINDING
@@ -83,8 +73,6 @@ pub(crate) unsafe fn lock_cell(cell: Sexp) {
     }
 }
 
-/// GNU R's `SET_MISSING(cell, 0)`.
-///
 /// # Safety
 /// `cell` is a live binding cell.
 #[inline]

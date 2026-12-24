@@ -37,7 +37,6 @@
 //!
 //! The cache's objects hang off one VECSXP the isolate roots (GNU R's
 //! `R_PreserveObject(JIT_cache)`).
-
 #![allow(unsafe_code)]
 
 use crate::jit;
@@ -46,7 +45,6 @@ use robigo_heap::types::*;
 use robigo_heap::{NeedGc, Sexp};
 use robigo_rtcore::{Cx, Global, RResult, Ref, Root};
 
-/// `JIT_CACHE_SIZE`.
 pub const JIT_CACHE_SIZE: usize = 1024;
 
 // An entry's elements.
@@ -59,7 +57,6 @@ const E_LOCALS: usize = 3;
 const E_SRCREF: usize = 4;
 const E_LEN: usize = 5;
 
-/// The cache: the entries' vector and their hashes.
 #[derive(Default)]
 pub struct Cache {
     entries: Option<Global>,
@@ -67,7 +64,6 @@ pub struct Cache {
 }
 
 impl Cache {
-    /// The isolate's cache moved out of a state being replaced.
     pub fn take(&mut self) -> Cache {
         std::mem::take(self)
     }
@@ -83,8 +79,6 @@ fn djb2(bytes: &[u8], mut h: u64) -> u64 {
     h
 }
 
-/// `hashexpr1(e, h)`.
-///
 /// # Safety
 /// `e` is live.
 // R: eval.c:hashexpr1
@@ -128,8 +122,6 @@ unsafe fn hash_expr(cx: &Cx, e: Sexp, h: u64) -> u64 {
     }
 }
 
-/// `hashfun(f)`: the body, then the closure's srcref when the body has none.
-///
 /// # Safety
 /// `f` is a live closure.
 // R: eval.c:hashfun, hashsrcref
@@ -151,8 +143,6 @@ unsafe fn hashfun(cx: &Cx, f: Sexp) -> u64 {
     }
 }
 
-/// The `srcref` attribute of `x`, if any.
-///
 /// # Safety
 /// `x` is live.
 unsafe fn srcref(cx: &Cx, x: Sexp) -> Option<Sexp> {
@@ -184,8 +174,6 @@ unsafe fn frame_names(cx: &Cx, env: Sexp) -> Option<Vec<Sexp>> {
     Some(cx.frame_bindings(e, true)?.into_iter().map(|(s, _)| s.as_ref().sexp()).collect())
 }
 
-/// Whether `env` is a standard unhashed frame (`IS_STANDARD_UNHASHED_FRAME`).
-///
 /// # Safety
 /// `env` is a live environment.
 unsafe fn unhashed(cx: &Cx, env: Sexp) -> bool {
@@ -227,9 +215,6 @@ unsafe fn cached_cmpenv(cx: &Cx, f: Sexp) -> (Sexp, Option<Vec<Sexp>>) {
     }
 }
 
-/// `jit_env_match(cmpenv, fun)`: can code compiled for the entry's
-/// snapshot run as `f`'s?
-///
 /// # Safety
 /// `f` is a live closure, `entry` a live cache entry.
 // R: eval.c:jit_env_match, cmpenv_exists_local
@@ -271,9 +256,6 @@ unsafe fn env_match(cx: &Cx, entry: Sexp, f: Sexp) -> bool {
 /// its hashes and slots stay GNU R's bit for bit.
 const FAST_POLICY_SALT: u64 = 0xd6e8_feb8_6659_7b93;
 
-/// The numeric policy's part of an entry's hash: none for exact, the
-/// salt for fast. Two identical bodies hash alike, so one hashed under
-/// each policy never matches the other's entry.
 fn policy_salt(cx: &Cx) -> u64 {
     match cx.numeric_policy() {
         robigo_rtcore::NumericPolicy::Exact => 0,
@@ -362,19 +344,11 @@ pub fn try_cmpfun_pure(cx: &mut Cx, op: Root<'_>, strategy: i32) -> RResult<bool
     }
 }
 
-/// `R_cmpfun(fun)`: closure `op` (rooted) is compiled, in place: its body
-/// becomes byte code (the cached code of a matching entry, or compiled
-/// now by the `Bc` profile, then cached); a closure the compiler leaves
-/// uncompiled, or whose environment does not match its hash's entry, is
-/// marked `NOJIT`.
 // R: eval.c:R_cmpfun
 pub fn cmpfun(cx: &mut Cx, op: Root<'_>, strategy: i32) -> RResult<()> {
     cmpfun_in_frame(cx, op, strategy, None)
 }
 
-/// Like [`cmpfun`], passing the caller's live frame `frame` (when called from
-/// `jit::check_in_call`) so routed compilation can adopt its shape directly
-/// (#1110).
 pub fn cmpfun_in_frame(cx: &mut Cx, op: Root<'_>, strategy: i32, frame: Option<Root<'_>>) -> RResult<()> {
     // the JIT state is a closure's: never another object's (NULL's would be
     // every isolate's, H5)
@@ -422,8 +396,6 @@ pub fn cmpfun_in_frame(cx: &mut Cx, op: Root<'_>, strategy: i32, frame: Option<R
         jit::Compiler::Auto => {
             use crate::compile::Routed;
             let routed = crate::compile::compile_closure_routed_in_frame(cx, op, frame)?;
-            // (the witness: cmp.R compiles it too, before V2's outcome is
-            // installed)
             let routed = match routed {
                 Routed::Code(code) if crate::witness::enabled(cx) => cx.scope(|cx, s| {
                     // SAFETY: the compile's fresh code object, rooted at once.
@@ -464,10 +436,6 @@ pub fn cmpfun_in_frame(cx: &mut Cx, op: Root<'_>, strategy: i32, frame: Option<R
     Ok(())
 }
 
-/// `R_cmpfun`'s compile after a cache miss when it is cmp.R's
-/// (`R_cmpfun1`: `compiler:::tryCmpfun`): a result whose BODY is not byte
-/// code (cmp.R failed or declined) marks `op` `NOJIT`; else the result is
-/// cached (`set_jit_cache_entry(hash, val)`) and its BODY becomes `op`'s.
 // R: eval.c:R_cmpfun
 fn cmpfun1_installed(cx: &mut Cx, op: Root<'_>, hash: Option<u64>) -> RResult<()> {
     if let Some(s) = &prims::state(cx).jit_stats {
@@ -522,22 +490,14 @@ fn set_nojit(cx: &Cx, op: Root<'_>) {
     unsafe { f.set_gp(f.gp() | jit::NOJIT_MASK) };
 }
 
-/// What the cache has for a closure.
 enum Hit {
     None,
-    /// The entry's code object, compiled for the same formals.
     Code(Sexp),
-    /// The entry's code object, compiled for other formals (objects): its
-    /// copy for this closure's ([`crate::code::reshape`]).
     Reshape(Sexp),
-    /// An entry of this hash whose environment does not match.
     EnvMismatch,
-    /// The entry's byte code (cmp.R's BCODESXP), the closure's BODY to be.
     Bytecode(Sexp),
 }
 
-/// The cache's answer for closure `op` with hash `h`
-/// (`get_jit_cache_entry`, then the matches).
 fn lookup(cx: &mut Cx, op: Root<'_>, h: u64) -> Hit {
     let st = prims::state(cx);
     let cache = st.jit_cache.borrow();
@@ -621,8 +581,6 @@ fn try_enter_no_gc(cx: &mut Cx, op: Root<'_>, h: u64) -> Result<(), NeedGc> {
     Ok(())
 }
 
-/// `set_jit_cache_entry(hash, fun)` for the compiled closure `op` (V2's
-/// code in its 4th word, or a BCODESXP BODY).
 // R: eval.c:set_jit_cache_entry
 fn enter(cx: &mut Cx, op: Root<'_>, h: u64) -> RResult<()> {
     if prims::state(cx).jit_cache.borrow().entries.is_none() {
@@ -650,8 +608,6 @@ fn enter(cx: &mut Cx, op: Root<'_>, h: u64) -> RResult<()> {
     Ok(())
 }
 
-/// A cache entry for the compiled closure `f`.
-///
 /// # Safety
 /// `f` is a live compiled closure, reachable from a root.
 unsafe fn make_entry(cx: &Cx, f: Sexp) -> Result<Sexp, NeedGc> {

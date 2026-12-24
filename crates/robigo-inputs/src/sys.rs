@@ -2,16 +2,7 @@
 //! and a recomputation ([`crate::record::Entry::recompute`]) ask of the
 //! system. Nothing here records, so a recomputation is no input of its
 //! own.
-
 #![allow(unsafe_code)]
-
-//! Each observation is made where the platform has it: on unix (Linux and
-//! macOS), on WebAssembly (wasm32-wasip1: no user ids, shared libraries,
-//! account databases, `glob`, `uname` or child processes) and, for what a
-//! recording or a comparison alone needs of glibc (its locale names, its
-//! loaded objects, its link maps), on glibc Linux. A start records and
-//! compares only there ([`crate::RECORDS`]); elsewhere those observations are
-//! [`unrecorded`], which nothing reaches.
 
 #[cfg(unix)]
 use crate::record::FileKind;
@@ -43,9 +34,6 @@ impl OsStrExt for OsStr {
     }
 }
 
-/// Serializes `capture_received_env` against `set_var` / `remove_var` within
-/// this crate (e.g. parallel unit tests that mutate the environment while
-/// another test captures `environ`).
 pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Capture the process's received environment into a single flat byte buffer
@@ -147,7 +135,6 @@ pub(crate) fn path_of(b: &[u8]) -> std::borrow::Cow<'_, std::path::Path> {
 }
 
 #[cfg(unix)]
-/// A `Stat` of `std`'s metadata.
 pub(crate) fn stat_of(m: &std::fs::Metadata) -> Stat {
     let t = m.file_type();
     let kind = if t.is_file() {
@@ -169,7 +156,6 @@ pub(crate) fn stat_of(m: &std::fs::Metadata) -> Stat {
 }
 
 #[cfg(unix)]
-/// An [`Owner`] of `std`'s metadata, with the access time when `atime`.
 pub(crate) fn owner_of(m: &std::fs::Metadata, atime: bool) -> Owner {
     Owner {
         stat: stat_of(m),
@@ -181,12 +167,10 @@ pub(crate) fn owner_of(m: &std::fs::Metadata, atime: bool) -> Owner {
 }
 
 #[cfg(unix)]
-/// `stat` of a path, its [`Owner`].
 pub(crate) fn owner(path: &[u8], atime: bool) -> OwnerProbe {
     std::fs::metadata(path_of(path).as_ref()).map(|m| owner_of(&m, atime)).map_err(|e| errno_of(&e))
 }
 
-/// `access(path, mode) == 0`; false for a path with a NUL byte.
 #[cfg(not(windows))]
 pub(crate) fn access(path: &[u8], mode: libc::c_int) -> bool {
     let Ok(c) = CString::new(path) else { return false };
@@ -244,8 +228,6 @@ pub(crate) fn access(path: &[u8], mode: libc::c_int) -> bool {
     true
 }
 
-/// The answer to `t` about `path` now: what both a recording read and a
-/// recomputation ask.
 // R: sysutils.c:R_isWriteableDir (WriteableDir), R_FileExists (Exists)
 pub(crate) fn test(t: Test, path: &[u8]) -> bool {
     let p = path_of(path);
@@ -263,20 +245,17 @@ pub(crate) fn test(t: Test, path: &[u8]) -> bool {
     }
 }
 
-/// An I/O error's `errno` (`EIO` when it has none).
 pub(crate) fn errno_of(e: &std::io::Error) -> i32 {
     e.raw_os_error().unwrap_or(libc::EIO)
 }
 
 #[cfg(unix)]
-/// `stat` (`follow`) or `lstat` of a path.
 pub(crate) fn probe(path: &[u8], follow: bool) -> Probe {
     let p = path_of(path);
     let m = if follow { std::fs::metadata(p.as_ref()) } else { std::fs::symlink_metadata(p.as_ref()) };
     m.as_ref().map(stat_of).map_err(errno_of)
 }
 
-/// A directory's names, counted and digested.
 pub(crate) fn listing(path: &[u8]) -> Result<(usize, u64), i32> {
     let rd = std::fs::read_dir(path_of(path).as_ref()).map_err(|e| errno_of(&e))?;
     let names = rd.filter_map(Result::ok).map(|e| e.file_name().as_bytes().to_vec()).collect();
@@ -298,8 +277,6 @@ pub(crate) fn realpath(path: &[u8]) -> Result<Vec<u8>, i32> {
             let mut b = p.into_os_string().into_encoded_bytes();
             #[cfg(windows)]
             {
-                // Strip Win32 verbatim prefixes (`\\?\UNC\server\share` ->
-                // `\\server\share`; `\\?\X:\...` -> `X:\...`).
                 if b.starts_with(b"\\\\?\\UNC\\") {
                     b.drain(2..8);
                 } else if b.len() >= 6 && b.starts_with(b"\\\\?\\") && b[5] == b':' {
@@ -358,7 +335,6 @@ pub(crate) fn gid() -> u32 {
 }
 
 #[cfg(unix)]
-/// The supplementary group ids (`getgroups`), sorted, `,`-joined.
 pub(crate) fn groups() -> Vec<u8> {
     // SAFETY: getgroups(0, NULL) only counts; then it fills at most `n`
     // ids into a buffer of `n`.
@@ -392,7 +368,6 @@ pub(crate) fn pid() -> u32 {
 }
 
 #[cfg(unix)]
-/// The facts [`crate::record::Entry::Fact`] knows how to observe.
 pub(crate) fn fact(key: &str) -> Option<Vec<u8>> {
     match key {
         "uid" => Some(uid().to_string().into_bytes()),
@@ -428,8 +403,6 @@ pub(crate) fn fact(key: &str) -> Option<Vec<u8>> {
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-/// The C library's locale categories that `newlocale` masks name, with
-/// the variables `setlocale(category, "")` reads for them.
 pub(crate) const CATEGORIES: [(libc::c_int, &str); 12] = [
     (libc::LC_CTYPE, "LC_CTYPE"),
     (libc::LC_NUMERIC, "LC_NUMERIC"),
@@ -446,13 +419,11 @@ pub(crate) const CATEGORIES: [(libc::c_int, &str); 12] = [
 ];
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-/// glibc's `nl_item` encoding: `(category << 16) | index`.
 const fn nl_item(cat: libc::c_int, idx: libc::c_int) -> libc::nl_item {
     ((cat << 16) | idx) as libc::nl_item
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-/// glibc's `_NL_LOCALE_NAME(category)`.
 fn nl_locale_name(cat: libc::c_int) -> libc::nl_item {
     nl_item(cat, 0xffff)
 }
@@ -578,9 +549,6 @@ unsafe fn cat_values_suffix(l: libc::locale_t, cat: libc::c_int, out: &mut Vec<u
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-/// The names and observed `nl_langinfo`/`localeconv` summaries of a made
-/// locale's categories in `mask`, `;`-joined.
-///
 /// # Safety
 /// `l` is a live locale object.
 pub(crate) unsafe fn names_of(l: libc::locale_t, mask: libc::c_int) -> Vec<u8> {
@@ -602,8 +570,6 @@ pub(crate) unsafe fn names_of(l: libc::locale_t, mask: libc::c_int) -> Vec<u8> {
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-/// `newlocale(mask, name)`, its category names; `None` when the C library
-/// has no such locale. Nothing is kept.
 pub(crate) fn locale_names(mask: libc::c_int, name: &[u8]) -> Option<Vec<u8>> {
     let n = CString::new(name).ok()?;
     // SAFETY: a new locale object from a NUL-terminated name and no base,
@@ -620,9 +586,6 @@ pub(crate) fn locale_names(mask: libc::c_int, name: &[u8]) -> Option<Vec<u8>> {
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-/// [`locale_names`] of each category of `mask` made from the name
-/// `name_for` gives it, `;`-joined as one `newlocale` of them all would
-/// give them; `None` when one has no locale.
 pub(crate) fn locale_names_with(mask: libc::c_int, name_for: impl Fn(&str) -> Vec<u8>) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     for (cat, var) in mask_categories(mask) {
@@ -636,7 +599,6 @@ pub(crate) fn locale_names_with(mask: libc::c_int, name_for: impl Fn(&str) -> Ve
 }
 
 #[cfg(unix)]
-/// `newlocale(mask, name, NULL)` as the C library has it.
 pub(crate) fn newlocale(mask: libc::c_int, name: &CStr) -> libc::locale_t {
     // SAFETY: a new locale object from a NUL-terminated name and no base;
     // its owner frees it.
@@ -644,8 +606,6 @@ pub(crate) fn newlocale(mask: libc::c_int, name: &CStr) -> libc::locale_t {
 }
 
 #[cfg(unix)]
-/// Where `addr` is: the file of the loaded object whose mapping holds it
-/// (`dladdr`), or `None` for memory no object maps (the C heap, a stack).
 pub(crate) fn object_of(addr: usize) -> Option<Vec<u8>> {
     let mut info = std::mem::MaybeUninit::<libc::Dl_info>::zeroed();
     // SAFETY: dladdr only reads the dynamic linker's tables and writes the
@@ -663,8 +623,6 @@ pub(crate) fn object_of(addr: usize) -> Option<Vec<u8>> {
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-/// The files of the shared objects the dynamic linker has loaded (not the
-/// executable, not the vDSO).
 pub(crate) fn loaded_objects() -> Vec<Vec<u8>> {
     unsafe extern "C" fn each(
         info: *mut libc::dl_phdr_info,
@@ -724,7 +682,6 @@ pub(crate) fn sysconf(name: libc::c_int) -> libc::c_long {
 }
 
 #[cfg(unix)]
-/// `dlopen(name, flags)`.
 pub(crate) fn dlopen(name: &CStr, flags: libc::c_int) -> *mut libc::c_void {
     // SAFETY: a NUL-terminated name; loading runs the object's constructors,
     // which is what the caller asks for.
@@ -752,7 +709,6 @@ pub(crate) fn handle_path(h: *mut libc::c_void) -> Vec<u8> {
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-/// The head of glibc's `struct link_map` (link.h): the fields up to the name.
 #[repr(C)]
 #[allow(dead_code)] // (l_addr is read by no one: it places l_name)
 struct LinkMap {
@@ -779,8 +735,6 @@ pub(crate) fn dlopen_found(name: &[u8]) -> Option<Vec<u8>> {
 // ---- the host and the account databases ---------------------------------
 
 #[cfg(unix)]
-/// `uname(&name)`'s `sysname`, `release`, `version`, `nodename` and
-/// `machine` (sys-unix.c's `do_sysinfo` order), `None` when it fails.
 pub(crate) fn uname() -> Option<[Vec<u8>; 5]> {
     // SAFETY: a zeroed utsname is a valid out-argument; uname writes
     // NUL-terminated strings into its arrays.
@@ -801,9 +755,6 @@ unsafe extern "C" {
 }
 
 #[cfg(unix)]
-/// A reentrant lookup that fills `buf` and says `ERANGE` while it is too
-/// small: called again with the buffer doubled, as glibc's own
-/// non-reentrant wrappers do.
 fn grown<T>(mut f: impl FnMut(&mut [libc::c_char]) -> Result<T, libc::c_int>) -> Option<T> {
     let mut buf = vec![0 as libc::c_char; 16384];
     loop {
@@ -819,8 +770,6 @@ fn grown<T>(mut f: impl FnMut(&mut [libc::c_char]) -> Result<T, libc::c_int>) ->
 }
 
 #[cfg(unix)]
-/// The name of the user logged in on the process's controlling terminal
-/// (`getlogin_r`), `None` when there is none.
 pub(crate) fn login_name() -> Option<Vec<u8>> {
     grown(|buf| {
         // SAFETY: getlogin_r writes at most `buf.len()` bytes, NUL included.
@@ -834,8 +783,6 @@ pub(crate) fn login_name() -> Option<Vec<u8>> {
 }
 
 #[cfg(unix)]
-/// Which password database entry: the process's user's, a uid's or a
-/// user name's.
 #[derive(Clone, Copy, Debug)]
 pub enum Account<'a> {
     Uid(u32),
@@ -843,7 +790,6 @@ pub enum Account<'a> {
 }
 
 #[cfg(unix)]
-/// A field of a password database entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PwField {
     Name,
@@ -851,8 +797,6 @@ pub enum PwField {
 }
 
 #[cfg(unix)]
-/// `getpwuid_r`/`getpwnam_r`'s `field` of `who`, `None` when there is no
-/// such entry.
 pub(crate) fn passwd(who: Account<'_>, field: PwField) -> Option<Vec<u8>> {
     let name = match who {
         Account::Name(n) => Some(CString::new(n).ok()?),
@@ -886,7 +830,6 @@ pub(crate) fn passwd(who: Account<'_>, field: PwField) -> Option<Vec<u8>> {
 }
 
 #[cfg(unix)]
-/// `getgrgid_r`'s group name of `gid`, `None` when there is no such entry.
 pub(crate) fn group_name(gid: u32) -> Option<Vec<u8>> {
     grown(|buf| {
         // SAFETY: a zeroed group is a valid out-argument; getgrgid_r writes
@@ -908,7 +851,6 @@ pub(crate) fn group_name(gid: u32) -> Option<Vec<u8>> {
 }
 
 #[cfg(unix)]
-/// A lookup's value as a fact records it: `=VALUE`, or `-` for none.
 pub(crate) fn maybe(v: Option<&[u8]>) -> Vec<u8> {
     match v {
         Some(v) => [b"=".as_slice(), v].concat(),
@@ -917,14 +859,11 @@ pub(crate) fn maybe(v: Option<&[u8]>) -> Vec<u8> {
 }
 
 #[cfg(unix)]
-/// `uname`'s five fields as one fact, separated by newlines.
 pub(crate) fn uname_fact(u: Option<&[Vec<u8>; 5]>) -> Vec<u8> {
     maybe(u.map(|u| u.join(&b'\n')).as_deref())
 }
 
 #[cfg(unix)]
-/// The paths of `buf`'s matches from `from` on (`gl_pathv`, `gl_offs` 0).
-///
 /// # Safety
 /// `buf` is what `glob` filled in (or zeroed: no matches).
 pub(crate) unsafe fn glob_paths(buf: &libc::glob_t, from: usize) -> Vec<Vec<u8>> {
@@ -959,8 +898,6 @@ pub(crate) fn glob_matches(pattern: &[u8], flags: libc::c_int) -> Result<(usize,
 }
 
 #[cfg(unix)]
-/// `/bin/sh -c cmd` as `system()` runs it (`sh` its argv[0], the given
-/// environment, nothing inherited but stdin from /dev/null here), unstarted.
 pub(crate) fn shell(cmd: &[u8]) -> std::process::Command {
     use std::os::unix::process::CommandExt;
     let mut c = std::process::Command::new("/bin/sh");
@@ -995,45 +932,36 @@ pub(crate) fn run_command(cmd: &[u8], intern: bool, env: &[(Vec<u8>, Vec<u8>)]) 
 
 // ---- what a platform without them has in their place --------------------
 
-/// See the glibc [`loaded_objects`].
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 pub(crate) fn loaded_objects() -> Vec<Vec<u8>> {
     unrecorded()
 }
 
-/// See the glibc [`locale_names`] (whose category names are glibc's
-/// `_NL_LOCALE_NAME`).
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 pub(crate) fn locale_names(_mask: libc::c_int, _name: &[u8]) -> Option<Vec<u8>> {
     unrecorded()
 }
 
-/// See the glibc [`locale_names_with`].
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 pub(crate) fn locale_names_with(_mask: libc::c_int, _name_for: impl Fn(&str) -> Vec<u8>) -> Option<Vec<u8>> {
     unrecorded()
 }
 
-/// See the glibc [`dlopen_found`] (which reads glibc's link map).
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 pub(crate) fn dlopen_found(_name: &[u8]) -> Option<Vec<u8>> {
     unrecorded()
 }
 
-/// See the glibc [`handle_path`].
 #[cfg(all(unix, not(all(target_os = "linux", target_env = "gnu"))))]
 pub(crate) fn handle_path(_h: *mut libc::c_void) -> Vec<u8> {
     unrecorded()
 }
 
-/// See the glibc [`mask_categories`] (whose masks are glibc's).
 #[cfg(all(unix, not(all(target_os = "linux", target_env = "gnu"))))]
 pub(crate) fn mask_categories(_mask: libc::c_int) -> std::iter::Empty<(libc::c_int, &'static str)> {
     unrecorded()
 }
 
-/// See the glibc [`names_of`].
-///
 /// # Safety
 /// None: it reads nothing.
 #[cfg(all(unix, not(all(target_os = "linux", target_env = "gnu"))))]
@@ -1041,49 +969,41 @@ pub(crate) unsafe fn names_of(_l: libc::locale_t, _mask: libc::c_int) -> Vec<u8>
     unrecorded()
 }
 
-/// See the unix [`stat_of`]: WASI and Windows do not record starts.
 #[cfg(not(unix))]
 pub(crate) fn stat_of(_m: &std::fs::Metadata) -> Stat {
     unrecorded()
 }
 
-/// See the unix [`owner_of`].
 #[cfg(not(unix))]
 pub(crate) fn owner_of(_m: &std::fs::Metadata, _atime: bool) -> Owner {
     unrecorded()
 }
 
-/// See the unix [`owner`].
 #[cfg(not(unix))]
 pub(crate) fn owner(_path: &[u8], _atime: bool) -> OwnerProbe {
     unrecorded()
 }
 
-/// See the unix [`probe`].
 #[cfg(not(unix))]
 pub(crate) fn probe(_path: &[u8], _follow: bool) -> Probe {
     unrecorded()
 }
 
-/// See the unix [`fact`].
 #[cfg(not(unix))]
 pub(crate) fn fact(_key: &str) -> Option<Vec<u8>> {
     unrecorded()
 }
 
-/// See the unix [`object_of`].
 #[cfg(not(unix))]
 pub(crate) fn object_of(_addr: usize) -> Option<Vec<u8>> {
     unrecorded()
 }
 
-/// See the unix [`glob_matches`].
 #[cfg(not(unix))]
 pub(crate) fn glob_matches(_pattern: &[u8], _flags: libc::c_int) -> Result<(usize, u64), i32> {
     unrecorded()
 }
 
-/// See the unix [`run_command`].
 #[cfg(not(unix))]
 pub(crate) fn run_command(_cmd: &[u8], _intern: bool, _env: &[(Vec<u8>, Vec<u8>)]) -> (i32, (usize, u64)) {
     unrecorded()

@@ -91,9 +91,6 @@ fn main() {
     let cold_ld = std::path::Path::new(&manifest).join("rtapi-cold-text.ld");
     let has_undef_ver =
         std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") && linux_linker_supports_undefined_version();
-    // Export paths and linker capability for dependent crates' build scripts
-    // (`links`, e.g. robigo-cli): DEP_ROBIGO_RTAPI_EXPORTS_{VER,EXP,DEF},
-    // DEP_ROBIGO_RTAPI_COLD_TEXT_LD, DEP_ROBIGO_RTAPI_LINKER_UNDEFINED_VERSION
     println!("cargo:exports_ver={}", ver.display());
     println!("cargo:exports_exp={}", exp.display());
     println!("cargo:exports_def={}", def.display());
@@ -142,11 +139,7 @@ fn main() {
             // `tests/capi.rs::robigo_rt_dynamic_symbols_match_export_allowlist`).
             println!("cargo:rustc-link-arg-tests=-Wl,-export_dynamic");
         }
-        Ok("windows") => {
-            // On Windows PE/COFF, native packages link against `R.dll`
-            // (built by `robigo-libr` using `libr-exports.def`) and its import
-            // library `libR.dll.a`, rather than exporting from `.exe` binaries.
-        }
+        Ok("windows") => {}
         Ok("wasi") => {
             // WASI has no dlopen / dynamic C package loading; all 9 base
             // packages are linked in-process as pure Rust. Give the LLVM

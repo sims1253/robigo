@@ -30,7 +30,6 @@
 //!   cached on them.
 //! - An opcode not translated yet raises "robigo: ... is not implemented
 //!   yet" when it runs (AGENTS rule 6).
-
 #![allow(unsafe_code)]
 
 mod check;
@@ -44,7 +43,6 @@ use robigo_heap::Sexp;
 use robigo_heap::types::*;
 use robigo_rtcore::Cx;
 
-/// GNU R 4.6.2's opcodes (eval.c's enum, C1-BC's table), by number.
 #[allow(dead_code)]
 pub(crate) mod opc {
     pub const RETURN: u8 = 1;
@@ -179,7 +177,6 @@ pub(crate) mod opc {
 
 use opc::*;
 
-/// One decoded instruction: its position in the code and its operands.
 #[derive(Clone, Copy, Debug)]
 struct BcIns {
     at: usize,
@@ -187,11 +184,6 @@ struct BcIns {
     a: [i32; 4],
 }
 
-/// Code position → instruction index of a code's instructions (`dec`, whose
-/// positions increase), dense from the first instruction's position. A
-/// position where no instruction starts, or outside them, is None: up to one
-/// past the last start (a target at the code's end) the table says so, and
-/// beyond it the lookup does.
 #[derive(Clone, Default)]
 struct PosIndex {
     base: usize,
@@ -210,7 +202,6 @@ impl PosIndex {
         PosIndex { base, ix }
     }
 
-    /// The instruction starting at position `p`.
     fn get(&self, p: usize) -> Option<usize> {
         let k = *self.ix.get(p.checked_sub(self.base)?)?;
         (k != u32::MAX).then_some(k as usize)
@@ -248,7 +239,6 @@ const WALKS_TO_RETURN: [bool; 256] = {
     t
 };
 
-/// [`returns_after`]'s walk, from an instruction in [`WALKS_TO_RETURN`].
 #[inline(never)]
 fn returns_after_walk(code: &[BcIns], mut j: usize) -> bool {
     for _ in 0..code.len() {
@@ -338,12 +328,7 @@ fn vis_all_at(code: &[BcIns]) -> Vec<bool> {
     at
 }
 
-/// Decode the portable code `code` (the version word first) into
-/// instructions, each checked by `check` as it is made: the instructions,
-/// or why one is not.
 fn decode(code: &[i32], check: Option<&check::Checker>) -> Result<Vec<BcIns>, Undecoded> {
-    // (cmp.R's instructions average more than one operand: half the words
-    // is room for all, so the vector does not grow)
     let mut out = Vec::with_capacity(code.len() / 2);
     let mut at = 1;
     while at < code.len() {
@@ -368,11 +353,8 @@ fn decode(code: &[i32], check: Option<&check::Checker>) -> Result<Vec<BcIns>, Un
     Ok(out)
 }
 
-/// Why [`decode`] stopped.
 enum Undecoded {
-    /// The instruction at this position is unknown or cut short.
     At(usize),
-    /// An operand the check refuses ([`check::Checker`]).
     Operand(String),
 }
 
@@ -384,7 +366,6 @@ enum Undecoded {
 /// their operands' window ([`crate::code::Verified`] checks it).
 type Starts = Vec<usize>;
 
-/// Add `from`'s starts to `into`.
 fn union(into: &mut Starts, from: &[usize]) {
     for &s in from {
         if !into.contains(&s) {
@@ -402,84 +383,71 @@ fn mismatch() -> Need {
     Need::Malformed
 }
 
-/// A call's frame on GNU R's stack: what the function is, and its
-/// arguments as pushed.
 #[derive(Clone)]
 struct Frame {
     fun: Fun,
-    /// The register the call's value goes to, allocated first (the
-    /// from-source compiler's `dst`).
     dst: Reg,
-    /// The register a builtin's first argument goes to (the window), or
-    /// the register the function is in (`GETFUN`).
     base: Reg,
     args: Vec<PArg>,
-    /// `CHECKFUN`'s function's code (instruction indices from, to).
     fun_code: Option<(usize, usize)>,
 }
 
 #[derive(Clone, Copy)]
 enum Fun {
-    /// `GETFUN`'s function, in `base`, the `GetFun` instruction's index
-    /// (its call is the `CALL`'s, written then) and the symbol; or
-    /// `CHECKFUN`'s, a value computed into `base`.
-    Found { get: Option<usize>, sym: Option<Sexp> },
-    /// `GETBUILTIN`'s primitive, or `GETINTLBUILTIN`'s `.Internal`.
-    Builtin { prim: Sexp, internal: bool },
+    Found {
+        get: Option<usize>,
+        sym: Option<Sexp>,
+    },
+    Builtin {
+        prim: Sexp,
+        internal: bool,
+    },
     /// `STARTSUBSET`'s (`STARTSUBSET2`'s) arguments for `DFLTSUBSET`: the
     /// object first (in `base`), then the pushes, a window; its call.
-    Dispatch { sub2: bool, call: Sexp },
+    Dispatch {
+        sub2: bool,
+        call: Sexp,
+    },
     /// A complex assignment's `STARTSUBSET` (`[`'s getter) or
     /// `STARTSUBASSIGN` (`[<-`'s setter) with arguments for the default
     /// method: no registers (pass 1 notes their code).
-    AssignDispatch { sub2: bool, call: Sexp },
+    AssignDispatch {
+        sub2: bool,
+        call: Sexp,
+    },
 }
 
 impl Fun {
-    /// Whether the pushes are values in a window from `base` (a builtin's
-    /// arguments, or the default method's).
     fn window(&self) -> bool {
         matches!(self, Fun::Builtin { .. } | Fun::Dispatch { .. })
     }
 }
 
-/// An `_N` subset's `STARTSUBSET_N` for its `VECSUBSET`, `MATSUBSET` or
-/// `SUBSET_N`: the value's register, the object's, `[[`'s or `[`'s.
 #[derive(Clone, Copy)]
 struct Sub {
-    /// Its label: the position after the subset instruction that ends it.
     to: usize,
     dst: Reg,
     obj: Reg,
     sub2: bool,
-    /// A complex assignment's getter or setter (on its stack's values).
     assign: bool,
 }
 
-/// A pushed argument.
 #[derive(Clone, Copy)]
 struct PArg {
     kind: PKind,
     tag: Option<Sexp>,
-    /// A complex assignment's `PUSHARG`: its value's code (instruction
-    /// indices from, to).
     code: Option<(usize, usize)>,
 }
 
 #[derive(Clone, Copy)]
 enum PKind {
-    /// `MAKEPROM`'s code (a BCODESXP, or an expression the compiler left).
     Prom(Sexp),
-    /// A value in the builtin's window (`PUSHARG`, or a constant loaded).
     Val,
-    /// `PUSHCONSTARG` and the like, in a closure call's frame (the call's
-    /// own argument: the IR's call makes it from the call).
     Const,
     Missing,
     Dots,
 }
 
-/// An entry of GNU R's stack, and where its computation began.
 #[derive(Clone)]
 struct Item {
     what: What,
@@ -494,152 +462,87 @@ enum What {
     /// `DECLNKSTK` drops from under the value: no register (the links it
     /// counts are `BcAssign`'s to commit, as in the from-source code).
     Mark,
-    /// `STARTFOR`'s loop state: [`super::FOR_STATE`] registers from `state` (the
-    /// sequence first), the loop variable and the `for` call.
     For {
         state: Reg,
         sym: Sexp,
         call: Sexp,
     },
-    /// `STARTLOOPCNTXT`'s context: the `Loop` instruction's index, and
-    /// the register of its flag when a `break` or `next` of the loop
-    /// leaves an `INCLNKSTK` region ([`link_flagged`]).
     LoopCtx {
         at: usize,
         flag: Option<Reg>,
     },
-    /// A complex assignment's value on GNU R's stack (the target's cell,
-    /// a left-hand value, the right-hand side's copy): pass 1's only.
     Slot,
 }
 
-/// A complex assignment as pass 1 found it, `STARTASSIGN` to `ENDASSIGN`
-/// (instruction indices): pass 2 translates it into [`Op::BcAssign`] of a
-/// plan ([`crate::bcassign`]) made from its steps' opcodes.
 #[derive(Clone)]
 struct Assign {
     end: usize,
     sym: Sexp,
     getters: Vec<Step>,
     setters: Vec<Step>,
-    /// Its getters' and setters' dispatch starts (`STARTSUBSET`,
-    /// `STARTSUBASSIGN` and their `2` and `_N` forms): each records its
-    /// step at its end instruction (a `_N` start's subset instruction, the
-    /// others' `DFLTSUBSET` or `DFLTSUBASSIGN`), which pass 1 walks to when
-    /// it is dead code ([`Tr::walk`]).
     begun: usize,
 }
 
-/// A getter or setter of a complex assignment: what its opcodes say.
 #[derive(Clone)]
 struct Step {
-    /// [`crate::bcassign`]'s kind (`K_GENERIC`, `K_SUB`, ...).
     kind: u8,
-    /// Its last instruction: the expression bcEval is at there is what
-    /// `error()` reports.
     at: usize,
-    /// Its call constant.
     call: Sexp,
-    /// The function (a symbol, or an expression `CHECKFUN` checks), or
-    /// `$`'s member.
     what: Sexp,
-    /// A setter's value expression.
     vexpr: Option<Sexp>,
-    /// The code of each argument after the object, in order.
     args: Vec<StepArg>,
-    /// `CHECKFUN`'s function's code.
     fun_code: Option<(usize, usize)>,
 }
 
-/// An argument's code in a step.
 #[derive(Clone, Copy)]
 enum StepArg {
-    /// Inline code (instruction indices from, to), which leaves its value.
     Code(usize, usize),
-    /// `MAKEPROM`'s code.
     Prom(Sexp),
-    /// None (a constant, a missing argument).
     None,
 }
 
-/// A label's state: the stack, the register count, and where the code
-/// toward each depth's slot begins (`Tr::open`).
 type Lab = (Vec<Item>, Reg, Vec<usize>);
 
-/// What one instruction's translation keeps, by instruction index (one
-/// record per instruction, one past the last too: an `open` start can be
-/// the code's end), in one allocation per pass.
 #[derive(Default)]
 struct At {
-    /// The state at a label a jump reached.
     label: Option<Lab>,
-    /// The IR position of the instruction's translation (its first IR
-    /// instruction).
     ir: Option<usize>,
-    /// Pass 1: the consumer's first operand's starts.
     cons: Option<Starts>,
-    /// Pass 2: the consumer's reserved value register.
     res: Option<Reg>,
-    /// Pass 1: the complex assignment this `STARTASSIGN` begins (boxed:
-    /// each pass makes a record per instruction, and few begin one).
     assigned: Option<Box<Assign>>,
     /// The plan: the consumers whose value registers this instruction
     /// reserves, outermost (lowest register) first ([`reserve_at`]).
     res_at: Vec<usize>,
 }
 
-/// What pass 1 learned for pass 2.
 struct Plan {
-    /// Pass 1's records, their reservations made ([`reserve_at`]) and
-    /// their complex assignments.
     at: Vec<At>,
-    /// The stack's depth at each instruction: pass 2 meets the same.
     depth: Vec<Option<usize>>,
-    /// The code's positions' instruction indices, for pass 2.
     ix: PosIndex,
 }
 
-/// The translation state of one code object, in one pass.
 struct Tr {
     code: Vec<BcIns>,
-    /// The code's constants (a VECSXP).
     consts: Sexp,
-    /// The code's positions' instruction indices.
     ix: PosIndex,
-    /// Each instruction's record.
     at: Vec<At>,
-    /// Jumps to patch: the IR instruction and the code position.
     patches: Vec<(usize, usize)>,
-    /// `RETURN`s that jump to the code's end.
     returns: Vec<usize>,
-    /// Base guards waiting for their label: (label, the guard's IR index,
-    /// the call, the guard's starts, the state at the guard, the guard's
-    /// instruction index).
     guards: Vec<(usize, usize, Sexp, Starts, Lab, usize)>,
     stack: Vec<Item>,
-    /// The instruction being translated (its index).
     cur: usize,
     /// A base guard's starts at a depth: the first entry its inline code
     /// pushes there begins at the guard, as the fallback's value does.
     pending: Option<(usize, Starts)>,
-    /// Pass 2's plan (`None` in pass 1).
     plan: Option<Plan>,
-    /// Pass 1: the stack's depth at each instruction.
     depth: Vec<Option<usize>>,
-    /// The `_N` subsets begun (`STARTSUBSET_N`), innermost last.
     subsets: Vec<Sub>,
     /// Where the code toward the slot at each depth begins (an
     /// instruction index): after the instruction that last wrote the slot
     /// below. A stack entry's code begins at `open[its depth]`.
     open: Vec<usize>,
-    /// Pass 1: the complex assignments begun, innermost last (by their
-    /// `STARTASSIGN`), and those ended.
     assigning: Vec<(usize, Assign)>,
-    /// Pass 2: the last instruction of a complex assignment translated
-    /// whole.
     skip_to: Option<usize>,
-    /// Whether the code has an `INCLNKSTK` (a loop's `break` or `next` can
-    /// leave its region: [`link_flagged`]).
     link: bool,
     /// Pass 1: the dead code it walks ([`Comp::pass`]), from a complex
     /// assignment's dispatch start to its end instruction (instruction
@@ -647,15 +550,8 @@ struct Tr {
     /// setter's indices leaves the code (a `return` in its index:
     /// `y[[return(5)]] <- 1`).
     walk: Option<(usize, usize)>,
-    /// Pass 1: what the walks reach ([`reached_from`] from each walk's
-    /// dispatch start, through its RETURNs, a loop's head on to its end).
-    /// Empty until a walk starts.
     walked: Vec<bool>,
-    /// Pass 1: each loop's head and end ([`loop_ends`]), found when a walk
-    /// starts.
     loop_ends: Vec<(usize, usize)>,
-    /// The code's expressions index, found the first time a forward `GOTO`
-    /// could carry a value ([`Comp::goto_breaks`]).
     eindex: Option<Option<Sexp>>,
 }
 
@@ -695,8 +591,6 @@ fn link_regions_left(code: &[BcIns], q: usize) -> usize {
     lo.iter().zip(&hi).take_while(|&(&lo, &hi)| to <= lo || to > hi).count()
 }
 
-/// The innermost `STARTLOOPCNTXT` whose region holds instruction `q`
-/// (its index): the loop a `break` or `next` there jumps in.
 fn loop_of(code: &[BcIns], q: usize) -> Option<usize> {
     let at = code.get(q)?.at;
     (0..q).rev().find(|&p| code[p].op == STARTLOOPCNTXT && code[p].a[1] as usize > at)
@@ -714,11 +608,6 @@ fn link_flagged(code: &[BcIns], p: usize) -> bool {
 }
 
 impl Tr {
-    /// The expression bcEval is at, at code position `at`: the constant
-    /// the code's `expressionsIndex` names there (what
-    /// `R_getBCInterpreterExpression` reports, and an opcode without a
-    /// call constant is compiled from).
-    ///
     /// # Safety
     /// The code's constants are live.
     unsafe fn expr_at(&self, cx: &Cx, at: usize) -> Option<Sexp> {
@@ -738,9 +627,6 @@ impl Tr {
         }
     }
 
-    /// [`Tr::expr_at`] by the code's expressions index `index` (an INTSXP
-    /// of the constants).
-    ///
     /// # Safety
     /// As for [`Tr::expr_at`].
     unsafe fn expr_in(&self, index: Sexp, at: usize) -> Option<Sexp> {
@@ -755,8 +641,6 @@ impl Tr {
         }
     }
 
-    /// Pass 1's findings: each consumer's register reserved at each of
-    /// its first operand's starts.
     fn plan(self) -> Plan {
         let mut at = self.at;
         reserve_at(&mut at);
@@ -769,8 +653,6 @@ impl Tr {
 /// consumers whose value registers it reserves, outermost (the highest
 /// index) first, into its `res_at`.
 fn reserve_at(at: &mut [At]) {
-    // (in index order: each vector is sorted below, its consumers distinct,
-    // so the order of the pushes does not matter)
     for c in 0..at.len() {
         for s in at[c].cons.take().into_iter().flatten() {
             at[s].res_at.push(c);
@@ -783,8 +665,6 @@ fn reserve_at(at: &mut [At]) {
     }
 }
 
-/// Meet the stack `from` (a path's, at a label) with `into` (the label's):
-/// the same entries in the same registers, their starts joined.
 fn merge(into: &mut [Item], from: &[Item]) -> Result<(), Need> {
     if into.len() != from.len() {
         return Err(mismatch());
@@ -816,8 +696,6 @@ fn merge(into: &mut [Item], from: &[Item]) -> Result<(), Need> {
 /// which counts the fewer.
 // R: eval.c:bcEval (GOTO: the stack as the jump leaves it)
 fn meet(t: &mut Tr, to: usize, st: Vec<Item>, next: Reg) -> Result<(), Need> {
-    // (a jump's target is one of its instruction's successors, which
-    // `reachable` found to be an instruction's start)
     let k = t.ix.get(to).ok_or(Need::Fail)?;
     if let Some((have, n, open)) = t.at[k].label.as_mut() {
         merge(have, &st)?;
@@ -849,8 +727,6 @@ fn meet_carrying(t: &mut Tr, to: usize, st: Vec<Item>, next: Reg) -> Result<(), 
     r
 }
 
-/// A value at depth `d - 1` that the instruction `k` (a label) receives:
-/// the code toward the slot above begins there.
 fn carry_open(open: &mut Vec<usize>, d: usize, k: usize) {
     if open.len() <= d {
         open.resize(d + 1, 0);
@@ -917,12 +793,8 @@ fn record(t: &mut Tr, setter: bool, step: Step) -> Result<(), Need> {
     Ok(())
 }
 
-/// The steps a dispatch start records ([`Assign::begun`]): its subset or
-/// subassignment, `_N` (`K_SUB`, `K_SUB2`) or by the default method
-/// (`K_SUB_PUNT`, `K_SUB2_PUNT`).
 const SUB_KINDS: [u8; 4] = [ba::K_SUB, ba::K_SUB2, ba::K_SUB_PUNT, ba::K_SUB2_PUNT];
 
-/// A frame's pushes as a step's arguments' code.
 fn step_args(args: &[PArg]) -> Vec<StepArg> {
     args.iter()
         .map(|a| match (a.kind, a.code) {
@@ -933,8 +805,6 @@ fn step_args(args: &[PArg]) -> Vec<StepArg> {
         .collect()
 }
 
-/// A call's last argument (a setter call's `value = vexpr`).
-///
 /// # Safety
 /// `call` is a live call.
 unsafe fn last_arg(call: Sexp) -> Sexp {
@@ -949,8 +819,6 @@ unsafe fn last_arg(call: Sexp) -> Sexp {
     }
 }
 
-/// The starts of an entry pushed now: the instruction's own, or a base
-/// guard's just before it at this depth.
 fn starts_new(t: &mut Tr) -> Starts {
     match t.pending.take() {
         Some((d, s)) if d == t.stack.len() => s,
@@ -961,20 +829,13 @@ fn starts_new(t: &mut Tr) -> Starts {
     }
 }
 
-/// Whether control can fall from `op` into the next instruction.
 fn falls_through(op: u8) -> bool {
     !matches!(op, RETURN | GOTO | RETURNJMP | SWITCH | STARTFOR)
 }
 
-/// What a jump leaves for the code at its label ([`jump_of`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Carry {
-    /// The stack as it was: a test popped (`BRIFNOT`, `SWITCH`), or a
-    /// loop's own state (`STARTFOR`, `STEPFOR`, `STARTLOOPCNTXT`).
     Nothing,
-    /// The value on top is the value of the construct that ends at the
-    /// label, so the code toward the slot above begins there
-    /// ([`meet_carrying`]).
     Top,
     /// `GOTO`: the value on top when the instruction before it wrote it (an
     /// arm of an `if` or a `switch`, ending at the label); else nothing (a
@@ -982,12 +843,9 @@ enum Carry {
     ArmValue,
 }
 
-/// Where a jump's labels are.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Label {
-    /// The instruction's operand of this index.
     Operand(usize),
-    /// `SWITCH`'s two tables of offsets (constants: operands 2 and 3).
     Tables,
 }
 
@@ -1036,9 +894,6 @@ fn jump_of(op: u8) -> Option<(Label, Carry)> {
     })
 }
 
-/// The code positions an INTSXP of offsets (`SWITCH`'s) names; R_NilValue
-/// names none.
-///
 /// # Safety
 /// `x` is live.
 unsafe fn offsets(x: Sexp) -> Result<Vec<usize>, Need> {
@@ -1055,8 +910,6 @@ unsafe fn offsets(x: Sexp) -> Result<Vec<usize>, Need> {
     }
 }
 
-/// The code positions each instruction may go to.
-///
 /// # Safety
 /// `consts` are the code's live constants.
 // (inlined into [`reachable`]'s loop, which every translation runs:
@@ -1087,21 +940,14 @@ unsafe fn successors(i: &BcIns, next: Option<usize>, consts: Sexp) -> Result<Vec
     Ok(s)
 }
 
-/// What control reaches from the first instruction ([`reachable`]).
 struct Reach {
-    /// Each instruction: reached.
     live: Vec<bool>,
     /// The instructions a reached jump goes back to (a loop's head, a for
     /// body), ascending, each once: none in code without a loop, which then
     /// allocates nothing.
     back: Vec<usize>,
-    /// Whether any instruction, reached or not, is a `STARTFOR`
-    /// ([`vis_all_at`] finds none to mark in code without one) or an
-    /// `INCLNKSTK` ([`Tr::link`]): read once for the two passes.
     has_for: bool,
     has_link: bool,
-    /// Whether any instruction is dead code: only then can pass 1 walk
-    /// ([`Tr::walk`]; [`Comp::pass`]'s `WALK`).
     has_dead: bool,
 }
 
@@ -1185,9 +1031,6 @@ unsafe fn loop_ends(t: &Tr, cx: &Cx, loops: [Sexp; 2]) -> Vec<(usize, usize)> {
     ends
 }
 
-/// The instructions control reaches from the first, and the targets of
-/// the jumps among them that go back.
-///
 /// # Safety
 /// `consts` are the code's live constants.
 unsafe fn reachable(dec: &[BcIns], index: &PosIndex, consts: Sexp) -> Result<Reach, Need> {
@@ -1203,9 +1046,6 @@ unsafe fn reachable(dec: &[BcIns], index: &PosIndex, consts: Sexp) -> Result<Rea
 }
 
 impl<'g> Comp<'g> {
-    /// Whether the `GOTO` at code position `at` is a `break`'s (its
-    /// expression the `break` call: cmp.R's expressions index).
-    ///
     /// # Safety
     /// `t`'s constants are live.
     #[inline(never)]
@@ -1235,11 +1075,6 @@ impl<'g> Comp<'g> {
         }
     }
 
-    /// Pass 1: a complex assignment's getter or setter whose dispatch start
-    /// is instruction `k` has its end instruction `end` in dead code: walk
-    /// to it ([`Tr::walk`]), through what [`reached_from`] reaches from the
-    /// start (the code's loops found the first time: [`loop_ends`]).
-    ///
     /// # Safety
     /// `t`'s constants are live.
     #[cold]
@@ -1259,14 +1094,6 @@ impl<'g> Comp<'g> {
         Ok(())
     }
 
-    /// Translate the byte code `bc` (a live BCODESXP) into this code, its
-    /// value into `dst` (the code object's result). A malformed code
-    /// vector is a compiler error (GNU R's `bcEval` would misread it).
-    ///
-    /// Two passes: the first, on a scratch compiler, follows the stack to
-    /// learn where each operation's operands begin; the second emits the
-    /// code, each operation's value register reserved there.
-    ///
     /// # Safety
     /// `bc` is a live BCODESXP of the closure or expression being
     /// compiled.
@@ -1296,8 +1123,6 @@ impl<'g> Comp<'g> {
         };
         // SAFETY: as above.
         unsafe { self.translate_ins(&dec, consts, dst)? };
-        // (byte code GNU R ran, past the IR's 16-bit operands: not
-        // translated, which says so when it runs)
         if let Some(what) = self.too_large.take() {
             self.bc_untranslated = Some(format!("byte code of {what}"));
             return Err(Need::Fail);
@@ -1305,10 +1130,6 @@ impl<'g> Comp<'g> {
         Ok(())
     }
 
-    /// Translate the instructions `dec` (a code's, or an argument's slice
-    /// of one ending in a RETURN) with the constants `consts`, the value
-    /// into `dst`: the two passes.
-    ///
     /// # Safety
     /// `consts` are the live byte code's constants.
     unsafe fn translate_ins(&mut self, dec: &[BcIns], consts: Sexp, dst: Reg) -> Result<(), Need> {
@@ -1367,8 +1188,6 @@ impl<'g> Comp<'g> {
         dec.push(BcIns { at: t.code[to].at, op: RETURN, a: [0; 4] });
         let cenv = self.bc.take().expect("robigo: byte code outside the Bc profile");
         let mut sub = Comp::new(self.cx, self.st, Profile::Bc, Some(cenv));
-        // (a RETURN before the slice's own: the end of the code the slice
-        // is part of)
         sub.part = true;
         sub.check_parts = self.check_parts.as_ref().map(|_| Vec::new());
         let r = sub.alloc();
@@ -1433,11 +1252,6 @@ impl<'g> Comp<'g> {
         Ok(None)
     }
 
-    /// One pass over the reachable instructions, in order: pass 1 (no
-    /// `plan`) learns where operands begin, pass 2 emits the code. `WALK`:
-    /// pass 1 of code with dead instructions, which may walk them
-    /// ([`Tr::walk`]); the rest skip that bookkeeping.
-    ///
     /// # Safety
     /// `consts` are the live byte code's constants.
     // (its own function, as the hot loop of every translation: inlined
@@ -1460,8 +1274,6 @@ impl<'g> Comp<'g> {
             Some(p) => std::mem::take(&mut p.ix),
             None => ix,
         };
-        // (by instruction index; one past the last for what an `open`
-        // start, the code's end, can key)
         let n = dec.len();
         let mut t = Tr {
             code: dec.to_vec(),
@@ -1502,8 +1314,6 @@ impl<'g> Comp<'g> {
         // (set at each instruction in code with a loop; false throughout
         // otherwise, whatever a pass that failed before left)
         self.vis_all = false;
-        // the first target not yet passed (usize::MAX: none left), so an
-        // instruction that is not one costs a compare
         let mut back_at = 0;
         let mut next_back = back.first().copied().unwrap_or(usize::MAX);
         // `dst` is the code's value (the first register)
@@ -1687,8 +1497,6 @@ impl<'g> Comp<'g> {
                     }
                     _ => false,
                 };
-            // (a getter's or setter's dispatch start, pass 1: its end dead
-            // code?)
             let begun = if WALK
                 && !pass2
                 && matches!(
@@ -1748,10 +1556,6 @@ impl<'g> Comp<'g> {
         Ok(t)
     }
 
-    /// The fallback code of the base guards whose label is `at`, before
-    /// it: the inline code's value is the stack's top, and a failed guard
-    /// evaluates the call as `eval` does into the same register (bcEval's
-    /// `DO_BASEGUARD`).
     // (inlined into [`Comp::pass`]'s loop: rdb-nocache, as above)
     #[inline(always)]
     fn guard_joins(&mut self, t: &mut Tr, at: usize) -> Result<(), Need> {
@@ -1785,7 +1589,6 @@ impl<'g> Comp<'g> {
         Ok(())
     }
 
-    /// Push a new value register.
     fn push(&mut self, t: &mut Tr) -> Reg {
         let starts = starts_new(t);
         let r = self.alloc();
@@ -1793,7 +1596,6 @@ impl<'g> Comp<'g> {
         r
     }
 
-    /// Pop a value register (it and those above are free).
     fn pop(&mut self, t: &mut Tr) -> Result<Reg, Need> {
         match t.stack.pop() {
             Some(Item { what: What::Val(r), .. }) => {
@@ -1804,7 +1606,6 @@ impl<'g> Comp<'g> {
         }
     }
 
-    /// The top value register.
     fn top(&self, t: &Tr) -> Result<Reg, Need> {
         match t.stack.last() {
             Some(Item { what: What::Val(r), .. }) => Ok(*r),
@@ -1812,7 +1613,6 @@ impl<'g> Comp<'g> {
         }
     }
 
-    /// The innermost call frame.
     fn frame<'t>(&self, t: &'t mut Tr) -> Result<&'t mut Frame, Need> {
         t.stack
             .iter_mut()
@@ -1824,18 +1624,15 @@ impl<'g> Comp<'g> {
             .ok_or(Need::Fail)
     }
 
-    /// Whether the entry `j` below the top is a complex assignment's value.
     fn top_slot(&self, t: &Tr, j: usize) -> bool {
         t.stack.len() > j && matches!(t.stack[t.stack.len() - 1 - j].what, What::Slot)
     }
 
-    /// Push a complex assignment's value (no register).
     fn push_slot(&mut self, t: &mut Tr) {
         let starts = starts_new(t);
         t.stack.push(Item { what: What::Slot, starts });
     }
 
-    /// A complex assignment's `STARTSUBSET` or `STARTSUBASSIGN` frame.
     fn push_dispatch(&mut self, t: &mut Tr, sub2: bool, call: Sexp) {
         let starts = starts_new(t);
         let fun = Fun::AssignDispatch { sub2, call };
@@ -1843,9 +1640,6 @@ impl<'g> Comp<'g> {
         t.stack.push(Item { what: What::Frame(f), starts });
     }
 
-    /// The code of the `n` values on top of the stack (indices), in order:
-    /// each from where its code began to where the next one's did (the
-    /// last's to the instruction being translated).
     fn index_codes(&self, t: &Tr, n: usize) -> Result<Vec<StepArg>, Need> {
         let len = t.stack.len();
         if len < n {
@@ -1861,15 +1655,6 @@ impl<'g> Comp<'g> {
             .collect()
     }
 
-    /// The plan of the complex assignment `a` (what
-    /// [`Comp::bc_assign_plan`] makes from source): its steps as their
-    /// opcodes say: an argument's inline code (`StepArg::Code`) translated
-    /// now, a code object kept on its expression or, with a RETURN, by the
-    /// step ([`Comp::slice_code`]); a
-    /// promise's code (`StepArg::Prom`, `MAKEPROM`'s) kept untranslated in
-    /// the plan (`S_CODES`), translated at its first force
-    /// (`compile::bytecode_code`).
-    ///
     /// # Safety
     /// `t`'s constants are live.
     // R: cmp.R:cmpComplexAssign, cmpGetterCall, cmpSetterCall
@@ -1902,25 +1687,17 @@ impl<'g> Comp<'g> {
         }
     }
 
-    /// A plan's step ([`ba::make_step`]): the expression `error()` reports
-    /// the one bcEval is at (a setter call's inflated into its assignment,
-    /// `R_getBCInterpreterExpression`'s).
-    ///
     /// # Safety
     /// As for [`Comp::assign_plan`].
     unsafe fn step(&mut self, t: &Tr, s: &Step, setter: bool) -> Result<Sexp, Need> {
         let cx = self.cx;
         // SAFETY: the caller's contract: live constants.
         unsafe {
-            // the arguments after the object, in order (a setter's `value`
-            // after them)
             let first = s.call.cdr();
             if first.typ() != LISTSXP {
                 return Err(Need::Fail);
             }
             let mut cell = first.cdr();
-            // (the promises' codes by argument: the step's, as `Call`'s;
-            // the index codes it holds likewise)
             let nil = self.nil();
             let mut codes = Vec::new();
             let mut parts = Vec::new();
@@ -1971,8 +1748,6 @@ impl<'g> Comp<'g> {
         }
     }
 
-    /// The `n` values on top of the stack, popped: the first one's
-    /// register (they are consecutive: a window) and starts.
     fn pop_window(&mut self, t: &mut Tr, n: usize) -> Result<(Reg, Starts), Need> {
         let mut x: Option<Reg> = None;
         let mut starts = Vec::new();
@@ -2008,15 +1783,11 @@ impl<'g> Comp<'g> {
         }
     }
 
-    /// Push the value in `dst`, the top register.
     fn push_at(&mut self, t: &mut Tr, dst: Reg, starts: Starts) {
         self.next = dst + 1;
         t.stack.push(Item { what: What::Val(dst), starts });
     }
 
-    /// The `n` operands on top of the stack, popped for the instruction
-    /// being translated, whose value then is the top: the register it goes
-    /// to ([`Comp::reserve`]) and the operands' window.
     fn consume(&mut self, t: &mut Tr, n: usize) -> Result<(Reg, Reg), Need> {
         let (x, starts) = self.pop_window(t, n)?;
         let dst = self.reserve(t, x, &starts)?;
@@ -2024,9 +1795,6 @@ impl<'g> Comp<'g> {
         Ok((dst, x))
     }
 
-    /// The IR jump `ins` of the instruction being translated (`op`) to code
-    /// position `to`, patched at the end; the stack there is this one
-    /// ([`meet_jump`]).
     fn jump(&mut self, t: &mut Tr, op: u8, ins: Ins, to: usize) -> Result<(), Need> {
         let at = self.emit(ins);
         t.patches.push((at, to));
@@ -2068,15 +1836,11 @@ impl<'g> Comp<'g> {
         Ok(())
     }
 
-    /// The primitive named by symbol `sym` (a builtin or special of the
-    /// table), its `PRIMOFFSET`.
     fn prim_of(&self, sym: Sexp) -> Option<usize> {
         // SAFETY: `sym` is a live object of the byte code's pool.
         unsafe { self.st.by_sym.get(sym) }
     }
 
-    /// Translate one instruction.
-    ///
     /// # Safety
     /// `t`'s constants are live.
     unsafe fn op(&mut self, t: &mut Tr, i: BcIns, tail: bool) -> Result<(), Need> {
@@ -2118,9 +1882,6 @@ impl<'g> Comp<'g> {
                 self.pop(t)?;
             }
             GOTO => {
-                // a back-edge: a safepoint and bcEval's poll; a forward
-                // jump plain, as the from-source code's (bcEval's GOTO
-                // counts toward its poll either way)
                 let to = i.a[0] as usize;
                 // a `break` or `next` in a complex assignment's value, in a
                 // loop that is an argument's code (cmp.R's INCLNKSTK before
@@ -2307,8 +2068,6 @@ impl<'g> Comp<'g> {
                     PUSHCONSTARG => Some(k(i.a[0])),
                     PUSHNULLARG => Some(self.nil()),
                     PUSHTRUEARG | PUSHFALSEARG => Some(self.cx.logical_value((i.op == PUSHTRUEARG) as i32).sexp()),
-                    // the default method's empty argument (cmpBuiltinArgs'
-                    // missingOK): R_MissingArg
                     DOMISSING if matches!(fun, Fun::Dispatch { .. }) => Some(missing),
                     _ => None,
                 };
@@ -2339,8 +2098,6 @@ impl<'g> Comp<'g> {
                 self.frame(t)?.args.push(PArg { kind, tag: None, code: None });
             }
             PUSHARG => {
-                // the value stays in its register: the builtin's window (a
-                // complex assignment's default method's: its code noted)
                 let from = t.open.get(t.stack.len().wrapping_sub(1)).copied().unwrap_or(0);
                 let Some(Item { what: What::Val(r), .. }) = t.stack.pop() else { return Err(Need::Fail) };
                 let cur = t.cur;
@@ -2539,8 +2296,6 @@ impl<'g> Comp<'g> {
                 self.builtin_on(i, name, call, dst, x, 1)?;
             }
             SEQLEN | SEQALONG | COLON => {
-                // a compact sequence for plain operands, else the builtin:
-                // the builtin's value either way
                 let call = k(i.a[0]);
                 let (name, n): (&[u8], usize) = match i.op {
                     SEQLEN => (b"seq_len", 1),
@@ -2551,9 +2306,6 @@ impl<'g> Comp<'g> {
                 self.builtin_on(i, name, call, dst, x, n as u16)?;
             }
             MATH1 => {
-                // a plain double's value (the table's C function), else the
-                // builtin the call names (DO_MATH1's getPrimitive(CAR(call)));
-                // getMath1Fun's check that the two agree
                 let call = k(i.a[0]);
                 let idx = i.a[1] as usize;
                 // SAFETY: a call constant: its function, a symbol.
@@ -2579,16 +2331,12 @@ impl<'g> Comp<'g> {
                 self.math1(call, Some(prim), dst, x, 1, idx as u16);
             }
             DOTCALL => {
-                // `.Call` on the function and the arguments (DO_DOTCALL's
-                // do_dotcall)
                 let call = k(i.a[0]);
                 let n = i.a[1] as usize + 1;
                 let (dst, x) = self.consume(t, n)?;
                 self.builtin_on(i, b".Call", call, dst, x, n as u16)?;
             }
             LOG | LOGBASE => {
-                // R_log or logbase of numbers at once, else log's evaluated
-                // form (do_log_builtin)
                 let call = k(i.a[0]);
                 let n = if i.op == LOG { 1 } else { 2 };
                 let (dst, x) = self.consume(t, n as usize)?;
@@ -2621,8 +2369,6 @@ impl<'g> Comp<'g> {
                 self.emit(d);
             }
             STARTSUBSET_N | STARTSUBSET2_N | STARTSUBSET | STARTSUBSET2 if self.top_slot(t, 0) => {
-                // a complex assignment's `[` or `[[` getter: a method's
-                // value at the label in the copy's place, as here
                 let call = k(i.a[0]);
                 let sub2 = matches!(i.op, STARTSUBSET2_N | STARTSUBSET2);
                 let st = t.stack.clone();
@@ -2635,8 +2381,6 @@ impl<'g> Comp<'g> {
                 }
             }
             STARTSUBSET_N | STARTSUBSET2_N | STARTSUBSET | STARTSUBSET2 => {
-                // an object dispatches, its method's value going to the
-                // label in the object's place; else the default method
                 let call = k(i.a[0]);
                 let to = i.a[1] as usize;
                 let sub2 = matches!(i.op, STARTSUBSET2_N | STARTSUBSET2);
@@ -2656,8 +2400,6 @@ impl<'g> Comp<'g> {
                     // the indices follow as values
                     t.subsets.push(Sub { to, dst, obj: x, sub2, assign: false });
                 } else {
-                    // the default method's arguments: the object (its tag
-                    // the call's), then the pushes (DO_STARTDISPATCH)
                     let nil = self.nil();
                     // SAFETY: a call constant.
                     let rest = unsafe { call.cdr() };
@@ -2709,8 +2451,6 @@ impl<'g> Comp<'g> {
             }
             DFLTSUBSET | DFLTSUBSET2 if matches!(t.stack.last().map(|e| &e.what), Some(What::Frame(f)) if matches!(f.fun, Fun::AssignDispatch { .. })) =>
             {
-                // a complex assignment's `[` or `[[` getter, for the default
-                // method
                 let Some(Item { what: What::Frame(f), .. }) = t.stack.pop() else { return Err(Need::Fail) };
                 let Fun::AssignDispatch { sub2, call } = f.fun else { return Err(Need::Fail) };
                 if sub2 != (i.op == DFLTSUBSET2) || !self.top_slot(t, 0) {
@@ -2762,8 +2502,6 @@ impl<'g> Comp<'g> {
                 t.stack.push(Item { what: v, starts });
             }
             SWITCH => {
-                // EXPR popped; its value picks a jump of the tables that
-                // follow (the names', then the numeric offsets')
                 let (call, names) = (k(i.a[0]), k(i.a[1]));
                 // SAFETY: constants of the byte code.
                 let (co, io) = unsafe { (offsets(k(i.a[2]))?, offsets(k(i.a[3]))?) };
@@ -2800,8 +2538,6 @@ impl<'g> Comp<'g> {
                 p.c = self.k(call);
                 self.emit(p);
                 t.stack.push(Item { what: What::For { state: s, sym, call }, starts });
-                // to the label (STEPFOR, or a loop context's start); the
-                // body after this is STEPFOR's jump's
                 let body = t.code.get(t.cur + 1).map(|n| n.at).ok_or(Need::Fail)?;
                 if to != body {
                     self.jump(t, STARTFOR, Ins::new(Op::Jmp), to)?;
@@ -2812,8 +2548,6 @@ impl<'g> Comp<'g> {
                 meet(t, body, st, self.next)?;
             }
             STEPFOR => {
-                // the next element, back to the body (a back-edge); the
-                // end falls through
                 let (state, sym, call) = t
                     .stack
                     .iter()
@@ -2858,8 +2592,6 @@ impl<'g> Comp<'g> {
                 t.stack.push(Item { what: What::Val(r), starts });
             }
             STARTLOOPCNTXT => {
-                // the loop's context: its region runs inside the record; a
-                // `break` lands at the label (ENDLOOPCNTXT), a `next` here
                 let mut l = Ins::new(Op::Loop);
                 // SAFETY: the code's live constants.
                 if let Some(e) = unsafe { t.expr_at(self.cx, i.at) } {
@@ -2900,8 +2632,6 @@ impl<'g> Comp<'g> {
                 }
             }
             STARTASSIGN | STARTASSIGN2 if !planning => {
-                // pass 2: the assignment whole, `BcAssign` of the plan its
-                // opcodes make, the right-hand side's register its value
                 let a = t.plan.as_ref().and_then(|p| p.at[t.cur].assigned.clone()).ok_or_else(mismatch)?;
                 let r = self.top(t)?;
                 let returns = self.part_returns;
@@ -2924,8 +2654,6 @@ impl<'g> Comp<'g> {
                 t.skip_to = Some(a.end);
             }
             STARTASSIGN | STARTASSIGN2 => {
-                // pass 1: above the right-hand side, the target's cell, its
-                // value and the right-hand side's copy
                 if !matches!(t.stack.last().map(|e| &e.what), Some(What::Val(_))) {
                     return Err(Need::Fail);
                 }
@@ -2964,15 +2692,10 @@ impl<'g> Comp<'g> {
                 t.stack.swap(n - 1, n - 2);
             }
             GETTER_CALL | SETTER_CALL if !t.assigning.is_empty() => {
-                // a generic getter or setter: its frame's function and
-                // promises, on the left-hand value (and the right-hand side)
                 let call = k(i.a[0]);
                 let Some(Item { what: What::Frame(f), .. }) = t.stack.pop() else { return Err(Need::Fail) };
                 let Fun::Found { sym, .. } = f.fun else { return Err(Need::Fail) };
                 let setter = i.op == SETTER_CALL;
-                // (below the frame: the left-hand value and the right-hand
-                // side, which a setter's value replaces, a getter's goes
-                // above)
                 if !self.top_slot(t, 0) || !self.top_slot(t, 1) {
                     return Err(mismatch());
                 }
@@ -3003,8 +2726,6 @@ impl<'g> Comp<'g> {
                 record(t, true, step)?;
             }
             STARTSUBASSIGN_N | STARTSUBASSIGN2_N | STARTSUBASSIGN | STARTSUBASSIGN2 if !t.assigning.is_empty() => {
-                // a `[<-` or `[[<-` setter: a method's value at the label in
-                // the left-hand value's place, the right-hand side off
                 let call = k(i.a[0]);
                 let sub2 = matches!(i.op, STARTSUBASSIGN2_N | STARTSUBASSIGN2);
                 if !self.top_slot(t, 0) || !self.top_slot(t, 1) {
@@ -3160,11 +2881,6 @@ impl<'g> Comp<'g> {
         Ok(())
     }
 
-    /// An opcode the translation does not know: the translation stops,
-    /// and the code raises "robigo: ... is not implemented yet" when it
-    /// runs ([`Comp::untranslated`]'s message, AGENTS rule 6).
-    /// Refuse malformed byte code ([`Need::Malformed`]): the code raises
-    /// "robigo: malformed byte code: `what`" when it runs.
     fn malformed(&mut self, what: String) -> Result<(), Need> {
         self.bc_untranslated = Some(what);
         Err(Need::Malformed)
@@ -3176,8 +2892,6 @@ impl<'g> Comp<'g> {
         Err(Need::Fail)
     }
 
-    /// An inlined arithmetic, comparison or logic operation on the window
-    /// from `x` (two operands if `binary`), its value into `dst`.
     #[allow(clippy::too_many_arguments)]
     fn inline_op(
         &mut self,
@@ -3206,14 +2920,11 @@ impl<'g> Comp<'g> {
         Ok(())
     }
 
-    /// The primitive named `name`.
     fn prim_named(&self, name: &[u8]) -> Result<Sexp, Need> {
         let off = self.st.defs.iter().position(|d| d.name.as_bytes() == name && !d.internal()).ok_or(Need::Fail)?;
         Ok(self.st.objs[off].bind(self.cx).sexp())
     }
 
-    /// The builtin `name` called on the `n` values from register `x` for
-    /// `call`, its value into `dst`.
     fn builtin_on(&mut self, op: BcIns, name: &[u8], call: Sexp, dst: Reg, x: Reg, n: u16) -> Result<(), Need> {
         let Ok(prim) = self.prim_named(name) else {
             let what = format!("byte code calling '{}', which robigo-rt lacks", String::from_utf8_lossy(name));
@@ -3223,9 +2934,6 @@ impl<'g> Comp<'g> {
         Ok(())
     }
 
-    /// bcEval's scalar math ([`Op::Math1`]) of kind `kind` on the `n`
-    /// operands from `x` for `call`, the builtin `prim` its slow path (None:
-    /// `log`'s), its value into `dst`.
     fn math1(&mut self, call: Sexp, prim: Option<Sexp>, dst: Reg, x: Reg, n: u16, kind: u16) {
         let mut i = Ins::new(Op::Math1);
         i.a = dst;
@@ -3238,8 +2946,6 @@ impl<'g> Comp<'g> {
         self.emit(i);
     }
 
-    /// The builtin `prim` called on the `n` values from register `x` for
-    /// `call`, its value into `dst`.
     fn builtin_call(&mut self, prim: Sexp, call: Sexp, dst: Reg, x: Reg, n: u16) {
         let mut i = Ins::new(Op::CallBuiltin);
         i.a = dst;
@@ -3279,19 +2985,10 @@ impl<'g> Comp<'g> {
         self.emit(df);
     }
 
-    /// `CALL` of `GETFUN`'s function: the generic call of `call`
-    /// ([`Comp::generic_call`]'s shape), with its arguments' promise codes
-    /// (`MAKEPROM`'s BCODESXPs, by argument: [`Op::CallCodes`]'s `f`),
-    /// kept untranslated: each is translated at its promise's first force
-    /// (`compile::bytecode_code`). Pass 1 (`planning`), whose code and pool
-    /// are discarded, makes no vector of them.
-    ///
     /// # Safety
     /// `call` is a live call constant of the byte code.
     unsafe fn call_found(&mut self, f: &Frame, get: Option<usize>, call: Sexp, planning: bool) -> Result<(), Need> {
         if f.args.iter().any(|a| matches!(a.kind, PKind::Val)) {
-            // a value pushed into a closure call's frame: the IR's call
-            // makes its arguments from the call alone
             self.bc_untranslated = Some("byte code pushing a value into a call's frame (PUSHARG)".to_owned());
             return Err(Need::Fail);
         }
@@ -3302,8 +2999,6 @@ impl<'g> Comp<'g> {
             if let Some(get) = get {
                 self.ins[get].c = self.k(call);
             }
-            // each MAKEPROM's code, by argument (the pushes are the call's
-            // arguments, in order): the promise holds it, as GNU R's PRCODE
             let mut cell = call.cdr();
             let nil = self.nil();
             let mut codes = Vec::new();
@@ -3336,18 +3031,11 @@ impl<'g> Comp<'g> {
         } else {
             NO_SITE
         };
-        // (the function's register cleared after, as the from-source
-        // compiler's call)
         i.fl |= F_DEPTH | F_CLR_B;
         self.emit(i);
         Ok(())
     }
 
-    /// The promise codes of a call's arguments, by argument
-    /// (R_NilValue where an argument has none), as one VECSXP: a
-    /// translated call's (`Op::CallCodes`'s `f`) or a step's (`S_CODES`,
-    /// and its own index codes, `S_PARTS`, V2's too). None when no
-    /// argument has one.
     pub(super) fn codes_vector(&self, codes: &[Sexp]) -> Result<Option<Sexp>, Need> {
         let nil = self.nil();
         if codes.iter().all(|&c| c == nil) {
@@ -3363,8 +3051,6 @@ impl<'g> Comp<'g> {
         Ok(Some(v))
     }
 
-    /// `CALLBUILTIN`: the builtin `prim` on the frame's argument window.
-    ///
     /// # Safety
     /// `call` is a live call constant of the byte code.
     unsafe fn call_builtin(&mut self, f: &Frame, prim: Sexp, internal: bool, call: Sexp) -> Result<(), Need> {
@@ -3416,9 +3102,6 @@ mod tests {
     use super::opc::*;
     use super::{At, BcIns, PosIndex, WALKS_TO_RETURN, decode, reachable, reserve_at, returns_after_walk};
 
-    /// `returns_after`'s one-load test hides no walk that is true: from an
-    /// instruction outside [`WALKS_TO_RETURN`] the walk is false at once,
-    /// whatever follows it (here, the `RETURN` it would reach next).
     #[test]
     fn the_return_walk_starts_only_where_its_table_says() {
         for op in 0..=255u8 {
@@ -3430,9 +3113,6 @@ mod tests {
         assert!(returns_after_walk(&[BcIns { at: 1, op: RETURN, a: [0; 4] }], 0));
     }
 
-    /// A jump to the code's end position (one past its last word) or into
-    /// an operand is no instruction's start: `reachable` fails as the
-    /// hashed index's miss failed (`Need::Fail`), not out of bounds.
     #[test]
     fn a_jump_to_the_end_or_an_operand_fails_as_before() {
         // version, GOTO 4 (the end: no word there), RETURN

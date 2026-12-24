@@ -1,7 +1,3 @@
-//! Pure-Rust port of GNU R 4.6.2's `stats/src/fft.c` and `stats/src/fourier.c`:
-//! Singleton's mixed-radix FFT (`fft_factor`, `fft_work`, `fftmx`) and R entry
-//! points `fft`, `mvfft`, and `nextn`.
-
 use super::common::*;
 use robigo_heap::{NA_INTEGER, NA_REAL};
 use robigo_rtcore::types::*;
@@ -864,7 +860,6 @@ fn prepare_complex<'s>(cx: &mut Cx, s: Scope<'s>, z: Root<'_>) -> RResult<Root<'
     }
 }
 
-/// `.Call(C_fft, z, inverse)`
 // R: stats/src/fourier.c:fft
 #[cold]
 pub fn fft(cx: &mut Cx, s: Scope<'_>, z: Root<'_>, inverse: Root<'_>) -> RResult<Sexp> {
@@ -930,7 +925,6 @@ pub fn fft(cx: &mut Cx, s: Scope<'_>, z: Root<'_>, inverse: Root<'_>) -> RResult
     Ok(sexp(cx, z))
 }
 
-/// `.Call(C_mvfft, z, inverse)`
 // R: stats/src/fourier.c:mvfft
 #[cold]
 pub fn mvfft(cx: &mut Cx, s: Scope<'_>, z: Root<'_>, inverse: Root<'_>) -> RResult<Sexp> {
@@ -1030,7 +1024,6 @@ fn nextn0_64(cx: &mut Cx, mut n: u64, f: &[i32]) -> RResult<u64> {
     }
 }
 
-/// `.Call(C_nextn, n, factors)`
 // R: stats/src/fourier.c:nextn
 #[cold]
 pub fn nextn(cx: &mut Cx, s: Scope<'_>, n: Root<'_>, f: Root<'_>) -> RResult<Sexp> {

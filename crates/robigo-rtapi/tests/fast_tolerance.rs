@@ -19,7 +19,6 @@
 //!    tolerance (`rel <= 1e-12` or `abs <= 1e-12`). Scripts whose explicit
 //!    purpose is probing 80-bit cancellation or NaN-payload tie-breaking are
 //!    listed with their reason and checked for clean exit.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 
 use std::path::{Path, PathBuf};
@@ -73,8 +72,6 @@ fn rt_cmd(bin: &Path, policy: &str) -> Command {
     cmd
 }
 
-/// IEEE-754 distance in ULPs between two finite `f64` values (with +0.0 and
-/// -0.0 at distance 0).
 fn ulp_distance(a: f64, b: f64) -> u64 {
     debug_assert!(a.is_finite() && b.is_finite());
     if a == b {
@@ -87,8 +84,6 @@ fn ulp_distance(a: f64, b: f64) -> u64 {
     to_ordered(a).abs_diff(to_ordered(b))
 }
 
-/// Parse an R hex float (`%a`, e.g. `0x1.8p+1`, `-0x1.fp-3`, `Inf`, `-Inf`,
-/// `NaN`, `NA`) or decimal fallback into `f64`.
 fn parse_r_float(tok: &str) -> Option<f64> {
     match tok {
         "NaN" | "NA" => return Some(f64::NAN),
@@ -129,11 +124,6 @@ fn parse_r_float(tok: &str) -> Option<f64> {
 #[test]
 fn fast_reduction_kernels_obey_ulp_bounds() {
     let bin = rt_bin();
-    // Script emits `<label> <max_ulps> <exact_or_fast_%a>` lines. Every
-    // policy-routed reduction family (`sum`, `prod`, `mean`, `cumsum`,
-    // `cumprod`, `colSums`, `rowSums`, `colMeans`, `rowMeans`, internal
-    // `%*%`/`crossprod`/`tcrossprod`, `cov`/`cor`/`var`/`sd`, complex forms)
-    // is exercised across sizes, signs, and special values.
     let script = r#"
 emit <- function(name, max_ulps, vals) {
   if (is.complex(vals)) {
@@ -505,8 +495,6 @@ fn fast_mode_conformance_cases_within_tolerance() {
                         continue;
                     }
                     if LDOUBLE_EXACT_ONLY_PROBES.contains(&rel.as_str()) {
-                        // Deliberate 80-bit cancellation / NaN-payload probe:
-                        // matching oracle exit status and stderr suffices.
                         continue;
                     }
                     let actual_out = String::from_utf8_lossy(&fast.stdout);

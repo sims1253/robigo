@@ -1,26 +1,9 @@
-//! GNU R's limits at R entries, with its messages (docs/g3.md §12, last
-//! row): the evaluation depth (`options(expressions=)`, `eval.c`), the C
-//! stack (`R_CheckStack`, `errors.c`), robigo's value stack (GNU R's byte
-//! code node stack, whose message it reports) and the user-interrupt poll
-//! (`R_CheckUserInterrupt`). The evaluator (V1) calls them where GNU R
-//! does: `eval` increments the depth and checks the C stack for every call
-//! it evaluates.
-//!
-//! GNU R signals these as condition objects
-//! (`errors.c:R_InitConditions`, `R_makeCStackOverflowError`): classes
-//! `stackOverflowError` with `expressionStackOverflowError`,
-//! `CStackOverflowError` or `nodeStackOverflowError`, raised here through
-//! [`Cx::error_condition_call`].
-
 use crate::exit::{Exit, ExitKind, RError, RResult};
 use crate::isolate::Cx;
 use std::cell::Cell;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 
-/// GNU R's `StartTime` and `setTimeLimit`/`setSessionTimeLimit` state
-/// (`sysutils.c`: `cpuLimit`, `elapsedLimit`, `cpuLimitValue`,
-/// `elapsedLimitValue`, `cpuLimit2`, `elapsedLimit2`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TimeLimits {
     start_time: f64,
@@ -72,30 +55,22 @@ fn current_time_secs(why: robigo_inputs::Why) -> f64 {
     }
 }
 
-/// `Cstack_info()`'s numbers ([`Cx::c_stack_info`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CStackInfo {
-    /// `R_CStackLimit`; None when unlimited (GNU R's NA).
     pub limit: Option<usize>,
     /// The C stack in use, measured at the caller's frame.
     pub usage: isize,
-    /// `R_CStackDir`.
     pub dir: isize,
 }
 
-/// The evaluation depth an R entry saved (`depthsave`), to restore as it
-/// returns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EvalDepth(i32);
 
-/// GNU R's message for `R_Expressions` (errors.c, `EXPR_SO_MSG`).
 pub const EXPR_SO_MSG: &str = "evaluation nested too deeply: infinite recursion / options(expressions=)?";
 /// GNU R's message for its node stack (errors.c, `NODE_SO_MSG`), which
 /// robigo's value stack reports.
 pub const NODE_SO_MSG: &str = "node stack overflow";
 
-/// `R_expressionStackOverflowError` (errors.c:R_InitConditions): what an
-/// evaluation past `R_Expressions` signals, with a NULL call.
 pub const EXPR_SO: crate::ErrorCond<'static> = crate::ErrorCond {
     class: "stackOverflowError",
     subclass: Some("expressionStackOverflowError"),
@@ -104,12 +79,8 @@ pub const EXPR_SO: crate::ErrorCond<'static> = crate::ErrorCond {
     exit_only: false,
 };
 
-/// GNU R's message for its protect stack (errors.c, `PROT_SO_MSG`).
 pub const PROT_SO_MSG: &str = "protect(): protection stack overflow";
 
-/// `R_protectStackOverflowError` (errors.c:R_InitConditions): what a
-/// `PROTECT` past `R_PPStackSize` signals (`R_signal_protect_error`), with
-/// a NULL call.
 pub const PROT_SO: crate::ErrorCond<'static> = crate::ErrorCond {
     class: "stackOverflowError",
     subclass: Some("protectStackOverflowError"),
@@ -118,8 +89,6 @@ pub const PROT_SO: crate::ErrorCond<'static> = crate::ErrorCond {
     exit_only: false,
 };
 
-/// `R_nodeStackOverflowError` (errors.c:R_InitConditions): what an R entry
-/// signals when robigo's value stack, GNU R's node stack, is full.
 pub const NODE_SO: crate::ErrorCond<'static> = crate::ErrorCond {
     class: "stackOverflowError",
     subclass: Some("nodeStackOverflowError"),
@@ -129,11 +98,6 @@ pub const NODE_SO: crate::ErrorCond<'static> = crate::ErrorCond {
 };
 
 impl Cx {
-    /// `INCREMENT_EVAL_DEPTH()` and `R_CheckStack()`, as `eval` does for
-    /// every call: one level deeper, and GNU R's errors past
-    /// `R_Expressions` or near the C stack's limit. Restore the depth with
-    /// [`Cx::eval_depth_leave`] on return (an exit restores it at its
-    /// stop, from the record there).
     pub fn eval_depth_enter(&mut self) -> RResult<EvalDepth> {
         let st = self.ctxs();
         let save = st.eval_depth.get();
@@ -152,11 +116,6 @@ impl Cx {
         Ok(EvalDepth(save))
     }
 
-    /// `R_EvalDepth = depth` for an evaluation `depth` levels deep, with
-    /// `INCREMENT_EVAL_DEPTH`'s error past `R_Expressions` and
-    /// `R_CheckStack()`: the VM's form of [`Cx::eval_depth_enter`], which
-    /// knows the depth of each of its evaluation points statically
-    /// (docs/g3.md §9.1, the `Eval` profile).
     #[inline]
     pub fn eval_depth_at(&mut self, depth: i32) -> RResult<()> {
         let st = self.ctxs();
@@ -167,7 +126,6 @@ impl Cx {
         self.check_c_stack()
     }
 
-    /// `handle_eval_depth_overflow`.
     #[cold]
     #[inline(never)]
     fn eval_depth_overflow(&mut self) -> RError {
@@ -179,20 +137,15 @@ impl Cx {
         self.error_condition_call(None, &EXPR_SO)
     }
 
-    /// `R_EvalDepth = depth`, unchecked: an R entry restoring the depth it
-    /// saved, or the VM setting the depth of an evaluation point it already
-    /// checked.
     #[inline(always)]
     pub fn set_eval_depth(&self, depth: i32) {
         self.ctxs().eval_depth.set(depth);
     }
 
-    /// Restore the depth an R entry saved (`R_EvalDepth = depthsave`).
     pub fn eval_depth_leave(&mut self, saved: EvalDepth) {
         self.ctxs().eval_depth.set(saved.0);
     }
 
-    /// `R_EvalDepth`.
     pub fn eval_depth(&self) -> i32 {
         self.ctxs().eval_depth.get()
     }
@@ -274,8 +227,6 @@ impl Cx {
         }
     }
 
-    /// `R_CheckStack2(extra)`: [`Cx::check_c_stack`] for a caller about to
-    /// use `extra` more bytes.
     pub fn check_c_stack_extra(&mut self, extra: usize) -> RResult<()> {
         let st = self.ctxs();
         let limit = st.cstack_limit.get();
@@ -296,7 +247,6 @@ impl Cx {
         self.ctxs().old_cstack_limit.get() != 0
     }
 
-    /// `Cstack_info()`'s numbers.
     pub fn c_stack_info(&self) -> CStackInfo {
         let st = self.ctxs();
         let limit = st.cstack_limit.get();
@@ -307,7 +257,6 @@ impl Cx {
         }
     }
 
-    /// `R_SignalCStackOverflow(usage)`.
     #[cold]
     #[inline(never)]
     pub fn signal_c_stack_overflow(&mut self, usage: isize) -> RError {
@@ -338,26 +287,19 @@ impl Cx {
         })
     }
 
-    /// GNU R's node-stack check for robigo's value stack: an R entry about
-    /// to use `slots` more value-stack slots raises "node stack overflow"
-    /// against the current call instead of overflowing (the last resort is
-    /// the stack's panic).
     #[inline]
     pub fn check_value_stack(&mut self, slots: usize) -> RResult<()> {
         if self.stack_headroom() >= slots { Ok(()) } else { Err(self.error_condition(&NODE_SO)) }
     }
 
-    /// Per-isolate lvalue pointer for `Defn.h`'s `R_interrupts_suspended`.
     pub fn intr_suspended_ptr(&self) -> *mut std::ffi::c_int {
         self.ctxs().intr_suspended.as_ptr()
     }
 
-    /// Per-isolate lvalue pointer for `Defn.h`'s `R_interrupts_pending`.
     pub fn intr_pending_ptr(&self) -> *mut std::ffi::c_int {
         self.ctxs().intr_pending_c.as_ptr()
     }
 
-    /// `R_interrupts_suspended`.
     pub fn interrupts_suspended(&self) -> bool {
         self.ctxs().intr_suspended.get() != 0
             || (self.iso().process_interrupts.get() && R_interrupts_suspended.load(Ordering::Relaxed) != 0)
@@ -372,8 +314,6 @@ impl Cx {
         }
     }
 
-    /// Mark a user interrupt pending (`R_interrupts_pending = 1`, what the
-    /// SIGINT handler does): the next poll takes it.
     pub fn set_interrupt_pending(&mut self) {
         let st = self.ctxs();
         st.intr_flags.set(st.intr_flags.get() | INTR_PENDING);
@@ -472,9 +412,6 @@ impl Cx {
         st.intr_flags.set(if active { flags | TIME_LIMIT_ACTIVE } else { flags & !TIME_LIMIT_ACTIVE });
     }
 
-    /// `resetTimeLimits()`: recompute active `elapsedLimit` and `cpuLimit` from
-    /// the configured per-expression and session limits. Called at the start of
-    /// each top-level REPL iteration (`repl.rs`, matching `main.c:R_ReplIteration`).
     // R: sysutils.c:resetTimeLimits
     pub fn reset_time_limits(&self) {
         if !self.iso().time_limits_configured.get() && (self.ctxs().intr_flags.get() & TIME_LIMIT_ACTIVE) == 0 {
@@ -508,7 +445,6 @@ impl Cx {
         self.set_time_limit_active(active);
     }
 
-    /// `do_setTimeLimit` state update.
     // R: sysutils.c:do_setTimeLimit
     pub fn set_time_limit(&self, cpu: f64, elapsed: f64, transient: bool) {
         let mut tl = self.iso().time_limits.get();
@@ -526,7 +462,6 @@ impl Cx {
         }
     }
 
-    /// `do_setSessionTimeLimit` state update.
     // R: sysutils.c:do_setSessionTimeLimit
     pub fn set_session_time_limit(&self, cpu: f64, elapsed: f64) {
         let data = self.proc_time();
@@ -537,17 +472,7 @@ impl Cx {
         self.iso().time_limits_configured.set(true);
     }
 
-    /// `R_CheckTimeLimits()`: raise GNU R's time-limit error when the active
-    /// elapsed or CPU limit has been exceeded.
     // R: sysutils.c:R_CheckTimeLimits
-    #[inline]
-    pub fn check_time_limits(&mut self) -> RResult<()> {
-        if (self.ctxs().intr_flags.get() & TIME_LIMIT_ACTIVE) == 0 {
-            return Ok(());
-        }
-        self.check_time_limits_slow()
-    }
-
     #[cold]
     #[inline(never)]
     fn check_time_limits_slow(&mut self) -> RResult<()> {
@@ -680,8 +605,6 @@ impl Cx {
 
 const INTR_PENDING: u8 = 1 << 0;
 const TIME_LIMIT_ACTIVE: u8 = 1 << 1;
-/// An embedding application's front end is installed: every poll runs
-/// `R_ProcessEvents`' callbacks ([`Cx::arm_front_end_events`]).
 const FRONT_END_EVENTS: u8 = 1 << 2;
 
 /// GNU R's `R_interrupts_suspended` (`extern Rboolean R_interrupts_suspended`):
@@ -700,8 +623,6 @@ pub static R_interrupts_suspended: std::sync::atomic::AtomicI32 = std::sync::ato
 #[unsafe(no_mangle)]
 pub static R_interrupts_pending: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
-/// A SIGINT arrived and no poll has taken it yet: process state, as a
-/// signal is the process's ([`note_sigint`]).
 static SIGINT: AtomicBool = AtomicBool::new(false);
 
 /// Address of the single `Isolate` that currently owns standalone process
@@ -739,7 +660,6 @@ impl ProcessRuntime {
         true
     }
 
-    /// Release standalone process interrupt routing if held by `owned`.
     pub fn release(owned: &mut crate::OwnedIsolate) {
         let cx = owned.cx_unchecked();
         if !cx.iso().process_interrupts.get() {
@@ -761,9 +681,6 @@ pub fn note_sigint() {
     SIGINT.store(true, Ordering::Relaxed);
 }
 
-/// Non-destructive check of whether a SIGINT arrived since the last
-/// [`Cx::take_user_interrupt`] (for breaking out of blocking I/O waits
-/// before delivering the interrupt at a `Cx` boundary).
 #[inline]
 pub fn sigint_pending() -> bool {
     SIGINT.load(Ordering::Relaxed)
@@ -807,7 +724,6 @@ pub static R_CStackLimit: AtomicUsize = AtomicUsize::new(usize::MAX);
 #[unsafe(no_mangle)]
 pub static R_CStackDir: AtomicI32 = AtomicI32::new(1);
 
-/// A process slot one taker holds at a time.
 struct Slot(AtomicBool);
 
 impl Slot {
@@ -815,19 +731,15 @@ impl Slot {
         Slot(AtomicBool::new(false))
     }
 
-    /// Take the slot if it is free: one compare-exchange, so of several
-    /// takers at once exactly one has it.
     fn take(&self) -> bool {
         self.0.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok()
     }
 
-    /// Free the slot its taker holds.
     fn give_back(&self) {
         self.0.store(false, Ordering::Release);
     }
 }
 
-/// The one process slot: whether an isolate holds the C stack words.
 static CSTACK_HELD: Slot = Slot::new();
 
 /// GNU R's initial values of the words, which they have while no isolate
@@ -851,8 +763,6 @@ fn reset_c_stack_words() {
 /// words sees the holder's values or the initial ones, and C there that
 /// writes `R_CStackLimit` does not change its own isolate's limit.
 pub(crate) struct CStackWords {
-    /// this isolate's own word, where `limit_word` points while it does
-    /// not hold the process's
     own_limit: AtomicUsize,
     /// the word the isolate reads its limit back from and writes it to:
     /// `own_limit`, or [`R_CStackLimit`] while it holds the words. So a C
@@ -863,7 +773,6 @@ pub(crate) struct CStackWords {
 }
 
 impl CStackWords {
-    /// An isolate's words, not yet placed, with its limit.
     pub(crate) fn new(limit: usize) -> CStackWords {
         CStackWords {
             own_limit: AtomicUsize::new(limit),
@@ -872,8 +781,6 @@ impl CStackWords {
         }
     }
 
-    /// Point the limit word at this isolate's own, where it now stays.
-    ///
     /// # Safety
     /// `self` does not move again until it is dropped (it is in the leaked
     /// isolate, `OwnedIsolate::with_options`), and nothing read the limit
@@ -883,13 +790,11 @@ impl CStackWords {
         self.limit_word.set(NonNull::from(&self.own_limit));
     }
 
-    /// Whether this isolate holds the process's words.
     #[inline(always)]
     pub(crate) fn holder(&self) -> bool {
         self.holder.get()
     }
 
-    /// The isolate's `R_CStackLimit` word.
     #[inline(always)]
     fn limit_word(&self) -> &AtomicUsize {
         // SAFETY: placed (`place`) before the isolate is reachable, the
@@ -964,8 +869,6 @@ impl crate::context::Contexts {
         self.cstack_limit.set(limit);
     }
 
-    /// Set `R_CStackStart`: the field, and the process's word if this
-    /// isolate holds it (no other isolate's start is C's to see).
     pub(crate) fn set_c_stack_start(&self, start: usize) {
         if self.cstack_words.holder() {
             R_CStackStart.store(start, Ordering::Relaxed);
@@ -973,13 +876,10 @@ impl crate::context::Contexts {
         self.cstack_start.set(start);
     }
 
-    /// Become the holder of the process's words if they are free: the
-    /// isolate just became its thread's home.
     pub(crate) fn claim_c_stack_words(&self) -> bool {
         self.cstack_words.claim(self.cstack_start.get(), self.cstack_limit.get())
     }
 
-    /// Give the process's words back if this isolate holds them.
     pub(crate) fn release_c_stack_words(&self) {
         self.cstack_words.release()
     }
@@ -989,9 +889,6 @@ impl crate::context::Contexts {
 mod tests {
     use std::sync::atomic::Ordering::Relaxed;
 
-    /// Of several threads that take the slot at once, exactly one has it
-    /// (the C stack words' claim; tests/cstack_home.rs checks the claim
-    /// itself, through isolates).
     #[test]
     #[cfg_attr(all(target_family = "wasm", not(target_feature = "atomics")), ignore = "spawns a thread")]
     fn of_takers_at_once_exactly_one_takes_the_slot() {
@@ -1016,10 +913,6 @@ mod tests {
         }
     }
 
-    /// A C export's entry refused because the isolate's R code is running
-    /// (C in a signal handler that interrupts it) leaves the limit field as
-    /// it was, though the limit word differs: the entry reads the word back
-    /// only once it is let in.
     #[test]
     #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
     fn a_refused_entry_leaves_the_limit_field() {

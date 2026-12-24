@@ -1,8 +1,3 @@
-//! Pure-Rust port of GNU R 4.6.2's `src/library/stats/src/eureka.f`.
-//!
-//! Solves the Toeplitz matrix equation `toep(r) * f = g(1 + .)` using
-//! Levinson-Durbin recursion.
-
 /// Levinson-Durbin Toeplitz solver (`eureka.f:eureka`).
 ///
 /// - `lr`: number of equations (`>= 1`).

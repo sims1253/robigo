@@ -15,17 +15,12 @@
 //! instead, "cannot allocate vector of size …". Where GNU R defines the
 //! result, past 2^52, its message is "cannot allocate vector of length …",
 //! a separate gap, so the test checks only the common prefix.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #[path = "common/db_tree.rs"]
 mod db_tree;
 
 use std::os::unix::process::ExitStatusExt;
 
-/// Each shape grows a vector past its length once, so that it has spare
-/// capacity, then assigns at 2^63. The function prints the condition's
-/// message, then the vector's length and its last element, which the
-/// second field gives.
 const SHAPES: [(&str, &str, &str); 5] = [
     (
         "x[2^63] <- v on a list",
@@ -112,8 +107,6 @@ fn a_stretch_to_2_63_is_an_r_error_and_leaves_the_vector() {
     }
 }
 
-/// #1123: `x[[2^63]] <- 1` on a language object or pairlist raises an R error
-/// and leaves `x` intact rather than consing without bound until OOM abort.
 #[test]
 fn language_and_pairlist_huge_stretch_is_an_r_error() {
     let src = r#"
@@ -143,13 +136,8 @@ cat(m2, "\n", length(p), "\n", sep = "")
     assert_eq!(lines[5], "2", "{out:?}");
 }
 
-/// #1124: `enlarge_vector` allocates `LARGE` vectors through `alloc_rooted`,
-/// so stretching a vector past `LARGE` succeeds under gctorture with
-/// `ROBIGO_GC_STATS=check`.
 #[test]
 fn large_enlarge_vector_uses_alloc_rooted_under_gctorture_check() {
-    // Cover both a 32 MiB stretch (2^22) and the exact 1 MiB LARGE boundary
-    // (where payload < LARGE but header + payload >= LARGE).
     let src = r#"f <- function() {
     y <- numeric(100); y[2^22] <- 3; cat(length(y), "\n")
     z <- numeric(100); z[124827] <- 1; cat(length(z), "\n")

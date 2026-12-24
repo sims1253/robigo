@@ -30,7 +30,6 @@
 //! cmp.R's compiler errors (`cntxt$stop`: a bad assignment, a broken
 //! environment chain) are [`Need::Fail`]: GNU R's `tryCmpfun` returns the
 //! closure uncompiled.
-
 #![allow(unsafe_code)]
 
 use crate::prims::RtState;
@@ -38,10 +37,8 @@ use robigo_heap::types::*;
 use robigo_heap::{NeedGc, Sexp, flags};
 use robigo_rtcore::{BindingValue, Cx, Lookup, Ref};
 
-/// Why a compile under `&Cx` stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Need {
-    /// An allocation was refused: collect, then compile again.
     Gc(NeedGc),
     /// A decision needs this promise's value (a lazy base binding, as
     /// cmp.R's `findFunDef` forces it): force it, then compile again. The
@@ -57,12 +54,6 @@ pub enum Need {
     /// [`crate::purity::Reason::Active`] arise (reads robigo-rt cannot make
     /// without running code), which are [`Need::Fail`] there.
     Handoff(crate::purity::Reason),
-    /// The byte code is not what GNU R's compiler makes, and reading it as
-    /// such would misread it (an operand out of its range, a constant of
-    /// another kind, a stack the code's own jumps disagree about): the code
-    /// raises "robigo: malformed byte code: ..." when it runs (#976). Only
-    /// the byte-code translation stops so; the compiler's own
-    /// `bc_untranslated` says why.
     Malformed,
 }
 
@@ -72,7 +63,6 @@ impl From<NeedGc> for Need {
     }
 }
 
-/// cmp.R's frame types (`frameTypes`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FType {
     Local,
@@ -80,27 +70,18 @@ pub enum FType {
     Global,
 }
 
-/// Where `findCenvVar` finds a name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Found {
-    /// A formal or local of code being compiled, or a binding in a frame
-    /// below the top environment.
     Local,
-    /// A binding in this environment of the namespace or global part.
     In(Sexp, FType),
-    /// Nowhere.
     None,
 }
 
-/// `getInlineInfo`'s answer for a base function: inline, behind a guard
-/// (`BASEGUARD`) or not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InlineInfo {
     pub guard: bool,
 }
 
-/// `getInlineInfo`'s list: the frame the name is found in, its package,
-/// and the guard.
 #[derive(Clone, Copy)]
 struct Info {
     frame: Sexp,
@@ -108,13 +89,10 @@ struct Info {
     guard: bool,
 }
 
-/// A package name as cmp.R's handler tables tell it apart: `nsName`'s or
-/// `packFrameName`'s answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Package {
     Base,
     Stats,
-    /// Any other name, or none ("").
     Other,
     /// NA, or not one string: a table's `hinfo$package == package` is no
     /// TRUE or FALSE, and `if` stops on it.
@@ -131,8 +109,6 @@ impl Package {
     }
 }
 
-/// One of cmp.R's handler tables, which `getInlineHandler`,
-/// `getGetterInlineHandler` and `getSetterInlineHandler` read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Table {
     Inline,
@@ -141,7 +117,6 @@ pub enum Table {
 }
 
 impl Table {
-    /// The package of `name`'s handler in the table, if it has one.
     fn entry(self, name: &[u8]) -> Option<Package> {
         let has = |t: &[&str]| t.binary_search_by(|e| e.as_bytes().cmp(name)).is_ok();
         match self {
@@ -158,34 +133,21 @@ impl Table {
 /// so it is branded with the `&'g Cx` it was made under: no collection
 /// (which needs `&mut Cx`) can happen while it lives (#738).
 pub struct Cenv<'g> {
-    /// The frames of the code being compiled (the function, the functions
-    /// it makes, `local()`'s): formals and locals, innermost last.
     units: Vec<Vec<Sexp>>,
-    /// Variables added to the first real frame (`compile`'s
-    /// `addCenvVars` of a top-level loop's locals).
     top_extra: Vec<Sexp>,
-    /// The real environments, innermost first, with their frame types.
     chain: Vec<(Sexp, FType)>,
     /// `topenv(env)` as cmp.R took it (`frameTypes`, and `getInlineInfo`'s
     /// `topenv(cntxt$env$env)`, cmp.R:1353): with the
     /// `topLevelEnvironment` option as its target ([`toplevel_target`]).
     /// None for a translation's, which has no environments.
     top: Option<Sexp>,
-    /// The compile is routed ([`crate::purity`]): a read that would run
-    /// code is a hand-off ([`Cenv::routed`]).
     routes: bool,
-    /// A byte-code translation's ([`Cenv::for_translation`]).
     translation: bool,
-    /// A translation for the crosscheck or the witness
-    /// ([`Cenv::for_check`]): it writes nothing onto the source.
     check: bool,
     _cx: std::marker::PhantomData<&'g Cx>,
 }
 
 impl<'g> Cenv<'g> {
-    /// The compile environment of a byte-code translation ([`crate::compile`]'s
-    /// `bctrans`): it decides nothing (the byte code's opcodes have), so it
-    /// has no frames and no environments.
     pub fn for_translation() -> Cenv<'g> {
         Cenv {
             units: Vec::new(),
@@ -207,15 +169,10 @@ impl<'g> Cenv<'g> {
         Cenv { check: true, ..Cenv::for_translation() }
     }
 
-    /// Whether this is [`Cenv::for_check`]'s.
     pub fn is_check(&self) -> bool {
         self.check
     }
 
-    /// Whether this is a byte-code translation's environment: the code
-    /// compiled is what an instruction of cmp.R's code does (a
-    /// `CALLSPECIAL`'s special, as eval runs it), not cmp.R's compile of
-    /// source.
     pub fn is_translation(&self) -> bool {
         self.translation
     }
@@ -251,8 +208,6 @@ impl<'g> Cenv<'g> {
         unsafe {
             while e != top {
                 if e == empty || e.typ() != ENVSXP {
-                    // "not a proper evaluation environment" (the empty
-                    // environment's parent is an error)
                     return Err(Need::Fail);
                 }
                 if is_ns(e) {
@@ -295,15 +250,11 @@ impl<'g> Cenv<'g> {
         })
     }
 
-    /// This environment for a routed compile ([`crate::purity`]): a binding
-    /// read that would run code ([`Cenv::fun_def`] of an active binding)
-    /// is a hand-off, where robigo-rt's own compile passes it by.
     pub fn routed(mut self) -> Cenv<'g> {
         self.routes = true;
         self
     }
 
-    /// Whether the compile is routed ([`Cenv::routed`]).
     pub fn routes(&self) -> bool {
         self.routes
     }
@@ -335,8 +286,6 @@ impl<'g> Cenv<'g> {
         }
     }
 
-    /// Add the variables of a top-level loop to the first real frame.
-    ///
     /// # Safety
     /// Each of `vars` is a live symbol (symbols are immortal) of the isolate
     /// this environment compiles for.
@@ -348,8 +297,6 @@ impl<'g> Cenv<'g> {
         }
     }
 
-    /// A function's frame on top (`addCenvFrame(cenv, names(forms))`).
-    ///
     /// # Safety
     /// Each of `vars` is a live symbol (symbols are immortal) of the isolate
     /// this environment compiles for.
@@ -357,8 +304,6 @@ impl<'g> Cenv<'g> {
         self.units.push(vars);
     }
 
-    /// Add `vars` to the innermost function frame (`addCenvVars`).
-    ///
     /// # Safety
     /// Each of `vars` is a live symbol (symbols are immortal) of the isolate
     /// this environment compiles for.
@@ -375,14 +320,10 @@ impl<'g> Cenv<'g> {
         self.units.pop().expect("robigo: no function frame to pop")
     }
 
-    /// The innermost function frame's variables.
     pub fn unit(&self) -> &[Sexp] {
         self.units.last().map_or(&[], |u| &u[..])
     }
 
-    /// `findCenvVar(var, cenv)`: where the first frame that has `sym` is
-    /// (`exists(var, env, inherits = FALSE)`: a binding of any type).
-    ///
     /// # Safety
     /// `sym` is a symbol of `cx`'s isolate.
     // R: cmp.R:findCenvVar
@@ -451,9 +392,6 @@ impl<'g> Cenv<'g> {
         Ok(info.is_some_and(|i| i.frame == base_ns || i.frame == base_env))
     }
 
-    /// `getInlineInfo(name, cntxt, guardOK)`, its list for
-    /// [`Cenv::inline_info`] and [`Cenv::is_base_var`].
-    ///
     /// # Safety
     /// As for [`Cenv::find`].
     // R: cmp.R:getInlineInfo (optimize = 2), packFrameName, nsName, findHomeNS
@@ -495,8 +433,6 @@ impl<'g> Cenv<'g> {
                 if unsafe { is_language_fun(cx, sym) } {
                     Some(Info { frame, package, guard: false })
                 } else if guard_ok {
-                    // `packFrameName(frame) == "base"` in `&&`: NA or not
-                    // one value, an error
                     match package {
                         Package::Base => Some(Info { frame, package, guard: true }),
                         Package::Bad => return Err(Need::Fail),
@@ -510,10 +446,6 @@ impl<'g> Cenv<'g> {
         })
     }
 
-    /// `findFunDef(fun, cntxt)` for a base function `inline_info` inlines:
-    /// its definition (a closure, a primitive), or None when the binding
-    /// is no function. A lazy binding not yet forced is [`Need::Force`].
-    ///
     /// # Safety
     /// As for [`Cenv::find`].
     // R: cmp.R:findFunDef
@@ -555,11 +487,6 @@ impl<'g> Cenv<'g> {
         }
     }
 
-    /// `findLocalsList(c(forms, body), cntxt)` for a function whose frame
-    /// (its formals) is on top: the variables its code assigns, in the
-    /// order found, without the formals. [`Need::Fail`] for a bad
-    /// assignment.
-    ///
     /// # Safety
     /// `formals` (a pairlist) and `body` are live.
     // R: cmp.R:findLocalsList, findLocalsList1, findLocals1, getAssignedVar
@@ -591,8 +518,6 @@ impl<'g> Cenv<'g> {
     }
 }
 
-/// `exists(var, env, inherits = FALSE)`.
-///
 /// # Safety
 /// `env` is a live environment and `sym` a symbol of `cx`'s isolate.
 unsafe fn exists_in_frame(cx: &Cx, env: Sexp, sym: Sexp) -> bool {
@@ -603,10 +528,6 @@ unsafe fn exists_in_frame(cx: &Cx, env: Sexp, sym: Sexp) -> bool {
     !matches!(cx.frame_binding(e, s), Lookup::Unbound)
 }
 
-/// Whether `e` is a namespace's imports frame as cmp.R's `frameTypes` tests
-/// it: its `name` attribute is one string, not NA, starting with
-/// "imports:" (anything else makes the test an error, a compiler error).
-///
 /// # Safety
 /// `e` is a live environment.
 // R: cmp.R:frameTypes
@@ -652,14 +573,6 @@ unsafe fn read(cx: &Cx, v: Sexp) -> Result<Sexp, Need> {
     Ok(v)
 }
 
-/// What a binding holds for cmp.R's `get`, `$` and `exists`, read
-/// without running code: None for no binding; a promise's value once it
-/// is forced ([`Need::Force`] before); a value cmp.R's use would dispatch
-/// on, a hand-off ([`read`]). An active binding, or a frame
-/// robigo-rt reads through code, would run code: [`Need::Handoff`]
-/// ([`crate::purity::Reason::Active`], [`crate::purity::Reason::Run`]),
-/// which is [`Need::Fail`] outside a routed compile.
-///
 /// # Safety
 /// `rho` is a live environment.
 pub(crate) unsafe fn binding_value(cx: &Cx, rho: Sexp, name: &[u8]) -> Result<Option<Sexp>, Need> {
@@ -694,12 +607,6 @@ pub(crate) unsafe fn binding_value(cx: &Cx, rho: Sexp, name: &[u8]) -> Result<Op
     }
 }
 
-/// The option `name` as `GetOption1` finds it in base's `.Options` (and
-/// `getOption`, `.Internal(getOption())`), read through the reader rule
-/// ([`read`]): None when the list has no such item. An options list that
-/// is no pairlist ("corrupted options list") is cmp.R's to take: a
-/// hand-off ([`crate::purity::Reason::Options`]).
-///
 /// # Safety
 /// Base's frame is live (it is immortal).
 // R: options.c:GetOption1, FindTaggedItem, do_getOption
@@ -764,9 +671,6 @@ pub unsafe fn check_bounds(cx: &Cx) -> Result<bool, Need> {
     }
 }
 
-/// `attr(x, which)`: the attribute as it is, if `x` has it (one cmp.R's
-/// use would dispatch on, a hand-off: [`read`]).
-///
 /// # Safety
 /// `x` is live.
 unsafe fn attr_value(cx: &Cx, x: Sexp, which: &[u8]) -> Result<Option<Sexp>, Need> {
@@ -841,8 +745,6 @@ unsafe fn string_name(cx: &Cx, c: Sexp) -> Vec<u8> {
     unsafe { c.char_bytes() }.to_vec()
 }
 
-/// `sub(pattern, "", x)` of a fixed pattern without regex metacharacters:
-/// `x` without the first `pattern` in it.
 fn sub_first(x: &[u8], pattern: &[u8]) -> Vec<u8> {
     match x.windows(pattern.len()).position(|w| w == pattern) {
         Some(at) => [&x[..at], &x[at + pattern.len()..]].concat(),
@@ -931,8 +833,6 @@ unsafe fn find_home_ns(cx: &Cx, sym: Sexp, ns: Sexp, seen: &mut Vec<Sexp>) -> Re
         let inames = attr_value(cx, imports, b"names")?.filter(|v| v.typ() == STRSXP && !v.is_altrep());
         let sname = name(cx, sym).to_vec();
         for i in (0..n).rev() {
-            // `getNamespace(names(imports)[i])`: no names is "bad
-            // namespace name"
             let Some(inames) = inames else { return Err(Need::Fail) };
             let ins = get_namespace(cx, &string_name(cx, *(inames.std_data() as *const Sexp).add(i)))?;
             // imports[[i]]: an atomic vector's element has no names, so it
@@ -958,8 +858,6 @@ unsafe fn find_home_ns(cx: &Cx, sym: Sexp, ns: Sexp, seen: &mut Vec<Sexp>) -> Re
                 }
                 continue;
             }
-            // a named import: `match(sym, names(exports), 0)`, then
-            // `sym == exports[pos]` (renamed: NULL)
             let Some(enames) = attr_value(cx, entry, b"names")?.filter(|v| v.typ() == STRSXP && !v.is_altrep()) else {
                 if entry.typ() == ENVSXP && exists_in_frame(cx, entry, sym) {
                     // (names() of an environment is ls(), and `[` of one
@@ -988,11 +886,6 @@ unsafe fn find_home_ns(cx: &Cx, sym: Sexp, ns: Sexp, seen: &mut Vec<Sexp>) -> Re
     }
 }
 
-/// Whether namespace `ins`, imported whole, exports `sym`:
-/// `exists(sym, exports, inherits = FALSE)` of base's namespace, or of
-/// `get(".__NAMESPACE__.", ins)$exports`, which must be an environment
-/// (NULL or another object is `exists`'s error).
-///
 /// # Safety
 /// `ins` is live.
 // R: cmp.R:findHomeNS
@@ -1027,11 +920,6 @@ unsafe fn whole_exports(cx: &Cx, sym: Sexp, ins: Sexp, base_ns: Sexp) -> Result<
     }
 }
 
-/// `nsName(ns)` of `findHomeNS`'s answer (None: NULL, whose name is
-/// ""): "base" for base's namespace, else `ns$.__NAMESPACE__.$spec["name"]`
-/// as a string, "" when that is no character vector. A namespace's spec
-/// without a "name" (NA) is [`Package::Bad`].
-///
 /// # Safety
 /// `home` is a live environment.
 // R: cmp.R:nsName
@@ -1042,8 +930,6 @@ unsafe fn ns_name(cx: &Cx, home: Option<Sexp>) -> Result<Package, Need> {
     }
     // SAFETY: the caller's contract; the objects read are live.
     unsafe {
-        // (`ns$.__NAMESPACE__.`: a namespace of the code's chain, read
-        // as a value too)
         let ns = read(cx, ns)?;
         let Some(info) = binding_value(cx, ns, b".__NAMESPACE__.")? else { return Ok(Package::Other) };
         let spec = match info.typ() {
@@ -1075,11 +961,6 @@ unsafe fn ns_name(cx: &Cx, home: Option<Sexp>) -> Result<Package, Need> {
     }
 }
 
-/// `packFrameName(frame)` of a frame on the search path: its `name`
-/// attribute without "package:" when that is a character vector
-/// ([`Package::Bad`] unless it is one string), else "base" for base's
-/// environment and "" for another.
-///
 /// # Safety
 /// `frame` is a live environment.
 // R: cmp.R:packFrameName
@@ -1408,9 +1289,6 @@ pub const SETTER_HANDLERS: [&str; 4] = ["$<-", "@<-", "[<-", "[[<-"];
 // R: base/R/zzz.R (`as.numeric <- as.double`, `is.name <- is.symbol`)
 pub const PRIMITIVE_ALIASES: [(&str, &str); 2] = [("as.numeric", "as.double"), ("is.name", "is.symbol")];
 
-/// The primitive `sym` names in base when it is one of
-/// [`PRIMITIVE_ALIASES`].
-///
 /// # Safety
 /// `sym` is a live symbol of `cx`'s isolate (`Ref::from_sexp`'s rule).
 pub unsafe fn alias_of(cx: &Cx, sym: Sexp) -> Option<&'static str> {
@@ -1420,7 +1298,6 @@ pub unsafe fn alias_of(cx: &Cx, sym: Sexp) -> Option<&'static str> {
     PRIMITIVE_ALIASES.iter().find(|(a, _)| a.as_bytes() == n).map(|&(_, p)| p)
 }
 
-/// cmp.R's `languageFuns`.
 // R: cmp.R:languageFuns
 pub const LANGUAGE_FUNS: [&str; 46] = [
     "^", "~", "<", "<<-", "<=", "<-", "=", "==", ">", ">=", "|", "||", "-", ":", "!", "!=", "/", "(", "[", "[<-", "[[",
@@ -1428,8 +1305,6 @@ pub const LANGUAGE_FUNS: [&str; 46] = [
     "function", "if", "next", "repeat", "while", "local", "return", "switch",
 ];
 
-/// cmp.R's `foldFuns`: the base functions `constantFold` calls on
-/// constant arguments.
 // R: cmp.R:foldFuns
 pub const FOLD_FUNS: [&str; 69] = [
     "+",
@@ -1503,12 +1378,9 @@ pub const FOLD_FUNS: [&str; 69] = [
     "Re",
 ];
 
-/// cmp.R's `constNames`: the base variables `constantFoldSym` folds.
 // R: cmp.R:constNames
 pub const CONST_NAMES: [&str; 3] = ["pi", "T", "F"];
 
-/// Whether symbol `s` is one of [`FOLD_FUNS`].
-///
 /// # Safety
 /// `s` is a live symbol.
 pub unsafe fn is_fold_fun(cx: &Cx, s: Sexp) -> bool {
@@ -1517,8 +1389,6 @@ pub unsafe fn is_fold_fun(cx: &Cx, s: Sexp) -> bool {
     FOLD_FUNS.iter().any(|f| f.as_bytes() == n)
 }
 
-/// Whether symbol `s` is one of [`CONST_NAMES`].
-///
 /// # Safety
 /// `s` is a live symbol.
 pub unsafe fn is_const_name(cx: &Cx, s: Sexp) -> bool {
@@ -1527,9 +1397,6 @@ pub unsafe fn is_const_name(cx: &Cx, s: Sexp) -> bool {
     CONST_NAMES.iter().any(|f| f.as_bytes() == n)
 }
 
-/// `checkConst(e)`: a value of a constant mode (numeric, logical, NULL,
-/// complex, character) at most `maxConstSize` (10) long.
-///
 /// # Safety
 /// `e` is live.
 // R: cmp.R:checkConst, constModes, maxConstSize
@@ -1539,13 +1406,6 @@ pub unsafe fn check_const(cx: &Cx, e: Sexp) -> bool {
     matches!(r.sexptype(), NILSXP | LGLSXP | INTSXP | REALSXP | CPLXSXP | STRSXP) && r.len().is_some_and(|n| n <= 10)
 }
 
-/// Base's value of `sym` (`get(var, .BaseNamespaceEnv)`), a lazy binding
-/// not yet forced reported ([`Need::Force`]); None for an unbound one. In
-/// a routed compile (`routes`) an active binding, whose function `get()`
-/// runs, is a hand-off, and so is a value cmp.R's use would dispatch on
-/// ([`read`]: `checkConst`'s `length` of a constant, a fold function's
-/// call); robigo-rt's own compile passes them by.
-///
 /// # Safety
 /// `sym` is a symbol of `cx`'s isolate.
 pub unsafe fn base_value(cx: &Cx, sym: Sexp, routes: bool) -> Result<Option<Sexp>, Need> {
@@ -1578,8 +1438,6 @@ pub unsafe fn base_value(cx: &Cx, sym: Sexp, routes: bool) -> Result<Option<Sexp
     }
 }
 
-/// cmp.R's `safeBaseInternals`: the closures whose calls compiled code
-/// replaces by the `.Internal` call they make (`cmpSimpleInternal`).
 // R: cmp.R:safeBaseInternals
 pub const SAFE_BASE_INTERNALS: [&str; 20] = [
     "atan2",
@@ -1604,8 +1462,6 @@ pub const SAFE_BASE_INTERNALS: [&str; 20] = [
     "rep_len",
 ];
 
-/// The name of symbol `s`.
-///
 /// # Safety
 /// `s` is a live symbol.
 pub(crate) unsafe fn name(cx: &Cx, s: Sexp) -> &[u8] {
@@ -1613,8 +1469,6 @@ pub(crate) unsafe fn name(cx: &Cx, s: Sexp) -> &[u8] {
     unsafe { Ref::from_sexp(s, cx) }.as_sym().map_or(&[], |s| s.name_bytes())
 }
 
-/// Whether symbol `s` is one of [`LANGUAGE_FUNS`].
-///
 /// # Safety
 /// `s` is a live symbol.
 pub unsafe fn is_language_fun(cx: &Cx, s: Sexp) -> bool {
@@ -1623,8 +1477,6 @@ pub unsafe fn is_language_fun(cx: &Cx, s: Sexp) -> bool {
     LANGUAGE_FUNS.iter().any(|f| f.as_bytes() == n)
 }
 
-/// The index of symbol `s` in [`SAFE_BASE_INTERNALS`].
-///
 /// # Safety
 /// `s` is a live symbol.
 pub unsafe fn safe_internal(cx: &Cx, s: Sexp) -> Option<usize> {
@@ -1633,9 +1485,6 @@ pub unsafe fn safe_internal(cx: &Cx, s: Sexp) -> Option<usize> {
     SAFE_BASE_INTERNALS.iter().position(|f| f.as_bytes() == n)
 }
 
-/// The elements of pairlist or call `l` (after its head for a call when
-/// `skip_head`), with their tags.
-///
 /// # Safety
 /// `l` is live.
 pub unsafe fn elements(cx: &Cx, l: Sexp, skip_head: bool) -> Vec<(Sexp, Sexp)> {
@@ -1652,10 +1501,6 @@ pub unsafe fn elements(cx: &Cx, l: Sexp, skip_head: bool) -> Vec<(Sexp, Sexp)> {
     v
 }
 
-/// A call's head as cmp.R's `findLocals1` names it: a symbol, or a
-/// length-1 string (`"<-"(x, 1)`) installed; None for any other head (a
-/// string of another length makes `switch` fail: [`Need::Fail`]).
-///
 /// # Safety
 /// `head` is live.
 unsafe fn head_name(cx: &Cx, head: Sexp) -> Result<Option<Sexp>, Need> {
@@ -1798,17 +1643,10 @@ pub(crate) unsafe fn install_tr(
     Ok(Ok((sym, warning)))
 }
 
-/// Where cmp.R's R code warns that a name does not translate, in a
-/// compile: the call its warning names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompileWarning {
-    /// `addVar`'s `assign(v, 1, envir = vars)`, for each name findLocals
-    /// finds (in each of findLocalsList's passes).
     AddVar,
-    /// `cmpAssign`'s `as.name(getAssignedVar(e, cntxt))`, for an
-    /// assignment to a string.
     AsName,
-    /// The `$` handler's `as.name(e[[3]])`, for a member string.
     Member,
 }
 
@@ -1823,40 +1661,31 @@ pub enum CompileWarning {
 pub struct CompileWarnings(std::cell::RefCell<Vec<(CompileWarning, String)>>, std::cell::Cell<usize>);
 
 impl CompileWarnings {
-    /// A warning given now.
     pub fn push(&self, at: CompileWarning, msg: String) {
         self.0.borrow_mut().push((at, msg));
     }
 
-    /// Forget the warnings given so far (a new attempt of the compile).
     pub fn clear(&self) {
         self.0.borrow_mut().clear();
         self.1.set(0);
     }
 
-    /// The warnings given so far are the prelude: given before the body's
-    /// compile.
     pub fn mark_prelude(&self) {
         self.1.set(self.len());
     }
 
-    /// How many warnings the prelude has.
     pub fn prelude(&self) -> usize {
         self.1.get()
     }
 
-    /// How many were given: a mark to [`CompileWarnings::truncate`] to.
     pub fn len(&self) -> usize {
         self.0.borrow().len()
     }
 
-    /// Whether none was given.
     pub fn is_empty(&self) -> bool {
         self.0.borrow().is_empty()
     }
 
-    /// Forget those given after `mark` (a compile whose warnings GNU R
-    /// never sees: the crosscheck's).
     pub fn truncate(&self, mark: usize) {
         self.0.borrow_mut().truncate(mark);
     }
@@ -1925,9 +1754,6 @@ fn raise_each(cx: &mut Cx, ws: Vec<(CompileWarning, String)>) -> robigo_rtcore::
     Ok(())
 }
 
-/// The call a [`CompileWarning`] names: `assign(v, 1, envir = vars)` or
-/// `as.name(getAssignedVar(e, cntxt))`, as cmp.R's source has it.
-///
 /// # Safety
 /// The result is fresh: the caller roots it before the next safepoint.
 unsafe fn warning_call(cx: &Cx, at: CompileWarning) -> Result<Sexp, NeedGc> {
@@ -1964,9 +1790,6 @@ unsafe fn warning_call(cx: &Cx, at: CompileWarning) -> Result<Sexp, NeedGc> {
     }
 }
 
-/// `findLocalsList1(elist, shadowed, cntxt)`: the variables found, in the
-/// order found.
-///
 /// # Safety
 /// The elements of `elist` are live.
 unsafe fn find_locals_list1(cx: &Cx, st: &RtState, elist: &[Sexp], shadowed: &[Sexp]) -> Result<Vec<Sexp>, Need> {
@@ -1990,9 +1813,6 @@ unsafe fn find_locals_list1(cx: &Cx, st: &RtState, elist: &[Sexp], shadowed: &[S
     Ok(vars)
 }
 
-/// `findLocals1(e, shadowed, cntxt, vars)` for the call `e`: the variables
-/// it assigns go to `add`, the parts still to search to `next`.
-///
 /// # Safety
 /// `e` is a live call.
 // R: cmp.R:findLocals1
@@ -2047,8 +1867,6 @@ unsafe fn find_locals1(
     Ok(())
 }
 
-/// `getAssignedVar(e, cntxt)`: the variable an assignment call assigns.
-///
 /// # Safety
 /// `e` is a live call.
 // R: cmp.R:getAssignedVar
@@ -2287,7 +2105,6 @@ pub unsafe fn simple_internal(cx: &Cx, st: &RtState, def: Sexp, routes: bool) ->
 
 #[cfg(test)]
 mod tests {
-    /// [`super::Table::entry`] searches the tables by bytes.
     #[test]
     fn handler_tables_are_sorted_by_bytes() {
         for t in [&super::BASE_HANDLERS[..], &super::STATS_HANDLERS, &super::GETTER_HANDLERS, &super::SETTER_HANDLERS] {

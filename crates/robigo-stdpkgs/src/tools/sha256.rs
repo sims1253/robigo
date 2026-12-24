@@ -1,8 +1,3 @@
-//! Pure-Rust port of GNU R's `tools/src/sha256.c` and `tools/src/Rsha256.c`.
-//!
-//! Standard FIPS 180-4 SHA-256 over raw vectors and files, with GNU R's exact
-//! error and warning messages.
-
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Char, Cx, Encoding, RResult, Root, Scope, Sexp};
 use std::fs::File;
@@ -213,7 +208,6 @@ fn sha256_reader(mut f: File) -> std::io::Result<[u8; 32]> {
     Ok(ctx.finish())
 }
 
-/// `.Call(C_Rsha256, files)`
 // R: tools/src/Rsha256.c:Rsha256
 #[cold]
 pub fn r_sha256(cx: &mut Cx, s: Scope<'_>, files: Root<'_>) -> RResult<Sexp> {

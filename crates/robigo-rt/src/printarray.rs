@@ -1,12 +1,3 @@
-//! Printing matrices and arrays, ported from GNU R 4.6.2's `printarray.c`:
-//! `printMatrix` (each type's column formats, the row and column labels
-//! from the dimnames or `[i,]` / `[,j]`, the names of the dimnames as
-//! titles, the columns wrapped to `width`, the `max.print` cut) and
-//! `printArray` (a 1-d array as a vector, a matrix, or the `, , k` slices
-//! of an array of three or more extents), with attrib.c's
-//! `GetMatrixDimnames`. The output is appended to a buffer, as
-//! [`crate::print::print_vector`]'s is.
-
 use crate::print::{Elts, PrintData};
 use robigo_heap::types::*;
 use robigo_rtbuiltins::attrib;
@@ -18,14 +9,10 @@ use robigo_text::num::{
 use robigo_text::string::{Justify, encode_string, format_string, rstrlen};
 use robigo_text::{Enc, PrintParams, Str, is_na};
 
-/// `R_MIN_LBLOFF`.
 const R_MIN_LBLOFF: i32 = 2;
 
-/// A string vector's elements (`None`: `NA_character_`).
 type Strs<'g> = Vec<Option<Str<'g>>>;
 
-/// The labels of a matrix: `dimnames(x)[[1]]` and `[[2]]` (`rl`, `cl`) and
-/// `names(dimnames(x))` translated (`rn`, `cn`).
 #[derive(Default)]
 pub struct Labels<'g> {
     pub rl: Option<Strs<'g>>,
@@ -34,8 +21,6 @@ pub struct Labels<'g> {
     pub cn: Option<Vec<u8>>,
 }
 
-/// A character vector's elements, or None for NULL; another type is
-/// robigo's refusal.
 fn strs_of<'g>(cx: &'g Cx, v: Ref<'g>) -> Result<Option<Strs<'g>>, String> {
     match v.view() {
         View::Null => Ok(None),
@@ -54,8 +39,6 @@ fn strs_of<'g>(cx: &'g Cx, v: Ref<'g>) -> Result<Option<Strs<'g>>, String> {
     }
 }
 
-/// `translateChar(STRING_ELT(x, i))`: native bytes (`NA` for NA), or
-/// GNU R's error (a "bytes" string, a string iconv cannot convert).
 fn translated(cx: &Cx, c: Char<'_>) -> Result<Vec<u8>, String> {
     if c == cx.na_string() {
         return Ok(b"NA".to_vec());
@@ -65,7 +48,6 @@ fn translated(cx: &Cx, c: Char<'_>) -> Result<Vec<u8>, String> {
         .map_err(|e| e.to_string())
 }
 
-/// `VECTOR_ELT(dimnames, i)` (a pairlist's `CAR` too).
 fn dimnames_elt<'g>(cx: &'g Cx, dn: Ref<'g>, i: usize) -> Ref<'g> {
     match dn.view() {
         View::List(l) if i < l.len() => l.get(i),
@@ -80,7 +62,6 @@ fn dimnames_elt<'g>(cx: &'g Cx, dn: Ref<'g>, i: usize) -> Ref<'g> {
     }
 }
 
-/// Element `i` of `names(dimnames)` translated.
 fn dnn_elt(cx: &Cx, dnn: Ref<'_>, i: usize) -> Result<Vec<u8>, String> {
     match dnn.as_vector::<Char<'_>>() {
         Some(v) if i < v.len() => translated(cx, v.get(i)),
@@ -88,7 +69,6 @@ fn dnn_elt(cx: &Cx, dnn: Ref<'_>, i: usize) -> Result<Vec<u8>, String> {
     }
 }
 
-/// `GetMatrixDimnames(x, &rl, &cl, &rn, &cn)` of `dimnames`.
 // R: attrib.c:GetMatrixDimnames
 pub fn matrix_labels<'g>(cx: &'g Cx, dimnames: Option<Ref<'g>>) -> Result<Labels<'g>, String> {
     let Some(dn) = dimnames.filter(|d| d.sexptype() != NILSXP) else {
@@ -107,12 +87,10 @@ fn spaces(out: &mut Vec<u8>, n: i32) {
     out.extend(std::iter::repeat_n(b' ', n.max(0) as usize));
 }
 
-/// `strwidth(x)`: `Rstrwid` of native bytes.
 fn strwidth(b: &[u8], pp: &PrintParams) -> i32 {
     rstrlen(Str::new(b, Enc::Native), 0, pp.locale)
 }
 
-/// The width of a label (`NA` is `na_width_noquote`).
 fn label_width(s: Option<Str<'_>>, pp: &PrintParams) -> i32 {
     match s {
         None => pp.na_width_noquote,
@@ -120,22 +98,15 @@ fn label_width(s: Option<Str<'_>>, pp: &PrintParams) -> i32 {
     }
 }
 
-/// The type-specific part of one matrix printer: the column formats and
-/// each element.
 enum Cols<'a, 'g> {
     Lgl(&'a [i32]),
     Int(&'a [i32]),
     Real(&'a [f64], Vec<RealFormat>),
-    /// with each column's real and imaginary formats
     Cplx(&'a [(f64, f64)], Vec<(RealFormat, RealFormat)>),
-    /// with the quote and the adjustment (`Rprt_adj`)
     Str(&'a [Option<Str<'g>>], u8, Justify),
     Raw(&'a [u8]),
 }
 
-/// One of the six `print<TYPE>Matrix(sx, offset, r_pr, r, c, rl, cl, rn,
-/// cn, print_ij)`: rows `0..r_pr` of the `r` x `c` matrix at `offset` of
-/// `elts`, `quote` and `right` for strings.
 // R: printarray.c:printLogicalMatrix ... printRawMatrix, MatrixColumnLabel,
 // RightMatrixColumnLabel, LeftMatrixColumnLabel, MatrixRowLabel
 #[allow(clippy::too_many_arguments)]
@@ -363,13 +334,10 @@ fn print_typed_matrix(
     Ok(())
 }
 
-/// `ngettext(one, many, n)` with `%d`.
 fn count(n: usize, one: &str, many: &str) -> String {
     format!(" {n} {}", if n == 1 { one } else { many })
 }
 
-/// `printMatrix(x, offset 0, dim, quote, right, rl, cl, rn, cn)`: the
-/// matrix `x` (`r` x `c`) with its labels, at most `max.print` elements.
 // R: printarray.c:printMatrix
 #[allow(clippy::too_many_arguments)]
 pub fn print_matrix(
@@ -387,7 +355,6 @@ pub fn print_matrix(
     print_matrix_of(cx, &elts, (r, c), quote, right, labels, data, out, warnings)
 }
 
-/// [`print_matrix`] of elements already read.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn print_matrix_of(
     cx: &Cx,
@@ -400,7 +367,6 @@ pub(crate) fn print_matrix_of(
     out: &mut Vec<u8>,
     warnings: &mut Vec<(usize, &'static str)>,
 ) -> Result<(), String> {
-    // PR#850
     if labels.rl.as_ref().is_some_and(|rl| r > rl.len()) {
         return Err("too few row labels".into());
     }
@@ -482,8 +448,6 @@ pub fn print_array(
     print_array_of(cx, &elts, x.sexptype(), dims, quote, right, dimnames, data, out, warnings)
 }
 
-/// [`print_array`] of two or more extents, of elements already read (of
-/// type `typ`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn print_array_of(
     cx: &Cx,

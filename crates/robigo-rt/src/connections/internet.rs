@@ -2,7 +2,6 @@
 //! (`curlDownload`): GNU R's `src/main/connections.c:do_url` and
 //! `src/modules/internet/libcurl.c`, over the system's `libcurl` loaded
 //! lazily with `dlopen` (no link-time dependency, no thread-locals).
-
 use super::{
     Conn, FileConn, Imp, NA_INTEGER, OpenResult, checked_open, expand_file_name, next_connection, publish, strerror,
 };
@@ -168,17 +167,11 @@ fn lib() -> Option<&'static Lib> {
     .as_ref()
 }
 
-/// Outcome of a libcurl streaming fetch (`fetch_more` / `read_bytes`).
 pub(crate) enum UrlFetchErr {
-    /// A pending user interrupt was observed while waiting for libcurl,
-    /// carrying the number of bytes already copied into the caller's buffer.
     Interrupted(usize),
-    /// A libcurl transfer error with GNU R's warning message.
     Transfer(String),
 }
 
-/// Live streaming libcurl transfer held on an open `url()` connection
-/// (`libcurl.c:Curl_open`, `Curl_read`, `Curl_close`).
 struct CurlStream {
     l: &'static Lib,
     hnd: *mut Curl,
@@ -217,10 +210,6 @@ impl Drop for CurlStream {
 }
 
 impl CurlStream {
-    /// Drive `curl_multi_perform` / `curl_multi_wait` until at least one
-    /// unread byte is buffered or the transfer completes. Returns an error
-    /// message if libcurl reported a transfer failure, or `Interrupted` if a
-    /// deliverable user interrupt arrived while waiting.
     // R: libcurl.c:fetchData, curlMultiCheckerrs
     fn fetch_more(&mut self, allow_intr: bool) -> Result<(), UrlFetchErr> {
         {
@@ -305,7 +294,6 @@ impl CurlStream {
     }
 }
 
-/// An HTTP/HTTPS/FTP `url()` connection (`url-libcurl`).
 pub(crate) struct UrlConn {
     pub(crate) headers: Vec<String>,
     pub(crate) user_agent: Option<CString>,
@@ -315,7 +303,6 @@ pub(crate) struct UrlConn {
 }
 
 impl UrlConn {
-    /// Streaming read (`libcurl.c:Curl_read`).
     pub(crate) fn read_bytes(&mut self, out: &mut [u8], allow_intr: bool) -> Result<usize, UrlFetchErr> {
         let Some(stream) = self.stream.as_mut() else {
             return Ok(0);
@@ -445,7 +432,6 @@ fn read_options(cx: &mut Cx) -> RResult<(Option<CString>, c_int, bool)> {
     })
 }
 
-/// Per-download progress state passed via `clientp` (no thread-locals).
 struct SingleProgress {
     hnd: *mut Curl,
     out: String,
@@ -613,9 +599,6 @@ unsafe fn format_url_error(l: &Lib, msg: &CurlMsg, timeout_secs: c_int) -> Strin
     }
 }
 
-/// Open a `url()` connection for streaming reads (`libcurl.c:Curl_open`).
-/// Runs inside `open_conn`, so standalone `url()`, `open()`, `open_with_mode()`
-/// (e.g. `readChar(url(...))`), and `gzcon(url(...))` all share one path.
 // R: libcurl.c:Curl_open
 pub(crate) fn url_open(c: &mut Conn, allow_intr: bool) -> OpenResult {
     let mode = c.mode();
@@ -679,8 +662,6 @@ pub(crate) fn url_open(c: &mut Conn, allow_intr: bool) -> OpenResult {
         }
         (l.multi_add_handle)(stream.mhnd, h);
     }
-    // Fetch initial chunk (or complete small response) without blocking for
-    // subsequent chunks.
     if let Err(e) = stream.fetch_more(allow_intr) {
         return match e {
             UrlFetchErr::Interrupted(_) => Err("interrupted".to_string()),
@@ -696,7 +677,6 @@ pub(crate) fn url_open(c: &mut Conn, allow_intr: bool) -> OpenResult {
     Ok(())
 }
 
-/// `url(description, open, blocking, encoding, method, headers)`.
 // R: connections.c:do_url
 pub fn do_url(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "url", 6, true)?;
@@ -788,7 +768,6 @@ pub fn do_url(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: 
     Ok(())
 }
 
-/// `libcurlVersion()` (`curlVersion`).
 // R: modules/internet/libcurl.c:in_do_curlVersion
 pub fn do_curl_version(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "curlVersion", 0, true)?;
@@ -902,7 +881,6 @@ impl Drop for Download {
     }
 }
 
-/// `download.file(method = "libcurl")` (`curlDownload`).
 // R: modules/internet/libcurl.c:in_do_curlDownload
 pub fn do_curldownload(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "curlDownload", 6, true)?;

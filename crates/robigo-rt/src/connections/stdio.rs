@@ -19,22 +19,16 @@
 //!
 //! glibc's buffer pointers are indices into [`Stream::buf`]; a stream with
 //! no buffer yet has them all 0, as glibc's are all NULL.
-
 use std::io::{self, SeekFrom};
 
-/// `BUFSIZ`.
 const BUFSIZ: usize = 8192;
-/// `PRINTF_BUFFER_SIZE_TO_FILE_STAGE` (include/printf_buffer.h).
 const STAGE: usize = 128;
-/// `EOF`.
 pub(crate) const EOF: i32 = -1;
-/// `_IO_pos_BAD`.
 const POS_BAD: i64 = -1;
 /// `(size_t) EOF`: what `_IO_new_file_xsputn` returns when the flush of a
 /// line-buffered stream failed after every byte was taken.
 const EOF_SIZE: usize = usize::MAX;
 
-/// `SEEK_SET`, `SEEK_CUR`, `SEEK_END` (`_IO_seek_set`, ...).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Whence {
     Set,
@@ -42,7 +36,6 @@ pub(crate) enum Whence {
     End,
 }
 
-/// What `fstat` tells the stream.
 pub(crate) struct Stat {
     pub is_reg: bool,
     pub is_chr: bool,
@@ -51,13 +44,9 @@ pub(crate) struct Stat {
     pub size: u64,
 }
 
-/// The descriptor's system calls (glibc's `_IO_SYSREAD`, `_IO_SYSWRITE`,
-/// `_IO_SYSSEEK`, `_IO_SYSSTAT`, `_IO_SYSCLOSE`, and `isatty`): one call
-/// each, an error is the call's `errno`.
 pub(crate) trait SysFile {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize>;
     fn write(&mut self, buf: &[u8]) -> io::Result<usize>;
-    /// `lseek(fd, off, whence)`: the new offset.
     fn seek(&mut self, off: i64, whence: Whence) -> io::Result<i64>;
     fn stat(&self) -> io::Result<Stat>;
     fn isatty(&self) -> bool;
@@ -102,24 +91,17 @@ impl SysFile for std::fs::File {
     }
 }
 
-/// The errno values the C library sets itself.
 const EBADF: i32 = libc::EBADF;
 const EIO: i32 = libc::EIO;
 const EINVAL: i32 = libc::EINVAL;
 const ESPIPE: i32 = libc::ESPIPE;
 const EOVERFLOW: i32 = libc::EOVERFLOW;
 
-/// The streams opened so far in the process: [`Stream::opened`]'s order
-/// (glibc's `_IO_list_all`, which `_IO_link_in` prepends each new stream to).
 static OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// A buffered stream (glibc's `FILE` for a file opened by `fopen`).
 pub(crate) struct Stream<F: SysFile> {
-    /// When it was opened, in the process's order of opening.
     opened: u64,
-    /// `_fileno`; None once closed.
     fd: Option<F>,
-    /// `_IO_buf_base` .. `_IO_buf_end`: empty until allocated.
     buf: Vec<u8>,
     read_base: usize,
     read_ptr: usize,
@@ -127,7 +109,6 @@ pub(crate) struct Stream<F: SysFile> {
     write_base: usize,
     write_ptr: usize,
     write_end: usize,
-    /// `_offset`: the descriptor's offset when known, else `POS_BAD`.
     offset: i64,
     // `_flags`
     no_reads: bool,
@@ -137,24 +118,18 @@ pub(crate) struct Stream<F: SysFile> {
     eof_seen: bool,
     err_seen: bool,
     line_buf: bool,
-    /// `errno` as the stream's calls leave it.
     pub errno: i32,
     /// `vfprintf`'s stage (`struct __printf_buffer_to_file`'s, on glibc's
     /// stack): kept here so a call does not initialize it.
     stage: [u8; STAGE],
 }
 
-/// Where `new_do_write` takes its bytes from: the stream's buffer, or the
-/// caller's.
 enum Data<'a> {
     Buf(usize, usize),
     Ext(&'a [u8]),
 }
 
 impl<F: SysFile> Stream<F> {
-    /// `fopen(name, mode)` once the descriptor is open: the mode's flags,
-    /// and a write-only append stream sent to the end of the file. Err is
-    /// the seek's failure (glibc closes the descriptor and `fopen` fails).
     // glibc: libio/fileops.c:_IO_new_file_fopen, _IO_file_open
     pub(crate) fn open(fd: F, mode: &str) -> io::Result<Stream<F>> {
         let m = mode.as_bytes();
@@ -212,7 +187,6 @@ impl<F: SysFile> Stream<F> {
         Ok(s)
     }
 
-    /// The descriptor, for the calls connections.c makes on `fileno(fp)`.
     pub(crate) fn fd(&mut self) -> &mut F {
         self.fd.as_mut().expect("an open stream")
     }
@@ -237,8 +211,6 @@ impl<F: SysFile> Stream<F> {
         robigo_rtcore::clib::set_errno(e);
     }
 
-    /// `errno = 0` before a call whose errno the caller reads (GNU R's
-    /// `Rconn_printf`, `checkClose`).
     pub(crate) fn clear_errno(&mut self) {
         self.put_errno(0);
     }
@@ -257,7 +229,6 @@ impl<F: SysFile> Stream<F> {
         self.write_end = ep;
     }
 
-    /// `_IO_SYSSEEK`: the new offset, or `POS_BAD` with `errno`.
     // glibc: libio/fileops.c:_IO_file_seek
     fn sys_seek(&mut self, off: i64, whence: Whence) -> i64 {
         match self.fd().seek(off, whence) {
@@ -269,7 +240,6 @@ impl<F: SysFile> Stream<F> {
         }
     }
 
-    /// `_IO_SYSREAD`: the count, 0 at end of file, -1 with `errno`.
     // glibc: libio/fileops.c:_IO_file_read
     fn sys_read(&mut self, from: usize, to: usize, into: Option<&mut [u8]>) -> isize {
         let fd = self.fd.as_mut().expect("an open stream");
@@ -286,8 +256,6 @@ impl<F: SysFile> Stream<F> {
         }
     }
 
-    /// Allocate a file buffer: `BUFSIZ`, or the file's block size when it
-    /// is smaller; a terminal's stream is line buffered.
     // glibc: libio/filedoalloc.c:_IO_file_doallocate
     fn doallocate(&mut self) {
         let mut size = BUFSIZ;
@@ -318,8 +286,6 @@ impl<F: SysFile> Stream<F> {
         self.doallocate();
     }
 
-    /// Write `data` to the descriptor, retrying short writes; stop at the
-    /// first failure (`_IO_ERR_SEEN`). The bytes written.
     // glibc: libio/fileops.c:_IO_new_file_write
     fn file_write(&mut self, data: Data<'_>) -> usize {
         let fd = self.fd.as_mut().expect("an open stream");
@@ -384,7 +350,6 @@ impl<F: SysFile> Stream<F> {
         self.do_write(self.write_base, self.write_ptr)
     }
 
-    /// Put `ch` (None: only flush), switching to writing first.
     // glibc: libio/fileops.c:_IO_new_file_overflow
     fn overflow(&mut self, ch: Option<u8>) -> i32 {
         if self.no_writes {
@@ -398,9 +363,6 @@ impl<F: SysFile> Stream<F> {
                 self.doallocbuf();
                 self.setg(0, 0, 0);
             }
-            // If the read pointer is at the buffer end, slide the buffer
-            // forwards one block; otherwise leave the read end, which
-            // corresponds to the external position.
             if self.read_ptr == self.buf_end() {
                 self.read_end = 0;
                 self.read_ptr = 0;
@@ -447,8 +409,6 @@ impl<F: SysFile> Stream<F> {
         0
     }
 
-    /// Fill the buffer from the descriptor: its first byte, or None at end
-    /// of file or on an error.
     // glibc: libio/fileops.c:_IO_new_file_underflow
     fn file_underflow(&mut self) -> Option<u8> {
         // C99 requires EOF to be "sticky".
@@ -507,7 +467,6 @@ impl<F: SysFile> Stream<F> {
         self.file_underflow()
     }
 
-    /// `fgetc(fp)`: the next byte, None at end of file or on an error.
     // glibc: libio/getc.c:_IO_getc, libio/genops.c:__uflow, _IO_default_uflow
     pub(crate) fn fgetc(&mut self) -> Option<u8> {
         if self.read_ptr < self.read_end {
@@ -546,14 +505,12 @@ impl<F: SysFile> Stream<F> {
         }
     }
 
-    /// Advance the read cursor by `n` bytes previously returned by [`Self::read_avail`].
     #[inline]
     pub(crate) fn consume(&mut self, n: usize) {
         debug_assert!(self.read_ptr + n <= self.read_end);
         self.read_ptr += n;
     }
 
-    /// Copy what fits into the buffer, overflowing a byte at a time.
     // glibc: libio/genops.c:_IO_default_xsputn
     fn default_xsputn(&mut self, data: &[u8]) -> usize {
         let n = data.len();
@@ -583,9 +540,6 @@ impl<F: SysFile> Stream<F> {
         n - more
     }
 
-    /// Fill the buffer; when it is full, flush it, write whole blocks of
-    /// the rest directly and buffer the remainder. The bytes taken (a
-    /// failed flush or write stops short), or `EOF_SIZE`.
     // glibc: libio/fileops.c:_IO_new_file_xsputn
     fn xsputn(&mut self, data: &[u8]) -> usize {
         let n = data.len();
@@ -641,8 +595,6 @@ impl<F: SysFile> Stream<F> {
         n - to_do
     }
 
-    /// `fwrite(data, 1, n, fp)`: the bytes written, as `fwrite` counts them
-    /// (all of them when they are in the buffer).
     // glibc: libio/iofwrite.c:_IO_fwrite
     pub(crate) fn fwrite(&mut self, data: &[u8]) -> usize {
         let request = data.len();
@@ -653,8 +605,6 @@ impl<F: SysFile> Stream<F> {
         if written == request || written == EOF_SIZE { request } else { written }
     }
 
-    /// Read into `out` from the buffer, refilling it, or directly for whole
-    /// blocks. The bytes read.
     // glibc: libio/fileops.c:_IO_file_xsgetn
     fn xsgetn(&mut self, out: &mut [u8]) -> usize {
         let n = out.len();
@@ -676,8 +626,6 @@ impl<F: SysFile> Stream<F> {
                     want -= have;
                     self.read_ptr += have;
                 }
-                // If we now want less than a buffer, underflow and repeat
-                // the copy. Otherwise, read directly to the user buffer.
                 if self.allocated() && want < self.buf_end() {
                     if self.underflow().is_none() {
                         break;
@@ -711,7 +659,6 @@ impl<F: SysFile> Stream<F> {
         n - want
     }
 
-    /// `fread(out, 1, n, fp)`: the bytes read.
     // glibc: libio/iofread.c:_IO_fread
     pub(crate) fn fread(&mut self, out: &mut [u8]) -> usize {
         if out.is_empty() {
@@ -751,8 +698,6 @@ impl<F: SysFile> Stream<F> {
         pb.done(self)
     }
 
-    /// The room the buffer has left for writing: output up to this long
-    /// that `vfprintf` writes is only copied into the buffer ([`Self::put`]).
     fn room(&self) -> usize {
         self.write_end.saturating_sub(self.write_ptr)
     }
@@ -767,8 +712,6 @@ impl<F: SysFile> Stream<F> {
         self.write_ptr += b.len();
     }
 
-    /// `fflush(fp)`: the buffered output written, a read's buffered input
-    /// given back to the descriptor. 0 or `EOF`.
     // glibc: libio/iofflush.c:_IO_fflush, libio/fileops.c:_IO_new_file_sync
     pub(crate) fn fflush(&mut self) -> i32 {
         let mut retval = 0;
@@ -792,8 +735,6 @@ impl<F: SysFile> Stream<F> {
         retval
     }
 
-    /// `ftello(fp)`: the descriptor's offset with the buffer's bytes
-    /// counted, or -1 with `errno`.
     // glibc: libio/ioftell.c:_IO_ftell, libio/fileops.c:do_ftell
     pub(crate) fn ftello(&mut self) -> i64 {
         let pos = self.do_ftell();
@@ -809,13 +750,9 @@ impl<F: SysFile> Stream<F> {
     // glibc: libio/fileops.c:do_ftell
     fn do_ftell(&mut self) -> i64 {
         let mut offset: i64 = 0;
-        // No point looking at unflushed data if we haven't allocated
-        // buffers yet.
         if self.allocated() {
             let unflushed_writes = self.write_ptr > self.write_base;
             let append_mode = self.is_appending;
-            // When we have unflushed writes in append mode, seek to the end
-            // of the file and record that offset.
             if unflushed_writes && append_mode {
                 let result = self.sys_seek(0, Whence::End);
                 if result == POS_BAD {
@@ -844,16 +781,10 @@ impl<F: SysFile> Stream<F> {
         result
     }
 
-    /// `fseeko(fp, offset, whence)`: 0, or -1 with `errno`.
-    // glibc: libio/fseeko.c:__fseeko, libio/iolibio.h:_IO_fseek,
-    //        libio/ioseekoff.c:_IO_seekoff_unlocked
     pub(crate) fn fseeko(&mut self, offset: i64, whence: Whence) -> i32 {
         if self.seekoff(offset, whence) == POS_BAD { EOF } else { 0 }
     }
 
-    /// Move the stream (reading and writing) to `offset` from `dir`: the
-    /// new position, or `POS_BAD`. Buffered output is written first; a
-    /// destination within the read buffer moves only the pointers.
     // glibc: libio/fileops.c:_IO_new_file_seekoff
     fn seekoff(&mut self, mut offset: i64, mut dir: Whence) -> i64 {
         // POSIX.1 8.2.3.7 says that after a call the fflush() the file
@@ -877,8 +808,6 @@ impl<F: SysFile> Stream<F> {
                     if self.offset == POS_BAD {
                         break 'dumb;
                     }
-                    // Make offset absolute, assuming current pointer is
-                    // file_ptr().
                     offset += self.offset;
                     if offset < 0 {
                         self.put_errno(EINVAL);
@@ -895,8 +824,6 @@ impl<F: SysFile> Stream<F> {
                     _ => break 'dumb,
                 },
             }
-            // At this point, dir==_IO_seek_set.
-            // If destination is within current buffer, optimize:
             if self.offset != POS_BAD && self.allocated() {
                 let start_offset = self.offset - self.read_end as i64;
                 if offset >= start_offset && offset < self.offset {
@@ -914,8 +841,6 @@ impl<F: SysFile> Stream<F> {
             if self.no_reads {
                 break 'dumb;
             }
-            // Try to seek to a block boundary, to improve kernel page
-            // management.
             let bufsize = self.buf_end() as i64;
             let mut new_offset = offset & !(bufsize - 1);
             let mut delta = offset - new_offset;
@@ -933,8 +858,6 @@ impl<F: SysFile> Stream<F> {
                 let want = if must_be_exact { delta as usize } else { self.buf_end() };
                 let count = self.sys_read(0, want, None);
                 if (count as i64) < delta {
-                    // We weren't allowed to read, but try to seek the
-                    // remainder.
                     offset = if count == -1 { delta } else { delta - count as i64 };
                     dir = Whence::Cur;
                     break 'dumb;
@@ -958,18 +881,15 @@ impl<F: SysFile> Stream<F> {
         result
     }
 
-    /// `feof(fp)`.
     pub(crate) fn feof(&self) -> bool {
         self.eof_seen
     }
 
-    /// `clearerr(fp)`.
     pub(crate) fn clearerr(&mut self) {
         self.eof_seen = false;
         self.err_seen = false;
     }
 
-    /// Its place in the order of opening: `exit` flushes the newest first.
     // glibc: libio/genops.c:_IO_link_in, _IO_flush_all
     pub(crate) fn opened(&self) -> u64 {
         self.opened
@@ -985,10 +905,6 @@ impl<F: SysFile> Stream<F> {
         }
     }
 
-    /// `fclose(fp)`: the buffered output written, the descriptor closed.
-    /// 0, or `EOF` when either failed (`errno` the last failure's).
-    // glibc: libio/iofclose.c:_IO_new_fclose,
-    //        libio/fileops.c:_IO_new_file_close_it
     pub(crate) fn fclose(&mut self) -> i32 {
         if self.fd.is_none() {
             return EOF;
@@ -1018,10 +934,6 @@ impl<F: SysFile> Drop for Stream<F> {
     }
 }
 
-/// Which buffer `vfprintf`'s output goes to (`struct
-/// __printf_buffer_to_file`'s `write_end`): the stream's, the stage, or the
-/// stage's first byte (once the stream's is full, the byte `__overflow`
-/// puts after flushing it).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Target {
     File,
@@ -1029,8 +941,6 @@ enum Target {
     One,
 }
 
-/// `struct __printf_buffer_to_file`: the write pointers into the target,
-/// the bytes consumed, and failure.
 struct PrintfBuf {
     target: Target,
     write_base: usize,
@@ -1055,7 +965,6 @@ impl PrintfBuf {
         b
     }
 
-    /// Switch to the file buffer if possible, else the stage.
     // glibc: stdio-common/printf_buffer_to_file.c:__printf_buffer_to_file_switch
     fn switch<F: SysFile>(&mut self, fp: &Stream<F>) {
         if fp.write_ptr < fp.write_end {
@@ -1076,8 +985,6 @@ impl PrintfBuf {
         self.written += self.write_ptr - self.write_base;
         match self.target {
             Target::Stage => {
-                // The stage buffer is always consumed fully, even if just
-                // partially written.
                 let count = self.write_ptr;
                 let stage = fp.stage;
                 if fp.xsputn(&stage[..count]) != count {
@@ -1140,8 +1047,6 @@ impl PrintfBuf {
         }
     }
 
-    // glibc: stdio-common/printf_buffer_to_file.c:__printf_buffer_to_file_done,
-    //        stdio-common/Xprintf_buffer_done.c:Xprintf_buffer_done
     fn done<F: SysFile>(mut self, fp: &mut Stream<F>) -> i32 {
         if self.failed {
             return -1;

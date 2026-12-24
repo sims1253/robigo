@@ -7,7 +7,6 @@
 //!
 //! Below the table: GNU R's encoding rules for CHARSXPs (see "encoding
 //! marks"), public so that the C API and the runtime share one copy.
-
 use crate::Sexp;
 use crate::image::buf::SexpSlice;
 use std::ptr::NonNull;
@@ -57,7 +56,6 @@ impl CharTable {
         CharTable { slots: unsafe { SexpSlice::from_mapped(ptr, slots) }, len }
     }
 
-    /// Every entry.
     pub(crate) fn entries(&self) -> impl Iterator<Item = Sexp> + '_ {
         self.slots.iter().copied().filter(|c| !c.is_null())
     }
@@ -72,7 +70,6 @@ impl CharTable {
         self.len == 0
     }
 
-    /// The entry with hash `h` for which `eq` is true.
     #[inline]
     pub fn find(&self, h: u32, mut eq: impl FnMut(Sexp) -> bool) -> Option<Sexp> {
         debug_assert!(self.slots.len().is_power_of_two(), "robigo: the CHARSXP cache's length is not a power of two");
@@ -237,24 +234,17 @@ impl Default for CharTable {
 // sysutils.c:getCharCE and needsTranslation*), on the gp bits alone. They
 // need no iconv and no C globals, so the C API and the runtime (G3) share
 // them; the locale enters as a [`Locale`] value.
-
 use crate::{Core, ce, gp};
 
-/// The encoding marks of a CHARSXP (ASCII included).
 pub const ENC_MASK: u16 = gp::charsxp::UTF8 | gp::charsxp::LATIN1 | gp::charsxp::BYTES | gp::charsxp::ASCII;
 
-/// Why `mkCharLenCE` refuses its input. The C API turns each into GNU R's
-/// message (`EmbeddedNul` needs EncodeString, which lives above the core).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MkCharError {
-    /// "unknown encoding: %d"
     UnknownEncoding(i32),
-    /// "embedded nul in string: '%s'"
     EmbeddedNul,
     /// "unknown encoding mask: %d": non-ASCII CE_SYMBOL or CE_ANY text
     /// that is not in the cache as a native string
     UnknownMask(i32),
-    /// The allocation was refused: retry it under `&mut Cx`.
     NeedGc(crate::NeedGc),
 }
 
@@ -293,18 +283,14 @@ pub fn char_ce(g: u16) -> i32 {
     }
 }
 
-/// What GNU R's platform.c:R_check_locale found out about the C library's
-/// locale; the native encoding is the locale's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Locale {
     pub utf8: bool,
     pub latin1: bool,
 }
 
-/// Which conversion a CHARSXP needs (sysutils.c's `nttype_t`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Translation {
-    /// the bytes are already in the target encoding
     None,
     FromUtf8,
     FromLatin1,

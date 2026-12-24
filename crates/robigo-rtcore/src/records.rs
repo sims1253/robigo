@@ -30,7 +30,6 @@
 //! that a stale pointer to a popped record reads an unmistakable pattern
 //! (`nextcontext` 0xdddd…, a non-canonical address) instead of a plausible
 //! old record, and the chain walks assert they never meet one.
-
 #![allow(unsafe_code)]
 
 use crate::context::Context;
@@ -42,13 +41,10 @@ use std::ptr::{NonNull, addr_of, addr_of_mut, null_mut};
 /// The bytes beside each record for its owner (robigo-rt's `FillData`, 392
 /// bytes on x86-64, asserts it fits).
 pub const FILL_SIZE: usize = 400;
-/// The fill area's alignment.
 pub const FILL_ALIGN: usize = 8;
 
-/// Slots per chunk: 64 × 936 bytes.
 pub(crate) const CHUNK_SLOTS: usize = 64;
 
-/// The byte a released slot is filled with under `debug_assertions`.
 pub(crate) const POISON: u8 = 0xdd;
 
 #[repr(C, align(8))]
@@ -72,10 +68,7 @@ const _: () = assert!(std::mem::offset_of!(Slot, rec) == 0);
 
 type Chunk = [Slot; CHUNK_SLOTS];
 
-/// The arena. Its fast paths touch `next` and one slot's `succ`; chunks
-/// are made and freed only in [`Records::grow`] and `Drop`.
 pub(crate) struct Records {
-    /// The slot the next record takes.
     next: Cell<NonNull<Slot>>,
     /// Every chunk made, in order: owned (from `Box::into_raw`), freed
     /// when the arena is dropped.
@@ -83,7 +76,6 @@ pub(crate) struct Records {
 }
 
 impl Records {
-    /// An arena with its first chunk.
     pub(crate) fn new() -> Records {
         let first = new_chunk();
         Records { next: Cell::new(first.cast()), chunks: UnsafeCell::new(vec![first]) }
@@ -120,8 +112,6 @@ impl Records {
         self.next.set(p);
     }
 
-    /// `last` is the last slot of the last chunk: make the next chunk, link
-    /// it after `last`, and make its first slot the next one.
     #[cold]
     #[inline(never)]
     fn grow(&self, last: NonNull<Slot>) {
@@ -135,14 +125,12 @@ impl Records {
         self.next.set(c.cast());
     }
 
-    /// How many chunks the arena holds (the high-water mark, in chunks).
     pub(crate) fn chunks(&self) -> usize {
         // SAFETY: a read of the vector's length; nothing else touches it
         // during the call.
         unsafe { (*self.chunks.get()).len() }
     }
 
-    /// How many slots are taken.
     pub(crate) fn depth(&self) -> usize {
         let next = self.next.get().as_ptr() as usize;
         // SAFETY: as in `chunks`.
@@ -222,7 +210,6 @@ impl<T> Reserved<'_, T> {
         unsafe { NonNull::new_unchecked(addr_of_mut!((*self.slot.as_ptr()).fill).cast::<T>()) }
     }
 
-    /// Reserve `slot` (taken from the isolate's arena for this reservation).
     #[inline(always)]
     pub(crate) fn new(slot: NonNull<Slot>) -> Self {
         const { assert!(size_of::<T>() <= FILL_SIZE && align_of::<T>() <= FILL_ALIGN) };
@@ -240,8 +227,6 @@ mod tests {
         unsafe { p.as_ptr().cast::<usize>().read() }
     }
 
-    /// Slots come in order, cross into a new chunk past [`CHUNK_SLOTS`],
-    /// come back LIFO, and the chunks stay (the high-water mark).
     #[test]
     fn slots_are_lifo_across_chunks() {
         let r = Records::new();
@@ -278,7 +263,6 @@ mod tests {
         }
     }
 
-    /// Back and forth over a chunk boundary: no new chunk, no slot lost.
     #[test]
     fn a_chunk_boundary_is_crossed_both_ways() {
         let r = Records::new();
@@ -298,7 +282,6 @@ mod tests {
         assert_eq!(r.depth(), 0);
     }
 
-    /// A released slot reads as poison under `debug_assertions`.
     #[test]
     #[cfg(debug_assertions)]
     fn a_released_slot_is_poisoned() {
@@ -313,7 +296,6 @@ mod tests {
         assert_eq!(last, POISON);
     }
 
-    /// Releasing anything but the last slot taken is caught.
     #[test]
     #[cfg(debug_assertions)]
     #[should_panic(expected = "released out of order")]
@@ -324,7 +306,6 @@ mod tests {
         r.release(a);
     }
 
-    /// The fill area takes any type that fits, at its alignment.
     #[test]
     fn the_fill_area_fits_its_type() {
         let r = Records::new();

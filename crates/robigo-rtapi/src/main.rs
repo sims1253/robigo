@@ -1,5 +1,3 @@
-//! `robigo-rt`: G3's runtime binary (thin wrapper over [`robigo_rtapi::cli`]).
-
 #![cfg_attr(test, allow(clippy::disallowed_methods))] // inputs: unit tests read the machine directly, no start
 #![deny(unsafe_code)]
 

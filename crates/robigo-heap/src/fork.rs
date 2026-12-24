@@ -146,12 +146,8 @@ static EMBEDDER_RELEASE: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
 /// fork's handlers alone read and write it.
 static TOOK_EMBEDDER: AtomicBool = AtomicBool::new(false);
 
-/// Lock 0: one fork's handlers at a time.
 static FORK: crate::os::RawMutex = crate::os::RawMutex::new();
 
-/// How many forks have entered `prepare`: a test's evidence that a fork
-/// reached the handlers while it held a lock (test-support only: the hooks
-/// never ship).
 #[cfg(feature = "test-support")]
 static PREPARES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -256,8 +252,6 @@ pub unsafe fn hold_fork_lock_for_test() -> impl Drop {
     Held(std::marker::PhantomData)
 }
 
-/// How many forks have entered the `prepare` handler (a test's
-/// handshake).
 #[cfg(feature = "test-support")]
 pub fn fork_prepares() -> u64 {
     PREPARES.load(Ordering::SeqCst)

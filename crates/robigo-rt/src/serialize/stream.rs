@@ -6,12 +6,10 @@
 //! The input keeps what it has read while a look-ahead is open
 //! ([`InStream::mark`]): the reader peeks at an environment's contents
 //! before it makes the environment (`read.rs`), and rewinds.
-
 use super::Format;
 use crate::connections::Held;
 use robigo_rtcore::{Cx, Out, RError, RResult, Root};
 
-/// A read failure: GNU R's message (`error(_(...))`).
 pub type InErr = String;
 pub type InResult<T> = Result<T, InErr>;
 
@@ -21,15 +19,12 @@ const NA_INTEGER: i32 = i32::MIN;
 /// which [`InStream::error`] gives in place of this message.
 const NATIVE_READ_FAILED: &str = "robigo: the stream's read failed";
 
-/// A C API output stream (`struct R_outpstream_st`): its writes, and the
-/// persistent-name hook it carries (`OutPersistHookFunc`).
 pub trait NativeOut {
     /// One `stream->OutBytes(stream, buf, len)` (binary formats), or the
     /// bytes by `OutChar` (ascii). Runs C code: it may collect, or exit by
     /// an error.
     fn write(&mut self, cx: &mut Cx, bytes: &[u8]) -> RResult<()>;
 
-    /// Whether the stream has a persistent-name hook.
     fn has_hook(&self) -> bool;
 
     /// The hook's value for `x` (`GetPersistentName`'s call). The hook may
@@ -50,7 +45,6 @@ pub struct OutStream {
     pub chunks: Option<Vec<usize>>,
 }
 
-/// `%.16g` as C's printf writes it.
 pub fn fmt_g(d: f64, prec: usize) -> String {
     if d == 0.0 {
         return if d.is_sign_negative() { "-0".into() } else { "0".into() };
@@ -73,7 +67,6 @@ fn strip_zeros(s: &str) -> &str {
     if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.') } else { s }
 }
 
-/// `%a` as glibc's printf writes it.
 pub fn fmt_a(d: f64) -> String {
     let bits = d.to_bits();
     let sign = if bits >> 63 != 0 { "-" } else { "" };
@@ -283,12 +276,9 @@ impl OutStream {
     }
 }
 
-/// Where the input comes from.
 #[derive(Clone, Copy, Debug)]
 pub enum Source {
-    /// Everything is in the buffer (memory stream: EOF is "read error").
     Memory,
-    /// Everything is in the buffer (file stream: `InBytesFile` EOF is "read failed").
     File,
     /// A connection, read as needed: its number, and whether it is in text
     /// mode (`con->text`: `Rconn_fgetc` per byte, here a read of each).
@@ -301,21 +291,15 @@ pub enum Source {
     Native,
 }
 
-/// A C API input stream (`struct R_inpstream_st`): its reads, and the
-/// persistent-name hook it carries (`InPersistHookFunc`).
 pub trait NativeIn {
     /// `stream->InBytes(stream, buf, len)`: exactly `buf.len()` bytes.
     /// Runs C code: it may collect, or exit by an error.
     fn read(&mut self, cx: &mut Cx, buf: &mut [u8]) -> RResult<()>;
 
-    /// `stream->InChar(stream)`: a byte, or None for its EOF. As
-    /// [`NativeIn::read`] otherwise.
     fn read_char(&mut self, cx: &mut Cx) -> RResult<Option<u8>>;
 
-    /// `stream->type = fmt`: InFormat's for a stream of any format.
     fn set_format(&mut self, fmt: Format);
 
-    /// Whether the stream has a persistent-name hook.
     fn has_hook(&self) -> bool;
 
     /// `PersistentRestore(stream, x)`: the hook's value for the names `x`.
@@ -324,7 +308,6 @@ pub trait NativeIn {
     fn restore(&mut self, cx: &mut Cx, x: Root<'_>, out: Out<'_>) -> RResult<()>;
 }
 
-/// What an [`InStream`] of a C API stream keeps.
 struct NativeState {
     io: Box<dyn NativeIn>,
     /// The error the stream's read exited with: every later read fails
@@ -350,7 +333,6 @@ pub struct InStream {
     native: Option<Box<NativeState>>,
 }
 
-/// What an [`InStream`] of a connection keeps besides its bytes.
 #[derive(Default)]
 struct ConnState {
     /// What the connection's read failed with (a message of the
@@ -366,8 +348,6 @@ struct ConnState {
     /// appends at the end of `data`, and a drain lowers every offset by the
     /// same amount; `sync`'s fast path and `raise`'s prefix count rely on it.
     pending: Vec<(usize, Held)>,
-    /// A read's held things before they go to `pending` (kept, so that a
-    /// read that holds nothing makes and drops no list).
     scratch: Vec<Held>,
     /// Extra bytes borrowed from a `gzfile` connection's already-inflated
     /// block at the tail of `InStream::data` (to be rewound via
@@ -401,7 +381,6 @@ impl InStream {
         }
     }
 
-    /// The stream of a C API input stream (`R_Unserialize(stream)`).
     pub fn native(io: Box<dyn NativeIn>) -> InStream {
         InStream {
             fmt: Format::Any,
@@ -414,12 +393,10 @@ impl InStream {
         }
     }
 
-    /// Whether the stream is a C API stream's.
     pub fn is_native(&self) -> bool {
         matches!(self.src, Source::Native)
     }
 
-    /// Whether the C API stream has a persistent-name hook.
     pub fn native_has_hook(&self) -> bool {
         self.native.as_ref().is_some_and(|st| st.io.has_hook())
     }
@@ -442,7 +419,6 @@ impl InStream {
         st.io.restore(cx, x, out)
     }
 
-    /// InFormat's `stream->type = type` for a C API stream.
     pub fn native_set_format(&mut self, fmt: Format) {
         if let Some(st) = self.native.as_mut() {
             st.io.set_format(fmt);
@@ -482,7 +458,6 @@ impl InStream {
         if self.is_native() { self.fill(cx, n) } else { Ok(()) }
     }
 
-    /// Make `n` more bytes available from `pos` on.
     #[inline(always)]
     fn fill(&mut self, cx: &mut Cx, n: usize) -> InResult<()> {
         if self.pos + n <= self.data.len() {
@@ -612,7 +587,6 @@ impl InStream {
         }
     }
 
-    /// [`InStream::sync`] with something held.
     #[cold]
     #[inline(never)]
     fn sync_slow(&mut self, cx: &mut Cx) -> RResult<()> {
@@ -622,8 +596,6 @@ impl InStream {
         self.raise(cx, false)
     }
 
-    /// Give R what the connection's reads held: all of it, or (`!all`)
-    /// what [`InStream::sync`] gives.
     #[cold]
     #[inline(never)]
     fn raise(&mut self, cx: &mut Cx, all: bool) -> RResult<()> {
@@ -638,8 +610,6 @@ impl InStream {
         super::conn_raise_pending(cx, n, due)
     }
 
-    /// Give R all that the connection's reads held: at the end of the
-    /// read.
     pub fn raise_pending(&mut self, cx: &mut Cx) -> RResult<()> {
         if self.conn.as_ref().is_none_or(|st| st.pending.is_empty()) {
             return Ok(());
@@ -662,12 +632,10 @@ impl InStream {
         }
     }
 
-    /// Whether the stream reads a connection.
     pub fn is_conn(&self) -> bool {
         matches!(self.src, Source::Conn(..))
     }
 
-    /// Start a look-ahead: [`InStream::reset`] returns to here.
     pub fn mark(&mut self) -> usize {
         self.marks += 1;
         self.pos
@@ -678,7 +646,6 @@ impl InStream {
         self.pos = at;
     }
 
-    /// `stream->InBytes(stream, buf, n)`.
     #[inline(always)]
     pub fn in_bytes(&mut self, cx: &mut Cx, n: usize) -> InResult<&[u8]> {
         self.fill(cx, n)?;
@@ -800,8 +767,6 @@ impl InStream {
         }
     }
 
-    /// Read a string of `length` bytes without allocating for binary/XDR streams.
-    /// Also returns whether the connection stream has pending held warnings/prints.
     #[inline]
     pub fn string_cow(&mut self, cx: &mut Cx, length: usize) -> InResult<(std::borrow::Cow<'_, [u8]>, bool)> {
         if self.fmt == Format::Ascii || self.fmt == Format::AsciiHex {
@@ -817,7 +782,6 @@ impl InStream {
         }
     }
 
-    /// Whether the connection stream has held warnings/prints waiting for `sync`.
     #[inline(always)]
     pub fn has_pending(&self) -> bool {
         self.conn.as_ref().is_some_and(|st| !st.pending.is_empty())
@@ -883,7 +847,6 @@ impl InStream {
         Ok(buf)
     }
 
-    /// A raw vector's bytes in the ascii format: one `%2x` word each.
     pub fn hex_byte(&mut self, cx: &mut Cx) -> InResult<u8> {
         let w = self.in_word(cx)?;
         let digits: Vec<u8> = w.iter().copied().take(2).take_while(|c| c.is_ascii_hexdigit()).collect();
@@ -939,13 +902,11 @@ impl InStream {
         Ok(())
     }
 
-    /// The bytes not read yet, for a memory stream.
     pub fn remaining(&self) -> usize {
         self.data.len() - self.pos
     }
 }
 
-/// `sscanf(word, "%d", &i)`: a decimal integer prefix.
 fn scan_int(w: &[u8]) -> Option<i32> {
     let mut i = 0;
     let neg = match w.first() {

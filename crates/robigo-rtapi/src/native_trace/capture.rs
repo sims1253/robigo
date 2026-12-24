@@ -17,12 +17,10 @@
 //! running, where its stub pushed the registers of its C caller: a block
 //! each ([`segments`]), innermost first. A record is those walks one after
 //! another, with a [`GAP`] where robigo's own frames were.
-
 use super::MAX_FRAMES;
 use std::ffi::{c_int, c_void};
 
 unsafe extern "C" {
-    /// glibc's `backtrace` (execinfo.h).
     fn backtrace(buffer: *mut *mut c_void, size: c_int) -> c_int;
     /// Call `f(arg)` with `rbx` = `block`, under the unwind table below.
     fn robigo_native_trace_thunk(block: *const Block, f: unsafe extern "C" fn(*mut c_void), arg: *mut c_void);
@@ -94,8 +92,6 @@ pub(crate) struct Frames {
 /// Where robigo's own frames were left out (between two native calls).
 pub(crate) const GAP: usize = usize::MAX;
 
-/// Where the record stops short: more frames than it holds, or a chain of
-/// C segments not walked to its end.
 pub(crate) const CUT: usize = usize::MAX - 1;
 
 impl Frames {
@@ -123,7 +119,6 @@ impl Frames {
         }
     }
 
-    /// Start another native call's frames.
     fn gap(&mut self) {
         if self.n > 0 && self.pcs[self.n - 1] != GAP {
             self.push(GAP);
@@ -131,8 +126,6 @@ impl Frames {
     }
 }
 
-/// What `backtrace` fills: room for the frames below the ones kept (the
-/// grabbing function, the thunk or a signal handler's frames).
 pub(crate) struct Grab {
     pcs: [usize; MAX_FRAMES + 16],
     n: usize,
@@ -155,7 +148,6 @@ impl Grab {
         self.n = n.max(0) as usize;
     }
 
-    /// The frames from the first that is `pc` on, if one is.
     pub(crate) fn from(&self, pc: usize) -> Option<&[usize]> {
         let all = &self.pcs[..self.n];
         all.iter().position(|&p| p == pc).map(|i| &all[i..])
@@ -221,7 +213,6 @@ pub(crate) fn readable(addr: usize, len: usize) -> bool {
     w.ok
 }
 
-/// The C frames from `b`'s caller up, into `f`: its return address first.
 pub(crate) fn walk(b: &Block, f: &mut Frames) {
     // 9 bytes: with no unwind entry for the pc, libgcc's x86-64 fallback
     // reads the instruction there (a 0x48 byte and the 8 after it).

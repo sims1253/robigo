@@ -1,5 +1,3 @@
-//! Safe, pure-Rust port of GNU R 4.6.2's `grid` base package.
-
 mod clippath;
 pub mod draw;
 pub mod gpar;

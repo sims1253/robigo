@@ -241,7 +241,7 @@ Cache files are executable code:
 ## When to revisit
 
 Build the cache as soon as any one of these holds. Each is measured with
-`scripts/code-cache-census.py`.
+`scripts/code-cache-census.py` (in git history: `git show 0bdfb148a:scripts/code-cache-census.py`).
 
 1. **Real workloads compile.** On a corpus of real workloads (the G4
    package suite's test runs, the dogfooding scripts), the median workload

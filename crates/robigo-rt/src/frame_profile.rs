@@ -24,7 +24,6 @@
 //! - **Zero disabled-mode overhead**: when disabled, `RtState::frame_profile_active`
 //!   is `false` and `Cx::has_frame_event_hook()` is `false` (single `Cell` read).
 //! - **Single-session no-thread invariant**: spawns zero background threads.
-
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -34,15 +33,8 @@ use robigo_rtcore::{
     ContextId, Cx, ExprInspectOp, FormalEntryState, FrameEvent, FrameReflectOp, Ref, Root, View, ctxt,
 };
 
-use crate::framestate::SourceSpan;
-
-/// Version of the `ROBIGO_FRAME_PROFILE` JSON output schema.
 pub const SCHEMA_VERSION: u32 = 1;
 
-/// Stable closure identity shared with `#1330` (`framestate`):
-/// keyed by the `function` literal's source span when `srcref` is available,
-/// falling back to `(code_stamp, name)` for closures without source files
-/// (e.g. lazy-loaded base functions).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct ClosureKey {
     file: String,
@@ -61,9 +53,6 @@ impl ClosureKey {
         if let Some((file, span)) = crate::framestate::extract_srcref_raw(cx, srcref)
             && span.is_known()
         {
-            // When the closure has a known `function(...)` literal source span,
-            // key primarily by `(file, span)` (canonicalizing `code_stamp` to 0
-            // for grouping while preserving the first observed stamp in metadata).
             return Self {
                 file,
                 line: span.line,
@@ -476,11 +465,6 @@ impl Inner {
     }
 }
 
-/// Per-isolate opt-in promise & frame-event profiler (`#5`).
-///
-/// Installed only when `ROBIGO_FRAME_PROFILE` is set (or via [`enable`]);
-/// declares [`robigo_rtcore::impl_blocking_ext!`] so Start Image snapshotting
-/// is refused while profiling is active.
 pub struct FrameProfileState {
     inner: RefCell<Inner>,
 }
@@ -493,8 +477,6 @@ impl Drop for FrameProfileState {
     }
 }
 
-/// Enable opt-in frame/promise profiling on `cx`, writing the versioned JSON
-/// report to `out_path` (if `Some`) on session exit / isolate drop.
 pub fn enable(cx: &mut Cx, out_path: Option<PathBuf>) {
     cx.set_ext(FrameProfileState {
         inner: RefCell::new(Inner { out_path, flushed: false, active: Vec::new(), closures: BTreeMap::new() }),
@@ -503,8 +485,6 @@ pub fn enable(cx: &mut Cx, out_path: Option<PathBuf>) {
     cx.set_frame_event_hook(Some(on_frame_event));
 }
 
-/// Enable profiling if `ROBIGO_FRAME_PROFILE` is set and non-empty (read via
-/// `robigo-inputs` so Start Image provenance tracks it cleanly).
 pub fn enable_from_env(cx: &mut Cx) -> bool {
     let Some(val) = robigo_inputs::var_os("ROBIGO_FRAME_PROFILE") else {
         return false;
@@ -524,21 +504,17 @@ pub fn flush(cx: &Cx) {
     }
 }
 
-/// Render the currently accumulated frame-profile report as JSON (for tests
-/// and programmatic consumers).
 pub fn render_json(cx: &Cx) -> Option<String> {
     let st = cx.ext::<FrameProfileState>()?;
     Some(st.inner.borrow().render_json())
 }
 
-/// Disable profiling on `cx` and flush any configured output file.
 pub fn disable(cx: &Cx) {
     flush(cx);
     crate::prims::state(cx).frame_profile_active.set(false);
     cx.set_frame_event_hook(None);
 }
 
-/// Find the GC-safe [`ContextId`] of the active `RCNTXT` whose `cloenv` is `env`.
 fn context_id_for_env(cx: &Cx, env: Ref<'_>) -> Option<ContextId> {
     if env.sexptype() != ENVSXP {
         return None;
@@ -553,7 +529,6 @@ fn context_id_for_env(cx: &Cx, env: Ref<'_>) -> Option<ContextId> {
     None
 }
 
-/// Unified cold event callback registered on `Cx::set_frame_event_hook`.
 fn on_frame_event(cx: &Cx, ev: FrameEvent<'_>) {
     let Some(st) = cx.ext::<FrameProfileState>() else {
         return;
@@ -682,9 +657,6 @@ pub(crate) fn enter_closure(
     });
 }
 
-/// Record exit from a closure call (`#5`), checking whether `ret` escaped the
-/// frame (`return(environment())` or returning a closure capturing `newrho`),
-/// and merging the frame into the closure aggregate.
 #[cold]
 #[inline(never)]
 pub(crate) fn exit_closure(cx: &Cx, context_id: ContextId, newrho: Root<'_>, ret: Option<Ref<'_>>) {
@@ -733,10 +705,4 @@ fn push_json_str(out: &mut String, s: &str) {
         }
     }
     out.push('"');
-}
-
-/// Extract a known `SourceSpan` from an optional srcref for external consumers.
-pub fn closure_span(cx: &Cx, op: Ref<'_>) -> Option<(String, SourceSpan)> {
-    let srcref = robigo_rtbuiltins::attrib::get_value(op, b"srcref")?;
-    crate::framestate::extract_srcref_raw(cx, srcref)
 }

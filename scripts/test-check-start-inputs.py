@@ -187,7 +187,7 @@ KINDS = [
     ("crates/robigo-rt/tests/vm.rs", "tool"),
     ("crates/robigo-rt/build.rs", "tool"),
     ("crates/robigo-syntax/src/bin/parse-batch.rs", "tool"),
-    ("crates/robigo-heap/examples/install_cost.rs", "tool"),
+    ("crates/robigo-heap/examples/heap_image.rs", "tool"),
     ("crates/robigo-rt/vendor/libdeflate/lib/arm/cpu_features.c", "vendor"),
 ]
 

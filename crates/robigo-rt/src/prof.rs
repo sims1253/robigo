@@ -20,7 +20,6 @@
 //!   [`robigo_rtcore::impl_blocking_ext!`] so starting profiling before a Start
 //!   Image boundary explicitly refuses snapshotting (`BlockingExtension`) while
 //!   normal startups (which never install `ProfilerState`) are unaffected.
-
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -30,7 +29,6 @@ use std::time::{Duration, Instant};
 
 use robigo_rtcore::{Char, Cx, Lgl, RResult, Ref, Root, ctxt};
 
-/// Sampling event clock selection (`Rprof(..., event = ...)`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProfEvent {
     Cpu,
@@ -47,17 +45,13 @@ struct RprofSession {
     filter_callframes: bool,
     numfiles: usize,
     bufsize: usize,
-    /// Monotonic deadline for next sample (used for `event = "elapsed"`,
-    /// Windows/WASI, and as a fallback if `SIGPROF` is masked).
     next_sample: Instant,
-    /// Last observed `gc_stats().collections` for `gc.profiling = TRUE`.
     last_gc_count: u64,
     /// File path -> 1-based `#File` number for `line.profiling = TRUE`.
     files: HashMap<String, usize>,
     file_bytes: usize,
     /// Error code matching GNU R's `R_Profiling_Error` (1 = numfiles, 2 = bufsize).
     overflow_error: u8,
-    /// Whether this session armed Unix `ITIMER_PROF`.
     armed_itimer: bool,
 }
 
@@ -110,7 +104,6 @@ fn ensure_state(cx: &mut Cx) -> &ProfilerState {
     cx.ext::<ProfilerState>().expect("just installed ProfilerState")
 }
 
-/// Expand leading `~` matching GNU R's `R_ExpandFileName`.
 fn expand_tilde(path: &str) -> PathBuf {
     if path == "~" {
         if let Some(home) = robigo_inputs::var_os("HOME") {
@@ -289,8 +282,6 @@ pub fn do_rprof(cx: &mut Cx, args: &[Root<'_>]) -> RResult<()> {
     Ok(())
 }
 
-/// Stop active `Rprof()` sampling, flush/close the output file, and emit any
-/// deferred overflow warning matching `eval.c:R_EndProfiling`.
 pub fn end_rprof(cx: &mut Cx) -> RResult<()> {
     let overflow = {
         let Some(st) = cx.ext::<ProfilerState>() else {
@@ -360,7 +351,6 @@ pub fn do_rprofmem(cx: &mut Cx, args: &[Root<'_>]) -> RResult<()> {
     Ok(())
 }
 
-/// Stop active `Rprofmem()` reporting and flush/close the output file.
 pub fn end_rprofmem(cx: &mut Cx) {
     cx.set_profmem_hook(None, None);
     if let Some(st) = cx.ext::<ProfilerState>()
@@ -370,15 +360,11 @@ pub fn end_rprofmem(cx: &mut Cx) {
     }
 }
 
-/// Stop and flush both `Rprof()` and `Rprofmem()` on session exit (`clean_up_tail`).
 pub fn shutdown_at_exit(cx: &mut Cx) {
     let _ = end_rprof(cx);
     end_rprofmem(cx);
 }
 
-/// Cold hook called from `eval::poll` (and `Sys.sleep`) whenever
-/// `RtState::prof_active` is true: checks monotonic elapsed time and records
-/// samples when due.
 #[cold]
 #[inline(never)]
 pub fn poll_sample(cx: &mut Cx) {
@@ -425,8 +411,6 @@ pub(crate) fn serve_native_prof_due(cx: &Cx) {
     }
 }
 
-/// Callback invoked by `Cx::serve_poll` when `PROF_DUE` fired (Unix `SIGPROF`)
-/// or after a GC while `Rprof` is active.
 fn safepoint_sample_hook(cx: &mut Cx) {
     let (should_sample, gc_happened) = {
         let Some(st) = cx.ext::<ProfilerState>() else {
@@ -453,8 +437,6 @@ fn safepoint_sample_hook(cx: &mut Cx) {
     }
 }
 
-/// Record one `Rprof.out` sample line using `#1330`'s `FrameState` logical stack
-/// (active native JIT leaf frames + `RCNTXT` function/builtin frames).
 fn record_sample(cx: &Cx, gc_happened: bool) {
     let Some(st) = cx.ext::<ProfilerState>() else {
         return;
@@ -516,7 +498,6 @@ fn record_sample(cx: &Cx, gc_happened: bool) {
         line.push_str(&format!("{fnum}#{ln} "));
     };
 
-    // 1. Active Tier 1 native JIT leaf frames (`#1330`), innermost first.
     let native_frames = crate::framestate::active_native_frames(cx);
     for nf in &native_frames {
         if sess.line_profiling
@@ -571,7 +552,6 @@ fn record_sample(cx: &Cx, gc_happened: bool) {
     }
 }
 
-/// Cold `Rprofmem()` allocation callback invoked from `Core::alloc_vector*`.
 fn report_allocation_hook(cx: &Cx, bytes: usize) {
     let Some(st) = cx.ext::<ProfilerState>() else {
         return;
@@ -626,8 +606,6 @@ fn push_escaped_name(out: &mut String, s: &str) {
     }
 }
 
-/// Format the head of a call matching GNU R's `eval.c:470-520` (`sym`,
-/// `pkg::fn`, `pkg:::fn`, `x$fn`, `x[[k]]`, or `<Anonymous>`).
 // R: main/eval.c:doprof
 fn format_call_head(cx: &Cx, fun: Ref<'_>) -> String {
     let _ = cx;

@@ -4,7 +4,6 @@
 //! registered graphics systems (`MAX_GRAPHICS_SYSTEMS = 24`), `baseRegisterIndex`,
 //! color function pointers (`Rg_set_col_ptrs`), and GC roots for SEXPs held
 //! inside `calloc`'d `GEDevDesc` / `DevDesc` structs — lives here.
-
 use super::abi::{GEDevDesc, GEcallback, MAX_GRAPHICS_SYSTEMS, R_MAX_DEVICES};
 use robigo_rtcore::{CSexp, Cx, Global, Ref, Sexp};
 use std::cell::{Cell, OnceCell, RefCell};
@@ -21,7 +20,6 @@ pub struct DeviceSlot {
     pub dd: *mut GEDevDesc,
     pub name: String,
     pub filepath: Option<String>,
-    /// Rooted SEXPs for this device: display_list, dl_last_elt, saved_snapshot, event_env.
     pub display_list_root: Option<Global>,
     pub dl_last_elt_root: Option<Global>,
     pub saved_snapshot_root: Option<Global>,
@@ -29,7 +27,6 @@ pub struct DeviceSlot {
 }
 
 impl DeviceSlot {
-    /// Release all `Global` GC roots owned by this device slot.
     pub fn release_roots(self, cx: &mut Cx) {
         for g in [self.display_list_root, self.dl_last_elt_root, self.saved_snapshot_root, self.event_env_root]
             .into_iter()
@@ -41,18 +38,14 @@ impl DeviceSlot {
 }
 
 pub struct GraphicsState {
-    /// Device slots 0..64; slot 0 is the null device.
     pub devices: RefCell<Vec<Option<DeviceSlot>>>,
     pub num_devices: Cell<c_int>,
     pub current_device: Cell<c_int>,
-    /// Registered graphics systems (up to `MAX_GRAPHICS_SYSTEMS`).
     pub systems: RefCell<[Option<GEcallback>; MAX_GRAPHICS_SYSTEMS]>,
     pub num_systems: Cell<c_int>,
     /// Stable address for `baseRegisterIndex` (initialized to -1).
     pub base_register_index: Box<Cell<c_int>>,
-    /// True while `replay_display_list` is replaying recorded operations.
     pub replaying: Cell<bool>,
-    /// Color callbacks registered by `grDevices::initPalette` via `Rg_set_col_ptrs`.
     pub ptr_rgb_par3: Cell<Option<FnRgbPar3>>,
     pub ptr_col2name: Cell<Option<FnCol2Name>>,
     pub ptr_str2col: Cell<Option<FnStr2Col>>,
@@ -91,7 +84,6 @@ pub fn install(cx: &mut Cx) {
     cx.set_ext(GraphicsSlot(OnceCell::new()));
 }
 
-/// Returns `true` if the isolate has ever initialized graphics state.
 #[inline(always)]
 pub fn is_initialized(cx: &Cx) -> bool {
     cx.ext::<GraphicsSlot>().and_then(|s| s.0.get()).is_some()
@@ -138,7 +130,6 @@ pub fn can_snapshot(cx: &Cx) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Get or lazily create the isolate's [`GraphicsState`].
 pub fn graphics_state(cx: &Cx) -> &GraphicsState {
     cx.ext::<GraphicsSlot>()
         .expect("robigo-rtapi: graphics::state::install() was not called")
@@ -146,7 +137,6 @@ pub fn graphics_state(cx: &Cx) -> &GraphicsState {
         .get_or_init(|| Box::new(GraphicsState::new()))
 }
 
-/// Root `sexp` in a `Global` slot (if non-null), marking it seen by C.
 fn root_sexp(cx: &mut Cx, sexp: Sexp) -> Option<Global> {
     if sexp.is_null() {
         return None;
@@ -158,8 +148,6 @@ fn root_sexp(cx: &mut Cx, sexp: Sexp) -> Option<Global> {
     Some(cx.global(r))
 }
 
-/// Update `dd->displayList`, `dd->DLlastElt`, `dd->savedSnapshot`, and `dd->dev->eventEnv`
-/// GC roots in the device slot matching `dd`, releasing any replaced `Global` roots.
 pub fn sync_device_roots(cx: &mut Cx, dd: *mut GEDevDesc) {
     if dd.is_null() {
         return;
@@ -195,7 +183,6 @@ pub fn sync_device_roots(cx: &mut Cx, dd: *mut GEDevDesc) {
     }
 }
 
-/// Find the device index (1..64) for `dd`, or 0 if not found.
 pub fn find_device_index(gs: &GraphicsState, dd: *mut GEDevDesc) -> c_int {
     let devs = gs.devices.borrow();
     for (i, slot) in devs.iter().enumerate() {

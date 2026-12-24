@@ -1,12 +1,3 @@
-//! Wave 8D-2c (M8 L4) end-to-end verification:
-//! 1. ZERO `.so` files exist anywhere under `library/` in `rt-home` or `rt-home-db`.
-//! 2. `library(stats)` works end-to-end (`lm`, `glm`, `nls`, `arima`, `loess`,
-//!    `hclust`, `kmeans`, `optim`, `nlminb`, `fft`, `smooth.spline`, `fisher.test`,
-//!    `ks.test`, `shapiro.test`, `HoltWinters`, `stl`, `supsmu`, `ppr`, `runmed`,
-//!    `lowess`, `cor`, `density`, `spline`, `approx`) with zero `.so` files on disk.
-//! 3. Sub-arch paths (`<R_HOME>/library/stats/libs/x86_64/stats.so`) are intercepted
-//!    while traversal paths (`<R_HOME>/library/stats/libs/../stats.so`) are rejected.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![cfg(all(target_os = "linux", not(miri)))]
 

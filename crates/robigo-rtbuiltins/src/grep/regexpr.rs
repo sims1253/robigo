@@ -1,7 +1,3 @@
-//! `.Internal(regexpr(pattern, text, ignore.case, perl, fixed, useBytes))`,
-//! `gregexpr` (the same arguments) and `.Internal(regexec(pattern, text,
-//! ignore.case, fixed, useBytes))`.
-
 use super::{
     Fail, FixedLenAlt, Pcre, Report, Subj, Text, fgrep_one, have, input, is_posix_ere_literal, only_ascii, pattern,
     pcre_exec_error, strings, tre_comp_native, tre_exec, tre_fail, utf8clen, wide_input, wtrans,
@@ -16,7 +12,6 @@ use robigo_text::tre::{self, Match, Regex};
 
 const NA_INTEGER: i32 = i32::MIN;
 
-/// How the pattern matches.
 enum Matcher {
     Fixed(Vec<u8>),
     FixedAlt(FixedLenAlt),
@@ -34,23 +29,17 @@ struct Hits {
     cl: Vec<i32>,
 }
 
-/// One element of `gregexpr`'s result.
 enum GElt {
-    /// `gregexpr_NAInputAns()`.
     Na,
-    /// `gregexpr_BadStringAns()`.
     Bad,
     Hits(Hits),
 }
 
-/// What phase 2 found.
 enum Found {
     Regexpr(Hits),
     Gregexpr(Vec<GElt>),
 }
 
-/// Phase 2's result: the matches, whether the attributes say "useBytes",
-/// `itype`, and PCRE's group names.
 struct Res {
     found: Found,
     use_bytes: bool,
@@ -127,8 +116,6 @@ fn hits_has_large_vec(h: &Hits) -> bool {
         || h.cl.len().saturating_mul(int_bytes) >= LARGE
 }
 
-/// Rooted shared attribute values across all elements of a `gregexpr` /
-/// `regexec` list (or a large `regexpr` result).
 struct CommonRoots<'s> {
     use_bytes: bool,
     itype: Root<'s>,
@@ -299,11 +286,9 @@ fn fill_hits_list(
     })
 }
 
-/// The attribute values every element shares.
 struct Common<'g> {
     use_bytes: bool,
     itype: Ref<'g>,
-    /// `capture_names` and the `dimnames` `list(NULL, capture_names)`.
     names: Option<(Ref<'g>, Ref<'g>)>,
 }
 
@@ -329,9 +314,6 @@ impl<'g> Common<'g> {
         Ok(Common { use_bytes: res.use_bytes, itype: itype.finish().into(), names })
     }
 
-    /// The integer vector of `h`'s starts with its attributes: match.length,
-    /// index.type and useBytes with `useBytes`, and the capture matrices
-    /// (`rows` by the number of groups) and names with PCRE's groups.
     fn hits(&self, cx: &'g Cx, h: &Hits, rows: usize) -> Result<Ref<'g>, NeedGc> {
         let mut ans = cx.alloc_copy(&h.st)?;
         let mut a = Attrs::new();
@@ -363,7 +345,6 @@ impl<'g> Common<'g> {
     }
 }
 
-/// `gregexpr_NAInputAns()` (`v` NA) and `gregexpr_BadStringAns()` (-1).
 // R: grep.c:gregexpr_NAInputAns
 fn bare(cx: &Cx, v: i32) -> Result<Ref<'_>, NeedGc> {
     let mut ans = cx.alloc_copy(&[v])?;
@@ -384,12 +365,10 @@ struct Opts {
     global: bool,
 }
 
-/// The number of characters of a (valid) UTF-8 string.
 fn utf8_chars(s: &[u8]) -> usize {
     s.iter().filter(|&&b| b & 0xc0 != 0x80).count()
 }
 
-/// Phase 2.
 fn regexpr(cx: &Cx, p0: Char<'_>, xs: &[Char<'_>], o: Opts, rep: &mut Report) -> Result<Res, Fail> {
     let Opts { igcase, perl, fixed, loc, global, .. } = o;
     let n = xs.len();
@@ -578,7 +557,6 @@ fn regexpr(cx: &Cx, p0: Char<'_>, xs: &[Char<'_>], o: Opts, rep: &mut Report) ->
     Ok(Res { found, use_bytes, itype_bytes, names })
 }
 
-/// `getNc(s, st)`: the characters in the first `st` bytes of UTF-8 `s`.
 // R: grep.c:getNc
 fn get_nc(s: &[u8], st: usize) -> i32 {
     let (mut i, mut nc) = (0, 0);
@@ -608,7 +586,6 @@ fn extract(use_utf8: bool, s: &[u8], g: Option<(usize, usize)>) -> (i32, i32) {
     (m, len)
 }
 
-/// `gregexpr_fixed(pattern, string, useBytes, use_UTF8, itype)`.
 // R: grep.c:gregexpr_fixed
 fn gregexpr_fixed(pat: &[u8], s: &[u8], use_bytes: bool, use_utf8: bool, patlen: i32, loc: Locale) -> Hits {
     let slen = s.len();
@@ -722,7 +699,6 @@ fn pcre_gregexpr(re: &Pcre, s: &[u8], use_utf8: bool, cc: usize, i: usize, rep: 
     Ok(Hits { st, ml, cs, cl })
 }
 
-/// `gregexpr_Regexc(reg, sstr, useBytes, use_WC, i, itype, &nwarn)`.
 // R: grep.c:gregexpr_Regexc
 fn gregexpr_regexc(
     re: &Regex,
@@ -788,9 +764,6 @@ fn gregexpr_regexc(
     Ok(GElt::Hits(h))
 }
 
-/// `.Internal(regexec(pattern, text, ignore.case, fixed, useBytes))`: TRE's
-/// match and groups of each string (`perl = TRUE` is R code over
-/// `regexpr`).
 // R: grep.c:do_regexec
 pub fn do_regexec(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("regexec", true).check_arity(cx, call, args)?;
@@ -837,8 +810,6 @@ pub fn do_regexec(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
     fill_hits_list(cx, out, &elts, use_bytes, itype_bytes, None)
 }
 
-/// Phase 2 of `regexec`: each string's match and groups, whether the
-/// attributes say "useBytes", and `itype`.
 #[allow(clippy::too_many_arguments)]
 fn regexec(
     cx: &Cx,

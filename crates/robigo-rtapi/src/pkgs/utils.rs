@@ -6,7 +6,6 @@
 //! `readtablehead`) lives on `cx.ext` (zero `static mut`, zero `thread_local!`,
 //! 100% multi-isolate safe). All entry points are `#[cold]` so `--vanilla -e 1`
 //! faults zero extra `.text` pages.
-
 use super::{BuiltinEntry, BuiltinPackage};
 use crate::errors::not_yet;
 use crate::hashtab::{
@@ -178,8 +177,6 @@ fn translate_str_elt(cx: &mut Cx, x: Root<'_>, idx: usize) -> RResult<Vec<u8>> {
 
 // ---- crc64 (utils.c:crc64, matching lzma_crc64 / CRC-64-XZ) --------------
 
-/// CRC-64-XZ (ECMA-182 reflected polynomial `0xC96C_5795_D787_0F42`), identical
-/// to liblzma's `lzma_crc64(buf, len, 0)`.
 fn lzma_crc64_bytes(bytes: &[u8]) -> u64 {
     const POLY: u64 = 0xC96C_5795_D787_0F42;
     let mut crc = !0u64;
@@ -258,8 +255,6 @@ fn tzcode_type(cx: &mut Cx, _call: Root<'_>, _args: &[Root<'_>], _env: Root<'_>,
 
 // ---- charClass (utils.c:charClass) ---------------------------------------
 
-/// Read element 0 of a length-1 `STRSXP` (standard or ALTREP, including
-/// package ALTREP) as `(bytes, is_ascii, enc)`.
 fn str1_char_info(cx: &mut Cx, x: Root<'_>) -> RResult<(Vec<u8>, bool, Encoding)> {
     if let Some(sv) = x.bind(cx).as_vector::<Char<'_>>() {
         let c = sv.get(0);
@@ -417,7 +412,6 @@ fn nsl(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], _env: Root<'_>, out: Out
 // ---- objectSize (size.c:objectSize) --------------------------------------
 // Reports GNU R 4.6.2's exact sizes on 64-bit platforms (docs/g3.md §12):
 // sizeof(SEXPREC) = 56, sizeof(SEXPREC_ALIGN) = 48.
-
 const GNU_SIZEOF_SEXPREC: usize = 56;
 const GNU_SIZEOF_SEXPREC_ALIGN: usize = 48;
 const GNU_SIZEOF_VOID_PTR: usize = 8;

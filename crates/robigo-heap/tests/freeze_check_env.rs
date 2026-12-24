@@ -3,7 +3,6 @@
 //! environment's check) under a mover is refused with the freeze left
 //! off. (A test of its own, in a binary of its own: it sets the process's
 //! environment.)
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #[test]
 #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]

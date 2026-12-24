@@ -1,8 +1,3 @@
-//! Cairo & Quartz wrappers (`devCairo`, `cairoVersion`, `pangoVersion`,
-//! `cairoFT`, `cairoProps`, `Quartz`, `makeQuartzDefault`).
-//!
-//! Ported from GNU R 4.6.2 `src/library/grDevices/src/{devCairo,devQuartz,init}.c`.
-
 use super::run_native;
 use super::state::state;
 use robigo_rtcore::{CSexp, Char, Cx, Encoding, Lgl, Native6, RResult, Ref, Ret6, Sexp};
@@ -41,7 +36,6 @@ fn load_rcairo_dll(cx: &mut Cx) -> RResult<c_int> {
     Ok(1)
 }
 
-/// `.External(C_devCairo, ...)`.
 // R: devCairo.c:devCairo
 pub(super) extern "C" fn dev_cairo(args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.
@@ -94,28 +88,24 @@ fn call_cairo_info(cx: &mut Cx, get_fn: fn(&super::state::GrDevicesState) -> *co
     Ok(unsafe { Sexp::from_ptr(w as *mut u8) })
 }
 
-/// `.Call(C_cairoVersion)`.
 // R: devCairo.c:cairoVersion
 pub(super) extern "C" fn cairo_version() -> CSexp {
     // SAFETY: called via `.Call` on the isolate's thread.
     unsafe { run_native(|cx| call_cairo_info(cx, |st| st.cairo_version.get())) }
 }
 
-/// `.Call(C_pangoVersion)`.
 // R: devCairo.c:pangoVersion
 pub(super) extern "C" fn pango_version() -> CSexp {
     // SAFETY: called via `.Call` on the isolate's thread.
     unsafe { run_native(|cx| call_cairo_info(cx, |st| st.pango_version.get())) }
 }
 
-/// `.Call(C_cairoFT)`.
 // R: devCairo.c:cairoFT
 pub(super) extern "C" fn cairo_ft() -> CSexp {
     // SAFETY: called via `.Call` on the isolate's thread.
     unsafe { run_native(|cx| call_cairo_info(cx, |st| st.cairo_ft.get())) }
 }
 
-/// `.Call(C_cairoProps, which)`.
 // R: init.c:cairoProps
 pub(super) extern "C" fn cairo_props(which: CSexp) -> CSexp {
     // SAFETY: called via `.Call` on the isolate's thread.
@@ -139,7 +129,6 @@ pub(super) extern "C" fn cairo_props(which: CSexp) -> CSexp {
     }
 }
 
-/// `.External(C_Quartz, ...)`.
 // R: devQuartz.c:Quartz (!HAVE_AQUA)
 pub(super) extern "C" fn quartz(_args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.
@@ -151,7 +140,6 @@ pub(super) extern "C" fn quartz(_args: CSexp) -> CSexp {
     }
 }
 
-/// `.Call(C_makeQuartzDefault)`.
 // R: devQuartz.c:makeQuartzDefault (!HAVE_AQUA)
 pub(super) extern "C" fn make_quartz_default() -> CSexp {
     // SAFETY: called via `.Call` on the isolate's thread.

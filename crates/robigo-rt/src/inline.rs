@@ -41,7 +41,6 @@
 //! real call's entry would have dropped. A run that ends commits the log
 //! as `setVar` would have written it; a give-up drops it, so the real call
 //! writes once.
-
 #![allow(unsafe_code)]
 
 use crate::code::View;
@@ -55,29 +54,18 @@ use robigo_heap::{Sexp, extra};
 use robigo_rtbuiltins::kernel::relop::{self, EQOP, NEOP};
 use robigo_rtcore::{Cx, RResult, Ref, SetVarTarget, Slot, Tag};
 
-/// The registers an inlined body may use.
 const MAX_REGS: usize = 16;
-/// The formals an inlined closure may have.
 const MAX_FORMALS: usize = 4;
-/// The slots its frame shape may have: its formals, then its locals.
 const MAX_SLOTS: usize = 4;
-/// The registers argument code computed inline may use.
 const MAX_ARG_REGS: usize = 8;
-/// The most inline calls nested in one run (recursion beyond this gives up:
-/// the outermost call then runs for real, and its body's calls start their
-/// own runs).
 const MAX_NEST: u32 = 12;
 
-/// [`Header::inline`]: not decided yet, inlinable, not inlinable.
 const UNDECIDED: u8 = 0;
 const YES: u8 = 1;
 const NO: u8 = 2;
 // (a fresh header's byte is 0: `code::build` writes it so)
 const _: () = assert!(UNDECIDED == 0);
 
-/// Whether the closure code `code` may run inline, decided at the first
-/// ask and kept in its header.
-///
 /// # Safety
 /// `code` is a live closure code object of `op`, whose formals it was
 /// compiled for.
@@ -94,9 +82,6 @@ pub(crate) unsafe fn candidate(cx: &Cx, code: Sexp, op: Sexp) -> bool {
     }
 }
 
-/// [`candidate`]'s first ask: the body qualifies when its frame shape is its
-/// formals (no `...`) and then its locals, and every instruction is one an
-/// inline run executes.
 #[cold]
 #[inline(never)]
 unsafe fn decide(cx: &Cx, code: Sexp, op: Sexp, hdr: *mut Header) -> bool {
@@ -188,9 +173,6 @@ unsafe fn program(cx: &Cx, code: Sexp, nins: usize) -> (*const u8, *const Fused)
     }
 }
 
-/// The formals of the closure code `code` (a [`candidate`]), which its
-/// header keeps.
-///
 /// # Safety
 /// `code` is a live code object judged inlinable.
 #[inline(always)]
@@ -199,8 +181,6 @@ unsafe fn formals_of(code: Sexp) -> usize {
     unsafe { (*((*(code.inline_data() as *const Sexp)).inline_data() as *const Header)).inline_formals as usize }
 }
 
-/// Its formals when it qualifies.
-///
 /// # Safety
 /// As for [`candidate`].
 unsafe fn qualifies(cx: &Cx, code: Sexp, op: Sexp) -> Option<usize> {
@@ -270,13 +250,8 @@ unsafe fn qualifies(cx: &Cx, code: Sexp, op: Sexp) -> Option<usize> {
                 // a guard's symbol must not be a formal (the frame binds
                 // nothing else)
                 Op::Guard => !in_shape(v.k(i.e)),
-                // `Eval` code: its statement boundaries, its builtins'
-                // protect checks, and `<<-`
                 Op::Resume | Op::PpCheck => eval,
                 Op::SetVar2 => v.k(i.e).gp() & robigo_rtcore::DDVAL == 0,
-                // byte code's call of a base builtin [`pure_builtin`] knows,
-                // behind its guard (whose symbol must not be a formal), and
-                // the guard's fallback (a give-up)
                 Op::BaseGuard => !eval && !in_shape(v.k(i.e).car()),
                 Op::SpecialFn => !eval && i.a == crate::ir::NO_REG,
                 Op::EvalConst => !eval,
@@ -326,44 +301,23 @@ unsafe fn eval_calls_qualify(cx: &Cx, v: &View) -> bool {
     }
 }
 
-/// An argument of an inlined call.
 #[derive(Clone, Copy)]
 enum Arg {
-    /// A value: a constant argument of compiled code (`PUSHCONSTARG`), or a
-    /// forced one.
     Value(Slot),
-    /// The caller's expression, not forced yet: a symbol or a call.
     Expr(Sexp),
-    /// A missing formal's default, not forced yet: a constant, which the
-    /// force evaluates in the frame (`eval`'s count, `R_Visible`).
     Default(Sexp),
-    /// A local not assigned yet: the frame does not bind it, so a read goes
-    /// on to the enclosure.
     Unbound,
 }
 
-/// Where an inlined call's arguments are evaluated: the real caller's
-/// frame, or an inlined caller.
 trait Scope {
-    /// The value of `sym` read by code whose slot index for it is `slot`
-    /// (0: none) for frames of `shape`, without running code: None when
-    /// the read would have to force or check something.
     fn read(&self, cx: &Cx, sym: Sexp, slot: u16, shape: Sexp) -> Option<Slot>;
 
-    /// The value of the argument expression `e` (a symbol or a call of
-    /// compiled code), computed without running code, or None.
     fn eval(&self, cx: &Cx, e: Sexp) -> Option<Slot>;
 
-    /// bcEval's `BASEGUARD` for the call `call` (its head a symbol) in
-    /// argument code: whether the function its name finds is base's
-    /// ([`base_guard`]). None (give up) where that is not known without
-    /// running code.
     fn base_guard(&self, cx: &Cx, call: Sexp) -> Option<bool>;
 
-    /// The run's write log.
     fn log(&self) -> &WriteLog;
 
-    /// The isolate's state.
     fn st(&self) -> *const crate::prims::RtState;
 
     /// `R_Expressions`, read once at the run's site: nothing an inline run
@@ -372,13 +326,11 @@ trait Scope {
     fn limit(&self) -> i32;
 }
 
-/// The real caller: its environment.
 struct Real {
     rho: Sexp,
     /// The isolate's state, whose write log the run keeps ([`WriteLog`]):
     /// it outlives the run.
     st: *const crate::prims::RtState,
-    /// [`Scope::limit`].
     limit: i32,
 }
 
@@ -437,32 +389,21 @@ impl Scope for Real {
     }
 }
 
-/// An inlined call.
 struct Frame<'a> {
-    /// Its code (a closure's code object).
     code: Sexp,
-    /// The shape its code's slot indices are for: its formals, then its
-    /// locals.
     shape: Sexp,
-    /// The closure's environment.
     enclos: Sexp,
-    /// Where its arguments are evaluated.
     caller: &'a dyn Scope,
-    /// Its slots, in the shape's order: the formals' arguments, then the
-    /// locals.
     nslots: usize,
     args: [Arg; MAX_SLOTS],
     /// The depth its evaluation points count from (an activation's
     /// `depth`: the call's depth and one).
     depth: i32,
-    /// The isolate's state (its caller's): its write log, its switches.
     st: *const crate::prims::RtState,
-    /// [`Scope::limit`] (its caller's).
     limit: i32,
 }
 
 impl Frame<'_> {
-    /// The slot of `sym` read with slot index `slot` for `shape`.
     #[inline(always)]
     fn formal(&self, sym: Sexp, slot: u16, shape: Sexp) -> Option<usize> {
         if slot != 0 && shape == self.shape {
@@ -539,10 +480,6 @@ impl Scope for Frame<'_> {
     }
 }
 
-/// `early::run` over `scope`: compiled argument code that only loads
-/// constants, reads variables ([`Scope::read`]) and does arithmetic on its
-/// fast path, up to its `Ret`.
-///
 /// # Safety
 /// `code` is a live code object; nothing collects while this runs.
 unsafe fn pure<S: Scope + ?Sized>(cx: &Cx, code: Sexp, scope: &S) -> Option<Slot> {
@@ -627,8 +564,6 @@ unsafe fn pure<S: Scope + ?Sized>(cx: &Cx, code: Sexp, scope: &S) -> Option<Slot
     None
 }
 
-/// A plain length-1 constant as an unboxed scalar (`LdScalar`).
-///
 /// # Safety
 /// `k` is a double, integer or logical constant of length 1 with its
 /// payload inline: the compiler loads no other with `LdScalar`
@@ -645,7 +580,6 @@ unsafe fn scalar(k: Sexp) -> Slot {
     }
 }
 
-/// The counts an inline run changes, put back when it gives up.
 struct Saved {
     evalcount: i32,
     bc_evalcount: i32,
@@ -735,8 +669,6 @@ pub(crate) unsafe fn site(cx: &mut Cx, act: &Act, dst: Reg, f: Sexp, call: Sexp,
             Err(g) => {
                 // (the writes of a run given up: the real call makes them)
                 (*log).clear();
-                // (the site's arguments cannot be matched to the callee's
-                // formals: never, for this callee)
                 if matches!(g, Unmatched) {
                     crate::args::mark_no_inline_at(caller, site, stamp);
                 }
@@ -746,10 +678,8 @@ pub(crate) unsafe fn site(cx: &mut Cx, act: &Act, dst: Reg, f: Sexp, call: Sexp,
     }
 }
 
-/// The most `<<-` writes one inline run logs (more: it gives up).
 const MAX_WRITES: usize = 4;
 
-/// One logged `<<-`: `setVar(sym, value, rho)`, whose binding is `target`.
 #[derive(Clone, Copy)]
 struct Write {
     sym: Sexp,
@@ -779,7 +709,6 @@ impl WriteLog {
         self.len.get() == 0
     }
 
-    /// Whether `sym` has a logged write.
     #[inline(always)]
     fn has(&self, sym: Sexp) -> bool {
         !self.is_empty() && self.writes.borrow().iter().any(|w| w.sym == sym)
@@ -844,8 +773,6 @@ impl WriteLog {
         self.len.set(0);
     }
 
-    /// The writes of the run that just ended, made: `setVar` at each
-    /// target, in order.
     #[cold]
     #[inline(never)]
     fn commit(cx: &mut Cx) -> RResult<()> {
@@ -872,9 +799,6 @@ impl WriteLog {
     }
 }
 
-/// A read of `sym` from the enclosure `rho` in an inline run: the run's
-/// own `<<-` of it, else the binding, read without running code.
-///
 /// # Safety
 /// `sym` is a live symbol and `rho` a live environment; nothing collects.
 #[inline(always)]
@@ -886,8 +810,6 @@ unsafe fn enclosure_read(cx: &Cx, log: &WriteLog, sym: Sexp, rho: Sexp) -> Optio
     unsafe { read(cx, cx.var_lookup_raw(sym, rho)) }
 }
 
-/// Whether the symbol `head` names a builtin [`pure_builtin`] runs.
-///
 /// # Safety
 /// `head` is a live symbol.
 unsafe fn pure_builtin_name(cx: &Cx, head: Sexp) -> bool {
@@ -896,11 +818,6 @@ unsafe fn pure_builtin_name(cx: &Cx, head: Sexp) -> bool {
     s.as_sym().is_some_and(|s| s.name_bytes() == b"invisible")
 }
 
-/// bcEval's BASEGUARD for the call `call` of an inlined base function, on
-/// its fast path: whether the function its name finds from `rho` is
-/// base's (the frame binds no such name). None (give up) for a name a
-/// logged `<<-` wrote, or a lookup that would run code.
-///
 /// # Safety
 /// `call` is a call constant of live code (its head a symbol); `rho` a
 /// live environment.
@@ -945,14 +862,6 @@ unsafe fn super_assign(cx: &mut Cx, log: &WriteLog, sym: Sexp, x: Slot, rho: Sex
     Some(obj)
 }
 
-/// The call `call` of the builtin `f` from an `Eval` body, run as `eval`
-/// runs it when `f` has no effect but its value and `R_Visible`:
-/// `evalList` of its argument (`R_Visible`, `eval`'s count and a symbol's
-/// depth, its value), the builtin, `R_Visible` as `PRIMPRINT` says, and its
-/// safepoint on return (one with work to do gives up). The builtin is
-/// `invisible` of one unnamed argument, a symbol or a constant (its
-/// `check1arg` passes). None for anything else.
-///
 /// # Safety
 /// `call` is a call constant of the frame's live code; `f` a live builtin.
 // R: eval.c:eval (BUILTINSXP), eval.c:evalList, print.c:do_invisible
@@ -986,8 +895,6 @@ unsafe fn pure_builtin(cx: &mut Cx, fr: &mut Frame<'_>, call: Sexp, f: Sexp, dep
                     return None;
                 }
                 match fr.formal(e, 0, fr.shape) {
-                    // (an argument not forced yet: its force from here is
-                    // not one this run makes)
                     Some(k) => match fr.args[k] {
                         Arg::Value(s) => s,
                         Arg::Expr(_) | Arg::Default(_) => return None,
@@ -1007,9 +914,6 @@ unsafe fn pure_builtin(cx: &mut Cx, fr: &mut Frame<'_>, call: Sexp, f: Sexp, dep
     }
 }
 
-/// Whether `f`'s attached code is closure byte code that cannot run inline
-/// (judged now if it was not yet).
-///
 /// # Safety
 /// `f` is a live closure.
 #[cold]
@@ -1022,12 +926,10 @@ unsafe fn is_judged_no(cx: &Cx, f: Sexp) -> bool {
     }
 }
 
-/// Why an inline run gave up.
 enum GiveUp {
     /// The call's arguments do not match the callee's formals as an inline
     /// run binds them: so for every call from this site.
     Unmatched,
-    /// Anything else.
     Run,
 }
 use GiveUp::*;
@@ -1067,10 +969,6 @@ unsafe fn call(
     }
 }
 
-/// A call's entry, as `args::apply` and `vm::exec` make it, then its body:
-/// the arguments matched (exact names, then positions), the activation's
-/// depth checked, `bcEval`'s entry count.
-///
 /// # Safety
 /// As for [`call`]; `caller` evaluates the call's argument expressions.
 unsafe fn enter(
@@ -1108,8 +1006,6 @@ unsafe fn enter(
             return Err(Unmatched);
         }
         if bc {
-            // vm::exec: the activation's depth (eval_depth_at), then
-            // bcEval's entry poll count
             if depth > fr.limit {
                 return Err(Run);
             }
@@ -1123,11 +1019,6 @@ unsafe fn enter(
     }
 }
 
-/// Match the call's actuals to the closure's `n` formals (the shape's
-/// order): exact names first, then positions, as `matchArgs` does when no
-/// partial match is involved. False for anything else: a partial name, too
-/// many or too few arguments, an actual [`actual`] refuses.
-///
 /// # Safety
 /// `op` and `call` are live.
 unsafe fn match_args(
@@ -1188,10 +1079,6 @@ unsafe fn default(cx: &Cx, d: Sexp) -> Option<Arg> {
     }
 }
 
-/// An actual's argument: a promise of a symbol or a call, or a constant's
-/// value; None for `...`, an empty argument, a getter call's `*tmp*`, or an
-/// expression a compiled call would not promise.
-///
 /// # Safety
 /// `e` is live.
 #[inline(always)]
@@ -1210,8 +1097,6 @@ unsafe fn actual(cx: &Cx, st: &crate::prims::RtState, e: Sexp) -> Option<Arg> {
     }
 }
 
-/// [`match_args`] for a call with a named actual.
-///
 /// # Safety
 /// As for [`match_args`].
 #[cold]
@@ -1274,8 +1159,6 @@ unsafe fn match_named(
     }
 }
 
-/// Run an inlined body.
-///
 /// # Safety
 /// `v` is the view of the frame's code, live closure code that qualified
 /// ([`candidate`]): at most [`MAX_REGS`] registers, which its instructions'
@@ -1387,9 +1270,6 @@ unsafe fn body_loop<const FUSED: bool>(
                     Some(k) => match fr.args[k] {
                         Arg::Value(s) => s,
                         Arg::Default(d) => {
-                            // the force of a default: its entry safepoint,
-                            // then `eval` of the constant (its count,
-                            // polled past 1000, and R_Visible)
                             if cx.safepoint_pending() {
                                 return None;
                             }
@@ -1411,8 +1291,6 @@ unsafe fn body_loop<const FUSED: bool>(
                             cx.set_eval_depth(fr.depth + i.d as i32);
                             // SAFETY: a live expression of the caller's code.
                             let t = unsafe { e.typ() };
-                            // (never a byte-code object: CallCodes does
-                            // not reach the inliner)
                             debug_assert_ne!(t, BCODESXP);
                             if !early_force_ast(cx, true, t == LANGSXP) {
                                 return None;
@@ -1470,8 +1348,6 @@ unsafe fn body_loop<const FUSED: bool>(
                 if !ok {
                     pc = i.target();
                 } else if i.a != 0 {
-                    // a check site's `save`, as the VM's guard keeps it
-                    // (nothing an inline run does moves the protect stack)
                     *regs.get_mut(i.a as usize)? = Slot::int(cx.pp_top());
                 }
                 continue;
@@ -1508,8 +1384,6 @@ unsafe fn body_loop<const FUSED: bool>(
                             return None;
                         }
                         let code = inline_code(cx, &*fr.st, f)?;
-                        // the call's evaluation point sets the depth the
-                        // callee's entry counts from
                         enter(cx, code, f, v.k(i.e), fr, fr.depth + i.d as i32, nest + 1).ok()?
                     }
                 }
@@ -1525,9 +1399,6 @@ unsafe fn body_loop<const FUSED: bool>(
             // (a base guard's fallback: the call as GNU R's AST)
             Op::EvalConst => return None,
             Op::CallBuiltin => {
-                // `invisible(x)` or `is.null(x)` with its value in register
-                // `b` ([`qualifies`]): R_Visible as PRIMPRINT says, after
-                // the call's safepoint on return
                 if cx.safepoint_pending() {
                     return None;
                 }
@@ -1668,11 +1539,6 @@ unsafe fn body_loop<const FUSED: bool>(
     }
 }
 
-/// The code a call of the closure `f` would run, if it runs the code
-/// attached as `call::closure_code`'s common case finds it (byte code, or
-/// `Eval` code the JIT never compiles: [`attached_profile`]) and that code
-/// is a [`candidate`]. `st` is the isolate's state.
-///
 /// # Safety
 /// `f` is a live closure.
 /// Same as [`inline_code`] when the caller (`call::call`) already checked
@@ -1777,37 +1643,24 @@ unsafe fn attached_profile(st: &crate::prims::RtState, f: Sexp) -> Option<Profil
 #[repr(C)]
 struct Fused {
     kind: u8,
-    /// The operator code (`Relop`'s or `Arith`'s `g`).
     g: u8,
-    /// A formal's slot index (`CMP_BR`, `RET_ARG`).
     k: u8,
-    /// The destination register (`CALL_FUN`, `ARITH_RET`'s operands).
     a: u8,
     b: u8,
     _pad: u8,
-    /// `CALL_FUN`'s call depth (`Call`'s `d`).
     d: u16,
-    /// `CALL_FUN`'s symbol constant (`GetFun`'s `e`).
     e: u16,
-    /// `CALL_FUN`'s call constant (`Call`'s `e`).
     e2: u16,
-    /// `CMP_BR`'s jump target, or the instruction after the group.
     tgt: u32,
-    /// `CMP_BR`'s scalar constant (as `scalar`), its tag in `b`.
     imm: u64,
 }
 
 const _: () = assert!(size_of::<Fused>() == 24);
 
-/// No group starts here.
 const F_NONE: u8 = 0;
-/// `GetVar` of a formal, `LdScalar`, `Relop` of the two, `BrFalse` on it.
 const F_CMP_BR: u8 = 1;
-/// `GetFun`, then `Call` of it.
 const F_CALL_FUN: u8 = 2;
-/// `GetVar` of a formal, `Jmp` to a `Ret` of it.
 const F_RET_ARG: u8 = 3;
-/// `Arith` of two registers, then `Ret` of it.
 const F_ARITH_RET: u8 = 4;
 
 /// The fused groups of the qualifying code `v`, one entry per instruction
@@ -1932,7 +1785,6 @@ unsafe fn decode(v: &View) -> Vec<Fused> {
     }
 }
 
-/// An unboxed scalar's raw bits, for [`Fused::imm`].
 fn slot_bits(s: Slot) -> u64 {
     match s.tag() {
         Tag::Real => s.as_real().unwrap().to_bits(),
@@ -1940,7 +1792,6 @@ fn slot_bits(s: Slot) -> u64 {
     }
 }
 
-/// The scalar [`slot_bits`] made, of tag `t`.
 #[inline(always)]
 fn slot_of_bits(t: u8, bits: u64) -> Slot {
     if t == Tag::Real as u8 {
@@ -1982,9 +1833,6 @@ fn arith_nums(cx: &Cx, op: u8, x: Slot, y: Slot, bc: bool) -> Option<Slot> {
     }
 }
 
-/// `x op y` of two registers as numbers, as the VM's `Relop` computes it
-/// (`ops::relop2` over `vm::num`), with [`arith_slots`]'s path for two
-/// unboxed doubles. None: an operand that is no number.
 #[inline(always)]
 fn relop_slots(cx: &Cx, op: u8, x: Slot, y: Slot) -> Option<i32> {
     if let (Some(a), Some(b)) = (x.as_real(), y.as_real()) {
@@ -1994,7 +1842,6 @@ fn relop_slots(cx: &Cx, op: u8, x: Slot, y: Slot) -> Option<i32> {
     relop_nums(cx, op, x, y)
 }
 
-/// [`relop_slots`] for operands that are not two unboxed doubles.
 #[inline(always)]
 fn relop_nums(cx: &Cx, op: u8, x: Slot, y: Slot) -> Option<i32> {
     // SAFETY: `num` only reads: every caller (`body_loop` and `fused`,
@@ -2003,15 +1850,6 @@ fn relop_nums(cx: &Cx, op: u8, x: Slot, y: Slot) -> Option<i32> {
     Some(ops::relop2(op, unsafe { num(cx, x) }?, unsafe { num(cx, y) }?))
 }
 
-/// `x[[i]]` for a plain list `x` and a numeric index `i` in its range (an
-/// unboxed number or a plain length-1 vector, as `vm::num` takes them: the
-/// compiler loads `[[`'s constant index boxed), as `do_subset2_dflt`
-/// computes it after `STARTSUBSET2` found no dispatch: `get1index`'s offset
-/// (a double truncated toward zero after `- 1`), then `VECTOR_ELT(x,
-/// offset)`, which changes no count. None for anything else: another type,
-/// ALTREP, an index of another kind, NA, or out of range (`subscript out of
-/// bounds`, the real call's error).
-///
 /// # Safety
 /// `x`'s object, if any, is live.
 // R: subset.c:do_subset2_dflt, subscript.c:get1index
@@ -2034,9 +1872,7 @@ unsafe fn list_elt(cx: &Cx, x: Slot, i: Slot) -> Option<Slot> {
     }
 }
 
-/// What a fused step did.
 enum Step {
-    /// Go on at this instruction.
     Next(usize),
     /// The run ends: its value, or None (it gives up).
     Done(Option<Slot>),
@@ -2044,10 +1880,6 @@ enum Step {
     Each,
 }
 
-/// Run the fused step `s` that starts at instruction `pc`, exactly as its
-/// instructions would run ([`decode`] says which). `at` is the step's
-/// entry, where `CALL_FUN` remembers the callee's code ([`memo_code`]).
-///
 /// # Safety
 /// As for [`body`]; `s` is the code's table entry at `pc`, `at` its
 /// address, written only before anything can collect.
@@ -2125,8 +1957,6 @@ unsafe fn fused(
                 if nest + 1 >= MAX_NEST || cx.safepoint_pending() {
                     return Step::Done(None);
                 }
-                // the code this site ran inline last, if it is the
-                // callee's still; else judged in full and remembered
                 let code = match memo_code(cx, &*fr.st, f, s.imm) {
                     Some(c) => c,
                     None => {
@@ -2151,12 +1981,6 @@ unsafe fn fused(
     }
 }
 
-/// `GetVar` of slot `k` of an inlined frame (its symbol `sym`, read at the
-/// evaluation point of depth `d`): a value; a default forced (its entry
-/// safepoint, `eval`'s count, R_Visible); the caller's expression forced
-/// at the reading point's depth ([`crate::early::early_force`]'s counts); or, for a local
-/// not assigned yet, the enclosure's binding. None: the run gives up.
-///
 /// # Safety
 /// `sym` is a live symbol; the frame's objects are live; nothing collects.
 #[inline(always)]
@@ -2164,8 +1988,6 @@ unsafe fn slot_read(cx: &mut Cx, fr: &mut Frame<'_>, k: usize, sym: Sexp, d: u16
     match fr.args[k] {
         Arg::Value(s) => Some(s),
         Arg::Default(d) => {
-            // the force of a default: its entry safepoint, then `eval` of
-            // the constant (its count, polled past 1000, and R_Visible)
             if cx.safepoint_pending() {
                 return None;
             }
@@ -2204,27 +2026,18 @@ unsafe fn slot_read(cx: &mut Cx, fr: &mut Frame<'_>, k: usize, sym: Sexp, d: u16
 
 // ---- argument shapes ------------------------------------------------------
 
-/// The shape of an argument's code ([`pure`]'s programs) decoded once: the
-/// variable it reads, or that variable and a scalar or a second variable
-/// combined by one arithmetic operator. A force of such an argument reads
-/// and computes directly, as `pure` would run the code.
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
 struct ArgShape {
     kind: u8,
-    /// `Arith`'s operator.
     op: u8,
-    /// The scalar's tag (as [`slot_bits`]).
     tag: u8,
     _pad: u8,
-    /// The variables' slot indices for the code's shape (`GetVar`'s `f`).
     f1: u16,
     f2: u16,
-    /// The variables' constants (`GetVar`'s `e`).
     e1: u16,
     e2: u16,
     _pad2: u32,
-    /// The scalar's bits.
     imm: u64,
 }
 
@@ -2240,20 +2053,12 @@ const _: () = assert!(size_of::<ArgShape>() == 24);
 const MIN_TABLE: usize = 8 + size_of::<Fused>();
 const _: () = assert!(size_of::<ArgShape>() < MIN_TABLE);
 
-/// Decoded, and not one of the shapes: `pure` runs it.
 const A_NONE: u8 = 1;
-/// `GetVar x; Ret`.
 const A_VAR: u8 = 2;
-/// `GetVar x; LdScalar k; Arith; Ret`: `x op k`.
 const A_VAR_IMM: u8 = 3;
-/// `LdScalar k; GetVar x; Arith; Ret`: `k op x`.
 const A_IMM_VAR: u8 = 4;
-/// `GetVar x; GetVar y; Arith; Ret`: `x op y`.
 const A_VAR_VAR: u8 = 5;
 
-/// The shape of the argument code `v` runs ([`ArgShape`]), from its
-/// instructions without `Clear`s and `Nop`s; [`A_NONE`] for anything else.
-///
 /// # Safety
 /// `v` is the view of live code.
 unsafe fn shape_of(v: &View) -> ArgShape {
@@ -2342,8 +2147,6 @@ unsafe fn arg_value<S: Scope + ?Sized>(cx: &Cx, code: Sexp, scope: &S) -> Option
         } else if a.car().std_len() as usize == size_of::<ArgShape>() {
             *(a.car().inline_data() as *const ArgShape)
         } else {
-            // (closure code an argument's expression shares, with its fused
-            // table: run over `pure` as before)
             ArgShape { kind: A_NONE, ..ArgShape::default() }
         };
         if sh.kind <= A_NONE {

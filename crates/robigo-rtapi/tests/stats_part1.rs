@@ -1,10 +1,3 @@
-//! Wave 8D-2a (M8 L4) integration tests for pure-Rust `stats` Part 1 (28 C files).
-//!
-//! Exercises all 5 groups of Part 1 entry points via the live built-in `stats`
-//! package (`dyn.load` + `getRegisteredRoutines`) inside a real booted
-//! `robigo-rt` session, verifying exact GNU R 4.6.2 semantics, edge cases,
-//! NAs, verbatim error messages, and `ROBIGO_GC_MOVE=young:16` callback safety.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![cfg(all(target_os = "linux", not(miri)))]
 

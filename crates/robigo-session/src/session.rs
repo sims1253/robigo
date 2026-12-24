@@ -1,6 +1,3 @@
-//! Typed session configuration, builder, host bindings, and shared startup
-//! primitives used by `robigo-rtapi::boot`, `robigo-cli`, and `robigo-libr`.
-
 use robigo_rt::repl::SaveAction;
 use robigo_rtbuiltins::sysutils::HostFlag;
 use robigo_rtcore::clib::LocaleNames;
@@ -8,15 +5,10 @@ use robigo_rtcore::{Console, Cx, OwnedIsolate};
 use std::fmt;
 use std::path::Path;
 
-/// What the front end settled before the start (its command line and
-/// environment).
 #[derive(Clone, Copy, Debug)]
 pub struct BootOpts {
-    /// `--no-site-file` not given.
     pub site_file: bool,
-    /// `--no-init-file` not given.
     pub init_file: bool,
-    /// `--restore` (`.RData` restored).
     pub restore: bool,
 }
 
@@ -29,22 +21,16 @@ impl Default for BootOpts {
     }
 }
 
-/// How the start ended.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Started {
-    /// R is ready for the session.
     Ready,
     /// An error in base's file, a profile or the rest of the start, or in
     /// loading the compiler: R halts (`check_session_exit`'s
     /// `R_CleanUp(SA_NOSAVE, 1, 0)`, no `.Last`), "Execution halted" written.
     Halt,
-    /// `R_Suicide`: base's file did not open, or the JIT's start could not
-    /// go on (its message written).
     Suicide,
 }
 
-/// The evaluator's engine: `robigo_rt::install`'s, from the environment
-/// (`ROBIGO_RT_PROFILE`), or one profile forced (the tests run both).
 #[derive(Clone, Copy, Debug, Default)]
 pub enum Engine {
     #[default]
@@ -63,8 +49,6 @@ pub struct CStack {
     pub limit: usize,
 }
 
-/// Startup heap and protect-stack sizes from `R_SetParams` / command line
-/// options (`--min-vsize`, `--min-nsize`, `--max-ppsize`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HeapParams {
     pub vsize: Option<usize>,
@@ -75,7 +59,6 @@ pub struct HeapParams {
 }
 
 impl HeapParams {
-    /// Convert startup heap/protect-stack parameters into `robigo_rtcore::Options`.
     pub fn to_options(self) -> robigo_rtcore::Options {
         robigo_rtcore::Options {
             vsize: self.vsize,
@@ -88,9 +71,6 @@ impl HeapParams {
     }
 }
 
-/// Optional live host bindings applied to a started isolate (used by
-/// embedding hosts such as `libR` to keep `R_Interactive`, `R_DirtyImage`,
-/// and `SaveAction` synchronized with the host's C globals).
 #[derive(Clone, Copy, Default)]
 pub struct HostBindings {
     pub interactive: Option<HostFlag>,
@@ -98,23 +78,13 @@ pub struct HostBindings {
     pub save_action: Option<SaveAction>,
 }
 
-/// Why session startup made no session: the front end reports it.
 #[derive(Debug)]
 pub enum StartError {
-    /// The locale's codeset is not UTF-8 or ASCII (robigo has no other).
     Codeset(Vec<u8>),
-    /// A test hook set without the mode it holds
-    /// (`robigo_rt::torture_after_start_check`).
     Torture(String),
-    /// `InitTempDir` failed: `R_Suicide`'s message.
     TempDir(String),
-    /// robigo's own failure to run stage 0 (`start_with_boundaries`'s `Err`).
     Stage0(String),
-    /// Another isolate of the process already is its R
-    /// (`SessionConfig::process_runtime`).
     ProcessRuntime,
-    /// Start-image refusal (`ROBIGO_GC_MOVE`) or `ROBIGO_START_IMAGE=verify`
-    /// mismatch.
     StartImage(String),
 }
 
@@ -152,15 +122,12 @@ pub struct Begun {
     pub started: Started,
 }
 
-/// Validated environment locale resolved before session start.
 pub struct EnvLocale {
     pub utf8: bool,
     pub names: LocaleNames,
     pub failed: Vec<&'static str>,
 }
 
-/// Resolve and validate the process environment's locale (robigo supports
-/// UTF-8 and ASCII codesets).
 pub fn check_env_locale() -> Result<EnvLocale, StartError> {
     let loc = robigo_rtcore::clib::env_locale();
     let utf8 = if loc.codeset.eq_ignore_ascii_case(b"UTF-8") {
@@ -186,9 +153,6 @@ pub fn deferred_locale_warnings(failed_locales: &[&'static str]) -> Vec<String> 
     }
 }
 
-/// What a front end settled before R starts, shared by `robigo-cli`,
-/// `robigo-rt`, `robigo-libr`, and in-process tests. Constructed via
-/// [`SessionBuilder`].
 pub struct SessionConfig<'a> {
     pub home: &'a Path,
     pub no_echo: bool,
@@ -206,13 +170,11 @@ pub struct SessionConfig<'a> {
     pub host: HostBindings,
 }
 
-/// Fluent builder for [`SessionConfig`].
 pub struct SessionBuilder<'a> {
     cfg: SessionConfig<'a>,
 }
 
 impl<'a> SessionBuilder<'a> {
-    /// Start configuring a session for the `R_HOME` tree at `home`.
     pub fn new(home: &'a Path) -> Self {
         Self {
             cfg: SessionConfig {
@@ -254,11 +216,6 @@ impl<'a> SessionBuilder<'a> {
         self
     }
 
-    pub fn command_args_opt(mut self, args: Option<Vec<Vec<u8>>>) -> Self {
-        self.cfg.command_args = args;
-        self
-    }
-
     pub fn engine(mut self, engine: Engine) -> Self {
         self.cfg.engine = engine;
         self
@@ -266,11 +223,6 @@ impl<'a> SessionBuilder<'a> {
 
     pub fn console(mut self, console: Console) -> Self {
         self.cfg.console = Some(console);
-        self
-    }
-
-    pub fn console_opt(mut self, console: Option<Console>) -> Self {
-        self.cfg.console = console;
         self
     }
 
@@ -299,11 +251,6 @@ impl<'a> SessionBuilder<'a> {
         self
     }
 
-    pub fn c_stack_opt(mut self, c_stack: Option<CStack>) -> Self {
-        self.cfg.c_stack = c_stack;
-        self
-    }
-
     pub fn heap(mut self, heap: HeapParams) -> Self {
         self.cfg.heap = Some(heap);
         self
@@ -321,11 +268,6 @@ impl<'a> SessionBuilder<'a> {
 
     pub fn inputs(mut self, inputs: robigo_inputs::StartInputs) -> Self {
         self.cfg.inputs = Some(inputs);
-        self
-    }
-
-    pub fn inputs_opt(mut self, inputs: Option<robigo_inputs::StartInputs>) -> Self {
-        self.cfg.inputs = inputs;
         self
     }
 
@@ -349,7 +291,6 @@ impl<'a> SessionBuilder<'a> {
     }
 }
 
-/// Create a fresh [`OwnedIsolate`] applying optional startup [`HeapParams`].
 pub fn new_isolate(heap: Option<HeapParams>) -> OwnedIsolate {
     match heap {
         Some(h) => OwnedIsolate::with_options(h.to_options()),
@@ -357,8 +298,6 @@ pub fn new_isolate(heap: Option<HeapParams>) -> OwnedIsolate {
     }
 }
 
-/// Per-process isolate state applied before `robigo_rt::install` on cold starts
-/// and immediately after image restore on warm starts.
 pub struct PreRtState {
     pub process_runtime: bool,
     pub inputs: Option<robigo_inputs::StartInputs>,
@@ -392,8 +331,6 @@ pub unsafe fn apply_process_state_pre_rt(iso: &mut OwnedIsolate, state: PreRtSta
     if state.cold_boot
         && let Some(inputs) = state.inputs
     {
-        // the start's inputs are the isolate's from here: its boundaries write
-        // the record (boot.rs, robigo-rt base.rs), and its drop ends it
         cx.set_start_inputs(inputs);
     }
     // setup_Rmainloop's first step: R_CStackStart and R_CStackLimit, with
@@ -404,14 +341,10 @@ pub unsafe fn apply_process_state_pre_rt(iso: &mut OwnedIsolate, state: PreRtSta
         cx.set_cstack_start((c.start != usize::MAX).then_some(c.start));
         cx.set_cstack_limit((c.limit != usize::MAX).then_some(c.limit));
     }
-    // an embedding application's R_ProcessEvents callbacks at every poll
-    // (R_CheckUserInterrupt), when it has a front end
     if robigo_rtcore::front_end().is_some() {
         cx.arm_front_end_events();
     }
     if state.cold_boot && robigo_heap::torture_after_start_from_env() {
-        // ROBIGO_TORTURE_AFTER_START=1: hold torture through the start and arm
-        // it at `finish`.
         cx.hold_torture_until_armed();
     }
     if let Some(c) = state.console {
@@ -443,8 +376,6 @@ pub fn apply_process_state_post_rt(cx: &mut Cx, command_args: Option<Vec<Vec<u8>
     }
 }
 
-/// Bind optional host callbacks (`R_Interactive`, `R_DirtyImage`, `SaveAction`)
-/// onto a started isolate.
 pub fn bind_host(cx: &mut Cx, host: &HostBindings) {
     if let Some(flag) = host.interactive {
         robigo_rtbuiltins::sysutils::bind_interactive(cx, flag);
@@ -457,9 +388,6 @@ pub fn bind_host(cx: &mut Cx, host: &HostBindings) {
     }
 }
 
-/// Post-boundary tail shared by cold boot and warm start-image hits: validate
-/// `ROBIGO_GC_LATE_FREEZE`, freeze the boot heap when not already frozen by an
-/// image, and arm `ROBIGO_FAIL_ALLOC_AT` and `ROBIGO_TORTURE_AFTER_START`.
 pub fn arm_post_boundary(cx: &mut Cx) {
     let late = robigo_heap::env_bool_default_on("ROBIGO_GC_LATE_FREEZE", "the late freeze on");
     if cx.frozen_count() == 0 {

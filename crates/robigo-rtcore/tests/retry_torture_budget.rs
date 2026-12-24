@@ -1,7 +1,6 @@
 //! `ROBIGO_TORTURE_BUDGET=N,G` refuses `ROBIGO_RETRY_TORTURE`'s first `N`
 //! builds, then every `G`-th. Its own test binary, so that the variable
 //! reaches no other test (as tests/retry_torture_knob.rs does).
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![cfg(all(feature = "retry-torture", not(miri)))]
 

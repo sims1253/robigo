@@ -1,15 +1,3 @@
-//! End-to-end CLI tests for `ROBIGO_FRAME_PROFILE=out.json` (`#5`).
-//!
-//! Verifies:
-//! - Exact conformance equivalence (byte-for-byte identical stdout, stderr,
-//!   and exit status with `ROBIGO_FRAME_PROFILE` ON vs OFF).
-//! - Tracing never forces unevaluated promises.
-//! - Fixtures covering `substitute`, `match.call`, `sys.call`, `environment`,
-//!   `sys.function`, `parent.frame`, `eval`, `assign`, `get`, `exists`, `rm`,
-//!   active bindings, callbacks, missing/defaulted formals, escaping frames,
-//!   and callee-to-caller attribution.
-//! - Source-span closure identity shared with `#1330` under `source(..., keep.source = TRUE)`.
-
 mod common;
 
 fn unique_path(tag: &str, ext: &str) -> std::path::PathBuf {
@@ -161,8 +149,6 @@ cat("active_cb:", active_and_cb(1:3, function(z) z + 1L), "\n")
     assert!(meta_blk.contains("\"inspected_sys_call_calls\": 1"), "{meta_blk}");
     assert!(meta_blk.contains("\"sys_function\": 1"), "{meta_blk}");
 
-    // 4. caller_target: callee-to-caller attribution!
-    // `mutate_caller` called parent.frame, assign, eval, exists, get, rm on caller_target's frame!
     let caller_blk = find_closure_block(&json, "caller_target");
     assert!(caller_blk.contains("\"parent_frame\": 1"), "{caller_blk}");
     assert!(caller_blk.contains("\"assign\": 1"), "{caller_blk}");

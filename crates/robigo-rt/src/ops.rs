@@ -4,7 +4,6 @@
 //! operands, with exactly the cases the builtins' own fast paths take
 //! (`do_arith`'s scalar block, `relop`'s numeric scalars). Everything else
 //! is the builtin's: the VM calls it with the operands boxed.
-
 use robigo_heap::types::*;
 use robigo_rtbuiltins::kernel::arith::{self, ArithOp};
 use robigo_rtbuiltins::kernel::logic;
@@ -14,7 +13,6 @@ use robigo_rtcore::{Cx, Ref, View};
 pub const NA_INTEGER: i32 = arith::NA_INTEGER;
 pub const NA_LOGICAL: i32 = relop::NA_LOGICAL;
 
-/// A length-1 number as the scalar kernels take it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Num {
     Real(f64),
@@ -22,8 +20,6 @@ pub enum Num {
     Lgl(i32),
 }
 
-/// The value of a plain scalar (`IS_SCALAR`: length 1, standard storage)
-/// with no attributes, as a [`Num`].
 #[inline]
 pub fn plain_num(x: Ref<'_>) -> Option<Num> {
     // (ALTREP is not standard storage, and no instance of robigo's classes
@@ -81,7 +77,6 @@ pub fn arith2(op: u8, x: Num, y: Num, bc: bool) -> (Num, bool) {
     (v, naflag)
 }
 
-/// `op x` (`+x`, `-x`) for a scalar: a logical becomes an integer.
 // R: arithmetic.c:R_unary
 #[inline]
 pub fn arith1(op: u8, x: Num) -> Num {
@@ -93,7 +88,6 @@ pub fn arith1(op: u8, x: Num) -> Num {
     }
 }
 
-/// `x op y` for two scalar numbers: a logical.
 // R: relop.c:numeric_relop
 #[inline]
 pub fn relop2(op: u8, x: Num, y: Num) -> i32 {
@@ -106,7 +100,6 @@ pub fn relop2(op: u8, x: Num, y: Num) -> i32 {
     }
 }
 
-/// `!x` for a scalar.
 // R: logic.c:lunary
 #[inline]
 pub fn not1(x: Num) -> i32 {
@@ -116,7 +109,6 @@ pub fn not1(x: Num) -> i32 {
     }
 }
 
-/// A scalar as a logical (`&`, `|`, `&&`, `||`, `if`).
 #[inline]
 pub fn as_lgl(x: Num) -> i32 {
     match x {
@@ -125,7 +117,6 @@ pub fn as_lgl(x: Num) -> i32 {
     }
 }
 
-/// `x & y` (`op` 1) or `x | y` (2) on scalars.
 #[inline]
 pub fn logic2(op: u16, x: Num, y: Num) -> i32 {
     let (x, y) = (as_lgl(x), as_lgl(y));

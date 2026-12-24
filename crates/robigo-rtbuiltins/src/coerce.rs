@@ -6,7 +6,6 @@
 //!
 //! `PrintDefaults()` reads `options(scipen)`; options do not exist in the
 //! runtime yet (B2b), so the formatting is that of the default options.
-
 pub(crate) mod builtins;
 pub mod vector;
 
@@ -20,8 +19,6 @@ use crate::util::type_to_char;
 use robigo_rtcore::{Char, Cx, Encoding, Ref, View};
 use robigo_text::{Enc, PrintParams, Str, num};
 
-/// `StringFromReal(x)` with explicit `options(scipen)`: the text appended to
-/// `out`; false (nothing appended) for NA, which becomes `NA_STRING`.
 // R: printutils.c:StringFromReal
 pub fn real_string_scipen(out: &mut Vec<u8>, x: f64, dec: &[u8], scipen: i32) -> bool {
     if robigo_text::is_na(x) {
@@ -44,7 +41,6 @@ pub fn real_string_scipen(out: &mut Vec<u8>, x: f64, dec: &[u8], scipen: i32) ->
     true
 }
 
-/// `StringFromInteger(x)`.
 // R: coerce.c:StringFromInteger
 pub fn int_string(out: &mut Vec<u8>, x: i32) -> bool {
     if x == robigo_text::NA_INTEGER {
@@ -70,7 +66,6 @@ pub fn int_string(out: &mut Vec<u8>, x: i32) -> bool {
     true
 }
 
-/// `StringFromLogical(x)`.
 // R: coerce.c:StringFromLogical
 pub fn lgl_string(x: i32) -> Option<&'static [u8]> {
     match x {
@@ -80,8 +75,6 @@ pub fn lgl_string(x: i32) -> Option<&'static [u8]> {
     }
 }
 
-/// `StringFromComplex(x)` under `coerceToString` (15 digits) with explicit
-/// `options(scipen)`: false (nothing appended) when either part is NA.
 // R: coerce.c:StringFromComplex
 pub fn complex_string_scipen(out: &mut Vec<u8>, x: robigo_rtcore::Rcomplex, dec: &[u8], scipen: i32) -> bool {
     let pp = PrintParams { digits: 15, scipen, ..PrintParams::DEFAULT };
@@ -93,25 +86,20 @@ pub fn complex_string_scipen(out: &mut Vec<u8>, x: robigo_rtcore::Rcomplex, dec:
     true
 }
 
-/// `StringFromRaw(x)`: two hex digits.
 // R: coerce.c:StringFromRaw
 pub fn raw_string(out: &mut Vec<u8>, x: u8) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     out.extend_from_slice(&[HEX[(x >> 4) as usize], HEX[(x & 15) as usize]]);
 }
 
-/// A CHARSXP as `robigo-text` reads it.
 pub fn text(c: Char<'_>) -> Str<'_> {
     Str::new(c.bytes(), text_enc(c.enc()))
 }
 
-/// A CHARSXP's bytes and mark, held outside a read, as `robigo-text`
-/// reads them.
 pub fn text_held((b, e): &(Vec<u8>, Encoding)) -> Str<'_> {
     Str::new(b, text_enc(*e))
 }
 
-/// A CHARSXP's mark as `robigo-text` names it.
 pub fn text_enc(e: Encoding) -> Enc {
     match e {
         Encoding::Native => Enc::Native,
@@ -121,47 +109,31 @@ pub fn text_enc(e: Encoding) -> Enc {
     }
 }
 
-/// A character vector's elements, or a vector's as `coerceVector(x,
-/// STRSXP)` would make them: each a string or NA.
 pub struct Strings<'g> {
     kind: Kind<'g>,
 }
 
 enum Kind<'g> {
-    /// a character vector's CHARSXPs, and `NA_STRING`
     Chars(&'g [Char<'g>], Char<'g>),
-    /// coerced: ASCII text, element `i` is `buf[ends[i-1]..ends[i]]`
     Owned { buf: Vec<u8>, ends: Vec<usize>, na: Vec<bool> },
-    /// one string (a symbol's name)
     One(Char<'g>),
-    /// a list's or a pairlist's elements (`coerceVectorList`,
-    /// `coercePairList`): a string of length one as its CHARSXP, anything
-    /// else deparsed
     List(Vec<Elt<'g>>, Char<'g>),
 }
 
-/// An element of [`Kind::List`].
 enum Elt<'g> {
     Char(Char<'g>),
     Deparsed(Vec<u8>),
 }
 
-/// Why a value has no character form here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Uncoercible {
-    /// GNU R's "cannot coerce type '%s' to vector of type 'character'".
     Type(&'static str),
-    /// What robigo does not do yet (the coercion of a list or call
-    /// deparses it): the message's subject.
     NotYet(&'static str),
-    /// GNU R's message for an environment.
     Env,
-    /// The error deparsing an element raised (its message).
     Deparse(String),
 }
 
 impl Uncoercible {
-    /// GNU R's message, or robigo's for what is not implemented.
     pub fn message(self) -> String {
         match self {
             Uncoercible::Type(t) => format!("cannot coerce type '{t}' to vector of type 'character'"),
@@ -172,9 +144,6 @@ impl Uncoercible {
     }
 }
 
-/// A list element as `coerceVectorList(v, STRSXP)` takes it: a string of
-/// length one as itself, anything else `deparse1line_(x, FALSE,
-/// SIMPLEDEPARSE)`.
 // R: coerce.c:coerceVectorList, coercePairList
 fn list_elt<'g>(cx: &'g Cx, x: Ref<'g>) -> Result<Elt<'g>, Uncoercible> {
     if let View::Str(v) = x.view()
@@ -186,8 +155,6 @@ fn list_elt<'g>(cx: &'g Cx, x: Ref<'g>) -> Result<Elt<'g>, Uncoercible> {
 }
 
 impl<'g> Strings<'g> {
-    /// Validate coercibility to character and return the length without
-    /// eagerly formatting atomic numeric/logical/raw vectors.
     pub fn check_and_len(cx: &'g Cx, x: Ref<'g>) -> Result<usize, Uncoercible> {
         Ok(match x.view() {
             View::Str(v) => v.len(),
@@ -205,10 +172,6 @@ impl<'g> Strings<'g> {
         })
     }
 
-    /// `x`'s elements as strings: a character vector's own, or
-    /// `coerceVector(x, STRSXP)`'s for NULL, logical, integer, double and
-    /// raw vectors and a symbol (`ScalarString(PRINTNAME(x))`, as `paste`
-    /// takes it).
     // R: coerce.c:coerceToString
     pub fn of(cx: &'g Cx, x: Ref<'g>) -> Result<Strings<'g>, Uncoercible> {
         let owned = |n: usize, mut f: Box<dyn FnMut(&mut Vec<u8>, usize) -> bool + 'g>| {
@@ -296,7 +259,6 @@ impl<'g> Strings<'g> {
         self.len() == 0
     }
 
-    /// Element `i`: its text, or None for NA.
     #[inline]
     pub fn get(&self, i: usize) -> Option<Str<'_>> {
         match &self.kind {
@@ -323,8 +285,6 @@ impl<'g> Strings<'g> {
         self.get(i).unwrap_or(Str::ascii(b"NA"))
     }
 
-    /// [`Strings::get_or_na`] and whether the text is ASCII, read from the
-    /// CHARSXP's `IS_ASCII` mark (a coerced element is ASCII): no scan.
     #[inline]
     pub fn get_or_na_ascii(&self, i: usize) -> (Str<'_>, bool) {
         match &self.kind {

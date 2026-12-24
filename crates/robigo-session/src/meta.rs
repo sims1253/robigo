@@ -1,7 +1,3 @@
-//! Shared front-end identity, build-commit marker, and GNU R version banner
-//! used by `robigo`, `robigo-rt`, and `libR` (`robigo-libr`).
-
-/// Identity of the binary invoking the CLI front end (`robigo` or `robigo-rt`).
 #[derive(Clone, Copy, Debug)]
 pub struct CliMeta {
     pub name: &'static str,

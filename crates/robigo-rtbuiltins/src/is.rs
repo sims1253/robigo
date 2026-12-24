@@ -1,13 +1,7 @@
-//! coerce.c's `do_is`: the `is.*` type predicates (`is.null`,
-//! `is.character`, `is.numeric`, `is.function`, ...), one function per
-//! names.c `code`. `is.numeric`, `is.matrix` and `is.array` are internal
-//! generics for objects.
-
 use crate::attrib;
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Cx, Dispatched, Generic, Lgl, Out, RResult, Root};
 
-/// `checkArity(op, args)` for a primitive of arity 1.
 fn check_arity1(cx: &mut Cx, call: Root<'_>, args: Args<'_>, name: &str) -> RResult<()> {
     let n = args.len();
     if n != 1 {
@@ -17,7 +11,6 @@ fn check_arity1(cx: &mut Cx, call: Root<'_>, args: Args<'_>, name: &str) -> RRes
     Ok(())
 }
 
-/// The names.c name of each code `do_is` serves.
 const fn is_name(code: i32) -> &'static str {
     match code {
         c if c == NILSXP as i32 => "is.null",
@@ -159,8 +152,6 @@ fn call_from_list(cx: &mut Cx, args: Args<'_>, idx: usize, n: usize, out: Out<'_
 
 const AS_CALL: Generic = Generic::builtin("as.call");
 
-/// `as.call(x)`: a call from a list or expression vector (tagged by its
-/// non-blank names), or a call itself. An internal generic.
 // R: coerce.c:do_ascall
 pub fn do_ascall(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("as.call", false).check_arity(cx, call, args)?;

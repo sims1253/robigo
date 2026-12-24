@@ -7,15 +7,12 @@
 //! which no C code sees: a write to the words there changes only the
 //! holder's limit.
 //! Its own test binary, so that no other test's isolate holds the words.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 
 use robigo_rtcore::{Char, Cx, OwnedIsolate, RResult};
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::Relaxed;
 
-// The symbols C code declares (Rinterface.h): this also checks that each
-// name is its word of the one block the isolate's check reads.
 #[allow(unsafe_code, non_upper_case_globals)]
 // SAFETY: robigo-rtcore defines both as uintptr_t-sized, aligned words that
 // live for the process and are only ever accessed atomically.
@@ -32,7 +29,6 @@ fn deep(cx: &mut Cx, depth: usize) -> RResult<usize> {
     deep(cx, depth + 1).map(|d| d.max(depth) + std::hint::black_box(pad[0]) as usize)
 }
 
-/// The error's message.
 fn message(cx: &mut Cx, e: &robigo_rtcore::RError) -> String {
     let m = cx.exit_objects(e).0;
     let v = m.as_vector::<Char<'_>>().expect("a message");
@@ -47,13 +43,9 @@ fn only_the_holder_of_the_process_c_stack_words_reads_them() {
         eprintln!("skipped: no C stack limit on the test thread");
         return;
     };
-    // the first isolate, this thread's home, holds the process words:
-    // they are its bounds
     assert_eq!(R_CStackLimit.load(Relaxed), a_limit);
     let a_start = R_CStackStart.load(Relaxed);
 
-    // a second isolate, on a thread with a 16 MiB stack, while the first
-    // lives: its check uses its own bounds
     const STACK: usize = 16 << 20;
     std::thread::Builder::new()
         .stack_size(STACK)
@@ -80,8 +72,6 @@ fn only_the_holder_of_the_process_c_stack_words_reads_them() {
             assert!(usage > b_limit && usage < STACK, "usage {usage} is not past its own limit {b_limit}");
             cx.resolve_exit(e, None);
 
-            // C writing R_CStackLimit in this isolate writes the process
-            // words, which only the holder reads: this isolate's limit stays
             let before = cx.c_stack_info().limit;
             cx.call_out(|_| R_CStackLimit.store(a_limit / 2, Relaxed));
             let after = cx.c_stack_info().limit;

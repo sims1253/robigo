@@ -1,8 +1,3 @@
-//! Pure-Rust port of GNU R 4.6.2's `src/library/stats/src/lminfl.f`.
-//!
-//! Computes regression diagnostics: hat matrix diagonal and leave-one-out
-//! residual standard deviations (`sigma`).
-
 use robigo_numerics::linpack::{Qrsl, dqrsl};
 
 /// Linear model influence diagnostics (`lminfl.f:lminfl`).

@@ -21,7 +21,6 @@
 //! written back as that name, so their records round-trip as bytes too.
 //! (V3's crosscheck of base.rdb's closures needs base started: robigo-rtapi's
 //! tests/rdb_crosscheck.rs.)
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 #[path = "common/rdb.rs"]
@@ -31,10 +30,8 @@ use rdb::{get_namespace, in_hook, inflate_record, out_hook, rdx_records};
 use robigo_rt::serialize::{Format, serialize_bytes, unserialize_bytes};
 use robigo_rtcore::{Cx, Locale, Ref, Root, View};
 
-/// The packages whose databases the bar reads.
 const PACKAGES: [&str; 3] = ["base", "compiler", "tools"];
 
-/// `PKG.roundtrip`: each record's name and GNU R's re-serialization.
 fn gnur_roundtrips(what: &str, b: &[u8]) -> std::collections::HashMap<String, Vec<u8>> {
     let mut m = std::collections::HashMap::new();
     let mut i = 0;
@@ -59,7 +56,6 @@ fn gnur_roundtrips(what: &str, b: &[u8]) -> std::collections::HashMap<String, Ve
 struct Tally {
     same: usize,
     stored: usize,
-    /// Read or write errors.
     errors: Vec<String>,
     differ: Vec<String>,
 }

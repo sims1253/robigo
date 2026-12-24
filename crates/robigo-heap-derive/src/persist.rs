@@ -13,7 +13,6 @@
 //!   `Default`). A non-empty reason is required.
 //! - `#[persist(with = "path")]`: delegates to `path::encode(field, enc)`,
 //!   `path::decode(dec)`, and `path::diff(a, b, cmp)`.
-
 use proc_macro2::{Ident, Span, TokenStream};
 use quote::{format_ident, quote, quote_spanned};
 use syn::spanned::Spanned;

@@ -6,7 +6,6 @@
 //! environment the conformance suites use (`LANGUAGE=en LC_ALL=C.UTF-8
 //! TZ=UTC R_DEFAULT_PACKAGES=NULL`). The corpora in echo mode check the
 //! transcript over whole files; these cases check the reader's edges.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -15,7 +14,6 @@ use std::process::Stdio;
 #[path = "common/db_tree.rs"]
 mod db_tree;
 
-/// The input files, by name.
 fn inputs() -> Vec<(&'static str, Vec<u8>)> {
     let long = format!("x <- c({})\nlength(x)\n", vec!["1"; 2100].join(", "));
     vec![
@@ -51,11 +49,8 @@ fn inputs() -> Vec<(&'static str, Vec<u8>)> {
     ]
 }
 
-/// What GNU R 4.6.2 does: (name, arguments, stdin, stdout, stderr, status).
 type Case = (&'static str, Vec<&'static str>, Option<&'static str>, Vec<u8>, &'static [u8], i32);
 
-/// `PrintGreeting` as GNU R 4.6.2 prints it on x86_64 Linux (setup_Rmainloop,
-/// R without `--quiet`), recorded in the oracle image.
 const GREETING: &[u8] = b"\nR version 4.6.2 (2026-10-29) -- \"Diversified Portfolio\"\nCopyright (C) 2026 The R Foundation for Statistical Computing\nPlatform: x86_64-pc-linux-gnu\n\nR is free software and comes with ABSOLUTELY NO WARRANTY.\nYou are welcome to redistribute it under certain conditions.\nType 'license()' or 'licence()' for distribution details.\n\nR is a collaborative project with many contributors.\nType 'contributors()' for more information and\n'citation()' on how to cite R or R packages in publications.\n\nType 'demo()' for some demos, 'help()' for on-line help, or\n'help.start()' for an HTML browser interface to help.\nType 'q()' to quit R.\n\n";
 
 fn cases(long_src: &[u8]) -> Vec<Case> {
@@ -211,8 +206,6 @@ fn cases(long_src: &[u8]) -> Vec<Case> {
             b"",
             2,
         ),
-        // no FILE and no -e: stdin, not a terminal here, is the console
-        // (`R --vanilla --no-echo < script`, as GNU R's own build runs R)
         (
             "stdin-no-echo",
             vec!["--vanilla", "--no-echo"],
@@ -245,9 +238,6 @@ fn cases(long_src: &[u8]) -> Vec<Case> {
             2,
         ),
     ];
-    // R without --quiet: the greeting first (the -f file's, and stdin's),
-    // recorded on x86_64 Linux with glibc (version.rs's platform(), and the
-    // recorded Platform line)
     if cfg!(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64")) {
         let greet: [Case; 2] = [
             (
@@ -281,7 +271,6 @@ fn run(dir: &Path, args: &[&str], stdin: Option<&str>) -> (Vec<u8>, Vec<u8>, i32
     run_env(dir, args, stdin, &[])
 }
 
-/// [`run`] with `env` set on top of its environment.
 fn run_env(dir: &Path, args: &[&str], stdin: Option<&str>, env: &[(&str, &str)]) -> (Vec<u8>, Vec<u8>, i32) {
     let mut cmd = db_tree::rt_command();
     cmd.args(args).current_dir(dir).env("LANGUAGE", "en").env("LC_ALL", "C.UTF-8").env("TZ", "UTC");
@@ -438,8 +427,6 @@ fn a_c_locale_refuses_non_ascii_outside_strings_whatever_n() {
     }
 }
 
-/// Without a save action, R on stdin stops at once: it does not wait for
-/// the input to end (a pipe left open).
 #[test]
 fn the_save_check_does_not_wait_for_stdin() {
     let mut cmd = db_tree::rt_command();
@@ -467,8 +454,6 @@ fn the_save_check_does_not_wait_for_stdin() {
     );
 }
 
-/// Interactive R starts without requiring `--no-save` or `--vanilla` (bare
-/// `robigo` from a terminal opens a REPL cleanly and exits 0 on EOF).
 #[test]
 fn interactive_r_without_a_save_action_starts() {
     let (out, err, status) = run(&std::env::temp_dir(), &["--interactive", "--quiet"], None);
@@ -540,8 +525,6 @@ fn keep_source_true_is_accepted_and_keep_pkg_source_read() {
             run_env(&std::env::temp_dir(), &["--vanilla", "-e", expr], None, &[("R_KEEP_PKG_SOURCE", v)]);
         assert_eq!((String::from_utf8_lossy(&out).as_ref(), status), (want, 0), "R_KEEP_PKG_SOURCE={v}");
     }
-    // sys.source(keep.source = getOption("keep.source.pkgs")): the
-    // function it defines keeps its source
     let dir = std::env::temp_dir();
     let f = dir.join(format!("robigo-rt-cli-keep-pkg-source-{}.R", std::process::id()));
     std::fs::write(&f, "g <- function(y)   y  # kept\n").unwrap();
@@ -602,10 +585,8 @@ fn the_session_temp_dir_is_removed_at_every_orderly_end() {
     }
 }
 
-/// Regression tests for G3-cleanup Cluster C (#1086, #1091, #1092, #1094).
 #[test]
 fn connections_unserialize_and_startup_sigint_match_gnu_r() {
-    // #1092, #1094 (con->save reset on open, load(verbose) depth after error), #1091 (text unserialize EOF)
     let script = r#"
 p1 <- tempfile(); writeBin(as.raw(1:10), p1)
 stopifnot(identical(tryCatch(readBin(gzfile(p1), "raw", 10), error = conditionMessage), "can only read from a binary connection"))
@@ -640,7 +621,6 @@ cat("OK\n")
     assert!(!after_nested.contains("[1]"), "nested-error unserialize should suppress trace: {after_nested:?}");
     assert!(after_nested.contains("OK"), "stdout: {out_s}");
 
-    // #1086: SIGINT during startup profile reaches options(interrupt) instead of killing the process
     let prof = std::env::temp_dir().join(format!("robigo-sigint-prof-{}.R", std::process::id()));
     std::fs::write(
         &prof,
@@ -658,9 +638,6 @@ cat("OK\n")
     assert!(!out_s.contains("NO"), "script should not run after startup interrupt: out={out_s:?}");
 }
 
-/// `robigo parse [--check] FILE` matches GNU R on rejections (pipe `[`,
-/// bare `_`, contextstack overflow, invalid multibyte bytes) and accepts
-/// valid inputs including glibc-valid UTF-8 > U+10FFFF (#4, #559).
 #[test]
 fn parse_subcommand_oracle_parity_and_check_mode() {
     let dir = std::env::temp_dir().join(format!("robigo-parse-cli-{}", std::process::id()));
@@ -720,9 +697,6 @@ fn parse_subcommand_oracle_parity_and_check_mode() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Regression tests for #1114 (f2, f9, f10, f11, f14): deparse invalid MBCS,
-/// on.exit `add` validation order, 8192-byte identifier overflow, `$` with
-/// `...` as object, and `[[Inf]]<-` / `[[1e300]]<-` out-of-bounds.
 #[test]
 fn shared_auto_always_differences_match_gnu_r() {
     let script = r#"
@@ -866,8 +840,6 @@ stopifnot(identical(r2, 2L), identical(w2, 2L))
 cat("ALL_1136_OK\n")
 "#;
 
-/// [`C1_1136_SCRIPT`] under `ROBIGO_RT_COMPILER=mode`: it exits 0 and
-/// prints ALL_1136_OK.
 fn c1_1136_script(mode: &str) {
     let (out, err, status) =
         run_env(&std::env::temp_dir(), &["--vanilla", "-e", C1_1136_SCRIPT], None, &[("ROBIGO_RT_COMPILER", mode)]);
@@ -922,9 +894,6 @@ fn c1_complex_assignment_edge_cases_1136_returnjmp() {
     }
 }
 
-/// Regression tests for #1090 (streaming `parse(con)` stops at first syntax
-/// error on closed and open connections) and #593 (binary reads after
-/// `parse(n=)` / parse error return raw pre-CR-mapping, pre-iconv bytes).
 #[test]
 fn parse_conn_streaming_and_raw_binary_unread() {
     let script = r##"
@@ -1518,7 +1487,6 @@ cat("CONN_593_1090_OK\n")
     assert_eq!(status, 0, "stdout={out_s:?}\nstderr={err_s:?}");
     assert!(out_s.contains("CONN_593_1090_OK"), "stdout={out_s:?}\nstderr={err_s:?}");
 
-    // #1090 (Sol R11 #1 & R12 #1, #7): LC_ALL=C parses raw 0xff bytes, keep.parse.data with bidi, and \u + 0xff -> U+FFFD
     let c_locale_script = r##"
 rc1 <- rawConnection(c(charToRaw('"'), as.raw(0xff), charToRaw('a"\n2\n')), "rb")
 stopifnot(identical(length(parse(rc1, n = 1L)), 1L))

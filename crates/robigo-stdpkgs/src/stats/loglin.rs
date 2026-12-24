@@ -1,6 +1,3 @@
-//! Pure-Rust port of GNU R 4.6.2's `stats/src/loglin.c` (Algorithm AS 51):
-//! `LogLin` (iterative proportional fitting of contingency table marginals).
-
 use super::common::*;
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Cx, RResult, Root, Scope, Sexp};
@@ -218,7 +215,6 @@ fn loglin_core(
     if maxit > 1 { Ok((maxit as i32, 3)) } else { Ok((1, 0)) }
 }
 
-/// `.Call(C_LogLin, dtab, conf, table, start, snmar, eps, iter)`
 // R: stats/src/loglin.c:LogLin
 #[cold]
 #[allow(clippy::too_many_arguments)]

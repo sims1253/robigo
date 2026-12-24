@@ -1,12 +1,7 @@
-//! `util::match_args` (GNU R's `matchArgs_NR`): its fast path for the
-//! common shape, and the inputs that must take the full matcher.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use robigo_rtbuiltins::util::match_args;
 use robigo_rtcore::{Char, Cx, Options, OwnedIsolate};
 
-/// `match_args(formals, args)` for arguments `1, 2, ...` tagged by `tags`:
-/// the formal each argument went to, or the error's message.
 fn matched(cx: &mut Cx, formals: &[&str], tags: &[Option<&str>]) -> Result<Vec<Option<usize>>, String> {
     cx.scope(|cx, s| {
         let call = s.root(cx, cx.nil());

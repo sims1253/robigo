@@ -15,7 +15,7 @@ You are in your own git worktree of the repository, checked out from `main`. Wor
 - `docs/architecture.md` and `docs/g3.md` (the runtime: heap, isolate, slot frames, VM, JIT, C API)
 - `docs/verification.md` (every check and how to run it)
 - `docs/workstreams.md`: the Protocol section, "The workspace" and your track. Follow the protocol.
-- `docs/ledger/README.md`; keep your track's ledger in `docs/ledger/<track>.md`. Read `docs/ledger/g3/2026-12-07-m8-exit.md` for where G3 ended and the other ledgers that mention your area.
+- Keep your track's ledger in `docs/ledger/<track>.md`. Older ledgers are in git history (`git show 0bdfb148a:PATH`): `docs/ledger/README.md`, `docs/ledger/g3/2026-12-07-m8-exit.md` for where G3 ended, and the others that mention your area (`git ls-tree -r --name-only 0bdfb148a docs/ledger`).
 
 ## Ground rules
 

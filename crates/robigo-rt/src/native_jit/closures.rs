@@ -42,7 +42,6 @@ use robigo_rtbuiltins::kernel::relop::{EQOP, GEOP, GTOP, LEOP, LTOP, NA_LOGICAL,
 use robigo_rtcore::{Cx, RResult, RawBinding, Scalar, Slot, Tag};
 use std::collections::HashMap;
 
-/// Maximum formals supported by Tier 1 native closures.
 pub(crate) const MAX_ARGS: usize = 4;
 /// Maximum recursion depth allowed inside a single native closure invocation
 /// (keeps C stack usage strictly bounded well below `R_CStackLimit`).
@@ -76,7 +75,6 @@ impl std::hash::Hash for ClosureKey {
 /// (scalars passed as raw `u64` bits: `f64::to_bits` or zero-extended `u32`).
 pub(crate) type ClosureFn = unsafe extern "C" fn(*mut JitCtx, u64, u64, u64, u64) -> u64;
 
-/// A guarded free scalar variable read inside a pure closure (e.g. `F`/`T` from `base`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FreeScalarGuard {
     pub sym: Sexp,
@@ -84,7 +82,6 @@ pub(crate) struct FreeScalarGuard {
     pub raw: u64,
 }
 
-/// Guard metadata for a non-self pure scalar closure called from a compiled closure.
 #[derive(Clone, Debug)]
 pub(crate) struct SubCalleeGuard {
     pub sym: Sexp,
@@ -121,9 +118,6 @@ unsafe fn probe_free_scalar(cx: &Cx, sym: Sexp, cloenv: Sexp) -> Option<(JType, 
     }
 }
 
-/// Verify all transitive guards (operator bindings, free scalar bindings, and
-/// sub-callees) for a compiled pure closure whose enclosure is `cloenv`.
-///
 /// # Safety
 /// `cloenv` is a live environment of this isolate.
 pub(crate) unsafe fn closure_guards_ok(
@@ -188,9 +182,7 @@ pub(crate) struct CompiledClosure {
     /// Operator symbols lowered in recursive argument expressions (`+`, `-`, `*`, `/`, `(`)
     /// that must still resolve to base's bindings in `fun`'s enclosure.
     pub(crate) guard_syms: Vec<Sexp>,
-    /// Guarded free scalar bindings read in `fun`'s enclosure (e.g. `F`, `T`).
     pub(crate) free_scalars: Vec<FreeScalarGuard>,
-    /// Non-self pure scalar closures called directly from `fun`.
     pub(crate) sub_callees: Vec<SubCalleeGuard>,
     /// True when the closure is guaranteed to compute a fresh scalar result
     /// rather than forwarding an input argument (preserving `tracemem` / object
@@ -203,12 +195,9 @@ pub(crate) struct CompiledClosure {
     /// AST body (`0` for `Profile::Bc`), so `options(expressions = ...)`
     /// overflows are never elided.
     pub(crate) eval_depth_req: i32,
-    /// `Cx::watched_changes()` at compile time.
     pub(crate) watched: u64,
 }
 
-/// Metadata for a pure scalar closure compiled to be called directly from a
-/// native loop (`loops.rs`) or another native closure.
 pub(crate) struct PureCallee {
     pub(crate) func_id: FuncId,
     pub(crate) self_sym: Option<Sexp>,
@@ -217,7 +206,6 @@ pub(crate) struct PureCallee {
     pub(crate) sub_callees: Vec<SubCalleeGuard>,
 }
 
-/// Summary returned by [`probe_pure_callee`].
 pub(crate) struct PureCalleeProbe {
     pub(crate) ret_ty: JType,
     pub(crate) self_sym: Option<Sexp>,
@@ -226,9 +214,6 @@ pub(crate) struct PureCalleeProbe {
     pub(crate) sub_callees: Vec<SubCalleeGuard>,
 }
 
-/// Analyze a closure as a pure scalar callee for a compiled loop (does NOT
-/// require the closure to contain a loop or self-recursion).
-///
 /// # Safety
 /// `fun` and `code` are live objects of this isolate.
 pub(crate) unsafe fn probe_pure_callee(
@@ -691,7 +676,6 @@ pub(crate) enum ClosureEntry {
     /// Rejected for direct VM calls (`try_call`, which requires loop/recursion).
     /// Does NOT disqualify apply calls (`resolve_apply_closure`).
     Rejected,
-    /// Rejected for apply calls (`resolve_apply_closure`) on this specialization key.
     ApplyRejected,
 }
 
@@ -1251,8 +1235,6 @@ unsafe fn try_call_hot(
     Ok(true)
 }
 
-/// Resolved native closure ready for tight-loop invocation from `batch_vapply`
-/// / `batch_lapply`.
 pub(crate) struct ResolvedApplyClosure {
     pub(crate) code_ptr: ClosureFn,
     pub(crate) meta_idx: u32,
@@ -1404,9 +1386,6 @@ pub(crate) unsafe fn resolve_apply_closure(
                 None => return None,
             }
         } else {
-            // `Profile::Eval` closure (e.g. closure created inside an uncompiled
-            // function frame, skipped by GNU R's `R_CheckJIT`): compile a single
-            // pure scalar AST expression body directly.
             let t_analyze = super::jit_now();
             // SAFETY: `fun` is a live closure.
             let (expr, guard_syms, eval_ticks, eval_depth_req) =
@@ -1510,7 +1489,6 @@ pub(crate) unsafe fn resolve_apply_closure(
     Some(ResolvedApplyClosure { code_ptr, meta_idx, code_stamp, ret_ty, fresh_result, eval_ticks })
 }
 
-/// Record batch closure entries/bails in `Engine::stats`.
 pub(crate) fn record_apply_stats(cx: &Cx, entries: u64, bails: u64) {
     if let Some(eng) = cx.ext::<super::Engine>() {
         let mut inner = eng.inner.borrow_mut();
@@ -1669,7 +1647,6 @@ unsafe fn code_can_ever_be_native(cx: &Cx, fun: Sexp, code: Sexp) -> bool {
     has_call_or_loop
 }
 
-/// Evaluate a plain scalar constant, symbol, or early-pure call argument without allocating.
 pub(super) unsafe fn eval_pure_scalar_arg(cx: &Cx, expr: Sexp, rho: Sexp) -> Option<(JType, u64)> {
     // SAFETY: `expr` and `rho` are live; nothing collects.
     unsafe {
@@ -1716,7 +1693,6 @@ unsafe fn slot_to_jtype_raw(_cx: &Cx, s: Slot) -> Option<(JType, u64)> {
     }
 }
 
-/// Simple pure AST expression for self-recursive call arguments (e.g. `n - 1`).
 #[derive(Clone, Debug)]
 enum SelfArgExpr {
     ConstReal(f64),
@@ -1752,7 +1728,6 @@ impl SelfArgExpr {
     }
 }
 
-/// Call target for a non-self pure scalar closure invoked inside a compiled closure.
 struct SubCallPlan {
     sym: Sexp,
     fun: Sexp,
@@ -1770,27 +1745,17 @@ struct ClosurePlan {
     slot_types: Vec<Option<JType>>,
     ret_ty: JType,
     self_sym: Option<Sexp>,
-    /// Operator symbols lowered in recursive argument expressions (`+`, `-`, `*`, `/`, `(`).
     guard_syms: Vec<Sexp>,
-    /// Guarded free scalar bindings read in `fun`'s enclosure (e.g. `F`, `T`).
     free_scalars: Vec<FreeScalarGuard>,
-    /// Map `Op::GetVar` PC (with `ins.f == 0`) -> `(JType, raw_bits)`.
     free_var_reads: HashMap<usize, (JType, u64)>,
-    /// For each self-recursive `Op::Call` PC: compiled argument expressions.
     self_calls: HashMap<usize, Vec<SelfArgExpr>>,
-    /// For each non-self pure closure `Op::Call` PC: callee info and argument expressions.
     sub_calls: HashMap<usize, SubCallPlan>,
-    /// Guard entries for all non-self sub-callees discovered during analysis.
     sub_callee_guards: Vec<SubCalleeGuard>,
     fresh_result: bool,
     reachable: Vec<bool>,
     reg_types_before: Vec<Vec<Option<JType>>>,
 }
 
-/// Analyze a single-expression `Profile::Eval` closure body directly from its
-/// AST (`fun.cdr()`), for pure scalar `lapply`/`vapply` closures like
-/// `function(x) x + 1.5` or `function(x, y) x + 1.5 * y`.
-///
 /// # Safety
 /// `fun` is a live `CLOSXP` of this isolate; `1 <= nargs <= MAX_ARGS`.
 #[cold]
@@ -2013,7 +1978,6 @@ fn compile_ast_apply_closure(
     })
 }
 
-/// Analyze a `Profile::Bc` closure body for Tier 1 native compilation.
 #[cold]
 unsafe fn analyze_closure(
     cx: &Cx,
@@ -2030,8 +1994,6 @@ unsafe fn analyze_closure(
     if v.profile != Profile::Bc || v.nregs > 32 || v.nins > 128 {
         return Err(RejectReason::SizeOrArity);
     }
-    // Verify exact positional arity (`== nargs`, no `...` formal) for both
-    // standalone and direct loop calls.
     let nil = cx.nil().sexp();
     let dots = crate::prims::state(cx).syms.dots;
     // SAFETY: `fun.car()` is `fun`'s live formals pairlist.
@@ -2591,8 +2553,6 @@ unsafe fn analyze_closure(
     infer.ok_or(RejectReason::TypeInference)
 }
 
-/// Parse a small pure scalar expression (like `n - 1` or `n - 2`) for a self-call argument,
-/// recording every lowered operator symbol in `guard_syms` for dynamic base-binding checks.
 unsafe fn parse_self_arg_expr(
     cx: &Cx,
     expr: Sexp,
@@ -2606,8 +2566,6 @@ unsafe fn parse_self_arg_expr(
         .map(|(e, _, _)| e)
 }
 
-/// Bounded AST parser for pure scalar expressions, enforcing `max_depth` and
-/// node `budget` during recursion and returning `(expr, eval_ticks, max_depth)`.
 unsafe fn parse_self_arg_expr_bounded(
     cx: &Cx,
     expr: Sexp,

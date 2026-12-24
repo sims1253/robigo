@@ -1,7 +1,3 @@
-//! G3's tracing GC keeps memory bounded on cyclic environments/closures
-//! (docs/design.md §5.6): unreachable cycles are reclaimed automatically
-//! without requiring manual `gc()` calls.
-
 mod common;
 
 fn run_expr(expr: &str) -> String {
@@ -17,8 +13,6 @@ fn run_expr(expr: &str) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
-/// 300 unreachable cycles of 1 MB each (300 MB total allocated): G3's tracing
-/// GC reclaims all of them so every finalizer runs.
 #[test]
 fn leaked_cycles_are_reclaimed_automatically() {
     let out = run_expr(
@@ -38,8 +32,6 @@ fn leaked_cycles_are_reclaimed_automatically() {
     assert_eq!(n, 300, "expected all cyclic environments to be reclaimed, got {n}/300");
 }
 
-/// Unreachable cycles stay bounded under a tight `R_MAX_VSIZE` limit without
-/// running out of vector memory.
 #[test]
 fn cyclic_allocations_stay_bounded_under_vsize_limit() {
     let robigo = common::robigo_bin();

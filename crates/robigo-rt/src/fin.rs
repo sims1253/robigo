@@ -1,20 +1,9 @@
-//! Finalizers: GNU R's `RunFinalizers` and `R_RunWeakRefFinalizer`
-//! (memory.c), run where GNU R runs them (docs/g3.md §3 item 7): the
-//! evaluation-count polls (`eval.rs`), after `gc()` and at exit.
-//!
-//! The registration side is `reg.finalizer` (B2b's, over
-//! [`register_finalizer`]) and robigo-rtapi's `R_RegisterCFinalizerEx` &
-//! co; a C finalizer runs here as a native entry.
-
 #![allow(unsafe_code)]
 
 use robigo_heap::types::*;
 use robigo_heap::{Sexp, gp};
 use robigo_rtcore::{Cx, RResult, Ref, Root};
 
-/// `R_RegisterFinalizerEx(s, fun, onexit)` for an R function `fun`:
-/// GNU R's "can only weakly reference/finalize reference objects" for a
-/// key that is not an environment or external pointer.
 // R: memory.c:R_RegisterFinalizerEx, NewWeakRef
 pub fn register_finalizer(cx: &mut Cx, key: Root<'_>, fun: Root<'_>, onexit: bool) -> RResult<()> {
     let k = key.bind(cx).sexp();
@@ -100,8 +89,6 @@ pub fn run_pending_finalizers(cx: &mut Cx) {
     }
 }
 
-/// `R_RunWeakRefFinalizer(w)`: clear the reference, then call the
-/// finalizer on the key in the global environment.
 // R: memory.c:R_RunWeakRefFinalizer
 pub fn run_weak_ref_finalizer(cx: &mut Cx, w: Root<'_>) -> RResult<()> {
     if w.bind(cx).sexptype() != WEAKREFSXP {
@@ -131,8 +118,6 @@ pub fn run_weak_ref_finalizer(cx: &mut Cx, w: Root<'_>) -> RResult<()> {
         cx.set_interrupts_suspended(true);
         let f = fun.bind(cx);
         let r = if let Some(cfun) = c_finalizer(f) {
-            // a C finalizer (MakeCFinalizer's raw vector): cfun(key), as a
-            // native entry whose argument C now holds
             let k = key.bind(cx).sexp().as_ptr() as usize;
             // SAFETY: the raw vector holds the `void (*)(SEXP)`
             // R_RegisterCFinalizerEx registered; the key is rooted above.
@@ -171,16 +156,12 @@ fn c_finalizer(fun: Ref<'_>) -> Option<*const std::ffi::c_void> {
     Some(usize::from_ne_bytes(w) as *const std::ffi::c_void)
 }
 
-/// `R_RunExitFinalizers()`, at the end of the session (`R_CleanUp`): the
-/// finalizers registered with `onexit = TRUE` run, with any still pending.
 // R: memory.c:R_RunExitFinalizers
 pub fn run_exit_finalizers(cx: &mut Cx) {
     cx.queue_exit_finalizers();
     run_pending_finalizers(cx);
 }
 
-/// `gc()`'s collection and its `R_RunPendingFinalizers` (memory.c:3093):
-/// what the R-level `gc()` builtin (B2b) does around its report.
 pub fn gc(cx: &mut Cx) {
     cx.collect();
     run_pending_finalizers(cx);

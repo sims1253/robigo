@@ -22,7 +22,6 @@
 //! tuple-field bindings are local variables with `Span::mixed_site()`
 //! hygiene, and the visitor's type parameter is renamed until no type
 //! parameter of the input has its name.
-
 #![forbid(unsafe_code)]
 
 // The checkout this crate is built from (.cargo/config.toml): cargo then
@@ -127,16 +126,12 @@ fn expand(mut input: DeriveInput) -> syn::Result<TokenStream> {
     })
 }
 
-/// The methods a struct's `#[trace(...)]` names: `freeze = "method"` and
-/// `search_path = "method"`, each at most once.
 #[derive(Default)]
 struct Hooks {
     freeze: Option<Ident>,
     search_path: Option<Ident>,
 }
 
-/// The type's `#[trace(freeze = "...", search_path = "...")]`, on a struct
-/// only. Any other `#[trace(...)]` on the type is an error, as before.
 fn container_hooks(input: &DeriveInput) -> syn::Result<Hooks> {
     let mut hooks = Hooks::default();
     for a in input.attrs.iter().filter(|a| a.path().is_ident("trace")) {
@@ -160,8 +155,6 @@ fn container_hooks(input: &DeriveInput) -> syn::Result<Hooks> {
             if slot.is_some() {
                 return Err(syn::Error::new(m.span(), "one method per key"));
             }
-            // (a value that is no identifier is a diagnostic at the
-            // attribute, not a panic in the derive: Sol r11 S16)
             *slot = Some(m.parse::<Ident>()?);
             Ok(())
         })?;
@@ -180,8 +173,6 @@ fn visitor() -> Ident {
     Ident::new("__robigo_v", Span::mixed_site())
 }
 
-/// `#[trace(...)]` is for fields: on `what` (the type, a variant) it would
-/// do nothing, so it is an error.
 fn no_trace_attribute(attrs: &[syn::Attribute], what: &str) -> syn::Result<()> {
     match attrs.iter().find(|a| a.path().is_ident("trace")) {
         Some(a) => Err(syn::Error::new(
@@ -192,8 +183,6 @@ fn no_trace_attribute(attrs: &[syn::Attribute], what: &str) -> syn::Result<()> {
     }
 }
 
-/// A pattern binding every traced field of `fields` by mutable reference,
-/// and the calls that trace them.
 fn destructure(fields: &Fields) -> syn::Result<(TokenStream, TokenStream)> {
     let v = visitor();
     let mut calls = Vec::new();
@@ -228,7 +217,6 @@ fn destructure(fields: &Fields) -> syn::Result<(TokenStream, TokenStream)> {
     Ok((pattern, quote! { #(#calls)* }))
 }
 
-/// Whether a field carries `#[trace(skip = "reason")]`.
 fn skipped(attrs: &[syn::Attribute]) -> syn::Result<bool> {
     let mut skip = false;
     for a in attrs {

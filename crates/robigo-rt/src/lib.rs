@@ -35,7 +35,6 @@
 //! The `robigo` binary does not depend on this crate (`scripts/rt-ci.py`
 //! checks it), which is why pull requests that touch only the runtime's
 //! crates run CI's `rt` slice.
-
 #![cfg_attr(test, allow(clippy::disallowed_methods))] // inputs: unit tests read the machine directly, no start
 #![deny(unsafe_code)]
 
@@ -106,10 +105,6 @@ pub(crate) mod srcref;
 mod tailcall;
 mod tcache;
 pub mod witness;
-/// The translation cache's writer: its files, written at the end of the
-/// session that translated for it (`ROBIGO_TRANSLATION_CACHE_WRITE`).
-/// Where a translation-cache file's build ID begins (its header's
-/// layout): what a test damages to make a file another build's.
 pub use tcache::format::BUILD_ID_AT as TRANSLATION_CACHE_BUILD_ID_AT;
 pub use tcache::{
     fuzz_decode as translation_cache_fuzz_decode, mismatches as translation_cache_mismatches,
@@ -120,25 +115,16 @@ pub use tcache::{
 mod util;
 pub mod vm;
 
-/// The D9 deaths the evaluators that run compiled code outside the VM make
-/// under `ROBIGO_POISON_DEAD` (tests/poison.rs).
 #[cfg(feature = "poison-dead")]
 #[doc(hidden)]
 pub use early::poison_deaths;
 
 use robigo_rtcore::Cx;
 
-// (the apply hook by name: E6's cost probe, tests/hook_cost.rs)
 pub use call::apply_hook;
 pub use eval::eval;
 pub use ir::Profile;
 
-/// Make `cx`'s isolate an R session's: the primitives the VM knows bound
-/// in base (and the `.Internal`s as their symbols' INTERNAL), the
-/// evaluator's hooks installed (`eval`, `apply`, `force`), the profile `ROBIGO_RT_PROFILE`
-/// forces on every code object (`eval` or `bc`; unset: GNU R's decisions,
-/// [`jit`], with GNU R's JIT settings from the environment). Panics on any
-/// other value of the variable.
 pub fn install(cx: &mut Cx) {
     let forced = match robigo_inputs::var("ROBIGO_RT_PROFILE").as_deref() {
         Ok("eval") => Some(Profile::Eval),
@@ -167,7 +153,6 @@ fn retry_torture_from_env() -> bool {
     }
 }
 
-/// [`install`] with the profile given (tests run both).
 pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
     // the parser's reads of the environment (`_R_USE_PIPEBIND_`) through
     // robigo-inputs, which records them (robigo-syntax, published, does not
@@ -272,11 +257,7 @@ pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
     cx.set_ext(repl::ConsoleStdin::default());
     cx.set_ext(serialize::RdbCache::default());
     cx.set_ext(s4::S4State::default());
-    // Install evaluator, condition-system, dispatch, and gettext hooks in one
-    // typed assembly step (preserving any native-DLL hooks already installed).
     install_runtime_hooks(cx, ref_eval);
-    // `.Options` in base (options.c's InitOptions; the system profile,
-    // which the start runs later, sets the rest)
     robigo_rtbuiltins::options::init_options(cx).expect("robigo: no room for the options");
     // `.Machine` (machine.c's Init_R_Machine, over machar) and `.Platform`
     // (platform.c's Init_R_Platform) in base
@@ -284,8 +265,6 @@ pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
     platform::init_machine(cx).expect("robigo: no room for .Machine");
     platform::init(cx).expect("robigo: no room for .Platform");
     robigo_rtbuiltins::platform::set_soft_versions(cx, env!("ROBIGO_LIBDEFLATE_VERSION"), pcre2_version_string);
-    // the message domains (main.c's BindDomain, in setup_Rmainloop); its
-    // failure is R_Suicide's (stdout this early, status 2)
     if let Err(msg) = robigo_rtbuiltins::errors::bind_domain(cx) {
         println!("Fatal error: {msg}");
         // R_Suicide's R_CleanUp(SA_SUICIDE, 2, 0): an embedding
@@ -295,9 +274,6 @@ pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
     }
 }
 
-/// `EncodeString(c, 0, 0, Rprt_adj_none)` of a string's bytes (which may
-/// hold NULs), at the isolate's locale: the hook rtcore's messages use
-/// (mkCharLenCE's "embedded nul in string").
 // R: printutils.c:EncodeString
 fn encode_string_hook(cx: &robigo_rtcore::Cx, b: &[u8], enc: robigo_rtcore::Encoding) -> Vec<u8> {
     use robigo_rtcore::Encoding;
@@ -325,45 +301,30 @@ fn encode_string_hook(cx: &robigo_rtcore::Cx, b: &[u8], enc: robigo_rtcore::Enco
     out
 }
 
-/// Turn `ROBIGO_MATERIALIZE` mode on or off for later calls (tests run both
-/// modes in one process).
 pub fn set_materialize(cx: &mut Cx, on: bool) {
     prims::state(cx).materialize.set(on);
 }
 
-/// The compiler of later JIT compiles (`ROBIGO_RT_COMPILER`'s choice): for
-/// a session without base's R code and the compiler package, which only V2
-/// can compile in (tests).
 pub fn set_compiler(cx: &mut Cx, c: jit::Compiler) {
     prims::state(cx).compiler.set(c);
 }
 
-/// Turn pure-closure inlining on or off for later calls (`ROBIGO_NO_INLINE`;
-/// tests compare both).
 pub fn set_inline(cx: &mut Cx, on: bool) {
     prims::state(cx).inline.set(on);
 }
 
-/// Turn early evaluation of a translated call's promise code on or off (for
-/// tests: the counts a force makes must not differ).
 pub fn set_early_bytecode(cx: &mut Cx, on: bool) {
     prims::state(cx).early_bytecode.set(on);
 }
 
-/// The calls run inline so far (for tests).
 pub fn inline_runs(cx: &Cx) -> u64 {
     prims::state(cx).inline_runs.get()
 }
 
-/// Define a builtin in base (until B1's registry): `name` bound to a new
-/// primitive whose function is `f`, with names.c's `eval` column and
-/// `arity`. For embedders and tests.
 pub fn define_builtin(cx: &mut Cx, name: &'static str, f: prims::BuiltinFn, eval: i32, arity: i32) {
     define_builtins(cx, &[prims::PrimDef { name, kind: prims::Kind::Builtin(f, prims::Inline::None), eval, arity }]);
 }
 
-/// [`define_builtin`] for several definitions at once: each bound in base,
-/// or as its symbol's INTERNAL when its `eval` column says `.Internal`.
 pub fn define_builtins(cx: &mut Cx, defs: &[prims::PrimDef]) {
     if defs.is_empty() {
         return;
@@ -388,9 +349,6 @@ pub fn define_builtins(cx: &mut Cx, defs: &[prims::PrimDef]) {
     cx.set_ext(st);
 }
 
-/// The state, moved out of the isolate (to grow it), its primitive tables
-/// with room for `more` entries (one allocation each, no growth when the
-/// caller extends them).
 fn take_state(cx: &mut Cx, more: usize) -> prims::RtState {
     let st = prims::state(cx);
     let mut objs = Vec::with_capacity(st.objs.len() + more);
@@ -463,7 +421,6 @@ fn take_state(cx: &mut Cx, more: usize) -> prims::RtState {
     }
 }
 
-/// Check that `robigo-rt` state is clean and snapshottable at boundary 1.
 pub fn can_snapshot(cx: &Cx) -> Result<(), &'static str> {
     let st = prims::state(cx);
     if st.running_finalizers.get() {
@@ -541,7 +498,6 @@ pub fn restore_after_load(
     Ok(())
 }
 
-/// Typed evaluator hook layer (`robigo-rt`) for [`robigo_rtcore::HooksBuilder`].
 pub const fn eval_hooks(ref_eval: bool) -> robigo_rtcore::EvalHooks {
     let (eval, eval_bytecode, eval_call, force_and_call_indexed): (
         robigo_rtcore::EvalFn,
@@ -570,14 +526,10 @@ pub const fn eval_hooks(ref_eval: bool) -> robigo_rtcore::EvalHooks {
     }
 }
 
-/// Typed condition-system and S3 dispatch hook layer (`robigo-rt`) for
-/// [`robigo_rtcore::HooksBuilder`].
 pub const fn condition_hooks() -> robigo_rtcore::ConditionHooks {
     conditions::hooks()
 }
 
-/// Transactional checkpoint hooks for `robigo-rt` (`Connections` sinks and
-/// `RtState` transient flags, `#1276`).
 pub fn rt_checkpoint_hooks() -> robigo_rtcore::CheckpointHooks {
     fn begin(cx: &Cx) -> u64 {
         let Some(st) = cx.ext::<prims::RtState>() else { return u64::MAX };
@@ -639,8 +591,6 @@ pub fn rt_checkpoint_hooks() -> robigo_rtcore::CheckpointHooks {
     robigo_rtcore::CheckpointHooks { begin, commit, rollback }
 }
 
-/// Install `robigo-rt`'s typed evaluator, condition/dispatch, gettext, and
-/// transactional checkpoint hooks into `cx` in a single atomic table update.
 pub fn install_runtime_hooks(cx: &mut Cx, ref_eval: bool) {
     cx.update_hooks(|b| b.with_eval(eval_hooks(ref_eval)).with_conditions(condition_hooks()));
     cx.set_gettext_hook(robigo_rtbuiltins::errors::gettext_hook);
@@ -681,11 +631,6 @@ pub fn finish_restore_defs(cx: &mut Cx) -> Result<(), robigo_rtcore::PersistErro
 // target directory.
 const _: Option<&str> = option_env!("ROBIGO_WORKTREE");
 
-/// `ROBIGO_TORTURE_AFTER_START=1` (a test hook, not a GNU R setting: see
-/// robigo-heap's `torture_after_start_from_env`) with no torture mode to
-/// hold is a mistake that would do nothing silently: the error, or `Ok`.
-/// The modes: gctorture (`R_GCTORTURE`, `ROBIGO_GCTORTURE`, a positive gap),
-/// `ROBIGO_GC_MOVE`, `ROBIGO_RETRY_TORTURE=1`.
 pub fn torture_after_start_check() -> Result<(), String> {
     if !robigo_heap::torture_after_start_from_env() {
         return Ok(());
@@ -717,7 +662,6 @@ pub fn arm_torture_after_start(cx: &mut Cx) {
     cx.arm_torture_after_start();
 }
 
-/// Query the linked PCRE2 library's version string (`pcre2_config_8(PCRE2_CONFIG_VERSION, ...)`).
 // R: platform.c:do_eSoftVersion (PCRE2_CONFIG_VERSION)
 fn pcre2_version_string() -> String {
     const PCRE2_CONFIG_VERSION: u32 = 11;

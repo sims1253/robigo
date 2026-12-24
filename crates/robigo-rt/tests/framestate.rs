@@ -1,6 +1,3 @@
-//! Integration tests for shared logical `FrameState` PC-mapping metadata across
-//! the bytecode VM and Tier 1 Cranelift `native_jit` (`#1330`).
-
 mod common;
 
 use common::*;
@@ -67,8 +64,6 @@ fn framestate_two_layer_lookup_and_active_native_stack_splicing() {
         deopt,
     });
 
-    // Lock-free Layer 1 lookup maps any offset within [start_pc, end_pc) to
-    // the exact logical VM PC, source span, and optional Layer 2 deopt recipe.
     let resolved0 = reg.lookup_native_pc(0x1000_0008).expect("lookup offset 8");
     assert_eq!(resolved0.meta_idx, meta_idx);
     assert_eq!(resolved0.entry.unwrap().vm_pc, 0);
@@ -84,9 +79,6 @@ fn framestate_two_layer_lookup_and_active_native_stack_splicing() {
     assert_eq!(recipe.slots[0].loc, ValueLoc::FrameSlot(0));
     assert!(reg.lookup_native_pc(0x1000_0080).is_none(), "end_pc is exclusive");
 
-    // Simulate an active self-recursive native leaf closure at recursion depth 3
-    // (without pushing any RCNTXT or Act frame) and verify `walk_logical_stack`
-    // and `debug::print_where` both observe all 3 frames cleanly.
     let mut simulated_depth_budget: i32 = 1997; // initial 2000 -> depth 3
     let simulated_deopt_pc: u32 = 7;
     let active = ActiveNativeFrame {
@@ -148,8 +140,6 @@ fn compiled_closure_and_loop_register_pc_maps_and_deopt_recipes() {
     let reg = framestate::registry(s.cx()).expect("FrameStateRegistry must be populated");
     assert!(reg.native_count() >= 2, "expected >= 2 registered native code metas, got {}", reg.native_count());
 
-    // Every registered native unit has valid non-empty PC bounds, sorted Layer 1
-    // pc_map entries, Layer 2 deopt recipes, and resolves via lock-free lookup.
     let mut saw_fib = false;
     let mut saw_loop_deopt = false;
     for idx in 0..reg.native_count() as u32 {

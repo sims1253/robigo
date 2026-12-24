@@ -22,7 +22,6 @@
 //!
 //! The cells are checked to be binding cells (LISTSXP with a symbol tag)
 //! before anything is bound: the raw lookups read them as such.
-
 #![allow(unsafe_code)]
 
 use super::frame::{self, layout};
@@ -35,10 +34,6 @@ use crate::root::Root;
 use robigo_heap::types::*;
 use robigo_heap::{Sexp, env};
 
-/// Whether `list` is a pairlist of binding cells (LISTSXP cells with a
-/// symbol tag; R_NilValue, the empty one, included). Allocates nothing, so
-/// a chain of a table is checked without a copy of it.
-///
 /// # Safety
 /// `list` is live.
 unsafe fn is_binding_list(list: Sexp, nil: Sexp) -> bool {
@@ -56,9 +51,6 @@ unsafe fn is_binding_list(list: Sexp, nil: Sexp) -> bool {
     true
 }
 
-/// The cells of a pairlist of binding cells ([`is_binding_list`]), newest
-/// first.
-///
 /// # Safety
 /// `list` is a live pairlist of binding cells.
 unsafe fn binding_cells(list: Sexp, nil: Sexp) -> Vec<Sexp> {
@@ -90,8 +82,6 @@ impl Cx {
         }
     }
 
-    /// Whether `env` is laid out as GNU R's hashed environment
-    /// (`IS_HASHED`): a table, not a slot frame.
     pub fn env_is_hashed(&self, env: Ref<'_>) -> bool {
         // SAFETY: a live object.
         matches!(unsafe { kind(self.iso(), env.sexp()) }, Kind::Hashed(_))
@@ -132,8 +122,6 @@ impl Cx {
         }
     }
 
-    /// [`Cx::restore_env`] of a hashed shell: the table as read, its fill
-    /// count recounted.
     fn restore_hashed(&mut self, env: Root<'_>, frame: Root<'_>, table: Root<'_>) -> RResult<()> {
         let iso = self.iso();
         let (e, f, t) = (env.bind(self).sexp(), frame.bind(self).sexp(), table.bind(self).sexp());
@@ -252,8 +240,6 @@ impl Cx {
         Ok(())
     }
 
-    /// [`Cx::restore_env`] of an unhashed shell: each cell of FRAME bound,
-    /// oldest first, as a cell-backed overflow slot.
     fn restore_frame(&mut self, env: Root<'_>, frame: Root<'_>, no_table: bool) -> RResult<()> {
         if !no_table {
             return Err(env_error(
@@ -335,8 +321,6 @@ mod tests {
     use crate::sym::BINDING_LOCK;
     use crate::{Cx, OwnedIsolate, Ref, Root, Scope};
 
-    /// A pairlist of binding cells, newest first: `b = 2`, then `a = 1`
-    /// with its binding locked.
     fn frame<'s>(cx: &mut Cx, s: Scope<'s>) -> Root<'s> {
         let o = s.out(cx);
         let f = o.root();
@@ -406,9 +390,6 @@ mod tests {
             let env = o.root();
             cx.build(o, |cx| cx.new_env(cx.nil(), true, 0)).unwrap();
             let chain = frame(cx, s);
-            // a 5-chain table with both cells in chain 3 (lookups find
-            // a binding in whichever chain it is in only by hash, so each
-            // goes where `R_Newhashpjw % 5` puts it)
             let o = s.out(cx);
             let t = o.root();
             cx.build(o, |cx| {
@@ -442,7 +423,6 @@ mod tests {
         });
     }
 
-    /// The message of the error `r` is, resolved.
     fn err(cx: &mut Cx, r: crate::exit::RResult<()>) -> String {
         let e = r.expect_err("an error");
         cx.scope(|cx, s| {
@@ -453,7 +433,6 @@ mod tests {
         })
     }
 
-    /// A new shell, hashed or not.
     fn shell<'s>(cx: &mut Cx, s: Scope<'s>, hashed: bool) -> Root<'s> {
         let o = s.out(cx);
         let env = o.root();
@@ -461,7 +440,6 @@ mod tests {
         env
     }
 
-    /// A list of `n` elements, each `elt` (R_NilValue: an empty chain).
     fn list<'s>(cx: &mut Cx, s: Scope<'s>, n: usize, elt: Option<Root<'_>>) -> Root<'s> {
         let o = s.out(cx);
         let l = o.root();
@@ -476,7 +454,6 @@ mod tests {
         l
     }
 
-    /// A pairlist cell whose tag is not a symbol (an integer).
     fn bad_cell<'s>(cx: &mut Cx, s: Scope<'s>) -> Root<'s> {
         let o = s.out(cx);
         let c = o.root();
@@ -551,7 +528,6 @@ mod tests {
         });
     }
 
-    /// More cells than a slot frame's locations can index.
     #[test]
     #[cfg_attr(miri, ignore = "65,537 cells under Miri")]
     fn a_frame_beyond_the_slot_limit_is_rejected() {
@@ -580,7 +556,6 @@ mod tests {
         });
     }
 
-    /// A frame of `n` bindings `v1 = 1`, ..., `vn = n`, newest first.
     fn long_frame<'s>(cx: &mut Cx, s: Scope<'s>, n: usize) -> Root<'s> {
         let o = s.out(cx);
         let f = o.root();
@@ -597,9 +572,6 @@ mod tests {
         f
     }
 
-    /// The reader's guess: a hashed shell takes FRAME's cells into its own
-    /// table (gp bits kept), grown when the frame does not fit it; a shell
-    /// something has bound into is refused, as the Frame arm refuses one.
     #[test]
     fn a_guessed_hashed_shell_takes_the_frame_into_its_table() {
         let mut iso = OwnedIsolate::new();

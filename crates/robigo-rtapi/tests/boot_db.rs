@@ -1,42 +1,19 @@
-//! L5's boot of base from its database (`ROBIGO_RT_BOOT=rdb`): GNU R's
-//! `R_ReplFile` of R_HOME's `library/base/R/base`, which in the tree
-//! `scripts/rt-home-db.sh` makes is `baseloader.R`, its `..lazyLoad`
-//! binding base from the `base.rdb` robigo-rt wrote (makebasedb.R, booted
-//! from base's source). Checked: base's closures are byte code (from the
-//! database, compiled as they were written), baseloader.R's work after
-//! `..lazyLoad` (the `.C_`/`.F_` symbols, the S3 methods table, the args
-//! environments locked), `InitGraphics`'s `.Device`, and base's names: as
-//! many as GNU R 4.6.2's (`ls(baseenv(), all.names = TRUE)` with
-//! `R_DEFAULT_PACKAGES=NULL`: 1407).
-//!
-//! The tree is not in the repository: each test makes it for cargo's
-//! robigo-rt first when it is missing or stale (`common/db_tree.rs`), and
-//! fails if it cannot.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use std::process::Command;
 
 #[path = "common/db_tree.rs"]
 mod db_tree;
 
-/// What base's boot gives on stderr: nothing. The system profile runs to
-/// its end (its `Sys.info` and `Sys.glob` calls, through
-/// `.expand_R_libs_env_var` and `.libPaths`, are builtins now).
 const PROFILE_STOPS: &str = "";
 
-/// The checkout-shaped directory of cargo's robigo-rt's test tree.
 fn test_tree() -> std::path::PathBuf {
     db_tree::ensure_db_tree(std::path::Path::new(env!("CARGO_BIN_EXE_robigo-rt")))
 }
 
-/// robigo-rt booted from the tree with `args` and the extra environment
-/// `env`: (stdout, stderr, status).
 fn boot(args: &[&std::ffi::OsStr], env: &[(&str, &std::ffi::OsStr)]) -> (String, String, Option<i32>) {
     boot_bin_reading(std::path::Path::new(env!("CARGO_BIN_EXE_robigo-rt")), args, env, &[], None)
 }
 
-/// [`boot`] with the variables `remove` removed after the rest (the
-/// boot's own `R_DEFAULT_PACKAGES=NULL` among them).
 fn boot_without(
     args: &[&std::ffi::OsStr],
     env: &[(&str, &std::ffi::OsStr)],
@@ -45,7 +22,6 @@ fn boot_without(
     boot_bin_reading(std::path::Path::new(env!("CARGO_BIN_EXE_robigo-rt")), args, env, remove, None)
 }
 
-/// [`boot`] with `stdin` as the console's input (None: no stdin).
 fn boot_reading(
     args: &[&std::ffi::OsStr],
     env: &[(&str, &std::ffi::OsStr)],
@@ -54,8 +30,6 @@ fn boot_reading(
     boot_bin_reading(std::path::Path::new(env!("CARGO_BIN_EXE_robigo-rt")), args, env, &[], stdin)
 }
 
-/// [`boot`] with the robigo-rt at `bin` (its R_HOME the install layout's:
-/// `lib/robigo` beside its `bin`).
 fn boot_bin(
     bin: &std::path::Path,
     args: &[&std::ffi::OsStr],
@@ -64,8 +38,6 @@ fn boot_bin(
     boot_bin_reading(bin, args, env, &[], None)
 }
 
-/// [`boot_bin`] with `stdin` as the console's input (None: no stdin), and
-/// the variables `remove` removed last.
 fn boot_bin_reading(
     bin: &std::path::Path,
     args: &[&std::ffi::OsStr],
@@ -158,11 +130,6 @@ fn base_boots_from_its_database() {
     );
 }
 
-/// The start-up files after the system profile, as GNU R 4.6.2 reads them
-/// (Rscript without --vanilla: the user's Renviron and profile read): a
-/// user Renviron's terms and quotes, its invalid line's message (on stdout
-/// this early), the user profile in the global environment, `.First`, and
-/// `.Library.site` gone from it. Recorded on the oracle with the same files.
 #[test]
 fn the_start_up_files_are_read_as_gnu_r_reads_them() {
     let dir = std::env::temp_dir().join(format!("robigo-boot-db-{}", std::process::id()));
@@ -308,9 +275,6 @@ fn a_user_profile_s_errors_end_it_as_in_gnu_r() {
     assert_eq!((caught.0.as_str(), caught.1.as_str(), caught.2), ("one\nscript ran\n", caught_err.as_str(), Some(0)));
 }
 
-/// A default start with no `R_DEFAULT_PACKAGES` attaches all six GNU R 4.6.2
-/// default packages (`datasets`, `utils`, `grDevices`, `graphics`, `stats`,
-/// `methods`) cleanly with no error or warning (recorded on GNU R 4.6.2).
 #[test]
 fn the_default_start_attaches_the_packages_the_tree_has() {
     let expr = "cat(length(getOption('defaultPackages')), search(), '\\n')";
@@ -326,8 +290,6 @@ fn the_default_start_attaches_the_packages_the_tree_has() {
     );
 }
 
-/// A user's own `R_DEFAULT_PACKAGES` naming a package the tree lacks gives
-/// GNU R's warning at the end of the start (recorded on 4.6.2 under C.UTF-8).
 #[test]
 fn a_user_s_default_packages_warn_as_in_gnu_r() {
     let (out, err, status) = boot(
@@ -344,8 +306,6 @@ fn a_user_s_default_packages_warn_as_in_gnu_r() {
     );
 }
 
-/// An unknown `ROBIGO_RT_BOOT` (a typo, or `m1`, M1's deleted loader) is
-/// an error, not the default boot; empty is unset.
 #[test]
 fn an_unknown_boot_is_an_error() {
     for boot in ["rbd", "m1"] {
@@ -451,8 +411,6 @@ fn cached_tree(what: &str) -> Scratch {
     tmp
 }
 
-/// A scratch tree (a full copy of the database tree and its cache) that
-/// removes itself when dropped, on every exit path of a test.
 struct Scratch(std::path::PathBuf);
 
 impl std::ops::Deref for Scratch {
@@ -468,8 +426,6 @@ impl Drop for Scratch {
     }
 }
 
-/// This binary's writer run on the tree copy `tmp` (its `-cache` directory
-/// there).
 fn write_cache(tmp: &std::path::Path) {
     let mine = tmp.join(".robigo/rt-home-db-cache");
     let force = "for (p in c('base', 'compiler')) { ns <- asNamespace(p); for (n in ls(ns, all.names = TRUE)) \
@@ -590,12 +546,6 @@ fn a_verification_stopped_for_a_retry_compares_nothing() {
     assert_eq!(count("differing"), 0, "{line}");
 }
 
-/// The translation cache beside the tree (C1, crates/robigo-rt/src/tcache.rs):
-/// a copy of the tree gets its cache from this binary's writer (the binary
-/// under test need not be the one that built the tree, whose cache would be
-/// another build's), and a start from it uses it; with the cache absent,
-/// stale (another build's: its build ID changed) or unreadable, a start is
-/// as with none: the same output, no message, every lookup a miss.
 #[test]
 fn a_start_falls_back_silently_without_a_valid_translation_cache() {
     use std::os::unix::fs::PermissionsExt;
@@ -724,8 +674,6 @@ fn an_installed_package_s_database_gets_its_translation_cache() {
     let (out, err, st) = run("1");
     assert_eq!((out.as_str(), st), (want, Some(0)), "without the file: {err}");
     let without = field(&err, "hit");
-    // f's body, its promise `x * 2` (forced in f's frame), g's body and
-    // its literal `function(z) z + 1`
     assert!(with >= without + 4, "the package's cache gave {with} hits against {without} without it");
 }
 
@@ -904,8 +852,6 @@ fn stage0_errors_end_the_start_as_in_gnu_r() {
         std::fs::write(p, buf).unwrap();
     };
 
-    // 1. Runtime error in library/base/R/base: halts a script, continues
-    //    to Rprofile and the console interactively, or with catch.script.errors.
     write_with(&base_path, &orig_base, b"cat(\"base before\\n\")\nstop(\"base boom\")\ncat(\"base after\\n\")\n");
     write_with(&prof_path, &orig_prof, b"cat(\"sysprof ran\\n\")\n");
     let r = boot_bin(&bin, script_args, &[]);
@@ -926,8 +872,6 @@ fn stage0_errors_end_the_start_as_in_gnu_r() {
         ("base before\nsysprof ran\nscript\n", "Error: base boom\n", Some(0))
     );
 
-    // 2. Parse error in library/base/R/base: statements before it run,
-    //    halts a script, continues to Rprofile and the console interactively.
     write_with(&base_path, &orig_base, b"cat(\"base before\\n\")\n)\ncat(\"base after\\n\")\n");
     let line = base_lines + 2;
     let parse_msg = format!("Error: {line}:1: unexpected ')'\n{line}: )\n      ^\n");
@@ -999,8 +943,6 @@ fn stage0_errors_end_the_start_as_in_gnu_r() {
     ];
     let r = boot_bin(&bin, opts_args, &on);
     assert_eq!((r.0.as_str(), r.1.as_str(), r.2), (init_options("TRUE", "TRUE").as_str(), "", Some(0)));
-    //    R's -f without --no-echo: R_Quiet and R_NoEcho stay FALSE (the
-    //    greeting, then the echoed expression and its output)
     let mode = "cat(sprintf(\"quiet=%s echo=%s\\n\", getOption(\"quiet\"), getOption(\"echo\")))";
     let mode_file = dir.join("mode.R");
     std::fs::write(&mode_file, format!("{mode}\n")).unwrap();

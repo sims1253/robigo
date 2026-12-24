@@ -1,8 +1,3 @@
-//! Shared AFM font metrics, encoding tables, paper sizes, color-model
-//! helpers, and `Type1FontInUse` / `CIDFontInUse` for PostScript and PDF.
-//!
-//! Ported from GNU R 4.6.2 `src/library/grDevices/src/devPS.c`.
-
 use super::state::state;
 use flate2::read::GzDecoder;
 use robigo_rtcore::types::{NILSXP, STRSXP};
@@ -13,8 +8,6 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Stdio};
 
-/// Paper size dimensions in inches (width, height).
-/// Rotated paper types (`a4r`, `usr`) are accepted only by PDF (`allow_rotated = true`).
 // R: devPS.c:PSDeviceDriver, PDFDeviceDriver
 pub fn paper_size(
     paper: &str,
@@ -40,7 +33,6 @@ pub fn paper_size(
     }
 }
 
-/// Supported PostScript / PDF color models.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColorModel {
     SRgb,
@@ -61,7 +53,6 @@ impl ColorModel {
     }
 }
 
-/// Convert RGB (0..=1) to CMYK (0..=1).
 // R: devPS.c:rgb2cmyk
 pub fn rgb_to_cmyk(r: f64, g: f64, b: f64) -> (f64, f64, f64, f64) {
     let c = 1.0 - r;
@@ -76,7 +67,6 @@ pub fn rgb_to_cmyk(r: f64, g: f64, b: f64) -> (f64, f64, f64, f64) {
     }
 }
 
-/// Convert RGB (0..=1) to grayscale luminance (0..=1).
 // R: devPS.c:3174, 4115, 6662, 7359, 7407
 pub fn rgb_to_gray(r: f64, g: f64, b: f64) -> f64 {
     0.213 * r + 0.715 * g + 0.072 * b
@@ -92,19 +82,16 @@ pub struct CharMetric {
     pub ury: f64,
 }
 
-/// Parsed AFM font metrics for one face (plain, bold, italic, bold-italic, symbol).
 #[derive(Clone, Debug)]
 pub struct FontMetrics {
     pub font_name: String,
     pub bbox: [f64; 4],
-    /// Metrics indexed by single-byte code (0..256) in the active encoding.
     pub chars: [CharMetric; 256],
     /// Kerning pairs: `(code1, code2) -> kern_adjustment` (in 1/1000 em).
     pub kerns: HashMap<(u8, u8), f64>,
 }
 
 impl FontMetrics {
-    /// Fallback Helvetica-like metrics when an AFM file cannot be found.
     pub fn fallback(font_name: &str) -> Self {
         let mut chars = [CharMetric { width: 556.0, llx: 0.0, lly: 0.0, urx: 556.0, ury: 718.0 }; 256];
         chars[b' ' as usize] = CharMetric { width: 278.0, llx: 0.0, lly: 0.0, urx: 0.0, ury: 0.0 };
@@ -146,7 +133,6 @@ impl FontMetrics {
     }
 }
 
-/// Parsed 256-slot encoding vector.
 #[derive(Clone, Debug)]
 pub struct EncodingInfo {
     pub glyphs: Vec<String>,
@@ -216,7 +202,6 @@ fn ascii_glyph_name(b: u8) -> &'static str {
     }
 }
 
-/// Resolve `<R_HOME>/library/grDevices/<subpath>`.
 pub fn grdevices_data_path(_cx: &Cx, sub: &str, name: &str) -> PathBuf {
     let p = Path::new(name);
     if p.is_absolute() || robigo_inputs::exists(p) {
@@ -226,7 +211,6 @@ pub fn grdevices_data_path(_cx: &Cx, sub: &str, name: &str) -> PathBuf {
     r_home.join("library").join("grDevices").join(sub).join(name)
 }
 
-/// Output destination for PostScript / PDF: either a regular file or a piped child command.
 pub enum OutputSink {
     File(BufWriter<File>),
     Pipe(Child, Option<BufWriter<ChildStdin>>),
@@ -243,7 +227,6 @@ impl OutputSink {
         }
     }
 
-    /// Spawn `sh -c <cmd>` with a piped stdin (used for `|cmd` and `postscript(print.it = TRUE)`).
     pub fn open_pipe(cmd: &str) -> Result<Self, String> {
         let mut child = robigo_inputs::command(
             "sh",
@@ -341,7 +324,6 @@ pub fn load_encoding(cx: &mut Cx, enc_name: &str, err_msg: &str) -> RResult<Enco
     Ok(EncodingInfo { glyphs })
 }
 
-/// Best-effort encoding load for internal symbol font metrics (never fails).
 pub fn load_encoding_or_default(cx: &Cx, enc_name: &str) -> EncodingInfo {
     let path = grdevices_data_path(cx, "enc", enc_name);
     let Ok(text) = robigo_inputs::read_to_string(&path) else {
@@ -475,13 +457,11 @@ pub fn load_afm(cx: &Cx, afm_name: &str, enc: &EncodingInfo, use_raw_codes: bool
     FontMetrics { font_name, bbox, chars, kerns }
 }
 
-/// 5-face font family (plain, bold, italic, bold-italic, symbol).
 #[derive(Clone, Debug)]
 pub struct FontFamily {
     pub faces: [FontMetrics; 5],
 }
 
-/// Standard AFM file names for built-in Base14 families.
 pub fn standard_family_afms(family: &str) -> [&'static str; 5] {
     match family {
         "Times" | "serif" => ["tir_____.afm", "tib_____.afm", "tii_____.afm", "tibi____.afm", "sy______.afm"],
@@ -494,7 +474,6 @@ pub fn standard_family_afms(family: &str) -> [&'static str; 5] {
     }
 }
 
-/// Standard PostScript/PDF Base14 font names for a family.
 pub fn standard_family_ps_names(family: &str) -> [&'static str; 5] {
     match family {
         "Times" | "serif" => ["Times-Roman", "Times-Bold", "Times-Italic", "Times-BoldItalic", "Symbol"],
@@ -515,7 +494,6 @@ pub fn standard_family_ps_names(family: &str) -> [&'static str; 5] {
     }
 }
 
-/// Load a 5-face font family from AFM names (or standard family fallback).
 pub fn load_font_family(cx: &Cx, family: &str, custom_afms: Option<&[String; 5]>, enc: &EncodingInfo) -> FontFamily {
     let sym_enc = load_encoding_or_default(cx, "AdobeSym.enc");
     let defaults = standard_family_afms(family);
@@ -562,7 +540,6 @@ pub fn utf8_to_sbcs(s: &str) -> Vec<u8> {
     out
 }
 
-/// Helper: format a printf-style filename template with page number (for `onefile = FALSE`).
 pub fn format_page_filename(template: &str, pageno: i32) -> String {
     if let Some(pos) = template.find('%') {
         let rest = &template[pos + 1..];
@@ -588,7 +565,6 @@ pub fn format_page_filename(template: &str, pageno: i32) -> String {
     template.to_owned()
 }
 
-/// Helper: extract a single R string argument (returns `None` on `NULL` or `NA`).
 pub fn opt_string_arg_ref(cx: &Cx, r: Ref<'_>) -> Option<String> {
     if r.sexptype() == NILSXP {
         return None;
@@ -604,8 +580,6 @@ pub fn opt_string_arg_ref(cx: &Cx, r: Ref<'_>) -> Option<String> {
     Some(String::from_utf8_lossy(c.bytes()).into_owned())
 }
 
-/// Read `getOption("papersize")` from the current isolate, falling back
-/// directly to `"a4"` when unset, `NA_character_`, or `""` (matching GNU R's `devPS.c`).
 // R: devPS.c:PaperSize
 pub fn default_papersize(cx: &mut Cx) -> String {
     let opt = cx.scope(|cx, s| -> RResult<Option<String>> {
@@ -626,7 +600,6 @@ pub fn default_papersize(cx: &mut Cx) -> String {
     "a4".to_owned()
 }
 
-/// Pure-Rust body of `Type1FontInUse` / `CIDFontInUse`.
 #[cold]
 pub fn font_in_use_impl(
     cx: &mut Cx,
@@ -653,7 +626,6 @@ pub fn font_in_use_impl(
     Ok(r.bind(cx).sexp())
 }
 
-/// Validate `fonts` argument (`NULL` or character vector) and extract font names.
 pub fn extract_fonts_arg_ref(r: Ref<'_>, call_name: &str) -> Result<Vec<String>, String> {
     if r.sexptype() == NILSXP {
         return Ok(Vec::new());

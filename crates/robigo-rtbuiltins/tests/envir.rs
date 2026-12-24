@@ -1,8 +1,3 @@
-//! envir.c's `.Internal`s (`assign`, `get`, `get0`, `exists`, `mget`)
-//! against GNU R 4.6.2: the steps of `tests/oracle/envir.R`, replayed on
-//! the isolate's environments and compared with its recorded output
-//! (`tests/oracle/envir.out`, from the 4.6.2 oracle image).
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 
@@ -11,7 +6,6 @@ use robigo_rtbuiltins::registry;
 use robigo_rtcore::{Char, Cx, Options, OwnedIsolate, Root, Scope};
 use std::collections::HashMap;
 
-/// The recorded lines per tag.
 fn oracle() -> HashMap<String, Vec<String>> {
     let mut m: HashMap<String, Vec<String>> = HashMap::new();
     for l in include_str!("oracle/envir.out").lines() {
@@ -21,7 +15,6 @@ fn oracle() -> HashMap<String, Vec<String>> {
     m
 }
 
-/// An argument: an encoded value (helpers.R's format) or a root.
 enum A<'r> {
     V(String),
     R(Root<'r>),
@@ -54,7 +47,6 @@ fn v(s: &str) -> A<'static> {
     A::V(s.to_owned())
 }
 
-/// `.Internal(name(args...))`: the outcome lines as `show()` prints them.
 fn internal(cx: &mut Cx, name: &str, args: &[A<'_>]) -> Vec<String> {
     let b = registry::lookup(name, true).unwrap();
     cx.scope(|cx, s| {
@@ -95,7 +87,6 @@ fn internal(cx: &mut Cx, name: &str, args: &[A<'_>]) -> Vec<String> {
     })
 }
 
-/// A new hashed environment (`new.env()`) whose enclosure is `parent`.
 fn new_env<'s>(cx: &mut Cx, s: Scope<'s>, parent: Root<'_>) -> Root<'s> {
     let e = cx.new_env(parent.bind(cx), true, 29).unwrap();
     s.root(cx, e)

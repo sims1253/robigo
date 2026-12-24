@@ -1,6 +1,3 @@
-//! Pure-Rust port of GNU R 4.6.2 `src/appl/integrate.c` (QUADPACK):
-//! `Rdqagi`, `Rdqags`.
-
 use super::IntegrFn;
 use std::ffi::{c_int, c_void};
 
@@ -26,7 +23,6 @@ fn fmin2(x: f64, y: f64) -> f64 {
     }
 }
 
-/// `Rdqagi`: adaptive Gauss-Kronrod integration over infinite intervals.
 // R: appl/integrate.c:Rdqagi
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
@@ -82,7 +78,6 @@ pub unsafe extern "C" fn Rdqagi(
     }
 }
 
-/// `Rdqags`: adaptive Gauss-Kronrod integration over finite intervals.
 // R: appl/integrate.c:Rdqags
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]

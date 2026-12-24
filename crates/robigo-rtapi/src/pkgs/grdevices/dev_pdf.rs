@@ -1,7 +1,3 @@
-//! PDF graphics device driver (`PDF`).
-//!
-//! Ported from GNU R 4.6.2 `src/library/grDevices/src/devPS.c`.
-
 use super::afm::{
     ColorModel, EncodingInfo, FontFamily, OutputSink, default_papersize, extract_fonts_arg, format_page_filename,
     load_encoding, load_font_family, opt_string_arg, paper_size, rgb_to_cmyk, rgb_to_gray, utf8_to_sbcs,
@@ -143,7 +139,6 @@ struct PdfDesc {
     yoff: f64,
     bg: i32,
     pageno: i32,
-    /// Cached graphics state on current page
     col: i32,
     fill: i32,
     lwd: f64,
@@ -154,13 +149,9 @@ struct PdfDesc {
     fontface: i32,
     fontsize: f64,
     in_clip: bool,
-    /// When true, drawing ops append only PDF path geometry (`m`/`l`/`c`/`re`/`h`)
-    /// without painting (`S`/`f`/`B`), used for clip paths and `stroke`/`fill`/`fillStroke`.
     appending_path: bool,
-    /// Distinct alpha values used (0..=255) for ExtGState `/ca` and `/CA`
     stroke_alphas: Vec<u8>,
     fill_alphas: Vec<u8>,
-    /// Distinct PDF blend modes used in ExtGState (`/BM`)
     blend_modes: Vec<&'static str>,
     patterns: Vec<PdfPatternDef>,
     clip_paths: Vec<PdfClipPathDef>,
@@ -292,8 +283,6 @@ impl PdfDesc {
         self.apply_pattern_or_fill_idx(pat_idx, gc)
     }
 
-    /// Apply pattern fill when the caller already holds an active `Cx`
-    /// (e.g. `pdf_fill`, `pdf_fill_stroke` inside `run_native`).
     fn apply_pattern_or_fill_cx(&mut self, cx: &Cx, gc: &RGeGcontext) -> bool {
         let pat_idx = if !gc.pattern_fill.is_null() && gc.pattern_fill != cx.nil().sexp() {
             // SAFETY: `gc.pattern_fill` is a live SEXP from the active isolate.
@@ -814,8 +803,6 @@ fn write_pdf_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.push(b')');
 }
 
-/// Evaluate an R zero-argument callback function (such as a clip path, mask,
-/// tiling pattern, or group drawing closure) while capturing the emitted PDF stream.
 fn eval_pdf_callback(cx: &mut Cx, dd: *mut DevDesc, fun: Root<'_>, append_only: bool) -> RResult<Vec<u8>> {
     // SAFETY: `dd` is live on this isolate's thread.
     let (saved_stream, saved_append) = unsafe {
@@ -1946,7 +1933,6 @@ fn pdf_device_driver(
     Ok(true)
 }
 
-/// `.External(C_PDF, ...)` (23 arguments).
 // R: devPS.c:PDF
 pub(super) extern "C" fn pdf(args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.

@@ -13,7 +13,6 @@
 //! Included with `#[path = "common/db_tree.rs"] mod db_tree;`: the test
 //! binaries that use it do not need `common`'s C API session, which has it
 //! as `common::db_tree` (its booted children start from such a tree).
-
 #![allow(dead_code)]
 
 use std::collections::HashMap;
@@ -89,18 +88,10 @@ pub fn without_modes(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
-/// `Command::new(bin)` pointed at `bin`'s test tree ([`ensure_db_tree`]),
-/// made first if it is missing or stale ([`command_in`]).
 pub fn command_for(bin: &Path) -> Command {
     command_in(bin, &ensure_db_tree(bin))
 }
 
-/// `Command::new(bin)` pointed at the checkout-shaped directory `checkout`,
-/// with a private `HOME` ([`private_home`]) and none of the caller's
-/// [`USER_VARS`]. A test's own `.env(...)` after it still wins: a test of
-/// the user's files sets `HOME` or `R_PROFILE_USER` back itself. [`command_for`] is the way
-/// in; this is for a caller that has its tree already (a probe given
-/// another binary).
 pub fn command_in(bin: &Path, checkout: &Path) -> Command {
     let home = private_home();
     let mut cmd = Command::new(bin);
@@ -145,8 +136,6 @@ pub fn private_home() -> &'static Path {
     })
 }
 
-/// [`unique_dir`] in `tmp`, or in cargo's `CARGO_TARGET_TMPDIR` when `tmp`
-/// takes no directory ([`private_home`]'s, `tmp` the system's).
 pub fn home_in(tmp: &Path, prefix: &str) -> PathBuf {
     try_unique_dir(tmp, prefix).unwrap_or_else(|_| unique_dir(Path::new(env!("CARGO_TARGET_TMPDIR")), prefix))
 }
@@ -163,7 +152,6 @@ pub fn unique_dir(parent: &Path, prefix: &str) -> PathBuf {
     try_unique_dir(parent, prefix).unwrap_or_else(|e| panic!("making a directory in {}: {e}", parent.display()))
 }
 
-/// [`unique_dir`], with the error when `parent` takes no directory.
 pub fn try_unique_dir(parent: &Path, prefix: &str) -> std::io::Result<PathBuf> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     let parent = std::path::absolute(parent)?;
@@ -191,7 +179,6 @@ pub fn shell_word(s: &str) -> String {
     if plain { s.to_string() } else { format!("'{}'", s.replace('\'', "'\\''")) }
 }
 
-/// [`command_for`] of cargo's robigo-rt for this test binary.
 pub fn rt_command() -> Command {
     command_for(Path::new(env!("CARGO_BIN_EXE_robigo-rt")))
 }

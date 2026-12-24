@@ -1,14 +1,9 @@
-//! raw.c's conversions between strings, raw vectors and code points:
-//! `charToRaw`, `rawToChar`, `utf8ToInt`, `intToUtf8`.
-
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Char, Cx, Encoding, Out, RResult, Root, View};
 
 const LENGTH1: &str = "argument must be a character vector of length 1";
 const FIRST_ONLY: &str = "argument should be a character vector of length 1\nall but the first element will be ignored";
 
-/// The first string of a character vector argument of length 1 (a warning
-/// for more), as `charToRaw` and `utf8ToInt` take it.
 fn first_string(cx: &mut Cx, x: Root<'_>) -> RResult<()> {
     let n = match x.bind(cx).view() {
         View::Str(v) => v.len(),
@@ -23,7 +18,6 @@ fn first_string(cx: &mut Cx, x: Root<'_>) -> RResult<()> {
     Ok(())
 }
 
-/// `.Internal(charToRaw(x))`: the bytes of `x`'s first string.
 // R: raw.c:do_charToRaw
 pub fn do_char_to_raw(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("charToRaw", true).check_arity(cx, call, args)?;
@@ -113,15 +107,11 @@ fn mbrtoint(s: &[u8]) -> (i32, i32) {
     }
 }
 
-/// `utf8Valid(s)`: whether `s` is valid UTF-8 (RFC 3629: no overlong
-/// forms, surrogates or code points above U+10FFFF).
 // R: util.c:utf8Valid, valid_utf8.h:valid_utf8
 pub fn utf8_valid(s: &[u8]) -> bool {
     std::str::from_utf8(s).is_ok()
 }
 
-/// `.Internal(utf8ToInt(x))`: the code points of `x`'s first string; NA
-/// for NA or a string that is not valid UTF-8.
 // R: raw.c:do_utf8ToInt
 pub fn do_utf8_to_int(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("utf8ToInt", true).check_arity(cx, call, args)?;
@@ -172,10 +162,6 @@ pub(crate) fn inttomb(wc: i32, out: &mut Vec<u8>) {
     out.extend_from_slice(&buf[..=i]);
 }
 
-/// `.Internal(intToUtf8(x, multiple, allow_surrogate_pairs))`: the code
-/// points as one UTF-8 string (NA if any is not one; 0 omitted; with
-/// `allow_surrogate_pairs`, a high and a low surrogate as one), or one
-/// string per code point.
 // R: raw.c:do_intToUtf8
 pub fn do_int_to_utf8(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("intToUtf8", true).check_arity(cx, call, args)?;
@@ -273,8 +259,6 @@ pub fn do_int_to_utf8(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
     })
 }
 
-/// `.Internal(rawShift(x, n))`: shift each byte of a raw vector left (`n > 0`)
-/// or right (`n < 0`), preserving attributes via `duplicate(x)`.
 // R: raw.c:do_rawShift
 pub fn do_raw_shift(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("rawShift", true).check_arity(cx, call, args)?;
@@ -304,7 +288,6 @@ pub fn do_raw_shift(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     Ok(())
 }
 
-/// `.Internal(rawToBits(x))`: unpack each byte of `x` into 8 LSB-first raw bits.
 // R: raw.c:do_rawToBits
 pub fn do_raw_to_bits(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("rawToBits", true).check_arity(cx, call, args)?;
@@ -331,7 +314,6 @@ pub fn do_raw_to_bits(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
     Ok(())
 }
 
-/// `.Internal(intToBits(x))`: unpack each 32-bit integer into 32 LSB-first raw bits.
 // R: raw.c:do_intToBits
 pub fn do_int_to_bits(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("intToBits", true).check_arity(cx, call, args)?;
@@ -361,7 +343,6 @@ pub fn do_int_to_bits(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
     })
 }
 
-/// `.Internal(numToInts(x))`: split each IEEE-754 double into two 32-bit ints (low, high).
 // R: raw.c:do_numToInts
 pub fn do_num_to_ints(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("numToInts", true).check_arity(cx, call, args)?;
@@ -386,7 +367,6 @@ pub fn do_num_to_ints(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
     })
 }
 
-/// `.Internal(numToBits(x))`: unpack each IEEE-754 double into 64 LSB-first raw bits.
 // R: raw.c:do_numToBits
 pub fn do_num_to_bits(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("numToBits", true).check_arity(cx, call, args)?;
@@ -413,8 +393,6 @@ pub fn do_num_to_bits(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
     })
 }
 
-/// `.Internal(packBits(x, type))`: pack raw/logical/integer LSB-first bits into
-/// `"raw"` (8), `"integer"` (32), or `"double"` (64) elements.
 // R: raw.c:do_packBits
 pub fn do_pack_bits(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("packBits", true).check_arity(cx, call, args)?;

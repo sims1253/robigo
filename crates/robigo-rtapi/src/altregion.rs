@@ -4,7 +4,6 @@
 //! vector itself, as GNU R's accessors do, and calls these for an ALTREP
 //! one. robigo's own classes answer as altclasses.c's compact sequences do,
 //! a package's through its class's methods (robigo-rtcore's `altrep`).
-
 #![allow(unsafe_code)]
 
 use robigo_rtcore::altrep::UNKNOWN_SORTEDNESS;
@@ -52,8 +51,6 @@ crate::entry_internal! {
         unsafe { cx.altvec_get_region(x, i, n, buf) }
     }
 
-    /// `ALT<type>_IS_SORTED(x)` of an ALTREP vector (api.c's
-    /// `*_IS_SORTED` answer `UNKNOWN_SORTEDNESS` for any other).
     // R: altrep.c:INTEGER_IS_SORTED, REAL_IS_SORTED, LOGICAL_IS_SORTED,
     // STRING_IS_SORTED, altclasses.c:compact_intseq_Is_sorted
     [1] fn robigo_rtapi_alt_is_sorted(x: Sexp) -> c_int => |cx, _s| {
@@ -67,7 +64,6 @@ crate::entry_internal! {
         cx.altrep_is_sorted(x)
     }
 
-    /// `ALT<type>_NO_NA(x)` of an ALTREP vector.
     // R: altrep.c:INTEGER_NO_NA, REAL_NO_NA, LOGICAL_NO_NA, STRING_NO_NA,
     // altclasses.c:compact_intseq_No_NA
     [1] fn robigo_rtapi_alt_no_na(x: Sexp) -> c_int => |cx, _s| {

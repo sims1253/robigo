@@ -42,7 +42,6 @@ use std::sync::Mutex;
 // Rebuild when another checkout built last in a shared target directory.
 const _: Option<&str> = option_env!("ROBIGO_WORKTREE");
 
-/// GNU R's `SA_TYPE` (`R_ext/RStartup.h`).
 const SA_RESTORE: c_int = 1;
 const SA_DEFAULT: c_int = 2;
 const SA_NOSAVE: c_int = 3;
@@ -125,8 +124,6 @@ fn install_front_end() {
         // SAFETY: embed.c's check of its pointers, on R's thread.
         unsafe { robigo_libr_fe_has_process_events() != 0 }
     }
-    // (the callbacks are embed.c's dispatchers themselves, called from the
-    // runtime's host transitions with the data words FrontEnd names)
     robigo_rtcore::set_front_end(robigo_rtcore::FrontEnd {
         show_message: robigo_libr_fe_show_message,
         reset_console: robigo_libr_fe_reset_console,
@@ -142,7 +139,6 @@ fn install_front_end() {
     });
 }
 
-/// `R_ext/RStartup.h`'s `structRstart` (Unix layout, matching `embed.c`).
 #[repr(C)]
 struct StructRstart {
     r_quiet: c_int,
@@ -163,8 +159,6 @@ struct StructRstart {
     nconnections: c_int,
 }
 
-/// The application's `R_Interactive`, which the session reads and writes
-/// at each use (`interactive()`; GNU R's is the one global).
 fn host_interactive() -> robigo_rtbuiltins::sysutils::HostFlag {
     fn get() -> bool {
         // SAFETY: embed.c's global, read on R's thread (where the
@@ -204,14 +198,10 @@ struct Params {
     heap: Option<HeapParams>,
 }
 
-/// `Rf_initialize_R`'s settings, until `setup_Rmainloop` takes them.
 static PARAMS: Mutex<Option<Params>> = Mutex::new(None);
 
-/// `num_initialized` (unix/system.c): `Rf_initialize_R` runs once.
 static INITIALIZED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// `R_ShowMessage(msg)` through the application's callback, as GNU R's
-/// front end shows its warnings.
 fn show_message(msg: &str) {
     let c = CString::new(msg.replace('\0', "")).expect("no NUL left");
     // SAFETY: a NUL-terminated string; the callback is Rf_initialize_R's
@@ -219,20 +209,16 @@ fn show_message(msg: &str) {
     unsafe { robigo_libr_show_message(c.as_ptr()) };
 }
 
-/// A start-up option robigo has not got: `R_Suicide` says so.
 fn not_yet(a: &[u8]) -> ! {
     suicide(&format!("robigo: the option '{}' is not implemented yet", String::from_utf8_lossy(a)))
 }
 
-/// `R_Suicide(msg)`: the application's `ptr_R_Suicide`, then status 2.
 fn suicide(msg: &str) -> ! {
     let c = CString::new(msg.replace('\0', "")).expect("no NUL left");
     // SAFETY: a NUL-terminated string.
     unsafe { R_Suicide(c.as_ptr()) }
 }
 
-/// Format the diagnostic printed to stderr when [`contain_c_panic`] catches a
-/// Rust panic at a `robigo-libr` C ABI boundary.
 fn c_panic_message(entry: &str, payload: &(dyn std::any::Any + Send)) -> String {
     let msg = robigo_rtcore::panic_payload_message(payload);
     format!("robigo: fatal panic in {entry}: {msg}\n")
@@ -355,8 +341,6 @@ unsafe fn rf_initialize_r_inner(ac: c_int, av: *mut *mut c_char) -> c_int {
             args.push(unsafe { CStr::from_ptr(a) }.to_bytes().to_vec());
         }
     }
-    // the first task is to select the GUI: robigo has only "none" (no X11,
-    // Tk or Aqua), and --gui/-g with its value is removed
     let mut rest: Vec<Vec<u8>> = args.iter().skip(1).cloned().collect();
     if let Some(i) = rest
         .iter()
@@ -450,8 +434,6 @@ unsafe fn rf_initialize_r_inner(ac: c_int, av: *mut *mut c_char) -> c_int {
         R_Home = CString::new(os_bytes(home.as_os_str())).map_or(std::ptr::null_mut(), CString::into_raw);
         // on Unix the console is a file: stdio writes it
         robigo_libr_std_files();
-        // Since users' expectations for save/no-save will differ, they are
-        // forced to specify in the non-interactive case.
         if !interactive && SaveAction != SA_SAVE && SaveAction != SA_NOSAVE {
             suicide("you must specify '--save', '--no-save' or '--vanilla'");
         }
@@ -625,8 +607,6 @@ extern "C" fn robigo_libr_set_params(
     });
 }
 
-/// Called by `embed.c`'s `R_SetSaveAction` to keep `PARAMS.save` (before
-/// `setup_Rmainloop`) or the running session's save action in sync.
 extern "C" fn robigo_libr_sync_save_action(save: c_int) {
     contain_c_panic("R_SetSaveAction", || {
         let Some(sa) = save_action(save) else {
@@ -654,8 +634,6 @@ extern "C" fn robigo_libr_print_version() {
     });
 }
 
-/// `argv[0..argc]` as the session's command-line arguments.
-///
 /// # Safety
 /// `argv` holds `argc` NUL-terminated strings.
 unsafe fn args_of(argc: c_int, argv: *mut *mut c_char) -> Vec<Vec<u8>> {
@@ -700,8 +678,6 @@ pub unsafe extern "C" fn R_set_command_line_arguments(argc: c_int, argv: *mut *m
     });
 }
 
-/// `process_system_Renviron()`: `R_HOME/etc/Renviron`.
-///
 /// # Safety
 /// As `Rf_initialize_R`'s, on the environment.
 // R: main/Renviron.c:process_system_Renviron
@@ -715,8 +691,6 @@ pub unsafe extern "C" fn process_system_Renviron() {
     });
 }
 
-/// `process_site_Renviron()`.
-///
 /// # Safety
 /// As `Rf_initialize_R`'s, on the environment.
 // R: main/Renviron.c:process_site_Renviron
@@ -730,8 +704,6 @@ pub unsafe extern "C" fn process_site_Renviron() {
     });
 }
 
-/// `process_user_Renviron()`.
-///
 /// # Safety
 /// As `Rf_initialize_R`'s, on the environment.
 // R: main/Renviron.c:process_user_Renviron
@@ -768,35 +740,27 @@ robigo_rtapi::entry! {
         Ok(())
     }
 
-    /// `R_ReplDLLinit()`: initialize/reset the application's per-statement
-    /// REPL (`DLLbuf`, `R_ConsoleIob`, `prompt_type = 1`).
     // R: main/main.c:R_ReplDLLinit
     [0] fn R_ReplDLLinit() -> () => |cx, _s| {
         robigo_rt::repl::repl_dll_init(cx);
         Ok(())
     }
 
-    /// `R_ReplDLLdo1()`: run one iteration of the application's REPL,
-    /// driving `ptr_R_ReadConsole`, `ptr_R_WriteConsole`/`Ex`, `ptr_R_Busy`,
-    /// `ptr_R_ResetConsole`, `ptr_R_FlushConsole`, `ptr_R_ClearerrConsole`.
     // R: main/main.c:R_ReplDLLdo1
     [0] fn R_ReplDLLdo1() -> c_int => |cx, _s| {
         robigo_rt::repl::repl_dll_do1(cx)
     }
 
-    /// `Rf_jump_to_toplevel()`: jump directly to `R_ToplevelContext`.
     // R: main/errors.c:jump_to_toplevel
     [0] fn Rf_jump_to_toplevel() -> () => |cx, _s| {
         Err(robigo_rt::conditions::jump_to_toplevel(cx))
     }
 
-    /// `Rf_onintrNoResume()`: raise a non-resumable user interrupt.
     // R: main/errors.c:onintrNoResume
     [0] fn Rf_onintrNoResume() -> () => |cx, _s| {
         Err(robigo_rt::conditions::onintr_no_resume(cx))
     }
 
-    /// `R_SaveGlobalEnvToFile(name)`.
     // R: main/saveload.c:R_SaveGlobalEnvToFile
     [1] fn R_SaveGlobalEnvToFile(name: *const c_char) -> () => |cx, _s| {
         if name.is_null() {
@@ -807,7 +771,6 @@ robigo_rtapi::entry! {
         robigo_rt::repl::save_global_env_to_file(cx, bytes)
     }
 
-    /// `R_RestoreGlobalEnvFromFile(name, quiet)`.
     // R: main/saveload.c:R_RestoreGlobalEnvFromFile
     [2] fn R_RestoreGlobalEnvFromFile(name: *const c_char, quiet: c_int) -> () => |cx, _s| {
         if name.is_null() {
@@ -818,31 +781,24 @@ robigo_rtapi::entry! {
         robigo_rt::base::restore_global_env_from_file(cx, bytes, quiet != 0)
     }
 
-    /// `R_dot_Last()`: `.Last()` and `.Last.sys()` at the top level, as a
-    /// session's end runs them (an embedding application's own end: rpy2's
-    /// `endr`). An error in either is reported, and the rest is skipped.
     // R: main/main.c:R_dot_Last
     [0] fn R_dot_Last() -> () => |cx, _s| {
         robigo_rt::repl::dot_last(cx);
         Ok(())
     }
 
-    /// `R_RunExitFinalizers()`.
     // R: main/memory.c:R_RunExitFinalizers
     [0] fn R_RunExitFinalizers() -> () => |cx, _s| {
         robigo_rt::fin::run_exit_finalizers(cx);
         Ok(())
     }
 
-    /// `R_CleanTempDir()`.
     // R: main/sysutils.c:R_CleanTempDir
     [0] fn R_CleanTempDir() -> () => |cx, _s| {
         robigo_rtbuiltins::sysutils::clean_temp_dir(cx);
         Ok(())
     }
 
-    /// `Rf_KillAllDevices()`: the open graphics devices closed (the
-    /// session's exit hook, which `R_CleanUp` runs too).
     // R: main/devices.c:KillAllDevices
     [0] fn Rf_KillAllDevices() -> () => |cx, _s| {
         if let Some(hook) = cx.ext::<robigo_rt::repl::ExitCleanupHook>().map(|h| h.0) {
@@ -903,7 +859,6 @@ robigo_rtapi::entry! {
 }
 
 robigo_rtapi::entry_internal! {
-    /// Update the running session's `SaveAction` (`R_SetSaveAction`).
     [1] fn robigo_libr_session_set_save_action(save: c_int) -> () => |cx, _s| {
         if let Some(sa) = save_action(save) {
             robigo_rt::repl::set_save_action(cx, sa);
@@ -922,8 +877,6 @@ robigo_rtapi::entry_internal! {
         Ok(())
     }
 
-    /// The session's `Rstd_Suicide` (`embed.c`'s, once R is up): the
-    /// message, then `R_CleanUp(SA_SUICIDE, 2, 0)`.
     // R: unix/sys-std.c:Rstd_Suicide
     [1] fn robigo_libr_suicide(s: *const c_char) -> () => |cx, _s| {
         let mut m = b"Fatal error: ".to_vec();

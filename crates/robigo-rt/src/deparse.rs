@@ -25,7 +25,6 @@
 //!
 //! `R_BrowseLines` is 0 and `getOption("deparse.max.lines")` unset (no
 //! `options()` yet), so `deparse1m` is `deparse1`.
-
 use crate::prims;
 use robigo_heap::types::*;
 use robigo_rtbuiltins::registry::{PpInfo, PpKind, Prec, pp_info};
@@ -53,44 +52,27 @@ pub const SIMPLEDEPARSE: i32 = 0;
 /// KEEPINTEGER | KEEPNA | NICE_NAMES, used for calls.
 pub const DEFAULTDEPARSE: i32 = 1089;
 
-/// `MIN_Cutoff`, `DEFAULT_Cutoff`, `MAX_Cutoff`: deparse's line widths.
 pub const MIN_CUTOFF: i32 = 20;
 pub const DEFAULT_CUTOFF: i32 = 60;
 pub const MAX_CUTOFF: i32 = 500;
 
-/// keep KEEPINTEGER | USESOURCE | KEEPNA | S_COMPAT, also WARNINCOMPLETE
 const SIMPLE_OPTS: i32 = !QUOTEEXPRESSIONS & !SHOWATTRIBUTES & !DELAYPROMISES;
 const SHOW_ATTR_OR_NMS: i32 = SHOWATTRIBUTES | NICE_NAMES;
 
-/// What a deparse made: its lines (native encoding) and whether it is
-/// "sourceable" (`deparse may be incomplete` otherwise, under
-/// `WARNINCOMPLETE`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Deparsed {
     pub lines: Vec<Vec<u8>>,
     pub sourceable: bool,
 }
 
-/// Why a deparse stopped: the message of the error to raise (GNU R's, or
-/// robigo's "not implemented" for what is not ported).
 pub type Fail = String;
 
-/// Why the deparser stopped: an error's message, or an unforced promise
-/// GNU R would force here (`eval(s, R_EmptyEnv)`), which only a caller with
-/// `&mut Cx` can do ([`deparse1_with_cutoff_forcing`]).
 enum Stop {
     Msg(Fail),
     /// (a handle the forcing caller releases)
     Unforced(robigo_rtcore::Global),
-    /// A srcref whose text the deparse needs (`as.character(srcref)`, R
-    /// code): the forcing caller evaluates it and deparses again.
     Source(robigo_rtcore::Global),
-    /// An S4 object whose class definition / slots / `asS3()` the deparse
-    /// needs to evaluate via R code: the forcing caller evaluates them and
-    /// deparses again.
     S4(robigo_rtcore::Global),
-    /// A package ALTREP vector (or object with package ALTREP attributes)
-    /// that the forcing caller materializes before deparsing again.
     Altrep(robigo_rtcore::Global),
 }
 
@@ -106,13 +88,9 @@ impl From<&str> for Stop {
     }
 }
 
-/// The message of a deparse that met an unforced promise where it cannot
-/// force one (a caller under `&Cx`: a call in an error message, a hook).
 const UNFORCED: &str = "robigo: deparse of an unforced promise (it forces it) is not implemented yet here";
 
 impl Stop {
-    /// The message, for a caller that does not force ([`State::forcing`]
-    /// off: never an `Unforced`).
     fn message(self) -> Fail {
         match self {
             Stop::Msg(m) => m,
@@ -302,9 +280,6 @@ pub fn deparse1_with_cutoff_forcing(
     r
 }
 
-/// Evaluate the R expressions `deparse.c:deparse2buff` needs for an S4 object:
-/// `methods::getClassDef(class)@slots`, each slot via `R_do_slot`, and `asS3(s)`
-/// when `s` is not an `OBJSXP` and has no `.Data` slot.
 // R: deparse.c:deparse2buff (IS_S4_OBJECT)
 fn eval_s4_deparse(
     cx: &mut Cx,
@@ -383,7 +358,6 @@ fn eval_s4_deparse(
     })
 }
 
-/// The deparse itself ([`deparse1_with_cutoff`]).
 #[allow(clippy::too_many_arguments)]
 fn deparse_run<'g>(
     cx: &'g Cx,
@@ -440,37 +414,28 @@ fn deparse_run<'g>(
     Ok(Deparsed { lines, sourceable: d.sourceable })
 }
 
-/// `deparse1(call, abbrev, opts)`: every line, the default cutoff,
-/// backticks.
 // R: deparse.c:deparse1, deparse1m
 pub fn deparse1(cx: &Cx, call: Ref<'_>, abbrev: bool, opts: i32) -> Result<Deparsed, Fail> {
     deparse1_with_cutoff(cx, call, abbrev, DEFAULT_CUTOFF, true, opts, 0)
 }
 
-/// `deparse1w(call, abbrev, opts)`: for printing language objects, at
-/// `R_print.cutoff`.
 // R: deparse.c:deparse1w
 pub fn deparse1w(cx: &Cx, call: Ref<'_>, abbrev: bool, opts: i32, cutoff: i32) -> Result<Deparsed, Fail> {
     deparse1_with_cutoff(cx, call, abbrev, cutoff, true, opts, -1)
 }
 
-/// `deparse1s(call)`: the first line, for the calls of errors and warnings.
 // R: deparse.c:deparse1s
 pub fn deparse1s(cx: &Cx, call: Ref<'_>) -> Result<Vec<u8>, Fail> {
     let d = deparse1_with_cutoff(cx, call, false, DEFAULT_CUTOFF, true, DEFAULTDEPARSE, 1)?;
     Ok(d.lines.into_iter().next().unwrap_or_default())
 }
 
-/// `deparse1line_ex(call, abbrev, opts)`: all lines joined by newlines,
-/// at `MAX_Cutoff`.
 // R: deparse.c:deparse1line_ex, deparse1line
 pub fn deparse1line(cx: &Cx, call: Ref<'_>, abbrev: bool, opts: i32) -> Result<Vec<u8>, Fail> {
     let d = deparse1_with_cutoff(cx, call, abbrev, MAX_CUTOFF, true, opts, -1)?;
     Ok(d.lines.join(&b'\n'))
 }
 
-/// [`deparse1line`] forcing the promises it meets
-/// ([`deparse1_with_cutoff_forcing`]).
 // R: deparse.c:deparse1line_ex
 pub fn deparse1line_forcing(
     cx: &mut Cx,
@@ -482,17 +447,11 @@ pub fn deparse1line_forcing(
     Ok(d.map(|d| d.lines.join(&b'\n')))
 }
 
-/// `LocalParseData`.
 struct State<'g> {
     cx: &'g Cx,
-    /// Whether an unforced promise stops the deparse for the caller to
-    /// force it ([`deparse1_with_cutoff_forcing`]), or is an error.
     forcing: bool,
-    /// The srcrefs' texts the forcing caller has evaluated (by address).
     sources: &'g [(usize, Vec<Vec<u8>>)],
-    /// Pre-evaluated S4 `(slotlist, asS3)` objects (by address).
     s4_entries: &'g [(usize, Option<robigo_rtcore::Global>, Option<robigo_rtcore::Global>)],
-    /// Materialized copies of package ALTREP objects (by original address).
     altreps: &'g [(usize, Ref<'g>)],
     lines: Vec<Vec<u8>>,
     linenumber: usize,
@@ -511,21 +470,16 @@ struct State<'g> {
     sourceable: bool,
     maxlines: usize,
     active: bool,
-    /// a function argument: parenthesize `=` as an assignment
     fnarg: bool,
     pp: PrintParams<'static>,
 }
 
-/// `attr_type`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum AttrType {
     Unknown,
     Simple,
-    /// no structure(*); names written as (n1 = v1, ..)
     OkNames,
-    /// structure(*, <attr> = *, ..) for non-names only
     StrucAttr,
-    /// structure(*, <attr> = *, ..) for names, too
     StrucNmsA,
 }
 
@@ -537,12 +491,10 @@ fn sym_is(x: Ref<'_>, name: &[u8]) -> bool {
     x.as_sym().is_some_and(|s| s.name_bytes() == name)
 }
 
-/// `isValidName` of a native string.
 fn is_valid_name(b: &[u8]) -> bool {
     std::str::from_utf8(b).is_ok_and(robigo_syntax::is_valid_name)
 }
 
-/// `isUserBinop(s)`: a symbol `%...%`.
 // R: Rinlinedfuns.h:isUserBinop
 fn is_user_binop(s: Ref<'_>) -> bool {
     s.as_sym().is_some_and(|s| {
@@ -580,13 +532,11 @@ fn sym_prim(cx: &Cx, op: Ref<'_>) -> Option<(PpInfo, bool)> {
     }
 }
 
-/// `curlyahead(s)`: a call (or pairlist) whose function is `{`.
 // R: deparse.c:curlyahead
 fn curlyahead(s: Ref<'_>) -> bool {
     matches!(s.sexptype(), LISTSXP | LANGSXP | NILSXP) && s.as_cons().is_some_and(|c| sym_is(c.car(), b"{"))
 }
 
-/// The cells of a pairlist or call.
 fn cells<'g>(s: Ref<'g>) -> impl Iterator<Item = robigo_rtcore::Cons<'g>> {
     let mut at = s.as_cons();
     std::iter::from_fn(move || {
@@ -596,18 +546,14 @@ fn cells<'g>(s: Ref<'g>) -> impl Iterator<Item = robigo_rtcore::Cons<'g>> {
     })
 }
 
-/// `length()` of a pairlist or call.
 fn plen(s: Ref<'_>) -> usize {
     cells(s).count()
 }
 
-/// The `n`-th car of a pairlist (`CAR`, `CADR`, `CADDR`).
 fn nth<'g>(cx: &'g Cx, s: Ref<'g>, n: usize) -> Ref<'g> {
     cells(s).nth(n).map(|c| c.car()).unwrap_or(cx.nil())
 }
 
-/// `needsparens(mainop, arg, left, deepLeft)`: whether `arg`, an operand
-/// of `mainop` (on its left when `left`), needs parentheses.
 // R: deparse.c:needsparens
 fn needsparens(cx: &Cx, mainop: PpInfo, arg: Ref<'_>, left: bool, deep_left: u8) -> bool {
     let mp = mainop.prec as u8;
@@ -665,8 +611,6 @@ fn needsparens(cx: &Cx, mainop: PpInfo, arg: Ref<'_>, left: bool, deep_left: u8)
     false
 }
 
-/// `parenthesizeCaller(s)`: whether the function of a call needs
-/// parentheses (`(f+g)(z)`, `(function(x) 1)(x)`; not `x$f(z)`, `x[n](z)`).
 // R: deparse.c:parenthesizeCaller
 fn parenthesize_caller(cx: &Cx, s: Ref<'_>) -> bool {
     if s.sexptype() == LANGSXP {
@@ -688,9 +632,6 @@ fn parenthesize_caller(cx: &Cx, s: Ref<'_>) -> bool {
     }
 }
 
-/// `getAttrib(x, R_NamesSymbol)`: the names attribute, a pairlist's or a
-/// call's tags (None when it has no tag), or a one-dimensional array's
-/// first dimnames.
 // R: attrib.c:getAttrib
 enum Names<'g> {
     Attr(Ref<'g>),
@@ -730,7 +671,6 @@ impl<'g> Names<'g> {
         attrib(b"names").filter(|n| n.sexptype() != NILSXP).map(Names::Attr)
     }
 
-    /// The `i`-th name (`NA_STRING` included).
     fn at(&self, i: usize) -> Option<Char<'g>> {
         match self {
             Names::Tags(v) => v.get(i).copied(),
@@ -754,7 +694,6 @@ impl<'g> Names<'g> {
 }
 
 impl<'g> State<'g> {
-    /// `print2buff(strng, d)`.
     // R: deparse.c:print2buff
     fn print(&mut self, s: &[u8]) {
         if self.startline {
@@ -766,8 +705,6 @@ impl<'g> State<'g> {
         self.len += s.len();
     }
 
-    /// `printtab2buff(ntab, d)`: four spaces for each of the first four
-    /// levels, then two.
     // R: deparse.c:printtab2buff
     fn printtab(&mut self, ntab: i32) {
         for i in 1..=ntab {
@@ -777,7 +714,6 @@ impl<'g> State<'g> {
         }
     }
 
-    /// `writeline(d)`.
     // R: deparse.c:writeline
     fn writeline(&mut self) {
         if self.linenumber < self.maxlines {
@@ -793,7 +729,6 @@ impl<'g> State<'g> {
         self.startline = true;
     }
 
-    /// `linebreak(&lbreak, d)`.
     // R: deparse.c:linebreak
     fn linebreak(&mut self, lbreak: &mut bool) {
         if self.len > self.cutoff {
@@ -805,8 +740,6 @@ impl<'g> State<'g> {
         }
     }
 
-    /// `quotify(name, quote)`: the name if it is syntactic (or empty), else
-    /// `EncodeString(name, 0, quote, Rprt_adj_none)`.
     // R: deparse.c:quotify
     fn quotify(&mut self, name: Char<'_>, quote: u8) -> Result<(), Fail> {
         let b = name.bytes();
@@ -831,15 +764,12 @@ impl<'g> State<'g> {
         Ok(())
     }
 
-    /// `translateChar(s)`.
     fn native(&self, c: Char<'_>) -> Result<Vec<u8>, Fail> {
         robigo_rtbuiltins::text::to_native(robigo_rtbuiltins::coerce::text(c), self.cx.locale())
             .map(|b| b.into_owned())
             .map_err(|e| e.to_string())
     }
 
-    /// `attr1(s, d)`: how the attributes of `s` are written; prints
-    /// `structure(` when they need it.
     // R: deparse.c:attr1
     fn attr1(&mut self, s: Ref<'g>) -> AttrType {
         let cx = self.cx;
@@ -875,8 +805,6 @@ impl<'g> State<'g> {
         attr
     }
 
-    /// `attr2(s, d, not_names)`: `, tag = value` for each attribute, then
-    /// `)`.
     // R: deparse.c:attr2
     fn attr2(&mut self, s: Ref<'g>, not_names: bool) -> DResult {
         for a in robigo_rtbuiltins::attrib::attrs(s) {
@@ -912,7 +840,6 @@ impl<'g> State<'g> {
         Ok(())
     }
 
-    /// `deparse2buff(s, d)`: the recursive part of deparsing.
     // R: deparse.c:deparse2buff
     fn deparse2buff(&mut self, s: Ref<'g>) -> DResult {
         let cx = self.cx;
@@ -1028,8 +955,6 @@ impl<'g> State<'g> {
                     // eval uses env of promise: a forced one is its value
                     self.deparse2buff(p.value())?;
                 } else if self.forcing {
-                    // eval(s, R_EmptyEnv): the caller forces it and deparses
-                    // again (deparse1_with_cutoff_forcing)
                     return Err(Stop::Unforced(cx.global(s)));
                 } else {
                     return Err(UNFORCED.into());
@@ -1054,8 +979,6 @@ impl<'g> State<'g> {
                     }
                     return Ok(());
                 }
-                // We have established that we don't want to use the source
-                // for this function
                 self.opts &= SIMPLE_OPTS & !USESOURCE;
                 self.print(b"function (");
                 self.args2buff(clo.formals(), false, true)?;
@@ -1163,7 +1086,6 @@ impl<'g> State<'g> {
         Ok(())
     }
 
-    /// The LANGSXP case of `deparse2buff`.
     // R: deparse.c:deparse2buff (case LANGSXP)
     fn language(&mut self, s0: Ref<'g>, fnarg: bool, prev_left: u8, d_opts_in: i32) -> DResult {
         let cx = self.cx;
@@ -1563,8 +1485,6 @@ impl<'g> State<'g> {
         Ok(())
     }
 
-    /// `deparse2buf_name(nv, i, d)`: `name = ` for element `i`, when it
-    /// has a name.
     // R: deparse.c:deparse2buf_name
     fn name_eq(&mut self, nv: &Option<Names<'g>>, i: usize) -> DResult {
         // (NA_STRING is a name: CHAR(NA_STRING) is "NA", not syntactic)
@@ -1588,14 +1508,11 @@ impl<'g> State<'g> {
         Ok(())
     }
 
-    /// One element of an atomic vector as `EncodeElement(x, i, quote, '.')`
-    /// writes it: in its own format, at 15 digits.
     // R: printutils.c:EncodeElement0
     fn encode_element(&self, x: Ref<'_>, i: usize, quote: u8, out: &mut Vec<u8>) {
         encode_element(self.cx, x, i, quote, &self.pp, out);
     }
 
-    /// `vector2buff(vector, d)`: an atomic vector.
     // R: deparse.c:vector2buff
     fn vector2buff(&mut self, vector: Ref<'g>) -> DResult {
         let cx = self.cx;
@@ -1849,10 +1766,6 @@ impl<'g> State<'g> {
         out.push(b')');
     }
 
-    /// `src2buff1(srcref, d)`: the srcref's text, `as.character(srcref)`
-    /// evaluated in base, line by line. That is R code: the deparse stops
-    /// for it ([`Stop::Source`]) and the forcing caller evaluates it and
-    /// deparses again with the text.
     // R: deparse.c:src2buff1
     fn src2buff1(&mut self, sr: Ref<'g>) -> DResult {
         let key = sr.sexp().as_ptr() as usize;
@@ -1872,8 +1785,6 @@ impl<'g> State<'g> {
         Ok(())
     }
 
-    /// `src2buff(sv, k, d)`: source element `k` of the srcref list `sv`, if
-    /// it has one (true), else nothing (false).
     // R: deparse.c:src2buff
     fn src2buff(&mut self, sv: Option<Ref<'g>>, k: usize) -> Result<bool, Stop> {
         let Some(sv) = sv else { return Ok(false) };
@@ -1888,8 +1799,6 @@ impl<'g> State<'g> {
         Ok(true)
     }
 
-    /// `vec2buff(v, d, do_names)`: the elements of a list or expression
-    /// vector.
     // R: deparse.c:vec2buff
     fn vec2buff(&mut self, v: Ref<'g>, do_names: bool) -> DResult {
         let cx = self.cx;
@@ -1924,8 +1833,6 @@ impl<'g> State<'g> {
         Ok(())
     }
 
-    /// `args2buff(arglist, lineb, formals, d)`: the arguments of a call, or
-    /// a function's formals.
     // R: deparse.c:args2buff
     fn args2buff(&mut self, arglist: Ref<'g>, _lineb: bool, formals: bool) -> DResult {
         let cx = self.cx;
@@ -1976,8 +1883,6 @@ impl<'g> State<'g> {
     }
 }
 
-/// `usable_nice_names(x, isAtomic)`: names with no `NA_character_` and not
-/// all empty (for an atomic vector, none "recursive" or "use.names").
 // R: deparse.c:usable_nice_names
 fn usable_nice_names<'g>(cx: &'g Cx, nm: &Names<'g>, is_atomic: bool) -> bool {
     let Some(v) = nm.strings(cx) else { return true };
@@ -1992,15 +1897,11 @@ fn usable_nice_names<'g>(cx: &'g Cx, nm: &Names<'g>, is_atomic: bool) -> bool {
     !all_0
 }
 
-/// `EncodeElement0(x, indx, quote, dec)`: element `i` of an atomic vector
-/// in its own format (`formatX` of the one element, then `EncodeX`), under
-/// the print settings `pp`.
 // R: printutils.c:EncodeElement0
 pub fn encode_element(cx: &Cx, x: Ref<'_>, i: usize, quote: u8, pp: &PrintParams, out: &mut Vec<u8>) {
     encode_element0(cx, x, i, quote, b".", pp, out);
 }
 
-/// `EncodeReal2(x, w, d, e)`: S-compatible real formatting (`%#w.df` / `%#w.de`).
 // R: printutils.c:EncodeReal2
 fn encode_real2(out: &mut Vec<u8>, x: f64, fmt: robigo_text::num::RealFormat, pp: &PrintParams) {
     let x = if x == 0.0 { 0.0 } else { x };
@@ -2028,7 +1929,6 @@ fn encode_real2(out: &mut Vec<u8>, x: f64, fmt: robigo_text::num::RealFormat, pp
     }
 }
 
-/// `EncodeElement0(x, indx, quote, dec)` with explicit decimal separator `dec`.
 // R: printutils.c:EncodeElement0
 pub fn encode_element0(cx: &Cx, x: Ref<'_>, i: usize, quote: u8, dec: &[u8], pp: &PrintParams, out: &mut Vec<u8>) {
     match x.view() {

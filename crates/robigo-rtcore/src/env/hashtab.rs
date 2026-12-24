@@ -13,20 +13,15 @@
 //! Raw functions: callers pass live objects; nothing here allocates, so
 //! the new table and new cells are made by the caller (`mod.rs`, which
 //! retries an allocation after a collection).
-
 #![allow(unsafe_code)]
 
 use super::chain;
 use crate::sym::hash_of;
 use robigo_heap::Sexp;
 
-/// `HASHMINSIZE`: the size of a table asked for with size 0 (or less).
 pub(crate) const HASHMINSIZE: usize = 29;
-/// `HASHTABLEGROWTHRATE`.
 const GROWTH_RATE: f64 = 1.2;
 
-/// `HASHSIZE`.
-///
 /// # Safety
 /// `table` is a live VECSXP.
 #[inline(always)]
@@ -35,8 +30,6 @@ pub(crate) unsafe fn size(table: Sexp) -> usize {
     unsafe { table.std_len() as usize }
 }
 
-/// `HASHPRI`.
-///
 /// # Safety
 /// `table` is a live VECSXP.
 #[inline(always)]
@@ -53,8 +46,6 @@ unsafe fn set_pri(table: Sexp, v: i32) {
     unsafe { table.set_truelen(v as isize) }
 }
 
-/// `HASHCHAIN(table, i)`.
-///
 /// # Safety
 /// `table` is a live VECSXP and `i < size(table)`.
 #[inline(always)]
@@ -63,8 +54,6 @@ pub(crate) unsafe fn chain_at(table: Sexp, i: usize) -> Sexp {
     unsafe { *(table.std_data() as *const Sexp).add(i) }
 }
 
-/// The chain `sym` hashes to (`hashIndex`).
-///
 /// # Safety
 /// `sym` a live symbol, `table` a live, non-empty VECSXP.
 #[inline(always)]
@@ -73,8 +62,6 @@ pub(crate) unsafe fn index(sym: Sexp, table: Sexp) -> usize {
     unsafe { hash_of(sym) as usize % size(table) }
 }
 
-/// `R_HashGetLoc`: the cell binding `sym`, if any.
-///
 /// # Safety
 /// As for [`index`], and `table` is a hash table of chains.
 // R: envir.c:R_HashGetLoc
@@ -84,13 +71,11 @@ pub(crate) unsafe fn get_loc(sym: Sexp, table: Sexp, nil: Sexp) -> Option<Sexp> 
     unsafe { chain::find(chain_at(table, index(sym, table)), sym, nil) }
 }
 
-/// The size `R_NewHashTable(size)` makes.
 // R: envir.c:R_NewHashTable
 pub(crate) fn new_size(size: i32) -> usize {
     if size <= 0 { HASHMINSIZE } else { size as usize }
 }
 
-/// The size `R_HashResize` grows `old_size` to.
 // R: envir.c:R_HashResize
 pub(crate) fn grown_size(old_size: usize) -> usize {
     1 + (old_size as f64 * GROWTH_RATE) as i32 as usize
@@ -114,8 +99,6 @@ pub(crate) unsafe fn insert(table: Sexp, i: usize, cell: Sexp) {
     }
 }
 
-/// `R_HashSizeCheck`: whether the table is due to grow.
-///
 /// # Safety
 /// `table` is a live VECSXP.
 // R: envir.c:R_HashSizeCheck
@@ -124,10 +107,6 @@ pub(crate) unsafe fn needs_resize(table: Sexp) -> bool {
     unsafe { pri(table) as f64 > size(table) as f64 * 0.85 }
 }
 
-/// The moving half of `R_HashResize`: relink every cell of `old` into
-/// `new` (a fresh, empty table), chain by chain, each at the head of its
-/// new chain, counting the chains it starts.
-///
 /// # Safety
 /// `old` a live hash table, `new` a live VECSXP of R_NilValue elements and
 /// `HASHPRI` 0.
@@ -152,9 +131,6 @@ pub(crate) unsafe fn rehash(old: Sexp, new: Sexp, nil: Sexp) {
     }
 }
 
-/// `R_HashDelete`: unlink `sym`'s cell from its chain; whether it was
-/// there.
-///
 /// # Safety
 /// `table` a live hash table, `sym` a live symbol, `unbound` R_UnboundValue.
 // R: envir.c:R_HashDelete
@@ -173,9 +149,6 @@ pub(crate) unsafe fn delete(sym: Sexp, table: Sexp, nil: Sexp, unbound: Sexp) ->
     }
 }
 
-/// Every cell of the table in GNU R's listing order: chain by chain, each
-/// from its head (`HashTableNames`, `HashTableValues`).
-///
 /// # Safety
 /// `table` a live hash table; `f` changes no chain of it.
 pub(crate) unsafe fn for_each_cell(table: Sexp, nil: Sexp, mut f: impl FnMut(Sexp)) {

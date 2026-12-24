@@ -2,7 +2,6 @@
 //! raw vector or a binary connection, through the connection's own
 //! `con->read` and `con->write` (past the text buffer and the pushback, as
 //! GNU R's do).
-
 use super::{
     NA_INTEGER, close_conn, close_quiet, conn_write, flags, open_with_mode, read_items, translate_char0, with_conn,
 };
@@ -14,20 +13,12 @@ use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Char, Cx, Encoding, Lgl, Out, RResult, Rcomplex, Ref, Root, View};
 use std::ffi::c_int;
 
-/// `BLOCK`: the elements one `con->read` of `readBin` asks for at most.
 const BLOCK: usize = 8096;
 
-/// `con->read(buf, 1, buf.len(), con)` of connection `ncon`: the bytes it
-/// read, or [`super::GZ_NEG`] (a damaged gzfile's -1 as C's `size_t`; a
-/// read the system fails reads none, as `fread` does; robigo-rt's own
-/// refusals are errors). A gzip stream's warnings are given in the read
-/// ([`super::read_cx`]).
 fn read_bytes(cx: &mut Cx, ncon: i32, buf: &mut [u8]) -> RResult<usize> {
     read_sized(cx, ncon, buf, 1)
 }
 
-/// [`read_bytes`] as `con->read(buf, size, buf.len() / size, con)`: the
-/// `size`-byte items read ([`read_items`]).
 fn read_sized(cx: &mut Cx, ncon: i32, buf: &mut [u8], size: usize) -> RResult<usize> {
     match read_items(cx, ncon, buf, size)? {
         Ok(k) => Ok(k),
@@ -36,9 +27,6 @@ fn read_sized(cx: &mut Cx, ncon: i32, buf: &mut [u8], size: usize) -> RResult<us
     }
 }
 
-/// `con->write(buf, 1, buf.len(), con)` of connection `ncon`: the bytes it
-/// wrote (a write the system fails writes none; robigo-rt's own refusals
-/// are errors).
 fn write_bytes(cx: &mut Cx, ncon: i32, buf: &[u8]) -> RResult<usize> {
     let mut offset = 0usize;
     loop {
@@ -63,8 +51,6 @@ fn write_bytes(cx: &mut Cx, ncon: i32, buf: &[u8]) -> RResult<usize> {
     }
 }
 
-/// `swapb(p, size)`: the bytes of each `size`-byte element of `buf`
-/// reversed.
 // R: connections.c:swapb
 fn swap_each(buf: &mut [u8], size: usize) {
     if size > 1 {
@@ -77,8 +63,6 @@ fn raw_bytes<'g>(cx: &'g Cx, x: Root<'_>) -> &'g [u8] {
     x.bind(cx).as_vector::<u8>().and_then(|v| v.dataptr_or_null()).expect("a raw vector in standard storage")
 }
 
-/// Where `readBin` reads from: the bytes of a raw vector (and how far it
-/// has read them, `np`), or a connection.
 enum Source<'r> {
     Raw { bytes: Root<'r>, np: usize },
     Conn(i32),
@@ -126,9 +110,6 @@ impl Source<'_> {
         }
     }
 
-    /// One element of `size` bytes, appended to `out`: `rawRead(&u, size,
-    /// 1, ...)` or `(int) con->read(&u, size, 1, con)`, whose damaged
-    /// gzfile's -1 is GNU R's error. Whether there was one.
     // R: connections.c:do_readbin
     fn read_one(&mut self, cx: &mut Cx, size: usize, out: &mut Vec<u8>) -> RResult<bool> {
         let Source::Conn(ncon) = *self else { return Ok(self.read(cx, size, 1, out)? == 1) };
@@ -144,10 +125,6 @@ impl Source<'_> {
         Ok(s != 0)
     }
 
-    /// One string: `rawOneString` (to the next NUL or the end of the bytes,
-    /// never none) or `readOneString` (to a NUL, at most 10000 bytes; none
-    /// at the end of the input, with a warning for the bytes read before
-    /// it).
     // R: connections.c:rawOneString, readOneString
     fn string(&mut self, cx: &mut Cx) -> RResult<Option<Vec<u8>>> {
         match self {
@@ -209,7 +186,6 @@ fn lengthgets(cx: &mut Cx, m: i64, n: usize, size: usize, bytes: &mut Vec<u8>) -
     Ok(len)
 }
 
-/// `CHECK_INT_SIZES`: an integer's size, NA for `def`; 1, 2, 4 or 8.
 fn check_int_size(cx: &mut Cx, size: i32, def: i32) -> RResult<i32> {
     let size = if size == NA_INTEGER { def } else { size };
     match size {
@@ -218,8 +194,6 @@ fn check_int_size(cx: &mut Cx, size: i32, def: i32) -> RResult<i32> {
     }
 }
 
-/// `readBin(con, what, n, size, signed, swap)`: up to `n` elements of type
-/// `what` from a raw vector or a binary connection, fewer at its end.
 // R: connections.c:do_readbin
 pub fn do_readbin(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "readBin", 6, true)?;
@@ -311,7 +285,6 @@ pub fn do_readbin(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
     })
 }
 
-/// What `readBin` read (`xlengthgets(ans, m)`: the elements it read).
 enum Read {
     Str(Vec<Vec<u8>>),
     Int(Vec<i32>),
@@ -428,9 +401,6 @@ fn read_bin(cx: &mut Cx, src: &mut Source, what: &[u8], n: usize, size: i32, sig
     })
 }
 
-/// `writeBin(object, con, size, swap, useBytes)`: the elements of an atomic
-/// vector as bytes, to a raw vector (returned, visible) or a binary
-/// connection (invisible NULL).
 // R: connections.c:do_writebin
 pub fn do_writebin(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "writeBin", 5, true)?;
@@ -502,8 +472,6 @@ pub fn do_writebin(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     Ok(())
 }
 
-/// `do_writebin`'s write, after the connection is open: the bytes, for a
-/// raw vector (`Some`), or written to connection `ncon` (`None`).
 // R: connections.c:do_writebin
 #[allow(clippy::too_many_arguments)]
 fn write_bin(
@@ -527,8 +495,6 @@ fn write_bin(
     }
     let typ = object.bind(cx).sexptype();
     if typ == STRSXP {
-        // each string with its NUL (translateChar0, the same as CHAR for
-        // "bytes" strings)
         let string = |cx: &Cx, i: usize| {
             let v = object.bind(cx).as_vector::<Char<'_>>().expect("a character vector");
             let mut s = translate_char0(cx, v.get(i), use_bytes).into_owned();
@@ -627,7 +593,6 @@ fn encode(x: Ref<'_>, size: usize) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-/// `writeChar(object, con, nchars, sep, useBytes)`.
 // R: connections.c:do_writechar
 pub fn do_writechar(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "writeChar", 5, true)?;

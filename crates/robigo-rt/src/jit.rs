@@ -56,7 +56,6 @@
 //! then translates. `ROBIGO_JIT_STATS` counts the compiles of each kind and
 //! the hand-offs by reason ([`Stats`]); `ROBIGO_JIT_HANDOFF_REPORT` writes
 //! each hand-off to a file.
-
 #![allow(unsafe_code)]
 
 use crate::ir::Profile;
@@ -65,8 +64,6 @@ use robigo_heap::types::*;
 use robigo_heap::{Sexp, extra};
 use robigo_rtcore::{Args, Cx, Out, RResult, Ref, Root};
 
-/// `loadCompilerNamespace()`: the compiler package's namespace, loaded if
-/// it is not yet.
 // R: eval.c:loadCompilerNamespace
 fn load_compiler_namespace(cx: &mut Cx) -> RResult<()> {
     cx.scope(|cx, s| {
@@ -75,8 +72,6 @@ fn load_compiler_namespace(cx: &mut Cx) -> RResult<()> {
     })
 }
 
-/// `checkCompilerOptions(jitEnabled)`: `compiler:::checkCompilerOptions(
-/// jitEnabled)` in base, `R_Visible` kept.
 // R: eval.c:checkCompilerOptions
 fn check_compiler_options(cx: &mut Cx, jit_enabled: i32) -> RResult<()> {
     let vis = cx.visible();
@@ -191,9 +186,6 @@ pub fn init_jit_enabled(cx: &mut Cx) -> RResult<()> {
     crate::compile::crosscheck_deferred(cx)
 }
 
-/// `.Internal(enableJIT(level))`: the old level; a level of 0 or more is
-/// set (above 0 after loading the compiler) once the compiler's options
-/// allow it, a negative one only queries.
 // R: eval.c:do_enablejit
 pub fn do_enablejit(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     prims::check_arity(cx, call, args.len(), "enableJIT", 1, true)?;
@@ -212,8 +204,6 @@ pub fn do_enablejit(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     cx.build_scalar(out, old)
 }
 
-/// `.Internal(compilePKGS(enable))`: the old `R_compile_pkgs`; the new one
-/// set (the compiler loaded when it is TRUE).
 // R: eval.c:do_compilepkgs
 pub fn do_compilepkgs(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     prims::check_arity(cx, call, args.len(), "compilePKGS", 1, true)?;
@@ -226,7 +216,6 @@ pub fn do_compilepkgs(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
     cx.build_scalar(out, robigo_rtcore::Lgl(old))
 }
 
-/// `NOJIT_MASK` (Defn.h:373) and `MAYBEJIT_MASK` (Defn.h:376).
 pub use robigo_heap::gp::closure::{MAYBEJIT as MAYBEJIT_MASK, NOJIT as NOJIT_MASK};
 
 // R: eval.c, the JIT strategies
@@ -236,16 +225,11 @@ pub const STRATEGY_ALL_SMALL_MAYBE: i32 = 2;
 pub const STRATEGY_NO_SCORE: i32 = 3;
 pub const STRATEGY_NO_CACHE: i32 = 4;
 
-/// GNU R's JIT settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, robigo_rtcore::Persist)]
 pub struct Config {
-    /// `R_jit_enabled`.
     pub level: i32,
-    /// `jit_strategy`.
     pub strategy: i32,
-    /// `MIN_JIT_SCORE` (and `LOOP_JIT_SCORE`, which is the same).
     pub min_score: i32,
-    /// `R_disable_bytecode`.
     pub disable_bytecode: bool,
 }
 
@@ -256,14 +240,12 @@ impl Default for Config {
 }
 
 impl Config {
-    /// The settings from the process environment, as GNU R reads them.
     // R: eval.c:R_init_jit_enabled; R_CheckJIT's first call
     pub fn from_env() -> Config {
         let get = |n: &str| robigo_inputs::var_os(n).map(|v| atoi(v.as_encoded_bytes()));
         Config::from_vars(get("R_ENABLE_JIT"), get("R_JIT_STRATEGY"), get("R_MIN_JIT_SCORE"), get("R_DISABLE_BYTECODE"))
     }
 
-    /// The settings for these variables' values (None: unset).
     pub fn from_vars(
         enable: Option<i32>,
         strategy: Option<i32>,
@@ -280,24 +262,11 @@ impl Config {
     }
 }
 
-/// Which compiler a JIT compile uses: `ROBIGO_RT_COMPILER`, read once when
-/// the evaluator is installed. A closure's compile follows `R_execClosure`
-/// and `R_cmpfun` either way (the JIT cache first, `R_jit_enabled` 0 during
-/// the compile); what compiles on a cache miss is the switch's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Compiler {
-    /// robigo-rt's Rust compiler (V2) for every JIT compile, decided where
-    /// robigo-rt decides it before step 2 (before the call's arguments are
-    /// matched).
     V2,
-    /// The routing of the council's ruling (2026-12-01, step 3, #1029): V2
-    /// for a compile it proves pure, cmp.R for any other
-    /// ([`crate::purity`]), decided where GNU R decides it
-    /// ([`check_in_call`]).
     #[default]
     Auto,
-    /// GNU R's: every JIT compile is cmp.R's (`R_cmpfun1`'s `tryCmpfun`,
-    /// `R_compileExpr`'s `tryCompile`), its byte code translated.
     Always,
 }
 
@@ -309,8 +278,6 @@ impl Compiler {
         Compiler::parse(robigo_inputs::var_os("ROBIGO_RT_COMPILER").as_deref())
     }
 
-    /// [`Compiler::from_env`]'s reading of the value, as bytes: one that is
-    /// not UTF-8 is unknown too.
     fn parse(v: Option<&std::ffi::OsStr>) -> Compiler {
         match v.map(std::ffi::OsStr::as_encoded_bytes) {
             None | Some(b"auto" | b"") => Compiler::Auto,
@@ -323,16 +290,6 @@ impl Compiler {
         }
     }
 
-    /// Whether a JIT compile that misses the cache is cmp.R's whatever it
-    /// is (`Auto` routes each).
-    #[inline]
-    pub fn cmp_r(self) -> bool {
-        self == Compiler::Always
-    }
-
-    /// Whether the JIT decides a closure's compile where GNU R does, in the
-    /// call's record with its arguments matched ([`check_in_call`]): when
-    /// any compile may be cmp.R's.
     #[inline]
     pub fn checks_in_call(self) -> bool {
         self != Compiler::V2
@@ -353,7 +310,6 @@ pub(crate) fn routed<T>(cx: &mut Cx, f: impl FnOnce(&mut Cx) -> RResult<T>) -> R
     Ok(r)
 }
 
-/// Count a routed compile V2 finished ([`Stats`]): a closure's or a loop's.
 pub(crate) fn count_pure(cx: &Cx, closure: bool) {
     if let Some(s) = &prims::state(cx).jit_stats {
         let c = if closure { &s.pure_closures } else { &s.pure_loops };
@@ -361,10 +317,6 @@ pub(crate) fn count_pure(cx: &Cx, closure: bool) {
     }
 }
 
-/// Count a routed compile handed to cmp.R for `why` ([`Stats`]), and write
-/// it to `ROBIGO_JIT_HANDOFF_REPORT`'s file when that is set: one line,
-/// the script (the process's first argument) and the reason, tab-separated,
-/// appended in one write.
 pub(crate) fn count_handoff(cx: &Cx, why: crate::purity::Reason) {
     let Some(s) = &prims::state(cx).jit_stats else { return };
     let c = &s.handoffs[why.index()];
@@ -393,8 +345,6 @@ pub(crate) fn count_unrouted(cx: &Cx, site: &'static str) {
     debug_assert!(false, "robigo: an unrouted V2 compile ({site}) under ROBIGO_RT_COMPILER=auto");
 }
 
-/// The script path passed to this process (the first non-option argument, or
-/// the argument after `--`), for diagnostic reports.
 pub(crate) fn script_arg() -> std::ffi::OsString {
     let mut args = std::env::args_os().skip(1);
     while let Some(a) = args.next() {
@@ -416,9 +366,6 @@ pub(crate) fn script_arg() -> std::ffi::OsString {
     std::ffi::OsString::new()
 }
 
-/// A line of `ROBIGO_JIT_HANDOFF_REPORT`'s file, when it is set: the script
-/// (the process's first non-option argument) and `what`, tab-separated,
-/// appended in one write.
 fn report_line(s: &Stats, what: &str) {
     if let Some(path) = &s.report {
         use std::io::Write;
@@ -434,43 +381,21 @@ fn report_line(s: &Stats, what: &str) {
     }
 }
 
-/// Count a translation of installed byte code (a BCODESXP body: base's,
-/// a package's, or cmp.R's from a hand-off or `always`).
 pub(crate) fn count_translation(cx: &Cx) {
     if let Some(s) = &prims::state(cx).jit_stats {
         s.translations.set(s.translations.get() + 1);
     }
 }
 
-/// `ROBIGO_JIT_STATS`'s counts: the JIT's compiles by cmp.R (calls of
-/// `tryCmpfun` for a closure, of `tryCompile` for a top-level loop),
-/// whatever their outcome; the routed compiles V2 finished, the ones cmp.R
-/// declines without a trace, the hand-offs by reason; the translations of
-/// byte code; written to stderr when R ends ([`stats_report`]).
 #[derive(Clone, Debug, Default)]
 pub struct Stats {
-    /// Routed closure compiles V2 finished (cache misses).
     pub pure_closures: std::cell::Cell<u64>,
-    /// Routed top-level loop compiles V2 finished.
     pub pure_loops: std::cell::Cell<u64>,
-    /// Routed compiles handed to cmp.R, by [`crate::purity::Reason::index`].
     pub handoffs: [std::cell::Cell<u64>; crate::purity::Reason::ALL.len()],
-    /// Translations of byte code a closure's BODY holds.
     pub translations: std::cell::Cell<u64>,
-    /// `ROBIGO_JIT_HANDOFF_REPORT`'s file.
     pub report: Option<std::path::PathBuf>,
-    /// `R_cmpfun1` calls from `R_cmpfun` (cache misses).
     pub closures: std::cell::Cell<u64>,
-    /// `R_compileExpr` calls from `R_compileAndExecute`.
     pub loops: std::cell::Cell<u64>,
-    /// robigo-rt's own lazy compiles for the `Bc` profile
-    /// ([`crate::compile::compile`]; the ruling's point 5c): of an
-    /// expression compiled code holds as byte code and robigo-rt keeps as
-    /// source, a promise's code or code bcEval runs in place (a subscript,
-    /// a builtin's argument in a complex assignment). GNU R has none
-    /// (cmp.R compiles that code with its closure's), so under
-    /// [`Compiler::Always`] the count says whether the path is dead. An
-    /// AST `eval` (cmp.R's own calls among them) is not counted.
     pub promise_codes: std::cell::Cell<u64>,
     /// V2 compiles for the `Bc` profile no routing decided under `auto`
     /// ([`count_unrouted`]): none may happen.
@@ -478,8 +403,6 @@ pub struct Stats {
 }
 
 impl Stats {
-    /// The counts, when `ROBIGO_JIT_STATS` is set and not empty or `0`, or
-    /// `ROBIGO_JIT_HANDOFF_REPORT` names a file.
     pub fn from_env() -> Option<Stats> {
         let report = robigo_inputs::var_os("ROBIGO_JIT_HANDOFF_REPORT").filter(|v| !v.is_empty()).map(Into::into);
         let on = matches!(robigo_inputs::var_os("ROBIGO_JIT_STATS"), Some(v) if !v.is_empty() && v != "0");
@@ -487,7 +410,6 @@ impl Stats {
     }
 }
 
-/// `ROBIGO_JIT_STATS`'s report, when it is set: one line.
 pub fn stats_report(cx: &Cx) -> Option<String> {
     if !matches!(robigo_inputs::var_os("ROBIGO_JIT_STATS"), Some(v) if !v.is_empty() && v != "0") {
         return None;
@@ -513,8 +435,6 @@ pub fn stats_report(cx: &Cx) -> Option<String> {
     ))
 }
 
-/// `R_compile_pkgs` as `R_init_jit_enabled` sets it: `_R_COMPILE_PKGS_`
-/// above 0 is TRUE, any other value FALSE, unset FALSE.
 // R: eval.c:R_init_jit_enabled
 pub fn compile_pkgs_from_env() -> i32 {
     match robigo_inputs::var_os("_R_COMPILE_PKGS_") {
@@ -523,7 +443,6 @@ pub fn compile_pkgs_from_env() -> i32 {
     }
 }
 
-/// C's `atoi`: optional blanks, a sign, the digits that follow; 0 if none.
 fn atoi(s: &[u8]) -> i32 {
     let mut i = 0;
     while i < s.len() && matches!(s[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
@@ -544,8 +463,6 @@ fn atoi(s: &[u8]) -> i32 {
 
 // ---- closure state ----------------------------------------------------------------
 
-/// Whether GNU R holds closure `f`'s body as byte code.
-///
 /// # Safety
 /// `f` is a live closure.
 #[inline(always)]
@@ -554,20 +471,14 @@ pub unsafe fn compiled(f: Sexp) -> bool {
     unsafe { f.extra() & extra::closure::BYTECODE != 0 }
 }
 
-/// GNU R's JIT state of a closure, as `R_CheckJIT` reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
-    /// Not compiled, no mark: the JIT decides at its next call.
     Unseen,
-    /// `MAYBEJIT`: compiled at its next call.
     Maybe,
-    /// `NOJIT`: never compiled.
     No,
-    /// Its body is byte code.
     Compiled,
 }
 
-/// The JIT state of closure `f` (None for anything else).
 pub fn state(f: Ref<'_>) -> Option<State> {
     if f.sexptype() != CLOSXP {
         return None;
@@ -586,14 +497,11 @@ pub fn state(f: Ref<'_>) -> Option<State> {
     })
 }
 
-/// Whether closure `f`'s body is byte code: robigo's mark ([`compiled`]),
-/// or a BCODESXP body (`bcClose`, cmp.R's `cmpfun`) not yet run.
 pub fn is_compiled(f: Ref<'_>) -> bool {
     // SAFETY: a `Ref` is live.
     f.sexptype() == CLOSXP && (unsafe { compiled(f.sexp()) } || bytecode_body(f))
 }
 
-/// Closure `f`'s BODY.
 fn body_of(f: Ref<'_>) -> Ref<'_> {
     match f.view() {
         robigo_rtcore::View::Closure(c) => c.body(),
@@ -601,15 +509,11 @@ fn body_of(f: Ref<'_>) -> Ref<'_> {
     }
 }
 
-/// Whether `f` is a closure whose BODY is a BCODESXP.
 #[inline]
 pub fn bytecode_body(f: Ref<'_>) -> bool {
     matches!(f.view(), robigo_rtcore::View::Closure(c) if c.body().sexptype() == BCODESXP)
 }
 
-/// Closure `f` is compiled, its code `code` (a `Bc` closure code object for
-/// its formals): GNU R's `SET_BODY(fun, BODY(val))` (eval.c:1903).
-///
 /// # Safety
 /// `f` is a live closure and `code` a live code object of the same heap.
 pub unsafe fn set_compiled(f: Sexp, code: Sexp) {
@@ -635,9 +539,6 @@ pub unsafe fn decompile(cx: &Cx, f: Sexp) {
     }
 }
 
-/// `R_CheckJIT(fun)`: true when the call about to run closure `f`'s body
-/// compiles it first. Sets `MAYBEJIT` or `NOJIT` as GNU R does.
-///
 /// # Safety
 /// `f` is a live closure of `cx`'s isolate.
 // R: eval.c:R_CheckJIT
@@ -650,8 +551,6 @@ pub unsafe fn check(cx: &Cx, cfg: &Config, f: Sexp) -> bool {
         // again; robigo's mark stands for one robigo-rt keeps as source
         if cfg.level > 0 && !compiled(f) && f.cdr().typ() != BCODESXP && !cfg.disable_bytecode && gp & NOJIT_MASK == 0 {
             if gp & MAYBEJIT_MASK != 0 {
-                // "function marked as MAYBEJIT the first time now seen
-                // twice, so go ahead and compile"
                 f.set_gp(gp & !MAYBEJIT_MASK);
                 return true;
             }
@@ -664,8 +563,6 @@ pub unsafe fn check(cx: &Cx, cfg: &Config, f: Sexp) -> bool {
                 return false;
             }
             if f.tag() == cx.global_env().sexp() {
-                // "top level functions are only compiled if score is high
-                // enough"
                 if s < cfg.min_score {
                     let bit = if cfg.strategy == STRATEGY_TOP_SMALL_MAYBE { MAYBEJIT_MASK } else { NOJIT_MASK };
                     f.set_gp(gp | bit);
@@ -673,8 +570,6 @@ pub unsafe fn check(cx: &Cx, cfg: &Config, f: Sexp) -> bool {
                 }
                 return true;
             }
-            // "only compile non-top-level function if score is high enough
-            // and seen twice"
             f.set_gp(gp | if s < cfg.min_score { NOJIT_MASK } else { MAYBEJIT_MASK });
             return false;
         }
@@ -704,9 +599,6 @@ pub unsafe fn would_compile(cx: &Cx, cfg: &Config, f: Sexp) -> bool {
     }
 }
 
-/// `JIT_score(e)`: a call's score is one plus its arguments' (an `if`'s
-/// the larger of its branches'), a loop's `LOOP_JIT_SCORE`, anything else 1.
-///
 /// # Safety
 /// `e` is live.
 // R: eval.c:JIT_score
@@ -776,8 +668,6 @@ pub fn closure_profile(cx: &mut Cx, op: Root<'_>) -> RResult<Profile> {
             return Ok(if cfg.disable_bytecode { Profile::Eval } else { Profile::Bc });
         }
         if bytecode_body(op.bind(cx)) {
-            // bcEval, or its fallback to the source (R_disable_bytecode, a
-            // version mismatch)
             let bc = robigo_rtbuiltins::bytecode::version_ok(body_of(op.bind(cx)));
             return Ok(if cfg.disable_bytecode || !bc { Profile::Eval } else { Profile::Bc });
         }
@@ -897,8 +787,6 @@ pub fn compile_top_loop(cx: &mut Cx, call: Root<'_>, rho: Root<'_>) -> RResult<O
         if code.bind(cx).sexptype() != BCODESXP {
             return Ok(None);
         }
-        // bcEval(code, rho): its translation, or, for byte code it does not
-        // run (another version), its fallback, the source evaluated
         if !robigo_rtbuiltins::bytecode::version_ok(code.bind(cx)) {
             let src = s.root(cx, robigo_rtbuiltins::bytecode::expr(cx, code.bind(cx)));
             return crate::compile::compile(cx, src, rho, Profile::Eval).map(Some);
@@ -948,10 +836,6 @@ pub(crate) fn compile_expr(cx: &mut Cx, expr: Root<'_>, rho: Root<'_>, out: Out<
     r
 }
 
-/// Whether a top-level loop `do_for`, `do_while` or `do_repeat` meets in
-/// `rho` is compiled and run as byte code (`R_compileAndExecute`): the JIT
-/// level is above 2, byte code is enabled and `rho` is the global
-/// environment (the caller has checked the loop's function is base's).
 // R: eval.c:do_for, do_while, do_repeat
 pub fn compiles_top_loop(cx: &Cx, rho: Ref<'_>) -> bool {
     let st = prims::state(cx);
@@ -962,10 +846,6 @@ pub fn compiles_top_loop(cx: &Cx, rho: Ref<'_>) -> bool {
         && rho.sexp() == cx.global_env().sexp()
 }
 
-/// `environment(fun) <- env`: a closure gets `env` as its environment (a
-/// copy of it, when it may be shared or the call is not an assignment's),
-/// its body its source again if it was compiled (`NOJIT` and `MAYBEJIT`
-/// stay); anything else gets `env` as its `.Environment` attribute.
 // R: builtin.c:do_envirgets
 pub fn do_envirgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "environment<-", 2, false)?;
@@ -993,8 +873,6 @@ pub fn do_envirgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
                 cx.duplicate(x, o)?;
             }
             if bytecode_body(res.bind(cx)) {
-                // "switch to interpreted version if compiled":
-                // SET_BODY(s, R_ClosureExpr(s))
                 let src = sc.root(cx, robigo_rtbuiltins::bytecode::expr(cx, body_of(res.bind(cx))));
                 // SAFETY: a rooted closure and its source: BODY is its cdr,
                 // the store keeps counts and the barrier.
@@ -1059,9 +937,6 @@ mod tests {
         assert_eq!(Config::from_vars(Some(0), None, None, None).level, 0);
     }
 
-    /// #1110: `closure_frame_shape` collects quoted assignment targets
-    /// (`"total" <- ...`, `"x"[1] <- ...`) alongside symbol and `for` targets
-    /// so deferred first calls preserve fixed frame slots for native loops.
     #[test]
     fn closure_frame_shape_includes_quoted_targets() {
         let mut iso = robigo_rtcore::OwnedIsolate::new();
@@ -1102,9 +977,6 @@ mod tests {
         });
     }
 
-    /// #1110: `would_compile` is a read-only predicate that matches `check`'s
-    /// boolean decision across strategies, levels, flags, and environments
-    /// without mutating the closure's `gp` bits.
     #[test]
     fn would_compile_matches_check() {
         let mut iso = robigo_rtcore::OwnedIsolate::new();

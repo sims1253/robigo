@@ -1,9 +1,6 @@
-//! Shared safe helpers used across `robigo-stdpkgs` modules.
-
 use robigo_rtcore::types::NILSXP;
 use robigo_rtcore::{Char, Cx, NeedGc, RError, RResult, Ref, Root, Safepoint, Scope, Sexp, Vector};
 
-/// Copy an R vector's elements into a `Vec<T>`, supporting both standard and ALTREP vectors.
 pub(crate) fn copy_vec<'g, T: robigo_rtcore::Elt<'g> + Copy>(v: Vector<'g, T>) -> Vec<T> {
     if !v.as_ref().is_altrep()
         && let Some(s) = v.as_slice()
@@ -14,14 +11,11 @@ pub(crate) fn copy_vec<'g, T: robigo_rtcore::Elt<'g> + Copy>(v: Vector<'g, T>) -
     }
 }
 
-/// Export safepoint check matching `robigo_rtapi::memory::safepoint`.
 #[inline]
 pub(crate) fn safepoint(cx: &mut Cx) -> RResult<()> {
     cx.safepoint(Safepoint::Export)
 }
 
-/// Safe equivalent of `robigo_rtapi::memory::build`: runs `f` under `cx.build`
-/// rooted in `s` and returns the resulting `Sexp`.
 #[inline]
 pub(crate) fn build_sexp<'s>(
     cx: &mut Cx,
@@ -32,7 +26,6 @@ pub(crate) fn build_sexp<'s>(
     Ok(r.bind(cx).sexp())
 }
 
-/// Standard "not implemented yet" error matching `robigo_rtapi::errors::not_yet`.
 #[cold]
 pub(crate) fn not_yet(cx: &mut Cx, what: &str) -> RError {
     cx.error(&format!("robigo: '{what}' is not implemented yet"))

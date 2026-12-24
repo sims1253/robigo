@@ -5,8 +5,6 @@
 fn main() {
     let sha = commit();
     build_id(sha.as_deref());
-    // robigo-rtapi's version script and section order (its `links`), as
-    // its build.rs gives them to its own binaries
     let dep = |key: &str| {
         let var = format!("DEP_ROBIGO_RTAPI_{key}");
         std::env::var(&var).unwrap_or_else(|e| {
@@ -42,11 +40,7 @@ fn main() {
         Ok("macos") => {
             println!("cargo:rustc-link-arg-bins=-Wl,-exported_symbols_list,{exp}");
         }
-        Ok("windows") => {
-            // On Windows PE/COFF, native packages link against `R.dll`
-            // (built by `robigo-libr` using `libr-exports.def`) rather than
-            // exporting symbols from `.exe` binaries.
-        }
+        Ok("windows") => {}
         Ok("wasi") => {
             // WASI has no dlopen / dynamic C package loading; all 9 base
             // packages are linked in-process as pure Rust. Give the LLVM

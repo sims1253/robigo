@@ -1,8 +1,3 @@
-//! Differential tests for `ROBIGO_REF_EVAL=1` (`docs/g3.md` §9.1, §16):
-//! compares the naive AST reference evaluator over `LANGSXP` against the
-//! default VM (`R_ENABLE_JIT=0`) on stdout, stderr, and exit status, plus a
-//! targeted `ROBIGO_GCTORTURE=1` run.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use std::path::Path;
 use std::process::{Command, Output};
@@ -12,8 +7,6 @@ mod db_tree;
 
 const _: Option<&str> = option_env!("ROBIGO_WORKTREE");
 
-/// Clean environment for deterministic differential comparison between the
-/// default VM and `ROBIGO_REF_EVAL=1`.
 fn base_cmd(ref_eval: bool) -> Command {
     let mut cmd = db_tree::rt_command();
     for k in [
@@ -83,9 +76,6 @@ fn assert_identical(label: &str, vm: &Output, re: &Output) {
     assert_eq!(s(&vm.stderr), s(&re.stderr), "{label}: stderr differs");
 }
 
-/// Representative subset of `tests/rt/` covering closures, promises, lazy eval,
-/// scoping, `on.exit`, `tryCatch`, `return()`, loops, complex assignments, S3
-/// dispatch, `switch`, `...`, `Recall`, `missing`, `substitute`, and `Tailcall`.
 const RT_CASES: &[&str] = &[
     "tests/rt/smoke/one.R",
     "tests/rt/args/missing-arg-error.R",
@@ -153,9 +143,6 @@ fn ref_eval_matches_vm_on_rt_cases() {
     );
 }
 
-/// Direct exercise of all 17 language specials (`if`, `for`, `while`, `repeat`,
-/// `break`, `next`, `return`, `function`, `<-`, `=`, `<<-`, `{`, `quote`,
-/// `missing`, `&&`, `||`, `.Internal`) and their edge cases.
 #[test]
 fn ref_eval_matches_vm_on_language_specials() {
     let script = r#"
@@ -264,9 +251,6 @@ cat("big-brace:", eval(big_blk), "\n")
     assert!(vm.status.success(), "script failed: {}", String::from_utf8_lossy(&vm.stderr));
 }
 
-/// Proves `ROBIGO_REF_EVAL=1` actually runs the reference AST path (not ignored)
-/// and checks GNU R semantics on `for` over a factor and `if` on non-vector
-/// conditions.
 #[test]
 fn ref_eval_activates_reference_path() {
     let jit_script = r#"
@@ -313,8 +297,6 @@ cat(tryCatch(f_dots_def(), error = conditionMessage), "\n", sep = "")
     );
 }
 
-/// Targeted `ROBIGO_GCTORTURE=1` verification of `ROBIGO_REF_EVAL=1`
-/// (armed after startup via `ROBIGO_TORTURE_AFTER_START=1`).
 #[test]
 fn ref_eval_passes_under_gctorture() {
     let script = r#"

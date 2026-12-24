@@ -18,49 +18,30 @@
 //! bounded, and an instruction is decoded field by field (its operation by
 //! [`Op::from_u8`]). A malformed file or entry decodes to `None`: a miss,
 //! never a panic.
-
 use crate::ir::{Ins, Op};
 
-/// The file's magic.
 pub const MAGIC: [u8; 4] = *b"RTC1";
-/// The format's version: a file of another version is ignored whole.
 pub const VERSION: u32 = 3;
-/// The most bytes of a build ID kept (GNU's are 20).
 pub const BUILD_ID_MAX: usize = 32;
-/// Where a file's build ID begins: after the magic (4 bytes), the version
-/// (4) and the ID's length (1) (`encode_file`).
 pub const BUILD_ID_AT: usize = MAGIC.len() + 4 + 1;
-/// The most bytes of a tree stamp.
 pub const STAMP_MAX: usize = 4096;
-/// The bytes of one entry-table row: the key, where the data is, and its
-/// checksum.
 const ROW: usize = 8 + 4 + 8 + 4 + 4 + 8;
-/// How deep references and argument codes may nest.
 pub(crate) const MAX_DEPTH: usize = 16;
 
-/// An entry's key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Key {
-    /// The record's offset in the database (its `.rdx` key's first
-    /// element).
     pub offset: u64,
-    /// The BCODESXP's ordinal in the record's unserialize order.
     pub ordinal: u32,
     /// The forcing frame's shape hash (a promise's code); 0 for code
     /// translated with no frame shape (a closure body).
     pub shape: u64,
 }
 
-/// A constant of an entry, by reference.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KRef {
-    /// An object of the BCODESXP's own constants: a path from its pool.
     Pool(Vec<Step>),
-    /// A symbol, by its name's bytes.
     Sym(Vec<u8>),
-    /// One of the immortals ([`Imm`]).
     Imm(Imm),
-    /// A fresh list of constants (a complex assignment's plan).
     List(Vec<KRef>),
     /// A primitive, by its index in the binary's primitive table (the
     /// file is the binary's own: its build ID).
@@ -68,7 +49,6 @@ pub enum KRef {
     /// A CHARSXP (a message the translation made), by its encoding
     /// ([`robigo_rtcore::Encoding`]'s order) and bytes.
     Char(u8, Vec<u8>),
-    /// A plain vector the translation made (no attributes), by value.
     Ints(Vec<i32>),
     Reals(Vec<u64>),
     Lgls(Vec<i32>),
@@ -78,21 +58,14 @@ pub enum KRef {
     Cells(bool, Vec<(KRef, KRef)>),
 }
 
-/// One step of a [`KRef::Pool`] path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
-    /// The `i`-th element of the BCODESXP's constants (the first step),
-    /// of a nested BCODESXP's constants, or of a list.
     Elt(u32),
-    /// A cell's CAR.
     Car,
-    /// A cell's CDR.
     Cdr,
-    /// A cell's TAG.
     Tag,
 }
 
-/// The immortals a translation's constants may be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Imm {
@@ -112,9 +85,6 @@ impl Imm {
     }
 }
 
-/// An entry: a translation before `code::build`, its constants by
-/// reference, with the argument codes `slice_code` built with it (each with
-/// the call it is cached on).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     /// The checksum of the record the translated byte code was read from
@@ -136,7 +106,6 @@ pub struct Entry {
 
 // ---- writing ----------------------------------------------------------------
 
-/// Append `e`'s encoding to `out`.
 pub fn encode_entry(e: &Entry, out: &mut Vec<u8>) {
     out.extend_from_slice(&e.source.to_le_bytes());
     out.extend_from_slice(&e.nregs.to_le_bytes());
@@ -340,8 +309,6 @@ pub fn keyed_checksum(k: Key, data: &[u8]) -> u64 {
     h ^ (h >> 32)
 }
 
-/// Entry `i`'s data (`data`, read for key `k`), checked against its row's
-/// checksum, then decoded.
 pub fn decode_checked(k: Key, data: &[u8], sum: u64) -> Option<Entry> {
     (keyed_checksum(k, data) == sum).then_some(())?;
     decode_entry(data)
@@ -349,7 +316,6 @@ pub fn decode_checked(k: Key, data: &[u8], sum: u64) -> Option<Entry> {
 
 // ---- reading ----------------------------------------------------------------
 
-/// A bounds-checked reader over bytes.
 pub(crate) struct Rd<'a> {
     pub(crate) b: &'a [u8],
     pub(crate) at: usize,
@@ -387,7 +353,6 @@ impl<'a> Rd<'a> {
     pub(crate) fn i32(&mut self) -> Option<i32> {
         self.take(4).map(|s| i32::from_le_bytes(s.try_into().unwrap()))
     }
-    /// A count of items each at least `min` bytes: none past what is left.
     #[inline(always)]
     pub(crate) fn count(&mut self, min: usize) -> Option<usize> {
         let n = self.u32()? as usize;
@@ -395,8 +360,6 @@ impl<'a> Rd<'a> {
     }
 }
 
-/// Decode one entry from `b`; None if it is malformed or does not use all
-/// of `b`.
 pub fn decode_entry(b: &[u8]) -> Option<Entry> {
     let mut r = Rd { b, at: 0 };
     let e = entry(&mut r, 0)?;
@@ -502,7 +465,6 @@ fn kref(r: &mut Rd<'_>, depth: usize) -> Option<KRef> {
     })
 }
 
-/// A file's header, read: its build ID, its stamp, and where its table is.
 pub struct Header<'a> {
     pub build_id: &'a [u8],
     pub stamp: &'a [u8],
@@ -510,8 +472,6 @@ pub struct Header<'a> {
     table_at: usize,
 }
 
-/// A file's header fields, from its first bytes (the table need not be
-/// there): None if it is not a file of this format and version.
 pub fn header_fields(b: &[u8]) -> Option<Header<'_>> {
     let mut r = Rd { b, at: 0 };
     if r.take(4)? != MAGIC || r.u32()? != VERSION {
@@ -533,34 +493,26 @@ pub fn header_fields(b: &[u8]) -> Option<Header<'_>> {
     Some(Header { build_id, stamp, n, table_at })
 }
 
-/// Read a file's header; None if it is not a file of this format and
-/// version, or its table does not fit in `b`.
 pub fn header(b: &[u8]) -> Option<Header<'_>> {
     let h = header_fields(b)?;
     (h.table_end() <= b.len()).then_some(h)
 }
 
 impl Header<'_> {
-    /// The number of entries.
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.n
     }
 
-    /// The number of rows the table says it has.
     pub fn rows(&self) -> usize {
         self.n
     }
 
-    /// The key of entry `i` (below [`Header::len`]).
     fn key_at(&self, b: &[u8], i: usize) -> Option<Key> {
         let mut r = Rd { b, at: self.table_at + i * ROW };
         Some(Key { offset: r.u64()?, ordinal: r.u32()?, shape: r.u64()? })
     }
 
-    /// The index of the entry with key `k`, by binary search of the
-    /// sorted table; None when there is none, or the table is not sorted
-    /// where the search goes.
     pub fn find(&self, b: &[u8], k: Key) -> Option<u32> {
         let (mut lo, mut hi) = (0usize, self.n);
         while lo < hi {
@@ -575,8 +527,6 @@ impl Header<'_> {
         None
     }
 
-    /// Whether some entry's key is in the record at `offset` (any ordinal
-    /// and shape): the reader keys a record, and hashes it, only then.
     pub fn has_record(&self, b: &[u8], offset: u64) -> bool {
         let first = Key { offset, ordinal: 0, shape: 0 };
         let (mut lo, mut hi) = (0usize, self.n);
@@ -591,8 +541,6 @@ impl Header<'_> {
         self.key_at(b, lo).is_some_and(|k| k.offset == offset)
     }
 
-    /// Whether some entry's key is the BCODESXP `ordinal` of the record at
-    /// `offset`, for any shape: the reader marks that BCODESXP only then.
     pub fn has(&self, b: &[u8], offset: u64, ordinal: u32) -> bool {
         let first = Key { offset, ordinal, shape: 0 };
         let (mut lo, mut hi) = (0usize, self.n);
@@ -607,8 +555,6 @@ impl Header<'_> {
         self.key_at(b, lo).is_some_and(|k| k.offset == offset && k.ordinal == ordinal)
     }
 
-    /// The bytes a file's header and table take: what a reader keeps in
-    /// memory (the entries' data is read entry by entry).
     pub fn table_end(&self) -> usize {
         self.table_at + self.n * ROW
     }
@@ -625,7 +571,6 @@ impl Header<'_> {
         Some((k, r.u32()? as u64, r.u32()? as usize, r.u64()?))
     }
 
-    /// Entry `i`'s key and data; None if its row points outside the file.
     pub fn entry(&self, b: &[u8], i: u32) -> Option<(Key, Entry)> {
         let i = i as usize;
         if i >= self.n {
@@ -699,8 +644,6 @@ mod tests {
         assert_eq!(decode_entry(&b), Some(e));
     }
 
-    // every truncation, and every bit flipped in the operation byte, is a
-    // miss or another well-formed entry: never a panic
     #[test]
     fn truncated_and_mutated_entries_are_misses() {
         let mut b = Vec::new();
@@ -715,8 +658,6 @@ mod tests {
                 let _ = decode_entry(&m);
             }
         }
-        // the first instruction's operation byte (after the source, nregs,
-        // max_depth, nsites and the count): past the last operation, a miss
         let mut m = b.clone();
         m[18] = Op::ALL.len() as u8;
         assert_eq!(decode_entry(&m), None);

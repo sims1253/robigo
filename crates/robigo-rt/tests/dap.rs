@@ -1,11 +1,3 @@
-//! Single-target debugger & DAP unit/integration tests (`#148`):
-//! - Non-patching breakpoints on immutable `Code` blobs (`#1274`)
-//! - `FrameState` stack visibility across VM + Tier 1 native JIT (`#1330`)
-//! - Reserved `robigoTarget: { taskId, isolateId, processId }` event headers (`#147`)
-//! - Non-forcing promise inspection in `variables`
-//! - `PersistExt` snapshot-blocking policy (`SnapshotError::BlockingExtension`)
-//! - Zero background threads invariant
-
 use std::cell::RefCell;
 use std::io::{BufReader, Cursor, Write};
 use std::rc::Rc;

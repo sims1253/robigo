@@ -20,19 +20,12 @@
 //! [`source_dir`] is the extracted tree of the pinned GNU R 4.6.2 sources,
 //! which the C API's tests compile their support code against
 //! (robigo-rtapi's `tests/common`); nothing the start reads.
-
 use crate::prims::{Kind, PrimDef};
 use robigo_rtcore::{Args, Cx, Out, RResult, Ref, Root};
 use std::path::{Path, PathBuf};
 
-/// The sha256 of the pinned GNU R 4.6.2 tarball, `scripts/r-src.sh`'s pin
-/// (a test checks the two agree).
 pub const RSRC_SHA256: &str = "c297040f6392b1dac6e5c0eb398422cfdaedf540ae2205edb9ad0d10cb10ee00";
 
-/// The extracted tree of the pinned GNU R 4.6.2 sources: `ROBIGO_RSRC` if
-/// set, else where `scripts/r-src.sh` extracts it
-/// (`${ROBIGO_RESEARCH_CACHE:-~/.cache/robigo-research}/rsrc/R-4.6.2-<sha256[..12]>`).
-/// Either must carry `r-src.sh`'s stamp of the pinned hash.
 pub fn source_dir() -> Result<PathBuf, String> {
     let dir = match robigo_inputs::var_os("ROBIGO_RSRC") {
         Some(d) => PathBuf::from(d),
@@ -58,8 +51,6 @@ pub fn source_dir() -> Result<PathBuf, String> {
     }
 }
 
-/// `.Device` and `.Devices` in base, as GNU R's graphics startup makes
-/// them (no device open).
 // R: devices.c:InitGraphics
 fn init_graphics(cx: &mut Cx) -> Result<(), String> {
     cx.scope(|cx, s| {
@@ -81,7 +72,6 @@ fn init_graphics(cx: &mut Cx) -> Result<(), String> {
     })
 }
 
-/// The text of the error `e`, which is resolved.
 fn failed(cx: &mut Cx, e: robigo_rtcore::RError) -> String {
     let m = crate::repl::error_text(cx, &e);
     cx.resolve_exit(e, None);
@@ -127,7 +117,6 @@ fn stubs_for(cx: &mut Cx, primitives: &[&'static str], internals: &[&'static str
     n
 }
 
-/// The name a stub was called by: the call's function when it is a symbol.
 fn called_name(cx: &Cx, call: Root<'_>) -> String {
     match call.bind(cx).as_cons().and_then(|c| c.car().as_sym()) {
         Some(s) => String::from_utf8_lossy(s.name_bytes()).into_owned(),
@@ -135,13 +124,11 @@ fn called_name(cx: &Cx, call: Root<'_>) -> String {
     }
 }
 
-/// A primitive of the bound that robigo-rt does not implement yet.
 fn not_yet_primitive(cx: &mut Cx, call: Root<'_>, _: Args<'_>, _: Root<'_>, _: Out<'_>) -> RResult<()> {
     let msg = format!("robigo: the primitive '{}' is not implemented yet", called_name(cx, call));
     Err(cx.error_call(Some(call), &msg))
 }
 
-/// A special primitive of the bound that robigo-rt does not implement yet.
 fn not_yet_primitive_special(
     cx: &mut Cx,
     call: Root<'_>,
@@ -162,7 +149,6 @@ fn not_yet_primitive_special(
     Err(cx.error_call(Some(call), &msg))
 }
 
-/// A special `.Internal` of the bound that robigo-rt does not implement yet.
 fn not_yet_internal_special(
     cx: &mut Cx,
     call: Root<'_>,
@@ -215,7 +201,6 @@ fn eval_stub_args(cx: &mut Cx, call: Root<'_>, rho: Root<'_>) -> RResult<()> {
     })
 }
 
-/// An `.Internal` of the bound that robigo-rt does not implement yet.
 fn not_yet_internal(cx: &mut Cx, call: Root<'_>, _: Args<'_>, _: Root<'_>, _: Out<'_>) -> RResult<()> {
     let msg = format!("robigo: .Internal({}()) is not implemented yet", called_name(cx, call));
     Err(cx.error_call(Some(call), &msg))
@@ -225,7 +210,6 @@ fn not_yet_internal(cx: &mut Cx, call: Root<'_>, _: Args<'_>, _: Root<'_>, _: Ou
 mod tests {
     use super::*;
 
-    /// `RSRC_SHA256` is the tarball scripts/r-src.sh pins.
     #[test]
     fn the_pin_is_r_src_sh_s() {
         let sh = robigo_inputs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/r-src.sh")).unwrap();
@@ -257,20 +241,10 @@ mod tests {
     }
 }
 
-/// How [`stage0`] ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage0 {
-    /// base's file and the system profile read (an error in one, in an
-    /// interactive R, ended that file only): the top-level expressions
-    /// evaluated, and names.c's primitives and internals bound to the
-    /// not-implemented builtins, for
-    /// `ROBIGO_BOOT_VERBOSE`'s record.
     Done { exprs: usize, stubs: usize },
-    /// An error in either file, and `check_session_exit` says R halts:
-    /// "Execution halted" and `R_CleanUp(SA_NOSAVE, 1, 0)` are the caller's.
     Halt,
-    /// base's file did not open: `R_Suicide`'s message written, its
-    /// `R_CleanUp(SA_SUICIDE, 2, 0)` the caller's.
     Suicide,
 }
 
@@ -303,8 +277,6 @@ pub fn stage0(cx: &mut Cx, home: &Path) -> Result<Stage0, String> {
     let stubs = stubs_for(cx, &prims, &internals);
     init_graphics(cx).map_err(|e| format!("binding .Device: {e}"))?;
     let mut exprs = 0;
-    // R_OpenLibraryFile("base"), R_Suicide(_("unable to open the base
-    // package\n")) when it does not open ("Fatal error: %s\n")
     let Ok(bytes) = robigo_inputs::read(home.join("library/base/R/base")) else {
         cx.reprintf(b"Fatal error: unable to open the base package\n\n");
         return Ok(Stage0::Suicide);
@@ -314,10 +286,6 @@ pub fn stage0(cx: &mut Cx, home: &Path) -> Result<Stage0, String> {
     if !cx.while_reading_base_file(|cx| repl_file(cx, &bytes, |cx| cx.base_namespace(), &mut exprs)) {
         return Ok(Stage0::Halt);
     }
-    // R_LoadProfile(R_OpenSysInitFile(), baseNSenv): the system profile,
-    // in the base namespace, the same way; a file that does not open is no
-    // profile (setup_Rmainloop's next steps, the locks, .OptRequireMethods,
-    // the site and user profiles, .First.sys and the JIT, are L5's boot)
     if let Ok(bytes) = robigo_inputs::read(home.join("library/base/R/Rprofile"))
         && !repl_file(cx, &bytes, |cx| cx.base_namespace(), &mut exprs)
     {
@@ -327,9 +295,6 @@ pub fn stage0(cx: &mut Cx, home: &Path) -> Result<Stage0, String> {
     Ok(Stage0::Done { exprs, stubs })
 }
 
-/// `PrintGreeting`: a blank line, `PrintVersion_part_1`, and the notices on
-/// the licence, the contributors and help, to stdout (`Rprintf`). robigo
-/// translates no message, so these are GNU R's in English.
 // R: version.c:PrintGreeting
 pub fn print_greeting(cx: &mut Cx) {
     let Some(v) = robigo_rtbuiltins::version::print_version_part_1() else {
@@ -350,8 +315,6 @@ Type 'q()' to quit R.\n\n"
     cx.rprintf(text.as_bytes());
 }
 
-/// Replay `stage0`'s `stubs_for` definitions into `RtState::defs` while
-/// restoring a start image (`restoring_defs == true`).
 pub fn restore_stubs(cx: &mut Cx) {
     let st = crate::prims::state(cx);
     if st.defs.len() >= st.objs.len() {
@@ -362,10 +325,6 @@ pub fn restore_stubs(cx: &mut Cx) {
     let _ = stubs_for(cx, &prims, &internals);
 }
 
-/// What `setup_Rmainloop` does after the system profile and the locks,
-/// as R_common_command_line's options leave it: whether to read the site
-/// profile (`LoadSiteFile`) and the user's (`LoadInitFile`), and to restore
-/// `.RData` (`RestoreAction`). `R_Quiet` is the isolate's ([`Cx::quiet`]).
 #[derive(Clone, Copy, Debug)]
 pub struct AfterProfile {
     pub site_file: bool,
@@ -400,8 +359,6 @@ pub fn after_profile(cx: &mut Cx, home: &Path, a: AfterProfile) -> bool {
     after_profile_with_boundary(cx, home, a, |_| {}).ok
 }
 
-/// Like [`after_profile`], invoking `on_boundary1` right after
-/// `.OptRequireMethods()` completes (boundary 1 of start-image capture).
 pub fn after_profile_with_boundary(
     cx: &mut Cx,
     home: &Path,
@@ -412,9 +369,6 @@ pub fn after_profile_with_boundary(
     if !call_startup(cx, b".OptRequireMethods", |cx| cx.global_env(), |cx| cx.base_env()) {
         return AfterBoundary1 { ok: false, ran_user_code: false };
     }
-    // the start's first boundary (docs/namespace-snapshot.md): base, the
-    // system profile and methods when it is a default package; the inputs
-    // read so far written under ROBIGO_START_INPUTS
     if let Some(i) = cx.start_inputs() {
         i.boundary("methods", false);
     }
@@ -422,10 +376,6 @@ pub fn after_profile_with_boundary(
     after_boundary1(cx, home, a)
 }
 
-/// The second half of [`after_profile`], starting immediately after boundary 1
-/// (`.OptRequireMethods()`): greeting, site profile, `.Library.site` removal,
-/// user profile, `.RData`, `.First`, `.First.sys`. Used both by the normal
-/// start and by a start-image hit loaded at boundary 1.
 pub fn after_boundary1(cx: &mut Cx, home: &Path, a: AfterProfile) -> AfterBoundary1 {
     let mut ran_user_code = false;
     // R: main.c:setup_Rmainloop, `if(!R_Quiet) PrintGreeting();`
@@ -456,8 +406,6 @@ pub fn after_boundary1(cx: &mut Cx, home: &Path, a: AfterProfile) -> AfterBounda
             }
         }
     };
-    // R_LoadProfile(fp, R_GlobalEnv) of a file that opens (R_fopen's NULL
-    // is no profile, startup.c:115, sys-unix.c:77, main.c:723)
     let mut run = |cx: &mut Cx, f: Option<std::path::PathBuf>| -> bool {
         match f.and_then(|f| robigo_inputs::read(&f).ok()) {
             Some(bytes) => {
@@ -477,8 +425,6 @@ pub fn after_boundary1(cx: &mut Cx, home: &Path, a: AfterProfile) -> AfterBounda
             return AfterBoundary1 { ok: false, ran_user_code };
         }
     }
-    // the system profile's active binding for .Library.site in the global
-    // environment goes (its writes in the site profile reached base's)
     let removed = cx.scope(|cx, s| {
         let sym = cx.install_rooted(s, b".Library.site")?;
         let g = s.root(cx, cx.global_env());
@@ -524,19 +470,14 @@ pub fn after_boundary1(cx: &mut Cx, home: &Path, a: AfterProfile) -> AfterBounda
     if has_first == Some(true) {
         ran_user_code = true;
     }
-    // .First: found from and called in the global environment; .First.sys:
-    // found in base's namespace, called in base
     let ok = call_startup(cx, b".First", |cx| cx.global_env(), |cx| cx.global_env())
         && call_startup(cx, b".First.sys", |cx| cx.base_namespace(), |cx| cx.base_env());
     AfterBoundary1 { ok, ran_user_code }
 }
 
-/// How `setup_Rmainloop`'s last step ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JitStart {
-    /// The JIT is set up.
     Done,
-    /// An error, and `check_session_exit` halted R.
     Halt,
     /// An error that `check_session_exit` let pass: `R_Suicide("unable
     /// to initialize the JIT\n")`, its message printed here (the caller
@@ -576,8 +517,6 @@ pub fn deferred_warnings(cx: &mut Cx, msgs: &[String]) -> bool {
     }
 }
 
-/// The last step of `setup_Rmainloop`: `R_init_jit_enabled()` inside its
-/// own top-level `SETJMP` ([`crate::jit::init_jit_enabled`]).
 // R: main.c:setup_Rmainloop
 pub fn init_jit(cx: &mut Cx) -> JitStart {
     let ok = cx.scope(|cx, s| {
@@ -596,10 +535,6 @@ pub fn init_jit(cx: &mut Cx) -> JitStart {
     }
 }
 
-/// `R_findVar(name, from)`, and when it is a closure `eval(lang1(name),
-/// rho)`, both inside one top-level `SETJMP` (repl.rs's `call_if_closure`,
-/// `R_dot_Last`'s step): false when an error ended it and
-/// `check_session_exit` says R halts.
 fn call_startup(
     cx: &mut Cx,
     name: &[u8],
@@ -614,8 +549,6 @@ fn call_startup(
     ok || crate::repl::check_session_exit(cx)
 }
 
-/// `R_RestoreGlobalEnvFromFile(name, quiet)`: `sys.load.image(name, quiet)`
-/// evaluated in the global environment, as saveload.c builds it.
 // R: saveload.c:R_RestoreGlobalEnvFromFile
 pub fn restore_global_env_from_file(cx: &mut Cx, name: &[u8], quiet: bool) -> RResult<()> {
     cx.scope(|cx, s| {
@@ -679,9 +612,6 @@ fn repl_file(cx: &mut Cx, bytes: &[u8], rho: for<'g> fn(&'g Cx) -> Ref<'g>, expr
     let text = robigo_syntax::lexable(bytes);
     let source = robigo_syntax::Source::new(&text, bytes);
     let arena = robigo_syntax::Arena::new();
-    // parseError(R_NilValue, R_ParseError) of a grammar error, with the
-    // failing statement's context; raiseLexError's condition (its
-    // `(<input>:line:col)` suffix) and an R error as they are
     let message = |e: &robigo_syntax::ParseError, start: usize| match e.style {
         robigo_syntax::ErrorStyle::Grammar => robigo_syntax::format_parse_error_since(source, "", e, start),
         _ => crate::repl::parse_error_message(source, e),
@@ -702,8 +632,6 @@ fn repl_file(cx: &mut Cx, bytes: &[u8], rho: for<'g> fn(&'g Cx) -> Ref<'g>, expr
                 return crate::repl::check_session_exit(cx);
             }
         };
-        // the lexer's warnings (R_Parse1File generates code: all of them), each
-        // raised with the statement whose tokens it came from
         let lexed: Vec<(usize, String)> = p.warnings.iter().map(|w| (w.at as usize, w.message.clone())).collect();
         let between = |from: usize, to: usize| -> Vec<String> {
             lexed.iter().filter(|(at, _)| *at >= from && *at < to).map(|(_, m)| m.clone()).collect()
@@ -717,8 +645,6 @@ fn repl_file(cx: &mut Cx, bytes: &[u8], rho: for<'g> fn(&'g Cx) -> Ref<'g>, expr
                 }
                 Ok(_) => break,
                 Err(e) => {
-                    // the warnings of the tokens lexed by then (the raise
-                    // site's frontier, as the console's parse counts them)
                     let frontier = p.error_frontier() + 1;
                     parse_err = Some((e, between(start, frontier), start));
                     break;
@@ -822,8 +748,6 @@ pub(crate) fn repl_eval_toplevel(
             })
             .expect("robigo: an exit that passed the top level");
         if !done {
-            // a jump to the top level: the error (or restart) reported
-            // where it was raised
             return false;
         }
         crate::repl::print_warnings(cx);

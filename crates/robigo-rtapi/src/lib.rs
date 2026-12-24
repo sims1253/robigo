@@ -32,7 +32,6 @@
 //! robigo-rtcore's (`capi.rs`), reached through the C API's one
 //! thread-local; robigo's `include/Rinternals.h` makes GNU R's names macros
 //! over it, on top of GNU R 4.6.2's public headers.
-
 #![cfg_attr(test, allow(clippy::disallowed_methods))] // inputs: unit tests read the machine directly, no start
 #![cfg_attr(robigo_no_c, allow(dead_code))] // api.c hooks & Unix start_image helpers are unused without C
 #![allow(unsafe_code)]
@@ -236,8 +235,6 @@ mod unwind;
 pub use pkgs::stats::call_rcont2_stub_for_test as call_stats_rcont2_stub_for_test;
 pub use rdynload::{DllInfo, loaded_dlls, native_dll_hooks};
 
-/// Entry-point tables for `pkgs::stats_part2` (used by integration tests before
-/// the follow-up wiring PR connects them to `rdynload.rs`).
 #[doc(hidden)]
 pub fn stats_part2_tables() -> (
     &'static [(&'static [u8], *const std::ffi::c_void, i32)],
@@ -255,7 +252,6 @@ pub fn stats_part2_tables() -> (
 
 use robigo_rtcore::Cx;
 
-/// How an export is entered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     /// Through a machine entry of argument-count class `n` ([`entry!`]): it
@@ -624,8 +620,6 @@ exports! {
         STRING_NO_NA Rf_list6 Rf_lang6 Rf_ScalarComplex Rf_mkFalse Rf_allocVector3 S_alloc S_realloc
         Rf_allocVector Rf_ScalarInteger Rf_ScalarReal
         R_mapAttrib R_getAttribNames R_hasAttrib R_nrow R_ncol;
-    // C over entries that allocate (the error's condition, the cleanup's
-    // continuation)
     (c), true => Rf_error Rf_errorcall Rf_warning Rf_warningcall Rf_warningcall_immediate
         R_signal_protect_error R_signal_reprotect_error R_BadLongVector R_UnwindProtect R_tryCatch R_tryCatchError
         R_withCallingErrorHandler;
@@ -714,9 +708,6 @@ exports! {
     (entry 4), true => R_ExecWithCleanup;
     (entry 1), true => R_ContinueUnwind;
     (entry 0), true => R_MakeUnwindCont R_CheckUserInterrupt;
-    // what GNU R's base-package natives use (api.c): libc wrappers and
-    // predicates that cannot collect, and the allocators and multi-sets,
-    // composed of entries as GNU R composes them
     (c), false => Rf_isNull Rf_isSymbol Rf_isLogical Rf_isReal Rf_isComplex Rf_isExpression Rf_isEnvironment
         Rf_isString Rf_isObject Rf_isS4 Rf_isFunction Rf_isPrimitive Rf_isList Rf_isNewList Rf_isPairList
         Rf_isLanguage Rf_isVectorAtomic Rf_isVectorList Rf_isVector Rf_isVectorizable Rf_isValidString
@@ -729,8 +720,6 @@ exports! {
         Rf_isBlankString Rf_acopy_string R_AllocStringBuffer Rconn_printf GEXspline;
     // sysutils.c, util.c, print.c (sysutils.rs)
     (leaf), false => robigo_rtapi_r_print Ri18n_wctype Ri18n_iswctype Rf_AdobeSymbol2ucs2 Rf_AdobeSymbol2utf8;
-    // (in libR.so an embedding application's callback, whose collecting or
-    // exiting paths call entries)
     (c), false => R_FlushConsole R_ProcessEvents R_Busy R_ClearerrConsole;
     (entry 0), true => R_CheckStack Rf_PrintDefaults;
     (entry 1), true => Rf_translateChar Rf_translateCharUTF8 Rf_installTrChar Rf_installChar
@@ -1140,8 +1129,6 @@ pub fn install(cx: &mut Cx) {
     cx.set_ext(robigo_rt::repl::ExitCleanupHook(exit_cleanup_graphics));
 }
 
-/// Check whether `robigo-rtapi`'s per-isolate state (and `robigo-rt`'s) is
-/// quiescent and eligible for start-image capture.
 pub(crate) fn can_snapshot(cx: &Cx) -> Result<(), &'static str> {
     robigo_rt::can_snapshot(cx)?;
     graphics::state::can_snapshot(cx)?;
@@ -1158,8 +1145,6 @@ pub(crate) fn can_snapshot(cx: &Cx) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Restore `robigo-rtapi`'s extensions, rebuilt DLL/extptr state, and
-/// `define_builtins` entries onto a loaded start image.
 pub(crate) fn restore_after_load(
     cx: &mut Cx,
     restored: &mut robigo_rtcore::RestoredExts,
@@ -1218,7 +1203,6 @@ pub fn libr_stubs() -> &'static [LibrStub] {
     unsafe { std::slice::from_raw_parts((&raw const robigo_libr_stubs).cast::<LibrStub>(), robigo_libr_stubs_len) }
 }
 
-/// The stubs of the libR entries (empty when compiled without C).
 #[cfg(robigo_no_c)]
 pub fn libr_stubs() -> &'static [LibrStub] {
     &[]
@@ -1247,6 +1231,5 @@ pub fn check_layout() {
     }
 }
 
-/// No-op when compiled without `api.c` (e.g. `wasm32`).
 #[cfg(robigo_no_c)]
 pub fn check_layout() {}

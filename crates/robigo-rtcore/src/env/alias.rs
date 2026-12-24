@@ -41,7 +41,6 @@
 //!   reserve does not cover panics. The nodes are kept for the next
 //!   method, so the reserve allocates only when more aliases are live
 //!   than ever before.
-
 #![allow(unsafe_code)]
 
 use super::frame::layout::{self, ALIAS, DELAYED, FORCED, META_ALIASED, META_LOCKED, META_PENDING, SlotRef, VALUE};
@@ -49,8 +48,6 @@ use super::{Isolate, chain};
 use crate::Cx;
 use robigo_heap::Sexp;
 
-/// The slot the alias `s` reads.
-///
 /// # Safety
 /// `s` is a live slot of kind [`ALIAS`].
 #[inline(always)]
@@ -60,8 +57,6 @@ pub(super) unsafe fn target(s: SlotRef) -> SlotRef {
     unsafe { SlotRef { owner: s.val(), index: s.aux_bits() as usize } }
 }
 
-/// The slot a read of `s` reads: its target if it is an alias, else `s`.
-///
 /// # Safety
 /// `s` is a live slot.
 #[inline(always)]
@@ -70,11 +65,6 @@ pub(super) unsafe fn through(s: SlotRef) -> SlotRef {
     unsafe { if s.kind() == ALIAS { target(s) } else { s } }
 }
 
-/// Make the fresh slot `s` (keyed by `sym`, its words not yet written; of a
-/// frame [`Cx::new_closure_frame`] is making) an alias of slot `index` of
-/// the slot frame `g`, or of that slot's target if it is an alias itself,
-/// with definition stamp `stamp`.
-///
 /// # Safety
 /// `s` is a slot of a frame being made, whose words hold nothing counted;
 /// `g` is a live slot frame of `iso`'s heap whose call is running, with

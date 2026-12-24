@@ -1,11 +1,9 @@
 //! `ROBIGO_TORTURE_BUDGET=N,G` thins the environment's gctorture after `N`
 //! forced collections, and never one the program sets. (A binary of its own:
 //! it sets the process's environment.)
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use robigo_heap::{Core, TortureBudget};
 
-/// How many of `n` allocations make a collection due.
 fn due(c: &mut Core, n: usize) -> usize {
     (0..n)
         .filter(|_| {

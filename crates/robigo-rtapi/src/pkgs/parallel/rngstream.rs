@@ -1,7 +1,3 @@
-//! Thin `entry!` shims for `parallel`'s L'Ecuyer-CMRG RNG stream routines.
-//!
-//! Pure-Rust implementation lives in `robigo_stdpkgs::parallel`.
-
 use robigo_rtcore::Sexp;
 
 crate::entry_internal! {

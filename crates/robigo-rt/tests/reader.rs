@@ -1,14 +1,9 @@
-//! The reader (`robigo_rt::reader`'s `R_ParseVector`) and the top level
-//! (`robigo_rt::repl`) in process, on isolates without base: what needs
-//! base runs in robigo-rtapi's booted tests (tests/toplevel.rs).
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use robigo_rt::reader::{ParseStatus, parse_bytes, parse_vector};
 use robigo_rt::repl::run_console;
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Cx, OwnedIsolate, Ref};
 
-/// Run `src` as a script: (stdout, stderr, ran to the end).
 fn run(cx: &mut Cx, src: &str) -> (String, String, bool) {
     let (c, out, err) = robigo_rtcore::Console::capture();
     let old = cx.replace_console(c);
@@ -142,9 +137,6 @@ fn sys_setenv_refuses_in_an_isolate_not_given_the_environment() {
     assert_eq!(std::env::var_os("HOME"), home, "Sys.unsetenv() unset HOME");
 }
 
-/// WASI OS-facility contracts: `Sys.umask` warns without `HAVE_UMASK`,
-/// `system()` / `pipe()` surface `ENOSYS`, `capabilities()` reflects absent
-/// OS facilities, and `R.version` reports `wasm32-unknown-wasi`.
 #[cfg(target_os = "wasi")]
 #[test]
 fn wasi_os_facilities_behave_as_specified() {

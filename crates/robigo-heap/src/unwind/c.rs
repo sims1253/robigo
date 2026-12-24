@@ -2,7 +2,6 @@
 //! `robigo_no_c`): the trampolines of `shim.c`, their jump records, and the
 //! conservative scan's C loads. Linux and Apple only: `JmpBuf`'s word is
 //! named for those two C libraries.
-
 use super::{Ret6, Ret65};
 use std::ffi::{c_int, c_void};
 use std::mem::MaybeUninit;
@@ -24,8 +23,6 @@ type JmpWord = u32;
 #[derive(Clone, Copy)]
 struct JmpWord([u64; 2]);
 
-/// `sizeof(sigjmp_buf)` (or `sizeof(jmp_buf)` on Windows), per platform (the
-/// same table as `shim.c`'s).
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub const JMPBUF_SIZE: usize = 200;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -40,7 +37,6 @@ pub const JMPBUF_SIZE: usize = 256;
 const JMPBUF_WORDS: usize = JMPBUF_SIZE / size_of::<JmpWord>();
 
 impl JmpBuf {
-    /// A record no trampoline has set yet.
     pub const UNSET: JmpBuf = JmpBuf([MaybeUninit::uninit(); JMPBUF_WORDS]);
 }
 
@@ -120,10 +116,6 @@ unsafe extern "C" {
     fn robigo_heap_jmpbuf_size() -> usize;
     fn robigo_heap_jmpbuf_align() -> usize;
     pub(crate) fn robigo_heap_spill(cb: unsafe extern "C" fn(*mut c_void), ctx: *mut c_void);
-    /// `hit(ctx, at, v)` for each word `v` at a word-aligned address `at`
-    /// from `from` (rounded up to the word size) up to `to`, with
-    /// `min <= v <= max` (shim.c): the conservative scan's loads.
-    ///
     /// # Safety
     /// `[from, to)` is readable memory of this thread for the whole call (a
     /// mapped stack segment or a live segment node): C loads every
@@ -144,8 +136,6 @@ unsafe extern "C" {
     );
 }
 
-/// Jump to the record `jb`: the trampoline that set it returns 1.
-///
 /// # Safety
 /// A trampoline that set `jb` is still running on this thread. Every frame
 /// between here and it must be a plain old frame: no destructor pending, no
@@ -158,8 +148,6 @@ pub unsafe fn jump(jb: *mut JmpBuf) -> ! {
     unsafe { robigo_heap_jump(jb) }
 }
 
-/// `(sizeof, alignof)` of the C library's `sigjmp_buf`, for the layout
-/// checks of the records that embed a [`JmpBuf`].
 pub fn c_jmpbuf_layout() -> (usize, usize) {
     // SAFETY: both return a constant of the C library.
     unsafe { (robigo_heap_jmpbuf_size(), robigo_heap_jmpbuf_align()) }

@@ -1,8 +1,3 @@
-//! `memCompress` and `memDecompress` (`connections.c:do_memCompress`,
-//! `do_memDecompress`) supporting `"none"`, `"gzip"` (zlib / gzip),
-//! `"bzip2"`, `"xz"` (xz / legacy lzma), and `"zstd"` (via dynamically
-//! loaded `libzstd.so.1`, matching GNU R 4.6.2).
-
 use robigo_rtbuiltins::coerce::vector::as_integer_warn;
 use robigo_rtcore::{Args, Cx, Out, RResult, Root};
 use std::ffi::{CStr, c_char, c_int, c_uint, c_ulong, c_ulonglong, c_void};
@@ -405,7 +400,6 @@ pub(super) fn detect_compression(p: &[u8], with_zlib: bool) -> Option<(i32, i32)
     None
 }
 
-/// `memCompress(from, type)`.
 // R: connections.c:do_memCompress
 pub fn do_memcompress(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "memCompress", 2, true)?;
@@ -514,7 +508,6 @@ pub fn do_memcompress(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
     cx.build(out, |cx| Ok(cx.alloc_copy(&res)?.finish().into()))
 }
 
-/// `memDecompress(from, type)`.
 // R: connections.c:do_memDecompress
 pub fn do_memdecompress(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "memDecompress", 2, true)?;

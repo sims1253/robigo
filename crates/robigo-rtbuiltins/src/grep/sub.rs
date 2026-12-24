@@ -1,6 +1,3 @@
-//! `.Internal(sub(pattern, replacement, x, ignore.case, perl, fixed,
-//! useBytes))` and `gsub`.
-
 use super::{
     Elt, Fail, Pcre, Report, Subj, bytes_new, fgrep_one_bytes, have, is_posix_ere_literal, mark_bytes_old, mark_known,
     mbcs_valid, only_ascii, pattern, pcre_exec_error, strings, tr_char, tr_native, tr_utf8, tre_exec_with, tre_fail,
@@ -145,7 +142,6 @@ struct Opts {
     loc: Locale,
 }
 
-/// How the pattern matches, and the replacement in the same units.
 enum Matcher {
     /// Fixed-string matcher (`check_buf_init` preserves `buffer_init` overflow
     /// errors when a regex call is routed through the fixed fast path).
@@ -155,7 +151,6 @@ enum Matcher {
     TreWide(Regex, Vec<i32>, bool),
 }
 
-/// Phase 2: every string with its matches replaced.
 fn substitute(
     cx: &Cx,
     p0: Char<'_>,
@@ -309,7 +304,6 @@ fn substitute(
     Ok(ans)
 }
 
-/// A code unit of a string: a byte, or a wide character.
 trait Unit: Copy + Eq {
     fn code(self) -> u32;
     fn subj(s: &[Self]) -> Subj<'_>;
@@ -333,8 +327,6 @@ impl Unit for i32 {
     }
 }
 
-/// `count_subs(repl)` / `wcount_subs(repl)`: how many `\1`..`\9` the
-/// replacement has.
 // R: grep.c:count_subs, grep.c:wcount_subs
 fn count_subs<T: Unit>(repl: &[T]) -> usize {
     let (mut i, mut p) = (0, 0);
@@ -355,8 +347,6 @@ fn count_subs<T: Unit>(repl: &[T]) -> usize {
     i
 }
 
-/// `string_adj(target, orig, repl, regmatch)` / `wstring_adj`: the
-/// replacement, with `\k` the text of group `k`, appended to `target`.
 // R: grep.c:string_adj, grep.c:wstring_adj
 fn string_adj<T: Unit>(target: &mut Vec<T>, orig: &[T], repl: &[T], regmatch: &[Match]) {
     let mut p = 0;
@@ -384,8 +374,6 @@ fn string_adj<T: Unit>(target: &mut Vec<T>, orig: &[T], repl: &[T], regmatch: &[
     }
 }
 
-/// `sub_buffer_check_overflow(d)`: GNU R's buffer sizes must stay below
-/// INT_MAX.
 // R: grep.c:sub_buffer_check_overflow
 fn check_overflow(d: f64) -> Result<(), Fail> {
     // 2147483647 is a length limit for R strings and 32-bit ints can be
@@ -415,16 +403,11 @@ fn buffer_init(replen: usize, ns: usize, nsubs: usize, global: bool) -> Result<f
     Ok(maxrep)
 }
 
-/// The check of `sub_buffer_expand` in the loop: the result so far, the
-/// rest of the input and a replacement.
 // R: grep.c:sub_buffer_size_expand
 fn buffer_step(used: usize, rest: usize, maxrep: f64) -> Result<(), Fail> {
     check_overflow(used as f64 + rest as f64 + maxrep + 100.)
 }
 
-/// Final byte length for a fixed replacement of `count` occurrences of a
-/// `patlen`-byte pattern with a `replen`-byte replacement, checking GNU R's
-/// `INT_MAX` string length limit before allocating.
 fn fixed_result_len(slen: usize, patlen: usize, replen: usize, count: usize) -> Result<usize, Fail> {
     let delta = replen as f64 - patlen as f64;
     let total = slen as f64 + (count as f64) * delta;
@@ -432,8 +415,6 @@ fn fixed_result_len(slen: usize, patlen: usize, replen: usize, count: usize) -> 
     Ok(total as usize)
 }
 
-/// The fixed-string path: the result up to the unmatched tail and where
-/// the tail starts, or `None` without a match.
 // R: grep.c:do_gsub (fixed_opt)
 fn fixed_sub(
     spat: &[u8],
@@ -554,7 +535,6 @@ fn tre_sub<T: Unit>(
     tail(u, offset, ns, nmatch)
 }
 
-/// The end of a loop: no match, or the check of the tail's copy.
 fn tail<T>(u: Vec<T>, offset: usize, ns: usize, nmatch: usize) -> Result<Option<(Vec<T>, usize)>, Fail> {
     if nmatch == 0 {
         return Ok(None);
@@ -565,8 +545,6 @@ fn tail<T>(u: Vec<T>, offset: usize, ns: usize, nmatch: usize) -> Result<Option<
     Ok(Some((u, offset)))
 }
 
-/// The PCRE path: the result up to the unmatched tail and where the tail
-/// starts, or `None` without a match.
 // R: grep.c:do_gsub (perl_opt)
 #[allow(clippy::too_many_arguments)]
 fn perl_sub(
@@ -643,9 +621,6 @@ fn perl_sub(
     tail(u, offset, ns, nmatch)
 }
 
-/// `R_pcre_string_adj(target, orig, repl, ovec, use_UTF8, ncap)`: the
-/// replacement, with `\k` the text of group `k` (empty if it did not
-/// match) and `\U`, `\L`, `\E` changing the case of what follows.
 // R: grep.c:R_pcre_string_adj
 fn pcre_string_adj(
     t: &mut Vec<u8>,

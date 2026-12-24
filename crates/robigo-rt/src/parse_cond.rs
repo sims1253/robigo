@@ -1,13 +1,3 @@
-//! gram.y's classed parse errors: `raiseParseError` (a parser action's
-//! check: the native pipe and its placeholder, a repeated formal, a tag of
-//! the wrong type) and `raiseLexError` (the lexer's: escapes, multibyte
-//! characters) make a `parseError` condition and signal it from inside the
-//! parser, whoever called it: `parse()` and `source()`, C code's
-//! `R_ParseVector`, the console, a profile. [`signal`] is that one
-//! condition, raised through the classed-error hook as `R_signalErrorCondition`
-//! raises it; every parse path calls it for an error of
-//! [`robigo_syntax::ErrorStyle::Condition`].
-
 #![allow(unsafe_code)]
 
 use robigo_heap::Sexp;
@@ -105,12 +95,7 @@ pub fn signal(cx: &mut Cx, src: Source<'_>, e: &ParseError, filename: &str) -> R
     }
 }
 
-/// The parser's offending expression as the language object gram.y holds:
-/// a call with its arguments (an empty one R_MissingArg), `function`'s
-/// `function(formals, body, NULL)`, a symbol, a constant.
 // R: gram.y:xxpipe, xxdefun (the objects raiseParseError is given)
-/// `known`: the parse's `known_to_be_utf8`, which an unmarked string's
-/// encoding follows (gram.y:mkString2), as the normal lowering's.
 fn error_expr(cx: &robigo_rtcore::Cx, e: &ErrorExpr, known: bool) -> Result<Sexp, crate::lower::LowerError> {
     if !cx.c_stack_headroom(0) {
         return Err(crate::lower::LowerError::CStack(cx.c_stack_info().usage));

@@ -21,14 +21,11 @@
 //! which hands a continuation landing in its record back to this loop
 //! instead of starting another. A normal return stays on `apply`'s path:
 //! the exit only ever reaches its error branch.
-
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Cx, ExitKind, Out, RError, RResult, Ref, Root, ctxt};
 
 use crate::prims;
 
-/// The continuation's list: `do_tailcall`'s `val` without the token, which
-/// the exit's kind stands for.
 const EXPR: usize = 0;
 const ENV: usize = 1;
 const FUN: usize = 2;
@@ -77,10 +74,6 @@ fn check_tail_position(cx: &Cx, call: Ref<'_>, code: Ref<'_>) -> bool {
     }
 }
 
-/// `Exec(expr, envir)` (`PRIMVAL(op) == 0`) and `Tailcall(FUN, ...)`
-/// (1): the call `expr`, or `FUN(...)`, made in place of the calling
-/// closure's own return when the call is in its tail position and its
-/// record has no `on.exit` code; otherwise evaluated where it stands.
 // R: eval.c:do_tailcall
 pub fn do_tailcall<const TAILCALL: bool>(
     cx: &mut Cx,
@@ -102,9 +95,6 @@ pub fn do_tailcall<const TAILCALL: bool>(
             let formals = [cx.install_rooted(s, b"expr")?, cx.install_rooted(s, b"envir")?];
             let formals = formals.map(|f| f.bind(cx).sexp());
             let matched = crate::args::match_builtin_args(cx, s, call, &formals)?;
-            // evalListKeepMissing(args, rho) of the matched list (expr,
-            // envir): each value linked until both are evaluated, `...`
-            // expanded
             let margs = s.capture(cx, |cx, o| {
                 cx.build(o, |cx| {
                     let mut l = cx.nil();
@@ -150,8 +140,6 @@ pub fn do_tailcall<const TAILCALL: bool>(
             })?;
             (expr, rho)
         };
-        // A jump should only be used if there are no on.exit expressions
-        // and the call is in tail position.
         let jump_ok = {
             let g = cx.global_context();
             let f = g.callfun();

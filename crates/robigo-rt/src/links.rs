@@ -39,7 +39,6 @@
 //! `R_DispatchOrEvalSP`'s object, `evalList`'s values, a list's
 //! `SET_VECTOR_ELT`), robigo counts it explicitly too ([`Linked`], or at
 //! the site); docs/ledger/g3/2026-11-16-c1-link-walk.md lists them.
-
 #![allow(unsafe_code)]
 
 use robigo_heap::Sexp;
@@ -55,13 +54,11 @@ pub struct Marks {
 }
 
 impl Marks {
-    /// Capture `(top, committed)` for transactional rollback (`#1276`).
     #[inline(always)]
     pub(crate) fn snapshot(&self) -> (usize, usize) {
         (self.top.get(), self.committed.get())
     }
 
-    /// Restore `(top, committed)` on transactional rollback (`#1276`).
     #[inline(always)]
     pub(crate) fn restore(&self, saved: (usize, usize)) {
         self.top.set(saved.0);
@@ -78,9 +75,6 @@ pub const FRAME_HEAD: usize = 2;
 /// word, the arguments' registers, never has it.)
 const HEAD: u64 = 1 << 63;
 
-/// Head a fresh frame of [`FRAME_HEAD`] + `nregs` slots as an activation's,
-/// its registers after the head.
-///
 /// # Safety
 /// `frame` is the first of those slots, empty, on the value stack.
 #[inline(always)]
@@ -104,8 +98,6 @@ pub unsafe fn skip_args(base: NonNull<Slot>, first: crate::ir::Reg, n: usize) {
     unsafe { base.sub(1).write(Slot::mark(first as u64 | (n as u64) << 32)) };
 }
 
-/// The builtin [`skip_args`] named has returned.
-///
 /// # Safety
 /// As for [`skip_args`].
 #[inline(always)]
@@ -114,9 +106,6 @@ pub unsafe fn unskip_args(base: NonNull<Slot>) {
     unsafe { base.sub(1).write(Slot::EMPTY) };
 }
 
-/// The frame headed at slot `h` of `st` (whose head's word is `w`): its
-/// registers on the node stack, and those a running builtin's arguments
-/// occupy.
 #[inline(always)]
 fn frame_at(st: &[Slot], h: usize, w: u64) -> ((usize, usize), (usize, usize)) {
     let nregs = (w & !HEAD) as usize;
@@ -132,15 +121,11 @@ fn frame_at(st: &[Slot], h: usize, w: u64) -> ((usize, usize), (usize, usize)) {
     (regs, skip)
 }
 
-/// The head's word if slot `s` heads an activation ([`mark_frame`]).
 #[inline(always)]
 fn head(s: Slot) -> Option<u64> {
     s.as_mark().filter(|w| w & HEAD != 0)
 }
 
-/// `INCREMENT_LINKS` (`INC`) or `DECREMENT_LINKS` of the object in each of
-/// the slots `st` (unboxed, empty and marked slots hold none).
-///
 /// # Safety
 /// The slots are the calling thread's isolate's, and each object slot holds
 /// a live object of that isolate or a process-shared one (the counts are
@@ -156,8 +141,6 @@ unsafe fn links<const INC: bool>(st: &[Slot]) {
     }
 }
 
-/// [`links`] of the slots `lo..hi` of `st` less `skip`.
-///
 /// # Safety
 /// As for [`links`].
 #[inline(always)]
@@ -247,8 +230,6 @@ pub unsafe fn increment_links(x: Sexp) {
     unsafe { x.incref() }
 }
 
-/// `DECREMENT_LINKS(x)`.
-///
 /// # Safety
 /// `x` is a live object whose links an earlier [`increment_links`] raised,
 /// as for [`increment_links`].
@@ -299,8 +280,6 @@ pub fn commit(cx: &Cx) -> usize {
     old
 }
 
-/// `DECREMENT_BCSTACK_LINKS(old)`: the links [`commit`] gave above the old
-/// mark are dropped.
 // R: eval.c:DECREMENT_BCSTACK_LINKS, eval.c:DECLNK_stack
 pub fn release(cx: &Cx, old: usize) {
     let m = &crate::prims::state(cx).links;
@@ -332,22 +311,12 @@ pub struct Linked {
 }
 
 enum Held {
-    /// The first `n` slots from `base` (each linked by [`Linked::link_next`]).
-    Slots {
-        base: std::ptr::NonNull<robigo_rtcore::Slot>,
-        n: usize,
-    },
-    /// The cars of the pairlist in slot `head` (`CONS_NR` cells), each
-    /// linked as it was appended.
-    List {
-        head: std::ptr::NonNull<robigo_rtcore::Slot>,
-    },
+    Slots { base: std::ptr::NonNull<robigo_rtcore::Slot>, n: usize },
+    List { head: std::ptr::NonNull<robigo_rtcore::Slot> },
     Done,
 }
 
 impl Linked {
-    /// A guard for slots from `base`, none linked yet.
-    ///
     /// # Safety
     /// The slots stay live value-stack slots of the calling thread's
     /// isolate until the guard is released or dropped (a scope's, closed
@@ -371,8 +340,6 @@ impl Linked {
         Linked { held: Held::List { head: p } }
     }
 
-    /// `INCREMENT_LINKS` of the object in the next slot.
-    ///
     /// # Safety
     /// That slot holds a live object of the calling thread's isolate or a
     /// process-shared one, as [`Linked::slots`] requires.
@@ -388,7 +355,6 @@ impl Linked {
         }
     }
 
-    /// Drop the links now (where GNU R's code drops them).
     pub fn release(mut self) {
         self.drop_links();
     }

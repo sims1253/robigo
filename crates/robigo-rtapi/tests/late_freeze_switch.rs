@@ -2,7 +2,6 @@
 //! `1` turns the late freeze on, `0` turns it off, and anything else stops
 //! the start with its message, so a typo never leaves it on unseen (a
 //! measurement with it off would then measure it on).
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #[path = "common/db_tree.rs"]
 mod db_tree;

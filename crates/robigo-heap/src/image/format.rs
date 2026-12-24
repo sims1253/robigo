@@ -23,25 +23,15 @@
 //! the header (`RELOC_SUM`) covers `reloc` and is verified when `reloc` is
 //! read. The body is not hashed at load (docs/namespace-snapshot.md, "Where
 //! images live, and trust").
-
 use super::Miss;
 use robigo_numerics::policy::NumericPolicy;
 
-/// The file's first bytes.
 pub(crate) const MAGIC: [u8; 8] = *b"RBGOHEAP";
-/// The format's version: a change to anything in this file. (4: trailing
-/// authenticated embedder metadata blob inside `tables`, for start-image
-/// `StartInputs` manifest + `Persist` isolate state.)
 pub(crate) const FORMAT: u32 = 4;
-/// The header's bytes (a multiple of 8).
 pub const HEADER_LEN: usize = 256;
 /// The body's alignment in the file and in memory: a block's, so a 64 KiB
 /// page size maps it too.
 pub const BODY_ALIGN: usize = crate::heap::BLOCK;
-/// The header's fields, by byte offset: the one definition that
-/// [`Header::encode`], [`Header::decode`], `image::reseal` and
-/// `image::checked_ranges` read (the mutation script checks its copy of the
-/// two table words against `heap_image ranges`).
 pub(crate) mod off {
     pub const MAGIC: usize = 0;
     pub const FORMAT: usize = 8;
@@ -71,30 +61,18 @@ pub(crate) mod off {
             && SUM + 16 <= super::HEADER_LEN
     );
 }
-/// Where the checksum is in the header.
 const SUM_OFF: usize = off::SUM;
 
-/// A segment's kind: what its blocks hold, which says what a pointer into it
-/// becomes at a load.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub(crate) enum Kind {
-    /// The shared constants' segment (`shared.rs`): one pseudo block.
     Shared = 1,
     /// Symbols, 48 bytes each, packed in pseudo blocks.
     Symbols = 2,
-    /// The symbols' name records, packed in pseudo blocks (a long name's
-    /// segment has one header for several blocks).
     Names = 3,
-    /// The process symbol arena's open-addressed table (`SymTable`), kept
-    /// with the process segments when adopted.
     ArenaSymTab = 4,
-    /// Heap blocks of immortal objects (the frozen boot heap and the
-    /// heap's other immortal objects).
     Frozen = 5,
-    /// Heap blocks of ordinary objects.
     Ordinary = 6,
-    /// One large object's chunk.
     Large = 7,
     /// The heap's own in-body tables (CHARSXP cache, symbol table,
     /// printnames, frozen list), unmapped when the heap drops.
@@ -117,28 +95,20 @@ impl Kind {
     }
 }
 
-/// What a header must match to be this process's image: each a typed miss
-/// when it does not ([`Miss::Layout`], [`Miss::Abi`],
-/// [`Miss::NumericPolicy`], [`Miss::Build`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Keys {
-    /// [`layout_version`]
     pub(crate) layout: u64,
-    /// [`abi_version`]
     pub(crate) abi: u64,
-    /// the runtime's numeric policy the heap was made under
     pub(crate) numeric: NumericPolicy,
     pub(crate) build_id: [u8; 32],
 }
 
 impl Keys {
-    /// This build's and process's keys for an image of `spec`.
     pub(crate) fn of(spec: &super::Spec) -> Keys {
         Keys { layout: layout_version(), abi: abi_version(), numeric: spec.numeric, build_id: spec.build_id }
     }
 }
 
-/// A numeric policy's word in the header.
 fn policy_word(p: NumericPolicy) -> u64 {
     match p {
         NumericPolicy::Exact => 1,
@@ -150,7 +120,6 @@ fn policy_of(w: u64) -> Option<NumericPolicy> {
     [NumericPolicy::Exact, NumericPolicy::Fast].into_iter().find(|&p| policy_word(p) == w)
 }
 
-/// The header's fields.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Header {
     pub(crate) keys: Keys,
@@ -174,7 +143,6 @@ fn get(b: &[u8], off: usize) -> u64 {
 }
 
 impl Header {
-    /// The header's bytes, checksum zeroed.
     pub(crate) fn encode(&self) -> [u8; HEADER_LEN] {
         let mut b = [0u8; HEADER_LEN];
         b[off::MAGIC..off::MAGIC + 8].copy_from_slice(&MAGIC);
@@ -273,15 +241,12 @@ impl Header {
     }
 }
 
-/// The checksum of `header` (its checksum field zeroed) and `tables`, keyed
-/// with `key`, written into `header`.
 pub(crate) fn seal(header: &mut [u8; HEADER_LEN], tables: &[u8], key: &[u8; 16]) {
     header[SUM_OFF..SUM_OFF + 16].fill(0);
     let s = keyed_sum(key, &[&header[..], tables]);
     header[SUM_OFF..SUM_OFF + 16].copy_from_slice(&s);
 }
 
-/// Whether `header`'s checksum is the one [`seal`] wrote with `key`.
 pub(crate) fn verify(header: &[u8], tables: &[u8], key: &[u8; 16]) -> bool {
     let mut h: [u8; HEADER_LEN] = header[..HEADER_LEN].try_into().unwrap();
     let want: [u8; 16] = h[SUM_OFF..SUM_OFF + 16].try_into().unwrap();
@@ -289,12 +254,10 @@ pub(crate) fn verify(header: &[u8], tables: &[u8], key: &[u8; 16]) -> bool {
     keyed_sum(key, &[&h[..], tables]) == want
 }
 
-/// The keyed checksum of the trailing `reloc` bitmap.
 pub(crate) fn seal_reloc(reloc: &[u8], key: &[u8; 16]) -> [u8; 16] {
     keyed_sum(key, &[reloc])
 }
 
-/// Whether `reloc` matches `want` under `key`.
 pub(crate) fn verify_reloc(reloc: &[u8], want: &[u8; 16], key: &[u8; 16]) -> bool {
     keyed_sum(key, &[reloc]) == *want
 }
@@ -432,7 +395,6 @@ pub(crate) fn abi_version() -> u64 {
     h
 }
 
-/// The tables as they are written: u64 words.
 #[derive(Default)]
 pub(crate) struct TableWriter(pub(crate) Vec<u64>);
 
@@ -483,7 +445,6 @@ impl<'a> TableReader<'a> {
         self.at += 8;
         Ok(u64::from_le_bytes(w.try_into().unwrap()))
     }
-    /// A count of items of `per` words each, which must fit what is left.
     pub(crate) fn count(&mut self, per: usize) -> Result<usize, Miss> {
         let n = self.word()?;
         let left = (self.b.len() - self.at) / 8;
@@ -492,21 +453,15 @@ impl<'a> TableReader<'a> {
         }
         Ok(n as usize)
     }
-    /// The reader's offset in the tables.
     pub(crate) fn position(&self) -> usize {
         self.at
     }
-    /// A list of words ([`TableWriter::words`]), as its offset in the
-    /// tables and its count.
     pub(crate) fn span_words(&mut self) -> Result<(usize, usize), Miss> {
         let n = self.count(1)?;
         let at = self.at;
         self.at += 8 * n;
         Ok((at, n))
     }
-    /// A byte slice ([`TableWriter::bytes`]), as its offset in the tables and
-    /// its exact byte length (checking that the padded length fits and any
-    /// trailing padding bytes are zero).
     pub(crate) fn span_bytes(&mut self) -> Result<(usize, usize), Miss> {
         let n_u64 = self.word()?;
         let n = usize::try_from(n_u64).map_err(|_| SHORT)?;
@@ -527,7 +482,6 @@ impl<'a> TableReader<'a> {
     }
 }
 
-/// The `i`th little-endian word of `b`.
 #[inline(always)]
 pub(crate) fn word_at(b: &[u8], i: usize) -> u64 {
     u64::from_le_bytes(b[8 * i..8 * i + 8].try_into().unwrap())

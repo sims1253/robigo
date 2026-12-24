@@ -1,16 +1,6 @@
-//! The reader: R source text to language objects, as GNU R's
-//! `R_ParseVector` gives them to C callers (A1's `robigo-rtapi`), over
-//! `robigo-syntax`'s parser and [`crate::lower`]. No source references:
-//! robigo-rt is Rscript, where `keep.source` is FALSE, and `R_ParseVector`'s
-//! callers pass `srcfile = R_NilValue`.
-//!
-//! The console's statement-at-a-time parse (`R_Parse1Buffer`) is
-//! [`crate::repl`]'s; the base loader parses whole files ([`crate::base`]).
-
 use robigo_heap::types::{ENVSXP, LISTSXP, VECSXP};
 use robigo_rtcore::{Char, Cx, Encoding, Out, RResult, Ref, Root};
 
-/// GNU R's `ParseStatus` (R_ext/Parse.h), with its values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]
 pub enum ParseStatus {
@@ -21,17 +11,13 @@ pub enum ParseStatus {
     Eof = 4,
 }
 
-/// What GNU R leaves in `R_ParseError`, `R_ParseErrorCol` and
-/// `R_ParseErrorMsg` after a failed parse.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParseFailure {
     /// `R_ParseError`: the line of the error, gram.y's `int` as `#line`
     /// directives number it (1-based without one; zero or negative after
     /// one).
     pub line: i32,
-    /// `R_ParseErrorCol`.
     pub col: usize,
-    /// `R_ParseErrorMsg`: the message without position or context.
     pub message: String,
 }
 
@@ -127,8 +113,6 @@ pub fn parse_bytes(cx: &mut Cx, src: &[u8], n: i32, out: Out<'_>) -> RResult<(Pa
     Ok((ParseStatus::Ok, None))
 }
 
-/// Lower `exprs`, of a parse whose `known_to_be_utf8` is `known`, into a
-/// new expression vector written to `out`.
 pub fn lower_all(cx: &mut Cx, exprs: &[robigo_syntax::Expr<'_>], known: bool, out: Out<'_>) -> RResult<()> {
     crate::lower::build_lower(cx, out, |cx| {
         let mut v = cx.alloc_expression(exprs.len())?;
@@ -143,13 +127,6 @@ pub fn lower_all(cx: &mut Cx, exprs: &[robigo_syntax::Expr<'_>], known: bool, ou
     })
 }
 
-/// [`lower_all`] with source references (`keep.source = TRUE`): each
-/// expression lowered with its srcrefs (a `function`'s 4th element, each
-/// `{`'s list), and the expression vector given gram.y's attachSrcrefs
-/// attributes: "srcref" (one per expression), "srcfile" and "wholeSrcref".
-/// `src` is the text parsed; `srcfile` the srcfile environment, which a
-/// `#line N "file"` directive replaces from its next line on by a
-/// "srcfilealias" environment (gram.y's setParseFilename).
 // R: gram.y:R_Parse, attachSrcrefs, setParseFilename
 pub fn lower_all_src(
     cx: &mut Cx,
@@ -265,9 +242,6 @@ pub(crate) fn attach_parse_data(
     Ok(())
 }
 
-/// The srcfile in effect from each offset of a parse with source
-/// references: the parse's `srcfile`, then an alias environment per `#line`
-/// directive naming another file (setParseFilename), rooted in `s`.
 // R: gram.y:setParseFilename
 fn src_files<'s>(
     cx: &mut Cx,
@@ -342,8 +316,6 @@ pub(crate) fn srcfile_filename(cx: &mut Cx, f: Root<'_>) -> Option<Vec<u8>> {
     })
 }
 
-/// Whether srcfile `f`'s `filename` is the string `name` (setParseFilename's
-/// test before it makes an alias).
 fn filename_is(cx: &mut Cx, f: Root<'_>, name: &[u8]) -> bool {
     srcfile_filename(cx, f).is_some_and(|n| n == name)
 }
@@ -381,7 +353,6 @@ pub(crate) fn error_filename(
     }
 }
 
-/// `x`'s class attribute set to `klass` (an environment: its OBJECT bit).
 fn set_class(cx: &mut Cx, x: Root<'_>, klass: Root<'_>) {
     // SAFETY: rooted objects of this heap; the attribute list is fresh.
     #[allow(unsafe_code)]
@@ -421,8 +392,6 @@ pub fn lower_console(cx: &mut Cx, src: &[u8], e: &robigo_syntax::Expr<'_>, out: 
     let pos = crate::srcref::Positions::new(src, known, cx.locale().utf8, |i| in_string[i], &directives);
     cx.scope(|cx, s| {
         let class = s.capture(cx, |cx, o| cx.build(o, |cx| cx.mk_string(b"srcref", Encoding::Native)))?;
-        // NewEnvironment(R_NilValue, R_NilValue, R_EmptyEnv): PS_SRCFILE and
-        // PS_ORIGINAL
         let srcfile = s.capture(cx, |cx, o| cx.build(o, |cx| cx.new_env(cx.empty_env(), false, 0)))?;
         let files = src_files(cx, s, &pos, srcfile, known)?;
         let mut attached = false;
@@ -467,7 +436,6 @@ pub fn lower_console(cx: &mut Cx, src: &[u8], e: &robigo_syntax::Expr<'_>, out: 
     })
 }
 
-/// One expression lowered into `out` (the console's statement).
 pub fn lower_one(cx: &mut Cx, e: &robigo_syntax::Expr<'_>, out: Out<'_>) -> RResult<()> {
     crate::lower::build_lower(cx, out, |cx| {
         let x = crate::lower::lower(cx, e)?;
@@ -493,11 +461,9 @@ pub(crate) fn check_non_ascii_locale(cx: &mut Cx, src: &[u8]) -> RResult<()> {
     Ok(())
 }
 
-/// [`check_non_ascii_locale`]'s refusal.
 pub(crate) const NON_ASCII_REFUSED: &str =
     "robigo: non-ASCII characters outside strings and comments in a non-UTF-8 locale are not implemented yet";
 
-/// Whether [`check_non_ascii_locale`] refuses `src`.
 pub(crate) fn non_ascii_refused(cx: &Cx, src: &[u8]) -> bool {
     let upto = src.len();
     if cx.locale().utf8 || src.is_ascii() {

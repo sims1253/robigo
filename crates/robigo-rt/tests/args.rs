@@ -11,7 +11,6 @@
 //! in both binding modes: argument slots, and `ROBIGO_MATERIALIZE=1`
 //! (every argument a PROMSXP at call entry, GNU R's representation), which
 //! must agree on every observable.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 
@@ -19,7 +18,6 @@ use common::*;
 use robigo_rt::Profile;
 use robigo_rtcore::{Args, Char, Cx, Encoding, Out, RResult, Ref, Root, View};
 
-/// A session with the builtins these tests observe through.
 fn session(p: Profile, materialize: bool) -> Session {
     let mut r = Session::new(p);
     let cx = r.cx();
@@ -37,7 +35,6 @@ fn session(p: Profile, materialize: bool) -> Session {
     r
 }
 
-/// `promargs_()`: the calling closure's `promargs` (made now if lazy).
 fn promargs_(cx: &mut Cx, _: Root<'_>, _: Args<'_>, _: Root<'_>, out: Out<'_>) -> RResult<()> {
     let id = cx.global_context().id();
     cx.materialize_promargs(id)?;
@@ -46,15 +43,11 @@ fn promargs_(cx: &mut Cx, _: Root<'_>, _: Args<'_>, _: Root<'_>, out: Out<'_>) -
     Ok(())
 }
 
-/// `nargs_()`: `nargs()` of the calling closure, counted without making
-/// its `promargs`.
 fn nargs_(cx: &mut Cx, _: Root<'_>, _: Args<'_>, _: Root<'_>, out: Out<'_>) -> RResult<()> {
     let n = cx.global_context().nargs();
     cx.build(out, |cx| Ok(cx.alloc_with(1, |_| n)?.finish().into()))
 }
 
-/// `pstate(l)`: for each element of a pairlist, "forced" or "delayed" (a
-/// promise), "missing", or "value"; tags joined as "tag=state".
 fn pstate(cx: &mut Cx, _: Root<'_>, args: Args<'_>, _: Root<'_>, out: Out<'_>) -> RResult<()> {
     let mut v: Vec<String> = Vec::new();
     let mut l = args.get(cx, 0);
@@ -79,20 +72,17 @@ fn pstate(cx: &mut Cx, _: Root<'_>, args: Args<'_>, _: Root<'_>, out: Out<'_>) -
     })
 }
 
-/// Every combination of profile and binding mode.
 fn sessions() -> impl Iterator<Item = (Profile, bool, Session)> {
     [(Profile::Eval, false), (Profile::Eval, true), (Profile::Bc, false), (Profile::Bc, true)]
         .into_iter()
         .map(|(p, m)| (p, m, session(p, m)))
 }
 
-/// `environment()`: the calling frame.
 fn environment(cx: &mut Cx, _: Root<'_>, _: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     out.set(cx, env.bind(cx));
     Ok(())
 }
 
-/// `c(...)` of character vectors, or of numbers (a double vector).
 fn concat(cx: &mut Cx, _: Root<'_>, args: Args<'_>, _: Root<'_>, out: Out<'_>) -> RResult<()> {
     let mut strs: Vec<Vec<u8>> = Vec::new();
     let mut nums: Vec<f64> = Vec::new();
@@ -116,13 +106,11 @@ fn concat(cx: &mut Cx, _: Root<'_>, args: Args<'_>, _: Root<'_>, out: Out<'_>) -
     })
 }
 
-/// `refcnt(x)`: GNU R's `REFCNT` of the value (an integer).
 fn refcnt(cx: &mut Cx, _: Root<'_>, args: Args<'_>, _: Root<'_>, out: Out<'_>) -> RResult<()> {
     let n = args.get(cx, 0).refcnt() as i32;
     cx.build(out, |cx| Ok(cx.alloc_with(1, |_| n)?.finish().into()))
 }
 
-/// `rm_("x")`: remove the caller's binding of `x` (`rm(x)`).
 fn rm_(cx: &mut Cx, _: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
         let View::Str(n) = args.get(cx, 0).view() else { panic!("rm_ takes a name") };
@@ -134,8 +122,6 @@ fn rm_(cx: &mut Cx, _: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) ->
     Ok(())
 }
 
-/// `delayed_assign("z", quote(expr), env)`: `delayedAssign`, a promise of
-/// `expr` in `env` bound in `env`.
 fn delayed_assign(cx: &mut Cx, _: Root<'_>, args: Args<'_>, _: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
         let View::Str(n) = args.get(cx, 0).view() else { panic!("delayed_assign takes a name") };
@@ -156,7 +142,6 @@ fn delayed_assign(cx: &mut Cx, _: Root<'_>, args: Args<'_>, _: Root<'_>, out: Ou
     Ok(())
 }
 
-/// `partial_warnings(TRUE)`: `options(warnPartialMatchArgs = )`.
 fn partial_warnings(cx: &mut Cx, _: Root<'_>, args: Args<'_>, _: Root<'_>, out: Out<'_>) -> RResult<()> {
     let on = matches!(args.get(cx, 0).view(), View::Lgl(v) if v.get(0).0 == 1);
     cx.set_warn_partial_match_args(on);
@@ -164,7 +149,6 @@ fn partial_warnings(cx: &mut Cx, _: Root<'_>, args: Args<'_>, _: Root<'_>, out: 
     Ok(())
 }
 
-/// `warnings_()`: the deferred warnings' messages, then cleared.
 fn warnings_(cx: &mut Cx, _: Root<'_>, _: Args<'_>, _: Root<'_>, out: Out<'_>) -> RResult<()> {
     let w: Vec<Vec<u8>> = cx.collected_warnings().iter().map(|(_, m)| m.bytes().to_vec()).collect();
     cx.clear_warnings();
@@ -185,11 +169,6 @@ const BT: &str = "bt <- function(s, e) .Internal(getBindingType(s, e))\n";
 
 // ---- binding types (E5's oracle cases) ----------------------------------------
 
-/// The kind of each argument before and after its first read, as
-/// `.Internal(getBindingType())` reports it: a constant, a symbol and a
-/// call supplied, a default, a missing argument, `...`. GNU R 4.6.2, JIT
-/// off (`Eval`) and from a byte-compiled caller (`Bc`: a constant is a
-/// value, `PUSHCONSTARG`).
 #[test]
 fn binding_types_before_and_after_the_first_read() {
     let src = format!(
@@ -248,7 +227,6 @@ y <- 2
     }
 }
 
-/// Assignment, `rm`, an unevaluated default, `delayedAssign`.
 #[test]
 fn binding_types_after_assignment_and_rm() {
     let src = format!(
@@ -268,7 +246,6 @@ q <- function(x) {{ delayed_assign(\"z\", quote(x + 1), environment()); c(bt(quo
     }
 }
 
-/// `getBindingType`'s errors and the other kinds.
 #[test]
 fn binding_type_errors_and_kinds() {
     for (p, m, mut r) in sessions() {
@@ -316,8 +293,6 @@ const REFCOUNT_CASES: &[(&str, &str, i32)] = &[
     ("dots forwarded", "h <- function(y) y; f <- function(...) h(...); f(v)", 1),
     ("other arg assigned, default forced", "f <- function(a, x = v) { x; a <- 0; NULL }; f(1)", 1),
     ("default unforced assigned: frame leaks", "f <- function(a, x = 2) { a; x <- 0; NULL }; f(v)", 2),
-    // an argument that loses its binding during its own evaluation: the
-    // promise completes all the same
     ("default reassigned in its own evaluation", "f <- function(x = { x <- 0; v }) { x; NULL }; f()", 2),
     (
         "supplied reassigned in its own evaluation",
@@ -343,10 +318,6 @@ fn reference_counts_follow_gnu_r_per_transition() {
 
 // ---- forcing --------------------------------------------------------------------
 
-/// A default that reads itself: "promise already under evaluation", reported
-/// against the innermost context's call; an argument whose evaluation was
-/// left by an error warns "restarting interrupted promise evaluation" when
-/// it is forced again, then evaluates.
 #[test]
 fn recursive_and_interrupted_promises() {
     for (p, m, mut r) in sessions() {
@@ -369,8 +340,6 @@ fn recursive_and_interrupted_promises() {
     }
 }
 
-/// A promise forced through `findFun` (an argument named like the function
-/// called) becomes forced, not materialized differently.
 #[test]
 fn find_fun_forces_an_argument() {
     for (p, m, mut r) in sessions() {
@@ -535,8 +504,6 @@ fn a_site_calling_several_callees_matches_each() {
     }
 }
 
-/// `...`: forwarded elements are forced once and shared by every alias;
-/// an empty `...` binds R_MissingArg; `..N` past the end errs.
 #[test]
 fn dots_are_shared_and_forced_once() {
     for (p, m, mut r) in sessions() {
@@ -575,8 +542,6 @@ fn promargs_is_the_argument_list_made_when_read() {
             strs(&[one, "delayed", &format!("w={two}"), "missing", two, two]),
             "{p:?} materialize={m}"
         );
-        // an argument reassigned before promargs is read: its promise is the
-        // one GNU R's list held
         r.val("g <- function(x) { x <- 0; pstate(promargs_()) }");
         assert_eq!(r.val("g(y)"), str1("delayed"), "{p:?} materialize={m}");
         r.val("h <- function(x) { x; x <- 0; pstate(promargs_()) }");
@@ -586,9 +551,6 @@ fn promargs_is_the_argument_list_made_when_read() {
 
 // ---- the restart warning's ordering (forcePromise) -----------------------------
 
-/// The warning hook of these tests: on the restart warning it evaluates
-/// `again()` in the global environment (a calling handler that reads the
-/// promise again); every other warning is collected.
 fn reentrant_warning(cx: &mut Cx, call: Option<Root<'_>>, msg: &[u8]) -> RResult<()> {
     if msg == b"restarting interrupted promise evaluation" {
         return cx.scope(|cx, s| {
@@ -635,8 +597,6 @@ fn a_handler_forcing_a_restarting_promise_errs() {
     }
 }
 
-/// Without a handler, the restart warning is collected and the expression
-/// runs again, also for an argument read by name.
 #[test]
 fn an_argument_restarts_after_an_interruption() {
     for (p, m, mut r) in sessions() {
@@ -650,9 +610,6 @@ fn an_argument_restarts_after_an_interruption() {
     }
 }
 
-/// An argument that loses its binding during its own evaluation, whose
-/// `promargs` is read meanwhile: the list's promise is the one the force
-/// completes (under evaluation while it runs, forced after).
 #[test]
 fn promargs_read_while_a_retired_argument_is_forced() {
     for (p, m, mut r) in sessions() {

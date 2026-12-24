@@ -1,7 +1,3 @@
-//! Base graphics system registration and engine event callback (`base.c`).
-//!
-//! Ported from GNU R 4.6.2 `src/library/graphics/src/base.c`.
-
 use super::engine::g_reset;
 use super::gpar::{
     BaseSystemState, GPar, MAX_LAYOUT_CELLS, MAX_LAYOUT_COLS, MAX_LAYOUT_ROWS, alloc_bss, free_bss, g_init, with_bss,
@@ -15,7 +11,6 @@ use crate::ge::{
 use robigo_rtcore::{Char, Cx, Encoding, RResult, Ref, Root, Sexp};
 use std::ffi::c_int;
 
-/// `base.c:restoredpSaved(pGEDevDesc dd)`.
 // R: base.c:restoredpSaved
 pub fn restore_dp_saved(cx: &mut Cx, dd: GeDevice) -> RResult<()> {
     with_bss_mut(cx, dd, |bss| {
@@ -123,7 +118,6 @@ pub fn restore_dp_saved(cx: &mut Cx, dd: GeDevice) -> RResult<()> {
     })
 }
 
-/// `base.c:baseCallback(GEevent task, pGEDevDesc dd, SEXP data)`.
 // R: base.c:baseCallback
 pub fn base_callback_impl(cx: &mut Cx, task: c_int, dd: GeDevice, data: Option<Root<'_>>) -> RResult<Sexp> {
     let idx = ge_host(cx).base_register_index(cx);
@@ -301,7 +295,6 @@ pub fn base_callback_impl(cx: &mut Cx, task: c_int, dd: GeDevice, data: Option<R
     }
 }
 
-/// `base.c:registerBase(void)`.
 // R: base.c:registerBase
 pub fn register_base(cx: &mut Cx) -> RResult<()> {
     let idx = ge_host(cx).register_base_system(cx)?;
@@ -309,7 +302,6 @@ pub fn register_base(cx: &mut Cx) -> RResult<()> {
     Ok(())
 }
 
-/// `base.c:unregisterBase(void)`.
 // R: base.c:unregisterBase
 pub fn unregister_base(cx: &mut Cx) -> RResult<()> {
     let idx = ge_host(cx).base_register_index(cx);

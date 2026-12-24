@@ -3,7 +3,6 @@
 //! 2D affine transformations (translation, scaling, rotation) represented as
 //! 3x3 row-vector matrices `LTransform = [[f64; 3]; 3]` and homogeneous
 //! locations `LLocation = [f64; 3]`.
-
 use robigo_rtcore::{Cx, RResult};
 
 pub(crate) type LTransform = [[f64; 3]; 3];

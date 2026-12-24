@@ -5,7 +5,6 @@
 //! (`Cx::reserve_alias_promises`), whose refused allocation is retried as
 //! any is, and the call's end allocates nothing. Its own test binary, so
 //! that the knob reaches no other test.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![allow(clippy::undocumented_unsafe_blocks)]
 
@@ -17,7 +16,6 @@ fn sym<'s>(cx: &mut Cx, s: Scope<'s>, name: &str) -> Root<'s> {
     s.root(cx, cx.install(name.as_bytes()).unwrap())
 }
 
-/// The value bound to `name` in the frame `env`.
 fn value<'g>(cx: &'g Cx, env: Root<'_>, name: &str) -> robigo_rtcore::Ref<'g> {
     let s = cx.install(name.as_bytes()).unwrap();
     let View::Env(e) = env.bind(cx).view() else { panic!("not an environment") };
@@ -30,8 +28,6 @@ fn value<'g>(cx: &'g Cx, env: Root<'_>, name: &str) -> robigo_rtcore::Ref<'g> {
     }
 }
 
-/// Run `body` in a function record of frame `f` (the call begun and ended
-/// around it, as a return).
 fn in_call(cx: &mut Cx, f: Root<'_>, body: impl FnOnce(&mut Cx) -> RResult<()>) {
     cx.begin_call(f);
     cx.scope(|cx, s| {
@@ -81,17 +77,12 @@ fn a_methods_call_ends_without_allocating() {
         let method = out.root();
         let mut made = Some(out);
         in_call(cx, generic, |cx| {
-            // the reserve's allocation, refused once: retried after a
-            // collection, as every refused allocation is
             let before = cx.gc_stats().collections;
             cx.arm_fail_alloc();
             cx.reserve_alias_promises(2)?;
             assert_eq!(cx.gc_stats().collections, before + 1, "the reserve's refused allocation was not retried");
             let aliases = [SlotInit::Alias { frame: generic, index: 0 }, SlotInit::Alias { frame: generic, index: 1 }];
             cx.new_closure_frame(sh, g, g, &aliases, made.take().unwrap())?;
-            // the method's call left by a jump (no cleanup): both aliases
-            // become the generic's promises, and the next allocation, armed
-            // to be refused, is not reached
             cx.begin_call(method);
             let before = cx.gc_stats().collections;
             cx.arm_fail_alloc();

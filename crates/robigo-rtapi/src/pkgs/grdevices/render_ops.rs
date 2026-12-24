@@ -1,8 +1,3 @@
-//! Graphics engine rendering operations (`setClipPath`, `setPattern`,
-//! `setMask`, `defineGroup`, `useGroup`, `devUp`).
-//!
-//! Ported from GNU R 4.6.2 `src/library/grDevices/src/{clippath,patterns,mask,group}.c`.
-
 use super::run_native;
 use crate::graphics::abi::R_GE_VERSION;
 use crate::graphics::devices::current_device_impl as current_device_ptr;
@@ -28,7 +23,6 @@ fn pairlist_arg(cx: &robigo_rtcore::Cx, args: Sexp, idx: usize) -> Sexp {
     }
 }
 
-/// `.External(C_setClipPath, path, ref)`.
 // R: clippath.c:setClipPath
 pub(super) extern "C" fn set_clip_path(args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.
@@ -59,7 +53,6 @@ pub(super) extern "C" fn set_clip_path(args: CSexp) -> CSexp {
     }
 }
 
-/// `.External(C_setPattern, pattern)`.
 // R: patterns.c:setPattern
 pub(super) extern "C" fn set_pattern(args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.
@@ -83,7 +76,6 @@ pub(super) extern "C" fn set_pattern(args: CSexp) -> CSexp {
     }
 }
 
-/// `.External(C_setMask, mask, ref)`.
 // R: mask.c:setMask
 pub(super) extern "C" fn set_mask(args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.
@@ -114,7 +106,6 @@ pub(super) extern "C" fn set_mask(args: CSexp) -> CSexp {
     }
 }
 
-/// `.External(C_defineGroup, source, op, destination)`.
 // R: group.c:defineGroup
 pub(super) extern "C" fn define_group(args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.
@@ -152,7 +143,6 @@ pub(super) extern "C" fn define_group(args: CSexp) -> CSexp {
     }
 }
 
-/// `.External(C_useGroup, ref, trans)`.
 // R: group.c:useGroup
 pub(super) extern "C" fn use_group(args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.
@@ -187,7 +177,6 @@ pub(super) extern "C" fn use_group(args: CSexp) -> CSexp {
     }
 }
 
-/// `.External(C_devUp)`.
 // R: group.c:devUp
 pub(super) extern "C" fn dev_up(_args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.

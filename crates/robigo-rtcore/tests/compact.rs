@@ -1,16 +1,9 @@
-//! robigo-rt's own ALTREP classes (`altrep::own`, GNU R's altclasses.c):
-//! base's compact integer and real sequences as `R_compact_intrange` makes
-//! them, read through the typed views without expanding, expanded once by
-//! `materialize` (the class's `Dataptr`), copied to a standard vector by
-//! `shallow_duplicate` (`Duplicate`), and their methods' answers.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use robigo_rtcore::altrep::own::{OwnClass, SORTED_DECR, SORTED_INCR};
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Char, Cx, ExitKind, OwnedIsolate, Ref, Root, Scope};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-/// The message an `RError` carries.
 fn error_message(cx: &mut Cx, e: robigo_rtcore::RError) -> String {
     assert_eq!(cx.exit_info(&e).kind, ExitKind::Error);
     cx.scope(|cx, s| {
@@ -21,7 +14,6 @@ fn error_message(cx: &mut Cx, e: robigo_rtcore::RError) -> String {
     })
 }
 
-/// `n1:n2` as `:` makes it.
 fn range<'s>(cx: &mut Cx, s: Scope<'s>, n1: i64, n2: i64) -> Root<'s> {
     s.capture(cx, |cx, o| cx.compact_intrange(n1, n2, o)).unwrap()
 }
@@ -51,8 +43,6 @@ fn a_compact_sequence_is_read_without_expanding() {
         assert_eq!(d.bind(cx).own_is_sorted(), Some(SORTED_DECR));
         assert_eq!(d.bind(cx).own_sum(), Some(Ok(12)));
 
-        // a range past the integer range is a compact real sequence; a
-        // length-1 range is the standard scalar
         let big = range(cx, s, 2147483647, 2147483650);
         assert_eq!(big.bind(cx).own_class(), Some(OwnClass::CompactRealseq));
         assert_eq!(big.bind(cx).as_vector::<f64>().unwrap().get(3), 2147483650.0);
@@ -185,8 +175,6 @@ fn altrep_storage_is_decoupled_from_own_ownership_and_deferred_string_routes_roo
         assert_eq!(vec_seq.read_region(1, &mut reg), 3);
         assert_eq!(reg, [2, 3, 4]);
 
-        // Tier 3: runtime-owned allocating DeferredString backed by CompactSeq.
-        // Carries OWN_ALTREP for class ownership, NOT CompactSeq storage.
         let ds = s.capture(cx, |cx, o| cx.new_deferred_string(seq, o)).unwrap();
         let dr = ds.bind(cx);
         assert!(dr.is_altrep());
@@ -272,8 +260,6 @@ fn altrep_storage_is_decoupled_from_own_ownership_and_deferred_string_routes_roo
         assert_eq!(ch1.bind(cx), cx.na_string().as_ref());
         assert_eq!(ch2_na.bind(cx).as_char().unwrap().bytes(), b"-3");
 
-        // S1: materialization releases `data1` (`car` -> NILSXP) and length is
-        // derived from the expanded `data2` backing vector.
         cx.materialize(ds_na).unwrap();
         #[cfg(not(miri))]
         cx.collect();
@@ -282,8 +268,6 @@ fn altrep_storage_is_decoupled_from_own_ownership_and_deferred_string_routes_roo
         let ch0_after = s.capture(cx, |cx, o| cx.altstring_elt_root(ds_na, 0, o)).unwrap();
         assert_eq!(ch0_after.bind(cx).as_char().unwrap().bytes(), b"7");
 
-        // S2: non-integer sources (e.g. REALSXP) are explicitly rejected rather
-        // than diverging from GNU R's scipen/OutDec real formatting.
         let real_src =
             s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&[100_000.0f64])?.finish().into()))).unwrap();
         let err = s.capture(cx, |cx, o| cx.new_deferred_string(real_src, o)).unwrap_err();
@@ -292,9 +276,6 @@ fn altrep_storage_is_decoupled_from_own_ownership_and_deferred_string_routes_roo
     });
 }
 
-/// A range of `R_XLEN_T_MAX` elements is GNU R's error on every target: on a
-/// 32-bit one (no long vectors) its limit is `INT_MAX`, so that `1:5e9` is
-/// never a vector of a truncated length.
 #[test]
 fn a_range_past_the_longest_vector_is_an_error() {
     let mut iso = OwnedIsolate::new();

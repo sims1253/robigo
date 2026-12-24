@@ -1,7 +1,3 @@
-//! Shared helpers for pure-Rust `graphics` routines:
-//! - Pairlist traversal, SEXP coercion & extraction, vector builders
-//! - `isNAcol`, `FixupCol`, `FixupLty`, `FixupLwd`, `FixupVFont`, `labelformat`
-
 use crate::ge::{LTY_BLANK, R_TRANWHITE, ge_host, r_transparent};
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Char, Cons, Cx, Encoding, Lgl, RResult, Ref, Root, Sexp, View};
@@ -64,7 +60,6 @@ pub(crate) fn as_cons(r: Ref<'_>) -> Option<Cons<'_>> {
     }
 }
 
-/// Skip the first element of a pairlist and return the cdr as a `Root`.
 pub(crate) fn cdr_root<'s>(cx: &Cx, s: robigo_rtcore::Scope<'s>, args: Root<'_>) -> Root<'s> {
     let next = as_cons(args.bind(cx)).map_or_else(|| cx.nil(), |c| c.cdr());
     s.root(cx, next)
@@ -210,7 +205,6 @@ pub(crate) fn rgb_par3(cx: &mut Cx, x: Root<'_>, idx: c_int, bg: c_uint) -> RRes
     ge_host(cx).call_rgb_par3(cx, x, idx, bg)
 }
 
-/// `par.c:isNAcol(SEXP col, int index, int ncol)`.
 // R: par.c:isNAcol
 pub(crate) fn is_na_col(cx: &Cx, col: Root<'_>, index: usize, ncol: usize) -> bool {
     if ncol == 0 {
@@ -237,7 +231,6 @@ pub(crate) fn is_na_col(cx: &Cx, col: Root<'_>, index: usize, ncol: usize) -> bo
     false
 }
 
-/// `plot.c:FixupCol(SEXP param, unsigned int dflt)`.
 // R: plot.c:FixupCol
 pub(crate) fn fixup_col(cx: &mut Cx, param: Root<'_>, dflt: c_uint) -> RResult<Vec<c_uint>> {
     let r = param.bind(cx);
@@ -259,7 +252,6 @@ pub(crate) fn fixup_col(cx: &mut Cx, param: Root<'_>, dflt: c_uint) -> RResult<V
     Ok(out)
 }
 
-/// `plot.c:FixupLty(SEXP param, int dflt)`.
 // R: plot.c:FixupLty
 pub(crate) fn fixup_lty(cx: &mut Cx, param: Root<'_>, dflt: c_int) -> RResult<Vec<c_int>> {
     let (is_null_r, n, ty) = {
@@ -290,7 +282,6 @@ pub(crate) fn fixup_lty(cx: &mut Cx, param: Root<'_>, dflt: c_int) -> RResult<Ve
     Ok(out)
 }
 
-/// `plot.c:FixupLwd(SEXP param, double dflt)`.
 // R: plot.c:FixupLwd
 pub(crate) fn fixup_lwd(cx: &mut Cx, param: Root<'_>, dflt: f64) -> RResult<Vec<f64>> {
     let r = param.bind(cx);
@@ -305,7 +296,6 @@ pub(crate) fn fixup_lwd(cx: &mut Cx, param: Root<'_>, dflt: f64) -> RResult<Vec<
     Ok(vals.into_iter().map(|w| if w.is_finite() && w >= 0.0 { w } else { dflt }).collect())
 }
 
-/// `plot.c:FixupPch(SEXP param, int dflt)`.
 // R: plot.c:FixupPch
 pub(crate) fn fixup_pch(cx: &mut Cx, param: Root<'_>, dflt: c_int) -> RResult<Vec<c_int>> {
     let r = param.bind(cx);
@@ -388,7 +378,6 @@ pub(crate) fn fixup_pch(cx: &mut Cx, param: Root<'_>, dflt: c_int) -> RResult<Ve
     read_i32_vec(cx, param)
 }
 
-/// `plot.c:FixupCex(SEXP param, double dflt)`.
 // R: plot.c:FixupCex
 pub(crate) fn fixup_cex(cx: &mut Cx, param: Root<'_>, dflt: f64) -> RResult<Vec<f64>> {
     let r = param.bind(cx);
@@ -403,7 +392,6 @@ pub(crate) fn fixup_cex(cx: &mut Cx, param: Root<'_>, dflt: f64) -> RResult<Vec<
     Ok(vals.into_iter().map(|v| if v.is_finite() && v > 0.0 { v } else { f64::NAN }).collect())
 }
 
-/// `plot.c:FixupFont(SEXP param, int dflt)`.
 // R: plot.c:FixupFont
 pub(crate) fn fixup_font(cx: &mut Cx, param: Root<'_>, dflt: c_int) -> RResult<Vec<c_int>> {
     let r = param.bind(cx);
@@ -437,7 +425,6 @@ pub(crate) fn fixup_vfont(cx: &mut Cx, vfont: Root<'_>) -> RResult<Option<(c_int
     Ok(Some((tf, fi)))
 }
 
-/// `plot.c:labelformat(SEXP labels)`.
 // R: plot.c:labelformat
 pub(crate) fn label_format<'s>(cx: &mut Cx, s: robigo_rtcore::Scope<'s>, labels: Root<'_>) -> RResult<Root<'s>> {
     let r = labels.bind(cx);

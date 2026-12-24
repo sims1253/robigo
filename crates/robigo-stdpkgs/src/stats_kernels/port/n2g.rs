@@ -1,8 +1,3 @@
-//! PORT nonlinear least-squares (NL2SOL v2.3) drivers: `dg7lit`, `dg7itb`, `drn2g`, `drn2gb`,
-//! and `nlsb_iterate`.
-//!
-//! Ported from GNU R 4.6.2 `src/library/stats/src/portsrc.f` and `port.c`.
-
 use super::assess::{da7sst, dc7vfn, dd7upd, df7dhb, df7hes, dn2lrd};
 use super::linalg::{
     dl7sqr, dl7srt, dl7svn_inplace, dl7svx_inplace, dl7tvm, dl7tvm_inplace, dl7vml, dl7vml_inplace, dq7apl, dq7rad,
@@ -14,7 +9,6 @@ use super::util::{
     dv7vmp, i7copy, i7pnvr, i7shft,
 };
 
-/// Carry out NL2SOL-like iterations for generalized linear regression problems.
 // R: portsrc.f:DG7LIT
 #[allow(clippy::too_many_arguments)]
 pub fn dg7lit<Cb: PortCallbacks>(
@@ -796,7 +790,6 @@ pub fn dg7lit<Cb: PortCallbacks>(
     }
 }
 
-/// Carry out NL2SOL-like iterations with simple bounds on parameters.
 // R: portsrc.f:DG7ITB
 #[allow(clippy::too_many_arguments)]
 pub fn dg7itb<Cb: PortCallbacks>(
@@ -1770,7 +1763,6 @@ pub fn dg7itb<Cb: PortCallbacks>(
     }
 }
 
-/// Revised iteration driver for NL2SOL (version 2.3), unconstrained.
 // R: portsrc.f:DRN2G
 #[cold]
 #[allow(clippy::too_many_arguments)]
@@ -2212,7 +2204,6 @@ pub fn drn2g<Cb: PortCallbacks>(
     }
 }
 
-/// Revised iteration driver for NL2SOL with simple bounds.
 // R: portsrc.f:DRN2GB
 #[cold]
 #[allow(clippy::too_many_arguments)]
@@ -2581,7 +2572,6 @@ pub fn drn2gb<Cb: PortCallbacks>(
     }
 }
 
-/// Unified `nlsb_iterate` wrapper matching GNU R's `port.c:nlsb_iterate`.
 // R: port.c:nlsb_iterate
 #[cold]
 #[allow(clippy::too_many_arguments)]

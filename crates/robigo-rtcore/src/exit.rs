@@ -1,14 +1,3 @@
-//! Errors and exits (docs/g3.md §6.5): `RResult`'s zero-sized error token,
-//! the pending-exit stack whose top record it stands for, and `NeedGc`, the
-//! allocator's own failure (§3 item 5), which is not an `RError`.
-//!
-//! This module declares the types and the minimum that makes a token: an
-//! exit is recorded ([`Cx::exit`]), inspected and resolved. How an exit
-//! travels the context chain (legs, parking a record in the context being
-//! left while its exit code runs, superseding exits, unwind continuations
-//! owning their record, `context.c:198-244, 298-319, 977-993`) is in
-//! `context.rs` and `native.rs`.
-
 #![allow(unsafe_code)]
 
 use crate::handle::Ref;
@@ -31,30 +20,20 @@ pub struct RError {
 }
 
 impl RError {
-    /// The token for the record just pushed (or made pending again).
     #[inline(always)]
     pub(crate) fn new() -> RError {
         RError { _record: () }
     }
 }
 
-/// The result of anything that may exit: zero-sized error, so
-/// `RResult<Ref>` is one word (asserted in `lib.rs`).
 pub type RResult<T> = Result<T, RError>;
 
-/// What kind of exit a record is. C2 refines these into GNU R's jump
-/// records (`R_jumpctxt` targets and masks, restarts, `R_ContinueUnwind`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum ExitKind {
-    /// An R error (`stop`, `errorcall`, a C `Rf_error`).
     Error,
-    /// A jump to a context: `return`, `break` and `next` across frames,
-    /// the condition system's jumps to a handler's frame.
     Jump,
-    /// `invokeRestart` to a restart's frame.
     Restart,
-    /// A user interrupt (`onintr`).
     Interrupt,
     /// `Exec` or `Tailcall`'s jump to the function record of the closure
     /// that called it (eval.c's `do_tailcall`), carrying the continuation:
@@ -76,7 +55,6 @@ pub(crate) fn kind_from_u8(k: u8) -> ExitKind {
     }
 }
 
-/// What a pending exit is, as [`Cx::exit_info`] reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExitInfo {
     pub kind: ExitKind,
@@ -92,23 +70,17 @@ pub struct ExitInfo {
 #[derive(Clone, Copy, Debug)]
 pub struct Exit<'s> {
     pub info: ExitInfo,
-    /// The value the jump carries (`R_ReturnedValue`), or the error message.
     pub value: Option<Root<'s>>,
-    /// The condition object, once S1 builds them.
     pub condition: Option<Root<'s>>,
-    /// The call the exit reports (`errorcall`'s call).
     pub call: Option<Root<'s>>,
 }
 
 impl<'s> Exit<'s> {
-    /// An exit of `kind` to the top level, carrying nothing.
     pub fn new(kind: ExitKind) -> Exit<'s> {
         Exit { info: ExitInfo { kind, mask: 0, target: 0 }, value: None, condition: None, call: None }
     }
 }
 
-/// One record of the pending-exit stack. Its objects are traced
-/// ([`Cx::for_each_root`]); a field with no object is R_NilValue.
 #[derive(Clone, Copy, Debug, Trace)]
 pub(crate) struct ExitRecord {
     #[trace(skip = "kind, mask and a context address: no objects")]
@@ -116,23 +88,16 @@ pub(crate) struct ExitRecord {
     pub(crate) value: Sexp,
     pub(crate) condition: Sexp,
     pub(crate) call: Sexp,
-    /// The context this leg of the exit stops at (`first_jump_target`), 0
-    /// before the leg starts (`context.rs`).
     #[trace(skip = "a context address: no object")]
     pub(crate) stop: usize,
 }
 
-/// The isolate's pending-exit stack (docs/g3.md §6.5): innermost exit on
-/// top. A precise root.
 #[derive(Default, Trace)]
 pub(crate) struct PendingExits {
     pub(crate) records: Vec<ExitRecord>,
 }
 
 impl Cx {
-    /// Record `exit` on top of the pending-exit stack and return the token
-    /// that stands for it. Panics if one of its roots belongs to another
-    /// isolate.
     pub fn exit(&mut self, exit: Exit<'_>) -> RError {
         let nil = self.iso().nil;
         let read = |r: Option<Root<'_>>| r.map_or(nil, |r| r.bind(self).sexp());
@@ -151,12 +116,6 @@ impl Cx {
         RError { _record: () }
     }
 
-    /// Signal an error with message `msg` reported against `call`: GNU R's
-    /// `errorcall` (`None` is `errorcall(R_NilValue, ...)`, no call),
-    /// through the isolate's error hook ([`crate::Hooks::error`]): the
-    /// condition system's handlers run here, where the error is raised,
-    /// then its default handling reports it. The token stands for the exit
-    /// that leaves. The text is the caller's, verbatim.
     pub fn error_call(&mut self, call: Option<Root<'_>>, msg: &str) -> RError {
         if self.nls_active()
             && let std::borrow::Cow::Owned(tr) = self.tr_r_bytes(msg.as_bytes())
@@ -166,9 +125,6 @@ impl Cx {
         self.error_call_bytes(call, msg.as_bytes())
     }
 
-    /// [`Cx::error_call`] of a message in the native encoding's bytes, as
-    /// GNU R's `char *` messages are (text an R string gives, which need
-    /// not be valid UTF-8).
     pub fn error_call_bytes(&mut self, call: Option<Root<'_>>, msg: &[u8]) -> RError {
         let call = call.map_or(self.iso().nil, |c| c.bind(self).sexp());
         self.error_call_sexp(call, msg)
@@ -229,20 +185,15 @@ impl Cx {
         if self.iso().contexts().bc_active.get() { self.bc_interpreter_expression() } else { self.nil() }
     }
 
-    /// [`Cx::error`] under such a context ([`Cx::ccode_context_call`]).
     pub fn error_in_ccode_context(&mut self, msg: &str) -> RError {
         let call = self.ccode_context_call().sexp();
         self.error_call_sexp(call, msg.as_bytes())
     }
 
-    /// `R_getBCInterpreterExpression()`: the expression the running byte
-    /// code evaluates, as the AST interpreter would report it.
     // R: eval.c:R_getBCInterpreterExpression
     fn bc_interpreter_expression(&self) -> Ref<'_> {
         let g = self.global_context();
         let ctx = self.iso().contexts();
-        // (a traced root of the context state: a constant of the running
-        // code object, live)
         let e = self.raw_ref(ctx.bc_expr.get());
         if ctx.bc_expr_final.get() {
             return e;
@@ -276,25 +227,17 @@ impl Cx {
         if e == self.nil() { g.call() } else { e }
     }
 
-    /// `eval`'s `R_BCIntActive = 0`: byte code inactive from here, the
-    /// flag it had returned for [`Cx::bc_restore`].
     #[inline(always)]
     #[must_use = "the saved flag goes back to `Cx::bc_restore`, or byte code stays inactive"]
     pub fn bc_deactivate(&self) -> bool {
         self.iso().contexts().bc_active.replace(false)
     }
 
-    /// `R_BCIntActive = bcintactivesave`: the flag [`Cx::bc_deactivate`]
-    /// returned, restored.
     #[inline(always)]
     pub fn bc_restore(&self, saved: bool) {
         self.iso().contexts().bc_active.set(saved);
     }
 
-    /// Run `f` as an activation of byte code (`bytecode`) or not: GNU R's
-    /// `R_BCIntActive`, which `bcEval` sets and `eval` clears, saved and
-    /// restored around it (including on Rust panic unwinds), with no current
-    /// expression.
     #[inline]
     pub fn bc_activation<R>(&mut self, bytecode: bool, f: impl FnOnce(&mut Cx) -> R) -> R {
         struct RestoreBcNil {
@@ -381,22 +324,12 @@ impl Cx {
         c.bc_expr_final.set(fin);
     }
 
-    /// [`Cx::error_call`] with the call as an object of a live record or
-    /// root, read in this interval.
-    /// Signal the classed error `cond` reported against `call` (`None`:
-    /// `R_NilValue`): GNU R's `R_makeErrorCondition(call, ...)` signalled by
-    /// `R_signalErrorConditionEx`, through the isolate's hook
-    /// ([`crate::Hooks::error_condition`]): the handlers for the
-    /// condition's classes, then the default handling of its message.
     // R: errors.c:R_makeErrorCondition, R_signalErrorConditionEx
     pub fn error_condition_call(&mut self, call: Option<Root<'_>>, cond: &crate::ErrorCond<'_>) -> RError {
         let hook = self.iso().hooks.get().error_condition;
         hook(self, call, cond)
     }
 
-    /// [`Cx::error_condition_call`] reported against the current call, as
-    /// [`Cx::error`] (GNU R's `R_CurrentExpression` as the call: "behave
-    /// like error()").
     pub fn error_condition(&mut self, cond: &crate::ErrorCond<'_>) -> RError {
         let call = self.error_context_call().sexp();
         self.error_condition_sexp(call, cond)
@@ -411,11 +344,6 @@ impl Cx {
         })
     }
 
-    /// `R_MissingArgError_c(arg, call, subclass)`: the `missingArgError`
-    /// of subclass `subclass`, "argument \"`arg`\" is missing, with no
-    /// default" ("argument is missing, with no default" for an empty name),
-    /// reported against `call` (`None`: the current call, GNU R's
-    /// `R_CurrentExpression`).
     // R: errors.c:R_MissingArgError_c
     #[cold]
     pub fn missing_arg_error(&mut self, arg: &str, call: Option<Root<'_>>, subclass: &'static str) -> RError {
@@ -446,18 +374,10 @@ impl Cx {
         })
     }
 
-    /// Record an error with message `msg` reported against `call` as an
-    /// exit to the top level (`R_ToplevelContext`), running nothing: the
-    /// record's value is the message, a character vector of one element
-    /// (R_NilValue if it cannot be allocated), its call `call`. The error
-    /// hook's default, and the condition system's last step (GNU R's
-    /// `jump_to_top_ex` after `verrorcall_dflt` reported the error).
     pub fn record_error_call(&mut self, call: Option<Root<'_>>, msg: &[u8]) -> RError {
         let cx = &*self;
         let iso = cx.iso();
         let call = call.map_or(iso.nil, |c| c.bind(cx).sexp());
-        // A message vector that cannot be allocated leaves the value
-        // R_NilValue: the error is still recorded.
         let msg = crate::c_str_bytes(msg);
         // (bytes that are not UTF-8 are the native encoding's)
         let enc = if std::str::from_utf8(msg).is_ok() { crate::Encoding::Utf8 } else { crate::Encoding::Native };
@@ -506,8 +426,6 @@ impl Cx {
         r.map_err(|a| self.error_call(None, &a.message()))
     }
 
-    /// GNU R's `error(_("embedded nul in string: '%s'"), EncodeString(c, 0,
-    /// 0, Rprt_adj_none))` for the string [`Cx::mk_char`] refused.
     // R: envir.c:mkCharLenCE
     fn embedded_nul_error(&mut self) -> RError {
         let (b, enc) = self.iso().embedded_nul.take().expect("robigo: an embedded-NUL refusal without its string");
@@ -530,8 +448,6 @@ impl Cx {
             .info
     }
 
-    /// The value the exit `e` carries (`R_ReturnedValue`, or an error's
-    /// message), its condition and its call (R_NilValue where it has none).
     pub fn exit_objects(&self, e: &RError) -> (Ref<'_>, Ref<'_>, Ref<'_>) {
         let _ = e;
         let r = self.top_exit();
@@ -553,10 +469,6 @@ impl Cx {
         unsafe { crate::Ref::from_sexp(rec.call, self) }
     }
 
-    /// The innermost pending exit has been handled: pop the top of the
-    /// pending-exit stack (`e`'s record, under the rule of
-    /// [`Cx::exit_info`]), writing the value it carried into `value` if
-    /// given, and consume `e`.
     pub fn resolve_exit(&mut self, e: RError, value: Option<Out<'_>>) -> ExitInfo {
         let RError { _record: () } = e;
         let rec = self.iso().exit_pop().expect("robigo: an RError without its pending-exit record");
@@ -569,16 +481,11 @@ impl Cx {
         rec.info
     }
 
-    /// How many exits are pending (nested exits: an `on.exit` that errors
-    /// while an error unwinds, C2).
     pub fn pending_exits(&self) -> usize {
         self.iso().exit_count()
     }
 }
 
-/// `maybeClosureWrapper(expr)`: a call of `.Internal`, `.External`,
-/// `.External2`, `.External.graphics`, `.Call`, `.Fortran`, `.C` or
-/// `.Call.graphics` with a first argument.
 // R: eval.c:maybeClosureWrapper
 fn maybe_closure_wrapper(cx: &Cx, e: Ref<'_>) -> bool {
     let Some(c) = e.as_cons() else { return false };
@@ -597,8 +504,6 @@ fn maybe_closure_wrapper(cx: &Cx, e: Ref<'_>) -> bool {
     wrapper && c.cdr().as_cons().is_some_and(|a| a.car() != cx.nil())
 }
 
-/// `maybeAssignmentCall(expr)`: a call whose function is a symbol of more
-/// than two bytes ending in `<-` (`<<-`, `names<-`; not `<-` itself).
 // R: eval.c:maybeAssignmentCall
 fn maybe_assignment_call(e: Ref<'_>) -> bool {
     let Some(c) = e.as_cons() else { return false };
@@ -610,9 +515,6 @@ fn maybe_assignment_call(e: Ref<'_>) -> bool {
     name.len() > 2 && name.ends_with(b"<-")
 }
 
-/// Whether `inflateAssignmentCall(expr)` makes a new call of `expr`, an
-/// assignment call: it has two arguments or more and its last is tagged
-/// `value`.
 // R: eval.c:inflateAssignmentCall
 fn inflates(e: Ref<'_>) -> bool {
     let mut args = e.as_cons().map(|c| c.cdr());
@@ -626,8 +528,6 @@ fn inflates(e: Ref<'_>) -> bool {
     n >= 2 && last_value
 }
 
-/// `maybePrimitiveCall(expr)`: a call whose function symbol's value in base
-/// (`SYMVALUE`, an evaluated promise's value) is a builtin or a special.
 // R: eval.c:maybePrimitiveCall
 fn maybe_primitive_call(cx: &Cx, e: Ref<'_>) -> bool {
     use robigo_heap::types::*;
@@ -649,13 +549,8 @@ fn maybe_primitive_call(cx: &Cx, e: Ref<'_>) -> bool {
     }
 }
 
-/// GNU R's `BUFSIZE` (errors.c): the size of `error()`'s buffer.
 pub(crate) const ERROR_BUFSIZE: usize = 8192;
 
-/// What `Rvsnprintf_mbcs(buf, size, "%s", msg)` leaves in `buf`: at most
-/// `size - 1` bytes, then (`mbcsTruncateToValid`, in a UTF-8 locale; the C
-/// locale is not multibyte) without a last character the cut left
-/// incomplete or invalid.
 // R: errors.c:Rvsnprintf_mbcs, util.c:mbcsTruncateToValid
 pub(crate) fn vsnprintf_cut(msg: &[u8], size: usize, utf8: bool) -> &[u8] {
     if msg.len() < size {
@@ -670,8 +565,6 @@ pub(crate) fn vsnprintf_cut(msg: &[u8], size: usize, utf8: bool) -> &[u8] {
     while good > 0 && (b[good] & 0xC0) == 0x80 {
         good -= 1;
     }
-    // mbrtowc of the rest, character by character: up to the first that is
-    // incomplete or invalid
     let used = match std::str::from_utf8(&b[good..]) {
         Ok(_) => b.len() - good,
         Err(e) => e.valid_up_to(),

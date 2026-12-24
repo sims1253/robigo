@@ -1,13 +1,3 @@
-//! The builtins of B3's files that robigo-rt defines: builtin.c's `cat`
-//! (`do_cat`) and `list` (`do_makelist`), print.c's `invisible` and
-//! `print.default` ([`crate::print::do_printdefault`]), deparse.c's
-//! `deparse` and `dput`, connections.c's `stdout()` and `stderr()`, and
-//! builtin.c's `args` (which reads the primitives' names).
-//!
-//! Connections: `cat` writes as GNU R's does, with the output switched to
-//! its connection (`switch_stdout`, which opens a closed one), `dput`
-//! through `Rconn_printf` unless its connection is 1.
-
 use crate::deparse;
 use crate::print::PrintData;
 use robigo_heap::types::*;
@@ -17,12 +7,10 @@ use robigo_rtcore::RSym;
 use robigo_rtcore::{Args, Char, Cx, Out, RResult, Ref, Root, View};
 use robigo_text::string::{Justify, encode_string, rstrlen};
 
-/// `checkArity(op, args)` (`crate::prims::check_arity`).
 fn check_arity(cx: &mut Cx, call: Root<'_>, args: Args<'_>, name: &str, arity: usize, internal: bool) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), name, arity, internal)
 }
 
-/// `list(...)`: the arguments as a list, named when any is.
 // R: builtin.c:do_makelist
 pub fn do_makelist(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let n = args.len();
@@ -45,8 +33,6 @@ pub fn do_makelist(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     })
 }
 
-/// `invisible(x)`: `x` (NULL without an argument), invisibly (names.c's
-/// eval column).
 // R: print.c:do_invisible
 pub fn do_invisible(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     match args.len() {
@@ -60,9 +46,6 @@ pub fn do_invisible(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     Ok(())
 }
 
-/// `stdin()`, `stdout()`, `stderr()`: the connection's number, of class
-/// `c(con->class, "connection")`; `stdout()`'s is `R_OutputCon`, where
-/// output goes while a sink is active.
 // R: connections.c:do_stdin, do_stdout, do_stderr
 fn std_connection(cx: &mut Cx, args: Args<'_>, call: Root<'_>, out: Out<'_>, n: i32, name: &str) -> RResult<()> {
     let con_class = crate::connections::class(cx, n)?;
@@ -92,8 +75,6 @@ pub fn do_stderr(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     std_connection(cx, args, call, out, 2, "stderr")
 }
 
-/// `asInteger(x)` without coercion warnings (the callers' arguments are
-/// connections and fill widths): NA for anything not atomic or empty.
 // R: coerce.c:asInteger
 fn as_integer(x: Ref<'_>) -> i32 {
     if !robigo_rtbuiltins::util::is_vector_atomic(x) || x.len().unwrap_or(0) < 1 {
@@ -111,7 +92,6 @@ fn as_integer(x: Ref<'_>) -> i32 {
     }
 }
 
-/// `length(x)` as `cat` reads it.
 // R: builtin.c:length (Rf_length)
 fn r_length(cx: &Cx, x: Ref<'_>) -> usize {
     match x.view() {
@@ -141,13 +121,7 @@ pub fn do_dput(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
     let opts = if o.sexptype() == NILSXP { deparse::SHOWATTRIBUTES } else { as_integer(o) };
     let d = cx.scope(|cx, s| {
         let x = args.root(0);
-        let v = if x.bind(cx).sexptype() == CLOSXP {
-            // a duplicate with CLOENV R_GlobalEnv (deparse reads no
-            // environment of a closure: the duplicate is the closure's)
-            s.capture(cx, |cx, o| cx.duplicate(x, o))?
-        } else {
-            x
-        };
+        let v = if x.bind(cx).sexptype() == CLOSXP { s.capture(cx, |cx, o| cx.duplicate(x, o))? } else { x };
         // deparse1(x, FALSE, opts), forcing the promises it meets
         let d = deparse::deparse1_with_cutoff_forcing(cx, v, false, deparse::DEFAULT_CUTOFF, true, opts, 0)?;
         d.map_err(|m| cx.error(&m))
@@ -189,7 +163,6 @@ pub fn do_dput(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
     Ok(())
 }
 
-/// `.Internal(dump(list, file, envir, opts, evaluate))`.
 // R: deparse.c:do_dump
 pub fn do_dump(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     check_arity(cx, call, args, "dump", 5, true)?;
@@ -331,10 +304,6 @@ pub fn do_dump(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
     })
 }
 
-/// `.Internal(args(name))`: a closure of `name`'s formals with a NULL body
-/// in the global environment, for a closure or a primitive (whose formals
-/// are those of its entry in base's `.ArgsEnv`, else `.GenericArgsEnv`);
-/// a single string names the function first (`findFun`); else NULL.
 // R: builtin.c:do_args
 pub fn do_args(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     check_arity(cx, call, args, "args", 1, true)?;
@@ -370,8 +339,6 @@ pub fn do_args(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: 
                     let ns = cx.install_rooted(s, name.as_bytes())?;
                     let v = s.capture(cx, |cx, o| cx.find_var_in_frame3(ev, ns, true, o))?;
                     if v.bind(cx).sexp() != cx.unbound().sexp() {
-                        // (.ArgsEnv's: duplicate(s2), its attributes kept;
-                        // its entries have none)
                         if v.bind(cx).attrib().is_some_and(|a| a.sexptype() != NILSXP) {
                             return Err(cx.error("robigo: 'args() of a primitive whose argument closure has attributes' is not implemented yet"));
                         }
@@ -396,9 +363,6 @@ pub fn do_args(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: 
     })
 }
 
-/// `.Internal(cat(list(...), file, sep, fill, labels, append))`: the
-/// elements of the atomic vectors (and symbols), separated by `sep`,
-/// broken into lines of `fill` width with `labels`.
 // R: builtin.c:do_cat, cat_newline, cat_sepwidth, cat_printsep
 pub fn do_cat(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     check_arity(cx, call, args, "cat", 6, true)?;
@@ -494,7 +458,6 @@ pub fn do_cat(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: 
     })
 }
 
-/// What `do_cat` writes, element by element.
 #[allow(clippy::too_many_arguments)]
 fn cat(
     cx: &mut Cx,
@@ -642,8 +605,6 @@ fn cat(
                         }
                         ntot += 1;
                     }
-                    // (the last: we don't print sep after last, so don't
-                    // advance)
                 }
             }
             if pwidth != usize::MAX || nlsep {
@@ -659,7 +620,6 @@ fn cat(
     }
 }
 
-/// `.Internal(deparse(expr, width.cutoff, backtick, opts, nlines))`.
 // R: deparse.c:do_deparse
 pub fn do_deparse(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     check_arity(cx, call, args, "deparse", 5, true)?;
@@ -708,8 +668,6 @@ pub fn do_deparse(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
     Ok(())
 }
 
-/// `R_IsImportsEnv(env)`: a package's imports environment, enclosed by
-/// base's namespace and named "imports:<pkg>".
 // R: builtin.c:R_IsImportsEnv
 fn is_imports_env(cx: &Cx, env: Ref<'_>) -> bool {
     let View::Env(e) = env.view() else { return false };
@@ -722,9 +680,6 @@ fn is_imports_env(cx: &Cx, env: Ref<'_>) -> bool {
     v.len() == 1 && v.get(0).bytes().starts_with(b"imports:")
 }
 
-/// `.Internal("parent.env<-"(env, value))`: `env`'s enclosure set to
-/// `value`, except for the empty environment and a locked namespace's or
-/// imports environment's.
 // R: builtin.c:do_parentenvgets
 pub fn do_parentenvgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "parent.env<-", 2, true)?;
@@ -759,10 +714,6 @@ pub fn do_parentenvgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
     Ok(())
 }
 
-/// `pos2env(pos, call)`: the search path's `pos`-th environment from the
-/// global one; for -1, the caller's frame's parent (the innermost function
-/// context's `sysparent`). The error's message otherwise (`errorcall`
-/// against `call`).
 // R: envir.c:pos2env
 fn pos2env(cx: &Cx, pos: i32) -> Result<Ref<'_>, &'static str> {
     if pos == i32::MIN || pos < -1 || pos == 0 {
@@ -800,8 +751,6 @@ fn pos2env(cx: &Cx, pos: i32) -> Result<Ref<'_>, &'static str> {
     Ok(env)
 }
 
-/// `pos.to.env(x)`: the environment at each search position in `x` (a
-/// list of them for more than one).
 // R: envir.c:do_pos2env
 pub fn do_pos2env(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "pos.to.env", 1, false)?;

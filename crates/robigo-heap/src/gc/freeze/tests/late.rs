@@ -1,14 +1,6 @@
-//! The late freeze ([`Core::freeze_late`]): a value fetched after the boot
-//! boundary freezes at the next collection where a frozen promise holds it
-//! (docs/ledger/g3/2026-12-04-h-late-freeze.md). The tests without a
-//! collection run the collection's first steps directly (the pass, then the
-//! late step), so Miri runs them too.
-
 use super::*;
 use crate::layout::{node, promise};
 
-/// Roots without freeze roots or a search path: the heap interface's
-/// partial roots.
 struct Plain(Vec<Sexp>);
 impl Trace for Plain {
     fn trace<V: Visitor + ?Sized>(&mut self, v: &mut V) {
@@ -18,7 +10,6 @@ impl Trace for Plain {
     }
 }
 
-/// Ordinary roots and the search path, no freeze roots.
 struct PathOnly {
     all: Vec<Sexp>,
     path: Vec<Sexp>,
@@ -37,11 +28,6 @@ impl Trace for PathOnly {
     }
 }
 
-/// A frozen list `root` of `n` unforced promises `ps` (value nil, an
-/// INTSXP code each), the late freeze turned on and then the list frozen
-/// eagerly from it, the eager freeze's DIRTY note decided by a pass from
-/// `root` as the freeze root (the witness: `Core::freeze`), the boot
-/// boundary taken as done: a namespace's lazy bindings after the boot.
 struct Fx {
     c: Box<Core>,
     root: Sexp,
@@ -77,9 +63,6 @@ unsafe fn fixture(n: usize) -> Option<Fx> {
     }
 }
 
-/// A fetch's result `v` registered, then stored as `p`'s value (the
-/// promise forced).
-///
 /// # Safety
 /// `p` is a live promise and `v` a live object of `c`.
 unsafe fn force(c: &mut Core, p: Sexp, v: Sexp) {
@@ -90,9 +73,6 @@ unsafe fn force(c: &mut Core, p: Sexp, v: Sexp) {
     }
 }
 
-/// A collection's first steps without its marking: the pass, then the late
-/// step. Returns whether the late step froze anything.
-///
 /// # Safety
 /// Every edge `roots` shows is null or live.
 unsafe fn late_step<R: Trace>(c: &mut Core, roots: &mut R) -> bool {
@@ -117,16 +97,12 @@ fn logged(c: &Core, x: Sexp) -> bool {
     unsafe { (*c.remembered.0.get()).contains(&x) }
 }
 
-/// Whether `x` is an allocated object of `c` (the sweep's view): after a
-/// collection, a freed object is not.
 fn live(c: &Core, x: Sexp) -> bool {
     let mut found = false;
     c.for_each_live_object(|p| found |= p as usize == x.addr());
     found
 }
 
-/// A weak reference keyed on `key`, registered.
-///
 /// # Safety
 /// `key` is null or a live object of `c`.
 unsafe fn weak_ref(c: &mut Core, key: Sexp) -> Sexp {
@@ -143,8 +119,6 @@ unsafe fn weak_ref(c: &mut Core, key: Sexp) -> Sexp {
     }
 }
 
-/// The value of promise `p`, read raw.
-///
 /// # Safety
 /// `p` is a live promise with tag 0.
 unsafe fn value(p: Sexp) -> Sexp {
@@ -152,10 +126,6 @@ unsafe fn value(p: Sexp) -> Sexp {
     unsafe { p.sexp_at(promise::OFF_VALUE) }
 }
 
-/// Test 1: a fetched value a frozen promise holds freezes, with what it
-/// reaches, at the next collection's late step: FROZEN, on the frozen list,
-/// immortal (marking does not trace it); the lists end empty; I1 to I3
-/// hold.
 #[test]
 fn a_fetched_value_freezes_at_the_next_late_step() {
     // SAFETY: fresh objects of this heap, rooted by `roots` or the promise.
@@ -183,9 +153,6 @@ fn a_fetched_value_freezes_at_the_next_late_step() {
     }
 }
 
-/// Test 1 under the check: the batch's collection is checked in full
-/// (`ROBIGO_GC_FREEZE_CHECK=1`), I2 runs there, and the stats report the
-/// batch and the collections after the boundary.
 #[test]
 #[cfg(not(miri))]
 fn a_fetched_value_freezes_at_the_next_collection_under_the_check() {
@@ -213,12 +180,6 @@ fn a_fetched_value_freezes_at_the_next_collection_under_the_check() {
     }
 }
 
-/// Test 2, source (b): a promise forced between the boundary and the first
-/// collection is not frozen when its value is stored, so the store queues
-/// nothing; the boundary walk stops at the later value and makes the
-/// promise a candidate, and the late step of the same collection freezes
-/// the value. Small and large values, reached first through the promise
-/// or through another boot object.
 #[test]
 #[cfg(not(miri))]
 fn the_boundary_walk_makes_a_promise_forced_after_it_a_candidate() {
@@ -263,10 +224,6 @@ fn the_boundary_walk_makes_a_promise_forced_after_it_a_candidate() {
     }
 }
 
-/// Test 3: what does not freeze. An unregistered value; a heap with the
-/// late freeze off; a candidate whose re-read fails (its value replaced,
-/// made unboxed, or the promise thawed by the same collection's pass); a
-/// promise tried once whatever the queue holds; the queue's cap.
 #[test]
 fn a_value_that_is_not_eligible_stays_ordinary() {
     // SAFETY: fresh objects of this heap, rooted by `roots` or a promise.
@@ -328,8 +285,6 @@ fn a_value_that_is_not_eligible_stays_ordinary() {
         assert!(!c.is_frozen(ps[0]) && !c.is_frozen(v));
         assert_eq!(c.late.probe.tries, 0);
 
-        // a promise queued twice, not in a row, is tried once; a value
-        // that stops is tried once per promise and stays ordinary
         let Some(Fx { mut c, root, ps }) = fixture(2) else { return };
         let mut roots = WithFreeze { all: vec![root], freeze: root };
         let v = c.alloc_vector(INTSXP, 1).unwrap();
@@ -360,10 +315,6 @@ fn a_value_that_is_not_eligible_stays_ordinary() {
 
 unsafe extern "C" fn released(_: usize) {}
 
-/// Test 4: the stops. An environment, a weak key, a weak reference, an
-/// object C has seen, external data with a release callback and a
-/// NO_FREEZE raw vector in a fetched value stay ordinary, and the value,
-/// their frozen parent, is logged.
 #[test]
 fn the_late_walk_stops_where_the_boot_walk_does_and_at_environments() {
     let mut buf = [0.0f64; 2];
@@ -398,8 +349,6 @@ fn the_late_walk_stops_where_the_boot_walk_does_and_at_environments() {
     }
 }
 
-/// A release callback that counts its calls in its owner, an `AtomicUsize`.
-///
 /// # Safety
 /// `owner` is the address of a live `AtomicUsize`.
 unsafe extern "C" fn count_release(owner: usize) {
@@ -407,9 +356,6 @@ unsafe extern "C" fn count_release(owner: usize) {
     unsafe { &*(owner as *const std::sync::atomic::AtomicUsize) }.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// §6: external data with a release callback in a late-frozen graph stays
-/// ordinary, and its callback is queued at its death, after the cut, and
-/// called once for its owner when the queue is drained.
 #[test]
 #[cfg(not(miri))]
 fn external_data_under_a_late_frozen_value_dies_after_the_cut() {
@@ -440,10 +386,6 @@ fn external_data_under_a_late_frozen_value_dies_after_the_cut() {
     }
 }
 
-/// Test 6, the early exit (Sol r4 finding 4): with weak references
-/// registered and data to discard, a queued candidate without a fetch,
-/// and a fetch without a candidate, take the counted empty exit with no
-/// visitor, key scan or sort, and leave every list empty.
 #[test]
 fn the_early_exit_builds_nothing_and_discards_the_lists() {
     // SAFETY: fresh objects of this heap, rooted by `roots` or the promise.
@@ -471,9 +413,6 @@ fn the_early_exit_builds_nothing_and_discards_the_lists() {
     }
 }
 
-/// Test 10, the thaw: a cut makes the next pass thaw the late-frozen
-/// graph, and marking frees it. A seed thawed by the same collection's
-/// pass is skipped, and its newly fetched value dies with it.
 #[test]
 #[cfg(not(miri))]
 fn a_cut_late_frozen_graph_thaws_and_dies() {
@@ -496,8 +435,6 @@ fn a_cut_late_frozen_graph_thaws_and_dies() {
         assert_eq!(c.freeze_events().thawed_unreached, 2);
         assert!(!live(&c, v) && !live(&c, leaf), "and the same collection freed them");
 
-        // the seed cut off as its new value is stored: skipped at the late
-        // step, and both die
         let w = c.alloc_vector(INTSXP, 1).unwrap();
         force(&mut c, ps[0], w);
         let (seed, code) = (ps[0], ps[0].cdr());
@@ -511,10 +448,6 @@ fn a_cut_late_frozen_graph_thaws_and_dies() {
     }
 }
 
-/// Test 11, a deferral: a frozen edge cut in a frozen object (DIRTY) and a
-/// collection whose roots show no freeze roots defer the pass; the late
-/// step drops its lists and freezes nothing. A later collection that
-/// decides, after a new fetch, freezes the value.
 #[test]
 fn a_deferred_pass_drops_the_lists_and_a_later_fetch_freezes() {
     // SAFETY: fresh objects of this heap, rooted by the roots or a promise.
@@ -540,7 +473,6 @@ fn a_deferred_pass_drops_the_lists_and_a_later_fetch_freezes() {
     }
 }
 
-/// Ordinary roots and several freeze roots.
 struct Freezes {
     all: Vec<Sexp>,
     freeze: Vec<Sexp>,
@@ -559,16 +491,6 @@ impl Trace for Freezes {
     }
 }
 
-/// Test 11, a reported root removal (`enable_late_freeze`'s contract, §3):
-/// two freeze roots, each a frozen list holding a promise; the root
-/// provider drops the second from its freeze roots, keeps it among its
-/// ordinary roots, and reports it (`note_overwritten` of the frozen old
-/// target). A fetch stored into the first root's promise, then a
-/// collection whose roots show no freeze roots: the pass defers, the late
-/// step drops its lists and freezes nothing. The next full collection's
-/// pass thaws the disconnected branch (its list, its promise and the
-/// promise's code), which lives on as ordinary objects, and leaves the
-/// first root's frozen.
 #[test]
 #[cfg(not(miri))]
 fn a_reported_root_removal_defers_the_batch_and_the_next_pass_thaws_its_branch() {
@@ -618,9 +540,6 @@ fn a_reported_root_removal_defers_the_batch_and_the_next_pass_thaws_its_branch()
     }
 }
 
-/// Test 12, counts: the late freeze sets no count; a late-frozen value is
-/// counted through a store into a frozen container, a binding, a drop and
-/// a thaw, as an ordinary one is; `mark_not_mutable` saturates it.
 #[test]
 fn a_late_frozen_value_keeps_its_count() {
     // SAFETY: fresh objects of this heap, rooted by the roots, a promise
@@ -655,13 +574,6 @@ fn a_late_frozen_value_keeps_its_count() {
     }
 }
 
-/// §5's death sequence, variants A (the key registered before the late
-/// walk: stopped) and B (a late-frozen EXTPTRSXP keyed afterwards: thawed
-/// by `request_unfreeze` in a collection before the cut, alive), each with
-/// step 3 a full-roots collection (the reference is ready there) or a
-/// partial-roots one (not ready; the note kept; a pending fetch dropped),
-/// then a deciding one (ready).
-///
 /// # Safety
 /// Nothing: the heap is fresh.
 #[cfg(not(miri))]
@@ -726,9 +638,6 @@ fn a_late_frozen_key_thaws_when_keyed_and_dies_after_the_cut() {
     }
 }
 
-/// §5, a pending unfreeze alone with roots that show no freeze roots: the
-/// pass defers and keeps the queue, nothing late-freezes, and a later pass
-/// with freeze roots thaws the queued object.
 #[test]
 fn a_pending_unfreeze_alone_defers_and_is_kept() {
     // SAFETY: fresh objects of this heap, rooted by the roots or a promise.
@@ -752,10 +661,6 @@ fn a_pending_unfreeze_alone_defers_and_is_kept() {
     }
 }
 
-/// §5, a late batch inside a finalizer pass (Sol r3 finding 1, r4 finding
-/// 1): the finalizer's own reference is a null entry of the list; a second,
-/// live reference is keyed on an EXTPTRSXP the fetched value reaches. The
-/// batch skips the null entry, stops the key, and logs its frozen parent.
 #[test]
 #[cfg(not(miri))]
 fn a_late_batch_inside_a_finalizer_pass_skips_its_null_entry() {
@@ -784,10 +689,6 @@ fn a_late_batch_inside_a_finalizer_pass_skips_its_null_entry() {
     }
 }
 
-/// §5, the boot variant: a ready reference popped before the boundary is
-/// drawn, a live weak key among the pins. The boundary rejects that pin
-/// (asserted at once), the first collection runs before the pass ends, and
-/// the key stays ordinary in the boot walk with its frozen referrer logged.
 #[test]
 #[cfg(not(miri))]
 fn the_boot_walk_inside_a_finalizer_pass_skips_its_null_entry() {
@@ -817,9 +718,6 @@ fn the_boot_walk_inside_a_finalizer_pass_skips_its_null_entry() {
     }
 }
 
-/// §5, the key guard (Sol r5 finding 5): references whose key is null or
-/// immortal give the boundary's key set, the boot walk and the late walk
-/// nothing to stop; a live key is given once a reference has one.
 #[test]
 fn null_and_immortal_weak_keys_are_not_stopped() {
     let mut c = freeze_core();
@@ -855,11 +753,6 @@ fn null_and_immortal_weak_keys_are_not_stopped() {
     }
 }
 
-/// §5, a clean partial-root batch (Sol r3 finding 5): after a deciding
-/// pass, a fetch, then roots with the same ordinary edges but no freeze
-/// roots. The batch runs on the last pass's witness (no pass walks), and
-/// I2 run explicitly with the freeze roots, before any pass could repair
-/// the graph, holds.
 #[test]
 fn a_clean_batch_runs_without_freeze_roots_and_i2_holds() {
     // SAFETY: fresh objects of this heap, rooted by the roots or a promise.
@@ -881,9 +774,6 @@ fn a_clean_batch_runs_without_freeze_roots_and_i2_holds() {
     }
 }
 
-/// A frozen root list with an unforced promise and a frozen environment on
-/// the search path, frozen with the path shown (the snapshot known).
-///
 /// # Safety
 /// Nothing: the heap is fresh.
 unsafe fn path_fixture() -> Option<(Box<Core>, Sexp, Sexp, Sexp)> {
@@ -909,10 +799,6 @@ unsafe fn path_fixture() -> Option<(Box<Core>, Sexp, Sexp, Sexp)> {
     }
 }
 
-/// §5, the path-only note: PATH_WRITTEN alone with no search-path view
-/// defers the pass and nothing late-freezes; with a view whose frozen
-/// members are unchanged the note clears without a walk, and the batch
-/// runs without freeze roots.
 #[test]
 fn a_path_note_alone_defers_without_the_path_and_clears_with_it() {
     // SAFETY: fresh objects of this heap, rooted by the roots or the promise.
@@ -932,9 +818,6 @@ fn a_path_note_alone_defers_without_the_path_and_clears_with_it() {
     }
 }
 
-/// §5, the unknown snapshot: PATH_WRITTEN with no snapshot known needs a
-/// walk even for an empty path; with no freeze roots the pass defers and
-/// nothing late-freezes.
 #[test]
 fn a_path_note_with_an_unknown_snapshot_defers_without_freeze_roots() {
     // SAFETY: fresh objects of this heap, rooted by the roots or the promise.
@@ -950,13 +833,6 @@ fn a_path_note_with_an_unknown_snapshot_defers_without_freeze_roots() {
     }
 }
 
-/// §5, I2-pending across an ineligible check, off the full stride (Sol r6
-/// finding 3), `ROBIGO_GC_FREEZE_CHECK=2,4`: a clean partial-root batch
-/// with a planted fault (its value orphaned without a note); at a due
-/// check whose roots show freeze roots but no search path while a path
-/// note waits, the pass defers, I1 and I3 run and I2 stays pending; at a
-/// later due check off the full stride with the unchanged path, the note
-/// clears without a walk and I2 runs and names the orphan.
 #[test]
 #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
 #[cfg(not(miri))]
@@ -1006,8 +882,6 @@ fn i2_stays_pending_until_a_check_can_run_it() {
     }
 }
 
-/// §8, the cadence: a batch at a collection where neither the period nor
-/// the full stride is due completes a full check.
 #[test]
 #[cfg(not(miri))]
 fn a_batch_makes_its_collection_a_full_check() {
@@ -1029,11 +903,6 @@ fn a_batch_makes_its_collection_a_full_check() {
     }
 }
 
-/// §8, planted failures, each named at the batch's collection under
-/// `ROBIGO_GC_FREEZE_CHECK=16,16`: an unlogged late-frozen parent whose
-/// stopped child only it reaches (I1); a grandchild the main marker skips
-/// (the independent trace); a late-frozen value cut without a note (I2);
-/// one left off the frozen list, and one listed twice (I3).
 #[test]
 #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
 #[cfg(not(miri))]
@@ -1072,10 +941,6 @@ fn the_check_names_a_defect_of_the_batch_at_its_collection() {
     }
 }
 
-/// §7, the movers (`ROBIGO_GC_MOVE=1` and `young:16`): a value moved once
-/// before its fetch registers freezes where it is, a large one too, at a
-/// collection that moves; a NO_FREEZE raw child stays ordinary and moves,
-/// forwarded through the log: the frozen parent's slot names the copy.
 #[test]
 #[cfg(not(miri))]
 fn a_late_frozen_value_stays_put_and_its_stopped_child_moves() {
@@ -1138,10 +1003,6 @@ fn a_late_frozen_value_stays_put_and_its_stopped_child_moves() {
     }
 }
 
-/// The late freeze's activation without a witness is refused (Sol code r1
-/// finding 1): once anything is frozen, `enable_late_freeze` panics, since
-/// that freeze may not have walked from the freeze roots. Nothing is
-/// changed: the late freeze stays off.
 #[test]
 #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
 fn turning_the_late_freeze_on_after_a_freeze_is_refused() {
@@ -1168,14 +1029,6 @@ fn turning_the_late_freeze_on_after_a_freeze_is_refused() {
     }
 }
 
-/// An eager freeze from roots that are not the collector's freeze roots is
-/// no witness (Sol code r2 finding 1): with the late freeze on it notes
-/// DIRTY, so a collection whose roots show no freeze roots defers, and the
-/// next one that shows them decides the frozen set from its own freeze
-/// roots before its late step: the promise the eager freeze reached only
-/// through a temporary root thaws, and the value stored into it stays
-/// ordinary. The cut between the eager freeze and the first collection
-/// (the temporary root gone) needs no report.
 #[test]
 #[cfg(not(miri))]
 fn an_eager_freeze_from_other_roots_is_decided_before_any_batch() {

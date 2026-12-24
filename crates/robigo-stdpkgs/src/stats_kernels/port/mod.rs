@@ -6,7 +6,6 @@
 //! sparse/separable NLS routines in `portsrc.f` (`drnsg`, `drnsgb`, `dq7rfh`,
 //! `dsm`, `s7etr`, `s7rtdt`, `d7egr`, `i7do`, `m7slo`, `m7seq`, `n7msrt`) are
 //! never called by R's `port.c` and are intentionally omitted.
-
 mod assess;
 mod drivers;
 mod linalg;

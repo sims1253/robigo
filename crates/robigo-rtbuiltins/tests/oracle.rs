@@ -5,7 +5,6 @@
 //! the call each reports) and error compared with GNU R's, the doubles bit
 //! for bit (NA against NaN) and the strings byte for byte with their
 //! encoding mark. The format is described in `tests/oracle/helpers.R`.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 
@@ -45,7 +44,6 @@ fn cases(text: &str) -> Vec<Case> {
     out
 }
 
-/// A dispatcher with no methods: every internal generic runs its default.
 fn no_methods<'o>(
     _: &mut Cx,
     _: &'static Generic,
@@ -57,7 +55,6 @@ fn no_methods<'o>(
     Ok(Dispatched::Default(out))
 }
 
-/// Run one case: the outcome lines in the recorded format.
 fn run(cx: &mut Cx, case: &Case) -> Vec<String> {
     let call_v = decode(&case.call);
     let Core::Lang(parts) = &call_v.core else { panic!("{}: not a call", case.tag) };
@@ -165,11 +162,8 @@ fn arithmetic_matches_gnu_r() {
     replay("arith", include_str!("oracle/arith.out"), &[]);
 }
 
-/// relop's gaps: orderings of text that is not FCD to ICU's collation
-/// (robigo_text::collate).
 const RELOP_NOT_YET: &[&str] = &["I.nonfcd", "I.tibetan"];
 
-/// min/max/pmin/pmax's: text that is not FCD to ICU's collation.
 const COLLATE_NOT_YET: &[&str] = &["max.nonfcd", "pmin.nonfcd"];
 
 #[test]
@@ -197,18 +191,15 @@ fn nchar_matches_gnu_r() {
     replay("nchar", include_str!("oracle/nchar.out"), &[]);
 }
 
-/// A full collection (a `Retry` safepoint with the isolate's roots).
 fn collect(cx: &mut Cx) {
     cx.need_gc(robigo_rtcore::NeedGc::new(LGLSXP, 0)).unwrap();
 }
 
-/// The default warning path, after a collection.
 fn warn_collecting(cx: &mut Cx, call: Option<Root<'_>>, msg: &[u8]) -> RResult<()> {
     collect(cx);
     cx.collect_warning(call, msg)
 }
 
-/// No methods, after a collection.
 fn dispatch_collecting<'o>(
     cx: &mut Cx,
     _: &'static Generic,

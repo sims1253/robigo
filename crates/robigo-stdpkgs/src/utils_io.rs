@@ -1,6 +1,3 @@
-//! Safe, pure-Rust port of GNU R 4.6.2's `utils/src/io.c`:
-//! `menu`, `countfields`, `readtablehead`, `typeconvert`, and `writetable`.
-
 use crate::host::{ConnHandle, StdPkgsHost, host};
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Char, Cx, Encoding, Lgl, Out, RResult, Rcomplex, Ref, Root, View};
@@ -554,8 +551,6 @@ fn is_na_string(s: &[u8], na_strings: &[Vec<u8>]) -> bool {
     na_strings.iter().any(|na| na.as_slice() == s)
 }
 
-/// Port of `io.c:Strtoi(nptr, 10)` (strict base-10 signed 32-bit integer,
-/// leading whitespace allowed as `strtol` does, no trailing characters).
 fn strtoi_base10(s: &[u8]) -> i32 {
     let mut i = 0;
     while i < s.len() && matches!(s[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
@@ -592,7 +587,6 @@ fn strtoi_base10(s: &[u8]) -> i32 {
     if val > i64::from(i32::MAX) || val <= i64::from(i32::MIN) { robigo_heap::NA_INTEGER } else { val as i32 }
 }
 
-/// Port of `io.c:strtoc`.
 fn strtoc_bytes(
     s: &[u8],
     dec: u8,

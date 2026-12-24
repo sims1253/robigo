@@ -6,7 +6,6 @@
 //! All registration and entry points are `#[cold]` so `--vanilla -e 1`
 //! (`R_DEFAULT_PACKAGES=NULL`) faults zero extra `.text` pages and adds zero
 //! startup instructions or allocations.
-
 pub(crate) mod graphics;
 pub(crate) mod grdevices;
 pub(crate) mod grid;
@@ -23,7 +22,6 @@ use crate::rdynload::{DllInfo, Routine, Routines};
 use robigo_rtcore::{Cx, Out, RResult, Root, Vector};
 use std::ffi::c_void;
 
-/// Copy an R vector's elements into a `Vec<T>`, supporting both standard and ALTREP vectors.
 pub(crate) fn copy_vec<'g, T: robigo_rtcore::Elt<'g> + Copy>(v: Vector<'g, T>) -> Vec<T> {
     if !v.as_ref().is_altrep()
         && let Some(s) = v.as_slice()
@@ -34,7 +32,6 @@ pub(crate) fn copy_vec<'g, T: robigo_rtcore::Elt<'g> + Copy>(v: Vector<'g, T>) -
     }
 }
 
-/// Install per-isolate state for built-in native packages.
 #[inline(always)]
 pub(crate) fn install(cx: &mut Cx) {
     parallel::install(cx);
@@ -51,7 +48,6 @@ pub(crate) fn ensure_host_installed(cx: &mut Cx) {
     }
 }
 
-/// Helper to construct a registered C-ABI routine entry (`.C` / `.Call` / `.Fortran` / `.External`).
 #[cold]
 pub(crate) fn call_def(name: &[u8], fun: *const c_void, num_args: i32) -> Routine {
     Routine { name: name.to_vec(), fun, num_args, types: None, rust_fn: None }
@@ -62,8 +58,6 @@ pub(crate) fn call_def(name: &[u8], fun: *const c_void, num_args: i32) -> Routin
 /// `PACKAGE` argument already removed).
 pub type RustNativeFn = fn(&mut Cx, Root<'_>, &[Root<'_>], Root<'_>, Out<'_>) -> RResult<()>;
 
-/// One static routine registration entry for a built-in Rust base package
-/// dispatched via [`RustNativeFn`] (`methods`, `utils`).
 #[derive(Clone, Copy)]
 pub struct BuiltinEntry {
     pub name: &'static [u8],
@@ -71,22 +65,17 @@ pub struct BuiltinEntry {
     pub num_args: i32,
 }
 
-/// Static routine descriptor for a `RustNativeFn`-dispatched base package (`methods`, `utils`).
 #[derive(Clone, Copy)]
 pub struct BuiltinPackage {
     pub name: &'static str,
     pub call_entries: &'static [BuiltinEntry],
     pub ext_entries: &'static [BuiltinEntry],
-    /// Optional cleanup hook invoked when `dyn.unload()` unloads this package.
     pub on_unload: Option<fn(&mut Cx)>,
 }
 
-/// Unified descriptor for every built-in pure-Rust base package intercepted by `rdynload.rs`.
 pub(crate) struct BuiltinPkg {
     pub name: &'static str,
-    /// Populate `dll` (`R_init_<pkg>`): register routines, flags, and any `R_RegisterCCallable`s.
     pub init: fn(&mut Cx, &DllInfo) -> RResult<()>,
-    /// Optional cleanup hook invoked when `dyn.unload()` unloads this package (`R_unload_<pkg>`).
     pub unload: Option<fn(&mut Cx) -> RResult<()>>,
 }
 
@@ -136,7 +125,6 @@ fn unload_utils(cx: &mut Cx) -> RResult<()> {
     Ok(())
 }
 
-/// All 9 built-in pure-Rust base packages intercepted by `rdynload.rs`.
 pub(crate) static BUILTIN_PKGS: &[BuiltinPkg] = &[
     BuiltinPkg { name: "tools", init: tools::init, unload: None },
     BuiltinPkg { name: "utils", init: init_utils, unload: Some(unload_utils) },
@@ -149,7 +137,6 @@ pub(crate) static BUILTIN_PKGS: &[BuiltinPkg] = &[
     BuiltinPkg { name: "stats", init: stats::init, unload: None },
 ];
 
-/// Look up a built-in pure-Rust base package by its canonical DLL stem.
 #[cold]
 pub(crate) fn find_builtin_pkg(name: &[u8]) -> Option<&'static BuiltinPkg> {
     BUILTIN_PKGS.iter().find(|p| p.name.as_bytes() == name)

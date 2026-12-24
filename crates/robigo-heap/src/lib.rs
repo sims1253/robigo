@@ -86,13 +86,9 @@ pub use arena::hold_lock_for_test as hold_arena_lock_for_test;
 #[cfg(feature = "test-support")]
 pub use fork::{fork_prepares, hold_fork_lock_for_test};
 pub use fork::{once_excluding_fork, set_fork_locks};
-/// The allocator's block size and the header a block or large chunk keeps
-/// before its objects (`heap.rs`): what a test that places an object at a
-/// chunk's end computes with.
 pub use heap::{BLOCK, DATA_OFF};
 pub use layout::{AltrepStorage, elt_size, extra, flags, gp, own_seq};
 
-/// GNU R's `cetype_t`.
 pub mod ce {
     pub const NATIVE: i32 = 0;
     pub const UTF8: i32 = 1;
@@ -150,7 +146,6 @@ pub mod ce {
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Sexp(*mut u8);
-/// (The 32-bit word: see the 64-bit definition.)
 #[cfg(target_pointer_width = "32")]
 #[repr(C, align(8))]
 #[derive(Clone, Copy)]
@@ -193,8 +188,6 @@ const _: () = assert!(size_of::<CSexp>() == size_of::<*mut u8>() && align_of::<C
 impl CSexp {
     pub const NULL: CSexp = CSexp(std::ptr::null_mut());
 
-    /// Wrap a raw pointer as a C-ABI `SEXP`.
-    ///
     /// # Safety
     /// Same provenance/liveness contract as [`Sexp::from_ptr`].
     #[inline(always)]
@@ -212,8 +205,6 @@ impl CSexp {
         self.0.is_null()
     }
 
-    /// Convert to a heap [`Sexp`] word.
-    ///
     /// # Safety
     /// `self` must be null or the address of a live object of some heap
     /// (same contract as [`Sexp::from_ptr`]).
@@ -245,7 +236,6 @@ pub(crate) unsafe fn put_ptr_word(p: *mut u8, v: *mut u8) {
     unsafe { *(p as *mut Sexp) = Sexp::of(v) }
 }
 
-/// GNU R's `Rcomplex`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct Rcomplex {
@@ -266,7 +256,6 @@ pub fn is_vector_type(t: u8) -> bool {
 impl Sexp {
     pub const NULL: Sexp = Sexp::of(std::ptr::null_mut());
 
-    /// The word of address `p` (the one constructor of the type's field).
     #[inline(always)]
     pub(crate) const fn of(p: *mut u8) -> Sexp {
         #[cfg(target_pointer_width = "64")]
@@ -306,14 +295,11 @@ impl Sexp {
     pub const unsafe fn from_word(w: *mut u8) -> Sexp {
         Sexp::of(w)
     }
-    /// The object's address, as C has it (`SEXP`): reading it is safe, what
-    /// is done through it is the caller's to justify.
     #[inline(always)]
     pub const fn as_ptr(self) -> *mut u8 {
         self.0
     }
 
-    /// Convert this heap [`Sexp`] into a pointer-sized C-ABI [`CSexp`].
     #[inline(always)]
     pub const fn to_c(self) -> CSexp {
         CSexp(self.0)
@@ -338,8 +324,6 @@ impl Sexp {
         // the object's allocation.
         unsafe { self.0.add(off) as *mut u64 }
     }
-    /// The pointer field at byte offset `off`.
-    ///
     /// # Safety
     /// `self` must be live, and `off` a pointer-sized field of its body. A
     /// word that is not an object (an EXTPTRSXP's car) comes back as a
@@ -363,10 +347,6 @@ impl Sexp {
         unsafe { put_ptr_word(self.word(off).cast(), v.0) }
     }
 
-    /// The heap that owns this object: one load from its block header (a
-    /// large object's chunk has the same field), equal to that heap's
-    /// [`Core::id`].
-    ///
     /// # Safety
     /// `self` must be a live object of a live heap.
     #[inline(always)]
@@ -375,17 +355,6 @@ impl Sexp {
         // large chunk header points at its heap's remembered set.
         HeapId(unsafe { heap::remembered_of(self.0) } as usize)
     }
-
-    // -- the store (council item 8)
-    //
-    // Every store of an object into a traced field of a heap object, from
-    // outside this crate, goes through `store`: GNU R's SETCAR shape
-    // (memory.c: CHECK_OLD_TO_NEW, then FIX_REFCNT, then the write). The raw
-    // setters above are this crate's own (construction, the collector).
-    // What still bypasses it is C writing through a payload pointer it was
-    // handed (`DATAPTR`/`STRING_PTR`/`VECTOR_PTR` on a STRSXP or VECSXP), as
-    // in GNU R; a generational collector treats those objects as always
-    // dirty (flags::SPARE, docs/core.md §11).
 
     /// Store `v` into the field `slot` of `self`: the barrier, then GNU R's
     /// reference counts (`FIX_REFCNT`: the new value gains a reference, the
@@ -430,8 +399,6 @@ impl Sexp {
             *slot = v;
         }
     }
-    /// The store after the barrier: GNU R's FIX_REFCNT and the write.
-    ///
     /// # Safety
     /// As for [`Sexp::store`].
     // R: memory.c:FIX_REFCNT
@@ -532,8 +499,6 @@ pub mod env {
     use crate::Sexp;
     use crate::layout::env::{OFF_ENCLOS, OFF_FRAME, OFF_HASHTAB};
 
-    /// GNU R's ENCLOS.
-    ///
     /// # Safety
     /// `x` is a live core ENVSXP.
     #[inline(always)]
@@ -541,8 +506,6 @@ pub mod env {
         // SAFETY: the caller's contract: ENCLOS is at OFF_ENCLOS.
         unsafe { x.sexp_at(OFF_ENCLOS) }
     }
-    /// GNU R's SET_ENCLOS.
-    ///
     /// # Safety
     /// `x` is a live core ENVSXP, `v` a live environment or R_NilValue.
     #[inline(always)]
@@ -560,8 +523,6 @@ pub mod env {
             x.store(x.field(OFF_ENCLOS), v)
         }
     }
-    /// GNU R's FRAME: the bindings as a pairlist of tagged cells.
-    ///
     /// # Safety
     /// `x` is a live core ENVSXP.
     // R: memory.c:FRAME
@@ -575,8 +536,6 @@ pub mod env {
             x.sexp_at(OFF_FRAME)
         }
     }
-    /// GNU R's SET_FRAME.
-    ///
     /// # Safety
     /// `x` is a live core ENVSXP, `v` a live pairlist or R_NilValue.
     // R: memory.c:SET_FRAME
@@ -587,8 +546,6 @@ pub mod env {
             x.store(x.field(OFF_FRAME), v)
         }
     }
-    /// GNU R's HASHTAB: the hashed frame, or R_NilValue for an unhashed one.
-    ///
     /// # Safety
     /// `x` is a live core ENVSXP.
     // R: memory.c:HASHTAB
@@ -602,8 +559,6 @@ pub mod env {
             x.sexp_at(OFF_HASHTAB)
         }
     }
-    /// GNU R's SET_HASHTAB.
-    ///
     /// # Safety
     /// `x` is a live core ENVSXP, `v` a live VECSXP or R_NilValue.
     // R: memory.c:SET_HASHTAB
@@ -639,7 +594,6 @@ pub fn sym_hash(name: &[u8]) -> u32 {
     h
 }
 
-/// The 32-bit hash the CHARSXP cache keys on (FxHash over the bytes).
 #[inline]
 pub fn hash_bytes(b: &[u8]) -> u32 {
     const SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;

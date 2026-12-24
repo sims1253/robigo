@@ -7,7 +7,6 @@
 //!
 //! All mutable state is isolate-local in [`SupportState`] (`Cx::ext`, L6),
 //! initialized lazily on first call so `--vanilla -e 1` pays zero overhead.
-
 use crate::entry;
 use robigo_rtcore::clib::{os_bytes, os_from_bytes};
 use robigo_rtcore::{Cx, Encoding, Rcomplex, Sexp};
@@ -19,7 +18,6 @@ use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_ulong, c_void};
 use std::io::{BufRead, BufReader, Read};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Per-isolate backing state for C globals and scratch buffers (L6).
 pub(crate) struct SupportState {
     r_home: RefCell<Option<CString>>,
     r_tempdir: RefCell<Option<CString>>,
@@ -81,14 +79,12 @@ fn state(cx: &Cx) -> &SupportState {
         .get_or_init(|| Box::new(SupportState::new()))
 }
 
-/// Sync `R_Visible` from `cx.visible()` before entering native code or after returning.
 pub(crate) fn sync_visible_to_c(cx: &mut Cx) {
     if let Some(st) = cx.ext::<SupportSlot>().and_then(|s| s.0.get()) {
         st.r_visible.set(cx.visible() as c_int);
     }
 }
 
-/// Sync `R_Visible` back to `cx.set_visible(...)` if `SupportState` was touched.
 pub(crate) fn sync_visible_from_c(cx: &mut Cx) {
     if let Some(v) = cx.ext::<SupportSlot>().and_then(|s| s.0.get()).map(|st| st.r_visible.get() != 0) {
         cx.set_visible(v);
@@ -123,7 +119,6 @@ pub(crate) unsafe extern "C" fn robigo_rtapi_note_dir_listed(name: *const c_char
 
 // ---- Per-isolate C global getters (leaf) ------------------------------------
 
-/// `R_Home`: returns a NUL-terminated path to `R_HOME`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn robigo_rtapi_R_Home() -> *const c_char {
     // SAFETY: called from C on this isolate's thread.
@@ -142,7 +137,6 @@ pub unsafe extern "C" fn robigo_rtapi_R_Home() -> *const c_char {
     }
 }
 
-/// `R_TempDir`: returns a NUL-terminated path to the isolate's tempdir.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn robigo_rtapi_R_TempDir() -> *const c_char {
     // SAFETY: called from C on this isolate's thread.
@@ -161,7 +155,6 @@ pub unsafe extern "C" fn robigo_rtapi_R_TempDir() -> *const c_char {
     }
 }
 
-/// `R_Visible`: lvalue pointer to isolate-local visibility flag.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn robigo_rtapi_R_Visible() -> *mut c_int {
     // SAFETY: called from C on this isolate's thread.
@@ -175,20 +168,17 @@ pub unsafe extern "C" fn robigo_rtapi_R_Visible() -> *mut c_int {
     }
 }
 
-/// `utf8locale`: whether the isolate's locale is UTF-8.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn robigo_rtapi_utf8locale() -> c_int {
     // SAFETY: called from C on this isolate's thread.
     unsafe { robigo_rtcore::enter_leaf(|cx| cx.locale().utf8 as c_int) }
 }
 
-/// `known_to_be_latin1`: always FALSE on UTF-8/C Linux.
 #[unsafe(no_mangle)]
 pub extern "C" fn robigo_rtapi_known_to_be_latin1() -> c_int {
     0
 }
 
-/// `OutDec`: returns the current `getOption("OutDec")` string (default `"."`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn robigo_rtapi_OutDec() -> *const c_char {
     // SAFETY: called from C on this isolate's thread.
@@ -200,14 +190,12 @@ pub unsafe extern "C" fn robigo_rtapi_OutDec() -> *const c_char {
     }
 }
 
-/// `R_interrupts_suspended`: per-isolate lvalue pointer for `Defn.h`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn robigo_rtapi_R_interrupts_suspended() -> *mut c_int {
     // SAFETY: called from C on this isolate's thread.
     unsafe { robigo_rtcore::enter_leaf(|cx| cx.intr_suspended_ptr()) }
 }
 
-/// `R_interrupts_pending`: per-isolate lvalue pointer for `Defn.h`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn robigo_rtapi_R_interrupts_pending() -> *mut c_int {
     // SAFETY: called from C on this isolate's thread.
@@ -224,7 +212,6 @@ pub(crate) unsafe extern "C" fn robigo_rtapi_is_shared(x: robigo_rtcore::Sexp) -
     c_int::from(unsafe { x.heap_id() }.is_shared())
 }
 
-/// `max_contour_segments`: default 25000 (updated via `options(max.contour.segments = ...)`).
 // R: options.c:max_contour_segments
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn robigo_rtapi_max_contour_segments() -> c_uint {
@@ -233,7 +220,6 @@ pub unsafe extern "C" fn robigo_rtapi_max_contour_segments() -> c_uint {
 
 // ---- File, pipe, system, tmpnam, gzip ---------------------------------------
 
-/// `R_fopen(filename, mode)`.
 // R: sysutils.c:R_fopen
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn R_fopen(filename: *const c_char, mode: *const c_char) -> *mut libc::FILE {
@@ -251,7 +237,6 @@ pub unsafe extern "C" fn R_fopen(filename: *const c_char, mode: *const c_char) -
     f
 }
 
-/// `R_popen(command, type)`.
 // R: unix/sys-unix.c:R_popen
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn R_popen(command: *const c_char, mode: *const c_char) -> *mut libc::FILE {
@@ -282,7 +267,6 @@ pub unsafe extern "C" fn R_popen(command: *const c_char, mode: *const c_char) ->
     f
 }
 
-/// `R_system(command)`.
 // R: unix/sys-unix.c:R_system
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn R_system(command: *const c_char) -> c_int {
@@ -345,13 +329,11 @@ pub unsafe extern "C" fn R_tmpnam(prefix: *const c_char, tempdir: *const c_char)
     std::ptr::null_mut()
 }
 
-/// Opaque handle behind `R_gzopen` / `R_gzgets` / `R_gzclose`.
 struct GzReader {
     inner: BufReader<Box<dyn Read>>,
     line_buf: Vec<u8>,
 }
 
-/// `R_gzopen(path, mode)`: opens a gzip-compressed or plain file for reading.
 // R: connections.c:R_gzopen (zlib transparent read mode)
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn R_gzopen(path: *const c_char, _mode: *const c_char) -> *mut c_void {
@@ -374,7 +356,6 @@ pub unsafe extern "C" fn R_gzopen(path: *const c_char, _mode: *const c_char) -> 
     Box::into_raw(Box::new(GzReader { inner: BufReader::new(reader), line_buf: Vec::new() })).cast()
 }
 
-/// `R_gzgets(file, buf, len)`: reads at most `len - 1` bytes up to and including `\n`.
 // R: zlib gzgets
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn R_gzgets(file: *mut c_void, buf: *mut c_char, len: c_int) -> *mut c_char {
@@ -425,7 +406,6 @@ pub unsafe extern "C" fn R_gzgets(file: *mut c_void, buf: *mut c_char, len: c_in
     buf
 }
 
-/// `R_gzclose(file)`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn R_gzclose(file: *mut c_void) -> c_int {
     if file.is_null() {
@@ -438,7 +418,6 @@ pub unsafe extern "C" fn R_gzclose(file: *mut c_void) -> c_int {
 
 // ---- iconv & locale ---------------------------------------------------------
 
-/// `Riconv_open(tocode, fromcode)`.
 // R: sysutils.c:Riconv_open
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Riconv_open(tocode: *const c_char, fromcode: *const c_char) -> *mut c_void {
@@ -467,7 +446,6 @@ pub unsafe extern "C" fn Riconv_open(tocode: *const c_char, fromcode: *const c_c
     }
 }
 
-/// `Riconv(cd, inbuf, inbytesleft, outbuf, outbytesleft)`.
 // R: sysutils.c:Riconv
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Riconv(
@@ -543,7 +521,6 @@ pub unsafe extern "C" fn Riconv(
     }
 }
 
-/// `Riconv_close(cd)`.
 // R: sysutils.c:Riconv_close
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Riconv_close(cd: *mut c_void) -> c_int {
@@ -563,7 +540,6 @@ pub unsafe extern "C" fn Riconv_close(cd: *mut c_void) -> c_int {
     }
 }
 
-/// `locale2charset(locale)`: returns the character set name for `locale` (e.g. `"UTF-8"` or `"ASCII"`).
 // R: main/localecharset.c:locale2charset
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn locale2charset(locale: *const c_char) -> *const c_char {
@@ -607,7 +583,6 @@ pub unsafe extern "C" fn locale2charset(locale: *const c_char) -> *const c_char 
 
 // ---- UTF-8 / MBCS / wcwidth -------------------------------------------------
 
-/// `Rf_strIsASCII(str)`: TRUE if all bytes are `< 0x80`.
 // R: util.c:strIsASCII
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Rf_strIsASCII(s: *const c_char) -> c_int {
@@ -618,7 +593,6 @@ pub unsafe extern "C" fn Rf_strIsASCII(s: *const c_char) -> c_int {
     unsafe { CStr::from_ptr(s) }.to_bytes().is_ascii() as c_int
 }
 
-/// `Rf_utf8clen(c)`: length in bytes of a UTF-8 sequence starting with `c`.
 // R: util.c:utf8clen
 #[unsafe(no_mangle)]
 pub extern "C" fn Rf_utf8clen(c: c_char) -> c_int {
@@ -640,7 +614,6 @@ pub extern "C" fn Rf_utf8clen(c: c_char) -> c_int {
     }
 }
 
-/// `Rf_utf8toucs(wc, s)`: decode one UTF-8 character from `s` into `*wc`.
 // R: util.c:utf8toucs
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Rf_utf8toucs(wc: *mut libc::wchar_t, s: *const c_char) -> usize {
@@ -685,7 +658,6 @@ pub unsafe extern "C" fn Rf_utf8toucs(wc: *mut libc::wchar_t, s: *const c_char) 
     }
 }
 
-/// `Rf_utf8towcs(wc, s, n)`: convert UTF-8 string `s` to `wchar_t` buffer `wc` of size `n`.
 // R: util.c:utf8towcs
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Rf_utf8towcs(wc: *mut libc::wchar_t, s: *const c_char, n: usize) -> usize {
@@ -716,7 +688,6 @@ pub unsafe extern "C" fn Rf_utf8towcs(wc: *mut libc::wchar_t, s: *const c_char, 
     count
 }
 
-/// `Rf_mbcsToUcs2(in, out, nout, enc)`: convert UTF-8/native string to UCS-2 (`u16`).
 // R: util.c:mbcsToUcs2
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Rf_mbcsToUcs2(inp: *const c_char, out: *mut u16, nout: c_int, _enc: c_int) -> usize {
@@ -744,7 +715,6 @@ pub unsafe extern "C" fn Rf_mbcsToUcs2(inp: *const c_char, out: *mut u16, nout: 
     count
 }
 
-/// `Rf_mbcsValid(str)`: whether `str` is valid in the current locale (UTF-8).
 // R: util.c:mbcsValid
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Rf_mbcsValid(s: *const c_char) -> c_int {
@@ -755,7 +725,6 @@ pub unsafe extern "C" fn Rf_mbcsValid(s: *const c_char) -> c_int {
     std::str::from_utf8(unsafe { CStr::from_ptr(s) }.to_bytes()).is_ok() as c_int
 }
 
-/// `Rf_utf8Valid(str)`: whether `str` is valid UTF-8.
 // R: util.c:utf8Valid
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Rf_utf8Valid(s: *const c_char) -> c_int {
@@ -770,7 +739,6 @@ pub extern "C" fn Rf_utf8Toutf8NoPUA(s: *const c_char) -> *const c_char {
     s
 }
 
-/// `Ri18n_wcwidth(c)`: column width of Unicode codepoint `c`.
 // R: main/rlocale.c:Ri18n_wcwidth
 #[unsafe(no_mangle)]
 pub extern "C" fn Ri18n_wcwidth(c: libc::wchar_t) -> c_int {
@@ -790,7 +758,6 @@ pub extern "C" fn Ri18n_wcwidth(c: libc::wchar_t) -> c_int {
 
 // ---- Formatting (format.c / printutils.c) -----------------------------------
 
-/// `Rf_formatReal(x, n, w, d, e, nsmall)`.
 // R: main/format.c:formatReal
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Rf_formatReal(
@@ -820,7 +787,6 @@ pub unsafe extern "C" fn Rf_formatReal(
     }
 }
 
-/// `Rf_formatComplex(x, n, wr, dr, er, wi, di, ei, nsmall)`.
 // R: main/format.c:formatComplex
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
@@ -877,7 +843,6 @@ fn finish_encode_buf(cx: &Cx, f: impl FnOnce(&mut Vec<u8>, &PrintParams)) -> *co
     buf.as_ptr().cast()
 }
 
-/// `Rf_EncodeLogical(x, w)`.
 // R: main/printutils.c:EncodeLogical
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Rf_EncodeLogical(x: c_int, w: c_int) -> *const c_char {
@@ -885,7 +850,6 @@ pub unsafe extern "C" fn Rf_EncodeLogical(x: c_int, w: c_int) -> *const c_char {
     unsafe { robigo_rtcore::enter_leaf(|cx| finish_encode_buf(cx, |buf, pp| num::encode_logical(buf, x, w, pp))) }
 }
 
-/// `Rf_EncodeInteger(x, w)`.
 // R: main/printutils.c:EncodeInteger
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Rf_EncodeInteger(x: c_int, w: c_int) -> *const c_char {
@@ -893,7 +857,6 @@ pub unsafe extern "C" fn Rf_EncodeInteger(x: c_int, w: c_int) -> *const c_char {
     unsafe { robigo_rtcore::enter_leaf(|cx| finish_encode_buf(cx, |buf, pp| num::encode_integer(buf, x, w, pp))) }
 }
 
-/// `Rf_EncodeReal0(x, w, d, e, outdec)`.
 // R: main/printutils.c:EncodeReal0
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Rf_EncodeReal0(x: f64, w: c_int, d: c_int, e: c_int, outdec: *const c_char) -> *const c_char {
@@ -906,7 +869,6 @@ pub unsafe extern "C" fn Rf_EncodeReal0(x: f64, w: c_int, d: c_int, e: c_int, ou
     }
 }
 
-/// `Rf_EncodeComplex(x, wr, dr, er, wi, di, ei, outdec)`.
 // R: main/printutils.c:EncodeComplex
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
@@ -941,7 +903,6 @@ pub unsafe extern "C" fn Rf_EncodeComplex(
 // ---- Headless Cairo / X11 stubs ---------------------------------------------
 
 entry! {
-    /// `Rf_ucstoutf8(s, wc)`: encode Unicode code point `wc` as UTF-8 + NUL into `s`.
     // R: sysutils.c:ucstoutf8
     [2] fn Rf_ucstoutf8(s: *mut c_char, wc: libc::c_uint) -> usize => |cx, _s| {
         if s.is_null() {
@@ -965,14 +926,11 @@ entry! {
         Ok(bytes.len())
     }
 
-    /// `R_cairoCdynload(local, now)`: load `R_HOME/library/grDevices/libs/cairo.so`.
     // R: Rdynload.c:R_cairoCdynload
     [2] fn R_cairoCdynload(local: c_int, now: c_int) -> c_int => |cx, _s| {
         cairo_cdynload(cx, local != 0, now != 0)
     }
 
-    /// `R_ShowMessage(s)`: an embedding application's `ptr_R_ShowMessage`;
-    /// in the executable a message line to stderr (`Rstd_ShowMessage`).
     // R: unix/system.c:R_ShowMessage, unix/sys-std.c:Rstd_ShowMessage
     [1] fn R_ShowMessage(s: *const c_char) -> () => |cx, _s| {
         // SAFETY: C's contract: NULL or a NUL-terminated message.
@@ -989,13 +947,11 @@ entry! {
         Ok(())
     }
 
-    /// `Rf_asRboolean(x)`: identical to `Rf_asBool(x)`, returning `Rboolean` (`c_int`).
     // R: coerce.c:asRboolean
     [1] fn Rf_asRboolean(x: Sexp) -> c_int => |cx, _s| {
         Ok(robigo_rtbuiltins::util::as_bool(cx, x)? as c_int)
     }
 
-    /// `Rf_translateCharFP(x)`: `translateChar` with error if invalid/untranslatable.
     // R: sysutils.c:translateCharFP
     [1] fn Rf_translateCharFP(x: Sexp) -> *const c_char => |cx, s| {
         let r = x.bind(cx);
@@ -1011,19 +967,16 @@ entry! {
         }
     }
 
-    /// `do_X11(call, op, args, rho)`: X11 is not available on headless Linux.
     // R: unix/X11.c:do_X11
     [4] fn do_X11(_call: Sexp, _op: Sexp, _args: Sexp, _rho: Sexp) -> Sexp => |cx, _s| {
         Err(cx.error("X11 is not available"))
     }
 
-    /// `do_saveplot(call, op, args, rho)`: X11 is not available on headless Linux.
     // R: unix/X11.c:do_saveplot
     [4] fn do_saveplot(_call: Sexp, _op: Sexp, _args: Sexp, _rho: Sexp) -> Sexp => |cx, _s| {
         Err(cx.error("X11 is not available"))
     }
 
-    /// `do_bmVersion()`: returns `c(libpng="", jpeg="", libtiff="")`.
     // R: unix/X11.c:do_bmVersion
     [0] fn do_bmVersion() -> Sexp => |cx, s| {
         let ans = s.capture(cx, |cx, o| {
@@ -1042,7 +995,6 @@ entry! {
     }
 }
 
-/// Load `R_HOME/library/grDevices/libs/cairo.so` into the isolate's DLL table.
 // R: Rdynload.c:R_cairoCdynload
 pub(crate) fn cairo_cdynload(cx: &mut robigo_rtcore::Cx, local: bool, now: bool) -> robigo_rtcore::RResult<c_int> {
     let Some(r_home) = robigo_inputs::var_os("R_HOME") else {
@@ -1067,13 +1019,11 @@ pub(crate) fn cairo_cdynload(cx: &mut robigo_rtcore::Cx, local: bool, now: bool)
 // `TextDomains`, `LC_MESSAGES`, and `LANGUAGE` without touching process-global
 // libc state. Calls outside a native isolate entry fall through to libc via
 // `dlsym(RTLD_NEXT, ...)`.
-
 #[cfg(unix)]
 const LC_MESSAGES_VAL: c_int = libc::LC_MESSAGES;
 #[cfg(not(unix))]
 const LC_MESSAGES_VAL: c_int = 5;
 
-/// `dcgettext(domainname, msgid, category)`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dcgettext(domainname: *const c_char, msgid: *const c_char, category: c_int) -> *mut c_char {
     if category == LC_MESSAGES_VAL {
@@ -1116,35 +1066,30 @@ pub unsafe extern "C" fn dcgettext(domainname: *const c_char, msgid: *const c_ch
     }
 }
 
-/// `__dcgettext(domainname, msgid, category)` (glibc alias).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __dcgettext(domainname: *const c_char, msgid: *const c_char, category: c_int) -> *mut c_char {
     // SAFETY: same contract as `dcgettext`.
     unsafe { dcgettext(domainname, msgid, category) }
 }
 
-/// `dgettext(domainname, msgid)`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dgettext(domainname: *const c_char, msgid: *const c_char) -> *mut c_char {
     // SAFETY: same contract as `dcgettext`.
     unsafe { dcgettext(domainname, msgid, LC_MESSAGES_VAL) }
 }
 
-/// `__dgettext(domainname, msgid)` (glibc alias).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __dgettext(domainname: *const c_char, msgid: *const c_char) -> *mut c_char {
     // SAFETY: same contract as `dcgettext`.
     unsafe { dcgettext(domainname, msgid, LC_MESSAGES_VAL) }
 }
 
-/// `gettext(msgid)`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gettext(msgid: *const c_char) -> *mut c_char {
     // SAFETY: same contract as `dcgettext`.
     unsafe { dcgettext(std::ptr::null(), msgid, LC_MESSAGES_VAL) }
 }
 
-/// `dcngettext(domainname, msgid1, msgid2, n, category)`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dcngettext(
     domainname: *const c_char,
@@ -1197,7 +1142,6 @@ pub unsafe extern "C" fn dcngettext(
     }
 }
 
-/// `dngettext(domainname, msgid1, msgid2, n)`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dngettext(
     domainname: *const c_char,
@@ -1209,14 +1153,12 @@ pub unsafe extern "C" fn dngettext(
     unsafe { dcngettext(domainname, msgid1, msgid2, n, LC_MESSAGES_VAL) }
 }
 
-/// `ngettext(msgid1, msgid2, n)`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ngettext(msgid1: *const c_char, msgid2: *const c_char, n: c_ulong) -> *mut c_char {
     // SAFETY: same contract as `dcngettext`.
     unsafe { dcngettext(std::ptr::null(), msgid1, msgid2, n, LC_MESSAGES_VAL) }
 }
 
-/// `bindtextdomain(domainname, dirname)`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bindtextdomain(domainname: *const c_char, dirname: *const c_char) -> *mut c_char {
     // SAFETY: `try_enter_native_leaf` runs only when the isolate's capability is
@@ -1253,7 +1195,6 @@ pub unsafe extern "C" fn bindtextdomain(domainname: *const c_char, dirname: *con
     }
 }
 
-/// `textdomain(domainname)`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn textdomain(domainname: *const c_char) -> *mut c_char {
     // SAFETY: `try_enter_native_leaf` runs only when the isolate's capability is
@@ -1286,7 +1227,6 @@ pub unsafe extern "C" fn textdomain(domainname: *const c_char) -> *mut c_char {
     }
 }
 
-/// `bind_textdomain_codeset(domainname, codeset)`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bind_textdomain_codeset(domainname: *const c_char, codeset: *const c_char) -> *mut c_char {
     // SAFETY: `try_enter_native_leaf` runs only when the isolate's capability is

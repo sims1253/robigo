@@ -1,6 +1,3 @@
-//! Pure-Rust port of GNU R 4.6.2 `src/appl/uncmin.c`:
-//! `fdhess`, `optif9` (Dennis & Schnabel unconstrained minimizer, used by `nlm()`).
-
 use super::Rprintf;
 use crate::linpack::dtrsl_;
 use std::ffi::{c_int, c_void};
@@ -59,7 +56,6 @@ unsafe fn dscal1(n: usize, a: f64, x: *mut f64) {
     }
 }
 
-/// `fdhess`: numerical approximation to the upper triangular Hessian (`src/appl/uncmin.c`).
 // R: appl/uncmin.c:fdhess
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
@@ -1784,7 +1780,6 @@ unsafe fn optdrv(
     }
 }
 
-/// `optif9`: Dennis & Schnabel unconstrained minimizer (`src/appl/uncmin.c`).
 // R: appl/uncmin.c:optif9
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]

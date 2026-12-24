@@ -9,31 +9,23 @@
 //! innermost landing's [`JmpBuf`] via [`mark_jumped`] and returns a sentinel
 //! value cleanly through normal Rust/Wasm return, so every frame drops cleanly
 //! with zero SJLJ overhead.
-
 use super::{Ret6, Ret65};
 use std::cell::Cell;
 use std::ffi::{c_int, c_void};
 
-/// The jump record: a boolean flag marked when a Rust export body returns an
-/// R exit instead of `longjmp`ing.
 #[repr(C)]
 #[derive(Default)]
 pub struct JmpBuf {
     jumped: Cell<bool>,
 }
 
-/// `sizeof` of the jump record.
 pub const JMPBUF_SIZE: usize = size_of::<JmpBuf>();
 
 impl JmpBuf {
-    /// A record no trampoline has marked.
     #[allow(clippy::declare_interior_mutable_const)]
     pub const UNSET: JmpBuf = JmpBuf { jumped: Cell::new(false) };
 }
 
-/// Record that the active native call targeting `jb` exited with an R error
-/// (the `robigo_no_c` counterpart of `longjmp`).
-///
 /// # Safety
 /// `jb` must point to a live [`JmpBuf`] owned by an enclosing [`try_call65`]
 /// or [`try_call6`] call on the current thread.
@@ -74,12 +66,8 @@ macro_rules! dispatch_call65_arm {
     }};
 }
 
-/// Helper alias so `dispatch_call65_arm!` can repeat `*mut c_void` per index.
 pub(crate) type VoidPtr<const I: usize> = *mut c_void;
 
-/// Exact-signature 0..=65 argument dispatch for `.Call`/`.External`/`.C`/`.Fortran`
-/// built-in package routines on `robigo_no_c` targets.
-///
 /// # Safety
 /// `jb` is a live [`JmpBuf`]; `f` has the exact C-ABI signature matching
 /// `(nargs, ret)`; `args` has at least `nargs` slots (`0 <= nargs <= 65`);
@@ -308,12 +296,8 @@ macro_rules! dispatch_call6_arm {
     }};
 }
 
-/// Helper alias so `dispatch_call6_arm!` can repeat `usize` per index.
 pub(crate) type WordArg<const I: usize> = usize;
 
-/// Exact-signature 0..=6 word-argument dispatch for internal Rust callbacks on
-/// `robigo_no_c` targets.
-///
 /// # Safety
 /// `jb` is a live [`JmpBuf`]; `f` has the exact C-ABI signature matching
 /// `(n, ret)`; `0 <= n <= 6`; `out` is valid for writes matching `ret`.
@@ -351,15 +335,10 @@ pub unsafe fn jump(_jb: *mut JmpBuf) -> ! {
     no_native("jump")
 }
 
-/// `(sizeof, alignof)` of the jump record.
 pub fn c_jmpbuf_layout() -> (usize, usize) {
     (size_of::<JmpBuf>(), align_of::<JmpBuf>())
 }
 
-/// The collector's scan of the C segments, behind no C frame: there are no
-/// C segments, and no registers to spill (wasm32 keeps its locals out of
-/// addressable memory), so `cb` runs directly.
-///
 /// # Safety
 /// `cb(ctx)` must be safe to call.
 pub(crate) unsafe fn robigo_heap_spill(cb: unsafe extern "C" fn(*mut c_void), ctx: *mut c_void) {

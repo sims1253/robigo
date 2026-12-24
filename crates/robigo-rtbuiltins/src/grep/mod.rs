@@ -38,23 +38,17 @@ use robigo_text::{Untranslatable, WideError};
 use std::borrow::Cow;
 use std::sync::OnceLock;
 
-/// grep.c's `NWARN`: at most this many "input string %d is invalid"
-/// warnings per call.
 pub(crate) const NWARN: usize = 5;
 
-/// Why phase 2 stopped: GNU R's `error(...)` (reported against the
-/// calling closure), or a path robigo does not have yet.
 #[derive(Debug)]
 pub(crate) enum Fail {
     Error(String),
     NotYet(String),
 }
 
-/// What phase 2 reports: the warnings so far, in order.
 #[derive(Default)]
 pub(crate) struct Report {
     warnings: Vec<String>,
-    /// `nwarn` of the "input string is invalid" warnings.
     nwarn: usize,
 }
 
@@ -63,7 +57,6 @@ impl Report {
         self.warnings.push(msg.into());
     }
 
-    /// `if (nwarn++ < NWARN) warning(msg)`.
     pub(crate) fn warn_capped(&mut self, msg: impl FnOnce() -> String) {
         if self.nwarn < NWARN {
             self.warnings.push(msg());
@@ -71,7 +64,6 @@ impl Report {
         self.nwarn += 1;
     }
 
-    /// Phase 3's start: the warnings, then the error.
     pub(crate) fn finish<T>(self, cx: &mut Cx, call: Root<'_>, r: Result<T, Fail>) -> Result<T, RError> {
         for w in &self.warnings {
             // (Cx::warning drops one trailing newline, as errors.c:warning)
@@ -85,7 +77,6 @@ impl Report {
     }
 }
 
-/// A string of a result: NA, or the bytes of a CHARSXP and its mark.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Elt {
     Na,
@@ -93,7 +84,6 @@ pub(crate) enum Elt {
 }
 
 impl Elt {
-    /// The CHARSXP.
     pub(crate) fn make<'g>(&self, cx: &'g Cx) -> Result<Char<'g>, robigo_rtcore::NeedGc> {
         match self {
             Elt::Na => Ok(cx.na_string()),
@@ -109,7 +99,6 @@ impl Elt {
         }
     }
 
-    /// Byte length of the CHARSXP payload (0 for `NA_STRING`).
     pub(crate) fn byte_len(&self) -> usize {
         match self {
             Elt::Na => 0,
@@ -117,7 +106,6 @@ impl Elt {
         }
     }
 
-    /// The same CHARSXP as `c`.
     pub(crate) fn of(cx: &Cx, c: Char<'_>) -> Elt {
         if c == cx.na_string() { Elt::Na } else { Elt::Str(c.bytes().to_vec(), c.enc()) }
     }
@@ -125,7 +113,6 @@ impl Elt {
 
 // ---- the encodings of the inputs ---------------------------------------
 
-/// The strings of a character vector.
 pub(crate) fn strings<'g>(x: robigo_rtcore::Ref<'g>) -> robigo_rtcore::Vector<'g, Char<'g>> {
     x.as_vector::<Char<'g>>().expect("robigo: a character vector")
 }
@@ -135,7 +122,6 @@ pub(crate) fn only_ascii(cx: &Cx, x: &[Char<'_>]) -> bool {
     x.iter().all(|&c| c.is_ascii() || c == cx.na_string())
 }
 
-/// `have_bytes`, `have_utf8`, `have_latin1`: some string is marked `enc`.
 // R: grep.c:have_bytes, have_utf8, have_latin1
 pub(crate) fn have(x: &[Char<'_>], enc: Encoding) -> bool {
     x.iter().any(|c| c.enc() == enc)
@@ -158,9 +144,6 @@ fn mark_new_as_bytes() -> bool {
     *robigo_rtcore::once_excluding_fork(&F, || env_true("_R_REGEX_MARK_NEW_RESULT_AS_BYTES_"))
 }
 
-/// `markBytesOld(x, useBytes, haveBytesInput)`: an input string that was
-/// not changed, as it is unless `_R_REGEX_MARK_OLD_RESULT_AS_BYTES_` says
-/// to mark it "bytes".
 // R: grep.c:markBytesOld
 pub(crate) fn mark_bytes_old(cx: &Cx, x: Char<'_>, use_bytes: bool, have_bytes_input: bool) -> Elt {
     if !mark_old_as_bytes()
@@ -176,15 +159,11 @@ pub(crate) fn mark_bytes_old(cx: &Cx, x: Char<'_>, use_bytes: bool, have_bytes_i
     }
 }
 
-/// `mkBytesNew(s, haveBytesInput)`: the mark of a string made with
-/// `useBytes`.
 // R: grep.c:mkBytesNew
 pub(crate) fn bytes_new(have_bytes_input: bool) -> Encoding {
     if have_bytes_input || mark_new_as_bytes() { Encoding::Bytes } else { Encoding::Native }
 }
 
-/// `markKnown(s, ref)`: UTF-8 when `ref` is marked latin1 or UTF-8 and the
-/// locale is known to be UTF-8, else native.
 // R: util.c:markKnown
 pub(crate) fn mark_known(r: Char<'_>, loc: Locale) -> Encoding {
     if matches!(r.enc(), Encoding::Utf8 | Encoding::Latin1) && loc.utf8 { Encoding::Utf8 } else { Encoding::Native }
@@ -221,8 +200,6 @@ pub(crate) fn wide_utf8(wc: &[i32], nc: usize, maybe_ascii: bool) -> Vec<u8> {
         match char::from_u32(c) {
             Some(ch) => out.extend_from_slice(ch.encode_utf8(&mut [0u8; 4]).as_bytes()),
             None => {
-                // a surrogate or beyond U+10FFFF, which no conversion here
-                // gives: Rwcrtomb32's bytes
                 debug_assert!(false, "robigo: wide character {c:#x} from a conversion");
                 let mut buf = [0u8; 6];
                 let mut v = c;
@@ -241,8 +218,6 @@ pub(crate) fn wide_utf8(wc: &[i32], nc: usize, maybe_ascii: bool) -> Vec<u8> {
 
 // ---- validity and translation ---------------------------------------------
 
-/// `utf8clen(c)`: the length of the UTF-8 character `c` starts (1 for a
-/// byte that starts none).
 // R: util.c:utf8clen
 #[inline]
 pub(crate) fn utf8clen(c: u8) -> usize {
@@ -256,14 +231,12 @@ pub(crate) fn utf8clen(c: u8) -> usize {
     1 + T4[(c & 0x3f) as usize] as usize
 }
 
-/// `utf8Valid(s)`.
 // R: util.c:utf8Valid, valid_utf8.h
 #[inline]
 pub(crate) fn utf8_valid(b: &[u8]) -> bool {
     std::str::from_utf8(b).is_ok()
 }
 
-/// `mbcsValid(s)` in a UTF-8 locale: glibc's `mbstowcs` takes all of it.
 // R: util.c:mbcsValid
 pub(crate) fn mbcs_valid(b: &[u8]) -> bool {
     let mut i = 0;
@@ -276,7 +249,6 @@ pub(crate) fn mbcs_valid(b: &[u8]) -> bool {
     }
 }
 
-/// `trCharUTF82(s)`: `None` after its warning when iconv fails.
 // R: sysutils.c:trCharUTF82
 pub(crate) fn tr_utf8<'a>(c: Char<'a>, loc: Locale, rep: &mut Report) -> Option<Cow<'a, [u8]>> {
     match robigo_text::translate_char_utf8_2(text(c), ctype(loc)) {
@@ -289,7 +261,6 @@ pub(crate) fn tr_utf8<'a>(c: Char<'a>, loc: Locale, rep: &mut Report) -> Option<
     }
 }
 
-/// `translateCharFP2(s)`: `None` after its warning when iconv fails.
 // R: sysutils.c:translateCharFP2
 pub(crate) fn tr_native<'a>(c: Char<'a>, loc: Locale, rep: &mut Report) -> Option<Cow<'a, [u8]>> {
     match robigo_text::translate_char2(text(c), ctype(loc)) {
@@ -302,7 +273,6 @@ pub(crate) fn tr_native<'a>(c: Char<'a>, loc: Locale, rep: &mut Report) -> Optio
     }
 }
 
-/// `translateChar(s)`, for messages.
 // R: sysutils.c:translateChar
 pub(crate) fn tr_char(c: Char<'_>, loc: Locale) -> String {
     match robigo_text::translate_char(text(c), ctype(loc)) {
@@ -311,7 +281,6 @@ pub(crate) fn tr_char(c: Char<'_>, loc: Locale) -> String {
     }
 }
 
-/// `wtransChar2(s)`: `None` after its warning when iconv fails.
 // R: sysutils.c:wtransChar2
 pub(crate) fn wtrans<'a>(c: Char<'a>, loc: Locale, rep: &mut Report) -> Option<Vec<i32>> {
     match robigo_text::wtrans_char2(text(c), ctype(loc)) {
@@ -324,8 +293,6 @@ pub(crate) fn wtrans<'a>(c: Char<'a>, loc: Locale, rep: &mut Report) -> Option<V
     }
 }
 
-/// An input string in the encoding the matching uses, or `None` after the
-/// warnings GNU R gives for one it cannot use (`NA` in the result).
 // R: grep.c (the `useBytes` / `use_UTF8` / native preamble of each loop)
 pub(crate) fn input<'a>(
     c: Char<'a>,
@@ -352,7 +319,6 @@ pub(crate) fn input<'a>(
     }
 }
 
-/// A pattern in the encoding the matching uses, or GNU R's error.
 pub(crate) fn pattern<'a>(
     c: Char<'a>,
     what: impl Fn() -> String,
@@ -376,9 +342,6 @@ pub(crate) fn pattern<'a>(
 
 // ---- TRE ------------------------------------------------------------------
 
-/// `reg_report(rc, &reg, pat)` for a compilation that failed (`pat` is
-/// NULL where GNU R had no narrow pattern), and the errors of TRE's
-/// asserts.
 // R: grep.c:reg_report
 pub(crate) fn tre_fail(e: tre::Error, pat: Option<&str>, rep: &mut Report) -> Fail {
     match e {
@@ -399,8 +362,6 @@ pub(crate) fn tre_fail(e: tre::Error, pat: Option<&str>, rep: &mut Report) -> Fa
     }
 }
 
-/// A string as TRE matches it: bytes (`tre_regexecb`, `tre_regexec`) or
-/// wide characters (`tre_regwexec`).
 pub(crate) enum Text<'a> {
     Bytes(Cow<'a, [u8]>),
     Wide(Vec<i32>),
@@ -415,16 +376,12 @@ impl Text<'_> {
     }
 }
 
-/// A borrowed [`Text`].
 #[derive(Clone, Copy)]
 pub(crate) enum Subj<'a> {
     Bytes(&'a [u8]),
     Wide(&'a [i32]),
 }
 
-/// `tre_regexecb`/`tre_regwexec(re, s, nmatch, pm, eflags)`: whether it
-/// matched, `Err(status)` for a status GNU R reports (or ignores), and a
-/// [`Fail`] for an assert or what robigo's TRE does not have.
 pub(crate) fn tre_exec(
     re: &Regex,
     s: Subj<'_>,
@@ -442,7 +399,6 @@ pub(crate) fn tre_exec(
     }
 }
 
-/// Like [`tre_exec`], reusing `scratch` across repeated matches.
 pub(crate) fn tre_exec_with(
     re: &Regex,
     s: Subj<'_>,
@@ -461,7 +417,6 @@ pub(crate) fn tre_exec_with(
     }
 }
 
-/// An input string for TRE's wide matching, or `None` after its warnings.
 pub(crate) fn wide_input(c: Char<'_>, i: usize, loc: Locale, rep: &mut Report) -> Option<Vec<i32>> {
     let w = wtrans(c, loc, rep);
     if w.is_none() {
@@ -470,8 +425,6 @@ pub(crate) fn wide_input(c: Char<'_>, i: usize, loc: Locale, rep: &mut Report) -
     w
 }
 
-/// A matcher error other than a status: an `R_assert` (an error), or what
-/// robigo's TRE does not have.
 pub(crate) fn exec_fail(e: tre::Error) -> Fail {
     match e {
         tre::Error::Unsupported(what) => Fail::NotYet(format!("'{what}'")),
@@ -479,8 +432,6 @@ pub(crate) fn exec_fail(e: tre::Error) -> Fail {
     }
 }
 
-/// `tre_regcomp` of a native pattern: the bytes in the C locale, the
-/// UTF-8 characters in a UTF-8 one (the pattern is valid).
 pub(crate) fn tre_comp_native(p: &[u8], cflags: i32, loc: Locale) -> Result<Regex, tre::Error> {
     let w: Vec<i32> = if loc.utf8 {
         robigo_text::wtrans_char2(robigo_text::Str::new(p, robigo_text::Enc::Utf8), ctype(loc))
@@ -493,9 +444,6 @@ pub(crate) fn tre_comp_native(p: &[u8], cflags: i32, loc: Locale) -> Result<Rege
 
 // ---- fixed ----------------------------------------------------------------
 
-/// `fgrep_one(pat, target, useBytes, use_UTF8, &next)`: where `pat` first
-/// occurs in `target`, in characters (bytes with `useBytes`, or in a
-/// single-byte locale without `use_UTF8`), and the byte after it.
 // R: grep.c:fgrep_one
 pub(crate) fn fgrep_one(
     pat: &[u8],
@@ -534,8 +482,6 @@ pub(crate) fn fgrep_one(
     }
 }
 
-/// `fgrep_one_bytes(pat, patlen, target, len, useBytes, use_UTF8)`: where
-/// `pat` first occurs in `target`, in bytes.
 // R: grep.c:fgrep_one_bytes
 pub(crate) fn fgrep_one_bytes(
     pat: &[u8],
@@ -587,8 +533,6 @@ pub(crate) fn is_posix_ere_literal(pat: &[u8]) -> bool {
         })
 }
 
-/// One atom of a fixed-length byte-mode ERE branch: either a single literal
-/// byte or a 256-bit membership table (ASCII bracket class `[...]` / `[^...]`).
 enum FixedAtom {
     Byte(u8),
     Class([u64; 4]),
@@ -617,9 +561,6 @@ impl FixedBranch {
     }
 }
 
-/// A compiled byte-mode alternation of equal-length branches where every
-/// branch has a contiguous literal anchor of length >= 3, accelerated with
-/// SIMD `memchr::memmem`.
 pub(crate) struct FixedLenAlt {
     len: usize,
     branches: Vec<FixedBranch>,
@@ -742,7 +683,6 @@ impl FixedLenAlt {
         self.len
     }
 
-    /// Find the first valid match of `br` at or after `min_start`.
     #[inline]
     fn find_branch_from(
         br: &FixedBranch,
@@ -836,7 +776,6 @@ impl FixedLenAlt {
         best
     }
 
-    /// Whether any branch matches anywhere in `s`.
     pub(crate) fn is_match(&self, s: &[u8]) -> bool {
         if s.len() < self.len {
             return false;
@@ -858,7 +797,6 @@ impl FixedLenAlt {
     }
 }
 
-/// `strstr(hay, needle)`'s offset.
 #[inline]
 pub(crate) fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
@@ -893,7 +831,6 @@ fn notbol_matters(p: &[u8]) -> bool {
     lookbehind && p.contains(&b'^')
 }
 
-/// A compiled PCRE2 pattern (`R_pcre2_prepare`).
 pub(crate) struct Pcre {
     re: pcre2::bytes::Regex,
     /// Whether `PCRE2_NOTBOL` could change a match from an offset past 0:
@@ -921,7 +858,6 @@ fn jit_stack_size() -> (usize, bool) {
     })
 }
 
-/// PCRE2's `pcre2_get_error_message` text of a crate error.
 fn pcre_message(e: &pcre2::Error) -> String {
     let s = e.to_string();
     // the crate's Display: "PCRE2: error <what>: <message>", with
@@ -932,7 +868,6 @@ fn pcre_message(e: &pcre2::Error) -> String {
     }
 }
 
-/// Per-isolate cache of JIT-compiled PCRE2 patterns (no `static mut` / `thread_local!`).
 #[derive(Default)]
 struct PcreCache {
     entries: std::cell::RefCell<Vec<(Vec<u8>, bool, bool, std::rc::Rc<Pcre>)>>,
@@ -942,9 +877,6 @@ robigo_rtcore::impl_rebuilt_ext!(PcreCache);
 
 const PCRE_CACHE_CAP: usize = 32;
 
-/// Rewrite a non-UTF-8 byte-mode PCRE2 pattern into an ASCII-safe PCRE2
-/// pattern (escaping bytes >= 0x80 as `\xHH`) while recording an offset map
-/// back to the original pattern for compile error reporting.
 #[cold]
 #[inline(never)]
 fn encode_pcre_byte_pattern(pattern: &[u8]) -> (String, Vec<usize>) {
@@ -1153,8 +1085,6 @@ fn encode_pcre_byte_pattern(pattern: &[u8]) -> (String, Vec<usize>) {
 }
 
 impl Pcre {
-    /// Like [`Pcre::prepare`], reusing a per-isolate cached compiled pattern
-    /// when available.
     pub(crate) fn prepare_cached(
         cx: &Cx,
         pattern: &[u8],
@@ -1189,7 +1119,6 @@ impl Pcre {
         Ok(compiled)
     }
 
-    /// Ensure the per-isolate PCRE2 cache extension is installed on `cx`.
     pub(crate) fn ensure_cache(cx: &mut Cx) {
         if cx.ext::<PcreCache>().is_none() {
             cx.set_ext(PcreCache::default());
@@ -1212,8 +1141,6 @@ impl Pcre {
         }
     }
 
-    /// `R_pcre2_prepare(pattern, subject, use_UTF8, caseless, ...)`: the
-    /// pattern compiled, or GNU R's warning and error.
     // R: grep.c:R_pcre2_prepare
     pub(crate) fn prepare(
         pattern: &[u8],
@@ -1291,13 +1218,10 @@ impl Pcre {
         Ok(Pcre { re, notbol_matters: notbol_matters(pattern) })
     }
 
-    /// `capture_names`: each group's name from PCRE's name table, "" for
-    /// one without.
     pub(crate) fn capture_names(&self) -> Vec<String> {
         self.re.capture_names().iter().skip(1).map(|n| n.clone().unwrap_or_default()).collect()
     }
 
-    /// An empty set of group offsets for [`Pcre::match_at`].
     pub(crate) fn locations(&self) -> pcre2::bytes::CaptureLocations {
         self.re.capture_locations()
     }
@@ -1319,20 +1243,15 @@ impl Pcre {
         Ok(self.re.captures_read_at(locs, subject, start).map(|m| m.is_some()).map_err(|e| pcre_message(&e)))
     }
 
-    /// `pcre2_match(re, subject, len, 0, 0, ...) >= 0`, `Err` a matching
-    /// error's message.
     pub(crate) fn is_match(&self, subject: &[u8]) -> Result<bool, String> {
         self.re.is_match(subject).map_err(|e| pcre_message(&e))
     }
 
-    /// Whether `PCRE2_NOTBOL` could affect matching from an offset past 0.
     #[inline]
     pub(crate) fn notbol_matters(&self) -> bool {
         self.notbol_matters
     }
 
-    /// `pcre2_match(re, subject, len, start, 0, ...)`: the match's offsets,
-    /// `Ok(None)` for no match, `Err` a matching error's message.
     pub(crate) fn find_at(&self, subject: &[u8], start: usize) -> Result<Option<(usize, usize)>, String> {
         match self.re.find_at(subject, start) {
             Ok(m) => Ok(m.map(|m| (m.start(), m.end()))),
@@ -1341,7 +1260,6 @@ impl Pcre {
     }
 }
 
-/// `R_pcre_exec_error(rc, i)`'s warning for a matching error.
 // R: grep.c:R_pcre_exec_error
 pub(crate) fn pcre_exec_error(msg: &str, i: usize) -> String {
     let mut buf = msg.to_string();

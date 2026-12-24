@@ -6,7 +6,6 @@
 //! All routines validate dimensions, jobs, norms, and slice lengths before
 //! calling Fortran so no safe caller can trigger out-of-bounds access or
 //! system `XERBLA` process termination.
-
 #![allow(unsafe_code)]
 #![allow(clippy::too_many_arguments)]
 
@@ -535,8 +534,6 @@ fn open_lapack_in(
         let h = open(&c_path);
         return if h.is_null() { Err("LAPACK routines cannot be loaded from ROBIGO_LAPACK") } else { Ok(h) };
     }
-    // On macOS and Windows, prefer the bundled GNU R 4.6.2 libRlapack (LAPACK
-    // 3.12.1) in R_HOME/lib over system libraries.
     if cfg!(any(target_os = "macos", target_os = "windows"))
         && let Some(h) = open_bundled_lapack(r_home.as_deref())
     {
@@ -557,9 +554,6 @@ fn open_lapack_in(
     Err("LAPACK routines cannot be loaded")
 }
 
-/// The platform's LAPACK: the one seam between the routines below and where
-/// they come from. Native: `ROBIGO_LAPACK`, the system library, or the
-/// bundled `R_HOME/lib/libRlapack.so`, via `dlopen`.
 #[cfg(not(robigo_no_c))]
 fn load_system_lapack() -> Result<SystemLapack, &'static str> {
     let handle = open_lapack(robigo_inputs::var_os("ROBIGO_LAPACK"), robigo_inputs::var_os("R_HOME"))?;
@@ -619,9 +613,6 @@ fn load_system_lapack() -> Result<SystemLapack, &'static str> {
     }
 }
 
-/// A target that runs no native code (`robigo_no_c`) loads no library:
-/// every routine raises robigo's not-implemented error (a LAPACK compiled
-/// into the module would load here).
 #[cfg(robigo_no_c)]
 fn load_system_lapack() -> Result<SystemLapack, &'static str> {
     Err("robigo: 'LAPACK' is not implemented yet")
@@ -738,7 +729,6 @@ fn gebal_would_xerbla(n: usize, is_zero: impl Fn(usize, usize) -> bool, is_nan: 
     false
 }
 
-/// LAPACK `ilaver`: returns `(major, minor, patch)`.
 pub fn ilaver() -> Result<(i32, i32, i32), &'static str> {
     let f = lib()?.ilaver;
     let (mut major, mut minor, mut patch) = (0i32, 0i32, 0i32);
@@ -1770,9 +1760,6 @@ mod tests {
         // With no system candidates, a missing R_HOME/lib/libRlapack.so fails cleanly.
         let missing_home = std::ffi::OsString::from("/nonexistent/robigo/rhome");
         assert_eq!(open_lapack_in(None, Some(missing_home), &[]).err(), Some("LAPACK routines cannot be loaded"));
-        // And with an R_HOME whose bundled libRlapack points at an existing
-        // shared library, open_lapack_in finds and loads it when system names
-        // are absent.
         let probe = [
             "/lib/x86_64-linux-gnu/libm.so.6",
             "/lib/aarch64-linux-gnu/libm.so.6",

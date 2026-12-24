@@ -1,6 +1,3 @@
-//! Pure-Rust port of GNU R 4.6.2's `grid/src/grid.c` (edge detection, arrows,
-//! drawing primitives, bounds, clip, pretty, locator, stringMetric).
-
 use super::gpar::{GP_FILL, gcontext_from_gpar, init_gcontext, resolve_gpar, update_gcontext};
 use super::grid::{get_device, get_viewport_transform};
 use super::just::{justification, justify_x, justify_y};

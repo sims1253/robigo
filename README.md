@@ -13,7 +13,7 @@ for the research behind it, the architecture and the roadmap, and
 [AGENTS.md](AGENTS.md) for the porting contract.
 
 Status: the G3 runtime rewrite is complete (targeting **GNU R 4.6.2**; see
-[docs/ledger/g3/2026-12-07-m8-exit.md](docs/ledger/g3/2026-12-07-m8-exit.md)).
+[the M8 exit record](https://github.com/sims1253/robigo/blob/0bdfb148a/docs/ledger/g3/2026-12-07-m8-exit.md)).
 The parser matches GNU R's on R's own library sources. robigo implements **751
 of GNU R 4.6.2's 773** `.Primitive`/`.Internal` `names.c` entries (`0` kind
 mismatches) and boots all 13 base packages from `.robigo/rt-home-db` with no

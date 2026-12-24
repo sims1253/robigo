@@ -1,7 +1,6 @@
 //! Pure-Rust port of GNU R 4.6.2's `stats/src/cov.c`: `cor` and `cov`.
 //! The `LDOUBLE` sums accumulate in the numeric policy's `Accumulator`
 //! (`robigo_numerics::policy`): long double under exact, double under fast.
-
 use super::common::*;
 use robigo_heap::NA_REAL;
 use robigo_numerics::ldouble::LDouble;
@@ -9,7 +8,6 @@ use robigo_numerics::policy::{Accumulator, NumericPolicy};
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Cx, RResult, Ref, Root, Scope, Sexp};
 
-/// `f(args)` with the accumulator of `policy` (`LDOUBLE` is exact's).
 macro_rules! by_policy {
     ($policy:expr, $f:ident($($a:expr),*)) => {
         match $policy {
@@ -837,7 +835,6 @@ fn corcov(
     Ok(sexp(cx, ans))
 }
 
-/// `.Call(C_cor, x, y, use, kendall)`
 // R: stats/src/cov.c:cor
 #[cold]
 pub fn cor(
@@ -851,7 +848,6 @@ pub fn cor(
     corcov(cx, s, x, y, na_method, kendall, true)
 }
 
-/// `.Call(C_cov, x, y, use, kendall)`
 // R: stats/src/cov.c:cov
 #[cold]
 pub fn cov(

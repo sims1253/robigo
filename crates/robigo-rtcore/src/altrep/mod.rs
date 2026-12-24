@@ -15,7 +15,6 @@
 //! A method is C: it may allocate, re-enter R and leave by an R error. It
 //! runs as a native entry from a hidden record ([`Cx::call_native6`]),
 //! with the object an argument C has seen.
-
 #![allow(unsafe_code)]
 
 pub mod own;
@@ -26,10 +25,7 @@ use robigo_heap::unwind::Ret6;
 use robigo_heap::{Rcomplex, Sexp};
 use std::ffi::c_void;
 
-/// GNU R's `UNKNOWN_SORTEDNESS` (`R_ext/Altrep.h` / `Defn.h`: `INT_MIN`).
 pub const UNKNOWN_SORTEDNESS: i32 = i32::MIN;
-/// GNU R's `SORTED_DECR` (`-1`), `SORTED_DECR_NA_1ST` (`-2`),
-/// `SORTED_INCR` (`1`), `SORTED_INCR_NA_1ST` (`2`), `KNOWN_UNSORTED` (`0`).
 pub const KNOWN_UNSORTED: i32 = 0;
 pub const SORTED_INCR: i32 = 1;
 pub const SORTED_INCR_NA_1ST: i32 = 2;
@@ -42,8 +38,6 @@ pub const SORTED_DECR_NA_1ST: i32 = -2;
 struct AltrepRegistry(Global);
 crate::impl_persist_ext!(AltrepRegistry, "rtcore::AltrepRegistry");
 
-/// Restore `robigo-rtcore`'s persisted ALTREP extensions (`AltrepRegistry`,
-/// `OwnClasses`) onto `cx` after loading a start image.
 pub fn restore_after_load(
     cx: &mut Cx,
     restored: &mut crate::persist::RestoredExts,
@@ -58,7 +52,6 @@ pub fn restore_after_load(
 /// A method table entry: a C function, or null for GNU R's default.
 pub type Method = *const c_void;
 
-/// GNU R's `altrep_methods_t` (`ALTREP_METHODS`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct AltrepMethods {
@@ -72,7 +65,6 @@ pub struct AltrepMethods {
     pub length: Method,
 }
 
-/// GNU R's `altvec_methods_t` (`ALTVEC_METHODS`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct AltvecMethods {
@@ -82,8 +74,6 @@ pub struct AltvecMethods {
     pub extract_subset: Method,
 }
 
-/// GNU R's `altinteger_methods_t` and `altreal_methods_t` (the same
-/// fields).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct AltnumMethods {
@@ -97,7 +87,6 @@ pub struct AltnumMethods {
     pub max: Method,
 }
 
-/// GNU R's `altlogical_methods_t`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct AltlogicalMethods {
@@ -109,7 +98,6 @@ pub struct AltlogicalMethods {
     pub sum: Method,
 }
 
-/// GNU R's `altraw_methods_t` and `altcomplex_methods_t`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct AltrawMethods {
@@ -118,7 +106,6 @@ pub struct AltrawMethods {
     pub get_region: Method,
 }
 
-/// GNU R's `altstring_methods_t`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct AltstringMethods {
@@ -129,7 +116,6 @@ pub struct AltstringMethods {
     pub no_na: Method,
 }
 
-/// GNU R's `altlist_methods_t`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct AltlistMethods {
@@ -138,9 +124,6 @@ pub struct AltlistMethods {
     pub set_elt: Method,
 }
 
-/// The size of the method table of a class of base type `t`
-/// (`make_altrep_class`'s types), or None: GNU R's "unsupported ALTREP
-/// class".
 pub fn methods_size(t: u8) -> Option<usize> {
     Some(match t {
         INTSXP | REALSXP => size_of::<AltnumMethods>(),
@@ -153,8 +136,6 @@ pub fn methods_size(t: u8) -> Option<usize> {
 }
 
 impl Ref<'_> {
-    /// The class's `altrep_methods_t` part, read: the entries every class
-    /// has.
     fn altrep_methods(self) -> AltrepMethods {
         let c = self.altrep_class();
         assert!(c.sexptype() == RAWSXP, "robigo: an ALTREP class that is not a method table");
@@ -257,8 +238,6 @@ impl Drop for GcInhibit {
     }
 }
 
-/// `ALTREP_ERROR_IN_CLASS(msg, x)`'s message: `msg` with the class's and
-/// package's names (`ALTREP_SERIALIZED_CLASS`'s symbols).
 // R: altrep.c:ALTREP_ERROR_IN_CLASS
 fn error_in_class(msg: &str, x: Ref<'_>) -> String {
     let c = x.altrep_class().attrib().and_then(|i| i.as_cons());
@@ -270,8 +249,6 @@ fn error_in_class(msg: &str, x: Ref<'_>) -> String {
 }
 
 impl Cx {
-    /// The ALTREP class registry's head cell, made on first use (`Registry` in
-    /// `altrep.c`).
     // R: altrep.c:RegisterClass
     #[cold]
     #[inline(never)]
@@ -292,8 +269,6 @@ impl Cx {
         Ok(head)
     }
 
-    /// `LookupClass(csym, psym)`: look up a registered package ALTREP class
-    /// object by class symbol and package symbol.
     // R: altrep.c:LookupClass, LookupClassEntry
     #[cold]
     #[inline(never)]
@@ -406,7 +381,6 @@ impl Cx {
         Ok(true)
     }
 
-    /// GNU R's `ALTREP_DUPLICATE(x, deep)` for a package ALTREP object.
     // R: altrep.c:ALTREP_DUPLICATE, altrep_Duplicate_default
     #[cold]
     #[inline(never)]
@@ -434,7 +408,6 @@ impl Cx {
         Ok(true)
     }
 
-    /// GNU R's `ALTREP_DUPLICATE_EX(x, deep)` for a package ALTREP object.
     // R: altrep.c:ALTREP_DUPLICATE_EX, altrep_DuplicateEX_default
     #[cold]
     #[inline(never)]
@@ -497,8 +470,6 @@ impl Cx {
         Ok(true)
     }
 
-    /// GNU R's `ALTREP_INSPECT(x, pre, deep, pvec, inspect_subtree)`.
-    ///
     /// # Safety
     /// `inspect_subtree` must be a valid C callback matching GNU R's
     /// `void (*)(SEXP, int, int, int)` signature that only touches the active
@@ -537,7 +508,6 @@ impl Cx {
         Ok(r)
     }
 
-    /// GNU R's `ALTREP_SERIALIZED_STATE(x)`.
     // R: altrep.c:ALTREP_SERIALIZED_STATE, altrep_Serialized_state_default
     #[cold]
     #[inline(never)]
@@ -564,8 +534,6 @@ impl Cx {
         Ok(true)
     }
 
-    /// GNU R's `m->UnserializeEX(class, state, attr, objf, levs)` /
-    /// `altrep_UnserializeEX_default` / `altrep_Unserialize_default`.
     // R: altrep.c:ALTREP_UNSERIALIZE_EX, altrep_UnserializeEX_default, altrep_Unserialize_default
     #[cold]
     #[inline(never)]
@@ -665,7 +633,6 @@ impl Cx {
         Ok(p)
     }
 
-    /// GNU R's `ALTVEC_DATAPTR_OR_NULL(x)` for a package ALTREP object.
     // R: altrep.c:ALTVEC_DATAPTR_OR_NULL
     #[cold]
     #[inline(never)]
@@ -728,8 +695,6 @@ impl Cx {
         Ok(true)
     }
 
-    /// Validate `x` is a package ALTREP of one of `expected` types and (when
-    /// `check_bounds` is true) that `i < altrep_length(x)`.
     fn check_package_altrep_elt(
         &mut self,
         x: Root<'_>,
@@ -751,8 +716,6 @@ impl Cx {
         Ok(())
     }
 
-    /// GNU R's `ALTINTEGER_ELT(x, i)` / `ALTLOGICAL_ELT(x, i)` for a package
-    /// ALTREP object (INTSXP or LGLSXP).
     // R: altrep.c:ALTINTEGER_ELT, ALTLOGICAL_ELT
     #[cold]
     #[inline(never)]
@@ -775,7 +738,6 @@ impl Cx {
         Ok(v)
     }
 
-    /// GNU R's `ALTLOGICAL_ELT(x, i)` for a package ALTREP object.
     // R: altrep.c:ALTLOGICAL_ELT
     #[cold]
     #[inline(never)]
@@ -783,7 +745,6 @@ impl Cx {
         self.altinteger_elt(x, i)
     }
 
-    /// GNU R's `ALTREAL_ELT(x, i)` for a package ALTREP object.
     // R: altrep.c:ALTREAL_ELT
     #[cold]
     #[inline(never)]
@@ -806,7 +767,6 @@ impl Cx {
         Ok(v)
     }
 
-    /// GNU R's `ALTRAW_ELT(x, i)` for a package ALTREP object.
     // R: altrep.c:ALTRAW_ELT
     #[cold]
     #[inline(never)]
@@ -829,7 +789,6 @@ impl Cx {
         Ok(v)
     }
 
-    /// GNU R's `ALTCOMPLEX_ELT(x, i)` for a package ALTREP object.
     // R: altrep.c:ALTCOMPLEX_ELT
     #[cold]
     #[inline(never)]
@@ -891,7 +850,6 @@ impl Cx {
         Ok(s)
     }
 
-    /// Safe wrapper over [`Self::altstring_elt`] writing the CHARSXP into `out`.
     #[cold]
     #[inline(never)]
     pub fn altstring_elt_root(&mut self, x: Root<'_>, i: usize, out: Out<'_>) -> RResult<()> {
@@ -1024,8 +982,6 @@ impl Cx {
         Ok(ncopy)
     }
 
-    /// GNU R's `INTEGER_IS_SORTED` / `REAL_IS_SORTED` / `LOGICAL_IS_SORTED` /
-    /// `STRING_IS_SORTED` for a package ALTREP object.
     // R: altrep.c:INTEGER_IS_SORTED, REAL_IS_SORTED, LOGICAL_IS_SORTED, STRING_IS_SORTED
     #[cold]
     #[inline(never)]
@@ -1053,8 +1009,6 @@ impl Cx {
         Ok(v)
     }
 
-    /// GNU R's `INTEGER_NO_NA` / `REAL_NO_NA` / `LOGICAL_NO_NA` /
-    /// `STRING_NO_NA` for a package ALTREP object.
     // R: altrep.c:INTEGER_NO_NA, REAL_NO_NA, LOGICAL_NO_NA, STRING_NO_NA
     #[cold]
     #[inline(never)]
@@ -1117,7 +1071,6 @@ impl Cx {
         Ok(true)
     }
 
-    /// GNU R's `ALTINTEGER_MIN` / `ALTREAL_MIN` for a package ALTREP object.
     // R: altrep.c:ALTINTEGER_MIN, ALTREAL_MIN
     #[cold]
     #[inline(never)]
@@ -1149,7 +1102,6 @@ impl Cx {
         Ok(true)
     }
 
-    /// GNU R's `ALTINTEGER_MAX` / `ALTREAL_MAX` for a package ALTREP object.
     // R: altrep.c:ALTINTEGER_MAX, ALTREAL_MAX
     #[cold]
     #[inline(never)]
@@ -1181,8 +1133,6 @@ impl Cx {
         Ok(true)
     }
 
-    /// Read any element of a package ALTREP vector into a fresh scalar (or
-    /// the element itself for `VECSXP`), calling its `Elt` method.
     // R: subset.c:ExtractSubset, eval.c:do_for
     #[cold]
     #[inline(never)]
@@ -1263,9 +1213,6 @@ impl Cx {
                 })?;
                 return Ok(total);
             }
-            // If the class defines a `Get_region` method, read through it for all
-            // five atomic vector types (`INTEGER_GET_REGION`, `REAL_GET_REGION`,
-            // `LOGICAL_GET_REGION`, `RAW_GET_REGION`, `COMPLEX_GET_REGION`).
             let get_region_fn = x.bind(self).altvec_get_region_method();
             if !get_region_fn.is_null() {
                 macro_rules! read_region {
@@ -1421,10 +1368,6 @@ impl Cx {
         Ok(())
     }
 
-    /// Materialize a package ALTREP vector into a fresh standard vector via
-    /// writable `DATAPTR` (for atomic types, matching GNU R's `INTEGER(val)` /
-    /// `REAL(val)` / `LOGICAL(val)` / `RAW(val)` / `COMPLEX(val)` in `apply.c`)
-    /// or `Elt` (for `STRSXP` / `VECSXP`).
     #[cold]
     #[inline(never)]
     pub fn altrep_to_std_vec_dataptr(&mut self, x: Root<'_>, writeable: bool, out: Out<'_>) -> RResult<()> {
@@ -1449,9 +1392,6 @@ impl Cx {
         self.altrep_to_std_vec(x, false, out)
     }
 
-    /// Materialize a package ALTREP vector into a fresh standard vector by
-    /// reading its elements via `Elt` (or `DATAPTR_RO` when `use_dataptr` is
-    /// true for atomic types). Attributes are NOT copied.
     #[cold]
     #[inline(never)]
     pub fn altrep_to_std_vec(&mut self, x: Root<'_>, use_dataptr: bool, out: Out<'_>) -> RResult<()> {
@@ -1541,7 +1481,6 @@ impl Cx {
     }
 }
 
-/// Sealed trait for atomic vector storage types valid for [`Cx::altvec_edit_atomic`].
 pub trait AltvecAtomic: Copy + private::Sealed {
     const SEXPTYPE: u8;
 }

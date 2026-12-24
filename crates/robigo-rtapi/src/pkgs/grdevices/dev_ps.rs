@@ -1,7 +1,3 @@
-//! PostScript graphics device driver (`PostScript`).
-//!
-//! Ported from GNU R 4.6.2 `src/library/grDevices/src/devPS.c`.
-
 use super::afm::{
     ColorModel, EncodingInfo, FontFamily, OutputSink, default_papersize, extract_fonts_arg, format_page_filename,
     load_encoding, load_font_family, opt_string_arg, paper_size, rgb_to_cmyk, rgb_to_gray, utf8_to_sbcs,
@@ -38,7 +34,6 @@ struct PostScriptDesc {
     yoff: f64,
     bg: i32,
     pageno: i32,
-    /// Current PostScript state cache
     col: i32,
     fill: i32,
     lwd: f64,
@@ -968,7 +963,6 @@ fn ps_device_driver(
     Ok(true)
 }
 
-/// `.External(C_PostScript, ...)` (19 arguments).
 // R: devPS.c:PostScript
 pub(super) extern "C" fn postscript(args: CSexp) -> CSexp {
     // SAFETY: called via `.External` on the isolate's thread.

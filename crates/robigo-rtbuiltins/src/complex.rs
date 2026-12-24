@@ -1,5 +1,3 @@
-//! complex.c: `complex`, `Re`, `Im`, `Mod`, `Arg`, `Conj`, `polyroot`.
-
 mod cpoly;
 
 use crate::attrib::Attrs;
@@ -120,7 +118,6 @@ pub fn do_cmathfuns<const OP: u8>(
     Err(cx.error_call(Some(call), "non-numeric argument to function"))
 }
 
-/// `.Internal(polyroot(z))`: Jenkins-Traub complex polynomial root finder.
 // R: complex.c:do_polyroot
 pub fn do_polyroot(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("polyroot", true).check_arity(cx, call, args)?;
@@ -188,8 +185,6 @@ pub fn do_polyroot(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     })
 }
 
-/// `.Internal(complex(length.out, real, imaginary))`: as long as the
-/// longest of the three, the parts recycled, zero where a part is empty.
 // R: complex.c:do_complex
 pub fn do_complex(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("complex", true).check_arity(cx, call, args)?;
@@ -214,7 +209,6 @@ pub fn do_complex(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
     cx.build(out, |cx| Ok(cx.alloc_copy(&z)?.finish().into()))
 }
 
-/// `coerceVector(x, REALSXP)`'s values, its warnings given.
 fn reals(cx: &mut Cx, x: Root<'_>) -> RResult<Vec<f64>> {
     let (v, w) = cx.scope(|cx, s| {
         let o = s.out(cx);

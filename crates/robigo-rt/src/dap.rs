@@ -16,7 +16,6 @@
 //! - **Start Image & single-thread invariants**: [`DebugSession`] declares
 //!   [`robigo_rtcore::impl_blocking_ext!`] (refuses snapshotting while attached;
 //!   never installed on normal startup) and spawns **zero** background threads.
-
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Write};
@@ -52,7 +51,6 @@ impl TargetIds {
     }
 }
 
-/// One user-configured source breakpoint (non-mutating side-table entry).
 #[derive(Clone, Debug)]
 pub struct SourceBreakpoint {
     pub id: u32,
@@ -60,7 +58,6 @@ pub struct SourceBreakpoint {
     pub condition: Option<String>,
 }
 
-/// Non-mutating instrumented view entry for a `(code_stamp, vm_pc)` site.
 #[derive(Clone, Copy, Debug)]
 struct CodeBreakpointHit {
     bp_id: u32,
@@ -75,11 +72,6 @@ enum StepMode {
     StepOut { target_depth: usize },
 }
 
-/// Per-isolate single-target debugger & DAP session.
-///
-/// Installed lazily only when a debugger attaches (`--dap` or programmatic
-/// attach); declares snapshot-blocking policy via
-/// [`robigo_rtcore::impl_blocking_ext!`].
 pub struct DebugSession {
     inner: RefCell<SessionInner>,
     in_dap: Rc<Cell<bool>>,
@@ -108,11 +100,8 @@ struct SessionInner {
     seq: i64,
     target_ids: TargetIds,
     next_bp_id: u32,
-    /// Normalized full path -> breakpoints.
     breakpoints_by_path: HashMap<String, Vec<SourceBreakpoint>>,
-    /// Basename -> breakpoints (fallback when R `srcfile$filename` is relative).
     breakpoints_by_basename: HashMap<String, Vec<SourceBreakpoint>>,
-    /// Cached non-mutating instrumented view: `code_stamp` -> `vm_pc` -> matching breakpoint.
     code_views: HashMap<u64, HashMap<usize, CodeBreakpointHit>>,
     step_mode: StepMode,
     stop_on_entry: bool,
@@ -120,12 +109,8 @@ struct SessionInner {
     pause_requested: bool,
     terminated: bool,
     launch_program: Option<String>,
-    /// Snapshot of frames captured at the current stop, for `scopes`/`variables`/`evaluate`.
     stopped_frames: Vec<StoppedFrame>,
-    /// Last stop `(file, line, depth)` so stepping advances to a new statement.
     last_stop_loc: Option<(String, u32, usize)>,
-    /// Original `(ref_eval, native_jit::Config)` saved while breakpoints/stepping
-    /// route evaluation through the cold reference AST evaluator.
     saved_eval_mode: Option<(bool, crate::native_jit::Config)>,
 }
 
@@ -299,8 +284,6 @@ fn path_basename(p: &str) -> String {
     Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.to_string())
 }
 
-/// Attach a DAP session over arbitrary buffered `Read`/`Write` streams (used
-/// by stdio `--dap`, TCP `--dap=HOST:PORT`, and in-process tests).
 pub fn attach_io(cx: &mut Cx, reader: Box<dyn BufRead>, writer: Box<dyn Write>) {
     let isolate_id = cx.scope_serial().max(1);
     let target_ids = TargetIds::single_target(isolate_id);
@@ -342,7 +325,6 @@ pub fn attach_tcp(cx: &mut Cx, addr: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Whether the active DAP session has been terminated or disconnected.
 pub fn is_terminated(cx: &Cx) -> bool {
     cx.ext::<DebugSession>().is_some_and(|s| s.inner.borrow().terminated)
 }
@@ -381,7 +363,6 @@ fn sync_jit_bypass(cx: &mut Cx) {
     }
 }
 
-/// Detach any active debugger session on `cx`.
 pub fn detach(cx: &mut Cx) {
     if let Some(sess) = cx.ext::<DebugSession>() {
         let mut inner = sess.inner.borrow_mut();
@@ -390,22 +371,6 @@ pub fn detach(cx: &mut Cx) {
     sync_jit_bypass(cx);
 }
 
-/// Whether Tier 1 native JIT should stay in the bytecode VM so breakpoints and
-/// stepping hit every statement without patching immutable `Code` blobs.
-#[inline]
-pub fn should_bypass_jit(cx: &Cx) -> bool {
-    let Some(sess) = cx.ext::<DebugSession>() else {
-        return false;
-    };
-    if sess.in_dap.get() {
-        return false;
-    }
-    sess.inner.borrow().has_breakpoints_or_stepping()
-}
-
-/// Run the initial DAP handshake (`initialize` -> `launch`/`attach` ->
-/// `setBreakpoints` -> `configurationDone`), returning the optional `program`
-/// path requested by `launch`.
 pub fn handshake(cx: &mut Cx) -> RResult<Option<String>> {
     let Some(_reset) = enter_dap(cx) else {
         return Ok(None);
@@ -436,8 +401,6 @@ pub fn handshake(cx: &mut Cx) -> RResult<Option<String>> {
     }
 }
 
-/// Emit DAP `exited` and `terminated` events (with reserved `robigoTarget`
-/// headers) when the debugged program finishes.
 pub fn finish_session(cx: &mut Cx, exit_code: i32) {
     if let Some(sess) = cx.ext::<DebugSession>() {
         let mut inner = sess.inner.borrow_mut();
@@ -452,12 +415,6 @@ pub fn finish_session(cx: &mut Cx, exit_code: i32) {
     sync_jit_bypass(cx);
 }
 
-/// Cold statement-boundary hook called by `vm.rs` on `Op::SetSrcref` (`g == 1`)
-/// only when `Cx::dap_active` is true.
-///
-/// Checks non-mutating source/PC breakpoints and stepping state; if triggered,
-/// emits a DAP `stopped` event and services DAP inspection/control requests
-/// until `continue`/`next`/`stepIn`/`stepOut`/`disconnect`/`terminate`.
 #[cold]
 #[inline(never)]
 pub(crate) fn on_vm_statement(cx: &mut Cx, code_stamp: u64, vm_pc: usize) -> RResult<()> {
@@ -555,7 +512,6 @@ pub(crate) fn on_vm_statement(cx: &mut Cx, code_stamp: u64, vm_pc: usize) -> RRe
         return Ok(());
     }
 
-    // Snapshot logical stack (`#1330`: active native JIT leaf frames + RCNTXT frames).
     let mut frames = crate::framestate::walk_logical_stack(cx);
     // Attach the exact current statement span to the innermost frame if unknown or updated.
     if let Some(top) = frames.first_mut() {

@@ -1,5 +1,3 @@
-//! GNU R's SEXPTYPE numbers (Rinternals.h).
-
 pub const NILSXP: u8 = 0;
 pub const SYMSXP: u8 = 1;
 pub const LISTSXP: u8 = 2;

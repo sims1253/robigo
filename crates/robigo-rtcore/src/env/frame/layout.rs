@@ -2,14 +2,11 @@
 //! (where the collector reads it too) and typed accessors over it. Nothing
 //! else in the runtime knows an offset; a measured variant (m1-plan X1, D2)
 //! swaps the heap module and these accessors.
-
 #![allow(unsafe_code)]
 
 pub(crate) use robigo_heap::slots::*;
 use robigo_heap::{Sexp, flags};
 
-/// Whether `x` (a live ENVSXP) is a slot frame or an overflow block.
-///
 /// # Safety
 /// `x` is live.
 #[inline(always)]
@@ -18,8 +15,6 @@ pub(crate) unsafe fn is_slots(x: Sexp) -> bool {
     unsafe { x.has_flag(flags::SLOTS) }
 }
 
-/// The word at `off` of a slot frame, as a plain integer.
-///
 /// # Safety
 /// `f` is a live slot frame or overflow block and `off` one of its words.
 #[inline(always)]
@@ -28,8 +23,6 @@ unsafe fn word(f: Sexp, off: usize) -> *mut u64 {
     unsafe { f.as_ptr().add(off) as *mut u64 }
 }
 
-/// The number of slots in the object.
-///
 /// # Safety
 /// `f` is a live slot frame or overflow block.
 #[inline(always)]
@@ -38,9 +31,6 @@ pub(crate) unsafe fn capacity(f: Sexp) -> usize {
     unsafe { *word(f, OFF_META) as u32 as usize }
 }
 
-/// The meta word's high half: a frame's next definition stamp, an overflow
-/// block's slots in use.
-///
 /// # Safety
 /// As for [`capacity`].
 #[inline(always)]
@@ -60,9 +50,6 @@ pub(crate) unsafe fn set_counter(f: Sexp, n: u32) {
     }
 }
 
-/// A frame word that holds an object (`OFF_OVERFLOW`, `OFF_SHAPE`,
-/// `OFF_CALLER`).
-///
 /// # Safety
 /// As for [`capacity`].
 #[inline(always)]
@@ -71,8 +58,6 @@ pub(crate) unsafe fn get(f: Sexp, off: usize) -> Sexp {
     unsafe { f.sexp_at(off) }
 }
 
-/// Store an object into a frame word, through the barrier and counts.
-///
 /// # Safety
 /// As for [`capacity`]; `v` is live (or R_NilValue).
 #[inline(always)]
@@ -81,7 +66,6 @@ pub(crate) unsafe fn set(f: Sexp, off: usize, v: Sexp) {
     unsafe { f.store(f.as_ptr().add(off) as *mut Sexp, v) }
 }
 
-/// One slot: its owner (a frame or an overflow block) and index.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct SlotRef {
     pub(crate) owner: Sexp,
@@ -112,8 +96,6 @@ impl SlotRef {
         unsafe { self.key() & KIND_MASK }
     }
 
-    /// The slot's symbol (null for a slot never keyed).
-    ///
     /// # Safety
     /// As for [`SlotRef::key`].
     #[inline(always)]
@@ -136,8 +118,6 @@ impl SlotRef {
         unsafe { *(self.base().add(SLOT_KEY) as *mut u64) = sym.addr() as u64 | kind }
     }
 
-    /// `val` as an object.
-    ///
     /// # Safety
     /// As for [`SlotRef::key`].
     #[inline(always)]
@@ -146,8 +126,6 @@ impl SlotRef {
         unsafe { *(self.base().add(SLOT_VAL) as *const Sexp) }
     }
 
-    /// `val` as raw bits (an unboxed scalar).
-    ///
     /// # Safety
     /// As for [`SlotRef::key`].
     #[inline(always)]
@@ -176,8 +154,6 @@ impl SlotRef {
         unsafe { self.owner.store(self.base().add(SLOT_VAL) as *mut Sexp, v) }
     }
 
-    /// As [`SlotRef::store_val`] for `aux`.
-    ///
     /// # Safety
     /// As for [`SlotRef::store_val`].
     #[inline(always)]
@@ -210,8 +186,6 @@ impl SlotRef {
         unsafe { self.owner.store_uncounted(self.base().add(SLOT_VAL) as *mut Sexp, v) }
     }
 
-    /// `aux` as raw bits (an [`ALIAS`] slot's target index).
-    ///
     /// # Safety
     /// As for [`SlotRef::key`].
     #[inline(always)]
@@ -268,8 +242,6 @@ impl SlotRef {
         unsafe { *(self.base().add(SLOT_META) as *mut u64) = m }
     }
 
-    /// The definition stamp.
-    ///
     /// # Safety
     /// As for [`SlotRef::key`].
     #[inline(always)]
@@ -278,8 +250,6 @@ impl SlotRef {
         unsafe { self.meta() as u32 }
     }
 
-    /// GNU R's `MISSING` of the binding.
-    ///
     /// # Safety
     /// As for [`SlotRef::key`].
     #[inline(always)]
@@ -299,8 +269,6 @@ impl SlotRef {
         }
     }
 
-    /// GNU R's `PRSEEN` of a delayed slot.
-    ///
     /// # Safety
     /// As for [`SlotRef::key`].
     #[inline(always)]

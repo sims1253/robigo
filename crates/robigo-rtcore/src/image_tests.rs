@@ -1,10 +1,3 @@
-//! A heap image (robigo-heap's `image`, G6 stage 1) of an isolate after
-//! the boot heap's freeze: its whole root set written, loaded into a new
-//! heap (relocated, through the in-memory seam), and the same graph from
-//! the same roots there, before and after collections of the loaded heap.
-//! The isolate's state itself (stage 2) is not rebuilt from the image: the
-//! check is that everything an isolate holds can be written and comes back.
-
 #![allow(unsafe_code)]
 
 use crate::{Encoding, OwnedIsolate};
@@ -38,8 +31,6 @@ fn an_isolate_after_the_freeze_round_trips_through_an_image() {
     let spec = Spec::new([1; 32], [2; 16], cx.numeric_policy());
     // SAFETY: one read of the core.
     if unsafe { cx.iso().core() }.gc_move() {
-        // ROBIGO_GC_MOVE: a mover's heap is never written (and a load is
-        // Miss::Mover). The writer refuses before it walks anything.
         let iso_ref = cx.iso();
         // SAFETY: no other reference into the core or the roots is live,
         // and nothing runs on the isolate meanwhile.
@@ -47,15 +38,9 @@ fn an_isolate_after_the_freeze_round_trips_through_an_image() {
         assert_eq!(refused.err(), Some(Refusal::Mover), "a mover's heap is never written");
         return;
     }
-    // under ROBIGO_GC_FREEZE=0 the freeze is switched on for this isolate
-    // (the tests' switch, before the boundary), so the heap written is a
-    // frozen one as a default start's; loading it in that environment is
-    // Miss::FreezeOff, checked below
     let freeze_env = cx.freeze_enabled();
     cx.set_freeze_enabled(true);
     cx.scope(|cx, s| {
-        // boot-like state: environments and strings bound in base, a
-        // string vector in the global environment (the session's)
         let base = s.root(cx, cx.base_env());
         let global = s.root(cx, cx.global_env());
         for i in 0..50 {
@@ -139,10 +124,6 @@ fn an_isolate_after_the_freeze_round_trips_through_an_image() {
     // process's.
     assert_eq!(unsafe { graph_digest(&l.core, &l.roots) }, want);
     assert!(want.frozen > 0 && want.symbols > 50, "{want:?}");
-    // the stamp came back as written (the digest), and the load started a
-    // new epoch (every object is at another address than in the writer's
-    // heap), so the stamp no longer validates: the table rehashes at its
-    // first use
     assert_eq!(l.core.move_epoch(), epoch + 1);
     let mut r = List(l.roots.clone());
     for _ in 0..3 {

@@ -1,21 +1,3 @@
-//! Canonical `--vanilla` start audit for untraced heap-address words (G6 #1235).
-//!
-//! Boots each of the three canonical `--vanilla` configurations:
-//! 1. `R_DEFAULT_PACKAGES=NULL` (base only),
-//! 2. `R_DEFAULT_PACKAGES=utils,stats`,
-//! 3. `R_DEFAULT_PACKAGES` unset (GNU R's default six packages:
-//!    `datasets`, `utils`, `grDevices`, `graphics`, `stats`, `methods`).
-//!
-//! Each start runs the boot-boundary freeze collection, then audits both the
-//! live heap (`Cx::audit_heap`) and the written heap image body
-//! (`Cx::audit_written_body`) for any 8-byte-aligned word holding a
-//! heap/shared/symbol/image address that is missing from the pointer
-//! relocation bitmap.
-//!
-//! Each test runs in its own child process via [`common::booted`] so the
-//! environment (`R_DEFAULT_PACKAGES`, `etc/Renviron`, `ROBIGO_GC_*`) is clean
-//! and isolated.
-
 #![cfg(all(target_os = "linux", not(miri)))]
 #![allow(clippy::undocumented_unsafe_blocks)]
 
@@ -24,9 +6,6 @@ use common::*;
 use robigo_heap::image::Spec;
 use robigo_rtcore::{Console, OwnedIsolate, SharedBuf};
 
-/// Boot a clean `--vanilla` session with `default_packages` (`Some("NULL")`,
-/// `Some("utils,stats")`, or `None` for the default six packages) and run one
-/// post-boundary collection so the boot freeze completes.
 fn boot_vanilla(default_packages: Option<&str>) -> (OwnedIsolate, SharedBuf, SharedBuf) {
     let home = boot_home();
     // SAFETY: this process is a single-threaded child of `common::booted`,
@@ -105,8 +84,6 @@ fn check_canonical(label: &str, default_packages: Option<&str>, expected_package
         assert!(attached.iter().any(|s| s == pkg), "{label}: expected {pkg} on search path, got {attached:?}");
     }
 
-    // 1. Live heap audit across EVERY reachable object (including any
-    //    image-refused kinds like rdynload weakrefs / C extptrs).
     let live = cx.audit_heap();
     eprintln!(
         "[{label}] live audit: objects={}, symbols={}, words_scanned={}, traced_words={}, \
@@ -132,10 +109,6 @@ fn check_canonical(label: &str, default_packages: Option<&str>, expected_package
         &live.atomic_payload_hits[..live.atomic_payload_hits.len().min(10)]
     );
 
-    // 2. Written heap image body scan across EVERY segment (Shared, Symbols,
-    //    Names, Frozen, Ordinary, Large) and EVERY 8-byte-aligned word against
-    //    both the pointer relocation bitmap (`[link_base, link_base + body_len)`)
-    //    and the writer's live heap/shared/symbol address ranges.
     let spec = Spec::new([0x12; 32], [0x34; 16], cx.numeric_policy());
     let written = cx
         .audit_written_body(&spec)

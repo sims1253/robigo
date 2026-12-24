@@ -159,8 +159,6 @@ fn sha256_self_test() {
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
         "robigo-rt: SHA-256 abc self-test failed"
     );
-    // 56 bytes: message + 0x80 overflows the 64-byte block, exercising
-    // `Sha256::finalize`'s extra-block padding branch (FIPS 180-4 vector).
     assert_eq!(
         hex_of(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
         "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
@@ -190,7 +188,6 @@ fn collect_rs_files(
     }
 }
 
-/// Minimal FIPS 180-4 SHA-256 (zero build-dependency footprint).
 struct Sha256 {
     h: [u32; 8],
     buf: [u8; 64],

@@ -1,7 +1,3 @@
-//! The builtins' calls into the evaluator, dispatcher and condition system
-//! through the isolate's hook table (docs/g3.md §10), and the registry's
-//! names.c columns.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 
@@ -17,7 +13,6 @@ fn iso() -> OwnedIsolate {
     OwnedIsolate::with_options(Options { value_stack_slots: 1 << 16, ..Options::default() })
 }
 
-/// Root a decoded value.
 fn val<'s>(cx: &mut Cx, s: Scope<'s>, e: &str) -> Root<'s> {
     let v = decode(e);
     let o = s.out(cx);
@@ -26,8 +21,6 @@ fn val<'s>(cx: &mut Cx, s: Scope<'s>, e: &str) -> Root<'s> {
     r
 }
 
-/// Call the builtin `name` on `args` with `call` as its call: the value
-/// encoded, or the error's message.
 fn call_builtin(cx: &mut Cx, name: &str, call: Root<'_>, args: &[Root<'_>]) -> Result<String, String> {
     let b = registry::by_name(name).unwrap();
     cx.scope(|cx, s| {
@@ -61,8 +54,6 @@ fn take_log() -> Vec<String> {
     LOG.with(|l| std::mem::take(&mut *l.borrow_mut()))
 }
 
-/// A dispatcher with a method for every object: answers 42 and records
-/// what it was asked.
 fn dispatch_42<'o>(
     cx: &mut Cx,
     g: &'static Generic,
@@ -121,8 +112,6 @@ fn without_a_dispatcher_an_object_is_not_implemented_yet() {
     });
 }
 
-/// An evaluator for `as.character(x)` (the string "obj") and `f(name)`
-/// (the string "nf:" + name), recording the calls.
 fn eval_stub(cx: &mut Cx, expr: Root<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let text = enc(cx, expr.bind(cx));
     log(format!("eval {text}"));
@@ -161,7 +150,6 @@ fn paste_coerces_objects_through_as_character() {
     });
 }
 
-/// A force hook: a promise's value is its code (a constant), recorded.
 fn force_stub(cx: &mut Cx, p: Root<'_>, out: Out<'_>) -> RResult<()> {
     let View::Promise(pr) = p.bind(cx).view() else { panic!("not a promise") };
     log(format!("force {}", enc(cx, pr.code())));
@@ -226,7 +214,6 @@ fn get_and_mget_force_promises_exists_does_not() {
     });
 }
 
-/// A warning hook that makes every warning an error (`options(warn = 2)`).
 fn warn_to_error(cx: &mut Cx, call: Option<Root<'_>>, msg: &[u8]) -> RResult<()> {
     let m = [&b"(converted from warning) "[..], msg].concat();
     Err(cx.error_call_bytes(call, &m))
@@ -285,8 +272,6 @@ fn the_registry_has_names_c_columns() {
     for (name, code) in [("==", 1), ("!=", 2), ("<", 3), ("<=", 4), (">=", 5), (">", 6)] {
         assert_eq!(registry::by_name(name).unwrap().code, code);
     }
-    // names.c's precedences: `^` binds tighter than unary minus, and is
-    // right associative
     let pow = registry::by_name("^").unwrap();
     assert!(pow.pp.right_assoc && pow.pp.prec > registry::by_name("-").unwrap().pp.prec);
 }

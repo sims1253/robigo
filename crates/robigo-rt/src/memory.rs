@@ -9,23 +9,17 @@
 //! 2026-11-24), the shape, limits, `reset` and max-used semantics, trigger
 //! rules, report format and retained-data deltas are exact, while absolute
 //! totals, triggers and collection counts/levels are robigo's own.
-
 use robigo_heap::types::*;
 use robigo_rtcore::{Args, Char, Cx, Encoding, Out, RResult, Ref, Root};
 
-/// `sizeof(SEXPREC)` on a 64-bit build, and `Mega`.
 const SEXPREC: f64 = 56.0;
 const VSFAC: f64 = 8.0;
 const MEGA: f64 = 1048576.0;
 
-/// `0.1 * ceil(10 * x)`.
 fn mb(x: f64) -> f64 {
     0.1 * (10.0 * x).ceil()
 }
 
-/// `.Internal(gc(verbose, reset, full))`: collect (a full collection for
-/// `full`; robigo's collections are all full), run pending finalizers,
-/// then the 14 numbers `gc()` shapes into its table.
 // R: memory.c:do_gc
 pub fn do_gc(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "gc", 3, true)?;
@@ -61,7 +55,6 @@ pub fn do_gc(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: O
     cx.build(out, |cx| Ok(cx.alloc_copy(&v)?.finish().into()))
 }
 
-/// `.Internal(reg.finalizer(e, f, onexit))`.
 // R: memory.c:do_regFinaliz
 pub fn do_reg_finalizer(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "reg.finalizer", 3, true)?;
@@ -80,10 +73,6 @@ pub fn do_reg_finalizer(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
     Ok(())
 }
 
-/// `.Internal(mem.maxVSize(vsize))`: a positive `vsize` (MiB) becomes
-/// the vector memory limit, `Inf` lifts it, one below the current usage is
-/// refused with a warning; the value is the limit in MiB, `Inf` when there
-/// is none.
 // R: memory.c:do_maxVSize
 pub fn do_max_vsize(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     const MB: f64 = 1048576.0;
@@ -131,8 +120,6 @@ pub fn do_gctorture(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     Ok(())
 }
 
-/// `.Internal(gcinfo(verbose))`: whether collections report from now on
-/// (NA changes nothing); the previous state.
 // R: memory.c:do_gcinfo
 pub fn do_gcinfo(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "gcinfo", 1, true)?;
@@ -145,9 +132,6 @@ pub fn do_gcinfo(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     Ok(())
 }
 
-/// `gc.time(on = TRUE)` (a primitive): time collections from now on, or
-/// stop; the times spent in collections while it was on: user, system,
-/// elapsed, child user, child system.
 // R: memory.c:do_gctime
 pub fn do_gctime(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let on = if args.is_empty() {
@@ -197,8 +181,6 @@ pub fn do_memoryprofile(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
     })
 }
 
-/// `.Internal(mem.maxNSize(nsize))`: as `mem.maxVSize`, for the node
-/// limit, counted in nodes.
 // R: memory.c:do_maxNSize
 pub fn do_max_nsize(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let newval = cx.scope(|cx, s| {

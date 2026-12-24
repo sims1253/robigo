@@ -6,7 +6,6 @@
 //! (`(uintptr_t) -1`) until the next home is made, and no living isolate is
 //! promoted. Its own test binary, and one test, so that no other isolate
 //! holds the words.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 
 use robigo_rtcore::{Cx, OwnedIsolate};
@@ -49,8 +48,6 @@ fn start_of(cx: &mut Cx) -> usize {
 
 type Job = Box<dyn FnOnce(&mut Vec<OwnedIsolate>) + Send>;
 
-/// A thread with a stack of its own size, running jobs on the isolates it
-/// made, in the order sent.
 struct Worker {
     jobs: Option<mpsc::Sender<Job>>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -81,7 +78,6 @@ impl Worker {
         rx.recv().unwrap()
     }
 
-    /// Make an isolate; its limit.
     fn make(&self) -> Option<usize> {
         self.run(|isos| {
             let mut iso = OwnedIsolate::new();
@@ -91,12 +87,10 @@ impl Worker {
         })
     }
 
-    /// Whether isolate `k` of this thread reads the process's words.
     fn reads(&self, k: usize) -> bool {
         self.run(move |isos| reads_words(isos[k].cx()))
     }
 
-    /// End isolate `k` of this thread.
     fn end(&self, k: usize) {
         self.run(move |isos| drop(isos.remove(k)))
     }

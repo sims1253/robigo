@@ -1,14 +1,6 @@
-//! Where an image's body lives once loaded: a private mapping of the file
-//! (clean pages shared with every process that maps the same file), at the
-//! image's link address when the range is free and elsewhere when it is
-//! not; or, behind the same seam, a copy in allocated memory (Miri, which
-//! has no `mmap`, and `load_bytes`). The mapping's system calls are
-//! `crate::os`'s; WebAssembly has none (`Miss::NoMappedImages`).
-
 use super::Miss;
 use crate::heap::BLOCK;
 
-/// The body's memory.
 pub(crate) struct Mapping {
     base: *mut u8,
     len: usize,
@@ -20,10 +12,8 @@ pub(crate) struct Mapping {
 }
 
 enum How {
-    /// `mmap` of the file (or an anonymous reservation it replaced).
     #[cfg(all(unix, not(miri)))]
     Map,
-    /// `std::alloc` with this layout.
     Alloc(std::alloc::Layout),
 }
 
@@ -39,15 +29,10 @@ impl Mapping {
     pub(crate) fn len(&self) -> usize {
         self.len
     }
-    /// Keep the first `n` bytes for the process's life ([`Mapping::keep`]).
     pub(crate) fn keep(&mut self, n: usize) {
         self.keep = self.keep.max(n.min(self.len));
     }
 
-    /// The file's body (`len` bytes at file offset `off`, both multiples of
-    /// a block), private and writable, at `at` if that range is free, else
-    /// at another block-aligned address ([`crate::os::map_file`]). Returns
-    /// the mapping and whether it is at `at`.
     #[cfg(all(unix, not(miri)))]
     pub(crate) fn file(fd: std::os::fd::RawFd, off: u64, len: usize, at: usize) -> Result<(Mapping, bool), Miss> {
         // (the body's offset, length and addresses are multiples of a
@@ -61,8 +46,6 @@ impl Mapping {
         Ok((Mapping { base, len, how: How::Map, keep: 0 }, fixed))
     }
 
-    /// A copy of `body` in allocated, block-aligned memory: the seam's
-    /// stand-in for a mapping (never at the link address).
     pub(crate) fn memory(body: &[u8]) -> Result<Mapping, Miss> {
         let layout = std::alloc::Layout::from_size_align(body.len(), BLOCK).map_err(|_| Miss::Map(0))?;
         // SAFETY: a non-zero size (an image's body has at least one block).

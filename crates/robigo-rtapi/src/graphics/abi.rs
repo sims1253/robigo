@@ -1,9 +1,4 @@
 #![allow(dead_code)]
-//! Exact C ABI structures for GNU R 4.6.2's Graphics Engine
-//! (`R_ext/GraphicsDevice.h`, `R_ext/GraphicsEngine.h`).
-//!
-//! Compile-time `const` assertions verify `size_of` and key `offset_of` values
-//! against GNU R 4.6.2's C compiler layout on x86-64 Linux.
 
 use robigo_rtcore::{CSexp, Sexp};
 pub use robigo_stdpkgs::ge::{
@@ -17,7 +12,6 @@ use std::ffi::{c_char, c_double, c_int, c_uint, c_void};
 
 pub type GEcallback = unsafe extern "C" fn(c_int, *mut GEDevDesc, CSexp) -> CSexp;
 
-/// `R_ext/GraphicsEngine.h`: `R_GE_gcontext`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct RGeGcontext {
@@ -60,7 +54,6 @@ impl RGeGcontext {
     }
 }
 
-/// `R_ext/GraphicsDevice.h`: `struct _DevDesc`.
 #[repr(C)]
 pub struct DevDesc {
     pub left: c_double,
@@ -207,14 +200,12 @@ pub struct DevDesc {
     pub reserved: [c_char; 64],
 }
 
-/// `R_ext/GraphicsEngine.h`: `GESystemDesc`.
 #[repr(C)]
 pub struct GESystemDesc {
     pub system_specific: *mut c_void,
     pub callback: Option<GEcallback>,
 }
 
-/// `R_ext/GraphicsEngine.h`: `struct _GEDevDesc`.
 #[repr(C)]
 pub struct GEDevDesc {
     pub dev: *mut DevDesc,

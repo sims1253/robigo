@@ -1,9 +1,3 @@
-//! Color conversions, named colors, and per-isolate palette management
-//! (`rgb`, `hsv`, `hcl`, `gray`, `col2rgb`, `RGB2hsv`, `colors`, `palette`,
-//! `palette2`, `initPalette`, and `Rg_set_col_ptrs` callbacks).
-//!
-//! Ported from GNU R 4.6.2 `src/library/grDevices/src/colors.c`.
-
 use super::color_db::COLOR_DATABASE;
 use super::state::{DEFAULT_PALETTE, MAX_PALETTE_SIZE, state};
 pub use crate::ge::R_TRANWHITE;
@@ -84,7 +78,6 @@ pub fn format_rgba(r: u32, g: u32, b: u32, a: u32) -> [u8; 9] {
     ]
 }
 
-/// Format a C `%g`-compatible float (6 significant digits, strip trailing zeros) for error messages.
 fn fmt_g(x: f64) -> String {
     if x.is_nan() {
         return "nan".to_owned();
@@ -297,7 +290,6 @@ fn hcl2rgb(h: f64, c: f64, l: f64) -> (f64, f64, f64) {
     )
 }
 
-/// String comparison ignoring ASCII case and squeezing out ASCII spaces.
 // R: colors.c:StrMatch
 fn str_match(s: &[u8], t: &[u8]) -> bool {
     let mut si = 0;
@@ -381,7 +373,6 @@ fn name2col(cx: &mut Cx, nm: &[u8]) -> RResult<u32> {
     Err(cx.error(&format!("invalid color name '{}'", String::from_utf8_lossy(nm))))
 }
 
-/// Convert internal `rcolor` to R color name or `#RRGGBB[AA]` string.
 // R: colors.c:incol2name
 pub fn in_col2name_str(col: u32) -> String {
     if r_opaque(col) {
@@ -473,7 +464,6 @@ pub fn in_rgb_par3_impl(cx: &mut Cx, xr: robigo_rtcore::Root<'_>, i: usize, bg: 
 
 // ---- .Call implementations ------------------------------------------------
 
-/// `.Call(C_hsv, h, s, v, alpha)`.
 // R: colors.c:hsv
 #[cold]
 pub fn hsv_impl(cx: &mut Cx, sc: Scope<'_>, hr: Root<'_>, sr: Root<'_>, vr: Root<'_>, ar: Root<'_>) -> RResult<Sexp> {
@@ -545,7 +535,6 @@ pub fn hsv_impl(cx: &mut Cx, sc: Scope<'_>, hr: Root<'_>, sr: Root<'_>, vr: Root
     Ok(r.bind(cx).sexp())
 }
 
-/// `.Call(C_hcl, h, c, l, alpha, fixup)`.
 // R: colors.c:hcl
 #[cold]
 pub fn hcl_impl(
@@ -653,7 +642,6 @@ pub fn hcl_impl(
     Ok(r.bind(cx).sexp())
 }
 
-/// `.Call(C_rgb, red, green, blue, alpha, maxColorValue, names)`.
 // R: colors.c:rgb
 #[cold]
 pub fn rgb_impl(
@@ -776,7 +764,6 @@ pub fn rgb_impl(
     Ok(out_r.bind(cx).sexp())
 }
 
-/// `.Call(C_gray, level, alpha)`.
 // R: colors.c:gray
 #[cold]
 pub fn gray_impl(cx: &mut Cx, sc: Scope<'_>, lr: Root<'_>, ar: Root<'_>) -> RResult<Sexp> {
@@ -841,7 +828,6 @@ pub fn gray_impl(cx: &mut Cx, sc: Scope<'_>, lr: Root<'_>, ar: Root<'_>) -> RRes
     Ok(r.bind(cx).sexp())
 }
 
-/// `.Call(C_RGB2hsv, rgb)`.
 // R: colors.c:RGB2hsv
 #[cold]
 pub fn rgb2hsv_impl(cx: &mut Cx, sc: Scope<'_>, rr: Root<'_>) -> RResult<Sexp> {
@@ -893,7 +879,6 @@ pub fn rgb2hsv_impl(cx: &mut Cx, sc: Scope<'_>, rr: Root<'_>) -> RResult<Sexp> {
     Ok(out_r.bind(cx).sexp())
 }
 
-/// `.Call(C_col2rgb, col, alpha)`.
 // R: colors.c:col2rgb
 #[cold]
 pub fn col2rgb_impl(cx: &mut Cx, sc: Scope<'_>, cr: Root<'_>, ar: Root<'_>) -> RResult<Sexp> {
@@ -947,7 +932,6 @@ pub fn col2rgb_impl(cx: &mut Cx, sc: Scope<'_>, cr: Root<'_>, ar: Root<'_>) -> R
     Ok(out_r.bind(cx).sexp())
 }
 
-/// `.Call(C_colors)`.
 // R: colors.c:colors
 #[cold]
 pub fn colors_impl(cx: &mut Cx, sc: Scope<'_>) -> RResult<Sexp> {
@@ -963,7 +947,6 @@ pub fn colors_impl(cx: &mut Cx, sc: Scope<'_>) -> RResult<Sexp> {
     Ok(out_r.bind(cx).sexp())
 }
 
-/// `.Call(C_palette, value)`.
 // R: colors.c:palette
 #[cold]
 pub fn palette_impl(cx: &mut Cx, sc: Scope<'_>, vr: Root<'_>) -> RResult<Sexp> {
@@ -1023,7 +1006,6 @@ pub fn palette_impl(cx: &mut Cx, sc: Scope<'_>, vr: Root<'_>) -> RResult<Sexp> {
     Ok(out_r.bind(cx).sexp())
 }
 
-/// `.Call(C_palette2, value)`.
 // R: colors.c:palette2
 #[cold]
 pub fn palette2_impl(cx: &mut Cx, sc: Scope<'_>, vr: Root<'_>) -> RResult<Sexp> {

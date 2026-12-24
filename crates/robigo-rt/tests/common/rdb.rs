@@ -8,7 +8,6 @@
 //! Compiled into robigo-rtapi's test target too: every `use` here resolves
 //! against robigo-rtapi's dependencies as well (its Cargo.toml keeps flate2
 //! for this file), and moving or renaming the file breaks that crate's tests.
-
 #![allow(dead_code)]
 
 use robigo_rt::serialize::unserialize_bytes;
@@ -16,8 +15,6 @@ use robigo_rtcore::{Args, Cx, Global, Out, RError, RResult, Ref, Root, View};
 use std::cell::RefCell;
 use std::io::Read;
 
-/// The message of the error `e`, its exit resolved (unlike robigo-rt's
-/// `common::message`, with no `[call head]` prefix).
 pub fn exit_message(cx: &mut Cx, e: RError) -> String {
     let (v, _, _) = cx.exit_objects(&e);
     let m = match v.as_vector::<robigo_rtcore::Char<'_>>() {
@@ -32,7 +29,6 @@ thread_local! {
     static ENVS: RefCell<Vec<(Vec<u8>, Global)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// The restore hook: an environment per persistent name.
 pub fn in_hook(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let name = match args.get(cx, 0).view() {
         View::Str(v) => v.get(0).bytes().to_vec(),
@@ -51,7 +47,6 @@ pub fn in_hook(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     Ok(())
 }
 
-/// The serialize hook: an environment's persistent name, if it has one.
 pub fn out_hook(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let x = args.get(cx, 0).sexp();
     let name = ENVS.with(|e| e.borrow().iter().find(|(_, g)| g.bind(cx).sexp() == x).map(|(n, _)| n.clone()));
@@ -116,9 +111,6 @@ pub fn inflate_record(what: &str, b: &[u8]) -> Vec<u8> {
     v
 }
 
-/// The records an `.rdx` names (its `variables` and `references`): name,
-/// offset and length, each checked to lie inside the `.rdb` of
-/// `rdb_len` bytes.
 pub fn rdx_records(cx: &mut Cx, pkg: &str, rdx: &[u8], rdb_len: usize) -> Vec<(String, usize, usize)> {
     cx.scope(|cx, s| {
         let o = s.out(cx);

@@ -4,7 +4,6 @@
 //! Not yet, each an error saying so: parsing from the console, `n` on an
 //! open connection that is not a file or has pushed-back input, and
 //! `encoding = "latin1"` in a single-byte locale.
-
 use robigo_heap::types::*;
 use robigo_rtcore::{Args, Char, Cx, Out, RResult, Ref, Root, View};
 
@@ -24,7 +23,6 @@ fn parse_filename(cx: &mut Cx, srcfile: Root<'_>) -> String {
     }
 }
 
-/// `parse(file, n, text, prompt, srcfile, encoding)`.
 // R: source.c:do_parse
 pub fn do_parse(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "parse", 6, true)?;
@@ -143,9 +141,6 @@ pub fn do_parse(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
                     if let Some(remaining_out) =
                         parse_text_inner(cx, src, known_utf8, num, &srcname, srcfile, false, wasopen, out)?
                     {
-                        // `wasopen` and the fast path declined (syntax error,
-                        // lexer warning, or non-UTF-8 non-ASCII): rewind and
-                        // run the byte-exact streaming parser.
                         let _ = crate::connections::unread(cx, ifile, raw.len(), None, &raw, snap.as_ref())?;
                         return parse_conn_demand(cx, ifile, known_utf8, num, &srcname, srcfile, remaining_out);
                     }
@@ -220,7 +215,6 @@ fn parse_conn_demand(
     parse_text(cx, &src, known_utf8, num, srcname, srcfile, true, out)
 }
 
-/// `Rconn_fgetc`'s line ends over the stream bytes `raw`: CR or CRLF -> LF.
 // R: connections.c:Rconn_fgetc
 fn map_line_ends(raw: Vec<u8>) -> Vec<u8> {
     if !raw.contains(&b'\r') {
@@ -243,15 +237,12 @@ fn map_line_ends(raw: Vec<u8>) -> Vec<u8> {
     out
 }
 
-/// `.Internal(str2lang(s))`: the one expression the string `s` parses to.
 // R: coerce.c:do_str2lang (op 0)
 pub fn do_str2lang(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "str2lang", 1, true)?;
     str2lang(cx, call, args.root(0), true, out)
 }
 
-/// `.Internal(str2expression(text))`: the expression vector `text` parses
-/// to.
 // R: coerce.c:do_str2lang (op 1)
 pub fn do_str2expression(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "str2expression", 1, true)?;
@@ -357,8 +348,6 @@ fn parse_text_inner<'s>(
     let source = robigo_syntax::Source::new(&text, src).known_to_be_utf8(known_utf8).utf8_locale(cx.locale().utf8);
     let arena = robigo_syntax::Arena::new();
     let (warnings, in_string, directives) = match robigo_syntax::lexer::Lexer::new(source).lex() {
-        // the string bytes only for source references (their positions and
-        // the error's srcfile)
         Ok(l) => {
             let m = if srcfile.is_some() { crate::reader::string_bytes(&l.toks, src) } else { Vec::new() };
             (l.warnings, m, l.line_directives)
@@ -457,7 +446,6 @@ fn parse_text_inner<'s>(
     Ok(None)
 }
 
-/// `do_edit(call, op, args, rho)` (`src/main/edit.c`; called via `.External2(C_edit, ...)`).
 // R: edit.c:do_edit
 #[cold]
 #[inline(never)]
@@ -476,7 +464,6 @@ pub fn do_edit(cx: &mut Cx, call: Root<'_>, args: Root<'_>, out: Out<'_>) -> RRe
     })
 }
 
-/// Pure-Rust entry point for `utils:::C_edit` (`.External2(C_edit, x, fn, title, ed)`).
 // R: edit.c:do_edit
 #[cold]
 #[inline(never)]

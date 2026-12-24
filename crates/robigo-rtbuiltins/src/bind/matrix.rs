@@ -1,9 +1,3 @@
-//! bind.c's default `cbind` and `rbind`: what `do_bind` does once no
-//! method was found for its arguments (robigo-rt's `bind::do_bind` makes
-//! the promises, dispatches and names each argument). The answer type is
-//! `c()`'s (`AnswerType`); the fill and the dimnames are `cbind`'s and
-//! `rbind`'s.
-
 use super::{Bind, answer_type, mode};
 use crate::attrib::{self, Attr, Attrs};
 use crate::util::{not_yet, type2char};
@@ -11,23 +5,16 @@ use robigo_rtcore::RSym;
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Char, Cx, Lgl, NeedGc, Out, RResult, Rcomplex, Ref, Root, Scope, View};
 
-/// One argument of `cbind`/`rbind`'s default, as `do_bind` hands it over:
-/// its value (`PRVALUE(CAR(t))`) and its label, the column (row) name a
-/// vector argument gives (`PRINTNAME(TAG(t))`, else the symbol of
-/// `substitute(CAR(t))` with `deparse.level` 1, else its deparse with
-/// `deparse.level` 2; None when none of those applies).
 #[derive(Clone, Copy)]
 pub struct BindArg<'r> {
     pub value: Root<'r>,
     pub label: Option<Root<'r>>,
 }
 
-/// `isMatrix(u)`: a vector whose `dim` is an integer vector of length 2.
 fn is_matrix(u: Ref<'_>) -> bool {
     attrib::is_vector(u) && attrib::dims(u).is_some_and(|d| d.len() == 2)
 }
 
-/// `length(getAttrib(u, R_DimSymbol)) == 2`: the matrix's two extents.
 fn dim2(u: Ref<'_>) -> Option<(usize, usize)> {
     match attrib::dims(u) {
         Some(&[r, c]) => Some((r as usize, c as usize)),
@@ -35,13 +22,10 @@ fn dim2(u: Ref<'_>) -> Option<(usize, usize)> {
     }
 }
 
-/// `length(u)`.
 fn length(cx: &Cx, u: Ref<'_>) -> usize {
     crate::builtin::length(cx, u).unwrap_or_else(|| crate::coerce::xlength(u))
 }
 
-/// `getAttrib(u, R_DimNamesSymbol)` when it is a list of two (GNU R's
-/// `GetRowNames`, `GetColNames` of it).
 fn dimnames2(u: Ref<'_>) -> Option<(Ref<'_>, Ref<'_>)> {
     let dn = attrib::get_value(u, b"dimnames")?;
     match dn.view() {
@@ -50,7 +34,6 @@ fn dimnames2(u: Ref<'_>) -> Option<(Ref<'_>, Ref<'_>)> {
     }
 }
 
-/// The type `do_bind` builds, or its error for an expression.
 // R: bind.c:do_bind
 fn bind_mode(cx: &mut Cx, args: &[BindArg<'_>]) -> RResult<Option<u8>> {
     let mut d = Bind::default();
@@ -73,8 +56,6 @@ fn bind_mode(cx: &mut Cx, args: &[BindArg<'_>]) -> RResult<Option<u8>> {
     Ok(Some(m))
 }
 
-/// `cbind`/`rbind`'s default (`cbind` when `cbind`) of `args`, written to
-/// `out`; NULL when every argument is NULL.
 // R: bind.c:do_bind, cbind, rbind
 pub fn bind_default(cx: &mut Cx, cbind: bool, args: &[BindArg<'_>], out: Out<'_>) -> RResult<()> {
     for a in args {
@@ -110,8 +91,6 @@ fn has_tags(mut c: robigo_rtcore::Cons<'_>) -> bool {
     }
 }
 
-/// The shape and the dimnames' plan of a `cbind` (`rbind`, with rows and
-/// columns swapped) of the arguments.
 struct Plan {
     rows: usize,
     cols: usize,
@@ -120,9 +99,6 @@ struct Plan {
     have_cnames: bool,
 }
 
-/// `cbind`'s (`rbind`'s, `cbind` false) first three passes: the zero-row
-/// (zero-column) case, the matrices' conformability, the vectors' and the
-/// dimnames. Errors and the recycling warning are GNU R's.
 // R: bind.c:cbind, rbind
 fn plan(cx: &mut Cx, args: &[BindArg<'_>], cbind: bool) -> RResult<Plan> {
     // check if we are in the zero-row (zero-cols) case
@@ -256,8 +232,6 @@ fn coerced<'s>(
     Ok(v)
 }
 
-/// A destination of the fill: one element of the result set from element
-/// `si` of the source `src` (both of the result's type).
 fn put<'g>(r: &mut Fill<'g>, di: usize, src: Ref<'g>, si: usize) {
     match (r, src.view()) {
         (Fill::Lgl(r), View::Lgl(v)) => r.as_mut_slice()[di] = v.as_slice().unwrap()[si],
@@ -273,8 +247,6 @@ fn put<'g>(r: &mut Fill<'g>, di: usize, src: Ref<'g>, si: usize) {
     }
 }
 
-/// Copy `idx` elements from `src` (length `k > 0`) into `r` starting at `offset`,
-/// recycling `src` if `idx > k`. Returns `true` if handled by a bulk slice copy.
 fn copy_cbind_plain<'g>(r: &mut Fill<'g>, offset: usize, src: Ref<'g>, k: usize, idx: usize) -> bool {
     macro_rules! bulk {
         ($dst_vec:expr, $src_vec:expr) => {{
@@ -307,9 +279,6 @@ fn copy_cbind_plain<'g>(r: &mut Fill<'g>, offset: usize, src: Ref<'g>, k: usize,
     }
 }
 
-/// Copy `idx` rows x `cols` columns from `src` (length `k > 0`) into `r`
-/// (with total `rows` rows) starting at row `row_off`, column-by-column.
-/// Returns `true` if handled by a bulk slice copy.
 fn copy_rbind_plain<'g>(
     r: &mut Fill<'g>,
     row_off: usize,
@@ -350,7 +319,6 @@ fn copy_rbind_plain<'g>(
     }
 }
 
-/// The result vector being filled.
 enum Fill<'g> {
     Lgl(robigo_rtcore::FreshVec<'g, Lgl>),
     Int(robigo_rtcore::FreshVec<'g, i32>),
@@ -397,7 +365,6 @@ impl<'g> Fill<'g> {
     }
 }
 
-/// The `dim` attribute `c(rows, cols)`.
 fn dim_attr<'g>(cx: &'g Cx, rows: usize, cols: usize) -> Result<Attrs<'g>, NeedGc> {
     let mut a = Attrs::new();
     let d = cx.alloc_copy(&[rows as i32, cols as i32])?.finish().into();
@@ -405,7 +372,6 @@ fn dim_attr<'g>(cx: &'g Cx, rows: usize, cols: usize) -> Result<Attrs<'g>, NeedG
     Ok(a)
 }
 
-/// `cbind(call, args, mode, rho, deparse_level)`.
 // R: bind.c:cbind
 fn do_cbind(cx: &mut Cx, args: &[BindArg<'_>], mode: u8, out: Out<'_>) -> RResult<()> {
     let p = plan(cx, args, true)?;
@@ -420,8 +386,6 @@ fn do_cbind(cx: &mut Cx, args: &[BindArg<'_>], mode: u8, out: Out<'_>) -> RResul
                 let mut n = 0usize;
                 for &(c, mat, _) in src.iter().flatten() {
                     let u = c.bind(cx);
-                    // k: the source's length; idx: the elements it fills
-                    // (a vector recycled to the rows)
                     let k = match u.view() {
                         View::List(_)
                         | View::Str(_)
@@ -525,7 +489,6 @@ fn do_cbind(cx: &mut Cx, args: &[BindArg<'_>], mode: u8, out: Out<'_>) -> RResul
     })
 }
 
-/// `rbind(call, args, mode, rho, deparse_level)`.
 // R: bind.c:rbind
 fn do_rbind(cx: &mut Cx, args: &[BindArg<'_>], mode: u8, out: Out<'_>) -> RResult<()> {
     let p = plan(cx, args, false)?;

@@ -78,15 +78,6 @@ fn try_unique_dir(parent: &Path, prefix: &str) -> std::io::Result<PathBuf> {
     unreachable!()
 }
 
-/// Ensure a database tree (`rt-home-db`) exists for `bin` via
-/// `scripts/rt-test-tree.sh --robigo-rt <bin>`, cached once per binary path in
-/// this test process. Returns the checkout-shaped directory to pass as
-/// `ROBIGO_RT_CHECKOUT`.
-///
-/// When `ROBIGO_RT_PREBUILT_TREE=1` is set (used by cross-target runners such
-/// as `wasm32-wasip1` under Wasmtime that boot from a host-built `rt-home-db`),
-/// reuses `ROBIGO_RT_CHECKOUT` (or the repository root) directly once its
-/// `base.rdb` is verified present.
 pub fn ensure_db_tree(bin: &Path) -> PathBuf {
     if std::env::var_os("ROBIGO_RT_PREBUILT_TREE").is_some_and(|v| v == "1") {
         let dir = std::env::var_os("ROBIGO_RT_CHECKOUT").map(PathBuf::from).unwrap_or_else(root);
@@ -142,9 +133,6 @@ fn make_db_tree(key: &Path) -> Result<PathBuf, String> {
     Ok(PathBuf::from(dir))
 }
 
-/// Apply test isolation to `cmd`: set a private `HOME`, strip caller
-/// `USER_VARS`, and preserve `ROBIGO_RESEARCH_CACHE` from the caller's `HOME`
-/// so GNU R's cached sources stay reachable.
 pub fn isolate(cmd: &mut Command) {
     cmd.env("HOME", private_home());
     for v in USER_VARS {
@@ -159,8 +147,6 @@ pub fn isolate(cmd: &mut Command) {
     }
 }
 
-/// `Command::new(bin)` configured with `ROBIGO_RT_CHECKOUT` pointing at
-/// `bin`'s database tree, a private `HOME`, and caller `USER_VARS` stripped.
 pub fn command(bin: &Path) -> Command {
     let checkout = ensure_db_tree(bin);
     let mut cmd = Command::new(bin);

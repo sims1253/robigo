@@ -14,7 +14,6 @@
 //!
 //! This module is `#![forbid(unsafe_code)]`, has zero global mutable state, and marks
 //! exported entry points `#[cold]` to avoid impacting VM hot-path instruction cache.
-
 pub mod eureka;
 pub mod hclust;
 pub mod kmns;

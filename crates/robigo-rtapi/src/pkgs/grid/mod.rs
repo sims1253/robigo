@@ -5,7 +5,6 @@
 //! avoiding `dlopen()` of GNU R's C shared library. All entry points delegate
 //! to `#[cold]` implementations so startup (`--vanilla -e 1`) faults zero
 //! extra `.text` pages.
-
 use robigo_stdpkgs::grid::{draw, gpar, grid, path, points, state, typeset, unit};
 
 #[allow(dead_code)]
@@ -36,7 +35,6 @@ use crate::rdynload::DllInfo;
 use robigo_rtcore::{Cx, RResult, Ref, Sexp};
 use std::ffi::{c_int, c_void};
 
-/// Populate the in-process `DllInfo` for `grid` matching `grid/src/register.c`.
 // R: grid/src/register.c:R_init_grid
 #[cold]
 #[inline(never)]

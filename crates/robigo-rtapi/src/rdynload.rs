@@ -14,7 +14,6 @@
 //! the record, so a reference kept past the unload reads a null address.
 //! A record is boxed: its address, which C holds as `DllInfo *` and the
 //! references hold, does not move while it is loaded.
-
 use crate::errors::not_yet;
 use robigo_rt::prims::{Inline, Kind, PrimDef};
 use robigo_rtcore::types::*;
@@ -26,7 +25,6 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 /// enough file descriptor limit).
 const MAX_NUM_DLLS: usize = 614;
 
-/// GNU R's `NativeSymbolType` (R_ext/Rdynload.h).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, robigo_rtcore::Persist)]
 #[repr(C)]
 pub enum SymType {
@@ -45,16 +43,11 @@ pub struct Routine {
     pub fun: *const c_void,
     pub num_args: i32,
     pub types: Option<Box<[u32]>>,
-    /// Non-`None` for pure-Rust built-in base-package routines (`pkgs/`),
-    /// dispatched directly by `dotcode.rs` without C FFI.
     pub rust_fn: Option<crate::pkgs::RustNativeFn>,
 }
 
-/// One interface's routines, as `R_registerRoutines` copied them.
 pub type Routines = Box<[Routine]>;
 
-/// The registered routines, by interface (`CSymbols`, `CallSymbols`,
-/// `FortranSymbols`, `ExternalSymbols`).
 #[derive(Default, Debug)]
 struct Tables {
     c: Routines,
@@ -63,23 +56,14 @@ struct Tables {
     external: Routines,
 }
 
-/// One loaded shared object: GNU R's `DllInfo`. C sees it as the opaque
-/// `DllInfo *` (`R_ext/Rdynload.h`) that `R_init_<pkg>` gets: what C sets
-/// through it (`R_registerRoutines`, `R_useDynamicSymbols`,
-/// `R_forceSymbols`) is held in cells.
 #[derive(Debug)]
 pub struct DllInfo {
-    /// The object's name: its file name without `.so`.
     pub name: String,
-    /// The full path it was loaded from.
     pub path: String,
     /// `dlopen`'s handle (null for base).
     pub handle: *mut c_void,
-    /// `useDynamicLookup`: routines are found by `dlsym` too.
     dynamic_lookup: Cell<bool>,
-    /// `forceSymbols`: its routines are not found by name alone.
     force_symbols: Cell<bool>,
-    /// Optional unload hook for built-in pure-Rust packages (`pkgs/`).
     on_unload: Option<fn(&mut Cx) -> RResult<()>>,
     tables: RefCell<Tables>,
     /// The tables a later `R_registerRoutines` replaced: GNU R leaks them,
@@ -106,17 +90,13 @@ impl DllInfo {
         }
     }
 
-    /// `useDynamicLookup`.
     pub fn dynamic_lookup(&self) -> bool {
         self.dynamic_lookup.get()
     }
 
-    /// `forceSymbols`.
     pub fn force_symbols(&self) -> bool {
         self.force_symbols.get()
     }
-    /// Populate routines for a built-in pure-Rust base package (`R_registerRoutines`,
-    /// `R_useDynamicSymbols(dll, FALSE)`, `R_forceSymbols(dll, TRUE)`).
     #[cold]
     pub(crate) fn set_builtin_tables(&self, c: Routines, call: Routines, fortran: Routines, external: Routines) {
         self.dynamic_lookup.set(false);
@@ -137,9 +117,6 @@ impl DllInfo {
         })
     }
 }
-/// An isolate's loaded objects (`LoadedDLL`, `CountDLL`), in load order,
-/// the weak list of the references handed out for them, and the `.Call`
-/// routines found in them by name.
 struct Dlls {
     /// Boxed: C and the `DLLInfoReference`s hold a record's address, which
     /// must not move when the list grows.
@@ -149,7 +126,6 @@ struct Dlls {
     /// keyed by an external pointer handed out (a handle's, a routine's)
     /// with the `DLLInfoReference` of its object as value.
     symbol_eptrs: robigo_rtcore::Global,
-    /// `R_registerSymbolEptr`'s `cleancount`.
     clean_count: Cell<u32>,
     /// `R_FindSymbol`'s `.Call` results by (name, `PACKAGE`): what the
     /// search over `list` returns, so cleared whenever `list` changes. (GNU
@@ -157,8 +133,6 @@ struct Dlls {
     /// searches. Cached or not, the routine found is the same.)
     #[allow(clippy::type_complexity)]
     found: RefCell<std::collections::HashMap<Vec<u8>, Vec<(Option<String>, usize, Found)>, robigo_heap::BuildFx>>,
-    /// Per-isolate `R_RegisterCCallable` / `R_GetCCallable` registry:
-    /// `(package, name) -> (DL_FUNC, is_builtin)`.
     ccallables: RefCell<std::collections::HashMap<(String, String), (*const c_void, bool)>>,
     /// Raw `R_HOME` captured at isolate boot (no `canonicalize` syscall at startup)
     /// so built-in DLL resolution continues to work even if user code calls `Sys.unsetenv("R_HOME")`
@@ -167,7 +141,6 @@ struct Dlls {
 }
 robigo_rtcore::impl_rebuilt_ext!(Dlls);
 
-/// Persisted metadata for one loaded built-in DLL (`DllInfo`).
 #[derive(robigo_rtcore::Persist)]
 pub(crate) struct DllEntrySnap {
     pub(crate) name: String,
@@ -177,7 +150,6 @@ pub(crate) struct DllEntrySnap {
     pub(crate) eref: Option<Sexp>,
 }
 
-/// Persisted logical identity of one rebuilt `rdynload` external pointer.
 #[derive(robigo_rtcore::Persist)]
 pub(crate) enum DllExtPtrSnap {
     DllHandle { sexp: Sexp, dll_idx: u32 },
@@ -185,7 +157,6 @@ pub(crate) enum DllExtPtrSnap {
     NativeSymbol { sexp: Sexp, dll_idx: u32, sym_type: SymType, routine_idx: u32 },
 }
 
-/// Snapshot of `Dlls` rebuilt at start-image load (Stage-2 rebuild contract).
 #[derive(robigo_rtcore::Persist)]
 pub(crate) struct DllSnapshot {
     pub(crate) dlls: Vec<DllEntrySnap>,
@@ -205,11 +176,6 @@ pub(crate) fn rebuilt_global_indices(cx: &Cx) -> Vec<u32> {
     out
 }
 
-/// Inspect `Dlls` and build `(DllSnapshot, RebuiltAdmit, excluded_globals)`
-/// for start-image capture. Allows `"base"` plus any built-in pure-Rust
-/// package in [`crate::pkgs::BUILTIN_PKGS`]; refuses any external/dlopen'd
-/// DLL, `(embedding)`, retired routine tables, non-builtin `R_RegisterCCallable`,
-/// or unrecognized external pointer in `SymbolEptrs`.
 pub(crate) fn prepare_snapshot(
     cx: &Cx,
 ) -> Result<(DllSnapshot, robigo_heap::image::RebuiltAdmit, Vec<u32>), &'static str> {
@@ -258,9 +224,6 @@ pub(crate) fn prepare_snapshot(
     // address-key: scoped to this non-allocating `&Cx` snapshot pass (no GC or move can occur)
     let mut seen_eptr_addrs = std::collections::HashSet::new();
 
-    // Walk `SymbolEptrs` pairlist (`head.cdr()`) to collect all `SymbolEptrs`
-    // weakrefs and classify every registered DLLHandle / RegisteredNativeSymbol
-    // / NativeSymbol external pointer.
     let head = d.symbol_eptrs.bind(cx).sexp();
     // SAFETY: `SymbolEptrs` is a pairlist of live WEAKREFSXPs rooted by `d.symbol_eptrs`.
     unsafe {
@@ -531,7 +494,6 @@ pub(crate) fn restore_after_load(cx: &mut Cx, snap: DllSnapshot) -> Result<(), r
     Ok(())
 }
 
-/// Logical identity of a `rdynload` external pointer for `ROBIGO_START_IMAGE=verify`.
 #[derive(PartialEq, Eq)]
 enum LogicalDllExtPtr {
     DllInfo(String),
@@ -584,26 +546,21 @@ fn classify_extptr(cx: &Cx, x: Sexp) -> Option<LogicalDllExtPtr> {
     }
 }
 
-/// Compare two non-null, non-epoch, non-binary `EXTPTRSXP`s across isolates
-/// `cx_a` and `cx_b` by logical `rdynload` identity (`ROBIGO_START_IMAGE=verify`).
 pub(crate) fn extptr_logical_eq(cx_a: &Cx, a: Sexp, cx_b: &Cx, b: Sexp) -> bool {
     let la = classify_extptr(cx_a, a);
     let lb = classify_extptr(cx_b, b);
     la.is_some() && la == lb
 }
 
-/// Register a C-callable function pointer for a built-in package (`R_RegisterCCallable`).
 #[cold]
 pub(crate) fn register_ccallable(cx: &Cx, pkg: &str, name: &str, fptr: *const c_void) {
     dlls(cx).ccallables.borrow_mut().insert((pkg.to_owned(), name.to_owned()), (fptr, true));
 }
 
-/// Whether built-in package `name` is currently loaded in `Dlls`.
 pub(crate) fn has_builtin_dll(cx: &Cx, name: &str) -> bool {
     cx.ext::<Dlls>().is_some_and(|d| d.list.borrow().iter().any(|i| i.handle.is_null() && i.name == name))
 }
 
-/// Sorted list of registered `(package, name)` C-callable keys (for `verify`).
 pub(crate) fn ccallable_names(cx: &Cx) -> Vec<(String, String)> {
     let Some(d) = cx.ext::<Dlls>() else { return Vec::new() };
     let mut out: Vec<(String, String)> = d.ccallables.borrow().keys().cloned().collect();
@@ -611,27 +568,21 @@ pub(crate) fn ccallable_names(cx: &Cx) -> Vec<(String, String)> {
     out
 }
 
-/// `R_registerSymbolEptr`'s `MAXCOUNT`.
 const MAX_COUNT: u32 = 10;
 
 fn dlls(cx: &Cx) -> &Dlls {
     cx.ext::<Dlls>().expect("robigo-rtapi: install() was not called")
 }
 
-/// The isolate's table of loaded objects: (name, path) in load order.
 pub fn loaded_dlls(cx: &Cx) -> Vec<(String, String)> {
     cx.ext::<Dlls>()
         .map_or_else(Vec::new, |d| d.list.borrow().iter().map(|i| (i.name.clone(), i.path.clone())).collect())
 }
 
-/// Typed native-DLL hook layer (`robigo-rtapi`) for
-/// [`robigo_rtcore::HooksBuilder::with_native_dll`].
 pub const fn native_dll_hooks() -> robigo_rtcore::NativeDllHooks {
     robigo_rtcore::NativeDllHooks { has_native_symbol: has_symbol, is_builtin_dll }
 }
 
-/// The table with base in it, its routines registered (`InitDynload`,
-/// `R_init_base`), and Rdynload.c's builtins bound.
 // R: Rdynload.c:InitDynload, registration.c:R_init_base
 pub(crate) fn install(cx: &mut Cx) {
     let call = |name: &[u8], fun: *const c_void, num_args| Routine {
@@ -717,10 +668,7 @@ pub(crate) fn install(cx: &mut Cx) {
 // `dqrxb`, `dtrco`) for `.Fortran`. Task callbacks are not yet implemented
 // and raise "not implemented" when called; the LINPACK routines delegate to
 // `robigo_numerics::linpack`.
-
 crate::entry_internal! {
-    /// main.c's `R_addTaskCallback(f, data, useData, name)`, as base
-    /// registers it for `.Call`.
     // R: main.c:R_addTaskCallback
     [4] fn robigo_rtapi_base_R_addTaskCallback(f: Sexp, data: Sexp, use_data: Sexp, name: Sexp) -> Sexp => |cx, s| {
         let o = s.out(cx);
@@ -729,7 +677,6 @@ crate::entry_internal! {
         Ok(r.bind(cx).sexp())
     }
 
-    /// main.c's `R_getTaskCallbackNames()`.
     // R: main.c:R_getTaskCallbackNames
     [0] fn robigo_rtapi_base_R_getTaskCallbackNames() -> Sexp => |cx, s| {
         let o = s.out(cx);
@@ -738,7 +685,6 @@ crate::entry_internal! {
         Ok(r.bind(cx).sexp())
     }
 
-    /// main.c's `R_removeTaskCallback(which)`.
     // R: main.c:R_removeTaskCallback
     [1] fn robigo_rtapi_base_R_removeTaskCallback(which: Sexp) -> Sexp => |cx, s| {
         let o = s.out(cx);
@@ -749,7 +695,6 @@ crate::entry_internal! {
 }
 
 crate::entry! {
-    /// `R_RegisterCCallable(package, name, fptr)`.
     // R: Rdynload.c:R_RegisterCCallable
     [3] fn R_RegisterCCallable(package: *const c_char, name: *const c_char, fptr: *const c_void) -> () => |cx, _s| {
         crate::memory::safepoint(cx)?;
@@ -785,7 +730,6 @@ crate::entry! {
         }
     }
 
-    /// `R_FindSymbol(name, pkg, symbol)`.
     // R: Rdynload.c:R_FindSymbol
     [3] fn R_FindSymbol(name: *const c_char, pkg: *const c_char, symbol: *mut c_void) -> *mut c_void => |cx, _s| {
         if name.is_null() {
@@ -882,9 +826,7 @@ pub(crate) unsafe extern "C" fn base_fortran_dtrco(
 #[repr(C)]
 pub struct Found {
     pub ty: SymType,
-    /// The registered routine (`symbol.c`, ...), or null.
     pub routine: *const Routine,
-    /// The object (`dll`), or null.
     pub dll: *const DllInfo,
 }
 
@@ -966,8 +908,6 @@ fn find_symbol_in(list: &[Box<DllInfo>], name: &[u8], pkg: &str, symbol: &mut Fo
     std::ptr::null()
 }
 
-/// `R_FindSymbol(name, "", NULL) != NULL`: the isolate's `has_native_symbol`
-/// hook (RNG.c's `user_unif_rand`, `user_norm_rand`).
 // R: Rdynload.c:R_FindSymbol
 fn has_symbol(cx: &Cx, name: &[u8]) -> bool {
     let Some(d) = cx.ext::<Dlls>() else { return false };
@@ -1097,20 +1037,13 @@ fn is_builtin_dll(cx: &Cx, path: &[u8]) -> bool {
     has_ext && lookup_builtin_pkg(cx, path).is_some()
 }
 
-/// Result of checking whether a resolved native symbol targets an in-process
-/// pure-Rust built-in base-package routine (`pkgs/`).
 pub(crate) enum RustDispatch {
-    /// Target is a built-in pure-Rust routine matching the requested interface
-    /// and declared arity (no `name` allocation on the happy path).
     Call(crate::pkgs::RustNativeFn),
-    /// Target is a built-in pure-Rust routine whose declared arity did not match
-    /// the call's argument count.
     WrongArity(i32, Vec<u8>),
     /// Target is a built-in pure-Rust routine from a different interface
     /// (e.g. a `.Call` raw `NativeSymbol` passed to `.External` or `.C`);
     /// must never fall through to C FFI.
     WrongInterface,
-    /// Target is a regular C/Fortran native routine.
     Foreign,
 }
 
@@ -1209,10 +1142,6 @@ pub(crate) fn wasm_call_nargs(
     }
 }
 
-/// `R_FindSymbol(name, pkg, &symbol)` for `resolveNativeRoutine`: the
-/// routine `name` for interface `ty` in the loaded objects (`pkg`:
-/// `PACKAGE`, if given), and what the lookup found. `.Call`'s results are
-/// cached (`Dlls::found`).
 // R: Rdynload.c:R_FindSymbol, dotcode.c:resolveNativeRoutine
 pub(crate) fn find_symbol(cx: &Cx, name: &[u8], pkg: Option<&str>, ty: SymType) -> Option<(*const c_void, Found)> {
     let d = cx.ext::<Dlls>()?;
@@ -1235,8 +1164,6 @@ pub(crate) fn find_symbol(cx: &Cx, name: &[u8], pkg: Option<&str>, ty: SymType) 
     Some((f, symbol))
 }
 
-/// `R_FindNativeSymbolFromDLL`'s lookup in the object a "DLLInfo" names:
-/// `addr` is its `DLLInfoReference`'s address (`VECTOR_ELT(obj, 4)`).
 // R: dotcode.c:R_FindNativeSymbolFromDLL
 pub(crate) fn find_symbol_in_dll(
     cx: &mut Cx,
@@ -1271,14 +1198,12 @@ fn dll_of(cx: &Cx, addr: *mut c_void) -> Option<*const DllInfo> {
 
 // --- the R objects ------------------------------------------------------
 
-/// A character vector of length one (`mkString`).
 fn str1<'g>(cx: &'g Cx, b: &[u8]) -> Result<Ref<'g>, NeedGc> {
     let mut v = cx.alloc_vector::<Char<'_>>(1)?;
     v.set(0, cx.mk_char(b, robigo_rtcore::Encoding::Native)?);
     Ok(v.finish().into())
 }
 
-/// A character vector of `names`.
 fn strs<'g>(cx: &'g Cx, names: &[&[u8]]) -> Result<Ref<'g>, NeedGc> {
     let mut v = cx.alloc_vector::<Char<'_>>(names.len())?;
     for (i, n) in names.iter().enumerate() {
@@ -1287,17 +1212,11 @@ fn strs<'g>(cx: &'g Cx, names: &[&[u8]]) -> Result<Ref<'g>, NeedGc> {
     Ok(v.finish().into())
 }
 
-/// The DLL table's objects a start makes (`getLoadedDLLs()`, the
-/// registered routines' `NativeSymbolInfo`s and their weak references):
-/// pointers into the records `R_registerRoutines` copied and the dynamic
-/// linker's handles, which an image of the start makes again by loading
-/// the same DLLs (`dlopen` and `R_init_<pkg>`, each recorded).
 const DLL_TABLE: robigo_inputs::Why = robigo_inputs::Why::rebuilt(
     "the DLL table (getLoadedDLLs(), NativeSymbolInfo)",
     "made again by loading the same DLLs (dlopen, R_init_<pkg>)",
 );
 
-/// `R_MakeExternalPtr(p, install(tag), R_NilValue)` with class `class`.
 fn extptr<'g>(cx: &'g Cx, p: *mut c_void, tag: &[u8], class: &[u8]) -> Result<Ref<'g>, NeedGc> {
     let nil = cx.nil().sexp();
     let t = cx.install(tag)?.as_ref().sexp();
@@ -1314,8 +1233,6 @@ fn extptr<'g>(cx: &'g Cx, p: *mut c_void, tag: &[u8], class: &[u8]) -> Result<Re
     }
 }
 
-/// A list of `elts`, its attributes `attrs` (tag, value) in that order, an
-/// object when one of them is the class.
 fn list_with<'g>(cx: &'g Cx, elts: &[Ref<'g>], attrs: &[(RSym, Ref<'g>)]) -> Result<Ref<'g>, NeedGc> {
     let mut l = cx.alloc_vector::<Ref<'_>>(elts.len())?;
     for (i, &e) in elts.iter().enumerate() {
@@ -1332,9 +1249,6 @@ fn list_with<'g>(cx: &'g Cx, elts: &[Ref<'g>], attrs: &[(RSym, Ref<'g>)]) -> Res
     Ok(l.finish().into())
 }
 
-/// `Rf_MakeDLLInfo(info)`: a list `name`, `path`, `dynamicLookup`, `handle`
-/// (class "DLLHandle"), `info` (class "DLLInfoReference") and
-/// `forceSymbols`, of class "DLLInfo".
 // R: Rdynload.c:Rf_MakeDLLInfo, Rf_makeDllObject, Rf_makeDllInfoReference
 fn dll_info<'g>(cx: &'g Cx, info: &DllInfo, made: &mut Made) -> Result<Ref<'g>, NeedGc> {
     let ehandle = extptr(cx, info.handle, b"DLLHandle", b"DLLHandle")?;
@@ -1440,8 +1354,6 @@ fn symbol_object<'g>(
     list_with(cx, &elts, &[(RSym::Class, class), (RSym::Names, names)])
 }
 
-/// `R_getRoutineSymbols(type, info)`: the routines of one interface, a list
-/// of class "NativeRoutineList".
 // R: Rdynload.c:R_getRoutineSymbols
 fn routine_list<'g>(cx: &'g Cx, info: &DllInfo, t: SymType, made: &mut Made) -> Result<Ref<'g>, NeedGc> {
     // the routines' addresses first: building runs no C, but holds no
@@ -1556,8 +1468,6 @@ impl Made {
         self.used += 1;
         p
     }
-    /// Register each made reference's finalizer, free the copies no
-    /// reference took, and enter the external pointers in `SymbolEptrs`.
     fn finish(mut self, cx: &mut Cx, regs: &[Root<'_>], eptrs: &[(Root<'_>, Root<'_>)]) -> RResult<()> {
         for p in self.all.drain(self.used..) {
             // SAFETY: ours, never handed out.
@@ -1586,8 +1496,6 @@ impl Drop for Made {
     }
 }
 
-/// Build `f`'s result into `out`, then do what [`Made::finish`] does for
-/// what it handed out.
 fn build_made(
     cx: &mut Cx,
     out: Out<'_>,
@@ -1616,8 +1524,6 @@ fn build_made(
     })
 }
 
-/// A weak reference's key and value (`WEAKREF_KEY`, `WEAKREF_VALUE`).
-///
 /// # Safety
 /// `w` is a live WEAKREFSXP of this isolate.
 unsafe fn weak_key_value(w: Sexp) -> (Sexp, Sexp) {
@@ -1628,9 +1534,6 @@ unsafe fn weak_key_value(w: Sexp) -> (Sexp, Sexp) {
     }
 }
 
-/// `R_registerSymbolEptr(eptr, einfo)`: every `MAX_COUNT`-th call drops the
-/// entries whose key is gone, then a weak reference keyed by `eptr` with
-/// `einfo` as value goes at the head of `SymbolEptrs`.
 // R: Rdynload.c:R_registerSymbolEptr
 fn register_symbol_eptr(cx: &mut Cx, eptr: Root<'_>, einfo: Root<'_>) -> RResult<()> {
     let d = dlls(cx);
@@ -1675,8 +1578,6 @@ fn register_symbol_eptr(cx: &mut Cx, eptr: Root<'_>, einfo: Root<'_>) -> RResult
     })
 }
 
-/// `.Internal(getLoadedDLLs())`: a list of the loaded objects' "DLLInfo",
-/// named by their names, of class "DLLInfoList".
 // R: Rdynload.c:do_getDllTable, R_getDllTable
 fn do_get_dll_table(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     robigo_rt::prims::check_arity(cx, call, args.len(), "getLoadedDLLs", 0, true)?;
@@ -1690,8 +1591,6 @@ fn do_get_dll_table(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     })
 }
 
-/// The address of a `DLLInfoReference` (`R_ExternalPtrAddr`), checked as
-/// `R_getRegisteredRoutines` and `R_getSymbolInfo` check it.
 fn dll_reference(cx: &mut Cx, addr: *mut c_void) -> RResult<*const DllInfo> {
     if addr.is_null() {
         return Err(cx.error("NULL value passed for DllInfo"));
@@ -1702,8 +1601,6 @@ fn dll_reference(cx: &mut Cx, addr: *mut c_void) -> RResult<*const DllInfo> {
     }
 }
 
-/// `.Internal(getRegisteredRoutines(dll))`: the routines registered in the
-/// object `dll` refers to, a list `.C`, `.Call`, `.Fortran`, `.External`.
 // R: Rdynload.c:do_getRegisteredRoutines, R_getRegisteredRoutines
 fn do_get_registered_routines(
     cx: &mut Cx,
@@ -1739,16 +1636,11 @@ fn do_get_registered_routines(
     })
 }
 
-/// `translateCharFP(s)`: `s` in the native encoding, or the message of its
-/// error.
 // R: sysutils.c:translateCharFP
 fn translate_fp(cx: &Cx, s: Char<'_>) -> Result<Vec<u8>, String> {
     robigo_rtbuiltins::text::to_native_fp(robigo_rtbuiltins::coerce::text(s), cx.locale()).map(|b| b.into_owned())
 }
 
-/// `.Internal(getSymbolInfo(name, package, withRegistrationInfo))`: the
-/// routine `name` (in `package`, a name or a `DLLInfoReference`; any loaded
-/// object when it is empty), as `createRSymbolObject` describes it, or NULL.
 // R: Rdynload.c:do_getSymbolInfo, R_getSymbolInfo
 fn do_get_symbol_info(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     robigo_rt::prims::check_arity(cx, call, args.len(), "getSymbolInfo", 3, true)?;
@@ -1809,14 +1701,11 @@ fn do_get_symbol_info(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
 
 // --- dyn.load -----------------------------------------------------------
 
-/// The first element of a character vector of length one, as bytes.
 fn string1(cx: &Cx, x: Ref<'_>) -> Option<Vec<u8>> {
     let v = x.as_vector::<Char<'_>>()?;
     (!v.is_empty() && v.get(0) != cx.na_string()).then(|| v.get(0).bytes().to_vec())
 }
 
-/// GNU R's `GetFullDLLPath`: a relative path is the working directory's;
-/// `~` is expanded.
 // R: unix/dynload.c:getFullDLLPath, gnuwin32/dynload.c:getFullDLLPath
 fn full_dll_path(cx: &mut Cx, call: Root<'_>, path: &str) -> RResult<String> {
     if let Some(rest) = path.strip_prefix('~') {
@@ -1840,7 +1729,6 @@ fn full_dll_path(cx: &mut Cx, call: Root<'_>, path: &str) -> RResult<String> {
     }
 }
 
-/// Platform `dlsym` / `GetProcAddress`.
 #[cfg(unix)]
 unsafe fn raw_dlsym(handle: *mut c_void, name: *const libc::c_char) -> *mut c_void {
     // SAFETY: caller guarantees `handle` is live and `name` is NUL-terminated.
@@ -1862,7 +1750,6 @@ unsafe fn raw_dlsym(_handle: *mut c_void, _name: *const libc::c_char) -> *mut c_
     std::ptr::null_mut()
 }
 
-/// Platform `dlerror` / Win32 `FormatMessageA`.
 #[cfg(unix)]
 fn last_dl_error() -> String {
     // SAFETY: `dlerror` returns the thread's last dynamic loader error string.
@@ -1917,7 +1804,6 @@ fn last_dl_error() -> String {
     "robigo: 'dyn.load' of external shared libraries is not implemented yet on this platform".to_owned()
 }
 
-/// C trampoline for `dlopen` (Unix) or `LoadLibraryExA` (Windows) called through `Cx::call_c`.
 #[cfg(unix)]
 unsafe extern "C" fn dlopen_trampoline(path: *const libc::c_char, flags: libc::c_int) -> *mut c_void {
     // SAFETY: `path` is a NUL-terminated C string pointer.
@@ -1949,7 +1835,6 @@ unsafe extern "C" fn dlopen_trampoline(_path: *const libc::c_char, _flags: libc:
     std::ptr::null_mut()
 }
 
-/// C trampoline for `dlclose` (Unix) or `FreeLibrary` (Windows) called through `Cx::call_c`.
 #[cfg(unix)]
 unsafe extern "C" fn dlclose_trampoline(handle: *mut c_void) -> libc::c_int {
     // SAFETY: `handle` is a live handle returned by `dlopen`.
@@ -1972,20 +1857,19 @@ unsafe extern "C" fn dlclose_trampoline(_handle: *mut c_void) -> libc::c_int {
     -1
 }
 
-/// Load a shared object into `LoadedDLLs` and run its `R_init_<name>` routine.
 // R: Rdynload.c:AddDLL
 #[cold]
 #[inline(never)]
 pub(crate) fn add_dll(cx: &mut Cx, path: &str, local: bool, now: bool) -> RResult<Result<*const DllInfo, String>> {
-    /// What the table says to do with `path`.
     enum Plan {
         /// A record is in the list: at this index if loaded already, or
         /// `usize::MAX` for a built-in package's record just pushed.
         Listed(usize),
-        /// AddDLL refuses the path with this message.
         Refused(String),
-        /// Open this object with dlopen.
-        Open { cpath: CString, flags: libc::c_int },
+        Open {
+            cpath: CString,
+            flags: libc::c_int,
+        },
     }
     let builtin_pkg = lookup_builtin_pkg(cx, path.as_bytes());
     let plan = {
@@ -2138,9 +2022,6 @@ fn do_dynload(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: 
     build_made(cx, out, |cx, made| dll_info(cx, unsafe { &*rec }, made))
 }
 
-/// `R_callDLLUnload(info)`: the object's `R_unload_<name>`, as `R_dlsym`
-/// finds it (registered routines first; `dlsym` only when the object
-/// allows dynamic lookup), called with the record.
 // R: Rdynload.c:R_callDLLUnload
 fn call_dll_unload(cx: &mut Cx, rec: *const DllInfo) -> RResult<()> {
     // SAFETY: a loaded record (the caller's).
@@ -2260,7 +2141,6 @@ fn delete_dll(cx: &mut Cx, path: &str) -> RResult<bool> {
     Ok(true)
 }
 
-/// `.Internal(dyn.unload(x))`.
 // R: Rdynload.c:do_dynunload
 fn do_dynunload(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     robigo_rt::prims::check_arity(cx, call, args.len(), "dyn.unload", 1, true)?;
@@ -2277,8 +2157,6 @@ fn do_dynunload(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
 
 // --- the registration API (R_ext/Rdynload.h) ----------------------------
 
-/// `R_CMethodDef` and `R_FortranMethodDef` (`R_ext/Rdynload.h`): GNU R's
-/// layout, checked here and against GNU R's header in the C API tests.
 #[repr(C)]
 pub struct CMethodDef {
     pub name: *const c_char,
@@ -2287,7 +2165,6 @@ pub struct CMethodDef {
     pub types: *const c_void,
 }
 
-/// `R_CallMethodDef` and `R_ExternalMethodDef` (`R_ext/Rdynload.h`).
 #[repr(C)]
 pub struct CallMethodDef {
     pub name: *const c_char,
@@ -2406,7 +2283,6 @@ crate::entry! {
     }
 }
 
-/// The record of the object loaded from `path` (`R_getDllInfo`'s search).
 fn dll_by_path(cx: &Cx, path: &[u8]) -> *mut c_void {
     let l = dlls(cx).list.borrow();
     l.iter()
@@ -2415,8 +2291,6 @@ fn dll_by_path(cx: &Cx, path: &[u8]) -> *mut c_void {
 }
 
 crate::entry! {
-    /// `R_getDllInfo(path)`: the loaded object's record whose path is
-    /// `path`, else NULL.
     // R: Rdynload.c:R_getDllInfo
     [1] fn R_getDllInfo(path: *const c_char) -> *mut c_void => |cx, _s| {
         if path.is_null() {
@@ -2427,10 +2301,6 @@ crate::entry! {
         Ok(dll_by_path(cx, path))
     }
 
-    /// `R_getEmbeddingDllInfo()`: the record an embedding application
-    /// registers its own routines in (rpy2's `R_registerRoutines` of its
-    /// callbacks), "(embedding)", made the first time without an object
-    /// behind it (`addDLL` with no handle) and with dynamic lookup off.
     // R: Rdynload.c:R_getEmbeddingDllInfo, addDLL
     [0] fn R_getEmbeddingDllInfo() -> *mut c_void => |cx, _s| {
         let found = dll_by_path(cx, b"(embedding)");
@@ -2443,8 +2313,6 @@ crate::entry! {
         let d = dlls(cx);
         d.found.borrow_mut().clear();
         let mut list = d.list.borrow_mut();
-        // addDLL: useDynamicLookup from the (null) handle, symbols not
-        // forced; then R_useDynamicSymbols(dll, FALSE)
         list.push(Box::new(DllInfo::new("(embedding)".into(), "(embedding)".into(), std::ptr::null_mut(), false, false)));
         Ok((&**list.last().unwrap() as *const DllInfo).cast_mut().cast())
     }

@@ -1,14 +1,8 @@
-//! String comparison and translation as GNU R does them: `Seql`,
-//! `Scollate` (C collation, or ICU's root collator through
-//! `robigo_text::collate`), `translateChar` and `translateCharUTF8`, over
-//! `robigo-text`'s strings.
-
 use robigo_rtcore::{Cx, Diag, IcuCollate, Locale, RError, Root};
 use robigo_text::{Enc, Str, TranslateError, translate_char};
 use std::borrow::Cow;
 use std::cmp::Ordering;
 
-/// `robigo-text`'s view of the isolate's `LC_CTYPE`.
 #[inline]
 pub fn ctype(loc: Locale) -> robigo_text::Locale {
     if loc.utf8 { robigo_text::Locale::Utf8 } else { robigo_text::Locale::C }
@@ -24,8 +18,6 @@ fn enc_known(s: Str<'_>) -> u8 {
     }
 }
 
-/// `translateCharUTF8(s)`: `s` in UTF-8 (what iconv cannot convert written
-/// `<xx>`). A "bytes" string is GNU R's error.
 // R: sysutils.c:translateCharUTF8, needsTranslationUTF8, translateToUTF8
 pub fn to_utf8(s: Str<'_>, loc: Locale) -> Result<Cow<'_, [u8]>, TranslateError> {
     if s.is_ascii() {
@@ -52,7 +44,6 @@ pub fn to_utf8(s: Str<'_>, loc: Locale) -> Result<Cow<'_, [u8]>, TranslateError>
     }
 }
 
-/// `translateChar(s)`: `s` in the native encoding.
 // R: sysutils.c:translateChar
 #[inline]
 pub fn to_native(s: Str<'_>, loc: Locale) -> Result<Cow<'_, [u8]>, TranslateError> {
@@ -84,8 +75,6 @@ pub fn native_elt(cx: &mut Cx, x: Root<'_>, i: usize) -> robigo_rtcore::RResult<
     r.map_err(|e| cx.error(&e.to_string()))
 }
 
-/// GNU R's "unable to translate '%s' to native encoding", of the text
-/// [`robigo_text::translate_char_warn`] and its siblings give.
 // R: sysutils.c:translateToNative
 pub fn unable_to_translate(text: &str) -> String {
     format!("unable to translate '{text}' to native encoding")
@@ -108,7 +97,6 @@ pub fn install_tr_name(s: Str<'_>, loc: Locale) -> Result<(Cow<'_, [u8]>, Option
     }
 }
 
-/// `install(name)`'s checks of a name.
 // R: names.c:install, names.c:installNoTrChar
 pub fn check_install_name(name: &[u8]) -> Result<(), String> {
     if name.is_empty() {
@@ -120,17 +108,8 @@ pub fn check_install_name(name: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// GNU R's `MAXIDSIZE`: the longest symbol name, in bytes.
 pub const MAXIDSIZE: usize = 10000;
 
-/// `installTrChar(STRING_ELT(c, i))`, rooted in `s`: the symbol named by
-/// the native translation of element `i` of the character vector `c`,
-/// with GNU R's warning for what could not be translated (given before an
-/// error of `install`'s) and its errors ([`install_tr_name`]). A name the
-/// isolate has already is found in place. A package ALTREP `c` is robigo's
-/// "not implemented" error (`STRING_ELT` would run its method); a `c` that
-/// is not a character vector, or an `i` past its end, `STRING_ELT`'s
-/// error.
 // R: sysutils.c:installTrChar
 pub fn install_tr_char<'s>(
     cx: &mut Cx,
@@ -223,8 +202,6 @@ pub(crate) fn install_names<'s>(
     Ok(tags)
 }
 
-/// `translateCharFP(s)`: `s` in the native encoding, or the message of GNU
-/// R's `error()`: a "bytes" string, or what iconv could not convert.
 // R: sysutils.c:translateCharFP, translateToNative(mustWork = 1)
 pub fn to_native_fp(s: Str<'_>, loc: Locale) -> Result<Cow<'_, [u8]>, String> {
     match robigo_text::translate_char2(s, ctype(loc)) {
@@ -279,8 +256,6 @@ pub enum CollateError {
 }
 
 impl CollateError {
-    /// The error GNU R raises (`Bytes`, `IcuFailed`), or what robigo has not
-    /// implemented (reported against `call`, as `not_yet`).
     pub fn diag<'r>(self, call: Option<Root<'r>>) -> Diag<'r> {
         let what = match self {
             // translateChar's error(), against the context
@@ -299,7 +274,6 @@ impl CollateError {
         Diag::error_call(call, format!("robigo: {what} is not implemented yet"))
     }
 
-    /// [`CollateError::diag`], raised.
     pub fn raise(self, cx: &mut Cx, call: Option<Root<'_>>) -> RError {
         cx.raise(self.diag(call))
     }
@@ -324,8 +298,6 @@ enum Collation {
     Strcoll,
 }
 
-/// The session's `LC_COLLATE` is one in which `strcoll` is `strcmp`
-/// (C, POSIX, C.UTF-8).
 fn c_like_collate(cx: &Cx) -> bool {
     matches!(
         cx.locale_name(robigo_rtcore::clib::category::LC_COLLATE).as_slice(),
@@ -376,15 +348,11 @@ pub struct Scollator<'c> {
     cx: &'c Cx,
     loc: Locale,
     custom: Option<std::rc::Rc<robigo_rtcore::icu::Collator>>,
-    /// This handle's decision, once made (the isolate's is the same).
     decided: std::cell::Cell<Option<Collation>>,
-    /// The `LC_COLLATE` locale `strcoll` compares in, made at the first
-    /// such comparison.
     strcoll: std::cell::OnceCell<Option<robigo_rtcore::clib::CollateLocale>>,
 }
 
 impl<'c> Scollator<'c> {
-    /// The isolate's collator, undecided until a comparison needs it.
     pub fn new(cx: &'c Cx) -> Scollator<'c> {
         Scollator {
             cx,
@@ -395,12 +363,10 @@ impl<'c> Scollator<'c> {
         }
     }
 
-    /// The session's locale (the translations' native encoding).
     pub fn loc(&self) -> Locale {
         self.loc
     }
 
-    /// What the collator compares with, decided now if not yet.
     fn collation(&self) -> Collation {
         if let Some(c) = self.decided.get() {
             return c;

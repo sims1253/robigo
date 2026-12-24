@@ -21,7 +21,6 @@
 //! fold not proven pure, any other trigger) is skipped, and the crosscheck
 //! runs no code anyone can see; the lazy-load fetches its compile needs
 //! are forced, as the routing forces them.
-
 #![allow(unsafe_code)]
 
 use crate::code::Built;
@@ -31,26 +30,18 @@ use robigo_rtcore::Cx;
 use std::collections::HashMap;
 use std::io::Write as _;
 
-/// What the crosscheck of a closure found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
-    /// The two codes are the same.
     Same,
-    /// The first difference is of a class the plan expects.
     Expected,
-    /// The first difference is of no expected class.
     Unexpected,
-    /// The from-source compiler leaves the closure uncompiled, or its
-    /// compile would force a binding.
     Skipped,
-    /// The translation cannot follow the byte code.
     Untranslated,
     /// The translation refuses the byte code as malformed: never so for
     /// GNU R's compiler's code, so the report's line is an error.
     Malformed,
 }
 
-/// A closure's verdict and its line of the report.
 pub struct Finding {
     pub verdict: Verdict,
     pub line: String,
@@ -61,13 +52,11 @@ impl Finding {
         Finding { verdict, line }
     }
 
-    /// The line, to the report.
     pub fn report(&self) {
         report(&self.line);
     }
 }
 
-/// Whether `ROBIGO_BC_CROSSCHECK` is set (read once).
 pub fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *robigo_heap::once_excluding_fork(&ON, || {
@@ -75,28 +64,20 @@ pub fn enabled() -> bool {
     })
 }
 
-/// What an instruction field holds.
 #[derive(Clone, Copy, PartialEq)]
 enum K {
-    /// A register it reads.
     R,
-    /// A register it writes.
     W,
     /// The first register of a window it reads (`c` values, two per
     /// value with names).
     Win,
-    /// A pool index.
     C,
-    /// A pool index, or 0 for none.
     C0,
-    /// A value compared as it is.
     I,
-    /// Not compared (a call site's number, a jump target's half, unused).
     X,
 }
 use K::*;
 
-/// The kinds of `a, b, c, e, f, g` and whether `(f, g)` is a jump target.
 fn kinds(op: Op) -> ([K; 6], bool) {
     match op {
         Op::LdConst | Op::LdScalar | Op::GetVar | Op::GetDdVar | Op::GetVarMissOk | Op::Quote | Op::EvalConst => {
@@ -107,8 +88,6 @@ fn kinds(op: Op) -> ([K; 6], bool) {
         Op::BrFalse => ([X, R, X, C, X, X], true),
         Op::Guard => ([C0, X, C, C, X, X], true),
         Op::GetFun => ([W, X, C, C, I, X], false),
-        // (a translated call's promise codes, `CallCodes`' f: compared with
-        // the codes the port cached on the call's arguments, [`walk`])
         Op::Call | Op::CallCodes => ([W, R, X, C, X, X], false),
         Op::CallBuiltin | Op::Internal => ([W, Win, I, C, C, C0], false),
         Op::Arith | Op::Relop | Op::Logic => ([W, R, R, C, C, I], false),
@@ -144,15 +123,10 @@ fn kinds(op: Op) -> ([K; 6], bool) {
     }
 }
 
-/// Whether the normal form drops `i`.
 fn dropped(i: &Ins) -> bool {
     matches!(i.op, Op::Nop | Op::Clear | Op::ClearRange | Op::Move | Op::LoopEnd | Op::SetSrcref)
 }
 
-/// One instruction normalized: its op, flags (no clear flags), operands:
-/// the values it reads (`regs`) and those it defines (`writes`), each by
-/// its definition's number in its own code, which [`compare`] maps between
-/// the two codes.
 #[derive(PartialEq)]
 struct Norm {
     op: Op,
@@ -162,18 +136,10 @@ struct Norm {
     imm: Vec<u16>,
     consts: Vec<Sexp>,
     target: Option<usize>,
-    /// A `MkClosure`'s body (`f`: the translation's byte code, the port's
-    /// source) and the port's compiled code (`c`, or None): compared by
-    /// [`compare`] inside, not as constants.
     closure: Option<(Sexp, Option<Sexp>)>,
-    /// A call's constant and its promise codes (the translation's
-    /// `CallCodes` `f`, a VECSXP by argument): each compared by [`walk`]
-    /// with the code the port cached on that argument.
     prom: Option<(Sexp, Option<Sexp>)>,
 }
 
-/// The instructions control can reach from the first, a jump `returns`
-/// says is a return ending its path.
 fn reachable(ins: &[Ins], returns: impl Fn(usize) -> bool) -> Vec<bool> {
     let mut live = vec![false; ins.len()];
     let mut todo = vec![0usize];
@@ -407,12 +373,6 @@ fn laid_out(ins: &[Ins]) -> (Vec<Ins>, usize) {
     (out, laid)
 }
 
-/// `b`'s instructions normalized: unreachable ones dropped, a way out of
-/// the code (a `Ret`, a jump or a `SetVis` that leads to one,
-/// [`exit`]) read as a `Ret` of the value it returns with the visibility
-/// it leaves, a `Return` as one that keeps the visibility, a jump to the
-/// next instruction dropped; the translation's (`translated`) without its
-/// `F_LINK` bookkeeping ([`unlinked`]).
 fn normalize(b: &Built, part: bool, translated: bool) -> (Vec<Norm>, usize, usize, Vec<Vec<u32>>) {
     let unlinked = if translated { unlinked(b) } else { None };
     let (ins, laid) = laid_out(unlinked.as_ref().map_or(&b.ins[..], |(u, _)| &u[..]));
@@ -500,8 +460,6 @@ fn normalize(b: &Built, part: bool, translated: bool) -> (Vec<Norm>, usize, usiz
         .filter(|&k| live[k] && kinds(ins[k].op).1 && ins[k].target() <= k)
         .map(|k| ins[k].target())
         .collect();
-    // the values of a join's registers the jumps disagree about, by the
-    // definitions that reach it ([`join`])
     let mut phis: HashMap<Vec<u32>, u32> = HashMap::new();
     let mut fell = true;
     for (k, i) in ins.iter().enumerate() {
@@ -656,8 +614,6 @@ fn normalize(b: &Built, part: bool, translated: bool) -> (Vec<Norm>, usize, usiz
                 i.op,
                 Op::Jmp | Op::BackJmp | Op::Ret | Op::Return | Op::ErrorCall | Op::LoopEnd | Op::BreakJump
             );
-        // (a jump out of the code lands nowhere: its way out read the
-        // values; a back edge's are the loop's)
         if live[k] && kinds(i.op).1 && i.op != Op::Loop && i.target() > k && !(i.op == Op::Jmp && ret(k).is_some()) {
             landing.entry(i.target()).or_default().push(defs.clone());
         }
@@ -701,9 +657,6 @@ fn join(paths: Vec<HashMap<u16, u32>>, phis: &mut HashMap<Vec<u32>, u32>) -> Has
     out
 }
 
-/// Whether two constants are the same: `identical()` (a complex
-/// assignment's plan but for the translation's promise codes,
-/// [`crate::bcassign::same_but_codes`]).
 fn same_consts(cx: &Cx, op: Op, a: &[Sexp], b: &[Sexp]) -> bool {
     let eq = |x: Sexp, y: Sexp| {
         x == y || {
@@ -723,19 +676,12 @@ fn same_consts(cx: &Cx, op: Op, a: &[Sexp], b: &[Sexp]) -> bool {
         })
 }
 
-/// A join's value ([`join`]): this bit and its number.
 const JOIN: u32 = 1 << 21;
 
-/// The walk's correspondence of the two codes' values: each definition of
-/// the translation's read as the port's it was paired with; a join's
-/// value ([`join`]: the translation's, then the port's, by number) as one
-/// whose definitions are the other's; a value neither code defines (a
-/// register never written) only as itself.
 #[derive(Default)]
 struct Values(HashMap<u32, u32>, Vec<Vec<u32>>, Vec<Vec<u32>>);
 
 impl Values {
-    /// Whether the translation's reads `a` read what the port's `b` read.
     fn reads(&self, a: &[u32], b: &[u32]) -> bool {
         a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| self.read(x, y, 0))
     }
@@ -750,20 +696,12 @@ impl Values {
             // numbers, each code's own, say nothing of what they join)
             (Some(_), _) | (_, Some(_)) if depth >= 64 => false,
             (Some(a), Some(b)) => a.len() == b.len() && a.iter().zip(b).all(|(&p, &q)| self.read(p, q, depth + 1)),
-            // a join one code has where the other's paths agree (the
-            // translation's guard of a declined inline handler, whose
-            // failure path's value is the guarded call's, falling into
-            // the label the call jumps to): the same value when each of
-            // its incoming values is the other's
             (Some(a), None) => a.iter().all(|&p| self.read(p, y, depth + 1)),
             (None, Some(b)) => b.iter().all(|&q| self.read(x, q, depth + 1)),
-            // (a definition paired, read as the port's; else a value
-            // neither code defines, as itself)
             (None, None) => self.0.get(&x).map_or(x == y, |&m| m == y),
         }
     }
 
-    /// `a`'s definitions are `b`'s.
     fn define(&mut self, a: &[u32], b: &[u32]) {
         for (&x, &y) in a.iter().zip(b) {
             self.0.insert(x, y);
@@ -771,10 +709,6 @@ impl Values {
     }
 }
 
-/// Whether the translation's `a` does what the port's `b` does: the same
-/// op, flags, immediates and constants, its reads the port's ([`Values`]),
-/// as many definitions (jump targets are compared after the walk, nested
-/// code after that).
 fn same(cx: &Cx, v: &Values, a: &Norm, b: &Norm) -> bool {
     a.op == b.op
         && a.fl == b.fl
@@ -786,21 +720,12 @@ fn same(cx: &Cx, v: &Values, a: &Norm, b: &Norm) -> bool {
         && same_consts(cx, a.op, &a.consts, &b.consts)
 }
 
-/// An expected difference at the walk's place: its class, and the
-/// instructions of each code it covers (the walk passes over them).
 #[derive(Default)]
 struct Cover {
     class: &'static str,
-    /// The translation's instructions it covers.
     t: Vec<usize>,
-    /// The port's.
     s: Vec<usize>,
-    /// Instructions of the two that do the same though their op differs,
-    /// or that are laid out elsewhere: their definitions paired, their
-    /// targets compared as the walk's pairs' are.
     pairs: Vec<(usize, usize)>,
-    /// Positions a jump of each may land on that are the same place
-    /// (a loop laid out otherwise).
     alias: Vec<(usize, usize)>,
     /// Translation instructions whose definitions are those of another
     /// translation instruction, paired before the walk reaches them
@@ -814,8 +739,6 @@ struct Cover {
     renames: Vec<(u32, u32)>,
 }
 
-/// Whether one of `n`'s constants is a string (an `ErrorCall`'s message,
-/// a CHARSXP) that contains `needle`.
 fn says(n: &Norm, needle: &str) -> bool {
     n.consts.iter().any(|&c| {
         // SAFETY: the pool's live constant.
@@ -823,9 +746,6 @@ fn says(n: &Norm, needle: &str) -> bool {
     })
 }
 
-/// Whether `code` (a guard's guarded code, up to its way on) is the
-/// generic call of call `call`: GETFUN of its function first, the CALL of
-/// the call constant last.
 fn generic_call_of(code: &[Norm], call: Sexp) -> bool {
     // SAFETY: the guard's live call constant, read as a call only when it
     // is one.
@@ -834,10 +754,6 @@ fn generic_call_of(code: &[Norm], call: Sexp) -> bool {
     first.op == Op::GetFun && first.consts.contains(&head) && last.op == Op::Call && last.consts.first() == Some(&call)
 }
 
-/// The expected differences ([`Cover`]) the walk can be at, `t[i]` and
-/// `s[j]` not the same: known gaps of the from-source port (V2) the
-/// translation does not share, each naming the instructions it covers, so
-/// the walk compares on past it. A difference of no class is unexpected.
 fn expected(cx: &Cx, v: &Values, t: &[Norm], s: &[Norm], i: usize, j: usize) -> Option<Cover> {
     let (a, b) = (t.get(i), s.get(j));
     // a non-tail numeric switch's empty alternative: should its stop()
@@ -1003,20 +919,8 @@ fn modulus_call(cx: &Cx, v: &Values, t: &Norm, s: &Norm) -> bool {
         }
 }
 
-/// How deep nested functions are compared ([`compare`] inside a
-/// `MkClosure`): deeper ones are counted as compared to here.
 const NESTED_DEPTH: usize = 32;
 
-/// Compare the translation `t` of closure `what`'s byte code with the
-/// from-source code `s`. The two codes are walked side by side: an
-/// instruction the same as the other's is a pair, its definitions paired
-/// with the other's ([`Values`]); where they differ, an expected class
-/// ([`expected`]) names the instructions of each it covers and the walk
-/// goes on past them; a difference of no class is unexpected, the first
-/// one reported. Then the pairs' jump targets, through the pairing; then
-/// the code of each nested function, its byte code translated against the
-/// port's compiled code, the same way. The line lists the expected classes
-/// the walk passed, or says where the first unexpected difference is.
 pub fn compare(cx: &Cx, what: &str, t: &super::Checked, s: &Built) -> Result<Finding, crate::cenv::Need> {
     let mut classes: Vec<(&'static str, usize)> = Vec::new();
     let mut exprs = Exprs::default();
@@ -1037,18 +941,11 @@ pub fn compare(cx: &Cx, what: &str, t: &super::Checked, s: &Built) -> Result<Fin
     })
 }
 
-/// An `F_LINK` instruction in the code from source `s`, described: the
-/// flag marks the translation's bookkeeping only ([`unlinked`], which reads
-/// the translation's code alone), so in the port's code it is a difference,
-/// whatever its shape.
 fn linked_from_source(s: &Built) -> Option<String> {
     let k = s.ins.iter().position(|i| i.fl & crate::ir::F_LINK != 0)?;
     Some(format!("the code from source has an F_LINK instruction at {k} (the translation's bookkeeping)"))
 }
 
-/// [`compare`]'s walk of one code (`depth` its nesting): the first
-/// unexpected difference, described, or None; the expected classes passed
-/// counted into `classes`.
 fn walk(
     cx: &Cx,
     t: &Built,
@@ -1062,8 +959,6 @@ fn walk(
         return Ok(Some(d));
     }
     let ((nt, laid, linked, joins_t), (ns, _, _, joins_s)) = (normalize(t, part, true), normalize(s, part, false));
-    // (the translation's complex assignments kept: their inline codes are
-    // the parts [`parts`] must pair)
     for n in nt.iter().filter(|n| matches!(n.op, Op::BcAssign | Op::BcAssignTop)) {
         if let Some(&plan) = n.consts.first() {
             // SAFETY: the pool's live plan.
@@ -1086,8 +981,6 @@ fn walk(
     let mut alias: Vec<(usize, usize)> = Vec::new();
     let (mut i, mut j) = (0, 0);
     loop {
-        // (covered instructions passed; a guard's failure value is the
-        // guarded call's)
         while i < nt.len() && skip_t[i] {
             if let Some(&o) = same_as.get(&i)
                 && let Some(m) = nt[o].writes.first().and_then(|w| v.0.get(w)).copied()
@@ -1135,8 +1028,6 @@ fn walk(
             }
         }
     }
-    // the jump targets: where each pair's lands, the next instruction of
-    // a pair at or after it in each code, the same pair (or an alias)
     let mut t2s: HashMap<usize, usize> = HashMap::new();
     for &(a, b) in &pairs {
         t2s.insert(a, b);
@@ -1225,8 +1116,6 @@ fn walk(
                 exprs.paired.extend(crate::bcassign::part_args(cx, x, y).into_iter().map(|(_, u, v, c)| (u, v, c)));
             }
         }
-        // the steps' own index codes (a RETURN in them), walked as a
-        // part's against the port's (`arg_code`'s own)
         for (what, code_t, code_s) in own {
             // SAFETY: the plans' live elements: code objects or R_NilValue.
             let (mut it, mut is) = unsafe {
@@ -1293,13 +1182,6 @@ fn walk(
     Ok(None)
 }
 
-/// The codes of the arguments cmp.R compiles inline (a subassignment's
-/// index, a getter's or setter's `pkg::f` head; the translation's slices of
-/// its code, [`super::Checked::parts`]), each against the code the port
-/// compiled for the same expression of its plan and keeps on it
-/// ([`Comp::arg_code`]), walked as a promise's code is. `exprs` holds the
-/// walks' complex assignments ([`Exprs`]), each part's code's among them,
-/// which come before the parts inside it.
 // R: cmp.R:cmpSubassignDispatch, cmpIndices, cmpSetterDispatch, cmpGetterDispatch
 fn parts(
     cx: &Cx,
@@ -1356,20 +1238,12 @@ fn parts(
     Ok(None)
 }
 
-/// The expressions of the complex assignments' inline codes the walks met
-/// ([`parts`] pairs each part by its expression).
 #[derive(Default)]
 struct Exprs {
-    /// The translated plans' expressions with the port's and the port
-    /// step's own index code (or R_NilValue): the paired complex
-    /// assignments'.
     paired: Vec<(Sexp, Sexp, Sexp)>,
-    /// The translated plans' expressions: every complex assignment the
-    /// translation's code keeps, paired or not.
     kept: Vec<Sexp>,
 }
 
-/// One more of expected class `c` in `classes`.
 fn count(classes: &mut Vec<(&'static str, usize)>, c: &'static str) {
     match classes.iter_mut().find(|(x, _)| *x == c) {
         Some((_, n)) => *n += 1,
@@ -1377,10 +1251,7 @@ fn count(classes: &mut Vec<(&'static str, usize)>, c: &'static str) {
     }
 }
 
-/// An unexpected difference at `t[i]`, `s[j]`, described for triage.
 fn differs(cx: &Cx, nt: &[Norm], ns: &[Norm], i: usize, j: usize) -> String {
-    // (the same instruction but for its constants: the first that differs,
-    // both deparsed)
     let consts = match (nt.get(i), ns.get(j)) {
         (Some(a), Some(b)) if a.op == b.op && a.consts.len() == b.consts.len() => a
             .consts
@@ -1407,9 +1278,6 @@ fn differs(cx: &Cx, nt: &[Norm], ns: &[Norm], i: usize, j: usize) -> String {
     )
 }
 
-/// Where constants `x` and `y` differ ([`same_consts`]'s `identical()`), for
-/// the report: the path down lists and calls to the first parts that do,
-/// with their types (and attributes); none when they are the same.
 fn where_differ(cx: &Cx, x: Sexp, y: Sexp, depth: usize) -> Option<String> {
     use robigo_heap::types::{LANGSXP, LISTSXP, VECSXP};
     if same_consts(cx, Op::LdConst, &[x], &[y]) {
@@ -1458,8 +1326,6 @@ fn where_differ(cx: &Cx, x: Sexp, y: Sexp, depth: usize) -> Option<String> {
     }
 }
 
-/// Constant `c` deparsed on one line as `dput()` would ("all"), its first
-/// 300 characters.
 fn deparsed(cx: &Cx, c: Sexp) -> String {
     use crate::deparse::{DIGITS17, KEEPINTEGER, KEEPNA, NICE_NAMES, SHOWATTRIBUTES};
     // SAFETY: the pools' live constant.
@@ -1472,7 +1338,6 @@ fn deparsed(cx: &Cx, c: Sexp) -> String {
     format!("{{{}}}", String::from_utf8_lossy(&d).chars().take(300).collect::<String>())
 }
 
-/// Both codes listed, one line each, under ROBIGO_BC_CROSSCHECK_DUMP.
 fn listing(cx: &Cx, nt: &[Norm], ns: &[Norm]) -> String {
     let mut out = String::new();
     if robigo_inputs::var_os("ROBIGO_BC_CROSSCHECK_DUMP").is_some() {
@@ -1483,8 +1348,6 @@ fn listing(cx: &Cx, nt: &[Norm], ns: &[Norm]) -> String {
     out
 }
 
-/// One normalized instruction, for the report: a symbol constant by its
-/// name, a loaded constant deparsed.
 fn show(cx: &Cx, x: Option<&Norm>) -> String {
     let Some(x) = x else { return "the end".to_owned() };
     let syms = x
@@ -1535,7 +1398,6 @@ fn show(cx: &Cx, x: Option<&Norm>) -> String {
 /// robigo-rtapi's tests/conformance.rs ties the two together end to end).
 pub const RECORD_LOST: &str = "robigo: bc crosscheck: record lost:";
 
-/// [`RECORD_LOST`]'s whole line: the paths and why each write failed.
 fn record_lost_line(
     report: &std::ffi::OsStr,
     e: &std::io::Error,
@@ -1633,7 +1495,6 @@ mod tests {
         assert!(walked(&plain, &linked).is_some_and(|d| d.contains("F_LINK instruction at 1")));
     }
 
-    /// The register and the visibility a way out from 0 returns.
     fn out(code: &[Ins]) -> Option<(u16, u16)> {
         exit(code, 0).map(|(r, vis, _, _)| (r, vis))
     }
@@ -1668,9 +1529,6 @@ mod tests {
 
     #[test]
     fn joins_past_the_depth_cap_are_different() {
-        // join j joins join j - 1 and a plain value: two codes' chains of
-        // the same shape are the same below the cap, different past it
-        // (their numbers are each code's own)
         let chain = |n: u32| -> Vec<Vec<u32>> {
             (0..n).map(|j| if j == 0 { vec![1, 2] } else { vec![JOIN | (j - 1), 3] }).collect()
         };
@@ -1685,8 +1543,6 @@ mod tests {
 
     #[test]
     fn a_join_one_code_has_is_the_others_value_when_every_path_is() {
-        // the translation's join 0 of its definitions 1 and 2, the port's
-        // plain 7
         let mut v = Values(HashMap::from([(1, 7), (2, 7)]), vec![vec![1, 2]], Vec::new());
         assert!(v.read(JOIN, 7, 0));
         assert!(!v.read(JOIN, 8, 0));

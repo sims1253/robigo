@@ -44,7 +44,6 @@
 //! for. Build with `cargo build --features robigo-rtapi/native-trace-dwarf`
 //! (or `scripts/build.sh --features robigo-rtapi/native-trace-dwarf`) to
 //! get source lines.
-
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod capture;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -66,7 +65,6 @@ use std::sync::OnceLock;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
-/// The most frames a record shows.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) const MAX_FRAMES: usize = 64;
 
@@ -76,25 +74,20 @@ pub(crate) const MAX_FRAMES: usize = 64;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 static ARMED: AtomicBool = AtomicBool::new(false);
 
-/// The trace stream's file descriptor (-1 until a file is opened).
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 static FD: AtomicI32 = AtomicI32::new(-1);
 
-/// The file to open at the first record.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 static PATH: OnceLock<CString> = OnceLock::new();
 
-/// Where `ROBIGO_NATIVE_TRACE`'s value sends the records.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Sink {
     Off,
-    /// The default file, `robigo-native-trace.<pid>.log`.
     Default,
     Fd(i32),
     File(Vec<u8>),
 }
 
-/// `ROBIGO_NATIVE_TRACE`'s value, read.
 pub(crate) fn parse(v: Option<&OsStr>) -> Sink {
     let Some(v) = v else { return Sink::Off };
     match os_bytes(v) {
@@ -107,7 +100,6 @@ pub(crate) fn parse(v: Option<&OsStr>) -> Sink {
     }
 }
 
-/// Traces are on.
 #[inline(always)]
 pub(crate) fn armed() -> bool {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -156,15 +148,12 @@ pub unsafe fn init() {
     }
 }
 
-/// The stream a sink names, checked.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 enum Stream {
     Fd(i32),
     File(CString),
 }
 
-/// The sink's stream: a descriptor that is open, or a file that can be
-/// opened for writing (it exists and is writable, or its directory is).
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[allow(clippy::disallowed_methods)] // inputs: the trace's own log file and its name, a diagnostic no R code sees
 fn prepare(sink: &Sink) -> Result<Option<Stream>, String> {

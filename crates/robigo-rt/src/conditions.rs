@@ -30,7 +30,6 @@
 //!
 //! GNU R's statics (`errbuf`, `inError`, `inWarning`, `immediateWarning`,
 //! the two tokens) are per isolate, in [`CondState`].
-
 #![allow(unsafe_code)]
 
 use crate::prims;
@@ -39,48 +38,27 @@ use robigo_rtcore::RSym;
 use robigo_rtcore::{Args, Char, Cx, Encoding, Global, Out, RError, RResult, Ref, Root, Scope, ctxt};
 use std::cell::{Cell, RefCell};
 
-/// `BUFSIZE`: errors.c's message buffers.
 pub const BUFSIZE: usize = 8192;
-/// `LONGWARN`: the width at which a message moves to the next line.
 const LONGWARN: usize = 75;
-/// `R_MB_CUR_MAX` in the oracle's UTF-8 locale.
 const MB_CUR_MAX: usize = 6;
-/// errors.c's `RESULT_SIZE`: an exiting handler's result vector.
 const RESULT_SIZE: usize = 4;
 
-/// The condition system's per-isolate state: GNU R's statics and C
-/// globals of `errors.c` and the options that mirror them.
 #[derive(robigo_rtcore::Persist)]
 pub struct CondState {
-    /// The symbols S3 dispatch names.
     pub s3: crate::dispatch::S3Syms,
-    /// `R_HandlerResultToken`: the last element of an exiting handler's
-    /// result vector.
     pub handler_result_token: Global,
-    /// `errbuf`: the last error's report (or, while handlers run, its
-    /// message); `geterrmessage()`.
     pub errbuf: RefCell<Vec<u8>>,
-    /// `inError`: 1 while an error is reported, 2 while the traceback is
-    /// saved, 3 while `options(error)` runs.
     pub in_error: Cell<i32>,
-    /// `inWarning`, `inPrintWarnings`, `immediateWarning`,
-    /// `noBreakWarning`.
     pub in_warning: Cell<bool>,
     pub in_print_warnings: Cell<bool>,
     pub immediate_warning: Cell<bool>,
     pub no_break_warning: Cell<bool>,
-    // (`R_ShowErrorMessages`, `R_ShowErrorCalls`, `R_ShowWarnCalls`,
-    // `R_NShowCalls` and `R_WarnLength` are the isolate's
-    // `Cx::report_options`, which `options()` sets)
-    /// R_LookupMethod's memo and installS3Signature's (dispatch.rs).
     #[persist(rebuild = "Default::default()")]
     pub method_memo: RefCell<crate::dispatch::MethodMemo>,
     #[persist(rebuild = "Default::default()")]
     pub sig_memo: RefCell<crate::dispatch::SigMemo>,
-    /// usemethod's methods by (generic, class vector, defining environment).
     #[persist(rebuild = "Default::default()")]
     pub dispatch_memo: RefCell<crate::dispatch::DispatchMemo>,
-    /// DispatchGroup's methods by (generic, group, class vector).
     #[persist(rebuild = "Default::default()")]
     pub group_memo: RefCell<crate::dispatch::GroupMemo>,
     /// R_data_class2's cached implicit class vectors (marked not mutable).
@@ -95,25 +73,17 @@ pub struct CondState {
     /// no overflow block and no attributes, is not `topenv`'s answer.
     #[persist(rebuild = "Default::default()")]
     pub topenv_shapes: RefCell<Vec<Global>>,
-    /// Method frame shapes by their code's shape (dispatch.rs,
-    /// `method_shape`).
     #[persist(rebuild = "Default::default()")]
     pub method_shapes: RefCell<crate::dispatch::MethodShapes>,
-    /// Match plans of methods called with their generics' arguments
-    /// (args.rs, `method_plan_get`).
     #[persist(rebuild = "Default::default()")]
     pub(crate) method_plans: RefCell<crate::args::MethodPlans>,
     /// dispatchMethod's `static int option` (R_USEMETHOD_FORWARD_LOCALS):
     /// -1 until the first generic with a local that is not a formal.
     pub forward_locals: Cell<i8>,
-    /// errors.c's `trycatch_callback` and `wceh_callback`, the functions
-    /// C-level tryCatch calls back through, made on first use
-    /// (`R_PreserveObject`).
     c_callbacks: RefCell<[Option<Global>; 2]>,
 }
 
 impl CondState {
-    /// The state of a new session.
     pub fn new(cx: &mut Cx) -> CondState {
         // R: errors.c:do_addCondHands, `allocVector(VECSXP, 1)`
         let token = cx.alloc_vector_raw(VECSXP, 1).expect("robigo: no room for the condition system");
@@ -143,8 +113,6 @@ impl CondState {
     }
 }
 
-/// Typed condition-system and internal-generic dispatch hook layer for
-/// [`robigo_rtcore::HooksBuilder::with_conditions`].
 pub(crate) const fn hooks() -> robigo_rtcore::ConditionHooks {
     robigo_rtcore::ConditionHooks {
         error: error_hook,
@@ -157,15 +125,12 @@ pub(crate) const fn hooks() -> robigo_rtcore::ConditionHooks {
     }
 }
 
-/// The isolate's condition state.
 pub fn state(cx: &Cx) -> &CondState {
     &prims::state(cx).cond
 }
 
 // ---- small helpers --------------------------------------------------------------
 
-/// The string's bytes truncated to at most `n` bytes at a UTF-8 character
-/// boundary (`mbcsTruncateToValid` after a `vsnprintf` into `n + 1`).
 fn trunc(b: &[u8], n: usize) -> &[u8] {
     if b.len() <= n {
         return b;
@@ -178,29 +143,23 @@ fn trunc(b: &[u8], n: usize) -> &[u8] {
     &b[..k]
 }
 
-/// `Rstrncat(dest, src, n)`: append at most `n` bytes, not splitting a
-/// character.
 fn strncat(dest: &mut Vec<u8>, src: &[u8], n: usize) {
     dest.extend_from_slice(trunc(src, n));
 }
 
-/// `ERRBUFCAT(txt)`.
 fn errbufcat(buf: &mut Vec<u8>, txt: &[u8]) {
     let n = BUFSIZE.saturating_sub(buf.len());
     strncat(buf, txt, n);
 }
 
-/// `wd(buf)`: the display width of UTF-8 text.
 pub fn wd(b: &[u8]) -> usize {
     String::from_utf8_lossy(b).chars().map(|c| robigo_text::ri18n_wcwidth(c as u32).max(0) as usize).sum()
 }
 
-/// The first line of `b`.
 fn line1(b: &[u8]) -> &[u8] {
     b.split(|&c| c == b'\n').next().unwrap_or(b)
 }
 
-/// `CHAR(STRING_ELT(deparse1s(call), 0))`.
 fn dcall(cx: &Cx, call: Ref<'_>) -> Vec<u8> {
     match crate::deparse::deparse1s(cx, call) {
         Ok(b) => b,
@@ -247,7 +206,6 @@ fn force_call_promises(cx: &mut Cx, call: Root<'_>) -> RResult<()> {
     })
 }
 
-/// A rooted symbol.
 fn sym<'s>(cx: &mut Cx, s: Scope<'s>, name: &[u8]) -> RResult<Root<'s>> {
     let o = s.out(cx);
     let r = o.root();
@@ -255,7 +213,6 @@ fn sym<'s>(cx: &mut Cx, s: Scope<'s>, name: &[u8]) -> RResult<Root<'s>> {
     Ok(r)
 }
 
-/// `mkString(b)`, rooted.
 fn mk_string<'s>(cx: &mut Cx, s: Scope<'s>, b: &[u8]) -> RResult<Root<'s>> {
     let o = s.out(cx);
     let r = o.root();
@@ -263,12 +220,10 @@ fn mk_string<'s>(cx: &mut Cx, s: Scope<'s>, b: &[u8]) -> RResult<Root<'s>> {
     Ok(r)
 }
 
-/// `GetOption1(install(name))` (`.Options` is rtbuiltins' options.rs).
 fn get_option1<'s>(cx: &mut Cx, s: Scope<'s>, name: &[u8]) -> RResult<Root<'s>> {
     robigo_rtbuiltins::options::get_option(cx, s, name)
 }
 
-/// `asInteger(x)` for an option's value: NA for anything not a number.
 fn as_integer_opt(x: Ref<'_>) -> Option<i32> {
     match x.len() {
         Some(n) if n >= 1 => {}
@@ -292,8 +247,6 @@ fn as_integer_opt(x: Ref<'_>) -> Option<i32> {
     None
 }
 
-/// Evaluate `call` in `env` keeping `R_Visible` (`evalKeepVis`); the
-/// value dropped.
 fn eval_keep_vis(cx: &mut Cx, call: Root<'_>, env: Root<'_>) -> RResult<()> {
     let vis = cx.visible();
     let r = cx.scope(|cx, s| {
@@ -304,8 +257,6 @@ fn eval_keep_vis(cx: &mut Cx, call: Root<'_>, env: Root<'_>) -> RResult<()> {
     r
 }
 
-/// `lang3(R_DoubleColonSymbol, R_BaseSymbol, R_QuoteSymbol)` applied to
-/// `call`: `base::quote(call)`, rooted.
 fn base_quote<'s>(cx: &mut Cx, s: Scope<'s>, call: Option<Root<'_>>) -> RResult<Root<'s>> {
     let dc = sym(cx, s, b"::")?;
     let base = sym(cx, s, b"base")?;
@@ -321,7 +272,6 @@ fn base_quote<'s>(cx: &mut Cx, s: Scope<'s>, call: Option<Root<'_>>) -> RResult<
     Ok(r)
 }
 
-/// The handler-stack entry's fields.
 mod entry {
     pub const CLASS: usize = 0;
     pub const HANDLER: usize = 2;
@@ -329,19 +279,15 @@ mod entry {
     pub const RETURN_RESULT: usize = 4;
 }
 
-/// `ENTRY_*(e)`: field `i` of a handler entry.
 fn entry_elt<'g>(e: Ref<'g>, i: usize) -> Ref<'g> {
     e.as_vector::<Ref<'_>>().expect("robigo: a handler entry that is not a list").get(i)
 }
 
-/// `IS_CALLING_ENTRY(e)`: its `LEVELS`.
 fn is_calling(e: Ref<'_>) -> bool {
     // SAFETY: a live object; gp is a header field.
     unsafe { e.sexp().gp() != 0 }
 }
 
-/// The handler stack's first entry whose class `pred` accepts, as the
-/// stack cell (`list`) holding it.
 fn find_handler<'g>(cx: &'g Cx, pred: impl Fn(&[u8]) -> bool) -> Option<Ref<'g>> {
     // (a signal: the JIT witness notes it while cmp.R runs under watch)
     crate::witness::signalled(cx);
@@ -358,7 +304,6 @@ fn find_handler<'g>(cx: &'g Cx, pred: impl Fn(&[u8]) -> bool) -> Option<Ref<'g>>
     None
 }
 
-/// `R_HandlerStack = CDR(list)`.
 fn pop_handlers_to(cx: &mut Cx, list: Root<'_>) {
     cx.scope(|cx, s| {
         let rest = list.bind(cx).as_cons().expect("robigo: a handler stack cell").cdr();
@@ -369,9 +314,6 @@ fn pop_handlers_to(cx: &mut Cx, list: Root<'_>) {
 
 // ---- errors ---------------------------------------------------------------------
 
-/// The isolate's error hook: GNU R's `errorcall(call, "%s", msg)`, the
-/// handler walk (`vsignalError`) then the default handling
-/// (`verrorcall_dflt`). Returns the token of the exit that leaves.
 // R: errors.c:errorcall
 pub fn error_hook(cx: &mut Cx, call: Option<Root<'_>>, msg: &[u8]) -> RError {
     let msg = robigo_rtcore::c_str_bytes(msg);
@@ -453,9 +395,6 @@ pub fn warning_condition_hook(cx: &mut Cx, call: Option<Root<'_>>, c: &robigo_rt
     })
 }
 
-/// The base class of a condition [`make_condition`] builds: GNU R's two
-/// builders, `R_vmakeErrorCondition`'s "error" and
-/// `R_vmakeWarningCondition`'s "warning".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CondBase {
     Error,
@@ -463,7 +402,6 @@ enum CondBase {
 }
 
 impl CondBase {
-    /// The class after the condition's own, before "condition".
     fn class(self) -> &'static str {
         match self {
             CondBase::Error => "error",
@@ -472,10 +410,6 @@ impl CondBase {
     }
 }
 
-/// `R_vmakeErrorCondition` / `R_vmakeWarningCondition(call, class,
-/// subclass, nextra, msg)` (by `base`) and
-/// `R_setConditionField` of each of `fields`: the list `(message, call,
-/// fields...)`, named, of class `c(subclass, class, base, "condition")`.
 // R: errors.c:R_vmakeErrorCondition, R_vmakeWarningCondition, R_setConditionField
 #[allow(clippy::too_many_arguments)]
 fn make_condition<'s>(
@@ -635,9 +569,6 @@ fn signal_error(cx: &mut Cx, call: Option<Root<'_>>, msg: &[u8]) -> Option<RErro
     }
 }
 
-/// `gotoExitingHandler(cond, call, entry)`: the handler's result vector
-/// filled (condition, call, handler), then `findcontext(CTXT_FUNCTION,
-/// rho, result)` to the frame that established it.
 // R: errors.c:gotoExitingHandler
 fn goto_exiting_handler(cx: &mut Cx, cond: Root<'_>, call: Option<Root<'_>>, entry: Root<'_>) -> RError {
     cx.scope(|cx, s| {
@@ -828,11 +759,6 @@ pub fn fixup_exiting_handler_result(cx: &mut Cx, result: Root<'_>) {
     });
 }
 
-/// `R_ConciseTraceback(call, skip)`: the function names of the function
-/// and builtin records from the innermost outwards, `a -> b -> c` from the
-/// outermost, starting after the last `stop`, `warning`,
-/// `suppressWarnings` or `.signalSimpleWarning`; empty when it adds
-/// nothing to the call.
 // R: errors.c:R_ConciseTraceback
 pub fn concise_traceback(cx: &Cx, call: Option<Ref<'_>>, mut skip: usize) -> Vec<u8> {
     let nshow = cx.report_options().n_show_calls.get();
@@ -905,9 +831,6 @@ pub fn concise_traceback(cx: &Cx, call: Option<Ref<'_>>, mut skip: usize) -> Vec
     buf
 }
 
-/// `verrorcall_dflt(call, "%s", msg)`: the report written to `errbuf` and
-/// shown (`Error in CALL : MSG`, the traceback line, the deferred
-/// warnings), then `jump_to_top_ex`.
 // R: errors.c:verrorcall_dflt
 pub fn verrorcall_dflt(cx: &mut Cx, call: Option<Root<'_>>, msg: &[u8]) -> RError {
     let st = state(cx);
@@ -1090,8 +1013,6 @@ fn jump_to_top_ex(
         restore(cx);
         return e;
     }
-    // only an interactive session, options(error) or
-    // options(catch.script.errors) save the traceback
     let catch_script_errors = cx.scope(|cx, s| {
         get_option1(cx, s, b"catch.script.errors")
             .map(|c| {
@@ -1124,9 +1045,6 @@ fn jump_to_top_ex(
     }
 }
 
-/// `R_GetTracebackOnly(skip)`'s walk: the calls of the function and
-/// builtin records from the innermost out, the first `skip` left out,
-/// paired with each record's srcref so callers attach it like GNU R.
 // R: errors.c:R_GetTracebackOnly
 fn traceback_calls<'s>(cx: &mut Cx, s: Scope<'s>, mut skip: usize) -> RResult<Vec<(Root<'s>, Root<'s>)>> {
     let mut v = Vec::new();
@@ -1147,8 +1065,6 @@ fn traceback_calls<'s>(cx: &mut Cx, s: Scope<'s>, mut skip: usize) -> RResult<Ve
     Ok(v.into_iter().map(|(c, sr)| (s.root(cx, c), s.root(cx, sr))).collect())
 }
 
-/// `.Traceback`: the calls of the function and builtin records, each
-/// duplicated (`R_GetTracebackOnly(0)`), as the symbol's value.
 // R: errors.c:R_GetTracebackOnly
 fn save_traceback(cx: &mut Cx) -> RResult<()> {
     cx.scope(|cx, s| {
@@ -1184,9 +1100,6 @@ fn save_traceback(cx: &mut Cx) -> RResult<()> {
     })
 }
 
-/// `.Internal(traceback(skip))`: the calls of the function and builtin
-/// records, the innermost `skip` left out, each deparsed: a pairlist of
-/// character vectors (`R_GetTraceback`).
 // R: errors.c:do_traceback, R_GetTraceback
 pub fn do_traceback(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     check_arity(cx, call, args, "traceback", 1)?;
@@ -1228,8 +1141,6 @@ pub fn do_traceback(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     })
 }
 
-/// `try_jump_to_restart()`: an invocation of the innermost `browser`,
-/// `tryRestart` or `abort` restart on the restart stack, if there is one.
 // R: errors.c:try_jump_to_restart
 fn try_jump_to_restart(cx: &mut Cx) -> Option<RError> {
     cx.scope(|cx, s| {
@@ -1252,14 +1163,10 @@ fn try_jump_to_restart(cx: &mut Cx) -> Option<RError> {
     })
 }
 
-/// `RESTART_EXIT(r)`.
 fn restart_exit(r: Ref<'_>) -> Ref<'_> {
     r.as_vector::<Ref<'_>>().expect("robigo: a restart that is not a list").get(1)
 }
 
-/// `invokeRestart(r, arglist)`: the restart stack popped to `r`'s entry,
-/// then a jump to its frame carrying the arguments (an internal restart: a
-/// jump to its context); a restart with no exit is the top level.
 // R: errors.c:invokeRestart
 fn invoke_restart(cx: &mut Cx, r: Root<'_>, arglist: Root<'_>) -> RError {
     cx.scope(|cx, s| {
@@ -1294,7 +1201,6 @@ fn invoke_restart(cx: &mut Cx, r: Root<'_>, arglist: Root<'_>) -> RError {
     })
 }
 
-/// The record on the chain at `addr` (an internal restart's exit).
 fn context_at(cx: &Cx, addr: usize) -> Option<robigo_rtcore::ContextId> {
     let mut c = Some(cx.global_context());
     while let Some(r) = c {
@@ -1306,8 +1212,6 @@ fn context_at(cx: &Cx, addr: usize) -> Option<robigo_rtcore::ContextId> {
     None
 }
 
-/// `checkRestartStacks(cptr)`: an old record (one whose stacks are not the
-/// current ones) takes an internal restart only with its restart bit set.
 // R: errors.c:checkRestartStacks
 fn check_restart_stacks(cx: &mut Cx, c: robigo_rtcore::ContextId) -> RResult<()> {
     let ok = {
@@ -1318,8 +1222,6 @@ fn check_restart_stacks(cx: &mut Cx, c: robigo_rtcore::ContextId) -> RResult<()>
     if ok { Ok(()) } else { Err(cx.error("handler or restart stack mismatch in old restart")) }
 }
 
-/// `addInternalRestart(cptr, cname)`: a restart named `cname` whose exit
-/// is the record `c` (an external pointer to it), pushed.
 // R: errors.c:addInternalRestart
 fn add_internal_restart(cx: &mut Cx, c: robigo_rtcore::ContextId, cname: &[u8]) -> RResult<()> {
     check_restart_stacks(cx, c)?;
@@ -1347,10 +1249,6 @@ fn add_internal_restart(cx: &mut Cx, c: robigo_rtcore::ContextId, cname: &[u8]) 
     })
 }
 
-/// `R_InsertRestartHandlers(cptr, cname)`: on the record `c`, an error
-/// handler (`options(browser.error.handler)` if a function, else
-/// `R_RestartToken`, which sends an error to the default handling) and the
-/// internal restart `cname`.
 // R: errors.c:R_InsertRestartHandlers
 pub(crate) fn insert_restart_handlers(cx: &mut Cx, c: robigo_rtcore::ContextId, cname: &[u8]) -> RResult<()> {
     check_restart_stacks(cx, c)?;
@@ -1383,8 +1281,6 @@ pub(crate) fn insert_restart_handlers(cx: &mut Cx, c: robigo_rtcore::ContextId, 
     add_internal_restart(cx, c, cname)
 }
 
-/// `jump_to_toplevel()`: no traceback, no `options(error)`, warnings
-/// printed, restarts ignored: the jump to the top-level context.
 // R: errors.c:jump_to_toplevel
 pub fn jump_to_toplevel(cx: &mut Cx) -> RError {
     jump_to_top_ex(cx, false, false, true, true, true, None)
@@ -1392,9 +1288,6 @@ pub fn jump_to_toplevel(cx: &mut Cx) -> RError {
 
 // ---- warnings -------------------------------------------------------------------
 
-/// The isolate's warning hook: GNU R's `warningcall(call, "%s", msg)`
-/// (`vsignalWarning`): `.signalSimpleWarning(msg, base::quote(call))` in
-/// base when base defines it, else the default handling.
 // R: errors.c:vsignalWarning
 pub fn warning_hook(cx: &mut Cx, call: Option<Root<'_>>, msg: &[u8]) -> RResult<()> {
     let msg = robigo_rtcore::c_str_bytes(msg);
@@ -1424,15 +1317,12 @@ pub fn warning_hook(cx: &mut Cx, call: Option<Root<'_>>, msg: &[u8]) -> RResult<
     vwarningcall_dflt(cx, call, msg)
 }
 
-/// `SYMVALUE(sym) != R_UnboundValue`: `sym` is bound in base.
 fn base_bound(cx: &Cx, sym: Root<'_>) -> bool {
     let s = sym.bind(cx).as_sym().unwrap();
     let robigo_rtcore::View::Env(base) = cx.base_env().view() else { unreachable!() };
     !matches!(cx.frame_binding(base, s), robigo_rtcore::Lookup::Unbound)
 }
 
-/// `vwarningcall_dflt(call, "%s", msg)`: under `options(warn)`, collected
-/// (0), printed at once (1), or turned into an error (2 and above).
 // R: errors.c:vwarningcall_dflt
 pub fn vwarningcall_dflt(cx: &mut Cx, call: Option<Root<'_>>, msg: &[u8]) -> RResult<()> {
     if state(cx).in_warning.get() {
@@ -1528,8 +1418,6 @@ pub fn vwarningcall_dflt(cx: &mut Cx, call: Option<Root<'_>>, msg: &[u8]) -> RRe
     })
 }
 
-/// A message formatted into a buffer of `psize` (`Rvsnprintf_mbcs`), with
-/// `RprintTrunc`'s " [... truncated]" when it did not fit.
 // R: errors.c:RprintTrunc
 fn print_trunc(msg: &[u8], psize: usize) -> Vec<u8> {
     let mut b = trunc(msg, psize.saturating_sub(1)).to_vec();
@@ -1543,9 +1431,6 @@ fn print_trunc(msg: &[u8], psize: usize) -> Vec<u8> {
     b
 }
 
-/// `PrintWarnings()`: the deferred warnings written ("Warning message:",
-/// "Warning messages:", or a count), saved as `last.warning`, the list
-/// cleared.
 // R: errors.c:PrintWarnings
 pub fn print_warnings(cx: &mut Cx) {
     let n = cx.collected_warnings().len();
@@ -1620,8 +1505,6 @@ pub fn print_warnings(cx: &mut Cx) {
     cx.clear_warnings();
 }
 
-/// `last.warning`: a list of the warnings' calls named by their messages,
-/// in base.
 fn save_last_warning(cx: &mut Cx) -> RResult<()> {
     cx.scope(|cx, s| {
         let o = s.out(cx);
@@ -1651,14 +1534,10 @@ fn save_last_warning(cx: &mut Cx) -> RResult<()> {
 
 // ---- the .Internals ---------------------------------------------------------------
 
-/// `checkArity(op, args)` of one of these `.Internal`s
-/// (`crate::prims::check_arity`: `error()`'s, against the context's call).
 fn check_arity(cx: &mut Cx, call: Root<'_>, args: Args<'_>, name: &str, n: usize) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), name, n, true)
 }
 
-/// `asLogical(x)` as `do_stop`/`do_warning` read their flags: TRUE, FALSE
-/// or NA (None).
 fn as_logical(cx: &Cx, x: Ref<'_>) -> Option<bool> {
     match robigo_rtbuiltins::util::as_logical(cx, x) {
         i32::MIN => None,
@@ -1666,9 +1545,6 @@ fn as_logical(cx: &Cx, x: Ref<'_>) -> Option<bool> {
     }
 }
 
-/// `findCall()`: the call of the first function record below the
-/// innermost (the closure that called `stop` or `warning`), R_NilValue at
-/// the top level.
 // R: errors.c:findCall
 fn find_call(cx: &Cx) -> Ref<'_> {
     let mut c = cx.global_context().next();
@@ -1684,9 +1560,6 @@ fn find_call(cx: &Cx) -> Ref<'_> {
     cx.nil()
 }
 
-/// The message argument of `stop`/`warning`: `coerceVector(x, STRSXP)`'s
-/// first element translated (`translateChar`), None when it is not a valid
-/// string (`isValidString`).
 // R: errors.c:do_stop, do_warning
 fn message_arg(cx: &mut Cx, x: Root<'_>) -> RResult<Option<Vec<u8>>> {
     let v = x.bind(cx);
@@ -1706,7 +1579,6 @@ fn message_arg(cx: &mut Cx, x: Root<'_>) -> RResult<Option<Vec<u8>>> {
     r.map_err(|m| cx.error(&m))
 }
 
-/// `.Internal(stop(call., message))`.
 // R: errors.c:do_stop
 pub fn do_stop(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, _out: Out<'_>) -> RResult<()> {
     check_arity(cx, call, args, "stop", 2)?;
@@ -1726,8 +1598,6 @@ pub fn do_stop(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, _out
     })
 }
 
-/// `.Internal(warning(call., immediate., noBreaks., message))`: the
-/// message, invisibly.
 // R: errors.c:do_warning
 pub fn do_warning(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     check_arity(cx, call, args, "warning", 4)?;
@@ -1757,7 +1627,6 @@ pub fn do_warning(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
     })
 }
 
-/// `.Internal(geterrmessage())`.
 // R: errors.c:do_geterrmessage
 pub fn do_geterrmessage(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     check_arity(cx, call, args, "geterrmessage", 0)?;
@@ -1769,7 +1638,6 @@ pub fn do_geterrmessage(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
     })
 }
 
-/// `.Internal(seterrmessage(msg))`.
 // R: errors.c:do_seterrmessage
 pub fn do_seterrmessage(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     check_arity(cx, call, args, "seterrmessage", 1)?;
@@ -1784,7 +1652,6 @@ pub fn do_seterrmessage(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
     Ok(())
 }
 
-/// `.Internal(printDeferredWarnings())`.
 // R: errors.c:do_printDeferredWarnings
 pub fn do_print_deferred_warnings(
     cx: &mut Cx,
@@ -1803,9 +1670,6 @@ pub fn do_print_deferred_warnings(
     Ok(())
 }
 
-/// `.Internal(.addCondHands(classes, handlers, parentenv, target,
-/// calling))`: one entry per class pushed (the first class innermost),
-/// sharing one result vector; the old stack returned.
 // R: errors.c:do_addCondHands
 pub fn do_add_cond_hands(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     check_arity(cx, call, args, ".addCondHands", 5)?;
@@ -1855,11 +1719,6 @@ pub fn do_add_cond_hands(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root
     })
 }
 
-/// `.Internal(.addGlobHands(classes, handlers, parentenv, target,
-/// calling))` (`globalCallingHandlers`): with no handlers established
-/// below the top level, the global handlers made anew from these (as
-/// `.addCondHands` makes entries, on an empty stack), and every record
-/// down to the top level given them.
 // R: errors.c:do_addGlobHands
 pub fn do_add_glob_hands(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     check_arity(cx, call, args, ".addGlobHands", 5)?;
@@ -1880,7 +1739,6 @@ pub fn do_add_glob_hands(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<
     Ok(())
 }
 
-/// `.Internal(.resetCondHands(stack))`.
 // R: errors.c:do_resetCondHands
 pub fn do_reset_cond_hands(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     check_arity(cx, call, args, ".resetCondHands", 1)?;
@@ -1889,8 +1747,6 @@ pub fn do_reset_cond_hands(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Ro
     Ok(())
 }
 
-/// `findConditionHandler(cond)`: the handler stack's first entry whose
-/// class is one of the condition's classes.
 // R: errors.c:findConditionHandler
 fn find_condition_handler<'g>(cx: &'g Cx, cond: Ref<'g>) -> Option<Ref<'g>> {
     let classes = robigo_rtbuiltins::attrib::get_value(cond, b"class")?;
@@ -1899,10 +1755,6 @@ fn find_condition_handler<'g>(cx: &'g Cx, cond: Ref<'g>) -> Option<Ref<'g>> {
     find_handler(cx, |c| names.contains(&c))
 }
 
-/// `.Internal(.signalCondition(cond, message, call))`: each handler for
-/// the condition's classes, innermost first (each popped while it runs):
-/// a calling handler is called with the condition (in the global
-/// environment), an exiting one is a jump; the stack restored after.
 // R: errors.c:do_signalCondition
 pub fn do_signal_condition(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     check_arity(cx, call, args, ".signalCondition", 3)?;
@@ -1945,7 +1797,6 @@ pub fn do_signal_condition(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Ro
     })
 }
 
-/// `.Internal(.dfltWarn(message, call))`.
 // R: errors.c:do_dfltWarn
 pub fn do_dflt_warn(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     check_arity(cx, call, args, ".dfltWarn", 2)?;
@@ -1964,7 +1815,6 @@ pub fn do_dflt_warn(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     Ok(())
 }
 
-/// `.Internal(.dfltStop(message, call))`.
 // R: errors.c:do_dfltStop
 pub fn do_dflt_stop(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, _out: Out<'_>) -> RResult<()> {
     check_arity(cx, call, args, ".dfltStop", 2)?;
@@ -1981,8 +1831,6 @@ pub fn do_dflt_stop(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     Err(verrorcall_dflt(cx, ec, &msg))
 }
 
-/// `.Internal(.getRestart(i))`: the `i`th restart on the stack, the
-/// `abort` restart one past its end, NULL after.
 // R: errors.c:do_getRestart
 pub fn do_get_restart(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     check_arity(cx, call, args, ".getRestart", 1)?;
@@ -2020,7 +1868,6 @@ pub fn do_get_restart(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
     Ok(())
 }
 
-/// `CHECK_RESTART(r)`.
 fn check_restart(cx: &mut Cx, r: Root<'_>) -> RResult<()> {
     let r = r.bind(cx);
     if r.sexptype() != VECSXP || r.len().unwrap_or(0) < 2 {
@@ -2029,7 +1876,6 @@ fn check_restart(cx: &mut Cx, r: Root<'_>) -> RResult<()> {
     Ok(())
 }
 
-/// `.Internal(.addRestart(restart))`.
 // R: errors.c:do_addRestart
 pub fn do_add_restart(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     check_arity(cx, call, args, ".addRestart", 1)?;
@@ -2045,9 +1891,6 @@ pub fn do_add_restart(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
     Ok(())
 }
 
-/// `.Internal(.addTryHandlers())`: the calling function's record takes a
-/// `tryRestart` (its restart bit set): an error the handlers do not catch
-/// is reported, then the function returns `R_RestartToken`.
 // R: errors.c:do_addTryHandlers
 pub fn do_add_try_handlers(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     check_arity(cx, call, args, ".addTryHandlers", 0)?;
@@ -2063,7 +1906,6 @@ pub fn do_add_try_handlers(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Ro
     Ok(())
 }
 
-/// `.Internal(.invokeRestart(r, args))`.
 // R: errors.c:do_invokeRestart
 pub fn do_invoke_restart(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, _out: Out<'_>) -> RResult<()> {
     check_arity(cx, call, args, ".invokeRestart", 2)?;
@@ -2071,8 +1913,6 @@ pub fn do_invoke_restart(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root
     Err(invoke_restart(cx, args.root(0), args.root(1)))
 }
 
-/// `.Internal(interruptsSuspended(susp))`: the flag before, set from the
-/// argument if one is given.
 // R: errors.c:do_interruptsSuspended
 pub fn do_interrupts_suspended(
     cx: &mut Cx,
@@ -2119,7 +1959,6 @@ pub fn try_eval(cx: &mut Cx, e: Root<'_>, env: Root<'_>, silent: bool, out: Out<
 
 // ---- C-level tryCatch (R_tryCatch, R_withCallingErrorHandler) ---------------
 
-/// errors.c's `trycatch_callback_source`, verbatim.
 const TRYCATCH_CALLBACK: &str = "function(addr, classes, fin) {\n\
     handler <- function(cond)\n\
         .Internal(C_tryCatchHelper(addr, 1L, cond))\n\
@@ -2132,11 +1971,8 @@ const TRYCATCH_CALLBACK: &str = "function(addr, classes, fin) {\n\
     do.call('tryCatch', args)\n\
 }";
 
-/// errors.c's `wceh_callback_source`, verbatim.
 const WCEH_CALLBACK: &str = "function(cond) .Internal(C_tryCatchHelper(addr, 1L, cond))";
 
-/// `R_ParseEvalString(src, R_BaseNamespace)` of the callback `which` (0:
-/// `trycatch_callback`, 1: `wceh_callback`), made once per isolate.
 // R: errors.c:R_tryCatch, R_withCallingErrorHandler; util.c:R_ParseEvalString
 fn c_callback<'s>(cx: &mut Cx, s: Scope<'s>, which: usize) -> RResult<Root<'s>> {
     if let Some(g) = &state(cx).c_callbacks.borrow()[which] {
@@ -2185,12 +2021,6 @@ pub fn eval_trycatch_callback(cx: &mut Cx, addr: Root<'_>, conds: Root<'_>, fin:
     })
 }
 
-/// `R_withCallingErrorHandler`'s handler pushed: `wceh_callback` with a
-/// new environment holding `addr` (enclosed by the base namespace) as its
-/// own, made a calling handler for `"error"` (`mkHandlerEntry(wceh_class,
-/// R_GlobalEnv, h, R_NilValue, R_NilValue, TRUE)`) on top of
-/// `R_HandlerStack`. The old stack is the result, for C to put back after
-/// the body.
 // R: errors.c:R_withCallingErrorHandler
 pub fn push_calling_error_handler<'s>(cx: &mut Cx, s: Scope<'s>, addr: Root<'_>) -> RResult<Root<'s>> {
     let cb = c_callback(cx, s, 1)?;
@@ -2250,9 +2080,6 @@ pub fn onintr_hook(cx: &mut Cx) -> RResult<()> {
     Err(interrupt_to_top(cx))
 }
 
-/// onintrEx's end once no handler took the interrupt: the console's
-/// newline and the jump to the top level, trying the user's error
-/// handling unless `options(interrupt)` is set.
 // R: errors.c:onintrEx
 fn interrupt_to_top(cx: &mut Cx) -> RError {
     let try_user_error = match cx.scope(|cx, s| -> RResult<bool> {
@@ -2266,10 +2093,6 @@ fn interrupt_to_top(cx: &mut Cx) -> RError {
     jump_to_top_ex(cx, true, try_user_error, true, true, false, None)
 }
 
-/// `onintrNoResume()` (`onintrEx(FALSE)`), the console read's interrupt
-/// (sys-std.c's `handleInterrupt`): the `interrupt` condition signalled with
-/// no `resume` restart, then the console's newline and the jump to the top
-/// level, as [`onintr_hook`]'s.
 // R: errors.c:onintrEx, unix/sys-std.c:handleInterrupt
 pub fn onintr_no_resume(cx: &mut Cx) -> RError {
     if let Err(e) = signal_interrupt(cx) {
@@ -2278,11 +2101,6 @@ pub fn onintr_no_resume(cx: &mut Cx) -> RError {
     interrupt_to_top(cx)
 }
 
-/// `signalInterrupt()`: the handlers for `interrupt` or `condition`,
-/// innermost first, each popped as it runs. A calling handler is called
-/// with a new interrupt condition in the global environment; an exiting
-/// one is a jump with it (no call). The stack is put back after them, then
-/// `options(interrupt)` is called.
 // R: errors.c:signalInterrupt, findInterruptHandler
 fn signal_interrupt(cx: &mut Cx) -> RResult<()> {
     cx.scope(|cx, s| {
@@ -2317,8 +2135,6 @@ fn signal_interrupt(cx: &mut Cx) -> RResult<()> {
     })
 }
 
-/// `getInterruptCondition()`: an empty list of class `c("interrupt",
-/// "condition")`.
 // R: errors.c:getInterruptCondition
 fn interrupt_condition<'s>(cx: &mut Cx, s: Scope<'s>) -> RResult<Root<'s>> {
     let o = s.out(cx);

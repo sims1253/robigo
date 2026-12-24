@@ -1,5 +1,3 @@
-//! A symbol rule that gives a heap bit is refused before the symbol is made
-//! (its own process: the rule is registered once per process).
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use robigo_heap::types::SYMSXP;
 use robigo_heap::{Core, StatsMode, flags, set_symbol_bits};
@@ -22,8 +20,6 @@ fn a_symbol_rule_with_a_heap_bit_is_refused() {
         assert!(msg.contains("only NO_TRACKREFS is a symbol's"), "{msg}");
     }
     assert_eq!(c.census_by_type()[SYMSXP as usize], symbols, "a refused symbol is not counted");
-    // nor noted in the allocation statistics (its name's CHARSXP is made,
-    // and noted, before the arena refuses the rule)
     let report = c.stats_report();
     assert!(!report.contains("SYMSXP"), "{report}");
     // the arena's lock was released

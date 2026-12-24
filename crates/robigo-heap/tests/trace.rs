@@ -2,19 +2,16 @@
 //! shows, and that a visitor may rewrite them (a moving collector forwards
 //! each edge in place, through the same traces as the marking one). No FFI:
 //! Miri runs this file.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use robigo_heap::{Sexp, Trace, Visitor};
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::VecDeque;
 
-/// Fake addresses: never dereferenced here.
 fn obj(n: usize) -> Sexp {
     // SAFETY: only compared and counted, never read through.
     unsafe { Sexp::from_word(std::ptr::without_provenance_mut(n * 16)) }
 }
 
-/// Records each edge it is shown.
 #[derive(Default)]
 struct Seen(Vec<usize>);
 
@@ -24,7 +21,6 @@ impl Visitor for Seen {
     }
 }
 
-/// Rewrites each edge, as a moving collector forwards it.
 struct Forward;
 
 impl Visitor for Forward {
@@ -131,9 +127,6 @@ fn root_sets_combine_as_tuples_and_references() {
     assert_eq!(seen(&mut ()), Vec::<usize>::new());
 }
 
-/// The derive's own names cannot collide with the input's: a field named
-/// like its visitor variable, a type parameter named like its visitor type,
-/// and tuple fields next to a skipped one.
 #[allow(non_camel_case_types)]
 #[derive(Trace)]
 struct Clash<__RobigoV> {

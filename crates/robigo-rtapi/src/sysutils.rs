@@ -1,8 +1,3 @@
-//! sysutils.c's and util.c's exports that GNU R's base-package natives use
-//! (the A5 note): string translation (`translateChar`,
-//! `translateCharUTF8`, `getCharCE`, `installTrChar`), `Mbrtowc`, and the
-//! file helpers `R_FileExists` and `RC_fopen`.
-
 use crate::entry;
 use crate::memory::r_alloc_cstr;
 use robigo_rtcore::{Char, Cx, Encoding, RResult, Root, Sexp};
@@ -80,7 +75,6 @@ pub(crate) fn r_print_ptr(cx: &Cx) -> *mut RPrintDataC {
     cx.ext::<PrintDataCell>().expect("robigo-rtapi: sysutils::install not called").data.get()
 }
 
-/// `CHECK_CHARSXP(x)` in function `f`: the CHARSXP `x` is.
 // R: sysutils.c:CHECK_CHARSXP
 fn check_charsxp(cx: &mut Cx, x: Root<'_>, f: &str) -> RResult<()> {
     let r = x.bind(cx);
@@ -91,7 +85,6 @@ fn check_charsxp(cx: &mut Cx, x: Root<'_>, f: &str) -> RResult<()> {
     Err(cx.error(&format!("'{f}' must be called on a CHARSXP, but got '{t}'")))
 }
 
-/// The CHARSXP `x` (checked) translated by `f` in the isolate's locale.
 fn translated<T>(cx: &Cx, x: Root<'_>, f: impl FnOnce(Char<'_>, robigo_rtcore::Locale) -> T) -> T {
     let loc = cx.locale();
     let c: Char<'_> = x.bind(cx).as_char().unwrap();
@@ -130,8 +123,6 @@ fn owned(t: Cow<'_, [u8]>) -> Option<Vec<u8>> {
 }
 
 entry! {
-    /// `translateChar(x)`: the string in the native encoding (what cannot
-    /// be converted escaped).
     // R: sysutils.c:translateChar
     [1] fn Rf_translateChar(x: Sexp) -> *const c_char => |cx, s| {
         check_charsxp(cx, x, "translateChar")?;
@@ -139,7 +130,6 @@ entry! {
         hand_out(cx, s, x, t)
     }
 
-    /// `translateCharUTF8(x)`: the string in UTF-8.
     // R: sysutils.c:translateCharUTF8
     [1] fn Rf_translateCharUTF8(x: Sexp) -> *const c_char => |cx, s| {
         check_charsxp(cx, x, "translateCharUTF8")?;
@@ -149,14 +139,11 @@ entry! {
         hand_out(cx, s, x, t)
     }
 
-    /// `installTrChar(x)`: the symbol of the string translated (with
-    /// escapes where it cannot be: GNU R's back-compatible warning).
     // R: sysutils.c:installTrChar
     [1] fn Rf_installTrChar(x: Sexp) -> Sexp => |cx, s| {
         install_tr_char(cx, s, x)
     }
 
-    /// `installChar(x)`: in R >= 4.0, identical to `installTrChar(x)`.
     // R: sysutils.c:installChar
     [1] fn Rf_installChar(x: Sexp) -> Sexp => |cx, s| {
         install_tr_char(cx, s, x)
@@ -177,7 +164,6 @@ entry! {
         Ok(p)
     }
 
-    /// `PrintValue(s)`: print `s` in `R_GlobalEnv`.
     // R: print.c:PrintValue
     [1] fn Rf_PrintValue(x: Sexp) -> () => |cx, s| {
         let global = s.root(cx, cx.global_env());
@@ -210,13 +196,11 @@ entry! {
         Ok(guard.as_ptr().cast())
     }
 
-    /// `R_CheckStack()`.
     // R: errors.c:R_CheckStack
     [0] fn R_CheckStack() -> () => |cx, _s| {
         cx.check_c_stack()
     }
 
-    /// `R_CheckStack2(extra)`.
     // R: errors.c:R_CheckStack2
     [1] fn R_CheckStack2(extra: usize) -> () => |cx, _s| {
         cx.check_c_stack_extra(extra)
@@ -272,7 +256,6 @@ entry! {
         }
     }
 
-    /// `R_FileExists(path)`: `stat` of the path, `~` expanded, succeeds.
     // R: sysutils.c:R_FileExists (Unix)
     [1] fn R_FileExists(path: *const c_char) -> c_int => |cx, _s| {
         // SAFETY: C's contract: a NUL-terminated string.
@@ -281,9 +264,6 @@ entry! {
         Ok(robigo_inputs::exists(&*robigo_rtcore::clib::os_from_bytes(&p)) as c_int)
     }
 
-    /// `RC_fopen(fn, mode, expand)`: `fopen` of the file name `fn` (a
-    /// CHARSXP) translated (`translateCharFP`), `~` expanded if asked; NULL
-    /// for NA.
     // R: sysutils.c:RC_fopen
     [3] fn RC_fopen(fname: Sexp, mode: *const c_char, expand: c_int) -> *mut c_void => |cx, _s| {
         check_charsxp(cx, fname, "translateCharFP")?;
@@ -310,7 +290,6 @@ entry! {
         Ok(f.cast())
     }
 
-    /// `Rf_deparse1(call, abbrev, opts)` (`deparse.c:deparse1`).
     // R: deparse.c:deparse1
     [3] fn Rf_deparse1(call: Sexp, abbrev: bool, opts: c_int) -> Sexp => |cx, s| {
         let lines = match robigo_rt::deparse::deparse1(cx, call.bind(cx), abbrev, opts) {
@@ -326,7 +305,6 @@ entry! {
         })
     }
 
-    /// `Rf_deparse1line(call, abbrev)` (`deparse.c:deparse1line`).
     // R: deparse.c:deparse1line
     [2] fn Rf_deparse1line(call: Sexp, abbrev: bool) -> Sexp => |cx, s| {
         // SIMPLEDEPARSE = 0 in Defn.h
@@ -364,8 +342,6 @@ entry! {
         Ok(b.as_ptr().cast::<c_char>())
     }
 
-    /// `Rf_wtransChar(x)`: `CHARSXP` converted to NUL-terminated `wchar_t *`
-    /// on the `R_alloc` stack (src/main/sysutils.c; called by utils/src/utils.c:charClass).
     // R: sysutils.c:Rf_wtransChar
     [1] fn Rf_wtransChar(x: Sexp) -> *mut c_void => |cx, s| {
         check_charsxp(cx, x, "wtransChar")?;
@@ -430,8 +406,6 @@ entry! {
         Ok(1)
     }
 
-    /// `R_strtod5(str, endptr, dec, NA, exact)` (src/main/util.c):
-    /// propagates `numerals = "warn.loss"` accuracy-loss warnings.
     // R: util.c:R_strtod5
     [5] fn R_strtod5(
         s: *const c_char,
@@ -463,7 +437,6 @@ entry! {
         Ok(val)
     }
 
-    /// `Rf_PrintDefaults()`: populate the isolate's `R_print` from `options()`.
     // R: print.c:PrintDefaults
     [0] fn Rf_PrintDefaults() -> () => |cx, s| {
         let opt_i32 = |cx: &mut Cx, name: &[u8]| -> RResult<Option<i32>> {
@@ -586,11 +559,9 @@ entry! {
     }
 }
 
-/// Reusable isolate-local buffer for `Rf_EncodeChar` (GNU R's `printutils.c` buffer).
 struct EncodeCharBuf(std::cell::RefCell<Vec<u8>>);
 robigo_rtcore::impl_rebuilt_ext!(EncodeCharBuf);
 
-/// Shared body of `Rf_installTrChar` and `Rf_installChar`.
 // R: sysutils.c:installTrChar
 pub(crate) fn install_tr_char(cx: &mut Cx, s: robigo_rtcore::Scope<'_>, x: Root<'_>) -> RResult<Sexp> {
     check_charsxp(cx, x, "installTrChar")?;
@@ -609,8 +580,6 @@ pub(crate) fn install_tr_char(cx: &mut Cx, s: robigo_rtcore::Scope<'_>, x: Root<
     crate::memory::alloc(cx, s, |cx| Ok(cx.install_tr(x.bind(cx).as_char().unwrap(), &name)?.into()))
 }
 
-/// Per-isolate `R_print` accessor (`internal/Print.h`).
-///
 /// # Safety
 /// Called from C code of the thread's isolate.
 #[unsafe(no_mangle)]
@@ -637,9 +606,6 @@ pub unsafe extern "C" fn Ri18n_wctype(name: *const c_char) -> libc::c_ulong {
     robigo_rtcore::clib::wctype_in_locale(cstr, utf8)
 }
 
-/// `Ri18n_iswctype(wc, desc)` (`rlocale.c`): classify `wc` using the C
-/// library's `iswctype_l` in the isolate's `LC_CTYPE` (`C.UTF-8` or `C`).
-///
 /// # Safety
 /// Called from C code of the thread's isolate, with `desc` either `0` or a
 /// descriptor returned by [`Ri18n_wctype`] under the isolate's current locale.
@@ -660,29 +626,20 @@ pub unsafe extern "C" fn Ri18n_iswctype(wc: libc::c_uint, desc: libc::c_ulong) -
 // In the executable (no front end) none enters the isolate but
 // R_FlushConsole, which flushes its console.
 crate::entry_internal! {
-    /// `R_FlushConsole()` with a front end: the console flushed, then the
-    /// application's callback.
     [0] fn robigo_rtapi_fe_flush_console() -> () => |cx, _s| {
         cx.r_flush_console()
     }
-    /// `R_ClearerrConsole()` with a front end.
     [0] fn robigo_rtapi_fe_clearerr_console() -> () => |cx, _s| {
         cx.r_clearerr_console()
     }
-    /// `R_ProcessEvents()` with a front end.
     [0] fn robigo_rtapi_fe_process_events() -> () => |cx, _s| {
         cx.process_events()
     }
-    /// `R_Busy(which)` with a front end.
     [1] fn robigo_rtapi_fe_busy(which: c_int) -> () => |cx, _s| {
         cx.r_busy(which)
     }
 }
 
-/// `R_ClearerrConsole()` (src/unix/sys-std.c; called by utils/src/io.c):
-/// an embedding application's `ptr_R_ClearerrConsole` (`Rstd_ClearerrConsole`
-/// by default); nothing in the executable.
-///
 /// # Safety
 /// Called from C code of the thread's isolate.
 // R: unix/system.c:R_ClearerrConsole
@@ -694,9 +651,6 @@ pub unsafe extern "C" fn R_ClearerrConsole() {
     }
 }
 
-/// `R_FlushConsole()`: flush the isolate's console output, then an
-/// embedding application's `ptr_R_FlushConsole`.
-///
 /// # Safety
 /// Called from C code of the thread's isolate.
 // R: main.c:R_FlushConsole, unix/system.c:R_FlushConsole
@@ -711,9 +665,6 @@ pub unsafe extern "C" fn R_FlushConsole() {
     }
 }
 
-/// `R_ProcessEvents()`: an embedding application's `ptr_R_ProcessEvents`
-/// and `R_PolledEvents`; nothing in the executable (non-GUI Unix).
-///
 /// # Safety
 /// Called from C code of the thread's isolate.
 // R: unix/sys-unix.c:R_ProcessEvents
@@ -725,9 +676,6 @@ pub unsafe extern "C" fn R_ProcessEvents() {
     }
 }
 
-/// `R_Busy(which)`: an embedding application's `ptr_R_Busy`; nothing in
-/// the executable (non-GUI Unix).
-///
 /// # Safety
 /// Called from C code of the thread's isolate.
 // R: unix/system.c:R_Busy
@@ -896,15 +844,12 @@ fn latin1_to_utf8(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-/// `Rf_AdobeSymbol2ucs2(n)`.
 // R: util.c:Rf_AdobeSymbol2ucs2
 #[unsafe(no_mangle)]
 pub extern "C" fn Rf_AdobeSymbol2ucs2(n: c_int) -> c_int {
     if (32..256).contains(&n) { S2U[(n - 32) as usize] as c_int } else { 0 }
 }
 
-/// `Rf_AdobeSymbol2utf8(work, c0, nwork, usePUA)`.
-///
 /// # Safety
 /// `c0` is a NUL-terminated string and `work` has room for `nwork` bytes.
 // R: util.c:Rf_AdobeSymbol2utf8
@@ -1031,7 +976,6 @@ entry! {
         r_alloc_cstr(cx, s, &out)
     }
 
-    /// `Rf_utf8ToLatin1AdobeSymbol2utf8(in, usePUA)`.
     // R: util.c:Rf_utf8ToLatin1AdobeSymbol2utf8
     [2] fn Rf_utf8ToLatin1AdobeSymbol2utf8(input: *const c_char, use_pua: c_int) -> *const c_char => |cx, s| {
         // SAFETY: C's contract: `input` is a NUL-terminated UTF-8 string.
@@ -1042,9 +986,6 @@ entry! {
     }
 }
 
-/// One character at the start of `b` in the locale: its code point and
-/// length, None if `b` does not start with a whole valid one (mbrtowc's
-/// (size_t) -1 and -2).
 fn mb_char(b: &[u8], utf8: bool) -> Option<(u32, usize)> {
     // mbrtowc of no bytes: (size_t) -2, incomplete
     b.first()?;

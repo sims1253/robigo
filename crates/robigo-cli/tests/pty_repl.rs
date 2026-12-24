@@ -1,16 +1,3 @@
-//! Real POSIX PTY-driven interactive REPL conformance transcript harness (`#1193`).
-//!
-//! Spawns `robigo` attached to a real pseudo-terminal (`posix_openpt`) so
-//! `isatty(0)` is true, exercising:
-//! - `> ` prompts and `+ ` continuation prompts
-//! - VT100/ANSI line editing (Backspace, Delete, arrows, Ctrl-A/E/K/U/W)
-//! - Up/Down history recall, `addhistory`/`loadhistory`/`savehistory`,
-//!   `R_HISTFILE`, `--no-restore-history`, and `capabilities("cledit")`
-//! - Runtime & syntax error recovery to `> `
-//! - `SIGINT` (`Ctrl-C`) interrupting both continuation prompts and busy loops
-//! - `.Last` / `save="ask"` quit recovery and `Ctrl-D` EOF clearing on a TTY
-//! - Start Image (`ROBIGO_START_IMAGE=1` & `verify`) compatibility
-
 #![cfg(unix)]
 #![allow(unsafe_code)]
 
@@ -111,8 +98,6 @@ impl PtySession {
         }
     }
 
-    /// Read from the PTY master until `needle` appears in `transcript[from..]`
-    /// and return the new offset right after `needle`.
     fn wait_for(&mut self, from: usize, needle: &str) -> usize {
         let deadline = Instant::now() + Duration::from_secs(20);
         let needle_bytes = needle.as_bytes();

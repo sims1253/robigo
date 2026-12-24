@@ -1,8 +1,3 @@
-//! Pure-Rust port of GNU R's `tools/src/gramRd.y`: `parseRd` and `deparseRd`.
-//!
-//! All parser state is stack-allocated per call (no `static mut` or
-//! `thread_local!`), making it completely reentrant and isolate-safe.
-
 use crate::host::{ConnHandle, host};
 use robigo_heap::NA_LOGICAL;
 use robigo_rtcore::types::*;
@@ -1763,7 +1758,6 @@ fn install_keywords<'s>(cx: &mut Cx, s: Scope<'s>) -> RResult<Root<'s>> {
     Ok(env)
 }
 
-/// `.External2(C_parseRd, file, srcfile, encoding, verbose, basename, fragment, warningCalls, macros, warndups)`
 // R: tools/src/gramRd.y:parseRd
 #[cold]
 pub fn parse_rd(
@@ -1950,7 +1944,6 @@ pub fn parse_rd(
     }
 }
 
-/// `.Call(C_deparseRd, e, state)`
 // R: tools/src/gramRd.y:deparseRd
 #[cold]
 pub fn deparse_rd(cx: &mut Cx, s: Scope<'_>, e: Root<'_>, state: Root<'_>) -> RResult<Sexp> {

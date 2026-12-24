@@ -1,7 +1,3 @@
-//! source.c's `parseError` (Parse.h), which a native's parser (tools'
-//! `parseRd`, `parseLatex`) calls with the parser globals it set: GNU R's
-//! message, with the last two lines of the parse context.
-
 use crate::entry;
 use robigo_rtcore::{CParseState, PARSE_CONTEXT_SIZE, Sexp};
 use std::ffi::c_int;
@@ -72,7 +68,6 @@ fn tab_expand(line: &[u8]) -> Vec<u8> {
     out
 }
 
-/// A NUL-terminated buffer's text.
 fn c_text(b: &[u8]) -> String {
     let n = b.iter().position(|&c| c == 0).unwrap_or(b.len());
     String::from_utf8_lossy(&b[..n]).into_owned()

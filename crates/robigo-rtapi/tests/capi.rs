@@ -1,22 +1,3 @@
-//! The C API over robigo-rt (docs/g3.md §3 item 6, §6.5, §11): package C
-//! code (`tests/support/capi_test.c`, built as a package is) called through
-//! `.Call` in a session with base started GNU R's way, each such test in a
-//! child process of its own (`common::booted`).
-//!
-//! - E8 across a C frame, in both profiles: an `on.exit` that catches its
-//!   own error during an unwind leaves the outer condition; an
-//!   `R_UnwindProtect` cleanup that catches an error resumes the original
-//!   continuation; a C context's `cend` runs before the jump.
-//! - Re-entry: native code calling R calling native code, collecting at
-//!   every level; cpp11's cleanup that leaves `R_UnwindProtect` by its own
-//!   `longjmp`; misuse across isolates and from outside any isolate.
-//! - L8: experiment A's probes (`pin_premature`, `pin_extbuf`) under
-//!   gctorture, and the paths GNU R serves without allocating, which must
-//!   not collect.
-//! - The exports themselves: every one that may allocate is entered through
-//!   a machine entry, every one is a dynamic symbol, and `api.c` compiles
-//!   against GNU R 4.6.2's own declarations.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![cfg(all(target_os = "linux", not(miri)))]
 #![allow(clippy::undocumented_unsafe_blocks)]
@@ -93,9 +74,6 @@ fn every_allocating_export_has_a_machine_entry() {
     }
 }
 
-/// The binaries that link the C API export every public function, data, and
-/// TLS symbol in the generated allowlist, and hide every internal entry
-/// (`INTERNAL_ENTRIES`) from `dlsym`.
 #[test]
 fn every_export_is_a_dynamic_symbol() {
     for e in EXPORTS {
@@ -121,10 +99,6 @@ fn every_export_is_a_dynamic_symbol() {
     }
 }
 
-/// Exported symbols on the built `robigo-rt` binary (`nm -D --defined-only` on
-/// Linux ELF, `nm -gU` on macOS Mach-O) match the exact generated allowlist
-/// with zero unintended `robigo_*` or Rust internal symbol leaks (Part of
-/// #1275, Stage 2b).
 #[test]
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn robigo_rt_dynamic_symbols_match_export_allowlist() {
@@ -193,8 +167,6 @@ fn libr_table_exports_and_stubs_agree() {
     }
 }
 
-/// A package calling a libR entry robigo has only a stub of gets robigo's
-/// error at the call, not an undefined symbol at `dyn.load`.
 #[test]
 fn a_libr_stub_raises_not_implemented_yet() {
     let exported: std::collections::HashSet<&str> = EXPORTS.iter().map(|e| e.name).collect();
@@ -208,7 +180,6 @@ fn a_libr_stub_raises_not_implemented_yet() {
     });
 }
 
-/// Child: a stub called on a thread where no isolate runs C code.
 #[test]
 fn child_libr_stub_without_isolate() {
     if !in_child() {
@@ -244,9 +215,6 @@ fn a_libr_stub_outside_any_isolate_names_itself() {
 
 // ---- E8 across a C frame ---------------------------------------------------------
 
-/// E8 1: `f`'s `on.exit` code catches an error of its own during the unwind
-/// of `f`'s error; the error that leaves is the outer one, across the C
-/// frame that evaluated `f`.
 #[test]
 fn e8_an_on_exit_that_catches_its_own_error_leaves_the_outer_condition_across_a_c_frame() {
     booted(|| {
@@ -259,8 +227,6 @@ fn e8_an_on_exit_that_catches_its_own_error_leaves_the_outer_condition_across_a_
     });
 }
 
-/// E8 2: the cleanup of an `R_UnwindProtect` catches an error of its own;
-/// the original exit resumes and reaches the catcher.
 #[test]
 fn e8_an_unwind_protect_cleanup_that_catches_resumes_the_original_continuation() {
     booted(|| {
@@ -272,8 +238,6 @@ fn e8_an_unwind_protect_cleanup_that_catches_resumes_the_original_continuation()
     });
 }
 
-/// E8 3: `R_ExecWithCleanup`'s cleanup (its `CTXT_CCODE` record's `cend`)
-/// runs before the jump, while the routine's frame is still there.
 #[test]
 fn e8_a_c_contexts_cend_runs_before_the_jump() {
     booted(|| {
@@ -287,9 +251,6 @@ fn e8_a_c_contexts_cend_runs_before_the_jump() {
 
 // ---- re-entry --------------------------------------------------------------------
 
-/// C calls R calls C, 30 deep, each level holding a vector only in C
-/// locals and the protect stack across a full collection (`R_gc`) and
-/// the levels below; under gctorture every allocating export collects too.
 #[test]
 fn nested_native_reentry_keeps_every_levels_objects() {
     booted(|| {
@@ -307,10 +268,6 @@ fn nested_native_reentry_keeps_every_levels_objects() {
     });
 }
 
-/// `vapply` copies each value FUN returns into its answer using GNU R's
-/// accessors (`DATAPTR` for atomics, `ALTSTRING_ELT`/`ALTLIST_ELT` for
-/// character/list vectors), in both profiles, through the closure and the
-/// `.Internal`.
 #[test]
 fn vapply_of_a_package_altrep_result_dispatches_as_gnu_r_does() {
     booted(|| {
@@ -331,9 +288,6 @@ fn vapply_of_a_package_altrep_result_dispatches_as_gnu_r_does() {
     });
 }
 
-/// Printing, deparsing, `cat`, and `encodeString` of a package ALTREP vector
-/// read its length and elements through its C methods, in both profiles and
-/// under `gctorture`, at top level, inside lists, and in attributes/srcref.
 #[test]
 fn printing_deparsing_and_cat_of_a_package_altrep_vector_match_gnu_r() {
     booted(|| {
@@ -394,9 +348,6 @@ fn printing_deparsing_and_cat_of_a_package_altrep_vector_match_gnu_r() {
     });
 }
 
-/// Serializing a list containing a package ALTREP whose `Serialized_state`
-/// allocates under moving GC + gctorture must restart cleanly without stale
-/// parent pointers and invoke `Serialized_state` only once per object.
 #[test]
 fn serialize_list_with_allocating_altrep_state_survives_moving_gc() {
     booted(|| {
@@ -583,9 +534,6 @@ fn the_datetime_builtins_refuse_a_package_altrep_input() {
     });
 }
 
-/// The setters run a package class's Length method as many times as GNU R
-/// 4.6.2 does (counts from the oracle with the same class compiled as a
-/// package: `R CMD SHLIB`, a counter in the Length method).
 #[test]
 fn the_attribute_setters_call_the_length_method_as_gnu_r_does() {
     booted(|| {
@@ -637,11 +585,6 @@ fn the_attribute_setters_call_the_length_method_as_gnu_r_does() {
     });
 }
 
-/// cpp11's `unwind_protect`: the cleanup leaves `R_UnwindProtect` by its
-/// own `longjmp` (past the export's frame), the routine resumes the unwind
-/// with `R_ContinueUnwind`, and the error reaches the catcher; the protect
-/// stack and the C segments are as the routine left them, so later
-/// collections read only live segments.
 #[test]
 fn cpp11s_cleanup_longjmp_past_r_unwind_protect() {
     booted(|| {
@@ -660,9 +603,6 @@ fn cpp11s_cleanup_longjmp_past_r_unwind_protect() {
 
 // ---- L8 ----------------------------------------------------------------------------
 
-/// Experiment A's premature-finalization probe: an external pointer held
-/// only by a C local, passed to an allocating export under gctorture, is not
-/// finalized during the call (GNU R 4.6.2: FALSE for all seven).
 #[test]
 fn pin_premature_no_argument_is_finalized_during_an_export() {
     booted(|| {
@@ -677,9 +617,6 @@ fn pin_premature_no_argument_is_finalized_during_an_export() {
     });
 }
 
-/// Experiment A's external-buffer probe: an external pointer held only by a
-/// C local is finalized at a full collection during the call, as GNU R
-/// does (both TRUE).
 #[test]
 fn pin_extbuf_is_finalized_as_gnu_r_finalizes_it() {
     booted(|| {
@@ -688,13 +625,6 @@ fn pin_extbuf_is_finalized_as_gnu_r_finalizes_it() {
     });
 }
 
-/// L8's allocation parity, by experiment A's method: an external pointer
-/// held only by a C local is finalized if, and only if, the export called
-/// next collects (one is due). The first loop covers paths GNU R serves
-/// without allocating (none may collect here); the second covers paths that
-/// allocate in GNU R (a new name, cons, `R_tryEval`, resizable/matrix/named
-/// allocators, list/lang builders, `ScalarRaw`/`ScalarComplex`, `R_mkClosure`,
-/// `R_getAttribNames`, `namesgets` null) and must collect when due.
 #[test]
 fn paths_gnu_r_serves_without_allocating_never_collect() {
     booted(|| {
@@ -823,13 +753,10 @@ fn an_element_read_out_of_a_payload_does_not_move() {
 
 // ---- misuse --------------------------------------------------------------------------
 
-/// Run this test binary's test `name` (of this file) alone in a child with
-/// `env` set; its stderr and whether it succeeded.
 fn child(name: &str) -> (bool, String) {
     child_with(name, &[])
 }
 
-/// [`child`] with more of the child's environment.
 fn child_with(name: &str, env: &[(&str, &str)]) -> (bool, String) {
     // (libtest's name for it: with this file's module path in tests/all.rs)
     let module = module_path!().split_once("::").map_or("", |(_, m)| m);
@@ -875,7 +802,6 @@ fn an_object_of_another_isolate_is_refused_by_the_exports() {
     assert!(err.contains("robigo: an object of another isolate"), "{err}");
 }
 
-/// Child: an export called on a thread where no isolate runs C code.
 #[test]
 fn child_export_without_isolate() {
     if !in_child() {
@@ -900,9 +826,6 @@ fn an_export_outside_any_isolate_aborts_with_a_message() {
     assert!(err.contains("no isolate runs C code"), "{err}");
 }
 
-/// Child: package C called directly on the thread that made the isolate,
-/// outside any native entry. The thread-local names the isolate there (its
-/// home, since #1242), and no C segment is open.
 #[test]
 fn child_home_thread_outside_an_entry() {
     if !in_child() {
@@ -920,10 +843,6 @@ fn child_home_thread_outside_an_entry() {
     f();
 }
 
-/// `allocVector` (whose small vectors need no machine entry) and
-/// `ScalarLogical` (a leaf) stop the process outside a native entry, as
-/// every export does, also where the thread-local names an isolate: the
-/// quiet paths decline in release builds too.
 #[test]
 fn the_quiet_constructors_abort_outside_a_native_entry() {
     if in_child() {
@@ -953,8 +872,6 @@ fn accessor_errors_are_gnu_rs() {
             "\"rt_noop3\" not available for .Call() for package \"other\""
         );
         assert_eq!(s.val(".Call(\"rt_warn\")"), int(1));
-        // dotcode.c's MAX_ARGS: a 66th argument is GNU R's error, raised
-        // before the native entry
         let many = vec!["1"; 66].join(", ");
         assert_eq!(s.err(&format!(".Call(\"rt_noop3\", {many})")), "too many arguments in foreign function call");
         assert_eq!(s.val(&format!(".Call(\"rt_noop3\", {})", vec!["1"; 65].join(", "))), Val::Null);
@@ -1133,7 +1050,6 @@ fn errors_from_c_are_bounded_by_warning_length() {
     });
 }
 
-/// `Rprintf` of a text longer than its buffer writes all of it.
 #[test]
 fn rprintf_writes_a_long_text_whole() {
     booted(|| {
@@ -1148,9 +1064,6 @@ fn rprintf_writes_a_long_text_whole() {
     });
 }
 
-/// An index matrix that is a package ALTREP vector (integer, double or
-/// character) is refused before its elements are read, as `make_subscript`
-/// refuses any package ALTREP subscript: in `x[m]` and in `x[m] <- v`.
 #[test]
 fn a_package_altrep_index_matrix_is_not_implemented_yet() {
     booted(|| {
@@ -1219,7 +1132,6 @@ fn pointers_and_weak_references_print() {
     });
 }
 
-/// R 4.6.2 environment, binding, dot-inspection, and `any_duplicated` C API exports.
 #[test]
 fn envir_binding_dot_and_any_duplicated_exports() {
     booted(|| {
@@ -1286,7 +1198,6 @@ fn envir_binding_dot_and_any_duplicated_exports() {
                 .contains("any_duplicated3(., <0-length incomp>)")
         );
 
-        // #1107: SETCDR / SETCAR / SET_TAG on a compiled closure clear cached code
         s.val("f_cdr <- compiler::cmpfun(function(x) 1L)");
         assert_eq!(s.val("f_cdr(0L)"), Val::Int(vec![1]));
         s.val("invisible(.Call('rt_setcdr', f_cdr, quote(2L)))");
@@ -1333,7 +1244,6 @@ fn envir_binding_dot_and_any_duplicated_exports() {
         );
         assert!(s.err(".Call('rt_integer_elt_call', ds_capi, 0L)").contains("bad INTSXP vector"));
 
-        // S3 (#1273): Rf_copyVector must handle DeferredString as both source and destination.
         {
             let cx = s.cx();
             cx.scope(|cx, sc| {
@@ -1384,10 +1294,6 @@ fn shared_object_header_mutations_are_refused() {
     });
 }
 
-/// #1272: nested re-entrant C callbacks (`R_ToplevelExec`, package ALTREP,
-/// C finalizer, console sink + `transition_reentrant`, `Rf_error`) and bounded
-/// `Host` transitions (`transition_host`) survive moving GC (`ROBIGO_GC_MOVE=1`)
-/// without aborting in `enter_export`.
 #[test]
 fn nested_c_callbacks_and_host_frame_survive_moving_gc() {
     booted(|| {
@@ -1399,8 +1305,6 @@ fn nested_c_callbacks_and_host_frame_survive_moving_gc() {
         let mut s = Session::new(Profile::Eval);
         s.val("alt <- .Call('rt_stress_altrep', environment())");
         s.val("fail_cb <- function() stop('boom-from-innermost')");
-        // Active R console sink (textConnection) routes Rprintf back into R's
-        // connection layer during nested callbacks.
         s.val("sink_lines <- character(); sink_con <- textConnection('sink_lines', 'w', local = TRUE); sink(sink_con)");
         let Val::Int(v) = s.val(".Call('rt_nested_callback_stress', environment(), fail_cb, alt)") else {
             panic!("expected integer vector [fin_count, alt_count]");
@@ -1456,8 +1360,6 @@ fn nested_c_callbacks_and_host_frame_survive_moving_gc() {
         assert_eq!(cx.native_transition(), None);
     });
 }
-
-// ---- OpenMP / foreign-thread C API safety (#1306) ---------------------------
 
 fn openmp_supported() -> bool {
     static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

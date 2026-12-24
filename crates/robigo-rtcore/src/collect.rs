@@ -9,7 +9,6 @@
 //! through [`Cx::alloc_rooted`] instead, which collects before allocating as
 //! GNU R does; a `&Cx` one made while a collection is due is counted
 //! (`GcStats::large_while_due`) and panics under `ROBIGO_GC_STATS=check`.
-
 #![allow(unsafe_code)]
 
 use crate::exit::RResult;
@@ -51,14 +50,11 @@ impl Cx {
         unsafe { self.iso().core().recharge(x, |x| x.set_gp(levs)) }
     }
 
-    /// Whether a collection is due: served at the next safepoint.
     #[inline(always)]
     pub fn gc_due(&self) -> bool {
         self.iso().poll.load(Ordering::Relaxed) & GC_DUE != 0
     }
 
-    /// Whether the next safepoint has work to do (any bit of the poll
-    /// word): a caller that would skip one gives up instead.
     #[inline(always)]
     pub fn safepoint_pending(&self) -> bool {
         self.iso().poll.load(Ordering::Relaxed) != 0
@@ -78,17 +74,11 @@ impl Cx {
         self.iso().poll.as_ptr()
     }
 
-    /// A safepoint of kind `kind` (docs/g3.md §3 item 2: R entries, VM
-    /// back-edges and calls, builtin return, ...): one load of the poll
-    /// word, and when a bit is set, the collection that is due, with the
-    /// isolate's roots. `Err` is reserved for the interrupt that will share
-    /// the word (GNU R's `R_CheckUserInterrupt` at the same points).
     #[inline(always)]
     pub fn safepoint(&mut self, kind: Safepoint) -> RResult<()> {
         if self.iso().poll.load(Ordering::Relaxed) != 0 { self.serve_poll(kind) } else { Ok(()) }
     }
 
-    /// Install or clear the cold `Rprof` safepoint callback (`#138`).
     pub fn set_prof_tick(&self, hook: Option<fn(&mut Cx)>) {
         self.iso().prof_tick.set(hook);
         if hook.is_none() {
@@ -96,7 +86,6 @@ impl Cx {
         }
     }
 
-    /// Install or clear the cold native JIT code-retirement safepoint callback (`#1332`).
     pub fn set_jit_retire_tick(&self, hook: Option<fn(&mut Cx)>) {
         self.iso().jit_retire_tick.set(hook);
         if hook.is_none() {
@@ -104,8 +93,6 @@ impl Cx {
         }
     }
 
-    /// Arm `JIT_RETIRE_DUE` in this isolate's poll word so the next safepoint
-    /// reclaims retired native code generations (`#1332`).
     #[inline]
     pub fn request_jit_retire(&self) {
         if self.iso().jit_retire_tick.get().is_some() {
@@ -113,13 +100,11 @@ impl Cx {
         }
     }
 
-    /// Whether `PROF_DUE` is pending in this isolate's poll word (`#138`).
     #[inline(always)]
     pub fn prof_due(&self) -> bool {
         self.iso().poll.load(Ordering::Relaxed) & PROF_DUE != 0
     }
 
-    /// Atomically clear and return whether `PROF_DUE` was set in the poll word.
     #[inline(always)]
     pub fn take_prof_due(&self) -> bool {
         self.iso().poll.fetch_and(!PROF_DUE, Ordering::Relaxed) & PROF_DUE != 0
@@ -204,8 +189,6 @@ impl Cx {
         (core.stats_mode() != robigo_heap::StatsMode::Off).then(|| core.stats_report())
     }
 
-    /// Print the reports of the collections that just ran (`gcinfo(TRUE)`),
-    /// as GNU R's `REprintf` does during them.
     #[inline]
     pub(crate) fn flush_gc_report(&self) {
         self.maybe_resync_debug_trace_after_gc();
@@ -277,8 +260,6 @@ impl Cx {
         }
     }
 
-    /// [`Cx::alloc_rooted`] for an expression vector (`EXPRSXP`), whose
-    /// elements are `Ref`s like a list (`VECSXP`).
     pub fn alloc_rooted_expression<'g>(&'g mut self, n: usize) -> RResult<FreshVec<'g, crate::Ref<'g>>> {
         self.assert_healthy();
         let r = {
@@ -295,14 +276,11 @@ impl Cx {
         }
     }
 
-    /// The collection trigger's state in GNU R's units (`R_NSize`,
-    /// `R_VSize` and what is in use): what `gc()` reports.
     pub fn heap_report(&self) -> robigo_heap::HeapReport {
         // SAFETY: one read of the core, which calls nothing of ours.
         unsafe { self.iso().core() }.heap_sizes()
     }
 
-    /// `gc(reset = TRUE)`'s reset of the most-used counts.
     pub fn reset_maxused(&mut self) {
         // SAFETY: one call into the core, which calls nothing of ours.
         unsafe { self.iso().core() }.reset_maxused()
@@ -318,16 +296,12 @@ impl Cx {
         unsafe { self.iso().core() }.gc_torture(gap, wait)
     }
 
-    /// `R_GetMaxVSize()`: the vector memory limit in bytes, None when
-    /// there is none.
     // R: memory.c:R_GetMaxVSize
     pub fn max_vsize(&self) -> Option<usize> {
         // SAFETY: one read of the core.
         unsafe { self.iso().core() }.max_vsize()
     }
 
-    /// `R_SetMaxVSize(bytes)`: refused (false, nothing changed) below the
-    /// vector heap's current size; None lifts the limit.
     // R: memory.c:R_SetMaxVSize
     pub fn set_max_vsize(&mut self, bytes: Option<usize>) -> bool {
         // SAFETY: one call into the core, which calls nothing of ours.
@@ -342,7 +316,6 @@ impl Cx {
         unsafe { self.iso().core() }.hold_torture_until_armed()
     }
 
-    /// Whether a hold waits for its arming.
     pub fn torture_held(&self) -> bool {
         // SAFETY: one call into the core, which calls nothing of ours.
         unsafe { self.iso().core() }.torture_held()
@@ -365,17 +338,12 @@ impl Cx {
         unsafe { self.iso().core() }.arm_fail_alloc()
     }
 
-    /// [`Cx::retry_torture`]'s step: E9's knob set to refuse the next
-    /// allocation once (`on`), or off.
     #[cfg(feature = "retry-torture")]
     fn refuse_next_alloc(&self, on: bool) {
         // SAFETY: one call into the core, which calls nothing of ours.
         unsafe { self.iso().core() }.fail_alloc_at(on as u64)
     }
 
-    /// Under [`Cx::retry_torture`], refuse the next allocation once, where
-    /// the caller is (a window a test must see stopped for a retry, such as
-    /// robigo-rt's translation-cache verification); nothing otherwise.
     pub fn torture_refuse_next(&self) {
         #[cfg(feature = "retry-torture")]
         if self.retry_torture() {
@@ -383,19 +351,12 @@ impl Cx {
         }
     }
 
-    /// [`Cx::retry_torture`] for one attempt: the next allocation is
-    /// refused while the guard lives, and the knob is off once it drops,
-    /// after an attempt that panicked too.
     #[cfg(feature = "retry-torture")]
     fn refuse_first(&self) -> RefuseFirst<'_> {
         self.refuse_next_alloc(true);
         RefuseFirst(self)
     }
 
-    /// The guard of a build's attempt under [`Cx::retry_torture`]:
-    /// [`Cx::refuse_first`]'s for the first attempt (`first`, then false),
-    /// none for the retries. Past `ROBIGO_TORTURE_BUDGET`'s first `N` builds
-    /// only every `G`-th has one. `build_with` and `retry_alloc` share it.
     #[cfg(feature = "retry-torture")]
     pub(crate) fn refuse_once(&self, first: &mut bool) -> Option<RefuseFirst<'_>> {
         if !std::mem::take(first) {
@@ -407,82 +368,61 @@ impl Cx {
         fires.then(|| self.refuse_first())
     }
 
-    /// Whether E9's knob is set (`ROBIGO_FAIL_ALLOC_AT` as the heap read
-    /// it, armed or not yet): [`Cx::set_retry_torture`] would take it over.
     pub(crate) fn fail_alloc_set(&self) -> bool {
         // SAFETY: one read of the core.
         unsafe { self.iso().core() }.fail_at() != 0
     }
 
-    /// Why the last refusal was made, if it was a limit or a page the
-    /// system refused (then cleared): [`Cx::refused_again`]'s error.
     pub(crate) fn take_refusal(&mut self) -> Option<robigo_heap::AllocError> {
         // SAFETY: one call into the core, which calls nothing of ours.
         unsafe { self.iso().core() }.take_refusal()
     }
 
-    /// Refuse every new heap chunk from now on (`on`), as a system with no
-    /// memory left would: a test knob for the refusal paths.
     pub fn set_refuse_chunks(&mut self, on: bool) {
         // SAFETY: one call into the core, which calls nothing of ours.
         unsafe { self.iso().core() }.set_refuse_chunks(on)
     }
 
-    /// `gcinfo(on)`: whether collections report from now on; the previous
-    /// state.
     pub fn set_gc_reporting(&mut self, on: bool) -> bool {
         // SAFETY: one call into the core, which calls nothing of ours.
         unsafe { self.iso().core() }.set_gc_reporting(on)
     }
 
-    /// Whether collections report (`gcinfo`).
     pub fn gc_reporting(&self) -> bool {
         // SAFETY: one read of the core.
         unsafe { self.iso().core() }.gc_reporting()
     }
 
-    /// `gc.time(on)`: time collections from now on, or stop; the times so
-    /// far (user, system, elapsed, child user, child system).
     pub fn gc_time(&mut self, on: bool) -> [f64; 5] {
         // SAFETY: one call into the core, which calls nothing of ours.
         unsafe { self.iso().core() }.gc_time(on)
     }
 
-    /// The heap's objects by type (`memory.profile()`'s count); collect
-    /// first for GNU R's "after a full collection".
     pub fn census_by_type(&self) -> [u64; 32] {
         // SAFETY: one read of the core.
         unsafe { self.iso().core() }.census_by_type()
     }
 
-    /// `mem.maxNSize()`: the node limit, None if unlimited.
     pub fn max_nsize(&self) -> Option<usize> {
         // SAFETY: one read of the core.
         unsafe { self.iso().core() }.max_nsize()
     }
 
-    /// Set the node limit (None: unlimited); false (unchanged) below the
-    /// current node heap size, as `R_SetMaxNSize`.
     pub fn set_max_nsize(&mut self, n: Option<usize>) -> bool {
         // SAFETY: one call into the core, which calls nothing of ours.
         unsafe { self.iso().core() }.set_max_nsize(n)
     }
 
-    /// GNU R's `gc_force_gap`: collections every this many allocations
-    /// under torture (0: off).
     pub fn gc_torture_gap(&self) -> i32 {
         // SAFETY: one read of the core.
         unsafe { self.iso().core() }.torture_counters().1
     }
 
-    /// Whether gctorture is on (`gctorture()`'s result).
     pub fn gc_torture_on(&self) -> bool {
         // SAFETY: one read of the core.
         unsafe { self.iso().core() }.torture()
     }
 
-    /// The heap's counters (collections per safepoint kind, E4's overshoot,
-    /// `large_while_due`, ...).
     pub fn gc_stats(&self) -> GcStats {
         // SAFETY: one read of the core, which calls nothing of ours.
         unsafe { self.iso().core() }.stats.clone()

@@ -1,6 +1,3 @@
-//! Pure-Rust port of GNU R 4.6.2's `stats/src/family.c`:
-//! `logit_link`, `logit_linkinv`, `logit_mu_eta`, `binomial_dev_resids`.
-
 use super::common::*;
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Cx, RResult, Root, Scope, Sexp};
@@ -27,7 +24,6 @@ fn y_log_y(y: f64, mu: f64) -> f64 {
     if y != 0.0 { y * (y / mu).ln() } else { 0.0 }
 }
 
-/// `.Call(C_logit_link, mu)`
 // R: stats/src/family.c:logit_link
 #[cold]
 pub fn logit_link(cx: &mut Cx, s: Scope<'_>, mu: Root<'_>) -> RResult<Sexp> {
@@ -46,7 +42,6 @@ pub fn logit_link(cx: &mut Cx, s: Scope<'_>, mu: Root<'_>) -> RResult<Sexp> {
     Ok(sexp(cx, ans))
 }
 
-/// `.Call(C_logit_linkinv, eta)`
 // R: stats/src/family.c:logit_linkinv
 #[cold]
 pub fn logit_linkinv(cx: &mut Cx, s: Scope<'_>, eta: Root<'_>) -> RResult<Sexp> {
@@ -74,7 +69,6 @@ pub fn logit_linkinv(cx: &mut Cx, s: Scope<'_>, eta: Root<'_>) -> RResult<Sexp> 
     Ok(sexp(cx, ans))
 }
 
-/// `.Call(C_logit_mu_eta, eta)`
 // R: stats/src/family.c:logit_mu_eta
 #[cold]
 pub fn logit_mu_eta(cx: &mut Cx, s: Scope<'_>, eta: Root<'_>) -> RResult<Sexp> {
@@ -97,7 +91,6 @@ pub fn logit_mu_eta(cx: &mut Cx, s: Scope<'_>, eta: Root<'_>) -> RResult<Sexp> {
     Ok(sexp(cx, ans))
 }
 
-/// `.Call(C_binomial_dev_resids, y, mu, wt)`
 // R: stats/src/family.c:binomial_dev_resids
 #[cold]
 pub fn binomial_dev_resids(cx: &mut Cx, s: Scope<'_>, y: Root<'_>, mu: Root<'_>, wt: Root<'_>) -> RResult<Sexp> {

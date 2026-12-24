@@ -42,7 +42,6 @@
 //!
 //! Every record is traced: the chain is a precise root (§3, "What a
 //! collection marks", item 1), as are the parked exits in it.
-
 #![allow(unsafe_code)]
 
 use crate::exit::{ExitRecord, RError, RResult};
@@ -57,13 +56,10 @@ use std::cell::Cell;
 use std::ffi::{c_int, c_void};
 use std::ptr::{NonNull, addr_of, addr_of_mut, null_mut};
 
-/// GNU R's context types (`Defn.h`): a record's `callflag`. Only function
-/// records have the `FUNCTION` bit.
 pub mod ctxt {
     pub const TOPLEVEL: i32 = 0;
     pub const NEXT: i32 = 1;
     pub const BREAK: i32 = 2;
-    /// break OR next target
     pub const LOOP: i32 = 3;
     pub const FUNCTION: i32 = 4;
     pub const CCODE: i32 = 8;
@@ -75,27 +71,20 @@ pub mod ctxt {
     pub const UNWIND: i32 = 128;
 }
 
-/// robigo's record flags (`Defn.h`, `ROBIGO_CNTXT_*`).
-/// The bits of [`Contexts`]' record mode ([`Cx::set_eager_promargs`],
-/// [`Cx::set_witness`]).
 pub mod record_mode {
     /// Fill `promargs` when a record is pushed (compiled C that reads the
     /// field is loaded, docs/g3.md §6.5), not when it is first read.
     pub const EAGER_PROMARGS: u8 = 1;
-    /// Show each record's closure to the witness hook.
     pub const WITNESS: u8 = 2;
 }
 
 pub(crate) mod rflags {
-    /// `cjmpbuf` is set by a running native entry.
     pub const LANDING: u32 = 1;
-    /// GNU R has no context here: R-level walks skip the record.
     pub const HIDDEN: u32 = 2;
     /// `promargs` is not filled yet; `nargs` holds its length.
     pub const LAZY_ARGS: u32 = 4;
 }
 
-/// GNU R's `R_bcstack_t` union.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) union StackValU {
@@ -128,7 +117,6 @@ impl StackVal {
 /// ones may share one).
 pub type PromargsFill = fn(&mut Cx, ContextId, data: usize, out: Out<'_>) -> RResult<()>;
 
-/// robigo's part of a record (`Defn.h`'s `ROBIGO_CNTXT_EXT`).
 #[repr(C)]
 pub(crate) struct Ext {
     pub(crate) flags: u32,
@@ -145,17 +133,9 @@ pub(crate) struct Ext {
     pub(crate) parkedvalue: Sexp,
     pub(crate) parkedcondition: Sexp,
     pub(crate) parkedcall: Sexp,
-    /// the C segments' state when the record was pushed (the open
-    /// segment's top and routine, the innermost closed segment), which an
-    /// exit restores at the record as GNU R restores `R_PPStackTop`
-    /// (docs/g3.md §6.5)
     pub(crate) scan: ScanState,
 }
 
-/// GNU R's `RCNTXT` (4.6.2's fields in its order, then robigo's), the
-/// layout robigo's `include/Defn.h` declares. Opaque to Rust code above
-/// this crate, which names records by [`ContextId`] and reads them through
-/// [`CtxRef`].
 #[repr(C)]
 pub struct Context {
     pub(crate) nextcontext: *mut Context,
@@ -201,8 +181,6 @@ macro_rules! ext_offsets {
     ($($f:ident)*) => { [$(std::mem::offset_of!(Ext, $f)),*] };
 }
 
-/// Rust's view of the layout table `context.c` exports: size, alignment,
-/// each field's offset, then `R_bcstack_t`'s size and union offset.
 fn rust_layout() -> Vec<usize> {
     let mut v = vec![size_of::<Context>(), align_of::<Context>()];
     v.extend(offsets!(
@@ -235,9 +213,6 @@ unsafe extern "C" {
     static robigo_rcntxt_layout_len: usize;
 }
 
-/// The layout table of `context.c` (C's `sizeof`, `alignof` and
-/// `offsetof`s of `RCNTXT` from `Defn.h`). Miri and a target without C
-/// (`robigo_no_c`) run none: there the Rust table stands in.
 pub fn c_layout() -> Vec<usize> {
     #[cfg(not(any(miri, robigo_no_c)))]
     // SAFETY: `context.c` defines the array with `robigo_rcntxt_layout_len`
@@ -249,9 +224,6 @@ pub fn c_layout() -> Vec<usize> {
     rust_layout()
 }
 
-/// Check that C (`Defn.h`) and Rust lay `RCNTXT` out alike, size,
-/// alignment and every field's offset; panics with the first difference.
-/// Run once per isolate and by the crate's tests.
 pub fn check_layout() {
     let c = c_layout();
     let r = rust_layout();
@@ -261,8 +233,6 @@ pub fn check_layout() {
     }
 }
 
-// The sizes the hot paths rely on: a record handle is a word, and the
-// record is GNU R's plus robigo's 96 bytes (x86-64: 432 + 96).
 const _: () = {
     assert!(size_of::<ContextId>() == size_of::<usize>());
     assert!(size_of::<Option<ContextId>>() == size_of::<usize>());
@@ -272,14 +242,10 @@ const _: () = {
     assert!(!cfg!(target_pointer_width = "64") || size_of::<Ext>() == 96);
 };
 
-/// A record of the chain, named by address: what an exit targets and a
-/// driver hands its body. `Copy`; reading it goes through [`Cx::context`]
-/// (which checks that it is still on the chain) or the driver that owns it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ContextId(NonNull<Context>);
 
 impl ContextId {
-    /// The record's address (an exit's target in [`crate::ExitInfo`]).
     pub fn addr(self) -> usize {
         self.0.as_ptr() as usize
     }
@@ -342,7 +308,6 @@ impl Rec {
         vmax set_vmax: *mut c_void;
     }
 
-    /// The C segments' state saved when the record was pushed.
     pub(crate) fn scan(self) -> ScanState {
         // SAFETY: the invariant.
         unsafe { addr_of!((*self.ext()).scan).read() }
@@ -428,7 +393,6 @@ impl Rec {
         }
     }
 
-    /// The jump record, for the native entry that sets it.
     pub(crate) fn jmpbuf(self) -> *mut JmpBuf {
         // SAFETY: the invariant; a field address.
         unsafe { addr_of_mut!((*self.0.as_ptr()).cjmpbuf) }
@@ -480,9 +444,6 @@ impl Rec {
         }
     }
 
-    /// Every object edge of the record, for a collection (and
-    /// [`Cx::for_each_root`]).
-    ///
     /// # Safety
     /// Nothing else reads or writes the record meanwhile.
     unsafe fn trace_edges<V: Visitor + ?Sized>(self, v: &mut V) {
@@ -512,9 +473,6 @@ impl Rec {
     }
 }
 
-/// Saved context-chain ends from [`Cx::reset_to_session`], passed back to
-/// [`Cx::restore_from_session_reset`] if cleanup recovers to the main loop
-/// instead of exiting the process (`#1331`).
 #[derive(Clone, Copy)]
 pub struct SessionReset {
     global: *mut Context,
@@ -537,13 +495,10 @@ fn placeholder_base() -> NonNull<Context> {
 
 #[derive(Persist)]
 pub(crate) struct Contexts {
-    /// R_GlobalContext
     #[persist(rebuild = "Cell::new(null_mut())")]
     pub(crate) global: Cell<*mut Context>,
-    /// R_ToplevelContext
     #[persist(rebuild = "Cell::new(null_mut())")]
     pub(crate) toplevel: Cell<*mut Context>,
-    /// R_ExitContext (null: none)
     #[persist(rebuild = "Cell::new(null_mut())")]
     pub(crate) exit_context: Cell<*mut Context>,
     /// The innermost record of each segment [`Cx::reset_to_session`] cut
@@ -554,41 +509,26 @@ pub(crate) struct Contexts {
     /// disjoint: each holds records pushed after the one before was cut.
     #[persist(rebuild = "Default::default()")]
     detached: std::cell::RefCell<Vec<*mut Context>>,
-    /// R_Toplevel, the session's base record (freed with the isolate)
     #[persist(rebuild = "placeholder_base()")]
     base: NonNull<Context>,
-    /// Where the Rust drivers' records live (`records.rs`): not traced
-    /// (the chain is), freed with the isolate.
     #[persist(rebuild = "Records::new()")]
     pub(crate) records: Records,
     /// R_NilValue (immortal: the root list leaves it out)
     nil: Sexp,
-    /// R_HandlerStack, R_RestartStack (S1 fills them), R_Srcref
     pub(crate) handler_stack: Cell<Sexp>,
     pub(crate) restart_stack: Cell<Sexp>,
     pub(crate) srcref: Cell<Sexp>,
-    /// R_BCIntActive: the innermost activation runs byte code (robigo-rt's
-    /// `Bc` profile); saved and restored around each activation, as
-    /// `eval` and `bcEval` keep GNU R's.
     #[persist(rebuild = "Cell::new(false)")]
     pub(crate) bc_active: Cell<bool>,
-    /// The expression `bcEval` is evaluating as `R_findBCInterpreterExpression`
-    /// would find it from the pc (the call of a builtin or internal being
-    /// run, the wrapper call an inlined internal stands for), or
-    /// R_NilValue: what `error()` and `warning()` report in byte code
-    /// ([`Cx::error_context_call`]).
     #[persist(rebuild = "Cell::new(Sexp::NULL)")]
     pub(crate) bc_expr: Cell<Sexp>,
     /// `bc_expr` is what `R_getBCInterpreterExpression` returns already
     /// (an inflated assignment call), not to be mapped again.
     #[persist(rebuild = "Cell::new(false)")]
     pub(crate) bc_expr_final: Cell<bool>,
-    /// R_Visible
     pub(crate) visible: Cell<bool>,
-    /// R_EvalDepth, R_Expressions, R_Expressions_keep
     #[persist(rebuild = "Cell::new(0)")]
     pub(crate) eval_depth: Cell<i32>,
-    /// GNU R's evaluator protections minus R_EvalDepth ([`crate::ppacct`])
     #[persist(rebuild = "Cell::new(0)")]
     pub(crate) pp_excess: Cell<i32>,
     pub(crate) expressions: Cell<i32>,
@@ -620,16 +560,12 @@ pub(crate) struct Contexts {
     /// ([`record_mode`]): one byte, read once per record, so that the modes
     /// cost a record nothing while they are off.
     pub(crate) record_mode: Cell<u8>,
-    /// `eval`'s and `bcEval`'s `evalcount` (eval.c:1085, eval.c:7538): the
-    /// two polls of GNU R's unit, per isolate (docs/g3.md §3 item 7).
     pub(crate) evalcount: Cell<i32>,
     pub(crate) bc_evalcount: Cell<i32>,
     /// Bitmask for Tier 1 native loop back-edge probing (`127` default, `0`
     /// eager, `1023` loops disabled; always `(1 << k) - 1` with `k <= 10` so
     /// `bc_evalcount == 1024` always probes).
     pub(crate) native_loop_mask: Cell<i32>,
-    /// 64-bit 2-bit Bloom filter of `code_stamp`s that have at least one hot
-    /// loop promoted in `FeedbackVector` (`0` when no loop has been promoted yet).
     pub(crate) native_hot_bloom: Cell<u64>,
     /// The frame whose delayed slots hold early values (docs/g3.md §6.2's
     /// precomputed arguments; [`Cx::set_early_frame`]), R_NilValue when
@@ -650,8 +586,6 @@ pub(crate) struct Contexts {
 }
 
 impl Contexts {
-    /// Whether the context chain is at top level with no detached segments or
-    /// active early frame (required at a snapshot boundary).
     pub(crate) fn is_at_toplevel(&self) -> bool {
         self.global.get() == self.base.as_ptr()
             && self.toplevel.get() == self.base.as_ptr()
@@ -663,7 +597,6 @@ impl Contexts {
             && self.early_left.get() == 0
     }
 
-    /// Rebind per-process pointers and C stack limits after `Contexts::persist_decode`.
     pub(crate) fn rebind_after_load(&mut self, nil: Sexp, stack: (usize, usize)) {
         // SAFETY: `self.base` was allocated by `placeholder_base()` and has no
         // other references yet.
@@ -748,8 +681,6 @@ impl Contexts {
         }
     }
 
-    /// The protect stack's top the innermost record saved when it was
-    /// pushed (`cstacktop`).
     pub(crate) fn innermost_cstacktop(&self) -> i32 {
         // SAFETY: R_GlobalContext is always a live record of the chain.
         Rec(unsafe { NonNull::new_unchecked(self.global.get()) }).cstacktop()
@@ -760,13 +691,9 @@ impl Contexts {
         Rec(self.base)
     }
 
-    /// Every record a collection traces: the chain's, then those
-    /// [`Cx::reset_to_session`] cut off it, down to (not again) the base.
     fn traced(&self) -> impl Iterator<Item = Rec> + use<> {
         let base = self.base.as_ptr();
         let heads = self.detached.borrow().clone();
-        // (each segment ends where it links to the base, as the chain
-        // does; a null link before it is a corrupted segment)
         let segments = heads.into_iter().flat_map(move |mut c| {
             std::iter::from_fn(move || {
                 if c == base {
@@ -785,7 +712,6 @@ impl Contexts {
         self.chain().chain(segments)
     }
 
-    /// Every record from the innermost to the base, hidden ones included.
     pub(crate) fn chain(&self) -> impl Iterator<Item = Rec> + use<> {
         let mut c = self.global.get();
         std::iter::from_fn(move || {
@@ -821,7 +747,6 @@ impl Contexts {
     }
 }
 
-/// A visitor that hands each edge's object to a closure.
 struct Collect<'f>(&'f mut dyn FnMut(Sexp));
 
 impl Visitor for Collect<'_> {
@@ -840,8 +765,6 @@ impl Drop for Contexts {
     }
 }
 
-/// The chain is a precise root: every record's object fields, innermost
-/// first, and the globals; a moving collection rewrites them in place.
 impl Trace for Contexts {
     fn trace<V: Visitor + ?Sized>(&mut self, v: &mut V) {
         let mut x = self.handler_stack.get();
@@ -869,8 +792,6 @@ impl Trace for Contexts {
     }
 }
 
-/// A record with every field GNU R's `begincontext` writes at its blank
-/// value: null pointers, `nil` objects, no jump record.
 fn blank_context(nil: Sexp) -> Context {
     Context {
         nextcontext: null_mut(),
@@ -940,7 +861,6 @@ pub(crate) struct Init {
 }
 
 impl Init {
-    /// A record of type `callflag` with `nil` in every object field.
     pub(crate) fn plain(cx: &Cx, callflag: i32, rflags: u32) -> Init {
         let nil = cx.iso().nil;
         Init {
@@ -960,7 +880,6 @@ impl Init {
     }
 }
 
-/// Where an exit stands when it reaches the owner of the innermost record.
 pub(crate) enum Arrival {
     /// The record is above this leg's stop: the exit passes it (the owner
     /// pops the record and returns the `Err`).
@@ -968,49 +887,28 @@ pub(crate) enum Arrival {
     /// The record is the exit's target: GNU R's globals are restored; the
     /// owner resolves it.
     Landed(RError),
-    /// The record is this leg's stop and not its target (it has `on.exit`
-    /// code, or is an `R_UnwindProtect` record): the owner runs its exit
-    /// code with the exit parked, then resumes it.
     Stop(RError),
 }
 
-/// What [`Cx::with_context`] reports when its record did not end normally.
 #[derive(Debug)]
 pub enum Left {
-    /// An exit targeting the record landed there and was resolved (a
-    /// `break`, a `next`, a return to a browser or restart record): its
-    /// mask, and its value written to the `Out` given.
     Landed(crate::ExitInfo),
-    /// An exit passed the record and continues.
     Exit(RError),
 }
 
-/// How a function record's body is described to [`Cx::function_context`]:
-/// `begincontext`'s arguments (`R462/main/eval.c:R_execClosure`).
 #[derive(Clone, Copy)]
 pub struct FunctionContext<'s> {
-    /// `CTXT_RETURN` for a closure call; `CTXT_GENERIC` for a method
-    /// dispatch (`usemethod`), and so on: any type with the
-    /// [`ctxt::FUNCTION`] bit.
     pub callflag: i32,
     pub call: Root<'s>,
-    /// The new frame (`newrho`).
     pub cloenv: Root<'s>,
-    /// The caller's frame (`sysparent`).
     pub sysparent: Root<'s>,
-    /// The closure (`op`).
     pub callfun: Root<'s>,
     pub promargs: Promargs<'s>,
 }
 
-/// A function record's `promargs`.
 #[derive(Clone, Copy)]
 pub enum Promargs<'s> {
-    /// Already a list (C called the closure with one, or it is cheap).
     Filled(Root<'s>),
-    /// Made when first read (docs/g3.md §6.5): `nargs` is its length (what
-    /// `nargs()` reports without making it), `fill` makes it from `data`;
-    /// `kind` is the owner's tag ([`PromargsFill`]).
     Lazy { nargs: i32, fill: PromargsFill, data: usize, kind: u32 },
 }
 
@@ -1026,9 +924,6 @@ pub struct RawFunctionContext {
     pub promargs: Result<Sexp, (i32, PromargsFill, usize, u32)>,
 }
 
-/// The evaluator of `on.exit` code, which the record's owner supplies
-/// (V1's `eval`; robigo-rtcore has none): evaluate `expr` in `env`,
-/// discarding the value.
 pub type OnExitEval<'a> = dyn FnMut(&mut Cx, Root<'_>, Root<'_>) -> RResult<()> + 'a;
 
 /// A read view of a live record for one `&'g Cx` interval: a record
@@ -1051,7 +946,6 @@ impl<'g> CtxRef<'g> {
     pub fn id(self) -> ContextId {
         self.rec.id()
     }
-    /// GNU R's `callflag`.
     pub fn callflag(self) -> i32 {
         self.rec.callflag()
     }
@@ -1080,7 +974,6 @@ impl<'g> CtxRef<'g> {
         crate::env::recycle::mark_escaped(x);
         self.obj(x)
     }
-    /// The `on.exit` code still to run (a pairlist of expressions).
     pub fn conexit(self) -> Ref<'g> {
         self.obj(self.rec.conexit())
     }
@@ -1093,14 +986,9 @@ impl<'g> CtxRef<'g> {
     pub fn restart_stack(self) -> Ref<'g> {
         self.obj(self.rec.restartstack())
     }
-    /// `promargs`, or None while it is lazy ([`Cx::materialize_promargs`]
-    /// makes it).
     pub fn promargs(self) -> Option<Ref<'g>> {
         (self.rec.rflags() & rflags::LAZY_ARGS == 0).then(|| self.obj(self.rec.promargs()))
     }
-    /// The filler of a lazy `promargs`, its data and its kind (the
-    /// record's [`Promargs::Lazy`]); None once it is made, or for a record
-    /// that was given the list.
     pub fn promargs_filler(self) -> Option<(PromargsFill, usize, u32)> {
         if self.rec.rflags() & rflags::LAZY_ARGS == 0 {
             return None;
@@ -1108,18 +996,13 @@ impl<'g> CtxRef<'g> {
         let (fill, data) = self.rec.fill();
         fill.map(|f| (f, data, self.rec.fillkind()))
     }
-    /// `length(promargs)`, without making it (`do_nargs`).
     pub fn nargs(self) -> i32 {
         if self.rec.rflags() & rflags::LAZY_ARGS != 0 { self.rec.nargs() } else { list_length(self.rec.promargs()) }
     }
-    /// The value an exit carried to the record, or its body's (GNU R's
-    /// `returnValue`), while its `on.exit` code runs; None when undefined
-    /// (an intermediate stop).
     pub fn return_value(self) -> Option<Ref<'g>> {
         let v = self.rec.return_value();
         (!v.is_null()).then(|| self.obj(v))
     }
-    /// The next record as R code sees the chain (hidden ones skipped).
     pub fn next(self) -> Option<CtxRef<'g>> {
         let mut c = self.rec.nextcontext();
         loop {
@@ -1141,8 +1024,6 @@ impl std::fmt::Debug for CtxRef<'_> {
     }
 }
 
-/// `length()` of a pairlist (GNU R's for LISTSXP/LANGSXP/DOTSXP; 0 for
-/// NULL).
 pub(crate) fn list_length(mut x: Sexp) -> i32 {
     let mut n = 0;
     // SAFETY: `x` is a live pairlist from a record (traced), its cells
@@ -1186,7 +1067,6 @@ impl<const RELEASE: bool> Drop for Unlink<RELEASE> {
     }
 }
 
-/// Releases a reserved slot ([`Cx::with_reserved`]) on every path.
 struct Release {
     iso: NonNull<Isolate>,
     slot: NonNull<Slot>,
@@ -1202,16 +1082,11 @@ impl Drop for Release {
 }
 
 impl Cx {
-    /// The isolate's context state.
     #[inline(always)]
     pub(crate) fn ctxs(&self) -> &Contexts {
         self.iso().contexts()
     }
 
-    /// Push a record built from `init` in the next slot of the record
-    /// stack, run `f` with it, and pop it on every path (`begincontext`,
-    /// `endcontext`'s last step). The record stays at its address while `f`
-    /// runs.
     pub(crate) fn with_record<R>(&mut self, init: &Init, f: impl FnOnce(&mut Cx, Rec) -> R) -> R {
         let rec = Rec(self.ctxs().records.take().cast());
         self.begin(rec, init);
@@ -1219,8 +1094,6 @@ impl Cx {
         f(self, rec)
     }
 
-    /// [`Cx::with_record`] in the slot `res` reserved: unlinked on every
-    /// path, the slot left to its reservation.
     #[inline(always)]
     fn with_record_in<T, R>(&mut self, res: Reserved<'_, T>, init: &Init, f: impl FnOnce(&mut Cx, Rec) -> R) -> R {
         let rec = Rec(res.slot.cast());
@@ -1244,8 +1117,6 @@ impl Cx {
         f(self, Reserved::new(slot))
     }
 
-    /// How many slots the record stack holds (its high-water mark, rounded
-    /// up to its chunks), and how many are in use.
     pub fn record_stack(&self) -> (usize, usize) {
         let r = &self.ctxs().records;
         (r.chunks() * crate::records::CHUNK_SLOTS, r.depth())
@@ -1327,11 +1198,6 @@ impl Cx {
         st.global.set(p);
     }
 
-    /// GNU R's `R_restore_globals` for the parts robigo has (the GC switch,
-    /// pending promises and the VM state join as C1 and V1 add them), and
-    /// `R_jumpctxt`'s C stack limit: what an exit restores at its stop. The
-    /// protect stack's and R_alloc's tops are GNU R's; the C segments'
-    /// state is robigo's ([`Cx::restore_c_state`]).
     pub(crate) fn restore_globals(&mut self, c: Rec) {
         self.restore_c_state(c);
         let st = self.ctxs();
@@ -1415,7 +1281,6 @@ impl Cx {
 
     // ---- exits through the chain --------------------------------------
 
-    /// The top record of the pending-exit stack.
     pub(crate) fn top_exit(&self) -> ExitRecord {
         let iso = self.iso();
         iso.exit_count()
@@ -1509,9 +1374,6 @@ impl Cx {
         Ok(e)
     }
 
-    /// An exit reached the owner of `c`, the innermost record: start its
-    /// leg if needed, and say what `c` is to it. At the leg's stop, GNU R's
-    /// globals are restored from `c` (`R_jumpctxt`, before its `LONGJMP`).
     pub(crate) fn arrive(&mut self, c: Rec, e: RError) -> Arrival {
         debug_assert!(
             self.ctxs().global.get() == c.ptr(),
@@ -1526,7 +1388,6 @@ impl Cx {
         if rec.info.target == c.ptr() as usize { Arrival::Landed(e) } else { Arrival::Stop(e) }
     }
 
-    /// Move the pending exit `e` into `c` while `c`'s exit code runs.
     pub(crate) fn park(&mut self, c: Rec, e: RError) {
         let RError { .. } = e;
         debug_assert!(c.parked().is_none(), "robigo: two exits parked in one context");
@@ -1534,8 +1395,6 @@ impl Cx {
         c.set_parked(Some(rec));
     }
 
-    /// Resume the exit parked in `c`: it is pending again, with a new leg
-    /// to start (GNU R's `endcontext` calls `R_jumpctxt` again).
     pub(crate) fn unpark(&mut self, c: Rec) -> RError {
         let rec = c.parked().expect("robigo: no exit parked in the context");
         c.set_parked(None);
@@ -1543,22 +1402,17 @@ impl Cx {
         RError::new()
     }
 
-    /// Resume the exit parked in `c` where its leg stood (the exit code
-    /// ran within the leg: a `cend` during `R_run_onexits`).
     fn unpark_in_leg(&mut self, c: Rec, stop: usize) -> RError {
         let e = self.unpark(c);
         self.iso().exit_set_stop(stop);
         e
     }
 
-    /// Pop the pending exit `e` and drop it (superseded).
     pub(crate) fn drop_exit(&mut self, e: RError) {
         let RError { .. } = e;
         self.iso().exit_pop().expect("robigo: an RError without its pending-exit record");
     }
 
-    /// Pop the pending exit `e`, returning its record (a landing takes the
-    /// value).
     pub(crate) fn take_exit(&mut self, e: RError) -> ExitRecord {
         let RError { .. } = e;
         self.iso().exit_pop().expect("robigo: an RError without its pending-exit record")
@@ -1574,17 +1428,6 @@ impl Cx {
 
     // ---- function records ------------------------------------------------
 
-    /// Run `body` as a closure call in a function record (`callflag` with
-    /// the `FUNCTION` bit), the way `R_execClosure` does: the body's value,
-    /// or the value of a `return` that lands here, is the record's
-    /// `returnValue` while its `on.exit` code runs (evaluated with `eval`),
-    /// and is written to `out` at the end.
-    ///
-    /// An exit passing the record with `on.exit` code to run stops here:
-    /// the code runs with the exit parked, then the exit continues, unless
-    /// the code leaves by an exit of its own, which supersedes it (a
-    /// `return` in `on.exit` code lands here and returns normally, as in
-    /// GNU R).
     pub fn function_context(
         &mut self,
         spec: &FunctionContext<'_>,
@@ -1646,8 +1489,6 @@ impl Cx {
         self.run_function(Some(res), init, out, eval, body)
     }
 
-    /// A function record's life ([`Cx::function_context`]), in the slot
-    /// `res` reserved, or the next one.
     #[inline(always)]
     fn run_function<T>(
         &mut self,
@@ -1764,8 +1605,6 @@ impl Cx {
         Ok(self.exit(crate::Exit { info, value: Some(slot), condition: None, call: None }))
     }
 
-    /// Box the unboxed scalar in slot `slot` (a double, integer or logical)
-    /// in place: a length-1 vector of its type.
     #[cold]
     #[inline(never)]
     fn box_in_place(&mut self, slot: Root<'_>) -> RResult<()> {
@@ -1896,8 +1735,6 @@ impl Cx {
                 let s = sc.root(cx, cx.raw_ref(c.conexit()));
                 c.set_conexit(nil); // prevent recursion
                 c.set_jumptarget(null_mut()); // in case on.exit expr calls return()
-                // R_FixupExitingHandlerResult(saveretval): the parked exit's
-                // value is GNU R's R_ReturnedValue
                 let v = c.parked().map_or(nil, |r| r.value);
                 if v != nil && !v.is_null() {
                     let fix = cx.iso().hooks.get().exit_value;
@@ -2028,32 +1865,17 @@ impl Cx {
 
     // ---- jumps -------------------------------------------------------------
 
-    /// Record a jump to record `target` with GNU R's `mask`, carrying
-    /// `value` (`R_ReturnedValue`): the exit `R_jumpctxt(target, mask,
-    /// value)` makes, whose legs run as the `Err` travels the chain. A
-    /// `CTXT_RESTART` mask records an [`crate::ExitKind::Restart`], others
-    /// a [`crate::ExitKind::Jump`].
     pub fn jump_to(&mut self, target: ContextId, mask: i32, value: Option<Root<'_>>) -> RError {
         let kind = if mask & ctxt::RESTART != 0 { crate::ExitKind::Restart } else { crate::ExitKind::Jump };
         let info = crate::ExitInfo { kind, mask, target: target.addr() };
         self.exit(crate::Exit { info, value, condition: None, call: None })
     }
 
-    /// `Exec`/`Tailcall`'s jump to the function record `target`, carrying
-    /// the continuation `value` (eval.c's `do_tailcall`: `R_jumpctxt(
-    /// R_GlobalContext, CTXT_FUNCTION, val)`): an [`crate::ExitKind::Exec`]
-    /// exit, which lands there as a `return` does and is then pending again
-    /// for the record's caller ([`Cx::function_context_raw`]).
     pub fn exec_to(&mut self, target: ContextId, value: Root<'_>) -> RError {
         let info = crate::ExitInfo { kind: crate::ExitKind::Exec, mask: ctxt::FUNCTION, target: target.addr() };
         self.exit(crate::Exit { info, value: Some(value), condition: None, call: None })
     }
 
-    /// GNU R's `findcontext(mask, env, val)`: `break`/`next` (a `LOOP`
-    /// mask) to the innermost loop record of `env`, or `return` (a
-    /// `FUNCTION` or `BROWSER` mask) to the innermost record of that type
-    /// of `env`, not looking past a top-level record; GNU R's error
-    /// otherwise.
     pub fn find_context(&mut self, mask: i32, env: Root<'_>, value: Option<Root<'_>>) -> RError {
         // R: context.c:findcontext
         let found = {
@@ -2081,10 +1903,6 @@ impl Cx {
         }
     }
 
-    /// GNU R's `R_JumpToContext(target, mask, val)`: a jump to `target`
-    /// if it is on the chain before a top-level record (clearing
-    /// `R_ExitContext` if it is passed on the way); GNU R's error
-    /// otherwise.
     pub fn jump_to_context(&mut self, target: ContextId, mask: i32, value: Option<Root<'_>>) -> RError {
         // R: context.c:R_JumpToContext
         let st = self.ctxs();
@@ -2106,12 +1924,6 @@ impl Cx {
 
     // ---- other records ---------------------------------------------------
 
-    /// Run `body` in a record of type `callflag` (a loop, a browser or
-    /// restart record, ...; not a function record, which needs
-    /// [`Cx::function_context`]) with `call`, `cloenv` and `sysparent` as
-    /// given. An exit that targets the record lands: it is resolved, its
-    /// value written to `value` (if given), and its mask reported as
-    /// [`Left::Landed`]. Other exits pass ([`Left::Exit`]).
     pub fn with_context<T>(
         &mut self,
         callflag: i32,
@@ -2149,16 +1961,6 @@ impl Cx {
         })
     }
 
-    /// Run `body` in a record GNU R has no context for (R-level walks skip
-    /// it, as [`CtxRef::next`] does; its end restores nothing) that an exit
-    /// can target ([`Cx::jump_to`] to the id `body` gets): the end of code
-    /// that robigo-rt runs apart from the code bcEval runs it inline in (a
-    /// complex assignment's plan, whose index's RETURN ends the code it is
-    /// part of, whatever runs that code), `cloenv` the environment the code runs
-    /// in. An exit that targets the
-    /// record lands, as [`Cx::with_context`]'s does: GNU R's globals
-    /// restored, its value written to `value` (if given), its mask reported
-    /// as [`Left::Landed`]. Other exits pass.
     pub fn with_hidden_target<T>(
         &mut self,
         cloenv: Root<'_>,
@@ -2182,9 +1984,6 @@ impl Cx {
         })
     }
 
-    /// Run `body` in a `CTXT_BROWSER` record with `call`, `cloenv`,
-    /// `sysparent` (`R_BaseEnv`) and `promargs` (`argList`: `list(text,
-    /// condition, expr, skipCalls)` for `browserText`/`browserCondition`).
     // R: main.c:do_browser (begincontext(&returncontext, CTXT_BROWSER, ...))
     pub fn with_browser_context<T>(
         &mut self,
@@ -2222,9 +2021,6 @@ impl Cx {
         })
     }
 
-    /// Run `body` in a `CTXT_RESTART` record that loops when a restart
-    /// targeting it lands (GNU R's `SETJMP(thiscontext.cjmpbuf)` inside
-    /// `do_browser`).
     // R: main.c:do_browser (thiscontext, CTXT_RESTART)
     pub fn with_restart_loop(
         &mut self,
@@ -2294,7 +2090,6 @@ impl Cx {
         })
     }
 
-    /// GNU R's `countContexts(ctxttype, browser)` (`context.c:534`).
     // R: context.c:countContexts
     pub fn count_contexts(&self, ctxttype: i32, browser: bool) -> i32 {
         let mut n = 0;
@@ -2314,23 +2109,18 @@ impl Cx {
         n
     }
 
-    /// GNU R's `R_GlobalContext->browserfinish != 0`.
     #[inline(always)]
     pub fn current_browserfinish(&self) -> bool {
         // SAFETY: `global` is always a live context record.
         unsafe { (*self.ctxs().global.get()).browserfinish != 0 }
     }
 
-    /// Set `browserfinish` on a live context record.
     pub fn set_context_browserfinish(&self, id: ContextId, v: i32) {
         if let Some(r) = self.context(id) {
             r.rec().set_browserfinish(v);
         }
     }
 
-    /// `ParseBrowser`'s `'f'` command: walk from `R_GlobalContext` to the
-    /// nearest `CTXT_RETURN | CTXT_LOOP` (or `R_ToplevelContext`) and set
-    /// `browserfinish = 1`.
     // R: main.c:ParseBrowser ('f')
     pub fn set_browserfinish_enclosing(&self) {
         let top = self.toplevel_context().id();
@@ -2348,7 +2138,6 @@ impl Cx {
         }
     }
 
-    /// GNU R's `memtrace_stack_dump()` (`debug.c:199`).
     // R: debug.c:memtrace_stack_dump
     #[cold]
     #[inline(never)]
@@ -2374,7 +2163,6 @@ impl Cx {
         self.rprintf(&buf);
     }
 
-    /// GNU R's `memtrace_report(old, _new)` (`debug.c:215`).
     // R: debug.c:memtrace_report
     #[cold]
     #[inline(never)]
@@ -2387,15 +2175,12 @@ impl Cx {
         self.memtrace_stack_dump();
     }
 
-    /// Safe wrapper around [`Cx::memtrace_report`] for `robigo-rtbuiltins`
-    /// (`coerce.c` vector coercions).
     #[cold]
     #[inline(never)]
     pub fn memtrace_report_refs(&self, old: Ref<'_>, new: Ref<'_>) {
         self.memtrace_report(old.sexp(), new.sexp());
     }
 
-    /// GNU R's `do_retracemem` report with `previous` string (`debug.c:264`).
     // R: debug.c:do_retracemem
     #[cold]
     #[inline(never)]
@@ -2411,20 +2196,15 @@ impl Cx {
         self.memtrace_stack_dump();
     }
 
-    /// The live record `id` for this `&Cx` interval, or None if it is no
-    /// longer on the chain.
     pub fn context(&self, id: ContextId) -> Option<CtxRef<'_>> {
         self.ctxs().chain().find(|r| r.id() == id).map(|rec| CtxRef { rec, cx: self })
     }
 
-    /// `R_GlobalContext` as R code sees it: the innermost record that is
-    /// not hidden.
     pub fn global_context(&self) -> CtxRef<'_> {
         let rec = self.ctxs().chain().find(|r| !r.hidden()).expect("robigo: the context chain has no base");
         CtxRef { rec, cx: self }
     }
 
-    /// `R_ToplevelContext`.
     pub fn toplevel_context(&self) -> CtxRef<'_> {
         // SAFETY: R_ToplevelContext is always a live record of the chain.
         let rec = Rec(unsafe { NonNull::new_unchecked(self.ctxs().toplevel.get()) });
@@ -2508,24 +2288,19 @@ impl Cx {
         RError::new()
     }
 
-    /// The session's base record (`R_Toplevel`, `R_SessionContext`).
     pub fn session_context(&self) -> CtxRef<'_> {
         CtxRef { rec: self.ctxs().base(), cx: self }
     }
 
-    /// `R_ExitContext`: the record whose `on.exit` code runs.
     pub fn exit_context(&self) -> Option<CtxRef<'_>> {
         let p = NonNull::new(self.ctxs().exit_context.get())?;
         Some(CtxRef { rec: Rec(p), cx: self })
     }
 
-    /// How many records are on the chain, hidden and base included.
     pub fn context_depth(&self) -> usize {
         self.ctxs().chain().count()
     }
 
-    /// Make the lazy `promargs` of record `id` (if it is lazy; C1's filler
-    /// writes it). Panics if `id` is not on the chain.
     pub fn materialize_promargs(&mut self, id: ContextId) -> RResult<()> {
         let rec = self.context(id).expect("robigo: a context that is not on the chain").rec();
         if rec.rflags() & rflags::LAZY_ARGS == 0 {
@@ -2544,11 +2319,6 @@ impl Cx {
         })
     }
 
-    /// Set the type of the live record `id` (`cptr->callflag = ...`): S3
-    /// dispatch marks the generic's record `CTXT_GENERIC` while a method
-    /// runs, and back (objects.c:dispatchMethod, do_nextmethod). The type
-    /// keeps its `FUNCTION` bit: a function record stays one. Panics if
-    /// `id` is not on the chain or the bit would change.
     pub fn set_context_callflag(&mut self, id: ContextId, callflag: i32) {
         let rec = self.context(id).expect("robigo: a context that is not on the chain").rec();
         assert!(
@@ -2558,9 +2328,6 @@ impl Cx {
         rec.set_callflag(callflag);
     }
 
-    /// Set the `sysparent` of the live record `id` (`NextMethod` makes its
-    /// own record's the generic's caller, objects.c:do_nextmethod). Panics
-    /// if `id` is not on the chain.
     pub fn set_context_sysparent(&mut self, id: ContextId, env: Root<'_>) {
         let rec = self.context(id).expect("robigo: a context that is not on the chain").rec();
         let e = env.bind(self).sexp();
@@ -2574,9 +2341,6 @@ impl Cx {
         self.set_record_mode(record_mode::EAGER_PROMARGS, on);
     }
 
-    /// Whether each function record pushed is shown to
-    /// [`crate::hooks::Hooks::witness_closure`], and each promise forced to
-    /// [`crate::hooks::Hooks::witness_force`] (robigo-rt's JIT witness).
     pub fn set_witness(&mut self, on: bool) {
         self.set_record_mode(record_mode::WITNESS, on);
     }
@@ -2586,15 +2350,12 @@ impl Cx {
         m.set(if on { m.get() | bit } else { m.get() & !bit });
     }
 
-    /// A record of closure `callfun` pushed while the witness watches.
     #[cold]
     #[inline(never)]
     fn witness_record(&mut self, callfun: Sexp) {
         (self.iso().hooks.get().witness_closure)(self, callfun)
     }
 
-    /// A promise forced while the witness watches: its code and
-    /// environment, before they are evaluated.
     #[cold]
     #[inline(never)]
     pub(crate) fn witness_force(&mut self, expr: Root<'_>, env: Root<'_>) {
@@ -2602,7 +2363,6 @@ impl Cx {
         (self.iso().hooks.get().witness_force)(self, e, rho)
     }
 
-    /// `R_Srcref`.
     pub fn srcref(&self) -> Ref<'_> {
         self.raw_ref(self.ctxs().srcref.get())
     }
@@ -2612,7 +2372,6 @@ impl Cx {
         self.ctxs().srcref.set(v.sexp());
     }
 
-    /// `R_HandlerStack` and `R_RestartStack` (S1 builds their entries).
     pub fn handler_stack(&self) -> Ref<'_> {
         self.raw_ref(self.ctxs().handler_stack.get())
     }
@@ -2634,10 +2393,6 @@ impl Cx {
         st.chain().take_while(|r| r.ptr() != top).all(|r| r.handlerstack() == old)
     }
 
-    /// `do_addGlobHands`' update: `stack`, the global handlers, becomes the
-    /// handler stack every record below the top level saved, the top
-    /// level's and `R_HandlerStack`. Panics unless
-    /// [`Cx::handlers_only_global`].
     // R: errors.c:do_addGlobHands
     pub fn set_global_handlers(&mut self, stack: Root<'_>) {
         let x = stack.bind(self).sexp();
@@ -2676,9 +2431,6 @@ mod tests {
         OwnedIsolate::with_options(Options { value_stack_slots: 1 << 12, ..Options::default() })
     }
 
-    /// A popped record's memory is the debug poison: a stale pointer to it
-    /// (a `Rec`, an `RCNTXT *` C kept) reads 0xdd…, never a plausible old
-    /// record. The next record pushed takes the slot and fills it.
     #[test]
     #[cfg(debug_assertions)]
     fn a_popped_record_reads_as_poison() {
@@ -2701,7 +2453,6 @@ mod tests {
         assert!(again == rec, "the same slot");
     }
 
-    /// A stale pointer on the chain is caught by the first walk.
     #[test]
     #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
     #[cfg(debug_assertions)]

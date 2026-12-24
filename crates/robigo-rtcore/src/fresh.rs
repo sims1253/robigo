@@ -1,13 +1,3 @@
-//! Fresh objects (docs/g3.md §2.4, §3): allocation under `&Cx`, which
-//! never collects (the heap's poll-only path), the `FreshVec` builder for
-//! unpublished vectors, `Cx::build` (allocate under `&Cx`, retry after
-//! `Cx::need_gc`), the isolate's constants, and `Unique`, the writable
-//! handle of an existing vector.
-//!
-//! R1b adds the rest of the allocation policy: `cx.poll_alloc`,
-//! `cx.alloc_rooted` above `LARGE`, `cx.unique_mut`, `cx.edit_pair`, and
-//! the safepoints.
-
 #![allow(unsafe_code)]
 
 use crate::exit::RResult;
@@ -24,31 +14,26 @@ use std::marker::PhantomData;
 pub const EMBEDDED_NUL: u8 = 0xff;
 
 impl Cx {
-    /// `R_NilValue`.
     #[inline(always)]
     pub fn nil(&self) -> Ref<'_> {
         // SAFETY: immortal, of this isolate's heap.
         unsafe { Ref::from_sexp(self.iso().nil, self) }
     }
-    /// `NA_STRING`.
     #[inline(always)]
     pub fn na_string(&self) -> Char<'_> {
         // SAFETY: immortal, of this isolate's heap, a CHARSXP.
         unsafe { Ref::from_sexp(self.iso().na_string, self) }.as_char().unwrap()
     }
-    /// `R_BlankString`.
     #[inline(always)]
     pub fn blank_string(&self) -> Char<'_> {
         // SAFETY: as above.
         unsafe { Ref::from_sexp(self.iso().blank_string, self) }.as_char().unwrap()
     }
-    /// `R_UnboundValue`.
     #[inline(always)]
     pub fn unbound(&self) -> Ref<'_> {
         // SAFETY: immortal, of this isolate's heap.
         unsafe { Ref::from_sexp(self.iso().unbound, self) }
     }
-    /// `R_MissingArg`.
     #[inline(always)]
     pub fn missing_arg(&self) -> Ref<'_> {
         // SAFETY: immortal, of this isolate's heap.
@@ -63,15 +48,12 @@ impl Cx {
         unsafe { Ref::from_sexp(self.iso().restart_token, self) }
     }
 
-    /// A vector of `n` elements, unpublished: plain data zeroed, CHARSXP
-    /// elements `""`, list elements R_NilValue. Never collects.
     pub fn alloc_vector<'g, T: Elt<'g>>(&'g self, n: usize) -> Result<FreshVec<'g, T>, NeedGc> {
         let x = self.alloc_raw(T::SEXPTYPE, n)?;
         // SAFETY: fresh, of this heap, of `T`'s type and length `n`.
         Ok(unsafe { FreshVec::from_fresh(x, n, self) })
     }
 
-    /// A vector of plain data whose element `i` is `f(i)`: no zeroing.
     #[inline]
     pub fn alloc_with<'g, T: Plain>(
         &'g self,
@@ -131,7 +113,6 @@ impl Cx {
         Ok(Ok(FreshVec { x, n, cx: self, _t: PhantomData }))
     }
 
-    /// A vector of plain data with `xs`'s elements.
     pub fn alloc_copy<'g, T: Plain>(&'g self, xs: &[T]) -> Result<FreshVec<'g, T>, NeedGc> {
         let x = self.alloc_raw(T::SEXPTYPE, xs.len())?;
         // SAFETY: a fresh vector with room for `xs.len()` elements, which
@@ -160,24 +141,20 @@ impl Cx {
         Ok(FreshVec { x, n, cx: self, _t: PhantomData })
     }
 
-    /// An EXPRSXP of `n` R_NilValue elements.
     pub fn alloc_expression<'g>(&'g self, n: usize) -> Result<FreshVec<'g, Ref<'g>>, NeedGc> {
         let x = self.alloc_raw(EXPRSXP, n)?;
         Ok(FreshVec { x, n, cx: self, _t: PhantomData })
     }
 
-    /// The heap's vector allocation: poll-only, it never collects.
     fn alloc_raw(&self, t: u8, n: usize) -> Result<Sexp, NeedGc> {
         // SAFETY: one call into the core, which calls nothing of ours.
         unsafe { self.iso().core() }.alloc_vector(t, n)
     }
 
-    /// GNU R's `CONS`: a pairlist node.
     pub fn cons<'g>(&'g self, car: Ref<'g>, cdr: Ref<'g>) -> Result<Ref<'g>, NeedGc> {
         self.node(LISTSXP, car, cdr)
     }
 
-    /// GNU R's `LCONS`: a call node.
     pub fn lcons<'g>(&'g self, car: Ref<'g>, cdr: Ref<'g>) -> Result<Ref<'g>, NeedGc> {
         self.node(LANGSXP, car, cdr)
     }
@@ -216,8 +193,6 @@ impl Cx {
         self.node(BCODESXP, code, consts)
     }
 
-    /// One of GNU R's pre-installed symbols ([`crate::RSym`]): no
-    /// allocation, no failure.
     #[inline(always)]
     pub fn sym(&self, s: crate::RSym) -> Sym<'_> {
         // SAFETY: interned when the isolate was made; symbols are immortal
@@ -225,26 +200,21 @@ impl Cx {
         unsafe { Ref::from_sexp(self.iso().rsyms[s as usize], self) }.as_sym().expect("robigo: a symbol")
     }
 
-    /// GNU R's `lang1(f)`: the call `f()`.
     pub fn lang1<'g>(&'g self, f: Ref<'g>) -> Result<Ref<'g>, NeedGc> {
         self.lcons(f, self.nil())
     }
 
-    /// GNU R's `lang2(f, a)`: the call `f(a)`.
     pub fn lang2<'g>(&'g self, f: Ref<'g>, a: Ref<'g>) -> Result<Ref<'g>, NeedGc> {
         let args = self.cons(a, self.nil())?;
         self.lcons(f, args)
     }
 
-    /// GNU R's `lang3(f, a, b)`: the call `f(a, b)`.
     pub fn lang3<'g>(&'g self, f: Ref<'g>, a: Ref<'g>, b: Ref<'g>) -> Result<Ref<'g>, NeedGc> {
         let args = self.cons(b, self.nil())?;
         let args = self.cons(a, args)?;
         self.lcons(f, args)
     }
 
-    /// GNU R's `mkString(s)` (`ScalarString(mkCharCE(s, enc))`): a
-    /// character vector of one element.
     pub fn mk_string<'g>(&'g self, bytes: &[u8], enc: Encoding) -> Result<Ref<'g>, NeedGc> {
         let c = self.mk_char(bytes, enc)?;
         let mut v = self.alloc_vector::<Char<'g>>(1)?;
@@ -252,8 +222,6 @@ impl Cx {
         Ok(v.finish().into())
     }
 
-    /// GNU R's `CONS` then `SET_TAG`: a pairlist node with a tag (an
-    /// attribute, a named argument).
     pub fn cons_tagged<'g>(&'g self, car: Ref<'g>, cdr: Ref<'g>, tag: Sym<'g>) -> Result<Ref<'g>, NeedGc> {
         let iso = self.iso();
         iso.check_owns(car.sexp());
@@ -281,8 +249,6 @@ impl Cx {
         Ok(unsafe { Ref::from_sexp(x, self) })
     }
 
-    /// GNU R's `LCONS` then `SET_TAG`: a call node with a tag (a call whose
-    /// function is a named argument, as `allocLang` and `SET_TAG` make it).
     pub fn lcons_tagged<'g>(&'g self, car: Ref<'g>, cdr: Ref<'g>, tag: Sym<'g>) -> Result<Ref<'g>, NeedGc> {
         let iso = self.iso();
         iso.check_owns(car.sexp());
@@ -294,8 +260,6 @@ impl Cx {
         Ok(unsafe { Ref::from_sexp(x, self) })
     }
 
-    // The node, CHARSXP and symbol paths return `NeedGc` like vectors do
-    // (GNU R's cons and string allocation fail at its limits too).
     fn node<'g>(&'g self, t: u8, car: Ref<'g>, cdr: Ref<'g>) -> Result<Ref<'g>, NeedGc> {
         let iso = self.iso();
         iso.check_owns(car.sexp());
@@ -428,9 +392,6 @@ impl Cx {
         Some(unsafe { Ref::from_sexp(s, self) }.as_sym().unwrap())
     }
 
-    /// The cached CHARSXP [`Cx::mk_char`] would return for `bytes` and
-    /// `enc`, if the cache has it: what GNU R's `mkCharLenCE` returns
-    /// without allocating.
     pub fn find_char<'g>(&'g self, bytes: &[u8], enc: Encoding) -> Option<Char<'g>> {
         let bits = if bytes.is_ascii() { robigo_heap::gp::charsxp::ASCII } else { enc.gp_bits() };
         // SAFETY: one read of the core, which calls nothing of ours.
@@ -440,28 +401,17 @@ impl Cx {
         Some(unsafe { Ref::from_sexp(c, self) }.as_char().unwrap())
     }
 
-    /// [`Cx::install`] where interning may need a collection: the symbol,
-    /// rooted in `s` (a refusal is retried once after a collection, as
-    /// [`Cx::retry_alloc`] does).
     pub fn install_rooted<'s>(&mut self, s: crate::Scope<'s>, name: &[u8]) -> RResult<crate::Root<'s>> {
         let sym = self.retry_alloc(|cx| cx.install(name).map(|y| y.as_ref().sexp()))?;
         // SAFETY: a symbol of this heap, immortal.
         Ok(s.root(self, unsafe { Ref::from_sexp(sym, self) }))
     }
 
-    /// Build a result in a `&Cx` phase and write it to `out`: the common
-    /// case of [`Cx::build_with`], whose closure returns the result alone.
-    /// When an allocation in `f` is refused, [`Cx::need_gc`] collects and
-    /// `f` runs again; re-running it is always allowed (see `build_with`).
     pub fn build(&mut self, out: Out<'_>, mut f: impl for<'g> FnMut(&'g Cx) -> Result<Ref<'g>, NeedGc>) -> RResult<()> {
         self.build_with(out, |cx| f(cx).map(|r| crate::outcome::Built::<'_, '_, ()>::Done(r, ())))
     }
 }
 
-/// An unpublished vector: unique by construction, filled through `&mut`
-/// methods with no barrier and no shared-value check, then published by
-/// [`FreshVec::finish`]. Valid for the `&Cx` interval it was made in, like
-/// a `Ref`.
 pub struct FreshVec<'g, T> {
     x: Sexp,
     n: usize,
@@ -489,9 +439,6 @@ impl<'g, T> FreshVec<'g, T> {
         FreshVec { x, n, cx, _t: PhantomData }
     }
 
-    /// The capability this vector was made under, shared: after
-    /// [`Cx::alloc_rooted`], whose `&mut Cx` stays borrowed while the vector
-    /// is filled, this is the `&Cx` for the reads of the fill.
     #[inline(always)]
     pub fn cx(&self) -> &'g Cx {
         self.cx
@@ -524,13 +471,11 @@ impl<'g, T> FreshVec<'g, T> {
         unsafe { self.x.set_attrib(attrs.sexp()) }
     }
 
-    /// GNU R's `SET_OBJECT`.
     pub fn set_object(&mut self, on: bool) {
         // SAFETY: a fresh vector; OBJECT is a header bit.
         unsafe { self.x.set_object(on) }
     }
 
-    /// GNU R's `SET_S4_OBJECT` / `UNSET_S4_OBJECT`.
     pub fn set_s4(&mut self, on: bool) {
         // SAFETY: a fresh vector; gp is a header field.
         unsafe {
@@ -565,7 +510,6 @@ impl<'g, T> FreshVec<'g, T> {
         self.n = len;
     }
 
-    /// Publish: from here on it is an ordinary object, read through views.
     #[inline(always)]
     pub fn finish(self) -> Vector<'g, T>
     where
@@ -577,7 +521,6 @@ impl<'g, T> FreshVec<'g, T> {
 }
 
 impl<T: Plain> FreshVec<'_, T> {
-    /// The elements, to fill.
     #[inline(always)]
     pub fn as_mut_slice(&mut self) -> &mut [T] {
         // SAFETY: the payload holds `n` initialized elements of `T` (zeroed,
@@ -612,10 +555,6 @@ impl<'g, T: Plain> FreshVec<'g, T> {
 }
 
 impl<'g> FreshVec<'g, Ref<'g>> {
-    /// Set element `i` (GNU R's SET_VECTOR_ELT on a new list): the new
-    /// value gains a reference and the old loses one, with no barrier (the
-    /// object is new). Panics if `i` is out of range or `v` is of another
-    /// isolate.
     #[inline]
     pub fn set(&mut self, i: usize, v: Ref<'g>) {
         // SAFETY: a fresh VECSXP or EXPRSXP of `n` elements.
@@ -631,15 +570,12 @@ impl<'g> FreshVec<'g, Ref<'g>> {
 }
 
 impl<'g> FreshVec<'g, Char<'g>> {
-    /// Set element `i` (GNU R's SET_STRING_ELT on a new vector). As
-    /// [`FreshVec::set`] for lists.
     #[inline]
     pub fn set(&mut self, i: usize, v: Char<'g>) {
         // SAFETY: a fresh STRSXP of `n` elements, and `v` a CHARSXP.
         unsafe { self.put(i, v.as_ref().sexp()) }
     }
 
-    /// Copy all elements of `src` into `self[offset..offset + src.len()]`.
     #[inline]
     pub fn copy_from(&mut self, offset: usize, src: crate::Vector<'g, Char<'g>>) {
         let len = src.len();
@@ -678,8 +614,6 @@ impl<'g> FreshVec<'g, Char<'g>> {
 }
 
 impl<T> FreshVec<'_, T> {
-    /// Element `i` of a pointer vector.
-    ///
     /// # Safety
     /// The vector's elements are objects (STRSXP, VECSXP, EXPRSXP).
     #[inline(always)]
@@ -689,8 +623,6 @@ impl<T> FreshVec<'_, T> {
         unsafe { *(self.x.std_data() as *const Sexp).add(i) }
     }
 
-    /// Store `v` as element `i` of a pointer vector, counting references.
-    ///
     /// # Safety
     /// As for [`FreshVec::at`], and `v` is a live object of the right kind
     /// for the vector (a CHARSXP for a STRSXP).
@@ -750,7 +682,6 @@ impl<'u, T: Plain> Unique<'u, T> {
         self.n == 0
     }
 
-    /// The elements, to write in place.
     #[inline(always)]
     pub fn as_mut_slice(&mut self) -> &mut [T] {
         // SAFETY: `new`'s contract: `n` elements of `T` that nothing else
@@ -766,11 +697,8 @@ impl<'u, T: Plain> Unique<'u, T> {
     }
 }
 
-/// GNU R's `DDVAL_MASK` on a symbol's gp: the symbol is `..1`, `..2`, ...
 pub use robigo_heap::gp::sym::DDVAL;
 
-/// GNU R's `isDDName`: `..` and then text `strtol(_, &endp, 10)` reads to
-/// its end: optional white space, an optional sign, at least one digit.
 // R: dstruct.c:isDDName
 pub fn is_dd_name(name: &[u8]) -> bool {
     let Some(rest) = name.strip_prefix(b"..") else { return false };
@@ -785,8 +713,6 @@ pub fn is_dd_name(name: &[u8]) -> bool {
     digits > 0 && i + digits == rest.len()
 }
 
-/// GNU R's `ddVal`: the `N` of `..N` (`strtol`'s value, clamped as it
-/// clamps), 0 for a name that is not one.
 // R: envir.c:ddVal
 pub fn dd_val(name: &[u8]) -> i64 {
     if !is_dd_name(name) {

@@ -1,8 +1,3 @@
-//! Pure-Rust port of GNU R 4.6.2's `src/library/stats/src/hclust.f`.
-//!
-//! Hierarchical clustering (`hclust`, all 8 agglomeration methods 1..=8) and
-//! dendrogram merge/order conversion (`hcass2`).
-
 /// Map 1-based row `i` and column `j` (`i < j`) of the upper-triangular
 /// dissimilarity matrix onto a 0-based index into `diss`.
 // R: hclust.f:IOFFST
@@ -171,8 +166,6 @@ pub fn hclust(
     }
 }
 
-/// Convert raw agglomeration sequence `(ia, ib)` into R's `hclust$merge`
-/// `(iia, iib)` and dendrogram leaf order `iorder` (`hclust.f:HCASS2`).
 // R: hclust.f:HCASS2
 #[cold]
 pub fn hcass2(n: usize, ia: &[i32], ib: &[i32], iorder: &mut [i32], iia: &mut [i32], iib: &mut [i32]) {

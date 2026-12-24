@@ -1,8 +1,3 @@
-//! The C library behind safe functions: the value stack's reservation and
-//! the read-only file maps. Each has a native implementation (`mmap`) and
-//! one for where no memory can be mapped (Miri, WebAssembly): the
-//! allocator, or a file read whole.
-
 #![allow(unsafe_code)]
 
 use std::ptr::NonNull;
@@ -58,7 +53,6 @@ impl Reservation {
         self.base
     }
 
-    /// The writable bytes from [`Reservation::base`].
     pub(crate) fn usable(&self) -> usize {
         self.usable
     }
@@ -79,14 +73,12 @@ impl Drop for Reservation {
     }
 }
 
-/// The system's page size.
 #[cfg(all(unix, not(miri)))]
 fn page_size() -> usize {
     let p = robigo_inputs::sysconf(libc::_SC_PAGESIZE);
     if p > 0 { p as usize } else { 4096 }
 }
 
-/// The system's page size on Windows (`GetSystemInfo`).
 #[cfg(all(target_os = "windows", not(miri)))]
 fn page_size() -> usize {
     #[repr(C)]
@@ -112,10 +104,6 @@ fn page_size() -> usize {
     if si.page_size > 0 { si.page_size as usize } else { 4096 }
 }
 
-/// Reserve `len` bytes of address space, readable and writable for the first
-/// `usable` and a guard (no access) after them. Pages are committed by the
-/// system as they are first touched (`MAP_NORESERVE`), and read as zero.
-/// Aborts if the system refuses: an isolate cannot run without its stack.
 #[cfg(all(unix, not(miri)))]
 fn reserve(len: usize, usable: usize) -> NonNull<u8> {
     debug_assert!(usable < len && usable.is_multiple_of(page_size()));
@@ -143,7 +131,6 @@ fn reserve(len: usize, usable: usize) -> NonNull<u8> {
     unsafe { NonNull::new_unchecked(p.cast()) }
 }
 
-/// Reserve `len` bytes on Windows via `VirtualAlloc` + `VirtualProtect` guard page.
 #[cfg(all(target_os = "windows", not(miri)))]
 fn reserve(len: usize, usable: usize) -> NonNull<u8> {
     #[link(name = "kernel32")]
@@ -175,7 +162,6 @@ fn reserve(len: usize, usable: usize) -> NonNull<u8> {
     unsafe { NonNull::new_unchecked(p.cast()) }
 }
 
-/// Return a reservation made by [`reserve`].
 #[cfg(all(unix, not(miri)))]
 fn release(p: NonNull<u8>, len: usize) {
     // SAFETY: `p` and `len` describe a mapping `reserve` made, which its
@@ -183,7 +169,6 @@ fn release(p: NonNull<u8>, len: usize) {
     unsafe { libc::munmap(p.as_ptr().cast(), len) };
 }
 
-/// Return a reservation made by [`reserve`] on Windows (`VirtualFree`).
 #[cfg(all(target_os = "windows", not(miri)))]
 fn release(p: NonNull<u8>, _len: usize) {
     #[link(name = "kernel32")]
@@ -195,9 +180,6 @@ fn release(p: NonNull<u8>, _len: usize) {
     unsafe { VirtualFree(p.as_ptr().cast(), 0, MEM_RELEASE) };
 }
 
-/// The writable bytes and the mapping's length (a guard page after them)
-/// for `n` elements of `size` bytes on pages of `page`; None past
-/// `isize::MAX` bytes, which no allocation spans (`ptr::add`'s bound).
 #[cfg_attr(any(miri, target_family = "wasm"), allow(dead_code))]
 fn mapped_sizes(n: usize, size: usize, page: usize) -> Option<(usize, usize)> {
     let usable = n.checked_mul(size)?.checked_next_multiple_of(page)?;
@@ -205,7 +187,6 @@ fn mapped_sizes(n: usize, size: usize, page: usize) -> Option<(usize, usize)> {
     Some((usable, map_bytes))
 }
 
-/// A reservation whose byte count does not fit the address space.
 #[cold]
 fn too_large(n: usize, size: usize) -> ! {
     eprintln!("robigo: cannot reserve {n} elements of {size} bytes for the value stack");
@@ -271,8 +252,6 @@ pub fn map_file_readonly(path: &std::path::Path) -> Option<&'static [u8]> {
 
 #[cfg(test)]
 mod tests {
-    /// A count a caller chose cannot wrap the reservation's size: on a
-    /// 32-bit target 2^28 slots of 16 bytes are 2^32 bytes, which do not fit.
     #[test]
     fn reservation_sizes_do_not_wrap() {
         use super::mapped_sizes;

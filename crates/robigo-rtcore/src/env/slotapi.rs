@@ -1,9 +1,3 @@
-//! What the evaluator (C1, V1) and the C API (A1) need from slot frames
-//! beyond `envir.c`'s entry points: shapes, closure frames with their
-//! arguments' states, unboxed locals, GNU R's `FRAME()` as a snapshot,
-//! cell-backed bindings for `R_findVarLocInFrame`, and `<<-`'s memo
-//! (docs/g3.md §5.1, §5.3, §6.2-6.3).
-
 #![allow(unsafe_code)]
 
 use super::frame::{self, layout};
@@ -23,7 +17,6 @@ use layout::{
 use robigo_heap::types::*;
 use robigo_heap::{NeedGc, Sexp, env};
 
-/// An unboxed scalar a slot can hold (the VM's locals, V1).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Scalar {
     Real(f64),
@@ -41,33 +34,30 @@ impl Scalar {
     }
 }
 
-/// The state an argument's slot starts in when a closure is called (§6.2;
-/// GNU R's `matchArgs` and `applyClosure`, `match.c:197-342`,
-/// `eval.c:2255-2275`). The kinds are the ones GNU R's bindings would have.
 #[derive(Clone, Copy, Debug)]
 pub enum SlotInit<'s> {
     /// Supplied, with this value: a constant under the byte-code profile, a
     /// promise object (from `...`, from C), or another object. MISSING 0
     /// (1 if the value is R_MissingArg).
     Value(Root<'s>),
-    /// Not supplied, no default: R_MissingArg, MISSING 1.
     Missing,
-    /// Not supplied, with this default expression: delayed in the frame
-    /// itself, MISSING 2.
     Default(Root<'s>),
-    /// Supplied and not yet evaluated: the expression, evaluated in the
-    /// caller's environment; with the value if the caller computed it
-    /// early (an unforced promise until the callee's first read).
-    /// `bytecode`: compiled code made the argument (GNU R's promise holds
-    /// byte code; the expression is evaluated by the isolate's
-    /// [`crate::Hooks::eval_bytecode`]).
-    Delayed { expr: Root<'s>, value: Option<Root<'s>>, bytecode: bool },
-    /// Supplied and evaluated, with its expression kept (a forced promise).
-    Forced { expr: Root<'s>, value: Root<'s> },
+    Delayed {
+        expr: Root<'s>,
+        value: Option<Root<'s>>,
+        bytecode: bool,
+    },
+    Forced {
+        expr: Root<'s>,
+        value: Root<'s>,
+    },
     /// This value with this `MISSING`: GNU R's `...` formal that gobbled
     /// nothing is R_MissingArg with MISSING 0 (`matchArgs`'
     /// `SET_MISSING(dots, 0)`).
-    Bound { value: Root<'s>, missing: u16 },
+    Bound {
+        value: Root<'s>,
+        missing: u16,
+    },
     /// Supplied by S3 dispatch from the generic's arguments: the promise
     /// GNU R's generic binds to its delayed or forced argument slot `index`
     /// of `frame` (whose call is running, below the one this frame is for),
@@ -76,7 +66,10 @@ pub enum SlotInit<'s> {
     /// target). MISSING 0. The caller reserves its promise first
     /// ([`Cx::reserve_alias_promises`]), so that the call's end can make it
     /// without allocating; a frame made without one panics.
-    Alias { frame: Root<'s>, index: usize },
+    Alias {
+        frame: Root<'s>,
+        index: usize,
+    },
 }
 
 impl Cx {
@@ -270,7 +263,6 @@ impl Cx {
         Ok(())
     }
 
-    /// The error for a closure frame of more slots than a location encodes.
     #[cold]
     #[inline(never)]
     fn frame_too_large(&mut self) -> crate::RError {
@@ -298,12 +290,6 @@ impl Cx {
         unsafe { iso.envs().pool.offer(f, v, iso.nil, iso.core()) }
     }
 
-    /// `defineVar(sym, value, rho)` for a scalar: in a slot frame whose
-    /// slot for `sym` holds a value (boxed or not) or is unbound, the scalar
-    /// is stored unboxed (the VM's local store); anywhere else (an active,
-    /// locked, cell-backed or argument binding, an overflow binding not yet
-    /// made, a hashed frame) it is boxed and defined as `defineVar` does.
-    /// Reading it as an object boxes it once (`R_expand_binding_value`).
     pub fn define_scalar(&mut self, sym: Root<'_>, value: Scalar, rho: Root<'_>) -> RResult<()> {
         let s = expect_sym(sym.bind(self));
         let r = expect_env(rho.bind(self));
@@ -425,10 +411,6 @@ impl Cx {
         })
     }
 
-    /// GNU R's `SET_FRAME(env, frame)`. A slot frame's bindings are its
-    /// slots, which a pairlist cannot replace: an error (docs/g3.md §5.1).
-    /// Other environments store it as GNU R does (a hashed environment's
-    /// FRAME is not read by lookups, there or in GNU R).
     pub fn set_frame(&mut self, env: Root<'_>, frame: Root<'_>) -> RResult<()> {
         let r = expect_env(env.bind(self));
         let f = frame.bind(self).sexp();
@@ -480,8 +462,6 @@ impl Cx {
         Ok(true)
     }
 
-    /// Move a bound slot's binding into a new binding cell (see
-    /// [`Cx::find_var_loc_in_frame`]); returns the cell.
     fn cell_back(&mut self, s: SlotRef) -> RResult<Sexp> {
         // SAFETY: a bound slot found in this interval.
         if unsafe { s.kind() } == CELL {
@@ -534,9 +514,6 @@ impl Cx {
         }
     }
 
-    /// GNU R's `R_GetVarLocValue(vl)` for a cell or symbol from
-    /// [`Cx::find_var_loc_in_frame`]: the binding's value (an active
-    /// binding's function is called), written to `out`.
     // R: envir.c:R_GetVarLocValue
     pub fn var_loc_value(&mut self, cell: Root<'_>, out: Out<'_>) -> RResult<()> {
         let c = cell.bind(self);
@@ -561,13 +538,6 @@ impl Cx {
         self.set_binding_value(l, value, base, false)
     }
 
-    /// A slot frame's shape, and whether it has an overflow block: the shape
-    /// is the list of symbols its inline slots are keyed by (set when the
-    /// frame is made and never changed, part of its closure's code), and
-    /// the overflow block holds its bindings of any other name. A frame
-    /// with no overflow block binds no name outside its shape. None for an
-    /// environment that is not a slot frame (hashed, global, base, empty).
-    /// Read only.
     pub fn slot_frame_shape<'g>(&'g self, env: Ref<'g>) -> Option<(Ref<'g>, bool)> {
         if env.sexptype() != ENVSXP {
             return None;
@@ -586,10 +556,6 @@ impl Cx {
         }
     }
 
-    /// GNU R's `R_envHasNoSpecialSymbols(env)`: a slot frame none of whose
-    /// bindings is a special symbol (names.c's `Spec_name`); never a hashed
-    /// one. `applyClosure` then marks the frame ([`Cx::set_no_special_symbols`])
-    /// so that `findFun3` skips it for those names.
     // R: envir.c:R_envHasNoSpecialSymbols
     pub fn env_has_no_special_symbols(&self, env: Ref<'_>) -> bool {
         let r = expect_env(env);
@@ -613,7 +579,6 @@ impl Cx {
         }
     }
 
-    /// GNU R's `SET_NO_SPECIAL_SYMBOLS(env)`.
     pub fn set_no_special_symbols(&mut self, env: Root<'_>) {
         let r = expect_env(env.bind(self));
         self.iso().check_owns(r);

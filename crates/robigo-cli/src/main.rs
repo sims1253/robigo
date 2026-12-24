@@ -1,7 +1,3 @@
-//! `robigo`: the R language runtime binary (G3, `docs/g3.md` §14.2), sharing
-//! its front end with `robigo-rt` via [`robigo_rtapi::cli`] and
-//! [`robigo_session`].
-
 #![deny(unsafe_code)]
 
 /// The commit this binary was built from (`build.rs`'s `ROBIGO_RT_COMMIT`), as

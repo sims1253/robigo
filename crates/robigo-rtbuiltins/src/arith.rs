@@ -7,7 +7,6 @@
 //! storage for the result (`R_allocOrReuseVector`, `NO_REFERENCES`: R1b's
 //! `cx.unique_mut` makes that possible), so a result is always a fresh
 //! vector; package ALTREP arguments (an error says so).
-
 use crate::attrib::{self, Attr, Attrs};
 use crate::kernel::arith::{self as k, ArithOp, RealArg};
 use crate::kernel::complex as kc;
@@ -17,7 +16,6 @@ use robigo_rtcore::RSym;
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Built, Cx, Dispatched, FreshVec, Generic, NeedGc, Out, RResult, Rcomplex, Ref, Root, View};
 
-/// GNU R's recycling warning.
 pub(crate) const MISMATCH: &str = "longer object length is not a multiple of shorter object length";
 const OVERFLOW: &str = "NAs produced by integer overflow";
 const LOST: &str = "probable complete loss of accuracy in modulus";
@@ -66,8 +64,6 @@ enum Scalar {
     Int(i32, bool),
 }
 
-/// do_arith's fast path for two attribute-free scalars of type double or
-/// integer and `+ - * /`.
 // R: arithmetic.c:do_arith
 #[inline]
 fn scalar(cx: &Cx, op: ArithOp, x: Ref<'_>, y: Ref<'_>) -> Option<Scalar> {
@@ -98,14 +94,12 @@ fn scalar(cx: &Cx, op: ArithOp, x: Ref<'_>, y: Ref<'_>) -> Option<Scalar> {
     }
 }
 
-/// Which argument an attribute comes from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Side {
     X,
     Y,
 }
 
-/// The result type of `R_binary`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ty {
     Int,
@@ -121,10 +115,7 @@ struct Plan {
     ny: usize,
     xattr: bool,
     yattr: bool,
-    /// the array-of-length-1 special: the argument lost dim and dimnames
     strip: Option<Side>,
-    /// `R_binary`'s `dims`, and the argument the dimnames (or names) come
-    /// from in the array branch
     shape: Shape,
     ts: Option<Side>,
     s4: bool,
@@ -135,11 +126,9 @@ struct Plan {
 pub(crate) enum Shape {
     /// `xarray || yarray`: dim from this argument (None: R_NilValue)
     Array(Option<Side>),
-    /// names
     Vector,
 }
 
-/// `R_binary`: two numeric (or NULL) arguments.
 // R: arithmetic.c:R_binary
 fn r_binary(cx: &mut Cx, op: ArithOp, call: Root<'_>, x: Root<'_>, y: Root<'_>, out: Out<'_>) -> RResult<()> {
     // FIXUP_NULL_AND_CHECK_TYPES
@@ -842,8 +831,6 @@ fn admitted(r: Ref<'_>) -> robigo_rtcore::StdVec<'_> {
 }
 
 impl Plan {
-    /// `R_binary`'s choice of `dims`: from both arrays (checked
-    /// conformable), or from the array whose partner is not empty.
     fn arrays(mut self, xarray: bool, yarray: bool) -> Plan {
         if xarray || yarray {
             self.shape = Shape::Array(if xarray && yarray {
@@ -890,8 +877,6 @@ fn late_error(cx: &Cx, plan: &Plan, op: ArithOp, x: Root<'_>, y: Root<'_>, n: us
     ts_late_error(plan.shape, plan.strip, plan.ts, x.bind(cx), y.bind(cx), n, int_result).map(str::to_owned)
 }
 
-/// [`ts_error`] for a binary result of length `n` whose dim (if any) comes
-/// from `shape`, its time series attributes from `ts`.
 pub(crate) fn ts_late_error(
     shape: Shape,
     strip: Option<Side>,
@@ -913,8 +898,6 @@ pub(crate) fn ts_late_error(
     ts_error(src, nrows, int_result)
 }
 
-/// `tspgets` and `classgets` on a result of `nrows` rows from the time
-/// series `src`: GNU R's message, if they fail.
 // R: attrib.c:tspgets, attrib.c:classgets
 pub(crate) fn ts_error(src: Ref<'_>, nrows: usize, int_result: bool) -> Option<&'static str> {
     let tsp = attrib::get_value(src, b"tsp").and_then(|t| t.as_vector::<f64>()).and_then(|v| v.as_slice());
@@ -935,7 +918,6 @@ pub(crate) fn ts_error(src: Ref<'_>, nrows: usize, int_result: bool) -> Option<&
     None
 }
 
-/// The `*_binary` and `R_binary` attribute rules on a fresh result.
 fn finish<'g, T>(
     cx: &'g Cx,
     plan: &Plan,
@@ -1023,7 +1005,6 @@ pub(crate) fn binary_shape<'g>(
     Ok(())
 }
 
-/// Which names a binary result of length `n` takes ([`binary_shape`]).
 fn pick_names<'g>(present_first: bool, n: usize, x: Option<Ref<'g>>, y: Option<Ref<'g>>) -> Option<Ref<'g>> {
     if present_first {
         x.filter(|v| attrib::len(Some(*v)) == n).or_else(|| y.filter(|v| attrib::len(Some(*v)) == n))
@@ -1036,8 +1017,6 @@ fn pick_names<'g>(present_first: bool, n: usize, x: Option<Ref<'g>>, y: Option<R
     }
 }
 
-/// `setAttrib(val, R_TspSymbol, tsp)` (`tspgets` installs a fresh copy)
-/// then `setAttrib(val, R_ClassSymbol, klass)`, from the time series `src`.
 pub(crate) fn set_ts<'g>(cx: &'g Cx, a: &mut Attrs<'g>, src: Ref<'g>) -> Result<(), NeedGc> {
     if let Some(t) = attrib::get(src, b"tsp") {
         let vals = t.value.as_vector::<f64>().and_then(|v| v.as_slice()).unwrap_or(&[]);
@@ -1049,13 +1028,10 @@ pub(crate) fn set_ts<'g>(cx: &'g Cx, a: &mut Attrs<'g>, src: Ref<'g>) -> Result<
     Ok(())
 }
 
-/// A logical, integer or NULL operand's elements as integers.
 fn ints<'g>(x: Ref<'g>) -> &'g [i32] {
     x.as_ints().unwrap_or(&[])
 }
 
-/// An operand as `real_binary` reads it: doubles, or integers (and
-/// logicals, which GNU R coerces to double first: the same values).
 fn real_arg<'g>(x: Ref<'g>) -> RealArg<'g> {
     match x.as_vector::<f64>() {
         Some(v) => RealArg::Real(v.as_slice().unwrap()),
@@ -1087,7 +1063,6 @@ fn cplx<'g>(x: Ref<'g>) -> std::borrow::Cow<'g, [Rcomplex]> {
     }
 }
 
-/// `R_unary`: `+x` and `-x`.
 // R: arithmetic.c:R_unary
 fn r_unary(cx: &mut Cx, op: ArithOp, call: Root<'_>, x: Root<'_>, out: Out<'_>) -> RResult<()> {
     let t = x.bind(cx).sexptype();
@@ -1144,8 +1119,6 @@ fn r_unary(cx: &mut Cx, op: ArithOp, call: Root<'_>, x: Root<'_>, out: Out<'_>) 
     }
 }
 
-/// `logical_unary`: an integer result with the argument's names, dim and
-/// dimnames.
 // R: arithmetic.c:logical_unary
 fn logical_unary<'g>(cx: &'g Cx, op: ArithOp, x: Ref<'g>) -> Result<Ref<'g>, NeedGc> {
     let xs = ints(x);
@@ -1174,8 +1147,6 @@ pub(crate) fn names_dim_dimnames<'g>(cx: &'g Cx, a: &mut Attrs<'g>, x: Ref<'g>) 
     Ok(())
 }
 
-/// `-x` for an integer, double or complex vector: `duplicate(x)` negated,
-/// every attribute kept.
 // R: arithmetic.c:integer_unary, arithmetic.c:real_unary, complex.c:complex_unary
 fn negate<'g>(cx: &'g Cx, x: Ref<'g>) -> Result<Ref<'g>, NeedGc> {
     fn with_attrs<'g, T: robigo_rtcore::Elt<'g>>(
@@ -1205,7 +1176,6 @@ fn negate<'g>(cx: &'g Cx, x: Ref<'g>) -> Result<Ref<'g>, NeedGc> {
     }
 }
 
-/// The `Ops` group generic of the operator with names.c code `OP`.
 struct Ops<const OP: u8>;
 
 impl<const OP: u8> Ops<OP> {

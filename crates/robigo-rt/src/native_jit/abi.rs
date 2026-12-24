@@ -6,7 +6,6 @@
 //! slow path is needed, native code writes back state and returns to Rust,
 //! which resumes the VM at the exact op (`deopt_pc`) or falls back to the VM
 //! call (`STATUS_BAIL`).
-
 #![allow(unsafe_code)]
 
 use robigo_heap::Sexp;
@@ -14,33 +13,23 @@ use robigo_heap::types::{INTSXP, LGLSXP, REALSXP};
 use robigo_rtcore::Cx;
 use std::mem::offset_of;
 
-/// Execution completed normally (loop exited cleanly or closure returned).
 pub const STATUS_OK: u8 = 0;
-/// Op-granularity deoptimization: resume VM at `JitCtx::deopt_pc`.
 pub const STATUS_DEOPT: u8 = 1;
 /// Pure closure bailed before any observable effect: run the VM call from scratch.
 pub const STATUS_BAIL: u8 = 2;
 
-/// Visibility flag values stored in `JitCtx::visible`.
 pub const VIS_KEEP: u8 = 0;
 pub const VIS_TRUE: u8 = 1;
 pub const VIS_FALSE: u8 = 2;
 
-/// Native scalar / vector value types used by the Tier 1 IR compiler.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum JType {
-    /// Unboxed 64-bit IEEE-754 double (`REALSXP` scalar).
     Real = 0,
-    /// Unboxed 32-bit signed integer (`INTSXP` scalar; `i32::MIN` is `NA_integer_`).
     Int = 1,
-    /// Unboxed 32-bit logical (`LGLSXP` scalar: 0, 1, or `i32::MIN` for `NA`).
     Lgl = 2,
-    /// Plain `REALSXP` vector descriptor (`VecDesc`).
     VecReal = 3,
-    /// Plain `INTSXP` vector descriptor (`VecDesc`).
     VecInt = 4,
-    /// Plain `LGLSXP` vector descriptor (`VecDesc`).
     VecLgl = 5,
     /// Read-only `OWN_ALTREP` compact `INTSXP` sequence (`VecDesc` start/step).
     CompactInt = 6,
@@ -59,19 +48,16 @@ pub enum JType {
 }
 
 impl JType {
-    /// True for single-slot 64-bit native scalars (`Real`, `Int`, `Lgl`).
     #[inline(always)]
     pub const fn is_scalar(self) -> bool {
         matches!(self, JType::Real | JType::Int | JType::Lgl)
     }
 
-    /// True for unboxed scalars supported in native loops (including `Complex`).
     #[inline(always)]
     pub const fn is_loop_scalar(self) -> bool {
         matches!(self, JType::Real | JType::Int | JType::Lgl | JType::Complex)
     }
 
-    /// Number of `u64` slots occupied in the loop `scalars` buffer.
     #[inline(always)]
     pub const fn scalar_slots(self) -> usize {
         if matches!(self, JType::Complex) { 2 } else { 1 }
@@ -94,28 +80,18 @@ impl JType {
     }
 }
 
-/// Execution context passed as the first pointer argument to every compiled
-/// Tier 1 function.
 #[repr(C)]
 pub struct JitCtx {
     /// Thin pointer to a `&Cx` on the Rust caller's stack, for read-only poll
     /// checks (`jit_poll_check`). (`Cx` itself is a DST, so a thin indirection
     /// keeps `JitCtx` strictly FFI-safe.)
     pub cx: *const std::ffi::c_void,
-    /// Pointer to `Isolate::poll` (`AtomicU32` storage); nonzero means GC or
-    /// safepoint work is pending.
     pub poll_ptr: *const u32,
-    /// Current `bcEval` evaluation counter (`0..=1024`).
     pub bc_evalcount: i32,
-    /// Remaining recursion depth budget for native closure calls.
     pub depth_budget: i32,
-    /// Exact VM instruction index to resume at on `STATUS_DEOPT`.
     pub deopt_pc: u32,
-    /// `STATUS_OK`, `STATUS_DEOPT`, or `STATUS_BAIL`.
     pub status: u8,
-    /// `VIS_KEEP`, `VIS_TRUE`, or `VIS_FALSE`.
     pub visible: u8,
-    /// Nonzero when `ROBIGO_NO_INPLACE=1` is active (forbids in-place vector writes).
     pub no_inplace: u8,
     /// Set to `1` by `jit_r_pow` / `jit_myfmod` when `arith::real_op_lost`
     /// indicates a precision-loss warning must be emitted by the VM.
@@ -132,18 +108,14 @@ pub const OFF_CTX_DEPTH_BUDGET: i32 = offset_of!(JitCtx, depth_budget) as i32;
 pub const OFF_CTX_DEOPT_PC: i32 = offset_of!(JitCtx, deopt_pc) as i32;
 pub const OFF_CTX_STATUS: i32 = offset_of!(JitCtx, status) as i32;
 pub const OFF_CTX_VISIBLE: i32 = offset_of!(JitCtx, visible) as i32;
-pub const OFF_CTX_NO_INPLACE: i32 = offset_of!(JitCtx, no_inplace) as i32;
 pub const OFF_CTX_OP_LOST: i32 = offset_of!(JitCtx, op_lost) as i32;
 pub const OFF_CTX_SLICE_OUT: i32 = offset_of!(JitCtx, slice_out) as i32;
 
-/// Descriptor for a plain standard-storage vector (`REALSXP`, `INTSXP`, `LGLSXP`)
-/// or read-only `OWN_ALTREP` compact sequence passed into a compiled loop.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct VecDesc {
     /// Pointer to inline element data (`*mut f64` or `*mut i32`), or null for compact sequences.
     pub data: *mut u8,
-    /// Number of elements (`XLENGTH`).
     pub len: i64,
     /// `1` if the vector is unshared (`refcnt <= 1`), not traced, and
     /// `!cx.no_inplace()`, so in-place element writes are legal; `0` otherwise.
@@ -161,8 +133,6 @@ pub const OFF_VEC_START: i32 = offset_of!(VecDesc, start) as i32;
 pub const OFF_VEC_STEP: i32 = offset_of!(VecDesc, step) as i32;
 pub const VEC_DESC_SIZE: i32 = size_of::<VecDesc>() as i32;
 
-/// Descriptor for a `for` loop's integer/double sequence state passed into a
-/// compiled loop.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct ForDesc {
@@ -183,8 +153,6 @@ pub struct ForDesc {
     /// for `REALSXP`), plus `written` flag so exit/deopt commits the exact
     /// loop variable value.
     pub cur_val: u64,
-    /// `1` if at least one step ran in native code and `cur_val` must be
-    /// committed back to the loop variable cell.
     pub stepped: u64,
     /// `1` if an inner virtual `for` loop is currently active (between
     /// `ForPrep` and `ForDone`) and must be materialized into `act` on deopt.
@@ -196,7 +164,6 @@ pub const OFF_FOR_LEN: i32 = offset_of!(ForDesc, len) as i32;
 pub const OFF_FOR_START: i32 = offset_of!(ForDesc, start) as i32;
 pub const OFF_FOR_STEP: i32 = offset_of!(ForDesc, step) as i32;
 pub const OFF_FOR_DATA: i32 = offset_of!(ForDesc, data) as i32;
-pub const OFF_FOR_CUR_VAL: i32 = offset_of!(ForDesc, cur_val) as i32;
 pub const OFF_FOR_STEPPED: i32 = offset_of!(ForDesc, stepped) as i32;
 pub const OFF_FOR_ACTIVE: i32 = offset_of!(ForDesc, active) as i32;
 pub const FOR_DESC_SIZE: i32 = size_of::<ForDesc>() as i32;
@@ -268,7 +235,6 @@ pub(crate) unsafe extern "C" fn jit_myfmod(ctx: *mut JitCtx, a: f64, b: f64) -> 
     v
 }
 
-/// Helper for `a %/% b` on doubles using GNU R's `myfloor`.
 pub(crate) extern "C" fn jit_myfloor(a: f64, b: f64) -> f64 {
     robigo_numerics::arith::myfloor(a, b)
 }
@@ -306,8 +272,6 @@ pub(crate) unsafe extern "C" fn jit_math1(ctx: *mut JitCtx, kind: u32, a: f64) -
     res
 }
 
-/// Helper for scalar `Op::Math1` with `MATH_LOGBASE` (`log(x, base)`).
-///
 /// # Safety
 /// `ctx` must point to a valid, exclusively accessible `JitCtx` for the
 /// duration of the call.

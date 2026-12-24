@@ -1,20 +1,3 @@
-//! The late freeze in a session with base started GNU R's way
-//! (docs/ledger/g3/2026-12-04-h-late-freeze.md; robigo-heap's
-//! `Core::freeze_late`): a value base's lazy-load database returns
-//! (`lazyLoadDBfetch`, which registers it) and a frozen base promise holds
-//! freezes at the next collection, with what it reaches, and stays ordinary
-//! with `ROBIGO_GC_LATE_FREEZE=0` or the freeze off. Package C code
-//! (`tests/support/capi_test.c`) through `.Call`, with moving off:
-//! - a native's store into a C API symbol slot is an ordinary root write;
-//! - a writable `DATAPTR` keeps a fetched list ordinary before its
-//!   promotion, and after it thaws it, with C's raw store traced;
-//! - `SET_VECTOR_ELT` of a session vector into a fetched list freezes it
-//!   with its count unchanged, and replacing it thaws it.
-//!
-//! Each test runs in a child of its own (`common::booted`), with the
-//! collector's modes set by the test: a collection at every allocation
-//! (gctorture) would promote a value before the test sees it ordinary.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![cfg(all(target_os = "linux", not(miri)))]
 #![allow(clippy::undocumented_unsafe_blocks)]
@@ -29,9 +12,6 @@ use robigo_rtcore::{Cx, Root, Scope, View};
 /// `ROBIGO_CAPI_SYMBOLS`; checked by name where it is read).
 const DEVICE_SLOT: usize = 8;
 
-/// A session started with the collector's modes `env` and no others: no
-/// gctorture, no mover, the freeze on, the late freeze's default, unless
-/// `env` sets them.
 fn session(env: &[(&str, &str)]) -> Session {
     // SAFETY: the booted child runs this test alone, on its one test
     // thread, before the isolate reads the variables
@@ -54,7 +34,6 @@ fn r(cx: &mut Cx, src: &str) -> Val {
     run_in(cx, src).unwrap_or_else(|m| panic!("R error: {m}\nin:\n{src}"))
 }
 
-/// Base's lazy binding of `name`: its promise, not yet forced.
 fn lazy_promise<'s>(cx: &mut Cx, s: Scope<'s>, name: &str) -> Root<'s> {
     let base = s.root(cx, cx.base_env());
     let sym = cx.install_rooted(s, name.as_bytes()).unwrap_or_else(|e| panic!("install {name:?}: {e:?}"));
@@ -70,7 +49,6 @@ fn lazy_promise<'s>(cx: &mut Cx, s: Scope<'s>, name: &str) -> Root<'s> {
     p
 }
 
-/// The value of the forced promise `p` bound to `name`.
 fn value_of<'s>(cx: &mut Cx, s: Scope<'s>, p: Root<'_>, name: &str) -> Root<'s> {
     let o = s.out(cx);
     let v = o.root();
@@ -81,7 +59,6 @@ fn value_of<'s>(cx: &mut Cx, s: Scope<'s>, p: Root<'_>, name: &str) -> Root<'s> 
     v
 }
 
-/// The global environment's binding of `name`.
 fn global<'s>(cx: &mut Cx, s: Scope<'s>, name: &str) -> Root<'s> {
     let g = s.root(cx, cx.global_env());
     let sym = cx.install_rooted(s, name.as_bytes()).unwrap_or_else(|e| panic!("install {name:?}: {e:?}"));
@@ -119,12 +96,6 @@ fn fetched_list<'s>(cx: &mut Cx, s: Scope<'s>, name: &str, list: &str) -> (Root<
     (p, v)
 }
 
-/// The positive promotion (Sol r4 finding 6): a real fetch of base's
-/// database (a closure) is ordinary until the collection after it and
-/// frozen right after it, with its formals; `ROBIGO_GC_LATE_FREEZE=0`
-/// alone leaves it ordinary and registers nothing. The reader's
-/// registration, the store into the frozen promise and the collector
-/// together.
 #[test]
 fn a_fetched_base_value_freezes_at_the_next_collection_unless_switched_off() {
     booted(|| {
@@ -195,8 +166,6 @@ invisible(.Internal(registerNamespace("latefreezeB", new.env())))"#,
     });
 }
 
-/// The freeze off, a mover on (§7): a fetched value is ordinary and moves,
-/// with nothing registered and nothing late-frozen.
 #[test]
 fn with_the_freeze_off_a_fetched_value_moves_and_nothing_registers() {
     booted(|| {
@@ -295,11 +264,6 @@ fn dataptr_before_the_promotion_keeps_a_fetched_value_ordinary() {
     });
 }
 
-/// C's writable `DATAPTR` of a late-frozen list queues its thaw (§6): a raw
-/// store then puts a new element in it, that element's only strong edge;
-/// the next collection thaws the list and traces the element, which lives:
-/// a weak reference keyed on it stays set through R's `gc()` (the
-/// collector's view, Sol code r2 finding 4), and its value reads back.
 #[test]
 fn dataptr_after_the_promotion_thaws_the_list_and_its_raw_store_is_traced() {
     booted(|| {
@@ -322,10 +286,6 @@ fn dataptr_after_the_promotion_thaws_the_list_and_its_raw_store_is_traced() {
     });
 }
 
-/// `SET_VECTOR_ELT` of a session vector into a fetched list before the
-/// collection (§6): the vector freezes with the list, its count the one it
-/// has with the late freeze off; replacing it notes the cut, and the next
-/// pass thaws it.
 #[test]
 fn a_session_vector_set_into_a_fetched_list_freezes_with_its_count_and_thaws_when_replaced() {
     booted(|| {

@@ -1,14 +1,8 @@
-//! context.c's exports (docs/g3.md §6.5): `R_ToplevelExec`,
-//! `R_UnwindProtect`'s protected part (the cleanup is `api.c`'s, called
-//! from C), `R_ContinueUnwind`, `R_MakeUnwindCont` and
-//! `R_ExecWithCleanup`, over robigo-rtcore's native entries.
-
 use crate::entry;
 use crate::memory::alloc;
 use robigo_rtcore::{RResult, Sexp};
 use std::ffi::{c_int, c_void};
 
-/// `void (*)(void *)`: `R_ToplevelExec`'s fun, a cleanup.
 type VoidFn = unsafe extern "C" fn(*mut c_void) -> ();
 
 entry! {
@@ -48,27 +42,21 @@ crate::entry_internal! {
 }
 
 entry! {
-    /// `R_ContinueUnwind(cont)`: the exit `cont` owns continues.
     // R: context.c:R_ContinueUnwind
     [1] fn R_ContinueUnwind(cont: Sexp) -> () => |cx, _s| {
         Err(cx.continue_unwind(cont))
     }
 
-    /// `R_CheckUserInterrupt()`: a pending user interrupt taken (the
-    /// condition's handlers, then the jump to the top level), unless
-    /// interrupts are suspended.
     // R: errors.c:R_CheckUserInterrupt
     [0] fn R_CheckUserInterrupt() -> () => |cx, _s| {
         cx.check_user_interrupt()
     }
 
-    /// `R_MakeUnwindCont()`.
     // R: context.c:R_MakeUnwindCont
     [0] fn R_MakeUnwindCont() -> Sexp => |cx, s| {
         alloc(cx, s, |cx| cx.make_unwind_cont())
     }
 
-    /// `R_ExecWithCleanup(fun, data, cleanfun, cleandata)`.
     // R: context.c:R_ExecWithCleanup
     [4] fn R_ExecWithCleanup(fun: *const c_void, data: *mut c_void, cleanfun: VoidFn, cleandata: *mut c_void) -> Sexp => |cx, s| {
         let base = s.root(cx, cx.base_env());
@@ -111,8 +99,6 @@ pub unsafe extern "C" fn Rf_begincontext(
 }
 
 entry! {
-    /// `endcontext(cptr)` on the innermost record, one C began: the handler
-    /// and restart stacks restored, the record unlinked.
     // R: context.c:endcontext
     [1] fn Rf_endcontext(cptr: *mut c_void) -> () => |cx, _s| {
         let Some(rec) = std::ptr::NonNull::new(cptr.cast()) else {

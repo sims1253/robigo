@@ -41,7 +41,6 @@
 //! step holds that one, as bcEval's code holds the index's instructions
 //! inline, so another compile of the same expression (a promise's, with
 //! RETURNJMP) never replaces it.
-
 #![allow(unsafe_code)]
 
 use crate::ir::{R_ENV, Reg};
@@ -66,8 +65,6 @@ const S_WHAT: usize = 2;
 const S_VEXPR: usize = 3;
 const S_REPORT: usize = 4;
 const S_FINAL: usize = 5;
-/// A translated step's promise codes (`MAKEPROM`'s BCODESXPs) by argument
-/// after the object (`args::arg_code`), or R_NilValue.
 const S_CODES: usize = 6;
 /// A translated step's own index codes by argument after the object (code
 /// objects and R_NilValue), or R_NilValue: the codes with a RETURN
@@ -76,29 +73,13 @@ const S_CODES: usize = 6;
 const S_PARTS: usize = 7;
 const STEP_LEN: usize = 8;
 
-/// A call of the function the step names (`GETFUN`, or `CHECKFUN` of an
-/// expression): `GETTER_CALL` / `SETTER_CALL`.
 pub const K_GENERIC: u8 = 0;
-/// `[` / `[<-` with plain indices (`cmpSubsetGetterDispatch`,
-/// `cmpSubassignDispatch`).
 pub const K_SUB: u8 = 1;
-/// `[[` / `[[<-` likewise.
 pub const K_SUB2: u8 = 2;
-/// `$` / `$<-` of a name (`DOLLAR`, `DOLLARGETS`).
 pub const K_DOLLAR: u8 = 3;
-/// `[` / `[<-` with empty or named arguments (`cmpGetterDispatch`,
-/// `cmpSetterDispatch`): the default method gets them as they are.
 pub const K_SUB_PUNT: u8 = 4;
-/// `[[` / `[[<-` likewise.
 pub const K_SUB2_PUNT: u8 = 5;
 
-/// Whether the plans `a` and `b` are the same, element by element by
-/// `same` (`identical()`), but for their steps' promise codes
-/// ([`S_CODES`]): the translation's own, which the from-source compiler's
-/// steps have none of (`ROBIGO_BC_CROSSCHECK`'s comparison, as it ignores
-/// `Call`'s codes), and their own index codes ([`S_PARTS`]), which
-/// [`own_codes`] pairs for the comparison to walk.
-///
 /// # Safety
 /// `a` and `b` are live plans ([`PLAN_LEN`] elements, steps of
 /// [`make_step`]).
@@ -125,12 +106,6 @@ pub unsafe fn same_but_codes(a: Sexp, b: Sexp, same: &dyn Fn(Sexp, Sexp) -> bool
     }
 }
 
-/// The translated plan `t`'s promise codes (its steps' [`S_CODES`]), each
-/// with the argument it is the code of in the port's plan `s` (the same
-/// step's call, the argument after the object it is the code of), and
-/// where (the step: getter or setter, its index; the argument's): for
-/// `ROBIGO_BC_CROSSCHECK`, which compares the two codes.
-///
 /// # Safety
 /// `t` and `s` are live plans ([`PLAN_LEN`] elements, steps of
 /// [`make_step`]) or other live constants (then none).
@@ -170,11 +145,6 @@ pub unsafe fn code_args(cx: &Cx, t: Sexp, s: Sexp) -> Vec<(String, Sexp, Sexp)> 
     out
 }
 
-/// The own index codes ([`S_PARTS`]) of the plans `t` (the translation's)
-/// and `s` (the port's), by step and argument where either has one, with
-/// where (R_NilValue where one has none): for `ROBIGO_BC_CROSSCHECK`,
-/// which walks each pair as it walks a part's codes.
-///
 /// # Safety
 /// As for [`code_args`].
 pub unsafe fn own_codes(cx: &Cx, t: Sexp, s: Sexp) -> Vec<(String, Sexp, Sexp)> {
@@ -213,10 +183,6 @@ pub unsafe fn own_codes(cx: &Cx, t: Sexp, s: Sexp) -> Vec<(String, Sexp, Sexp)> 
     out
 }
 
-/// The expressions of plan `p`'s steps, as [`part_args`] lists them for
-/// one plan: each step's function and its call's arguments after the
-/// object.
-///
 /// # Safety
 /// As for [`code_args`].
 pub unsafe fn part_exprs(cx: &Cx, p: Sexp) -> Vec<Sexp> {
@@ -224,13 +190,6 @@ pub unsafe fn part_exprs(cx: &Cx, p: Sexp) -> Vec<Sexp> {
     unsafe { part_args(cx, p, p).into_iter().map(|(_, u, _, _)| u).collect() }
 }
 
-/// The expressions of the translated plan `t`'s steps (each step's
-/// function, `pkg::f`, and its call's arguments after the object), each
-/// with the same of the port's plan `s`, the port step's own index code
-/// ([`S_PARTS`], or R_NilValue), and where: the expressions whose code
-/// cmp.R compiles inline in the assignment (the translation's slices) are
-/// among them, for `ROBIGO_BC_CROSSCHECK` to find the port's code of each.
-///
 /// # Safety
 /// As for [`code_args`].
 pub unsafe fn part_args(cx: &Cx, t: Sexp, s: Sexp) -> Vec<(String, Sexp, Sexp, Sexp)> {
@@ -324,10 +283,6 @@ pub unsafe fn check_assign(cx: &Cx, place: Sexp) -> Result<bool, ()> {
     }
 }
 
-/// A step of a plan; `codes`, a translated step's promise codes by
-/// argument after the object (a VECSXP of BCODESXPs and R_NilValue);
-/// `parts`, its own index codes likewise ([`S_PARTS`]: code objects).
-///
 /// # Safety
 /// The objects are live, reachable from the source or immortal.
 #[allow(clippy::too_many_arguments)]
@@ -362,10 +317,6 @@ pub unsafe fn make_step(
     }
 }
 
-/// `inflateAssignmentCall(expr)`: `` `f<-`(x, args, value = v) `` as
-/// `f(x, args) <- v` (unchanged unless it has two arguments and its last is
-/// tagged `value`).
-///
 /// # Safety
 /// `expr` is a live call whose function is a symbol.
 // R: eval.c:inflateAssignmentCall
@@ -405,24 +356,17 @@ fn raw(cx: &Cx, x: Sexp) -> Ref<'_> {
     unsafe { Ref::from_sexp(x, cx) }
 }
 
-/// A step's field.
 fn field<'g>(cx: &'g Cx, step: Root<'_>, i: usize) -> Ref<'g> {
     let s = step.bind(cx);
     s.as_vector::<Ref<'_>>().expect("robigo: a plan step").get(i)
 }
 
-/// The promise code of the step's argument `j` after the object (a
-/// translated step's [`S_CODES`]), or null: read where an argument that
-/// `MAKEPROM` makes a promise of (a call or a symbol) is evaluated, so a
-/// step without one never reads it.
 fn step_code(cx: &Cx, step: Root<'_>, j: usize) -> Sexp {
     // SAFETY: a field of the rooted step: R_NilValue or a VECSXP of
     // BCODESXPs and R_NilValue.
     unsafe { crate::args::arg_code(field(cx, step, S_CODES).sexp(), j) }
 }
 
-/// The step's own code of its argument `j` after the object
-/// ([`S_PARTS`]), or null.
 fn step_part(cx: &Cx, step: Root<'_>, j: usize) -> Sexp {
     let parts = field(cx, step, S_PARTS).sexp();
     // SAFETY: a field of the rooted step: R_NilValue or a VECSXP of code
@@ -442,11 +386,6 @@ fn kind(cx: &Cx, step: Root<'_>) -> u8 {
     unsafe { *(k.sexp().std_data() as *const i32) as u8 }
 }
 
-/// If `plan` is a simple 1-index subassignment `x[idx] <- rhs` or
-/// `x[[idx]] <- rhs` (no getters, one `K_SUB`/`K_SUB2` setter, no custom
-/// promise/part codes, one untagged index expression), return
-/// `(target_sym, idx_expr, is_sub2)`. Used by the Tier 1 native loop JIT.
-///
 /// # Safety
 /// `plan` is a live assignment plan constant of a rooted code object.
 /// Shared decoder for a simple 1- or 2-index subassignment plan (`x[i] <- v`,
@@ -545,11 +484,6 @@ unsafe fn fast_idx_expr(cx: &Cx, expr: Sexp, rho: Sexp) -> Option<i64> {
     }
 }
 
-/// Fast path for simple 1D (`x[i] <- v`, `x[[i]] <- v`) and 2D (`x[i, j] <- v`,
-/// `x[[i, j]] <- v`) in-place subassignments on unshared local standard vectors.
-/// Avoids boxing `rhs`, `links::commit`/`restore`, `default_args`, and
-/// `do_subassign_dflt`/`do_subassign2_dflt`.
-///
 /// # Safety
 /// `plan` is a live `Op::BcAssign` plan constant of this isolate.
 #[cold]
@@ -714,10 +648,6 @@ unsafe fn can_fast_subassign(cx: &Cx, plan: Sexp) -> bool {
     }
 }
 
-/// The complex assignment of `plan` (`super_`: `<<-`), the right-hand
-/// side's value in register `rhs`: bcEval's `STARTASSIGN`, the getter
-/// calls, the setter calls and `ENDASSIGN`; the value in `dst`.
-///
 /// # Safety
 /// `plan` is a live assignment plan of `act`'s code (one of its constants).
 // R: eval.c: STARTASSIGN, STARTASSIGN2, ENDASSIGN, ENDASSIGN2 (bcEval)
@@ -853,8 +783,6 @@ fn body(cx: &mut Cx, s: Scope<'_>, plan: Root<'_>, rho: Root<'_>, saverhs: Root<
     Ok(())
 }
 
-/// Run `f` with the expression bcEval is at the step's (`setcurexpr`):
-/// what `error()` reports there ([`Cx::error_context_call`]).
 fn with_expression<'s>(cx: &mut Cx, step: Root<'_>, f: impl FnOnce(&mut Cx) -> RResult<Root<'s>>) -> RResult<Root<'s>> {
     let report = field(cx, step, S_REPORT).sexp();
     let fin = {
@@ -870,7 +798,6 @@ fn with_expression<'s>(cx: &mut Cx, step: Root<'_>, f: impl FnOnce(&mut Cx) -> R
     r
 }
 
-/// `x` replaced by `shallow_duplicate(x)` in its root.
 fn dup(cx: &mut Cx, s: Scope<'_>, x: Root<'_>) -> RResult<()> {
     let o = s.out(cx);
     let d = o.root();
@@ -881,7 +808,6 @@ fn dup(cx: &mut Cx, s: Scope<'_>, x: Root<'_>) -> RResult<()> {
 
 // ---- getters ----------------------------------------------------------------------
 
-/// A getter step on the object `lhs`: the extracted value.
 fn getter<'s>(cx: &mut Cx, s: Scope<'s>, step: Root<'_>, lhs: Root<'_>, rho: Root<'_>) -> RResult<Root<'s>> {
     let call = s.root(cx, field(cx, step, S_CALL));
     let what = s.root(cx, field(cx, step, S_WHAT));
@@ -918,8 +844,6 @@ fn getter<'s>(cx: &mut Cx, s: Scope<'s>, step: Root<'_>, lhs: Root<'_>, rho: Roo
 
 // ---- setters ----------------------------------------------------------------------
 
-/// A setter step on the object `lhs` with the value `rhs`: the object
-/// with the part replaced.
 fn setter<'s>(
     cx: &mut Cx,
     s: Scope<'s>,
@@ -953,8 +877,6 @@ fn setter<'s>(
         k @ (K_SUB | K_SUB2 | K_SUB_PUNT | K_SUB2_PUNT) => {
             let sub2 = matches!(k, K_SUB2 | K_SUB2_PUNT);
             if lhs.bind(cx).is_object() {
-                // tryAssignDispatch: the call's last argument a promise of
-                // the value
                 let ncall = rhs_call(cx, s, call, rhs)?;
                 if dispatch(cx, s, if sub2 { "[[<-" } else { "[<-" }, ncall, lhs, rho, &out)? {
                     return Ok(v);
@@ -980,9 +902,6 @@ fn setter<'s>(
     Ok(v)
 }
 
-/// bcEval's `DOLLAR`: `x$member` for the call `call` (the member a
-/// symbol), dispatching on `$` for an object (the call's member a string,
-/// [`dollar_call`]); `R_Visible` on.
 // R: eval.c:bcEval DOLLAR
 pub(crate) fn dollar(
     cx: &mut Cx,
@@ -1014,9 +933,6 @@ pub(crate) fn dollar(
 
 // ---- dispatch -----------------------------------------------------------------------
 
-/// `tryDispatch(generic, call, x, rho, &value)`: S3 dispatch on `x`, the
-/// call's first argument (an evaluated promise of `*tmp*`), the rest
-/// promised from the call. True when a method ran (its value in `out`).
 // R: eval.c:tryDispatch
 pub(crate) fn dispatch(
     cx: &mut Cx,
@@ -1034,8 +950,6 @@ pub(crate) fn dispatch(
     crate::dispatch::dispatch_special_tagged(cx, generic, call, first, first_tag, rest, false, rho, out, None)
 }
 
-/// `duplicate(call)` with its last argument a promise of the value
-/// `mkRHSPROMISE(CAR(last), rhs)` (`tryAssignDispatch`).
 // R: eval.c:tryAssignDispatch
 fn rhs_call<'s>(cx: &mut Cx, s: Scope<'s>, call: Root<'_>, rhs: Root<'_>) -> RResult<Root<'s>> {
     let o = s.out(cx);
@@ -1056,9 +970,6 @@ fn rhs_call<'s>(cx: &mut Cx, s: Scope<'s>, call: Root<'_>, rhs: Root<'_>) -> RRe
     Ok(n)
 }
 
-/// `$`'s call for dispatch: `duplicate(call)` with the member as a string
-/// (`ScalarString(PRINTNAME(symbol))`, "hack to avoid evaluating the
-/// symbol"), and for `$<-` the value a promise (`mkRHSPROMISE`).
 // R: eval.c: DOLLAR, DOLLARGETS
 fn dollar_call<'s>(
     cx: &mut Cx,
@@ -1161,8 +1072,6 @@ fn eval_default_args_with_parts<'s, const LOAD_CONST: bool>(
     Ok(())
 }
 
-/// The argument expressions of a step's call after `*tmp*` (a setter's
-/// without its `value`), rooted, with their tags.
 fn args_of<'s>(cx: &Cx, s: Scope<'s>, call: Root<'_>, setter: bool) -> Vec<(Root<'s>, Sexp)> {
     let mut v = Vec::new();
     let mut c = call.bind(cx).as_cons().unwrap().cdr().as_cons().unwrap().cdr();
@@ -1225,11 +1134,6 @@ fn eval_arg<const LOAD_CONST: bool>(
 
 // ---- GETTER_CALL, SETTER_CALL --------------------------------------------------------
 
-/// A getter (`value` None) or setter call of the function the step names
-/// (`what`: a symbol, found by `findFun`, or an expression, evaluated and
-/// checked), on the object `lhs`: by the function's type, as
-/// `GETTER_CALL` / `SETTER_CALL` call it; `step` the step, whose promise
-/// codes ([`S_CODES`]) are read only for an argument that has one.
 // R: eval.c: GETFUN, CHECKFUN, GETTER_CALL, SETTER_CALL (bcEval)
 #[allow(clippy::too_many_arguments)]
 fn generic(
@@ -1275,9 +1179,6 @@ fn generic(
             call_builtin(cx, call, fun, a, rho, out)
         }
         SPECIALSXP => {
-            // duplicate(CDR(call)), the object an evaluated promise of
-            // `*tmp*` that counts nothing, a setter's value one of its
-            // expression; the special gets the call made of them
             let o = s.out(cx);
             let args = o.root();
             let rest = s.root(cx, call.bind(cx).as_cons().unwrap().cdr());
@@ -1316,8 +1217,6 @@ fn generic(
             }
         }
         _ => {
-            // a promise list: `*tmp*` and a setter's value evaluated
-            // promises (counted), the arguments as compiled code makes them
             let list = closure_args(cx, s, call, step, setter, rho)?;
             let first = mk_ev_promise(cx, s, tmpr, lhs)?;
             let o = s.out(cx);
@@ -1332,7 +1231,6 @@ fn generic(
     }
 }
 
-/// `R_mkEVPROMISE(expr, value)`: an evaluated promise (counted).
 fn mk_ev_promise<'s>(cx: &mut Cx, s: Scope<'s>, expr: Root<'_>, value: Root<'_>) -> RResult<Root<'s>> {
     let p = cx.retry_alloc(|cx| {
         // SAFETY: rooted objects; nothing collects in this interval.
@@ -1346,7 +1244,6 @@ fn mk_ev_promise<'s>(cx: &mut Cx, s: Scope<'s>, expr: Root<'_>, value: Root<'_>)
     Ok(s.root(cx, unsafe { Ref::from_sexp(p, cx) }))
 }
 
-/// Append `x` tagged `tag` to the non-empty pairlist in `list`.
 fn append(cx: &mut Cx, s: Scope<'_>, list: Root<'_>, x: Root<'_>, tag: Sexp) -> RResult<()> {
     let o = s.out(cx);
     let cell = o.root();
@@ -1367,8 +1264,6 @@ fn append(cx: &mut Cx, s: Scope<'_>, list: Root<'_>, x: Root<'_>, tag: Sexp) -> 
     Ok(())
 }
 
-/// How many values a builtin's arguments make (`...` counts its
-/// elements).
 fn builtin_count(cx: &mut Cx, args: &[(Root<'_>, Sexp)], rho: Root<'_>) -> RResult<usize> {
     let dots = prims::state(cx).syms.dots;
     let mut n = 0;
@@ -1388,11 +1283,6 @@ fn builtin_count(cx: &mut Cx, args: &[(Root<'_>, Sexp)], rho: Root<'_>) -> RResu
     Ok(n)
 }
 
-/// A builtin's arguments as compiled code makes them (`cmpCallArgs` for a
-/// builtin frame): a call or symbol evaluated now (`MAKEPROM`'s `bcEval`:
-/// a translated step's own promise code, [`step_code`]), a constant itself
-/// (marked not mutable), an empty argument R_MissingArg, `...` its
-/// elements evaluated (`DODOTS`).
 // R: eval.c: MAKEPROM, PUSHCONSTARG, DOMISSING, DODOTS (builtin frames)
 fn builtin_args(
     cx: &mut Cx,
@@ -1431,7 +1321,6 @@ fn builtin_args(
     Ok(())
 }
 
-/// `DODOTS` for a builtin: each element of `...` evaluated, with its tag.
 fn dots_values(cx: &mut Cx, ev: &mut Evaluated<'_>, rho: Root<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
         let dots = prims::state(cx).syms.dots;
@@ -1460,8 +1349,6 @@ fn dots_values(cx: &mut Cx, ev: &mut Evaluated<'_>, rho: Root<'_>) -> RResult<()
     })
 }
 
-/// `checkForMissings(args, call)`: an empty argument of the call is
-/// "argument %d is empty".
 // R: eval.c:checkForMissings, signalMissingArgError
 fn check_for_missings(cx: &mut Cx, ev: &Evaluated<'_>, call: Root<'_>) -> RResult<()> {
     let missing = cx.missing_arg();
@@ -1480,11 +1367,6 @@ fn check_for_missings(cx: &mut Cx, ev: &Evaluated<'_>, call: Root<'_>) -> RResul
     Ok(())
 }
 
-/// A closure's promise list as compiled code makes it (`cmpCallArgs`): a
-/// call or symbol a promise of byte code (a translated step's own promise
-/// code, [`step_code`]), a constant itself (marked not mutable), an empty
-/// argument R_MissingArg, `...` a promise of each element (`DODOTS`); tags
-/// kept.
 // R: eval.c: MAKEPROM, PUSHCONSTARG, DOMISSING, DODOTS (closure frames)
 fn closure_args<'s>(
     cx: &mut Cx,
@@ -1568,7 +1450,6 @@ fn closure_args<'s>(
     Ok(l)
 }
 
-/// `mkPROMISE(code, rho)`, its code byte code's (`bytecode`).
 fn promise<'s>(cx: &mut Cx, s: Scope<'s>, e: Root<'_>, rho: Root<'_>, bytecode: bool) -> RResult<Root<'s>> {
     let p = cx.retry_alloc(|cx| {
         // SAFETY: rooted objects; nothing collects in this interval.

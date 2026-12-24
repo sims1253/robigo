@@ -1,7 +1,3 @@
-//! Host-inversion bridge implementing `robigo_stdpkgs::host::StdPkgsHost` and
-//! `robigo_stdpkgs::ge::GraphicsHost` on top of `robigo-rt` and `robigo-rtapi`'s
-//! C-ABI Graphics Engine.
-
 use crate::graphics::abi::{GEDevDesc, R_GE_GROUP, RGeGcontext};
 use crate::graphics::axis_contour::{
     create_at_vector_vals, g_axis_pars_impl, g_pretty_impl, grid_atom, trace_contour_level_pub,
@@ -28,7 +24,6 @@ struct RtapiHost;
 
 static RTAPI_HOST: RtapiHost = RtapiHost;
 
-/// Install the `robigo-stdpkgs` host callbacks into `cx`'s isolate.
 pub(crate) fn install(cx: &mut Cx) {
     robigo_stdpkgs::host::install_host(cx, &RTAPI_HOST);
     robigo_stdpkgs::ge::install_ge_host(cx, &RTAPI_HOST);
@@ -44,8 +39,6 @@ fn conn_ptr(con: ConnHandle) -> *mut RconnC {
     con.as_raw() as *mut RconnC
 }
 
-/// Run a closure calling into C graphics device / engine functions with `Cx`
-/// yielded (`cx.call_c`), pinning any `roots` for the moving GC via `hand_to_c`.
 fn with_c_device_roots<R: Copy, F: FnOnce() -> R>(cx: &mut Cx, roots: &[Root<'_>], f: F) -> RResult<R> {
     const {
         assert!(!std::mem::needs_drop::<F>(), "with_c_device closure must not require Drop across longjmp");

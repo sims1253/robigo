@@ -9,7 +9,6 @@
 //!
 //! The collector (marking, conservative scanning, sweeping) is in
 //! `gc.rs`.
-
 use crate::layout::{GRANULE, header};
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
 
@@ -23,8 +22,6 @@ pub const START_WORDS: usize = (BLOCK_GRANULES as usize).div_ceil(64); // 63
 pub const CHUNK_BLOCKS: usize = 16;
 pub const CHUNK_BYTES: usize = BLOCK * CHUNK_BLOCKS;
 pub const MAX_SMALL: usize = 2048;
-/// The largest object a block contains (one per block); larger objects get
-/// a dedicated chunk.
 pub const MAX_MEDIUM: usize = 64464;
 
 pub const CLASS_NONE: u8 = 255; // block not yet assigned to a size class
@@ -43,7 +40,6 @@ pub const SIZES: [usize; 75] = [
     4944, 5360, 5856, 6432, 7152, 8048, 9200, 10736, 12880, 16112, 21488, 32224, 64464,
 ];
 
-/// The first medium class.
 const FIRST_MEDIUM: usize = 44;
 
 #[inline]
@@ -140,7 +136,6 @@ pub struct Block {
     /// does goes through `recharge` too. Debug builds check the invariant
     /// at each walked block (`Core::sweep`).
     pub cells: u32,
-    /// one bit per granule: this granule starts an object.
     pub starts: [u64; START_WORDS],
     /// one bit per granule: the object starting here was marked by the
     /// current collection (cleared by the sweep that reads it).
@@ -167,8 +162,6 @@ pub const LARGE_CELLS_OFF: usize = 56;
 const _: () = assert!(std::mem::offset_of!(Block, boot_bump) == LARGE_CELLS_OFF);
 const _: () = assert!(std::mem::offset_of!(Block, cells) == LARGE_CELLS_OFF + 4);
 
-/// The charge of the large object whose chunk starts at `base`.
-///
 /// # Safety
 /// `base` is a large chunk's base.
 pub unsafe fn large_cells(base: usize) -> *mut u64 {
@@ -211,12 +204,8 @@ pub struct Remembered(
 /// read.)
 #[derive(Default)]
 pub struct LateQueue {
-    /// The late freeze is on (`Core::enable_late_freeze`): stores push.
     pub on: std::cell::Cell<bool>,
-    /// The promises, in the order stored, at most [`LateQueue::MAX`].
     pub list: std::cell::UnsafeCell<Vec<crate::Sexp>>,
-    /// Pushes, and pushes dropped because the queue was full, since the
-    /// heap was made (`ROBIGO_GC_STATS`).
     pub pushes: std::cell::Cell<u64>,
     pub drops: std::cell::Cell<u64>,
 }
@@ -236,15 +225,12 @@ impl Remembered {
     /// search path's frozen members with its last snapshot.
     pub const PATH_WRITTEN: u8 = 2;
 
-    /// Add `note` to this heap's notes.
     #[inline]
     pub fn note(&self, note: u8) {
         self.1.set(self.1.get() | note);
     }
 }
 
-/// The remembered set of the heap that contains `p`.
-///
 /// # Safety
 /// `p` must point into an object of a live heap.
 #[inline(always)]
@@ -283,7 +269,6 @@ impl Block {
         }
     }
 
-    /// The first object of block `b`. Address arithmetic: nothing is read.
     #[inline(always)]
     pub fn data_ptr(b: *mut Block) -> *mut u8 {
         b.cast::<u8>().wrapping_add(DATA_OFF)
@@ -304,20 +289,13 @@ impl Block {
     pub fn start_test(&self, g: usize) -> bool {
         self.starts[g >> 6] & (1u64 << (g & 63)) != 0
     }
-    #[allow(dead_code)]
-    pub fn clear_starts(&mut self) {
-        self.starts = [0; START_WORDS];
-    }
 }
 
 #[derive(Clone, Copy)]
 pub struct Chunk {
     pub base: usize,
-    /// one past the chunk: `base` plus the size it was allocated with
-    /// ([`Chunk::layout`])
     pub end: usize,
     pub large: bool,
-    /// small chunks: how many blocks have been handed out (0..CHUNK_BLOCKS)
     pub claimed: u32,
     /// A chunk of a heap image's mapping (`crate::image`), not of the
     /// allocator: its blocks are all claimed (`claimed` is its block count,
@@ -329,8 +307,6 @@ pub struct Chunk {
 }
 
 impl Chunk {
-    /// The layout the chunk was allocated with ([`Heap::try_new_chunk`]),
-    /// which `dealloc` needs back.
     pub fn layout(&self) -> Layout {
         chunk_layout(self.end - self.base).expect("robigo: a chunk's size was a valid layout when it was allocated")
     }
@@ -348,39 +324,21 @@ pub struct ClassState {
 }
 
 pub struct Heap {
-    /// sorted by base
     pub chunks: Vec<Chunk>,
     pub classes: [ClassState; SIZES.len()],
     pub empty_pool: Vec<*mut Block>,
     pub min_addr: usize,
     pub max_addr: usize,
     pub reserved: usize,
-    /// written into every block and large chunk header (see [`Remembered`])
     pub remembered: *mut Remembered,
-    /// Refuse every new chunk, as a system with no memory left would: a
-    /// test knob for the refusal paths (`Core::alloc_object`'s "memory
-    /// exhausted").
     pub refuse_chunks: bool,
-    /// Small/medium blocks that received allocations since the last
-    /// collection (each has [`Block::FLAG_YOUNG_TRACKED`] set). Minor sweeps
-    /// walk only these blocks instead of the entire heap.
     pub young_blocks: Vec<*mut Block>,
-    /// Base addresses of large chunks allocated since the last collection.
-    /// Minor sweeps check only these chunks instead of all chunks.
     pub young_large: Vec<usize>,
-    /// Bounded cache of recently-freed young large chunks (up to
-    /// `LARGE_CACHE_MAX_BYTES`) reused by `try_alloc_large` to avoid
-    /// repeated `mmap`/`munmap` + page-fault churn on steady-state large
-    /// temporaries. Flushed on every major collection and on `Heap::drop`.
     pub large_cache: Vec<Chunk>,
     pub large_cache_bytes: usize,
 }
 
-/// Maximum total bytes kept in `Heap::large_cache` between minor collections
-/// (bounded by the current vector-heap headroom, capped at 512 MiB, and
-/// flushed completely on every major collection and on `Heap::drop`).
 pub const LARGE_CACHE_MAX_BYTES: usize = 512 << 20;
-/// Maximum single chunk size eligible for `Heap::large_cache`.
 pub const LARGE_CACHE_MAX_CHUNK: usize = 32 << 20;
 
 impl Default for Heap {
@@ -428,7 +386,6 @@ impl Heap {
         }
     }
 
-    /// Release all chunks held in `large_cache` back to the OS.
     pub fn flush_large_cache(&mut self) {
         for c in self.large_cache.drain(..) {
             // SAFETY: each cached chunk came from `try_new_chunk` and was
@@ -438,9 +395,6 @@ impl Heap {
         self.large_cache_bytes = 0;
     }
 
-    /// Record `b` in `young_blocks` once per collection cycle so minor sweeps
-    /// only visit blocks that received young allocations.
-    ///
     /// # Safety
     /// `b` must be an initialized block of this heap.
     #[inline]
@@ -574,9 +528,6 @@ impl Heap {
         p
     }
 
-    /// [`Heap::alloc`]'s fast path for a size of at most `MAX_MEDIUM`, with
-    /// no call: the current block's free list, then its bump region; none
-    /// when neither has a slot.
     #[inline(always)]
     pub fn alloc_fast(&mut self, size: usize, cells: usize) -> Option<std::ptr::NonNull<u8>> {
         debug_assert!((GRANULE..=MAX_MEDIUM).contains(&size));
@@ -588,8 +539,6 @@ impl Heap {
     /// is the caller's bug).
     #[inline(always)]
     pub fn alloc_fast_class(&mut self, ci: usize, cells: usize) -> Option<std::ptr::NonNull<u8>> {
-        // the fast path, inlined into the callers: the current block's
-        // free list, then its bump region
         let cs = &mut self.classes[ci];
         let cur = cs.cur;
         if !cur.is_null() {
@@ -773,9 +722,6 @@ impl Heap {
         self.try_alloc_large(size, cells).unwrap_or_else(|| handle_alloc_error(Layout::new::<u8>()))
     }
 
-    /// A large object, or None if the system has no memory for it; `cells`
-    /// is its charge to the vector heap's use, kept in its chunk's header
-    /// ([`large_cells`]) and given back whole at its death.
     pub fn try_alloc_large(&mut self, size: usize, cells: usize) -> Option<*mut u8> {
         // object header + payload live after a pseudo block header area
         let total_payload = size.checked_add(DATA_OFF)?;
@@ -829,31 +775,6 @@ impl Heap {
         }
     }
 
-    /// Immediate free of a large object: the whole chunk goes back to the OS.
-    ///
-    /// # Safety
-    /// `p` must be a large object of this heap (the start of its chunk's
-    /// data), with no reference to it left: its memory is unmapped here.
-    #[allow(dead_code)]
-    pub unsafe fn free_large(&mut self, p: *mut u8) {
-        let w = p as usize;
-        let idx = self.chunks.partition_point(|c| c.base < w) - 1;
-        if idx >= self.chunks.len() {
-            return;
-        }
-        let c = &self.chunks[idx];
-        debug_assert!(c.large && w == c.base + DATA_OFF);
-        let total = c.end - c.base;
-        if !c.image {
-            // SAFETY: `try_new_chunk` allocated exactly this layout, and the
-            // caller's contract says nothing refers to it any more.
-            unsafe { dealloc(c.base as *mut u8, c.layout()) }
-        }
-        self.reserved -= total;
-        self.chunks.remove(idx);
-    }
-
-    /// Binary-search the chunk containing `w`, if any.
     #[inline]
     pub fn chunk_of(&self, w: usize) -> Option<&Chunk> {
         if w < self.min_addr || w >= self.max_addr {
@@ -917,9 +838,6 @@ impl Heap {
         }
     }
 
-    /// Take a chunk of a heap image's mapping into the heap (`crate::image`):
-    /// its blocks' headers are written (all claimed), or it is a large
-    /// chunk whose pseudo header is.
     pub fn add_image_chunk(&mut self, c: Chunk) {
         debug_assert!(c.image && c.base.is_multiple_of(BLOCK) && c.end > c.base);
         let idx = self.chunks.partition_point(|ch| ch.base < c.base);
@@ -933,34 +851,12 @@ impl Heap {
     pub fn block_of(&self, p: *const u8) -> *mut Block {
         (p as usize & !(BLOCK - 1)) as *mut Block
     }
-
-    /// Count one more never-dying object in `p`'s block. Call exactly
-    /// once per object, when it is flagged immortal (before any other
-    /// reference to it can exist); immortals are never marked and never
-    /// swept, so this count is what stands in for them in the sweeper's
-    /// skip test.
-    ///
-    /// # Safety
-    /// `p` must be an object in a small block of this heap: its block's
-    /// header is written.
-    #[allow(dead_code)]
-    pub unsafe fn note_immortal(&mut self, p: *mut u8) {
-        let b = self.block_of(p);
-        // SAFETY: the caller's contract: `p` is in a small block.
-        unsafe {
-            debug_assert_eq!((*b).magic, 0x524f4249474f4241, "immortal outside a small block");
-            (*b).immortals += 1;
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Every pair of request sizes within a class: a slot carved for the
-    /// first, freed and reused for the second, must not overrun its
-    /// neighbours (the slot is the class size, not the request size).
     // thousands of heaps: too slow under Miri, which runs `bitmap_tests`
     #[cfg_attr(miri, ignore)]
     #[test]
@@ -1036,8 +932,6 @@ mod medium_tests {
 mod bitmap_tests {
     use super::*;
 
-    /// The header holds a start and a mark bit per granule of the block's
-    /// data, and the data fills the block.
     #[test]
     fn the_bitmaps_cover_every_granule() {
         assert!(START_WORDS * 64 >= BLOCK_GRANULES as usize);
@@ -1053,9 +947,6 @@ mod bitmap_tests {
         }
     }
 
-    /// A start bit per object: set by the allocation, found from any of
-    /// the object's bytes (the conservative resolver), cleared when the
-    /// slot is freed.
     #[test]
     fn start_bits_mark_objects_and_resolve_interior_words() {
         let mut h = Heap::new();

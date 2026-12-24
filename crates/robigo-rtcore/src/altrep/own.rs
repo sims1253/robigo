@@ -25,7 +25,6 @@
 //! sequence is marked not mutable when made, so every write copies it
 //! first, and its serialized state is its info whether it has been
 //! expanded or not.
-
 #![allow(unsafe_code)]
 
 use crate::{Cx, Global, Out, RResult, Ref, Root, View};
@@ -35,10 +34,7 @@ use robigo_heap::types::*;
 use robigo_heap::{AltrepStorage, NA_INTEGER, Sexp};
 use std::cell::RefCell;
 
-/// The bytes a class object of robigo's starts with.
 pub(crate) const MAGIC: [u8; 16] = *b"robigo-altclass\0";
-/// The length of a class object of robigo's: [`MAGIC`], the class's
-/// number, padding.
 const CLASS_LEN: usize = 24;
 
 /// robigo-rt's own ALTREP classes.
@@ -50,9 +46,7 @@ const CLASS_LEN: usize = 24;
 /// through the rooted fallible `&mut Cx` ALTREP tier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OwnClass {
-    /// `compact_intseq` (base): `n1 : n2` of integers.
     CompactIntseq,
-    /// `compact_realseq` (base): `n1 : n2` of doubles.
     CompactRealseq,
     /// `deferred_string` (base): lazily formatted character vector backed by
     /// a source vector (`data1`) and optional materialized `STRSXP` (`data2`).
@@ -66,7 +60,6 @@ impl OwnClass {
         self as usize
     }
 
-    /// GNU R's class and package names.
     fn names(self) -> (&'static [u8], &'static [u8]) {
         match self {
             OwnClass::CompactIntseq => (b"compact_intseq", b"base"),
@@ -75,7 +68,6 @@ impl OwnClass {
         }
     }
 
-    /// The base type of an instance.
     pub fn base_type(self) -> u8 {
         match self {
             OwnClass::CompactIntseq => INTSXP,
@@ -94,22 +86,15 @@ impl OwnClass {
         }
     }
 
-    /// Whether instances of this class use inline non-allocating compact-sequence
-    /// storage (`AltrepStorage::CompactSeq`).
     pub const fn is_compact_seq(self) -> bool {
         matches!(self.storage(), AltrepStorage::CompactSeq)
     }
 
-    /// The class by its serialized class info: class and package names and
-    /// base type (`ALTREP_SERIALIZED_CLASS`), as `LookupClassEntry` finds
-    /// base's.
     pub fn from_names(class: &[u8], package: &[u8], t: u8) -> Option<OwnClass> {
         OwnClass::ALL.into_iter().find(|c| c.names() == (class, package) && c.base_type() == t)
     }
 }
 
-/// The class of the class object `class`, if it is one of robigo's.
-///
 /// # Safety
 /// `class` is live.
 #[inline]
@@ -134,8 +119,6 @@ const _: () = {
     assert!(own_seq::INFO_FIELDS == 3);
 };
 
-/// The class of `x`, if `x` is an instance of one of robigo's classes.
-///
 /// # Safety
 /// `x` is live.
 #[inline(always)]
@@ -164,9 +147,6 @@ pub unsafe fn own_class(x: Sexp) -> Option<OwnClass> {
     }
 }
 
-/// Mark the fresh ALTREP node `x` as an instance of one of robigo's classes
-/// (`OWN_ALTREP`) with its explicit [`AltrepStorage`] representation.
-///
 /// # Safety
 /// `x` is a fresh ALTREP node of this module's making, its TAG the class
 /// object of `c`.
@@ -196,8 +176,6 @@ pub unsafe fn compact_info(x: Sexp) -> (usize, f64, f64) {
     }
 }
 
-/// The expanded vector of an instance (data2), if it has one.
-///
 /// # Safety
 /// `x` is a live instance of one of robigo's classes.
 #[inline(always)]
@@ -210,8 +188,6 @@ pub unsafe fn expanded(x: Sexp) -> Option<Sexp> {
     }
 }
 
-/// The length of a compact-sequence instance (`AltrepStorage::CompactSeq`).
-///
 /// # Safety
 /// `x` is a live compact sequence (`x.is_compact_seq()`).
 #[inline(always)]
@@ -226,8 +202,6 @@ pub unsafe fn own_len(x: Sexp) -> usize {
     }
 }
 
-/// Element `i` of a compact integer sequence (`compact_intseq_Elt`).
-///
 /// # Safety
 /// `x` is a live compact integer sequence, `i` below its length.
 #[inline(always)]
@@ -247,8 +221,6 @@ pub unsafe fn intseq_elt(x: Sexp, i: usize) -> i32 {
     }
 }
 
-/// Element `i` of a compact real sequence (`compact_realseq_Elt`).
-///
 /// # Safety
 /// `x` is a live compact real sequence, `i` below its length.
 #[inline(always)]
@@ -263,14 +235,10 @@ pub unsafe fn realseq_elt(x: Sexp, i: usize) -> f64 {
     }
 }
 
-/// GNU R's sortedness codes (`R_ext/Altrep.h`'s `SORTED_DECR`,
-/// `SORTED_INCR`).
 pub const SORTED_DECR: i32 = -1;
 pub const SORTED_INCR: i32 = 1;
 
 impl<'g> Ref<'g> {
-    /// The class of this object, if it is an instance of one of robigo-rt's
-    /// own ALTREP classes (`altclasses.c`'s).
     #[inline]
     pub fn own_class(self) -> Option<OwnClass> {
         // SAFETY: live.
@@ -294,8 +262,6 @@ impl<'g> Ref<'g> {
         unsafe { compact_info(self.sexp()) }
     }
 
-    /// The class's `Is_sorted` (`SORTED_INCR` or `SORTED_DECR` for a
-    /// compact sequence), or None for any other object.
     pub fn own_is_sorted(self) -> Option<i32> {
         if !self.is_compact_seq() {
             return None;
@@ -304,7 +270,6 @@ impl<'g> Ref<'g> {
         Some(if inc < 0.0 { SORTED_DECR } else { SORTED_INCR })
     }
 
-    /// The class's `No_NA` (TRUE for a compact sequence), or None.
     pub fn own_no_na(self) -> Option<bool> {
         self.is_compact_seq().then_some(true)
     }
@@ -339,7 +304,6 @@ impl<'g> Ref<'g> {
 // the views of the compact-sequence base types test for `CompactSeq` (`Elt::COMPACT_SEQ`)
 const _: () = assert!(<i32 as crate::Elt<'static>>::COMPACT_SEQ && <f64 as crate::Elt<'static>>::COMPACT_SEQ);
 
-/// The isolate's class objects, made on first use.
 #[derive(robigo_heap::Persist)]
 struct OwnClasses(RefCell<[Option<Global>; 3]>);
 crate::impl_persist_ext!(OwnClasses, "rtcore::OwnClasses");
@@ -376,7 +340,6 @@ impl Cx {
         Ok(())
     }
 
-    /// Make the class object of `c` in this isolate the first time.
     fn make_own_class_object(&mut self, c: OwnClass) -> RResult<()> {
         if self.ext::<OwnClasses>().is_none() {
             self.set_ext(OwnClasses(RefCell::new([None, None, None])));
@@ -579,8 +542,6 @@ impl Cx {
         self.deferred_string_elt_of_len(x, i, len)
     }
 
-    /// Fill a freshly allocated `STRSXP` `ans` of length `n` from `x`'s
-    /// deferred-string elements, resolving `n` once.
     fn fill_deferred_string(&mut self, x: Root<'_>, n: usize, ans: Root<'_>) -> RResult<()> {
         for i in 0..n {
             self.scope(|cx, t| {
@@ -594,7 +555,6 @@ impl Cx {
         Ok(())
     }
 
-    /// Set element `i` of a `DeferredString` ALTREP, materializing `data2` first.
     pub(crate) fn deferred_string_set_elt(&mut self, x: Root<'_>, i: usize, v: Root<'_>) -> RResult<()> {
         let len = self.deferred_string_len(x)?;
         if i >= len {
@@ -610,9 +570,6 @@ impl Cx {
         })
     }
 
-    /// `R_compact_intrange(n1, n2)`: `n1 : n2` as a compact integer
-    /// sequence, or a compact real one when an end is outside the integer
-    /// range; a length-1 range is the scalar.
     // R: altclasses.c:R_compact_intrange
     pub fn compact_intrange(&mut self, n1: i64, n2: i64, out: Out<'_>) -> RResult<()> {
         let n = if n1 <= n2 { n2 - n1 + 1 } else { n1 - n2 + 1 };
@@ -628,9 +585,6 @@ impl Cx {
         }
     }
 
-    /// The class's `Unserialize`: a compact sequence of `c` from its
-    /// serialized state (`c(length, first, increment)`, integer or double),
-    /// with GNU R's error for an increment other than 1 or -1.
     // R: altclasses.c:compact_intseq_Unserialize, compact_realseq_Unserialize
     pub fn compact_unserialize(&mut self, c: OwnClass, n: usize, n1: f64, inc: f64, out: Out<'_>) -> RResult<()> {
         if inc != 1.0 && inc != -1.0 {
@@ -850,10 +804,6 @@ impl Cx {
         Ok(())
     }
 
-    /// The class's `Duplicate`: a standard vector of the elements
-    /// (`compact_intseq_Duplicate`, `deferred_string_Duplicate`), then
-    /// `altrep_DuplicateEX_default`'s attributes: a copy of `x`'s (deep or
-    /// shallow), its object and S4 bits.
     // R: altclasses.c:compact_intseq_Duplicate, altrep.c:altrep_DuplicateEX_default
     pub(crate) fn own_duplicate(&mut self, x: Root<'_>, deep: bool, out: Out<'_>) -> RResult<()> {
         let c = x.bind(self).own_class().expect("robigo: own_duplicate of a vector that is not one of robigo's");
@@ -921,15 +871,10 @@ impl Cx {
     }
 }
 
-/// Whether an element `e` (at the level below the walk's current one,
-/// `depth` levels left under it) is or holds an unexpanded compact sequence.
 fn has_unexpanded_here(e: Ref<'_>, depth: Option<usize>) -> bool {
     (e.is_compact_seq() && !e.own_is_expanded()) || has_unexpanded(e, depth)
 }
 
-/// Whether the elements of `x`'s lists, pairlists and calls, to `depth`
-/// levels, include an instance of robigo's classes not yet expanded. A
-/// read: no allocation, no rooting.
 fn has_unexpanded(x: Ref<'_>, depth: Option<usize>) -> bool {
     if depth == Some(0) {
         return false;

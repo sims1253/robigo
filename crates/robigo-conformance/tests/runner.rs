@@ -1,8 +1,3 @@
-//! The runner on fixture trees, with fake binaries in place of a runtime:
-//! `cat` (a case passes when its recorded stdout is its own source), a
-//! stub that fails everything the way today's `robigo-rt` does, and a
-//! `cat` that takes a second.
-
 use robigo_conformance::{
     Column, Options, RT, enabled, expected_base, load_ratchet, r_version, run, scripts, sha256_hex,
 };
@@ -51,8 +46,6 @@ fn fakes() -> &'static (PathBuf, PathBuf, PathBuf, PathBuf) {
         let cat = write("cat", "#!/bin/sh\n[ \"$1\" = --vanilla ] && shift\nexec cat \"$1\"\n");
         let stub = write("stub", "#!/bin/sh\necho 'robigo-rt: the G3 runtime is not implemented yet' >&2\nexit 1\n");
         let slow = write("slow", "#!/bin/sh\n[ \"$1\" = --vanilla ] && shift\nsleep 1\nexec cat \"$1\"\n");
-        // `cat`, noting each case's path as it starts in a log beside
-        // itself (`order_log`): one test uses it
         let order =
             write("order", "#!/bin/sh\n[ \"$1\" = --vanilla ] && shift\necho \"$1\" >> \"$0.log\"\nexec cat \"$1\"\n");
         (cat, stub, slow, order)
@@ -166,7 +159,6 @@ fn order() -> PathBuf {
     fakes().3.clone()
 }
 
-/// Where `order` notes the cases it starts.
 fn order_log() -> PathBuf {
     PathBuf::from(format!("{}.log", order().display()))
 }
@@ -186,7 +178,6 @@ impl Fixture {
         &self.0
     }
 
-    /// A case `id` (repository relative) with source `src`.
     fn case(&self, id: &str, src: &str) -> &Self {
         let p = self.0.join(id);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -194,8 +185,6 @@ impl Fixture {
         self
     }
 
-    /// GNU R `version`'s recording of case `id` in `suite`, as
-    /// scripts/regen-expected.sh writes it; `parts` limits the files.
     fn record_parts(&self, suite: &str, id: &str, version: &str, out: &str, parts: &[&str]) -> &Self {
         let script = self.0.join(id);
         let base = expected_base(&self.0, suite, &script, version);
@@ -255,8 +244,6 @@ fn opts(column: &Column, bin: PathBuf) -> Options {
     }
 }
 
-/// A tree with one `tests/rt` case and two `tests/r` cases, all recorded
-/// for 4.6.2 so that `cat` passes them.
 fn rt_tree(name: &str) -> Fixture {
     let f = Fixture::new(name);
     f.case("tests/rt/smoke/one.R", "1\n").record("tests/rt", "tests/rt/smoke/one.R", "4.6.2", "1\n");
@@ -269,8 +256,6 @@ fn ids(r: &robigo_conformance::Report) -> Vec<&str> {
     r.outcomes.iter().map(|o| o.id.as_str()).collect()
 }
 
-/// A runtime that runs nothing fails every case and ratchets nothing; with
-/// no marker either, the run fails: an empty ratchet requires nothing.
 #[test]
 fn a_runtime_that_runs_nothing_fails_every_case_and_ratchets_nothing() {
     let f = rt_tree("stub");
@@ -310,8 +295,6 @@ fn a_passing_case_is_ratcheted_only_on_request_and_then_held() {
     assert!(marker.exists(), "a failing run never removes a marker");
 }
 
-/// rt's `tests/r` column: a marked case runs and is held; the sweep runs the
-/// others and ratchets them into `tests/r/passing-rt/`.
 #[test]
 fn tests_r_runs_its_marked_cases_and_the_sweep_runs_the_rest() {
     let f = rt_tree("sweep");
@@ -352,9 +335,6 @@ fn a_gated_case_needs_a_complete_current_recording() {
     }
 }
 
-/// A run against a version the column is not gated on reports: an
-/// incomplete recording is "not recorded", and a run that compared nothing
-/// fails, as does one asked to ratchet.
 #[test]
 fn another_version_only_reports_and_must_compare_something() {
     let f = Fixture::new("other-version");
@@ -390,9 +370,6 @@ fn an_empty_ratchet_is_an_error() {
     assert!(err.contains("requires nothing"), "{err}");
 }
 
-/// The cases `ROBIGO_CONF_TIMEOUTS` names are the slow ones: they start
-/// first, so a run with several workers does not wait on one that began
-/// late. One worker here, so the start order is the order they run in.
 #[test]
 fn the_cases_with_a_longer_timeout_start_first() {
     let f = rt_tree("slow-first");
@@ -413,8 +390,6 @@ fn the_cases_with_a_longer_timeout_start_first() {
     assert_eq!(first(&o), "one.R");
 }
 
-/// `ROBIGO_CONF_TIMES_REPORT`: one line per case run, slowest first, with
-/// the limit it ran under and whether it passed, also when the run fails.
 #[test]
 fn the_times_report_lists_every_case_run_with_its_limit() {
     let f = rt_tree("times");
@@ -454,8 +429,6 @@ fn the_times_report_lists_every_case_run_with_its_limit() {
     assert!(nested.is_file(), "no report in a new directory");
 }
 
-/// A case's time is its own run: the boot probe the first failure starts
-/// (which the other failing cases wait for) is not counted in any case's.
 #[test]
 fn a_case_time_leaves_out_the_boot_probe() {
     let f = rt_tree("times-probe");
@@ -471,12 +444,6 @@ fn a_case_time_leaves_out_the_boot_probe() {
     assert!(secs.iter().all(|s| *s < 2.0), "the 3 s probe counted in a case's time: {text}");
 }
 
-/// A case's slot goes with its process, not with its output pipes: a
-/// descendant that keeps stdout open (a background `sleep`) must not hold
-/// the slot, or one slot would serialize on it (or deadlock on a nested
-/// run). Two cases, one slot, each leaving a 3 s `sleep` on its stdout:
-/// the second starts before the first's sleep ends (the cases' own stamps,
-/// no wall-clock margin).
 #[test]
 fn a_cases_slot_is_released_when_its_process_ends() {
     use std::os::unix::fs::PermissionsExt;
@@ -519,9 +486,6 @@ fn a_cases_slot_is_released_when_its_process_ends() {
     let _ = std::fs::remove_dir_all(&pool);
 }
 
-/// A case starts with SIGINT at its default whatever the runner inherited:
-/// a runner under an ignored SIGINT (a background shell's `cmd &`) once
-/// passed SIG_IGN on, and a case that raises one failed (interrupt.R).
 #[test]
 #[allow(unsafe_code)]
 fn a_case_starts_with_sigint_at_its_default() {
@@ -553,8 +517,6 @@ fn a_case_starts_with_sigint_at_its_default() {
     assert!(r.outcomes[0].passed(), "the case saw SIGINT ignored: {}", r.outcomes[0].diff);
 }
 
-/// A fake runtime that notes each case's own start and end (`date +%s.%N`)
-/// in `log`, sleeping `secs` in between, then prints the case.
 fn stamping_fake(root: &Path, log: &Path, secs: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let fake = root.join(format!("stamp-fake-{secs}"));
@@ -567,7 +529,6 @@ fn stamping_fake(root: &Path, log: &Path, secs: &str) -> PathBuf {
     fake
 }
 
-/// Each case's (start, end) from a stamping fake's log.
 fn intervals(log: &Path) -> Vec<(f64, f64)> {
     let text = std::fs::read_to_string(log).unwrap();
     let mut open = std::collections::HashMap::new();
@@ -584,10 +545,6 @@ fn intervals(log: &Path) -> Vec<(f64, f64)> {
     out
 }
 
-/// The machine-wide slot pool (`ROBIGO_CONF_SLOTS_DIR`), asserted without a
-/// wall-clock margin: two runs at once, two cases each, one slot. No two
-/// cases' own intervals (stamped by the cases) overlap; with as many slots
-/// as cases they do. Limits are far out of load's reach (60 s).
 #[test]
 fn runs_sharing_a_slot_pool_take_turns() {
     for (slots, overlap) in [(1, false), (4, true)] {
@@ -630,10 +587,6 @@ fn runs_sharing_a_slot_pool_take_turns() {
     }
 }
 
-/// An existing pool directory that others can write in is refused (a slot
-/// file there could be replaced), not used: the run stops ("not a private
-/// directory", from a worker: the scope re-raises it as its own panic; the
-/// other pool tests show a private one works).
 #[test]
 #[should_panic]
 fn a_pool_directory_others_can_write_in_is_refused() {
@@ -649,12 +602,6 @@ fn a_pool_directory_others_can_write_in_is_refused() {
     let _ = run(f.root(), &RT, &o);
 }
 
-/// A case's clock starts at its slot, not while it waits for one: a run
-/// holds the only slot with a 3 s case; once that case has stamped its
-/// start, a second run's quick case, at a 2 s limit, waits for the slot and
-/// passes, and its reported time leaves the wait out. (The order is made
-/// by the test, not by a race; the slow case's own limit, 60 s, is far out
-/// of load's reach.)
 #[test]
 fn a_cases_clock_starts_when_it_takes_its_slot() {
     use std::os::unix::fs::PermissionsExt;
@@ -692,9 +639,6 @@ fn a_cases_clock_starts_when_it_takes_its_slot() {
     // join at the unwind would)
     let slow_root = slow.root().to_path_buf();
     let h = std::thread::spawn(move || run(&slow_root, &RT, &so).unwrap());
-    // the slow case holds the slot once it has stamped its start (a bound,
-    // so that a slow run that never starts fails here, saying what it saw,
-    // instead of hanging the test binary)
     let since = std::time::Instant::now();
     while !std::fs::read_to_string(&log).is_ok_and(|t| t.contains(" start ")) {
         assert!(
@@ -722,17 +666,12 @@ fn a_cases_clock_starts_when_it_takes_its_slot() {
     let waited = quick_started - asked;
     let times = std::fs::read_to_string(&report).unwrap();
     let reported: f64 = times.lines().nth(1).unwrap().split('\t').next().unwrap().parse().unwrap();
-    // it waited for the slot, longer than its 2 s limit, and its time does
-    // not hold that wait
     assert!(waited > 2.0, "the quick case did not wait for the slot: {waited}");
     assert!(reported < waited, "the quick case's time ({reported} s) holds its wait ({waited} s)");
     let _ = std::fs::remove_dir_all(&pool);
     let _ = std::fs::remove_file(&log);
 }
 
-/// `ROBIGO_CONF_TIMEOUTS` gives the case it names its own timeout. It names
-/// the case by its id, as `check` looks it up: any other name, even a path
-/// to the same file, is refused, since it would never apply.
 #[test]
 fn a_case_timeout_applies_to_the_case_its_id_names() {
     let f = rt_tree("case-timeouts");
@@ -758,9 +697,6 @@ fn a_case_timeout_applies_to_the_case_its_id_names() {
     }
 }
 
-/// `ROBIGO_CONF_SKIP` leaves the cases it names out of the run, a ratcheted
-/// one too (not a regression: it is not run), and refuses a name that is
-/// no case's id, which would run its case.
 #[test]
 fn a_skipped_case_is_not_run() {
     let f = rt_tree("skip");
@@ -779,10 +715,6 @@ fn a_skipped_case_is_not_run() {
     assert!(err.contains("ROBIGO_CONF_SKIP names tests/rt/smoke/gone.R, which is no case's id"), "{err}");
 }
 
-/// ROBIGO_CONF_REQUIRE: an unmarked case it names fails the run when it
-/// fails, and passes it unmarked when it passes; an id that is no case that
-/// ran (misspelt, or filtered out) is an error, and so is a run against
-/// another version. Its file's format: one id per line, comments skipped.
 #[test]
 fn a_required_case_must_pass_marked_or_not() {
     let f = rt_tree("require");
@@ -815,8 +747,6 @@ fn a_required_case_must_pass_marked_or_not() {
     o.filter = Some("tests/r/basics".into());
     let err = run(f.root(), &RT, &o).expect_err("a required case filtered out");
     assert!(err.contains("which is no case this run runs"), "{err}");
-    // checked before any case runs: a runtime that cannot start is never
-    // reached
     let mut o = opts(&RT, PathBuf::from("/nonexistent/robigo-rt"));
     o.require = BTreeSet::from(["tests/rt/smoke/gone.R".into()]);
     let err = run(f.root(), &RT, &o).expect_err("a misspelt requirement, before any case runs");
@@ -832,9 +762,6 @@ fn a_required_case_must_pass_marked_or_not() {
     assert!(err.contains("ROBIGO_CONF_REQUIRE: a run against GNU R 4.7.0 checks no case"), "{err}");
 }
 
-/// ROBIGO_CONF_REQUIRE's file must name a case: one with only comments
-/// and blank lines (or none) requires nothing, silently, so it is an
-/// error, as is a file that cannot be read; one id is a list.
 #[test]
 fn a_required_list_that_names_no_case_is_an_error() {
     let f = Fixture::new("require-empty");
@@ -851,9 +778,6 @@ fn a_required_list_that_names_no_case_is_an_error() {
     assert!(err.contains("missing.txt"), "{err}");
 }
 
-/// A filter must name a case of the column's suites; one that names only
-/// cases the column runs when marked selects nothing, which is fine (a
-/// `cargo test --workspace` with a `tests/r` filter runs both columns).
 #[test]
 fn a_filter_names_cases_that_exist() {
     let f = rt_tree("filter");
@@ -890,8 +814,6 @@ fn r_version_is_the_gated_one_only_when_unset() {
     assert!(err.contains("not UTF-8"), "{err}");
 }
 
-/// Every version's recordings mirror the suite under `R-<version>/`, so
-/// a case keeps its identity (its path) across versions.
 #[test]
 fn expected_sets_by_version() {
     let root = Path::new("/repo");
@@ -910,8 +832,6 @@ fn ratchet_reads_markers() {
     assert_eq!(listed, ["tests/r/basics/arith.R".to_string()].into_iter().collect());
 }
 
-/// The failure mode of the old single list: an entry naming no script did
-/// nothing, silently. A marker must fail loudly instead.
 #[test]
 fn ratchet_rejects_marker_for_missing_script() {
     let f = Fixture::new("dangling");
@@ -973,8 +893,6 @@ fn a_slot_held_by_the_python_tools_is_held_for_the_runner() {
     std::fs::create_dir_all(&pool).unwrap();
     std::fs::set_permissions(&pool, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
-    // the holder holds the only slot until its stdin ends: the test, not a
-    // clock, says when it lets go
     let mut holder = std::process::Command::new("python3")
         .arg("-c")
         .arg(
@@ -997,8 +915,6 @@ fn a_slot_held_by_the_python_tools_is_held_for_the_runner() {
     o.slots = Some((pool.clone(), 1));
     let root = f.root().to_path_buf();
     let h = std::thread::spawn(move || run(&root, &RT, &o).unwrap());
-    // the order is the proof: while Python holds the slot the run does not
-    // finish (a case alone takes milliseconds)
     std::thread::sleep(std::time::Duration::from_secs(3));
     let finished_while_held = h.is_finished();
     drop(holder.stdin.take());
@@ -1009,9 +925,6 @@ fn a_slot_held_by_the_python_tools_is_held_for_the_runner() {
     let _ = std::fs::remove_dir_all(&pool);
 }
 
-/// A case whose crosscheck could write neither its report nor
-/// `<report>.lost` says so only on its stderr: the run fails on it, even for
-/// a case the ratchet does not hold (whose failures otherwise only report).
 #[test]
 fn a_crosscheck_report_that_cannot_be_written_fails_the_run_ratcheted_or_not() {
     use std::os::unix::fs::PermissionsExt;
@@ -1034,8 +947,6 @@ fn a_crosscheck_report_that_cannot_be_written_fails_the_run_ratcheted_or_not() {
         err.contains("tests/rt/smoke/one.R: robigo: bc crosscheck: record lost: cannot write the report /x"),
         "{err}"
     );
-    // the same case without the line, or with `.lost` made (rt-ci's check
-    // of that file fails the step): a reported failure, not a failed run
     let r = run(f.root(), &RT, &opts_filtered(cat(), "tests/rt/smoke")).unwrap();
     assert!(r.outcomes.iter().all(|c| c.report_unwritten.is_none()));
     let lost_made = f.root().join("lost-made-fake");

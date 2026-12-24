@@ -32,21 +32,16 @@
 //!   frame: when a call's frame is unreachable after the call, its bindings
 //!   are released, an argument slot as GNU R's `clearPromise` releases its
 //!   promise; `unpromiseArgs`'s decrements are this release (§6.3).
-
 use super::frame::{self, layout};
 use super::*;
 use layout::ALIAS;
 
-/// GNU R's `PRSEEN` values (a promise's gp; a delayed slot's meta bits).
 pub(crate) use robigo_heap::gp::promise::{PRSEEN_EVALUATING, PRSEEN_INTERRUPTED};
 
 const UNDER_EVALUATION: &str =
     "promise already under evaluation: recursive default argument reference or earlier problems?";
 const RESTARTING: &str = "restarting interrupted promise evaluation";
 
-/// One argument slot whose expression is being evaluated by
-/// [`Cx::force_arg`]: the frame, the slot, and the PROMSXP the slot was
-/// materialized into meanwhile (null until then). A precise root.
 #[derive(Trace)]
 pub(crate) struct PendingForce {
     frame: Sexp,
@@ -58,21 +53,17 @@ pub(crate) struct PendingForce {
     /// its environment, which then stays with the residue or leaks.
     #[trace(skip = "a flag")]
     retired: Retired,
-    /// The environment [`retire_arg`] kept counted for the promise.
     env: Sexp,
 }
 
-/// What [`retire_arg`] did with a slot under evaluation.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Retired {
     No,
-    /// Its counts went to a residue entry of the live call.
     Residue,
     /// Its promise is dead: its counts leak.
     Leaked,
 }
 
-/// The pending forces, innermost last.
 #[derive(Default, Trace)]
 pub(crate) struct PendingForces {
     stack: UnsafeCell<Vec<PendingForce>>,
@@ -92,8 +83,6 @@ impl PendingForces {
         v.len() - 1
     }
 
-    /// Pop entry `at` (the innermost): the promise it was materialized
-    /// into (or null), and whether and how the slot was retired meanwhile.
     fn pop(&self, at: usize) -> (Sexp, Retired, Sexp) {
         // SAFETY: as in `push`.
         let v = unsafe { &mut *self.stack.get() };
@@ -102,9 +91,6 @@ impl PendingForces {
         v.pop().map_or((Sexp::NULL, Retired::No, Sexp::NULL), |e| (e.promise, e.retired, e.env))
     }
 
-    /// The environment a pending force of slot `index` of `frame` holds for
-    /// a retired argument whose promise is not made yet (it may be null:
-    /// already released).
     fn retired_residue(&self, frame: Sexp, index: u32) -> Option<Sexp> {
         // SAFETY: as in `push`.
         let v = unsafe { &*self.stack.get() };
@@ -130,7 +116,6 @@ impl PendingForces {
         }
     }
 
-    /// Record that slot `index` of `frame`, under evaluation, was retired.
     fn retired(&self, frame: Sexp, index: u32, how: Retired, env: Sexp) {
         // SAFETY: as in `push`.
         let v = unsafe { &mut *self.stack.get() };
@@ -140,8 +125,6 @@ impl PendingForces {
         }
     }
 
-    /// Record that slot `index` of `frame`, under evaluation, became the
-    /// promise `p`.
     fn materialized(&self, frame: Sexp, index: u32, p: Sexp) {
         // SAFETY: as in `push`.
         let v = unsafe { &mut *self.stack.get() };
@@ -160,8 +143,6 @@ impl PendingForces {
     }
 }
 
-/// GNU R's `R_BindingType_t`: what kind of binding `R_GetBindingType` and
-/// `.Internal(getBindingType())` report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BindingType {
     Unbound,
@@ -173,7 +154,6 @@ pub enum BindingType {
 }
 
 impl BindingType {
-    /// The string `do_bindingType` returns.
     pub fn name(self) -> &'static str {
         match self {
             BindingType::Unbound => "unbound",
@@ -186,8 +166,6 @@ impl BindingType {
     }
 }
 
-/// `PROMISE_IS_EVALUATED(p)`.
-///
 /// # Safety
 /// `p` is a live promise of `iso`'s heap.
 #[inline(always)]
@@ -196,19 +174,13 @@ pub(crate) unsafe fn is_evaluated(iso: &Isolate, p: Sexp) -> bool {
     unsafe { p.promise_tag() != 0 || p.car() != iso.unbound }
 }
 
-/// What a promise's PRVALUE holds, read without allocating.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum PrValue {
-    /// Not evaluated (R_UnboundValue).
     Unevaluated,
-    /// An object.
     Obj(Sexp),
-    /// An unboxed value (`PROMISE_TAG`): an object only once boxed.
     Unboxed,
 }
 
-/// PRVALUE of `p`, without boxing.
-///
 /// # Safety
 /// `p` is a live promise of `iso`'s heap.
 #[inline(always)]
@@ -257,9 +229,6 @@ pub unsafe fn bytecode_expr(e: Sexp, nil: Sexp) -> Sexp {
     }
 }
 
-/// GNU R's `clearPromise(p)` (eval.c:2085): a tagged promise is left as it
-/// is; otherwise its value, environment and code are released.
-///
 /// # Safety
 /// `p` is a live promise of `iso`'s heap.
 // R: eval.c:clearPromise
@@ -275,10 +244,6 @@ pub(crate) unsafe fn clear_promise(iso: &Isolate, p: Sexp) {
     }
 }
 
-/// `promiseUnwrap(x, &forced)` (envir.c:785): whether the innermost promise
-/// of the chain starting at the promise `x` is evaluated; `Err` for a
-/// cycle (Floyd's check, as GNU R's).
-///
 /// # Safety
 /// `x` is a live promise of `iso`'s heap.
 // R: envir.c:promiseUnwrap
@@ -304,9 +269,6 @@ unsafe fn unwrap_forced(iso: &Isolate, mut x: Sexp) -> Result<bool, ()> {
     }
 }
 
-/// `BINDING_TYPE` of a binding whose value is the object `v` (not active,
-/// not unboxed).
-///
 /// # Safety
 /// `v` is a live object of `iso`'s heap.
 // R: envir.c:BINDING_TYPE
@@ -323,10 +285,6 @@ unsafe fn value_type(iso: &Isolate, v: Sexp) -> Result<BindingType, ()> {
     }
 }
 
-/// An argument slot as the VM's raw lookup found it ([`RawBinding::Thunk`]):
-/// a delayed slot of a frame, to force in place with [`Cx::force_arg`]
-/// (or an S3 method's alias, which [`Cx::force_arg`] forces through to its
-/// generic's slot).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ArgLoc {
     frame: Sexp,
@@ -338,20 +296,16 @@ impl ArgLoc {
         ArgLoc { frame: s.owner, index: s.index as u32 }
     }
 
-    /// The frame (to root it across the force).
     pub fn frame(self) -> Sexp {
         self.frame
     }
 
-    /// The slot's index in the frame.
     pub fn index(self) -> usize {
         self.index as usize
     }
 }
 
 impl Cx {
-    /// Whether promise `p` has already been forced (evaluated), without
-    /// boxing or allocating.
     // R: envir.c:promiseUnwrap (`PRVALUE(p) != R_UnboundValue`)
     #[inline]
     pub fn promise_is_forced(&self, p: Ref<'_>) -> bool {
@@ -401,9 +355,6 @@ impl Cx {
         }
     }
 
-    /// GNU R's `SET_PRVALUE(p, v)` (counted; PRSEEN and PRENV unchanged):
-    /// the dispatchers mark the promise of an argument they evaluated
-    /// (`IF_PROMSXP_SET_PRVALUE`). Panics if `p` is not a promise.
     // R: memory.c:SET_PRVALUE
     pub fn set_promise_value(&mut self, p: Root<'_>, v: Root<'_>) {
         let (ps, vs) = (p.bind(self).sexp(), v.bind(self).sexp());
@@ -415,8 +366,6 @@ impl Cx {
         unsafe { set_prvalue(ps, vs, iso.nil) };
     }
 
-    /// Whether `p` is a promise `forcePromise` would evaluate plainly: not
-    /// evaluated, PRSEEN 0, its code not byte code.
     pub fn promise_unforced_ast(&self, p: Ref<'_>) -> bool {
         if p.sexptype() != PROMSXP {
             return false;
@@ -638,21 +587,11 @@ impl Cx {
         self.force_depth_overflows() && self.iso().contexts().bc_active.get()
     }
 
-    /// Whether a force's depth step here would overflow the evaluation
-    /// depth limit (`eval_depth >= expressions`): the one test the
-    /// inlined-force overflow above and robigo-rt's GETVAR_MISSOK reads
-    /// (`eval::forced_as`) both make.
     #[inline(always)]
     pub fn force_depth_overflows(&self) -> bool {
         self.eval_depth() >= self.expressions()
     }
 
-    /// The overflow of bcEval's inlined force of a delayed slot: `None` when
-    /// the slot is not one bcEval forces in place (then `force_arg` forces
-    /// it as `getvar` does). Only a delayed slot reaches it: `force_arg`
-    /// hands a value slot's promise to `force_promise`, which makes its own
-    /// check ([`Cx::inline_promise_overflow`]).
-    ///
     /// # Safety
     /// `s` is a delayed slot of a live slot frame of this isolate.
     #[cold]
@@ -669,9 +608,6 @@ impl Cx {
         }
     }
 
-    /// The overflow of bcEval's inlined force of a PROMSXP, `None` when `p`
-    /// is not a promise bcEval forces in place.
-    ///
     /// # Safety
     /// `p` is a live promise of this isolate.
     #[cold]
@@ -687,8 +623,6 @@ impl Cx {
         Some(self.inline_depth_overflow())
     }
 
-    /// `setup_bcframe_prom`'s `INCREMENT_EVAL_DEPTH()` past the limit:
-    /// one level deeper and `handle_eval_depth_overflow`'s error.
     fn inline_depth_overflow(&mut self) -> RError {
         match self.eval_depth_enter() {
             Err(e) => e,
@@ -696,14 +630,6 @@ impl Cx {
         }
     }
 
-    /// `forcePromise` of the promise GNU R's binding in slot `index` of the
-    /// slot frame `frame` would hold, in place (docs/g3.md §6.3, "first
-    /// read"): a delayed slot's expression is evaluated in its environment
-    /// (the caller's, or the frame itself for a default) and the slot
-    /// becomes forced (expression kept, environment released, MISSING
-    /// kept); a precomputed value is taken without evaluating. A forced
-    /// slot, or a value slot holding a promise (materialized), is read or
-    /// forced as that. The value is written to `out`.
     // R: eval.c:forcePromise
     pub fn force_arg(&mut self, frame: Root<'_>, index: usize, out: Out<'_>) -> RResult<()> {
         let f = frame.bind(self).sexp();
@@ -1026,8 +952,6 @@ impl Cx {
                 match s.kind() {
                     // BNDCELL_TAG: `continue`, the value stays
                     REAL | INT | LGL => {}
-                    // an argument: its promise's clearPromise, then the
-                    // binding's SETCAR(b, R_NilValue)
                     DELAYED | FORCED => {
                         // (the methods' aliases ended with their calls)
                         debug_assert!(!s.has(layout::META_ALIASED), "robigo: an alias outlived its method's call");
@@ -1051,8 +975,6 @@ impl Cx {
                         release_value(iso, c.car(), v);
                         chain::set_value(c, nil);
                     }
-                    // a method's alias: dropped (the generic's argument
-                    // holds what GNU R's promise holds; its list keeps it)
                     _ => super::alias::release(iso, s),
                 }
                 true
@@ -1102,10 +1024,6 @@ unsafe fn cycle_refs(iso: &Isolate, r: Sexp, v: Sexp) -> i32 {
     crefs
 }
 
-/// `R_CleanupEnvir`'s treatment of a binding's value `x` before the
-/// binding drops it: a promise or `...` list that only the binding holds,
-/// and that is not the call's value, is cleared.
-///
 /// # Safety
 /// `x` is a live object (or R_NilValue) of `iso`'s heap.
 unsafe fn release_value(iso: &Isolate, x: Sexp, v: Sexp) {
@@ -1134,8 +1052,6 @@ unsafe fn release_value(iso: &Isolate, x: Sexp, v: Sexp) {
     }
 }
 
-/// Set a delayed slot's PRSEEN.
-///
 /// # Safety
 /// `s` is a live slot.
 unsafe fn set_prseen(s: SlotRef, v: u16) {
@@ -1146,11 +1062,6 @@ unsafe fn set_prseen(s: SlotRef, v: u16) {
     }
 }
 
-/// A delayed slot becomes forced with `val`: GNU R's `SET_PRVALUE`,
-/// `SET_PRSEEN(0)`, `SET_PRENV(R_NilValue)` on the promise the binding
-/// holds. The expression and MISSING stay; the caller's environment is
-/// released once no delayed slot needs it.
-///
 /// # Safety
 /// `s` a delayed slot of a live frame, `val` a live object.
 unsafe fn force_slot(iso: &Isolate, s: SlotRef, val: Sexp) {
@@ -1169,9 +1080,6 @@ unsafe fn force_slot(iso: &Isolate, s: SlotRef, val: Sexp) {
     }
 }
 
-/// A box of the unboxed value `bits` of type `t` (REALSXP, INTSXP or
-/// LGLSXP).
-///
 /// # Safety
 /// `t` and `bits` come from a tagged promise.
 unsafe fn box_bits(core: &mut Core, t: u8, bits: u64) -> Result<Sexp, NeedGc> {
@@ -1186,46 +1094,15 @@ unsafe fn box_bits(core: &mut Core, t: u8, bits: u64) -> Result<Sexp, NeedGc> {
     Ok(x)
 }
 
-// ---- the argument list GNU R keeps per call ------------------------------
-//
-// GNU R binds a supplied argument as a promise that two places hold while
-// the call runs: the call's argument list (`promiseArgs`, `matchArgs_RC`)
-// and the frame's binding. At the call's end `R_CleanupEnvir` drops the
-// binding (if the frame is unreachable) and `unpromiseArgs` clears every
-// promise that only the list still holds, then drops the list's
-// reference. A promise that loses its last reference keeps its own
-// children's counts: dead containers are never decremented (docs/g3.md
-// §4). A slot frame has no such list, so the counts it implies are kept
-// here, per slot and only when they differ from the slot's own:
-//
-// - while the call runs (the frame's `CALL_LIVE` bit), an argument slot
-//   that is overwritten or removed leaves its value, expression and
-//   environment counted in a *residue* entry, which the call's end clears
-//   as `unpromiseArgs` would; a slot materialized into a PROMSXP gives the
-//   promise the list's reference (a *ghost* entry), dropped at the end;
-// - after the call (or for a default, which no list holds) the promise
-//   that loses the binding is dead: its counts leak, exactly as GNU R's.
-//
-// An exit that leaves the call by a jump (an error, a `return` to an
-// outer function) skips GNU R's cleanup: the entries are dropped with
-// their counts leaked.
-
-/// One entry of a live call's argument list that the frame no longer
-/// holds the GNU R way (see above). A precise root.
 #[derive(Trace)]
 pub(crate) struct Residue {
     frame: Sexp,
     #[trace(skip = "a slot index")]
     index: u32,
-    /// A ghost: the materialized promise (its list reference counted).
     promise: Sexp,
-    /// A retired argument: its value, expression and environment (each
-    /// counted by this entry), or null.
     val: Sexp,
     expr: Sexp,
     env: Sexp,
-    /// The retired argument's expression is byte code's
-    /// ([`layout::META_BYTECODE`]).
     #[trace(skip = "a flag")]
     bytecode: bool,
     /// An alias entry ([`super::alias`]): slot `index` of the method's
@@ -1238,7 +1115,6 @@ pub(crate) struct Residue {
 }
 
 impl Residue {
-    /// An entry of slot `index` of `frame` with every other word null.
     fn empty(frame: Sexp, index: u32) -> Residue {
         Residue {
             frame,
@@ -1254,12 +1130,9 @@ impl Residue {
     }
 }
 
-/// The residues of the live calls, oldest first, and the aliases of the
-/// live methods ([`super::alias`]).
 #[derive(Default, Trace)]
 pub(crate) struct Residues {
     list: UnsafeCell<Vec<Residue>>,
-    /// The alias entries in `list`.
     #[trace(skip = "a count")]
     aliases: Cell<usize>,
     /// Promise nodes made ahead, at least one per alias entry, for
@@ -1280,8 +1153,6 @@ impl Residues {
         unsafe { (*self.list.get()).push(r) }
     }
 
-    /// The entry of slot `index` of `frame`, if any (a ghost or a retired
-    /// argument), turned into a ghost by `ghost` when it is retired.
     fn find(
         &self,
         frame: Sexp,
@@ -1337,8 +1208,6 @@ impl Residues {
         }
     }
 
-    /// A retired argument's promise was interrupted: it keeps `env` (whose
-    /// count the force held) until the call's end.
     fn keep_env(&self, frame: Sexp, index: u32, env: Sexp) {
         // SAFETY: as in `push`.
         let v = unsafe { &mut *self.list.get() };
@@ -1379,41 +1248,33 @@ impl Residues {
 
     // ---- alias entries (super::alias) -------------------------------------
 
-    /// Slot `index` of the method's frame `method` became an alias of slot
-    /// `tindex` of `target`.
     pub(super) fn push_alias(&self, method: Sexp, index: u32, target: Sexp, tindex: u32) {
         assert!(self.reserved() > self.aliases.get(), "robigo: an alias without a reserved promise");
         self.aliases.set(self.aliases.get() + 1);
         self.push(Residue { target, tindex, ..Residue::empty(method, index) });
     }
 
-    /// The promise nodes in reserve.
     #[inline(always)]
     pub(super) fn reserved(&self) -> usize {
         // SAFETY: as in `push`; read only.
         unsafe { (*self.reserve.get()).len() }
     }
 
-    /// Whether the reserve has a node for every alias entry and `more`.
     #[inline(always)]
     pub(super) fn reserve_covers(&self, more: usize) -> bool {
         self.reserved() >= self.aliases.get() + more
     }
 
-    /// Put the fresh promise node `p` in reserve.
     pub(super) fn push_reserve(&self, p: Sexp) {
         // SAFETY: as in `push`.
         unsafe { (*self.reserve.get()).push(p) }
     }
 
-    /// A promise node from the reserve (one per alias entry is there).
     pub(super) fn take_reserve(&self) -> Sexp {
         // SAFETY: as in `push`.
         unsafe { (*self.reserve.get()).pop() }.expect("robigo: no promise in reserve for an alias")
     }
 
-    /// Remove the alias entry of slot `index` of `method` (the newest
-    /// first: calls nest); its target frame and index.
     pub(super) fn remove_alias(&self, method: Sexp, index: u32) -> Option<(Sexp, u32)> {
         // SAFETY: as in `push`.
         let v = unsafe { &mut *self.list.get() };
@@ -1423,7 +1284,6 @@ impl Residues {
         Some((r.target, r.tindex))
     }
 
-    /// Whether some alias reads slot `tindex` of `target`.
     pub(super) fn targeted(&self, target: Sexp, tindex: u32) -> bool {
         // SAFETY: as in `push`; read only.
         let v = unsafe { &*self.list.get() };
@@ -1442,16 +1302,12 @@ impl Residues {
         }
     }
 
-    /// The newest alias entry of the method's frame `method`: its slot, and
-    /// the target frame and index.
     pub(super) fn alias_of(&self, method: Sexp) -> Option<(u32, Sexp, u32)> {
         // SAFETY: as in `push`; read only.
         let v = unsafe { &*self.list.get() };
         v.iter().rev().find(|r| r.frame == method && !r.target.is_null()).map(|r| (r.index, r.target, r.tindex))
     }
 
-    /// The target of the alias in slot `index` of `method`, if its entry is
-    /// there.
     #[cfg(debug_assertions)]
     pub(super) fn alias_target(&self, method: Sexp, index: u32) -> Option<(Sexp, u32)> {
         // SAFETY: as in `push`; read only.
@@ -1462,7 +1318,6 @@ impl Residues {
             .map(|r| (r.target, r.tindex))
     }
 
-    /// Whether an alias entry has `f` as its method's frame or its target.
     #[cfg(debug_assertions)]
     pub(super) fn any_alias_of(&self, f: Sexp) -> bool {
         // SAFETY: as in `push`; read only.
@@ -1494,8 +1349,6 @@ unsafe fn supplied(s: SlotRef) -> bool {
     unsafe { matches!(s.kind(), DELAYED | FORCED) && s.missing() != 2 }
 }
 
-/// Whether the call that made frame `f` is still running.
-///
 /// # Safety
 /// `f` is a live slot frame.
 #[inline(always)]
@@ -1504,10 +1357,6 @@ unsafe fn call_live(f: Sexp) -> bool {
     unsafe { f.extra() & layout::CALL_LIVE != 0 }
 }
 
-/// The early value of slot `index` of frame `f` is released without being
-/// taken (the slot becomes a promise object, or an assignment replaces the
-/// argument): one fewer in the early frame, and one more dropped for the
-/// call site's record ([`Cx::early_wasted`]).
 pub(crate) fn early_lost(iso: &Isolate, f: Sexp, index: usize) {
     let st = iso.contexts();
     if st.early_frame.get() != f {
@@ -1611,9 +1460,6 @@ pub(crate) unsafe fn note_materialized(iso: &Isolate, s: SlotRef, p: Sexp) {
 }
 
 impl Cx {
-    /// A closure call starts running in the slot frame `frame`: until
-    /// [`Cx::end_call`], its arguments are held by the call's (implicit)
-    /// argument list.
     #[inline]
     pub fn begin_call(&mut self, frame: Root<'_>) {
         let f = frame.bind(self).sexp();
@@ -1672,13 +1518,6 @@ impl Cx {
 }
 
 impl Cx {
-    /// The promise GNU R's argument list holds for the argument bound to
-    /// slot `index` of `frame` while its call runs, written to `out`
-    /// (`promargs`, `ROBIGO_MATERIALIZE=1`): a delayed or forced slot is
-    /// materialized (§6.3); one that was overwritten since is the promise
-    /// its residue stands for, made now. False (nothing written) when the
-    /// slot holds no argument promise (a value bound directly: a constant
-    /// under the `Bc` profile, a promise list's value).
     pub fn arg_promise(&mut self, frame: Root<'_>, index: usize, out: Out<'_>) -> RResult<bool> {
         let f = frame.bind(self).sexp();
         self.iso().check_owns(f);
@@ -1745,11 +1584,6 @@ impl Cx {
         Ok(true)
     }
 
-    /// Frame `f` (just made by a closure call) holds `n` early values in
-    /// its delayed slots (§6.2's precomputed arguments): the values its
-    /// caller computed for argument expressions that run no code, which the
-    /// callee's forces take while nothing else has happened.
-    ///
     /// # Safety
     /// `f` is a live slot frame of this isolate with `n` early values in its
     /// delayed slots: it is a root from here on, and dropping the values
@@ -1774,8 +1608,6 @@ impl Cx {
         r
     }
 
-    /// Put back a record [`Cx::take_early_wasted`] took.
-    ///
     /// # Safety
     /// `r` is what `take_early_wasted` returned in the same call, whose
     /// frame is R_NilValue or still live: the record's frame is a root.
@@ -1786,10 +1618,6 @@ impl Cx {
         st.early_wasted_mask.set(r.1);
     }
 
-    /// Which of frame `f`'s first 32 slots had early values that were
-    /// dropped before the callee took them (0 for none): a call site's
-    /// reason to stop computing those arguments early.
-    ///
     /// # Safety
     /// `f` is a live object of this isolate (only its address is compared
     /// today; the contract keeps a read sound).
@@ -1829,9 +1657,6 @@ impl Cx {
         }
     }
 
-    /// The call that made frame `f` ends (returns or is left by a jump):
-    /// early values its body did not take are dropped.
-    ///
     /// # Safety
     /// `f` is a live object of this isolate (only its address is compared
     /// today; the contract keeps a read sound).
@@ -1842,7 +1667,6 @@ impl Cx {
         }
     }
 
-    /// An early value of frame `f` is taken (or set aside by its force).
     #[inline(always)]
     fn early_taken(&self, f: Sexp) {
         let st = self.ctxs();
@@ -1884,10 +1708,6 @@ impl Cx {
         }
     }
 
-    /// GNU R's binding of slot `index` of `frame` as an object from now on:
-    /// a delayed or forced argument becomes its PROMSXP (§6.3's
-    /// "materialize"; what `ROBIGO_MATERIALIZE=1` does to every argument at
-    /// call entry).
     pub fn materialize_arg(&mut self, frame: Root<'_>, index: usize) -> RResult<()> {
         let f = frame.bind(self).sexp();
         self.iso().check_owns(f);
@@ -1903,10 +1723,6 @@ impl Cx {
 }
 
 impl Cx {
-    /// GNU R's `unpromiseArgs(pargs)` after a call whose argument list was a
-    /// real pairlist (a promise list handed to `applyClosure`): every
-    /// promise only the list holds is cleared, and the list drops its
-    /// elements.
     // R: eval.c:unpromiseArgs
     pub fn unpromise_args(&mut self, pargs: Root<'_>) {
         let iso = self.iso();
@@ -1950,9 +1766,6 @@ mod tests {
         Ok(())
     }
 
-    /// Unwinding out of both `force_arg` (slot promise) and `force_promise`
-    /// (`PROMSXP`) clears `PRSEEN_EVALUATING` to `PRSEEN_INTERRUPTED` and pops
-    /// `iso.envs().pending` via `Drop` (#1272).
     #[test]
     #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
     fn promise_unwind_clears_prseen_and_pops_pending() {
@@ -1983,8 +1796,6 @@ mod tests {
             // SAFETY: single-threaded test; no other access to pending stack.
             assert!(unsafe { (&*cx.iso().envs().pending.stack.get()).is_empty() });
 
-            // Re-forcing now restarts cleanly (with warning) instead of erroring
-            // "promise already under evaluation".
             SHOULD_PANIC.store(false, Ordering::Relaxed);
             let v = s.capture(cx, |cx, out| cx.force_arg(frame, 0, out)).unwrap();
             assert_eq!(v.bind(cx).as_scalar::<i32>(), Some(42));

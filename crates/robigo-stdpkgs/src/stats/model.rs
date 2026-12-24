@@ -1,6 +1,3 @@
-//! Pure-Rust port of GNU R 4.6.2's `stats/src/model.c`:
-//! `modelframe`, `modelmatrix`, `updateform`, and `termsform`.
-
 use super::common::*;
 use robigo_heap::{NA_INTEGER, NA_LOGICAL, NA_REAL};
 use robigo_rtcore::types::*;
@@ -147,11 +144,6 @@ fn same(cx: &Cx, a: Root<'_>, b: Root<'_>) -> bool {
     a.bind(cx).sexp() == b.bind(cx).sexp()
 }
 
-// =========================================================================
-// modelframe()
-// =========================================================================
-
-/// `.External2(C_modelframe, terms, rownames, variables, varnames, dots, dotnames, subset, na.action)`
 // R: stats/src/model.c:modelframe
 #[cold]
 pub fn modelframe(
@@ -332,10 +324,6 @@ pub fn modelframe(
     Ok(sexp(cx, ans))
 }
 
-// =========================================================================
-// modelmatrix()
-// =========================================================================
-
 #[cold]
 #[allow(clippy::too_many_arguments)]
 fn firstfactor(x: &mut [f64], x_off: usize, nrx: usize, c: &[f64], nrc: usize, ncc: usize, v: &[i32], adj: i32) {
@@ -421,7 +409,6 @@ fn append_trunc(cx: &mut Cx, buf: &mut Vec<u8>, s: &[u8]) -> RResult<()> {
     Ok(())
 }
 
-/// `.External2(C_modelmatrix, t, data)`
 // R: stats/src/model.c:modelmatrix
 #[cold]
 pub fn modelmatrix(
@@ -771,10 +758,6 @@ pub fn modelmatrix(
     Ok(sexp(cx, x))
 }
 
-// =========================================================================
-// Formula symbols + ExpandDots + updateform()
-// =========================================================================
-
 #[derive(Clone, Copy)]
 struct FormulaSyms<'s> {
     tilde: Root<'s>,
@@ -955,7 +938,6 @@ fn expand_dots<'s>(
     Ok(object)
 }
 
-/// `.Call(C_updateform, old, new)`
 // R: stats/src/model.c:updateform
 #[cold]
 pub fn updateform(cx: &mut Cx, s: Scope<'_>, old: Root<'_>, new: Root<'_>) -> RResult<Sexp> {
@@ -1005,10 +987,6 @@ pub fn updateform(cx: &mut Cx, s: Scope<'_>, old: Root<'_>, new: Root<'_>) -> RR
     }
     Ok(sexp(cx, new_dup))
 }
-
-// =========================================================================
-// termsform()
-// =========================================================================
 
 const WORDSIZE: usize = 32;
 
@@ -1461,7 +1439,6 @@ fn term_code(terms: &[Vec<u32>], idx: usize, which_bit: usize) -> i32 {
     2
 }
 
-/// `.External(C_termsform, x, specials, data, keep.order, allowDotAsName)`
 // R: stats/src/model.c:termsform
 #[cold]
 pub fn termsform(cx: &mut Cx, s: Scope<'_>, args: Root<'_>) -> RResult<Sexp> {

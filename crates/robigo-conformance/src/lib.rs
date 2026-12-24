@@ -100,7 +100,6 @@
 //!                               one are not run; an unknown name is an error
 //! The binary and the results file are the caller's (each test names its
 //! own variables), so one `cargo test --workspace` can run both columns.
-
 #![deny(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -113,18 +112,12 @@ use std::time::{Duration, Instant};
 // Rebuild when another checkout built this crate last (.cargo/config.toml).
 const _: Option<&str> = option_env!("ROBIGO_WORKTREE");
 
-/// `scripts/oracle-versions`: the pinned GNU R versions, the one list the
-/// scripts read too.
 const PINS: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/oracle-versions"));
 
-/// Why [`pin_in`] found no pin.
 #[derive(Debug, PartialEq, Eq)]
 enum PinError {
-    /// A line that is not empty, a comment or `NAME=X.Y.Z`.
     Format,
-    /// Two lines with the same `NAME`.
     Twice,
-    /// No line pins the name.
     Missing,
 }
 
@@ -176,7 +169,6 @@ const fn pin_in<'a>(text: &'a str, name: &str) -> Result<&'a str, PinError> {
     }
 }
 
-/// The end of the lowercase letters from `i` (at most `end`).
 const fn name_end(t: &[u8], mut i: usize, end: usize) -> usize {
     while i < end && t[i].is_ascii_lowercase() {
         i += 1;
@@ -184,7 +176,6 @@ const fn name_end(t: &[u8], mut i: usize, end: usize) -> usize {
     i
 }
 
-/// `t[a..a+len] == t[b..b+len]`.
 const fn same(t: &[u8], a: usize, b: usize, len: usize) -> bool {
     let mut j = 0;
     while j < len {
@@ -196,7 +187,6 @@ const fn same(t: &[u8], a: usize, b: usize, len: usize) -> bool {
     true
 }
 
-/// `t[i..]` starts with `n`.
 const fn same_at(t: &[u8], i: usize, n: &[u8]) -> bool {
     let mut j = 0;
     while j < n.len() {
@@ -208,7 +198,6 @@ const fn same_at(t: &[u8], i: usize, n: &[u8]) -> bool {
     true
 }
 
-/// `t[start..end]` is `X.Y.Z`, three runs of digits.
 const fn is_version(t: &[u8], start: usize, end: usize) -> bool {
     let (mut i, mut parts) = (start, 0);
     while parts < 3 {
@@ -230,8 +219,6 @@ const fn is_version(t: &[u8], start: usize, end: usize) -> bool {
     i == end
 }
 
-/// The version `NAME=` pins in [`PINS`], read when this crate compiles: a
-/// malformed file, a missing pin or a name given twice does not build.
 macro_rules! pin {
     ($name:literal) => {
         match pin_in(PINS, $name) {
@@ -249,9 +236,6 @@ macro_rules! pin {
     };
 }
 
-/// The GNU R version `robigo-rt` is gated on (docs/g3.md L3; `rt` in
-/// scripts/oracle-versions). Every version's recordings live under
-/// `<suite>/R-<version>/`.
 pub const RT_R_VERSION: &str = pin!("rt");
 
 #[cfg(test)]
@@ -287,47 +271,30 @@ mod pin_tests {
         assert_eq!(pin_in("rt=4.6.2\ngated=4.5.0\nrt=4.6.3\n", "gated"), Err(PinError::Twice));
         assert_eq!(pin_in("gated=4.5.0\ngated=4.5.0\n", "rt"), Err(PinError::Twice));
         assert_eq!(pin_in("rt=4.6.2\nrtx=4.6.3\n", "rt"), Ok("4.6.2"));
-        // the whole text is read: a last line without its newline, a bad
-        // line after the pin
         assert_eq!(pin_in("gated=4.5.0\ngated=4.5.0", "rt"), Err(PinError::Twice));
         assert_eq!(pin_in("rt=4.6.2\nrt = 4.6.3\n", "rt"), Err(PinError::Format));
     }
 }
 
-/// Which of a suite's cases a column runs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Cases {
-    /// Every case: failures are reported, passes can be ratcheted.
     All,
-    /// Only the cases the column's ratchet marks, so the ratchet holds
-    /// without running a suite the runtime mostly fails; `ROBIGO_CONF_SWEEP`
-    /// runs the rest.
     Marked,
 }
 
-/// A directory of cases, relative to the repository.
 #[derive(Debug)]
 pub struct Suite {
     pub dir: &'static str,
     pub cases: Cases,
 }
 
-/// One runtime's ratchet column.
 #[derive(Debug)]
 pub struct Column {
-    /// The binary's name, for messages.
     pub runtime: &'static str,
-    /// The GNU R version whose recordings the ratchet holds.
     pub gated: &'static str,
-    /// The ratchet's directory name inside each suite.
     pub ratchet: &'static str,
     pub suites: &'static [Suite],
-    /// The `corpus` of the results file (`Options::results`).
     pub corpus: &'static str,
-    /// An environment variable under which the binary prints, on stderr
-    /// at startup, what of base it does not run: that record goes with
-    /// each failing case, which may fail for it (robigo-rt: how many of
-    /// names.c's entries it binds as not implemented yet).
     pub boot_record: Option<&'static str>,
     /// Environment variables each case's child runs without: robigo-rt
     /// ignores an inherited `R_HOME` (GNU R's) with GNU R's warning on
@@ -338,14 +305,11 @@ pub struct Column {
 }
 
 impl Column {
-    /// [`Options::env`]'s start: the column's [`Column::env_remove`].
     pub fn case_env(&self) -> Vec<(OsString, Option<OsString>)> {
         self.env_remove.iter().map(|v| (OsString::from(v), None)).collect()
     }
 }
 
-/// G3's runtime, `robigo-rt`: its own cases in `tests/rt`, and the cases
-/// of `tests/r` it has ratcheted, against GNU R 4.6.2.
 pub const RT: Column = Column {
     runtime: "robigo-rt",
     gated: RT_R_VERSION,
@@ -416,18 +380,10 @@ pub const KNOWN_FEATURES: &[&str] = &[
     "volume",
 ];
 
-/// The production identities the environment's observation modes keep
-/// ([`KNOWN_FEATURES`]), `volume` unless gctorture or retry torture is on,
-/// `collection-schedule` unless gctorture or retry torture is, and
-/// `default-vsize` unless the environment sets the vector heap's sizes,
-/// `glibc-locpath` when the harness is a linux-gnu one (a lane whose binary
-/// under test has no glibc locales withholds it: [`run`] honours
-/// `ROBIGO_CONF_WITHHOLD`); and whether an observation mode is on.
 pub fn identity_features() -> (Vec<&'static str>, bool) {
     identity_features_in(|name| std::env::var_os(name))
 }
 
-/// [`identity_features`] with `get` for the environment's variables.
 fn identity_features_in(get: impl Fn(&str) -> Option<OsString>) -> (Vec<&'static str>, bool) {
     let on = |name: &str| get(name).is_some_and(|v| v == "1");
     let (inplace, materialize) = (on("ROBIGO_NO_INPLACE"), on("ROBIGO_MATERIALIZE"));
@@ -464,10 +420,6 @@ fn identity_features_in(get: impl Fn(&str) -> Option<OsString>) -> (Vec<&'static
     (f, inplace || materialize)
 }
 
-/// `features` less the ones `withhold` (`ROBIGO_CONF_WITHHOLD`'s value:
-/// names separated by commas or spaces) names: a lane whose binary under
-/// test lacks a feature the harness would assume. A name that is no
-/// feature of [`KNOWN_FEATURES`] is an error.
 fn withhold(features: &[&'static str], withhold: &str) -> Result<Vec<&'static str>, String> {
     let mut f = features.to_vec();
     for w in withhold.split([',', ' ']).filter(|w| !w.is_empty()) {
@@ -490,40 +442,24 @@ const ARCH_FEATURE: Option<&str> = if cfg!(target_arch = "x86_64") {
     None
 };
 
-/// How long one case may run unless `ROBIGO_CONF_TIMEOUT` says otherwise.
 const TIMEOUT: Duration = Duration::from_secs(20);
 
-/// One run's settings.
 #[derive(Debug, Clone)]
 pub struct Options {
-    /// The binary under test.
     pub bin: PathBuf,
-    /// The GNU R version whose recordings to compare with.
     pub version: String,
     pub filter: Option<String>,
     pub diff: bool,
     pub update: bool,
     pub sweep: bool,
-    /// The features of `KNOWN_FEATURES` the build under test has.
     pub features: Vec<&'static str>,
-    /// Where an unfiltered run writes its results, in scripts/corpus.py's
-    /// result format.
     pub results: Option<PathBuf>,
     pub jobs: usize,
-    /// How long one case may run.
     pub timeout: Duration,
-    /// Cases that may run longer than `timeout` (`ROBIGO_CONF_TIMEOUTS`):
-    /// repository-relative path -> timeout.
     pub case_timeouts: BTreeMap<String, Duration>,
-    /// Cases not run (`ROBIGO_CONF_SKIP`): repository-relative paths.
     pub skip: BTreeSet<String>,
-    /// The ids of the cases that must pass in this run, marked or not
-    /// (`ROBIGO_CONF_REQUIRE`'s file).
     pub require: BTreeSet<String>,
-    /// Where to write each case's wall time (`ROBIGO_CONF_TIMES_REPORT`).
     pub times: Option<PathBuf>,
-    /// The machine-wide pool of case slots (`ROBIGO_CONF_SLOTS_DIR`, sized
-    /// `ROBIGO_CONF_SLOTS`): its directory and size, or none.
     pub slots: Option<(PathBuf, usize)>,
     /// Changes to each case's environment, after [`command`]'s: a variable
     /// set (`Some`) or removed (`None`). The runner's own environment is
@@ -531,7 +467,6 @@ pub struct Options {
     pub env: Vec<(OsString, Option<OsString>)>,
 }
 
-/// `ROBIGO_CONF_TIMEOUTS`'s value: `CASE=SECS` pairs, comma-separated.
 pub fn parse_case_timeouts(v: &str) -> Result<BTreeMap<String, Duration>, String> {
     let mut out = BTreeMap::new();
     for item in v.split(',').filter(|i| !i.trim().is_empty()) {
@@ -547,8 +482,6 @@ pub fn parse_case_timeouts(v: &str) -> Result<BTreeMap<String, Duration>, String
 }
 
 impl Options {
-    /// The settings from the environment (the module documentation lists
-    /// the variables), for `column` and `bin`.
     pub fn from_env(column: &Column, bin: PathBuf) -> Result<Options, String> {
         let flag = |name: &str| std::env::var_os(name).is_some();
         let filter = match std::env::var_os("ROBIGO_CONF_FILTER") {
@@ -608,10 +541,6 @@ impl Options {
     }
 }
 
-/// `ROBIGO_CONF_TIMES_REPORT`'s file: one line per case run, slowest first,
-/// `secs limit status case` tab-separated (secs to the tenth; the limit
-/// the case ran under, in whole seconds; `pass` or `fail`), after a `#`
-/// header line.
 pub fn write_times(path: &Path, times: &[(Duration, String, bool)], o: &Options) {
     let mut rows: Vec<&(Duration, String, bool)> = times.iter().collect();
     rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -647,16 +576,12 @@ pub fn r_version(value: Option<&OsStr>, column: &Column) -> Result<String, Strin
     Ok(v.to_string())
 }
 
-/// Where `script`'s recording for GNU R `version` lives, without extension.
 pub fn expected_base(root: &Path, suite: &str, script: &Path, version: &str) -> PathBuf {
     let dir = root.join(suite);
     let rel = script.strip_prefix(&dir).expect("a script inside its suite");
     dir.join(format!("R-{version}")).join(rel).with_extension("")
 }
 
-/// Whether the build has every feature `script`'s `.requires` sidecar
-/// names. Requirements select the build that owns a fixture without
-/// changing its oracle or removing its ratchet marker.
 pub fn enabled(script: &Path, features: &[&str]) -> bool {
     requires(script).iter().all(|f| {
         assert!(KNOWN_FEATURES.contains(&f.as_str()), "unknown conformance feature requirement: {f}");
@@ -664,7 +589,6 @@ pub fn enabled(script: &Path, features: &[&str]) -> bool {
     })
 }
 
-/// Every enabled `*.R` under `dir`, sorted.
 pub fn scripts(dir: &Path, features: &[&str]) -> Vec<PathBuf> {
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
         let Ok(rd) = std::fs::read_dir(dir) else { return };
@@ -768,7 +692,6 @@ pub fn command(bin: &Path, script: &Path) -> Command {
     command
 }
 
-/// The tags of `script`'s `.requires` sidecar (none without one).
 fn requires(script: &Path) -> Vec<String> {
     match std::fs::read_to_string(script.with_extension("requires")) {
         Ok(text) => text.split_whitespace().map(str::to_owned).collect(),
@@ -777,8 +700,6 @@ fn requires(script: &Path) -> Vec<String> {
     }
 }
 
-/// `scripts/locale-path.sh`'s directory, made once a process (the script
-/// fails, and so does this, where glibc has no C.UTF-8 locale directory).
 fn locale_path() -> &'static Path {
     static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
@@ -844,7 +765,6 @@ fn marker_path(root: &Path, column: &Column, suite: &str, id: &str) -> PathBuf {
     root.join(suite).join(column.ratchet).join(format!("{rel}{MARKER_SUFFIX}"))
 }
 
-/// GNU R's recorded stdout, stderr and status for a case.
 struct Recording {
     out: Vec<u8>,
     err: Vec<u8>,
@@ -877,20 +797,14 @@ fn read_recording(base: &Path, script: &Path) -> Result<Recording, String> {
     Ok(Recording { out, err, status: status(st)? })
 }
 
-/// One case's result.
 #[derive(Debug)]
 pub struct Outcome {
-    /// The repository-relative path of the script.
     pub id: String,
-    /// Why the selected version has no usable recording, if it has none.
     pub unrecorded: Option<String>,
     pub stdout_ok: bool,
     pub stderr_ok: bool,
     pub status_ok: bool,
     pub diff: String,
-    /// The case's stderr line that says the byte-code crosscheck lost a
-    /// record ([`UNWRITTEN_REPORT`], with its paths and errors): the run
-    /// fails, ratcheted or not.
     pub report_unwritten: Option<String>,
 }
 
@@ -908,7 +822,6 @@ impl Outcome {
     }
 }
 
-/// [`command`] with `o.env`'s changes.
 fn case_command(o: &Options, script: &Path) -> Command {
     let mut cmd = command(&o.bin, script);
     for (k, v) in &o.env {
@@ -944,13 +857,8 @@ fn default_sigint(cmd: &mut Command) {
 #[cfg(not(unix))]
 fn default_sigint(_cmd: &mut Command) {}
 
-/// A slot of the machine-wide pool (`ROBIGO_CONF_SLOTS_DIR`): held while a
-/// case's process runs, released when dropped (or by the kernel when this
-/// process ends: the lock is the open file's).
 struct Slot(#[allow(dead_code)] Option<std::fs::File>);
 
-/// `ROBIGO_CONF_SLOTS_DIR` and `ROBIGO_CONF_SLOTS`: the pool's directory
-/// and size (default: the machine's parallelism), or none.
 fn slots_from_env() -> Result<Option<(PathBuf, usize)>, String> {
     let Some(dir) = std::env::var_os("ROBIGO_CONF_SLOTS_DIR").filter(|d| !d.is_empty()) else { return Ok(None) };
     let n = match std::env::var("ROBIGO_CONF_SLOTS") {
@@ -1019,8 +927,6 @@ fn take_slot(pool: &Option<(PathBuf, usize)>) -> Slot {
                 Err(std::fs::TryLockError::Error(e)) => panic!("lock {}: {e}", path.display()),
             }
         }
-        // (a stuck pool told apart from a hung case: a line after 10 s of
-        // waiting, then every minute; no cap)
         let waited = since.elapsed();
         if waited >= said + if said.is_zero() { Duration::from_secs(10) } else { Duration::from_secs(60) } {
             said = waited;
@@ -1034,7 +940,6 @@ fn take_slot(pool: &Option<(PathBuf, usize)>) -> Slot {
     }
 }
 
-/// A small number that differs between this process's threads.
 fn thread_index() -> usize {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -1070,16 +975,10 @@ pub fn spawn_retrying(cmd: &mut Command) -> std::io::Result<(std::process::Child
     })
 }
 
-/// `cmd.output()` (stdin empty, as `output` makes it), retried past
-/// ETXTBSY ([`retry_etxtbsy`]).
 pub fn output_retrying(cmd: &mut Command) -> std::io::Result<std::process::Output> {
     retry_etxtbsy(|| cmd.output())
 }
 
-/// Run `cmd` (of the binary `bin`), killed after `timeout`: (stdout,
-/// stderr, exit status, timed out, how long it ran). With a slot pool
-/// (`ROBIGO_CONF_SLOTS_DIR`) it first waits for a slot, and its time and
-/// its limit count from its start: the wait is not the case's.
 fn run_command(mut cmd: Command, o: &Options, timeout: Duration) -> (Vec<u8>, Vec<u8>, i32, bool, Duration) {
     let bin = &o.bin;
     let slot = take_slot(&o.slots);
@@ -1144,10 +1043,6 @@ fn first_diff(expected: &str, got: &str, runtime: &str) -> String {
     String::new()
 }
 
-/// The binary's record of what of base it does not run
-/// ([`Column::boot_record`]), as lines of a failing case's report: empty
-/// when the column has none or the binary prints none. The probe runs
-/// with a case's timeout, killed as a case is.
 fn boot_record(column: &Column, o: &Options) -> String {
     let Some(var) = column.boot_record else { return String::new() };
     let dir = scratch_dir("boot");
@@ -1178,9 +1073,6 @@ fn boot_record(column: &Column, o: &Options) -> String {
     format!("    (what {} does not run of base, which this case may need:)\n{}", column.runtime, lines.concat())
 }
 
-/// A new directory of its own under the temporary directory, for one probe:
-/// named by the process and a count, so two probes never share one (two
-/// columns' records in one run, or the runs of two processes).
 fn scratch_dir(tag: &str) -> PathBuf {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1262,23 +1154,14 @@ fn check(
     (Outcome { id, unrecorded: None, stdout_ok, stderr_ok, status_ok, diff, report_unwritten }, Some(ran))
 }
 
-/// What a run found.
 #[derive(Debug, Default)]
 pub struct Report {
-    /// Every case that ran, by id.
     pub outcomes: Vec<Outcome>,
-    /// The ids that passed.
     pub pass: BTreeSet<String>,
-    /// Passing ids without a marker (gated runs).
     pub new_passes: Vec<String>,
-    /// The markers this run added (`update`).
     pub added: Vec<PathBuf>,
 }
 
-/// Run `column`'s cases under `o`. `Err` is a failed run: a ratcheted case
-/// that fails, a gated case without a usable recording, a filter that
-/// names no case, a run against another version that compared nothing, or
-/// a broken ratchet. Everything else is reported on stderr.
 pub fn run(root: &Path, column: &Column, o: &Options) -> Result<Report, String> {
     let gated = o.version == column.gated;
     if !gated && o.update {
@@ -1300,8 +1183,6 @@ pub fn run(root: &Path, column: &Column, o: &Options) -> Result<Report, String> 
     };
     let features = withhold(&o.features, &withheld)?;
 
-    // (suite, script) to run. The ratchet selects a `Marked` suite's cases
-    // in every run, but only a gated run checks or extends it.
     let mut jobs = Vec::new();
     let mut listed: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     let mut any_match = false;
@@ -1559,8 +1440,6 @@ pub fn run(root: &Path, column: &Column, o: &Options) -> Result<Report, String> 
     Ok(report)
 }
 
-/// Whether case `id` must pass in this run whether marked or not
-/// (`ROBIGO_CONF_REQUIRE`).
 fn required(o: &Options, id: &str) -> bool {
     o.require.contains(id)
 }
@@ -1580,8 +1459,6 @@ pub fn read_required(path: &Path) -> Result<BTreeSet<String>, String> {
     Ok(ids)
 }
 
-/// `ROBIGO_CONF_REQUIRE`'s file: its case ids, one per line, blank lines
-/// and `#` comments skipped (a repeated id is one requirement).
 pub fn parse_required(text: &str) -> BTreeSet<String> {
     text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(String::from).collect()
 }
@@ -1591,8 +1468,6 @@ fn suite_dirs(column: &Column) -> String {
     if dirs.len() == 1 { dirs[0].to_string() } else { format!("{{{}}}", dirs.join(",")) }
 }
 
-/// The run as `{"summary": {...}, "results": [{"id", "pass"}]}`, the shape
-/// of scripts/corpus.py's result files, which scripts/history.py reads.
 fn write_results(path: &Path, column: &Column, results: &[Outcome], pass: &BTreeSet<String>, version: &str) {
     let q = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
     let rows: Vec<String> =
@@ -1614,8 +1489,6 @@ fn write_results(path: &Path, column: &Column, results: &[Outcome], pass: &BTree
     std::fs::write(path, doc).unwrap_or_else(|e| panic!("writing {}: {}", path.display(), e));
 }
 
-/// SHA-256 of `data` in lowercase hex, as `sha256sum` prints it
-/// (scripts/regen-expected.sh writes `.Rsha` with it). FIPS 180-4.
 pub fn sha256_hex(data: &[u8]) -> String {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98,
@@ -1689,8 +1562,6 @@ mod boot_record_tests {
         assert!(parse_case_timeouts("tests/r/a.R=1,tests/r/a.R=2").unwrap_err().contains("twice"));
     }
 
-    /// `Options::env` reaches each case's command, set or removed, after
-    /// `command`'s own settings; nothing changes the runner's environment.
     #[test]
     fn options_env_sets_and_removes_per_case() {
         let mut o = Options::from_env(&RT, PathBuf::from("/bin/true")).unwrap();
@@ -1706,10 +1577,6 @@ mod boot_record_tests {
         assert!(std::env::var_os("ROBIGO_CONF_TEST_SET").is_none());
     }
 
-    /// A case tagged `glibc-locpath` runs with `LOCPATH` naming
-    /// scripts/locale-path.sh's directory, whose en_US.UTF-8 is a locale;
-    /// any other case has an inherited `LOCPATH` cleared, so it runs as
-    /// before.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[test]
     fn locpath_is_set_for_tagged_cases_only() {
@@ -1752,9 +1619,6 @@ mod boot_record_tests {
         assert!(!keeps(Some(OsStr::new("1"))));
     }
 
-    /// `glibc-locpath` is the linux-gnu harness's; a lane withholds it, or
-    /// any feature a caller adds, and a name the runner does not know is
-    /// an error.
     #[test]
     fn a_lane_withholds_glibc_locpath() {
         let gnu = cfg!(all(target_os = "linux", target_env = "gnu"));
@@ -1766,10 +1630,6 @@ mod boot_record_tests {
         assert!(super::withhold(&all, "glibc-locale").unwrap_err().contains("names glibc-locale"));
     }
 
-    /// The boot probe is no case: it runs without the byte-code crosscheck,
-    /// whose records would land in the report the cases' are counted from,
-    /// and writes no freeze check report, where its full-check tally would
-    /// count for the cases (Sol's R9 on the check-cost PR).
     #[cfg(unix)]
     #[test]
     fn the_boot_probe_runs_without_the_crosscheck() {
@@ -1810,8 +1670,6 @@ mod boot_record_tests {
         assert!(r.contains("crosscheck=off report=none freeze=none"), "{r}");
     }
 
-    /// A binary that hangs at startup: the probe is killed at the case
-    /// timeout and says so, rather than wedging the run.
     #[cfg(unix)]
     #[test]
     fn a_probe_that_hangs_is_killed_at_the_case_timeout() {

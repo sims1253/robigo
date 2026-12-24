@@ -1,5 +1,3 @@
-//! Pure-Rust port of GNU R 4.6.2's `grid/src/just.c`.
-
 #[inline]
 pub(crate) fn justify_x(x: f64, width: f64, hjust: f64) -> f64 {
     x - width * hjust

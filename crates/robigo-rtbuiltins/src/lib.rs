@@ -83,8 +83,6 @@ pub mod version;
 
 pub use registry::{BUILTINS, Builtin, BuiltinFn, Effect, PpInfo, PpKind, Prec, Visibility};
 
-/// Restore `robigo-rtbuiltins`'s persisted per-isolate extensions after
-/// loading a start image (`TextDomains`, `MathThreads`, `BaseCalls`).
 pub fn restore_after_load(
     cx: &mut robigo_rtcore::Cx,
     restored: &mut robigo_rtcore::RestoredExts,

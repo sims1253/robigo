@@ -1,19 +1,3 @@
-//! libR.so: programs that embed R (docs/distribution.md, "Run R", "In
-//! process"; docs/verification.md, "Embedding").
-//!
-//! robigo-libr is a dev-dependency (`crate-type = ["rlib", "cdylib"]`), so
-//! cargo builds its `cdylib` (`librobigo_libr.so`) next to this test and we
-//! stage it directly as `libR.so`. The cases (tests/embedding/cases) are GNU R
-//! 4.6.2's tests/Embedding
-//! programs, compiled from its sources (scripts/r-src.sh) against the R
-//! headers the database tree installs for packages, and two of this
-//! repository's: evalargs.c, which loads a package with C code installed
-//! by `robigo CMD INSTALL`, and dlopen.c, which loads libR.so the way rpy2
-//! does (dlopen with RTLD_LOCAL, no headers, the console through
-//! ptr_R_WriteConsoleEx). Each runs like tests/embedding/run-case.py runs
-//! GNU R's for tests/embedding/record.sh, and its output must be GNU R's
-//! (tests/embedding/expected).
-
 // (Linux only: scripts/libr.sh links an ELF libR.so; Cargo.toml's
 // dev-dependencies for it are Linux's)
 #![cfg(target_os = "linux")]
@@ -28,15 +12,12 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-/// What the cases share: libR.so, the compiled programs, the R_HOME tree,
-/// and the library embedpkg is installed in.
 struct Fixture {
     lib: PathBuf,
     bin: PathBuf,
     home: PathBuf,
     pkglib: PathBuf,
     work: PathBuf,
-    /// GNU R's tests/Embedding, for error.R and foo.R
     gnur: PathBuf,
 }
 
@@ -108,8 +89,6 @@ fn fixture() -> &'static Fixture {
         let rsrc = run(&mut Command::new(root.join("scripts/r-src.sh")), "scripts/r-src.sh");
         let gnur = PathBuf::from(rsrc.lines().last().unwrap_or_default()).join("tests/Embedding");
 
-        // as GNU R's tests/Embedding/Makefile.in, with what `R CMD config
-        // --cppflags` and `--ldflags` print for an install with libR.so
         let include =
             [format!("-I{}", home.join("include").display()), format!("-I{}", home.join("include/gnur").display())];
         let link = [format!("-L{}", lib.display()), "-lR".into(), format!("-Wl,-rpath,{}", lib.display())];
@@ -189,7 +168,6 @@ fn case_command(f: &Fixture, program: &Path, dir: &Path) -> Command {
     cmd
 }
 
-/// What the trap prints (robigo-rtapi's api.c, `robigo_libr_stub_called`).
 const STUB_TRAP: &str = "(ROBIGO_LIBR_STUB_ABORT)";
 
 /// How long a case may run: a program that waits at a prompt (the
@@ -198,9 +176,6 @@ const STUB_TRAP: &str = "(ROBIGO_LIBR_STUB_ABORT)";
 const CASE_DEADLINE: Duration = Duration::from_secs(120);
 const VALGRIND_DEADLINE: Duration = Duration::from_secs(600);
 
-/// Runs a case's command with a terminal as stdin; its output in
-/// run-case.py's format. Past `deadline` its process group is killed and
-/// reaped, and the test fails with what it wrote.
 fn run_case(mut cmd: Command, deadline: Duration) -> String {
     use std::io::Read;
     use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -278,7 +253,6 @@ fn run_case(mut cmd: Command, deadline: Duration) -> String {
     )
 }
 
-/// A fresh directory for a case, holding error.R and foo.R.
 fn case_dir(f: &Fixture, name: &str) -> PathBuf {
     let dir = f.work.join("run").join(name);
     let _ = std::fs::remove_dir_all(&dir);
@@ -298,7 +272,6 @@ fn cases() -> Vec<Vec<String>> {
         .collect()
 }
 
-/// Every case's output is GNU R's.
 #[test]
 fn embedding_cases_match_gnu_r() {
     let f = fixture();
@@ -321,9 +294,6 @@ fn embedding_cases_match_gnu_r() {
     assert!(failed.is_empty(), "{} of the embedding cases differ from GNU R:\n{}", failed.len(), failed.join("\n"));
 }
 
-/// `nm`'s symbols of `path`, `--defined-only` or `--undefined-only` as
-/// `which` says (with `-D`: the dynamic table), as (name, address) with
-/// any version suffix dropped.
 fn nm(path: &Path, args: &[&str]) -> Vec<(String, String)> {
     let out = run(Command::new("nm").args(args).arg(path), &format!("nm {}", path.display()));
     out.lines()
@@ -383,9 +353,6 @@ fn hosts_use_no_libr_stub() {
     assert!(found.is_empty(), "hosts use libR stubs (not implemented yet):\n{}", found.join("\n"));
 }
 
-/// The package that links libR.so loads in the robigo executable without a
-/// second runtime: the loader takes the executable, whose SONAME is
-/// libR.so, for the package's DT_NEEDED libR.so.
 #[test]
 fn package_linked_with_lib_r_loads_in_the_executable() {
     let f = fixture();
@@ -426,18 +393,10 @@ fn init_eval_end_exit_under_valgrind() {
     assert!(got.ends_with("--- status 0\n"), "{got}");
 }
 
-/// Issue #1238: an embedded `libR.so` session without an active host
-/// `R_ProcessEvents` callback compiles and runs native loops and batch apply
-/// without constantly bailing to the VM, while one that installs
-/// `ptr_R_ProcessEvents` (`dlopen`) still fires its callback inside loops and
-/// still compiles native loops.
 #[test]
 fn embedded_native_loops_do_not_bail_and_process_events_still_fires() {
     let f = fixture();
 
-    // 1. Default embedded session (`evalargs`, no ptr_R_ProcessEvents / R_PolledEvents):
-    //    a 20,000-iteration loop (nearly 20x the 1024 poll cadence) and a 5,000-element
-    //    vapply must compile and stay native with zero loop deopts / closure bails.
     let mut cmd = case_command(f, &f.bin.join("evalargs"), &case_dir(f, "jit-no-cb"));
     cmd.env("ROBIGO_JIT_OPT", "trace").args([
         "f <- function(n) { s <- 0; for (i in 1:n) s <- s + i * 2; s }; f(20000L)",
@@ -458,9 +417,6 @@ fn embedded_native_loops_do_not_bail_and_process_events_still_fires() {
     );
     assert!(!got.contains("robigo-jit: bail closure"), "native closure under libR.so must not bail:\n{got}");
 
-    // 2. Embedded session with ptr_R_ProcessEvents installed (`dlopen`):
-    //    R_ProcessEvents still fires in a loop AND a numeric loop still compiles
-    //    natively and produces the exact result.
     let mut cmd = case_command(f, &f.bin.join("dlopen"), &case_dir(f, "jit-with-cb"));
     cmd.env("ROBIGO_JIT_OPT", "trace").arg("f <- function(n) { s <- 0; for (i in 1:n) s <- s + i * 2; s }; f(20000L)");
     let got = run_case(cmd, CASE_DEADLINE);
@@ -476,9 +432,6 @@ fn embedded_native_loops_do_not_bail_and_process_events_still_fires() {
     );
 }
 
-/// Direct `R_ReplDLLinit(); while (R_ReplDLLdo1() > 0)` (without an outer
-/// `R_ToplevelExec`) recovers cleanly from uncaught runtime and parse errors
-/// instead of aborting or corrupting the stack, and continues to EOF (-1).
 #[test]
 fn direct_repl_dll_recovers_from_errors() {
     let f = fixture();
@@ -495,9 +448,6 @@ fn direct_repl_dll_recovers_from_errors() {
     assert!(got.contains("[direct done ret=-1]\n"), "{got}");
 }
 
-/// Direct `R_ReplDLLinit(); while (R_ReplDLLdo1() > 0)` recovers cleanly back
-/// to the embedding REPL loop when `quit()`'s `.Last()` errors, skipping
-/// caller `on.exit()` and dropping the remainder of the input line (#1331).
 #[test]
 fn direct_repl_dll_recovers_from_quit_last_error() {
     let f = fixture();
@@ -512,10 +462,6 @@ fn direct_repl_dll_recovers_from_quit_last_error() {
     assert!(got.contains("[direct done ret=-1]\n"), "{got}");
 }
 
-/// An embedded session via `libR.so` reuses the `.rtc` translation cache
-/// written by the `robigo` binary for the same tree (`hit > 0` under
-/// `ROBIGO_TRANSLATION_CACHE_STATS=1`), without reading `/proc/self/exe`.
-/// Turning the cache off or switching `ROBIGO_NUMERIC=fast` cleanly misses.
 #[test]
 fn embedded_session_hits_translation_cache() {
     let f = fixture();
@@ -550,9 +496,6 @@ fn embedded_session_hits_translation_cache() {
     assert_eq!(parse_hits(&got), 0, "fast policy should not hit exact cache:\n{got}");
 }
 
-/// `nm -D --defined-only` on both `libR.so` and the `robigo` executable matches
-/// their generated export allowlists (`libr-exports.ver` and `rtapi-exports.ver`)
-/// with zero unintended `robigo_*` or Rust internal symbol leaks (Part of #1275).
 #[test]
 fn libr_and_robigo_dynamic_symbols_match_export_allowlists() {
     let f = fixture();

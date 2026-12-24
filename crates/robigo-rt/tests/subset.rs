@@ -1,7 +1,3 @@
-//! V1b: subsetting and its setters, complex assignment, `switch`,
-//! `substitute` and `on.exit`, in both profiles. Every expected value and
-//! message is GNU R 4.6.2's (the oracle with the JIT off).
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 
@@ -186,8 +182,6 @@ fn subassignment_errors_report_gnu_rs_calls() {
     }
 }
 
-/// Bind `name` in the global environment to a fresh OBJSXP with the S4 bit
-/// (GNU R's `allocS4Object`).
 fn s4_object(s: &mut Session, name: &str) {
     use robigo_rtcore::{Ref, types::OBJSXP};
     let cx = s.cx();
@@ -304,8 +298,6 @@ fn growth_reallocates_as_gnu_r_does() {
     }
 }
 
-/// [`growth_reallocates_as_gnu_r_does`] in one mode: `moves` are the moves
-/// of 200 list elements and of 1000 doubles grown one at a time.
 fn growth(no_inplace: bool, moves: [f64; 2]) {
     for mut s in sessions() {
         s.cx().set_no_inplace(no_inplace);

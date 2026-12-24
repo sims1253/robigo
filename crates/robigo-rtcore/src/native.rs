@@ -20,7 +20,6 @@
 //! foreign call's `CTXT_BUILTIN`) are these records; the native entries GNU
 //! R makes no context for (package ALTREP methods, `cend`s) push a hidden
 //! one.
-
 #![allow(unsafe_code)]
 
 use crate::context::{Arrival, ContextId, Init, Rec, ctxt, rflags};
@@ -33,8 +32,6 @@ use robigo_heap::{CSexp, NeedGc, Sexp, types};
 use std::ffi::{c_int, c_void};
 use std::ptr::NonNull;
 
-/// What a `.Call` or `.External` routine is passed at most (dotcode.c's
-/// `MAX_ARGS`): the slots of [`Cx::call_native65`]'s array.
 pub const NATIVE_MAX_ARGS: usize = 65;
 
 /// The three explicit native-boundary transition modes (`#1272`).
@@ -59,7 +56,6 @@ pub enum NativeTransition {
     Host,
 }
 
-/// What a callee of at most six arguments returned.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Native6 {
     Word(usize),
@@ -91,8 +87,6 @@ c_words!(usize, isize, i32, u32, i16, u16, i8, u8);
 // SAFETY: `CSexp` is a single C pointer word (`*mut u8`) on every target.
 unsafe impl CWord for CSexp {}
 
-/// A return type of a callee of [`Cx::call_native6`], and how it returns.
-///
 /// # Safety
 /// `RET` names how the C ABI returns the type.
 pub unsafe trait CRet {
@@ -111,10 +105,6 @@ unsafe impl<T: CWord> CRet for T {
     const RET: Ret6 = Ret6::Word;
 }
 
-/// A typed C function whose whole signature is `N` [`CWord`]s and a
-/// [`CRet`]: what [`Cx::call_c`] calls. The arity and the return kind
-/// come from the type, so a call site cannot pass the wrong count.
-///
 /// # Safety
 /// `addr` is the function's address.
 pub unsafe trait CFn<const N: usize>: Copy {
@@ -158,7 +148,6 @@ pub struct Landing {
 }
 
 impl Landing {
-    /// The record jumped to.
     pub fn context(&self) -> ContextId {
         self.rec
     }
@@ -190,22 +179,16 @@ impl Landing {
     }
 }
 
-/// The kinds of top-level record [`Cx::toplevel_with`] makes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TopLevel {
     /// `R_ToplevelExec` around a native entry ([`Cx::toplevel_exec`]): the
     /// stacks emptied for the body, and a jump from C lands on the record.
     ExecNative,
-    /// `R_ToplevelExec` around Rust code ([`Cx::toplevel`], the finalizer
-    /// runner): the stacks emptied for the body.
     Exec,
-    /// The REPL's `R_Toplevel` ([`Cx::repl_toplevel`]): the stacks kept.
     Repl,
 }
 
 impl Cx {
-    /// The active [`NativeTransition`] mode when inside a native boundary, or
-    /// `None` during normal Rust evaluation.
     #[inline]
     pub fn native_transition(&self) -> Option<NativeTransition> {
         self.iso().transition_mode.get()
@@ -220,11 +203,6 @@ impl Cx {
         self.suspend_for_transition(NativeTransition::Leaf, f)
     }
 
-    /// [`NativeTransition::Reentrant`]: invoke a C callback `fun(data)` that
-    /// may re-enter the R C API, allocate, trigger moving GC, or raise
-    /// `Rf_error` (opens a hidden `LANDING` context, conservative `ScanSegment`,
-    /// and `JmpBuf`).
-    ///
     /// # Safety
     /// `fun` is a valid C function pointer taking `data` and returning a word;
     /// `data` must remain valid for `fun`'s duration, and if the returned word
@@ -313,8 +291,6 @@ impl Cx {
         jumped
     }
 
-    /// `endcontext` for a record without `on.exit` code: the handler and
-    /// restart stacks (`R_UnwindHandlerStack`).
     fn end_plain(&mut self, c: Rec) {
         if c.hidden() {
             return; // GNU R has no context here
@@ -324,11 +300,6 @@ impl Cx {
         self.ctxs().restart_stack.set(c.restartstack());
     }
 
-    /// A package routine called by `.Call`/`.External`:
-    /// `f(args[0..nargs])` from a `CTXT_BUILTIN` record for `call` (GNU R's `eval` makes one for
-    /// `PP_FOREIGN` builtins, `begincontext(&cntxt, CTXT_BUILTIN, e,
-    /// R_BaseEnv, R_BaseEnv, ...)`). Returns the routine's result word.
-    ///
     /// # Safety
     /// As [`robigo_heap::unwind::try_call65`] (`f`'s shape, the 65 slots,
     /// `nargs` at most 65, and `f`'s return kind matching `ret`), and every
@@ -458,8 +429,6 @@ impl Cx {
         unsafe { self.call_native6(f.addr(), a, objects, F::RET) }
     }
 
-    /// [`Cx::call_native6`] once the words are six.
-    ///
     /// # Safety
     /// As [`Cx::call_native6`]: bit `i` of `objects_n` says that `a[i]` is
     /// an object, bits 8 and up are `f`'s arity `n`, and `a[n..]` is zero.
@@ -589,8 +558,6 @@ impl Cx {
         })
     }
 
-    /// A top-level record around Rust code (the finalizer runner):
-    /// [`Cx::toplevel_exec`]'s semantics for `body`.
     pub fn toplevel(
         &mut self,
         global_env: Root<'_>,
@@ -794,9 +761,6 @@ impl Cx {
         })
     }
 
-    /// Whether any `LANDING` context (`R_ToplevelExec`, `R_UnwindProtect`,
-    /// `R_ExecWithCleanup`, `.Call`, or a front-end host transition) is on
-    /// the current context chain.
     #[inline]
     pub fn has_landing(&self) -> bool {
         self.ctxs().chain().any(|r| r.landing())
@@ -830,9 +794,6 @@ impl Cx {
     }
 }
 
-/// Panic out of a native frame after a `longjmp` carried a poisoned-isolate
-/// unwind back into Rust; [`Cx::run_transactional`] catches `PoisonedLanding`
-/// without touching R heap state.
 #[cold]
 #[inline(never)]
 fn panic_poisoned_native(cx: &Cx) -> ! {
@@ -856,7 +817,6 @@ impl crate::isolate::Isolate {
     }
 }
 
-/// Write a fatal diagnostic to stderr without panicking and abort the process.
 #[cold]
 #[inline(never)]
 fn abort_c_boundary(msg: &str) -> ! {
@@ -1067,8 +1027,6 @@ pub unsafe fn enter_export<R>(
                     let msg = crate::checkpoint::panic_payload_message(payload.as_ref());
                     snap.rollback(cx);
                     if cx.is_healthy() && cx.has_landing() {
-                        // Recoverable C-boundary panic: convert to R error and
-                        // unwind C cleanly via GNU R's `longjmp` / Win64 SEH.
                         let err_msg = format!("robigo internal panic: {msg}");
                         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             let e = cx.error(&err_msg);
@@ -1119,14 +1077,9 @@ pub unsafe fn enter_export<R>(
     }
 }
 
-/// The closed C segments of the thread's isolate, as
-/// [`closed_scan_segments`] finds them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ClosedSegments {
-    /// How many it wrote into `out`.
     pub n: usize,
-    /// It stopped before the chain's end: `out` was full, or a node failed
-    /// the checks (a half-updated chain).
     pub cut: bool,
     /// The stack range it read nodes from, `[lo, hi)`: every word a caller
     /// reads near a segment's `lo` must be inside it too.
@@ -1172,9 +1125,6 @@ pub fn closed_scan_segments(sp: usize, out: &mut [(usize, usize)]) -> ClosedSegm
     ClosedSegments { n, cut, stack }
 }
 
-/// [`enter_leaf`] for a leaf that changes the isolate's state (`vmaxset`,
-/// `R_ReleaseObject`).
-///
 /// # Safety
 /// As [`enter_leaf`], and `f` neither collects, exits nor runs R or C code:
 /// no C segment is closed while it runs.
@@ -1353,8 +1303,6 @@ pub unsafe fn logical_for_c(g: *mut crate::capi::CGlobals, x: i32) -> Sexp {
     }
 }
 
-/// Restores `R_ToplevelContext` when a top-level record ends, on every
-/// path.
 struct RestoreToplevel {
     iso: NonNull<crate::isolate::Isolate>,
     top: *mut crate::context::Context,
@@ -1371,7 +1319,6 @@ impl Drop for RestoreToplevel {
 /// Bytes of a continuation's info vector: kind (u32), mask (i32), target.
 const CONT_INFO: usize = 16;
 
-/// Whether `x` has a continuation's shape.
 fn is_cont(x: Sexp) -> bool {
     // SAFETY: `x` is a live object from a root; the cells and vector read
     // are checked to exist before they are read.
@@ -1385,8 +1332,6 @@ fn is_cont(x: Sexp) -> bool {
     }
 }
 
-/// Write an exit's record into the continuation `x`.
-///
 /// # Safety
 /// `x` is a live continuation and the record's objects are live.
 unsafe fn store_cont(x: Sexp, rec: &ExitRecord) {
@@ -1402,8 +1347,6 @@ unsafe fn store_cont(x: Sexp, rec: &ExitRecord) {
     }
 }
 
-/// The exit's record a continuation `x` owns, its leg not started.
-///
 /// # Safety
 /// `x` is a live continuation.
 unsafe fn load_cont(x: Sexp) -> ExitRecord {

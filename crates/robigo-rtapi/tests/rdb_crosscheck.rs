@@ -16,7 +16,6 @@
 //! stays a promise, and the compile that needs it is skipped. (rdb_roundtrip's
 //! translation test keeps its session without base: there a missing
 //! primitive is a gap it counts, not a stub that hides it.)
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![cfg(all(target_os = "linux", not(miri)))]
 
@@ -29,11 +28,8 @@ use rdb::{exit_message, get_namespace, in_hook, inflate_record, rdx_records};
 use robigo_rt::serialize::unserialize_bytes;
 use robigo_rtcore::{Locale, Ref, View};
 
-/// At least this many closures are read from base.rdb.
 const CROSSCHECK_CLOSURES: usize = 1000;
 
-/// At least this many of base.rdb's closures are compared (Same or
-/// Expected).
 const CROSSCHECK_COMPARED: usize = 1100;
 
 /// At most this many of base.rdb's closures are skipped (their compile would

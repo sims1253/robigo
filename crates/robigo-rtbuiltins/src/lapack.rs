@@ -1,6 +1,3 @@
-//! `src/modules/lapack/Lapack.c`: GNU R 4.6.2's LAPACK `.Internal`s,
-//! ported in safe Rust (`#![forbid(unsafe_code)]`) over `robigo_rtcore::lapack`.
-
 use crate::attrib::{self, Attr, Attrs};
 use crate::coerce::vector::{as_integer_warn, as_real_warn, coerce_vector, coerce_vector_with};
 use crate::util::{as_logical, not_yet};
@@ -11,7 +8,6 @@ use robigo_text::printf::Spec;
 
 const NA_LOGICAL: i32 = i32::MIN;
 const NA_INTEGER: i32 = i32::MIN;
-/// `R_AccuracyInfo.eps` (IEEE 754 binary64 machine epsilon, 2^-52).
 const DBL_EPSILON: f64 = f64::EPSILON;
 
 #[inline]
@@ -45,8 +41,6 @@ fn is_complex_matrix(x: Ref<'_>) -> bool {
     is_matrix(x) && x.sexptype() == CPLXSXP
 }
 
-/// Read `dim(x)` as `(nrow, ncol)`, coercing to integer if needed (matching
-/// `INTEGER(coerceVector(getAttrib(x, R_DimSymbol), INTSXP))`).
 fn dims2(cx: &mut Cx, x: Root<'_>) -> RResult<(usize, usize)> {
     if let Some(d) = attrib::dims(x.bind(cx))
         && d.len() >= 2
@@ -87,7 +81,6 @@ fn square_order(cx: &mut Cx, a: Root<'_>) -> RResult<usize> {
     Ok(n)
 }
 
-/// Copy `x` as a `Vec<f64>`, coercing to `REALSXP` (with warnings) if needed.
 fn to_reals(cx: &mut Cx, x: Root<'_>) -> RResult<Vec<f64>> {
     if x.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, None, "LAPACK on a package ALTREP vector"));
@@ -104,7 +97,6 @@ fn to_reals(cx: &mut Cx, x: Root<'_>) -> RResult<Vec<f64>> {
     })
 }
 
-/// Copy `x` as a `Vec<Rcomplex>`, coercing to `CPLXSXP` (with warnings) if needed.
 fn to_cplxs(cx: &mut Cx, x: Root<'_>) -> RResult<Vec<Rcomplex>> {
     if x.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, None, "LAPACK on a package ALTREP vector"));
@@ -121,7 +113,6 @@ fn to_cplxs(cx: &mut Cx, x: Root<'_>) -> RResult<Vec<Rcomplex>> {
     })
 }
 
-/// `isString(v)` then `CHAR(asChar(v))` as UTF-8 string.
 fn la_string(cx: &mut Cx, v: Root<'_>, what: &str) -> RResult<String> {
     let r = v.bind(cx);
     if r.sexptype() != STRSXP {
@@ -245,7 +236,6 @@ fn list_elt<'s>(cx: &mut Cx, s: Scope<'s>, v: Root<'_>, i: usize) -> Root<'s> {
     s.root(cx, r)
 }
 
-/// Read `getAttrib(x, R_DimNamesSymbol)` into a root (NULL if absent).
 fn get_dimnames<'s>(cx: &mut Cx, s: Scope<'s>, x: Root<'_>) -> RResult<Root<'s>> {
     s.capture(cx, |cx, o| cx.build(o, |cx| Ok(attrib::get_attrib(cx, x.bind(cx), b"dimnames")?.unwrap_or(cx.nil()))))
 }
@@ -314,7 +304,6 @@ fn svd_writes(job: u8, n: usize, p: usize, ldu: usize, ldvt: usize) -> (usize, u
     }
 }
 
-/// `ZUNMQR`/`DORMQR` argument checks for `Q B` / `Q^H B` from the left.
 fn unmqr_check(cx: &mut Cx, routine: &str, nq: usize, k: usize, qr_len: usize) -> RResult<()> {
     if k > nq {
         return Err(xerbla(cx, routine, -5));
@@ -328,10 +317,6 @@ fn unmqr_check(cx: &mut Cx, routine: &str, nq: usize, k: usize, qr_len: usize) -
     Ok(())
 }
 
-// ----------------------------------------------------------------------
-// The 27 LAPACK / QR / determinant `.Internal`s
-
-/// `.Internal(La_svd(jobu, x, s, u, vt))`
 // R: Lapack.c:La_svd
 pub fn do_la_svd(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("La_svd").check_arity(cx, call, args)?;
@@ -391,7 +376,6 @@ pub fn do_la_svd(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     build_named_list(cx, &[("d", s_arg), ("u", u_arg), ("vt", vt_arg)], out)
 }
 
-/// `.Internal(La_svd_cmplx(jobu, x, s, u, vt))`
 // R: Lapack.c:La_svd_cmplx
 pub fn do_la_svd_cmplx(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("La_svd_cmplx").check_arity(cx, call, args)?;
@@ -454,7 +438,6 @@ pub fn do_la_svd_cmplx(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
     build_named_list(cx, &[("d", s_arg), ("u", u_arg), ("vt", vt_arg)], out)
 }
 
-/// `.Internal(La_rs(x, only.values))`
 // R: Lapack.c:La_rs
 pub fn do_la_rs(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("La_rs").check_arity(cx, call, args)?;
@@ -489,7 +472,6 @@ pub fn do_la_rs(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     })
 }
 
-/// `.Internal(La_rs_cmplx(x, only.values))`
 // R: Lapack.c:La_rs_cmplx
 pub fn do_la_rs_cmplx(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("La_rs_cmplx").check_arity(cx, call, args)?;
@@ -548,7 +530,6 @@ fn unscramble(imaginary: &[f64], n: usize, vecs: &[f64]) -> Vec<Rcomplex> {
     s
 }
 
-/// `.Internal(La_rg(x, only.values))`
 // R: Lapack.c:La_rg
 pub fn do_la_rg(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("La_rg").check_arity(cx, call, args)?;
@@ -599,7 +580,6 @@ pub fn do_la_rg(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     })
 }
 
-/// `.Internal(La_rg_cmplx(x, only.values))`
 // R: Lapack.c:La_rg_cmplx
 pub fn do_la_rg_cmplx(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("La_rg_cmplx").check_arity(cx, call, args)?;
@@ -635,7 +615,6 @@ pub fn do_la_rg_cmplx(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
     })
 }
 
-/// `.Internal(La_dlange(A, type))`
 // R: Lapack.c:La_dlange
 pub fn do_la_dlange(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("La_dlange").check_arity(cx, call, args)?;
@@ -651,7 +630,6 @@ pub fn do_la_dlange(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     cx.build_scalar(out, val)
 }
 
-/// `.Internal(La_dgecon(A, norm))`
 // R: Lapack.c:La_dgecon
 pub fn do_la_dgecon(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("La_dgecon").check_arity(cx, call, args)?;
@@ -690,7 +668,6 @@ pub fn do_la_dgecon(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     cx.build_scalar(out, rcond)
 }
 
-/// `.Internal(La_dtrcon(A, norm))`
 // R: Lapack.c:La_dtrcon
 pub fn do_la_dtrcon(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("La_dtrcon").check_arity(cx, call, args)?;
@@ -712,7 +689,6 @@ pub fn do_la_dtrcon(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     cx.build_scalar(out, rcond)
 }
 
-/// `.Internal(La_dtrcon3(A, norm, uplo))`
 // R: Lapack.c:La_dtrcon3
 pub fn do_la_dtrcon3(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("La_dtrcon3").check_arity(cx, call, args)?;
@@ -736,7 +712,6 @@ pub fn do_la_dtrcon3(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
     cx.build_scalar(out, rcond)
 }
 
-/// `.Internal(La_zlange(A, type))`
 // R: Lapack.c:La_zlange
 pub fn do_la_zlange(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("La_zlange").check_arity(cx, call, args)?;
@@ -752,7 +727,6 @@ pub fn do_la_zlange(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     cx.build_scalar(out, val)
 }
 
-/// `.Internal(La_zgecon(A, norm))`
 // R: Lapack.c:La_zgecon
 pub fn do_la_zgecon(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("La_zgecon").check_arity(cx, call, args)?;
@@ -783,7 +757,6 @@ pub fn do_la_zgecon(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     cx.build_scalar(out, rcond)
 }
 
-/// `.Internal(La_ztrcon(A, norm))`
 // R: Lapack.c:La_ztrcon
 pub fn do_la_ztrcon(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("La_ztrcon").check_arity(cx, call, args)?;
@@ -805,7 +778,6 @@ pub fn do_la_ztrcon(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     cx.build_scalar(out, rcond)
 }
 
-/// `.Internal(La_ztrcon3(A, norm, uplo))`
 // R: Lapack.c:La_ztrcon3
 pub fn do_la_ztrcon3(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("La_ztrcon3").check_arity(cx, call, args)?;
@@ -829,7 +801,6 @@ pub fn do_la_ztrcon3(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
     cx.build_scalar(out, rcond)
 }
 
-/// `.Internal(La_solve(a, b, tol))`
 // R: Lapack.c:La_solve
 pub fn do_la_solve(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("La_solve").check_arity(cx, call, args)?;
@@ -926,7 +897,6 @@ pub fn do_la_solve(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     })
 }
 
-/// `.Internal(La_solve_cmplx(a, b, tol))`
 // R: Lapack.c:La_solve_cmplx
 pub fn do_la_solve_cmplx(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("La_solve_cmplx").check_arity(cx, call, args)?;
@@ -1023,7 +993,6 @@ pub fn do_la_solve_cmplx(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root
     })
 }
 
-/// `.Internal(La_qr(a))`
 // R: Lapack.c:La_qr
 pub fn do_la_qr(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("La_qr").check_arity(cx, call, args)?;
@@ -1054,7 +1023,6 @@ pub fn do_la_qr(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     })
 }
 
-/// `.Internal(La_qr_cmplx(a))`
 // R: Lapack.c:La_qr_cmplx
 pub fn do_la_qr_cmplx(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("La_qr_cmplx").check_arity(cx, call, args)?;
@@ -1085,7 +1053,6 @@ pub fn do_la_qr_cmplx(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
     })
 }
 
-/// `.Internal(qr_coef_real(q, b))`
 // R: Lapack.c:qr_coef_real
 pub fn do_qr_coef_real(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("qr_coef_real").check_arity(cx, call, args)?;
@@ -1127,7 +1094,6 @@ pub fn do_qr_coef_real(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
     })
 }
 
-/// `.Internal(qr_coef_cmplx(q, b))`
 // R: Lapack.c:qr_coef_cmplx
 pub fn do_qr_coef_cmplx(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("qr_coef_cmplx").check_arity(cx, call, args)?;
@@ -1168,7 +1134,6 @@ pub fn do_qr_coef_cmplx(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
     })
 }
 
-/// `.Internal(qr_qy_real(q, b, trans))`
 // R: Lapack.c:qr_qy_real
 pub fn do_qr_qy_real(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("qr_qy_real").check_arity(cx, call, args)?;
@@ -1210,7 +1175,6 @@ pub fn do_qr_qy_real(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
     })
 }
 
-/// `.Internal(qr_qy_cmplx(q, b, trans))`
 // R: Lapack.c:qr_qy_cmplx
 pub fn do_qr_qy_cmplx(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("qr_qy_cmplx").check_arity(cx, call, args)?;
@@ -1251,7 +1215,6 @@ pub fn do_qr_qy_cmplx(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
     })
 }
 
-/// `.Internal(La_chol(a, pivot, tol))`
 // R: Lapack.c:La_chol
 pub fn do_la_chol(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("La_chol").check_arity(cx, call, args)?;
@@ -1333,7 +1296,6 @@ pub fn do_la_chol(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
     })
 }
 
-/// `.Internal(La_chol2inv(a, size))`
 // R: Lapack.c:La_chol2inv
 pub fn do_la_chol2inv(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("La_chol2inv").check_arity(cx, call, args)?;
@@ -1382,7 +1344,6 @@ pub fn do_la_chol2inv(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
     write_real_matrix(cx, &ans, sz, sz, out)
 }
 
-/// `.Internal(det_ge_real(a, logarithm))`
 // R: Lapack.c:det_ge_real
 pub fn do_det_ge_real(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("det_ge_real").check_arity(cx, call, args)?;
@@ -1461,7 +1422,6 @@ pub fn do_det_ge_real(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
     })
 }
 
-/// `.Internal(La_version())`
 // R: Lapack.c:mod_do_lapack case 1000
 pub fn do_la_version(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("La_version").check_arity(cx, call, args)?;
@@ -1470,7 +1430,6 @@ pub fn do_la_version(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
     cx.build(out, |cx| cx.mk_string(s.as_bytes(), Encoding::Native))
 }
 
-/// `.Internal(La_library())`
 // R: Lapack.c:mod_do_lapack case 1001
 pub fn do_la_library(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("La_library").check_arity(cx, call, args)?;

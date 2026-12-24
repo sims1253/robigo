@@ -38,7 +38,6 @@
 //! hashed one, so any environment operation on it panics in `kind`) and
 //! held back (a root, so its memory is never reused): a frame that escaped
 //! without the bit is caught where it is used next.
-
 #![allow(unsafe_code)]
 
 use super::frame::layout::{self, CELL, OFF_CALLER, OFF_OVERFLOW, OFF_SHAPE, OFF_VERSION, SlotRef};
@@ -57,12 +56,9 @@ pub(crate) fn mark_escaped(x: Sexp) {
     }
 }
 
-/// Frames of up to this many inline slots are pooled.
 const MAX_CAPACITY: usize = 32;
-/// At most this many frames wait per capacity.
 const PER_CAPACITY: usize = 64;
 
-/// The pool (and, in quarantine mode, the frames held back).
 pub(crate) struct FramePool {
     lists: UnsafeCell<Vec<Vec<Sexp>>>,
     quarantine: UnsafeCell<Vec<Sexp>>,
@@ -114,7 +110,6 @@ impl FramePool {
         }
     }
 
-    /// A pooled frame of `capacity` slots, if any (LIFO).
     pub(crate) fn take(&self, capacity: usize) -> Option<Sexp> {
         if capacity > MAX_CAPACITY {
             return None;

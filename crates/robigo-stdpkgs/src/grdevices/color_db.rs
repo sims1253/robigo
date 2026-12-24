@@ -1,5 +1,3 @@
-//! GNU R 4.6.2 X11/R named color database (`ColorDataBase`, 657 entries).
-//!
 // R: src/library/grDevices/src/colors.c:ColorDataBase
 
 use std::ffi::CStr;

@@ -25,11 +25,9 @@ use robigo_text::tre::{iswspace, towlower};
 const NA_INTEGER: i32 = i32::MIN;
 const NA_REAL: f64 = robigo_text::NA_REAL;
 
-/// The components of a "POSIXlt" list (datetime.c's `ltnames`).
 const LTNAMES: [&[u8]; 11] =
     [b"sec", b"min", b"hour", b"mday", b"mon", b"year", b"wday", b"yday", b"isdst", b"zone", b"gmtoff"];
 
-/// `.Internal(tzone_name())` on Windows (`Sys.timezone()`).
 // R: extra/tzone/registryTZ.c:do_tzone_name
 #[cfg(windows)]
 pub fn do_tzone_name(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
@@ -169,8 +167,6 @@ fn validate_tm(tm: &mut Tm) -> i32 {
     res
 }
 
-/// `mkdate00(tm)`: days since 1970-01-01, setting `tm`'s `yday` and `wday`
-/// (NA for a date with an NA field).
 // R: datetime.c:mkdate00
 fn mkdate00(tm: &mut Tm) -> f64 {
     if tm.mday == NA_INTEGER || tm.year == NA_INTEGER || tm.mon == NA_INTEGER {
@@ -216,7 +212,6 @@ fn mkdate00(tm: &mut Tm) -> f64 {
     day as f64 + excess * 146097.0
 }
 
-/// `timegm00(tm)`: seconds since the epoch of a UTC date-time (no checks).
 // R: datetime.c:timegm00
 fn timegm00(tm: &mut Tm) -> f64 {
     let day = mkdate00(tm);
@@ -241,8 +236,6 @@ fn mktime0(tm: &mut Tm, local: Option<&mut clib::TzSession>) -> (f64, bool) {
     }
 }
 
-/// `localtime0(&d, local, ltm)` (`PATH 1`): `localtime_r` in the session's
-/// zone, or `gmtime_r` (`local` None), of `d` floored (`LOCALTIME_MK_`).
 // R: datetime.c:localtime0, LOCALTIME_MK_
 fn localtime0(d: f64, local: Option<&mut clib::TzSession>) -> Option<Tm> {
     match local {
@@ -251,7 +244,6 @@ fn localtime0(d: f64, local: Option<&mut clib::TzSession>) -> Option<Tm> {
     }
 }
 
-/// `LOCALTIME_MK_`'s `(time_t) d`, one less for a negative fraction.
 fn time_t_of(d: f64) -> i64 {
     // (time_t) d, as C converts (NaN and out of range give INT64_MIN on
     // x86-64)
@@ -262,7 +254,6 @@ fn time_t_of(d: f64) -> i64 {
     t
 }
 
-/// `localtime0(&d, local = 0, ltm)` (`PATH 1`): gmtime_r of `d` floored.
 // R: datetime.c:localtime0, LOCALTIME_MK_
 fn gmtime0(d: f64) -> Option<Tm> {
     clib::gmtime(time_t_of(d))
@@ -360,7 +351,6 @@ fn mon_yday_prev(leap: usize, t_mon: usize) -> Option<i32> {
     Some(MON_YDAY[k / 13][k % 13])
 }
 
-/// `day_of_the_week(tm)`.
 // R: Rstrptime.h:day_of_the_week
 fn day_of_the_week(tm: &mut Tm) {
     // R bug fix: day_of_the_week needs year, month, mday set
@@ -377,7 +367,6 @@ fn day_of_the_week(tm: &mut Tm) {
     tm.wday = ((wday % 7) + 7) % 7;
 }
 
-/// `day_of_the_year(tm)`.
 // R: Rstrptime.h:day_of_the_year
 fn day_of_the_year(tm: &mut Tm) {
     if tm.year == NA_INTEGER || tm.mon == NA_INTEGER || tm.mday == NA_INTEGER {
@@ -386,20 +375,15 @@ fn day_of_the_year(tm: &mut Tm) {
     tm.yday = MON_YDAY[gisleap(1900i32.wrapping_add(tm.year)) as usize][tm.mon.clamp(0, 12) as usize] + (tm.mday - 1);
 }
 
-/// One `R_strptime` call's state: the fields it fills, and the warnings it
-/// gave (GNU R's `warning()`s, in order).
 struct Strptime<'a> {
     tm: &'a mut Tm,
     psecs: &'a mut f64,
     poffset: &'a mut i32,
-    /// `mbcslocale`: `w_strptime_internal` (`%OS` read by `wcstod`), else
-    /// `strptime_internal` (`R_strtod`).
     wide: bool,
     loc: robigo_text::Locale,
     warnings: Vec<String>,
 }
 
-/// What stopped a conversion: GNU R's `error()`.
 #[derive(Clone)]
 struct StrptimeError(String);
 
@@ -425,8 +409,6 @@ impl Strptime<'_> {
                 return Ok(None)
             };
         }
-        // get_number(from, to, n): spaces skipped, at least one digit, at
-        // most n, in [from, to]
         macro_rules! get_number {
             ($from:expr, $to:expr, $n:expr) => {{
                 let mut n: i32 = $n;
@@ -644,8 +626,6 @@ impl Strptime<'_> {
                         have_wday = true;
                     }
                     'y' => {
-                        // values in the range 69-99 refer to the twentieth
-                        // century
                         let ival = get_number!(0, 99, 2);
                         self.tm.year = if ival >= 69 { ival } else { ival + 100 };
                         want_century = true;
@@ -852,7 +832,6 @@ impl Strptime<'_> {
         Ok(Some(rp))
     }
 
-    /// `recursive(new_fmt)`.
     fn recursive(&mut self, s: &[u32], rp: usize, fmt: &str) -> Result<Option<usize>, StrptimeError> {
         let f: Vec<u32> = fmt.chars().map(|c| c as u32).collect();
         self.internal(s, rp, &f)
@@ -877,7 +856,6 @@ fn r_strptime(
     Ok(p.internal(chars, 0, f)?.is_some())
 }
 
-/// A `strptime` format as [`r_strptime`] reads it, or its error.
 fn strptime_format(wide: bool, format: &[u8]) -> Result<Vec<u32>, StrptimeError> {
     let mut f = Vec::new();
     to_chars(wide, format, &mut f, "invalid multibyte format string", "format string is too long")?;
@@ -907,8 +885,6 @@ fn to_chars(wide: bool, x: &[u8], out: &mut Vec<u32>, invalid: &str, long: &str)
 
 // --- the builtins -------------------------------------------------------
 
-/// `GET_tz_n_CHECK`'s `tz`: the `tz` argument, or `TZ` for "", and
-/// whether it is UTC (`isUTC`).
 // R: datetime.c:GET_tz_n_CHECK
 fn get_tz(cx: &mut Cx, stz: Root<'_>) -> RResult<(Vec<u8>, bool)> {
     // (isString first: LENGTH only of a character vector)
@@ -928,8 +904,6 @@ fn get_tz(cx: &mut Cx, stz: Root<'_>) -> RResult<(Vec<u8>, bool)> {
     Ok((tz, is_utc))
 }
 
-/// robigo's "not implemented" error for a package ALTREP `v`, whose
-/// methods GNU R runs where this is called.
 fn refuse_altrep(cx: &mut Cx, v: Root<'_>, what: &str) -> RResult<()> {
     if v.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, None, what));
@@ -937,9 +911,6 @@ fn refuse_altrep(cx: &mut Cx, v: Root<'_>, what: &str) -> RResult<()> {
     Ok(())
 }
 
-/// `setAttrib(to, R_NamesSymbol, names)` (`namesgets`: short names padded
-/// with NA, a package ALTREP vector's Length method run) when `names` is
-/// not NULL.
 // R: attrib.c:setAttrib
 fn set_names_from<'s>(cx: &mut Cx, s: robigo_rtcore::Scope<'s>, to: Root<'_>, names: Option<Root<'_>>) -> RResult<()> {
     match names {
@@ -951,13 +922,11 @@ fn set_names_from<'s>(cx: &mut Cx, s: robigo_rtcore::Scope<'s>, to: Root<'_>, na
     }
 }
 
-/// `getAttrib(x, R_NamesSymbol)`, rooted in `s`; None for NULL.
 fn names_of<'s>(cx: &mut Cx, s: robigo_rtcore::Scope<'s>, x: Root<'_>) -> Option<Root<'s>> {
     let nm = crate::attrib::names(x.bind(cx))?;
     Some(s.root(cx, nm))
 }
 
-/// `classgets(x, c(classes))`.
 fn set_class_of(cx: &mut Cx, s: robigo_rtcore::Scope<'_>, x: Root<'_>, classes: &[&[u8]]) -> RResult<()> {
     let k = s.capture(cx, |cx, o| {
         cx.build(o, |cx| {
@@ -971,7 +940,6 @@ fn set_class_of(cx: &mut Cx, s: robigo_rtcore::Scope<'_>, x: Root<'_>, classes: 
     crate::attrib::set::classgets(cx, x, k)
 }
 
-/// The year component (`VECTOR_ELT(ans, 5)`) of a "POSIXlt" list, rooted.
 fn year_of<'s>(cx: &mut Cx, s: robigo_rtcore::Scope<'s>, ans: Root<'_>) -> Root<'s> {
     let y = ans.bind(cx).as_vector::<Ref<'_>>().unwrap().get(5);
     s.root(cx, y)
@@ -1053,8 +1021,6 @@ fn tz_warn(cx: &mut Cx, set_failed: bool) -> RResult<()> {
     Ok(())
 }
 
-/// `.Internal(strptime(x, format, tz))`: `x` read with `format`, a "POSIXlt"
-/// list of 11 components, recycled to the longer of the two.
 // R: datetime.c:do_strptime
 pub fn do_strptime(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("strptime", true).check_arity(cx, call, args)?;
@@ -1275,13 +1241,10 @@ pub fn do_strptime(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     })
 }
 
-/// One element of a "POSIXlt" result: `makelt(tm, ans, i, valid,
-/// frac_secs)`'s arguments, and the zone and `gmtoff` stored with it.
 struct LtRow {
     tm: Tm,
     valid: bool,
     frac: f64,
-    /// the zone name's place in the result's [`Zones`]
     zone: u32,
     gmtoff: i32,
 }
@@ -1294,7 +1257,6 @@ struct LtRow {
 struct Zones(Vec<Vec<u8>>);
 
 impl Zones {
-    /// `z`'s place, added when new.
     fn id(&mut self, z: &[u8]) -> u32 {
         match self.0.iter().position(|n| n.as_slice() == z) {
             Some(k) => k as u32,
@@ -1478,9 +1440,6 @@ fn valid_posixlt<'s>(
     Ok(comps)
 }
 
-/// `XLENGTH(VECTOR_ELT(x, i))` of a "POSIXlt" component: robigo's "not
-/// implemented" error for a package ALTREP one (its Length method, and the
-/// reads of its elements after).
 fn comp_xlength(cx: &mut Cx, call: Option<Root<'_>>, c: Root<'_>, what: &str) -> RResult<usize> {
     if c.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, call, &format!("{what} of a \"POSIXlt\" list with a package ALTREP component")));
@@ -1488,8 +1447,6 @@ fn comp_xlength(cx: &mut Cx, call: Option<Root<'_>>, c: Root<'_>, what: &str) ->
     Ok(crate::coerce::xlength(c.bind(cx)))
 }
 
-/// `.Internal(as.POSIXct(x, tz))`: a "POSIXlt" list as seconds since the
-/// epoch, of class "POSIXct".
 // R: datetime.c:do_asPOSIXct
 pub fn do_as_posixct(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("as.POSIXct", true).check_arity(cx, call, args)?;
@@ -1570,15 +1527,10 @@ pub fn do_as_posixct(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
     })
 }
 
-/// `coerceVector(x, REALSXP)`, its warnings given (a double vector is
-/// itself, a package ALTREP one included).
 fn coerce_real<'s>(cx: &mut Cx, s: robigo_rtcore::Scope<'s>, x: Root<'_>) -> RResult<Root<'s>> {
     s.capture(cx, |cx, o| crate::coerce::vector::coerce_vector(cx, x, REALSXP, o))
 }
 
-/// `XLENGTH(x)` and `REAL(x)` of [`coerce_real`]'s double vector, as plain
-/// doubles: robigo's "not implemented" error for a package ALTREP one
-/// (whose Length method GNU R runs here).
 fn reals(cx: &mut Cx, call: Option<Root<'_>>, x: Root<'_>, what: &str) -> RResult<Vec<f64>> {
     if x.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, call, &format!("{what} of a package ALTREP vector")));
@@ -1590,9 +1542,6 @@ fn reals(cx: &mut Cx, call: Option<Root<'_>>, x: Root<'_>, what: &str) -> RResul
     })
 }
 
-/// `.Internal(as.POSIXlt(x, tz))`: seconds since the epoch as a "POSIXlt"
-/// list, in UTC (`gmtime_r`) or, for any other zone, the C library's
-/// `localtime_r` with `TZ` set to it.
 // R: datetime.c:do_asPOSIXlt
 pub fn do_as_posixlt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("as.POSIXlt", true).check_arity(cx, call, args)?;
@@ -1648,8 +1597,6 @@ pub fn do_as_posixlt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
     })
 }
 
-/// `.Internal(Date2POSIXlt(x, tz))`: days since the epoch as a "POSIXlt"
-/// list at midnight UTC, its zone `tz` ("" is "UTC").
 // R: datetime.c:do_D2POSIXlt
 pub fn do_d2posixlt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("Date2POSIXlt", true).check_arity(cx, call, args)?;
@@ -1671,8 +1618,6 @@ pub fn do_d2posixlt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
                 let mut tm = Tm::default();
                 let mut valid = x_i.is_finite();
                 if valid {
-                    // every 400 years is exactly 146097 days long and the
-                    // pattern is repeated
                     let rounds = (x_i.floor() / 146097.0).floor();
                     let mut day = c_int(x_i.floor() - 146097.0 * rounds);
                     // weekday: 1970-01-01 was a Thursday
@@ -1733,8 +1678,6 @@ pub fn do_d2posixlt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     })
 }
 
-/// `.Internal(POSIXlt2Date(x))`: a "POSIXlt" list as days since the epoch,
-/// of class "Date".
 // R: datetime.c:do_POSIXlt2D
 pub fn do_posixlt2d(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("POSIXlt2Date", true).check_arity(cx, call, args)?;
@@ -1771,8 +1714,6 @@ pub fn do_posixlt2d(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
                 View::Int(v) => v.get(i % nlen[k]),
                 _ => unreachable!("coerced"),
             };
-            // need to treat {sec, min, hour} in the out-of-range case
-            // (where the fixup may change the day, month, ...)
             let secs = real(cx, 0);
             let fsecs = secs.floor();
             let mut tm = Tm {
@@ -1806,8 +1747,6 @@ pub fn do_posixlt2d(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     })
 }
 
-/// `likely_strftime_overflow(tm)`: a year (1900 + tm_year) that does not
-/// fit an int, where glibc's strftime overflows.
 // R: datetime.c:likely_strftime_overflow
 fn likely_strftime_overflow(tm: &Tm) -> bool {
     // (SIZEOF_INT <= 4: the exact limits)
@@ -1815,7 +1754,6 @@ fn likely_strftime_overflow(tm: &Tm) -> bool {
     year > i32::MAX as f64 || year < i32::MIN as f64
 }
 
-/// `"%0*.*f"` of `s` with width `w` and `p` decimals, as C's printf.
 fn c_fixed(s: f64, w: usize, p: usize) -> Vec<u8> {
     format!("{s:0w$.p$}").into_bytes()
 }
@@ -1854,10 +1792,6 @@ fn os_format(q: &[u8], tm: &Tm, secs: f64, fsecs: f64, digits: i32, ns0: &mut i3
     buf2
 }
 
-/// `.Internal(format.POSIXlt(x, format, usetz, digits))`: each date-time
-/// of the "POSIXlt" list as the C library's `strftime` formats it in the
-/// isolate's `LC_TIME` (with datetime.c's `%OS<n>`), the zone appended for
-/// `usetz`; recycled to the longer of `x` and `format`.
 // R: datetime.c:do_formatPOSIXlt
 pub fn do_format_posixlt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("format.POSIXlt", true).check_arity(cx, call, args)?;
@@ -2112,8 +2046,6 @@ pub fn do_format_posixlt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root
     })
 }
 
-/// `.Internal(balancePOSIXlt(x, fill.only, classed))` (`OP = 0`) and
-/// `.Primitive("unCfillPOSIXlt")(x)` (`OP = 1`).
 // R: datetime.c:do_balancePOSIXlt, balancePOSIXlt
 pub fn do_balance_posixlt<const OP: u8>(
     cx: &mut Cx,

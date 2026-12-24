@@ -1,9 +1,3 @@
-//! bind.c's `c()` and `.Internal(unlist(x, recursive, use.names))`: the
-//! answer type (`AnswerType`), the fill (`ListAnswer`, `StringAnswer`, ...)
-//! and the names (`NewExtractNames`, `NewName`, `NewBase`), as GNU R
-//! computes them; `cbind`/`rbind`'s default ([`matrix`]), after robigo-rt's
-//! `do_bind` has dispatched.
-
 pub mod matrix;
 pub use matrix::{BindArg, bind_default};
 
@@ -20,7 +14,6 @@ use robigo_rtcore::{
 const NA_INTEGER: i32 = i32::MIN;
 const NA_REAL: f64 = robigo_text::NA_REAL;
 
-/// `struct BindData`'s counts.
 #[derive(Default)]
 struct Bind {
     flags: u32,
@@ -28,23 +21,14 @@ struct Bind {
     nnames: bool,
 }
 
-/// One element of a list-like value: its value and its name (`ItemName`:
-/// a non-empty name, or a pairlist's tag).
 #[derive(Clone, Copy)]
 struct Item<'g> {
     value: Ref<'g>,
     name: Option<Char<'g>>,
 }
 
-/// The elements of a list, expression vector or pairlist with their item
-/// names, walked in place as GNU R's loops over `VECTOR_ELT` and `CDR` do.
 enum Items<'g> {
-    Vector {
-        v: Vector<'g, Ref<'g>>,
-        names: Option<Vector<'g, Char<'g>>>,
-        i: usize,
-    },
-    /// (a tag's PRINTNAME is the isolate's: H5)
+    Vector { v: Vector<'g, Ref<'g>>, names: Option<Vector<'g, Char<'g>>>, i: usize },
     Pairlist(&'g Cx, Option<Cons<'g>>),
 }
 
@@ -72,8 +56,6 @@ impl<'g> Iterator for Items<'g> {
     }
 }
 
-/// The elements of a list, expression vector or pairlist with their item
-/// names; None for anything else.
 fn items<'g>(cx: &'g Cx, x: Ref<'g>) -> Option<Items<'g>> {
     match x.view() {
         View::List(v) | View::Expr(v) => {
@@ -84,7 +66,6 @@ fn items<'g>(cx: &'g Cx, x: Ref<'g>) -> Option<Items<'g>> {
     }
 }
 
-/// `HasNames(x)`.
 // R: bind.c:HasNames
 fn has_names<'g>(cx: &'g Cx, x: Ref<'g>) -> bool {
     if attrib::is_vector(x) {
@@ -96,7 +77,6 @@ fn has_names<'g>(cx: &'g Cx, x: Ref<'g>) -> bool {
     }
 }
 
-/// `AnswerType(x, recurse, usenames, data, call)`.
 // R: bind.c:AnswerType
 fn answer_type<'g>(cx: &'g Cx, x: Ref<'g>, recurse: bool, usenames: bool, d: &mut Bind) {
     let n = x.len().unwrap_or(0);
@@ -134,7 +114,6 @@ fn answer_type<'g>(cx: &'g Cx, x: Ref<'g>, recurse: bool, usenames: bool, d: &mu
     }
 }
 
-/// The result type from the flags.
 fn mode(flags: u32) -> u8 {
     if flags & 512 != 0 {
         EXPRSXP
@@ -163,11 +142,9 @@ fn mode(flags: u32) -> u8 {
 enum BindInput<'a> {
     /// `c(...)`'s arguments (`recursive` and `use.names` skipped).
     C(Args<'a>),
-    /// `unlist(x, ...)`: `x` is `VECSXP`, `LISTSXP`, or `NILSXP`.
     Unlist(Root<'a>),
 }
 
-/// Visit each top-level [`Item`] of `input` under `&Cx`.
 fn visit_top<'g, E>(cx: &'g Cx, input: BindInput<'_>, f: &mut impl FnMut(Item<'g>) -> Result<(), E>) -> Result<(), E> {
     match input {
         BindInput::C(args) => {
@@ -229,8 +206,6 @@ fn compute_bind(cx: &Cx, input: BindInput<'_>, recurse: bool, usenames: bool) ->
     d
 }
 
-/// The atomic leaves of `x` (lists and pairlists walked), as the
-/// `*Answer` functions of an atomic result visit them.
 fn leaves<'g>(cx: &'g Cx, x: Ref<'g>, f: &mut impl FnMut(Ref<'g>) -> Result<(), Fill>) -> Result<(), Fill> {
     match x.sexptype() {
         NILSXP => Ok(()),
@@ -244,10 +219,8 @@ fn leaves<'g>(cx: &'g Cx, x: Ref<'g>, f: &mut impl FnMut(Ref<'g>) -> Result<(), 
     }
 }
 
-/// Why a fill stopped.
 enum Fill {
     Gc(NeedGc),
-    /// "type '%s' is unimplemented in '%s'" (errorcall)
     Type(&'static str, &'static str),
 }
 
@@ -280,9 +253,6 @@ fn fill_plain<'g, T: robigo_rtcore::Plain>(
     })
 }
 
-/// The plain atomic answers: `LogicalAnswer`, `IntegerAnswer`, `RealAnswer`,
-/// `ComplexAnswer`, `RawAnswer` (single vector allocation, no per-element
-/// allocations).
 // R: bind.c:LogicalAnswer, IntegerAnswer, RealAnswer, ComplexAnswer, RawAnswer
 fn plain_answer<'g>(cx: &'g Cx, input: BindInput<'_>, ty: u8, n: usize) -> Result<Ref<'g>, Fill> {
     macro_rules! plain {
@@ -561,7 +531,6 @@ fn walk_list<'g>(
     Ok(())
 }
 
-/// Fill a `VECSXP` or `EXPRSXP` answer through [`Cx::fill_list`].
 // R: bind.c:ListAnswer
 fn list_answer(
     cx: &mut Cx,
@@ -580,15 +549,12 @@ fn list_answer(
     })
 }
 
-/// `struct NameData`.
 #[derive(Default, Clone, Copy)]
 struct NameData {
     count: usize,
     seqno: usize,
 }
 
-/// A name component: GNU R's `EnsureString` of a CHARSXP, symbol or NULL,
-/// as UTF-8 bytes (`translateCharUTF8`).
 fn utf8<'g>(cx: &'g Cx, c: Option<Char<'g>>) -> std::borrow::Cow<'g, [u8]> {
     match c {
         None => std::borrow::Cow::Borrowed(b""),
@@ -598,7 +564,6 @@ fn utf8<'g>(cx: &'g Cx, c: Option<Char<'g>>) -> std::borrow::Cow<'g, [u8]> {
     }
 }
 
-/// `mkCharCE(s, CE_UTF8)`.
 fn mk_utf8<'g>(cx: &'g Cx, s: &[u8]) -> Result<Char<'g>, NeedGc> {
     cx.mk_char(s, if s.is_ascii() { Encoding::Native } else { Encoding::Utf8 })
 }
@@ -657,7 +622,6 @@ impl<'g> Names<'g, '_> {
         }
     }
 
-    /// `NewName(base, tag, seqno, count)`.
     // R: bind.c:NewName
     fn new_name(
         &self,
@@ -691,7 +655,6 @@ impl<'g> Names<'g, '_> {
         }
     }
 
-    /// `NewExtractNames(v, base, tag, recurse, data, nameData)`.
     // R: bind.c:NewExtractNames
     fn extract(
         &mut self,
@@ -784,8 +747,6 @@ impl<'g> Names<'g, '_> {
     }
 }
 
-/// `namesCount(v, recurse, nameData)`: count the leaves of `v` that get a
-/// sequence number, stopping past 1.
 // R: bind.c:namesCount
 fn names_count<'g>(cx: &'g Cx, v: Ref<'g>, recurse: bool, nd: &mut NameData) {
     match v.sexptype() {
@@ -812,7 +773,6 @@ fn names_count<'g>(cx: &'g Cx, v: Ref<'g>, recurse: bool, nd: &mut NameData) {
     }
 }
 
-/// Build the `names` vector into `nm_out` through [`Cx::fill_strings`].
 // R: bind.c:NewExtractNames
 fn fill_names(cx: &mut Cx, input: BindInput<'_>, recurse: bool, n: usize, nm_out: Out<'_>) -> RResult<()> {
     cx.fill_strings(nm_out, n, |cx, fill| {
@@ -887,14 +847,10 @@ fn bind_result(
 
 const C: Generic = Generic::builtin("c");
 
-/// Whether `c()`'s argument `i` is one of the options `c_Extract_opt`
-/// takes out (`recursive`, `use.names`, by exact name).
 fn is_c_option(cx: &Cx, args: Args<'_>, i: usize) -> bool {
     matches!(args.name(cx, i).map(|s| s.name_bytes()), Some(b"recursive" | b"use.names"))
 }
 
-/// `c(...)`: its arguments combined, `recursive` and `use.names` taken out
-/// by exact name.
 // R: bind.c:do_c, do_c_dflt, c_Extract_opt
 pub fn do_c(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     if args.any_package_altrep() {
@@ -958,7 +914,6 @@ pub fn do_c(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out
 
 const UNLIST: Generic = Generic::builtin("unlist");
 
-/// `.Internal(unlist(x, recursive, use.names))`.
 // R: bind.c:do_unlist
 pub fn do_unlist(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("unlist", true).check_arity(cx, call, args)?;

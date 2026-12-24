@@ -1,14 +1,8 @@
-//! Safe, pure-Rust implementation of the `splines` base package's native routines
-//! (`spline_basis`, `spline_value`).
-//!
-//! Ported directly from GNU R 4.6.2 `src/library/splines/src/splines.c`.
-
 use crate::util::{copy_vec, safepoint};
 use robigo_heap::NA_INTEGER;
 use robigo_rtcore::types::{INTSXP, REALSXP};
 use robigo_rtcore::{Cx, RResult, Root, Scope};
 
-/// Scratch state for B-spline evaluation (`struct spl_struct`).
 // R: splines/src/splines.c:spl_struct
 struct SplineState<'a> {
     order: usize,
@@ -36,8 +30,6 @@ impl<'a> SplineState<'a> {
         }
     }
 
-    /// Set `self.curs` to the index of the first knot position > `x`.
-    /// Special handling for `x == knots[nknots - order]`.
     // R: splines/src/splines.c:set_cursor
     fn set_cursor(&mut self, x: f64) -> isize {
         let nk = self.knots.len();
@@ -69,7 +61,6 @@ impl<'a> SplineState<'a> {
         }
     }
 
-    /// Fast evaluation of B-spline basis functions.
     // R: splines/src/splines.c:basis_funcs
     fn basis_funcs(&mut self, x: f64, b: &mut [f64]) {
         self.diff_table(x, self.ordm1);
@@ -93,7 +84,6 @@ impl<'a> SplineState<'a> {
         }
     }
 
-    /// "Slow" evaluation of (derivative of) B-spline basis functions / values.
     // R: splines/src/splines.c:evaluate
     fn evaluate(&mut self, x: f64, nder: usize) -> f64 {
         let mut outer = self.ordm1;
@@ -127,7 +117,6 @@ impl<'a> SplineState<'a> {
     }
 }
 
-/// `spline_value(knots, coeff, order, x, deriv)` called from `predict.bSpline()` and `predict.pbSpline()`.
 // R: splines/src/splines.c:spline_value
 #[cold]
 pub fn spline_value<'s>(
@@ -191,7 +180,6 @@ pub fn spline_value<'s>(
     s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&rval)?.finish().into())))
 }
 
-/// `spline_basis(knots, order, xvals, derivs)` called from `splineDesign()`.
 // R: splines/src/splines.c:spline_basis
 #[cold]
 pub fn spline_basis<'s>(

@@ -35,7 +35,6 @@
 //! their ids, and a load at the link address then rewrites no object word.
 //! Otherwise (the range taken, or the process's constants or some of its
 //! names made already) every pointer word the bitmap names is rewritten.
-
 pub(crate) mod buf;
 pub(crate) mod format;
 pub(crate) mod map;
@@ -51,7 +50,6 @@ pub use robigo_numerics::policy::NumericPolicy;
 /// `mmap`s and a PIE binary (x86-64's 47-bit user space).
 #[cfg(target_pointer_width = "64")]
 pub const DEFAULT_BASE: usize = 0x1e00_0000_0000;
-/// The range's length: an image whose body is larger is refused.
 #[cfg(target_pointer_width = "64")]
 pub const DEFAULT_SPAN: usize = 1 << 32;
 /// (A 32-bit target: a link address its words can hold. WebAssembly maps
@@ -68,15 +66,9 @@ pub const DEFAULT_SPAN: usize = 1 << 30;
 /// no key: the key is a secret.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Spec {
-    /// The link address of the body: 64 KiB-aligned.
     pub base: usize,
-    /// The bytes of the range the body may take.
     pub span: usize,
-    /// The build that writes and reads it: an image of another build is a
-    /// miss ([`Miss::Build`]).
     pub build_id: [u8; 32],
-    /// The checksum's key (a per-user secret: docs/namespace-snapshot.md's
-    /// trust section).
     pub key: [u8; 16],
     /// The runtime's numeric policy the heap is made under (the
     /// interpreter's `Cx::numeric_policy`): compiled code in the heap folds
@@ -98,41 +90,23 @@ impl std::fmt::Debug for Spec {
 }
 
 impl Spec {
-    /// The default range with `build_id`, `key` and the policy `numeric`.
     pub fn new(build_id: [u8; 32], key: [u8; 16], numeric: NumericPolicy) -> Spec {
         Spec { base: DEFAULT_BASE, span: DEFAULT_SPAN, build_id, key, numeric }
     }
 }
 
-/// Why a heap cannot be written as an image: an object kind that cannot be
-/// persisted, or a heap state an image cannot hold. Nothing is written.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refusal {
-    /// An external pointer whose address is no function or datum of this
-    /// binary (C memory: a connection's handle, a DLL's info, ...).
     ExternalPointer,
-    /// A vector whose payload is outside the heap (`Core::alloc_extdata`).
     ExternalData,
-    /// A weak reference (its key's death and its finalizer are the
-    /// session's).
     WeakReference,
-    /// An ALTREP instance of a package's class (its class is a method table
-    /// of function pointers).
     PackageAltrep,
-    /// A code object with weak cache words (`extra::code::WEAK_CACHE`).
     WeakCache,
-    /// An object of another heap.
     ForeignObject,
-    /// The moving collector is on (`ROBIGO_GC_MOVE`).
     Mover,
-    /// The heap is inside a collection, or was left halfway by a panic.
     Collecting,
-    /// The boot boundary is drawn and its freeze has not run yet, or
-    /// frozen objects wait to thaw: a collection first.
     PendingCollection,
-    /// The image would not fit its range.
     TooLarge { bytes: usize, span: usize },
-    /// The spec's base is not 64 KiB-aligned or the range leaves user space.
     BadRange,
 }
 
@@ -154,50 +128,25 @@ impl std::fmt::Display for Refusal {
     }
 }
 
-/// Why an image is not used: the start goes on without it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Miss {
-    /// The file cannot be opened or read (an errno).
     Io(i32),
-    /// The file is shorter or longer than its header says.
     Truncated,
-    /// Not an image.
     Magic,
-    /// Another format version.
     Format(u32),
-    /// Another heap layout.
     Layout,
-    /// Another target ABI: byte order, word size, C's `char` signedness, or
-    /// the name and string hashes the body stores (`format::abi_version`).
     Abi,
-    /// The heap was made under another numeric policy.
     NumericPolicy { image: NumericPolicy, this: NumericPolicy },
-    /// Another build.
     Build,
-    /// The header's numbers are inconsistent.
     Header(&'static str),
-    /// The header and tables are not what was written with this key.
     Checksum,
-    /// The tables are inconsistent (only a forged image, whose checksum
-    /// was recomputed, reaches this).
     Table(&'static str),
-    /// The body could not be mapped (an errno).
     Map(i32),
-    /// The in-memory body copy could not be allocated.
     NoMemory,
-    /// The system's page size (bytes) does not divide a block (64 KiB), the
-    /// unit the body's file offset, length and addresses are multiples of.
     PageSize(usize),
-    /// The moving collector is on: it cannot run with an image.
     Mover,
-    /// This target maps no files (WebAssembly: WASI has no `mmap`), so no
-    /// image file is loaded there; [`load_bytes`] still is.
     NoMappedImages,
-    /// The image has frozen objects and the freeze is off
-    /// (`ROBIGO_GC_FREEZE=0`).
     FreezeOff,
-    /// The embedder's pre-map metadata check rejected the image (for example,
-    /// a recorded start input changed since capture).
     Rejected,
 }
 
@@ -232,34 +181,21 @@ impl std::fmt::Display for Miss {
     }
 }
 
-/// What a load did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LoadReport {
-    /// The body is at the link address.
     pub fixed: bool,
-    /// The process took over the image's shared constants.
     pub shared_adopted: bool,
-    /// Symbols the process took over, and those it had already.
     pub symbols_adopted: usize,
     pub symbols_existing: usize,
-    /// An adopted symbol got another id than the image's.
     pub ids_changed: bool,
-    /// Pointer words rewritten (0: the fast path, nothing relocated).
     pub words_rewritten: usize,
-    /// Binary-relative words written.
     pub binary_words: usize,
-    /// The image's heap objects, immortal and ordinary, and its bytes.
     pub immortal_objects: usize,
     pub ordinary_objects: usize,
     pub body_bytes: usize,
-    /// The mapped address range `[start, end)` of the image body, when backed
-    /// by an OS file mapping (for `SIGBUS` truncation diagnostics).
     pub mapped_range: Option<(usize, usize)>,
 }
 
-/// A loaded image: a new heap, the roots it was written with (in the order
-/// the writer's root set showed them), and the authenticated embedder
-/// metadata bytes written into the tables.
 pub struct Loaded {
     pub core: Box<crate::Core>,
     pub roots: Vec<crate::Sexp>,
@@ -312,9 +248,6 @@ pub fn publish(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     r
 }
 
-/// Load the image at `path` written for `spec`: map it, check it, relocate
-/// it if it could not be mapped at its link address, and make a heap of it.
-///
 /// # Safety
 ///
 /// The file is what [`Core::write_image`](crate::Core::write_image) of this
@@ -394,8 +327,6 @@ pub unsafe fn load_checked(
     unsafe { crate::gc::image::install(tables, mapping, fixed, true, &mut read_reloc) }
 }
 
-/// See the native [`load`]: this target maps no files.
-///
 /// # Safety
 /// None needed here (nothing is read); kept `unsafe` as the native one is.
 #[cfg(any(target_family = "wasm", windows))]
@@ -403,8 +334,6 @@ pub unsafe fn load(_path: &std::path::Path, _spec: &Spec) -> Result<Loaded, Miss
     Err(Miss::NoMappedImages)
 }
 
-/// See the native [`load_checked`]: this target maps no files.
-///
 /// # Safety
 /// None needed here (nothing is read); kept `unsafe` as the native one is.
 #[cfg(any(target_family = "wasm", windows))]
@@ -416,10 +345,6 @@ pub unsafe fn load_checked(
     Err(Miss::NoMappedImages)
 }
 
-/// [`load`] from the image's bytes in memory: the body is copied into
-/// allocated memory, which is never at the link address, so every load
-/// through this relocates (the in-memory seam for tests and Miri).
-///
 /// # Safety
 ///
 /// As [`load`]: bytes that pass the keyed checksum for `spec.key` are
@@ -429,9 +354,6 @@ pub unsafe fn load_bytes(bytes: &[u8], spec: &Spec) -> Result<Loaded, Miss> {
     unsafe { load_bytes_checked(bytes, spec, |_| true) }
 }
 
-/// Like [`load_bytes`], running `accept_meta` on the verified embedder
-/// metadata before allocating or adopting process objects.
-///
 /// # Safety
 /// As [`load_bytes`].
 pub unsafe fn load_bytes_checked(
@@ -459,10 +381,6 @@ pub unsafe fn load_bytes_checked(
     unsafe { crate::gc::image::install(tables, mapping, false, false, &mut read_reloc) }
 }
 
-/// Every check a load makes of an image's header and tables, in memory,
-/// without mapping or installing anything: what the mutation script's
-/// forging mode (`--rehash`) drives with damaged tables whose checksum it
-/// recomputed.
 pub fn check_bytes(bytes: &[u8], spec: &Spec) -> Result<(), Miss> {
     tables_of(bytes, spec).map(|_| ())
 }
@@ -496,9 +414,6 @@ pub fn reseal(bytes: &mut [u8], key: &[u8; 16]) -> bool {
     true
 }
 
-/// The byte ranges of an image's header and tables (`[0, header)` and
-/// `[tables_off, tables_off + tables_len)`), from its header: the parts a
-/// mutation test damages.
 pub fn checked_ranges(bytes: &[u8]) -> Option<(usize, usize, usize)> {
     if bytes.len() < HEADER_LEN {
         return None;

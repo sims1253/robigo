@@ -1,13 +1,3 @@
-//! names.c's `.Internal` rows (GNU R 4.6.2): each internal's name and its
-//! `eval` column, `XYZ` (`Z = 1`: a builtin, its arguments evaluated; else
-//! a special). The answer to questions GNU R's C asks of an internal robigo
-//! may not implement yet (`is.builtin.internal`, which cmp.R asks to choose
-//! between CALLBUILTIN and CALLSPECIAL). Sorted by name's bytes.
-//! Generated from src/main/names.c (its rows whose `eval` has `Y = 1`; the
-//! commented-out rows are not rows, nor are the `#ifdef Win32` ones:
-//! `shell.exec`, `Sys.which`, `mkjunction`, `tzone_name`, which GNU R on
-//! Linux does not have; `is.builtin.internal` of them is FALSE there).
-
 /// (name, eval), sorted by name's bytes.
 pub static INTERNALS: &[(&str, u16)] = &[
     (".addCondHands", 111),
@@ -576,7 +566,6 @@ pub static INTERNALS: &[(&str, u16)] = &[
     ("zstdfile", 11),
 ];
 
-/// names.c's `eval` column of the `.Internal` named `name`, if it is one.
 pub fn internal_eval(name: &[u8]) -> Option<u16> {
     INTERNALS.binary_search_by(|&(n, _)| n.as_bytes().cmp(name)).ok().map(|i| INTERNALS[i].1)
 }
@@ -799,7 +788,6 @@ pub static PRIMITIVES: &[(&str, u16)] = &[
     ("~", 0),
 ];
 
-/// names.c's `eval` column of the primitive named `name`, if it is one.
 pub fn primitive_eval(name: &[u8]) -> Option<u16> {
     PRIMITIVES.binary_search_by(|&(n, _)| n.as_bytes().cmp(name)).ok().map(|i| PRIMITIVES[i].1)
 }

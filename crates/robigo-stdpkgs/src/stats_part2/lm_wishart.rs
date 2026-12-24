@@ -1,8 +1,3 @@
-//! Pure-Rust port of GNU R 4.6.2's linear model, influence, and Wishart C routines:
-//! - `lm.c` (`Cdqrls`) — uses `robigo_numerics::linpack::dqrls`
-//! - `influence.c` (`influence`) — uses `crate::stats_kernels::lminfl::lminfl`
-//! - `rWishart.c` (`rWishart`) — pure-Rust Cholesky (`dpotrf`), `dtrmm`, `dsyrk`
-
 use super::helpers::{
     alloc_int_root, alloc_lgl_root, alloc_list_root, alloc_real_matrix, alloc_real_root, as_int, as_lgl, as_real,
     coerce_real_vec, get_list_element, ncols, nrows, read_real_vec,
@@ -10,11 +5,6 @@ use super::helpers::{
 use robigo_rtcore::types::REALSXP;
 use robigo_rtcore::{Cx, RResult, Root, Scope, Sexp};
 
-// =========================================================================
-// lm.c: Cdqrls
-// =========================================================================
-
-/// `.Call(C_Cdqrls, x, y, tol, chk)`
 // R: stats/src/lm.c:Cdqrls
 #[cold]
 pub fn cdqrls(cx: &mut Cx, s: Scope<'_>, sx: Root<'_>, sy: Root<'_>, stol: Root<'_>, schk: Root<'_>) -> RResult<Sexp> {
@@ -124,11 +114,6 @@ pub fn cdqrls(cx: &mut Cx, s: Scope<'_>, sx: Root<'_>, sy: Root<'_>, stol: Root<
     Ok(ans.bind(cx).sexp())
 }
 
-// =========================================================================
-// influence.c: influence
-// =========================================================================
-
-/// `.Call(C_influence, mqr, e, tol)`
 // R: stats/src/influence.c:influence
 #[cold]
 pub fn influence(cx: &mut Cx, s: Scope<'_>, mqr: Root<'_>, se: Root<'_>, stol: Root<'_>) -> RResult<Sexp> {
@@ -167,12 +152,6 @@ pub fn influence(cx: &mut Cx, s: Scope<'_>, mqr: Root<'_>, se: Root<'_>, stol: R
     Ok(ans.bind(cx).sexp())
 }
 
-// =========================================================================
-// rWishart.c: rWishart (pure-Rust Cholesky + dtrmm + dsyrk)
-// =========================================================================
-
-/// Pure-Rust upper-triangular Cholesky factorization `A = U^T U` (LAPACK `dpotrf("U", ...)`).
-/// Returns `0` on success, or `k > 0` if leading minor of order `k` is not positive definite.
 fn dpotrf_upper(n: usize, a: &mut [f64]) -> usize {
     for j in 0..n {
         let mut ajj = a[j + j * n];
@@ -197,7 +176,6 @@ fn dpotrf_upper(n: usize, a: &mut [f64]) -> usize {
     0
 }
 
-/// `.Call(C_rWishart, ns, nu, scal)`
 // R: stats/src/rWishart.c:rWishart
 #[cold]
 pub fn r_wishart(cx: &mut Cx, s: Scope<'_>, sns: Root<'_>, snu: Root<'_>, scal: Root<'_>) -> RResult<Sexp> {

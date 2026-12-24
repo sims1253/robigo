@@ -95,7 +95,6 @@ pub enum Reason {
     /// whose read runs R code ([`fetch_runs_code`]), which cmp.R's frames
     /// would be on the stack of.
     Force,
-    /// A read of an active binding (`get()` runs its function).
     Active,
     /// `checkCall`'s `match.call` (cmp.R:1244-1262) would warn of a partial
     /// match (`options(warnPartialMatchArgs = TRUE)`) or signal its error.
@@ -103,22 +102,13 @@ pub enum Reason {
     /// `compilerOptions` is not the default, or not bound plainly
     /// (cmp.R:24-36, 997-1008).
     Options,
-    /// The compiler's entry points may not be its own: a function of base
-    /// or a value of it a compile reads was written, or a binding of the
-    /// compiler's namespace unlocked, since R started, or the compiler is
-    /// not loaded (`R_cmpfun1` would load it).
     EntryPoint,
-    /// cmp.R would give a warning (findLocals', cmpAssign's `as.name`).
     Warning,
     /// cmp.R stops (`cntxt$stop` and its other errors): its condition goes
     /// through `tryCmpfun`'s handler, which reads `e$message`
     /// (cmp.R:3000-3004).
     Stop,
-    /// robigo-rt cannot decide without running code (a frame it reads
-    /// through code, a namespace not loaded).
     Run,
-    /// The evaluation depth left is below what cmp.R's recursion over the
-    /// body may take ([`scan`]).
     Depth,
     /// Code that may call `browser()` (`mayCallBrowser`): the closure's
     /// body (cmpfun returns `f`, after which R_cmpfun1 collects, its
@@ -179,12 +169,10 @@ impl Reason {
         Reason::Unported,
     ];
 
-    /// Its index in [`Reason::ALL`].
     pub fn index(self) -> usize {
         self as usize
     }
 
-    /// The name the reports and `tests/rt/jit-handoffs.txt` use.
     pub fn name(self) -> &'static str {
         match self {
             Reason::Fold => "fold",
@@ -222,13 +210,11 @@ pub struct Unproven {
     _sealed: (),
 }
 
-/// What [`crate::fold::Round::resolve`] evaluates a fold under.
 pub enum Licence {
     Pure(PureFold),
     Unproven(Unproven),
 }
 
-/// Whether the compile is routed: the switch is `auto` ([`crate::jit::Compiler`]).
 #[inline]
 pub fn routes(st: &RtState) -> bool {
     st.compiler.get() == crate::jit::Compiler::Auto
@@ -256,8 +242,6 @@ pub unsafe fn fold_licence(
     }
     // SAFETY: the caller's contract.
     unsafe {
-        // `get(var, .BaseNamespaceEnv)` now: the primitive names.c binds to
-        // the name, the one the try asked for
         let Some(off) = st.by_sym.get(sym) else { return Err(Reason::Fold) };
         let canonical = st.objs[off].bind(cx).sexp();
         if fun != canonical || !matches!(fun.typ(), BUILTINSXP | SPECIALSXP) {
@@ -274,9 +258,6 @@ pub unsafe fn fold_licence(
     Ok(Licence::Pure(PureFold { _sealed: () }))
 }
 
-/// An attribute-free vector of one of cmp.R's `constModes`, not an object,
-/// not S4 and not of a package ALTREP class.
-///
 /// # Safety
 /// `v` is a live object.
 unsafe fn plain_constant(cx: &Cx, v: Sexp) -> bool {
@@ -317,14 +298,6 @@ pub unsafe fn literal(cx: &Cx, e: Sexp) -> Result<(), Need> {
     Ok(())
 }
 
-/// Whether forcing promise `p` is a fetch of base's lazy loading, which
-/// a routed compile forces itself (the ruling's point 4): not forced and
-/// not under evaluation, its code `makeLazy`'s `lazyLoadDBfetch(key,
-/// datafile, compressed, envhook)` with the key a literal, the function's
-/// name bound, from the promise's environment, to the canonical primitive,
-/// and the other three bound plainly in that environment's frame
-/// (`lazyLoadDBexec`'s locals, baseloader.R's).
-///
 /// # Safety
 /// `p` is a live promise of `cx`'s isolate.
 // R: builtin.c:do_makelazy, lazyload.R:lazyLoadDBexec, baseloader.R
@@ -490,9 +463,6 @@ unsafe fn watched(ns: Sexp) -> bool {
     unsafe { ns.extra() & robigo_heap::extra::env::WATCH_UNLOCK != 0 }
 }
 
-/// The counts [`entry`] compares with: [`robigo_rtcore::Cx::watched_changes`]
-/// and [`robigo_rtcore::Cx::method_defs`] when the routing began watching
-/// ([`watch`]).
 #[derive(Clone, Copy, Debug, robigo_rtcore::Persist)]
 pub struct Baseline {
     pub changes: u64,
@@ -560,9 +530,6 @@ pub const WATCHED_METHODS: &[(&str, &str)] = &[
 /// ([`default_options`]).
 pub const WATCHED_TABLES: [&[u8]; 3] = [b"inlineHandlers", b"setterInlineHandlers", b"getterInlineHandlers"];
 
-/// `#[persist(with = "crate::purity::watched_fetches_persist")]` for
-/// `RtState::watched_fetches`: encodes each `(offset, &'static [u8])` entry as
-/// `(offset, table_index)` into `WATCHED_TABLES`.
 pub(crate) mod watched_fetches_persist {
     use super::WATCHED_TABLES;
     use robigo_rtcore::{Persist, PersistDecoder, PersistDiff, PersistEncoder, PersistError};
@@ -831,8 +798,6 @@ pub unsafe fn source_state(cx: &Cx, st: &RtState) -> Result<(), Need> {
     }
 }
 
-/// The compiler's namespace, None when it is not loaded.
-///
 /// # Safety
 /// As for [`entry`].
 unsafe fn compiler_namespace(cx: &Cx) -> Result<Option<Sexp>, Need> {
@@ -849,8 +814,6 @@ unsafe fn compiler_namespace(cx: &Cx) -> Result<Option<Sexp>, Need> {
     }
 }
 
-/// [`entry`]'s `compilerOptions` check in the compiler's namespace `ns`.
-///
 /// # Safety
 /// As for [`entry`]; `ns` is a live environment.
 unsafe fn default_options(cx: &Cx, ns: Sexp) -> Result<(), Need> {
@@ -980,8 +943,6 @@ unsafe fn srcref_attr(cx: &Cx, x: Sexp) -> Result<(), Need> {
     Ok(())
 }
 
-/// `x`'s attribute `which` as it is, if it has it.
-///
 /// # Safety
 /// `x` is live.
 unsafe fn attr_raw(cx: &Cx, x: Sexp, which: &[u8]) -> Option<Sexp> {
@@ -1086,9 +1047,6 @@ pub unsafe fn scan(cx: &Cx, exprs: &[Sexp]) -> Result<(), Need> {
 
 #[cfg(test)]
 mod tests {
-    /// The method names the routing watches are the `watch` rows of the
-    /// table scripts/rt-cmp-dispatch.py keeps closed: a row added there
-    /// without its name here (or the reverse) fails.
     #[test]
     fn watched_methods_are_the_tables_watch_rows() {
         let table = include_str!("../../../tests/rt/cmp-dispatch.txt");

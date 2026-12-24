@@ -74,57 +74,35 @@
 
 use std::collections::HashMap;
 
-/// The format's version, the second word of the file's first line.
 pub const FORMAT_VERSION: u32 = 1;
-/// The file's first word.
 pub const MAGIC: &str = "robigo-start-inputs";
 
-/// What a `stat` said of a path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Stat {
     pub kind: FileKind,
-    /// The permission bits (`st_mode & 07777`): what `access` and
-    /// `file.access` answer from.
     pub mode: u32,
     pub size: u64,
-    /// Modification time, nanoseconds since the epoch.
     pub mtime_ns: i128,
     pub ino: u64,
 }
 
-/// What a `stat` said of a path beyond [`Stat`]: what `access` answers
-/// from besides the permission bits (the owner and the group, and the
-/// change time, which moves with any change of them or of an ACL), and the
-/// access time when `file.info()` hands it to R code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Owner {
     pub stat: Stat,
-    /// Status change time, nanoseconds since the epoch.
     pub ctime_ns: i128,
     pub uid: u32,
     pub gid: u32,
-    /// Access time, nanoseconds since the epoch: `Some` in an `info` entry.
     pub atime_ns: Option<i128>,
 }
 
-/// A path's [`Owner`], or the `errno` of the failure.
 pub type OwnerProbe = Result<Owner, i32>;
 
-/// A yes-or-no question about a path whose answer is all the caller sees
-/// ([`Entry::Test`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Test {
-    /// `access(path, mode) == 0` (`mode` the C library's `F_OK`, `R_OK`,
-    /// `W_OK`, `X_OK` bits).
     Access(i32),
-    /// `R_isWriteableDir`: `stat` says a directory and `access(W_OK)`
-    /// succeeds.
     WriteableDir,
-    /// `stat` succeeds.
     Exists,
-    /// `stat` succeeds and says a regular file.
     IsFile,
-    /// `stat` succeeds and says a directory.
     IsDir,
 }
 
@@ -150,7 +128,6 @@ impl Test {
     }
 }
 
-/// A `stat`'s file type, as far as a start cares.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FileKind {
     File,
@@ -180,29 +157,17 @@ impl FileKind {
     }
 }
 
-/// A path's state: its `stat`, or the `errno` of the failure.
 pub type Probe = Result<Stat, i32>;
 
-/// The kinds of inputs that cannot be compared on a later start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
-    /// The wall clock or a monotonic clock, or CPU times.
     Clock,
-    /// The process id.
     Pid,
-    /// A random draw, or a seed made from the clock.
     Random,
-    /// The session's temporary directory (its name is random).
     TempDir,
-    /// An external pointer made with an address in it.
     ExtPtr,
-    /// A weak reference (and its finalizer) made.
     WeakRef,
-    /// Something of the machine or the process not recomputed here (the
-    /// password database, the host, the processor count, resource limits).
     Machine,
-    /// A child process run (its output, its effects) that is not a
-    /// recorded command (`cmd`).
     Child,
 }
 
@@ -235,22 +200,14 @@ impl Kind {
     }
 }
 
-/// What a volatile input means for a snapshot of the start.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Disposition {
-    /// The value may have reached the session's state: the start cannot be
-    /// snapshotted.
     Blocks,
-    /// The value stays in the process (a timer's origin, a fork check) and
-    /// never reaches the heap or the persisted state.
     Process(String),
-    /// Persisted state the front end makes again on every start (the
-    /// temporary directory, the C library's seed): a load rebuilds it.
     Rebuilt(String),
 }
 
 impl Disposition {
-    /// Whether the start cannot be snapshotted because of it.
     pub fn blocks(&self) -> bool {
         matches!(self, Disposition::Blocks)
     }
@@ -278,54 +235,93 @@ impl Disposition {
     }
 }
 
-/// One input the start read.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Entry {
-    /// An environment variable, `None` when it is not set.
-    Env { name: Vec<u8>, value: Option<Vec<u8>> },
-    /// The whole environment.
-    EnvAll { count: usize, digest: u64 },
-    /// A path read or tested; `follow` false for `lstat`.
-    File { path: Vec<u8>, follow: bool, probe: Probe },
-    /// A path whose whole `stat` R code sees (`file.info()`, following
-    /// links); `atime` false when the access time is left out (the start
-    /// read the file before it asked).
-    Owner { path: Vec<u8>, atime: bool, probe: OwnerProbe },
-    /// A question about a path and the answer the start was given.
-    Test { test: Test, path: Vec<u8>, yes: bool },
-    /// A shared object the dynamic linker loaded.
-    Lib { path: Vec<u8>, probe: Probe },
-    /// A directory listed: the number of its names and their digest.
-    Dir { path: Vec<u8>, listing: Result<(usize, u64), i32> },
-    /// `glob(pattern, flags)` (`GLOB_APPEND` left out): the number of its
-    /// matches and their digest, or the error it returned.
-    Glob { pattern: Vec<u8>, flags: i32, matches: Result<(usize, u64), i32> },
-    /// The working directory (`None`: `getcwd` failed).
-    Cwd { path: Option<Vec<u8>> },
-    /// The running binary.
-    Exe { path: Option<Vec<u8>> },
-    /// `realpath(path)`.
-    Realpath { path: Vec<u8>, result: Result<Vec<u8>, i32> },
-    /// `readlink(path)`.
-    Readlink { path: Vec<u8>, result: Result<Vec<u8>, i32> },
-    /// `isatty(fd)`.
-    Tty { fd: i32, is: bool },
-    /// A fact of the process's identity.
-    Fact { key: String, value: Vec<u8> },
-    /// `newlocale(mask, name)`: the made locale's category names, `None`
-    /// when the C library has no such locale.
-    Locale { mask: i32, name: Vec<u8>, result: Option<Vec<u8>> },
-    /// What the front end settled (an option, `R_HOME`, the build id);
-    /// `None` when a later start no longer settles that key.
-    Given { key: String, value: Option<Vec<u8>> },
-    /// `dlopen(name)`: the file the dynamic linker found, `None` for none.
-    Dlopen { name: Vec<u8>, found: Option<Vec<u8>> },
+    Env {
+        name: Vec<u8>,
+        value: Option<Vec<u8>>,
+    },
+    EnvAll {
+        count: usize,
+        digest: u64,
+    },
+    File {
+        path: Vec<u8>,
+        follow: bool,
+        probe: Probe,
+    },
+    Owner {
+        path: Vec<u8>,
+        atime: bool,
+        probe: OwnerProbe,
+    },
+    Test {
+        test: Test,
+        path: Vec<u8>,
+        yes: bool,
+    },
+    Lib {
+        path: Vec<u8>,
+        probe: Probe,
+    },
+    Dir {
+        path: Vec<u8>,
+        listing: Result<(usize, u64), i32>,
+    },
+    Glob {
+        pattern: Vec<u8>,
+        flags: i32,
+        matches: Result<(usize, u64), i32>,
+    },
+    Cwd {
+        path: Option<Vec<u8>>,
+    },
+    Exe {
+        path: Option<Vec<u8>>,
+    },
+    Realpath {
+        path: Vec<u8>,
+        result: Result<Vec<u8>, i32>,
+    },
+    Readlink {
+        path: Vec<u8>,
+        result: Result<Vec<u8>, i32>,
+    },
+    Tty {
+        fd: i32,
+        is: bool,
+    },
+    Fact {
+        key: String,
+        value: Vec<u8>,
+    },
+    Locale {
+        mask: i32,
+        name: Vec<u8>,
+        result: Option<Vec<u8>>,
+    },
+    Given {
+        key: String,
+        value: Option<Vec<u8>>,
+    },
+    Dlopen {
+        name: Vec<u8>,
+        found: Option<Vec<u8>>,
+    },
     /// `system(cmd, intern)`: `/bin/sh -c cmd` run, its status and, when
     /// `intern`, its output's length and digest (else 0 and 0).
-    Command { cmd: Vec<u8>, intern: bool, status: i32, output: (usize, u64) },
-    /// An input that cannot be compared: what it is, the site that read
-    /// it (an R call or a source location), and what it means.
-    Volatile { kind: Kind, what: String, site: String, disposition: Disposition },
+    Command {
+        cmd: Vec<u8>,
+        intern: bool,
+        status: i32,
+        output: (usize, u64),
+    },
+    Volatile {
+        kind: Kind,
+        what: String,
+        site: String,
+        disposition: Disposition,
+    },
 }
 
 impl Entry {
@@ -452,18 +448,14 @@ impl Entry {
         }
     }
 
-    /// Whether a later start can make the same observation and compare it.
     pub fn comparable(&self) -> bool {
         !matches!(self, Entry::Volatile { .. })
     }
 
-    /// Whether the entry keeps the start from being snapshotted.
     pub fn blocks(&self) -> bool {
         matches!(self, Entry::Volatile { disposition, .. } if disposition.blocks())
     }
 
-    /// The path the entry names, when it names one (whether it is relative
-    /// decides whether the working directory is an input).
     pub fn path(&self) -> Option<&[u8]> {
         match self {
             Entry::File { path, .. }
@@ -478,9 +470,6 @@ impl Entry {
         }
     }
 
-    /// The same observation made now: the environment and the front end's
-    /// settled values from `now`, the rest from the system. A volatile
-    /// entry is itself (it cannot be compared).
     pub fn recompute(&self, now: &Now) -> Entry {
         match self {
             Entry::Env { name, .. } => Entry::Env { name: name.clone(), value: now.env(name).map(<[u8]>::to_vec) },
@@ -564,7 +553,6 @@ impl Entry {
         }
     }
 
-    /// The entry's line in the file (without the newline).
     pub fn to_line(&self) -> String {
         let stat = |tag: &str, path: &[u8], s: &Stat| {
             format!("{tag} {} {} {:o} {} {} {}", esc(path), s.kind.letter(), s.mode, s.size, s.mtime_ns, s.ino)
@@ -634,7 +622,6 @@ impl Entry {
         }
     }
 
-    /// An entry from its line.
     pub fn from_line(line: &str) -> Result<Entry, String> {
         let bad = || format!("robigo: not a start-inputs entry: {line}");
         let f: Vec<&str> = line.split(' ').collect();
@@ -868,13 +855,9 @@ impl std::hash::Hasher for FxHasher {
     }
 }
 
-/// What a start depended on: its inputs, each once, in the order it first
-/// read them.
 #[derive(Clone, Debug, Default)]
 pub struct Record {
     entries: Vec<Entry>,
-    /// Key hash -> first matching entry index (plus `collisions` for any
-    /// 64-bit hash collision). Avoids cloning `Vec<u8>`/`String` keys.
     index: HashMap<u64, usize, BuildFx>,
     collisions: Vec<(u64, usize)>,
 }
@@ -900,7 +883,6 @@ impl Record {
         }
     }
 
-    /// The entries, in the order they were first read.
     pub fn entries(&self) -> &[Entry] {
         &self.entries
     }
@@ -925,7 +907,6 @@ impl Record {
         h.finish()
     }
 
-    /// Zero-allocation lookup for an `Entry::File` key.
     #[inline]
     pub(crate) fn has_file(&self, path: &[u8], follow: bool) -> bool {
         use std::hash::Hasher;
@@ -964,7 +945,6 @@ impl Record {
         false
     }
 
-    /// Whether an input with `e`'s key is recorded.
     pub fn has(&self, e: &Entry) -> bool {
         self.contains_hash(e.key_hash(), e)
     }
@@ -987,18 +967,14 @@ impl Record {
         true
     }
 
-    /// The inputs that cannot be compared.
     pub fn volatile(&self) -> impl Iterator<Item = &Entry> {
         self.entries.iter().filter(|e| !e.comparable())
     }
 
-    /// Whether some input keeps the start from being snapshotted.
     pub fn blocked(&self) -> bool {
         self.entries.iter().any(Entry::blocks)
     }
 
-    /// Every comparable entry recomputed now ([`Entry::recompute`]) and
-    /// compared with the recorded one.
     pub fn compare(&self, now: &Now) -> Comparison {
         let mut differ = Vec::new();
         for e in &self.entries {
@@ -1017,8 +993,6 @@ impl Record {
         }
     }
 
-    /// The record's section of the file: `boundary NAME`, the entries,
-    /// `end NAME COUNT`, each line ending in a newline.
     pub fn section_text(&self, boundary: &str) -> String {
         let mut s = format!("boundary {boundary}\n");
         for e in &self.entries {
@@ -1029,14 +1003,11 @@ impl Record {
         s
     }
 
-    /// A 64-bit FNV-1a digest of the record's text (stage 2's key will be a
-    /// keyed hash of the same text).
     pub fn digest(&self) -> u64 {
         fnv(self.section_text("").as_bytes(), FNV_OFFSET)
     }
 }
 
-/// The text of a whole file: the first line and every section.
 pub fn to_text(sections: &[(String, Record)]) -> String {
     let mut s = format!("{MAGIC} {FORMAT_VERSION}\n");
     for (b, r) in sections {
@@ -1045,7 +1016,6 @@ pub fn to_text(sections: &[(String, Record)]) -> String {
     s
 }
 
-/// The sections of a file's text, in order.
 pub fn parse(text: &str) -> Result<Vec<(String, Record)>, String> {
     let mut lines = text.lines();
     let head = lines.next().unwrap_or("");
@@ -1083,26 +1053,18 @@ pub fn parse(text: &str) -> Result<Vec<(String, Record)>, String> {
     Ok(out)
 }
 
-/// What [`Record::compare`] found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Comparison {
-    /// The number of entries compared or named.
     pub entries: usize,
-    /// Each comparable entry that differs now: the recorded one, then now's.
     pub differ: Vec<(Entry, Entry)>,
-    /// The entries that keep the start from being snapshotted.
     pub blocking: Vec<Entry>,
 }
 
 impl Comparison {
-    /// Whether a snapshot of the recorded start may stand for this one:
-    /// every input the same, none that cannot be compared.
     pub fn same(&self) -> bool {
         self.differ.is_empty() && self.blocking.is_empty()
     }
 
-    /// One line per finding, as the front end reports them: `- OLD` and
-    /// `+ NEW` for a difference, `! ENTRY` for an input that blocks.
     pub fn report(&self) -> Vec<String> {
         let mut v = Vec::new();
         for (old, new) in &self.differ {
@@ -1174,9 +1136,6 @@ impl Now {
         self
     }
 
-    /// Supply the installed tree roots (`<R_HOME>`, `<R_HOME>-cache`, binary
-    /// path) when validating a read-only tree-built start image whose files may
-    /// have been freshly unpacked from a tarball at the matching path.
     pub fn with_tree_roots(mut self, roots: Vec<Vec<u8>>) -> Now {
         self.tree_roots = roots
             .into_iter()
@@ -1205,9 +1164,6 @@ impl Now {
         self.given.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_slice())
     }
 
-    /// The name `setlocale(category, "")` takes from the environment:
-    /// `LC_ALL`, else the category's variable, else `LANG`, the first that
-    /// is set and not empty; else "C".
     // (glibc: locale/findlocale.c:_nl_find_locale)
     fn env_locale_name(&self, category: &str) -> Vec<u8> {
         [b"LC_ALL".as_slice(), category.as_bytes(), b"LANG"]
@@ -1228,8 +1184,6 @@ pub const INSTRUMENT_VARS: [&str; 6] = [
     "ROBIGO_START_IMAGE_WRITE_TREE",
 ];
 
-/// `(count, digest)` of an environment, sorted, `NAME=VALUE\0` each, the
-/// recorder's own variables left out.
 pub(crate) fn env_digest<'a>(pairs: impl Iterator<Item = (&'a [u8], &'a [u8])>) -> (usize, u64) {
     let mut v: Vec<(&[u8], &[u8])> =
         pairs.filter(|(n, _)| !INSTRUMENT_VARS.iter().any(|i| i.as_bytes() == *n)).collect();
@@ -1244,7 +1198,6 @@ pub(crate) fn env_digest<'a>(pairs: impl Iterator<Item = (&'a [u8], &'a [u8])>) 
     (v.len(), h)
 }
 
-/// `(count, digest)` of a directory's names, sorted, `NAME\0` each.
 pub(crate) fn names_digest(mut names: Vec<Vec<u8>>) -> (usize, u64) {
     names.sort();
     let mut h = FNV_OFFSET;
@@ -1255,7 +1208,6 @@ pub(crate) fn names_digest(mut names: Vec<Vec<u8>>) -> (usize, u64) {
     (names.len(), h)
 }
 
-/// `(length, digest)` of bytes (a command's output).
 pub(crate) fn bytes_digest(b: &[u8]) -> (usize, u64) {
     (b.len(), fnv(b, FNV_OFFSET))
 }
@@ -1287,7 +1239,6 @@ pub fn esc(b: &[u8]) -> String {
     s
 }
 
-/// [`esc`]'s inverse; `None` for a field it cannot have written.
 pub fn unesc(s: &str) -> Option<Vec<u8>> {
     if s == "\"\"" {
         return Some(Vec::new());
@@ -1509,16 +1460,12 @@ mod tests {
             one(&Now::new(env.clone(), vec![("opt.vanilla".to_string(), b"0".to_vec())])),
             Entry::Given { .. }
         ));
-        // a file rewritten (its size), then a file made where none was (and
-        // so its directory's listing)
         std::fs::write(&f, b"x <- 22\n").unwrap();
         assert!(matches!(one(&now), Entry::File { ref path, .. } if *path == fb));
         std::fs::write(&absent, b"").unwrap();
         let c = r.compare(&now);
         assert!(c.differ.iter().any(|(e, _)| e.path() == Some(&ab[..])), "{:?}", c.report());
         assert!(c.differ.iter().any(|(e, _)| e.path() == Some(&db[..])), "{:?}", c.report());
-        // an input that cannot be compared keeps the start from a snapshot,
-        // one rebuilt at load does not
         std::fs::remove_file(&absent).unwrap();
         // (the profile rewritten: recorded again as it is now)
         let mut r2 = Record::new();
@@ -1547,10 +1494,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A `test` entry is compared by the answer the caller saw: a change
-    /// that answer does not see (a file rewritten, a file made in a
-    /// directory) is no difference; a change of the answer (write
-    /// permission taken away, the file gone) is.
     #[test]
     #[cfg(unix)]
     fn a_test_is_compared_by_its_answer() {

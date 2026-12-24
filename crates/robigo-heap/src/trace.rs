@@ -160,7 +160,6 @@
 //! r.trace(&mut n);
 //! assert_eq!(n.0, 4);
 //! ```
-
 use crate::layout::{altrep, extptr, header, node, promise, sym};
 use crate::types::*;
 use crate::{Sexp, flags};
@@ -216,7 +215,6 @@ impl Trace for Sexp {
     }
 }
 
-/// Types that hold no object: tracing them shows nothing.
 macro_rules! no_edges {
     ($($t:ty),* $(,)?) => {
         $(impl Trace for $t {
@@ -309,8 +307,6 @@ impl<T: Trace> Trace for VecDeque<T> {
     }
 }
 
-// Interior mutability: the collection has the state exclusively (it takes
-// `&mut`), so each cell's contents are reached through `get_mut`.
 impl<T: Trace> Trace for Cell<T> {
     #[inline(always)]
     fn trace<V: Visitor + ?Sized>(&mut self, v: &mut V) {
@@ -332,7 +328,6 @@ impl<T: Trace + ?Sized> Trace for UnsafeCell<T> {
     }
 }
 
-/// Several root sets for one collection: `core.collect(&mut (&mut a, &mut b))`.
 macro_rules! tuple_trace {
     ($($n:tt $t:ident),+) => {
         impl<$($t: Trace),+> Trace for ($($t,)+) {
@@ -382,8 +377,6 @@ impl Sexp {
         }
     }
 
-    /// The edge at byte offset `off` of this object's body.
-    ///
     /// # Safety
     /// `self` must be live and `off` a pointer-sized field of its body; the
     /// reference must not outlive the object or overlap another to the
@@ -452,15 +445,11 @@ impl Sexp {
                         v.edge(self.edge_at(node::OFF_AUX));
                     }
                 }
-                // PRINTNAME, SYMVALUE, INTERNAL; the 4th word is the
-                // symbol's id and hash (`layout::sym::OFF_ID`)
                 SYMSXP => {
                     for off in [sym::OFF_PRINTNAME, sym::OFF_VALUE, sym::OFF_INTERNAL] {
                         v.edge(self.edge_at(off));
                     }
                 }
-                // a slot frame or overflow block (`slots`): the frame words,
-                // then each slot's words its kind holds
                 ENVSXP if self.flags() & flags::SLOTS != 0 => self.trace_slots(v),
                 // a promise whose PRVALUE holds an unboxed value's raw bits
                 // (GNU R's PROMISE_TAG, IMMEDIATE_PROMISE_VALUES): PRCODE,

@@ -1,5 +1,3 @@
-//! Safe, pure-Rust port of GNU R 4.6.2's `stats` native library — Part 1.
-
 pub mod common;
 pub mod complete_cases;
 pub mod cov;

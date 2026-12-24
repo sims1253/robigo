@@ -24,7 +24,6 @@
 //!   pointers outside the binary) and reports any untraced word holding a live
 //!   heap, shared-constant, or symbol-arena address, together with the refusal
 //!   inventory.
-
 use super::image::{
     BLOCK_MAGIC, ObjectRefusal, SYM_BYTES, classify_object_refusal, defined_bytes, for_each_weakref_field, is_slots,
     slot_keys, sym_off,
@@ -39,66 +38,32 @@ use crate::types::*;
 use crate::{BuildFx, Core, Sexp, Trace, Visitor, flags, is_vector_type};
 use std::collections::{HashSet, VecDeque};
 
-/// One 8-byte-aligned word inside a written image body or live heap object
-/// that looks like a heap/object address but is missing from the pointer
-/// relocation bitmap (or untraced by `Sexp::trace_fields` + `slot_keys`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UntracedWord {
-    /// Segment kind (`"shared"`, `"symbols"`, `"names"`, `"arena-symtab"`,
-    /// `"frozen"`, `"ordinary"`, `"large"`, `"heap-tables"`, or `"live"`).
     pub segment: &'static str,
-    /// Object's byte offset in the image body (or raw address in [`Core::audit_heap`]).
     pub obj_off: usize,
-    /// Word's byte offset within the object (multiple of 8).
     pub field_off: usize,
-    /// Object's `SEXPTYPE`.
     pub sexptype: u8,
-    /// Object's header `flags` byte.
     pub flags: u8,
-    /// Object's header `extra` word.
     pub extra: u16,
-    /// Raw 64-bit word value at `obj_off + field_off`.
     pub word: u64,
-    /// Which range matched: `"image-range"`, `"writer-heap"`, `"writer-shared"`,
-    /// or `"writer-symbol"`.
     pub kind: &'static str,
-    /// True when the word lies in an atomic numeric/string payload (`LGLSXP`,
-    /// `INTSXP`, `REALSXP`, `CPLXSXP`, `CHARSXP`, an unboxed scalar slot, or a
-    /// tagged promise's unboxed value) rather than a structured field, `RAWSXP`
-    /// payload, or slot tail padding.
     pub in_atomic_payload: bool,
 }
 
-/// Result of [`scan_body`]: every 8-byte-aligned word of a written heap image
-/// body checked against the pointer relocation bitmap.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BodyAudit {
-    /// Total objects scanned across all segments.
     pub objects: usize,
-    /// Total 8-byte-aligned object words scanned (excluding header word 0 and
-    /// known non-pointer metadata fields).
     pub words_scanned: usize,
-    /// Words covered by the pointer relocation bitmap.
     pub bitmap_words: usize,
-    /// Words covered by the binary-relative table.
     pub binary_words: usize,
-    /// Unexplained in-range words in structured fields, `RAWSXP` payloads, or
-    /// tail padding (expected: empty).
     pub untraced: Vec<UntracedWord>,
-    /// In-range words inside atomic numeric/string payloads (separated to avoid
-    /// false positives on arbitrary user numbers/strings; expected empty on
-    /// canonical starts).
     pub atomic_payload_hits: Vec<UntracedWord>,
 }
 
-/// Why [`Core::audit_image`] or [`Core::audit_written_body`] could not
-/// complete an audit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AuditFailure {
-    /// Writing the image was refused before scanning ([`Refusal`]).
     Refused(Refusal),
-    /// Scanning the written body detected corrupt tables or block headers
-    /// ([`Miss`]).
     Corrupt(Miss),
 }
 
@@ -123,86 +88,40 @@ impl From<Miss> for AuditFailure {
     }
 }
 
-/// Counts of image-refused object kinds seen while auditing a live heap.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HeapRefusalCounts {
-    /// Reachable `EXTPTRSXP` nodes whose address is neither null, an epoch tag,
-    /// nor inside this binary.
     pub external_pointers: usize,
-    /// Reachable vectors flagged with `flags::EXTDATA` (external payload
-    /// outside the R heap).
     pub external_data: usize,
-    /// Reachable `WEAKREFSXP` objects seen during the graph walk (distinct
-    /// from [`HeapRefusalCounts::heap_weak_refs_list`]).
     pub weak_references: usize,
-    /// Reachable ALTREP instances of a package-defined class
-    /// (`extra::vector::OWN_ALTREP == 0`).
     pub package_altrep: usize,
-    /// Reachable `VECSXP` code objects flagged with `extra::code::WEAK_CACHE`.
     pub weak_cache: usize,
-    /// Non-null entries registered on the heap's weak-reference list
-    /// (`Core::weak_refs`), distinct from `weak_references` counted during
-    /// object traversal.
     pub heap_weak_refs_list: usize,
 }
 
-/// Result of [`Core::audit_heap`]: every reachable object in a live heap
-/// scanned for untraced words pointing into the heap, shared constants, or
-/// symbol arena.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HeapAudit {
-    /// Reachable objects owned by this heap (shared-arena symbols are counted
-    /// in [`HeapAudit::symbols`] instead).
     pub objects: usize,
-    /// Shared-arena symbols reached (installed or adopted by this heap).
     pub symbols: usize,
-    /// Non-metadata 8-byte words scanned across reachable heap objects: the
-    /// header word, a symbol's id, a `CHARSXP`'s header, a vector's length
-    /// words, and a slot frame's meta words are excluded.
     pub words_scanned: usize,
-    /// Of `words_scanned`, the words traced by [`Sexp::trace_fields`], slot
-    /// frame keys, and the non-ALTREP `WEAKREFSXP` payload rule.
     pub traced_words: usize,
-    /// The image-refusal inventory of the same walk.
     pub refusals: HeapRefusalCounts,
-    /// Untraced words holding a live heap, shared-constant, or symbol-arena
-    /// address outside atomic numeric/string payloads.
     pub untraced: Vec<UntracedWord>,
     /// Untraced words inside atomic numeric/string payloads (kept separate to
     /// avoid reporting arbitrary user bits as pointer bugs).
     pub atomic_payload_hits: Vec<UntracedWord>,
 }
 
-/// Result of [`Core::audit_image`]: a written image together with its
-/// [`BodyAudit`] and any non-bitmap words that still hold a raw address from
-/// the writer's live heap, shared segment, or symbol arena.
 #[derive(Clone, Debug)]
 pub struct ImageAudit {
-    /// Serialized heap image bytes produced by [`Core::write_image`].
     pub bytes: Vec<u8>,
-    /// Result of [`scan_body`] over `bytes` (checks in-range words against the
-    /// pointer relocation bitmap).
     pub body: BodyAudit,
-    /// Non-bitmap, non-atomic words in `bytes` that still hold a raw address
-    /// from the writer's live heap, shared segment, or symbol arena.
     pub stale_writer_words: Vec<UntracedWord>,
 }
 
-/// Result of [`Core::audit_written_body`]: a diagnostic-only written-body scan
-/// that runs [`scan_body`] and the stale-writer-address check even on heaps
-/// that still contain stage-2 refusal kinds (such as `rdynload` weak references
-/// or C external pointers). The temporary audit buffer is discarded so it can
-/// never be loaded as a real image.
 #[derive(Clone, Debug)]
 pub struct WrittenBodyAudit {
-    /// Byte length of the temporary audit image that was written and discarded.
     pub image_bytes: usize,
-    /// Result of [`scan_body`] over the temporary audit image (checks in-range
-    /// words against the pointer relocation bitmap).
     pub body: BodyAudit,
-    /// Non-bitmap, non-atomic words in the temporary audit image that still
-    /// hold a raw address from the writer's live heap, shared segment, or
-    /// symbol arena.
     pub stale_writer_words: Vec<UntracedWord>,
 }
 
@@ -268,8 +187,6 @@ fn is_metadata_word(sexptype: u8, obj_flags: u8, field_off: usize) -> bool {
         && (field_off == vector::OFF_LEN || field_off == vector::OFF_TRUELEN)
 }
 
-/// Whether `field_off` lies inside an atomic numeric/string payload (not a
-/// structured field, `RAWSXP` payload, or tail padding).
 fn is_atomic_payload_word(
     body: &[u8],
     obj_off: usize,
@@ -304,8 +221,6 @@ fn is_atomic_payload_word(
     false
 }
 
-/// Whether `word` (or `word & !KIND_MASK` for tagged slot keys) falls inside
-/// the image's mapped body range `[link_base, link_base + body_len)`.
 #[inline]
 fn in_image_range(word: u64, link_base: u64, body_len: u64) -> bool {
     if word == 0 {
@@ -314,14 +229,6 @@ fn in_image_range(word: u64, link_base: u64, body_len: u64) -> bool {
     word.wrapping_sub(link_base) < body_len || (word & !KIND_MASK).wrapping_sub(link_base) < body_len
 }
 
-/// Scan every 8-byte-aligned word in the written heap image `bytes` for words
-/// falling in `[link_base, link_base + body_len)` that are missing from the
-/// pointer relocation bitmap.
-///
-/// Structured object fields, `RAWSXP` payloads (compiled code blobs, match
-/// plans, translation-cache stubs, ALTREP class descriptors), and slot tail
-/// padding are reported in [`BodyAudit::untraced`]. Raw atomic numeric/string
-/// payload collisions are separated into [`BodyAudit::atomic_payload_hits`].
 pub fn scan_body(bytes: &[u8], spec: &Spec) -> Result<BodyAudit, Miss> {
     let (body_audit, _) = scan_body_impl(bytes, spec, None)?;
     Ok(body_audit)
@@ -419,8 +326,6 @@ fn scan_body_impl(
                 while at + charsxp::OFF_DATA <= end {
                     let typ = body[at + header::OFF_TYPE];
                     if typ == 0 {
-                        // Trailing zeroed space in a packed names block: still
-                        // check that no stray in-range word exists here.
                         scan_raw_tail(
                             seg_name, body, at, end, link_base, body_len, reloc, writer, &mut audit, &mut stale,
                         );
@@ -796,8 +701,6 @@ impl AuditWalk {
 }
 
 impl Core {
-    /// The writer matcher and body scan shared by [`Core::audit_image`] and
-    /// [`Core::audit_written_body`].
     fn scan_written(&self, bytes: &[u8], spec: &Spec) -> Result<(BodyAudit, Vec<UntracedWord>), Miss> {
         let mut sym_addrs: HashSet<usize, BuildFx> = HashSet::default();
         for s in self.syms.iter() {
@@ -812,11 +715,6 @@ impl Core {
         scan_body_impl(bytes, spec, Some(&matcher))
     }
 
-    /// Write a heap image for `spec` and audit the written body both against
-    /// the image's mapped range `[link_base, link_base + body_len)` and against
-    /// this writer heap's live address ranges (heap chunks, shared constants,
-    /// and installed symbols).
-    ///
     /// # Safety
     /// As for [`Core::write_image`].
     pub unsafe fn audit_image<R: Trace + ?Sized>(
@@ -852,16 +750,6 @@ impl Core {
         Ok(WrittenBodyAudit { image_bytes: bytes.len(), body, stale_writer_words })
     }
 
-    /// Audit every reachable object in this live heap for untraced 8-byte words
-    /// holding an address in this heap, the shared constants segment, or the
-    /// symbol arena.
-    ///
-    /// Unlike [`Core::write_image`], this walks through image-refused object
-    /// kinds (`WEAKREFSXP`, external pointers outside the binary, package
-    /// ALTREP, `EXTDATA`, `WEAK_CACHE`) and reports their counts in
-    /// [`HeapAudit::refusals`], so canonical starts with loaded built-in DLLs
-    /// can be audited completely before stage 2 strips/rebuilds them.
-    ///
     /// # Safety
     /// Outside a collection; every edge `roots` shows is null or a live object
     /// of this heap or the process's, as for [`Core::collect`].

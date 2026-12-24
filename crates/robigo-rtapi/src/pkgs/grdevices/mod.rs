@@ -1,9 +1,3 @@
-//! Pure-Rust port of GNU R 4.6.2's `grDevices` base-package native library
-//! (`grDevices.so`), registered in-process via `rdynload.rs`.
-//!
-//! Ported from GNU R 4.6.2 `src/library/grDevices/src/init.c` and all 14 Linux
-//! translation units.
-
 mod afm;
 mod axis_scales;
 mod cairo_quartz;
@@ -41,9 +35,6 @@ fn call_def(name: &[u8], fun: *const c_void, num_args: i32) -> Routine {
     Routine { name: name.to_vec(), fun, num_args, types: None, rust_fn: None }
 }
 
-/// `R_init_grDevices(dll)`: initializes the per-isolate palette & color hooks,
-/// registers the 20 `CallEntries` and 32 `ExtEntries`, and sets
-/// `useDynamicSymbols = FALSE`, `forceSymbols = TRUE`.
 // R: init.c:R_init_grDevices
 #[cold]
 #[inline(never)]

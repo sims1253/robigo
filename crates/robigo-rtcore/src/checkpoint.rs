@@ -10,7 +10,6 @@
 //! continuing on corrupted state.
 //!
 //! Monotonic [`Isolate::scope_serial`] is intentionally **never** rolled back.
-
 use crate::console::SinkHook;
 use crate::context::Context;
 use crate::isolate::{Cx, Frame, Isolate, IsolateHealth};
@@ -20,33 +19,16 @@ use std::ffi::c_int;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::NonNull;
 
-/// Optional higher-layer checkpoint callbacks registered on an isolate (e.g.
-/// `robigo-rt` registers rollback for `Connections` sinks and `RtState`).
 #[derive(Clone, Copy)]
 pub struct CheckpointHooks {
-    /// Capture higher-layer state at checkpoint entry, returning an opaque token.
     pub begin: fn(&Cx) -> u64,
-    /// Commit (discard) the saved higher-layer checkpoint on normal completion.
     pub commit: fn(&Cx, u64),
-    /// Roll back higher-layer state on unwind / explicit rollback.
     pub rollback: fn(&mut Cx, u64),
 }
 
-/// Classification of a Rust panic caught at a transactional boundary
-/// ([`Cx::run_transactional`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TransactionalPanic {
-    /// The panic unwound cleanly, `EvalCheckpoint` rolled back all evaluation
-    /// state, and the isolate remains [`IsolateHealth::Healthy`] for subsequent
-    /// R evaluation, promise re-forcing, GC, and finalizers.
     Recovered(String),
-    /// The panic poisoned the isolate (e.g. heap collection panic, C-context
-    /// corruption, or unrecoverable C-boundary panic). The isolate is now
-    /// [`IsolateHealth::Poisoned`], refuses reuse, and may only be dropped.
-    ///
-    /// `message` holds the caught panic payload when a panic unwound, or equals
-    /// `reason` when the isolate was already poisoned (or poisoned without
-    /// unwinding).
     Poisoned { reason: &'static str, message: String },
 }
 
@@ -70,7 +52,6 @@ impl std::fmt::Display for TransactionalPanic {
 /// without running any R code or allocating on the poisoned heap.
 pub(crate) struct PoisonedLanding(pub(crate) &'static str);
 
-/// Extract a human-readable message from a `catch_unwind` panic payload.
 pub fn panic_payload_message(payload: &(dyn Any + Send)) -> String {
     if let Some(p) = payload.downcast_ref::<PoisonedLanding>() {
         return p.0.to_string();
@@ -306,9 +287,6 @@ impl EvalCheckpoint {
         self.committed = true;
     }
 
-    /// Roll back all evaluation state captured at [`EvalCheckpoint::begin`]
-    /// using the caller's exclusive `&mut Cx` (never minting a second
-    /// capability).
     pub fn rollback(mut self, cx: &mut Cx) {
         self.committed = true;
         let iso = cx.iso();
@@ -357,10 +335,6 @@ impl EvalCheckpoint {
         iso.global_remove(self.early_frame.index_checked(cx));
     }
 
-    /// Fallback `Drop` path when an `EvalCheckpoint` is dropped without calling
-    /// [`Self::commit`], [`Self::rollback`], or [`Self::discard_poisoned`]:
-    /// restores `robigo-rtcore` state directly through `&Isolate` without
-    /// minting a second `&mut Cx` capability.
     fn drop_fallback(&mut self) {
         #[allow(unsafe_code)]
         // SAFETY: `EvalCheckpoint` is scoped to the isolate that created it;
@@ -411,26 +385,10 @@ impl Drop for EvalCheckpoint {
 }
 
 impl Cx {
-    /// Register higher-layer transactional checkpoint hooks (installed by
-    /// `robigo-rt` for `Connections` sinks and `RtState`).
     pub fn set_checkpoint_hooks(&mut self, hooks: Option<CheckpointHooks>) {
         self.iso().checkpoint_hooks.set(hooks);
     }
 
-    /// Run `f` inside a transactional [`EvalCheckpoint`] + `catch_unwind`
-    /// boundary.
-    ///
-    /// - If the isolate is already [`IsolateHealth::Poisoned`], returns
-    ///   `Err(TransactionalPanic::Poisoned { .. })` without running `f`.
-    /// - If `f` returns normally and the isolate remains healthy, commits the
-    ///   checkpoint and returns `Ok(val)`. If `f` poisoned the isolate
-    ///   mid-flight, skips commit hooks and returns `Poisoned`.
-    /// - If `EvalCheckpoint::begin`, `f`, or `commit` panics, rolls back all
-    ///   evaluation state through `self` (keeping monotonic `scope_serial`),
-    ///   checks whether the isolate or heap was poisoned, and returns either
-    ///   [`TransactionalPanic::Recovered`] (safe to convert into an R error
-    ///   and continue the session) or [`TransactionalPanic::Poisoned`] (the
-    ///   caller must dispose of the isolate).
     pub fn run_transactional<T>(&mut self, f: impl FnOnce(&mut Cx) -> T) -> Result<T, TransactionalPanic> {
         if self.is_poisoned() {
             let reason = self.poison_reason().unwrap_or("isolate previously poisoned");

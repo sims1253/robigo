@@ -1,20 +1,12 @@
-//! Pure-Rust port of GNU R 4.6.2's smoothing spline Fortran and C routines:
-//! `bsplvd.f`, `bvalue.f`, `bvalus.f`, `qsbart.f` (`rbart`), `sgram.f`,
-//! `sinerp.f`, `sslvrg.f`, `stxwx.f`, and `sbart.c` (`sbart`).
-
 use robigo_numerics::linpack::{daxpy, ddot};
 
-/// Optional diagnostic/trace callbacks for smoothing spline routines.
 pub trait SplinesCallbacks {
-    /// Called when `bvalue` sees `mflag != 0`.
     fn warn(&mut self, _msg: &str) {}
     /// Called for `sbart` trace output when `ispar < 0`.
     fn printf(&mut self, _msg: &str) {}
-    /// Called for `sbart` non-finite diagnostic messages (`REprintf`).
     fn eprintf(&mut self, _msg: &str) {}
 }
 
-/// Default no-op callbacks for smoothing spline routines.
 #[derive(Default, Debug, Clone, Copy)]
 pub struct NoopSplinesCallbacks;
 impl SplinesCallbacks for NoopSplinesCallbacks {}
@@ -99,8 +91,6 @@ fn interv(xt: &[f64], n: usize, x: f64, ilo_in: usize) -> (usize, i32) {
     }
 }
 
-/// Safe slice-based `dpbfa` (`appl/dpbfa.f`): Cholesky factorization of a
-/// symmetric positive definite band matrix stored in column-major `abd(lda, n)`.
 // R: appl/dpbfa.f
 fn dpbfa(abd: &mut [f64], lda: usize, n: usize, m: usize) -> i32 {
     for j in 1..=n {
@@ -134,8 +124,6 @@ fn dpbfa(abd: &mut [f64], lda: usize, n: usize, m: usize) -> i32 {
     0
 }
 
-/// Safe slice-based `dpbsl` (`appl/dpbsl.f`): solves `A * x = b` using the
-/// Cholesky factor computed by [`dpbfa`].
 // R: appl/dpbsl.f
 fn dpbsl(abd: &mut [f64], lda: usize, n: usize, m: usize, b: &mut [f64]) {
     for k in 1..=n {
@@ -164,7 +152,6 @@ fn dpbsl(abd: &mut [f64], lda: usize, n: usize, m: usize, b: &mut [f64]) {
     }
 }
 
-/// Local state replacing `SAVE j, deltal, deltar` in `bsplvd.f:bsplvb`.
 struct BsplvbState {
     j: usize,
     deltal: [f64; 20],
@@ -280,7 +267,6 @@ pub fn bsplvd(
     }
 }
 
-/// Evaluate `jderiv`-th derivative of a B-spline at `x` (`bvalue.f:bvalue`).
 // R: bvalue.f:bvalue
 #[cold]
 pub fn bvalue_with_hint<Cb: SplinesCallbacks>(
@@ -382,7 +368,6 @@ pub fn bvalue_with_hint<Cb: SplinesCallbacks>(
     aj[0]
 }
 
-/// Evaluate `jderiv`-th derivative of a B-spline at `x` (`bvalue.f:bvalue`).
 // R: bvalue.f:bvalue
 #[cold]
 pub fn bvalue(t: &[f64], bcoef: &[f64], n: usize, k: usize, x: f64, jderiv: usize) -> f64 {
@@ -391,8 +376,6 @@ pub fn bvalue(t: &[f64], bcoef: &[f64], n: usize, k: usize, x: f64, jderiv: usiz
     bvalue_with_hint(t, bcoef, n, k, x, jderiv, &mut ilo, &mut cb)
 }
 
-/// Evaluate cubic B-spline (or its `order`-th derivative) at vector `x`
-/// (`bvalus.f:bvalus`).
 // R: bvalus.f:bvalus
 #[cold]
 pub fn bvalus<Cb: SplinesCallbacks>(
@@ -411,8 +394,6 @@ pub fn bvalus<Cb: SplinesCallbacks>(
     }
 }
 
-/// Compute the upper four diagonals of the cubic B-spline Gram matrix `SIGMA`
-/// (`sgram.f:sgram`).
 // R: sgram.f:sgram
 #[cold]
 pub fn sgram(sg0: &mut [f64], sg1: &mut [f64], sg2: &mut [f64], sg3: &mut [f64], tb: &[f64], nb: usize) {
@@ -488,8 +469,6 @@ pub fn sgram(sg0: &mut [f64], sg1: &mut [f64], sg2: &mut [f64], sg3: &mut [f64],
     }
 }
 
-/// Compute `X' W^2 X` (banded diagonals `hs0..hs3`) and `X' W^2 Z` (`y`)
-/// (`stxwx.f:stxwx`).
 // R: stxwx.f:stxwx
 #[cold]
 #[allow(clippy::too_many_arguments)]
@@ -560,7 +539,6 @@ pub fn stxwx(
     }
 }
 
-/// Compute inner products between columns of `L^{-1}` (`sinerp.f:sinerp`).
 // R: sinerp.f:sinerp
 #[cold]
 pub fn sinerp(abd: &[f64], ld4: usize, nk: usize, p1ip: &mut [f64], p2ip: &mut [f64], ldnk: usize, flag: i32) {
@@ -633,8 +611,6 @@ pub fn sinerp(abd: &[f64], ld4: usize, nk: usize, p1ip: &mut [f64], p2ip: &mut [
     }
 }
 
-/// Compute smoothing spline for parameter `lambda` and evaluate GCV / OCV / df
-/// criterion (`sslvrg.f:sslvrg`).
 // R: sslvrg.f:sslvrg
 #[cold]
 #[allow(clippy::too_many_arguments)]
@@ -775,7 +751,6 @@ fn fsign(x: f64, y: f64) -> f64 {
     if y >= 0.0 { x.abs() } else { -x.abs() }
 }
 
-/// Format a float like C `printf("%<width>.<prec>e", val)` (2-digit signed exponent).
 fn fmt_c_e(val: f64, width: usize, prec: usize) -> String {
     if !val.is_finite() {
         let s = if val.is_nan() {
@@ -795,7 +770,6 @@ fn fmt_c_e(val: f64, width: usize, prec: usize) -> String {
     format!("{body:>width$}")
 }
 
-/// Format a float like C `printf("%<width>.<prec>g", val)`.
 fn fmt_c_g(val: f64, width: usize, prec: usize) -> String {
     if !val.is_finite() {
         let s = if val.is_nan() {
@@ -824,8 +798,6 @@ fn fmt_c_g(val: f64, width: usize, prec: usize) -> String {
     format!("{body:>width$}")
 }
 
-/// Cubic B-spline smoother with Brent golden-section/parabolic search
-/// (`sbart.c:sbart`).
 // R: sbart.c:sbart
 #[cold]
 #[allow(clippy::too_many_arguments)]

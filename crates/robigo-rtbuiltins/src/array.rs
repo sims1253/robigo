@@ -1,10 +1,3 @@
-//! array.c: `.Internal(matrix(data, nrow, ncol, byrow, dimnames,
-//! missing(nrow), missing(ncol)))` (`do_matrix`, with duplicate.c's
-//! `copyMatrix`; `gc()`'s own R code shapes its result with it), and
-//! `.Internal(lengths(x, use.names))` (`do_lengths`), `aperm` (`do_aperm`),
-//! `row`/`col` (`do_rowscols`), `asplit` (`do_asplit`), and the matrix
-//! products `%*%`, `crossprod`, `tcrossprod` (`do_matprod`).
-
 use crate::attrib::set::dimnamesgets;
 use crate::attrib::{self, Attr, Attrs};
 use crate::coerce::vector::as_integer_warn;
@@ -19,7 +12,6 @@ use robigo_rtcore::{Args, Built, Char, Cx, Dispatched, Generic, Lgl, Out, RResul
 
 const NA_INTEGER: i32 = i32::MIN;
 const NA_REAL: f64 = crate::kernel::arith::NA_REAL;
-/// `R_XLEN_T_MAX`.
 const R_XLEN_T_MAX: f64 = 4503599627370496.0;
 
 /// GNU R's `isNumeric`: an integer (not a factor), logical or double vector.
@@ -31,7 +23,6 @@ fn is_numeric(x: Ref<'_>) -> bool {
     }
 }
 
-/// `.Internal(matrix(...))`.
 // R: array.c:do_matrix
 pub fn do_matrix(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::registry::lookup("matrix", true).unwrap().check_arity(cx, call, args)?;
@@ -325,10 +316,6 @@ fn c_double_to_xlen(d: f64) -> i64 {
     if d.is_nan() || d >= LIM || d < -LIM { i64::MIN } else { d as i64 }
 }
 
-/// `dispatch_xlength(x, call, rho)`: an object's length through its
-/// `length` method (`DispatchOrEval` on `length`; a double result
-/// truncated, anything else `asInteger`'d with its warnings), else
-/// `xlength(x)`.
 // R: array.c:dispatch_xlength
 pub fn dispatch_xlength(cx: &mut Cx, x: Root<'_>, call: Root<'_>, rho: Root<'_>) -> RResult<i64> {
     if x.bind(cx).is_object() {
@@ -461,7 +448,6 @@ struct Sums {
     im: Vec<f64>,
 }
 
-/// [`do_colsum`]'s value: `sums` as a double or (`cplx`) complex vector.
 #[inline(always)]
 fn build_sums(cx: &mut Cx, out: Out<'_>, sums: Sums, cplx: bool) -> RResult<()> {
     if cplx {
@@ -472,7 +458,6 @@ fn build_sums(cx: &mut Cx, out: Out<'_>, sums: Sums, cplx: bool) -> RResult<()> 
     }
 }
 
-/// A column (or row) of values as the C reads it.
 enum ColData<'a> {
     Real(&'a [f64]),
     Int(&'a [i32]),
@@ -624,8 +609,6 @@ pub fn drop_dims(cx: &mut Cx, x: Root<'_>) -> RResult<()> {
     })
 }
 
-/// `.Internal(drop(x))`: `x` without its extents of length one (a copy if
-/// it is referenced).
 // R: array.c:do_drop
 pub fn do_drop(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("drop", true).check_arity(cx, call, args)?;
@@ -651,8 +634,6 @@ pub fn do_drop(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
     })
 }
 
-/// `dim2total(dim, &err)`: the product of the extents in `dims` (an error
-/// if there are none, or one is NA or negative); None past `R_XLEN_T_MAX`.
 // R: array.c:dim2total
 pub fn dim2total(cx: &mut Cx, dims: &[i32]) -> RResult<Option<usize>> {
     if dims.is_empty() {
@@ -672,8 +653,6 @@ pub fn dim2total(cx: &mut Cx, dims: &[i32]) -> RResult<Option<usize>> {
     Ok((dn <= R_XLEN_T_MAX).then_some(dn as usize))
 }
 
-/// `.Internal(array(data, dim, dimnames))`: `data` recycled (or NA) to the
-/// product of `dim`, with that dim and, unless empty, the dimnames.
 // R: array.c:do_array
 pub fn do_array(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("array", true).check_arity(cx, call, args)?;
@@ -753,7 +732,6 @@ pub fn do_array(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
 
 // ---- aperm, row/col, asplit --------------------------------------------------
 
-/// `translateChar(STRING_ELT(x, i))`.
 fn translated_elt(cx: &mut Cx, x: Root<'_>, i: usize) -> RResult<Vec<u8>> {
     let r = {
         let c = x.bind(cx).as_vector::<Char<'_>>().unwrap().get(i);
@@ -762,9 +740,6 @@ fn translated_elt(cx: &mut Cx, x: Root<'_>, i: usize) -> RResult<Vec<u8>> {
     r.map_err(|e| cx.error(&e.to_string()))
 }
 
-/// A vector of `x`'s type and length `n` whose element `i` is `x`'s
-/// element `src(i)` (aperm's and asplit's copies); None for a type the
-/// copies do not take.
 fn gather<'g>(
     cx: &'g Cx,
     x: Ref<'g>,
@@ -803,10 +778,6 @@ fn gather<'g>(
     })
 }
 
-/// `.Internal(aperm(a, perm, resize))`: the array `a` with its extents
-/// permuted by `perm` (reversed when it is empty; dimension names when it
-/// is character), with the permuted dim, its names and the dimnames (and
-/// their names) when `resize`, else `a`'s dim.
 // R: array.c:do_aperm
 pub fn do_aperm(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("aperm", true).check_arity(cx, call, args)?;
@@ -1101,9 +1072,6 @@ pub fn do_asplit(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     })
 }
 
-/// `.Internal(t.default(a))`: the transpose of a matrix, or of a vector
-/// (one column, `names` its row names) or a 1-d array; the dimnames (and
-/// their names) swapped, every other attribute but names kept.
 // R: array.c:do_transpose
 pub fn do_transpose(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("t.default", true).check_arity(cx, call, args)?;
@@ -1243,18 +1211,6 @@ pub fn do_transpose(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     })
 }
 
-// ---- %*%, crossprod, tcrossprod ---------------------------------------------
-//
-// array.c's matrix products: `x %*% y` (`do_matprod`, PRIMVAL 0),
-// `crossprod(x, y)` (1) and `tcrossprod(x, y)` (2), primitives that dispatch
-// on the `matrixOps` group. With `options(matprod = "default")` (the only
-// value robigo-rt's options take yet: `options(matprod = )` is not
-// implemented) a product whose operands pass `mayHaveNaNOrInf` (no NaN, no
-// infinity, no two neighbours summing to one) goes through the reference
-// BLAS (`robigo_numerics::blas`), any other through array.c's simple loops,
-// in `double` (array.c's `LDOUBLE` loops are `matprod = "internal"`'s).
-
-/// The `matrixOps` group generic of each product.
 struct MatrixOps<const OP: i32>;
 
 impl<const OP: i32> MatrixOps<OP> {
@@ -1287,7 +1243,6 @@ fn may_have_nan_or_inf(x: &[f64]) -> bool {
     false
 }
 
-/// `cmayHaveNaNOrInf(x, n)`.
 // R: array.c:cmayHaveNaNOrInf
 fn cmay_have_nan_or_inf(x: &[Rcomplex]) -> bool {
     let n = x.len();
@@ -1368,10 +1323,6 @@ fn cmul_matprod_nonfinite(a: Rcomplex, b: Rcomplex, reverse: bool) -> Rcomplex {
     result
 }
 
-/// One of the three products' simple loops (array.c's `MATPROD_BODY`,
-/// `CROSSPROD_BODY`, `TCROSSPROD_BODY` in `double`): `z[i, k]` the sum
-/// over `j` of `x[xi(i, j)] * y[yi(j, k)]`, for `i < ni`, `k < nk`,
-/// `j < nj`, stored at `i + k * ldz`.
 #[allow(clippy::too_many_arguments)]
 fn simple(
     x: &[f64],
@@ -1392,8 +1343,6 @@ fn simple(
     }
 }
 
-/// The complex simple loops (`CMATPROD_BODY` and friends): real and
-/// imaginary parts summed apart, each of C99's product.
 fn csimple(
     x: &[Rcomplex],
     y: &[Rcomplex],
@@ -1416,11 +1365,6 @@ fn csimple(
     }
 }
 
-/// `matprod` option mode (`R_Matprod` in GNU R `array.c`). The
-/// internal mode's `LDOUBLE` sums follow the numeric policy; the BLAS
-/// (reference BLAS in double, robigo-numerics' `blas`) is the same under
-/// both, and is where a SIMD kernel for the fast policy plugs in (G8,
-/// #512, #515).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MatprodMode {
     Default(NumericPolicy),
@@ -1437,8 +1381,6 @@ fn matprod_mode(cx: &mut Cx, s: robigo_rtcore::Scope<'_>) -> RResult<MatprodMode
     })
 }
 
-/// Internal matrix product loop in the numeric policy's accumulator `A`
-/// (`array.c`'s `LDOUBLE` under exact, `f64` under fast).
 // R: array.c:matprod, crossprod, tcrossprod (MATPROD_INTERNAL)
 fn simple_matprod<A: Accumulator>(
     x: &[f64],
@@ -1459,8 +1401,6 @@ fn simple_matprod<A: Accumulator>(
     }
 }
 
-/// Internal complex matrix product loop in the numeric policy's
-/// accumulator `A` (`array.c`'s `LDOUBLE` under exact, `f64` under fast).
 // R: array.c:cmatprod, ccrossprod, tccrossprod (MATPROD_INTERNAL)
 fn csimple_matprod<A: Accumulator>(
     x: &[Rcomplex],
@@ -1485,7 +1425,6 @@ fn csimple_matprod<A: Accumulator>(
     }
 }
 
-/// [`real_product`] under `MATPROD_INTERNAL`, accumulating in `A`.
 // R: array.c:internal_matprod, internal_crossprod, internal_tcrossprod
 #[allow(clippy::too_many_arguments)]
 fn internal_real<A: Accumulator>(
@@ -1508,7 +1447,6 @@ fn internal_real<A: Accumulator>(
     }
 }
 
-/// [`complex_product`] under `MATPROD_INTERNAL`, accumulating in `A`.
 // R: array.c:internal_cmatprod, internal_ccrossprod, internal_tccrossprod
 #[allow(clippy::too_many_arguments)]
 fn internal_complex<A: Accumulator>(
@@ -1686,8 +1624,6 @@ fn real_product(
     false
 }
 
-/// `cmatprod`, `ccrossprod`, `tccrossprod` into `z` (the symmetric
-/// forms are the general ones of x with itself).
 // R: array.c:cmatprod, ccrossprod, tccrossprod
 #[allow(clippy::too_many_arguments)]
 fn complex_product(
@@ -2000,8 +1936,6 @@ fn dimnames<'g>(
             }
         }
     }
-    // Since R 2.1.0, no longer attach a dimnames attribute whose elements
-    // are all NULL
     if d0.sexptype() == NILSXP && d1.sexptype() == NILSXP {
         return Ok(None);
     }
@@ -2019,7 +1953,6 @@ fn dimnames<'g>(
     Ok(Some(dn.finish().into()))
 }
 
-/// GNU R's `nrows(s)` (util.c:nrows).
 // R: util.c:nrows
 fn nrows_of(cx: &mut Cx, x: Root<'_>) -> RResult<i32> {
     let r = x.bind(cx);
@@ -2034,7 +1967,6 @@ fn nrows_of(cx: &mut Cx, x: Root<'_>) -> RResult<i32> {
     Err(cx.error("object is not a matrix"))
 }
 
-/// GNU R's `ncols(s)` (util.c:ncols).
 // R: util.c:ncols
 fn ncols_of(cx: &mut Cx, x: Root<'_>) -> RResult<i32> {
     let r = x.bind(cx);
@@ -2047,7 +1979,6 @@ fn ncols_of(cx: &mut Cx, x: Root<'_>) -> RResult<i32> {
     Err(cx.error("object is not a matrix"))
 }
 
-/// `.Internal(diag(x, nrow, ncol))`
 // R: array.c:do_diag
 pub fn do_diag(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("diag").check_arity(cx, call, args)?;
@@ -2144,7 +2075,6 @@ pub fn do_diag(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
     })
 }
 
-/// Reference BLAS `dtrsm("L", upper?"U":"L", trans?"T":"N", "N", k, ncb, 1.0, a, lda, b, ldb)`.
 // reference BLAS: dtrsm.f
 #[allow(clippy::too_many_arguments)]
 fn dtrsm_left(upper: bool, trans: bool, k: usize, ncb: usize, a: &[f64], lda: usize, b: &mut [f64], ldb: usize) {
@@ -2192,7 +2122,6 @@ fn dtrsm_left(upper: bool, trans: bool, k: usize, ncb: usize, a: &[f64], lda: us
     }
 }
 
-/// `.Internal(backsolve(r, b, k, upper.tri, transpose))`
 // R: array.c:do_backsolve
 pub fn do_backsolve(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("backsolve").check_arity(cx, call, args)?;
@@ -2256,7 +2185,6 @@ pub fn do_backsolve(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     })
 }
 
-/// `.Internal(max.col(m, ties.method))`
 // R: array.c:do_maxcol, appl/maxcol.c:R_max_col
 pub fn do_maxcol(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("max.col").check_arity(cx, call, args)?;

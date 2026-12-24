@@ -1,17 +1,3 @@
-//! Differential conformance tests against GNU R 4.6.2 for `robigo` (G3).
-//!
-//! Every `tests/rt/**/*.R` and ratcheted `tests/r/**/*.R` script is run with
-//! the `robigo` binary and its stdout, stderr and exit status compared
-//! byte-for-byte with GNU R 4.6.2's (`<suite>/R-4.6.2/`, ratchet column
-//! `<suite>/passing-rt/`).
-//!
-//! Environment: as `robigo_conformance` documents (ROBIGO_CONF_FILTER,
-//! ROBIGO_CONF_DIFF, ROBIGO_CONF_UPDATE, ROBIGO_R_VERSION), plus
-//!   ROBIGO_CONF_BIN=path        test this binary instead of cargo's
-//!   ROBIGO_CONF_RESULTS=path    write the results of an unfiltered run in
-//!                               scripts/corpus.py's result format (corpus
-//!                               `conformance`), for the progress page
-
 mod common;
 
 use robigo_conformance as conf;
@@ -55,7 +41,6 @@ fn conformance() {
     let checkout = common::ensure_db_tree(&o.bin);
     o.env.push(("ROBIGO_RT_CHECKOUT".into(), Some(checkout.clone().into())));
     o.env.push(("RT_CAPI_LIBS".into(), Some(libs.into())));
-    // G3 retains BCODESXP bytecode natively (no feature gate).
     o.features.push("bytecode-fidelity");
     if has_pcre2_pre_10_49(&o.bin) {
         o.features.push("pcre2-pre-10-49");
@@ -64,8 +49,6 @@ fn conformance() {
     conf::run(&root, &conf::RT, &o).unwrap_or_else(|e| panic!("{e}"));
 }
 
-/// Native JIT (`ROBIGO_JIT=1`, default) and bytecode VM (`ROBIGO_JIT=0`) must
-/// produce identical output on control-flow, arithmetic, and benchmark scripts.
 #[test]
 fn compiled_matches_interpreted() {
     let root = common::root();

@@ -1,12 +1,3 @@
-//! Calls: closures (GNU R's `applyClosure`, through `args::bind`),
-//! builtins, specials reached through a value, and loops' context regions.
-//!
-//! Argument binding is `args`' (docs/g3.md §6.2-6.4): slot frames with
-//! delayed and forced slots, memoized match plans. [`apply_closure`] is
-//! GNU R's `applyClosure` for a promise list (C, the `apply` hook);
-//! the VM's own closure calls bind from the call site
-//! ([`crate::args::call_closure`]).
-
 #![allow(unsafe_code)]
 
 use crate::args::{self, Source};
@@ -19,9 +10,6 @@ use robigo_heap::Sexp;
 use robigo_heap::types::*;
 use robigo_rtcore::{Args, Cx, Left, Out, RResult, Ref, Root, Slot, ctxt};
 
-/// `findFun3(sym, rho, call)` into register `a`: the lookup that may run
-/// code (a promise forced) and GNU R's errors.
-///
 /// # Safety
 /// `sym` is a live symbol and `call` a live call of `cx`'s isolate
 /// (constants of `act`'s code, or rooted).
@@ -30,8 +18,6 @@ pub unsafe fn find_fun(cx: &mut Cx, act: &Act, a: Reg, sym: Sexp, call: Sexp) ->
     unsafe { find_fun_inner(cx, act, a, sym, call, true) }
 }
 
-/// Like [`find_fun`] without `GETFUN` tracing (for `Op::BaseGuard`).
-///
 /// # Safety
 /// Same as [`find_fun`].
 pub unsafe fn find_fun_notrace(cx: &mut Cx, act: &Act, a: Reg, sym: Sexp, call: Sexp) -> RResult<()> {
@@ -67,9 +53,6 @@ unsafe fn find_fun_inner(cx: &mut Cx, act: &Act, a: Reg, sym: Sexp, call: Sexp, 
     Ok(())
 }
 
-/// Print `trace: ...` for a traced function (`RTRACE(op)`), preserving `call`
-/// across any collection.
-///
 /// # Safety
 /// `call` is a live call of `cx`'s isolate.
 #[cold]
@@ -104,9 +87,6 @@ unsafe fn call_special_traced<const BC: bool>(
     unsafe { call_special(cx, act, dst, fun, call) }
 }
 
-/// [`Op::SpecialFn`] for a primitive special (`i.g == 0`): checks live
-/// `RTRACE(fun)` (`eval.c:1223, 8028`) before calling [`call_special`].
-///
 /// # Safety
 /// `fun` is a live SPECIALSXP and `call` a live call of `cx`'s isolate.
 #[cold]
@@ -138,11 +118,6 @@ pub(crate) unsafe fn call_special_fn(cx: &mut Cx, act: &Act, dst: Reg, mut fun: 
     unsafe { call_special(cx, act, dst, fun, call) }
 }
 
-/// The generic call: the function in register `rf`, the call `call`
-/// (`eval`'s LANGSXP case after the function is found, or bcEval's `CALL`
-/// when `bc`); a closure's arguments are bound with call site `site`'s
-/// match plan.
-///
 /// # Safety
 /// `call` is a live call of `cx`'s isolate (a constant of `act`'s code, or
 /// rooted).
@@ -168,10 +143,6 @@ pub unsafe fn call(cx: &mut Cx, act: &Act, dst: Reg, rf: Reg, call: Sexp, site: 
     // SAFETY: a register's object is live.
     match unsafe { fun.typ() } {
         CLOSXP => {
-            // a pure closure called from byte code: its body run inline when
-            // nothing the call would make can be observed (crate::inline),
-            // its byte code or, for a closure GNU R does not compile, its
-            // `Eval` code
             const INLINE_BLOCK: u16 = robigo_heap::extra::closure::NO_INLINE
                 | robigo_heap::extra::closure::DEBUG_BITS
                 | robigo_heap::extra::closure::TRACE;
@@ -274,11 +245,6 @@ pub unsafe fn call_codes(
     }
 }
 
-/// GNU R's `applyClosure(call, op, arglist, rho, suppliedvars, TRUE)` for a
-/// promise list `arglist` (made by C, by `R_forceAndCall`, by the `apply`
-/// hook): matched and bound by `args::bind`, the body run in a function
-/// context, then `R_CleanupEnvir` and `unpromiseArgs`. `supplied` is
-/// usemethod's extra variables (`createS3Vars`'s, or None).
 // R: eval.c:applyClosure
 pub fn apply_closure(
     cx: &mut Cx,
@@ -295,9 +261,6 @@ pub fn apply_closure(
     args::apply(cx, call, op, Source::List, Some(arglist), rho, None, supplied, true, out)
 }
 
-/// `applyClosure(call, op, arglist, rho, suppliedvars, FALSE)`: as
-/// [`apply_closure`], the promises of `arglist` left as they are (a
-/// method dispatched to shares the generic's).
 // R: eval.c:applyClosure
 pub fn apply_closure_keep(
     cx: &mut Cx,
@@ -314,11 +277,6 @@ pub fn apply_closure_keep(
     args::apply(cx, call, op, Source::List, Some(arglist), rho, None, supplied, false, out)
 }
 
-/// `applyClosure(call, op, cptr->promargs, rho, suppliedvars, FALSE)` for
-/// S3 dispatch's method, `cptr` the generic's record `generic`: as
-/// [`apply_closure_keep`] of the generic's `promargs`, its arguments read
-/// from the generic's record and frame without making the list where they
-/// can be (`args::Source::Generic`).
 // R: objects.c:dispatchMethod, applyMethod
 pub fn apply_closure_generic(
     cx: &mut Cx,
@@ -348,9 +306,6 @@ pub fn apply_closure_generic(
 ///   the body: the decisions depend on the environment.
 #[inline(always)]
 pub fn closure_code(cx: &mut Cx, op: Root<'_>) -> RResult<Sexp> {
-    // the common case: a compiled closure (no forced profile, byte code
-    // enabled) whose `Bc` code for its formals is attached, as
-    // `closure_profile` and the check below would find it
     let f = op.bind(cx).sexp();
     let st = prims::state(cx);
     // SAFETY: a rooted closure: its 4th word is R_NilValue or a code object.
@@ -459,7 +414,6 @@ pub(crate) fn resolve_deferred_closure_code(cx: &mut Cx, op: Root<'_>, allow_pur
     closure_code(cx, op).map(Some)
 }
 
-/// [`closure_code`] past its common case.
 #[inline(never)]
 fn closure_code_slow(cx: &mut Cx, op: Root<'_>) -> RResult<Sexp> {
     let profile = crate::jit::closure_profile(cx, op)?;
@@ -501,8 +455,6 @@ fn closure_code_slow(cx: &mut Cx, op: Root<'_>) -> RResult<Sexp> {
             unsafe { crate::jit::set_compiled(op.bind(cx).sexp(), code) };
             return Ok(code);
         }
-        // (a JIT-compiled closure whose code was not kept, or a forced
-        // profile)
         if let Some(code) = compile::compile_closure_bc(cx, op)? {
             let f = op.bind(cx).sexp();
             // SAFETY: a rooted closure and its code: a traced word. A
@@ -539,10 +491,6 @@ fn closure_code_slow(cx: &mut Cx, op: Root<'_>) -> RResult<Sexp> {
     Ok(code)
 }
 
-/// The isolate's `apply` hook (B1's [`robigo_rtcore::ApplyFn`]): call
-/// `fun` with the evaluated arguments (or promises) `args` for `call` from
-/// `env`, as `R_forceAndCall` and `lapply`'s `FUN(X[[i]], ...)` do: a
-/// closure gets them as its promise list, a builtin directly.
 pub fn apply_hook(
     cx: &mut Cx,
     call: Root<'_>,
@@ -586,10 +534,6 @@ pub fn apply_hook(
 
 // ---- builtins -----------------------------------------------------------------
 
-/// A builtin `fun` (or a builtin `.Internal`) called with the `n` evaluated
-/// arguments in registers `base..` (their names after them if `names`),
-/// for `call`: GNU R's `eval` BUILTINSXP case after `evalList`.
-///
 /// # Safety
 /// `fun` is a live BUILTINSXP and `call` a live call of `cx`'s isolate
 /// (constants of `act`'s code, or rooted).
@@ -631,10 +575,6 @@ pub unsafe fn call_builtin_regs(
     r
 }
 
-/// [`call_builtin_regs`] for a builtin function that is no primitive of
-/// the table (`log`'s evaluated form, `do_log_builtin`: bcEval's `LOG` and
-/// `LOGBASE` slow path), its value visible.
-///
 /// # Safety
 /// As for [`call_builtin_regs`].
 pub unsafe fn call_fn_regs(
@@ -678,10 +618,6 @@ pub unsafe fn call_fn_regs(
     r
 }
 
-/// Call the builtin in the scratch register `R_SCRATCH2` with `args`
-/// (rooted) for the call in `R_SCRATCH`, the value into register `dst`,
-/// `R_Visible` as `PRIMPRINT` says; a safepoint on return. Clears the
-/// scratch registers.
 fn invoke_builtin(cx: &mut Cx, act: &Act, dst: Reg, args: Args<'_>, regs: (Reg, usize)) -> RResult<()> {
     let fun = act.obj(R_SCRATCH2);
     // SAFETY: a live primitive of this isolate.
@@ -706,12 +642,6 @@ fn invoke_builtin(cx: &mut Cx, act: &Act, dst: Reg, args: Args<'_>, regs: (Reg, 
     r
 }
 
-/// A special `.Internal` `fun` (`lapply`, `vapply`) called for its inner
-/// `call`: the call's argument expressions (and their tags) as the window,
-/// unevaluated, with the activation's environment. GNU R's `do_internal`
-/// for a SPECIALSXP: `R_Visible` on, then `PRIMFUN(INTERNAL(fun))(s, ...,
-/// args, env)`.
-///
 /// # Safety
 /// `fun` is a live SPECIALSXP and `call` a live call of `cx`'s isolate
 /// (constants of `act`'s code, or rooted).
@@ -731,14 +661,6 @@ pub unsafe fn call_special_internal(cx: &mut Cx, act: &Act, dst: Reg, fun: Sexp,
     Ok(())
 }
 
-/// `.Internal(f(...))` of a builtin internal whose arguments are evaluated
-/// at run time (`...` or an empty argument: the compiler sends it here, as
-/// [`SPECIAL_INTERNAL`](crate::ir::SPECIAL_INTERNAL) with the builtin as
-/// `fun` and the `.Internal` call as `call`): [`builtin_evallist`] of the
-/// inner call, the builtin called for it, and an empty argument reported
-/// against the `.Internal` call (do_internal's `evalList(args, env, call,
-/// 0)`).
-///
 /// # Safety
 /// `fun` is a live BUILTINSXP and `call` a live `.Internal` call whose
 /// argument is a call or a pairlist (the compiler's check), of `cx`'s
@@ -756,10 +678,6 @@ unsafe fn internal_builtin_list(cx: &mut Cx, act: &Act, dst: Reg, fun: Sexp, cal
     })
 }
 
-/// A special of the builtin registry, primitive or `.Internal`
-/// (`internal`, which sets `R_Visible` on first), called with `call`'s
-/// argument expressions: GNU R's `eval` SPECIALSXP case, `PRIMFUN(op)(e,
-/// op, CDR(e), rho)`.
 // R: eval.c:eval (SPECIALSXP)
 fn call_special_args(cx: &mut Cx, act: &Act, dst: Reg, fun: Sexp, call: Sexp, internal: bool) -> RResult<()> {
     // SAFETY: constants of the rooted code.
@@ -792,10 +710,6 @@ fn call_special_args(cx: &mut Cx, act: &Act, dst: Reg, fun: Sexp, call: Sexp, in
     })
 }
 
-/// A builtin called with its arguments evaluated at run time, for the
-/// call in register-free form ([`builtin_evallist`]; `bc`: by compiled
-/// code).
-///
 /// # Safety
 /// `fun` is a live BUILTINSXP and `call` a live call of `cx`'s isolate
 /// (constants of `act`'s code, or rooted).
@@ -807,9 +721,6 @@ pub unsafe fn call_builtin_list(cx: &mut Cx, act: &Act, dst: Reg, fun: Sexp, cal
     })
 }
 
-/// [`call_builtin_list`] by compiled code of a translated call whose
-/// arguments' code is `codes` ([`args::arg_code`]).
-///
 /// # Safety
 /// As for [`call_builtin_list`]; `codes` is a constant of `act`'s code.
 #[inline(never)]
@@ -855,8 +766,6 @@ pub fn builtin_evallist(
     evallist_for::<false>(cx, callr, funr, rho, out, bc, codes)
 }
 
-/// [`builtin_evallist`] for a `.Internal(f(...))` call `callr` (the inner
-/// call's arguments evaluated, an empty argument reported against `callr`).
 pub(crate) fn internal_evallist(
     cx: &mut Cx,
     callr: Root<'_>,
@@ -867,9 +776,6 @@ pub(crate) fn internal_evallist(
     evallist_for::<true>(cx, callr, funr, rho, out, false, None)
 }
 
-/// [`builtin_evallist`] of the call `callr`; with `WRAPPED`, `callr` is an
-/// `.Internal` call: of its inner call (its argument), an empty argument
-/// reported against `callr`.
 #[inline(always)]
 fn evallist_for<const WRAPPED: bool>(
     cx: &mut Cx,
@@ -884,8 +790,6 @@ fn evallist_for<const WRAPPED: bool>(
     let missing = cx.missing_arg().sexp();
     let dots = prims::state(cx).syms.dots;
     cx.scope(|cx, s| {
-        // the values so far (head, tail), and the cursor over the call's
-        // arguments
         let head = s.out(cx).root();
         let tail = s.out(cx).root();
         // the values' links, dropped before the call, or on an early exit
@@ -1138,10 +1042,6 @@ pub(crate) fn internal_arity_ok(def: &prims::PrimDef, n: usize) -> bool {
     !(def.arity >= 0 && n != def.arity as usize && def.internal() && !OWN_ARITY_CHECK.contains(&def.name))
 }
 
-/// A builtin's entry on a path that calls its function at run time
-/// (`run_builtin`, compiled assignment steps, applyMethod, the registry's
-/// specials): its `.Internal` arity checked ([`check_internal_arity`]),
-/// then its arguments materialized ([`materialize_args`]).
 #[inline(always)]
 pub(crate) fn enter_builtin(cx: &mut Cx, def: &prims::PrimDef, args: Args<'_>) -> RResult<()> {
     check_internal_arity(cx, def, args.len())?;
@@ -1221,10 +1121,6 @@ fn append(cx: &mut Cx, head: Root<'_>, tail: Root<'_>, value: Root<'_>, tag: Sex
     Ok(())
 }
 
-/// A special reached through a value (`(if)(TRUE, 1)`, `f <- quote;
-/// f(x)`, `` `[`(x, 1) ``): applied to its call in the activation's
-/// environment.
-///
 /// # Safety
 /// `fun` is a live SPECIALSXP and `call` a live call of `cx`'s isolate
 /// (constants of `act`'s code, or rooted).

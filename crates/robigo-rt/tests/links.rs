@@ -19,7 +19,6 @@
 //!
 //! `hold(x, f)` below is that shape: an `.Internal` builtin (its arguments
 //! in the caller's registers) that calls `f()` and then reads its own `x`.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 
@@ -27,7 +26,6 @@ use common::*;
 use robigo_rt::Profile;
 use robigo_rtcore::{Args, Cx, Out, RResult, Root};
 
-/// `.Internal(hold(x, f))`: `f()`, then `x[[3]]` of the `x` it was given.
 fn hold(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
         let none = s.args(cx, &[], None);
@@ -68,9 +66,6 @@ fn a_running_builtins_arguments_are_not_linked() {
     }
 }
 
-/// A value pending in the caller while an argument is still being
-/// evaluated is linked (`evalList`'s `INCREMENT_LINKS`, byte code's
-/// pending operands): the assignment copies, the call sees the old value.
 #[test]
 fn a_pending_operand_is_linked() {
     for p in [Profile::Eval, Profile::Bc] {

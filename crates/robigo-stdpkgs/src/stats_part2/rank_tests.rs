@@ -1,9 +1,3 @@
-//! Pure-Rust port of GNU R 4.6.2's rank/nonparametric test C routines:
-//! - `ansari.c` (`pAnsari`, `qAnsari`)
-//! - `kendall.c` (`pKendall`)
-//! - `prho.c` (`pRho`)
-//! - `swilk.c` (`SWilk`)
-
 use super::helpers::{alloc_real_vec, as_int, as_real, coerce_real_vec};
 use robigo_rtcore::{Cx, RResult, Root, Scope, Sexp};
 
@@ -17,10 +11,6 @@ fn r_sign(x: i32) -> f64 {
         0.0
     }
 }
-
-// =========================================================================
-// ansari.c: pAnsari, qAnsari
-// =========================================================================
 
 // R: stats/src/ansari.c:cansari
 fn cansari(k: i32, m: usize, n: usize, w: &mut [Vec<Option<Vec<f64>>>]) -> f64 {
@@ -50,7 +40,6 @@ fn cansari(k: i32, m: usize, n: usize, w: &mut [Vec<Option<Vec<f64>>>]) -> f64 {
     w[m][n].as_ref().unwrap()[ku]
 }
 
-/// `.Call(C_pAnsari, q, m, n)`
 // R: stats/src/ansari.c:pAnsari
 #[cold]
 pub fn p_ansari(cx: &mut Cx, s: Scope<'_>, q: Root<'_>, sm: Root<'_>, sn: Root<'_>) -> RResult<Sexp> {
@@ -85,7 +74,6 @@ pub fn p_ansari(cx: &mut Cx, s: Scope<'_>, q: Root<'_>, sm: Root<'_>, sn: Root<'
     alloc_real_vec(cx, &pv)
 }
 
-/// `.Call(C_qAnsari, p, m, n)`
 // R: stats/src/ansari.c:qAnsari
 #[cold]
 pub fn q_ansari(cx: &mut Cx, s: Scope<'_>, p: Root<'_>, sm: Root<'_>, sn: Root<'_>) -> RResult<Sexp> {
@@ -125,10 +113,6 @@ pub fn q_ansari(cx: &mut Cx, s: Scope<'_>, p: Root<'_>, sm: Root<'_>, sn: Root<'
     alloc_real_vec(cx, &qv)
 }
 
-// =========================================================================
-// kendall.c: pKendall
-// =========================================================================
-
 // R: stats/src/kendall.c:ckendall
 fn ckendall(k: i32, n: usize, w: &mut [Option<Vec<f64>>]) -> f64 {
     let ni = n as i32;
@@ -155,7 +139,6 @@ fn ckendall(k: i32, n: usize, w: &mut [Option<Vec<f64>>]) -> f64 {
     w[n].as_ref().unwrap()[ku]
 }
 
-/// `.Call(C_pKendall, q, n)`
 // R: stats/src/kendall.c:pKendall
 #[cold]
 pub fn p_kendall(cx: &mut Cx, s: Scope<'_>, q: Root<'_>, sn: Root<'_>) -> RResult<Sexp> {
@@ -186,10 +169,6 @@ pub fn p_kendall(cx: &mut Cx, s: Scope<'_>, q: Root<'_>, sn: Root<'_>) -> RResul
     }
     alloc_real_vec(cx, &pv)
 }
-
-// =========================================================================
-// prho.c: pRho
-// =========================================================================
 
 // R: stats/src/prho.c:prho
 #[cold]
@@ -276,7 +255,6 @@ fn prho_impl(n: i32, is: f64, lower_tail: bool) -> Result<f64, i32> {
     }
 }
 
-/// `.Call(C_pRho, q, n, lower)`
 // R: stats/src/prho.c:pRho
 #[cold]
 pub fn p_rho(cx: &mut Cx, _s: Scope<'_>, q: Root<'_>, sn: Root<'_>, lower: Root<'_>) -> RResult<Sexp> {
@@ -289,10 +267,6 @@ pub fn p_rho(cx: &mut Cx, _s: Scope<'_>, q: Root<'_>, sn: Root<'_>, lower: Root<
         Err(_) => Err(cx.error("invalid sample size 'n' in C routine prho(n,s,*)")),
     }
 }
-
-// =========================================================================
-// swilk.c: SWilk
-// =========================================================================
 
 // R: stats/src/swilk.c:poly
 fn poly(cc: &[f64], x: f64) -> f64 {
@@ -434,7 +408,6 @@ fn swilk_impl(x: &[f64]) -> (f64, f64, i32) {
     (w, pw, ifault)
 }
 
-/// `.Call(C_SWilk, x)`
 // R: stats/src/swilk.c:SWilk
 #[cold]
 pub fn swilk(cx: &mut Cx, s: Scope<'_>, x: Root<'_>) -> RResult<Sexp> {

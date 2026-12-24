@@ -9,7 +9,6 @@
 //! Startup-clean: `FeedbackVector::new()` allocates nothing on the heap; the
 //! backing maps only allocate when a loop is first promoted to hot or
 //! permanently rejected.
-
 use robigo_rtcore::Cx;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -60,76 +59,48 @@ impl Hasher for StampHasher {
 
 pub(crate) type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<StampHasher>>;
 
-/// Per-`Op::BackJmp` native loop JIT state kept in [`FeedbackVector`].
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LoopState {
-    /// Warm-up: probe the native loop JIT on the isolate's regular
-    /// `native_loop_mask` cadence.
     #[default]
     Default = 0,
-    /// Compiled hot loop: re-enter the native tier immediately on the next
-    /// back-edge (`Cx::native_hot_bloom` accelerates the fast path).
     Hot = 1,
-    /// Permanently ineligible (or deopted too often): skip the native tier
-    /// without re-analyzing the loop.
     Rejected = 2,
 }
 
-/// 2-bit Bloom mask for `stamp` used by `Cx::native_hot_bloom()` at activation
-/// entry (`vm::exec`) to decide whether an activation's `Act::backjmp_mask`
-/// starts at `0` (immediate native re-entry for compiled hot loops) or at
-/// `Cx::native_loop_mask()` without touching `RtState` / `FeedbackVector`.
 #[inline(always)]
 pub const fn stamp_bloom(stamp: u64) -> u64 {
     let h = stamp.wrapping_mul(0xbf58_476d_1ce4_e5b9);
     (1u64 << ((h >> 58) & 63)) | (1u64 << ((h >> 52) & 63))
 }
 
-/// Per-code-object summary of loop feedback states, used to initialize an
-/// activation's `(backjmp_mask, backjmp_hot)` without scanning instructions on
-/// the fast path.
 #[derive(Clone, Copy, Default)]
 struct CodeFeedback {
     /// One-hot bit (`Op::BackJmp`'s immutable `Ins::c`: `1 << idx` for loops
     /// `0..15`, [`HOT_BIT_OVERFLOW`] for loops `>= 15`) is set iff at least
     /// one loop mapping to that bit is [`LoopState::Hot`].
     hot_bits: u16,
-    /// True once every `Op::BackJmp` in this code object is either `Hot` or
-    /// `Rejected` (so no `Default` loop remains to probe at `native_loop_mask`).
     all_decided: bool,
-    /// True once every `Op::BackJmp` in this code object is `Rejected`.
     all_rejected: bool,
 }
 
-/// Maximum number of specialized contextual versions compiled per closure
-/// (matches Ř's bounded `DispatchTable` cap, Flückiger et al. OOPSLA 2020).
 pub const MAX_CONTEXT_VERSIONS: usize = 4;
 
 /// Maximum deoptimizations allowed for one `(code_stamp, CallContext)` before
 /// that context is marked rejected (prevents deopt/re-entry thrashing).
 pub const MAX_OPT_DEOPTS: u8 = 4;
 
-/// Argument kind tracked in a [`CallContext`] for contextual dispatch (`#1299`).
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ArgContext {
-    /// Formal omitted with no default (`R_MissingArg`).
     #[default]
     Missing = 0,
-    /// Plain non-object scalar `REALSXP`.
     Real = 1,
-    /// Plain non-object scalar `INTSXP`.
     Int = 2,
-    /// Plain non-object scalar `LGLSXP`.
     Lgl = 3,
-    /// Plain non-object length-1 ASCII `STRSXP` literal/constant.
     Str = 4,
-    /// General boxed value (non-scalar or unknown).
     Boxed = 5,
-    /// Unforced delayed argument promise (e.g. `substitute(y)`).
     Delayed = 6,
-    /// Formal omitted, resolved to its constant formal default expression.
     Default = 7,
 }
 
@@ -149,7 +120,6 @@ impl ArgContext {
     }
 }
 
-/// Contextual assumption bits in [`CallContext`].
 pub const CTX_ALL_PLAIN: u8 = 1 << 0;
 pub const CTX_NO_NAMED: u8 = 1 << 1;
 pub const CTX_NO_DOTS: u8 = 1 << 2;
@@ -235,7 +205,6 @@ impl CallContext {
     }
 }
 
-/// Lifecycle state of one `(code_stamp, CallContext)` entry in [`FeedbackVector`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OptContextState {
     Warming(u32),
@@ -250,7 +219,6 @@ struct OptContextEntry {
     state: u8, // 0 = Warming, 1 = Compiled, 2 = Rejected
 }
 
-/// Monomorphic / 2-way polymorphic inline cache for a `(caller_stamp, call_pc)` site.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CallSiteIC {
     pub entries: [Option<(u64, CallContext)>; 2],
@@ -262,57 +230,33 @@ pub struct CallSiteIC {
 /// keeps `FeedbackVector` / `RtState` compact).
 #[derive(Default)]
 struct OptFeedback {
-    /// Per-`(code_stamp, CallContext)` opt-tier closure specialization state.
     opt_contexts: FastMap<(u64, u64), OptContextEntry>,
-    /// Number of compiled contextual versions per `code_stamp`.
     opt_version_counts: FastMap<u64, u8>,
-    /// Consecutive ineligible-arg miss counts per `code_stamp` (used to stamp
-    /// `NO_NATIVE` after repeated misses with 0 compiled versions).
     opt_misses: FastMap<u64, u8>,
-    /// Per-`(caller_stamp, call_pc)` inline cache of observed `(callee_stamp, CallContext)`.
     call_sites: FastMap<(u64, u32), CallSiteIC>,
 }
 
-/// Per-isolate feedback table for compiled bytecode loops and G8 contextual
-/// closure dispatch (`#1274`, `#1299`), stored on `RtState`.
 #[derive(Default)]
 pub struct FeedbackVector {
-    /// Fast guard: `false` until the first hot or rejected loop is recorded,
-    /// so cold lookups skip borrowing `loops` entirely.
     has_entries: Cell<bool>,
-    /// Fast guard: `false` until the first opt-tier closure context or call
-    /// site feedback entry is recorded (zero startup cost).
     has_opt_entries: Cell<bool>,
-    /// Fast guard: `false` until at least one opt-tier closure version has been
-    /// compiled (`has_opt_version` pays a single 1-byte check when false).
     has_opt_versions: Cell<bool>,
-    /// Monotonic counter incremented whenever a loop's state changes (`Hot` or
-    /// `Rejected`), so `bc_tick_backjmp_slow` skips refreshing `Act`'s cached
-    /// mask/bitset on steady-state hot re-entries.
     generation: Cell<u32>,
-    /// Per-`(code_stamp, backjmp_pc)` loop state.
     loops: RefCell<FastMap<(u64, u32), LoopState>>,
-    /// Per-code-stamp summary (`hot_bits`, `all_decided`, `all_rejected`).
     codes: RefCell<FastMap<u64, CodeFeedback>>,
-    /// Lazily allocated opt-tier contextual feedback tables (`#1299`).
     opt: RefCell<Option<Box<OptFeedback>>>,
 }
 
 impl FeedbackVector {
-    /// An empty feedback table (zero heap allocations).
     pub fn new() -> FeedbackVector {
         FeedbackVector::default()
     }
 
-    /// Current feedback mutation generation (changes only on `Hot` / `Rejected`
-    /// state transitions).
     #[inline(always)]
     pub fn generation(&self) -> u32 {
         self.generation.get()
     }
 
-    /// Look up the feedback state for `Op::BackJmp` at `backjmp_pc` in the
-    /// code object with `stamp`.
     #[inline]
     pub fn loop_state(&self, stamp: u64, backjmp_pc: usize) -> LoopState {
         if !self.has_entries.get() {
@@ -324,10 +268,6 @@ impl FeedbackVector {
         self.loops.borrow().get(&(stamp, pc)).copied().unwrap_or(LoopState::Default)
     }
 
-    /// Return `(backjmp_mask, backjmp_hot)` for an activation of `stamp`:
-    /// `backjmp_mask` is [`ALL_DECIDED_MASK`] once every loop in `stamp` is
-    /// decided (either hot or rejected) and `default_mask` otherwise;
-    /// `backjmp_hot` has each hot loop's one-hot bit set.
     #[inline]
     pub fn activation_state(&self, stamp: u64, default_mask: i32) -> (u16, u16) {
         debug_assert!((0..=ALL_DECIDED_MASK).contains(&default_mask));
@@ -340,8 +280,6 @@ impl FeedbackVector {
         }
     }
 
-    /// True if the code object with `stamp` currently has at least one hot
-    /// compiled loop.
     #[inline]
     pub fn has_hot_loop(&self, stamp: u64) -> bool {
         if !self.has_entries.get() {
@@ -350,8 +288,6 @@ impl FeedbackVector {
         self.codes.borrow().get(&stamp).is_some_and(|cf| cf.hot_bits != 0)
     }
 
-    /// True if all loops in the code object with `stamp` were permanently
-    /// rejected.
     #[inline]
     pub fn is_code_loops_rejected(&self, stamp: u64) -> bool {
         if !self.has_entries.get() {
@@ -360,9 +296,6 @@ impl FeedbackVector {
         self.codes.borrow().get(&stamp).is_some_and(|cf| cf.all_rejected)
     }
 
-    /// Mark `(stamp, backjmp_pc)` as a hot compiled loop for immediate
-    /// re-entry on subsequent back-edges, updating `stamp`'s summary and `cx`'s
-    /// inline hot-loop Bloom filter.
     pub fn mark_loop_hot(&self, cx: &Cx, stamp: u64, backjmp_pc: usize, hot_bits: u16, all_decided: bool) {
         let Ok(pc) = u32::try_from(backjmp_pc) else {
             return;
@@ -376,10 +309,6 @@ impl FeedbackVector {
         cx.set_native_hot_bloom(cx.native_hot_bloom() | stamp_bloom(stamp));
     }
 
-    /// Mark `(stamp, backjmp_pc)` permanently rejected and update `stamp`'s
-    /// summary (`hot_bits`, `all_decided`, `all_rejected`). If this clears the
-    /// last hot loop of `stamp`, rebuilds `cx`'s hot Bloom filter so rejected
-    /// code no longer triggers the hot activation-entry path.
     pub fn mark_loop_rejected(
         &self,
         cx: &Cx,
@@ -412,9 +341,6 @@ impl FeedbackVector {
         }
     }
 
-    /// Speculatively set an enclosing undecided outer loop's bit in `stamp`'s
-    /// `hot_bits` so the outer loop probes immediately on its very next
-    /// back-edge without marking it `LoopState::Hot` yet.
     pub fn promote_outer_loop(&self, cx: &Cx, stamp: u64, hot_bits: u16, all_decided: bool) {
         self.codes.borrow_mut().insert(stamp, CodeFeedback { hot_bits, all_decided, all_rejected: false });
         self.has_entries.set(true);
@@ -422,9 +348,6 @@ impl FeedbackVector {
         cx.set_native_hot_bloom(cx.native_hot_bloom() | stamp_bloom(stamp));
     }
 
-    // ---- G8 Contextual Dispatch & Call-Site Feedback (#1299) ----
-
-    /// Current optimization state for `(stamp, ctx)`.
     #[inline]
     pub fn opt_context_state(&self, stamp: u64, ctx: CallContext) -> OptContextState {
         if !self.has_opt_entries.get() {
@@ -442,7 +365,6 @@ impl FeedbackVector {
         }
     }
 
-    /// Increment call count for `(stamp, ctx)` and return the updated count.
     pub fn bump_opt_call(&self, stamp: u64, ctx: CallContext) -> u32 {
         self.has_opt_entries.set(true);
         let mut guard = self.opt.borrow_mut();
@@ -452,7 +374,6 @@ impl FeedbackVector {
         e.calls
     }
 
-    /// True if `stamp` currently has at least one compiled contextual opt-tier version.
     #[inline(always)]
     pub fn has_opt_version(&self, stamp: u64) -> bool {
         if !self.has_opt_versions.get() {
@@ -461,8 +382,6 @@ impl FeedbackVector {
         self.opt.borrow().as_deref().and_then(|o| o.opt_version_counts.get(&stamp).copied()).unwrap_or(0) > 0
     }
 
-    /// True if `stamp` can still compile another specialized version under
-    /// [`MAX_CONTEXT_VERSIONS`].
     #[inline]
     pub fn can_specialize_more(&self, stamp: u64) -> bool {
         if !self.has_opt_versions.get() {
@@ -472,9 +391,6 @@ impl FeedbackVector {
             < MAX_CONTEXT_VERSIONS as u8
     }
 
-    /// Record an ineligible-argument miss for `stamp`. Returns `true` when
-    /// `stamp` has no compiled opt versions and has missed at least 4 times,
-    /// signaling that `NO_NATIVE` should be stamped so future calls skip in 1 bit test.
     pub fn record_opt_miss(&self, stamp: u64) -> bool {
         if self.has_opt_version(stamp) {
             return false;
@@ -487,8 +403,6 @@ impl FeedbackVector {
         *c >= 4
     }
 
-    /// True if `stamp` has no compiled opt versions and has already exhausted
-    /// its ineligible-argument miss budget (`>= 4`).
     #[inline]
     pub fn is_opt_exhausted(&self, stamp: u64) -> bool {
         if !self.has_opt_entries.get() || self.has_opt_version(stamp) {
@@ -497,9 +411,6 @@ impl FeedbackVector {
         self.opt.borrow().as_deref().and_then(|o| o.opt_misses.get(&stamp).copied()).unwrap_or(0) >= 4
     }
 
-    /// Total number of active compiled contextual opt-tier versions across all
-    /// closures on this isolate (used by tests to pin `#1299` contextual
-    /// specialization independently of Tier 1 pure closures).
     pub fn total_opt_versions(&self) -> usize {
         if !self.has_opt_versions.get() {
             return 0;
@@ -507,7 +418,6 @@ impl FeedbackVector {
         self.opt.borrow().as_deref().map_or(0, |o| o.opt_version_counts.values().map(|&c| c as usize).sum())
     }
 
-    /// Record that `(stamp, ctx)` was compiled into an active opt-tier version.
     pub fn mark_opt_compiled(&self, stamp: u64, ctx: CallContext) {
         self.has_opt_entries.set(true);
         self.has_opt_versions.set(true);
@@ -548,7 +458,6 @@ impl FeedbackVector {
         false
     }
 
-    /// Permanently reject `(stamp, ctx)` for opt-tier specialization.
     pub fn mark_opt_rejected(&self, stamp: u64, ctx: CallContext) {
         self.has_opt_entries.set(true);
         let mut guard = self.opt.borrow_mut();
@@ -561,7 +470,6 @@ impl FeedbackVector {
         }
     }
 
-    /// Record an observed `(callee_stamp, ctx)` at call site `(caller_stamp, call_pc)`.
     pub fn record_call_site(&self, caller_stamp: u64, call_pc: u32, callee_stamp: u64, ctx: CallContext) {
         self.has_opt_entries.set(true);
         let mut guard = self.opt.borrow_mut();
@@ -583,7 +491,6 @@ impl FeedbackVector {
         }
     }
 
-    /// Query the inline cache for `(caller_stamp, call_pc)`.
     #[inline]
     pub fn call_site_ic(&self, caller_stamp: u64, call_pc: u32) -> Option<CallSiteIC> {
         if !self.has_opt_entries.get() {
@@ -629,8 +536,6 @@ mod tests {
         assert!(fb.has_hot_loop(99));
         assert!(!fb.is_code_loops_rejected(99));
 
-        // Once the second loop is rejected, `all_decided` throttles non-hot
-        // back-edges to 1023 while keeping bit 0 hot for immediate re-entry.
         fb.loops.borrow_mut().insert((99, 20), LoopState::Rejected);
         fb.codes.borrow_mut().insert(99, CodeFeedback { hot_bits: 1u16 << 0, all_decided: true, all_rejected: false });
         assert_eq!(fb.activation_state(99, 127), (1023, 1));

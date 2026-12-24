@@ -2,7 +2,6 @@
 //! `contexts.rs`): R code as calls of `fn`, `catch`, `stop`, `onexit`,
 //! `return`, `log`, `seq`, `gc`, `fresh` and `peek`, evaluated over the
 //! real context API.
-
 #![allow(clippy::undocumented_unsafe_blocks, dead_code)]
 
 use robigo_rtcore::types::*;
@@ -13,11 +12,8 @@ use robigo_rtcore::{
 use std::cell::{Cell, RefCell};
 
 thread_local! {
-    /// The isolate of the running test ([`iso`]), for the C stand-ins'
-    /// hooks; null when none lives.
     pub static ISO: Cell<*mut Isolate> = const { Cell::new(std::ptr::null_mut()) };
     pub static LOG: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-    /// the innermost `(catch ...)` records, innermost last
     pub static CATCHERS: RefCell<Vec<ContextId>> = const { RefCell::new(Vec::new()) };
     pub static LOOKED: RefCell<Option<(i32, String)>> = const { RefCell::new(None) };
     pub static FILLS: Cell<u32> = const { Cell::new(0) };
@@ -31,7 +27,6 @@ pub fn take_log() -> Vec<String> {
     LOG.with_borrow_mut(std::mem::take)
 }
 
-/// A test's isolate: [`ISO`] names it while it lives, and nothing after.
 pub struct TestIso(OwnedIsolate);
 
 impl TestIso {
@@ -78,7 +73,6 @@ pub fn text(r: Ref<'_>) -> String {
     }
 }
 
-/// A call `(head args...)`.
 pub fn lang<'g>(cx: &'g Cx, head: &str, args: &[Ref<'g>]) -> Ref<'g> {
     let mut l = cx.nil();
     for &a in args.iter().rev() {
@@ -87,8 +81,6 @@ pub fn lang<'g>(cx: &'g Cx, head: &str, args: &[Ref<'g>]) -> Ref<'g> {
     cx.lcons(cx.install(head.as_bytes()).unwrap().into(), l).unwrap()
 }
 
-/// A fresh object standing for an environment (records compare frames by
-/// identity only).
 pub fn env<'g>(cx: &'g Cx) -> Ref<'g> {
     cx.cons(cx.nil(), cx.nil()).unwrap()
 }
@@ -111,8 +103,6 @@ pub fn eval_discard(cx: &mut Cx, e: Root<'_>, rho: Root<'_>) -> RResult<()> {
     cx.scope(|cx, s| eval(cx, e, rho, s.out(cx)))
 }
 
-/// An exit to the innermost `(catch ...)` (or the top level), carrying
-/// `msg`: what S1's `stop` does once handlers chose the target.
 pub fn stop(cx: &mut Cx, msg: Root<'_>) -> RError {
     // only a catcher inside the current top-level record is seen
     // (`R_ToplevelExec` empties the handler stack)
@@ -198,8 +188,6 @@ pub fn eval(cx: &mut Cx, e: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()
                 out.set(cx, cx.nil());
                 Ok(())
             }
-            // a new string vector with the value's text: an object that only
-            // the code it is handed to holds
             "fresh" => {
                 let v = s.out(cx);
                 let vr = v.root();
@@ -220,7 +208,6 @@ pub fn eval(cx: &mut Cx, e: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()
     })
 }
 
-/// `(fn BODY)`: a closure call, its frame fresh, `BODY` evaluated in it.
 pub fn call_fn(cx: &mut Cx, call: Root<'_>, body: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
         let fenv = s.root(cx, env(cx));
@@ -238,7 +225,6 @@ pub fn call_fn(cx: &mut Cx, call: Root<'_>, body: Root<'_>, rho: Root<'_>, out: 
     })
 }
 
-/// `(catch EXPR)`: `EXPR`'s value, or the message of a `(stop ...)` in it.
 pub fn catch(cx: &mut Cx, call: Root<'_>, expr: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
         let fenv = s.root(cx, env(cx));
@@ -261,8 +247,6 @@ pub fn catch(cx: &mut Cx, call: Root<'_>, expr: Root<'_>, rho: Root<'_>, out: Ou
     })
 }
 
-/// Run `prog` at the top level: its value as text, or the error that
-/// reached the top level.
 pub fn run(cx: &mut Cx, prog: impl for<'g> FnOnce(&'g Cx) -> Ref<'g>) -> Result<String, String> {
     cx.scope(|cx, s| {
         let e = s.root(cx, prog(cx));
@@ -280,8 +264,6 @@ pub fn run(cx: &mut Cx, prog: impl for<'g> FnOnce(&'g Cx) -> Ref<'g>) -> Result<
     })
 }
 
-/// A collection with the isolate's roots: churn until the vector limit
-/// refuses, then `need_gc` (the tests' isolates have no safepoints yet).
 pub fn collect(cx: &mut Cx) {
     let refused = (0..10_000).find_map(|_| cx.alloc_vector::<f64>(1 << 15).err()).expect("no allocation was refused");
     cx.need_gc(refused).unwrap();

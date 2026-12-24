@@ -1,13 +1,9 @@
-//! The buffer alone, on a fake descriptor: an in-memory file whose system
-//! calls are logged and can fail on the Nth write or at close.
-
 use super::*;
 
 const ENOSPC: i32 = 28;
 
 #[derive(Default)]
 struct Log {
-    /// Each write(2)'s bytes, in order (the failed ones too, empty).
     writes: Vec<Vec<u8>>,
     reads: usize,
     seeks: usize,
@@ -19,14 +15,10 @@ struct Fake {
     blksize: u64,
     chr_tty: bool,
     append: bool,
-    /// write(2) calls so far; the one numbered `fail_write` (1-based) and
-    /// every later one up to `fail_until` fail with ENOSPC.
     nwrites: usize,
     fail_write: Option<usize>,
     fail_until: usize,
-    /// At most this many bytes per write(2) (a short write).
     max_write: usize,
-    /// The first this many write(2) calls write nothing.
     zero_writes: usize,
     close_errno: Option<i32>,
     log: std::rc::Rc<std::cell::RefCell<Log>>,
@@ -172,12 +164,8 @@ fn xsputn_writes_whole_blocks_directly_and_buffers_the_rest() {
     let (mut s, log) = open(Fake::new(4096), "wb");
     let data = vec![7u8; 10000];
     assert_eq!(s.fwrite(&data), 10000);
-    // a fresh stream: the empty buffer's flush writes nothing, two blocks
-    // go directly, 1808 bytes wait
     assert_eq!(lens(&log), [8192]);
     assert_eq!(s.write_ptr - s.write_base, 1808);
-    // 100 more fill the buffer partly (1908); 5000 then fill it (2188),
-    // flush it, and the remaining 2812 (less than a block) are buffered
     s.fwrite(&[1; 100]);
     s.fwrite(&[2; 5000]);
     assert_eq!(lens(&log), [8192, 4096]);
@@ -193,8 +181,6 @@ fn a_failed_flush_drops_the_buffer_and_fwrite_reports_the_short_count() {
     f.fail_until = 1;
     let (mut s, log) = open(f, "wb");
     assert_eq!(s.fwrite(&[1; 4000]), 4000);
-    // 96 fit; the flush of the full buffer fails: the 4096 are gone, and
-    // fwrite counts what it put before the flush
     assert_eq!(s.fwrite(&[2; 200]), 96);
     assert_eq!(s.errno, ENOSPC);
     assert!(s.err_seen);
@@ -332,8 +318,6 @@ fn a_seek_within_the_read_buffer_reads_nothing_more() {
     let data: Vec<u8> = (0..100u8).collect();
     let (mut s, log) = open(Fake::new(4096).with_data(&data), "r");
     assert_eq!(s.fgetc(), Some(0));
-    // the offset is not known yet (fopen's `_IO_pos_BAD`, which a read
-    // leaves): the first seek reads the block again
     assert_eq!(s.fseeko(50, Whence::Set), 0);
     assert_eq!(log.borrow().reads, 2);
     let reads = log.borrow().reads;
@@ -350,8 +334,6 @@ fn a_seek_within_the_read_buffer_reads_nothing_more() {
 
 #[test]
 fn switching_from_writing_to_reading_through_fseeko() {
-    // file_vfprintf then file_read, as connections.c switches: ftello,
-    // fseeko to the other position
     let (mut s, log) = open(Fake::new(4096).with_data(b"0123456789"), "r+");
     assert_eq!(s.fseeko(4, Whence::Set), 0);
     assert_eq!(s.vfprintf(&[b"ab"]), 2);

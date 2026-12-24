@@ -12,46 +12,35 @@
 //! state after its first byte and after its last.
 //!
 //! None of this runs when `keep.source` is FALSE.
-
 #![allow(unsafe_code)]
 
 use robigo_heap::types::*;
 use robigo_heap::{NeedGc, Sexp};
 use robigo_rtcore::Cx;
 
-/// gram.y's `ParseState` position after a character is read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Pos {
-    /// `xxlineno`: the line, as `#line` directives number it.
     pub line: i32,
-    /// `xxbyteno`: bytes read on the line.
     pub byte: i32,
-    /// `xxcolno`: the display column (tabs to multiples of 8).
     pub col: i32,
     /// `xxparseno`: lines read ("it counts parsed lines, not official
     /// lines"): `#line` does not change it.
     pub parsed: i32,
 }
 
-/// A `#line N "file"` directive's filename, in effect from byte `from` on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Alias {
     pub from: usize,
     pub filename: Vec<u8>,
 }
 
-/// The position state after each byte of a source text.
 #[derive(Debug)]
 pub(crate) struct Positions {
-    /// `after[i]`: the state after byte `i` was read.
     after: Vec<Pos>,
-    /// The state after the whole text (or the start state, for an empty one).
     end: Pos,
-    /// The `#line` directives' filenames, in order.
     pub aliases: Vec<Alias>,
 }
 
-/// `R_InitSrcRefState`'s start: line 1, column 0, byte 0, parsed line 1.
 const START: Pos = Pos { line: 1, byte: 0, col: 0, parsed: 1 };
 
 impl Positions {
@@ -127,32 +116,26 @@ impl Positions {
         Positions { after, end, aliases }
     }
 
-    /// The state after byte `i` (`i` within the text).
     pub(crate) fn after(&self, i: usize) -> Pos {
         self.after[i]
     }
 
-    /// The state after the whole text.
     pub(crate) fn end(&self) -> Pos {
         self.end
     }
 
-    /// makeSrcref's eight fields for the bytes `first..=last`.
     // R: gram.y:makeSrcref
     pub(crate) fn fields(&self, first: usize, last: usize) -> [i32; 8] {
         let (f, l) = (self.after(first), self.after(last));
         [f.line, f.byte, l.line, l.byte, f.col, l.col, f.parsed, l.parsed]
     }
 
-    /// attachSrcrefs' `wholeSrcref`: from the start (line 1, byte 0,
-    /// column 0, parsed line 1) to `last`.
     // R: gram.y:attachSrcrefs
     pub(crate) fn whole(last: Pos) -> [i32; 8] {
         [1, 0, last.line, last.byte, 0, last.col, 1, last.parsed]
     }
 }
 
-/// The length of the UTF-8 sequence that lead byte `c` starts (utf8clen).
 // R: util.c:utf8clen
 fn utf8_len(c: u8) -> i32 {
     match c {
@@ -195,7 +178,6 @@ pub(crate) unsafe fn make(cx: &Cx, v: [i32; 8], srcfile: Sexp, class: Sexp) -> R
 mod tests {
     use super::*;
 
-    /// The lexer's directives in `src`.
     fn dirs(src: &str) -> Vec<robigo_syntax::LineDirective> {
         robigo_syntax::lexer::Lexer::new(src).lex().unwrap().line_directives
     }
@@ -204,8 +186,6 @@ mod tests {
         Positions::new(src.as_bytes(), true, true, |_| false, &dirs(src))
     }
 
-    /// GNU R 4.6.2's srcrefs for `f <- function(x) {\n  y <- x + 1\n  y * 2\n}`
-    /// (recorded: parse(text = , keep.source = TRUE)).
     #[test]
     fn the_fields_are_gnu_rs_for_a_function_and_its_braces() {
         let src = "f <- function(x) {\n  y <- x + 1\n  y * 2\n}\ng <- 3\n";
@@ -223,8 +203,6 @@ mod tests {
         assert_eq!(Positions::whole(p.end()), [1, 0, 6, 0, 0, 0, 1, 6]);
     }
 
-    /// A tab rounds the column to a multiple of 8 (recorded: `\tx <- 1`
-    /// starts at byte 2, column 9).
     #[test]
     fn a_tab_rounds_the_column() {
         let src = "if (TRUE) {\n\tx <- 1\n}\n";
@@ -233,8 +211,6 @@ mod tests {
         assert_eq!(p.fields(x, x + "x <- 1".len() - 1), [2, 2, 2, 7, 9, 14, 2, 2]);
     }
 
-    /// `#line 40 "other.R"`: the next line is 40, the parsed line goes on
-    /// (recorded: 40 1 40 6 1 6 3 3), and the file is an alias from there.
     #[test]
     fn a_line_directive_renumbers_the_lines_not_the_parsed_ones() {
         let src = "a <- 1\n#line 40 \"other.R\"\nb <- 2\nc <- 3\n";
@@ -247,10 +223,6 @@ mod tests {
         assert_eq!(p.aliases, vec![Alias { from: b, filename: b"other.R".to_vec() }]);
     }
 
-    /// A multibyte character inside a string counts its continuation
-    /// bytes twice in the byte position, as gram.y's StringValue does
-    /// (recorded: `s <- "éé"; t <- 1` gives 1 1 1 13 1 9 1 1 and
-    /// 1 16 1 21 12 17 1 1).
     #[test]
     fn a_multibyte_character_in_a_string_counts_its_bytes_twice_in_a_multibyte_locale() {
         let src = "s <- \"\u{e9}\u{e9}\"; t <- 1\n";
@@ -272,7 +244,6 @@ mod tests {
         assert_eq!(p.fields(t, t + 5), [1, 14, 1, 19, 14, 19, 1, 1]);
     }
 
-    /// A `#` inside a string, or not first on its line, is no directive.
     #[test]
     fn only_a_comment_first_on_its_line_is_a_directive() {
         let src = "x <- \"\n#line 9\"\ny <- 1 #line 9\n";

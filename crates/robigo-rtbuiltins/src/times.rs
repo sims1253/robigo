@@ -1,12 +1,6 @@
-//! times.c & sysutils.c's time and time-limit builtins: `currentTime()`,
-//! `.Internal(Sys.time())`, `proc.time()`, `.Internal(setTimeLimit)`, and
-//! `.Internal(setSessionTimeLimit)`.
-
 use crate::attrib::{Attr, Attrs};
 use robigo_rtcore::{Args, Char, Cx, Encoding, Out, RResult, RSym, Root};
 
-/// `currentTime()`: `(double) tp.tv_sec + 1e-9 * (double) tp.tv_nsec` of
-/// the wall clock (`timespec_get(..., TIME_UTC)`).
 // R: times.c:currentTime
 #[track_caller]
 pub fn current_time(why: robigo_inputs::Why) -> f64 {
@@ -25,15 +19,12 @@ pub fn current_time(why: robigo_inputs::Why) -> f64 {
     }
 }
 
-/// `.Internal(Sys.time())`: [`current_time`].
 // R: times.c:do_systime
 pub fn do_systime(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("Sys.time", true).check_arity(cx, call, args)?;
     cx.build_scalar(out, current_time(robigo_inputs::Why::blocks("Sys.time()")))
 }
 
-/// `proc.time()` (primitive): 5-element double vector (`user.self`,
-/// `sys.self`, `elapsed`, `user.child`, `sys.child`) of class `"proc_time"`.
 // R: sysutils.c:do_proctime
 pub fn do_proctime(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("proc.time", false).check_arity(cx, call, args)?;
@@ -55,7 +46,6 @@ pub fn do_proctime(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     })
 }
 
-/// `.Internal(setTimeLimit(cpu, elapsed, transient))`.
 // R: sysutils.c:do_setTimeLimit
 pub fn do_settimelimit(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("setTimeLimit", true).check_arity(cx, call, args)?;
@@ -67,7 +57,6 @@ pub fn do_settimelimit(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
     Ok(())
 }
 
-/// `.Internal(setSessionTimeLimit(cpu, elapsed))`.
 // R: sysutils.c:do_setSessionTimeLimit
 pub fn do_setsessiontimelimit(
     cx: &mut Cx,

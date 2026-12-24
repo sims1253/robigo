@@ -4,7 +4,6 @@
 //! a slot frame), and its method's frame, which outlives its call, must
 //! not read it any more. Its own test binary, so that the mode reaches no
 //! other test.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![allow(clippy::undocumented_unsafe_blocks)]
 
@@ -29,8 +28,6 @@ fn value<'g>(cx: &'g Cx, env: Root<'_>, name: &str) -> robigo_rtcore::Ref<'g> {
     }
 }
 
-/// Run `body` in a function record of frame `f` (the call begun and ended
-/// around it, as a return).
 fn in_call(cx: &mut Cx, f: Root<'_>, body: impl FnOnce(&mut Cx) -> RResult<()>) {
     cx.begin_call(f);
     cx.scope(|cx, s| {
@@ -88,8 +85,6 @@ fn a_methods_frame_outlives_its_generics_poisoned_frame() {
         cx.cleanup_envir(generic, None);
         cx.recycle_frame(generic, None);
         assert!(cx.slot_frame_shape(generic.bind(cx)).is_none(), "the generic's frame was not poisoned");
-        // the method's frame holds the promises, and reads nothing of the
-        // generic's frame
         let m = method.bind(cx).sexp();
         assert!(matches!(unsafe { cx.arg_slot_raw(m, 0) }, Some(ArgSlot::Promise(_))));
         assert!(unsafe { cx.frame_slot_raw(m, sh.bind(cx).sexp(), 1) }.is_some());

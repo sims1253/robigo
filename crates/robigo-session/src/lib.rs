@@ -1,11 +1,3 @@
-//! robigo-session: typed session configuration, hook-layer assembly,
-//! environment/Renviron preparation, platform stack/signal helpers, and shared
-//! front-end metadata used by `robigo-rtapi`, `robigo-cli`, and `robigo-libr`.
-//!
-//! `robigo-session` sits between `robigo-rt` and `robigo-rtapi` in the runtime
-//! dependency DAG, denying `unsafe_code` at the crate root so every front-end
-//! and session startup boundary is cleanly typed and audited.
-
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 #![deny(unsafe_code)]
 

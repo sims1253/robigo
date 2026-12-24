@@ -223,7 +223,6 @@
 //!     assert_eq!(res.unwrap().bind(cx).len(), Some(2));
 //! });
 //! ```
-
 #![cfg_attr(test, allow(clippy::disallowed_methods))] // inputs: unit tests read the machine directly, no start
 #![deny(unsafe_code)]
 
@@ -264,12 +263,9 @@ mod sym;
 mod sys;
 pub use sys::map_file_readonly;
 
-/// GNU R's `R_XLEN_T_MAX`, the longest vector: 2^52 where `size_t` is wider
-/// than 4 bytes (`LONG_VECTOR_SUPPORT`), else `R_LEN_T_MAX` (`INT_MAX`).
 // R: Rinternals.h:R_XLEN_T_MAX
 #[cfg(target_pointer_width = "64")]
 pub const R_XLEN_T_MAX: i64 = 4_503_599_627_370_496;
-/// (Without long vectors: see the 64-bit definition.)
 #[cfg(target_pointer_width = "32")]
 pub const R_XLEN_T_MAX: i64 = i32::MAX as i64;
 // (every length below it is a usize)
@@ -349,7 +345,6 @@ pub use root::{Args, Global, Out, Root, Scope};
 pub use sym::{RSym, SymId};
 pub use vstack::{Slot, Tag, poison_dead};
 
-// The sizes the hot paths rely on (docs/g3.md §2.2, §6.5, §9.2).
 const _: () = {
     const WORD: usize = size_of::<usize>();
     // (an object word: a pointer, 8 bytes on every target: G5's D1)
@@ -364,8 +359,6 @@ const _: () = {
     assert!(size_of::<Char<'static>>() == OBJ);
     // an `align(16)` slot: a tag word and a payload word, 16 bytes
     assert!(size_of::<Slot>() == 16 && align_of::<Slot>() == 16);
-    // contexts (docs/g3.md §6.5): handles are a word, the jump target an
-    // exit carries too
     assert!(size_of::<ContextId>() == WORD);
     assert!(size_of::<RResult<ContextId>>() == WORD);
     assert!(size_of::<Landing>() == 2 * WORD);

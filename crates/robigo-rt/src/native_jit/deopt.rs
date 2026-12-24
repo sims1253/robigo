@@ -19,7 +19,6 @@
 //! `return()`, `tryCatch()`, warnings, and moving GC all behave identically to
 //! running unoptimized bytecode in the VM — without ever replaying a committed
 //! side effect.
-
 #![allow(unsafe_code)]
 
 use crate::ir::Reg;
@@ -28,61 +27,44 @@ use robigo_heap::Sexp;
 use robigo_rtcore::{Cx, RResult, RawFunctionContext, Root, Slot, SlotInit, ctxt};
 use std::ptr::NonNull;
 
-/// Materialization state of one formal or local binding in a deoptimized
-/// closure frame.
 #[derive(Clone, Copy, Debug)]
 pub enum MaterializedSlot {
-    /// Bound plain value (unboxed scalar or boxed `Sexp`).
     Value(Slot),
     /// Bound constant ASCII string (index into `const_strings`), allocated
     /// after all raw `Sexp`s are rooted so moving GC is safe (`#1299`).
     ConstStr(u32),
-    /// Unforced delayed argument promise (`expr` evaluated in caller's env,
-    /// optional precomputed value, `bytecode` flag).
-    Delayed { expr: Sexp, precomputed: Option<Slot>, bytecode: bool },
-    /// Forced argument promise keeping its original `expr` for `substitute()`.
-    Forced { expr: Sexp, value: Slot },
-    /// Omitted formal with a default expression (delayed in callee's own frame,
-    /// `MISSING = 2`).
+    Delayed {
+        expr: Sexp,
+        precomputed: Option<Slot>,
+        bytecode: bool,
+    },
+    Forced {
+        expr: Sexp,
+        value: Slot,
+    },
     Default(Sexp),
-    /// Omitted formal with no default (`R_MissingArg`, `MISSING = 1`).
     Missing,
-    /// Local slot not yet assigned before `resume_pc` (stays unbound).
     Unbound,
 }
 
-/// Complete materialization description for one logical closure frame in a
-/// multi-frame deoptimization stack (`outermost -> innermost`).
 #[derive(Clone, Debug)]
 pub struct DeoptFrame {
-    /// The `CLOSXP` closure being resumed.
     pub fun: Sexp,
-    /// Its verified `Code` object (whose `shape` defines the slot frame).
     pub code: Sexp,
-    /// The `LANGSXP` call expression for `RCNTXT::call`.
     pub call: Sexp,
-    /// Bytecode PC where the VM will resume this frame.
     pub resume_pc: usize,
-    /// For non-innermost frames: the VM register that receives the inner
-    /// frame's return value before resuming at `resume_pc`.
     pub dst_reg: Option<Reg>,
-    /// Formal parameter states (`0..nargs`), in formal order.
     pub formals: Vec<MaterializedSlot>,
     /// Modified local slot bindings `(slot_index, slot_value)` in exact
     /// definition order (`slot_index >= formals.len()`).
     pub locals: Vec<(usize, Slot)>,
-    /// Modified local slots holding constant strings `(slot_index, str_idx)`.
     pub str_locals: Vec<(usize, u32)>,
-    /// Live VM registers `(reg, slot)` required at `resume_pc`.
     pub regs: Vec<(Reg, Slot)>,
-    /// Live VM registers holding constant strings `(reg, str_idx)`.
     pub str_regs: Vec<(Reg, u32)>,
     /// Visibility flag to restore on resume (`0` keep, `1` visible, `2` invisible).
     pub visible: u8,
 }
 
-/// Box `slot` into a rooted `Root<'s>` inside `s` (handles both unboxed
-/// scalars and already-boxed `Sexp`s safely across moving GC).
 fn root_slot<'s>(cx: &mut Cx, s: robigo_rtcore::Scope<'s>, slot: Slot) -> RResult<Root<'s>> {
     if let Some(obj) = slot.as_object() {
         // SAFETY: `obj` is a live `Sexp` rooted by the caller before this call.
@@ -94,11 +76,6 @@ fn root_slot<'s>(cx: &mut Cx, s: robigo_rtcore::Scope<'s>, slot: Slot) -> RResul
     }
 }
 
-/// Materialize `frames[0..]` (outermost first) onto the live `RCNTXT` stack,
-/// resume the innermost frame in the VM at its exact `resume_pc`, unwind back
-/// through each outer frame's continuation PC (`dst_reg` receiving the inner
-/// return value), and write the outermost return value into `out_slot`.
-///
 /// # Safety
 /// Every `Sexp` inside `frames` and `caller_rho` must be live in `cx`'s
 /// isolate at entry (they are immediately rooted in a `Scope` before any

@@ -5,15 +5,12 @@
 //! each program runs again with `ROBIGO_NO_INLINE`'s switch off: values,
 //! errors, `R_Visible`, `eval`'s and `bcEval`'s counts, and the depth limit
 //! must not differ.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 
 use common::*;
 use robigo_rtcore::{Cx, Ref};
 
-/// What a run leaves that R can observe: the value or the error, the
-/// visibility, and the evaluation counts it made from zero.
 #[derive(Debug, PartialEq)]
 struct Seen {
     result: Result<(Val, bool), String>,
@@ -55,7 +52,6 @@ fn both(r: &mut Session, src: &str) -> (Seen, Seen, u64) {
     (on, off, runs)
 }
 
-/// The global binding of `name`, a closure.
 fn closure(cx: &mut Cx, name: &str) -> robigo_heap::Sexp {
     cx.scope(|cx, s| {
         let sym = cx.install_rooted(s, name.as_bytes()).unwrap();
@@ -198,10 +194,6 @@ fn the_depth_limit_falls_where_real_calls_put_it() {
     assert!(runs > 0, "no inline run");
 }
 
-/// Formals written in place (package C's `SETCDR`) after the closure ran
-/// inline: its code is copied for the new formals at the next call
-/// (`code::reshape`), and the copy is judged again. Here the new formals
-/// are more than an inline frame holds, so the calls are real ones.
 #[test]
 fn code_reshaped_for_new_formals_is_judged_again() {
     let mut r = jit_isolated();
@@ -305,8 +297,6 @@ fn superassigning_eval_bodies_leave_what_real_calls_leave() {
     assert!(gctorture() || runs > 50, "inline runs: {runs}");
 }
 
-/// A `<<-` whose binding is locked or active is not buffered: the real call
-/// raises the error or calls the binding's function.
 #[test]
 fn locked_and_active_targets_are_left_to_the_real_call() {
     let mut r = jit_isolated();
@@ -340,8 +330,6 @@ fn locked_and_active_targets_are_left_to_the_real_call() {
     }
 }
 
-/// The depth limit falls at the same call when an inlined `Eval` body is
-/// the innermost one.
 #[test]
 fn the_depth_limit_falls_where_real_calls_put_it_in_eval_bodies() {
     let mut r = jit_isolated();
@@ -370,12 +358,6 @@ fn the_depth_limit_falls_where_real_calls_put_it_in_eval_bodies() {
     assert!(gctorture() || runs > 0, "no inline run");
 }
 
-/// Fused steps (a formal compared with a scalar and branched on, a call of
-/// a function looked up by name, a formal returned, arithmetic returned)
-/// are shortcuts through the instructions they stand for: where their
-/// preconditions fail (a string, NA, an integer overflow, an argument not
-/// forced yet), the run takes the instructions one by one, or gives up
-/// exactly where those would.
 #[test]
 fn fused_steps_leave_what_their_instructions_leave() {
     let mut r = jit_isolated();
@@ -398,11 +380,6 @@ fn fused_steps_leave_what_their_instructions_leave() {
     assert!(runs > 20, "inline runs: {runs}");
 }
 
-/// Argument code of one of the shapes an inline run computes directly (a
-/// variable, a variable and a scalar or a second variable under one
-/// operator) gives what running it gives: integer overflow, NA, a string
-/// operand and a non-number give up as the code would. (An NA result is
-/// compared as `is.na`: NaN equals nothing.)
 #[test]
 fn argument_shapes_leave_what_their_code_leaves() {
     let mut r = jit_isolated();
@@ -423,12 +400,6 @@ fn argument_shapes_leave_what_their_code_leaves() {
     assert!(runs > 50, "inline runs: {runs}");
 }
 
-/// Two unboxed doubles in an inline run's arithmetic and comparisons go
-/// straight to the kernels' double arms. What that leaves is what the
-/// general path leaves: which of NA and NaN survives, the sign of zero,
-/// infinities, and the other operand types, through the fused steps and
-/// argument shapes too. (NA and NaN are compared as 10 and 11: NaN equals
-/// nothing.)
 #[test]
 fn double_operands_leave_what_the_general_path_leaves() {
     let mut r = jit_isolated();
@@ -462,8 +433,6 @@ fn double_operands_leave_what_the_general_path_leaves() {
     }
 }
 
-/// `x[[i]]` of a plain list and `is.null` run inline (binarytrees' `check`):
-/// what they leave is what the real calls leave.
 #[test]
 fn list_reads_leave_what_the_real_calls_leave() {
     let mut r = jit_isolated();

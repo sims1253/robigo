@@ -18,7 +18,6 @@
 //!     kind of each
 //! heap_image check IMG [--base HEX]
 //!     the header's and tables' checks only (exit 0 or 3, as load)
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 //! heap_image reseal IMG
 //!     recompute the checksum in place (the forging mode's step)
@@ -33,7 +32,6 @@
 //! fixed test values. Native 64-bit targets only
 //! (its ranges are above 32 bits): on WebAssembly, which maps no image
 //! file, and on a 32-bit target it says so and exits 2.
-
 #![allow(clippy::undocumented_unsafe_blocks)]
 
 #[cfg(target_family = "wasm")]
@@ -78,7 +76,6 @@ mod native {
         Spec { base, span: 1 << 32, build_id: BUILD, key: KEY, numeric: image::NumericPolicy::Exact }
     }
 
-    /// A deterministic generator (xorshift).
     struct Rng(u64);
 
     impl Rng {
@@ -93,9 +90,6 @@ mod native {
         }
     }
 
-    /// About `n` objects in R's boot-heap mix (the default start's freeze:
-    /// mostly pairlist and call nodes, then strings and short vectors; 57
-    /// bytes an object on average), frozen, plus a few ordinary ones.
     fn synthetic(c: &mut Core, n: usize, n_ordinary: usize) -> Roots {
         unsafe {
             let nil = c.nil();
@@ -163,7 +157,6 @@ mod native {
         std::process::exit(2)
     }
 
-    /// The value after flag `name`; a flag without one is a usage error.
     fn arg<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
         let i = args.iter().position(|a| a == name)?;
         Some(args.get(i + 1).map(String::as_str).unwrap_or_else(|| usage()))

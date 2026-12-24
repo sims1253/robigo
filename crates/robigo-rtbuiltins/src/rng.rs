@@ -1,17 +1,9 @@
-//! RNG.c: the generator's state and `.Random.seed` (`GetRNGstate`,
-//! `PutRNGstate`), `.Internal(RNGkind(kind, normal.kind, sample.kind))`
-//! and `.Internal(set.seed(seed, kind, normal.kind, sample.kind))`. The
-//! generators are robigo-numerics' port (`robigo_numerics::rng`); the
-//! state GNU R keeps in RNG.c's statics (`RNG_kind`, `N01_kind`,
-//! `Sample_kind`, `BM_norm_keep`, `dummy`) is the isolate's [`RngState`].
-
 use crate::util::not_yet;
 use robigo_numerics::rng::{N01Kind, NeedTaocp1997Init, Rng, RngKind, SampleKind};
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Cx, Out, RResult, RSym, Root, Scope};
 use std::cell::RefCell;
 
-/// The isolate's generator: RNG.c's statics.
 pub struct RngState(RefCell<Rng>);
 robigo_rtcore::impl_blocking_ext!(RngState);
 
@@ -19,8 +11,6 @@ const RNG_DEFAULT: RngKind = RngKind::MersenneTwister;
 const N01_DEFAULT: N01Kind = N01Kind::Inversion;
 const SAMPLE_DEFAULT: SampleKind = SampleKind::Rejection;
 
-/// Run `f` on the isolate's generator (installed on first use, in GNU R's
-/// initial state).
 pub fn with_rng<R>(cx: &mut Cx, f: impl FnOnce(&mut Rng) -> R) -> R {
     if cx.ext::<RngState>().is_none() {
         cx.set_ext(RngState(RefCell::new(Rng::default())));
@@ -35,8 +25,6 @@ fn seeds_sym<'s>(cx: &mut Cx, s: Scope<'s>) -> Root<'s> {
     s.root(cx, sym)
 }
 
-/// `GetSeedsFromVar()`: `.Random.seed` in the global environment's frame
-/// (a promise forced), R_UnboundValue if none.
 // R: RNG.c:GetSeedsFromVar
 fn get_seeds_from_var<'s>(cx: &mut Cx, s: Scope<'s>) -> RResult<Root<'s>> {
     let sym = seeds_sym(cx, s);
@@ -96,13 +84,11 @@ fn rng_init(cx: &mut Cx, kind: RngKind, seed: u32) -> RResult<()> {
     Ok(())
 }
 
-/// `Randomize(kind)`: seeded from the time and the process id.
 // R: RNG.c:Randomize
 fn randomize(cx: &mut Cx, kind: RngKind) -> RResult<()> {
     rng_init(cx, kind, time_to_seed(robigo_inputs::Why::blocks("Randomize: the RNG seeded from the clock")))
 }
 
-/// `FixupSeeds(kind, initial)`.
 // R: RNG.c:FixupSeeds
 fn fixup_seeds(cx: &mut Cx, kind: RngKind, initial: bool) -> RResult<()> {
     if with_rng(cx, |r| r.fixup_seeds(kind, initial)) {
@@ -186,7 +172,6 @@ fn get_rng_kind(cx: &mut Cx, seeds: Option<Root<'_>>) -> RResult<bool> {
     Ok(false)
 }
 
-/// GetRNGkind's `invalid:` label: the defaults, a fresh seed, written out.
 fn invalid(cx: &mut Cx) -> RResult<bool> {
     with_rng(cx, |r| {
         r.kind = RNG_DEFAULT;
@@ -206,8 +191,6 @@ fn sample_kind(code: i32) -> Option<SampleKind> {
     }
 }
 
-/// `GetRNGstate()`: the generator from `.Random.seed`, or seeded from the
-/// time when there is none.
 // R: RNG.c:GetRNGstate
 pub fn get_rng_state(cx: &mut Cx) -> RResult<()> {
     cx.scope(|cx, s| {
@@ -314,7 +297,6 @@ fn rng_kind(cx: &mut Cx, newkind: i32) -> RResult<()> {
     put_rng_state(cx)
 }
 
-/// `unif_rand()`.
 // R: RNG.c:unif_rand
 pub fn unif_rand(cx: &mut Cx) -> RResult<f64> {
     if with_rng(cx, |r| r.kind) == RngKind::UserUnif {
@@ -323,7 +305,6 @@ pub fn unif_rand(cx: &mut Cx) -> RResult<f64> {
     Ok(with_rng(cx, |r| r.unif_rand()))
 }
 
-/// `Norm_kind(kind)`.
 // R: RNG.c:Norm_kind
 fn norm_kind(cx: &mut Cx, kind: i32) -> RResult<()> {
     let rng = with_rng(cx, |r| r.kind);
@@ -357,7 +338,6 @@ fn norm_kind(cx: &mut Cx, kind: i32) -> RResult<()> {
     put_rng_state(cx)
 }
 
-/// `Samp_kind(kind)`.
 // R: RNG.c:Samp_kind
 fn samp_kind(cx: &mut Cx, kind: i32) -> RResult<()> {
     let kind = if kind == -1 { SAMPLE_DEFAULT as i32 } else { kind };
@@ -370,13 +350,10 @@ fn samp_kind(cx: &mut Cx, kind: i32) -> RResult<()> {
     put_rng_state(cx)
 }
 
-/// `asInteger(x)` with its coercion warnings.
 fn as_int(cx: &mut Cx, x: Root<'_>) -> RResult<i32> {
     crate::coerce::vector::as_integer_warn(cx, x)
 }
 
-/// `.Internal(RNGkind(kind, normal.kind, sample.kind))`: the kinds in use
-/// (before any change), then each non-NULL one set.
 // R: RNG.c:do_RNGkind
 pub fn do_rngkind(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("RNGkind", true).check_arity(cx, call, args)?;
@@ -405,9 +382,6 @@ pub fn do_rngkind(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
     })
 }
 
-/// `.Internal(set.seed(seed, kind, normal.kind, sample.kind))`: the kinds
-/// set as `RNGkind` sets them, then the generator seeded with `seed` (the
-/// time for NULL).
 // R: RNG.c:do_setseed
 pub fn do_setseed(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("set.seed", true).check_arity(cx, call, args)?;

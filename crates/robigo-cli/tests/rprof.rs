@@ -1,6 +1,3 @@
-//! End-to-end `Rprof()` and `Rprofmem()` conformance tests (`#138`),
-//! validated directly against base R's `utils::summaryRprof()`.
-
 mod common;
 
 use std::process::Stdio;

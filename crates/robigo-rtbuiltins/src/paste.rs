@@ -6,7 +6,6 @@
 //! GNU R stores each coerced element back into the argument list
 //! (`SET_VECTOR_ELT(x, j, ...)`); here they are held in roots instead, so
 //! the list an R caller passed is never changed.
-
 use crate::coerce::{Strings, Uncoercible};
 use crate::text::{to_native, to_utf8};
 use crate::util::not_yet;
@@ -82,8 +81,6 @@ pub fn do_paste<const CODE: u8>(
         return zero(cx, do_collapse, out);
     }
     cx.scope(|cx, s| {
-        // coerce: an object through as.character() (method dispatch), a
-        // symbol to its name, anything else with coerceVector
         let mut elts: Vec<Option<Root<'_>>> = Vec::with_capacity(nx);
         // GNU R stores an object's as.character() value back into the list
         // (SET_VECTOR_ELT(x, j, ...)), whose link keeps a later method from
@@ -149,8 +146,6 @@ pub fn do_paste<const CODE: u8>(
         }
         let too_long = || Diag::error("result would exceed 2^31-1 bytes");
         if do_collapse {
-            // Fast path: collapsing a single already-character vector with an
-            // ASCII/fast-UTF8 separator (e.g. `paste(x, collapse = "")`).
             let out = if nx == 1 && elts[0].is_none() {
                 match try_collapse_fast(cx, x, collapse, out)? {
                     None => return Ok(()),
@@ -364,7 +359,6 @@ pub fn do_filepath(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, o
     })
 }
 
-/// GNU R's `zero_return`: `""` when collapsing, else `character(0)`.
 fn zero(cx: &mut Cx, collapse: bool, out: Out<'_>) -> RResult<()> {
     cx.build(out, |cx| {
         let mut v = cx.alloc_vector::<Char<'_>>(collapse as usize)?;
@@ -379,7 +373,6 @@ fn non_string(cx: &mut Cx, name: &str) -> robigo_rtcore::RError {
     cx.error(&format!("non-string argument to .Internal({name})"))
 }
 
-/// Element `j` of the list.
 fn elt<'g>(cx: &'g Cx, x: Root<'_>, j: usize) -> Ref<'g> {
     match x.bind(cx).view() {
         View::List(v) | View::Expr(v) => v.get(j),
@@ -387,18 +380,15 @@ fn elt<'g>(cx: &'g Cx, x: Root<'_>, j: usize) -> Ref<'g> {
     }
 }
 
-/// `eval(lang2(R_AsCharacterSymbol, xj), env)`, rooted.
 fn as_character<'s>(cx: &mut Cx, s: robigo_rtcore::Scope<'s>, xj: Root<'_>, env: Root<'_>) -> RResult<Root<'s>> {
     let call = s.capture(cx, |cx, out| cx.build(out, |cx| cx.lang2(cx.sym(RSym::AsCharacter).into(), xj.bind(cx))))?;
     s.capture(cx, |cx, out| cx.eval(call, env, out))
 }
 
-/// The first element of a character vector.
 fn first<'g>(cx: &'g Cx, r: Root<'_>) -> Char<'g> {
     r.bind(cx).as_vector::<Char<'_>>().unwrap().get(0)
 }
 
-/// `ENC_KNOWN(s) > 0`: marked latin1 or UTF-8.
 fn known(s: Str<'_>) -> bool {
     matches!(s.enc(), Enc::Latin1 | Enc::Utf8)
 }
@@ -412,10 +402,6 @@ fn mark(enc: Enc) -> Encoding {
     }
 }
 
-/// A lazily formatted argument to `paste`/`paste0`.
-/// Avoids eagerly formatting 50k+ integer/double/logical/raw vectors into
-/// intermediate byte buffers (and avoids re-formatting them on GC restarts
-/// inside `cx.fill_strings`).
 enum PasteSrc<'g> {
     Chars(&'g [Char<'g>], Char<'g>),
     One(Char<'g>),
@@ -530,8 +516,6 @@ impl<'g> PasteSrc<'g> {
     }
 }
 
-/// The arguments as lazy paste sources, from their roots (an object's
-/// `as.character()` value from `elts`).
 fn paste_srcs<'a>(cx: &'a Cx, x: Root<'_>, elts: &[Option<Root<'_>>]) -> Vec<PasteSrc<'a>> {
     (0..elts.len())
         .map(|j| {
@@ -541,8 +525,6 @@ fn paste_srcs<'a>(cx: &'a Cx, x: Root<'_>, elts: &[Option<Root<'_>>]) -> Vec<Pas
         .collect()
 }
 
-/// The arguments as strings, from their roots (an object's as.character()
-/// value from `elts`).
 fn strings_of<'a>(cx: &'a Cx, x: Root<'_>, elts: &[Option<Root<'_>>]) -> Vec<Strings<'a>> {
     (0..elts.len())
         .map(|j| {
@@ -552,7 +534,6 @@ fn strings_of<'a>(cx: &'a Cx, x: Root<'_>, elts: &[Option<Root<'_>>]) -> Vec<Str
         .collect()
 }
 
-/// A result over `INT_MAX` bytes ([`paste_all`], [`collapse_pieces`]).
 struct TooLong;
 
 /// Where [`paste_all`] puts each element, joined in a buffer: interned
@@ -562,7 +543,6 @@ struct TooLong;
 /// its one result at the end, so `paste(..., collapse =)` runs its loop in
 /// one interval, allocating no R object per element.
 trait PasteOut<'g> {
-    /// The first element to make.
     fn start(&self) -> usize;
     /// Element `i`, its bytes, whether ASCII, and its mark. True: stop the
     /// loop (a collection or an interrupt is due).
@@ -581,8 +561,6 @@ impl<'g> PasteOut<'g> for Fill<'g> {
     }
 }
 
-/// The elements' texts end to end (their ends and marks in `ans`), for
-/// the collapse.
 struct Pieces {
     pieces: Vec<u8>,
     ans: Vec<(usize, Enc)>,
@@ -653,8 +631,6 @@ fn paste_all<'g, O: PasteOut<'g>>(
     };
     let known_utf8 = loc.utf8;
     let mut buf = Vec::new();
-    // each argument's piece of element `i` (None: a zero-length argument),
-    // read once, with whether it is ASCII (the CHARSXP's mark)
     let mut pcs: Vec<Option<(Str<'_>, bool)>> = Vec::with_capacity(nx);
     for i in out.start()..maxlen {
         let (mut any_known, mut all_known, mut use_utf8, mut use_bytes) = (false, true, false, false);
@@ -734,7 +710,6 @@ fn paste_all<'g, O: PasteOut<'g>>(
     Ok(Ok(()))
 }
 
-/// The collapse of `do_paste`: the elements' texts joined by `collapse`.
 // R: paste.c:do_paste
 fn collapse_pieces<'g>(cx: &'g Cx, p: Pieces, collapse: Char<'_>) -> Result<Result<Ref<'g>, TooLong>, NeedGc> {
     let loc = cx.locale();

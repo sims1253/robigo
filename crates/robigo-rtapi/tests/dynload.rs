@@ -1,21 +1,3 @@
-//! `dyn.load`, `dyn.unload` and the foreign interfaces over robigo-rt
-//! (Rdynload.c, dotcode.c), with a package's own shared object
-//! (`tests/support/dynload_test.c`, built as packages are) in a session with
-//! base started GNU R's way, each test in a child process of its own
-//! (`common::booted`):
-//!
-//! - its `R_init_<pkg>` registers its routines (`R_registerRoutines`), and
-//!   `getDLLRegisteredRoutines` lists them;
-//! - `.Call`, `.External` and `.External2` find a routine by name (checking
-//!   its registered argument count) or through a native symbol reference;
-//!   an object that forces symbols (as tools' does) is reached only through
-//!   references; a call from a namespace looks in that namespace's DLL;
-//! - `dyn.unload` calls `R_unload_<pkg>` as `R_dlsym` finds it and clears
-//!   every reference handed out for the object.
-//!
-//! The object is built twice: `dl_plain`, whose init only registers, and
-//! `dl_force`, whose init also turns dynamic lookup off and forces symbols.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![cfg(all(target_os = "linux", not(miri)))]
 
@@ -33,7 +15,6 @@ fn force() -> std::path::PathBuf {
     support_object("dynload_test.c", "dl_force", &["-DDL_NAME=dl_force", "-DDL_FORCE"])
 }
 
-/// A session with both objects loaded: `dp` and `df` their "DLLInfo"s.
 fn session(p: Profile) -> Session {
     let mut s = Session::new(p);
     let _ = s.stdout();
@@ -212,8 +193,6 @@ fn a_call_from_a_namespace_looks_in_its_dll() {
     booted(|| {
         for p in PROFILES {
             let mut s = session(p);
-            // namespaces as R_IsNamespaceEnv sees them: `.__NAMESPACE__.` holds
-            // an environment with a character `spec` (and the DLLs)
             s.val(
                 "ns <- function(name, dlls) { e <- new.env(); i <- new.env(parent = baseenv()); \
              assign(\"spec\", c(name = name, version = \"1.0\"), envir = i); \
@@ -368,10 +347,6 @@ fn a_librarys_initializers_and_finalizers_hold_env() {
     });
 }
 
-/// A shared object whose C/C++ static constructor calls allocating R C API
-/// functions (`Rf_install`, `Rf_allocVector`, `Rf_mkChar`, `R_PreserveObject`,
-/// `SET_STRING_ELT`, as CRAN's `dplyr` does in `src/init.cpp`) during `dlopen`,
-/// and whose destructor calls `R_ReleaseObject` during `dlclose`.
 #[test]
 fn a_librarys_constructor_and_destructor_can_call_r_c_api() {
     booted(|| {
@@ -446,9 +421,6 @@ fn a_librarys_constructor_refuses_tz_env_write_and_mcfork_and_allows_getenv() {
     });
 }
 
-/// Same loader-guard verification on a second (non-home) isolate sharing a
-/// thread with a live home isolate, proving `with_env_shared_for` and
-/// `with_loader` track the loading isolate rather than the home isolate.
 #[test]
 fn a_non_home_isolates_constructor_uses_its_own_loader_and_env_hold() {
     booted(|| {

@@ -1,9 +1,3 @@
-//! Integration tests for `pkgs::stats_part2` (Wave 8D-2b: 28 C files + 14 Fortran wrappers).
-//!
-//! Invokes the ported `extern "C" fn` entry points directly through `Cx::call_native65`
-//! (the exact ABI path used by `.Call`, `.C`, and `.Fortran`) and verifies parity
-//! against GNU R reference values, error handling, and `ROBIGO_GC_MOVE=young:16` safety.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![cfg(all(target_os = "linux", not(miri)))]
 #![allow(clippy::undocumented_unsafe_blocks)]
@@ -541,8 +535,6 @@ fn group2_time_series_parity() {
         call_c_raw(cx, s, b"HoltWinters", &mut ptrs).unwrap();
         assert!(sse > 0.0 && sse.is_finite());
 
-        // HoltWinters (.C) with seasonality enabled (`doseasonal = 1, period = 4`),
-        // exercising the exact `len_r + period` seasonal output slice.
         let hw_sx = [10.0, 12.0, 8.0, 11.0, 11.0, 13.0, 9.0, 12.0];
         let mut s_xl = hw_sx.len() as c_int;
         let mut s_alpha = 0.4;
@@ -582,8 +574,6 @@ fn group2_time_series_parity() {
         call_c_raw(cx, s, b"HoltWinters", &mut s_ptrs).unwrap();
         assert!(s_sse.is_finite() && s_season.iter().all(|v| v.is_finite()));
 
-        // HoltWinters (.C) with `start_time == xl + 1` (1-element level/trend) and
-        // `dotrend == 0` with empty/null `b` pointer (`beta = FALSE`).
         let hw_short = [1.0, 2.0];
         let mut sh_xl: c_int = 2;
         let mut sh_st: c_int = 3;

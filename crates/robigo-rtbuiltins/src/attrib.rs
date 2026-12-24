@@ -7,7 +7,6 @@
 //! GNU R's `getAttrib` also marks the value it returns not mutable; a read
 //! here does not, because nothing returns the value to R code: a builder
 //! that installs it counts the new reference.
-
 use robigo_rtcore::RSym;
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Cx, FreshVec, NeedGc, Ref, Sym, View};
@@ -19,14 +18,12 @@ pub use set::{
     do_dimgets, do_dimnamesgets, do_levelsgets, do_namesgets, do_set_class, do_unclass, namesgets, set_attrib,
 };
 
-/// An attribute: its cell's tag and value.
 #[derive(Clone, Copy, Debug)]
 pub struct Attr<'g> {
     pub tag: Sym<'g>,
     pub value: Ref<'g>,
 }
 
-/// `x`'s attributes, in order (none for a CHARSXP).
 pub fn attrs<'g>(x: Ref<'g>) -> impl Iterator<Item = Attr<'g>> {
     let mut at = x.attrib().and_then(|a| a.as_cons());
     std::iter::from_fn(move || {
@@ -36,25 +33,20 @@ pub fn attrs<'g>(x: Ref<'g>) -> impl Iterator<Item = Attr<'g>> {
     })
 }
 
-/// Whether `x` has any attribute (`ATTRIB(x) != R_NilValue`).
 #[inline]
 pub fn has_attrib(x: Ref<'_>) -> bool {
     x.attrib().is_some_and(|a| a.sexptype() != NILSXP)
 }
 
-/// The attribute named `name` (`getAttrib0` for an ordinary name).
 pub fn get<'g>(x: Ref<'g>, name: &[u8]) -> Option<Attr<'g>> {
     attrs(x).find(|a| a.tag.name_bytes() == name)
 }
 
-/// The value of the attribute named `name`.
 #[inline]
 pub fn get_value<'g>(x: Ref<'g>, name: &[u8]) -> Option<Ref<'g>> {
     get(x, name).map(|a| a.value)
 }
 
-/// Read-only fast path of `R_getS4DataSlot(obj, ty)` for `OBJSXP` when `ty != OBJSXP`:
-/// checks `.Data` then `.xData` and returns the slot if its type matches `ty` (or `ty == ANYSXP`).
 // R: attrib.c:R_getS4DataSlot
 pub fn get_s4_data_slot_readonly<'g>(obj: Ref<'g>, ty: u8) -> Option<Ref<'g>> {
     debug_assert_eq!(obj.sexptype(), OBJSXP);
@@ -65,9 +57,6 @@ pub fn get_s4_data_slot_readonly<'g>(obj: Ref<'g>, ty: u8) -> Option<Ref<'g>> {
     if ty == ANYSXP || val.sexptype() == ty { Some(val) } else { None }
 }
 
-/// `simple_as_environment(arg)` (`envir.c:simple_as_environment`): returns `arg`
-/// if it is an `ENVSXP`, or its `.Data`/`.xData` `ENVSXP` slot if it is an S4
-/// `OBJSXP`.
 // R: envir.c:simple_as_environment
 pub fn simple_as_environment<'g>(arg: Ref<'g>) -> Option<Ref<'g>> {
     if arg.sexptype() == ENVSXP {
@@ -79,8 +68,6 @@ pub fn simple_as_environment<'g>(arg: Ref<'g>) -> Option<Ref<'g>> {
     }
 }
 
-/// Value of a pre-interned attribute symbol `sym` (pointer-compared, O(1) when
-/// `x` is in `AttrCache`).
 #[inline(always)]
 pub fn get_sym<'g>(cx: &'g Cx, x: Ref<'g>, sym: RSym) -> Option<Ref<'g>> {
     if !has_attrib(x) {
@@ -93,18 +80,15 @@ pub fn get_sym<'g>(cx: &'g Cx, x: Ref<'g>, sym: RSym) -> Option<Ref<'g>> {
     attrs(x).find(|a| a.tag.as_ref() == tag).map(|a| a.value)
 }
 
-/// GNU R's `isVector`: an atomic vector, a list or an expression vector.
 #[inline]
 pub fn is_vector(x: Ref<'_>) -> bool {
     matches!(x.sexptype(), LGLSXP | INTSXP | REALSXP | CPLXSXP | STRSXP | RAWSXP | VECSXP | EXPRSXP)
 }
 
-/// GNU R's `isArray`: a vector with a `dim` attribute.
 pub fn is_array(x: Ref<'_>) -> bool {
     is_vector(x) && get(x, b"dim").is_some()
 }
 
-/// GNU R's `isTs`: a vector with a `tsp` attribute.
 pub fn is_ts(x: Ref<'_>) -> bool {
     is_vector(x) && get(x, b"tsp").is_some()
 }
@@ -117,7 +101,6 @@ pub fn dims<'g>(x: Ref<'g>) -> Option<&'g [i32]> {
     get_value(x, b"dim")?.std_or_expanded_ints()
 }
 
-/// GNU R's `conformable`: the same `dim`.
 // R: util.c:conformable
 pub fn conformable(x: Ref<'_>, y: Ref<'_>) -> bool {
     dims(x).unwrap_or(&[]) == dims(y).unwrap_or(&[])
@@ -142,13 +125,10 @@ pub fn names<'g>(x: Ref<'g>) -> Option<Ref<'g>> {
     get_value(x, b"names")
 }
 
-/// The length of an attribute value the way `xlength` reads it (NULL: 0).
 pub fn len(x: Option<Ref<'_>>) -> usize {
     x.and_then(|v| v.len()).unwrap_or(0)
 }
 
-/// GNU R's `inherits(x, what)` for an S3 class: `x` is an object whose
-/// class attribute contains `what`.
 pub fn inherits(x: Ref<'_>, what: &[u8]) -> bool {
     x.is_object()
         && get_value(x, b"class")
@@ -176,8 +156,6 @@ impl<'g> Attrs<'g> {
         self.list.is_empty() && !self.object && self.s4.is_none()
     }
 
-    /// `installAttrib`: replace the value of the attribute with this tag in
-    /// place, or append it.
     // R: attrib.c:installAttrib
     pub fn install(&mut self, a: Attr<'g>) {
         match self.list.iter_mut().find(|b| b.tag == a.tag) {
@@ -186,19 +164,14 @@ impl<'g> Attrs<'g> {
         }
     }
 
-    /// `removeAttrib` for an ordinary name.
     pub fn remove(&mut self, name: &[u8]) {
         self.list.retain(|a| a.tag.name_bytes() != name);
     }
 
-    /// The value installed under `name`.
     pub fn value(&self, name: &[u8]) -> Option<Ref<'g>> {
         self.list.iter().find(|a| a.tag.name_bytes() == name).map(|a| a.value)
     }
 
-    /// `copyMostAttrib(inp, ans)`: every attribute but names, dim and
-    /// dimnames; OBJECT is set if `inp`'s is, and the S4 bit becomes
-    /// `inp`'s.
     // R: attrib.c:copyMostAttrib
     pub fn copy_most(&mut self, inp: Ref<'g>) {
         for a in attrs(inp) {
@@ -210,8 +183,6 @@ impl<'g> Attrs<'g> {
         self.s4 = Some(inp.is_s4());
     }
 
-    /// `DUPLICATE_ATTRIB(to, from)` (a `shallow_duplicate`): every
-    /// attribute, OBJECT and the S4 bit.
     pub fn copy_all(&mut self, from: Ref<'g>) {
         for a in attrs(from) {
             self.install(a);
@@ -230,8 +201,6 @@ impl<'g> Attrs<'g> {
         self.install(dim);
     }
 
-    /// `classgets(vec, klass)` with a character vector or NULL: an empty
-    /// class removes the attribute and clears OBJECT, any other sets both.
     // R: attrib.c:classgets
     pub fn set_class(&mut self, tag: Sym<'g>, klass: Option<Ref<'g>>) {
         match klass.filter(|k| k.len().unwrap_or(0) > 0) {
@@ -246,13 +215,10 @@ impl<'g> Attrs<'g> {
         }
     }
 
-    /// Set the S4 bit (`asS4(val, TRUE, TRUE)` on a fresh value).
     pub fn set_s4(&mut self) {
         self.s4 = Some(true);
     }
 
-    /// The attribute pairlist [`Attrs::apply`] sets: fresh cells, the
-    /// values shared (R_NilValue for none).
     pub fn pairlist(&self, cx: &'g Cx) -> Result<Ref<'g>, NeedGc> {
         let mut head = cx.nil();
         for a in self.list.iter().rev() {
@@ -261,18 +227,14 @@ impl<'g> Attrs<'g> {
         Ok(head)
     }
 
-    /// Whether [`Attrs::apply`] sets OBJECT.
     pub fn object(&self) -> bool {
         self.object
     }
 
-    /// The S4 bit [`Attrs::apply`] sets, if it sets one.
     pub fn s4(&self) -> Option<bool> {
         self.s4
     }
 
-    /// Make the list (new cells, in order) and set it, OBJECT and the S4 bit
-    /// on the fresh vector.
     pub fn apply<T>(&self, cx: &'g Cx, v: &mut FreshVec<'g, T>) -> Result<(), NeedGc> {
         if !self.list.is_empty() {
             v.set_attrib(self.pairlist(cx)?);
@@ -335,8 +297,6 @@ pub fn get_attrib<'g>(cx: &'g Cx, x: Ref<'g>, name: &[u8]) -> Result<Option<Ref<
     Ok(v)
 }
 
-/// `attributes(x)`: a named list of the attributes, a pairlist's names
-/// first.
 // R: attrib.c:do_attributes, R_getAttributes
 pub fn do_attributes(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("attributes").check_arity(cx, call, args)?;
@@ -382,8 +342,6 @@ pub fn get_attributes(cx: &mut Cx, x: Root<'_>, out: Out<'_>) -> RResult<()> {
     })
 }
 
-/// `attr(x, which, exact = FALSE)`: exact or unique partial matching of
-/// the attribute's name; `names` as `getAttrib` reads it.
 // R: attrib.c:do_attr
 pub fn do_attr(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let m = crate::util::match_args(cx, call, &["x", "which", "exact"], args)?;
@@ -440,8 +398,6 @@ pub fn do_attr(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
         Partial2,
         Full,
     }
-    // Single-pass scan without heap-allocating `which` or `tag` on the common
-    // exact-match / miss paths.
     let mut partial_tag: Option<Vec<u8>> = None;
     let mt = {
         let wb = which.bytes();
@@ -512,8 +468,6 @@ fn partial_attr_warning(cx: &mut Cx, call: Root<'_>, str: &[u8], tag: &[u8]) -> 
     cx.partial_match_warning(Some(call), str, tag)
 }
 
-/// `R_data_class(obj, FALSE)`: the class attribute, or the implicit class
-/// (`matrix`/`array`, `function`, `numeric`, `name`, a call's head).
 // R: attrib.c:R_data_class, lang2str
 pub fn data_class<'g>(cx: &'g Cx, obj: Ref<'g>) -> Result<Ref<'g>, NeedGc> {
     if let Some(k) = get_value(obj, b"class").filter(|k| k.len().unwrap_or(0) > 0) {
@@ -554,7 +508,6 @@ pub fn data_class<'g>(cx: &'g Cx, obj: Ref<'g>) -> Result<Ref<'g>, NeedGc> {
     }
 }
 
-/// `class(x)`.
 // R: attrib.c:R_do_data_class (PRIMVAL 0)
 pub fn do_data_class(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("class").check_arity(cx, call, args)?;
@@ -563,7 +516,6 @@ pub fn do_data_class(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
     cx.build(out, |cx| data_class(cx, x.bind(cx)))
 }
 
-/// `oldClass(x)`: the class attribute.
 // R: attrib.c:do_class
 pub fn do_oldclass(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("oldClass").check_arity(cx, call, args)?;
@@ -583,7 +535,6 @@ pub fn do_oldclass(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
 const DIM: Generic = Generic::builtin("dim");
 const DIMNAMES: Generic = Generic::builtin("dimnames");
 
-/// `dim(x)`, `dimnames(x)`: internal generics, then the attribute.
 // R: attrib.c:do_dim, do_dimnames
 fn dim_or_dimnames(
     cx: &mut Cx,

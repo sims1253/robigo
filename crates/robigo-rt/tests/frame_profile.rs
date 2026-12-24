@@ -1,5 +1,3 @@
-//! Unit tests for opt-in per-closure promise & frame event profiling (`#5`).
-
 use robigo_rtcore::OwnedIsolate;
 
 fn eval_str(cx: &mut robigo_rtcore::Cx, src: &str) {

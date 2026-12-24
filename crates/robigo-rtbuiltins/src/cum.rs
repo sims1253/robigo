@@ -7,7 +7,6 @@
 //! (but for `cumprod`), with NA from the first NA or overflow on. Under
 //! the fast numeric policy a double sum or product accumulates in double
 //! (`robigo_numerics::policy`); the scan stays sequential either way.
-
 use crate::attrib::{Attr, Attrs};
 use crate::util::not_yet;
 use robigo_numerics::ldouble::LDouble as LD;
@@ -241,8 +240,6 @@ fn cummin(x: &[f64], s: &mut [f64]) {
     }
 }
 
-/// `icumsum(x, s)`, `s` all NA: true when the sum left the integer range
-/// (GNU R's warning, signalled by the caller).
 // R: cum.c:icumsum
 fn icumsum(x: &[i32], s: &mut [i32]) -> bool {
     let mut sum = 0.0f64;

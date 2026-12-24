@@ -10,7 +10,6 @@
 //! `R_PPStackTop`. Value-stack slots do not count towards `REFCNT` (§4).
 //! Only slots below the top are live, and the collector traces exactly the
 //! live object slots ([`crate::Cx::for_each_root`]).
-
 #![allow(unsafe_code)]
 
 use robigo_heap::{Sexp, Trace, Visitor};
@@ -25,9 +24,7 @@ use std::ptr::NonNull;
 pub enum Tag {
     /// No value. Fresh (zeroed) memory reads as empty.
     Empty = 0,
-    /// The payload is a `Sexp`, traced.
     Object = 1,
-    /// An unboxed double.
     Real = 2,
     /// An unboxed integer (low 32 bits).
     Int = 3,
@@ -57,8 +54,6 @@ pub struct Slot {
 impl Slot {
     pub const EMPTY: Slot = Slot::bits(Tag::Empty as u64, 0);
 
-    /// A slot of the tag word `tag` and the 64-bit payload `w`, without
-    /// provenance.
     #[inline(always)]
     const fn bits(tag: u64, w: u64) -> Slot {
         Slot {
@@ -68,7 +63,6 @@ impl Slot {
             hi: (w >> 32) as u32,
         }
     }
-    /// The 64-bit payload [`Slot::bits`] stored here.
     #[inline(always)]
     fn payload(self) -> u64 {
         #[cfg(target_pointer_width = "32")]
@@ -77,9 +71,6 @@ impl Slot {
         return self.word.addr() as u64;
     }
 
-    /// A slot holding the object `x`, which every collection traces and the
-    /// slot's readers dereference.
-    ///
     /// # Safety
     /// `x` is null or a live object of the isolate whose stack the slot is
     /// stored in.
@@ -119,21 +110,18 @@ impl Slot {
             }
         }
     }
-    /// The unboxed double, if the slot holds one.
     #[inline(always)]
     #[cfg_attr(feature = "poison-dead", track_caller)]
     pub fn as_real(self) -> Option<f64> {
         self.check_live();
         (self.tag == Tag::Real as u64).then(|| f64::from_bits(self.payload()))
     }
-    /// The unboxed integer or logical, if the slot holds one.
     #[inline(always)]
     #[cfg_attr(feature = "poison-dead", track_caller)]
     pub fn as_int(self) -> Option<i32> {
         self.check_live();
         matches!(self.tag, 3 | 4).then(|| self.word.addr() as u32 as i32)
     }
-    /// The object, if the slot holds one.
     #[inline(always)]
     pub fn as_object(self) -> Option<Sexp> {
         // SAFETY: (taken only for an object slot) an object slot holds an
@@ -148,7 +136,6 @@ impl Slot {
     pub fn mark(w: u64) -> Slot {
         Slot::bits(MARK, w)
     }
-    /// The mark's word, if the slot holds one ([`Slot::mark`]).
     #[inline(always)]
     pub fn as_mark(self) -> Option<u64> {
         (self.tag == MARK).then(|| self.payload())
@@ -171,8 +158,6 @@ impl Slot {
         Slot::EMPTY
     }
 
-    /// Panic if the slot is a poison ([`Slot::dead`]): a read of a slot
-    /// after its last use. Nothing without the `poison-dead` feature.
     #[inline(always)]
     #[cfg_attr(feature = "poison-dead", track_caller)]
     pub fn check_live(self) {
@@ -183,9 +168,6 @@ impl Slot {
     }
 }
 
-/// Whether dead slots are poisoned (`ROBIGO_POISON_DEAD=1` in a build with
-/// the `poison-dead` feature; always false without it): evaluators that keep
-/// registers of their own apply D9's deaths to them only then.
 #[inline(always)]
 pub fn poison_dead() -> bool {
     #[cfg(feature = "poison-dead")]
@@ -209,8 +191,6 @@ mod poison {
     /// index from the stack's base is in the pc field).
     pub(super) const RESTORED: u64 = 0xffffff;
 
-    /// `ROBIGO_POISON_DEAD`: "1" on, unset, empty or "0" off, anything else
-    /// refused (as robigo-rt's other `ROBIGO_*` switches are).
     static ON: OnceLock<bool> = OnceLock::new();
 
     /// The low bit of a poison's payload: a `Location` is aligned past it,
@@ -219,7 +199,6 @@ mod poison {
     pub(super) const PAYLOAD: usize = 1;
     const _: () = assert!(align_of::<Location<'static>>() > PAYLOAD, "robigo: a Location must leave its low bit free");
 
-    /// Whether the slot words `tag` and `word` are a poison [`slot`] made.
     #[inline(always)]
     pub(super) fn is(tag: u64, word: *mut u8) -> bool {
         tag & 0xff == TAG && word.addr() & PAYLOAD != 0
@@ -263,7 +242,6 @@ mod poison {
     }
 }
 
-/// [`Slot::mark`]'s tag word: past [`Tag`]'s.
 const MARK: u64 = 5;
 const _: () = assert!(MARK > Tag::Logical as u64, "robigo: a mark's tag word must be past every Tag's");
 
@@ -277,7 +255,6 @@ pub(crate) struct ValueStack {
     base: NonNull<Slot>,
     /// one past the last slot (a guard page starts here, if there is one)
     limit: NonNull<Slot>,
-    /// `limit - base` in slots, for [`ValueStack::owns`]
     nslots: usize,
     top: Cell<NonNull<Slot>>,
     _mem: crate::sys::Reservation,
@@ -313,8 +290,6 @@ impl ValueStack {
         self.top.set(t);
     }
 
-    /// [`ValueStack::restore`] (`poison-dead` feature): the slots freed are
-    /// poisons naming `at`, the line that opened the frame ending here.
     #[cfg(feature = "poison-dead")]
     pub(crate) fn restore_at(&self, t: NonNull<Slot>, at: &'static std::panic::Location<'static>) {
         debug_assert!(self.base <= t && t <= self.limit);
@@ -334,13 +309,11 @@ impl ValueStack {
         self.top.set(t);
     }
 
-    /// How many slots are live.
     pub(crate) fn depth(&self) -> usize {
         // SAFETY: both are slots of this reservation, `top` not below `base`.
         unsafe { self.top.get().offset_from(self.base) as usize }
     }
 
-    /// How many more slots fit.
     pub(crate) fn headroom(&self) -> usize {
         // SAFETY: as in `depth`; `top` is never above `limit`.
         unsafe { self.limit.offset_from(self.top.get()) as usize }
@@ -384,8 +357,6 @@ impl ValueStack {
         t
     }
 
-    /// Push `n` empty slots, returning the first: a VM activation's
-    /// registers. Panics on overflow, as [`ValueStack::push`] does.
     #[inline(always)]
     pub(crate) fn push_empty(&self, n: usize) -> NonNull<Slot> {
         let t = self.top.get();
@@ -404,8 +375,6 @@ impl ValueStack {
         t
     }
 
-    /// Read slot `p`.
-    ///
     /// # Safety
     /// `p` is a slot of this stack ([`ValueStack::owns`]).
     #[inline(always)]
@@ -418,8 +387,6 @@ impl ValueStack {
         s
     }
 
-    /// Write slot `p`.
-    ///
     /// # Safety
     /// `p` is a slot of this stack, and if `s` is an object it is a live
     /// object of this isolate's heap.
@@ -429,9 +396,6 @@ impl ValueStack {
         unsafe { p.write(s) }
     }
 
-    /// The live slots `from..to` (indices from the base), read in place.
-    /// Panics unless `from <= to <= depth`.
-    ///
     /// # Safety
     /// No slot of the range is written while the slice lives.
     pub(crate) unsafe fn slots(&self, from: usize, to: usize) -> &[Slot] {
@@ -442,7 +406,6 @@ impl ValueStack {
         unsafe { std::slice::from_raw_parts(self.base.add(from).as_ptr(), to - from) }
     }
 
-    /// Every object in a live slot.
     pub(crate) fn for_each_object(&self, f: &mut dyn FnMut(Sexp)) {
         let mut p = self.base;
         let top = self.top.get();
@@ -457,8 +420,6 @@ impl ValueStack {
     }
 }
 
-/// A collection marks the live object slots (tag-checked), and a moving one
-/// rewrites their payloads through the same edges.
 impl Trace for ValueStack {
     fn trace<V: Visitor + ?Sized>(&mut self, v: &mut V) {
         let mut p = self.base;
@@ -490,8 +451,6 @@ fn overflow() -> ! {
 mod tests {
     use super::*;
 
-    /// A double's and a mark's 64 bits survive a slot on every target (a
-    /// 32-bit target's payload word holds only half of them).
     #[test]
     fn unboxed_payloads_keep_64_bits() {
         for v in [1.5, -0.0, f64::MIN_POSITIVE, f64::MAX, f64::from_bits(0x7ff0_0000_0000_07a2)] {
@@ -503,8 +462,6 @@ mod tests {
         assert_eq!(Slot::int(-1).as_int(), Some(-1));
     }
 
-    /// [`ValueStack::owns`]' one compare is the range-and-alignment test it
-    /// replaces, at every edge.
     #[test]
     fn owns_is_the_aligned_range() {
         let st = ValueStack::new(64);

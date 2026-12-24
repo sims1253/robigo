@@ -7,7 +7,6 @@
 //! and the arguments are plain non-object values that cannot trigger side
 //! effects. Anything else returns `Ok(Some(out))` and runs the ordinary R
 //! closure unchanged.
-
 #![allow(unsafe_code)]
 
 use crate::args::Source;
@@ -93,15 +92,12 @@ impl Cache {
     }
 }
 
-/// Look up `name` in `base_namespace` (`SYMVALUE(sym)`) without running R code.
 #[inline]
 fn base_binding_val<'g>(cx: &'g Cx, name: &[u8]) -> Option<Ref<'g>> {
     let sym = cx.find_symbol(name)?;
     peek_value(cx, cx.symvalue(sym))
 }
 
-/// Look up `sym` in `env`'s own frame without running R code or filtering
-/// closures/environments (unlike `cenv::binding_value`).
 #[inline]
 fn frame_binding_sym<'g>(cx: &'g Cx, env: Ref<'g>, sym: robigo_rtcore::Sym<'g>) -> Option<Ref<'g>> {
     let View::Env(e) = env.view() else {
@@ -116,8 +112,6 @@ fn frame_binding_sym<'g>(cx: &'g Cx, env: Ref<'g>, sym: robigo_rtcore::Sym<'g>) 
     }
 }
 
-/// Look up `name` in `env`'s own frame without running R code or filtering
-/// closures/environments (unlike `cenv::binding_value`).
 fn frame_binding_val<'g>(cx: &'g Cx, env: Ref<'g>, name: &[u8]) -> Option<Ref<'g>> {
     let sym = cx.find_symbol(name)?;
     frame_binding_sym(cx, env, sym)
@@ -196,9 +190,6 @@ pub(crate) fn try_base_intrinsic<'s>(
     }
 }
 
-/// Live check that no local frame on `rho`'s chain, no search-path frame above
-/// `base_env`, and no registered method in `base::.__S3MethodsTable__.` shadows
-/// default `seq()` dispatch for plain numeric/integer/logical scalars.
 pub(crate) fn seq_s3_clean_in(cx: &Cx, rho: Ref<'_>) -> bool {
     const OPTIONAL_OVERRIDES: [&[u8]; 4] = [b"seq.numeric", b"seq.integer", b"seq.double", b"seq.logical"];
     let base_ns = cx.base_namespace().sexp();
@@ -240,9 +231,6 @@ pub(crate) fn seq_s3_clean_in(cx: &Cx, rho: Ref<'_>) -> bool {
         }
     }
 
-    // 1. Check `seq.default` on `rho`'s lexical chain and `globalenv()` via the
-    //    runtime's fast raw lookup (`var_lookup_raw` walks to `base_env` without
-    //    per-frame symbol hashing or `View::Env` wrapping).
     let sd_clean_in = |env_sexp: robigo_heap::Sexp| -> bool {
         // SAFETY: `sd_sexp` is an immortal symbol and `env_sexp` is a live environment of `cx`.
         match unsafe { cx.var_lookup_raw(sd_sexp, env_sexp) } {
@@ -257,8 +245,6 @@ pub(crate) fn seq_s3_clean_in(cx: &Cx, rho: Ref<'_>) -> bool {
         return false;
     }
 
-    // 2. If any optional `seq.{numeric,integer,double,logical}` symbol is
-    //    interned, verify none of them is bound on `rho`'s chain or `globalenv()`.
     if n_extra > 0 {
         let mut saw_global = false;
         let check_extra_chain = |mut env_r: Ref<'_>, saw_g: &mut bool| -> bool {
@@ -371,8 +357,6 @@ fn refresh_cache(cx: &mut Cx) -> RResult<()> {
     Ok(())
 }
 
-/// Resolve a promise (or forwarded `...` promise) to a value without evaluating
-/// arbitrary R code. Returns `None` if forcing would require running R code.
 fn peek_value<'g>(cx: &'g Cx, mut v: Ref<'g>) -> Option<Ref<'g>> {
     let missing = cx.missing_arg().sexp();
     let unbound = cx.unbound().sexp();
@@ -386,8 +370,6 @@ fn peek_value<'g>(cx: &'g Cx, mut v: Ref<'g>) -> Option<Ref<'g>> {
                 if pv.sexp() != unbound {
                     return Some(pv);
                 }
-                // Unforced promise: safe to read if its expression is a literal
-                // atomic scalar or another already-forced promise (as in `...`).
                 let code = robigo_rtbuiltins::bytecode::expr(cx, p.code());
                 match code.sexptype() {
                     STRSXP | LGLSXP | INTSXP | REALSXP => return Some(code),
@@ -565,8 +547,6 @@ fn has_attrib(x: Ref<'_>) -> bool {
     x.attrib().is_some_and(|a| a.sexptype() != NILSXP)
 }
 
-/// Fast path for `base::rank(x, na.last = TRUE, ties.method = "random" | "first")`
-/// on plain attribute-free numeric/integer vectors with no NAs.
 // R: base/R/rank.R:rank
 fn try_base_rank<'s>(
     cx: &mut Cx,
@@ -767,9 +747,6 @@ fn try_base_rank<'s>(
     Ok(None)
 }
 
-/// Fast path for `base::structure(v, class = cls)` where `v` is an attribute-free
-/// scalar real/integer and `cls` is a non-empty non-object character vector
-/// without `"factor"`.
 // R: base/R/structure.R:structure
 fn try_base_structure<'s>(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'s>) -> RResult<Option<Out<'s>>> {
     enum ScalarData {
@@ -873,8 +850,6 @@ fn try_base_structure<'s>(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'
     Ok(None)
 }
 
-/// Fast path for `x %in% table` where `x` is a length-1 non-object STRSXP and
-/// `table` is a non-object STRSXP or `c("a", "b", ...)` of literal strings.
 // R: base/R/match.R:%in%
 fn try_base_in<'s>(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'s>) -> RResult<Option<Out<'s>>> {
     let found = {
@@ -1435,8 +1410,6 @@ fn try_base_match_arg<'s>(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'
             if binding.is_active(cx) {
                 return Ok(Some(out));
             }
-            // Fast path A: formal was omitted (`MISSING == 2`), bound to its pure
-            // constant default `choices` -> `identical(arg, choices)` is TRUE -> `choices[0]`!
             if binding.missing(cx) == 2 {
                 // Ensure `c` cannot be shadowed inside `rho`'s own frame later.
                 let c_local = cached_c_sym(cx)
@@ -1567,9 +1540,6 @@ unsafe fn intrinsic_early_symbol(
     }
 }
 
-/// Pure, allocation-free lookup of a symbol in `rho` (including slot frames
-/// and enclosing environments) returning its live `Ref` iff it is a plain
-/// non-object already-evaluated value (never forcing arbitrary R code).
 fn lookup_plain_value<'g>(cx: &'g Cx, sym_sexp: robigo_heap::Sexp, rho: Ref<'g>) -> Option<Ref<'g>> {
     // SAFETY: `sym_sexp` is immortal, `rho` is live.
     if let Some(sl) = unsafe { intrinsic_early_symbol(cx, sym_sexp, rho.sexp()) } {
@@ -1592,8 +1562,6 @@ fn lookup_plain_value<'g>(cx: &'g Cx, sym_sexp: robigo_heap::Sexp, rho: Ref<'g>)
     }
 }
 
-/// Check that `sym` resolves in `rho` to its locked base-namespace binding
-/// (works with or without the `jit` feature enabled).
 #[inline]
 fn intrinsic_base_guard_ok(cx: &Cx, sym: robigo_heap::Sexp, rho: robigo_heap::Sexp) -> bool {
     // SAFETY: `sym` is an immortal `SYMSXP` and `rho` is a live `ENVSXP`.
@@ -1608,8 +1576,6 @@ fn intrinsic_base_guard_ok(cx: &Cx, sym: robigo_heap::Sexp, rho: robigo_heap::Se
     bv.sexp() == resolved
 }
 
-/// Pure numeric scalar extraction (real/int/logical, non-object, non-NA) for
-/// `stopifnot` fast-path predicates.
 fn pure_scalar_num(cx: &Cx, expr: Ref<'_>, rho: Ref<'_>) -> Option<f64> {
     // SAFETY: `expr` and `rho` are live.
     if expr.sexptype() == REALSXP && !expr.is_object() {
@@ -1696,8 +1662,6 @@ fn eval_stopifnot_pure_true(cx: &Cx, expr: Ref<'_>, rho: Ref<'_>) -> Option<bool
     }
     let a2 = a1.cdr().as_cons();
 
-    // 1-arg base predicates: `is.numeric(x)`, `is.double(x)`, `is.integer(x)`,
-    // `is.logical(x)`, `is.character(x)`, `is.null(x)`, `is.finite(x)`, `!pred`.
     if a2.is_none() {
         let arg = a1.car();
         if hname == b"!" {
@@ -1756,8 +1720,6 @@ fn eval_stopifnot_pure_true(cx: &Cx, expr: Ref<'_>, rho: Ref<'_>) -> Option<bool
         };
     }
 
-    // 2-arg base scalar comparisons: `==`, `!=`, `<`, `<=`, `>`, `>=`
-    // (covers `length(x) == 1`, `x > 0`, `n >= 1L`, etc.).
     let a2_cell = a2?;
     if a2_cell.tag().sexptype() != NILSXP || a2_cell.cdr().as_cons().is_some() {
         return None;

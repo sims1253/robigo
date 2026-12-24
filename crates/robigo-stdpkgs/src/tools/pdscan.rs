@@ -1,5 +1,3 @@
-//! Pure-Rust port of GNU R's `tools/src/pdscan.c`: `package_dependencies_scan`.
-
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Char, Cx, Encoding, RResult, Root, Scope, Sexp};
 
@@ -27,7 +25,6 @@ fn scan_one(bytes: &[u8], enc: Encoding, out: &mut Vec<(Vec<u8>, Encoding)>) {
     }
 }
 
-/// `.Call(C_package_dependencies_scan, x)`
 // R: tools/src/pdscan.c:package_dependencies_scan
 #[cold]
 pub fn package_dependencies_scan(cx: &mut Cx, s: Scope<'_>, x: Root<'_>) -> RResult<Sexp> {

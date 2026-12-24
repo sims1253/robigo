@@ -13,7 +13,6 @@
 //! - In the wrong order, the writer holds `LIVE_ISOLATES` while it waits
 //!   for `FORK`, and the holder cannot get it: the test sees the deadlock
 //!   (after 2 s) instead of hanging, because the holder then lets `FORK` go.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #[test]
 #[cfg(all(target_os = "linux", not(miri)))]

@@ -9,14 +9,12 @@
 //! then its error if it stopped at one; or, for a gzip stream, whose fills
 //! may warn, borrowed per character ([`super::Shared`]), scan's warnings
 //! given as they arise.
-
 use super::{Direct, Getc, IoErr, NA_INTEGER, R_EOF, Shared, close_conn, close_quiet, flags, our_fgetc, with_conn};
 use robigo_heap::types::{LGLSXP, NILSXP, STRSXP, VECSXP};
 use robigo_rtbuiltins::util::as_logical;
 use robigo_rtcore::{Args, Char, Cx, Encoding, Out, RResult, Ref, Root, View};
 use std::ffi::c_int;
 
-/// What a column holds: text, numeric/integer/logical, or nothing (NULL).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ty {
     Str,
@@ -47,8 +45,6 @@ impl StrCol {
     fn push(&mut self, b: Option<&[u8]>) -> Result<(), IoErr> {
         match b {
             Some(s) => {
-                // `u32::MAX` is the NA sentinel: reject items that would
-                // truncate or collide with it.
                 let len = u32::try_from(s.len())
                     .ok()
                     .filter(|&l| l != u32::MAX)
@@ -208,7 +204,6 @@ impl ColData {
     }
 }
 
-/// scan.c's `LocalData`, the parts robigo reads.
 struct Local<'a> {
     na_strings: &'a [Vec<u8>],
     sepchar: c_int,
@@ -226,9 +221,6 @@ struct Local<'a> {
     utf8locale: bool,
     warnings: Vec<&'static str>,
     scratch: Vec<u8>,
-    /// Lookup table for fast bulk scanning in `sepchar != 0` mode: `true` for
-    /// bytes that need special handling (NUL, LF, CR, sepchar, comchar,
-    /// backslash when escapes, quotes).
     stop_sep: [bool; 256],
 }
 
@@ -266,7 +258,6 @@ fn strtoraw(b: &[u8]) -> (u8, usize) {
     (val as u8, p)
 }
 
-/// `strlen`.
 fn strlen(b: &[u8]) -> usize {
     memchr::memchr(0, b).unwrap_or(b.len())
 }
@@ -419,8 +410,6 @@ impl Local<'_> {
                             break;
                         }
                         if c == b'\\' as c_int {
-                            // an embedded quote is unquoted; other
-                            // backslashes are kept
                             c = self.scanchar(true, con)?;
                             if c == R_EOF {
                                 break;
@@ -575,7 +564,6 @@ impl Local<'_> {
         Ok(filled)
     }
 
-    /// `isNAstring (mode 1)`: whether `b` matches `na.strings`.
     // R: scan.c:extractItem, isNAstring (mode 1)
     #[inline]
     fn is_na_string(&self, b: &[u8]) -> bool {
@@ -583,11 +571,8 @@ impl Local<'_> {
     }
 }
 
-/// What scan read: a vector, or a list of columns (`None`: NULL), and the
-/// count the message reports.
 enum Read {
     Vector(ColData),
-    /// The columns and the records read.
     Frame(Vec<ColData>, i64),
 }
 
@@ -767,7 +752,6 @@ fn scan_frame(
     Ok((ans, n))
 }
 
-/// `do_scan`'s arguments for the read.
 struct Params<'a> {
     nskip: i64,
     vec_ty: Ty,
@@ -781,7 +765,6 @@ struct Params<'a> {
     multiline: bool,
 }
 
-/// The read: `nskip` lines skipped, then `scanVector` or `scanFrame`.
 // R: scan.c:do_scan
 fn scan_all(d: &mut Local<'_>, con: &mut impl Getc, p: &Params<'_>) -> Result<Read, IoErr> {
     for _ in 0..p.nskip {
@@ -849,9 +832,6 @@ fn strings(x: Ref<'_>) -> Vec<Vec<u8>> {
     }
 }
 
-/// `scan(file, what, nmax, sep, dec, quote, skip, nlines, na.strings,
-/// flush, fill, strip.white, quiet, blank.lines.skip, multi.line,
-/// comment.char, allowEscapes, encoding, skipNul)`.
 // R: scan.c:do_scan
 pub fn do_scan(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "scan", 19, true)?;
@@ -954,8 +934,6 @@ pub fn do_scan(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
     if skip_nul == NA_INTEGER {
         return Err(cx.error("invalid 'skipNul' argument"));
     }
-    // the columns, as scanVector and scanFrame take them: what robigo can
-    // read is text
     let not_yet = |cx: &mut Cx, t: u8| {
         let ty = robigo_rtbuiltins::util::type2char(t);
         robigo_rtbuiltins::util::not_yet(cx, Some(call), &format!("scan() of a '{ty}' 'what'"))

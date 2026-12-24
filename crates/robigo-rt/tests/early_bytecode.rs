@@ -4,7 +4,6 @@
 //! evaluation count and `bcEval`'s entry poll count, and the early path
 //! declines where either would poll or the depth would pass
 //! `R_Expressions` (S1's conditions on step 1a).
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 
@@ -14,13 +13,9 @@ use robigo_rtcore::Cx;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// rtcore's `hooks::EarlyForceFn`.
 type EarlyForceFn = fn(&mut Cx, bool, u8) -> bool;
 
-/// The installed `early_force`, which the counting wrapper calls.
 static REAL: OnceLock<EarlyForceFn> = OnceLock::new();
-/// The forces that took a byte-code object's early value (the hook runs
-/// only for a slot holding one).
 static BC_EARLY: AtomicU64 = AtomicU64::new(0);
 
 fn counting(cx: &mut Cx, bytecode: bool, kind: u8) -> bool {
@@ -31,7 +26,6 @@ fn counting(cx: &mut Cx, bytecode: bool, kind: u8) -> bool {
     took
 }
 
-/// The run's result and the counts it made from zero.
 fn counts(r: &mut Session, src: &str) -> (Result<(Val, bool), String>, i32, i32) {
     let cx = r.cx();
     cx.evalcount().set(0);
@@ -96,8 +90,6 @@ fn a_byte_code_argument_forced_early_counts_as_the_ordinary_force() {
     let taken_off = BC_EARLY.swap(0, Ordering::Relaxed);
     robigo_rt::set_early_bytecode(r.cx(), true);
     assert_eq!(on, off, "the value and eval's and bcEval's counts, early values on and off");
-    // both calls' arguments, `x + 1` and `x`, are byte-code objects taken
-    // early in every iteration but the counts' own polls
     assert!(taken >= 500, "byte-code arguments taken early: {taken}");
     assert_eq!(taken_off, 0);
 }

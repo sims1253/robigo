@@ -1,12 +1,3 @@
-//! Pure-Rust port of GNU R 4.6.2's ARIMA / Kalman / STARMA C routines:
-//! - `starma.c` (`starma`, `karma`, `forkal`)
-//! - `pacf.c` (`pacf1`, `setup_starma`, `free_starma`, `Starma_method`, `Dotrans`,
-//!   `set_trans`, `arma0fa`, `get_s2`, `get_resid`, `arma0_kfore`, `ar2ma`,
-//!   `Invtrans`, `Gradtrans`, `ARMAtoMA`)
-//! - `arima.c` (`KalmanLike`, `KalmanSmooth`, `KalmanFore`, `ARIMA_undoPars`,
-//!   `ARIMA_transPars`, `ARIMA_Invtrans`, `ARIMA_Gradtrans`, `ARIMA_Like`,
-//!   `ARIMA_CSS`, `TSconv`, `getQ0`, `getQ0bis`)
-
 use super::helpers::{
     alloc_int_root, alloc_list_root, alloc_real_matrix, alloc_real_root, alloc_real_vec, as_int, as_lgl, as_real,
     coerce_real_vec, get_list_element, install_root, is_na_int, read_int_vec, read_real_vec,
@@ -14,10 +5,6 @@ use super::helpers::{
 use robigo_numerics::NA_REAL;
 use robigo_rtcore::types::REALSXP;
 use robigo_rtcore::{Cx, RResult, Root, Scope, Sexp};
-
-// =========================================================================
-// Shared AS154 helpers (`inclu2`, `partrans`, `invpartrans`)
-// =========================================================================
 
 // R: stats/src/starma.c:inclu2 & stats/src/arima.c:inclu2
 fn inclu2(
@@ -99,10 +86,6 @@ fn invpartrans(cx: &mut Cx, p: usize, phi: &[f64], new: &mut [f64]) -> RResult<(
     }
     Ok(())
 }
-
-// =========================================================================
-// starma.c + pacf.c: StarmaState, starma, karma, forkal, and 14 .Call entries
-// =========================================================================
 
 struct StarmaState {
     p: usize,
@@ -643,7 +626,6 @@ struct StarmaSlot {
 struct StarmaTable(std::cell::RefCell<Vec<StarmaSlot>>);
 robigo_rtcore::impl_blocking_ext!(StarmaTable);
 
-/// Whether any active `StarmaState` handles exist in `cx`'s isolate.
 pub fn has_active_states(cx: &Cx) -> bool {
     cx.ext::<StarmaTable>().is_some_and(|t| t.0.borrow().iter().any(|sl| sl.state.is_some()))
 }
@@ -733,7 +715,6 @@ fn with_starma<R>(
     res
 }
 
-/// `.Call(C_pacf1, acf, lmax)`
 // R: stats/src/pacf.c:pacf1
 #[cold]
 pub fn pacf1(cx: &mut Cx, s: Scope<'_>, sacf: Root<'_>, lmax: Root<'_>) -> RResult<Sexp> {
@@ -773,7 +754,6 @@ pub fn pacf1(cx: &mut Cx, s: Scope<'_>, sacf: Root<'_>, lmax: Root<'_>) -> RResu
     Ok(ans.bind(cx).sexp())
 }
 
-/// `.Call(C_setup_starma, na, x, pn, xreg, pm, dt, ptrans, sncond)`
 // R: stats/src/pacf.c:setup_starma
 #[allow(clippy::too_many_arguments)]
 #[cold]
@@ -886,7 +866,6 @@ pub fn setup_starma(
     Ok(ep.bind(cx).sexp())
 }
 
-/// `.Call(C_free_starma, pG)`
 // R: stats/src/pacf.c:free_starma
 #[cold]
 pub fn free_starma(cx: &mut Cx, s: Scope<'_>, pg: Root<'_>) -> RResult<Sexp> {
@@ -909,7 +888,6 @@ pub fn free_starma(cx: &mut Cx, s: Scope<'_>, pg: Root<'_>) -> RResult<Sexp> {
     Ok(cx.nil().sexp())
 }
 
-/// `.Call(C_Starma_method, pG, method)`
 // R: stats/src/pacf.c:Starma_method
 #[cold]
 pub fn starma_method(cx: &mut Cx, s: Scope<'_>, pg: Root<'_>, method: Root<'_>) -> RResult<Sexp> {
@@ -922,7 +900,6 @@ pub fn starma_method(cx: &mut Cx, s: Scope<'_>, pg: Root<'_>, method: Root<'_>) 
     Ok(cx.nil().sexp())
 }
 
-/// `.Call(C_Dotrans, pG, x)`
 // R: stats/src/pacf.c:Dotrans
 #[cold]
 pub fn dotrans(cx: &mut Cx, s: Scope<'_>, pg: Root<'_>, x: Root<'_>) -> RResult<Sexp> {
@@ -933,7 +910,6 @@ pub fn dotrans(cx: &mut Cx, s: Scope<'_>, pg: Root<'_>, x: Root<'_>) -> RResult<
     alloc_real_vec(cx, &y)
 }
 
-/// `.Call(C_set_trans, pG, ptrans)`
 // R: stats/src/pacf.c:set_trans
 #[cold]
 pub fn set_trans(cx: &mut Cx, s: Scope<'_>, pg: Root<'_>, ptrans: Root<'_>) -> RResult<Sexp> {
@@ -946,7 +922,6 @@ pub fn set_trans(cx: &mut Cx, s: Scope<'_>, pg: Root<'_>, ptrans: Root<'_>) -> R
     Ok(cx.nil().sexp())
 }
 
-/// `.Call(C_arma0fa, pG, inparams)`
 // R: stats/src/pacf.c:arma0fa
 #[cold]
 pub fn arma0fa(cx: &mut Cx, s: Scope<'_>, pg: Root<'_>, inparams: Root<'_>) -> RResult<Sexp> {
@@ -1044,7 +1019,6 @@ pub fn arma0fa(cx: &mut Cx, s: Scope<'_>, pg: Root<'_>, inparams: Root<'_>) -> R
     alloc_real_vec(cx, &[ans])
 }
 
-/// `.Call(C_get_s2, pG)`
 // R: stats/src/pacf.c:get_s2
 #[cold]
 pub fn get_s2(cx: &mut Cx, s: Scope<'_>, pg: Root<'_>) -> RResult<Sexp> {
@@ -1053,7 +1027,6 @@ pub fn get_s2(cx: &mut Cx, s: Scope<'_>, pg: Root<'_>) -> RResult<Sexp> {
     alloc_real_vec(cx, &[s2])
 }
 
-/// `.Call(C_get_resid, pG)`
 // R: stats/src/pacf.c:get_resid
 #[cold]
 pub fn get_resid(cx: &mut Cx, s: Scope<'_>, pg: Root<'_>) -> RResult<Sexp> {
@@ -1062,7 +1035,6 @@ pub fn get_resid(cx: &mut Cx, s: Scope<'_>, pg: Root<'_>) -> RResult<Sexp> {
     alloc_real_vec(cx, &res)
 }
 
-/// `.Call(C_arma0_kfore, pG, pd, psd, nahead)`
 // R: stats/src/pacf.c:arma0_kfore
 #[cold]
 pub fn arma0_kfore(
@@ -1113,7 +1085,6 @@ pub fn arma0_kfore(
     Ok(res.bind(cx).sexp())
 }
 
-/// `.Call(C_ar2ma, ar, npsi)`
 // R: stats/src/pacf.c:ar2ma
 #[cold]
 pub fn ar2ma(cx: &mut Cx, s: Scope<'_>, ar: Root<'_>, npsi: Root<'_>) -> RResult<Sexp> {
@@ -1132,7 +1103,6 @@ pub fn ar2ma(cx: &mut Cx, s: Scope<'_>, ar: Root<'_>, npsi: Root<'_>) -> RResult
     alloc_real_vec(cx, &psi[..ns])
 }
 
-/// `.Call(C_Invtrans, pG, x)`
 // R: stats/src/pacf.c:Invtrans
 #[cold]
 pub fn invtrans(cx: &mut Cx, s: Scope<'_>, pg: Root<'_>, x: Root<'_>) -> RResult<Sexp> {
@@ -1155,7 +1125,6 @@ pub fn invtrans(cx: &mut Cx, s: Scope<'_>, pg: Root<'_>, x: Root<'_>) -> RResult
     alloc_real_vec(cx, &new)
 }
 
-/// `.Call(C_Gradtrans, pG, x)`
 // R: stats/src/pacf.c:Gradtrans
 #[cold]
 pub fn gradtrans(cx: &mut Cx, s: Scope<'_>, pg: Root<'_>, x: Root<'_>) -> RResult<Sexp> {
@@ -1228,7 +1197,6 @@ pub fn gradtrans(cx: &mut Cx, s: Scope<'_>, pg: Root<'_>, x: Root<'_>) -> RResul
     Ok(mat.bind(cx).sexp())
 }
 
-/// `.Call(C_ARMAtoMA, ar, ma, lag.max)`
 // R: stats/src/pacf.c:ARMAtoMA
 #[cold]
 pub fn arma_to_ma(cx: &mut Cx, _s: Scope<'_>, ar: Root<'_>, ma: Root<'_>, lag_max: Root<'_>) -> RResult<Sexp> {
@@ -1254,10 +1222,6 @@ pub fn arma_to_ma(cx: &mut Cx, _s: Scope<'_>, ar: Root<'_>, ma: Root<'_>, lag_ma
     alloc_real_vec(cx, &psi)
 }
 
-// =========================================================================
-// arima.c: 12 .Call entries
-// =========================================================================
-
 fn require_real_list_elem<'s>(cx: &mut Cx, s: Scope<'s>, list: Root<'_>, name: &[u8]) -> RResult<Root<'s>> {
     let Some(r) = get_list_element(cx, s, list, name) else {
         return Err(cx.error("invalid argument type"));
@@ -1275,7 +1239,6 @@ fn write_back_real(cx: &mut Cx, target: Root<'_>, vals: &[f64]) -> RResult<()> {
     Ok(())
 }
 
-/// `.Call(C_KalmanLike, y, mod, sUP, op, update)`
 // R: stats/src/arima.c:KalmanLike
 #[cold]
 pub fn kalman_like(
@@ -1424,7 +1387,6 @@ pub fn kalman_like(
     }
 }
 
-/// `.Call(C_KalmanSmooth, y, mod, sUP)`
 // R: stats/src/arima.c:KalmanSmooth
 #[cold]
 pub fn kalman_smooth(cx: &mut Cx, s: Scope<'_>, sy: Root<'_>, smod: Root<'_>, sup: Root<'_>) -> RResult<Sexp> {
@@ -1633,7 +1595,6 @@ pub fn kalman_smooth(cx: &mut Cx, s: Scope<'_>, sy: Root<'_>, smod: Root<'_>, su
     Ok(res.bind(cx).sexp())
 }
 
-/// `.Call(C_KalmanFore, nahead, mod, update)`
 // R: stats/src/arima.c:KalmanFore
 #[cold]
 pub fn kalman_fore(cx: &mut Cx, s: Scope<'_>, nahead: Root<'_>, smod: Root<'_>, update: Root<'_>) -> RResult<Sexp> {
@@ -1723,7 +1684,6 @@ pub fn kalman_fore(cx: &mut Cx, s: Scope<'_>, nahead: Root<'_>, smod: Root<'_>, 
     Ok(res.bind(cx).sexp())
 }
 
-/// `.Call(C_ARIMA_undoPars, sin, sarma)`
 // R: stats/src/arima.c:ARIMA_undoPars
 #[cold]
 pub fn arima_undo_pars(cx: &mut Cx, _s: Scope<'_>, sin: Root<'_>, sarma: Root<'_>) -> RResult<Sexp> {
@@ -1744,7 +1704,6 @@ pub fn arima_undo_pars(cx: &mut Cx, _s: Scope<'_>, sin: Root<'_>, sarma: Root<'_
     alloc_real_vec(cx, &params)
 }
 
-/// `.Call(C_ARIMA_transPars, sin, sarma, strans)`
 // R: stats/src/arima.c:ARIMA_transPars
 #[cold]
 pub fn arima_trans_pars(cx: &mut Cx, s: Scope<'_>, sin: Root<'_>, sarma: Root<'_>, strans: Root<'_>) -> RResult<Sexp> {
@@ -1805,7 +1764,6 @@ pub fn arima_trans_pars(cx: &mut Cx, s: Scope<'_>, sin: Root<'_>, sarma: Root<'_
     Ok(res.bind(cx).sexp())
 }
 
-/// `.Call(C_ARIMA_Invtrans, in, sarma)`
 // R: stats/src/arima.c:ARIMA_Invtrans
 #[cold]
 pub fn arima_invtrans(cx: &mut Cx, _s: Scope<'_>, sin: Root<'_>, sarma: Root<'_>) -> RResult<Sexp> {
@@ -1826,7 +1784,6 @@ pub fn arima_invtrans(cx: &mut Cx, _s: Scope<'_>, sin: Root<'_>, sarma: Root<'_>
     alloc_real_vec(cx, &new)
 }
 
-/// `.Call(C_ARIMA_Gradtrans, in, sarma)`
 // R: stats/src/arima.c:ARIMA_Gradtrans
 #[cold]
 pub fn arima_gradtrans(cx: &mut Cx, s: Scope<'_>, sin: Root<'_>, sarma: Root<'_>) -> RResult<Sexp> {
@@ -1874,7 +1831,6 @@ pub fn arima_gradtrans(cx: &mut Cx, s: Scope<'_>, sin: Root<'_>, sarma: Root<'_>
     Ok(mat.bind(cx).sexp())
 }
 
-/// `.Call(C_ARIMA_Like, y, mod, sUP, giveResid)`
 // R: stats/src/arima.c:ARIMA_Like
 #[cold]
 pub fn arima_like(
@@ -2085,7 +2041,6 @@ pub fn arima_like(
     }
 }
 
-/// `.Call(C_ARIMA_CSS, y, arma, phi, theta, ncond, giveResid)`
 // R: stats/src/arima.c:ARIMA_CSS
 #[allow(clippy::too_many_arguments)]
 #[cold]
@@ -2150,7 +2105,6 @@ pub fn arima_css(
     }
 }
 
-/// `.Call(C_TSconv, a, b)`
 // R: stats/src/arima.c:TSconv
 #[cold]
 pub fn ts_conv(cx: &mut Cx, s: Scope<'_>, sa: Root<'_>, sb: Root<'_>) -> RResult<Sexp> {
@@ -2169,7 +2123,6 @@ pub fn ts_conv(cx: &mut Cx, s: Scope<'_>, sa: Root<'_>, sb: Root<'_>) -> RResult
     alloc_real_vec(cx, &rab)
 }
 
-/// `.Call(C_getQ0bis, sPhi, sTheta, sTol)`
 // R: stats/src/arima.c:getQ0bis
 #[cold]
 pub fn get_q0_bis(cx: &mut Cx, s: Scope<'_>, sphi: Root<'_>, stheta: Root<'_>, stol: Root<'_>) -> RResult<Sexp> {
@@ -2288,7 +2241,6 @@ pub fn get_q0_bis(cx: &mut Cx, s: Scope<'_>, sphi: Root<'_>, stheta: Root<'_>, s
     Ok(mat.bind(cx).sexp())
 }
 
-/// `.Call(C_getQ0, sPhi, sTheta)`
 // R: stats/src/arima.c:getQ0
 #[cold]
 pub fn get_q0(cx: &mut Cx, s: Scope<'_>, sphi: Root<'_>, stheta: Root<'_>) -> RResult<Sexp> {

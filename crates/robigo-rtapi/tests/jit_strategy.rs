@@ -1,11 +1,3 @@
-//! robigo-rt with the JIT's compiles by cmp.R (`ROBIGO_RT_COMPILER=always`)
-//! under `R_JIT_STRATEGY=4`, against GNU R 4.6.2's recording: a case that
-//! needs a start-up variable a conformance case cannot set
-//! (tests/fixtures/jit-strategy4, its README says how it was recorded).
-//! Run as the conformance runner runs a case: base packages only,
-//! `LANGUAGE=en`, `C.UTF-8`, UTC, in the script's directory, and with a
-//! controlled start-up environment ([`controlled`]).
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 use std::path::Path;
 use std::process::Command;
@@ -44,9 +36,6 @@ const CLEARED: &[(&str, &str)] = &[
     ("ROBIGO_GC_STATS", "check"),
 ];
 
-/// `cmd` with [`CLEARED`] removed, then the fixture's settings: the JIT's
-/// compiles by cmp.R, strategy 4, and the conformance runner's locale,
-/// time zone and packages.
 fn controlled(cmd: &mut Command) -> &mut Command {
     for (v, _) in CLEARED {
         cmd.env_remove(v);
@@ -60,7 +49,6 @@ fn controlled(cmd: &mut Command) -> &mut Command {
         .env_remove("TZDIR")
 }
 
-/// Runs the fixture with `cmd` and compares it with GNU R's recording.
 fn check(cmd: &mut Command) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/jit-strategy4");
     let read = |ext: &str| {
@@ -83,10 +71,6 @@ fn a_byte_code_body_is_never_compiled_again_under_strategy_4() {
     check(&mut db_tree::rt_command());
 }
 
-/// The same with each cleared variable set to what would change the
-/// result ([`CLEARED`]'s values: byte code off, another strategy,
-/// compiler or boot, a report on stderr), as a caller's environment would
-/// hand them down: the fixture's process sees none of them.
 #[test]
 fn the_fixture_ignores_the_callers_start_up_settings() {
     let mut cmd = db_tree::rt_command();

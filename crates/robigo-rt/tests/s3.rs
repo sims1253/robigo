@@ -1,11 +1,3 @@
-//! S3 dispatch (objects.c) and the condition system's internals (errors.c)
-//! on R source, in both profiles: `UseMethod`, `NextMethod`, the dispatch
-//! variables, the internal generics' dispatch through the hook, handler and
-//! restart stacks, the error report with its traceback, and warnings.
-//! These run without base's R code: the conditions are raised and handled
-//! through the `.Internal`s that `conditions.R` calls, and the system
-//! profile's `options(showErrorCalls = TRUE)` is the prelude's.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 
@@ -44,8 +36,6 @@ fn both() -> [S; 2] {
     [S::new(Profile::Eval), S::new(Profile::Bc)]
 }
 
-/// `setclass(x, cls)`: a copy of the double, integer or character vector
-/// `x` with class `cls` (a character vector).
 fn setclass(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.build(out, |cx| {
         let x = args.get(cx, 0);
@@ -84,7 +74,6 @@ fn setclass(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: O
     })
 }
 
-/// `chr("a", "b", ...)`: a character vector of its string arguments.
 fn chr(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let n = args.len();
     cx.build(out, |cx| {
@@ -97,8 +86,6 @@ fn chr(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_
     })
 }
 
-/// `join(...)`: the string arguments joined by spaces, each a character
-/// vector's elements in turn.
 fn join(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let mut parts: Vec<Vec<u8>> = Vec::new();
     for i in 0..args.len() {
@@ -115,7 +102,6 @@ fn join(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'
     })
 }
 
-/// `active(name, fun)`: `makeActiveBinding(name, fun, globalenv())`.
 fn active(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
         let name = args.get(cx, 0).as_vector::<Char<'_>>().unwrap().get(0).bytes().to_vec();
@@ -129,8 +115,6 @@ fn active(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out
     })
 }
 
-/// base's definitions these tests use (base.R, sys.R), as GNU R 4.6.2 has
-/// them.
 const PRELUDE: &str = r#"
 NextMethod <- function (generic = NULL, object = NULL, ...) .Internal(NextMethod(generic, object, ...))
 parent.frame <- function(n = 1) .Internal(parent.frame(n))
@@ -151,10 +135,6 @@ f.bar <- function(x, ...) join("bar", .Class)
 f.default <- function(x, ...) "default"
 "#;
 
-/// `same_promargs()`, called in a method's body: whether its record's
-/// `promargs` was still lazy, and whether, once made, it is the generic's
-/// record's own list (`dispatchMethod` hands `applyMethod`
-/// `cptr->promargs`).
 fn same_promargs(cx: &mut Cx, _call: Root<'_>, _args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let (method, generic) = {
         let e = env.bind(cx);
@@ -243,8 +223,6 @@ fn the_method_lookup_memo_follows_every_change() {
     }
 }
 
-/// `UseMethod(generic, object)`: the method gets the generic's arguments
-/// (its record's promargs, made if lazy), not the object alone.
 #[test]
 fn usemethod_with_an_object_passes_the_generics_arguments() {
     for mut s in both() {
@@ -378,7 +356,6 @@ fn an_error_is_reported_where_it_is_raised() {
     }
 }
 
-/// `.addCondHands(classes, list(handler), parentenv, target, calling)`.
 const HANDLERS: &str = r#"
 calling <- function(cls, h, expr) {
     .Internal(.addCondHands(cls, list(h), parent.frame(), NULL, TRUE))
@@ -400,8 +377,6 @@ fn a_calling_handler_runs_where_the_error_is_raised() {
         // calling it is an error that says so
         let e = s.r.err(r#"calling("error", h, boom())"#);
         assert!(e.contains(".handleSimpleError"), "{e}");
-        // a calling handler for warnings (`.signalCondition` calls it with
-        // the condition), then the default handling collects the warning
         s.r.val(r#"wh <- function(w) record("warned")"#);
         s.r.val(r#"calling("simpleWarning", wh, .Internal(.signalCondition(setclass(1, chr("simpleWarning", "warning", "condition")), "w", NULL)))"#);
         assert_eq!(log_take(), vec!["warned".to_string()]);

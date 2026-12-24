@@ -5,7 +5,6 @@
 //! Each isolate keeps its own domain-to-directory bindings and parsed `.mo`
 //! catalog cache ([`TextDomains`]), looked up through [`gettext_hook`] using
 //! the isolate's `LC_MESSAGES` and the `LANGUAGE` environment variable.
-
 use robigo_rtcore::clib::{os_bytes, os_from_bytes, path_from_bytes};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -16,8 +15,6 @@ use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, BindingValue, Char, Cx, Encoding, Lookup, Out, RResult, RSym, Ref, Root, View, ctxt};
 use robigo_text::gettext::{MoCatalog, locale_candidates};
 
-/// `R_NamespaceEnvSpec(rho)`'s first element (`spec[0]`): `"base"` for the
-/// base namespace, or `rho$.__NAMESPACE__.$spec[1]` for any package namespace.
 // R: envir.c:R_IsNamespaceEnv, R_NamespaceEnvSpec
 fn namespace_domain_name(cx: &Cx, rho: Ref<'_>) -> Option<Vec<u8>> {
     if rho == cx.base_namespace() {
@@ -48,10 +45,6 @@ fn namespace_domain_name(cx: &Cx, rho: Ref<'_>) -> Option<Vec<u8>> {
     (!b.is_empty()).then(|| b.into_owned())
 }
 
-/// `determine_domain_gettext(domain, up)`: resolve the message domain (an
-/// explicit non-empty string, or `NULL` resolved to `"R-<pkg>"` from the
-/// enclosing namespace). Returns `Ok(None)` when no domain applies (`NA`,
-/// `""`, or `NULL` outside any namespace).
 // R: errors.c:determine_domain_gettext
 fn determine_domain_gettext(cx: &mut Cx, domain: Root<'_>, up: bool) -> RResult<Option<Vec<u8>>> {
     let domain = domain.bind(cx);
@@ -130,7 +123,6 @@ fn determine_domain_gettext(cx: &mut Cx, domain: Root<'_>, up: bool) -> RResult<
     }
 }
 
-/// `.Internal(gettext(domain, string, trim))`.
 // R: errors.c:do_gettext
 pub fn do_gettext(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let nargs = args.len();
@@ -200,7 +192,6 @@ pub fn do_gettext(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
     })
 }
 
-/// `.Internal(ngettext(n, msg1, msg2, domain))`.
 // R: errors.c:do_ngettext
 pub fn do_ngettext(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     // asInteger(CAR(args)) before checkArity: CAR of no arguments is NULL,
@@ -252,26 +243,20 @@ type CacheKey = (Vec<u8>, String, Vec<u8>);
 /// `bind_textdomain_codeset`.
 type KnownKey = (Vec<u8>, Vec<u8>, bool, Vec<u8>);
 
-/// The isolate's message domains, bound directories, and parsed `.mo` catalog
-/// cache: GNU R's libintl domain table kept strictly per isolate.
 #[derive(robigo_rtcore::Persist)]
 #[persist(crate = "robigo_rtcore")]
 pub struct TextDomains {
     bound: RefCell<Vec<(Vec<u8>, Vec<u8>)>>,
-    /// Per-domain output codeset overrides from `bind_textdomain_codeset()`.
     codesets: RefCell<Vec<(Vec<u8>, Vec<u8>)>>,
     /// `None`: the C library answered NULL (`do_bindtextdomain`'s NULL).
     default: Option<Vec<u8>>,
-    /// Current default domain for `gettext()`/`ngettext()`/`textdomain()`.
     current_domain: RefCell<Vec<u8>>,
     /// `(resolved_dir, lang, domain) -> Option<Arc<MoCatalog>>` (caches misses
     /// too until `bindtextdomain(NULL, NULL)` or a rebind clears the cache).
     #[persist(rebuild = "Default::default()")]
     cache: RefCell<HashMap<CacheKey, Option<Arc<MoCatalog>>>>,
-    /// Successful translation cache `(domain, lc_messages, utf8, msgid) -> (cat, converted_full_entry)`.
     #[persist(rebuild = "Default::default()")]
     known: RefCell<HashMap<KnownKey, (Arc<MoCatalog>, Vec<u8>)>>,
-    /// `Cx::locale_generation()` when `known` was last populated/flushed.
     #[persist(rebuild = "Cell::new(0)")]
     known_locale_gen: Cell<u64>,
 }
@@ -331,7 +316,6 @@ impl TextDomains {
     }
 }
 
-/// Normalize a charset name to lowercase ASCII alphanumerics for identity checks.
 fn norm_charset(s: &str) -> String {
     s.bytes().filter(|b| b.is_ascii_alphanumeric()).map(|b| (b as char).to_ascii_lowercase()).collect()
 }
@@ -399,7 +383,6 @@ fn convert_translation(
     Some(out)
 }
 
-/// Read or update the isolate's current `textdomain()` (for native C packages).
 pub fn native_textdomain(cx: &Cx, domain: Option<&[u8]>) -> Option<Vec<u8>> {
     let domains = cx.ext::<TextDomains>()?;
     if let Some(d) = domain {
@@ -548,9 +531,6 @@ pub fn native_dgettext(cx: &Cx, domain: &[u8], msg1: &[u8], plural: Option<(&[u8
     lookup_translated(cx, domain, msg1, plural, true)
 }
 
-/// Hook installed into `Hooks::gettext`: look up `msg1` (or plural `(msg1,
-/// msg2, n)`) in `domain` using the isolate's `LC_MESSAGES`, `LANGUAGE`, and
-/// bound `.mo` catalogs.
 pub fn gettext_hook(cx: &Cx, domain: &[u8], msg1: &[u8], plural: Option<(&[u8], u64)>) -> Option<Vec<u8>> {
     lookup_translated(cx, domain, msg1, plural, false)
 }

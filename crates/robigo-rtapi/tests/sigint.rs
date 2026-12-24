@@ -6,7 +6,6 @@
 //! same way (`R --vanilla --no-echo -f FILE`, SIGINT reset to its default
 //! before the exec, since a shell starts a background job with it ignored,
 //! and GNU R keeps an ignored SIGINT ignored).
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![allow(unsafe_code)]
 
@@ -20,7 +19,6 @@ use std::time::{Duration, Instant};
 #[path = "common/db_tree.rs"]
 mod db_tree;
 
-/// (name, script, markers to interrupt at, stdout, stderr, status).
 type Case = (&'static str, &'static str, usize, &'static [u8], &'static [u8], i32);
 
 const CASES: &[Case] = &[
@@ -38,8 +36,6 @@ const CASES: &[Case] = &[
     ),
 ];
 
-/// Run `script`, sending SIGINT after each of the first `markers` marker
-/// lines (`ready`, `again`) of its output: (stdout, stderr, status).
 fn run(name: &str, script: &str, markers: usize) -> (Vec<u8>, Vec<u8>, i32) {
     let dir: PathBuf = std::env::temp_dir().join(format!("robigo-rt-sigint-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -151,14 +147,10 @@ fn sigint_is_gnu_rs_user_interrupt() {
 #[test]
 fn an_interrupt_at_the_interactive_prompt_starts_a_new_statement() {
     let want = ("> + > [1] 2\n> [1] 5\n> \n", "\n", Some(0));
-    // GNU R's transcript under the default boot (the system profile's
-    // options(keep.source = interactive()) included)
     let (out, err, status) = interrupt_session();
     assert_eq!((out.as_str(), err.as_str(), status), want);
 }
 
-/// [`an_interrupt_at_the_interactive_prompt_starts_a_new_statement`]'s
-/// session under the default boot: (stdout, stderr, status).
 fn interrupt_session() -> (String, String, Option<i32>) {
     use std::io::Write;
     let mut cmd = db_tree::rt_command();

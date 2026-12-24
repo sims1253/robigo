@@ -1,9 +1,3 @@
-//! Environments (N1a, docs/g3.md §5.2-5.3): GNU R's `envir.c` rules, each
-//! checked against what GNU R 4.6.2 does. The scenarios replay the R
-//! scripts in `tests/oracle/` step by step and compare with their output,
-//! recorded with the 4.6.2 oracle (`~/.cache/robigo-oracle/4.6.2/bin/Rscript
-//! - < envir-order.R > envir-order.out`, never the host's R).
-
 // Tests build closures and promises in the raw layer (their constructors
 // are C1's) and read exit records.
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
@@ -38,13 +32,11 @@ fn env_of<'g>(r: Ref<'g>) -> EnvRef<'g> {
     }
 }
 
-/// `new.env(hash, parent, size)`.
 fn new_env<'s>(cx: &mut Cx, s: robigo_rtcore::Scope<'s>, hash: bool, size: i32, parent: Root<'_>) -> Root<'s> {
     let e = cx.new_env(parent.bind(cx), hash, size).unwrap();
     s.root(cx, e)
 }
 
-/// `assign(name, value, envir)` with a double scalar.
 fn assign(cx: &mut Cx, name: &str, value: f64, env: Root<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
         let sym = s.root(cx, cx.install(name.as_bytes()).unwrap());
@@ -53,7 +45,6 @@ fn assign(cx: &mut Cx, name: &str, value: f64, env: Root<'_>) -> RResult<()> {
     })
 }
 
-/// `assign(name, value, envir)` with any object.
 fn assign_obj(cx: &mut Cx, name: &str, value: Root<'_>, env: Root<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
         let sym = s.root(cx, cx.install(name.as_bytes()).unwrap());
@@ -61,7 +52,6 @@ fn assign_obj(cx: &mut Cx, name: &str, value: Root<'_>, env: Root<'_>) -> RResul
     })
 }
 
-/// `rm(name, envir)`.
 fn rm(cx: &mut Cx, name: &str, env: Root<'_>) -> RResult<bool> {
     cx.scope(|cx, s| {
         let sym = s.root(cx, cx.install(name.as_bytes()).unwrap());
@@ -79,7 +69,6 @@ fn strings(r: Ref<'_>) -> Vec<String> {
         .collect()
 }
 
-/// `ls(envir, all.names, sorted = FALSE)`, joined as the scripts print it.
 fn ls(cx: &mut Cx, env: Root<'_>, all: bool) -> String {
     cx.scope(|cx, s| {
         let out = s.out(cx);
@@ -89,8 +78,6 @@ fn ls(cx: &mut Cx, env: Root<'_>, all: bool) -> String {
     })
 }
 
-/// The scripts' `prof()` line: `size S nchains N buckets B counts C`, or
-/// GNU R's output for an environment without a table.
 fn prof(cx: &Cx, env: Root<'_>) -> String {
     let Some(p) = cx.hash_profile(env_of(env.bind(cx))) else {
         return "size nchains buckets  counts".to_owned();
@@ -103,7 +90,6 @@ fn prof(cx: &Cx, env: Root<'_>) -> String {
     line.trim_end().to_owned()
 }
 
-/// The message of the error `r` stands for (its exit is resolved).
 fn msg<T: std::fmt::Debug>(cx: &mut Cx, r: RResult<T>) -> String {
     let e = r.expect_err("expected an error");
     cx.scope(|cx, s| {
@@ -114,7 +100,6 @@ fn msg<T: std::fmt::Debug>(cx: &mut Cx, r: RResult<T>) -> String {
     })
 }
 
-/// The value `name` has from `env` (`get(name, envir)`), or None.
 fn get(cx: &mut Cx, name: &str, env: Root<'_>) -> Option<f64> {
     cx.scope(|cx, s| {
         let sym = s.root(cx, cx.install(name.as_bytes()).unwrap());
@@ -126,7 +111,6 @@ fn get(cx: &mut Cx, name: &str, env: Root<'_>) -> Option<f64> {
     })
 }
 
-/// A full collection with the isolate's roots.
 #[cfg(not(miri))]
 fn collect(cx: &mut Cx) {
     cx.need_gc(NeedGc::new(INTSXP, 1)).unwrap();
@@ -134,23 +118,18 @@ fn collect(cx: &mut Cx) {
 
 // ---- functions and promises for the evaluator hook ---------------------------
 
-/// A closure whose "body" is what calling it returns (C1 makes real ones).
 fn closure<'g>(cx: &'g Cx, body: Ref<'g>) -> Ref<'g> {
     let f = cx.lcons(cx.nil(), body).unwrap();
     unsafe { f.sexp().set_typ(CLOSXP) };
     f
 }
 
-/// An unforced promise whose code is a constant.
 fn promise<'g>(cx: &'g Cx, code: Ref<'g>) -> Ref<'g> {
     let p = cx.lcons(cx.unbound(), code).unwrap();
     unsafe { p.sexp().set_typ(PROMSXP) };
     p
 }
 
-/// The evaluator stand-in: `f()` returns the closure's body; `f(base::quote(v))`
-/// (an active binding's assignment) defines `last.set` as `v` in the global
-/// environment; a promise is forced to its constant code.
 fn test_eval(cx: &mut Cx, expr: Root<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     match expr.bind(cx).view() {
         View::Lang(c) => {
@@ -183,11 +162,6 @@ fn test_eval(cx: &mut Cx, expr: Root<'_>, _env: Root<'_>, out: Out<'_>) -> RResu
 
 // ---- listing order --------------------------------------------------------
 
-/// `ls(sorted = FALSE)` and `env.profile()` of hashed and unhashed
-/// environments after inserts, `rm` and reinsertion, growth past the
-/// table's load factor, names starting with '.', non-ASCII names (C's signed
-/// `char` in `R_Newhashpjw`), sizes, collisions and the global environment:
-/// envir-order.R, step by step.
 #[test]
 fn listing_order_and_profiles_are_gnu_rs() {
     let want = oracle(include_str!("oracle/envir-order.out"));
@@ -333,8 +307,6 @@ fn base_lists_in_symbol_table_order() {
 
 // ---- messages ---------------------------------------------------------------
 
-/// Locks, active bindings, the empty and base environments, `findFun`:
-/// GNU R's messages verbatim (envir-errors.R).
 #[test]
 fn errors_say_what_gnu_r_says() {
     let want = oracle(include_str!("oracle/envir-errors.out"));
@@ -391,8 +363,6 @@ fn errors_say_what_gnu_r_says() {
         check!("emptyenv", assign(cx, "x", 1.0, empty));
         let base = s.root(cx, cx.base_env());
         check!("rm.base", rm(cx, "c", base).map(|_| ()));
-        // do_remove never asks the empty environment; a frame without the
-        // binding reports not found (the warning is do_remove's)
         assert!(!rm(cx, "nonexistent", fresh).unwrap(), "rm.missing");
 
         let call = s.root(cx, cx.nil());
@@ -475,10 +445,6 @@ fn entry_points_check_their_arguments_as_gnu_r_does() {
 
 // ---- lookups --------------------------------------------------------------
 
-/// `findVar` walks enclosures, then the global cache takes over: a base
-/// binding is found from the global environment until a global frame binds
-/// the symbol, and again after `rm`; `setVar` assigns the first binding
-/// outwards and otherwise defines in the global environment.
 #[test]
 fn find_var_and_set_var_walk_enclosures_and_the_global_cache() {
     let mut iso = iso();
@@ -532,8 +498,6 @@ fn find_var_and_set_var_walk_enclosures_and_the_global_cache() {
     });
 }
 
-/// `findFun` skips bindings that are not functions, forces promises on
-/// the way and finds base's functions from the global environment.
 #[test]
 fn find_fun_skips_values_and_forces_promises() {
     let mut iso = iso();
@@ -571,8 +535,6 @@ fn find_fun_skips_values_and_forces_promises() {
     });
 }
 
-/// With no evaluator registered, what needs one says so instead of
-/// guessing a value.
 #[test]
 fn active_bindings_need_an_evaluator() {
     let mut iso = iso();
@@ -591,9 +553,6 @@ fn active_bindings_need_an_evaluator() {
 
 // ---- locks ----------------------------------------------------------------
 
-/// `lockBinding` marks the value not mutable (GNU R's `MARK_NOT_MUTABLE`),
-/// `unlockBinding` allows assignment again, `lockEnvironment(bindings =
-/// TRUE)` locks every binding, base's included.
 #[test]
 fn locks_follow_gnu_r() {
     let mut iso = iso();
@@ -638,10 +597,6 @@ fn locks_follow_gnu_r() {
 
 // ---- versions -------------------------------------------------------------
 
-/// A frame's version box moves when a binding that holds or held a
-/// function (or a promise, or an active binding) changes, and when its
-/// enclosure does; plain values leave it. The search epoch moves for such
-/// changes in global frames and base, and when frames become global.
 #[test]
 fn versions_track_function_bindings() {
     let mut iso = iso();
@@ -699,9 +654,6 @@ fn versions_track_function_bindings() {
     });
 }
 
-/// `SET_SYMVALUE` (`Cx::set_symvalue`, past base's locks) moves base's
-/// version as an assignment does when a function is stored or replaced, so
-/// a memo of a base lookup (S3's) sees a primitive defined after the boot.
 #[test]
 fn set_symvalue_tracks_function_bindings() {
     let mut iso = iso();
@@ -725,9 +677,6 @@ fn set_symvalue_tracks_function_bindings() {
     });
 }
 
-/// An attached frame (a global frame between the global environment and
-/// base) is found through the global cache, which forgets its symbols when
-/// it is attached and detached.
 #[test]
 fn attached_frames_and_the_global_cache() {
     let mut iso = iso();
@@ -797,10 +746,6 @@ fn env_symbols_lists_symbols_in_order() {
 
 // ---- collections ----------------------------------------------------------
 
-/// Everything the environments hold survives collections: frames and their
-/// cells, hash tables (also those a resize replaced), base bindings and
-/// global cache entries. Under `ROBIGO_GCTORTURE=1` (CI's rt job) freed
-/// memory is poisoned, so a lost object reads wrong here.
 #[cfg(not(miri))] // the collector calls the heap's C shim
 #[test]
 fn bindings_survive_collections() {
@@ -850,8 +795,6 @@ fn bindings_survive_collections() {
     });
 }
 
-/// A store into a binding whose complex assignment is pending keeps the old
-/// value's count once and clears the bit (`FIX_BINDING_REFCNT`).
 #[test]
 fn a_pending_assignment_keeps_the_old_values_count() {
     const ASSIGNMENT_PENDING: u16 = 1 << 11;
@@ -879,9 +822,6 @@ fn a_pending_assignment_keeps_the_old_values_count() {
     });
 }
 
-/// The namespace registry's enclosure is R_NilValue, as GNU R makes it: a
-/// lookup that walks past it stops with GNU R's error (GNU R 4.6.2:
-/// `get("zzz_q", envir = .Internal(getNamespaceRegistry()))`).
 #[test]
 fn a_walk_that_reaches_null_is_defunct() {
     let mut iso = iso();
@@ -979,10 +919,6 @@ fn env_op_cost() {
     });
 }
 
-/// A symbol is the process's (H5): B's install of a name is A's symbol, with
-/// one id, every lookup through A's capability reads A's own tables, so A
-/// never sees B's objects, and A's PRINTNAME of it is A's own. (Until H5
-/// symbols were per heap, and a symbol of another isolate was refused.)
 #[test]
 fn a_symbol_is_every_isolates() {
     let mut a = iso();
@@ -1002,9 +938,6 @@ fn a_symbol_is_every_isolates() {
     assert_ne!(va, vb, "each isolate's own base namespace");
     assert_eq!(va, ca.base_namespace().sexp());
     assert_eq!(vb, cb.base_namespace().sexp());
-    // a symbol only B has made is A's too: A's lookups take it with no
-    // adoption (identity is the process's); its name in A needs A to adopt
-    // it, which gives A's own CHARSXP of the name
     let only_b = cb.install(b"a_name_only_b_installed").unwrap();
     assert!(matches!(ca.var_binding(only_b, g), Lookup::Unbound));
     let adopted = ca.adopt_symbol(only_b).unwrap();
@@ -1017,8 +950,6 @@ fn a_symbol_is_every_isolates() {
     assert_eq!(ca.install(b"a_name_only_b_installed").unwrap().as_ref().sexp(), only_b.as_ref().sexp());
 }
 
-/// A symbol only another isolate installed, read for its name before this
-/// isolate adopted it: a defined refusal naming its id (H5).
 #[test]
 #[should_panic(expected = "is another isolate's: adopt it first")]
 fn a_name_read_without_adoption_is_refused() {
@@ -1028,9 +959,6 @@ fn a_name_read_without_adoption_is_refused() {
     let _ = only_b.name(ca);
 }
 
-/// `SET_SYMVALUE` of a symbol this isolate never took is refused: base's
-/// listing walks this isolate's symbols, so the binding would be missing
-/// from `ls(baseenv())` (Sol r3's S2).
 #[test]
 #[should_panic(expected = "is another isolate's: adopt it first")]
 fn set_symvalue_without_adoption_is_refused() {
@@ -1045,9 +973,6 @@ fn set_symvalue_without_adoption_is_refused() {
     });
 }
 
-/// Base's listing from a second isolate: a symbol only B installed, adopted
-/// by A and bound in A's base, is listed by A (`ls(baseenv(), TRUE)`) under
-/// A's PRINTNAME, and not by B, whose base does not bind it.
 #[test]
 fn base_listing_from_a_second_isolate() {
     let (mut a, mut b) = (iso(), iso());
@@ -1089,12 +1014,6 @@ fn base_listing_from_a_second_isolate() {
     assert!(listed(&mut b).is_empty(), "B's base does not bind it");
 }
 
-/// Every well-known symbol and marker of one isolate, read from a second:
-/// the pre-installed symbols are every isolate's own install (one symbol,
-/// a PRINTNAME per isolate, no adoption needed); another isolate's
-/// `R_RestartToken` is refused until adopted, then is named "" (the
-/// shared blank, under its own id) without becoming the symbol `install("")`
-/// gives.
 #[test]
 #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
 fn well_known_symbols_and_markers_from_a_second_isolate() {

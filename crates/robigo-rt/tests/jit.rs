@@ -1,10 +1,3 @@
-//! GNU R's JIT decisions (`crate::jit`, docs/g3.md §6.1, §9.1) driven
-//! from R code in a session whose profiles are not forced: the closure
-//! states `R_CheckJIT` sets, the JIT cache, closures and promises compiled
-//! code makes, top-level loops, `environment<-`. The R-level cases
-//! recorded on GNU R 4.6.2 are `tests/rt/jit/`; these run in-process, so
-//! `scripts/rt-ci.py` runs them under gctorture and the moving collector.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 
@@ -17,8 +10,6 @@ fn s(x: &str) -> Val {
 #[test]
 fn r_check_jit_marks_closures_as_gnu_r_does() {
     let mut r = Session::jit();
-    // a small top-level function: MAYBEJIT at its first call, compiled at
-    // its second
     r.val("small <- function() 1");
     assert_eq!(r.val("jitstate(small)"), s("unseen"));
     r.val("small()");
@@ -58,8 +49,6 @@ fn compiled_code_makes_compiled_closures_and_byte_code_promises() {
     r.val("f2 <- mk()");
     assert_eq!(r.val("jitstate(mk)"), s("compiled"));
     assert_eq!(r.val("jitstate(f2)"), s("compiled"));
-    // compiled code's constant argument is a value; a call's is a promise
-    // whose code is byte code
     assert_eq!(r.val("f2()"), s("value"));
     r.val("g <- function(x) { for (i in 1) NULL; h(x + 1) }");
     r.val("h <- function(y) list(bindingtype(quote(y)), y, bindingtype(quote(y)))");
@@ -99,8 +88,6 @@ fn the_jit_cache_shares_code_and_refuses_other_environments() {
     // compiled at its first call (a loop), entered in the cache
     r.val("t1 <- function() { for (i in 1) NULL; bt(1) }");
     assert_eq!(r.val("t1()"), s("value"));
-    // an identical body in a frame binding a name the entry lacks: NOJIT
-    // at the call that would compile it
     r.val("mk <- function() { z <- 1; if (FALSE) browser(); function() { for (i in 1) NULL; bt(1) } }");
     r.val("t2 <- mk()");
     assert_eq!(r.val("t2()"), s("delayed"));
@@ -122,8 +109,6 @@ fn the_jit_cache_shares_code_and_refuses_other_environments() {
 #[test]
 fn cached_code_for_other_formals_reads_its_own_slots() {
     let mut r = Session::jit();
-    // the same body with its formals in another order: the cached code's
-    // slot-indexed reads and stores follow the new frame's shape
     r.val("f <- function(x, y) { z <- x + y * 10; z + x / 4 }");
     assert_eq!(r.val("f(1, 2)"), real(21.25));
     assert_eq!(r.val("f(1, 2)"), real(21.25));
@@ -131,8 +116,6 @@ fn cached_code_for_other_formals_reads_its_own_slots() {
     assert_eq!(r.val("g(1, 2)"), real(12.5));
     assert_eq!(r.val("g(1, 2)"), real(12.5));
     assert_eq!(r.val("jitstate(g)"), s("compiled"));
-    // a formal of the cached code that is not one of the new formals:
-    // its reads have no slot in the new shape and take the full lookup
     r.val("h <- function(x) { z <- x + y * 10; z + x / 4 }");
     r.val("y <- 3");
     assert_eq!(r.val("h(1)"), real(31.25));
@@ -186,8 +169,6 @@ fn a_callback_from_a_compiled_internal_keeps_the_expression_it_is_at() {
     for _ in 0..3 {
         assert_eq!(r.val("f()"), real(2.0));
     }
-    // and an error() after it reports the function's call, as the AST
-    // would for a closure wrapper's .Internal
     r.val("h <- function() { for (i in 1) NULL; .Internal(do.call(g, 1, globalenv())) }");
     let m = r.err("h()");
     assert!(m.starts_with("[h]"), "{m}");
@@ -215,8 +196,6 @@ fn constant_folds_share_the_pools_identical_constants() {
     assert_eq!(r.val("dead()"), ninf);
     r.val("live <- function() { if (1 < 2) a <- 0 else a <- 1; b <- -0; for (i in 1) v <- b; 1 / v }");
     assert_eq!(r.val("live()"), inf);
-    // the fold of 1 + "a" errs when the code is compiled: not folded, the
-    // error raised where the code runs
     r.val("errs <- function(n) { for (i in 1) if (n > 5) 1 + \"a\"; n }");
     assert_eq!(r.val("errs(1)"), real(1.0));
     assert_eq!(r.val("jitstate(errs)"), s("compiled"));

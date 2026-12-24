@@ -2,7 +2,6 @@
 //! frame's bindings as the raw layer reads them ([`Cx::frame_arg_raw`]):
 //! `MISSING` bits, and what an argument holds (a value, a promise, a
 //! delayed or forced argument slot) without materializing it.
-
 #![allow(unsafe_code)]
 
 use crate::prims;
@@ -11,8 +10,6 @@ use robigo_heap::Sexp;
 use robigo_heap::types::*;
 use robigo_rtcore::{ArgValue, Cx, RResult, RawArg, bytecode_expr};
 
-/// `findRootPromise(p)`: the innermost promise of a chain of promises.
-///
 /// # Safety
 /// `p` is live; `nil` is R_NilValue.
 unsafe fn root_promise(mut p: Sexp, nil: Sexp) -> Sexp {
@@ -34,8 +31,6 @@ unsafe fn root_promise(mut p: Sexp, nil: Sexp) -> Sexp {
     p
 }
 
-/// The length of a pairlist.
-///
 /// # Safety
 /// `x` is a live object.
 unsafe fn list_len(mut x: Sexp) -> i64 {
@@ -50,8 +45,6 @@ unsafe fn list_len(mut x: Sexp) -> i64 {
     n
 }
 
-/// What one binding (or a `...` element) says about missingness:
-/// `MISSING`, whether it is active, and its value.
 #[derive(Clone, Copy)]
 struct Seen {
     missing: u16,
@@ -100,9 +93,6 @@ unsafe fn binding(cx: &mut Cx, rho: Sexp, var: Sexp) -> RResult<Option<Option<Se
     }
 }
 
-/// `R_missing(var, rho)` for `missing()` evaluated in the activation's
-/// environment.
-///
 /// # Safety
 /// `var` is a live symbol of `cx`'s isolate.
 // R: envir.c:R_missing
@@ -125,8 +115,6 @@ pub unsafe fn r_missing_in(cx: &mut Cx, rho: Sexp, var: Sexp) -> RResult<bool> {
     unsafe { missing_in(cx, rho, var) }
 }
 
-/// `R_missing(var, rho)`'s body, for [`r_missing`] and [`r_missing_in`].
-///
 /// # Safety
 /// As for [`r_missing_in`].
 #[inline(always)]
@@ -153,10 +141,6 @@ unsafe fn missing_in(cx: &mut Cx, rho: Sexp, var: Sexp) -> RResult<bool> {
     unsafe { promise_missing(cx, b.value, &mut seen) }
 }
 
-/// The promise half of `R_missing` and `R_isMissing`: an unforced
-/// promise (or delayed argument) whose code is a symbol is missing if that
-/// symbol is a missing argument where the promise was made.
-///
 /// # Safety
 /// The value's objects are live and reachable from a rooted frame.
 unsafe fn promise_missing(cx: &mut Cx, value: ArgValue, seen: &mut Vec<(usize, usize)>) -> RResult<bool> {
@@ -235,9 +219,6 @@ unsafe fn is_missing(cx: &mut Cx, symbol: Sexp, rho: Sexp, seen: &mut Vec<(usize
     }
 }
 
-/// `R_isMissing(symbol, rho)` for the specials' argument lists
-/// (`evalListKeepMissing`).
-///
 /// # Safety
 /// `symbol` a live symbol and `rho` a live environment, reachable from
 /// roots.

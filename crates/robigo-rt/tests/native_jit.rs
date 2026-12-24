@@ -1,7 +1,3 @@
-//! Tier 1 Cranelift native JIT integration tests (loops, closures, deopt,
-//! invalidation, `ROBIGO_NO_INPLACE`, `ROBIGO_MATERIALIZE`, and zero startup
-//! overhead).
-
 // (robigo-rt built without its `jit` feature has no native tier to test)
 #![cfg(feature = "jit")]
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
@@ -37,9 +33,6 @@ fn zero_startup_engine_overhead() {
 
 #[test]
 fn compiled_code_keys_on_the_numeric_policy() {
-    // A reduction loop compiled under one numeric policy never runs under
-    // the other: switching compiles it again, switching back reuses the
-    // first policy's code.
     use robigo_rtcore::NumericPolicy::{Exact, Fast};
     let mut s = jit_session(eager_verify_cfg());
     s.val("f <- function(n) { k <- 0L; t <- 0; while (k < n) { k <- k + 1L; t <- t + k * 0.5 }; t }");
@@ -303,8 +296,6 @@ fn environment_mutation_invalidates_native_closure() {
         assert!(native_jit::stats(jit.cx()).closures_compiled >= 1);
     }
 
-    // Mutating `environment(h)` must invalidate the compiled native code and
-    // resolve `h` in the new environment.
     let mut_env = r#"
         e <- .Internal(new.env(TRUE, baseenv(), 29L))
         e$h <- function(n) n * 10
@@ -347,8 +338,6 @@ fn locked_binding_write_is_not_swallowed() {
     let mut jit = jit_session(eager_verify_cfg());
     let mut vm = jit_session(Config::disabled());
 
-    // S1/S8: locked local binding must raise the exact VM error even after the
-    // loop compiles on iteration 1's back-edge.
     let code = r#"
         env_here <- function() .Internal(environment(NULL))
         f <- function() {
@@ -370,8 +359,6 @@ fn inherited_vector_subassign_does_not_mutate_enclosing() {
     let mut jit = jit_session(eager_verify_cfg());
     let mut vm = jit_session(Config::disabled());
 
-    // S2: an empty local slot that resolves to an enclosing vector must NOT be
-    // mutated in place; the enclosing vector must remain untouched.
     let code = r#"
         x <- c(1, 2, 3, 4, 5)
         f <- function() {
@@ -392,9 +379,6 @@ fn shadowed_operator_before_first_call_prevents_native_self_call() {
     let mut jit = jit_session(eager_verify_cfg());
     let mut vm = jit_session(Config::disabled());
 
-    // S3/S9: `-` shadowed BEFORE the first call to `fib` must not be bypassed
-    // by recursive argument lowering, and restoring `-` must still allow `fib`
-    // to compile and execute natively.
     let code = r#"
         `-` <- function(a, b) 0
         fib <- function(n) if (n < 2) n else fib(n - 1) + fib(n - 2)
@@ -420,8 +404,6 @@ fn real_modulus_precision_loss_warning_deopts() {
     let mut jit = jit_session(eager_verify_cfg());
     let mut vm = jit_session(Config::disabled());
 
-    // S4: `%%` losing accuracy must deopt to the VM so `options(warn = 2)`
-    // turns the warning into an error.
     let code = r#"
         .Internal(options(list(warn = 2L)))
         f <- function() {
@@ -510,8 +492,6 @@ fn nested_for_loops_and_mid_inner_deopt() {
     let mut jit = jit_session(eager_verify_cfg());
     let mut vm = jit_session(Config::disabled());
 
-    // Nested `for` loops with both dynamic `(i + 1):n` and constant-folded `1:4`,
-    // plus expression index `x[i + 1L] <- ...` and logical vector `l[j]`.
     let code = r#"
         f <- function(n) {
             x <- .Internal(vector("double", n + 1L))
@@ -533,8 +513,6 @@ fn nested_for_loops_and_mid_inner_deopt() {
     assert_eq!(jit.val(code), vm.val(code));
     assert!(native_jit::stats(jit.cx()).loops_compiled >= 1);
 
-    // Deopt mid-inner-loop (integer overflow) must materialize the inner `for` state
-    // cleanly so the VM resumes at the exact inner iteration and produces the exact result.
     let deopt_inner = r#"
         g <- function() {
             acc <- 2147483645L
@@ -721,8 +699,6 @@ fn sol_review_soundness_regressions() {
     "#;
     assert_eq!(jit.err(s7b), vm.err(s7b));
 
-    // S8: early `return(n)` / `return(NULL)` exiting a native-compiled loop must
-    // spill live exit registers (not leave stale outer `for` state in `act[r]`).
     let s8 = r#"
         f8 <- function(x) {
             for (i in 1L) NULL
@@ -766,8 +742,6 @@ fn expanded_altrep_slice_deopt_and_mixed_for_var() {
     let mut jit = jit_session(eager_verify_cfg());
     let mut vm = jit_session(Config::disabled());
 
-    // S1: expanded OWN_ALTREP vector sliced into a recycling subassignment deopts
-    // and must materialize elements from the expanded backing vector, not the ALTREP wrapper.
     let s1 = r#"
         f_slice <- function() {
             x <- as.double(1001:1010)
@@ -781,8 +755,6 @@ fn expanded_altrep_slice_deopt_and_mixed_for_var() {
     "#;
     assert_eq!(jit.val(s1), vm.val(s1));
 
-    // S2: shared induction variable with mixed element types (Real outer + Int inner)
-    // must reject cleanly instead of panicking in Cranelift codegen.
     let s2 = r#"
         f_mixed <- function() {
             xs <- .Internal(vector("double", 40L))
@@ -899,8 +871,6 @@ fn nested_loop_context_break_next_not_elided() {
     assert_eq!(st_closure.closures_compiled, st_break.closures_compiled, "st_closure={st_closure:?}");
     assert_eq!(st_closure.closure_entries, st_break.closure_entries, "st_closure={st_closure:?}");
 
-    // Cold-exit branch containing `Op::Loop`/`Op::LoopEnd` (`!can_reach_end`) must
-    // reject cleanly during analysis rather than reaching `_ => unreachable!()` in codegen.
     let cold_exit_loop_ctx = r#"
         m <- function(flag) {
             s <- 0L
@@ -927,8 +897,6 @@ fn super_assign_list_subassign_respects_enclosing_env() {
     let mut jit = jit_session(eager_verify_cfg());
     let mut vm = jit_session(Config::disabled());
 
-    // `<<-` skips `rho`'s own binding of `l` (here, a formal parameter with no
-    // local `<-` write) and writes to the enclosing frame's `l`.
     let with_enclosing = r#"
         outer_fn <- function() {
             l <- list(10L, 20L, 30L)
@@ -946,8 +914,6 @@ fn super_assign_list_subassign_respects_enclosing_env() {
     assert_eq!(jit.val(with_enclosing), vm.val(with_enclosing));
     assert_eq!(jit.val(with_enclosing), Val::Int(vec![1, 2, 3, 100, 200, 300]));
 
-    // Positive path: `acc` lives only in the enclosing frame (absent from `bump`'s
-    // frame shape), so the loop JIT-compiles and updates the enclosing list in place.
     let before = native_jit::stats(jit.cx()).loops_compiled;
     let positive = r#"
         mk <- function() {
@@ -971,8 +937,6 @@ fn super_assign_list_subassign_respects_enclosing_env() {
         "expected enclosing `acc[[i]] <<- i` loop to JIT-compile"
     );
 
-    // With no enclosing binding for `l`, `l[[i]] <<- i` must raise `object 'l' not found`
-    // even when `rho` itself binds `l` to a list.
     let no_enclosing = r#"
         inner <- function(l) {
             for (i in 1:3) {
@@ -990,9 +954,6 @@ fn deferred_string_own_altrep_routes_through_rooted_tier_in_jit_loops() {
     let mut jit = jit_session(eager_verify_cfg());
     let mut vm = jit_session(Config::disabled());
 
-    // Bind a runtime-owned allocating DeferredString (OWN_ALTREP + AltrepStorage::DeferredString)
-    // in both sessions' global environments so Tier 1 JIT probes it as a loop variable and
-    // sequence target, verifying it never misreads it as a CompactSeq.
     for sess in [&mut jit, &mut vm] {
         let cx = sess.cx();
         cx.scope(|cx, s| {
@@ -1004,10 +965,6 @@ fn deferred_string_own_altrep_routes_through_rooted_tier_in_jit_loops() {
         });
     }
 
-    // 1) A pure integer loop whose only non-JITtable input is `x`: with a
-    //    `CompactSeq` (`10:14`) it must JIT-compile; calling the same compiled
-    //    loop with `ds_own` (`OWN_ALTREP` + `DeferredString`) must bail out of
-    //    the `CompactSeq` guard rather than reading `data1` as compact bounds.
     let compiled_then_deopt = r#"
         f_count <- function(x) {
             n <- 0L
@@ -1027,9 +984,6 @@ fn deferred_string_own_altrep_routes_through_rooted_tier_in_jit_loops() {
         "expected `f_count(10:14)` to compile for CompactSeq: st0={st0:?} st1={st1:?}"
     );
 
-    // 2) A fresh copy of the same pure integer loop probed solely with
-    //    `ds_own` must be rejected by the Tier 1 loop compiler (never compiled
-    //    as `CompactSeq`).
     let reject_only = r#"
         f_count_ds <- function(x) {
             n <- 0L
@@ -1138,9 +1092,6 @@ fn code_instruction_blobs_are_immutable_after_build() {
     let before_hot = checksum(&mut s, "f_hot");
     let before_rej = checksum(&mut s, "f_rej");
 
-    // Now enable eager native loop JIT and run both closures repeatedly so
-    // `f_hot` compiles + promotes to `LoopState::Hot` + re-enters natively,
-    // and `f_rej` gets permanently rejected in `FeedbackVector`.
     native_jit::set_config(
         s.cx(),
         Config { loops: true, closures: false, eager: true, verify: true, ..Config::default() },
@@ -1169,10 +1120,6 @@ fn code_instruction_blobs_are_immutable_after_build() {
     assert_eq!(checksum(&mut s, "f_rej"), before_rej, "f_rej Code instruction blob was mutated!");
 }
 
-/// Issue #1274 (item 1): `Op::Not` dispatches S3 `!` methods with observable
-/// side effects; neither the bytecode VM nor the native JIT may drop or
-/// reorder those side effects when a closure or loop mixes scalar and classed
-/// operands.
 #[test]
 fn op_not_s3_dispatch_side_effects_preserved_under_bytecode_and_jit() {
     let mut jit = jit_session(eager_verify_cfg());
@@ -1246,15 +1193,10 @@ fn armed_front_end_events_does_not_bail_native_loops() {
     assert_eq!(st.loop_deopts, 0, "loop must not deopt on poll checks without an active callback: {st:?}");
 }
 
-/// Issue #1209: permanent compile counters (code bytes, per-phase compile wall
-/// ns, and categorized rejection reasons) are recorded accurately both when
-/// compiling and when rejecting before `Engine` is lazily created.
 #[test]
 fn compile_counters_and_categorized_rejections() {
     use robigo_rt::native_jit::RejectReason;
 
-    // 1. Rejection-only session: records categorized rejections WITHOUT
-    //    initializing the Cranelift `Engine` (keeping startup/RSS clean).
     let mut rej = jit_session(eager_verify_cfg());
     let _ = rej.val(
         r#"
@@ -1278,8 +1220,6 @@ fn compile_counters_and_categorized_rejections() {
     let sum_loop_rej: u64 = sr.loop_rejections.iter().sum();
     assert_eq!(sum_loop_rej, sr.loops_rejected, "loop rejection buckets must sum to loops_rejected: {sr:?}");
 
-    // 2. Mixed compile + reject session: verifies code_bytes, all four compile
-    //    wall-ns phases, and closure rejection categories.
     let mut s = jit_session(eager_verify_cfg());
     let out = s.val(
         r#"
@@ -1313,23 +1253,15 @@ fn compile_counters_and_categorized_rejections() {
     assert_eq!(sum_c, st.closures_rejected, "closure buckets mismatch: {st:?}");
 }
 
-/// Issue #1332: safepoint epoch-based executable-code retirement reclaims
-/// invalidated and cold native code generations under a bounded memory budget
-/// while protecting both active native stack frames and pinned FrameState PC
-/// maps, and preserving Start Image snapshot-blocking.
 #[test]
 fn safepoint_epoch_code_retirement_and_budget_protection() {
     use robigo_heap::Safepoint;
     use robigo_rt::framestate::{self, ActiveNativeFrame, ActiveNativeGuard, NativeCodeKind};
 
-    // 1. Tight budget forces generational rollover, eviction of cold functions,
-    //    and safepoint reclamation without breaking re-execution or PC maps.
     let mut cfg = eager_verify_cfg();
     cfg.budget_bytes = 2048;
     let mut s = jit_session(cfg);
 
-    // Compile 12 distinct hot loops under a 2 KiB budget so multiple
-    // generations roll over, retire, and reclaim at safepoints.
     let mut total_expected = 0.0f64;
     for k in 1..=12 {
         let code =
@@ -1374,8 +1306,6 @@ fn safepoint_epoch_code_retirement_and_budget_protection() {
         "expected BlockingExtension from Engine, got {snap:?}"
     );
 
-    // 2. FrameState PC-map pins and active native stack frames defer reclamation
-    //    at safepoints until unpinned/unwound, then reclaim cleanly.
     let mut cfg2 = eager_verify_cfg();
     cfg2.budget_bytes = 1024;
     let mut s2 = jit_session(cfg2);
@@ -1390,8 +1320,6 @@ fn safepoint_epoch_code_retirement_and_budget_protection() {
     let first_start_pc = unsafe { (*first_meta_ptr).start_pc };
     assert!(reg.lookup_native_pc(first_start_pc).is_some(), "first PC range must resolve before retirement");
 
-    // 2a. Pin PC maps (off-stack): compiling g2/g3 retires g1's generation,
-    //     but the PC-map pin blocks reclamation at safepoints until dropped.
     {
         let reg = framestate::registry(s2.cx()).expect("FrameStateRegistry");
         let pin = reg.pin_pc_maps();
@@ -1419,8 +1347,6 @@ fn safepoint_epoch_code_retirement_and_budget_protection() {
         "reclaimed generation's PC range must be removed from lookup slab"
     );
 
-    // 2b. Active native stack frame: an on-stack generation must NOT be
-    //     unlinked or reclaimed while active, and retires cleanly once unwound.
     let mut cfg3 = eager_verify_cfg();
     cfg3.budget_bytes = 1024;
     let mut s3 = jit_session(cfg3);
@@ -1469,10 +1395,6 @@ fn safepoint_epoch_code_retirement_and_budget_protection() {
     );
 }
 
-/// Issue #486: complex scalars (+, -, *, unary -, abs(), as.integer(lgl)) in
-/// native loops — including the `mandelbrot_naive_ascii` inner loop — must
-/// compile and execute natively while matching VM results bit-for-bit across
-/// finite, Inf/overflow (`__muldc3` recovery), NaN, and NA cases.
 #[test]
 fn complex_scalars_in_native_loops_and_mandelbrot() {
     let mut jit = jit_session(eager_verify_cfg());
@@ -1579,19 +1501,11 @@ fn complex_scalars_in_native_loops_and_mandelbrot() {
     assert!(st.loop_entries >= 5, "expected complex loops to execute natively: {st:?}");
 }
 
-/// Issue #486: bitwise ops (`bitwAnd`/`bitwOr`/`bitwXor`/`bitwNot`/
-/// `bitwShiftL`/`bitwShiftR`, including `x[i]` arguments and type-changing
-/// branches) and `ForSeqLength` (`seq_along`, `seq.int`, `seq(length=)`,
-/// `seq(length.out=)`, `seq(along.with=)`) in native loops must execute
-/// natively and match VM results bit-for-bit across edge cases, warnings,
-/// errors, and S3 overrides.
 #[test]
 fn bitwise_ops_and_for_seq_length_in_native_loops() {
     let mut jit = jit_session(eager_verify_cfg());
     let mut vm = jit_session(Config::disabled());
 
-    // Install GNU R base's exact 1-line `bitw*` and `seq` wrappers into `baseenv()`
-    // so the minimal test session mirrors the full runtime's base environment.
     let setup = r#"
         .Internal(assign("bitwAnd", function(a, b) .Internal(bitwiseAnd(a, b)), baseenv(), FALSE))
         .Internal(assign("bitwNot", function(a) .Internal(bitwiseNot(a)), baseenv(), FALSE))
@@ -1612,9 +1526,6 @@ fn bitwise_ops_and_for_seq_length_in_native_loops() {
     assert_eq!(jit.val(setup), int(0));
     assert_eq!(vm.val(setup), int(0));
 
-    // 1. Bitwise loops: `f` (scalar integer bitwise ops), `f_poly` (type-changing
-    //    `if (a > 1000L) a <- 0` parity), `g` (`bitwAnd(x[i], y[i])`),
-    //    `h` (`bitwShiftL(1L, s + i)`), `nots` (`bitwNot`/`bitwShiftR`).
     let bitw_defs = r#"
         f <- function(n) {
             s <- 0L; a <- 0L

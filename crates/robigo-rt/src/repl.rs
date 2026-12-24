@@ -17,14 +17,10 @@
 //!
 //! Output goes to the isolate's console ([`Cx::rprintf`], [`Cx::reprintf`]);
 //! values are printed by `PrintValueEnv` ([`crate::print`]).
-
 use robigo_heap::types::*;
 use robigo_rtcore::{Cx, RError, RResult, Ref, Root};
 
-/// `LONGWARN`: the width at which an error or warning moves its message to
-/// the next line.
 const LONGWARN: usize = 75;
-/// `R_WarnLength`: `options(warning.length)`'s default.
 const WARN_LENGTH: usize = 1000;
 /// `CONSOLE_BUFFER_SIZE`: the console reader's buffer, of which `fgets`
 /// fills at most all but one byte.
@@ -49,7 +45,6 @@ pub struct StdinBuf {
     eof: bool,
 }
 
-/// Isolate-owned stdin buffer shared between the REPL and `readline()`.
 #[derive(Default)]
 pub struct ConsoleStdin(std::cell::RefCell<StdinBuf>);
 robigo_rtcore::impl_rebuilt_ext!(ConsoleStdin);
@@ -65,7 +60,6 @@ impl StdinBuf {
         StdinBuf { file: None, buf: bytes.to_vec(), pos: 0, eof: true }
     }
 
-    /// A streaming buffer over an opened script file (`-f FILE`, #1087).
     pub fn from_file(file: std::fs::File) -> StdinBuf {
         StdinBuf { file: Some(file), buf: Vec::new(), pos: 0, eof: false }
     }
@@ -94,7 +88,6 @@ impl StdinBuf {
         }
     }
 
-    /// Read one byte from the buffer, refilling from fd 0 if needed.
     fn getc(&mut self) -> Option<u8> {
         if !self.buffered() && !self.refill() {
             return None;
@@ -104,7 +97,6 @@ impl StdinBuf {
         Some(b)
     }
 
-    /// Read one line (up to `len - 1` bytes, through `\n`).
     fn fgets(&mut self, len: usize) -> Option<Vec<u8>> {
         let mut line = Vec::new();
         loop {
@@ -160,10 +152,6 @@ impl StdinBuf {
 }
 
 impl<'a> Input<'a> {
-    /// `fgets(buf, len, stdin)`'s bytes: through the next newline, at most
-    /// `len - 1`; None at the end of the input (or a read error, as
-    /// `fgets`'s NULL). Borrowed from a byte input, read into a new buffer
-    /// from stdin.
     fn fgets(&mut self, cx: &Cx, len: usize) -> Option<std::borrow::Cow<'a, [u8]>> {
         match self {
             Input::Bytes(b) => {
@@ -261,8 +249,6 @@ fn run_console_inner(cx: &mut Cx, input: &mut Input<'_>, reset_last_value: bool)
             return false;
         }
     }
-    // R_ReplConsole's `savestack`: each statement starts with the protect
-    // stack's top back there
     let savestack = cx.pp_top();
     let arena = robigo_syntax::Arena::new();
     let mut iob: Vec<u8> = Vec::new();
@@ -276,8 +262,6 @@ fn run_console_inner(cx: &mut Cx, input: &mut Input<'_>, reset_last_value: bool)
             Some(Read::Line(line)) => line,
             Some(Read::End) => break,
             Some(Read::Reset) => {
-                // run_Rmainloop's longjmp target: R_ReplConsole again, its
-                // state reset
                 iob.clear();
                 incomplete = false;
                 prompt_type = 1;
@@ -408,8 +392,6 @@ fn run_console_inner(cx: &mut Cx, input: &mut Input<'_>, reset_last_value: bool)
         }
     }
     if incomplete {
-        // R_ReplConsole: `error(_("unexpected end of input"))` at the top;
-        // past check_session_exit, R_ReplConsole again reads the end
         error_at_top(cx, "unexpected end of input");
         return check_session_exit(cx) && console_at_end(cx);
     }
@@ -451,9 +433,6 @@ pub fn run_session(cx: &mut Cx, input: &mut Input<'_>) -> bool {
                 match at_top_val(cx, ask_save_action) {
                     Some(resolved) => sa = resolved,
                     None => {
-                        // 'c' or interrupt/error at the save prompt jumped to
-                        // R_Toplevel: check_session_exit decides whether to
-                        // re-enter R_ReplConsole.
                         if !check_session_exit(cx) {
                             return false;
                         }
@@ -512,8 +491,6 @@ fn repeat_end_mainloop(cx: &mut Cx, yes: bool) -> bool {
     }
 }
 
-/// Clear a sticky TTY EOF flag on the console stdin buffer (matching GNU R's
-/// `clearerr(stdin)` after Ctrl-D when returning to the main loop).
 pub fn clear_console_tty_eof(cx: &Cx) {
     if let Some(shared) = cx.ext::<ConsoleStdin>() {
         shared.0.borrow_mut().clear_tty_eof();
@@ -554,9 +531,6 @@ pub(crate) fn error_at_top_after(cx: &mut Cx, warnings: &[String], msg: &str) {
     raise_at_top_after(cx, warnings, |cx| cx.error_call(None, msg))
 }
 
-/// A parse error of `src` at the top level after the lexer's `warnings`:
-/// gram.y's classed condition for a raiseParseError/raiseLexError
-/// ([`crate::parse_cond::signal`]), else the error `msg` (parseError()'s).
 // R: gram.y:raiseParseError, raiseLexError; source.c:parseError
 pub(crate) fn parse_error_at_top_after(
     cx: &mut Cx,
@@ -572,8 +546,6 @@ pub(crate) fn parse_error_at_top_after(
     }
 }
 
-/// The error `raise` makes, at the top level after the lexer's `warnings`
-/// ([`error_at_top_after`]).
 fn raise_at_top_after(cx: &mut Cx, warnings: &[String], raise: impl FnOnce(&mut Cx) -> RError) {
     cx.scope(|cx, s| {
         let g = s.root(cx, cx.global_env());
@@ -692,9 +664,6 @@ fn try_front_end_read_console(cx: &mut Cx, prompt: &[u8], len: usize, hist: i32)
     Ok(Some(Some(cbuf)))
 }
 
-/// Shared console-read implementation for both top-level `run_console`
-/// (`in_browser == false`) and `browser()`'s REPL (`in_browser == true`).
-///
 /// # Safety
 /// `input_ptr` must point to a valid, live [`Input`] for the duration of this
 /// call. Any borrow of `*input_ptr` is released before running R code
@@ -728,8 +697,6 @@ unsafe fn read_console_raw(
     }
     cx.check_console_reader()?;
     let interactive = robigo_rtbuiltins::sysutils::interactive(cx);
-    // Interactive TTY with readline enabled (not `--no-readline`, no buffered
-    // unread bytes in `StdinBuf`): run the pure-Rust terminal line editor.
     if interactive && crate::history::using_readline(cx) {
         // SAFETY: `input_ptr` is live; borrow is dropped before calling the editor.
         let use_line_edit = match unsafe { &*input_ptr } {
@@ -848,10 +815,6 @@ unsafe fn read_console_raw(
     Ok(Read::Line(buf))
 }
 
-/// Read one interactive line from the shared console stdin buffer (used by
-/// Read one raw console line up to `len - 1` bytes (through `\n` or EOF) for
-/// native `R_ReadConsole` callers (`utils/src/io.c`), sharing the isolate's
-/// `ConsoleStdin` buffer and checking for user interrupts while waiting.
 // R: unix/sys-std.c:Rstd_ReadConsole
 pub fn read_console_bytes(cx: &mut Cx, prompt: &[u8], len: usize) -> RResult<Option<Vec<u8>>> {
     cx.check_console_reader()?;
@@ -886,8 +849,6 @@ pub fn read_console_bytes(cx: &mut Cx, prompt: &[u8], len: usize) -> RResult<Opt
     Ok(line)
 }
 
-/// Read one byte from the isolate's shared `ConsoleStdin` buffer for the
-/// `stdin()` terminal connection (`stdin_fgetc` -> `ConsoleGetchar`).
 // R: connections.c:stdin_fgetc
 pub(crate) fn stdin_fgetc(cx: &mut Cx) -> RResult<i32> {
     cx.check_console_reader()?;
@@ -1019,8 +980,6 @@ pub(crate) fn read_console_line(cx: &mut Cx, prompt: &[u8]) -> RResult<Option<Ve
     Ok(Some(out))
 }
 
-/// `onintrNoResume()` at the top level: its jump lands on a REPL top-level
-/// record, as [`error_at_top`]'s.
 fn interrupt_at_top(cx: &mut Cx) {
     cx.scope(|cx, s| {
         let g = s.root(cx, cx.global_env());
@@ -1032,9 +991,6 @@ fn interrupt_at_top(cx: &mut Cx) {
     })
 }
 
-/// Read one console line for `browser()`'s REPL from the active `run_console`
-/// stream if one is live, otherwise from `fallback` (or EOF immediately when
-/// non-interactive with no active console, as in embedded/unit-test `eval`).
 #[allow(unsafe_code)]
 pub(crate) fn read_browser_console(
     cx: &mut Cx,
@@ -1056,7 +1012,6 @@ pub(crate) fn read_browser_console(
     unsafe { read_console_raw(cx, input_ptr, prompt_type, browselevel, true) }
 }
 
-/// `R_PromptString(browselevel, prompt_type)` with echo.
 // R: main.c:R_PromptString
 fn prompt_string(cx: &mut Cx, browselevel: i32, prompt_type: i32) -> RResult<Vec<u8>> {
     if prompt_type == 1 && browselevel > 0 {
@@ -1092,7 +1047,6 @@ fn parse_warnings(cx: &mut Cx, warnings: &[String]) -> bool {
     })
 }
 
-/// A parse error as the console reports it (`parseError(R_NilValue, 0)`).
 // R: source.c:parseError, getParseContext
 pub(crate) fn parse_error_message(src: robigo_syntax::Source<'_>, e: &robigo_syntax::ParseError) -> String {
     use robigo_syntax::ErrorStyle;
@@ -1129,8 +1083,6 @@ impl Drop for ConsoleInputScope<'_> {
     }
 }
 
-/// Run [`eval_statement`] with `input` installed as the isolate's active
-/// console input so `browser()` reads from the same stream.
 fn eval_statement_with_input(
     cx: &mut Cx,
     input: &mut Input<'_>,
@@ -1331,7 +1283,6 @@ pub fn do_quit(
 }
 
 impl SaveAction {
-    /// GNU R's `SA_TYPE` value (`R_ext/RStartup.h`).
     pub fn sa_type(self) -> i32 {
         match self {
             SaveAction::Default => 2,
@@ -1343,9 +1294,6 @@ impl SaveAction {
     }
 }
 
-/// `R_CleanUp(saveact, status, runLast)`: an embedding application's
-/// `ptr_R_CleanUp` when it replaced it (which ends the process), else
-/// robigo's `Rstd_CleanUp` ([`clean_up`]).
 // R: unix/system.c:R_CleanUp
 pub fn r_clean_up(cx: &mut Cx, save: SaveAction, status: i32, run_last: bool) -> RResult<std::convert::Infallible> {
     cx.front_end_clean_up(save.sa_type(), status, run_last)?;
@@ -1367,16 +1315,12 @@ pub fn start_clean_up(cx: &mut Cx, save: SaveAction, status: i32) -> ! {
     }
 }
 
-/// `SA_TYPE` (Startup.h): what R does with the workspace as it ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SaveAction {
-    /// The command line's (`SaveAction`).
     Default,
     NoSave,
     Save,
-    /// Ask on the console (the command line's without one).
     Ask,
-    /// R_Suicide's: nothing, no warnings.
     Suicide,
 }
 
@@ -1387,7 +1331,6 @@ pub enum SaveAction {
 struct SessionSave(std::cell::Cell<SaveAction>);
 robigo_rtcore::impl_rebuilt_ext!(SessionSave);
 
-/// Set the command line's `SaveAction` (R_SetParams' `Rp->SaveAction`).
 pub fn set_save_action(cx: &mut Cx, save: SaveAction) {
     match cx.ext::<SessionSave>() {
         Some(s) => s.0.set(save),
@@ -1399,10 +1342,6 @@ fn session_save(cx: &Cx) -> SaveAction {
     cx.ext::<SessionSave>().map_or(SaveAction::NoSave, |s| s.0.get())
 }
 
-/// Interactive `SA_SAVEASK` prompt (`Rstd_CleanUp` in `unix/sys-std.c:1236`):
-/// prompts `"Save workspace image? [y/n/c]: "` via `ptr_R_ReadConsole` (or
-/// `read_console_bytes`), returning `Save`, `NoSave` (including on EOF), or
-/// `Err(jump_to_toplevel)` on `'c'`/`'C'`.
 // R: unix/sys-std.c:Rstd_CleanUp
 fn ask_save_action(cx: &mut Cx) -> RResult<SaveAction> {
     const PROMPT: &[u8] = b"Save workspace image? [y/n/c]: ";
@@ -1428,9 +1367,6 @@ fn ask_save_action(cx: &mut Cx) -> RResult<SaveAction> {
     }
 }
 
-/// Outcome of [`after_reset`]: either it exited the process directly, or
-/// `.Last` / workspace saving failed while `check_session_exit` allowed
-/// returning to the main loop (`#1331`).
 enum QuitOutcome {
     ReturnToMainLoop,
 }
@@ -1511,13 +1447,7 @@ pub fn clean_up(cx: &mut Cx, save: SaveAction, status: i32, run_last: bool) -> R
     }
 }
 
-/// `R_CleanUp` after R_dot_Last's context reset ([`clean_up`]): `.Last`,
-/// `.Last.sys` and the save at the top level, then `exit`, or returns
-/// [`QuitOutcome::ReturnToMainLoop`] when `.Last`/save errored and
-/// `check_session_exit` allows recovering to the main loop (`#1331`).
 fn after_reset(cx: &mut Cx, yes: bool, status: i32) -> QuitOutcome {
-    // ROBIGO_PANIC_AFTER_RESET=1: a panic here, for the guard's test
-    // (tests/boot_db.rs has none to make; read only on this path)
     if robigo_inputs::var_os("ROBIGO_PANIC_AFTER_RESET").is_some_and(|v| v == "1") {
         panic!("robigo: ROBIGO_PANIC_AFTER_RESET");
     }
@@ -1562,9 +1492,6 @@ fn at_top(cx: &mut Cx, f: fn(&mut Cx) -> RResult<()>) -> bool {
     })
 }
 
-/// `R_SaveGlobalEnvToFile(name)`: `sys.save.image(name)` evaluated
-/// in the global environment when the global environment finds it (base
-/// defines it); without it robigo-rt says so (GNU R's `R_SaveToFileV`).
 // R: saveload.c:R_SaveGlobalEnvToFile
 pub fn save_global_env_to_file(cx: &mut Cx, name: &[u8]) -> RResult<()> {
     cx.scope(|cx, s| {
@@ -1591,15 +1518,11 @@ pub fn save_global_env_to_file(cx: &mut Cx, name: &[u8]) -> RResult<()> {
     })
 }
 
-/// `R_SaveGlobalEnv()`: `R_SaveGlobalEnvToFile(".RData")`.
 // R: startup.c:R_SaveGlobalEnv
 fn save_global_env(cx: &mut Cx) -> RResult<()> {
     save_global_env_to_file(cx, b".RData")
 }
 
-/// The end of `Rstd_CleanUp` after its save action: the exit finalizers,
-/// the deferred warnings (`.Last`'s, `quit`'s own), the console flushed,
-/// then `exit(status)`.
 // R: unix/sys-std.c:Rstd_CleanUp
 fn exit(cx: &mut Cx, status: i32, suicide: bool) -> ! {
     // the caches of the installed packages' databases this session wrote
@@ -1654,18 +1577,14 @@ pub fn clean_up_tail(cx: &mut Cx, suicide: bool) {
     cx.flush_console();
 }
 
-/// `PrintWarnings()`: the deferred warnings, then the list cleared
-/// ([`crate::conditions::print_warnings`]).
 pub fn print_warnings(cx: &mut Cx) {
     crate::conditions::print_warnings(cx);
 }
 
-/// `wd()`: the display width of UTF-8 text (`Ri18n_wcswidth`).
 fn wd(s: &str) -> usize {
     s.chars().map(|c| robigo_text::ri18n_wcwidth(c as u32).max(0) as usize).sum()
 }
 
-/// At most `n` bytes of `s`, cut at a character boundary.
 fn truncate_mbcs(s: &str, n: usize) -> &str {
     if s.len() <= n {
         return s;
@@ -1677,8 +1596,6 @@ fn truncate_mbcs(s: &str, n: usize) -> &str {
     &s[..k]
 }
 
-/// `deparse1s(call)`: the first line of the call as errors and warnings
-/// show it.
 // R: deparse.c:deparse1s
 pub fn deparse_call_line(cx: &Cx, call: Ref<'_>) -> String {
     match crate::deparse::deparse1s(cx, call) {
@@ -1687,7 +1604,6 @@ pub fn deparse_call_line(cx: &Cx, call: Ref<'_>) -> String {
     }
 }
 
-/// Per-isolate state for the embedding REPL (`R_ReplDLLinit` / `R_ReplDLLdo1`).
 // R: main.c:DLLbuf, DLLbufp, R_ConsoleIob, prompt_type
 struct ReplDllState {
     buf: Vec<u8>,
@@ -1720,8 +1636,6 @@ fn repl_dll_reset(cx: &mut Cx) {
     st.prompt_type = 1;
 }
 
-/// `R_ReplDLLinit()`: initialize/reset the per-statement embedding REPL state
-/// (`DLLbuf`, `DLLbufp`, `R_ConsoleIob`, `prompt_type = 1`).
 // R: main.c:R_ReplDLLinit
 pub fn repl_dll_init(cx: &mut Cx) {
     repl_dll_reset(cx);
@@ -1839,8 +1753,6 @@ fn repl_dll_do1_inner(cx: &mut Cx) -> RResult<i32> {
         st.buf = line;
         st.bufp = 0;
     }
-    // Copy through the first ';' or '\n' (or end of line) into the console I/O
-    // buffer, matching main.c:381-384.
     let iob = {
         let mut st = repl_dll_state(cx).0.borrow_mut();
         let mut i = st.bufp;

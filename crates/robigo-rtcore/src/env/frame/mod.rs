@@ -29,7 +29,6 @@
 //! Functions here are raw: they take live objects of one isolate's heap
 //! and neither allocate nor collect, except where a function says it takes
 //! a freshly made object from its caller.
-
 #![allow(unsafe_code)]
 
 pub(crate) mod layout;
@@ -38,9 +37,6 @@ use super::chain;
 use layout::*;
 use robigo_heap::Sexp;
 
-/// The slot keyed by `sym` in frame `f` (inline, then overflow), bound or
-/// not.
-///
 /// # Safety
 /// `f` a live slot frame, `sym` a live symbol.
 #[inline]
@@ -72,8 +68,6 @@ pub(crate) unsafe fn find_slot(f: Sexp, sym: Sexp, nil: Sexp) -> Option<SlotRef>
     }
 }
 
-/// The slot binding `sym` in frame `f`, if bound (any kind but unbound).
-///
 /// # Safety
 /// As for [`find_slot`].
 #[inline]
@@ -107,9 +101,6 @@ pub(crate) unsafe fn next_stamp(f: Sexp, nil: Sexp) -> u32 {
     }
 }
 
-/// Bind the unbound slot `s` (of frame `f`) to the object `v` as a value:
-/// GNU R's `SET_FRAME(rho, CONS(value, FRAME(rho)))`, the newest binding.
-///
 /// # Safety
 /// `f` the live slot frame `s` belongs to (inline or through its overflow
 /// block), `s` unbound and keyed by `sym`, `v` live.
@@ -122,8 +113,6 @@ pub(crate) unsafe fn bind(f: Sexp, s: SlotRef, sym: Sexp, v: Sexp, nil: Sexp) {
     }
 }
 
-/// Bind the unbound slot `s` to `v` with an explicit definition stamp.
-///
 /// # Safety
 /// `s` belongs to a live slot frame, is unbound and keyed by `sym`, and `v` is live.
 pub(crate) unsafe fn bind_with_stamp(s: SlotRef, sym: Sexp, v: Sexp, stamp: u32) {
@@ -135,11 +124,6 @@ pub(crate) unsafe fn bind_with_stamp(s: SlotRef, sym: Sexp, v: Sexp, stamp: u32)
     }
 }
 
-/// A free overflow slot of `f` for `sym`, if its block has room (`None`:
-/// the caller makes a block of [`grown_capacity`] slots for the
-/// [`overflow_live`] bound ones and passes it to
-/// [`adopt_overflow`]).
-///
 /// # Safety
 /// `f` a live slot frame that does not bind `sym`, `sym` a live symbol.
 pub(crate) unsafe fn overflow_slot(f: Sexp, sym: Sexp, nil: Sexp) -> Option<SlotRef> {
@@ -160,8 +144,6 @@ pub(crate) unsafe fn overflow_slot(f: Sexp, sym: Sexp, nil: Sexp) -> Option<Slot
     }
 }
 
-/// The bound slots of `f`'s overflow block (0 without one).
-///
 /// # Safety
 /// `f` is a live slot frame.
 pub(crate) unsafe fn overflow_live(f: Sexp, nil: Sexp) -> usize {
@@ -175,9 +157,6 @@ pub(crate) unsafe fn overflow_live(f: Sexp, nil: Sexp) -> usize {
     }
 }
 
-/// The capacity of the block that replaces a full (or missing) overflow
-/// block of `live` bound slots ([`overflow_live`]): room for them, the new
-/// binding, and as many again; 4 at least.
 pub(crate) const fn grown_capacity(live: usize) -> usize {
     let n = (live + 1) * 2;
     if n > 4 { n } else { 4 }
@@ -338,9 +317,6 @@ pub(crate) unsafe fn release_caller(f: Sexp, nil: Sexp) {
     }
 }
 
-/// Every bound slot of `f` in GNU R's listing order: definition stamp
-/// descending (`FrameNames`, `FrameValues` walk the prepended pairlist).
-///
 /// # Safety
 /// `f` is a live slot frame.
 pub(crate) unsafe fn bindings(f: Sexp, nil: Sexp) -> Vec<SlotRef> {

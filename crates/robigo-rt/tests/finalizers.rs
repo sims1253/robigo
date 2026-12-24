@@ -2,7 +2,6 @@
 //! D9 bar): an object whose last reference is a VM register that is no
 //! longer used must be finalized at the same `gc()` as in GNU R, and the
 //! evaluation-count poll runs pending finalizers in GNU R's unit.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 
@@ -35,8 +34,6 @@ fn a_dead_register_does_not_delay_a_finalizer() {
     }
 }
 
-/// The same with the object as a discarded statement's value and as an
-/// arithmetic operand's: each register is cleared at its last use.
 #[test]
 fn statement_values_and_operands_are_cleared_at_last_use() {
     for p in [Profile::Eval, Profile::Bc] {
@@ -54,9 +51,6 @@ fn statement_values_and_operands_are_cleared_at_last_use() {
     }
 }
 
-/// A loop body's value lands in a register no later statement reuses: it
-/// is cleared at its last use, so the gc() after the loop finalizes it
-/// (GNU R's `do_for` keeps no reference to the body's value).
 #[test]
 fn a_loop_bodys_dead_value_is_cleared() {
     for p in [Profile::Eval, Profile::Bc] {
@@ -74,8 +68,6 @@ fn a_loop_bodys_dead_value_is_cleared() {
     }
 }
 
-/// A live register keeps its object: the finalizer waits for the gc()
-/// after the last use.
 #[test]
 fn a_live_binding_keeps_its_object() {
     let mut r = Session::new(Profile::Eval);
@@ -104,8 +96,6 @@ fn the_eval_count_poll_runs_pending_finalizers() {
         "mk <- function() { reg.finalizer(new.env(), function(e) record(\"fin\")); NULL }
          mk()",
     );
-    // a collection that finds the environment dead, with no gc() call to
-    // run its finalizer
     r.cx().collect();
     assert!(r.cx().finalizers_pending());
     r.val("n <- 0; while (n < 400) n <- n + 1; record(\"done\")");

@@ -1,17 +1,9 @@
-//! arithmetic.c's operations on integers and doubles, one element at a
-//! time (what the VM's scalar ops call) and over recycled vectors (what
-//! `+` and friends call).
-
 use super::{nan, zip2};
 use robigo_numerics::arith::{fmod_warns, myfloor, myfmod};
 
-/// GNU R's `NA_integer_`.
 pub const NA_INTEGER: i32 = i32::MIN;
-/// GNU R's `NA_real_`.
 pub const NA_REAL: f64 = robigo_numerics::NA_REAL;
 
-/// GNU R's `ARITHOP_TYPE` (Defn.h): the `code` column of `+`, `-`, `*`,
-/// `/`, `^`, `%%` and `%/%` in names.c.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum ArithOp {
@@ -47,7 +39,6 @@ impl ArithOp {
         }
     }
 
-    /// The builtin's name (`PRIMNAME`).
     pub const fn name(self) -> &'static str {
         match self {
             ArithOp::Plus => "+",
@@ -60,7 +51,6 @@ impl ArithOp {
         }
     }
 
-    /// Whether the result of two integer operands is a double.
     #[inline(always)]
     pub const fn int_gives_real(self) -> bool {
         matches!(self, ArithOp::Div | ArithOp::Pow)
@@ -72,7 +62,6 @@ impl ArithOp {
 const R_INT_MAX: i32 = i32::MAX;
 const R_INT_MIN: i32 = -i32::MAX;
 
-/// `R_integer_plus`: NA if either is NA; NA and `naflag` on overflow.
 // R: arithmetic.c:R_integer_plus
 #[inline(always)]
 pub fn int_plus(x: i32, y: i32, naflag: &mut bool) -> i32 {
@@ -86,7 +75,6 @@ pub fn int_plus(x: i32, y: i32, naflag: &mut bool) -> i32 {
     x + y
 }
 
-/// `R_integer_minus`.
 // R: arithmetic.c:R_integer_minus
 #[inline(always)]
 pub fn int_minus(x: i32, y: i32, naflag: &mut bool) -> i32 {
@@ -100,8 +88,6 @@ pub fn int_minus(x: i32, y: i32, naflag: &mut bool) -> i32 {
     x - y
 }
 
-/// `R_integer_times`: the product is good when it equals the product of
-/// the doubles and is not NA.
 // R: arithmetic.c:R_integer_times
 #[inline(always)]
 pub fn int_times(x: i32, y: i32, naflag: &mut bool) -> i32 {
@@ -117,14 +103,12 @@ pub fn int_times(x: i32, y: i32, naflag: &mut bool) -> i32 {
     }
 }
 
-/// `R_integer_divide`: a double.
 // R: arithmetic.c:R_integer_divide
 #[inline(always)]
 pub fn int_divide(x: i32, y: i32) -> f64 {
     if x == NA_INTEGER || y == NA_INTEGER { NA_REAL } else { nan::hw_div(x as f64, y as f64) }
 }
 
-/// `x ^ y` on integers (integer_binary's POWOP): a double.
 // R: arithmetic.c:integer_binary
 #[inline(always)]
 pub fn int_pow(x: i32, y: i32) -> f64 {
@@ -137,7 +121,6 @@ pub fn int_pow(x: i32, y: i32) -> f64 {
     }
 }
 
-/// `x %% y` on integers.
 // R: arithmetic.c:integer_binary
 #[inline(always)]
 pub fn int_mod(x: i32, y: i32) -> i32 {
@@ -150,20 +133,17 @@ pub fn int_mod(x: i32, y: i32) -> i32 {
     }
 }
 
-/// `x %/% y` on integers.
 // R: arithmetic.c:integer_binary
 #[inline(always)]
 pub fn int_idiv(x: i32, y: i32) -> i32 {
     if x == NA_INTEGER || y == NA_INTEGER || y == 0 { NA_INTEGER } else { (x as f64 / y as f64).floor() as i32 }
 }
 
-/// `R_INTEGER(x)`: an integer as a double, NA to `NA_real_`.
 #[inline(always)]
 pub fn int_to_real(x: i32) -> f64 {
     if x == NA_INTEGER { NA_REAL } else { x as f64 }
 }
 
-/// `-x` on an integer or logical (`integer_unary`, `logical_unary`).
 #[inline(always)]
 pub fn int_neg(x: i32) -> i32 {
     if x == NA_INTEGER { NA_INTEGER } else { -x }
@@ -185,7 +165,6 @@ pub fn int_binary(op: ArithOp, xs: &[i32], ys: &[i32], out: &mut [i32]) -> bool 
     naflag
 }
 
-/// `integer_binary` for `/` and `^`: a double result.
 // R: arithmetic.c:integer_binary
 pub fn int_binary_real(op: ArithOp, xs: &[i32], ys: &[i32], out: &mut [f64]) {
     match op {
@@ -212,7 +191,6 @@ pub fn r_pow_lost(x: f64, y: f64) -> (f64, bool) {
     robigo_kernels::elem::r_pow_lost(x, y)
 }
 
-/// `R_POW(x, y)`: squaring inline, else [`r_pow`].
 // R: arithmetic.c:R_POW
 #[inline(always)]
 pub fn r_pow2(x: f64, y: f64) -> f64 {
@@ -376,7 +354,6 @@ pub fn to_vec_op(op: ArithOp) -> robigo_numerics::sse::VecOp {
     }
 }
 
-/// Fast SIMD-friendly `real_binary` for `+ - * /` over two `f64` slices.
 fn real_binary_basic(op: ArithOp, xs: &[f64], ys: &[f64], out: &mut [f64], x_dest: bool) {
     let (n1, n2, n) = (xs.len(), ys.len(), out.len());
     if n == 0 {

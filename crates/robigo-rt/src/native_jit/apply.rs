@@ -3,16 +3,12 @@
 //! element without promises, pairlists, environments or contexts, taken only
 //! where `crate::apply`'s `force_x_i` would take its direct force of
 //! `X[[i]]` (the same guards).
-
 use crate::apply::{X_I_DEPTH, X_I_STACK, x_i_guards};
 use crate::prims;
 use robigo_heap::Sexp;
 use robigo_heap::types::*;
 use robigo_rtcore::{Cx, Out, RResult, Ref, Root};
 
-/// Extract an unboxed `(JType, raw_bits)` from a plain scalar `Sexp` (or a
-/// forced promise holding one).
-///
 /// # Safety
 /// `v` is a live `Sexp` of this isolate.
 unsafe fn extract_forced_scalar(cx: &Cx, mut v: Sexp) -> Option<(super::abi::JType, u64)> {
@@ -42,10 +38,6 @@ unsafe fn extract_forced_scalar(cx: &Cx, mut v: Sexp) -> Option<(super::abi::JTy
     }
 }
 
-/// Match `fun`'s formals against `(X[[i]] of type ty0, ...)` in `rho`.
-/// Returns `Some((nargs, x_slot, arg_types, arg_vals))` where `arg_vals[x_slot]`
-/// is populated per element.
-///
 /// # Safety
 /// `fun_sexp` is a live `CLOSXP` and `rho` is a rooted environment.
 unsafe fn match_apply_formals(
@@ -159,7 +151,6 @@ unsafe fn match_apply_formals(
     }
 }
 
-/// Read element `k` of plain vector/list `xx` as raw `u64` bits matching `ty0`.
 #[inline(always)]
 fn read_apply_elem(cx: &Cx, xx: Ref<'_>, k: usize, ty0: super::abi::JType) -> Option<u64> {
     match xx.view() {
@@ -178,7 +169,6 @@ fn read_apply_elem(cx: &Cx, xx: Ref<'_>, k: usize, ty0: super::abi::JType) -> Op
 /// Chunk size for batch native `vapply`/`lapply` (matches `1000 / 4 = 250` eval ticks).
 const APPLY_BATCH_CHUNK: usize = 250;
 
-/// Prepare a batch native apply run, returning `(fun_root, resolved, ty0, x_slot, arg_vals)`.
 fn prepare_apply_batch<'s>(
     cx: &mut Cx,
     s: robigo_rtcore::Scope<'s>,
@@ -243,11 +233,6 @@ fn prepare_apply_batch<'s>(
     Some((fun_root, resolved, ty0, x_slot, arg_vals))
 }
 
-/// Shared batch native execution loop for `lapply` and `vapply`.
-///
-/// `check` validates the compiled closure's return/freshness properties before
-/// invoking native code; `write_results` stores the `done` raw scalar results
-/// into `ans` starting at `start`.
 #[allow(clippy::too_many_arguments)]
 fn run_apply_batch<C, W>(
     cx: &mut Cx,
@@ -360,7 +345,6 @@ where
     })
 }
 
-/// Batch native execution for `vapply` (`common_len == 1`, atomic `ans`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn batch_vapply(
     cx: &mut Cx,
@@ -428,7 +412,6 @@ pub(super) fn batch_vapply(
     )
 }
 
-/// Batch native execution for `lapply` (writing fresh boxed scalars directly into `ans`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn batch_lapply(
     cx: &mut Cx,
@@ -468,10 +451,6 @@ pub(super) fn batch_lapply(
     )
 }
 
-/// Fast path for `lapply` / `vapply` calling a pure scalar closure `fun` on
-/// `X[[i]]` (plus optional pre-forced scalar `...` arguments) via the Tier 1
-/// Cranelift native closure compiler, bypassing promise allocation, pairlist
-/// construction, closure environment allocation, and `RCNTXT`.
 pub(super) fn try_apply_native_closure<'o>(
     cx: &mut Cx,
     call: Root<'_>,

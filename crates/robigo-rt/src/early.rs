@@ -18,7 +18,6 @@
 //! poll or raise the depth error (it then evaluates as usual). Nothing is
 //! evaluated twice where it is observable: the early evaluation itself is
 //! pure, and a dropped value is evaluated at the force as GNU R does.
-
 #![allow(unsafe_code)]
 
 use crate::code::View;
@@ -83,13 +82,6 @@ pub(crate) fn value<'s>(
     Ok(Some(s.root(cx, unsafe { Ref::from_sexp(x, cx) })))
 }
 
-/// The value of the byte code `expr` (eval.rs's BCODESXP arm) computed
-/// early, as [`value`]'s: its translation run by [`run`], when an earlier
-/// force made it (a translation cache's stub is none) and it is early-pure.
-/// The cheap refusals first, before any variable is read: no translation,
-/// or code [`crate::code::early_pure`] does not mark (translated base code
-/// passes such arguments on every call); the arm's own conditions
-/// ([`bytecode_runs`]) only for a value the run found.
 #[inline(never)]
 fn bytecode_value(cx: &Cx, expr: Root<'_>, rho: Root<'_>) -> Option<Slot> {
     let e = expr.bind(cx).sexp();
@@ -128,12 +120,6 @@ pub(crate) fn declined_for_good(cx: &Cx, expr: Root<'_>) -> bool {
     !unsafe { crate::code::early_pure(c) } || bytecode_runs(cx, expr)
 }
 
-/// Whether eval.rs's BCODESXP arm would run the byte code `expr` (and so
-/// whether its early value is the one a force would make): not when the
-/// `Eval` profile is forced, byte code disabled, or its version is not one
-/// bcEval runs (the arm evaluates the source then); nor with early byte
-/// code turned off ([`crate::set_early_bytecode`], for tests). Inlined into
-/// [`bytecode_value`], its one caller.
 #[inline]
 fn bytecode_runs(cx: &Cx, expr: Root<'_>) -> bool {
     let st = crate::prims::state(cx);
@@ -143,11 +129,6 @@ fn bytecode_runs(cx: &Cx, expr: Root<'_>) -> bool {
         && robigo_rtbuiltins::bytecode::version_ok(expr.bind(cx))
 }
 
-/// A variable's value read without running code: bound to a value (not
-/// `R_MissingArg`, nor `...`'s list), an evaluated promise or forced
-/// argument, or an unboxed scalar. None for anything a read would have to
-/// evaluate or check (`..N`, an active binding, an unforced promise).
-///
 /// # Safety
 /// `sym` is a symbol and `rho` a live environment; the value is live until
 /// the next safepoint.
@@ -161,8 +142,6 @@ pub(crate) unsafe fn symbol(cx: &Cx, sym: Sexp, rho: Sexp) -> Option<Slot> {
     }
 }
 
-/// A binding's value as `get_var_fast` reads it, or None.
-///
 /// # Safety
 /// `b` was just found; its objects are live.
 pub(crate) unsafe fn read(cx: &Cx, b: RawBinding) -> Option<Slot> {
@@ -236,11 +215,6 @@ pub fn poison_deaths(regs: &mut [Slot], i: &Ins, at: usize) {
     }
 }
 
-/// Run `code` in `rho` if every instruction is one that runs no code and
-/// has no effect: constant loads, variable reads ([`read`]) and arithmetic
-/// on its fast path (no warning), up to the code's `Ret`. None at anything
-/// else (an evaluation point that counts, a call, a branch, a slow path).
-///
 /// # Safety
 /// `code` is a live code object and `rho` a live environment; nothing may
 /// collect while this runs (it does not allocate).

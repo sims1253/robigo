@@ -1,20 +1,3 @@
-//! Contexts and unwinding (docs/g3.md §6.5), tested the way the evaluator,
-//! the C API exports and package code use them: E8's three cases (an
-//! `on.exit` that catches its own error during an unwind returns the outer
-//! condition; an `R_UnwindProtect` cleanup that catches an error resumes
-//! the original continuation; a C context's `cend` runs before the jump),
-//! GNU R's `on.exit`/`return`/superseding rules, the native entries, the
-//! frame walks, the limits, and the chain as a precise root.
-//!
-//! R code is a small test language evaluated over the real API: `(fn
-//! BODY)` calls a closure (a function record with a fresh frame), `(catch
-//! EXPR)` an exiting handler (a function record that `(stop MSG)` targets,
-//! as S1's `tryCatch` does), `(onexit CODE [ADD [AFTER]])` is `on.exit`,
-//! `(return VAL)`, `(log MSG)`, `(seq ...)`, `(gc)` a collection, and a
-//! string is itself. C stand-ins for package code are in
-//! `src/test_routines.c`; they reach the API through `Hooks`, the tests'
-//! stand-ins for robigo-rtapi's exports, which jump as export wrappers do.
-
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![allow(clippy::undocumented_unsafe_blocks)]
 
@@ -109,8 +92,6 @@ fn a_panic_unwinds_the_chain() {
 
 // ---- the record stack (X9-1c) ------------------------------------------------
 
-/// Push `n` loop records, one inside the other, each recorded in `ids`,
-/// then run `bottom` in the innermost.
 fn nest(
     cx: &mut Cx,
     rho: robigo_rtcore::Root<'_>,
@@ -131,10 +112,6 @@ fn nest(
     assert!(r.is_ok());
 }
 
-/// The records are pushed and popped LIFO across chunks of the record
-/// stack: each its own address while it lives, the chain whole at every
-/// depth; past a chunk's slots the next chunk is used, and coming back
-/// uses the same slots again, the chunks kept (the high-water mark).
 #[test]
 fn records_nest_lifo_across_record_stack_chunks() {
     let mut iso = iso();
@@ -161,8 +138,6 @@ fn records_nest_lifo_across_record_stack_chunks() {
     });
 }
 
-/// A recursion that goes back and forth over a chunk boundary takes no
-/// new chunk and keeps the chain whole on both sides.
 #[test]
 fn records_cross_a_chunk_boundary_both_ways() {
     let mut iso = iso();
@@ -186,9 +161,6 @@ fn records_cross_a_chunk_boundary_both_ways() {
     assert_eq!(cx.record_stack(), (2 * chunk, 0));
 }
 
-/// A panic unwinding through records pushed past a chunk boundary pops
-/// every record and releases every slot (each guard's `Drop`), so the
-/// stack is usable again.
 #[test]
 #[cfg_attr(not(panic = "unwind"), ignore = "catches a panic: needs unwinding")]
 fn a_panic_releases_the_record_slots() {
@@ -211,9 +183,6 @@ fn a_panic_releases_the_record_slots() {
     assert_eq!(cx.record_stack(), (2 * chunk, 0));
 }
 
-/// An isolate dropped after its record stack grew frees every chunk (Miri
-/// and LSan report a leak otherwise), and an isolate made after it starts
-/// with one chunk again.
 #[test]
 fn the_record_stack_is_freed_with_its_isolate() {
     let fresh = iso().cx().record_stack();
@@ -247,8 +216,6 @@ fn on_exit_runs_after_the_body_and_sees_its_value() {
     assert!(cx.exit_context().is_none());
 }
 
-/// E8: `f <- function() { on.exit(tryCatch(stop("inner"), error = ...));
-/// stop("outer") }; tryCatch(f(), error = conditionMessage)` is "outer".
 #[test]
 fn e8_an_on_exit_that_catches_its_own_error_returns_the_outer_condition() {
     let mut iso = iso();
@@ -271,9 +238,6 @@ fn e8_an_on_exit_that_catches_its_own_error_returns_the_outer_condition() {
     assert_eq!(cx.context_depth(), 1);
 }
 
-/// `function() { on.exit(return("five")); stop("boom") }` returns "five":
-/// the `return` lands in the record whose on.exit code runs, and the error
-/// it was unwinding is gone.
 #[test]
 fn a_return_in_on_exit_supersedes_the_error() {
     let mut iso = iso();
@@ -290,8 +254,6 @@ fn a_return_in_on_exit_supersedes_the_error() {
     assert_eq!(cx.pending_exits(), 0);
 }
 
-/// An error in the first on.exit expression: the rest still runs (the
-/// record is the error's first stop), and that error is what leaves.
 #[test]
 fn an_error_in_on_exit_leaves_and_the_rest_still_runs() {
     let mut iso = iso();
@@ -310,8 +272,6 @@ fn an_error_in_on_exit_leaves_and_the_rest_still_runs() {
     assert_eq!(take_log(), ["B"]);
 }
 
-/// `on.exit(add = TRUE, after = FALSE)` runs first; `add = FALSE`
-/// replaces; a NULL `expr` with `add = FALSE` clears.
 #[test]
 fn on_exit_add_and_after() {
     let mut iso = iso();
@@ -332,8 +292,6 @@ fn on_exit_add_and_after() {
     assert_eq!(take_log(), ["first", "A", "B"]);
 }
 
-/// An error crossing two closures with on.exit code: innermost first, the
-/// catcher gets the error.
 #[test]
 fn an_error_runs_on_exit_code_innermost_first() {
     let mut iso = iso();
@@ -351,7 +309,6 @@ fn an_error_runs_on_exit_code_innermost_first() {
     assert_eq!(take_log(), ["g", "f"]);
 }
 
-/// `return(x)` from a nested closure's body lands in that closure only.
 #[test]
 fn return_lands_in_its_own_function() {
     let mut iso = iso();
@@ -365,7 +322,6 @@ fn return_lands_in_its_own_function() {
     assert_eq!(take_log(), ["from g"]);
 }
 
-/// An error that reaches the top level unwinds every record.
 #[test]
 fn an_uncaught_error_reaches_the_top_level() {
     let mut iso = iso();
@@ -425,9 +381,6 @@ fn the_on_exit_list_survives_a_collection_in_the_stops_fixup() {
     assert_eq!(cx.context_depth(), 1);
 }
 
-/// Objects only a record holds survive a collection: the body's value
-/// while on.exit code runs (`returnValue`), an exit parked in a record while
-/// its on.exit code runs, and the `on.exit` list (cells `on.exit` made).
 #[cfg(not(miri))]
 #[test]
 fn records_and_parked_exits_are_roots() {
@@ -469,7 +422,6 @@ fn records_and_parked_exits_are_roots() {
     assert_eq!(take_log(), ["first", "second"]);
 }
 
-/// `for_each_root` lists what a record holds.
 #[test]
 fn the_root_list_includes_the_chain() {
     let mut iso = iso();
@@ -526,8 +478,6 @@ fn findcontext_and_r_jumptocontext_say_what_gnu_r_says() {
     });
 }
 
-/// A loop record lands `break` and `next` (`findcontext` with a loop mask)
-/// and reports their mask; the value goes to the `Out` given.
 #[test]
 fn loop_records_land_break_and_next() {
     let mut iso = iso();
@@ -563,10 +513,6 @@ fn loop_records_land_break_and_next() {
 
 // ---- frame walks ---------------------------------------------------------------
 
-/// `f(1)` called from the top, `g(2, 3)` called from `f`'s frame, `h()`
-/// called from the top level's frame inside `g` (as `eval(quote(h()),
-/// globalenv())` would): the walks GNU R's `sys.*`, `parent.frame` and
-/// `nargs` use.
 #[test]
 fn frame_walks_count_as_gnu_r_does() {
     let mut iso = iso();
@@ -613,15 +559,11 @@ fn frame_walks_count_as_gnu_r_does() {
                             assert_eq!(cx.sys_parent(1, top, g), Ok(0));
                             assert_eq!(cx.sys_parent(2, top, g), Ok(1));
                             assert_eq!(cx.sys_parent(0, top, g), Err(WalkError::OnlyPositive));
-                            // h was called from the global frame, which no
-                            // record has: R_GlobalEnv
                             assert!(matches!(cx.parent_frame(1), Ok(Frame::Global)));
                             assert_eq!(cx.parent_frame(0).unwrap_err(), WalkError::InvalidValue("n"));
                             assert_eq!(cx.nargs(fenv.bind(cx)), 1);
                             assert_eq!(cx.nargs(genv.bind(cx)), 2);
                             assert_eq!(cx.nargs(env(cx)), i32::MIN, "NA outside a function");
-                            // h's promargs is lazy: counted without making it,
-                            // made once when read
                             assert_eq!(cx.nargs(henv.bind(cx)), 0);
                             assert!(cx.context(hid).unwrap().promargs().is_none());
                             // its filler, data and kind until it is made (the
@@ -649,9 +591,6 @@ fn frame_walks_count_as_gnu_r_does() {
                                 ("not that many frames on the stack".into(), "h()".into())
                             );
                             cx.resolve_exit(e, None);
-                            // parent.frame() called in g's frame (its own
-                            // record, as the closure parent.frame makes):
-                            // g was called from f's frame
                             cx.scope(|cx, s| {
                                 let penv = s.root(cx, env(cx));
                                 let pcall = s.root(cx, string(cx, "parent.frame()"));
@@ -666,8 +605,6 @@ fn frame_walks_count_as_gnu_r_does() {
                                 let o3 = s.out(cx);
                                 cx.function_context(&pspec, o3, &mut eval_discard, |cx, _, o3| {
                                     assert!(matches!(cx.parent_frame(1), Ok(Frame::Env(e)) if e == fenv.bind(cx)));
-                                    // f was called from the global frame
-                                    // (its sysparent, read from f's record)
                                     assert!(matches!(cx.parent_frame(2), Ok(Frame::Env(e)) if e == global.bind(cx)));
                                     assert!(matches!(cx.parent_frame(3), Ok(Frame::Global)));
                                     // do_sys counts from the frame sys.* was called from (g's)
@@ -698,7 +635,6 @@ fn fill_nil(cx: &mut Cx, _: ContextId, _: usize, out: Out<'_>) -> RResult<()> {
     Ok(())
 }
 
-/// `sys.on.exit()`: NULL, the one expression, or `{` around several.
 #[test]
 fn sys_on_exit_shows_the_code_as_one_expression() {
     let mut iso = iso();
@@ -771,8 +707,6 @@ fn the_evaluation_depth_limit_says_what_gnu_r_says() {
     assert_eq!(cx.eval_depth(), 0);
 }
 
-/// The depth and the limit come back at an exit's stop
-/// (`R_restore_globals`).
 #[test]
 fn an_exits_stop_restores_the_depth_and_the_limit() {
     let mut iso = iso();
@@ -802,8 +736,6 @@ fn an_exits_stop_restores_the_depth_and_the_limit() {
     });
 }
 
-/// `R_CheckStack()`: deep enough recursion is GNU R's error, the limit is
-/// raised by 5% while it is handled, and an exit's stop restores it.
 #[test]
 fn the_c_stack_limit_says_what_gnu_r_says() {
     fn deep(cx: &mut Cx, depth: usize) -> RResult<usize> {
@@ -877,8 +809,6 @@ fn a_pending_interrupt_waits_while_suspended() {
     assert!(cx.check_user_interrupt().is_ok(), "taken once");
 }
 
-/// Two concurrent isolates have strictly independent interrupt pending and
-/// suspension state, with zero cross-isolate interference (#1272).
 #[test]
 #[cfg_attr(all(target_family = "wasm", not(target_feature = "atomics")), ignore = "spawns a thread")]
 fn concurrent_isolates_isolate_interrupts() {
@@ -946,8 +876,6 @@ fn concurrent_isolates_isolate_interrupts() {
     assert!(ProcessRuntime::claim(&mut iso1), "claimable after owner drops");
 }
 
-/// The raw layer's function record behaves as the safe one: a `return` to
-/// it lands, on.exit code runs, the value reaches the caller's slot.
 #[test]
 fn the_raw_function_record_lands_returns() {
     let mut iso = iso();

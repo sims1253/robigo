@@ -1,6 +1,3 @@
-//! `.Internal(grep(pattern, x, ignore.case, value, perl, fixed, useBytes,
-//! invert))` and `grepl`.
-
 use super::{
     Fail, FixedLenAlt, Pcre, Report, Subj, Text, fgrep_one, have, input, is_posix_ere_literal, only_ascii, pattern,
     pcre_exec_error, strings, tre_exec, tre_fail, wide_input, wtrans,
@@ -11,7 +8,6 @@ use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Built, Char, Cx, Encoding, LARGE, Lgl, Locale, Out, RResult, RSym, Ref, Root};
 use robigo_text::tre::{self, Regex};
 
-/// How the pattern matches.
 enum Matcher {
     Fixed(Vec<u8>),
     FixedAlt(FixedLenAlt),
@@ -162,7 +158,6 @@ pub fn do_grep<const CODE: u8>(
     })
 }
 
-/// The result for `pattern = NA`: all NA.
 fn na_result(cx: &mut Cx, out: Out<'_>, text: Root<'_>, n: usize, grepl: bool, value_opt: bool) -> RResult<()> {
     cx.build_with(out, |cx| {
         if value_opt {
@@ -198,7 +193,6 @@ struct Opts {
     loc: Locale,
 }
 
-/// Phase 2: whether each string matches.
 fn matches(cx: &Cx, p0: Char<'_>, xs: &[Char<'_>], o: Opts, rep: &mut Report) -> Result<Vec<bool>, Fail> {
     let Opts { igcase, perl, fixed, loc, .. } = o;
     let pats = [p0];

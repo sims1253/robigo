@@ -1,15 +1,3 @@
-//! subset.c: the default methods of `[`, `[[` and `$` (`do_subset_dflt`,
-//! `do_subset2_dflt`, `R_subset3_dflt`), shared by the builtins `.subset`
-//! and `.subset2` and the VM's subsetting specials (which evaluate the
-//! arguments and try dispatch first, `R_DispatchOrEvalSP`).
-//!
-//! Vectors, lists, pairlists, calls and environments; matrices (`x[i, j]`,
-//! `MatrixSubset`) and arrays (`ArraySubset`) by any subscript along each
-//! extent (subscript.rs's `array_subscript`), and arrays indexed by a
-//! matrix with a column per extent (`x[m]`, `mat2indsub`). The results'
-//! attributes are set through the setters (`setAttrib`), as GNU R sets
-//! them, and `drop` is array.c's `DropDims`.
-
 use crate::attrib::set::set_attrib;
 use crate::attrib::{self, Attr, Attrs};
 use crate::subscript::{self, Names, Sindex, Subscript, get1index, make_subscript};
@@ -18,7 +6,6 @@ use robigo_rtcore::RSym;
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Char, Cx, Lgl, NeedGc, Out, RResult, Rcomplex, Ref, Root, Scope, View};
 
-/// GNU R's `NA_REAL`.
 const NA_REAL: f64 = crate::kernel::arith::NA_REAL;
 const NA_INTEGER: i32 = i32::MIN;
 
@@ -79,8 +66,6 @@ fn exact_arg(cx: &Cx, args: Args<'_>, a: &SubArgs) -> i32 {
     }
 }
 
-/// `scalarIndex(s)`: a scalar integer or double without attributes as a
-/// position (-1 for anything else, NA or not finite).
 // R: subset.c:scalarIndex
 fn scalar_index(s: Ref<'_>) -> i64 {
     if attrib::has_attrib(s) {
@@ -99,8 +84,6 @@ fn scalar_index(s: Ref<'_>) -> i64 {
     }
 }
 
-/// A scalar of element `i` of the atomic vector `x` (`ScalarReal(REAL_ELT(x,
-/// i))` and the others), or None for another type.
 fn scalar_of<'g>(cx: &'g Cx, x: Ref<'g>, i: usize) -> Option<Result<Ref<'g>, NeedGc>> {
     Some(match x.view() {
         View::Real(v) => cx.alloc_copy(&[v.get(i)]).map(|v| v.finish().into()),
@@ -112,9 +95,6 @@ fn scalar_of<'g>(cx: &'g Cx, x: Ref<'g>, i: usize) -> Option<Result<Ref<'g>, Nee
     })
 }
 
-/// `ExtractSubset(x, indx, call)`: a new vector of `x`'s type with the
-/// elements at the positions (NA, `NA_STRING`, R_NilValue or 0 for a
-/// position out of range or NA). No attributes.
 // R: subset.c:ExtractSubset
 pub fn extract_subset<'g>(cx: &'g Cx, x: Ref<'g>, idx: &Subscript) -> Result<Ref<'g>, NeedGc> {
     let n = idx.len();
@@ -124,8 +104,6 @@ pub fn extract_subset<'g>(cx: &'g Cx, x: Ref<'g>, idx: &Subscript) -> Result<Ref
         let ii = idx.get(i);
         (ii != subscript::NA_IDX && 0 < ii && ii <= nx).then(|| (ii - 1) as usize)
     };
-    // (one of robigo's compact sequences, not expanded, is read by element,
-    // as the `*_ELT` accessors read it)
     macro_rules! plain {
         ($v:expr, $na:expr) => {{
             let v = $v;
@@ -166,8 +144,6 @@ pub fn extract_subset<'g>(cx: &'g Cx, x: Ref<'g>, idx: &Subscript) -> Result<Ref
     }
 }
 
-/// `VectorSubset(x, s, call)` into `out`: the subset's elements, its names
-/// (and a list's `srcref`) subset alike. `x` is a vector or NULL.
 // R: subset.c:VectorSubset
 fn vector_subset(cx: &mut Cx, x: Root<'_>, s: Root<'_>, call: Root<'_>, out: Out<'_>) -> RResult<()> {
     if s.bind(cx) == cx.missing_arg() {
@@ -183,7 +159,6 @@ fn vector_subset(cx: &mut Cx, x: Root<'_>, s: Root<'_>, call: Root<'_>, out: Out
     vector_subset_by(cx, x, s, call, out)
 }
 
-/// [`vector_subset`] by the subscript `s` (after the matrix-index case).
 fn vector_subset_by(cx: &mut Cx, x: Root<'_>, s: Root<'_>, call: Root<'_>, out: Out<'_>) -> RResult<()> {
     let idx = make_subscript(cx, x, s, true, Some(call))?;
     if x.bind(cx).needs_rooted_altrep() {
@@ -215,9 +190,6 @@ fn vector_subset_by(cx: &mut Cx, x: Root<'_>, s: Root<'_>, call: Root<'_>, out: 
     })
 }
 
-/// Subsetting a package ALTREP vector: try `ALTVEC_EXTRACT_SUBSET(x, indx, call)`
-/// first; if NULL, allocate the result vector and fill via `Elt` for each
-/// in-bounds non-NA index (`EXTRACT_SUBSET_LOOP`).
 // R: subset.c:ExtractSubset (ALTVEC_EXTRACT_SUBSET)
 #[cold]
 #[inline(never)]
@@ -423,8 +395,6 @@ fn vector_subset_package_altrep(
     })
 }
 
-/// A fresh vector `r` with the attributes `a` (made under the same `&Cx`
-/// interval).
 fn set_attrs<'g>(cx: &'g Cx, r: Ref<'g>, a: &Attrs<'g>) -> Result<Ref<'g>, NeedGc> {
     if a.is_empty() {
         return Ok(r);
@@ -470,8 +440,6 @@ fn set_attrs<'g>(cx: &'g Cx, r: Ref<'g>, a: &Attrs<'g>) -> Result<Ref<'g>, NeedG
     }
 }
 
-/// A pairlist's or call's elements as a list with its tags as names
-/// (`do_subset_dflt`'s coercion of pair-based objects).
 fn pairs_to_list<'g>(cx: &'g Cx, x: Ref<'g>) -> Result<Ref<'g>, NeedGc> {
     let mut items = Vec::new();
     let mut tags = Vec::new();
@@ -500,8 +468,6 @@ fn pairs_to_list<'g>(cx: &'g Cx, x: Ref<'g>) -> Result<Ref<'g>, NeedGc> {
     Ok(v.finish().into())
 }
 
-/// A list as a call (`do_subset_dflt`'s LANGSXP result): its elements, its
-/// names installed as tags via `installTrChar`.
 fn list_to_call<'g>(cx: &'g Cx, l: Ref<'g>) -> Result<crate::coerce::vector::Coerced<'g>, NeedGc> {
     let v = l.as_vector::<Ref<'g>>().unwrap();
     let (tags, w) = match crate::coerce::vector::pairlist_tags(cx, attrib::names(l), v.len(), true)? {
@@ -526,8 +492,6 @@ pub fn install_sym<'s>(cx: &mut Cx, s: Scope<'s>, name: &[u8]) -> RResult<Root<'
     cx.install_rooted(s, name)
 }
 
-/// Whether `[`'s scalar fast paths take `x`: an atomic vector of these
-/// types in standard storage.
 fn scalar_type(x: Ref<'_>) -> bool {
     matches!(x.sexptype(), REALSXP | INTSXP | LGLSXP | CPLXSXP | RAWSXP) && !x.needs_rooted_altrep()
 }
@@ -548,8 +512,6 @@ pub fn do_subset_dflt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
             }
         }
     } else if n == 3 && args.name(cx, 1).is_none() && args.name(cx, 2).is_none() {
-        // two indices, not named: an element of a matrix whose only
-        // attribute is its dim
         let x = args.get(cx, 0);
         if let Some(a) = x.attrib().and_then(|a| a.as_cons())
             && a.tag().as_sym().is_some_and(|s| s.name_bytes() == b"dim")
@@ -584,8 +546,6 @@ pub fn do_subset_dflt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
     }
     let nsubs = subs.len();
     cx.scope(|cx, s| {
-        // pair-based objects are coerced into generic vectors: all
-        // subsetting takes place on the generic vector form
         let ax = if is_vec {
             xr
         } else if matches!(t, LISTSXP | LANGSXP) {
@@ -699,8 +659,6 @@ fn extract_rooted<'s>(cx: &mut Cx, s: Scope<'s>, x: Root<'_>, flat: Vec<i64>) ->
     s.capture(cx, |cx, o| cx.build(o, |cx| extract_subset(cx, x.bind(cx), &flat)))
 }
 
-/// The new `dim` of a matrix or array subset: the extents `bound`, with
-/// the names of `x`'s dim.
 fn new_dim<'s>(cx: &mut Cx, s: Scope<'s>, x: Root<'_>, bound: &[usize]) -> RResult<Root<'s>> {
     let d = s.capture(cx, |cx, o| {
         cx.build(o, |cx| {
@@ -715,9 +673,6 @@ fn new_dim<'s>(cx: &mut Cx, s: Scope<'s>, x: Root<'_>, bound: &[usize]) -> RResu
     Ok(d)
 }
 
-/// The subset dimnames of a matrix or array subset: element `i` of `x`'s
-/// dimnames subset by `subs[i]` (`keep(i)` false: NULL), named as `x`'s
-/// dimnames are, set on `r`.
 fn subset_dimnames(
     cx: &mut Cx,
     x: Root<'_>,
@@ -780,9 +735,6 @@ fn subset_dimnames(
     })
 }
 
-/// `MatrixSubset(x, s, call, drop)`: `x[i, j]` of a matrix `x` (a vector
-/// with two extents) into `out`: the elements, the `dim`, the subset
-/// dimnames, then `DropDims` if `drop`.
 // R: subset.c:MatrixSubset
 fn matrix_subset(cx: &mut Cx, x: Root<'_>, si: &[Root<'_>], call: Root<'_>, drop: bool, out: Out<'_>) -> RResult<()> {
     let dims = {
@@ -876,9 +828,6 @@ fn matrix_subset(cx: &mut Cx, x: Root<'_>, si: &[Root<'_>], call: Root<'_>, drop
     })
 }
 
-/// `ArraySubset(x, s, call, drop)`: `x[i, j, k, ...]` of an array `x` of
-/// three or more extents into `out`: the elements, the `dim`, the subset
-/// dimnames (NULL for an extent of length 0), then `DropDims` if `drop`.
 // R: subset.c:ArraySubset, findASubIndex
 fn array_subset(cx: &mut Cx, x: Root<'_>, si: &[Root<'_>], call: Root<'_>, drop: bool, out: Out<'_>) -> RResult<()> {
     let dims: Vec<i32> = attrib::dims(x.bind(cx)).unwrap().to_vec();
@@ -960,15 +909,12 @@ fn one_d_array(cx: &mut Cx, ans: Root<'_>, x: Root<'_>) -> RResult<()> {
     })
 }
 
-/// What `do_subset2_dflt` found, for the caller to write.
 enum Found<'g> {
     Value(Ref<'g>),
     Elt(Ref<'g>, usize),
     Null,
 }
 
-/// `do_subset2_dflt`: `[[`'s default method, the builtin `.subset2`. The
-/// window holds `x`, the subscripts, and `exact =` / `drop =`.
 // R: subset.c:do_subset2_dflt
 pub fn do_subset2_dflt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let sa = SubArgs::of(cx, args, true, true);
@@ -1127,7 +1073,6 @@ pub fn do_subset2_dflt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
     })
 }
 
-/// Element `i` of a character vector as a new one.
 fn element_string<'g>(cx: &'g Cx, v: Ref<'g>, i: usize) -> Result<Ref<'g>, NeedGc> {
     let c = v.as_vector::<Char<'g>>().unwrap().get(i);
     let mut r = cx.alloc_vector::<Char<'g>>(1)?;
@@ -1135,7 +1080,6 @@ fn element_string<'g>(cx: &'g Cx, v: Ref<'g>, i: usize) -> Result<Ref<'g>, NeedG
     Ok(r.finish().into())
 }
 
-/// `[[`'s element at `offset` of `x`.
 fn found<'g>(cx: &'g Cx, x: Ref<'g>, offset: usize) -> Found<'g> {
     let _ = cx;
     match x.view() {
@@ -1151,7 +1095,6 @@ fn found<'g>(cx: &'g Cx, x: Ref<'g>, offset: usize) -> Found<'g> {
     }
 }
 
-/// `IS_GETTER_CALL(call)`: the call's first argument is `*tmp*`.
 fn is_getter_call(cx: &Cx, call: Root<'_>) -> bool {
     call.bind(cx)
         .as_cons()
@@ -1245,8 +1188,6 @@ pub fn vector_index(
     Ok(())
 }
 
-/// `[[` of an environment: one string names the binding; a promise is
-/// forced, an unbound name is NULL.
 fn subset_env(cx: &mut Cx, call: Root<'_>, env: Root<'_>, sub: Root<'_>, nsubs: usize, out: Out<'_>) -> RResult<()> {
     let name = match sub.bind(cx).as_vector::<Char<'_>>() {
         Some(v) if nsubs == 1 && v.len() == 1 => crate::text::to_native(crate::coerce::text(v.get(0)), cx.locale())
@@ -1257,8 +1198,6 @@ fn subset_env(cx: &mut Cx, call: Root<'_>, env: Root<'_>, sub: Root<'_>, nsubs: 
     env_value(cx, env, &name, out)
 }
 
-/// `R_findVarInFrame(env, install(name))`, a promise forced (GNU R's
-/// `eval(ans, R_GlobalEnv)`), unbound as NULL.
 pub fn env_value(cx: &mut Cx, env: Root<'_>, name: &[u8], out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
         let sym = install_sym(cx, s, name)?;
@@ -1287,21 +1226,16 @@ pub fn env_value_sym(cx: &mut Cx, env: Root<'_>, sym: Root<'_>, out: Out<'_>) ->
     })
 }
 
-/// Element `i` of the list in root `x`.
 fn list_elt<'g>(cx: &'g Cx, x: Root<'_>, i: usize) -> Ref<'g> {
     x.bind(cx).as_vector::<Ref<'g>>().unwrap().get(i)
 }
 
-/// `pstrmatch(target, input, slen)`: an exact match, a partial one, or none
-/// of the name `target` (a symbol or CHARSXP) against `input`.
 // R: subset.c:pstrmatch
 fn pstrmatch(target: Option<&[u8]>, input: &[u8]) -> u8 {
     let Some(st) = target else { return 0 };
     if !input.is_empty() && st.starts_with(input) { if st.len() == input.len() { 2 } else { 1 } } else { 0 }
 }
 
-/// `R_subset3_dflt(x, input, call)`: `$`'s default method; `input` is the
-/// name (a CHARSXP in root `input`).
 // R: subset.c:R_subset3_dflt
 pub fn subset3_dflt(cx: &mut Cx, x: Root<'_>, input: Root<'_>, call: Root<'_>, out: Out<'_>) -> RResult<()> {
     let (xt, s4, alt) = {
@@ -1396,8 +1330,6 @@ pub fn subset3_dflt(cx: &mut Cx, x: Root<'_>, input: Root<'_>, call: Root<'_>, o
                 let mut matched_st = None;
                 for i in 0..n {
                     let nm = names.unwrap().get(i);
-                    // translateChar: a native name is read in place, not
-                    // copied (pstrmatch, subset.c:1194)
                     let b = match crate::text::to_native(crate::coerce::text(nm), cx.locale()) {
                         Ok(b) => b,
                         Err(_) => std::borrow::Cow::Borrowed(nm.bytes()),

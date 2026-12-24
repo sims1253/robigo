@@ -5,7 +5,6 @@
 //! safepoint in a value-stack slot ([`crate::Scope::frame`]), so these
 //! functions hand out raw `Sexp`s that the caller roots before its next
 //! `&mut Cx` call.
-
 #![allow(unsafe_code)]
 
 use crate::isolate::Cx;
@@ -14,9 +13,6 @@ use robigo_heap::{NeedGc, Sexp, gp, types};
 use std::cell::Cell;
 
 impl Cx {
-    /// Write a `CHARSXP` into element `i` of an unshared standard `STRSXP`,
-    /// maintaining the GC barrier, refcounts, and `NameCache` validity.
-    ///
     /// # Safety
     /// `x` is a live unshared standard `STRSXP` of length `> i`, and `v` is a
     /// live `CHARSXP` of this isolate.
@@ -27,13 +23,11 @@ impl Cx {
         unsafe { x.set_elt(i, v) };
     }
 
-    /// The evaluator's per-isolate state, if one of type `T` is installed.
     #[inline]
     pub fn ext<T: 'static>(&self) -> Option<&T> {
         self.iso().ext::<T>()
     }
 
-    /// Exclusive access to the per-isolate state of type `T`, if installed.
     #[inline]
     pub fn ext_mut<T: 'static>(&mut self) -> Option<&mut T> {
         // SAFETY: `&mut Cx` guarantees no `&Cx` borrow is live.
@@ -51,8 +45,6 @@ impl Cx {
         unsafe { self.iso().set_ext(Box::new(v)) }
     }
 
-    /// All currently registered live weak references (`Core::weak_refs`), for
-    /// start-image rebuilt-table inspection (`rdynload`).
     pub fn weak_refs_raw(&self) -> Vec<Sexp> {
         // SAFETY: single non-overlapping read of the core.
         unsafe { self.iso().core() }.weak_refs()
@@ -66,8 +58,6 @@ impl Cx {
         &self.ctxs().evalcount
     }
 
-    /// `bcEval`'s `evalcount` (eval.c:7538), polled past 1023
-    /// (`BC_COUNT_DELTA`, eval.c:6250): the `Bc` profile's.
     #[inline(always)]
     pub fn bc_evalcount(&self) -> &Cell<i32> {
         &self.ctxs().bc_evalcount
@@ -80,19 +70,16 @@ impl Cx {
         self.ctxs().native_loop_mask.get()
     }
 
-    /// Set the Tier 1 native loop back-edge probing mask.
     #[inline(always)]
     pub fn set_native_loop_mask(&self, mask: i32) {
         self.ctxs().native_loop_mask.set(mask);
     }
 
-    /// 64-bit Bloom filter of `code_stamp`s with hot loops promoted in `FeedbackVector`.
     #[inline(always)]
     pub fn native_hot_bloom(&self) -> u64 {
         self.ctxs().native_hot_bloom.get()
     }
 
-    /// Update the hot-loop `code_stamp` Bloom filter.
     #[inline(always)]
     pub fn set_native_hot_bloom(&self, bloom: u64) {
         self.ctxs().native_hot_bloom.set(bloom);
@@ -123,18 +110,6 @@ impl Cx {
         unsafe { self.iso().core() }.alloc_vector(t, n)
     }
 
-    /// Whether `x` belongs to this isolate's heap: the owner check, for the
-    /// raw layer's own assertions.
-    ///
-    /// # Safety
-    /// `x` is a live object of some heap: its block header is read.
-    #[inline(always)]
-    pub unsafe fn owns_raw(&self, x: Sexp) -> bool {
-        self.iso().owns(x)
-    }
-
-    /// A full collection (`R_gc()`, `gc()`'s, a `Explicit` safepoint), with
-    /// the isolate's precise roots. Takes `&mut Cx`: no `Ref` survives it.
     pub fn collect(&mut self) {
         self.assert_healthy();
         let iso = self.iso();
@@ -145,8 +120,6 @@ impl Cx {
         self.flush_gc_report();
     }
 
-    /// Whether the boot heap's freeze runs here: on unless
-    /// `ROBIGO_GC_FREEZE=0`, and not under ROBIGO_GC_MOVE's modes.
     pub fn freeze_enabled(&self) -> bool {
         // SAFETY: one read of the core.
         unsafe { self.iso().core() }.freeze_enabled()
@@ -162,19 +135,16 @@ impl Cx {
         unsafe { self.iso().core() }.set_freeze_enabled(on)
     }
 
-    /// How many frozen-reachability passes ran (robigo-heap's freeze.rs).
     pub fn frozen_passes(&self) -> u64 {
         // SAFETY: one read of the core.
         unsafe { self.iso().core() }.frozen_passes()
     }
 
-    /// How many objects are frozen.
     pub fn frozen_count(&self) -> usize {
         // SAFETY: one read of the core.
         unsafe { self.iso().core() }.frozen_count()
     }
 
-    /// Whether `x` is one of the freeze's objects.
     pub fn is_frozen(&self, x: crate::Ref<'_>) -> bool {
         // SAFETY: one read of the core.
         unsafe { self.iso().core().is_frozen(x.sexp()) }
@@ -313,20 +283,16 @@ impl Cx {
         unsafe { self.iso().core().enable_late_freeze() }
     }
 
-    /// Whether the late freeze is on.
     pub fn late_freeze_enabled(&self) -> bool {
         // SAFETY: one read of the core.
         unsafe { self.iso().core() }.late_freeze_enabled()
     }
 
-    /// The late freeze's counts so far (robigo-heap's `LateFreezeStats`).
     pub fn late_freeze_stats(&self) -> robigo_heap::LateFreezeStats {
         // SAFETY: one read of the core.
         unsafe { self.iso().core() }.late_freeze_stats()
     }
 
-    /// Write a heap image of this isolate's heap and precise roots for `spec`
-    /// (`robigo_heap::Core::write_image`).
     pub fn write_image(&mut self, spec: &robigo_heap::image::Spec) -> Result<Vec<u8>, robigo_heap::image::Refusal> {
         let iso = self.iso();
         // SAFETY: `&mut self` guarantees no other reference into `core` or
@@ -334,8 +300,6 @@ impl Cx {
         unsafe { iso.core().write_image(iso.roots_mut(), spec) }
     }
 
-    /// Write a heap image for `spec` and audit its written body for untraced
-    /// heap-address words (`robigo_heap::Core::audit_image`).
     pub fn audit_image(
         &mut self,
         spec: &robigo_heap::image::Spec,
@@ -345,18 +309,12 @@ impl Cx {
         unsafe { iso.core().audit_image(iso.roots_mut(), spec) }
     }
 
-    /// Audit every reachable object in this isolate's live heap for untraced
-    /// words holding heap, shared-constant, or symbol-arena addresses
-    /// (`robigo_heap::Core::audit_heap`).
     pub fn audit_heap(&mut self) -> robigo_heap::image::HeapAudit {
         let iso = self.iso();
         // SAFETY: as in `write_image`.
         unsafe { iso.core().audit_heap(iso.roots_mut()) }
     }
 
-    /// Write a temporary diagnostic image body (admitting stage-2 refusal
-    /// kinds) and scan it for untraced in-range words and stale writer-heap
-    /// addresses (`robigo_heap::Core::audit_written_body`).
     pub fn audit_written_body(
         &mut self,
         spec: &robigo_heap::image::Spec,
@@ -366,17 +324,6 @@ impl Cx {
         unsafe { iso.core().audit_written_body(iso.roots_mut(), spec) }
     }
 
-    /// Register `v`, the value a lazy-load database read returned
-    /// (`lazyLoadDBfetch`), so that the next collection may freeze it
-    /// where a frozen promise holds it. Nothing unless the late freeze is
-    /// on and the boot boundary drawn, nor for a promise or an immortal
-    /// object (a shared constant, a symbol).
-    ///
-    /// Takes `&self` and a `Ref`: a registration allocates nothing and
-    /// cannot collect.
-    ///
-    /// # Panics
-    /// If `v` belongs to another isolate.
     pub fn note_fetched<'g>(&'g self, v: impl Into<crate::Ref<'g>>) {
         let x = v.into().sexp();
         let iso = self.iso();
@@ -407,15 +354,11 @@ impl Cx {
         self.cglobals().gc_move.set(on as std::ffi::c_int);
     }
 
-    /// GNU R's `R_finalizers_pending`: a collection (or the exit) left
-    /// weak references ready, and no finalizer pass ran since.
     pub fn finalizers_pending(&self) -> bool {
         // SAFETY: one read of the core.
         unsafe { self.iso().core() }.finalizers_pending()
     }
 
-    /// The end of a finalizer pass: what is still ready waits for the next
-    /// collection (`RunFinalizers`' `R_finalizers_pending = FALSE`).
     pub fn end_finalizer_pass(&mut self) {
         // SAFETY: one call into the core, which calls nothing of ours.
         unsafe { self.iso().core() }.end_finalizer_pass()
@@ -466,9 +409,6 @@ impl Cx {
         }
     }
 
-    /// `R_PreserveObject(x)`: `x` is a precise root until released (the
-    /// heap's precious set).
-    ///
     /// # Safety
     /// `x` is a live object of this isolate.
     pub unsafe fn preserve_raw(&mut self, x: Sexp) {
@@ -546,7 +486,6 @@ impl Cx {
         }
     }
 
-    /// GNU R's `SET_ASSIGNMENT_PENDING(cell, on)` of a binding cell.
     pub fn set_assignment_pending(&mut self, cell: crate::Root<'_>, on: bool) {
         let c = cell.bind(self);
         assert!(matches!(c.sexptype(), types::LISTSXP | types::SYMSXP | types::NILSXP), "robigo: not a binding cell");

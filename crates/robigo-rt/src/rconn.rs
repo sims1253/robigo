@@ -8,10 +8,8 @@
 //! header and asserted here and in robigo's `Rconnections.h`
 //! (`crates/robigo-rtapi/internal`). The method pointers are robigo-rtapi's
 //! entries ([`CMethods`]), which call the runtime.
-
 use std::ffi::{c_char, c_int, c_void};
 
-/// `Rboolean` (an `int`-sized enum).
 pub type Rboolean = c_int;
 
 /// `struct Rconn`, GNU R's field order and types.
@@ -19,7 +17,6 @@ pub type Rboolean = c_int;
 pub struct RconnC {
     pub class: *mut c_char,
     pub description: *mut c_char,
-    /// the encoding of `description`
     pub enc: c_int,
     pub mode: [c_char; 5],
     pub text: Rboolean,
@@ -46,7 +43,6 @@ pub struct RconnC {
     pub fflush: Option<unsafe extern "C" fn(*mut RconnC) -> c_int>,
     pub read: Option<unsafe extern "C" fn(*mut c_void, usize, usize, *mut RconnC) -> usize>,
     pub write: Option<unsafe extern "C" fn(*const c_void, usize, usize, *mut RconnC) -> usize>,
-    /// number of lines, position on top line
     pub n_push_back: c_int,
     pub pos_push_back: c_int,
     pub push_back: *mut *mut c_char,
@@ -67,7 +63,6 @@ pub struct RconnC {
     pub id: *mut c_void,
     pub ex_ptr: *mut c_void,
     pub private: *mut c_void,
-    /// for pipes etc
     pub status: c_int,
     pub buff: *mut u8,
     pub buff_len: usize,
@@ -184,16 +179,11 @@ const _: () = {
     assert!(offset_of!(RconnC, buff_pos) == 376);
 };
 
-/// The C entry points a connection's methods are (robigo-rtapi's entries,
-/// which C calls as `con->open(con)`, ...), registered per isolate by the C
-/// API's install ([`crate::connections::set_c_methods`]).
 #[derive(Clone, Copy, Debug)]
 pub struct CMethods {
     pub open: unsafe extern "C" fn(*mut RconnC) -> Rboolean,
     pub close: unsafe extern "C" fn(*mut RconnC),
     pub destroy: unsafe extern "C" fn(*mut RconnC),
-    /// Opaque pointer to C's `int (*)(struct Rconn *, const char *, va_list)`
-    /// implementation (`robigo_rtapi_conn_vfprintf_ptr()`).
     pub vfprintf: *const c_void,
     pub fgetc: unsafe extern "C" fn(*mut RconnC) -> c_int,
     pub fgetc_internal: unsafe extern "C" fn(*mut RconnC) -> c_int,
@@ -204,14 +194,9 @@ pub struct CMethods {
     pub write: unsafe extern "C" fn(*const c_void, usize, usize, *mut RconnC) -> usize,
 }
 
-/// `init_con`'s `save` and `save2`: nothing saved.
 pub const NO_SAVE: c_int = -1000;
 
 impl RconnC {
-    /// `init_con(new, description, enc, mode)`'s fields: closed, can read
-    /// and write in principle, text, nothing pushed back or saved, no
-    /// conversion or buffer, status NA (`class`, `description`, `id` and
-    /// the methods are set by the connection that holds it).
     // R: connections.c:init_con
     pub fn new(mode: &str) -> RconnC {
         let mut c = RconnC {
@@ -267,7 +252,6 @@ impl RconnC {
         c
     }
 
-    /// `mode`, at most 4 characters (`strncpy(new->mode, mode, 4)`).
     pub fn mode(&self) -> String {
         let n = self.mode.iter().position(|&b| b == 0).unwrap_or(self.mode.len());
         self.mode[..n].iter().map(|&b| b as u8 as char).collect()
@@ -280,7 +264,6 @@ impl RconnC {
         }
     }
 
-    /// `encname`, at most 100 bytes.
     pub fn encname(&self) -> String {
         let n = self.encname.iter().position(|&b| b == 0).unwrap_or(self.encname.len());
         String::from_utf8_lossy(&self.encname[..n].iter().map(|&b| b as u8).collect::<Vec<u8>>()).into_owned()
@@ -293,7 +276,6 @@ impl RconnC {
         }
     }
 
-    /// Point the method fields at `m`.
     pub fn set_methods(&mut self, m: &CMethods) {
         self.open = Some(m.open);
         self.close = Some(m.close);

@@ -52,7 +52,6 @@ use robigo_heap::gp::charsxp::{CACHED as CACHED_MASK, HASHASH as HASHASH_MASK};
 use robigo_heap::gp::env::FRAME_LOCK as FRAME_LOCK_MASK;
 use robigo_heap::gp::vector::GROWABLE as GROWABLE_MASK;
 
-/// `PackFlags(type, levs, isobj, hasattr, hastag)`.
 // R: serialize.c:PackFlags
 pub(super) fn pack_flags(t: i32, mut levs: u16, isobj: bool, hasattr: bool, hastag: bool) -> i32 {
     if t == CHARSXP as i32 {
@@ -120,7 +119,6 @@ const STREAM_AT: usize = 1 << 16;
 /// `OutComplexVec`: 8096 elements; a RAWSXP's `CHUNK_SIZE`, 8096 bytes).
 const VEC_BLOCK: usize = 8096;
 
-/// `R_Serialize(s, stream)`: the header and the object, into `out`.
 // R: serialize.c:R_Serialize
 pub(super) fn serialize_stream(cx: &mut Cx, s: Root<'_>, out: OutStream, hook: Option<Root<'_>>) -> RResult<OutStream> {
     serialize_to(cx, s, out, hook, None)
@@ -554,8 +552,6 @@ impl Writer<'_> {
         }
     }
 
-    /// `R_cmpfun1(s)` (an effect point: the compiler's R code runs): the
-    /// compiled closure, raw, or `s` where the compile failed.
     fn cmpfun1(&mut self, cx: &mut Cx, s: Sexp) -> W<Sexp> {
         let f = cx.global(
             // SAFETY: live, reachable from the rooted object.
@@ -571,7 +567,6 @@ impl Writer<'_> {
         r
     }
 
-    /// `GetPersistentName(stream, s)`: the hook's STRSXP, or R_NilValue.
     // R: serialize.c:GetPersistentName, CallHook
     fn persistent_name(&mut self, cx: &mut Cx, s: Sexp) -> W<Sexp> {
         let native_hook = self.native.as_ref().is_some_and(|n| n.has_hook());

@@ -9,7 +9,6 @@ use robigo_rtcore::{Cx, OwnedIsolate, Root, Scope};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
 
-/// `n1:n2` as `:` makes it.
 fn range<'s>(cx: &mut Cx, s: Scope<'s>, n1: i64, n2: i64) -> Root<'s> {
     s.capture(cx, |cx, o| cx.compact_intrange(n1, n2, o)).unwrap()
 }

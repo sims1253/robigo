@@ -14,14 +14,11 @@
 //! buffer (`Core::image` is `Core`'s last field, dropped after every table;
 //! the process arena's table lives in the mapping's `keep` prefix, which is
 //! never unmapped).
-
 use crate::Sexp;
 use std::mem::ManuallyDrop;
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
 
-/// Fixed-length mutable slice of `Sexp`s: either an owned `Box<[Sexp]>` or a
-/// mapped slice of an image's body.
 pub(crate) struct SexpSlice {
     ptr: NonNull<Sexp>,
     len: usize,
@@ -31,12 +28,10 @@ pub(crate) struct SexpSlice {
 }
 
 impl SexpSlice {
-    /// An empty slice (no allocation).
     pub(crate) const fn empty() -> Self {
         SexpSlice { ptr: NonNull::dangling(), len: 0, owned: false }
     }
 
-    /// An owned slice of `len` `Sexp::NULL` entries.
     pub(crate) fn zeroed(len: usize) -> Self {
         if len == 0 {
             return Self::empty();
@@ -47,8 +42,6 @@ impl SexpSlice {
         SexpSlice { ptr: unsafe { NonNull::new_unchecked(raw) }, len, owned: true }
     }
 
-    /// A slice backed by a heap image's mapping (not freed on drop).
-    ///
     /// # Safety
     /// `ptr..ptr+len` must be valid for reads and writes of `Sexp` for the
     /// entire lifetime of this `SexpSlice`, aligned to `align_of::<Sexp>()`,
@@ -109,12 +102,10 @@ pub(crate) struct SexpBuf {
 }
 
 impl SexpBuf {
-    /// An empty buffer (no allocation).
     pub(crate) const fn new() -> Self {
         SexpBuf { ptr: NonNull::dangling(), len: 0, cap: 0 }
     }
 
-    /// Take ownership of `v`.
     pub(crate) fn from_vec(v: Vec<Sexp>) -> Self {
         let mut v = ManuallyDrop::new(v);
         let (ptr, len, cap) = (v.as_mut_ptr(), v.len(), v.capacity());
@@ -122,8 +113,6 @@ impl SexpBuf {
         SexpBuf { ptr: unsafe { NonNull::new_unchecked(ptr) }, len, cap }
     }
 
-    /// A buffer backed by a heap image's mapping (not freed on drop).
-    ///
     /// # Safety
     /// `ptr..ptr+len` must be valid for reads and writes of `Sexp` for the
     /// entire lifetime of this `SexpBuf`, aligned to `align_of::<Sexp>()`,
@@ -147,8 +136,6 @@ impl SexpBuf {
         unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
     }
 
-    /// Move this buffer's contents into an owned `Vec<Sexp>` with room for
-    /// at least `extra` more elements, leaving `self` empty.
     fn take_as_vec(&mut self, extra: usize) -> Vec<Sexp> {
         let old = std::mem::take(self);
         if old.cap > 0 {

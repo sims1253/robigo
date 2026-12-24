@@ -39,7 +39,6 @@
 //! invariants in one pass; the writer and verify-mode reference decoder use
 //! [`typed_ok`]). Any failure is a miss: the code is translated as it would
 //! be with no cache.
-
 #![allow(unsafe_code)]
 
 pub(crate) mod format;
@@ -65,24 +64,19 @@ use std::sync::{Mutex, OnceLock};
 
 // ---- the stub in a BCODESXP's `aux` -------------------------------------------
 
-/// A stub's first two bytes.
 const STUB_MAGIC: u16 = 0x5243;
 /// A stub's length: magic (2), database (2), ordinal (4), offset (8).
 pub(crate) const STUB_BYTES: usize = 24;
 
-/// What a stub names: the database, and the BCODESXP's key in it (its
-/// shape not yet known).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Stub {
     pub db: u16,
     pub offset: u64,
     pub ordinal: u32,
-    /// The checksum of the record's bytes as fetched ([`format::Entry::source`]).
     pub source: u64,
 }
 
 impl Stub {
-    /// The stub's bytes.
     pub(crate) fn bytes(self) -> [u8; STUB_BYTES] {
         let mut b = [0u8; STUB_BYTES];
         b[0..2].copy_from_slice(&STUB_MAGIC.to_le_bytes());
@@ -93,8 +87,6 @@ impl Stub {
         b
     }
 
-    /// The stub `x` is, if it is one.
-    ///
     /// # Safety
     /// `x` is live.
     pub(crate) unsafe fn of(x: Sexp) -> Option<Stub> {
@@ -119,21 +111,15 @@ impl Stub {
     }
 }
 
-/// The key context of one record being unserialized from a database with a
-/// cache (or for the writer): the ordinal of the next BCODESXP made.
 pub(crate) struct RecordKey {
     db: u16,
     offset: u64,
     next: u32,
     source: u64,
-    /// Every BCODESXP is marked: the record is read for a writer (the
-    /// tree's, or an installed package's at `lazyLoadDBinsertValue`).
     write: bool,
 }
 
 impl RecordKey {
-    /// The stub for the BCODESXP the reader makes next, if it should have
-    /// one: the writer marks every BCODESXP, the reader one with an entry.
     pub(crate) fn next_stub(&mut self) -> Option<Stub> {
         let ordinal = self.next;
         self.next = self.next.saturating_add(1);
@@ -143,9 +129,6 @@ impl RecordKey {
     }
 }
 
-/// The key context for a fetch of the record at `offset` of `file` (a
-/// `lazyLoadDBfetch`'s), if `file` is a database with a cache: one of the
-/// tree's own, or an installed package's (or the tree's writer runs).
 pub(crate) fn record_key(cx: &Cx, file: &[u8], offset: u64, data: &[u8]) -> Option<RecordKey> {
     let (db, write) = db_of_file(file, cx.numeric_policy())?;
     // the record is hashed only when the cache has its translations (or
@@ -230,7 +213,6 @@ struct Db {
 }
 
 impl Db {
-    /// Entry `i`'s checksummed raw bytes without decoding an intermediate `Entry`.
     fn checked_bytes(&self, i: u32) -> Option<&'static [u8]> {
         let (k, at, len, sum) = self.header.place(self.bytes, i)?;
         let at = usize::try_from(at).ok()?;
@@ -239,11 +221,8 @@ impl Db {
     }
 }
 
-/// Where a database's cache is, and what stamps it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Home {
-    /// One of the tree's own (`<R_HOME>/library/<pkg>/R/<pkg>.rdb`):
-    /// `<R_HOME>-cache/<pkg>.rtc`, stamped with the tree's `.rt-home-db`.
     Tree,
     /// An installed package's (`<lib>/<pkg>/R/<pkg>.rdb`, any other
     /// library): `<lib>/<pkg>/R/.<pkg>.rtc`, beside its database, so it
@@ -254,24 +233,16 @@ enum Home {
     Package,
 }
 
-/// A database the process fetched from (or wrote), keyed by `(file, policy)`.
 struct Slot {
-    /// The `.rdb`'s path, as `lazyLoadDBfetch` (or `lazyLoadDBinsertValue`)
-    /// was given it.
     file: Vec<u8>,
     pkg: Vec<u8>,
     home: Home,
     policy: robigo_rtcore::NumericPolicy,
-    /// Its cache, None when its file is missing or does not match.
     db: Option<&'static Db>,
-    /// This process writes its cache: the tree's writer (a tree database
-    /// under [`writing`]) or the install-time writer
-    /// ([`install_record_key`]).
     write: bool,
 }
 
 struct Registry {
-    /// Each database by its index (the stub's `db`).
     dbs: Vec<Slot>,
 }
 
@@ -284,7 +255,6 @@ fn db(i: u16) -> Option<&'static Db> {
     registry().lock().ok()?.dbs.get(i as usize).and_then(|e| e.db)
 }
 
-/// R_HOME, as the front end set it.
 fn r_home() -> Option<&'static [u8]> {
     static H: OnceLock<Option<Vec<u8>>> = OnceLock::new();
     robigo_heap::once_excluding_fork(&H, || {
@@ -293,7 +263,6 @@ fn r_home() -> Option<&'static [u8]> {
     .as_deref()
 }
 
-/// Whether the cache is read at all (`ROBIGO_TRANSLATION_CACHE` is not 0).
 fn enabled() -> bool {
     static E: OnceLock<bool> = OnceLock::new();
     *robigo_heap::once_excluding_fork(&E, || robigo_inputs::var_os("ROBIGO_TRANSLATION_CACHE").is_none_or(|v| v != "0"))
@@ -318,8 +287,6 @@ impl FromBytesOwned for std::ffi::OsStr {
     }
 }
 
-/// The package whose database `file` is: `<R_HOME>/library/<pkg>/R/<pkg>.rdb`
-/// exactly, for the running R_HOME.
 pub(crate) fn pkg_of_file(file: &[u8]) -> Option<&[u8]> {
     let home = r_home()?;
     let rest = file.strip_prefix(home)?.strip_prefix(b"/library/")?;
@@ -331,8 +298,6 @@ pub(crate) fn pkg_of_file(file: &[u8]) -> Option<&[u8]> {
     (!pkg.is_empty() && tail == want.as_slice()).then_some(pkg)
 }
 
-/// The package whose database `file` is by its shape alone:
-/// `<dir>/<pkg>/R/<pkg>.rdb`, in any library.
 fn rdb_package(file: &[u8]) -> Option<&[u8]> {
     let stem = file.strip_suffix(b".rdb")?;
     let slash = stem.iter().rposition(|&c| c == b'/')?;
@@ -341,11 +306,6 @@ fn rdb_package(file: &[u8]) -> Option<&[u8]> {
     (!pkg.is_empty() && dir.ends_with(pkg) && dir[..dir.len() - pkg.len()].ends_with(b"/")).then_some(pkg)
 }
 
-/// The index of `file`'s cache, opening it at the first fetch from that
-/// database, and whether the tree's writer keys its every BCODESXP; None
-/// when it has none (and the tree's writer does not run), and for a
-/// database the install-time writer writes (its records are keyed where
-/// they are written, [`install_record_key`]).
 fn db_of_file(file: &[u8], policy: robigo_rtcore::NumericPolicy) -> Option<(u16, bool)> {
     if !enabled() && !writing() {
         return None;
@@ -410,7 +370,6 @@ pub fn restore_registry(entries: &[(Vec<u8>, robigo_rtcore::NumericPolicy)]) -> 
     Ok(())
 }
 
-/// Where the cache of database `file` (package `pkg`'s, at `home`) is.
 fn cache_path(file: &[u8], pkg: &[u8], home: Home) -> Option<PathBuf> {
     match home {
         Home::Tree => {
@@ -444,7 +403,6 @@ fn stamp_for(file: &[u8], home: Home) -> Option<Vec<u8>> {
     Some(s)
 }
 
-/// An installed package's part of its cache's stamp: its `.rdx`'s checksum.
 fn package_stamp(file: &[u8]) -> Option<String> {
     let mut rdx = file.strip_suffix(b".rdb")?.to_vec();
     rdx.extend_from_slice(b".rdx");
@@ -495,7 +453,6 @@ fn replace_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     r
 }
 
-/// The tree's stamp: R_HOME's `.rt-home-db`, its trailing newline dropped.
 fn tree_stamp() -> Option<Vec<u8>> {
     let mut p = PathBuf::from(std::ffi::OsStr::from_bytes_owned(r_home()?));
     p.push(".rt-home-db");
@@ -561,8 +518,6 @@ unsafe fn shape_key(index: Option<Sexp>) -> u64 {
 
 // ---- the counts ------------------------------------------------------------------
 
-/// Lookups by outcome (`ROBIGO_TRANSLATION_CACHE_STATS=1` prints them at
-/// exit, [`report`]).
 #[derive(Clone, Copy)]
 pub(crate) enum Outcome {
     Hit,
@@ -574,12 +529,7 @@ pub(crate) enum Outcome {
     Verified,
     Mismatch,
     StaleRecord,
-    /// A verification's fresh translation stopped with a `Need` (its attempt
-    /// runs again, and verifies then): nothing was compared.
     VerifyRetried,
-    /// An entry that passed every check of the file and the typed check,
-    /// refused by the verifier: the writer, the format's round trip or the
-    /// verifier disagree. A miss, and reported ([`refused`]).
     Refused,
 }
 
@@ -599,14 +549,10 @@ const OUTCOMES: [&str; 11] = [
 
 static COUNTS: [std::sync::atomic::AtomicUsize; 11] = [const { std::sync::atomic::AtomicUsize::new(0) }; 11];
 
-/// Whether this process verifies the whole cache
-/// (`ROBIGO_TRANSLATION_CACHE=verify`: scripts/rt-home-db.sh's pass).
 pub fn verifying_all() -> bool {
     robigo_inputs::var_os("ROBIGO_TRANSLATION_CACHE").is_some_and(|v| v == "verify")
 }
 
-/// How many verified hits differed from a fresh translation, or were
-/// refused by the verifier: what fails the tree's verify step.
 pub fn mismatches() -> usize {
     [Outcome::Mismatch, Outcome::Refused]
         .iter()
@@ -632,12 +578,10 @@ pub(crate) fn refused(why: &crate::code::Malformed) {
     }
 }
 
-/// Count a lookup's outcome.
 pub(crate) fn count(o: Outcome) {
     COUNTS[o as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// With `ROBIGO_TRANSLATION_CACHE_STATS=1`, the lookups' outcomes on stderr.
 pub fn report() {
     if robigo_inputs::var_os("ROBIGO_TRANSLATION_CACHE_STATS").is_none_or(|v| v != "1") {
         return;
@@ -652,12 +596,9 @@ pub fn report() {
 
 // ---- reading: an entry materialized -------------------------------------------
 
-/// A cached translation, materialized: the code before [`crate::code::build`]
-/// and its argument codes, each with the call it is kept on.
 pub(crate) struct Hit {
     pub built: Built,
     pub args: Vec<(Sexp, Built)>,
-    /// The entry decoded, for a verification ([`verify_end`]); `None` when not verifying.
     pub entry: Option<Entry>,
 }
 
@@ -691,10 +632,6 @@ pub(crate) unsafe fn lookup(cx: &Cx, bc: Sexp, index: Option<Sexp>) -> Result<Op
         if !verify_enabled() {
             return Ok(Some(Hit { built, args, entry: None }));
         }
-        // In verify mode, also decode through the reference `Entry` decoder and
-        // confirm the streaming decoder produced identical instructions,
-        // metadata, locals, and arg count (while returning `Entry` for
-        // `verify_end`).
         let Some(e) = format::decode_entry(data) else { return miss(Outcome::Undecodable) };
         if e.source != stub.source {
             return miss(Outcome::StaleRecord);
@@ -714,10 +651,6 @@ pub(crate) unsafe fn lookup(cx: &Cx, bc: Sexp, index: Option<Sexp>) -> Result<Op
     }
 }
 
-/// Structural equality of two `Built` translations produced from the same
-/// entry (used in verify mode to cross-check the streaming decoder against
-/// the reference `Entry` decoder).
-///
 /// # Safety
 /// Every `Sexp` in `a` and `b` is live.
 unsafe fn built_eq(a: &Built, b: &Built) -> bool {
@@ -735,9 +668,6 @@ unsafe fn built_eq(a: &Built, b: &Built) -> bool {
     a.consts.iter().zip(&b.consts).all(|(&x, &y)| unsafe { const_eq(x, y, 0) })
 }
 
-/// Structural equality of two resolved constant `Sexp`s (pool/sym/imm/prim/char
-/// are pointer-equal; freshly allocated plain vectors/lists/cells compare by value).
-///
 /// # Safety
 /// `a` and `b` are live `Sexp`s.
 unsafe fn const_eq(a: Sexp, b: Sexp, depth: usize) -> bool {
@@ -811,9 +741,6 @@ enum StreamRes<T> {
     Unresolved,
 }
 
-/// Stream-decode and resolve a root entry directly from `r` without allocating
-/// an intermediate [`Entry`] or [`KRef`] tree.
-///
 /// # Safety
 /// As [`lookup`]'s.
 unsafe fn decode_resolve_root(
@@ -854,9 +781,6 @@ unsafe fn decode_resolve_root(
     Ok(StreamRes::Ok(built, args))
 }
 
-/// Decode and resolve an entry body (after `source`) from `r`, returning the
-/// resolved [`Built`] and the number of trailing `args` entries.
-///
 /// # Safety
 /// As [`lookup`]'s.
 unsafe fn decode_resolve_body(
@@ -919,9 +843,6 @@ unsafe fn decode_resolve_body(
     Ok(Some((b, n_args)))
 }
 
-/// Decode and resolve a single `KRef` directly from `r` without allocating
-/// intermediate `Vec<Step>` or `KRef` values.
-///
 /// # Safety
 /// As [`lookup`]'s.
 unsafe fn decode_resolve_kref(cx: &Cx, bc: Sexp, r: &mut format::Rd<'_>, depth: usize) -> Result<Option<Sexp>, NeedGc> {
@@ -1074,9 +995,6 @@ unsafe fn decode_resolve_kref(cx: &Cx, bc: Sexp, r: &mut format::Rd<'_>, depth: 
     }
 }
 
-/// Entry `e`'s code, its constants resolved against `bc`, if every one
-/// resolves and has the type its operands need.
-///
 /// # Safety
 /// As [`lookup`]'s.
 unsafe fn resolve_entry(cx: &Cx, bc: Sexp, e: &Entry) -> Result<Option<Built>, NeedGc> {
@@ -1113,7 +1031,6 @@ unsafe fn resolve_entry(cx: &Cx, bc: Sexp, e: &Entry) -> Result<Option<Built>, N
     Ok((b.ppk.is_empty() && unsafe { typed_ok(&b) }).then_some(b))
 }
 
-/// The symbol named `name`, if it is a name `install` takes.
 fn sym(cx: &Cx, name: &[u8]) -> Result<Option<Sexp>, NeedGc> {
     if name.is_empty() || name.len() > 10_000 || name.contains(&0) {
         return Ok(None);
@@ -1121,9 +1038,6 @@ fn sym(cx: &Cx, name: &[u8]) -> Result<Option<Sexp>, NeedGc> {
     Ok(Some(cx.install(name)?.as_ref().sexp()))
 }
 
-/// The object reference `k` names, from `bc`'s constants; None if a path
-/// leaves the objects it may walk.
-///
 /// # Safety
 /// As [`lookup`]'s.
 unsafe fn resolve(cx: &Cx, bc: Sexp, k: &KRef, depth: usize) -> Result<Option<Sexp>, NeedGc> {
@@ -1228,8 +1142,6 @@ unsafe fn resolve(cx: &Cx, bc: Sexp, k: &KRef, depth: usize) -> Result<Option<Se
     }
 }
 
-/// Element `i` of the vector `v`, if `v` is a VECSXP that long.
-///
 /// # Safety
 /// `v` is live.
 unsafe fn elt(v: Sexp, i: u32) -> Option<Sexp> {
@@ -1278,10 +1190,6 @@ unsafe fn cache_typed_ok(b: &Built) -> bool {
     })
 }
 
-/// Check that `b`'s constants have the types `vm.rs` reads raw
-/// ([`crate::code::typed_ok`]), plus the cache-only invariants
-/// ([`cache_typed_ok`]).
-///
 /// # Safety
 /// `b`'s constants are live.
 unsafe fn typed_ok(b: &Built) -> bool {
@@ -1291,8 +1199,6 @@ unsafe fn typed_ok(b: &Built) -> bool {
 
 // ---- writing ---------------------------------------------------------------------
 
-/// The writer's state: the entries made so far, per package, and the
-/// argument codes of the translation under way.
 #[derive(Default)]
 struct Writer {
     entries: Vec<Vec<(Key, Vec<u8>)>>,
@@ -1301,7 +1207,6 @@ struct Writer {
     /// of it starts again.
     args: Vec<(Sexp, Built)>,
     skipped: HashMap<&'static str, usize>,
-    /// A verification's capture: the fresh translation's entry ([`verify_end`]).
     verified: Option<Result<Entry, &'static str>>,
 }
 
@@ -1315,13 +1220,10 @@ struct Writer {
 pub struct State(std::cell::OnceCell<Box<Inner>>);
 
 impl State {
-    /// Whether a fresh translation verification is currently in progress.
     pub(crate) fn is_verifying(&self) -> bool {
         self.0.get().is_some_and(|inner| inner.verifying.get())
     }
 
-    /// Reset any in-flight verification state abandoned by a recoverable panic
-    /// unwind (`#1276`).
     pub(crate) fn reset_under_way(&self) {
         let Some(inner) = self.0.get() else { return };
         inner.verifying.set(false);
@@ -1337,50 +1239,34 @@ impl State {
 struct Inner {
     writer: RefCell<Option<Writer>>,
     verifying: std::cell::Cell<bool>,
-    /// Under `ROBIGO_RETRY_TORTURE`: this verification's fresh translation
-    /// was made to stop once ([`verify_begin`]); its retry runs whole.
     torture_stopped: std::cell::Cell<bool>,
-    /// The install-time writer translates a record it read back
-    /// ([`install_begin`]).
     installing: std::cell::Cell<bool>,
 }
 
-/// The state, made on first use.
 fn state(cx: &Cx) -> &Inner {
     crate::prims::state(cx).tcache.0.get_or_init(Default::default)
 }
 
-/// The state if it was made.
 fn peek(cx: &Cx) -> Option<&Inner> {
     crate::prims::state(cx).tcache.0.get().map(|b| &**b)
 }
 
-/// Whether the translations are captured: the writer runs, or a hit is
-/// being verified.
 fn capturing(cx: &Cx) -> bool {
     writing() || peek(cx).is_some_and(|s| s.verifying.get() || s.installing.get())
 }
 
-/// The install-time writer's translations of one record begin: until
-/// [`install_end`], each translation of a BCODESXP with a stub is kept
-/// for its database ([`install_record_key`]).
 pub(crate) fn install_begin(cx: &Cx) {
     let s = state(cx);
     s.installing.set(true);
     s.writer.borrow_mut().get_or_insert_with(Writer::default);
 }
 
-/// The install-time writer's translations of one record are over.
 pub(crate) fn install_end(cx: &Cx) {
     if let Some(s) = peek(cx) {
         s.installing.set(false);
     }
 }
 
-/// The packages of the tree's databases this process read: the tree
-/// writer's and its verify pass's namespaces
-/// ([`crate::compile::translate_for_cache`]), in the order they were first
-/// read.
 pub(crate) fn tree_packages() -> Vec<Vec<u8>> {
     registry()
         .lock()
@@ -1458,7 +1344,6 @@ pub(crate) fn verify_enabled() -> bool {
     *robigo_heap::once_excluding_fork(&V, || verifying_all() || crate::compile::crosscheck::enabled())
 }
 
-/// A fresh translation of a hit's byte code begins, to verify it.
 pub(crate) fn verify_begin(cx: &Cx) {
     let s = state(cx);
     s.verifying.set(true);
@@ -1484,9 +1369,6 @@ pub(crate) fn verify_abort(cx: &Cx) {
     count(Outcome::VerifyRetried);
 }
 
-/// The fresh translation begun with [`verify_begin`] is over: whether it
-/// is the cached entry `cached`. A difference is counted and reported (as a
-/// crosscheck finding, and on stderr under `ROBIGO_TRANSLATION_CACHE=verify`).
 pub(crate) fn verify_end(cx: &Cx, cached: &Entry) -> bool {
     state(cx).verifying.set(false);
     state(cx).torture_stopped.set(false);
@@ -1507,8 +1389,6 @@ pub(crate) fn verify_end(cx: &Cx, cached: &Entry) -> bool {
     same
 }
 
-/// Whether this process writes the cache (`ROBIGO_TRANSLATION_CACHE_WRITE=1`:
-/// scripts/rt-home-db.sh, into the tree it builds).
 pub fn writing() -> bool {
     static W: OnceLock<bool> = OnceLock::new();
     *robigo_heap::once_excluding_fork(&W, || {
@@ -1516,9 +1396,6 @@ pub fn writing() -> bool {
     })
 }
 
-/// The translation of BCODESXP `bc` begins (the writer keeps its argument
-/// codes): true when the writer runs and `bc` is keyed.
-///
 /// # Safety
 /// `bc` is live.
 pub(crate) unsafe fn writer_begin(cx: &Cx, bc: Sexp) -> bool {
@@ -1545,7 +1422,6 @@ pub(crate) fn skip(cx: &Cx, why: &'static str) {
     }
 }
 
-/// [`skip`] on the writer's cell.
 fn skip_in(writer: &RefCell<Option<Writer>>, why: &'static str) {
     *writer.borrow_mut().get_or_insert_with(Writer::default).skipped.entry(why).or_insert(0) += 1;
 }
@@ -1561,7 +1437,6 @@ pub(crate) fn writer_abort(cx: &Cx) {
     }
 }
 
-/// An argument code built for the call `arg` in the translation under way.
 pub(crate) fn writer_arg(cx: &Cx, arg: Sexp, b: &Built) {
     if !capturing(cx) {
         return;
@@ -1574,10 +1449,6 @@ pub(crate) fn writer_arg(cx: &Cx, arg: Sexp, b: &Built) {
     }
 }
 
-/// The translation of `bc` (begun with [`writer_begin`]) is `b`, for frames
-/// of `index`: keep it as an entry if every constant can be named by
-/// reference, else count why not.
-///
 /// # Safety
 /// `bc`, `index` and `b`'s objects are live.
 pub(crate) unsafe fn writer_end(cx: &Cx, bc: Sexp, index: Option<Sexp>, b: &Built) {
@@ -1624,9 +1495,6 @@ pub(crate) unsafe fn writer_end(cx: &Cx, bc: Sexp, index: Option<Sexp>, b: &Buil
     }
 }
 
-/// `b` and its argument codes as an entry, every constant by reference to
-/// `bc`'s objects; Err with the kind of a constant that cannot be.
-///
 /// # Safety
 /// `bc` and `b`'s objects are live.
 unsafe fn to_entry(
@@ -1682,8 +1550,6 @@ unsafe fn to_entry(
     Ok(e)
 }
 
-/// Constant `x` by reference.
-///
 /// # Safety
 /// `x` is live.
 unsafe fn to_ref<'g>(
@@ -1783,10 +1649,6 @@ unsafe fn to_ref<'g>(
     }
 }
 
-/// Every object reachable from `bc`'s constants by [`Step`]s (into lists,
-/// cells, and nested byte code's constants), by [`Ref`], with its first
-/// path. Environments and closures are not entered.
-///
 /// # Safety
 /// `bc` is live.
 unsafe fn pool_paths<'g>(cx: &'g Cx, bc: Sexp) -> HashMap<Ref<'g>, Vec<Step>> {
@@ -1910,8 +1772,6 @@ mod tests {
         assert_eq!(super::mismatches(), before + 1);
     }
 
-    // a skip before any translation has begun (no writer yet) is counted:
-    // the writer is made for it, and write_files reports it
     #[test]
     fn a_skip_before_the_first_translation_is_counted() {
         let w = std::cell::RefCell::new(None);
@@ -1921,8 +1781,6 @@ mod tests {
         assert_eq!(w.as_ref().unwrap().skipped.get("a namespace whose frame could not be listed"), Some(&2));
     }
 
-    // the portable build identity fits BUILD_ID_MAX, is deterministic, and
-    // separates NumericPolicy::Exact from NumericPolicy::Fast
     #[test]
     fn portable_build_id_is_valid_and_separates_numeric_policy() {
         let exact = super::compat_id_for(robigo_rtcore::NumericPolicy::Exact);
@@ -1933,8 +1791,6 @@ mod tests {
         assert!(exact[..20].iter().any(|&b| b != 0));
     }
 
-    // switching NumericPolicy in the same process does not freeze a database's
-    // registry slot on whichever policy touched the file first
     #[test]
     fn registry_keys_slots_by_file_and_numeric_policy() {
         use robigo_rtcore::NumericPolicy;

@@ -1,9 +1,3 @@
-//! Windows CRT / Win32 backend for `robigo-rtcore::clib` (`#1269`).
-//!
-//! Works with both `x86_64-pc-windows-gnu` (MinGW-w64) and
-//! `x86_64-pc-windows-msvc` without requiring external POSIX emulation
-//! libraries (`pthreads`, `libiconv`, `libintl`, `glob`).
-
 #![allow(unsafe_code)]
 
 use super::{EnvLocale, FileStat, GlobRes, IconvOpenError, IconvStop, LocaleConv, Ready, Strftime, Tm, env_read};
@@ -11,7 +5,6 @@ use std::cmp::Ordering;
 use std::ffi::{CStr, CString, OsStr, c_char, c_int, c_ulong, c_void};
 use std::path::{Path, PathBuf};
 
-/// Byte-slice view of `OsStr` on Windows (UTF-8 / WTF-8 encoded bytes).
 pub(super) trait OsStrExt {
     fn as_bytes(&self) -> &[u8];
 }

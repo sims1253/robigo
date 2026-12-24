@@ -51,7 +51,6 @@
 //! drop (RFC 2945's "plain old frames"; [`run`], `native.rs`), and a C++
 //! exception stopping at a frame without unwind tables (libgcc's
 //! behaviour), so it never unwinds through a body.
-
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "wasm32")))]
 compile_error!(
     "robigo-rtapi's machine entries (entry.rs) exist for x86-64, AAPCS64, and wasm32 only; another target needs its own entries"
@@ -62,9 +61,6 @@ compile_error!(
     "robigo-rtapi's machine entries (entry.rs) assume a little-endian target: SpilledArgs reads a narrow argument from the low bytes of its saved register word"
 );
 
-/// The C ABI's integer argument registers: x86-64 SysV's six (rdi, rsi,
-/// rdx, rcx, r8, r9), Win64's four positional slots (rcx, rdx, r8, r9),
-/// AAPCS64's eight (x0-x7).
 #[cfg(all(target_arch = "x86_64", not(windows)))]
 pub const INT_ARG_REGS: usize = 6;
 #[cfg(all(target_arch = "x86_64", windows))]
@@ -86,8 +82,6 @@ unsafe extern "C" {
 use robigo_rtcore::{CSexp, Cx, RResult, Ref, Root, ScanSegment, Scope, Sexp};
 use std::ffi::{c_char, c_int, c_uint, c_void};
 
-/// One argument of an export, as its body receives it.
-///
 /// # Safety
 /// The type decides the export's ABI (`Self::C`), which the naked stub relies
 /// on: it is a scalar of at most 8 bytes that x86-64 SysV passes in one
@@ -97,12 +91,8 @@ use std::ffi::{c_char, c_int, c_uint, c_void};
 /// saved registers. [`entry!`] checks the size and the register counts; the
 /// class it cannot check.
 pub unsafe trait CArg<'s>: Copy {
-    /// Passed in an integer register (x86-64 SysV's INTEGER class).
     const INT: bool;
-    /// The C-ABI representation passed across the `extern "C"` boundary
-    /// (`CSexp` for `Sexp` / `OrNull`, `Self` for C scalars/pointers).
     type C: Copy;
-    /// What the body sees.
     type Body;
     /// Make the body's view: a `SEXP` is rooted in `s` for the body's
     /// duration (docs/g3.md §3 item 6) and marked as handed to C.
@@ -183,8 +173,6 @@ unsafe impl<'s, A, B, C> CArg<'s> for unsafe extern "C" fn(A, B) -> C {
     }
 }
 
-/// What an export's body returns, as C receives it.
-///
 /// # Safety
 /// `C` is returned in rax, rdx or xmm0 alone: a scalar of at most 8 bytes,
 /// or `()`. A type returned through memory (a struct of more than 16 bytes)
@@ -261,10 +249,6 @@ plain_ret!(
     *const c_char => std::ptr::null(),
 );
 
-/// The body of every machine entry: close the segment at `lo`, run `f` in a
-/// root scope with a capability of the thread's isolate, reopen, and return
-/// `f`'s result to C, or jump with its exit.
-///
 /// # Safety
 /// - `lo` is the address of the lowest callee-saved register the export's
 ///   stub pushed, just below its return address in C's frame (unused on `wasm32`);
@@ -322,7 +306,6 @@ pub unsafe fn run_export<T: CRet>(lo: usize, seg: &mut ScanSegment, f: impl FnOn
     }
 }
 
-/// The stub of class `$n`: the register that receives `lo`.
 #[cfg(all(target_arch = "x86_64", not(windows)))]
 #[macro_export]
 #[doc(hidden)]
@@ -351,8 +334,6 @@ macro_rules! __entry_lo_reg {
     };
 }
 
-/// The stub of total-arg class `$k` (0..3) on Win64: the positional
-/// integer register that receives `lo`.
 #[cfg(all(target_arch = "x86_64", windows))]
 #[macro_export]
 #[doc(hidden)]
@@ -374,7 +355,6 @@ macro_rules! __entry_lo_reg {
     };
 }
 
-/// The stub of class `$n`: the register that receives `lo`.
 #[cfg(target_arch = "aarch64")]
 #[macro_export]
 #[doc(hidden)]
@@ -636,8 +616,6 @@ macro_rules! __entry_spill_stub {
     };
 }
 
-/// The machine stub of an [`entry_spilled!`] export (x86-64's above says
-/// what it does).
 #[cfg(target_arch = "aarch64")]
 #[macro_export]
 #[doc(hidden)]
@@ -674,8 +652,6 @@ macro_rules! __entry_spill_stub {
     };
 }
 
-/// The arguments an [`entry_spilled!`] stub stored: the argument registers,
-/// then the caller's stack arguments, read in order.
 #[cfg(not(any(all(target_arch = "x86_64", windows), target_arch = "wasm32")))]
 #[doc(hidden)]
 pub struct SpilledArgs {
@@ -694,8 +670,6 @@ impl SpilledArgs {
         SpilledArgs { regs, stack, next_reg: 0, stack_off: 0 }
     }
 
-    /// The next argument, of integer class `T` (at most 8 bytes).
-    ///
     /// # Safety
     /// The export's C signature has an argument of type `T::C` here.
     #[inline(always)]
@@ -744,8 +718,6 @@ impl SpilledArgs {
         SpilledArgs { regs, xmm, stack, slot: 0 }
     }
 
-    /// The next positional Win64 argument of type `T` (integer/pointer or `f64`, at most 8 bytes).
-    ///
     /// # Safety
     /// The export's C signature has an argument of type `T::C` at this position.
     #[inline(always)]
@@ -1216,7 +1188,6 @@ macro_rules! entry_spilled {
     )*};
 }
 
-/// The segment node of one export call, in the body's frame.
 #[doc(hidden)]
 pub struct ScanSegmentNode(ScanSegment);
 
@@ -1334,9 +1305,6 @@ mod tests {
 
     #[test]
     fn c_boundary_contains_recoverable_and_poisoning_panics() {
-        // 1. Recoverable panic inside a C API `entry_internal!` export:
-        //    contained before `extern "C"`, rolled back, converted to an R error,
-        //    and unwound cleanly back to `R_ToplevelExec` while keeping the isolate Healthy.
         {
             let mut iso = OwnedIsolate::new();
             let cx = iso.cx();
@@ -1388,10 +1356,6 @@ mod tests {
             cx.collect();
         }
 
-        // 2. Unrecoverable heap-collection panic inside a C API `entry_internal!` export:
-        //    contained before `extern "C"`, marks `IsolateHealth::Poisoned`, jumps back
-        //    via `LANDING` without running R code, surfaces `TransactionalPanic::Poisoned`,
-        //    prevents reuse, and drops cleanly.
         {
             let mut iso = OwnedIsolate::new();
             {
