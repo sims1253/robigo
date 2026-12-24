@@ -227,6 +227,14 @@ fn r_binary(cx: &mut Cx, op: ArithOp, call: Root<'_>, x: Root<'_>, y: Root<'_>, 
         return Err(cx.error("unimplemented complex operation"));
     }
     let late = late_error(cx, &plan, op, x, y, n);
+    let out = if robigo_kernels::effective_threads() > 1 {
+        match try_r_binary_par(cx, op, x, y, &plan, late.is_some(), n, out)? {
+            None => return Ok(()),
+            Some(out) => out,
+        }
+    } else {
+        out
+    };
     // R_allocOrReuseVector fast path for attribute-free REALSXP + - * /
     if plan.ty == Ty::Real
         && late.is_none()
@@ -330,6 +338,140 @@ fn r_binary(cx: &mut Cx, op: ArithOp, call: Root<'_>, x: Root<'_>, y: Root<'_>, 
         Some(msg) => Err(cx.error(&msg)),
         None => Ok(()),
     }
+}
+
+/// Cold out-of-line parallel path for attribute-free `REALSXP` binary
+/// `+ - * / ^` when `ROBIGO_THREADS > 1`. Returns `Ok(None)` when handled, or
+/// `Ok(Some(out))` to fall back to [`r_binary`]'s sequential paths.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn try_r_binary_par<'a>(
+    cx: &mut Cx,
+    op: ArithOp,
+    x: Root<'_>,
+    y: Root<'_>,
+    plan: &Plan,
+    has_late: bool,
+    n: usize,
+    out: Out<'a>,
+) -> RResult<Option<Out<'a>>> {
+    if plan.ty != Ty::Real || plan.xattr || plan.yattr || has_late || n < 2 {
+        return Ok(Some(out));
+    }
+    let min_n = match op {
+        ArithOp::Plus | ArithOp::Minus | ArithOp::Times | ArithOp::Div => {
+            robigo_kernels::threshold(robigo_kernels::elem::FAST_ELEM_DEFAULT_MIN)
+        }
+        ArithOp::Pow => robigo_kernels::threshold(robigo_kernels::elem::COMPUTE_ELEM_DEFAULT_MIN),
+        _ => return Ok(Some(out)),
+    };
+    if n < min_n {
+        return Ok(Some(out));
+    }
+    {
+        let (xv, yv) = (x.bind(cx), y.bind(cx));
+        if xv.as_vector::<f64>().and_then(|v| v.dataptr_or_null()).is_none()
+            || yv.as_vector::<f64>().and_then(|v| v.dataptr_or_null()).is_none()
+        {
+            return Ok(Some(out));
+        }
+    }
+    // R_allocOrReuseVector fast path for attribute-free REALSXP + - * /.
+    // In-place reuse cannot retry after a cancel (the input buffer is left
+    // half-transformed if an interrupt handler invokes `resume`), so pass
+    // `cancel = None`; only the allocating loop below polls `cancel`.
+    if op != ArithOp::Pow {
+        let x_dest = k::x_is_dest(false, plan.nx, plan.ny);
+        let vec_op = k::to_vec_op(op);
+        if plan.nx == n
+            && (plan.ny == n || plan.ny == 1)
+            && cx
+                .with_reused_pair::<f64, f64, ()>(x, y, |dst, other| {
+                    robigo_kernels::elem::real_binary_inplace(vec_op, dst, other, true, x_dest, None);
+                })
+                .is_some()
+        {
+            out.set(cx, x.bind(cx));
+            return Ok(None);
+        }
+        if plan.ny == n
+            && (plan.nx == n || plan.nx == 1)
+            && cx
+                .with_reused_pair::<f64, f64, ()>(y, x, |dst, other| {
+                    robigo_kernels::elem::real_binary_inplace(vec_op, dst, other, false, x_dest, None);
+                })
+                .is_some()
+        {
+            out.set(cx, y.bind(cx));
+            return Ok(None);
+        }
+    }
+    let slot = out.root();
+    let mut out = out;
+    let mut cancel = cx.interrupt_cancel_flag();
+    let lost = loop {
+        let (lost, cancelled) = cx.build_with(out, |cx| {
+            let (xv, yv) = (x.bind(cx), y.bind(cx));
+            let xs = xv.as_vector::<f64>().and_then(|v| v.dataptr_or_null()).unwrap();
+            let ys = yv.as_vector::<f64>().and_then(|v| v.dataptr_or_null()).unwrap();
+            let (n1, n2) = (xs.len(), ys.len());
+            let (v, lost, cancelled) = if op == ArithOp::Pow {
+                let mut v = cx.alloc_vector::<f64>(n)?;
+                let (lost, c) = robigo_kernels::elem::real_pow(xs, ys, v.as_mut_slice(), cancel);
+                (v, lost, c)
+            } else {
+                let x_dest = k::x_is_dest(false, n1, n2);
+                let vec_op = k::to_vec_op(op);
+                let mut cancelled = false;
+                if n1 == n && n2 == n {
+                    let (xs, ys) = (&xs[..n], &ys[..n]);
+                    let v = cx.alloc_init_slice::<f64>(n, |buf| {
+                        let (init, c) =
+                            robigo_kernels::elem::real_binary_eq_uninit(vec_op, xs, ys, buf, x_dest, cancel);
+                        cancelled = c;
+                        init
+                    })?;
+                    (v, 0, cancelled)
+                } else if n2 == 1 {
+                    let xs = &xs[..n];
+                    let s = ys[0];
+                    let v = cx.alloc_init_slice::<f64>(n, |buf| {
+                        let (init, c) =
+                            robigo_kernels::elem::real_binary_scalar_r_uninit(vec_op, xs, s, buf, x_dest, cancel);
+                        cancelled = c;
+                        init
+                    })?;
+                    (v, 0, cancelled)
+                } else if n1 == 1 {
+                    let ys = &ys[..n];
+                    let s = xs[0];
+                    let v = cx.alloc_init_slice::<f64>(n, |buf| {
+                        let (init, c) =
+                            robigo_kernels::elem::real_binary_scalar_l_uninit(vec_op, s, ys, buf, x_dest, cancel);
+                        cancelled = c;
+                        init
+                    })?;
+                    (v, 0, cancelled)
+                } else {
+                    let mut v = cx.alloc_vector::<f64>(n)?;
+                    let c = robigo_kernels::elem::real_binary_recycle(vec_op, xs, ys, v.as_mut_slice(), x_dest, cancel);
+                    (v, 0, c)
+                }
+            };
+            Ok(Built::Done(v.finish().into(), (lost, cancelled)))
+        })?;
+        if !cancelled {
+            break lost;
+        }
+        cx.check_user_interrupt()?;
+        out = slot.reset(cx);
+        cancel = None;
+    };
+    for _ in 0..lost {
+        cx.warning(LOST)?;
+    }
+    Ok(None)
 }
 
 /// Shared `xs op s` fresh-allocation helper (`+ - * /`), using AVX2 when

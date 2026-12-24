@@ -207,56 +207,9 @@ pub fn r_pow(x: f64, y: f64) -> f64 {
 /// accuracy (GNU R then warns "probable complete loss of accuracy in
 /// modulus", as `%%` does).
 // R: arithmetic.c:R_pow
-pub fn r_pow_lost(x: f64, y: f64) -> (f64, bool) {
-    (r_pow_inner(x, y), x == f64::NEG_INFINITY && y.is_finite() && y == y.floor() && y >= 0.0 && fmod_warns(y, 2.0))
-}
-
 #[inline]
-fn r_pow_inner(x: f64, y: f64) -> f64 {
-    if y == 2.0 {
-        return x * x;
-    }
-    if x == 1.0 || y == 0.0 {
-        return 1.0;
-    }
-    if x == 0.0 {
-        return if y > 0.0 {
-            0.0
-        } else if y < 0.0 {
-            f64::INFINITY
-        } else {
-            y
-        };
-    }
-    if x.is_finite() && y.is_finite() {
-        return nan::libm2(x.powf(y), x, y);
-    }
-    if x.is_nan() || y.is_nan() {
-        return nan::add(y, x);
-    }
-    if !x.is_finite() {
-        if x > 0.0 {
-            return if y < 0.0 { 0.0 } else { f64::INFINITY };
-        } else if y.is_finite() && y == y.floor() {
-            return if y < 0.0 {
-                0.0
-            } else if myfmod(y, 2.0) != 0.0 {
-                x
-            } else {
-                -x
-            };
-        }
-    }
-    if !y.is_finite() && x >= 0.0 {
-        return if y > 0.0 {
-            if x >= 1.0 { f64::INFINITY } else { 0.0 }
-        } else if x < 1.0 {
-            f64::INFINITY
-        } else {
-            0.0
-        };
-    }
-    f64::NAN
+pub fn r_pow_lost(x: f64, y: f64) -> (f64, bool) {
+    robigo_kernels::elem::r_pow_lost(x, y)
 }
 
 /// `R_POW(x, y)`: squaring inline, else [`r_pow`].

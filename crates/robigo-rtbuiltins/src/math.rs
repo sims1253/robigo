@@ -89,6 +89,102 @@ fn apply_math1_inplace(vals: &mut [f64], f: impl Fn(f64) -> f64) -> bool {
     naflag
 }
 
+/// Cold out-of-line parallel `math1` fast path for compute-bound / large
+/// flag-only `REALSXP` kernels (`sqrt`, `exp`, `log`, `log1p`). Returns
+/// `Ok(None)` when handled in parallel, or `Ok(Some(out))` to fall back to
+/// sequential [`math1`].
+#[cold]
+#[inline(never)]
+fn try_math1_par<'a>(
+    cx: &mut Cx,
+    call: Root<'_>,
+    x: Root<'_>,
+    op: robigo_kernels::elem::Math1Op,
+    out: Out<'a>,
+) -> RResult<Option<Out<'a>>> {
+    if !is_numeric(x.bind(cx)) {
+        return Err(cx.error_call(Some(call), NONNUM));
+    }
+    if x.bind(cx).needs_rooted_altrep() {
+        return Err(not_yet(cx, Some(call), "a math function of a package ALTREP vector"));
+    }
+    let min_n = robigo_kernels::threshold(op.default_min());
+    let is_par_real = matches!(
+        x.bind(cx).view(),
+        View::Real(v) if v.dataptr_or_null().is_some_and(|s| s.len() >= min_n && s.len() >= 2)
+    );
+    if !is_par_real {
+        return Ok(Some(out));
+    }
+    // In-place reuse cannot retry after a cancel (the input buffer would be
+    // left half-transformed on a `resume` restart), so pass `cancel = None`;
+    // only the allocating loop below polls `cancel`.
+    if let Some((naflag, cancelled)) =
+        cx.with_reused::<f64, (bool, bool)>(x, true, |s| robigo_kernels::elem::math1_inplace(op, s, None))
+    {
+        debug_assert!(!cancelled);
+        out.set(cx, x.bind(cx));
+        if naflag {
+            cx.warning_call(Some(call), "NaNs produced")?;
+        }
+        return Ok(None);
+    }
+    let slot = out.root();
+    let mut out = out;
+    let mut cancel = cx.interrupt_cancel_flag();
+    let naflag = loop {
+        let (naflag, cancelled) = cx.build_with(out, |cx| {
+            let xv = x.bind(cx);
+            let mut a = Attrs::new();
+            a.copy_all(xv);
+            let View::Real(v) = xv.view() else { unreachable!() };
+            let src = v.dataptr_or_null().unwrap();
+            let (mut naflag, mut cancelled) = (false, false);
+            let mut r = cx.alloc_init_slice::<f64>(src.len(), |buf| {
+                let (init, na, c) = robigo_kernels::elem::math1_uninit(op, src, buf, cancel);
+                naflag = na;
+                cancelled = c;
+                init
+            })?;
+            a.apply(cx, &mut r)?;
+            Ok(Built::done(r.finish()).with((naflag, cancelled)))
+        })?;
+        if !cancelled {
+            break naflag;
+        }
+        cx.check_user_interrupt()?;
+        out = slot.reset(cx);
+        cancel = None;
+    };
+    if naflag {
+        cx.warning_call(Some(call), "NaNs produced")?;
+    }
+    Ok(None)
+}
+
+/// Parallel-capable `math1` dispatch keeping `f` generic (`impl Fn(f64) -> f64`)
+/// so the sequential [`math1`] path monomorphizes and inlines `rsqrt`/`rexp`/
+/// `rlog1p`/`r_log` with zero indirect-call overhead.
+#[inline]
+fn math1_par(
+    cx: &mut Cx,
+    call: Root<'_>,
+    x: Root<'_>,
+    op: robigo_kernels::elem::Math1Op,
+    f: impl Fn(f64) -> f64,
+    out: Out<'_>,
+) -> RResult<()> {
+    let out = if robigo_kernels::effective_threads() > 1 {
+        match try_math1_par(cx, call, x, op, out)? {
+            None => return Ok(()),
+            Some(out) => out,
+        }
+    } else {
+        out
+    };
+    math1(cx, call, x, f, false, out)
+}
+
 /// `math1(sa, f, lcall)` (and `math1_ari`, whose `x == arg` test is in
 /// `f`): `f` over the double coercion of a numeric vector, its attributes
 /// kept, "NaNs produced" against `lcall` when a NaN appears from a number.
@@ -323,14 +419,9 @@ pub fn bc_logbase(x: f64, base: f64) -> f64 {
     logbase(x, base)
 }
 
+#[inline(always)]
 fn r_log(x: f64) -> f64 {
-    if x > 0.0 {
-        x.ln()
-    } else if x == 0.0 {
-        f64::NEG_INFINITY
-    } else {
-        f64::NAN
-    }
+    robigo_kernels::elem::Math1Op::Log.eval(x)
 }
 
 /// `logbase(x, base)`: `log10` and `log2` for those bases (HAVE_LOG10,
@@ -374,7 +465,7 @@ pub fn do_log_builtin(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>
                 if x.sexptype() == CPLXSXP {
                     return complex_math1(cx, call, args.root(0), "log", out);
                 }
-                return math1(cx, call, args.root(0), r_log, false, out);
+                return math1_par(cx, call, args.root(0), robigo_kernels::elem::Math1Op::Log, r_log, out);
             }
         } else if n == 2 && args.name(cx, 0).is_none() && (args.name(cx, 1).is_none() || tag_is(cx, 1, b"base")) {
             // log(x, y) or log(x, base = y)
@@ -401,7 +492,7 @@ pub fn do_log_builtin(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>
             if args.get(cx, 0).sexptype() == CPLXSXP {
                 return complex_math1(cx, call, args.root(0), "log", out);
             }
-            return math1(cx, call, args.root(0), r_log, false, out);
+            return math1_par(cx, call, args.root(0), robigo_kernels::elem::Math1Op::Log, r_log, out);
         }
         // match the names if supplied: after it, the arguments are
         // (x, base), untagged
@@ -483,14 +574,14 @@ pub fn do_log1arg<const CODE: i32>(
 // R: arithmetic.c:Rsqrt
 #[inline(always)]
 fn rsqrt(x: f64) -> f64 {
-    x.sqrt()
+    robigo_kernels::elem::Math1Op::Sqrt.eval(x)
 }
 
 /// `Rexp(x)`: `1 + x` where `x^2 < DBL_EPSILON` (covers `+-0.0` -> `1.0`).
 // R: arithmetic.c:Rexp
 #[inline(always)]
 fn rexp(x: f64) -> f64 {
-    if x.abs() <= f64::EPSILON.sqrt() { 1.0 + x } else { x.exp() }
+    robigo_kernels::elem::Math1Op::Exp.eval(x)
 }
 
 // R: arithmetic.c:Rexpm1
@@ -502,7 +593,7 @@ fn rexpm1(x: f64) -> f64 {
 // R: arithmetic.c:Rlog1p
 #[inline(always)]
 fn rlog1p(x: f64) -> f64 {
-    if x.abs() <= f64::EPSILON { if x == 0.0 { 0.0 } else { x } } else { x.ln_1p() }
+    robigo_kernels::elem::Math1Op::Log1p.eval(x)
 }
 
 // R: arithmetic.c:Rsin
@@ -663,9 +754,9 @@ pub fn do_math1<const CODE: i32>(
     match CODE {
         1 => math1(cx, call, args.root(0), f64::floor, false, out),
         2 => math1(cx, call, args.root(0), f64::ceil, false, out),
-        3 => math1(cx, call, args.root(0), rsqrt, false, out),
-        10 => math1(cx, call, args.root(0), rexp, false, out),
-        12 => math1(cx, call, args.root(0), rlog1p, false, out),
+        3 => math1_par(cx, call, args.root(0), robigo_kernels::elem::Math1Op::Sqrt, rsqrt, out),
+        10 => math1_par(cx, call, args.root(0), robigo_kernels::elem::Math1Op::Exp, rexp, out),
+        12 => math1_par(cx, call, args.root(0), robigo_kernels::elem::Math1Op::Log1p, rlog1p, out),
         20 => math1(cx, call, args.root(0), rcos, false, out),
         21 => math1(cx, call, args.root(0), rsin, false, out),
         _ => {
@@ -754,6 +845,14 @@ pub fn do_abs(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: O
         !(cfg!(feature = "diff-plant") && x.bind(cx).sexptype() == INTSXP && x.bind(cx).len() == Some(3)),
         "robigo: A4 planted crash"
     );
+    let out = if robigo_kernels::effective_threads() > 1 {
+        match try_abs_par(cx, x, out)? {
+            None => return Ok(()),
+            Some(out) => out,
+        }
+    } else {
+        out
+    };
     match x.bind(cx).sexptype() {
         REALSXP
             if cx
@@ -812,6 +911,56 @@ pub fn do_abs(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: O
             }
         }
     })
+}
+
+/// Cold out-of-line parallel `abs()` for large `REALSXP` vectors.
+#[cold]
+#[inline(never)]
+fn try_abs_par<'a>(cx: &mut Cx, x: Root<'_>, out: Out<'a>) -> RResult<Option<Out<'a>>> {
+    let min_n = robigo_kernels::threshold(robigo_kernels::elem::Math1Op::Abs.default_min());
+    let eligible = matches!(
+        x.bind(cx).view(),
+        View::Real(v) if v.dataptr_or_null().is_some_and(|s| s.len() >= min_n && s.len() >= 2)
+    );
+    if !eligible {
+        return Ok(Some(out));
+    }
+    // In-place reuse stays uncancellable so a `resume` restart can never
+    // publish a half-transformed buffer; the allocating loop below retries.
+    if let Some((_, cancelled)) = cx.with_reused::<f64, (bool, bool)>(x, true, |s| {
+        robigo_kernels::elem::math1_inplace(robigo_kernels::elem::Math1Op::Abs, s, None)
+    }) {
+        debug_assert!(!cancelled);
+        out.set(cx, x.bind(cx));
+        return Ok(None);
+    }
+    let slot = out.root();
+    let mut out = out;
+    let mut cancel = cx.interrupt_cancel_flag();
+    loop {
+        let cancelled = cx.build_with(out, |cx| {
+            let xv = x.bind(cx);
+            let mut a = Attrs::new();
+            a.copy_all(xv);
+            let View::Real(v) = xv.view() else { unreachable!() };
+            let v = v.dataptr_or_null().unwrap();
+            let mut cancelled = false;
+            let mut r = cx.alloc_init_slice::<f64>(v.len(), |buf| {
+                let (init, _, c) =
+                    robigo_kernels::elem::math1_uninit(robigo_kernels::elem::Math1Op::Abs, v, buf, cancel);
+                cancelled = c;
+                init
+            })?;
+            a.apply(cx, &mut r)?;
+            Ok(Built::done(r.finish()).with(cancelled))
+        })?;
+        if !cancelled {
+            return Ok(None);
+        }
+        cx.check_user_interrupt()?;
+        out = slot.reset(cx);
+        cancel = None;
+    }
 }
 
 const ROUND: Generic = Generic::group("Math", "round");

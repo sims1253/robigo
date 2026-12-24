@@ -25,6 +25,46 @@ pub enum Trans {
     NT,
 }
 
+/// Precision / NaN-repair mode for column-panel BLAS helpers ([`dgemm_cols`],
+/// [`dsyrk_upper_cols`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BlasMode {
+    /// Arbitrary inputs (may contain NaN/Inf); repairs NaN payloads to match x86-64 reference BLAS.
+    Full,
+    /// Caller guarantees all inputs are finite; exact IEEE-754 order (no FMA contraction).
+    Finite,
+    /// Caller guarantees all inputs are finite and `NumericPolicy::Fast` (allows FMA contraction).
+    Fast,
+}
+
+/// Microkernel column width (`NR`) and default column-panel width (`NC`) of the
+/// blocked AVX2 GEMM/SYRK kernels. Choosing panel widths as multiples of
+/// [`DGEMM_PANEL_NR`] maximizes full microkernel tiles.
+pub const DGEMM_PANEL_NR: usize = 6;
+pub const DGEMM_PANEL_NC: usize = 120;
+
+/// Reusable packing scratch buffers for repeated calls to [`dgemm_cols`] or
+/// [`dsyrk_upper_cols`] on one worker thread.
+#[derive(Default, Debug)]
+pub struct GemmScratch {
+    #[cfg(target_arch = "x86_64")]
+    pa: Vec<f64>,
+    #[cfg(target_arch = "x86_64")]
+    pb: Vec<f64>,
+}
+
+impl GemmScratch {
+    /// Create empty packing scratch buffers (no heap allocation until first use).
+    pub const fn new() -> Self {
+        Self {
+            #[cfg(target_arch = "x86_64")]
+            pa: Vec::new(),
+            #[cfg(target_arch = "x86_64")]
+            pb: Vec::new(),
+        }
+    }
+}
+
 /// The sums of the real routines' loops. Each routine runs them [`Bare`],
 /// and a result with a NaN again with [`X86`], so that each NaN is the one
 /// the oracle's x86-64 build keeps on every target, whatever operand order
@@ -82,16 +122,23 @@ impl Sums for X86 {
     }
 }
 
+/// Whether columns `jc..jc+nc` of `c_panel` (`m` rows, leading dimension `ldc`),
+/// or only their upper triangle (`row <= jc + j_rel`), hold a NaN.
+fn has_nan_cols(c_panel: &[f64], m: usize, jc: usize, nc: usize, ldc: usize, upper: bool) -> bool {
+    if !upper && ldc == m {
+        return c_panel[..m * nc].iter().fold(false, |s, v| s | v.is_nan());
+    }
+    // (no early exit: the fold vectorizes)
+    (0..nc).fold(false, |seen, j_rel| {
+        let rows = if upper { (jc + j_rel + 1).min(m) } else { m };
+        seen | c_panel[j_rel * ldc..j_rel * ldc + rows].iter().fold(false, |s, v| s | v.is_nan())
+    })
+}
+
 /// Whether the `m` by `n` block of `c` (leading dimension `ldc`), or only
 /// its upper triangle, holds a NaN.
 fn has_nan(c: &[f64], m: usize, n: usize, ldc: usize, upper: bool) -> bool {
-    if !upper && ldc == m {
-        return c[..m * n].iter().fold(false, |s, v| s | v.is_nan());
-    }
-    // (no early exit: the fold vectorizes)
-    (0..n).fold(false, |seen, j| {
-        seen | c[j * ldc..j * ldc + if upper { j + 1 } else { m }].iter().fold(false, |s, v| s | v.is_nan())
-    })
+    has_nan_cols(c, m, 0, n, ldc, upper)
 }
 
 /// `DGEMM(transa, transb, m, n, k, 1, a, lda, b, ldb, 0, c, ldc)`.
@@ -175,6 +222,82 @@ pub fn dgemm_fast(
     }
 }
 
+/// Compute columns `jc..jc+nc` of `DGEMM(transa, transb, m, n, k, 1, a, lda, b, ldb, 0, c, ldc)`
+/// into `c_panel` (whose column `0` corresponds to column `jc` of `C`, stride `ldc`).
+///
+/// Produces bit-for-bit identical results to the full-matrix entry point of the
+/// same mode ([`dgemm`] for [`BlasMode::Full`], [`dgemm_finite`] for
+/// [`BlasMode::Finite`], [`dgemm_fast`] for [`BlasMode::Fast`]) for every
+/// element in those columns because each `(i, j)` still accumulates `l = 0..k`
+/// strictly sequentially in ascending order.
+#[allow(clippy::too_many_arguments)]
+pub fn dgemm_cols(
+    mode: BlasMode,
+    t: Trans,
+    m: usize,
+    n: usize,
+    k: usize,
+    jc: usize,
+    nc: usize,
+    a: &[f64],
+    lda: usize,
+    b: &[f64],
+    ldb: usize,
+    c_panel: &mut [f64],
+    ldc: usize,
+    scratch: &mut GemmScratch,
+) {
+    if m == 0 || nc == 0 {
+        return;
+    }
+    assert!(jc.checked_add(nc).is_some_and(|end| end <= n), "column panel [{jc}, +{nc}) out of range for n = {n}");
+    let (a_rows, a_cols) = match t {
+        Trans::NN | Trans::NT => (m, k),
+        Trans::TN => (k, m),
+    };
+    let (b_rows, b_cols) = match t {
+        Trans::NN | Trans::TN => (k, n),
+        Trans::NT => (n, k),
+    };
+    assert!(ldc >= m);
+    if k > 0 {
+        assert!(lda >= a_rows && ldb >= b_rows);
+        assert!(a.len() >= (a_cols - 1) * lda + a_rows);
+        assert!(b.len() >= (b_cols - 1) * ldb + b_rows);
+    }
+    assert!(c_panel.len() >= (nc - 1) * ldc + m);
+    let allow_fma = mode == BlasMode::Fast;
+    if !try_dgemm_cols_avx2(t, m, n, k, jc, nc, a, lda, b, ldb, c_panel, ldc, allow_fma, scratch) {
+        dgemm_cols_with::<Bare>(t, m, k, jc, nc, a, lda, b, ldb, c_panel, ldc);
+    }
+    let check_nan = match mode {
+        BlasMode::Full => true,
+        BlasMode::Finite | BlasMode::Fast => cfg!(not(target_arch = "x86_64")),
+    };
+    if check_nan && has_nan_cols(c_panel, m, jc, nc, ldc, false) {
+        dgemm_cols_x86(t, m, k, jc, nc, a, lda, b, ldb, c_panel, ldc);
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn dgemm_cols_x86(
+    t: Trans,
+    m: usize,
+    k: usize,
+    jc: usize,
+    nc: usize,
+    a: &[f64],
+    lda: usize,
+    b: &[f64],
+    ldb: usize,
+    c_panel: &mut [f64],
+    ldc: usize,
+) {
+    dgemm_cols_with::<X86>(t, m, k, jc, nc, a, lda, b, ldb, c_panel, ldc);
+}
+
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -195,6 +318,69 @@ fn dgemm_x86(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
+fn dgemm_cols_with<S: Sums>(
+    t: Trans,
+    m: usize,
+    k: usize,
+    jc: usize,
+    nc: usize,
+    a: &[f64],
+    lda: usize,
+    b: &[f64],
+    ldb: usize,
+    c_panel: &mut [f64],
+    ldc: usize,
+) {
+    // (ALPHA == 1, so ALPHA*B(L,J) and ALPHA*TEMP are exact)
+    match t {
+        Trans::NN => {
+            for j_rel in 0..nc {
+                let j = jc + j_rel;
+                let col_off = j_rel * ldc;
+                for i in 0..m {
+                    c_panel[i + col_off] = 0.0;
+                }
+                for l in 0..k {
+                    let temp = b[l + j * ldb];
+                    for i in 0..m {
+                        c_panel[i + col_off] = S::axpy(c_panel[i + col_off], temp, a[i + l * lda]);
+                    }
+                }
+            }
+        }
+        Trans::TN => {
+            for j_rel in 0..nc {
+                let j = jc + j_rel;
+                let col_off = j_rel * ldc;
+                for i in 0..m {
+                    let mut temp = 0.0;
+                    for l in 0..k {
+                        temp = S::dot(temp, a[l + i * lda], b[l + j * ldb]);
+                    }
+                    c_panel[i + col_off] = temp;
+                }
+            }
+        }
+        Trans::NT => {
+            for j_rel in 0..nc {
+                let j = jc + j_rel;
+                let col_off = j_rel * ldc;
+                for i in 0..m {
+                    c_panel[i + col_off] = 0.0;
+                }
+                for l in 0..k {
+                    let temp = b[j + l * ldb];
+                    for i in 0..m {
+                        c_panel[i + col_off] = S::axpy(c_panel[i + col_off], temp, a[i + l * lda]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
 fn dgemm_with<S: Sums>(
     t: Trans,
     m: usize,
@@ -207,46 +393,7 @@ fn dgemm_with<S: Sums>(
     c: &mut [f64],
     ldc: usize,
 ) {
-    // (ALPHA == 1, so ALPHA*B(L,J) and ALPHA*TEMP are exact)
-    match t {
-        Trans::NN => {
-            for j in 0..n {
-                for i in 0..m {
-                    c[i + j * ldc] = 0.0;
-                }
-                for l in 0..k {
-                    let temp = b[l + j * ldb];
-                    for i in 0..m {
-                        c[i + j * ldc] = S::axpy(c[i + j * ldc], temp, a[i + l * lda]);
-                    }
-                }
-            }
-        }
-        Trans::TN => {
-            for j in 0..n {
-                for i in 0..m {
-                    let mut temp = 0.0;
-                    for l in 0..k {
-                        temp = S::dot(temp, a[l + i * lda], b[l + j * ldb]);
-                    }
-                    c[i + j * ldc] = temp;
-                }
-            }
-        }
-        Trans::NT => {
-            for j in 0..n {
-                for i in 0..m {
-                    c[i + j * ldc] = 0.0;
-                }
-                for l in 0..k {
-                    let temp = b[j + l * ldb];
-                    for i in 0..m {
-                        c[i + j * ldc] = S::axpy(c[i + j * ldc], temp, a[i + l * lda]);
-                    }
-                }
-            }
-        }
-    }
+    dgemm_cols_with::<S>(t, m, k, 0, n, a, lda, b, ldb, c, ldc);
 }
 
 /// `DGEMV(trans, m, n, 1, a, lda, x, 1, 0, y, 1)`, `trans` for 'T'.
@@ -367,6 +514,82 @@ pub fn dsyrk_upper_fast(trans: bool, n: usize, k: usize, a: &[f64], lda: usize, 
     }
 }
 
+/// Compute upper-triangle columns `jc..jc+nc` of
+/// `DSYRK('U', trans, n, k, 1, a, lda, 0, c, ldc)` into `c_panel` (whose column
+/// `0` corresponds to column `jc` of `C`, stride `ldc`).
+///
+/// Produces bit-for-bit identical results to the full-matrix entry point of the
+/// same mode ([`dsyrk_upper`] for [`BlasMode::Full`], [`dsyrk_upper_finite`]
+/// for [`BlasMode::Finite`], [`dsyrk_upper_fast`] for [`BlasMode::Fast`]) for
+/// every upper-triangle entry `(i, j)` with `j in jc..jc+nc`.
+#[allow(clippy::too_many_arguments)]
+pub fn dsyrk_upper_cols(
+    mode: BlasMode,
+    trans: bool,
+    n: usize,
+    k: usize,
+    jc: usize,
+    nc: usize,
+    a: &[f64],
+    lda: usize,
+    c_panel: &mut [f64],
+    ldc: usize,
+    scratch: &mut GemmScratch,
+) {
+    if n == 0 || nc == 0 {
+        return;
+    }
+    assert!(jc.checked_add(nc).is_some_and(|end| end <= n), "column panel [{jc}, +{nc}) out of range for n = {n}");
+    let (a_rows, a_cols) = if trans { (k, n) } else { (n, k) };
+    assert!(ldc >= n);
+    if k > 0 {
+        assert!(lda >= a_rows);
+        assert!(a.len() >= (a_cols - 1) * lda + a_rows);
+    }
+    assert!(c_panel.len() >= (nc - 1) * ldc + (jc + nc).min(n));
+    let allow_fma = mode == BlasMode::Fast;
+    if !try_dsyrk_upper_cols_avx2(trans, n, k, jc, nc, a, lda, c_panel, ldc, allow_fma, scratch) {
+        dsyrk_upper_cols_with::<Bare>(trans, k, jc, nc, a, lda, c_panel, ldc);
+    }
+    let check_nan = match mode {
+        BlasMode::Full => true,
+        BlasMode::Finite | BlasMode::Fast => cfg!(not(target_arch = "x86_64")),
+    };
+    if check_nan && has_nan_cols(c_panel, n, jc, nc, ldc, true) {
+        dsyrk_upper_cols_x86(trans, k, jc, nc, a, lda, c_panel, ldc);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn try_dgemm_cols_avx2(
+    t: Trans,
+    m: usize,
+    n: usize,
+    k: usize,
+    jc: usize,
+    nc: usize,
+    a: &[f64],
+    lda: usize,
+    b: &[f64],
+    ldb: usize,
+    c_panel: &mut [f64],
+    ldc: usize,
+    allow_fma: bool,
+    scratch: &mut GemmScratch,
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if k >= 8 && (m as u128) * (n as u128) * (k as u128) >= 4_096 && std::arch::is_x86_feature_detected!("avx2") {
+            let use_fma = allow_fma && std::arch::is_x86_feature_detected!("fma");
+            avx2_blas::gemm_blocked_cols(t, m, n, k, jc, nc, a, lda, b, ldb, c_panel, ldc, false, use_fma, scratch);
+            return true;
+        }
+    }
+    let _ = (t, m, n, k, jc, nc, a, lda, b, ldb, c_panel, ldc, allow_fma, scratch);
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn try_dgemm_avx2(
@@ -384,13 +607,42 @@ fn try_dgemm_avx2(
 ) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
-        if k >= 8 && (m as u128) * (n as u128) * (k as u128) >= 4_096 && std::arch::is_x86_feature_detected!("avx2") {
+        avx2_blas::with_tls_scratch(|scratch| {
+            try_dgemm_cols_avx2(t, m, n, k, 0, n, a, lda, b, ldb, c, ldc, allow_fma, scratch)
+        })
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (t, m, n, k, a, lda, b, ldb, c, ldc, allow_fma);
+        false
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn try_dsyrk_upper_cols_avx2(
+    trans: bool,
+    n: usize,
+    k: usize,
+    jc: usize,
+    nc: usize,
+    a: &[f64],
+    lda: usize,
+    c_panel: &mut [f64],
+    ldc: usize,
+    allow_fma: bool,
+    scratch: &mut GemmScratch,
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if k >= 8 && (n as u128) * (n as u128) * (k as u128) >= 8_192 && std::arch::is_x86_feature_detected!("avx2") {
             let use_fma = allow_fma && std::arch::is_x86_feature_detected!("fma");
-            avx2_blas::gemm_blocked(t, m, n, k, a, lda, b, ldb, c, ldc, false, use_fma);
+            let t = if trans { Trans::TN } else { Trans::NT };
+            avx2_blas::gemm_blocked_cols(t, n, n, k, jc, nc, a, lda, a, lda, c_panel, ldc, true, use_fma, scratch);
             return true;
         }
     }
-    let _ = (t, m, n, k, a, lda, b, ldb, c, ldc, allow_fma);
+    let _ = (trans, n, k, jc, nc, a, lda, c_panel, ldc, allow_fma, scratch);
     false
 }
 
@@ -408,15 +660,15 @@ fn try_dsyrk_upper_avx2(
 ) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
-        if k >= 8 && (n as u128) * (n as u128) * (k as u128) >= 8_192 && std::arch::is_x86_feature_detected!("avx2") {
-            let use_fma = allow_fma && std::arch::is_x86_feature_detected!("fma");
-            let t = if trans { Trans::TN } else { Trans::NT };
-            avx2_blas::gemm_blocked(t, n, n, k, a, lda, a, lda, c, ldc, true, use_fma);
-            return true;
-        }
+        avx2_blas::with_tls_scratch(|scratch| {
+            try_dsyrk_upper_cols_avx2(trans, n, k, 0, n, a, lda, c, ldc, allow_fma, scratch)
+        })
     }
-    let _ = (trans, n, k, a, lda, c, ldc, allow_fma);
-    false
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (trans, n, k, a, lda, c, ldc, allow_fma);
+        false
+    }
 }
 
 #[inline]
@@ -452,46 +704,37 @@ mod avx2_blas {
     //! using separate `vmulpd` and `vaddpd` (no FMA contraction), producing
     //! bit-for-bit identical results to netlib reference BLAS on every finite
     //! input. In fast mode (`use_fma == true`), uses `vfmadd231pd`.
-    //!
     //! Exactness relies on the toolchain not contracting `vmulpd`+`vaddpd`
     //! into FMA (true for rustc's default codegen and `#[target_feature(enable = "avx2")]`
     //! without `fma`; builds overriding LLVM's fp-contract settings void it).
-    use super::Trans;
+    use super::{DGEMM_PANEL_NC, DGEMM_PANEL_NR, GemmScratch, Trans};
     use crate::policy::fast::avx2::{hsum256, tree_sum8};
     use core::arch::x86_64::*;
     use std::cell::RefCell;
 
     thread_local! {
-        static PACK_SCRATCH: RefCell<(Vec<f64>, Vec<f64>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+        static PACK_SCRATCH: RefCell<GemmScratch> = const { RefCell::new(GemmScratch::new()) };
     }
 
-    /// Borrow thread-local packing buffers of at least `(pa_len, pb_len)` without
-    /// per-call heap allocation or repeated zero-fill; falls back to fresh `Vec`s
-    /// on reentrant borrow.
-    fn with_pack_buffers<R>(pa_len: usize, pb_len: usize, f: impl FnOnce(&mut [f64], &mut [f64]) -> R) -> R {
+    /// Borrow thread-local packing scratch buffers without per-call heap
+    /// allocation or repeated zero-fill; falls back to fresh buffers on
+    /// reentrant borrow.
+    pub(super) fn with_tls_scratch<R>(f: impl FnOnce(&mut GemmScratch) -> R) -> R {
         PACK_SCRATCH.with(|cell| {
             if let Ok(mut guard) = cell.try_borrow_mut() {
-                let (pa, pb) = &mut *guard;
-                if pa.len() < pa_len {
-                    pa.resize(pa_len, 0.0);
-                }
-                if pb.len() < pb_len {
-                    pb.resize(pb_len, 0.0);
-                }
-                f(&mut pa[..pa_len], &mut pb[..pb_len])
+                f(&mut guard)
             } else {
-                let mut pa = vec![0.0f64; pa_len];
-                let mut pb = vec![0.0f64; pb_len];
-                f(&mut pa, &mut pb)
+                let mut scratch = GemmScratch::new();
+                f(&mut scratch)
             }
         })
     }
 
     const MR: usize = 8;
-    const NR: usize = 6;
+    const NR: usize = DGEMM_PANEL_NR;
     const MC: usize = 96;
     const KC: usize = 256;
-    const NC: usize = 120;
+    const NC: usize = DGEMM_PANEL_NC;
 
     fn pack_a(t: Trans, a: &[f64], lda: usize, ic: usize, mc: usize, pc: usize, kc: usize, dst: &mut [f64]) {
         let mut idx = 0usize;
@@ -661,20 +904,26 @@ mod avx2_blas {
     define_micro_8x6!(micro_8x6_fma, "avx2,fma", mul_add_fma);
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn gemm_blocked(
+    pub(super) fn gemm_blocked_cols(
         t: Trans,
         m: usize,
         n: usize,
         k: usize,
+        jc_start: usize,
+        nc_total: usize,
         a: &[f64],
         lda: usize,
         b: &[f64],
         ldb: usize,
-        c: &mut [f64],
+        c_panel: &mut [f64],
         ldc: usize,
         upper_only: bool,
         use_fma: bool,
+        scratch: &mut GemmScratch,
     ) {
+        if m == 0 || nc_total == 0 {
+            return;
+        }
         // Validate input slice bounds once up front so the microkernel's raw
         // pointer accesses are guaranteed in-bounds.
         let (a_rows, a_cols) = match t {
@@ -685,111 +934,125 @@ mod avx2_blas {
             Trans::NN | Trans::TN => (k, n),
             Trans::NT => (n, k),
         };
+        assert!(jc_start + nc_total <= n);
         assert!(lda >= a_rows && ldb >= b_rows && ldc >= m);
         assert!(a.len() >= (a_cols - 1) * lda + a_rows);
         assert!(b.len() >= (b_cols - 1) * ldb + b_rows);
-        assert!(c.len() >= (n - 1) * ldc + m);
+        let c_need_rows = if upper_only { (jc_start + nc_total).min(m) } else { m };
+        assert!(c_panel.len() >= (nc_total - 1) * ldc + c_need_rows);
 
         let max_mc = m.min(MC).next_multiple_of(MR);
-        let max_nc = n.min(NC).next_multiple_of(NR);
+        let max_nc = nc_total.min(NC).next_multiple_of(NR);
         let max_kc = k.min(KC);
-        with_pack_buffers(max_mc * max_kc, max_nc * max_kc, |pa_buf, pb_buf| {
-            let mut edge = [0.0f64; MR * NR];
+        let pa_need = max_mc * max_kc;
+        let pb_need = max_nc * max_kc;
+        if scratch.pa.len() < pa_need {
+            scratch.pa.resize(pa_need, 0.0);
+        }
+        if scratch.pb.len() < pb_need {
+            scratch.pb.resize(pb_need, 0.0);
+        }
+        let pa_buf = &mut scratch.pa[..pa_need];
+        let pb_buf = &mut scratch.pb[..pb_need];
+        let mut edge = [0.0f64; MR * NR];
 
-            let mut jc = 0usize;
-            while jc < n {
-                let nc = (n - jc).min(NC);
-                let mut pc = 0usize;
-                while pc < k {
-                    let kc = (k - pc).min(KC);
-                    let first_k = pc == 0;
-                    pack_b(t, b, ldb, pc, kc, jc, nc, pb_buf);
+        let mut j_off = 0usize;
+        while j_off < nc_total {
+            let nc = (nc_total - j_off).min(NC);
+            let jc = jc_start + j_off;
+            let mut pc = 0usize;
+            while pc < k {
+                let kc = (k - pc).min(KC);
+                let first_k = pc == 0;
+                pack_b(t, b, ldb, pc, kc, jc, nc, pb_buf);
 
-                    let m_lim = if upper_only { (jc + nc).min(m) } else { m };
-                    let mut ic = 0usize;
-                    while ic < m_lim {
-                        let mc = (m_lim - ic).min(MC);
-                        pack_a(t, a, lda, ic, mc, pc, kc, pa_buf);
+                let m_lim = if upper_only { (jc + nc).min(m) } else { m };
+                let mut ic = 0usize;
+                while ic < m_lim {
+                    let mc = (m_lim - ic).min(MC);
+                    pack_a(t, a, lda, ic, mc, pc, kc, pa_buf);
 
-                        let mut jr = 0usize;
-                        let mut pb_off = 0usize;
-                        while jr < nc {
-                            let nr = (nc - jr).min(NR);
-                            let col_start = jc + jr;
-                            let col_end = col_start + nr - 1;
-                            let mut ir = 0usize;
-                            let mut pa_off = 0usize;
-                            while ir < mc {
-                                let mr = (mc - ir).min(MR);
-                                let row_start = ic + ir;
-                                if upper_only && row_start > col_end {
-                                    break;
+                    let mut jr = 0usize;
+                    let mut pb_off = 0usize;
+                    while jr < nc {
+                        let nr = (nc - jr).min(NR);
+                        let col_start = jc + jr;
+                        let col_rel = j_off + jr;
+                        let col_end = col_start + nr - 1;
+                        let mut ir = 0usize;
+                        let mut pa_off = 0usize;
+                        while ir < mc {
+                            let mr = (mc - ir).min(MR);
+                            let row_start = ic + ir;
+                            if upper_only && row_start > col_end {
+                                break;
+                            }
+                            let row_end = row_start + mr - 1;
+                            let full_tile = mr == MR && nr == NR && (!upper_only || row_end <= col_start);
+                            if full_tile {
+                                // SAFETY: `avx2` (and `fma` when `use_fma`) checked by caller;
+                                // `pa_buf`/`pb_buf`/`c_panel` bounds verified above and `ldc >= m >= 8`.
+                                unsafe {
+                                    let pa_ptr = pa_buf.as_ptr().add(pa_off);
+                                    let pb_ptr = pb_buf.as_ptr().add(pb_off);
+                                    let c_ptr = c_panel.as_mut_ptr().add(row_start + col_rel * ldc);
+                                    if use_fma {
+                                        micro_8x6_fma(kc, pa_ptr, pb_ptr, c_ptr, ldc, first_k);
+                                    } else {
+                                        micro_8x6_exact(kc, pa_ptr, pb_ptr, c_ptr, ldc, first_k);
+                                    }
                                 }
-                                let row_end = row_start + mr - 1;
-                                let full_tile = mr == MR && nr == NR && (!upper_only || row_end <= col_start);
-                                if full_tile {
-                                    // SAFETY: `avx2` (and `fma` when `use_fma`) checked by caller;
-                                    // `pa_buf`/`pb_buf`/`c` bounds verified above and `ldc >= m >= 8`.
-                                    unsafe {
-                                        let pa_ptr = pa_buf.as_ptr().add(pa_off);
-                                        let pb_ptr = pb_buf.as_ptr().add(pb_off);
-                                        let c_ptr = c.as_mut_ptr().add(row_start + col_start * ldc);
-                                        if use_fma {
-                                            micro_8x6_fma(kc, pa_ptr, pb_ptr, c_ptr, ldc, first_k);
-                                        } else {
-                                            micro_8x6_exact(kc, pa_ptr, pb_ptr, c_ptr, ldc, first_k);
-                                        }
-                                    }
-                                } else {
-                                    if !first_k {
-                                        for jj in 0..nr {
-                                            let gcol = col_start + jj;
-                                            let i_lim = if upper_only {
-                                                if gcol < row_start { 0 } else { (gcol - row_start + 1).min(mr) }
-                                            } else {
-                                                mr
-                                            };
-                                            for ii in 0..i_lim {
-                                                edge[ii + jj * MR] = c[row_start + ii + gcol * ldc];
-                                            }
-                                        }
-                                    }
-                                    // SAFETY: `edge` is `[f64; 48]` (`8 × 6`, stride `MR = 8`);
-                                    // `pa_buf`/`pb_buf` bounds verified above.
-                                    unsafe {
-                                        let pa_ptr = pa_buf.as_ptr().add(pa_off);
-                                        let pb_ptr = pb_buf.as_ptr().add(pb_off);
-                                        if use_fma {
-                                            micro_8x6_fma(kc, pa_ptr, pb_ptr, edge.as_mut_ptr(), MR, first_k);
-                                        } else {
-                                            micro_8x6_exact(kc, pa_ptr, pb_ptr, edge.as_mut_ptr(), MR, first_k);
-                                        }
-                                    }
+                            } else {
+                                if !first_k {
                                     for jj in 0..nr {
                                         let gcol = col_start + jj;
+                                        let lcol = col_rel + jj;
                                         let i_lim = if upper_only {
                                             if gcol < row_start { 0 } else { (gcol - row_start + 1).min(mr) }
                                         } else {
                                             mr
                                         };
                                         for ii in 0..i_lim {
-                                            c[row_start + ii + gcol * ldc] = edge[ii + jj * MR];
+                                            edge[ii + jj * MR] = c_panel[row_start + ii + lcol * ldc];
                                         }
                                     }
                                 }
-                                pa_off += MR * kc;
-                                ir += MR;
+                                // SAFETY: `edge` is `[f64; 48]` (`8 × 6`, stride `MR = 8`);
+                                // `pa_buf`/`pb_buf` bounds verified above.
+                                unsafe {
+                                    let pa_ptr = pa_buf.as_ptr().add(pa_off);
+                                    let pb_ptr = pb_buf.as_ptr().add(pb_off);
+                                    if use_fma {
+                                        micro_8x6_fma(kc, pa_ptr, pb_ptr, edge.as_mut_ptr(), MR, first_k);
+                                    } else {
+                                        micro_8x6_exact(kc, pa_ptr, pb_ptr, edge.as_mut_ptr(), MR, first_k);
+                                    }
+                                }
+                                for jj in 0..nr {
+                                    let gcol = col_start + jj;
+                                    let lcol = col_rel + jj;
+                                    let i_lim = if upper_only {
+                                        if gcol < row_start { 0 } else { (gcol - row_start + 1).min(mr) }
+                                    } else {
+                                        mr
+                                    };
+                                    for ii in 0..i_lim {
+                                        c_panel[row_start + ii + lcol * ldc] = edge[ii + jj * MR];
+                                    }
+                                }
                             }
-                            pb_off += NR * kc;
-                            jr += NR;
+                            pa_off += MR * kc;
+                            ir += MR;
                         }
-                        ic += MC;
+                        pb_off += NR * kc;
+                        jr += NR;
                     }
-                    pc += KC;
+                    ic += MC;
                 }
-                jc += NC;
+                pc += KC;
             }
-        });
+            j_off += NC;
+        }
     }
 
     macro_rules! define_gemv_n {
@@ -1193,39 +1456,74 @@ mod avx2_blas {
 
 #[cold]
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn dsyrk_upper_cols_x86(
+    trans: bool,
+    k: usize,
+    jc: usize,
+    nc: usize,
+    a: &[f64],
+    lda: usize,
+    c_panel: &mut [f64],
+    ldc: usize,
+) {
+    dsyrk_upper_cols_with::<X86>(trans, k, jc, nc, a, lda, c_panel, ldc);
+}
+
+#[cold]
+#[inline(never)]
 fn dsyrk_upper_x86(trans: bool, n: usize, k: usize, a: &[f64], lda: usize, c: &mut [f64], ldc: usize) {
     dsyrk_upper_with::<X86>(trans, n, k, a, lda, c, ldc);
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn dsyrk_upper_with<S: Sums>(trans: bool, n: usize, k: usize, a: &[f64], lda: usize, c: &mut [f64], ldc: usize) {
+fn dsyrk_upper_cols_with<S: Sums>(
+    trans: bool,
+    k: usize,
+    jc: usize,
+    nc: usize,
+    a: &[f64],
+    lda: usize,
+    c_panel: &mut [f64],
+    ldc: usize,
+) {
     if !trans {
         // Form C := alpha*A*A**T + beta*C
-        for j in 0..n {
+        for j_rel in 0..nc {
+            let j = jc + j_rel;
+            let col_off = j_rel * ldc;
             for i in 0..=j {
-                c[i + j * ldc] = 0.0;
+                c_panel[i + col_off] = 0.0;
             }
             for l in 0..k {
                 if a[j + l * lda] != 0.0 {
                     let temp = a[j + l * lda];
                     for i in 0..=j {
-                        c[i + j * ldc] = S::axpy(c[i + j * ldc], temp, a[i + l * lda]);
+                        c_panel[i + col_off] = S::axpy(c_panel[i + col_off], temp, a[i + l * lda]);
                     }
                 }
             }
         }
     } else {
         // Form C := alpha*A**T*A + beta*C
-        for j in 0..n {
+        for j_rel in 0..nc {
+            let j = jc + j_rel;
+            let col_off = j_rel * ldc;
             for i in 0..=j {
                 let mut temp = 0.0;
                 for l in 0..k {
                     temp = S::dot(temp, a[l + i * lda], a[l + j * lda]);
                 }
-                c[i + j * ldc] = temp;
+                c_panel[i + col_off] = temp;
             }
         }
     }
+}
+
+#[inline(always)]
+fn dsyrk_upper_with<S: Sums>(trans: bool, n: usize, k: usize, a: &[f64], lda: usize, c: &mut [f64], ldc: usize) {
+    dsyrk_upper_cols_with::<S>(trans, k, 0, n, a, lda, c, ldc);
 }
 
 /// The complex operations of `zgemm`'s NN, NT and TN loops (reference BLAS

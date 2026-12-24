@@ -323,8 +323,8 @@ pub use hooks::{
 };
 pub use isolate::{
     Capability, CodeSource, Collation, Cx, ExprInspectOp, FormalEntryState, FrameEvent, FrameEventHook, FrameReflectOp,
-    Hosted, IcuCollate, Isolate, IsolateHealth, Locale, Options, OwnedIsolate, Reentry, ReportOptions, enter_raw,
-    live_isolate_count,
+    Hosted, IcuCollate, Isolate, IsolateHealth, Locale, Options, OwnedIsolate, Reentry, ReportOptions,
+    configure_kernels_from_env, enter_raw, live_isolate_count,
 };
 pub use limits::{
     CStackInfo, EXPR_SO, EXPR_SO_MSG, EvalDepth, NODE_SO, NODE_SO_MSG, PROT_SO, PROT_SO_MSG, ProcessRuntime,

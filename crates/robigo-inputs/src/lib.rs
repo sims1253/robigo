@@ -1601,6 +1601,15 @@ pub fn pid(why: Why) -> u32 {
     sys::pid()
 }
 
+/// `std::thread::available_parallelism`, a volatile machine input of `why`
+/// (respecting cgroup/affinity quotas on Linux).
+#[track_caller]
+#[inline]
+pub fn available_parallelism(why: Why) -> io::Result<std::num::NonZeroUsize> {
+    volatile(Kind::Machine, why);
+    std::thread::available_parallelism()
+}
+
 /// `isatty(fd)`, recorded.
 pub fn is_terminal(fd: i32) -> bool {
     let is = sys::isatty(fd);

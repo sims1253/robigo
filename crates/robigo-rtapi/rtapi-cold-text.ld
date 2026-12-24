@@ -52,8 +52,9 @@ SECTIONS
     *(.text._R*12robigo_rtapi8trycatch* .text.unlikely._R*12robigo_rtapi8trycatch*)
     *(.text._R*12robigo_rtapi6unwind* .text.unlikely._R*12robigo_rtapi6unwind*)
     *(.text._R*12robigo_rtapi11connections* .text.unlikely._R*12robigo_rtapi11connections*)
-    /* Numeric, compression, collation, and DWARF/backtrace dependencies */
+    /* Numeric, parallel kernels, compression, collation, and DWARF/backtrace dependencies */
     *(.text._R*15robigo_numerics* .text.unlikely._R*15robigo_numerics*)
+    *(.text._R*14robigo_kernels* .text.unlikely._R*14robigo_kernels*)
     *(.text._R*13libbz2_rs_sys* .text.unlikely._R*13libbz2_rs_sys*)
     *(.text._R*12icu_collator* .text.unlikely._R*12icu_collator*)
     *(.text._R*14icu_normalizer* .text.unlikely._R*14icu_normalizer*)
@@ -174,6 +175,9 @@ SECTIONS
     *(.text._R*17robigo_rtbuiltins8sysutils8do_iconv* .text.unlikely._R*17robigo_rtbuiltins8sysutils8do_iconv*)
     *(.text._R*17robigo_rtbuiltins6unique9do_rowsum* .text.unlikely._R*17robigo_rtbuiltins6unique9do_rowsum*)
     *(.text._R*17robigo_rtbuiltins6unique12do_matchcall* .text.unlikely._R*17robigo_rtbuiltins6unique12do_matchcall*)
+    *(.text._R*17robigo_rtbuiltins5arith16try_r_binary_par* .text.unlikely._R*17robigo_rtbuiltins5arith16try_r_binary_par*)
+    *(.text._R*13robigo_rtcore7isolate31configure_kernels_from_env_slow* .text.unlikely._R*13robigo_rtcore7isolate31configure_kernels_from_env_slow*)
+    *(.text._R*13robigo_inputs21available_parallelism* .text.unlikely._R*13robigo_inputs21available_parallelism*)
     /* Start images, Persist encode/decode/diff, heap image capture/load, and start-inputs record/compare */
     *(.text._R*7Persist* .text.unlikely._R*7Persist*)
     *(.text._R*14persist_encode* .text.unlikely._R*14persist_encode*)

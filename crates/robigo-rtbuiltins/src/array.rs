@@ -15,7 +15,7 @@ use robigo_numerics::ldouble::LDouble;
 use robigo_numerics::policy::{Accumulator, NumericPolicy};
 use robigo_rtcore::RSym;
 use robigo_rtcore::types::*;
-use robigo_rtcore::{Args, Char, Cx, Dispatched, Generic, Lgl, Out, RResult, Rcomplex, Ref, Root, View};
+use robigo_rtcore::{Args, Built, Char, Cx, Dispatched, Generic, Lgl, Out, RResult, Rcomplex, Ref, Root, View};
 
 const NA_INTEGER: i32 = i32::MIN;
 const NA_REAL: f64 = crate::kernel::arith::NA_REAL;
@@ -433,60 +433,42 @@ pub fn do_colsum<const CODE: i32>(
     if x.needs_rooted_altrep() {
         return Err(not_yet(cx, Some(call), "colSums() of a package ALTREP vector"));
     }
-    let na_real = robigo_numerics::NA_REAL;
-    let data = match x.view() {
-        View::Real(v) => ColData::Real(v.as_slice().unwrap()),
-        View::Int(v) => ColData::Int(v.as_slice().unwrap()),
-        View::Lgl(v) => ColData::Lgl(v.as_slice().unwrap()),
-        View::Cplx(v) => ColData::Cplx(v.as_slice().unwrap()),
-        _ => unreachable!(),
+    let run_colsum = |cx: &Cx, cancel: Option<&std::sync::atomic::AtomicBool>| -> (Sums, bool) {
+        let x = args.get(cx, 0);
+        let data = match x.view() {
+            View::Real(v) => ColData::Real(v.as_slice().unwrap()),
+            View::Int(v) => ColData::Int(v.as_slice().unwrap()),
+            View::Lgl(v) => ColData::Lgl(v.as_slice().unwrap()),
+            View::Cplx(v) => ColData::Cplx(v.as_slice().unwrap()),
+            _ => unreachable!(),
+        };
+        match cx.numeric_policy() {
+            NumericPolicy::Exact => colsums::<LDouble, CODE>(&data, n, p, keep_na, cancel),
+            NumericPolicy::Fast => colsums::<f64, CODE>(&data, n, p, keep_na, cancel),
+        }
     };
-    match cx.numeric_policy() {
-        NumericPolicy::Exact => {
-            let sums = colsums::<LDouble, CODE>(&data, n, p, keep_na, na_real);
-            build_sums(cx, out, sums, t == CPLXSXP)
-        }
-        NumericPolicy::Fast => {
-            let sums = colsums::<f64, CODE>(&data, n, p, keep_na, na_real);
-            build_sums(cx, out, sums, t == CPLXSXP)
-        }
+    let (mut sums, cancelled) = run_colsum(cx, cx.interrupt_cancel_flag());
+    if cancelled {
+        cx.check_user_interrupt()?;
+        sums = run_colsum(cx, None).0;
     }
+    build_sums(cx, out, sums, t == CPLXSXP)
 }
 
-/// [`colsums`]' result: the column sums (or means) as doubles, or the row
-/// sums (or means) in the accumulator's precision; each with the imaginary
-/// parts of complex data (else empty). Row sums are converted where the
-/// result is written, as array.c converts its `rans` buffer.
-enum Sums<A> {
-    Cols(Vec<f64>, Vec<f64>),
-    Rows(Vec<A>, Vec<A>),
+/// [`colsums`]' result: real parts and, for complex data, imaginary parts.
+struct Sums {
+    re: Vec<f64>,
+    im: Vec<f64>,
 }
 
 /// [`do_colsum`]'s value: `sums` as a double or (`cplx`) complex vector.
 #[inline(always)]
-fn build_sums<A: Accumulator>(cx: &mut Cx, out: Out<'_>, sums: Sums<A>, cplx: bool) -> RResult<()> {
-    // One small `build` per shape, as main's do_colsum had: a single
-    // closure over the whole enum is not inlined and costs colSums ~1%.
-    match sums {
-        Sums::Cols(re, im) if cplx => {
-            let z: Vec<Rcomplex> = re.iter().zip(&im).map(|(&r, &i)| Rcomplex { r, i }).collect();
-            cx.build(out, |cx| Ok(cx.alloc_copy(&z)?.finish().into()))
-        }
-        Sums::Cols(re, _) => cx.build(out, |cx| Ok(cx.alloc_copy(&re)?.finish().into())),
-        Sums::Rows(re, im) if cplx => cx.build(out, |cx| {
-            let mut v = cx.alloc_vector::<Rcomplex>(re.len())?;
-            for (d, (r, i)) in v.as_mut_slice().iter_mut().zip(re.iter().zip(&im)) {
-                *d = Rcomplex { r: r.to_f64(), i: i.to_f64() };
-            }
-            Ok(v.finish().into())
-        }),
-        Sums::Rows(re, _) => cx.build(out, |cx| {
-            let mut v = cx.alloc_vector::<f64>(re.len())?;
-            for (d, r) in v.as_mut_slice().iter_mut().zip(&re) {
-                *d = r.to_f64();
-            }
-            Ok(v.finish().into())
-        }),
+fn build_sums(cx: &mut Cx, out: Out<'_>, sums: Sums, cplx: bool) -> RResult<()> {
+    if cplx {
+        let z: Vec<Rcomplex> = sums.re.iter().zip(&sums.im).map(|(&r, &i)| Rcomplex { r, i }).collect();
+        cx.build(out, |cx| Ok(cx.alloc_copy(&z)?.finish().into()))
+    } else {
+        cx.build(out, |cx| Ok(cx.alloc_copy(&sums.re)?.finish().into()))
     }
 }
 
@@ -499,217 +481,39 @@ enum ColData<'a> {
 }
 
 /// [`do_colsum`]'s sums of `data` (`n` by `p`), accumulated in `A` (the
-/// numeric policy's; GNU R's `LDOUBLE` is exact's): the real parts and,
-/// for complex data, the imaginary parts.
+/// numeric policy's; GNU R's `LDOUBLE` is exact's), parallelized strictly
+/// across independent outputs via `robigo_kernels::colsum`.
 // R: array.c:do_colsum
 #[inline(always)]
-fn colsums<A: Accumulator, const CODE: i32>(
+fn colsums<A: Accumulator + Send + Sync, const CODE: i32>(
     data: &ColData<'_>,
     n: usize,
     p: usize,
     keep_na: bool,
-    na_real: f64,
-) -> Sums<A> {
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> (Sums, bool) {
+    use robigo_kernels::colsum as kc;
     let mean = CODE == 1 || CODE == 3;
+    let is_col = CODE <= 1;
+    let out_len = if is_col { p } else { n };
     let cplx = matches!(data, ColData::Cplx(_));
-    let (mut re, mut im): (Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new());
-    if CODE <= 1 {
-        re.reserve(p);
-        if cplx {
-            im.reserve(p);
+    let mut re = vec![0.0f64; out_len];
+    let mut im = if cplx { vec![0.0f64; out_len] } else { Vec::new() };
+    let cancelled = match (is_col, data) {
+        (true, ColData::Real(x)) => kc::col_sums_real::<A>(x, n, p, keep_na, mean, &mut re, cancel),
+        (false, ColData::Real(x)) => kc::row_sums_real::<A>(x, n, p, keep_na, mean, &mut re, cancel),
+        (true, ColData::Int(x)) => kc::col_sums_map_i32::<A, i32>(x, n, p, keep_na, mean, |v| v, &mut re, cancel),
+        (false, ColData::Int(x)) => kc::row_sums_map_i32::<A, i32>(x, n, p, keep_na, mean, |v| v, &mut re, cancel),
+        (true, ColData::Lgl(x)) => kc::col_sums_map_i32::<A, Lgl>(x, n, p, keep_na, mean, |l| l.0, &mut re, cancel),
+        (false, ColData::Lgl(x)) => kc::row_sums_map_i32::<A, Lgl>(x, n, p, keep_na, mean, |l| l.0, &mut re, cancel),
+        (true, ColData::Cplx(x)) => {
+            kc::col_sums_map_cplx::<A, Rcomplex>(x, n, p, keep_na, mean, |z| (z.r, z.i), &mut re, &mut im, cancel)
         }
-        for j in 0..p {
-            let off = n * j;
-            match data {
-                ColData::Real(x) => {
-                    let (mut sum, mut cnt) = (A::ZERO, n);
-                    if keep_na {
-                        sum = A::ZERO.sum_from(&x[off..off + n]);
-                    } else {
-                        cnt = 0;
-                        for &v in &x[off..off + n] {
-                            if !v.is_nan() {
-                                cnt += 1;
-                                sum += v;
-                            }
-                        }
-                    }
-                    if mean {
-                        sum /= A::from_f64(cnt as f64);
-                    }
-                    re.push(sum.to_f64());
-                }
-                ColData::Int(x) => {
-                    let (mut sum, mut cnt) = (A::ZERO, 0usize);
-                    for &v in &x[off..off + n] {
-                        if v != i32::MIN {
-                            cnt += 1;
-                            sum += v as f64;
-                        } else if keep_na {
-                            sum = A::from_f64(na_real);
-                            break;
-                        }
-                    }
-                    if mean {
-                        sum /= A::from_f64(cnt as f64);
-                    }
-                    re.push(sum.to_f64());
-                }
-                ColData::Lgl(x) => {
-                    let (mut sum, mut cnt) = (A::ZERO, 0usize);
-                    for &l in &x[off..off + n] {
-                        let v = l.0;
-                        if v != i32::MIN {
-                            cnt += 1;
-                            sum += v as f64;
-                        } else if keep_na {
-                            sum = A::from_f64(na_real);
-                            break;
-                        }
-                    }
-                    if mean {
-                        sum /= A::from_f64(cnt as f64);
-                    }
-                    re.push(sum.to_f64());
-                }
-                ColData::Cplx(x) => {
-                    let (mut sr, mut si, mut cnt) = (A::ZERO, A::ZERO, n);
-                    if keep_na {
-                        for z in &x[off..off + n] {
-                            sr += z.r;
-                            si += z.i;
-                        }
-                    } else {
-                        cnt = 0;
-                        for z in &x[off..off + n] {
-                            if !z.r.is_nan() && !z.i.is_nan() {
-                                cnt += 1;
-                                sr += z.r;
-                                si += z.i;
-                            }
-                        }
-                    }
-                    if mean {
-                        sr /= A::from_f64(cnt as f64);
-                        si /= A::from_f64(cnt as f64);
-                    }
-                    re.push(sr.to_f64());
-                    im.push(si.to_f64());
-                }
-            }
+        (false, ColData::Cplx(x)) => {
+            kc::row_sums_map_cplx::<A, Rcomplex>(x, n, p, keep_na, mean, |z| (z.r, z.i), &mut re, &mut im, cancel)
         }
-    } else {
-        // Exact-mode row cache-tiling (#515): process rows in L1d-resident
-        // tiles of 1024 rows (16 KiB for 16-byte `LDouble`, 8 KiB for `f64`).
-        // Every row `i` still accumulates columns strictly in `j = 0..p` order,
-        // preserving bit-identical rounding in both `Exact` and `Fast` modes
-        // while eliminating repeated L1/L2/L3 eviction of `rans` on tall matrices.
-        const ROW_TILE: usize = 1024;
-        let mut rans = vec![A::ZERO; n];
-        let mut ians = if cplx { vec![A::ZERO; n] } else { Vec::new() };
-        let mut cnt = if !keep_na { vec![0usize; n] } else { Vec::new() };
-        for i0 in (0..n).step_by(ROW_TILE) {
-            let i1 = (i0 + ROW_TILE).min(n);
-            let tlen = i1 - i0;
-            let r_tile = &mut rans[i0..i1];
-            for j in 0..p {
-                let off = n * j + i0;
-                match data {
-                    ColData::Real(x) if keep_na => {
-                        A::add_each(r_tile, &x[off..off + tlen]);
-                    }
-                    ColData::Real(x) => {
-                        let col = &x[off..off + tlen];
-                        let c_tile = &mut cnt[i0..i1];
-                        for i in 0..tlen {
-                            let v = col[i];
-                            if !v.is_nan() {
-                                r_tile[i] += v;
-                                c_tile[i] += 1;
-                            }
-                        }
-                    }
-                    ColData::Int(x) if keep_na => {
-                        let col = &x[off..off + tlen];
-                        for i in 0..tlen {
-                            let v = col[i];
-                            if v != i32::MIN {
-                                r_tile[i] += v as f64;
-                            } else {
-                                r_tile[i] = A::from_f64(na_real);
-                            }
-                        }
-                    }
-                    ColData::Int(x) => {
-                        let col = &x[off..off + tlen];
-                        let c_tile = &mut cnt[i0..i1];
-                        for i in 0..tlen {
-                            let v = col[i];
-                            if v != i32::MIN {
-                                r_tile[i] += v as f64;
-                                c_tile[i] += 1;
-                            }
-                        }
-                    }
-                    ColData::Lgl(x) if keep_na => {
-                        let col = &x[off..off + tlen];
-                        for i in 0..tlen {
-                            let v = col[i].0;
-                            if v != i32::MIN {
-                                r_tile[i] += v as f64;
-                            } else {
-                                r_tile[i] = A::from_f64(na_real);
-                            }
-                        }
-                    }
-                    ColData::Lgl(x) => {
-                        let col = &x[off..off + tlen];
-                        let c_tile = &mut cnt[i0..i1];
-                        for i in 0..tlen {
-                            let v = col[i].0;
-                            if v != i32::MIN {
-                                r_tile[i] += v as f64;
-                                c_tile[i] += 1;
-                            }
-                        }
-                    }
-                    ColData::Cplx(x) if keep_na => {
-                        let col = &x[off..off + tlen];
-                        let i_tile = &mut ians[i0..i1];
-                        for i in 0..tlen {
-                            let z = col[i];
-                            r_tile[i] += z.r;
-                            i_tile[i] += z.i;
-                        }
-                    }
-                    ColData::Cplx(x) => {
-                        let col = &x[off..off + tlen];
-                        let i_tile = &mut ians[i0..i1];
-                        let c_tile = &mut cnt[i0..i1];
-                        for i in 0..tlen {
-                            let z = col[i];
-                            if !z.r.is_nan() && !z.i.is_nan() {
-                                r_tile[i] += z.r;
-                                i_tile[i] += z.i;
-                                c_tile[i] += 1;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if CODE == 3 {
-            for i in 0..n {
-                let d = if keep_na { p as f64 } else { cnt[i] as f64 };
-                rans[i] /= A::from_f64(d);
-                if cplx {
-                    ians[i] /= A::from_f64(d);
-                }
-            }
-        }
-        return Sums::Rows(rans, ians);
-    }
-    Sums::Cols(re, im)
+    };
+    (Sums { re, im }, cancelled)
 }
 
 /// `DropDims(x)`: `x` (fresh, or a copy) without its extents of length
@@ -1726,6 +1530,7 @@ fn internal_complex<A: Accumulator>(
 
 /// `matprod`, `crossprod`, `tcrossprod` (and `symcrossprod`,
 /// `symtcrossprod` when `sym`) of double matrices into `z`.
+/// Returns `true` if cancelled early via `cancel`.
 // R: array.c:matprod, crossprod, tcrossprod, symcrossprod, symtcrossprod
 #[allow(clippy::too_many_arguments)]
 fn real_product(
@@ -1739,42 +1544,36 @@ fn real_product(
     nry: usize,
     ncy: usize,
     z: &mut [f64],
-) {
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> bool {
     if nrx == 0 || ncx == 0 || nry == 0 || ncy == 0 {
         // zero-extent operations should return zeroes
         z.fill(0.0);
-        return;
+        return false;
     }
     if let MatprodMode::Internal(policy) = mode {
         match policy {
             NumericPolicy::Exact => internal_real::<LDouble>(op, sym, x, nrx, ncx, y, nry, ncy, z),
             NumericPolicy::Fast => internal_real::<f64>(op, sym, x, nrx, ncx, y, nry, ncy, z),
         }
-        return;
+        return false;
     }
     let finite = mode != MatprodMode::Blas;
     let fast_policy = matches!(mode, MatprodMode::Default(NumericPolicy::Fast));
     let nonfinite = finite && (may_have_nan_or_inf(x) || (!sym && may_have_nan_or_inf(y)));
+    let blas_mode = if fast_policy {
+        blas::BlasMode::Fast
+    } else if finite {
+        blas::BlasMode::Finite
+    } else {
+        blas::BlasMode::Full
+    };
     let dgemv = if fast_policy {
         blas::dgemv_fast
     } else if finite {
         blas::dgemv_finite
     } else {
         blas::dgemv
-    };
-    let dgemm = if fast_policy {
-        blas::dgemm_fast
-    } else if finite {
-        blas::dgemm_finite
-    } else {
-        blas::dgemm
-    };
-    let dsyrk_upper = if fast_policy {
-        blas::dsyrk_upper_fast
-    } else if finite {
-        blas::dsyrk_upper_finite
-    } else {
-        blas::dsyrk_upper
     };
     match (op, sym) {
         (0, _) => {
@@ -1787,7 +1586,20 @@ fn real_product(
                 // vector-matrix: (Y^T)(x^T)
                 dgemv(true, nry, ncy, y, nry, x, z);
             } else {
-                dgemm(Trans::NN, nrx, ncy, ncx, x, nrx, y, nry, z, nrx);
+                return robigo_kernels::blas::dgemm(
+                    blas_mode,
+                    Trans::NN,
+                    nrx,
+                    ncy,
+                    ncx,
+                    x,
+                    nrx,
+                    y,
+                    nry,
+                    z,
+                    nrx,
+                    cancel,
+                );
             }
         }
         (1, true) => {
@@ -1795,7 +1607,9 @@ fn real_product(
             if nonfinite {
                 simple(x, x, z, (nc, nc, nr, nc), |i, j| j + i * nr, |j, k| j + k * nr);
             } else {
-                dsyrk_upper(true, nc, nr, x, nr, z, nc);
+                if robigo_kernels::blas::dsyrk_upper(blas_mode, true, nc, nr, x, nr, z, nc, cancel) {
+                    return true;
+                }
                 for i in 1..nc {
                     for j in 0..i {
                         z[i + nc * j] = z[j + nc * i];
@@ -1812,7 +1626,20 @@ fn real_product(
                 // vector-matrix: (Y^T)x
                 dgemv(true, nry, ncy, y, nry, x, z);
             } else {
-                dgemm(Trans::TN, ncx, ncy, nrx, x, nrx, y, nry, z, ncx);
+                return robigo_kernels::blas::dgemm(
+                    blas_mode,
+                    Trans::TN,
+                    ncx,
+                    ncy,
+                    nrx,
+                    x,
+                    nrx,
+                    y,
+                    nry,
+                    z,
+                    ncx,
+                    cancel,
+                );
             }
         }
         (_, true) => {
@@ -1820,7 +1647,9 @@ fn real_product(
             if nonfinite {
                 simple(x, x, z, (nr, nr, nc, nr), |i, j| i + j * nr, |j, k| k + j * nr);
             } else {
-                dsyrk_upper(false, nr, nc, x, nr, z, nr);
+                if robigo_kernels::blas::dsyrk_upper(blas_mode, false, nr, nc, x, nr, z, nr, cancel) {
+                    return true;
+                }
                 for i in 1..nr {
                     for j in 0..i {
                         z[i + nr * j] = z[j + nr * i];
@@ -1837,10 +1666,24 @@ fn real_product(
                 // vector-matrix: Y(x^T)
                 dgemv(false, nry, ncy, y, nry, x, z);
             } else {
-                dgemm(Trans::NT, nrx, nry, ncx, x, nrx, y, nry, z, nrx);
+                return robigo_kernels::blas::dgemm(
+                    blas_mode,
+                    Trans::NT,
+                    nrx,
+                    nry,
+                    ncx,
+                    x,
+                    nrx,
+                    y,
+                    nry,
+                    z,
+                    nrx,
+                    cancel,
+                );
             }
         }
     }
+    false
 }
 
 /// `cmatprod`, `ccrossprod`, `tccrossprod` into `z` (the symmetric
@@ -1964,32 +1807,55 @@ pub fn do_matprod<const OP: i32>(
             return Err(cx.error("allocMatrix: too many elements specified"));
         }
         let mode = matprod_mode(cx, s)?;
-        cx.build(out, |cx| {
-            let (xv, yv) = (x.bind(cx), y.bind(cx));
-            let mut a = Attrs::new();
-            let d = cx.alloc_copy(&[ar as i32, ac as i32])?.finish().into();
-            a.install(Attr { tag: cx.sym(RSym::Dim), value: d });
-            if let Some(dn) = dimnames(cx, OP, sym, xv, yv, (ldx, ldy, ncx, nry))? {
-                a.install(Attr { tag: cx.sym(RSym::DimNames), value: dn });
-            }
-            match (xv.view(), yv.view()) {
-                (View::Real(xs), View::Real(ys)) => {
-                    let mut r = cx.alloc_vector::<f64>(ar * ac)?;
-                    let (xs, ys) = (xs.as_slice().unwrap(), ys.as_slice().unwrap());
-                    real_product(mode, OP, sym && OP != 0, xs, nrx, ncx, ys, nry, ncy, r.as_mut_slice());
-                    a.apply(cx, &mut r)?;
-                    Ok(r.finish().into())
+        let slot = out.root();
+        let mut out = out;
+        let mut cancel = cx.interrupt_cancel_flag();
+        loop {
+            let cancelled = cx.build_with(out, |cx| {
+                let (xv, yv) = (x.bind(cx), y.bind(cx));
+                let mut a = Attrs::new();
+                let d = cx.alloc_copy(&[ar as i32, ac as i32])?.finish().into();
+                a.install(Attr { tag: cx.sym(RSym::Dim), value: d });
+                if let Some(dn) = dimnames(cx, OP, sym, xv, yv, (ldx, ldy, ncx, nry))? {
+                    a.install(Attr { tag: cx.sym(RSym::DimNames), value: dn });
                 }
-                (View::Cplx(xs), View::Cplx(ys)) => {
-                    let mut r = cx.alloc_vector::<Rcomplex>(ar * ac)?;
-                    let (xs, ys) = (xs.as_slice().unwrap(), ys.as_slice().unwrap());
-                    complex_product(mode, OP, xs, nrx, ncx, ys, nry, ncy, r.as_mut_slice());
-                    a.apply(cx, &mut r)?;
-                    Ok(r.finish().into())
+                match (xv.view(), yv.view()) {
+                    (View::Real(xs), View::Real(ys)) => {
+                        let mut r = cx.alloc_vector::<f64>(ar * ac)?;
+                        let (xs, ys) = (xs.as_slice().unwrap(), ys.as_slice().unwrap());
+                        let c = real_product(
+                            mode,
+                            OP,
+                            sym && OP != 0,
+                            xs,
+                            nrx,
+                            ncx,
+                            ys,
+                            nry,
+                            ncy,
+                            r.as_mut_slice(),
+                            cancel,
+                        );
+                        a.apply(cx, &mut r)?;
+                        Ok(Built::done(r.finish()).with(c))
+                    }
+                    (View::Cplx(xs), View::Cplx(ys)) => {
+                        let mut r = cx.alloc_vector::<Rcomplex>(ar * ac)?;
+                        let (xs, ys) = (xs.as_slice().unwrap(), ys.as_slice().unwrap());
+                        complex_product(mode, OP, xs, nrx, ncx, ys, nry, ncy, r.as_mut_slice());
+                        a.apply(cx, &mut r)?;
+                        Ok(Built::done(r.finish()).with(false))
+                    }
+                    _ => unreachable!("robigo: matprod's operands were coerced"),
                 }
-                _ => unreachable!("robigo: matprod's operands were coerced"),
+            })?;
+            if !cancelled {
+                return Ok(());
             }
-        })
+            cx.check_user_interrupt()?;
+            out = slot.reset(cx);
+            cancel = None;
+        }
     })
 }
 
@@ -2512,12 +2378,8 @@ mod tests {
         }
         let data = ColData::Real(&real);
         for keep_na in [true, false] {
-            let Sums::Rows(got_sum, _) = colsums::<LDouble, 2>(&data, n, p, keep_na, na) else {
-                unreachable!();
-            };
-            let Sums::Rows(got_mean, _) = colsums::<LDouble, 3>(&data, n, p, keep_na, na) else {
-                unreachable!();
-            };
+            let (got_sum, _) = colsums::<LDouble, 2>(&data, n, p, keep_na, None);
+            let (got_mean, _) = colsums::<LDouble, 3>(&data, n, p, keep_na, None);
             for i in 0..n {
                 let mut acc = LDouble::ZERO;
                 let mut cnt = 0usize;
@@ -2530,10 +2392,10 @@ mod tests {
                         cnt += 1;
                     }
                 }
-                assert_eq!(got_sum[i].to_f64().to_bits(), acc.to_f64().to_bits(), "rowSum mismatch row {i}");
+                assert_eq!(got_sum.re[i].to_bits(), acc.to_f64().to_bits(), "rowSum mismatch row {i}");
                 let d = if keep_na { p as f64 } else { cnt as f64 };
                 let exp_mean = (acc / LDouble::from_f64(d)).to_f64();
-                assert_eq!(got_mean[i].to_f64().to_bits(), exp_mean.to_bits(), "rowMean mismatch row {i}");
+                assert_eq!(got_mean.re[i].to_bits(), exp_mean.to_bits(), "rowMean mismatch row {i}");
             }
         }
     }

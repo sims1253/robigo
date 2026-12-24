@@ -33,6 +33,13 @@
 //!    `dl_load_lock`), `posix_spawn` and `system` clone with `CLONE_VFORK`
 //!    without either, and `__cxa_thread_atexit_impl` takes the loader lock
 //!    but never `ENV`;
+//!    - `robigo-kernels` worker pool (`DISPATCH_GATE` -> `POOL_STATE`,
+//!      `robigo-kernels/src/pool.rs`): taken by `robigo-rtcore`'s `fork_take`
+//!      after `ENV` and the time-zone session lock, quiescing any active
+//!      parallel job before `fork` and clamping forked children to 1 thread on
+//!      release. Neither kernel jobs nor pool workers ever touch locks 0–4 or
+//!      runtime state (`Cx`/`Sexp`/TLS), so no lock 0–4 is ever acquired while
+//!      `DISPATCH_GATE` or `POOL_STATE` is held;
 //! 3. the symbol arena's lock (`arena.rs`);
 //! 4. std's stdout lock, then std's stderr lock: held by a thread while it
 //!    writes (an isolate's console, a warning, a panic's message). Without
@@ -70,9 +77,12 @@
 //! while it starts and ends, may be held at the fork by another thread of
 //! the parent, and the child's first `std::thread::spawn` then waits on it
 //! forever. The rt crates start no thread outside their tests (robigo-rt's
-//! `isolate_state.rs`, `the_runtime_starts_no_threads`), so a child of a
-//! robigo-rt process (`mcfork`'s, `system()`'s before its exec) has none to
-//! start. GNU R's `mcfork` children are single-threaded the same way (a
+//! `isolate_state.rs`, `the_runtime_starts_no_threads`); the runtime-free
+//! `robigo-kernels` pool spawns zero threads at default `ROBIGO_THREADS=1`
+//! and, when opted in (`ROBIGO_THREADS > 1`), clamps every forked child to
+//! sequential 1-thread execution without spawning or touching inherited
+//! condvars, so a child of a robigo-rt process (`mcfork`'s, `system()`'s
+//! before its exec) never starts a thread. GNU R's `mcfork` children are single-threaded the same way (a
 //! forked R starts no thread of its own); native code a package loads may
 //! start some (OpenMP), and is not safe after a fork in GNU R either. The
 //! fork tests run each in a process of their own for the same reason

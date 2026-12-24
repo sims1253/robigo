@@ -1,0 +1,18 @@
+[package]
+name = "robigo-kernels"
+description = "Runtime-free fork-safe worker pool and bit-exact parallel slice/BLAS kernels (#378)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+robigo-numerics.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true
