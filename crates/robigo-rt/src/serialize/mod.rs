@@ -117,6 +117,10 @@ unsafe fn package_env_name(cx: &Cx, s: Sexp) -> Sexp {
     name_attr(cx, s).expect("robigo: not a package environment")
 }
 
+/// The connection stream's read: exactly `buf.len()` bytes (`InBytesConn`),
+/// so `Ok(())` is a full fill of `buf` (a short read or a gzip stream's -1
+/// is an `Err`). What a gzip stream's reader warns or prints is collected
+/// into `held` ([`connections::Held`]) instead of being given to R here.
 pub(crate) fn conn_read_raw(cx: &Cx, n: i32, buf: &mut [u8], held: &mut Vec<connections::Held>) -> Result<(), String> {
     connections::read_raw(cx, n, buf, held)
 }
@@ -181,6 +185,11 @@ pub(super) fn serialize_to_conn(
         return Err(cx.error("only ascii format can be written to text mode connections"));
     }
     if !matches!(version, 2 | 3) && fmt != Format::Any {
+        // R_Serialize streams: OutFormat's line is written, then the
+        // version refused, before any item (or effect point). An error
+        // later in the walk leaves nothing written here, where GNU R has
+        // written the items before it: robigo-rt's writer works in memory
+        // and may start its walk over, so it has no prefix to give.
         let line: &[u8] = match fmt {
             Format::Ascii | Format::AsciiHex => b"A\n",
             Format::Binary => b"B\n",
@@ -507,6 +516,17 @@ fn slice_at(d: &[u8], offset: i64, len: usize) -> Option<Vec<u8>> {
     d.get(o..o.checked_add(len)?).map(|s| s.to_vec())
 }
 
+/// The lazy-load databases' decompressor, reused from record to record
+/// ([`decompress1`]). GNU R keeps one in a function-local `static`; ours is
+/// the isolate's (a layer state of its own, not an `RtState` field, whose
+/// layout the VM reads), as all mutable runtime state is (g3.md §11):
+/// isolates run on threads of their own, and a libdeflate decompressor
+/// serves one call at a time. A `Cell` taken for the call and put back
+/// after it: no use can overlap another, since between the take and the
+/// put-back only libdeflate runs (no R code, no allocation of R objects, no
+/// safepoint; the warning comes after the put-back). Were one to nest, it
+/// would find the cell empty and make its own decompressor; no borrow can
+/// panic.
 struct RdbInflater(std::cell::Cell<Option<inflate::Decompressor>>);
 robigo_rtcore::impl_rebuilt_ext!(RdbInflater);
 
@@ -539,6 +559,9 @@ fn inflate1(cx: &mut Cx, data: &[u8]) -> Result<Vec<u8>, Inflate> {
     let Some(mut d) = d else {
         return Err(Inflate::NoDecompressor);
     };
+    // libdeflate_zlib_decompress(d, p + 4, inlen - 4, buf, outlen,
+    // &actual_out): `actual_out` bytes, fewer than the header's when the
+    // stream is short (a success, as in GNU R)
     let mut buf = vec![0u8; outlen];
     let r = d.zlib_decompress(&data[4..], &mut buf);
     if let Some(c) = cx.ext::<RdbInflater>() {

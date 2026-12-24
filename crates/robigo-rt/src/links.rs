@@ -1,3 +1,44 @@
+//! Link counts for values held on the stack (docs/g3.md §4: "Deferred link
+//! counts for stack values, ported from `eval.c:997-1016`"). C1 owns this
+//! module; V1b's call sites (complex assignment, `evalList`, `[`'s
+//! dispatch) go through it.
+//!
+//! GNU R's values on the byte-code node stack count no references; before
+//! an operation that may mutate an object in place (`applydefine`,
+//! `STARTASSIGN`), the stack's values get one link each
+//! (`INCREMENT_BCSTACK_LINKS` and `INCLNK_stack_commit`), so that an object
+//! a pending computation holds looks shared and is copied rather than
+//! written. The links are dropped when the operation ends
+//! (`DECREMENT_BCSTACK_LINKS`). The marks are value-stack slot indices.
+//!
+//! # What the stack is
+//!
+//! GNU R's node stack holds what its interpreters keep pending between
+//! operations: byte code's operands and call frames, and nothing of C's
+//! (a builtin's locals and `PROTECT`s are never linked). Here that is the
+//! registers of the live VM activations from [`R_FIRST`](crate::ir::R_FIRST)
+//! on (the environment, the code object and the scratch registers are
+//! `bcEval`'s locals). `vm::exec` heads each activation's registers with
+//! [`FRAME_HEAD`] marked slots ([`mark_frame`]), which nothing else on the
+//! value stack holds, and the walk counts the registers that follow a head.
+//! Two kinds of slots are not on it:
+//!
+//! - **Rust roots** (a builtin's, the evaluator's own scopes): GNU R's C
+//!   locals. `vapply` holding `X` while `FUN` runs, then naming the result
+//!   by it, sees an in-place write to `X`'s binding as GNU R's does.
+//! - **An executing builtin's argument registers** ([`skip_args`], in the
+//!   head's second slot): GNU R links a builtin's arguments while it
+//!   evaluates the later ones (`evalList`'s `INCREMENT_LINKS`, byte code's
+//!   `PUSHCALLARG`) and drops the links before it calls the builtin
+//!   (`evalList`'s `DECREMENT_LINKS`, `BUILTIN_CALL_FRAME_ARGS`,
+//!   eval.c:5970), so while the builtin runs R code its arguments count
+//!   nothing.
+//!
+//! Where GNU R counts a value held across R code explicitly (`do_for`'s
+//! sequence, `applydefine`'s right-hand side, `endcontext`'s return value,
+//! `R_DispatchOrEvalSP`'s object, `evalList`'s values, a list's
+//! `SET_VECTOR_ELT`), robigo counts it explicitly too ([`Linked`], or at
+//! the site); docs/ledger/g3/2026-11-16-c1-link-walk.md lists them.
 #![allow(unsafe_code)]
 
 use robigo_heap::Sexp;
@@ -26,6 +67,8 @@ impl Marks {
 
 pub const FRAME_HEAD: usize = 2;
 
+/// The head's word: this bit and the register count. (The second slot's
+/// word, the arguments' registers, never has it.)
 const HEAD: u64 = 1 << 63;
 
 /// # Safety
@@ -36,6 +79,13 @@ pub unsafe fn mark_frame(frame: NonNull<Slot>, nregs: usize) {
     unsafe { frame.write(Slot::mark(HEAD | nregs as u64)) };
 }
 
+/// Registers `first..first + n` of the activation whose registers start
+/// at `base`, the arguments of a builtin it calls, hold no links until
+/// [`unskip_args`] (`BUILTIN_CALL_FRAME_ARGS`'s `DECREMENT_LINKS`,
+/// eval.c:5970). No guard: an activation runs one builtin at a time and
+/// stops while it does, and an unwind past it ends the activation, whose
+/// frame goes.
+///
 /// # Safety
 /// `base` is a running activation's register 0 ([`mark_frame`]'s frame).
 #[inline(always)]
@@ -106,6 +156,14 @@ unsafe fn links_less<const INC: bool>(st: &[Slot], (lo, hi): (usize, usize), (s0
     }
 }
 
+/// `INCLNK_stack`/`DECLNK_stack` over the node stack's slots `from..to`:
+/// the registers of each activation headed in that range, or whose head is
+/// below it and registers reach into it (less those a running builtin's
+/// arguments occupy), gain or lose a link per object. The frames do not
+/// nest: an inner activation's lies above its caller's registers, past the
+/// roots of what the caller runs. The slots are read in place, as GNU R's
+/// loop reads its node stack.
+///
 /// # Safety
 /// `from..to` is below the stack's depth, and its slots hold what they held
 /// when the range was linked (for a decrement). (`cx` is the calling
@@ -131,6 +189,11 @@ unsafe fn walk<const INC: bool>(cx: &Cx, from: usize, to: usize) {
             i = regs.1;
         }
     }
+    // then each head in the range, its registers, and the roots between
+    // (`find`, its index from the slot's address: `position`'s counter is
+    // one more induction variable in the scan, which LLVM can also tie to
+    // the registers' bound, +0.6% on the assignment rows; the frozen-counts
+    // ledger, docs/ledger/g3/2026-12-03-h-frozen-counts.md)
     while i < to {
         match st[i..to].iter().find(|&&s| head(s).is_some()) {
             None => break,
@@ -219,6 +282,13 @@ pub fn release(cx: &Cx, old: usize) {
     }
 }
 
+/// Links raised on values held in value-stack slots while later work runs
+/// (`evalList`'s and `evalListKeepMissing`'s values, `R_DispatchOrEvalSP`'s
+/// object, `applydefine`'s right-hand side), dropped on every path out:
+/// by [`Linked::release`] where GNU R drops them, or when the guard is
+/// dropped on an early exit (GNU R's jumps reset the stack's protection as
+/// they pass it, `R_BCProtReset`). The objects are read from their slots
+/// when the links drop, so a moving collection between is harmless.
 pub struct Linked {
     held: Held,
 }

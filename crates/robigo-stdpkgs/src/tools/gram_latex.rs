@@ -414,6 +414,9 @@ impl LatexParser {
             return (TokKind::Error, buf);
         }
         if c != R_EOF {
+            // Mirror `gramLatex.c:mkVerbEnv`'s loop guard, which reads one byte
+            // past the matched target and pushes it back before un-reading the
+            // matched `\end{name}` bytes so the lexer re-emits them as tokens.
             let extra = self.xxgetc();
             self.xxungetc(extra);
         }

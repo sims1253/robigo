@@ -172,6 +172,8 @@ pub fn eval(cx: &mut Cx, e: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()
             "catch" => catch(cx, e, a[0], rho, out),
             "gc" => {
                 collect(cx);
+                // small objects of the size of the tests' strings: a freed
+                // one's slot is reused, and reads "clobbered"
                 for _ in 0..20_000 {
                     std::hint::black_box(string(cx, "clobbered"));
                 }

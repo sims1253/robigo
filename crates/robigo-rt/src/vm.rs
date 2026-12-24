@@ -1,3 +1,19 @@
+//! The VM: one loop over a code object's instructions, its registers in the
+//! value stack (docs/g3.md §9.2).
+//!
+//! An activation ([`Act`]) is one run of one code object: the body of a
+//! closure call, a promise's code, an expression `eval`uated. Its registers
+//! are slots of a root scope it opens ([`robigo_rtcore::Scope::frame`]), so
+//! everything it holds is a precise root, and nothing in a Rust local
+//! survives a safepoint: after every instruction that may collect, the loop
+//! reloads its view of the code object from the code register (the
+//! contract of docs/g3.md §3 that lets a moving collector run, and that
+//! deopt needs).
+//!
+//! Closure calls recurse in Rust (`call.rs`): a call's context record lives
+//! in that Rust frame (C2's model), and the perf-vm ledger measured a
+//! non-recursive VM call as no faster (`docs/ledger/perf-vm.md`, "VM-to-VM
+//! calls").
 #![allow(unsafe_code)]
 
 use crate::code::View;
@@ -91,6 +107,8 @@ impl Act {
         self.base
     }
 
+    /// The slot of register `r`. Its bound is the type's invariant: checked
+    /// in debug builds, and in release builds by the code's construction.
     #[inline(always)]
     pub fn slot(&self, r: Reg) -> NonNull<Slot> {
         debug_assert!(u32::from(r) < self.nregs, "robigo: VM register {r} past the activation's {}", self.nregs);
@@ -99,6 +117,9 @@ impl Act {
         unsafe { self.base.add(r as usize) }
     }
 
+    /// The first slot of the `len` registers from `base`, a call's argument
+    /// window. It may be empty: `base` is then at most `nregs`, the slot one
+    /// past the last register, which nothing reads or writes.
     #[inline(always)]
     pub(crate) fn window(&self, base: Reg, len: usize) -> NonNull<Slot> {
         debug_assert!(
@@ -133,6 +154,14 @@ impl Act {
         unsafe { self.set(r, Slot::EMPTY) }
     }
 
+    /// Register `r` is dead (D9): its last use was instruction `pc`
+    /// (`u32::MAX` where no one instruction is). Empty, or under
+    /// robigo-rtcore's `poison-dead` feature with `ROBIGO_POISON_DEAD=1` a
+    /// poison naming `r`, `pc` and the caller's line, which a checked read
+    /// panics on ([`Slot::dead`]): [`Act::get`], every `Root`, `Args` and
+    /// `Out` read (`ValueStack::read`), `Slot::tag`, `as_real` and `as_int`.
+    /// A raw read of the slot's memory (the collector's, the link walk's) is
+    /// not checked.
     #[inline(always)]
     #[track_caller]
     pub fn kill(&self, r: Reg, pc: u32) {
@@ -241,6 +270,13 @@ pub unsafe fn exec(cx: &mut Cx, code: Sexp, rho: Sexp, out: NonNull<Slot>, body:
     r
 }
 
+/// Resume a bytecode activation at an arbitrary instruction index `start_pc`
+/// with pre-populated VM registers (`init_regs`), visibility state, and base
+/// `eval_depth`, used by G8 OSR/deoptimization materialization (`#1277`).
+///
+/// Kept `#[cold]` and `#[inline(never)]` so the hot `vm::exec` / `vm::run`
+/// path stays completely untouched.
+///
 /// # Safety
 /// Same as [`exec`]; additionally every `(r, slot)` in `init_regs` must name
 /// a valid register `r < View::of(code).nregs`, any object in `slot` must be a
@@ -381,6 +417,10 @@ pub unsafe fn num(cx: &Cx, s: Slot) -> Option<Num> {
                         _ => Num::Lgl(*(p as *const i32)),
                     });
                 }
+                // anything else (not a real, integer or logical vector, or
+                // ALTREP: no instance of robigo's classes has length 1, and
+                // a package class's is not standard storage) is not a plain
+                // scalar, `ops::plain_num`'s None
                 None
             }
         }
@@ -749,6 +789,8 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                     let fast = match (x, y) {
                         (Some(x), Some(y)) => match ops::arith2(i.g as u8, x, y, v.profile == Profile::Bc) {
                             (r, false) => Some(r),
+                            // an overflow's or a lost modulus's warning is the
+                            // builtin's to signal
                             (_, true) => None,
                         },
                         _ => None,
@@ -879,6 +921,11 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                         // SAFETY: an unboxed value.
                         unsafe { act.set(i.a, Slot::logical(r)) };
                     }
+                    // R_Visible = TRUE whatever the flag, as bcEval's AND1ST,
+                    // AND2ND, OR1ST and OR2ND set it (the AST's do_logic2 is
+                    // visible too); the IR's F_VIS says where it is observed. A
+                    // store, not a test: a branch here shifted vm::run's code
+                    // (~1% on perf-rt's closure-call rows)
                     cx.set_visible(true);
                 }
                 Op::MkClosure => {
@@ -1227,6 +1274,10 @@ fn math1(cx: &mut Cx, act: &mut Act, pc_after: &mut usize) -> RResult<()> {
     Ok(())
 }
 
+/// [`Op::Math1`]'s warnings, in bcEval's order: nmath's (`queued`, raised
+/// by `MATHLIB_WARNING`'s `warning()` while the function ran, so against
+/// the expression bcEval is at, the call), then "NaNs produced" if `nan`,
+/// against the call (`warningcall(call, R_MSG_NA)`).
 #[inline(never)]
 fn math1_warnings(cx: &mut Cx, act: &Act, call: Sexp, queued: &[String], nan: bool) -> RResult<()> {
     // SAFETY: a constant of the rooted code.
@@ -1396,6 +1447,9 @@ fn boundary(cx: &mut Cx, act: &Act, i: Ins, pc: usize) -> RResult<usize> {
     let stale = !cx.code_is_current(unsafe { crate::code::stamp(act.obj(R_CODE)) }, true, false);
     // SAFETY: `act.rho()` is the activation's live environment.
     let rho_dbg = unsafe { act.rho().extra() & robigo_heap::extra::env::DEBUG != 0 };
+    // Both RDEBUG save (`c == 0`) and restore (`c == 1`) must always run so
+    // the restore never reads an uninitialized/poisoned slot when another frame
+    // holds a debug flag.
     if !stale && !rho_dbg && !(i.op == Op::Resume && i.e == NO_CONST) {
         return Ok(pc);
     }
@@ -1492,6 +1546,12 @@ fn boundary(cx: &mut Cx, act: &Act, i: Ins, pc: usize) -> RResult<usize> {
     Ok(if resume_iteration(cx, act, body, cond, i.a, is_repeat)? { i.target() } else { i.target() + 1 })
 }
 
+/// [`Op::Resume`]: the rest of a `{` as GNU R's `do_begin` runs it, from
+/// the cell after `prev` (re-read after each statement: the list is live),
+/// the value so far in register `val` ([`NO_REG`]: NULL); the last value
+/// into `dst`. `assign`: the statement done was an assignment, so when no
+/// statement follows its value is invisible (do_set's; the code leaves it
+/// to this point).
 // R: eval.c:do_begin
 #[cold]
 #[inline(never)]
@@ -1872,6 +1932,9 @@ fn closure_srcref(cx: &mut Cx, act: &Act, a: Reg, ks: u16) -> RResult<()> {
     })
 }
 
+/// `mkCLOSXP(formals, body, rho)` into register `a`, the formals and body
+/// the code's constants `kf` and `kb` (read afresh on each attempt: a
+/// refused allocation collects).
 // R: dstruct.c:mkCLOSXP
 fn mk_closure(cx: &mut Cx, act: &Act, i: Ins) -> RResult<()> {
     // (the instruction whole: its fields read here, not at the call)
@@ -1911,6 +1974,9 @@ fn mk_closure(cx: &mut Cx, act: &Act, i: Ins) -> RResult<()> {
 fn base_guard(cx: &mut Cx, act: &Act, r: Reg, call: Sexp, trace_builtin: bool) -> RResult<bool> {
     // SAFETY: a constant call of the rooted code: its head is a symbol.
     let sym = unsafe { call.car() };
+    // both found without running code: one compare (when a traced primitive
+    // may be active, take the slow path so `trace_builtin` fires even in
+    // package namespaces whose enclosing chain does not pass through globalenv)
     if !(trace_builtin && cx.any_fun_trace()) {
         // SAFETY: an immortal symbol and the rooted environment; base is
         // immortal.
@@ -1993,6 +2059,9 @@ fn stack_index(act: &Act, r: Reg) -> i64 {
             // read only once it is an integer or double vector in standard
             // storage.
             unsafe {
+                // IS_SCALAR(idx, INTSXP | REALSXP): the type first, then
+                // the length; an ALTREP index is never IS_SCALAR (only
+                // allocVector3 sets the scalar bit)
                 let t = x.typ();
                 if !matches!(t, INTSXP | REALSXP) || x.is_altrep() || x.std_len() != 1 {
                     return -1;
@@ -2014,6 +2083,19 @@ fn real_index(d: f64) -> i64 {
     if !d.is_nan() && d <= R_XLEN_T_MAX && d > 0.0 { d as i64 } else { -1 }
 }
 
+/// bcEval's `DO_VECSUBSET` and `VECSUBSET_PTR`'s `DO_FAST_VECELT`: `x[i]`
+/// or `x[[i]]` (`sub2`) with the vector `x` in register `base` and one
+/// scalar index in `base + 1`, without the default. It applies to a vector
+/// of type REAL, INT, LGL, CPLX, RAW or VECSXP; for `[`, the vector must
+/// have no attributes, or only `dim` (`FAST_VECELT_OK`). The index must be
+/// in range. A REAL, INT or LGL element goes into `dst` unboxed. A CPLX or
+/// RAW element is a new scalar. A list element is the element itself for
+/// `[[`, a new list of one for `[`. True when it did that; false leaves
+/// the call to the default.
+///
+/// An ALTREP vector takes the default too. GNU R's fast path reads one
+/// through its class's `Elt` method; here no ALTREP method runs from the
+/// byte-code loop, and the default gives the same values.
 // R: eval.c:DO_VECSUBSET, VECSUBSET_PTR, DO_FAST_VECELT, FAST_VECELT_OK
 #[inline(never)]
 fn vec_subset_fast(cx: &mut Cx, act: &Act, dst: Reg, base: Reg, sub2: bool) -> RResult<bool> {
@@ -2050,6 +2132,8 @@ fn vec_subset_fast(cx: &mut Cx, act: &Act, dst: Reg, base: Reg, sub2: bool) -> R
         // changes no count)
         // SAFETY: a live element of the list a register keeps.
         V::List(v) if sub2 && in_range(v.len()) => unsafe { Slot::object(v.get(k).sexp()) },
+        // ScalarComplex, ScalarRaw, and mkVector1(elt) for `[`: the
+        // operands stay rooted in their registers while it allocates
         V::Cplx(_) | V::Raw(_) | V::List(_) | V::Str(_) if in_range(xr.len().unwrap_or(0)) => {
             cx.build(act.out(dst), |cx| {
                 // SAFETY: the register's live object.
@@ -2190,6 +2274,10 @@ fn dflt_subset(
     // SAFETY: the rooted call.
     unsafe { cx.set_bc_expression(act.obj(R_SCRATCH)) };
     let (call, rho, out) = (act.root(R_SCRATCH), act.root(R_ENV), act.out(dst));
+    // (the operands stay on the node stack while the default runs, as
+    // GNU R's byte code keeps the object below the call frame,
+    // DO_STARTDISPATCH, and BUILTIN_CALL_FRAME_ARGS drops only the
+    // argument list's links: tests/rt/assign/link-walk-subset.R)
     let r = cx.materialize_subset_args(args).and_then(|()| {
         if sub2 {
             robigo_rtbuiltins::subset::do_subset2_dflt(cx, call, args, rho, out)
@@ -2227,6 +2315,11 @@ fn dollar(cx: &mut Cx, act: &Act, dst: Reg, r: Reg, call: Sexp, sym: Sexp) -> RR
     res
 }
 
+/// bcEval's `SWITCH` for the call `call`: the entry of the jump tables the
+/// value in register `r` selects, given the character table's names
+/// (`names`, R_NilValue for none) and the numeric table's length `ni`. A
+/// string matches a name exactly, as `pmatch(STRING_ELT(value, 0), name,
+/// TRUE)` compares their bytes (so NA matches "NA", unlike `do_switch`).
 // R: eval.c:bcEval SWITCH
 fn switch_entry(cx: &mut Cx, act: &Act, r: Reg, call: Sexp, names: Sexp, ni: usize) -> RResult<usize> {
     cx.scope(|cx, s| {
@@ -2294,6 +2387,8 @@ fn top_loop(cx: &mut Cx, act: &Act, dst: Reg, call: Sexp, depth: i32) -> RResult
 #[inline(never)]
 unsafe fn bc_assign_top(cx: &mut Cx, act: &mut Act, dst: Reg, rhs: Reg, plan: Sexp, super_: bool) -> RResult<bool> {
     cx.scope(|cx, s| {
+        // (the RETURN's operand: `dst` is the right-hand side's register
+        // until the plan is done)
         let value = s.out(cx);
         let landed = value.root();
         let r = {
@@ -2448,6 +2543,11 @@ fn for_prep(cx: &mut Cx, act: &Act, a: Reg, sym: Sexp, call: Sexp) -> RResult<()
     Ok(())
 }
 
+/// The elements a `for` loop over one of robigo's compact sequences reads
+/// at a time: GNU R's `ITERATE_BY_REGION` reads the class's `Get_region`
+/// into a buffer as this does. A multiple of `BC_LOOP_COUNT_MASK + 1`
+/// (1024), so that a chunk-relative index ticks the loop
+/// (`BC_CHECK_SIGINT_LOOP`) exactly when the sequence's index does.
 const FOR_CHUNK: usize = 1024;
 
 // R: eval.c:bcEval (STARTFOR, STEPFOR), R_ext/Itermacros.h:ITERATE_BY_REGION
@@ -2516,6 +2616,9 @@ unsafe fn fill_chunk(act: &Act, a: Reg, base: usize, len: usize) {
     unsafe {
         let (_, n1, inc) = robigo_rtcore::altrep::own::compact_info(seq);
         if seq.typ() == INTSXP {
+            // an integer sequence's first element and increment (1 or -1)
+            // are ints, and so is each of its elements: this one in int
+            // arithmetic, which vectorizes
             let mut v = (n1 as i64 + inc as i64 * base as i64) as i32;
             let inc = inc as i32;
             let d = std::slice::from_raw_parts_mut(buf.inline_data() as *mut i32, len);
@@ -2560,6 +2663,9 @@ fn for_next_chunk(cx: &mut Cx, act: &Act, a: Reg, sym: Sexp, call: Sexp, profile
     if !for_refill(act, a) {
         return Ok(false);
     }
+    // Nudge `bc_evalcount` by +1 on each 1024-element compact chunk boundary so
+    // a loop whose body executes an even number of `bc_tick`s per iteration
+    // cannot stay permanently phase-locked away from `(c & native_loop_mask) == 0`.
     if profile == Profile::Bc {
         let c = cx.bc_evalcount().get();
         if c < 1023 {
@@ -2681,6 +2787,8 @@ fn for_step_package_altrep(cx: &mut Cx, act: &Act, a: Reg, idx: usize, sym: Sexp
             Ok(true)
         });
     }
+    // Read the element first (before mutating any reused scalar) so an error
+    // in `Elt` leaves the loop variable's previous value intact.
     enum EltVal {
         Int(i32),
         Real(f64),

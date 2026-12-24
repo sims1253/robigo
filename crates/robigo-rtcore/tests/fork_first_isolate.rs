@@ -1,3 +1,16 @@
+//! Forks that overlap the process's first isolate start (Sol's case for the
+//! fork handlers' callbacks): one thread starts the first isolate while this
+//! one forks again and again, and every child must start an isolate and
+//! write the environment. Its own test binary, so that the isolate the
+//! other thread starts is the process's first.
+//!
+//! Coverage, not proof of overlap: the forks may land before the other
+//! thread's start gets far. The window this case is about is closed by
+//! construction instead: robigo-rtcore's constructor publishes its fork
+//! locks before `main`, and `with_options` publishes them again before
+//! `Registration::new` takes the first lock (`isolate.rs`), so no
+//! interleaving lets a fork find one of them held before the handlers know
+//! it. The sibling tests in `src/fork_tests.rs` observe their overlap.
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #[test]
 #[cfg(all(target_os = "linux", not(miri)))]
@@ -19,6 +32,10 @@ fn forks_overlapping_the_first_isolate_start_give_working_children() {
             // (the flag read after the last sleep too)
             while !done.load(Ordering::SeqCst) {
                 if Instant::now() >= until {
+                    // raw write(2) from a thread of its own, and the abort
+                    // after a short wait whether or not it finished: std's
+                    // stderr lock, or a full stderr pipe, may be what is stuck
+                    // (a thread the system refuses only loses the message)
                     let _ = std::thread::Builder::new().spawn(|| {
                         let msg = b"fork_first_isolate: no progress in 90 s (a fork or its handlers hung)\n";
                         // SAFETY: a live buffer to fd 2.

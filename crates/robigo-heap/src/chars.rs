@@ -3,6 +3,8 @@ use crate::image::buf::SexpSlice;
 use std::ptr::NonNull;
 
 pub(crate) struct CharTable {
+    /// Open addressing; the length is a power of two (`MIN_SLOTS`, doubled
+    /// as it grows), which `find`'s masked, unchecked probe relies on.
     slots: SexpSlice,
     len: usize,
 }
@@ -65,6 +67,8 @@ impl CharTable {
         }
     }
 
+    /// Insert a CHARSXP not in the table (its header contains its hash).
+    ///
     /// # Safety
     /// `c` must be a live CHARSXP of the heap this table belongs to. The
     /// table reads its header from now on, until the collector prunes it.
@@ -104,6 +108,10 @@ impl CharTable {
         }
     }
 
+    /// Whether `f` is true for every entry.
+    /// Rewrite every entry through `f`: a moving collection's forwarding.
+    /// An entry's slot comes from its content hash (in its header), which a
+    /// move does not change, so the entries stay where they are.
     pub fn forward(&mut self, mut f: impl FnMut(&mut Sexp)) {
         for c in self.slots.iter_mut().filter(|c| !c.is_null()) {
             f(c);
@@ -169,6 +177,8 @@ impl CharTable {
         self.len -= 1;
     }
 
+    /// Drop the entries `live` rejects (after marking, before any memory
+    /// is reused); the table shrinks to fit the survivors.
     pub fn prune(&mut self, live: impl Fn(Sexp) -> bool) {
         let survivors = self.slots.iter().filter(|c| !c.is_null() && live(**c)).count();
         let cap = (survivors * 4 / 3 + 1).next_power_of_two().max(MIN_SLOTS);

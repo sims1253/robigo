@@ -1,3 +1,18 @@
+//! The database tree a test binary's robigo-rt boots from. robigo-rt boots
+//! rdb by default, from a checkout's `.robigo/rt-home-db`, which
+//! `scripts/rt-home-db.sh` writes for one binary (its stamp and translation
+//! cache are that binary's). A test's binary is never given the checkout's
+//! tree, which the checkout's scripts and rt-ci's plans write for the
+//! release binary: `scripts/rt-test-tree.sh` makes it one of its own under
+//! `.robigo/test-trees/`, shaped as a checkout, and the spawned robigo-rt
+//! is pointed at it (`ROBIGO_RT_CHECKOUT`). A test spawns robigo-rt through
+//! [`rt_command`] (cargo's binary) or [`command_for`] (another), never
+//! `Command::new` of the binary; a test whose every spawn names
+//! `ROBIGO_RT_BOOT=stage0` needs neither.
+//!
+//! Included with `#[path = "common/db_tree.rs"] mod db_tree;`: the test
+//! binaries that use it do not need `common`'s C API session, which has it
+//! as `common::db_tree` (its booted children start from such a tree).
 #![allow(dead_code)]
 
 use std::collections::HashMap;
@@ -27,6 +42,14 @@ pub const USER_VARS: &[&str] = &[
     "ROBIGO_NUMERIC_OPTION",
 ];
 
+/// The observation modes rt-ci's crate-test steps set (scripts/rt-ci.py
+/// inherits them to every spawn): torture, the moving collector, the
+/// freeze and its check, the poisons, the copies, injected failures and the
+/// reports. A spawn they are not the subject of drops them all
+/// ([`without_modes`]); scripts/test-rt-ci.py checks that every variable
+/// those steps set is here (or is the runner's, the tree's, or a case's,
+/// as conformance.rs's `CASE_VARS`). `ROBIGO_TORTURE_AFTER_START` goes with
+/// the modes it holds: alone it is refused.
 pub const MODE_VARS: &[&str] = &[
     "R_GCTORTURE",
     "R_GCTORTURE_WAIT",
@@ -49,6 +72,8 @@ pub const MODE_VARS: &[&str] = &[
     "ROBIGO_POISON_DEAD",
 ];
 
+/// `cmd` without any of [`MODE_VARS`]: call it before the spawn's own
+/// `.env(...)`, which then wins.
 pub fn without_modes(cmd: &mut Command) -> &mut Command {
     for v in MODE_VARS {
         cmd.env_remove(v);
@@ -67,6 +92,10 @@ pub fn command_in(bin: &Path, checkout: &Path) -> Command {
     for v in USER_VARS {
         cmd.env_remove(v);
     }
+    // GNU R's sources stay where the caller's HOME has them, which the
+    // private HOME would hide: a booted test child (common's `booted`)
+    // compiles the support objects against their headers (robigo-rt's
+    // `base::source_dir`, common's `include_flags`)
     if std::env::var_os("ROBIGO_RSRC").is_none() && std::env::var_os("ROBIGO_RESEARCH_CACHE").is_none() {
         if let Some(h) = std::env::var_os("HOME") {
             cmd.env("ROBIGO_RESEARCH_CACHE", Path::new(&h).join(".cache/robigo-research"));
@@ -75,6 +104,15 @@ pub fn command_in(bin: &Path, checkout: &Path) -> Command {
     cmd
 }
 
+/// This test process's `HOME`: a new, empty directory of its own, mode
+/// 0700, in the system's temporary directory (or, where that takes none,
+/// cargo's `CARGO_TARGET_TMPDIR`) ([`unique_dir`]), the same path for every
+/// later spawn. Nothing removes it: processes of one test binary run at
+/// once (two checkouts share cargo's target directory; containers share it
+/// too and see other pids), and a home that is never shared and never swept
+/// cannot be emptied under a running test or a robigo-rt it left behind.
+/// It is one empty directory per test process; the system clears its
+/// temporary directory.
 pub fn private_home() -> &'static Path {
     static HOME: OnceLock<PathBuf> = OnceLock::new();
     HOME.get_or_init(|| {
@@ -147,6 +185,8 @@ fn make(bin: &Path) -> Result<PathBuf, String> {
     cmd.arg("--robigo-rt").arg(bin).current_dir(&root);
     for (k, _) in std::env::vars_os() {
         let b = k.as_encoded_bytes();
+        // (ROBIGO_RESEARCH_CACHE is where rt-home.sh finds GNU R's
+        // sources: kept)
         if (b.starts_with(b"ROBIGO_") && b != b"ROBIGO_RESEARCH_CACHE") || b.starts_with(b"R_GCTORTURE") {
             cmd.env_remove(&k);
         }

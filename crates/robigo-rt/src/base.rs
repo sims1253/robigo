@@ -139,6 +139,20 @@ fn not_yet_internal_special(
     Err(cx.error_call(Some(call), &msg))
 }
 
+/// Evaluate a special stub's argument expressions in `rho`, in order,
+/// discarding the values: a missing or unbound argument reports GNU R's
+/// error before the stub's not-implemented refusal. A special's stub
+/// cannot know which arguments its implementation would force, so it
+/// forces all but `...` (expanded by the callee, never forced here);
+/// argument evaluation may run arbitrary code, as reaching any error
+/// below already may. This is what the stubs did before they had
+/// names.c's kind (as builtins their arguments arrived evaluated), and
+/// what the recorded cases expect (`eapply` with its `env` missing
+/// errors that way instead of reporting the unported internal).
+///
+/// The walk keeps every not-yet-evaluated expression rooted: `eval` may
+/// collect (including under the moving debug collector), so no raw
+/// `Sexp` is held across a call.
 fn eval_stub_args(cx: &mut Cx, call: Root<'_>, rho: Root<'_>) -> RResult<()> {
     let dots = crate::prims::state(cx).syms.dots;
     cx.scope(|cx, s| {
@@ -285,6 +299,9 @@ pub struct AfterProfile {
 
 // R: main.c:setup_Rmainloop, startup.c:R_OpenSiteFile, sys-unix.c:R_OpenInitFile,
 // startup.c:R_RestoreGlobalEnv, saveload.c:R_RestoreGlobalEnvFromFile
+/// Result of [`after_boundary1`]: whether the startup succeeded (`ok`) and
+/// whether any site profile, user profile, `.RData`, or `.First` actually ran
+/// (`ran_user_code`, which precludes capturing a Boundary-2 image).
 #[derive(Clone, Copy, Debug)]
 pub struct AfterBoundary1 {
     pub ok: bool,
@@ -318,6 +335,11 @@ pub fn after_boundary1(cx: &mut Cx, home: &Path, a: AfterProfile) -> AfterBounda
     if !cx.quiet() {
         print_greeting(cx);
     }
+    // the file a set R_PROFILE or R_PROFILE_USER names (None: unset; an
+    // empty value is no file): R_ExpandFileName's, whose warning, an error
+    // under options(warn = 2), lands outside R_LoadProfile's SETJMP on the
+    // one before it, check_session_exit's (Err(halts) when it does; going
+    // on, that profile is not read)
     enum Named {
         Unset,
         File(Option<std::path::PathBuf>),
@@ -388,6 +410,8 @@ pub fn after_boundary1(cx: &mut Cx, home: &Path, a: AfterProfile) -> AfterBounda
             return AfterBoundary1 { ok: false, ran_user_code };
         }
     }
+    // Check whether `.First` is defined before invoking it so Boundary 2
+    // never captures user `.First()` side effects.
     let has_first = cx.scope(|cx, s| {
         let sym = cx.install_rooted(s, b".First").ok()?;
         let g = s.root(cx, cx.global_env());
@@ -411,6 +435,16 @@ pub enum JitStart {
     Suicide,
 }
 
+/// `setup_Rmainloop`'s deferred warnings, after `.First.sys`: `warning(m)`
+/// for each of `msgs` (`Rf_initialize_R`'s failed `setlocale`s), under
+/// `.First.sys`'s `SETJMP`. True when they were all raised. Under
+/// `options(warn = 2)` one is an error that lands on the top level, where
+/// `check_session_exit` decides: a script halts (false: the caller writes
+/// "Execution halted"); when R goes on (interactive, `options(error)`,
+/// `options(catch.script.errors)`), it comes back after that `SETJMP`,
+/// where `doneit` guards only `.First.sys`, and raises them all again from
+/// the first: until they pass (an error handler that lowers `warn`), or
+/// without end.
 // R: main.c:setup_Rmainloop
 pub fn deferred_warnings(cx: &mut Cx, msgs: &[String]) -> bool {
     // (none, as at almost every start: no top-level record to make)
@@ -517,6 +551,11 @@ fn repl_file(cx: &mut Cx, bytes: &[u8], rho: for<'g> fn(&'g Cx) -> Ref<'g>, expr
         robigo_syntax::ErrorStyle::Grammar => robigo_syntax::format_parse_error_since(source, "", e, start),
         _ => crate::repl::parse_error_message(source, e),
     };
+    // Parse every statement before evaluating so the parser's token buffer
+    // (`Parser::toks`, ~75 KiB on base's Rprofile) is freed before base's
+    // own allocations reach peak malloc (rt-startup's rdb-nojit bar).
+    // Statements before a parse error still run first, and an error in an
+    // earlier statement stops before the parse error is raised.
     let mut stmts = Vec::new();
     let mut parse_err = None;
     {

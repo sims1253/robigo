@@ -1,3 +1,19 @@
+//! The isolate and its capability (docs/g3.md §2.2, §11).
+//!
+//! An [`Isolate`] is all of one R session's mutable state. It is pinned
+//! (boxed, never moved) and every field that changes lives in a `Cell` or
+//! an `UnsafeCell`, so any number of shared references to it may coexist
+//! with writes: a [`Cx`] holds a raw pointer to it, never a `&mut`. The
+//! `UnsafeCell` fields are reached only through the accessors below, each
+//! of which keeps its borrow inside one call that cannot reach the same
+//! field again. That is the whole audit of the isolate's aliasing.
+//!
+//! Re-entry: [`Cx::call_out`] suspends a capability while foreign code runs
+//! (C, a package ALTREP method), and [`Reentry::enter`] makes a fresh `Cx`
+//! for a callback from it. The isolate's `active` flag allows one running
+//! capability at a time, in every build, so no two `&mut Cx` of one isolate
+//! are ever in use together (the rule `crates/robigo-capi/src/state.rs:124`
+//! states in prose, enforced).
 #![allow(unsafe_code)]
 
 use crate::context::Contexts;
@@ -127,6 +143,10 @@ pub enum FormalEntryState {
 pub struct Isolate {
     #[persist(with = "crate::persist::core_field")]
     core: UnsafeCell<Box<Core>>,
+    /// The poll word every safepoint loads (docs/g3.md §3 item 1): the heap
+    /// sets `GC_DUE` here (`Core::set_poll_word`); interrupts and pending
+    /// finalizers will add their bits. Declared after `core`, which points
+    /// at it, so it outlives the core when the isolate is dropped.
     #[persist(rebuild = "AtomicU32::new(0)")]
     pub(crate) poll: AtomicU32,
     #[persist(rebuild = "crate::persist::placeholder_heap_id()")]
@@ -146,12 +166,23 @@ pub struct Isolate {
     pub(crate) scope_serial: Cell<u64>,
     #[persist(rebuild = "Cell::new(true)")]
     active: Cell<bool>,
+    /// The layers' own per-isolate state (`robigo-rt`'s evaluator state,
+    /// `robigo-rtapi`'s table of loaded objects), one value per type, which
+    /// holds no object except through roots of this isolate (`Global`s,
+    /// immortal symbols): dropped with the isolate ([`Cx::ext`]).
     #[persist(rebuild = "UnsafeCell::new(Vec::new())")]
     pub(crate) ext: UnsafeCell<Vec<Box<dyn std::any::Any>>>,
+    /// Each state's type and address, in `ext`'s order, set with it: `ext`'s
+    /// read compares types and casts, with no `Any::type_id` call (the
+    /// evaluator reads its state on every call).
     #[persist(rebuild = "UnsafeCell::new(Vec::new())")]
     ext_index: UnsafeCell<Vec<(std::any::TypeId, *const ())>>,
     #[persist(rebuild = "UnsafeCell::new(Vec::new())")]
     pub(crate) ext_meta: UnsafeCell<Vec<&'static crate::persist::ExtVtable>>,
+    /// The start's input record ([`Cx::set_start_inputs`]), the isolate's
+    /// for the start and dropped with it, which ends the recording. A slot
+    /// of its own, not an `ext` entry: `ext`'s read scans the list, and an
+    /// entry read twice a session would cost every hot read a step.
     #[persist(rebuild = "std::cell::OnceCell::new()")]
     start_inputs: std::cell::OnceCell<robigo_inputs::StartInputs>,
     #[persist(rebuild = "Cell::new(Hooks::default())")]
@@ -173,6 +204,9 @@ pub struct Isolate {
     pub(crate) process_interrupts: Cell<bool>,
     #[persist(rebuild = "Cell::new(None)")]
     pub(crate) frame_event_hook: Cell<Option<FrameEventHook>>,
+    /// Nesting depth of [`crate::clib::with_env_shared`] holds on this isolate
+    /// so reentrant `env_read()` calls reuse the outer shared `ENV` hold
+    /// instead of blocking behind a queued writer.
     #[persist(rebuild = "Cell::new(0)")]
     pub(crate) env_shared_depth: Cell<u32>,
     pub(crate) warn_partial_match_args: Cell<bool>,
@@ -181,6 +215,10 @@ pub struct Isolate {
     pub(crate) warn_partial_match_attr: Cell<bool>,
     pub(crate) no_inplace: Cell<bool>,
     pub(crate) retry_torture: Cell<bool>,
+    /// Which builds' first attempts it refuses (`ROBIGO_TORTURE_BUDGET`).
+    /// Rebuilt on image load: `robigo-rt`'s `restore_after_load` re-derives
+    /// retry torture and its budget from the loading process's environment, so
+    /// an image never carries the writer's budget into another process.
     #[persist(rebuild = "Cell::new(robigo_heap::TortureBudget::UNLIMITED)")]
     pub(crate) retry_budget: Cell<robigo_heap::TortureBudget>,
     pub(crate) numeric_policy: Cell<NumericPolicy>,
@@ -221,6 +259,9 @@ pub struct Isolate {
     pub(crate) cpoly_relstp: Cell<f64>,
     #[persist(rebuild = "Cell::new(false)")]
     pub(crate) time_limits_configured: Cell<bool>,
+    /// GNU R's `StartTime` and `setTimeLimit`/`setSessionTimeLimit` state
+    /// (`limits.rs`, `sysutils.c`). Kept at the tail so hot `Isolate` fields
+    /// (`roots`, etc.) keep their offsets.
     #[persist(rebuild = "Cell::new(crate::limits::TimeLimits::new())")]
     pub(crate) time_limits: Cell<crate::limits::TimeLimits>,
     pub(crate) warn_partial_match_dollar: Cell<bool>,
@@ -232,6 +273,8 @@ pub struct Isolate {
     pub(crate) has_attr_cache: Cell<bool>,
     #[persist(rebuild = "std::cell::RefCell::new(crate::index_cache::IndexCache::new())")]
     pub(crate) index_cache: std::cell::RefCell<crate::index_cache::IndexCache>,
+    /// Cached `!is_c_locale(LC_MESSAGES)` so error/warning hot paths skip
+    /// gettext with one `Cell` load under C / C.UTF-8 locales (kept at tail).
     #[persist(rebuild = "Cell::new(false)")]
     pub(crate) nls_active: Cell<bool>,
     #[persist(rebuild = "Cell::new(0)")]
@@ -285,11 +328,28 @@ pub(crate) struct Roots {
 }
 
 impl Roots {
+    /// The freeze roots (`Cx::freeze_boot_heap`): the environments' state
+    /// and the search path; not the `Globals` (roots only: what only they
+    /// hold is never frozen, so releasing one takes no note, step 2), the
+    /// value stack, the contexts, the pending exits or the warnings, which
+    /// are the session's, nor the C API's constants: C may write their
+    /// slots without a note (Rinternals.h makes them lvalues), and none of
+    /// the objects they start with can freeze (each is immortal or
+    /// SEEN_BY_C), so they are ordinary roots only (`Trace for CApi`;
+    /// docs/ledger/g3/2026-12-04-h-late-freeze.md).
+    /// The search path's environments reach the visitor as copies: an
+    /// edge it writes back is not stored (a debug assertion refuses one),
+    /// so the visitor must only read, as the freeze's does.
     pub(crate) fn trace_freeze_roots<V: robigo_heap::Visitor + ?Sized>(&mut self, v: &mut V) {
         self.envs.trace_freeze_roots(v);
         self.trace_search_path(v);
     }
 
+    /// The search path's environments after the global one (amendment 4:
+    /// the attached packages a start with default packages loaded): a part
+    /// of the freeze roots, and the walk the frozen-reachability pass's
+    /// deferred search-path test compares (`Trace::trace_search_path`).
+    /// The one walk of it, so the two cannot differ.
     pub(crate) fn trace_search_path<V: robigo_heap::Visitor + ?Sized>(&mut self, v: &mut V) {
         let base = self.envs.base_raw();
         let mut e = self.envs.global_raw();
@@ -408,6 +468,8 @@ impl Isolate {
         unsafe { &mut *self.roots.get() }
     }
 
+    // (out of line: its callers' fast paths reach it only on a miss, and
+    // its table growth inlined there costs them registers)
     #[inline(never)]
     pub(crate) fn global_add(&self, x: Sexp) -> u32 {
         // SAFETY: the borrow ends with this call, which calls nothing of ours.
@@ -581,6 +643,11 @@ impl Isolate {
         if h == self.heap {
             return true;
         }
+        // the shared constants are every isolate's (H5): R_NilValue, the
+        // commonest object checked, by its address, the others by their
+        // heap id (no call, which would cost every caller registers). A
+        // symbol is the process's, so its identity is every isolate's; its
+        // name is the isolate's only once it took it (`Cx::adopt_symbol`).
         x == self.nil || h.is_shared()
     }
 
@@ -604,6 +671,22 @@ pub(crate) fn foreign_handle() -> ! {
     panic!("robigo: a handle of another isolate")
 }
 
+/// The capability to run on an isolate: `!Send`, `!Sync`, never `Copy`.
+///
+/// `&Cx` is a read interval: reads, allocation (which never collects),
+/// rooting into an open scope, writing an `Out`. `&mut Cx` is everything
+/// that may collect, run R or C code, signal, or mutate an existing object,
+/// and taking it ends every [`crate::Ref`] and slice borrowed from the
+/// `&Cx` (docs/g3.md §2.2).
+///
+/// A `Cx` holds only its isolate's pointer and caches nothing, so a
+/// capability suspended by [`Cx::call_out`] needs no reload when it resumes.
+///
+/// `Cx` is unsized (a zero-length slice tail), so `&mut Cx` cannot be
+/// swapped, replaced or taken (`std::mem::swap` and its kin need `Sized`):
+/// a capability stays where it was made, in its owner or in a callback's
+/// frame, and can never be moved to another owner or outlive its isolate.
+/// The price is a two-word `&mut Cx` whose length word is always 0.
 pub type Cx = Capability<[()]>;
 
 pub struct Capability<T: ?Sized> {
@@ -637,6 +720,8 @@ impl Cx {
         self.iso == other.iso
     }
 
+    /// The isolate's monotonic root-scope serial counter (never rolled back by
+    /// [`crate::EvalCheckpoint`]).
     #[inline(always)]
     pub fn scope_serial(&self) -> u64 {
         self.iso().scope_serial.get()
@@ -949,6 +1034,8 @@ impl Cx {
 
     pub fn for_each_root(&self, f: &mut dyn FnMut(Sexp)) {
         let iso = self.iso();
+        // `f` may use this isolate (push a root, add a global): every table
+        // is read one entry at a time, with no borrow across the call
         iso.stack().for_each_object(f);
         for i in 0..iso.global_slots() {
             if let Some(x) = iso.global_slot(i) {
@@ -1117,6 +1204,10 @@ impl Cx {
         });
     }
 
+    /// `R_CleanTempDir()`: the session's temporary directory removed, once
+    /// (a second call does nothing), and only by the process that made it:
+    /// a forked child shares its parent's session directory
+    /// (sysutils.c's note on `R_tmpnam2`) and leaves it.
     // R: platform.c:R_CleanTempDir
     pub fn clean_temp_dir(&self) {
         let d = self.iso().temp_dir.borrow_mut().take();
@@ -1140,6 +1231,27 @@ impl Cx {
         self.iso().warn_partial_match_args.set(on);
     }
 
+    /// How many changes robigo-rt's JIT routing watches were made so far:
+    /// a write in base (its namespace and environment share their
+    /// bindings) that can change a compile: of a function-like binding
+    /// (created, changed or removed, its value before or after a closure, a
+    /// primitive, an active binding, or a promise not forced yet; a forced
+    /// promise is judged by its value) or of a symbol marked
+    /// `extra::sym::WATCH_BASE` ([`Cx::watch_base_writes`]); an
+    /// `unlockBinding` ([`Cx::unlock_binding`]) of a binding of an
+    /// environment marked `extra::env::WATCH_UNLOCK`
+    /// ([`Cx::watch_unlocks`]), and a change of such an environment's
+    /// enclosure; and any write into an environment marked
+    /// `extra::env::WATCH_WRITE` ([`Cx::watch_writes`]): a binding
+    /// created, changed (its value, or an active binding's function) or
+    /// removed, or its enclosure changed. A locked binding is replaced only
+    /// after an unlock, so robigo-rt's JIT routing reads a count that has
+    /// not moved as "the compiler's entry points, and the tables cmp.R
+    /// reads, are base's and the compiler's own". Base's own writes after
+    /// an unlock of a value no compile reads (`Sys.timezone()`'s cache)
+    /// are not counted, and neither are C's `SET_SYMVALUE`s
+    /// ([`Cx::set_symvalue`]: `.Last.value`, `.Traceback`). Never
+    /// decremented.
     pub fn watched_changes(&self) -> u64 {
         self.iso().watched_changes.get()
     }
@@ -1223,11 +1335,22 @@ impl Cx {
         self.iso().no_inplace.set(on);
     }
 
+    /// The numeric policy every order- or long-double-dependent reduction
+    /// follows (`ROBIGO_NUMERIC`, `--numeric=`; `docs/architecture.md`,
+    /// "Numerics"): [`NumericPolicy::Exact`], GNU R's results bit for bit,
+    /// unless the session chose [`NumericPolicy::Fast`]. A kernel reads it
+    /// once at its entry and runs a loop monomorphized for it
+    /// ([`robigo_numerics::policy::Accumulator`]), never a check per element.
     #[inline(always)]
     pub fn numeric_policy(&self) -> NumericPolicy {
         self.iso().numeric_policy.get()
     }
 
+    /// Set [`Cx::numeric_policy`] at start-up, before any code exists:
+    /// `robigo-rt`'s install sets it from `ROBIGO_NUMERIC`, and R code cannot
+    /// change it. Panics once a code object has been made: code compiled
+    /// under one policy cannot follow a switch (cmp.R folds `sum` and `prod`
+    /// of constants into byte code, an object closures and R code hold).
     pub fn set_numeric_policy(&mut self, p: NumericPolicy) {
         assert_eq!(
             self.iso().code.last.get(),
@@ -1267,6 +1390,9 @@ impl Cx {
         }
     }
 
+    /// Arm a held `ROBIGO_RETRY_TORTURE` after startup without reading
+    /// `ROBIGO_TORTURE_BUDGET` again: the budget captured when
+    /// [`Cx::set_retry_torture`] ran at install or restore stays in place.
     pub fn arm_retry_torture(&mut self) {
         self.set_retry_torture_flag(true);
     }
@@ -1312,6 +1438,15 @@ impl Cx {
         s
     }
 
+    /// Whether the code object stamped `stamp` still stands for what GNU R
+    /// would run (docs/g3.md §9.3). `ast`: it was made for GNU R's AST walk
+    /// of its source, so a write into a cell of the source
+    /// ([`Cx::mark_code_source`] with [`CodeSource::Ast`]) makes it stale.
+    /// `closure`: it is a closure's (its frame and argument handling come
+    /// from the formals), so a write into any closure's formals
+    /// ([`CodeSource::Formals`]) makes it stale. Code GNU R holds as byte
+    /// code is never made stale by a write into its source: GNU R's byte
+    /// code is an object of its own.
     #[inline(always)]
     pub fn code_is_current(&self, stamp: u64, ast: bool, closure: bool) -> bool {
         let c = &self.iso().code;
@@ -1331,6 +1466,26 @@ impl Cx {
         iso.code.ast_resume_floor.set(f);
     }
 
+    /// Mark the cells `x`'s code is made from as a source of code: from now
+    /// on a write into one through a setter (`set_car`, `set_cdr`,
+    /// `set_tag`, the C API's `SETCAR`, `SETCDR`, `SET_TAG`) makes the code
+    /// [`Cx::code_is_current`] says depends on it stale.
+    ///
+    /// - [`CodeSource::Ast`]: `x` is an expression compiled for GNU R's AST
+    ///   walk. Marked are a call's own cells (its function and argument
+    ///   cells), and those of the calls among its arguments, at any depth,
+    ///   `quote()`'s too: a write of a new head can make a quoted call code.
+    ///   Not a pairlist or any other object a call holds as a value, which
+    ///   code holds as a constant (a write into it is the same object's in
+    ///   the AST and in the code, and §9.3's untracked raw writes cover the
+    ///   rest).
+    /// - [`CodeSource::Formals`]: `x` is a closure's formals. Marked are its
+    ///   cells, and the cells of the calls among the defaults (as above).
+    ///
+    /// A marked call's whole tree is marked, always: a tracked write into a
+    /// marked cell marks what it stores ([`Cx::note_code_write`]). So the
+    /// walk stops at a call already marked: code made again from the same
+    /// expression walks nothing, and a tree that reaches itself ends.
     pub fn mark_code_source(&self, x: crate::Ref<'_>, kind: CodeSource) {
         let bit = kind.bit();
         // SAFETY: `x` is a live object of this isolate; the cells reached
@@ -1398,6 +1553,14 @@ unsafe fn mark_call(e: Sexp, bit: u16) {
     }
 }
 
+/// The cells of the list from `c` along the CDRs (to the first one marked
+/// already, or the end; `c` may be a call, a new CAR, or any value), and of
+/// the calls among their CARs at any depth. A call already
+/// marked is marked throughout and is not entered, so a call that reaches
+/// itself ends the walk. The calls still to walk are a worklist, not the
+/// native stack: data C nested deeply (and quoted) cannot overflow it, and
+/// the worklist stays on the stack for the depths code has.
+///
 /// # Safety
 /// As [`mark_call`]; `c` is any live object.
 unsafe fn mark_cells(c: Sexp, bit: u16) {
@@ -1491,6 +1654,8 @@ impl Drop for Suspend {
         if iso.has_name_cache.get() || iso.has_attr_cache.get() {
             iso.index_cache.borrow_mut().clear(&iso.has_name_cache, &iso.has_attr_cache);
         }
+        // the native code may have set R_CStackLimit (rJava after the JVM's
+        // guard pages)
         iso.contexts().sync_c_stack();
         iso.active.set(true);
     }
@@ -1523,6 +1688,8 @@ pub unsafe fn enter_raw<R>(iso: *mut Isolate, f: impl FnOnce(&mut Cx) -> R) -> R
     let iso = unsafe { NonNull::new_unchecked(iso) };
     // SAFETY: as above.
     let i = unsafe { iso.as_ref() };
+    // First: C that enters while R code runs (a signal handler) is refused
+    // before the entry touches the isolate's caches or its limit field.
     if i.active.replace(true) {
         reentered_while_active();
     }
@@ -1530,12 +1697,17 @@ pub unsafe fn enter_raw<R>(iso: *mut Isolate, f: impl FnOnce(&mut Cx) -> R) -> R
         i.active.set(false);
         poisoned_isolate(i.poison_reason.get().unwrap_or("isolate poisoned"));
     }
+    // Native C code may have mutated a cached STRSXP/attrib before calling
+    // back into R (e.g. `Rf_eval`): clear transient caches on reentry as well
+    // as on native return (`Suspend::drop`).
     if i.has_name_cache.get() || i.has_attr_cache.get() {
         i.index_cache.borrow_mut().clear(&i.has_name_cache, &i.has_attr_cache);
     }
     // ... and R_CStackLimit, before code that checks it
     i.contexts().sync_c_stack_limit();
     let _end = EndCallback { iso, frame: i.frame() };
+    // No scope is open in the callback: a scope of the suspended capability
+    // cannot root anything here, where the callback's end would drop it.
     i.innermost.set(0);
     let mut cx = capability(iso);
     f(&mut cx)
@@ -1568,6 +1740,17 @@ impl Drop for EndCallback {
     }
 }
 
+/// The process's live isolates, counted under this lock (an isolate is
+/// counted from before its construction does anything fallible until its
+/// teardown is over: [`Registration`]). `clib::env_writer` holds it, with
+/// clib's environment lock, for a whole `Sys.setenv`/`Sys.unsetenv` call,
+/// so on a glibc older than `clib::MIN_GLIBC` no second isolate starts (and
+/// so no other robigo thread can be inside `getenv`) while the environment
+/// changes. It is first in the process's lock order, and the fork handlers
+/// hold it across a `fork` (robigo-heap's `fork.rs`). In a forked child
+/// the count still includes the other threads' isolates, which the child
+/// does not have; on an older glibc that only refuses environment writes
+/// there.
 static LIVE_ISOLATES: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
 
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -1702,6 +1885,10 @@ pub fn live_isolate_count() -> usize {
     *live_isolates()
 }
 
+/// One isolate's place in [`LIVE_ISOLATES`]: made before the isolate's
+/// construction does anything that can fail and owned by the isolate, so
+/// that a panic in construction or teardown takes it out exactly once,
+/// and the isolate stays counted throughout its teardown.
 struct Registration(());
 
 impl Registration {
@@ -1722,6 +1909,17 @@ impl Drop for Registration {
     }
 }
 
+/// An isolate and its first capability: what an embedder (the `robigo-rt`
+/// binary, a test) creates. Dropping it frees the isolate and its heap.
+///
+/// It stays on the thread that made it: the C API's thread-locals
+/// (`robigo_cg`, the home block) name that thread's isolate, so it is not
+/// `Send`:
+///
+/// ```compile_fail,E0277
+/// let iso = robigo_rtcore::OwnedIsolate::new();
+/// std::thread::spawn(move || drop(iso));
+/// ```
 pub struct OwnedIsolate {
     // dropped after `Drop::drop`'s teardown (or during its unwinding)
     _registration: Registration,
@@ -1748,6 +1946,11 @@ impl OwnedIsolate {
     /// [`configure_kernels_from_env`] first to handle invalid values without
     /// panicking), or if `opts.max_vsize` is below the initial vector heap size.
     pub fn with_options(opts: Options) -> OwnedIsolate {
+        // the fork handlers know this crate's locks before this isolate
+        // takes one. The constructor did it before `main`; this repeats it
+        // in case a linker dropped the constructor. That fallback is
+        // best-effort: another thread that already held one of these locks
+        // before this first call could still be caught by a fork.
         robigo_heap::set_fork_locks(fork_take, fork_release);
         if let Err(m) = configure_kernels_from_env() {
             panic!("robigo: {m}");
@@ -2010,6 +2213,8 @@ impl OwnedIsolate {
     pub unsafe fn enter_host(&mut self) -> Hosted {
         let cx: &Cx = &self.cx;
         let iso = cx.iso();
+        // (checked before anything changes: a refused hand-over leaves the
+        // thread as it was)
         assert!(iso.active.get(), "robigo: a suspended capability handed to the host");
         // SAFETY: no other reference into the core is live (the caller's
         // contract: no capability is borrowed).
@@ -2041,6 +2246,9 @@ impl OwnedIsolate {
         if iso.has_name_cache.get() || iso.has_attr_cache.get() {
             iso.index_cache.borrow_mut().clear(&iso.has_name_cache, &iso.has_attr_cache);
         }
+        // the application's code may have set R_CStackLimit or
+        // R_CStackStart: read them back, as a native call's end does
+        // (`Suspend`'s drop)
         iso.contexts().sync_c_stack();
         iso.active.set(true);
     }
@@ -2071,6 +2279,13 @@ fn is_c_messages_locale(lc_messages: &[u8]) -> bool {
         || lc_messages.starts_with(b"POSIX.")
 }
 
+/// Make a new isolate its thread's home if the thread has none: the C
+/// API's thread-local names it on its thread between native calls too
+/// (docs/g3.md §11), and a home takes the process's C stack words over if
+/// no isolate holds them (`limits::CStackWords`). Also publishes the
+/// process-wide fallback C API constants block (`capi::register_fallback`,
+/// `#1306`) so foreign worker threads (OpenMP) never see a null `robigo_cg`.
+/// The one place that assigns these; [`release_home`] releases them.
 fn adopt_home(cx: &Cx) {
     let g = cx.cglobals_ptr();
     crate::capi::register_fallback(g);
@@ -2079,6 +2294,11 @@ fn adopt_home(cx: &Cx) {
     }
 }
 
+/// Undo [`adopt_home`] when the isolate ends: the thread has no home, the
+/// C stack words (if it held them) return to GNU R's initial values, and any
+/// per-isolate fallback C globals owned by this isolate are cleared so no
+/// dangling heap pointers outlive it. An isolate of the thread that lives on
+/// is not promoted to either.
 fn release_home(cx: &Cx) {
     let g = cx.cglobals_ptr();
     crate::capi::unregister_fallback(g);
@@ -2089,6 +2309,8 @@ fn release_home(cx: &Cx) {
 impl Drop for OwnedIsolate {
     fn drop(&mut self) {
         crate::limits::ProcessRuntime::release(self);
+        // Rf_endEmbeddedR's R_CleanTempDir — bypass `self.cx()` health check
+        // so dropping a poisoned isolate always succeeds cleanly.
         let cx: &Cx = &self.cx;
         cx.clean_temp_dir();
         release_home(cx);

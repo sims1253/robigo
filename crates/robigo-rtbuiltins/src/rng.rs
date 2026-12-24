@@ -215,6 +215,8 @@ pub fn get_rng_state(cx: &mut Cx) -> RResult<()> {
 pub fn put_rng_state(cx: &mut Cx) -> RResult<()> {
     let (kinds, len_seed) =
         with_rng(cx, |r| (r.kind as i32 + 100 * r.n01_kind as i32 + 10000 * r.sample_kind as i32, r.kind.n_seed()));
+    // copy_seeds_out: the seed words as they are after the lookup (an
+    // active binding's getter may have moved the generator)
     let words = |cx: &mut Cx| -> Vec<i32> { with_rng(cx, |r| r.seed[..len_seed].iter().map(|&w| w as i32).collect()) };
     cx.scope(|cx, s| {
         let sym = seeds_sym(cx, s);
@@ -392,6 +394,8 @@ pub fn do_setseed(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
     let kind = with_rng(cx, |r| r.kind);
     rng_init(cx, kind, seed)?;
     if cfg!(feature = "diff-plant") && args.get(cx, 0).len() == Some(3) {
+        // PLANT(A4, seed): the generator advanced once more, for a seed of
+        // three elements (the driver's own set.seed calls pass one)
         unif_rand(cx)?;
     }
     put_rng_state(cx)?;

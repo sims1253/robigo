@@ -1,3 +1,35 @@
+//! The isolate's context-record stack (X9-1c): where the records the Rust
+//! drivers push live ([`crate::Cx`]'s `with_record`), so that an R call
+//! keeps none on the C stack. GNU R keeps a byte-code call's `RCNTXT` off
+//! the C stack too (`BCFRAME_CNTXT` on `R_BCNodeStack`, eval.c:7302).
+//!
+//! A chunked arena of *slots*, used strictly last in, first out: a slot is
+//! taken when a record is pushed (or reserved for the record its holder
+//! will push, [`Reserved`]) and released when the record is popped, on
+//! every path: a return, an `Err` (an exit) passing, a panic unwinding
+//! through the guard's `Drop`. Chunks of [`CHUNK_SLOTS`] slots are
+//! allocated when the stack first gets that deep and kept (the high-water
+//! mark, which the C stack limit and `expressions` bound) until the
+//! isolate is dropped. A chunk never moves, so a record keeps its address
+//! for its life, as C and the chain need.
+//!
+//! Each slot has a fill area of [`FILL_SIZE`] bytes beside its record, for
+//! the record's owner: robigo-rt keeps a call's lazy-`promargs` fill data
+//! there, which the record points at (`filldata`) and its filler reads
+//! while the record lives. This crate never reads the area; the owner
+//! says what type it holds ([`Reserved::fill`], checked to fit).
+//!
+//! Records are traced through the chain (`nextcontext` from
+//! `R_GlobalContext`, and from the records `Cx::reset_to_session` cut off
+//! it), never through this storage: a slot that holds no such record holds
+//! nothing a collection must see. Nothing relates
+//! a record's address to the C stack (GNU R's `R_CStackStart` arithmetic
+//! compares locals only; the X9-1a ledger entry lists the grep).
+//!
+//! Under `debug_assertions` a released slot is filled with [`POISON`], so
+//! that a stale pointer to a popped record reads an unmistakable pattern
+//! (`nextcontext` 0xdddd…, a non-canonical address) instead of a plausible
+//! old record, and the chain walks assert they never meet one.
 #![allow(unsafe_code)]
 
 use crate::context::Context;
@@ -53,6 +85,9 @@ impl Records {
         p
     }
 
+    /// Release `p`, the slot taken last (strictly LIFO: every slot taken
+    /// after it was released first). Its contents are dead: under
+    /// `debug_assertions` they are overwritten with [`POISON`].
     #[inline(always)]
     pub(crate) fn release(&self, p: NonNull<Slot>) {
         #[cfg(debug_assertions)]
@@ -113,6 +148,9 @@ impl Drop for Records {
     }
 }
 
+/// A chunk whose slots link to each other in order, the last to nothing.
+/// Its memory is only ever reached through the raw pointer returned (the
+/// links are made from it, never from a `Box` that is moved after).
 fn new_chunk() -> NonNull<Chunk> {
     let raw = Box::into_raw(Box::<Chunk>::new_uninit());
     let base = raw.cast::<Slot>();
@@ -143,6 +181,11 @@ pub struct Reserved<'r, T> {
 }
 
 impl<T> Reserved<'_, T> {
+    /// The fill area, sized and aligned for a `T` (checked when the slot
+    /// is reserved): uninitialized when reserved, valid to write and read
+    /// until the reservation ends, and never read nor dropped by this
+    /// crate. A `T` written there must be dropped by its writer before
+    /// then, or it leaks.
     #[inline(always)]
     pub fn fill(&self) -> NonNull<T> {
         // SAFETY: a field address of the reserved slot, never null.

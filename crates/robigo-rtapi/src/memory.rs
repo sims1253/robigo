@@ -1,3 +1,10 @@
+//! memory.c's allocating API (and its neighbours: `mkChar*` from envir.c,
+//! `install` from names.c, `duplicate`, `lengthgets`, the pairlist
+//! conversions), external pointers, weak references, finalizers and the
+//! precious set, with L8's allocation parity: each export collects on entry
+//! when a collection is due exactly on the paths where GNU R's same
+//! function allocates, and allocates nothing on the paths where GNU R's
+//! does not (a known symbol, a cached string, `ScalarLogical`).
 use crate::entry;
 use crate::errors::not_yet;
 use robigo_heap::LARGE;
@@ -410,6 +417,8 @@ entry! {
         mk_char_len_ce(cx, s, name, len, enc)
     }
 
+    /// `mkString(s)`: the character vector first (which collects if due),
+    /// then the string.
     // R: Rinlinedfuns.h:mkString
     [1] fn Rf_mkString(name: *const c_char) -> Sexp => |cx, s| {
         // SAFETY: C's contract: a NUL-terminated string.
@@ -744,6 +753,8 @@ fn lengthgets(cx: &mut Cx, s: Scope<'_>, x: Root<'_>, len: isize) -> RResult<Sex
     if lenx == len {
         return Ok(x.bind(cx).sexp());
     }
+    // the copy reads INTEGER(x), REAL(x), ... for each element it copies:
+    // one of robigo's sequences expands (its Dataptr), unless none is
     if lenx.min(len) > 0 {
         cx.materialize(x)?;
     }
@@ -825,6 +836,13 @@ fn fresh_vector(cx: &Cx, t: u8, n: usize) -> Result<Ref<'_>, NeedGc> {
     Ok(unsafe { Ref::from_sexp(x, cx) })
 }
 
+/// `allocVector(t, n)` with no machine entry, for api.c's `Rf_allocVector`,
+/// `Rf_ScalarInteger` and `Rf_ScalarReal`: a small vector straight from the
+/// heap when its export would neither collect nor fail
+/// ([`robigo_rtcore::alloc_vector_for_c`]), else null, and api.c calls the
+/// export. It allocates as the export does (the same vector, counted the
+/// same way) and never collects.
+///
 /// # Safety
 /// As [`robigo_rtcore::alloc_vector_for_c`]: `g` is the thread's block
 /// (`robigo_cg`), not null, and no signal handler or other asynchronous

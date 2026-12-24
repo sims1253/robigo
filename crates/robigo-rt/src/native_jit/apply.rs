@@ -1,3 +1,8 @@
+//! `lapply`/`vapply` of a pure scalar closure run by the native tier
+//! ([`super::Tier::try_apply`], [`super::Tier::apply_batch`]): one call per
+//! element without promises, pairlists, environments or contexts, taken only
+//! where `crate::apply`'s `force_x_i` would take its direct force of
+//! `X[[i]]` (the same guards).
 use crate::apply::{X_I_DEPTH, X_I_STACK, x_i_guards};
 use crate::prims;
 use robigo_heap::Sexp;
@@ -260,6 +265,8 @@ where
         let avail_ticks = 1000i32.saturating_sub(cx.evalcount().get());
         let chunk = (avail_ticks.max(0) as usize / ticks_per_elem as usize).min(APPLY_BATCH_CHUNK).min(n - start);
         if chunk == 0 {
+            // Hand the boundary element back to the ordinary apply loop so it
+            // advances `i`, resolves `FUN`/`...`, and polls in exact GNU R order.
             return Ok(start);
         }
 

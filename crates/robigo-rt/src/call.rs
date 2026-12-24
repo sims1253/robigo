@@ -199,6 +199,15 @@ pub unsafe fn call(cx: &mut Cx, act: &Act, dst: Reg, rf: Reg, call: Sexp, site: 
     }
 }
 
+/// [`call`] by compiled code of a translated call whose promises hold
+/// their own code (`MAKEPROM`'s BCODESXPs, `codes`, by argument:
+/// [`args::arg_code`]): a closure's promises are made of them (not run
+/// inline yet), a builtin's arguments are their values (`MAKEPROM`'s
+/// `bcEval(code, rho)`), a special gets the call as it is. Its own
+/// functions all through, so that [`call`] and what the VM's `Call`
+/// inlines of it stay as they are. `codes_k`: the codes' pool index in
+/// `act`'s code (read from it where used: a collection may move them).
+///
 /// # Safety
 /// As for [`call`]; `codes_k` is a pool index of `act`'s code.
 // R: eval.c:bcEval CALL, MAKEPROM
@@ -284,6 +293,17 @@ pub fn apply_closure_generic(
     args::apply(cx, call, op, Source::Generic(generic), None, rho, None, Some(supplied), false, out)
 }
 
+/// The code object a call of closure `op` runs, after GNU R's JIT
+/// decision for the call ([`crate::jit::closure_profile`]): its 4th word,
+/// compiled on first use for its formals (whose shape the frame takes).
+///
+/// - `Eval`: closures made by one `function` expression share its body and
+///   formals, so the code object is also cached on the body when it is a
+///   call.
+/// - `Bc`: the compiled code GNU R would hold as the closure's body, with
+///   cmp.R's decisions for the closure's environment, taken when it was
+///   compiled (by the JIT, by the code that made it). Never shared through
+///   the body: the decisions depend on the environment.
 #[inline(always)]
 pub fn closure_code(cx: &mut Cx, op: Root<'_>) -> RResult<Sexp> {
     let f = op.bind(cx).sexp();
@@ -591,6 +611,10 @@ fn invoke_builtin(cx: &mut Cx, act: &Act, dst: Reg, args: Args<'_>, regs: (Reg, 
     // R: eval.c:BUILTIN_CALL_FRAME_ARGS, eval.c:evalList
     // SAFETY: this running activation's registers.
     unsafe { crate::links::skip_args(act.base(), regs.0, regs.1) };
+    // (the compilers never emit a register call of an `.Internal` whose
+    // count its checkArity refuses: they evaluate the arguments and raise
+    // the error instead, see `internal_arity_ok`; a primitive's is not
+    // checked)
     let r = run_builtin_unchecked(cx, &def, act.root(R_SCRATCH), args, act.root(R_ENV), act.out(dst));
     // SAFETY: as above.
     unsafe { crate::links::unskip_args(act.base()) };
@@ -660,6 +684,9 @@ fn call_special_args(cx: &mut Cx, act: &Act, dst: Reg, fun: Sexp, call: Sexp, in
         if internal {
             cx.set_visible(true);
         }
+        // (a registry special called by compiled code checks its own count:
+        // `lapply` and `vapply` call checkArity first, `rep` takes any;
+        // the check here would cost the VM's loop, which inlines this)
         invoke_builtin(cx, act, dst, args, (0, 0))
     })
 }
@@ -770,6 +797,9 @@ fn evallist_for<const WRAPPED: bool>(
                         let (v, t) = (s2.root(cx, c.car()), c.tag().sexp());
                         let o = s2.out(cx);
                         let or = o.root();
+                        // under PROTECT(h), and the head's after the first
+                        // value (the builtin's entry is one more than
+                        // eval's PROTECT(op)); byte code protects neither
                         let pp = if bc { 0 } else { (count > 0) as i32 };
                         cx.with_pp_excess(pp, |cx| crate::eval::eval(cx, v, rho, o))?;
                         append(cx, head, tail, or, t)?;
@@ -812,6 +842,8 @@ fn evallist_for<const WRAPPED: bool>(
                     } else if bc {
                         crate::eval::eval(cx, ar, rho, o)?;
                     } else {
+                        // under eval's PROTECT(op), and the head's after
+                        // the first value
                         let pp = (count > 0) as i32 - 1;
                         cx.with_pp_excess(pp, |cx| crate::eval::eval(cx, ar, rho, o))?;
                     }
@@ -872,6 +904,10 @@ fn evallist_for<const WRAPPED: bool>(
     })
 }
 
+/// Call the builtin `fun` with `args` (rooted) for `call`, the value into
+/// `out`, `R_Visible` as `PRIMPRINT` says; a safepoint on return.
+// (inlined into both instantiations of `evallist_for`, as into its one
+// caller on main: an outlined copy costs every list-path builtin call)
 #[inline(always)]
 fn invoke_builtin_root(
     cx: &mut Cx,
@@ -900,6 +936,9 @@ pub(crate) fn run_builtin(
     run_builtin_unchecked(cx, def, call, args, rho, out)
 }
 
+/// [`run_builtin`] without the arity check: the VM's register calls,
+/// whose `.Internal`s the compiler has checked. Inlined into its callers,
+/// as `run_builtin`'s body was into the VM's `invoke_builtin`.
 #[inline(always)]
 pub(crate) fn run_builtin_unchecked(
     cx: &mut Cx,
@@ -914,6 +953,8 @@ pub(crate) fn run_builtin_unchecked(
     };
     materialize_args(cx, def, args)?;
     let flag = def.print();
+    // a builtin may change what an argument expression evaluates to or
+    // look at an argument: values computed early are dropped (crate::early)
     cx.note_effect();
     if flag < 2 {
         cx.set_visible(flag != 1);
@@ -925,6 +966,16 @@ pub(crate) fn run_builtin_unchecked(
     cx.safepoint(Safepoint::Return)
 }
 
+/// The `.Internal`s with a fixed arity in names.c whose C does not start
+/// with `checkArity`: their own messages (`nchar`'s "which requires 3 to
+/// 4", `gettext`'s, `identical`'s), another error first (`recordGraphics`,
+/// `munmap_file`), extra arguments ignored (`internalsID`, which checks nothing,
+/// `mem.maxNSize`, `mem.maxVSize`), a dispatch first (`as.vector`) or a short form
+/// accepted (`is.unsorted(x, strictly)`, `na.rm` inserted; `paste` and
+/// `paste0` without `recycle0`, as R 4.0.0's code calls them). Found by
+/// calling every fixed-arity `.Internal` of GNU R 4.6.2 with one argument
+/// too many and one too few, and by reading what each one's C does before
+/// `checkArity`.
 const OWN_ARITY_CHECK: &[&str] = &[
     "as.vector",
     "gettext",
@@ -951,6 +1002,12 @@ pub(crate) fn enter_builtin(cx: &mut Cx, def: &prims::PrimDef, args: Args<'_>) -
     materialize_args(cx, def, args)
 }
 
+/// [`internal_arity_ok`]'s error where a builtin is called at run time:
+/// every path but the VM's register call, whose `.Internal` calls the
+/// compilers check ([`internal_arity_ok`]), and the VM's call of a registry
+/// special (`call_special_args`: `lapply` and `vapply` check their own
+/// count, `rep` takes any), so that no builtin reads past its arguments. `error()`, against the context. One compare on the hot
+/// path; the rest out of line.
 // R: util.c:Rf_checkArityCall
 #[inline(always)]
 pub(crate) fn check_internal_arity(cx: &mut Cx, def: &prims::PrimDef, n: usize) -> RResult<()> {
@@ -983,6 +1040,9 @@ fn arity_mismatch_err(cx: &mut Cx, def: &prims::PrimDef, n: usize) -> RResult<()
     Err(cx.error_bytes(&msg))
 }
 
+/// Append `CONS_NR(value, R_NilValue)` with tag `tag` to the list
+/// `head`..`tail` (both roots; empty while `head` is): a cell that counts
+/// no references, as evalList's.
 fn append(cx: &mut Cx, head: Root<'_>, tail: Root<'_>, value: Root<'_>, tag: Sexp) -> RResult<()> {
     let cell = cx.retry_alloc(|cx| {
         let nil = cx.nil().sexp();
@@ -1055,6 +1115,13 @@ pub fn loop_region(cx: &mut Cx, act: &mut Act, start: usize, regs: Reg, nregs: R
     res
 }
 
+/// GNU R's builtins read an argument's data through `INTEGER`, `REAL` and
+/// their `_RO` forms, which expand an instance of one of robigo's ALTREP
+/// classes (its `Dataptr`): so does this, for each argument that is one,
+/// before the builtin runs. The builtins GNU R writes against the element
+/// and region accessors instead are left to read the object as it is:
+/// `length` and `seq_along` (its length), and the summaries (`sum` takes
+/// the class's `Sum`; `do_summary` materializes for the rest itself).
 // R: memory.c:DATAPTR, altrep.c:ALTVEC_DATAPTR_EX; summary.c:do_summary
 #[inline(always)]
 pub(crate) fn materialize_args(cx: &mut Cx, def: &prims::PrimDef, args: Args<'_>) -> RResult<()> {
@@ -1070,6 +1137,30 @@ fn materialize_args_slow(cx: &mut Cx, def: &prims::PrimDef, args: Args<'_>) -> R
     cx.materialize_args(args)
 }
 
+/// The builtins that leave their ALTREP arguments unexpanded in GNU R
+/// ([`materialize_args`]):
+/// - those written against `XLENGTH` and the element, region and summary
+///   methods: `length`, `seq_along`, the summaries;
+/// - the foreign calls, which hand their arguments to C as they are (C's
+///   `DATAPTR` then expands one: robigo-rtapi's `api.c`);
+/// - the type and attribute queries, which read no data (coerce.c's
+///   `do_is`, `do_typeof`, `do_isvector`; attrib.c's `do_attributes`,
+///   `do_attr`, `do_data_class`, `do_oldclass`, `do_inherits`, `do_names`,
+///   `do_dim`, `do_dimnames`), and `invisible`;
+/// - those that store or compare a value without reading its data:
+///   `assign`, and `identical` and the compiler's `putconst`
+///   (`R_compute_identical` reads the data only of two vectors of one type
+///   and length; robigo-rtbuiltins' reads it by element);
+/// - `serialize`, which writes a compact sequence's state
+///   (`Serialized_state`), expanded or not;
+/// - `readBin` and `writeBin`, which read their scalars with `asInteger`,
+///   `asLogical` and `asVecSize` (robigo's `writeBin` reads the object by
+///   element, as `memcpy` of its expansion gives the same bytes).
+///
+/// `list` (`do_makelist`) only stores its arguments, but it materializes
+/// them here: the builtins that take a list of values (`attributes<-`,
+/// `dimnames<-`, `.Internal(paste(list(...)))`, ...) read its elements as
+/// their own arguments, and not all of them read by element yet (AC2).
 // R: names.c's rows of these
 fn reads_by_element(name: &str) -> bool {
     matches!(
@@ -1149,6 +1240,9 @@ fn reads_by_element(name: &str) -> bool {
     )
 }
 
+/// One run of a loop's region in its `CTXT_LOOP` record. Out of line: the
+/// record would otherwise sit in `vm::run`'s frame, which every R call level
+/// keeps (X9).
 #[inline(never)]
 fn loop_context(cx: &mut Cx, act: &mut Act, start: usize) -> Result<Flow, Left> {
     cx.scope(|cx, s| {

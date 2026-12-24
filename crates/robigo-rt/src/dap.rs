@@ -1,3 +1,21 @@
+//! Single-target debugger and Debug Adapter Protocol (DAP) server (`#148`).
+//!
+//! Architecture & post-G6 contracts:
+//! - **Immutable `Code` blobs (`#1274`)**: breakpoints never patch or mutate
+//!   published `Code` instruction blobs. Instead, [`DebugSession`] maintains an
+//!   out-of-band breakpoint table indexed by normalized source path/basename and
+//!   per-`code_stamp` non-mutating instrumented PC views checked only on cold
+//!   `Op::SetSrcref` boundaries when `Cx::dap_active` is true.
+//! - **Unified `FrameState` stack visibility (`#1330`)**: `stackTrace` consumes
+//!   [`crate::framestate::walk_logical_stack`] so interpreted, bytecode VM, and
+//!   Tier 1 native JIT closures appear seamlessly with exact [`SourceSpan`]s.
+//! - **Forward-compatible multi-target event headers (`#147`)**: every DAP
+//!   event carries reserved `robigoTarget: { taskId, isolateId, processId }`
+//!   identifiers so post-G8 multi-isolate/task debugging extends without
+//!   breaking the wire schema.
+//! - **Start Image & single-thread invariants**: [`DebugSession`] declares
+//!   [`robigo_rtcore::impl_blocking_ext!`] (refuses snapshotting while attached;
+//!   never installed on normal startup) and spawns **zero** background threads.
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Write};
@@ -273,6 +291,10 @@ pub fn attach_io(cx: &mut Cx, reader: Box<dyn BufRead>, writer: Box<dyn Write>) 
     });
 }
 
+/// Attach a DAP session over process stdin/stdout (`--dap`).
+///
+/// Redirects R console stdout to stderr so `Rprintf`/`cat`/`print` output never
+/// interleaves with stdout `Content-Length:` DAP wire framing.
 pub fn attach_stdio(cx: &mut Cx) {
     cx.replace_console(robigo_rtcore::Console::new(Box::new(std::io::stderr()), Box::new(std::io::stderr())));
     let reader: Box<dyn BufRead> = Box::new(BufReader::new(std::io::stdin()));
@@ -302,6 +324,12 @@ pub fn is_terminated(cx: &Cx) -> bool {
     cx.ext::<DebugSession>().is_some_and(|s| s.inner.borrow().terminated)
 }
 
+/// Synchronize the isolate's evaluation mode with the debugger's armed state:
+/// route execution through the cold reference AST evaluator (`ref_eval`) and
+/// disable Tier 1 native JIT while breakpoints or stepping are active, then
+/// restore the original configuration when disarmed/detached. Doing this out of
+/// band keeps `vm::run`, `args::apply`, and native JIT hot paths completely
+/// free of debugger checks.
 fn sync_jit_bypass(cx: &mut Cx) {
     let action = {
         let Some(sess) = cx.ext::<DebugSession>() else {
@@ -826,6 +854,8 @@ fn logical_call_depth(cx: &Cx) -> usize {
     depth
 }
 
+/// Inspect bindings of `env` (frame `cloenv` or `.GlobalEnv`) WITHOUT
+/// forcing any promises (`<promise>` shown for unevaluated `PROMSXP`).
 fn collect_env_variables(cx: &mut Cx, context_id: Option<robigo_rtcore::ContextId>) -> Vec<Json> {
     let mut vars = Vec::new();
     cx.scope(|cx, s| {

@@ -1,3 +1,15 @@
+//! sort.c: `.Internal(sort, psort, qsort, order, rank, is.unsorted,
+//! sorted_fpass)` and the `xtfrm` primitive; radixsort.c's
+//! `.Internal(radixsort())` ([`radix`]); altclasses.c's `wrap_meta`.
+//!
+//! The sorts are GNU R's algorithms, ported as they are: Shell sort with
+//! Sedgewick's increments (`sort2_body`, `sort2_with_index`,
+//! `orderVector`), `Psort`'s quickselect and Singleton's quicksort
+//! (qsort-body.c). Where the comparison is a total order (an index breaks
+//! every tie) any correct sort gives the same result, but `.Internal(sort())`
+//! and `psort` move values that compare equal (`-0` and `0`, strings that
+//! collate equal), and a comparison that calls R (`.gt`, `rank` of an
+//! object) is observable call by call: only the same algorithm agrees.
 use crate::text::{CollateError, Scollator};
 use crate::util::{as_logical, not_yet};
 use robigo_rtcore::types::*;
@@ -37,6 +49,8 @@ fn rcmp(x: f64, y: f64, nalast: bool) -> i32 {
     (x > y) as i32 - (x < y) as i32
 }
 
+/// `ccmp`: the real parts (two NaN ones are equal, whatever follows), then
+/// the imaginary ones.
 // R: sort.c:ccmp
 fn ccmp(x: Rcomplex, y: Rcomplex, nalast: bool) -> i32 {
     if x.r.is_nan() && y.r.is_nan() {
@@ -65,6 +79,11 @@ fn scmp(x: Char<'_>, y: Char<'_>, nalast: bool, na: Char<'_>, coll: &Scollator<'
     collate(x, y, coll)
 }
 
+/// `ssort(x, n)` of native strings given as bytes (platform.c's
+/// `list.files` sorts its result so): Shell sort with `scmp` (the same
+/// string is equal, else `Scollate`), which is not stable, so the
+/// algorithm is GNU R's. On `Err` (collation failed), `x` is left
+/// partially permuted with one element emptied: the caller discards it.
 // R: sort.c:ssort, sort_body
 pub fn ssort_native(x: &mut [Vec<u8>], coll: &Scollator<'_>) -> Result<(), CollateError> {
     let cmp = |a: &[u8], b: &[u8]| -> Result<i32, CollateError> {
@@ -214,6 +233,9 @@ fn is_unsorted(x: Ref<'_>, strictly: bool, na: Char<'_>, coll: &Scollator<'_>) -
 // R: sort.c:do_isunsorted
 pub fn do_isunsorted(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     if args.len() == 2 {
+        // an old call's .Internal(is.unsorted(x, strictly)): na.rm = FALSE
+        // inserted (untagged) before the dispatch, so that methods see the
+        // closure's signature
         return cx.scope(|cx, s| {
             let f = cx.logical_value(0);
             let vals = [args.get(cx, 0), f, args.get(cx, 1)];
@@ -557,6 +579,9 @@ fn sort_i32_slice(v: &mut [i32], decreasing: bool) {
     }
 }
 
+/// Fast exact sort of `f64` values when no NaN or `-0.0` is present
+/// (otherwise falls back to GNU R's Shell sort so `-0.0`/`0.0` and NaN
+/// placement match bit for bit).
 fn sort_f64_slice(v: &mut [f64], decreasing: bool) {
     let n = v.len();
     if n < 2 {
@@ -1249,6 +1274,8 @@ fn build_vals(cx: &mut Cx, out: Out<'_>, vals: Vals, t: u8, x: Root<'_>) -> RRes
     })
 }
 
+/// Singleton's quicksort (ACM algorithm 347, with R's changes) of
+/// `v[i..=j]` (1-based), and `ix` alongside when given.
 // R: qsort-body.c
 fn r_qsort<T: Copy + PartialOrd>(v: &mut [T], mut ix: Option<&mut [i32]>, i: usize, j: usize) {
     // 1-based access, as the body has it after `--v`

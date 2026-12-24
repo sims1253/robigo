@@ -136,6 +136,9 @@ fn sys_zlib() -> Option<&'static SysZlib> {
     .as_ref()
 }
 
+/// Raw deflate encoder (`windowBits = -15`) backed by system `libz.so.1`
+/// when available (matching GNU R's `deflateInit2` with `mem_level`), falling
+/// back to `flate2`'s `zlib-rs` backend otherwise.
 pub(super) struct RawDeflate {
     inner: RawDeflateInner,
 }
@@ -182,6 +185,13 @@ impl RawDeflate {
         }
     }
 
+    /// Compress bytes from `input` into `out`'s spare capacity, returning
+    /// `(bytes_consumed, stream_end)`.
+    ///
+    /// Resume contract: `input` may be only partially consumed, and a full
+    /// `out` yields `(0, false)`; while `stream_end` is `false`, callers must
+    /// re-invoke with the remaining input and fresh spare capacity. Calling
+    /// again after `stream_end` is `true` returns an error.
     pub(super) fn compress_vec(
         &mut self,
         input: &[u8],

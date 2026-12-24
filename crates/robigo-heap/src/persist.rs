@@ -382,6 +382,47 @@ impl PersistDiff {
     }
 }
 
+/// Persistable isolate/extension state (`#[derive(Persist)]`).
+///
+/// A field whose type does not implement `Persist` and is not marked with
+/// `#[persist(rebuild = ...)]`, `#[persist(skip = "...")]`, or
+/// `#[persist(with = "...")]` is a compile-time error:
+///
+/// ```compile_fail
+/// use robigo_heap::Persist;
+///
+/// struct NotPersisted(*mut u8);
+///
+/// #[derive(Persist)]
+/// struct BadState {
+///     x: u32,
+///     unaccounted: NotPersisted,
+/// }
+/// ```
+///
+/// A standalone `#[persist(reason = "...")]` without `rebuild`, `skip`, or
+/// `with` is also rejected at compile time:
+///
+/// ```compile_fail
+/// use robigo_heap::Persist;
+///
+/// #[derive(Persist)]
+/// struct StandaloneReason {
+///     #[persist(reason = "meant to rebuild")]
+///     x: u32,
+/// }
+/// ```
+///
+/// Types with lifetime parameters are rejected up front:
+///
+/// ```compile_fail
+/// use robigo_heap::Persist;
+///
+/// #[derive(Persist)]
+/// struct Borrowed<'a> {
+///     s: &'a str,
+/// }
+/// ```
 pub trait Persist: Sized {
     fn persist_encode(&self, enc: &mut PersistEncoder);
     fn persist_decode(dec: &mut PersistDecoder<'_>) -> Result<Self, PersistError>;

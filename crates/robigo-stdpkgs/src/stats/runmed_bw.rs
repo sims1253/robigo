@@ -813,6 +813,9 @@ pub fn bin_dist(
     for i in 0..x.len() {
         if x[i].is_finite() {
             let xpos = (x[i] - xlo) / xdelta;
+            // Unlike C where `(int) floor(NaN)` produces `INT_MIN` and misses
+            // every bin below, Rust's `NaN as i32` saturates to `0` and would
+            // poison `y[0]`/`y[1]`. Skip non-finite `xpos` too.
             if !xpos.is_finite() || xpos > (i32::MAX as f64) || xpos < (i32::MIN as f64) {
                 continue;
             }

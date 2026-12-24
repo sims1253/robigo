@@ -249,6 +249,9 @@ fn length_dflt(cx: &mut Cx, call: Root<'_>, x: Root<'_>, out: Out<'_>) -> RResul
     })
 }
 
+/// [`length_dflt`] of a package ALTREP object: GNU R returns
+/// `ScalarInteger(length(x))` after `xlength(x)`, so the class's Length
+/// method runs twice, and the second answer is the result.
 // R: array.c:do_length, altrep.c:ALTREP_LENGTH
 #[inline(never)]
 fn length_altrep(cx: &mut Cx, call: Root<'_>, x: Root<'_>, out: Out<'_>) -> RResult<()> {

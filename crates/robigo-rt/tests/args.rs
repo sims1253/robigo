@@ -245,6 +245,18 @@ fn binding_type_errors_and_kinds() {
 
 // ---- §6.3: reference counts per transition ---------------------------------
 
+/// `REFCNT` of a vector passed as an argument, after each §6.3 transition
+/// and the call's end, as GNU R 4.6.2 leaves it (`.Internal(inspect(v))`'s
+/// `REF(n)`, JIT off). Each case starts from a fresh `v <- c(1, 2)`
+/// (REF 1). What they pin down:
+///
+/// - a call's end releases what its frame and argument list held
+///   (`R_CleanupEnvir`, `unpromiseArgs`), unless the frame survives;
+/// - an argument promise that loses its binding during the call is still
+///   held by the argument list, which clears it at the end;
+/// - a default's promise that loses its binding is dead, and its counts
+///   leak: its value's ("default forced then assign"), or, unforced, its
+///   frame's, so the frame is never cleaned ("default unforced assigned").
 const REFCOUNT_CASES: &[(&str, &str, i32)] = &[
     ("force, frame dies", "f <- function(x) { x; NULL }; f(v)", 1),
     ("force, frame escapes", "f <- function(x) { x; environment() }; e <- f(v)", 2),
@@ -328,6 +340,12 @@ fn find_fun_forces_an_argument() {
 
 // ---- matching -----------------------------------------------------------------------
 
+/// matchArgs' three passes and errors (match.c), positional, exact,
+/// partial and after `...`.
+/// `name <- function(x1 = 1, ..., x<n> = 1) <body>` in the global
+/// environment, its formals made here: parsing them would take seconds
+/// (the parser's duplicate-formal check, GNU R's `CheckFormalArgs`, is
+/// quadratic).
 fn define_wide(r: &mut Session, name: &str, n: usize, body: &str) {
     let cx = r.cx();
     cx.scope(|cx, s| {
@@ -428,6 +446,9 @@ fn partial_match_warnings_are_replayed_from_the_plan() {
     }
 }
 
+/// A call site's plan is per callee: the same site calling closures with
+/// other formals matches each correctly (the plan keys on the callee's
+/// code, never on an address).
 #[test]
 fn a_site_calling_several_callees_matches_each() {
     for (p, m, mut r) in sessions() {

@@ -1,3 +1,11 @@
+//! Safe Rust facade over the system LAPACK library (`liblapack.so.3`, or the
+//! one `ROBIGO_LAPACK` names; see `open_lapack`), loaded lazily on first use.
+//! Every `unsafe` FFI call is audited here so `robigo-rtbuiltins` stays
+//! `#![forbid(unsafe_code)]`.
+//!
+//! All routines validate dimensions, jobs, norms, and slice lengths before
+//! calling Fortran so no safe caller can trigger out-of-bounds access or
+//! system `XERBLA` process termination.
 #![allow(unsafe_code)]
 #![allow(clippy::too_many_arguments)]
 
@@ -391,6 +399,19 @@ struct SystemLapack {
     ilaver_addr: usize,
 }
 
+/// Opens the LAPACK library: the one `ROBIGO_LAPACK` names, else the system's,
+/// else the bundled `R_HOME/lib/libRlapack.so` shipped in the R_HOME tree.
+///
+/// `ROBIGO_LAPACK` is the path of a `liblapack.so`, normally the one
+/// `scripts/lapack-build.sh` builds: the oracle's reference LAPACK and BLAS,
+/// compiled so that every target computes x86_64's bits (no FMA contraction).
+/// The aarch64 lanes load it; elsewhere the default tries the system library
+/// and falls back to `R_HOME/lib/libRlapack.so` (built from GNU R's
+/// `src/modules/lapack` by `scripts/rlapack-build.sh`).
+/// A set `ROBIGO_LAPACK` that does not load is an error, never a silent fall
+/// back to another library. (GNU R links its LAPACK at build time, libRlapack
+/// in R_HOME/lib or the system one; robigo picks at run time instead.)
+/// (`named` is `ROBIGO_LAPACK`'s value; `r_home` is `R_HOME`'s value.)
 #[cfg(all(unix, not(robigo_no_c)))]
 fn open_lapack(
     named: Option<std::ffi::OsString>,
@@ -437,6 +458,9 @@ fn win_load_library_path(path: &std::path::Path) -> *mut libc::c_void {
             dw_flags: u32,
         ) -> *mut libc::c_void;
     }
+    // LOAD_WITH_ALTERED_SEARCH_PATH (0x00000008): search the DLL's own
+    // directory first so `R_HOME/lib/libRlapack.dll` finds its sibling
+    // `R_HOME/lib/libRblas.dll`. Windows requires backslashes with this flag.
     const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
     let bs = path.to_string_lossy().replace('/', "\\");
     let Ok(c_path) = std::ffi::CString::new(bs.as_bytes()) else {
@@ -632,6 +656,12 @@ fn svd_buf_requirements(job: u8, n: usize, p: usize, ldu: usize, ldvt: usize) ->
     }
 }
 
+/// Check whether `DGEBAL`/`ZGEBAL` would call `XERBLA(..., 3)` on a non-finite
+/// matrix. Mirrors `dgeev`/`zgeev`'s `ANRM > BIGNUM` `DLASCL` scaling followed
+/// by `DGEBAL`/`ZGEBAL`'s row-isolation peel (moved to `L+1..=N`), column-
+/// isolation peel (moved to `1..=K-1`), and `DISNAN(C+CA+R+RA)` check over the
+/// full `IDAMAX`/`IZAMAX` spans: `A(1..=L, i)` (non-row-isolated rows) and
+/// `A(i, K..=N)` (non-col-isolated columns) for each active `i` in `K..=L`.
 fn gebal_would_xerbla(n: usize, is_zero: impl Fn(usize, usize) -> bool, is_nan: impl Fn(usize, usize) -> bool) -> bool {
     if n <= 1 {
         return false;

@@ -19,6 +19,12 @@ impl Drop for RefuseFirst<'_> {
 }
 
 impl Cx {
+    /// `SETLEVELS(x, levs)` on a live object: a vector's GROWABLE bit
+    /// decides its vector cells (robigo-heap's `heapsize::object_cells`),
+    /// so the change moves its charge to the vector heap's use with it
+    /// (`Core::recharge`): unserialize's levels, read verbatim as GNU R's
+    /// ReadItem sets them.
+    ///
     /// # Safety
     /// `x` is a live object of this isolate's heap.
     pub unsafe fn set_levels(&self, x: Sexp, levs: u16) {
@@ -37,6 +43,15 @@ impl Cx {
         self.iso().poll.load(Ordering::Relaxed) != 0
     }
 
+    /// Raw pointer to the isolate's poll word (`AtomicU32`): nonzero when a
+    /// safepoint (such as `GC_DUE`) is pending. Valid for the isolate's
+    /// lifetime; native JIT code loads this word on back-edges and calls.
+    ///
+    /// Access contract: the word is read and written atomically everywhere in
+    /// Rust (`Ordering::Relaxed`), while native JIT code loads it with a plain
+    /// 32-bit load; sound only because the isolate is single-threaded and only
+    /// this thread touches the word. Native code must only ever read it: never
+    /// write through this pointer.
     #[inline(always)]
     pub fn poll_word_ptr(&self) -> *const u32 {
         self.iso().poll.as_ptr()
@@ -78,10 +93,18 @@ impl Cx {
         self.iso().poll.fetch_and(!PROF_DUE, Ordering::Relaxed) & PROF_DUE != 0
     }
 
+    /// Raw pointer to the isolate's atomic poll word for async-signal-safe
+    /// `PROF_DUE` signaling (Unix `SIGPROF` handler, `#138`).
+    ///
+    /// Valid for the isolate's lifetime; callers must clear any static pointer
+    /// before the isolate is dropped and only ever `fetch_or(PROF_DUE)`.
     pub fn poll_atomic_ptr(&self) -> *const std::sync::atomic::AtomicU32 {
         std::ptr::from_ref(&self.iso().poll)
     }
 
+    /// Install or clear the cold `Rprofmem()` vector-allocation reporting hook
+    /// (`#138`). `hook` receives `(&Cx, bytes)` and must not allocate on the R
+    /// heap or mutate `Core`.
     pub fn set_profmem_hook(&self, threshold: Option<usize>, hook: Option<fn(&Cx, usize)>) {
         fn trampoline(ctx: *const (), bytes: usize) {
             // SAFETY: `ctx` is the `Isolate` pointer installed below, which
@@ -162,6 +185,13 @@ impl Cx {
         self.reprintf(&r);
     }
 
+    /// The poll of a Rust loop whose allocation is not bounded by a constant
+    /// (docs/g3.md §3 item 4): call it after each chunk, with the loop's
+    /// inputs and partial results in roots, and reacquire every slice after
+    /// it. `bytes` is the chunk's bound, at most what the loop allocates
+    /// between two polls: E4 holds the loop to it, and it stays below
+    /// [`LARGE`] (asserted in debug builds), since a larger chunk is one
+    /// allocation, which [`Cx::alloc_rooted`] serves.
     #[inline(always)]
     pub fn poll_alloc(&mut self, bytes: usize) -> RResult<()> {
         debug_assert!(bytes < LARGE, "robigo: a poll_alloc chunk of {bytes} bytes (at most LARGE; use alloc_rooted)");
@@ -228,6 +258,9 @@ impl Cx {
         unsafe { self.iso().core() }.set_max_vsize(bytes)
     }
 
+    /// Hold the torture set now through the start (robigo-heap's
+    /// `Core::hold_torture_until_armed`): only the embedder that will call
+    /// [`Cx::arm_torture_after_start`] holds, before the start allocates.
     pub fn hold_torture_until_armed(&mut self) {
         // SAFETY: one call into the core, which calls nothing of ours.
         unsafe { self.iso().core() }.hold_torture_until_armed()

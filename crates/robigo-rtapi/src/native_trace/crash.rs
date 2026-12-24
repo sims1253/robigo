@@ -1,3 +1,50 @@
+//! The crash handler: `SIGSEGV`, `SIGBUS`, `SIGILL` and `SIGABRT` print
+//! the frames, then the signal's previous disposition takes over.
+//!
+//! Best effort, and what it relies on:
+//!
+//! - it runs on an alternate signal stack (1 MiB, mapped at [`install`]
+//!   on the R thread only), so a C stack overflow there, whose fault comes
+//!   with no stack left, is still reported. The handlers are process-wide:
+//!   a crash on another thread (a native library's worker) runs on that
+//!   thread's own stack, where an overflow cannot be reported, and shows
+//!   no package frames from the isolate's chain (that thread has none);
+//! - glibc's `backtrace` is not async-signal-safe only because its first
+//!   call loads libgcc_s, which [`super::capture::preload`] did at start;
+//!   libgcc's unwinder then reads unwind tables in place and steps over
+//!   the kernel's signal frame. It also reads the code at a pc it has no
+//!   table for, which faults again after a fault fetching that code (a
+//!   call through a bad function pointer): then the walk starts from the
+//!   caller instead, whose return address the call left at `rsp`;
+//! - the frames of the package code around every export running come from
+//!   the isolate's chain of C segments (plain loads; [`capture`]), so a
+//!   fault inside an API function that a package passed a bad object
+//!   shows the package's call;
+//! - `dladdr1` and `dl_iterate_phdr` (the unwinder's, and the check of what
+//!   may be read, [`capture::readable`]) take the dynamic loader's lock: a
+//!   crash inside the loader (in `dlopen`, say) can hang the report;
+//! - the text is formatted on the handler's stack (`core::fmt`, no
+//!   allocation) and written with one `write`;
+//! - file and line (the `native-trace-dwarf` feature) need allocation,
+//!   which a handler must not do: a child made with `_Fork`, which is
+//!   async-signal-safe, reads the DWARF and writes the record; the handler
+//!   waits for it at most [`CHILD_WAIT_MS`] (then kills it, and waits at
+//!   most a second more to reap it) and writes the record without source
+//!   lines if it fails, hangs (a lock the crash left held is held in the
+//!   child too) or does not write all of it;
+//!
+//! It disturbs nothing else: robigo installs no other handler of these
+//! signals (its C stack check is `R_CStackLimit`'s, made before each call
+//! deepens the stack, and the JIT uses no signals); the previous handler,
+//! Rust's own stack-overflow report for `SIGSEGV`/`SIGBUS` or the default,
+//! is put back before the handler returns: a fault re-executed gets its
+//! original delivery again, and a signal whose delivery does not repeat
+//! (`kill`, `sigqueue`, `abort`) is raised again, with new siginfo that
+//! names this process as the sender. The four signals are blocked on the
+//! reporting thread while the handler runs, so a second one there waits
+//! for the report to end; a crash inside the report, or on another thread
+//! meanwhile, is not reported (it finds the report busy and chains). Forked children inherit the handlers
+//! and report with their own pid.
 use super::capture::{self, Block, Frames, Grab};
 use super::render::{self, Fixed};
 use std::cell::UnsafeCell;
@@ -108,6 +155,9 @@ unsafe fn report(sig: c_int, info: *mut libc::siginfo_t, uc: *mut c_void) {
             None => frames.push(pc),
         }
     } else {
+        // libgcc would read the code at pc (its signal-frame check) and
+        // fault again. The call pushed its return address at rsp: the walk
+        // goes on from the caller.
         frames.push(pc);
         // SAFETY: the kernel's ucontext; rsp is the thread's stack pointer
         // at the fault (a bad one faults again here, and the second fault
@@ -127,6 +177,9 @@ unsafe fn report(sig: c_int, info: *mut libc::siginfo_t, uc: *mut c_void) {
         };
         capture::walk(&b, &mut frames);
     }
+    // a fault inside an export's Rust code ends the walk at its stub: the
+    // package code around every export running follows (from the thread's
+    // own stack above the interrupted rsp, not this alternate stack)
     capture::segments(&mut frames, sp);
     let mut hb = [0u8; 256];
     let mut head = Fixed::new(&mut hb);

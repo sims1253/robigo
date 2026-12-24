@@ -115,6 +115,9 @@ fn prepare(sink: &Sink) -> Result<Option<Stream>, String> {
         Sink::Default => format!("robigo-native-trace.{}.log", std::process::id()).into_bytes(),
         Sink::File(p) => p.clone(),
     };
+    // absolute now: the file is opened at the first record, after R code
+    // may have changed the working directory (setwd(tempdir()), which goes
+    // at exit)
     let path = if path.starts_with(b"/") {
         path
     } else {
@@ -148,6 +151,9 @@ fn prepare(sink: &Sink) -> Result<Option<Stream>, String> {
     Ok(Some(Stream::File(c)))
 }
 
+/// The stream's descriptor, the file opened at the first record
+/// (`O_APPEND`; close-on-exec, so that `system()`'s commands do not inherit
+/// it). Async-signal-safe: `open`, and atomics.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[allow(clippy::disallowed_methods)] // inputs: the trace's own log file, a diagnostic no R code sees
 fn stream() -> i32 {
@@ -177,12 +183,26 @@ fn stream() -> i32 {
     }
 }
 
+/// Write one record whole (async-signal-safe: [`stream`], `write` and the
+/// signal-mask calls of [`write_all`]); whether all of it was written.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) fn emit(bytes: &[u8]) -> bool {
     let fd = stream();
     fd >= 0 && write_all(fd, bytes)
 }
 
+/// `bytes` to `fd` with `SIGPIPE` blocked: a pipe sink (`fd:N`) whose
+/// reader is gone must not kill the process while it reports, in a crash
+/// handler before the crash's own signal takes over. The write then fails
+/// with `EPIPE`, and the `SIGPIPE` it made, pending while blocked, is taken
+/// before the mask is put back, unless one was pending already (someone
+/// else's, which stays). The thread's mask is `pthread_sigmask`'s;
+/// `sigtimedwait` with a zero timeout is the kernel's `rt_sigtimedwait`
+/// and does not wait (not on POSIX's list of async-signal-safe calls, but
+/// a bare system call in glibc). Two edges remain: `sigpending` sees the
+/// process's pending signals too, so with one pending there ours is kept
+/// and delivered as well; and another thread's `SIGPIPE` sent to this
+/// thread between the two calls merges with ours and is taken with it.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn write_all(fd: c_int, bytes: &[u8]) -> bool {
     // SAFETY: sigset_t is plain C data the sig* calls fill; the masks are

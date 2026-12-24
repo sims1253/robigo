@@ -20,6 +20,9 @@ pub struct GrDevicesState {
     pub palette_size: Cell<usize>,
     pub palette: RefCell<Vec<u32>>,
     pub palette0: RefCell<Vec<u32>>,
+    /// Per-isolate NUL-terminated scratch buffer for `incol2name` (`#RRGGBB[AA]`).
+    /// Boxed inside `Box<GrDevicesState>` so its address is stable for the
+    /// lifetime of the isolate.
     pub col_buf: UnsafeCell<[u8; 10]>,
     pub cairo_init: Cell<c_int>,
     pub cairo_dev: Cell<*const c_void>,
@@ -94,6 +97,10 @@ pub fn can_snapshot(cx: &Cx) -> Result<(), &'static str> {
     {
         return Err("grDevices Cairo state initialized");
     }
+    // `next_device_id` is a monotonic internal counter used solely as
+    // `active_fonts` keys and never escapes to R; once all fonts are released
+    // its value is unobservable, so resetting it in `GrDevicesState::new()` is
+    // equivalent to the live state.
     if !st.active_fonts.borrow().is_empty() {
         return Err("grDevices device/font state modified");
     }
@@ -102,6 +109,8 @@ pub fn can_snapshot(cx: &Cx) -> Result<(), &'static str> {
     }
     let pal = st.palette.borrow();
     let pal0 = st.palette0.borrow();
+    // Only the observable prefix `pal[..palette_size]` (and `pal0[..palette_size]`)
+    // is ever read; palette setters do not zero trailing slots past `palette_size`.
     if pal.len() != MAX_PALETTE_SIZE
         || pal0.len() != MAX_PALETTE_SIZE
         || pal[..DEFAULT_PALETTE.len()] != DEFAULT_PALETTE

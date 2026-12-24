@@ -675,6 +675,10 @@ pub(crate) fn try_eval_debug_special<'o>(
     } else {
         return Ok(Some(out));
     };
+    // Verify the symbol resolves to the exact base special (or `(`); if it
+    // resolves to something else (e.g. an active binding returning `quote` or
+    // a shadowed function), apply that already-resolved function once without
+    // re-invoking the lookup.
     let depthsave = cx.eval_depth_enter()?;
     let r = cx.scope(|cx, s| {
         let sym = s.root(cx, e.bind(cx).as_cons().unwrap().car());

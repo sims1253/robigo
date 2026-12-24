@@ -7,6 +7,17 @@ const EXPR: usize = 0;
 const ENV: usize = 1;
 const FUN: usize = 2;
 
+/// `checkTailPosition(call, code, rho)`: `call` is `code`, or the last
+/// expression of a `{`, or either branch of an `if`, recursively. The
+/// test is by identity: the call is the cell of the body itself, in the
+/// AST interpreter and in compiled code alike, because the compiler's
+/// constant pool holds the body's own call cells, not copies (`compile.rs`'s
+/// `k`), and `code` is `BODY_EXPR`, the body's AST (a byte-code body's
+/// source: its constant 0, whose cells cmp.R's constants share too). Where
+/// GNU R's pool gives a call the first `identical()` constant
+/// (`do_putconst`), so does robigo-rt's under `Bc` (compile.rs's `kv`
+/// for a call's constant): the same call text twice in a compiled body is
+/// in tail position only at its first appearance there.
 // R: eval.c:checkTailPosition
 fn check_tail_position(cx: &Cx, call: Ref<'_>, code: Ref<'_>) -> bool {
     let st = prims::state(cx);
@@ -123,6 +134,8 @@ pub fn do_tailcall<const TAILCALL: bool>(
             // (maybe have an optional diagnostic about why no tail call?)
             return crate::eval(cx, expr, rho, out);
         }
+        // computing the function before the jump allows the idiom
+        // Tailcall(sys.function(), ...) to be used
         let head = s.root(cx, expr.bind(cx).as_cons().expect("robigo: checked: a call").car());
         let fun = s.out(cx).root();
         let o = fun.reset(cx);

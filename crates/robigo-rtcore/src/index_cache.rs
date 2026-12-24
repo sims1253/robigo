@@ -1,3 +1,18 @@
+//! Per-isolate transient hash indexes for large named vectors (`NameCache`)
+//! and objects with many attributes (`AttrCache`).
+//!
+//! Both caches start completely empty (0 heap bytes at startup) and only
+//! activate when a `STRSXP` names vector has at least [`NAME_MIN_LEN`]
+//! elements or an object's attribute pairlist has at least [`ATTR_MIN_LEN`]
+//! nodes.
+//!
+//! # Validity & GC safety
+//!
+//! Entries store raw `Sexp` identities valid only while no GC collection has
+//! run (`gc_gen == core.stats.collections`) and no native C call has run
+//! (`call_out` / `call_native*` clears both caches). In-place mutations in
+//! Rust (`UniqueList`, `grow_in_place`, `remove_attrib`, `set_attrib_list`)
+//! invalidate or incrementally update the affected slot.
 #![allow(unsafe_code)]
 
 use crate::handle::{Char, Encoding, Ref};
@@ -41,6 +56,7 @@ fn char_eq_fast(a: Char<'_>, b: Char<'_>) -> bool {
 }
 
 struct NameSlot {
+    /// Raw identity of the `STRSXP` vector (compared against a live `Ref`, never dereferenced).
     sexp: usize,
     len: usize,
     table: Vec<u32>,

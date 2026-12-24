@@ -347,6 +347,10 @@ fn math2(cx: &mut Cx, call: Root<'_>, sa: Root<'_>, sb: Root<'_>, f: fn(f64, f64
 }
 
 // R: arithmetic.h:R_log
+/// bcEval's `math1funs` (eval.c): the function `MATH1`'s index names, the
+/// C library's (or nmath's) as the table has it, never `do_math1`'s
+/// wrappers, whose exact answers at `x == 0` drop `-0`; and whether it is
+/// nmath's, which may queue a warning (`ML_WARNING`).
 // R: eval.c:math1funs
 pub const BC_MATH1: [(&str, fn(f64) -> f64, bool); 24] = [
     ("floor", f64::floor, false),
@@ -510,6 +514,8 @@ pub fn do_log1arg<const CODE: i32>(
     let base = if CODE == 10010 { 10.0 } else { 2.0 };
     cx.scope(|cx, s| {
         let tmp = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&[base])?.finish().into())))?;
+        // dispatch again, on `log(x, base)` with (x, base): a call through
+        // a `.default` name skips the first (DispatchGroup), not this one
         let call2 = s.capture(cx, |cx, o| {
             cx.build(o, |cx| {
                 let log = cx.install(b"log")?;
@@ -581,6 +587,9 @@ fn ratan(x: f64) -> f64 {
     if x.abs() <= (1.5 * f64::EPSILON).sqrt() { if x == 0.0 { 0.0 } else { x } } else { x.atan() }
 }
 
+/// `math1_ari(sa, f, arg, res, lcall)`'s element: `res` where `x == arg`
+/// (so `-0` too), else `f(x)`. One function per row, so that `math1`
+/// takes a plain function pointer as GNU R's does.
 macro_rules! ari {
     ($($name:ident = $f:expr, $arg:literal, $res:literal;)*) => {$(
         // R: arithmetic.c:math1_ari

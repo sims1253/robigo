@@ -107,6 +107,9 @@ impl Resolved {
 }
 
 enum SymId {
+    /// A name: its first string in the native encoding (`translateChar`),
+    /// or the translation's error, which `resolveNativeRoutine` raises
+    /// where GNU R translates it (after `PACKAGE` and the namespace).
     Name(Result<Vec<u8>, String>),
     Ref(*const c_void),
 }
@@ -555,6 +558,8 @@ fn args_to_pairlist<'s>(cx: &mut Cx, s: robigo_rtcore::Scope<'s>, args: Args<'_>
     Ok(list)
 }
 
+/// Whether `dd` is still registered in the isolate's live device table
+/// (a callback like `dev.off()` can force-unlock and free a device).
 fn is_device_alive(cx: &Cx, dd: *mut crate::graphics::abi::GEDevDesc) -> bool {
     !dd.is_null() && crate::graphics::state::find_device_index(crate::graphics::state::graphics_state(cx), dd) != 0
 }
@@ -1261,6 +1266,8 @@ fn dot_code(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out
             marshaled.push(m);
         }
 
+        // Bind passthrough SEXP addresses immediately before the native call so
+        // no warning handler during marshaling can move them before pinning.
         for (na, m) in marshaled.iter().enumerate() {
             if let MarshaledArg::Passthrough(idx) = *m {
                 cargs[na] = coerced_roots[idx].bind(cx).sexp().as_ptr().cast();
@@ -1419,6 +1426,8 @@ fn dot_code(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out
                         for (i, &p) in ptrs.iter().enumerate() {
                             let bytes = if copy && p == orig_ptrs[i] {
                                 let base = &_bufs[i];
+                                // Validate under-run and over-run guards before decoding so
+                                // an overwritten NUL terminator never reads past the buffer.
                                 if base[..NG].iter().any(|&b| b != FILL) {
                                     return Err(cx.error(&format!(
                                         "array under-run in .C(\"{sym_name}\") in character argument {}, element {}",

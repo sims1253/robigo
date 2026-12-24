@@ -267,11 +267,17 @@ pub(super) fn restore_after_load(
 }
 
 impl Cx {
+    /// The class object of `c`, which [`Cx::make_own_class_object`] has
+    /// made. Its global is a root the moving collector updates: read it
+    /// after any collection, never keep it across one.
     fn own_class_object(&self, c: OwnClass) -> Sexp {
         let g = self.ext::<OwnClasses>().expect("robigo: the classes are made").0.borrow();
         g[c.index()].as_ref().expect("robigo: the class is made").bind(self).sexp()
     }
 
+    /// Make the class objects of this isolate the first time: all of them
+    /// at once, so that a method under `&Cx` can make an instance of
+    /// another class ([`Cx::coerce_compact`]).
     fn make_own_classes(&mut self) -> RResult<()> {
         if self.ext::<OwnClasses>().is_some_and(|c| c.0.borrow().iter().all(Option::is_some)) {
             return Ok(());
@@ -336,6 +342,8 @@ impl Cx {
         let res = out.root();
         self.build(out, |cx| {
             let info: Ref<'_> = cx.alloc_copy(&[n as f64, n1, inc])?.finish().into();
+            // (read in the closure: a retry follows a collection, which may
+            // have moved the class object)
             let class = cx.own_class_object(c);
             // SAFETY: the class object is held by a global (immortal for
             // this isolate's life) and `info` is fresh; the flag is set
@@ -354,6 +362,19 @@ impl Cx {
         Ok(())
     }
 
+    /// Construct a runtime-owned allocating `deferred_string` ALTREP (`STRSXP`,
+    /// `OWN_ALTREP` + `AltrepStorage::DeferredString`, `#1273`) backed by an
+    /// `INTSXP` source vector `src` (standard or `CompactIntseq`).
+    ///
+    /// Integer decimal formatting matches GNU R independently of `scipen` and
+    /// `OutDec`; `REALSXP` deferred formatting (which requires capturing those
+    /// options) is intentionally rejected until `as.character()` wires up full
+    /// deferred-string creation.
+    ///
+    /// Marks `src` immutable (`MARK_NOT_MUTABLE`, matching GNU R's
+    /// `R_deferred_coerceToString`) before capturing it in `data1`, and
+    /// releases `data1` once materialized into `data2`. Reading elements
+    /// allocates `CHARSXP`s under `&mut Cx` (Tier 3 rooted fallible access).
     pub fn new_deferred_string(&mut self, src: Root<'_>, out: Out<'_>) -> RResult<()> {
         let st = src.bind(self).sexptype();
         if st != INTSXP {
@@ -384,6 +405,8 @@ impl Cx {
         Ok(())
     }
 
+    /// Length of a `DeferredString` ALTREP: `data2`'s length once materialized
+    /// (since `data1` is released on materialization), else `data1`'s length.
     pub(crate) fn deferred_string_len(&mut self, x: Root<'_>) -> RResult<usize> {
         {
             let xv = x.bind(self);
@@ -408,6 +431,14 @@ impl Cx {
         })
     }
 
+    /// Format element `i` of a `DeferredString` ALTREP whose length `len` the
+    /// caller has already resolved (avoiding repeated `deferred_string_len`
+    /// calls in materialization/duplication loops).
+    ///
+    /// The returned `CHARSXP` is unrooted: it stays valid only until the next
+    /// allocation (the collector moves), so callers must root it (`s.root` /
+    /// `s.capture`, or route through [`Cx::altstring_elt_root`]) before
+    /// anything else allocates.
     pub(crate) fn deferred_string_elt_of_len(&mut self, x: Root<'_>, i: usize, len: usize) -> RResult<Sexp> {
         debug_assert!(i < len);
         // Fast path if already materialized into data2.
@@ -442,6 +473,13 @@ impl Cx {
         })
     }
 
+    /// Format element `i` of a `DeferredString` ALTREP as a `CHARSXP` (allocating
+    /// under `&mut Cx`, or reading the materialized `data2` cache).
+    ///
+    /// The returned `CHARSXP` is unrooted: it stays valid only until the next
+    /// allocation (the collector moves), so callers must root it (`s.root` /
+    /// `s.capture`, or route through [`Cx::altstring_elt_root`]) before
+    /// anything else allocates.
     pub(crate) fn deferred_string_elt(&mut self, x: Root<'_>, i: usize) -> RResult<Sexp> {
         let len = self.deferred_string_len(x)?;
         if i >= len {
@@ -513,6 +551,15 @@ impl Cx {
         self.new_compact(c, n, n1, inc, out)
     }
 
+    /// `coerceVector`'s `ALTREP_COERCE` under `&Cx`: the class's `Coerce`
+    /// of a compact integer sequence to double, a compact real sequence of
+    /// the same range (`compact_intseq_Coerce`), marked not mutable. It is
+    /// made expanded: `coerceVector`'s callers read the result through
+    /// `REAL` (expanding it in GNU R), which a `&Cx` caller cannot do, and
+    /// the expansion costs what the standard coercion's vector would. None
+    /// when the class has no coercion to `t` (GNU R's NULL: the standard
+    /// coercion runs), and for a sequence with attributes, which the
+    /// standard coercion copies (`SHALLOW_DUPLICATE_ATTRIB`) the same.
     // R: coerce.c:coerceVector, altclasses.c:compact_intseq_Coerce
     pub fn coerce_compact<'g>(&'g self, x: Ref<'g>, t: u8) -> Result<Option<Ref<'g>>, crate::NeedGc> {
         if x.own_class() != Some(OwnClass::CompactIntseq)
@@ -566,6 +613,8 @@ impl Cx {
         self.scope(|cx, s| {
             let o = s.out(cx);
             let v = o.root();
+            // allocVector, which may collect first (docs/g3.md §3 item 3:
+            // a large `&Cx` request while a collection is due is a bug)
             match c {
                 OwnClass::CompactIntseq => {
                     let (n1, inc) = (n1 as i64, inc as i64);
@@ -649,6 +698,13 @@ impl Cx {
         if args.any_altrep() { self.materialize_each(args) } else { Ok(()) }
     }
 
+    /// [`Cx::materialize_args`] for the subset and subassign defaults
+    /// (`[`, `[[`, `[<-`, `[[<-`), which read `x`, the first argument, by
+    /// element (`ExtractSubset`'s `*_ELT`) or copy it (`Duplicate`'s
+    /// `Get_region`) and expand only the subscripts and the value they
+    /// read through `INTEGER` and `REAL`. One of robigo's compact
+    /// sequences with attributes (as only `unserialize` makes one: a `dim`,
+    /// say) is expanded all the same, for the matrix and array paths.
     // R: subset.c:ExtractSubset, subscript.c:integerSubscript
     #[inline(always)]
     pub fn materialize_subset_args(&mut self, args: crate::Args<'_>) -> RResult<()> {

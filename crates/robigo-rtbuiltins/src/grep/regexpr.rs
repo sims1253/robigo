@@ -163,6 +163,8 @@ impl<'s> CommonRoots<'s> {
     }
 }
 
+/// Build one `regexpr` result, separating `st`, `ml`, `cs`, `cl` across `&Cx`
+/// intervals when any vector is `>= LARGE` bytes (Rule 1).
 fn build_regexpr_hits(cx: &mut Cx, out: Out<'_>, res: &Res, h: &Hits) -> RResult<()> {
     if !hits_has_large_vec(h) {
         return cx.build_with(out, |cx| {
@@ -176,6 +178,9 @@ fn build_regexpr_hits(cx: &mut Cx, out: Out<'_>, res: &Res, h: &Hits) -> RResult
     })
 }
 
+/// Build one `Hits` element whose vectors may be `>= LARGE` bytes, allocating
+/// each large integer vector in its own `&Cx` build so collections run between
+/// them (Rule 1).
 fn build_large_hits(cx: &mut Cx, out: Out<'_>, common: &CommonRoots<'_>, h: &Hits, rows: usize) -> RResult<()> {
     let ans = out.root();
     cx.build(out, |cx| Ok(cx.alloc_copy(&h.st)?.finish().into()))?;
@@ -603,6 +608,8 @@ fn gregexpr_fixed(pat: &[u8], s: &[u8], use_bytes: bool, use_utf8: bool, patlen:
     h
 }
 
+/// `R_pcre2_gregexpr(...)`: every match from the subject's start, with no
+/// `PCRE2_NOTBOL`.
 // R: grep.c:R_pcre2_gregexpr
 fn pcre_gregexpr(re: &Pcre, s: &[u8], use_utf8: bool, cc: usize, i: usize, rep: &mut Report) -> Result<Hits, Fail> {
     let slen = s.len();

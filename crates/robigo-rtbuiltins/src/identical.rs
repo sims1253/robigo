@@ -23,6 +23,10 @@ fn keep_src_attrs(t: u8, ignore_srcref: bool, strip_body_src: bool, name: &[u8])
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NotYet(pub &'static str);
 
+/// `Seql(a, b)`: the same CHARSXP, or (not both cached with the same known
+/// encoding) the same text after translation to UTF-8; `bytes` strings
+/// compare as bytes only with each other. `NA_STRING` equals only itself:
+/// GNU R's is cached, so the pointer test tells it from a string `"NA"`.
 // R: memory.c:Seql
 pub fn seql(cx: &Cx, a: Char<'_>, b: Char<'_>) -> bool {
     if a == b {
@@ -213,6 +217,12 @@ fn compute_identical_inner(cx: &Cx, x: Ref<'_>, y: Ref<'_>, flags: u32) -> Resul
             if !compute_identical(cx, a.formals(), b.formals(), flags)? {
                 return Ok(false);
             }
+            // the source expressions, unless byte code is compared (robigo
+            // keeps no srcrefs: R_body_no_src is BODY_EXPR). A closure
+            // JIT-compiled by robigo-rt keeps its AST body with
+            // `extra::closure::BYTECODE` set (where GNU R has a BCODESXP):
+            // if only one is compiled, they differ; if both are compiled and
+            // either uses the JIT mark, compare their source expressions.
             let (ba, bb, body_flags) = if flags & IDENT_USE_BYTECODE == 0 {
                 let bf = if ignore_srcref { flags | IDENT_STRIP_BODY_SRC } else { flags };
                 (crate::bytecode::expr(cx, a.body()), crate::bytecode::expr(cx, b.body()), bf)

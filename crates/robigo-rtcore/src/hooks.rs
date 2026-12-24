@@ -38,6 +38,8 @@ pub struct ErrorCond<'a> {
     pub subclass: Option<&'static str>,
     pub msg: &'a [u8],
     pub fields: &'a [(&'static str, Root<'a>)],
+    /// `R_signalErrorConditionEx`'s `exitOnly`: calling handlers are not
+    /// run (a C stack overflow's: they might overflow again).
     pub exit_only: bool,
 }
 
@@ -66,6 +68,11 @@ pub type FindSymbolFn = fn(&Cx, &[u8]) -> bool;
 pub struct Generic {
     pub name: &'static str,
     pub group: Option<&'static str>,
+    /// `DispatchOrEval`'s `dropmissing`: drop `R_MissingArg` from the
+    /// arguments it evaluates. GNU R reads it only for unevaluated
+    /// arguments (a special's); `is.na` and `is.nan` set it as their
+    /// `DispatchOrEval` calls do, with evaluated arguments, where it has no
+    /// effect, so no dispatch here reads it.
     pub drop_missing: bool,
     pub args_evaluated: bool,
 }
@@ -382,6 +389,11 @@ impl Cx {
         (self.iso().hooks.get().eval_call)(self, call, env, out)
     }
 
+    /// `eval` of the expression a byte-code promise holds, through
+    /// [`Hooks::eval_bytecode`] when `bytecode`, else [`Cx::eval`]:
+    /// `forcePromise`'s `eval(PRCODE(e), PRENV(e))` under its `PROTECT(e)`
+    /// (byte code's `eval` nests a level for it, so its excess stays;
+    /// the AST's code starts one protection deeper, [`crate::ppacct`]).
     // R: eval.c:forcePromise
     #[inline]
     pub fn eval_promise_code(&mut self, expr: Root<'_>, env: Root<'_>, bytecode: bool, out: Out<'_>) -> RResult<()> {
@@ -528,6 +540,8 @@ impl Cx {
         })
     }
 
+    /// Install the per-isolate gettext lookup hook (kept outside `Hooks` so
+    /// hot `hooks.get()` copies stay unchanged).
     pub fn set_gettext_hook(&mut self, f: GettextFn) {
         self.iso().gettext.set(f);
     }

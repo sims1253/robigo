@@ -93,6 +93,10 @@ pub unsafe fn r_missing(cx: &mut Cx, act: &Act, var: Sexp) -> RResult<bool> {
     unsafe { missing_in(cx, act.rho(), var) }
 }
 
+/// `R_missing(var, rho)` for an environment `rho` (`do_bind`'s
+/// `missing(deparse.level)`). Out of line: `vm::run` inlines
+/// [`r_missing`], whose code a second inlined caller would change.
+///
 /// # Safety
 /// `var` is a live symbol of `cx`'s isolate; `rho` a live, rooted
 /// environment.
@@ -137,6 +141,10 @@ unsafe fn promise_missing(cx: &mut Cx, value: ArgValue, seen: &mut Vec<(usize, u
         let (expr, env) = match value {
             ArgValue::Obj(p) if p.typ() == PROMSXP => {
                 let p = root_promise(p, cx.nil().sexp());
+                // R_missing looks at any promise; R_isMissing at unforced
+                // ones only, which `R_isMissing(sym, R_NilValue)` (a forced
+                // promise's PRENV) also answers FALSE; PREXPR, byte code's
+                // first constant for a promise of compiled code
                 (bytecode_expr(p.cdr(), cx.nil().sexp()), p.tag())
             }
             ArgValue::Delayed { expr, env } => (expr, env),
@@ -150,6 +158,10 @@ unsafe fn promise_missing(cx: &mut Cx, value: ArgValue, seen: &mut Vec<(usize, u
     }
 }
 
+/// `R_isMissing(symbol, rho)`. GNU R marks a promise PRSEEN while it looks
+/// through it, and a cycle answers TRUE; here the bindings looked through
+/// are remembered instead, so no argument slot is written.
+///
 /// # Safety
 /// `symbol` live, `rho` live (an environment or R_NilValue), reachable from
 /// a rooted frame.

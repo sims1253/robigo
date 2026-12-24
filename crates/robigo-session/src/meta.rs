@@ -5,6 +5,9 @@ pub struct CliMeta {
     pub build_id: &'static str,
 }
 
+/// `robigo-rt-commit:<commit>\n`, then NULs, in 64 bytes (a 40-digit commit
+/// fits; a longer value is cut). Embedded by each binary in a `#[used] static`
+/// so `scripts/rt-builder.sh` can identify what built an `R_HOME` tree.
 pub const fn build_commit(commit: &str) -> [u8; 64] {
     let mut out = [0u8; 64];
     let head = b"robigo-rt-commit:";

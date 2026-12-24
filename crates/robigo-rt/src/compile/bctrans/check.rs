@@ -1,3 +1,20 @@
+//! The byte code's operands checked before it is translated (#976, layer
+//! 1): what bcEval and the translation read each operand as, by opcode
+//! (GNU R 4.6.2's eval.c): a constant index of a kind, a label, or a plain
+//! count. GNU R checks none of this (its compiler never makes code that
+//! breaks it, and bcEval reads code it is handed as it is), so code made
+//! another way (`.Internal(mkCode)`, a crafted serialization or lazy-load
+//! database) can crash it. robigo-rt refuses it instead: the translation
+//! stops with [`Need::Malformed`], and the code raises "robigo: malformed
+//! byte code: ..." when it runs.
+//!
+//! After [`check`], the translation's reads of the constants (`k(i.a[n])`)
+//! are within the pool, and each constant is of the kind its operand
+//! names: a call is a proper list (a `LANGSXP` whose `CDR`s are pairlist
+//! cells ending in `NULL`), so walking its arguments ends. An argument's
+//! cell may be a `LANGSXP` as well as a `LISTSXP`: the native pipe's call
+//! holds its first argument in one (gram.y's `xxpipe`: `lcons(fun,
+//! lcons(lhs, args))`), and cmp.R keeps it in the code's constants.
 use super::BcIns;
 use super::opc::*;
 use robigo_heap::Sexp;
@@ -59,6 +76,8 @@ const OPERANDS: [&[K]; 256] = {
     t
 };
 
+/// The longest argument list a call constant may have: the matcher's
+/// limit (`args.rs`'s `NO`), past which a walk of a cyclic list stops.
 const MAX_ARGS: usize = u16::MAX as usize;
 
 /// # Safety
@@ -167,6 +186,10 @@ impl Checker {
                     Label if v < 0 || v as usize > self.code_len => {
                         return Err(format!("{}'s label {v} is outside the code", name(i.op)));
                     }
+                    // cmp.R's labels go forward but for GOTO's (a loop's
+                    // back edge, which the translation polls at) and
+                    // STEPFOR's (the body's start): a jump back from any
+                    // other would loop where no poll is
                     Label if (v as usize) <= i.at && !matches!(i.op, GOTO | STEPFOR) => {
                         return Err(format!("{}'s label {v} is not after it", name(i.op)));
                     }

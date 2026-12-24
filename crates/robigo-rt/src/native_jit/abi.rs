@@ -1,3 +1,11 @@
+//! Shared ABI between Rust and Cranelift-compiled Tier 1 native code.
+//!
+//! Native code never allocates, never triggers GC, and never holds unrooted
+//! `Sexp` pointers across any call that can allocate or collect (`docs/g3.md`
+//! §3, §9.2). Whenever a guard fails, an interrupt/safepoint is pending, or a
+//! slow path is needed, native code writes back state and returns to Rust,
+//! which resumes the VM at the exact op (`deopt_pc`) or falls back to the VM
+//! call (`STATUS_BAIL`).
 #![allow(unsafe_code)]
 
 use robigo_heap::Sexp;
@@ -7,6 +15,7 @@ use std::mem::offset_of;
 
 pub const STATUS_OK: u8 = 0;
 pub const STATUS_DEOPT: u8 = 1;
+/// Pure closure bailed before any observable effect: run the VM call from scratch.
 pub const STATUS_BAIL: u8 = 2;
 
 pub const VIS_KEEP: u8 = 0;
@@ -127,6 +136,17 @@ pub const OFF_FOR_STEPPED: i32 = offset_of!(ForDesc, stepped) as i32;
 pub const OFF_FOR_ACTIVE: i32 = offset_of!(ForDesc, active) as i32;
 pub const FOR_DESC_SIZE: i32 = size_of::<ForDesc>() as i32;
 
+/// Read-only poll check invoked by native code once every 1024 back-edges or
+/// recursive calls (matching `bcEval`'s `BC_COUNT_DELTA = 1023`).
+///
+/// NEVER allocates, NEVER collects, and NEVER runs R code, so live native
+/// registers remain valid across the call.
+///
+/// Returns `1` if a safepoint (`GC_DUE`), pending finalizer, user interrupt,
+/// active time limit, or active embedding `R_ProcessEvents` callback requires
+/// handing control back to the VM; returns `0` if execution may continue
+/// cleanly.
+///
 /// # Safety
 /// `cx_ptr` must point to a valid `&Cx` on the caller's stack for the duration
 /// of the native call.
@@ -231,6 +251,16 @@ pub(crate) unsafe extern "C" fn jit_logbase(ctx: *mut JitCtx, a: f64, b: f64) ->
     res
 }
 
+/// Non-collecting fast path for `VECSXP` list element subassignment `l[[idx1]] <- scalar`.
+///
+/// Allocates a length-1 atomic vector via `Cx::alloc_vector_raw` (which NEVER triggers GC;
+/// it returns `Err(NeedGc)` if the nursery is full or GC is due), optionally grows `l` in
+/// place within its `truelen` capacity (`vd.start`), and writes the element via
+/// `Sexp::set_elt` (maintaining GC write barriers and refcnts).
+///
+/// Returns `0` on success; returns `1` (with zero observable mutation) when deopt to the
+/// VM is required (`!writable`, `idx1 < 1`, `idx1 > capacity`, or `NeedGc`).
+///
 /// # Safety
 /// `ctx` and `vd` must point to live, valid structs for the duration of the call; `vd.step`
 /// must hold a live plain unshared `VECSXP` `Sexp` pointer of this isolate when `vd.writable != 0`.
@@ -324,6 +354,14 @@ pub(crate) unsafe extern "C" fn jit_list_get_scalar(
     0
 }
 
+/// Effectful `<<-` super-assignment helper for G8 optimizing-tier closures (`#1277`).
+///
+/// Attempts a non-collecting `setVar` of a scalar (`jtype`: `0 = Real`, `1 = Int`,
+/// `2 = Lgl`) for immortal symbol `sym_raw` starting in enclosing environment
+/// `enclos_raw`. Returns `1` iff the store committed cleanly (never replay!), or
+/// `0` if the binding is locked/active/missing, frame profiling is active, or GC
+/// is due — leaving all state untouched so the caller deopts at `pre_deopt`.
+///
 /// # Safety
 /// `cx_ptr` must be a valid exclusive `*mut robigo_rtcore::Cx` for the duration
 /// of this call; `enclos_raw` must be a live `ENVSXP` and `sym_raw` an immortal

@@ -1,3 +1,10 @@
+//! The raw layer of the evaluator core (docs/g3.md §2.1: "raw |
+//! `robigo_heap::Sexp` | heap, rtapi, the evaluator core | audited
+//! `unsafe`"): what `robigo-rt`'s VM needs beyond the safe facade, each
+//! function with its contract. The VM keeps every object it holds across a
+//! safepoint in a value-stack slot ([`crate::Scope::frame`]), so these
+//! functions hand out raw `Sexp`s that the caller roots before its next
+//! `&mut Cx` call.
 #![allow(unsafe_code)]
 
 use crate::isolate::Cx;
@@ -27,6 +34,11 @@ impl Cx {
         unsafe { self.iso().ext_mut::<T>() }
     }
 
+    /// Install the evaluator's per-isolate state (replacing any). It may hold
+    /// objects only through roots of this isolate (`Global`s) or immortal
+    /// ones (symbols), and is dropped with the isolate. Every extension type
+    /// must implement [`crate::PersistExt`] so its start-image policy is
+    /// explicit at compile time.
     pub fn set_ext<T: crate::PersistExt>(&mut self, v: T) {
         // SAFETY: `&mut Cx` ends every `&Cx` borrow, so no reference returned
         // by `ext` is live.
@@ -38,6 +50,9 @@ impl Cx {
         unsafe { self.iso().core() }.weak_refs()
     }
 
+    /// `eval`'s `evalcount` (eval.c:1085): one count per evaluation, the
+    /// poll of GNU R's unit when it passes 1000 (docs/g3.md §3 item 7). A
+    /// cell of the isolate, at a stable address: the VM ticks it in place.
     #[inline(always)]
     pub fn evalcount(&self) -> &Cell<i32> {
         &self.ctxs().evalcount
@@ -80,6 +95,9 @@ impl Cx {
         unsafe { self.iso().core().alloc_node(t, car, cdr, tag) }
     }
 
+    /// A vector of type `t` and length `n` (plain data not initialized,
+    /// pointer elements R_NilValue or `""`), under `&Cx`: never collects.
+    /// The result is fresh and must be rooted before the next safepoint.
     #[inline]
     pub fn alloc_vector_raw(&self, t: u8, n: usize) -> Result<Sexp, NeedGc> {
         // SAFETY: one call into the core, which calls nothing of ours.
@@ -127,6 +145,11 @@ impl Cx {
         unsafe { self.iso().core().check_frozen() }
     }
 
+    /// C's first writable `DATAPTR` of a frozen vector of objects
+    /// (robigo-heap's `Core::exposed_to_c`): logged as a root now, and made
+    /// ordinary at the next collection, since C may write its fields
+    /// without the barrier.
+    ///
     /// # Safety
     /// `x` is a live object of this isolate.
     pub unsafe fn remember_raw(&self, x: Sexp) {
@@ -181,8 +204,14 @@ impl Cx {
         if !unsafe { iso.core() }.freeze_enabled() {
             return;
         }
+        // a frame pooled before the boundary and taken after it would be a
+        // session's frame at a boot object's address (Sol r9 S15): the pool
+        // is emptied, as a collection empties it
         iso.envs().clear_frame_pool();
         let global = iso.envs().global_raw();
+        // base's lazy-load frames, pinned with the boundary
+        // (and only with it: a refused call keeps everything, Sol step 2 r1
+        // S3)
         let pins = iso.envs().lazy_frames();
         // SAFETY: one call on the core, no collection: it marks blocks and
         // sets a list; the frames are live (the list is a root).
@@ -297,11 +326,21 @@ impl Cx {
         unsafe { self.iso().core() }.queue_exit_finalizers()
     }
 
+    /// The next weak reference of a finalizer pass (GNU R's
+    /// `RunFinalizers` walk): the newest ready one older than `before`, the
+    /// position of the last one this pass took (`usize::MAX` to start), with
+    /// its own position. No longer rooted by the list once taken, so the
+    /// caller roots it before its next safepoint.
     pub fn pop_finalizable_raw(&mut self, before: usize) -> Option<(Sexp, usize)> {
         // SAFETY: one call into the core, which calls nothing of ours.
         unsafe { self.iso().core() }.pop_finalizable_before(before)
     }
 
+    /// GNU R's `NewWeakRef(key, value, fin, onexit)` for a key of a
+    /// reference type (the caller checks GNU R's "can only weakly
+    /// reference/finalize reference objects", and duplicates a referenced
+    /// value): a WEAKREFSXP registered with the collector.
+    ///
     /// # Safety
     /// `key`, `value` and `fin` are live objects of this isolate, rooted by
     /// the caller; the result is rooted by the collector's list.

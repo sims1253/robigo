@@ -420,6 +420,10 @@ fn type_name(t: u8) -> &'static str {
     }
 }
 
+/// `printArray(x, dim, quote, right, dimnames)`: a 1-d array as a vector,
+/// a matrix (its dimnames' labels, `right` ignored as GNU R ignores it),
+/// or each `, , k` slice of the first two extents as a matrix, headed by
+/// the indices or dimnames of the others, at most `max.print` elements.
 // R: printarray.c:printArray
 #[allow(clippy::too_many_arguments)]
 pub fn print_array(

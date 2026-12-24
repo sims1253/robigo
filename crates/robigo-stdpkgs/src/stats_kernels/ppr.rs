@@ -129,6 +129,15 @@ pub fn smart<Cb: PprCallbacks>(
     smod[2] = q as f64;
     smod[3] = n as f64;
 
+    // Partition smod (1-based offsets converted to 0-based):
+    // flm: smod[4]
+    // yb:  smod[5 .. 5 + q]
+    // ys:  smod[5 + q]
+    // a:   smod[6 + q .. 6 + q + p*m]
+    // b:   smod[6 + q + p*m .. 6 + q + m*(p+q)]
+    // f:   smod[6 + q + m*(p+q) .. 6 + q + m*(p+q+n)]
+    // t:   smod[6 + q + m*(p+q+n) .. 6 + q + m*(p+q+2*n)]
+    // asr: smod[6 + q + m*(p+q+2*n) ..]
     let (_, rest) = smod.split_at_mut(4);
     let (flm_sl, rest) = rest.split_at_mut(1);
     let (yb, rest) = rest.split_at_mut(q);
@@ -1264,6 +1273,9 @@ fn smooth<Cb: PprCallbacks>(
         ibw = 2;
     }
     let it = ((2 * ibw + 1) as usize).min(n);
+    // When jper == 2 and 2 * ibw + 1 > n (so it == n), center the n-point
+    // periodic window at left_bw = (n / 2) as isize and advance by (out, out + it)
+    // so initialization and sliding cover the exact same gap-free periodic window.
     let left_bw = if jper == 2 && it < (2 * ibw + 1) as usize { (n / 2) as isize } else { ibw };
 
     for i in 1..=it {
@@ -1299,6 +1311,10 @@ fn smooth<Cb: PprCallbacks>(
         let out_raw = j as isize - left_bw - 1;
         let in_raw = if jper == 2 && it < (2 * ibw + 1) as usize { out_raw + it as isize } else { j as isize + ibw };
         if !(jper != 2 && (out_raw < 1 || in_raw > n as isize)) {
+            // Note: when jper == 2 and n <= 4, out_raw < 1 and in_raw > n can
+            // hold simultaneously; upstream ppr.f:1182 uses `else if` and reads
+            // x(in)/y(in) out of bounds. Under #[forbid(unsafe_code)], we wrap
+            // both endpoints independently into 1..=n with periodic +/-1 shifts.
             let (out_idx, xto) = if out_raw < 1 {
                 let mut o = out_raw;
                 let mut shift = 0.0;
@@ -1478,6 +1494,9 @@ fn spline_aa<Cb: PprCallbacks>(
     }
 }
 
+/// Singleton's modified Hoare quicksort (`ppr.f:sort`), sorting `v[ii-1..jj]`
+/// in ascending order while permuting `a[ii-1..jj]` (truncated to integer on
+/// swaps, matching Fortran `t = int(a(ij))`).
 // R: ppr.f:sort
 fn ppr_sort(v: &mut [f64], a: &mut [f64], ii: usize, jj: usize) {
     let mut iu = [0usize; 20];

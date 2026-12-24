@@ -10,10 +10,16 @@ const NA_INTEGER: i32 = i32::MIN;
 const NATIVE_READ_FAILED: &str = "robigo: the stream's read failed";
 
 pub trait NativeOut {
+    /// One `stream->OutBytes(stream, buf, len)` (binary formats), or the
+    /// bytes by `OutChar` (ascii). Runs C code: it may collect, or exit by
+    /// an error.
     fn write(&mut self, cx: &mut Cx, bytes: &[u8]) -> RResult<()>;
 
     fn has_hook(&self) -> bool;
 
+    /// The hook's value for `x` (`GetPersistentName`'s call). The hook may
+    /// write to the stream itself (nanonext's): the writer has handed the
+    /// stream every byte before this one.
     fn persist(&mut self, cx: &mut Cx, x: Root<'_>, out: Out<'_>) -> RResult<()>;
 }
 
@@ -260,10 +266,17 @@ pub enum Source {
     Memory,
     File,
     Conn(i32, bool),
+    /// A C API stream (`R_InitInPStream`'s), read as needed: exactly the
+    /// bytes each read takes, through the stream's own `InBytes`, or
+    /// `InChar` where GNU R reads by it ([`NativeIn`]), so the stream's
+    /// persistent-name hook, which reads the stream itself (nanonext's),
+    /// finds the bytes after the ones the reader has taken.
     Native,
 }
 
 pub trait NativeIn {
+    /// `stream->InBytes(stream, buf, len)`: exactly `buf.len()` bytes.
+    /// Runs C code: it may collect, or exit by an error.
     fn read(&mut self, cx: &mut Cx, buf: &mut [u8]) -> RResult<()>;
 
     fn read_char(&mut self, cx: &mut Cx) -> RResult<Option<u8>>;
@@ -286,13 +299,29 @@ pub struct InStream {
     pos: usize,
     src: Source,
     marks: usize,
+    /// A connection's stream's state: `Some` exactly when `src` is
+    /// `Source::Conn` (`InStream::conn`, the only maker of a connection's
+    /// stream, sets both; `fill`, `sync_slow` and `raise` rely on it). None
+    /// for memory, which keeps the stream small: the lazy-load database
+    /// makes one per value.
     conn: Option<Box<ConnState>>,
     native: Option<Box<NativeState>>,
 }
 
 #[derive(Default)]
 struct ConnState {
+    /// What the connection's read failed with (a message of the
+    /// connection layer, given instead of the stream's own): every later
+    /// read fails with it, without reading again (a look-ahead's failed
+    /// read is the one the read after it would make).
     error: Option<String>,
+    /// What the connection's reads warned or printed, held (no R code runs
+    /// in a read: the reader fills objects nothing has rooted yet), each
+    /// with where the read's bytes start in `data`: the reader gives it
+    /// once it reads past there ([`InStream::sync`]), as GNU R gives it in
+    /// the read that delivers those bytes. The offsets ascend: `fill`
+    /// appends at the end of `data`, and a drain lowers every offset by the
+    /// same amount; `sync`'s fast path and `raise`'s prefix count rely on it.
     pending: Vec<(usize, Held)>,
     scratch: Vec<Held>,
     gz_borrowed: usize,
@@ -387,6 +416,9 @@ impl InStream {
         }
     }
 
+    /// Have the next `n` bytes in hand: a C API stream's read runs C code,
+    /// which may collect, so the reader takes a vector's bytes before it
+    /// fills an object nothing roots yet. Nothing for the other sources.
     pub fn prefetch(&mut self, cx: &mut Cx, n: usize) -> InResult<()> {
         if self.is_native() { self.fill(cx, n) } else { Ok(()) }
     }
@@ -433,6 +465,9 @@ impl InStream {
                 if let Some(m) = &self.conn.as_ref().expect("a connection's stream").error {
                     return Err(m.clone());
                 }
+                // Return any unconsumed gz read-ahead tail before draining or
+                // reading further so `need` re-reads it cleanly and an error or
+                // active mark never strands untracked borrowed bytes.
                 self.return_buffered(cx);
                 let st = self.conn.as_mut().expect("a connection's stream");
                 if self.marks == 0 && self.pos > 0 {
@@ -524,6 +559,8 @@ impl InStream {
     #[cold]
     #[inline(never)]
     fn raise(&mut self, cx: &mut Cx, all: bool) -> RResult<()> {
+        // R warning/message handlers may run below and inspect the connection,
+        // so rewind any borrowed gz read-ahead first.
         self.return_buffered(cx);
         let Source::Conn(n, _) = self.src else { return Ok(()) };
         let pos = self.pos;
@@ -961,6 +998,7 @@ fn parse_hex(s: &str) -> Option<f64> {
     Some(ldexp(mant as f64, exp))
 }
 
+/// `x * 2^e`, in steps that keep the partial products normal.
 fn ldexp(mut x: f64, mut e: i64) -> f64 {
     while e > 1000 {
         x *= 2f64.powi(1000);

@@ -1,3 +1,10 @@
+//! S3 dispatch's argument aliases (`env::alias`) under E9's injected
+//! allocation failure (`ROBIGO_FAIL_ALLOC_AT`, read when an isolate is
+//! made; docs/g3.md §15.3): the promises a method's call's end makes of
+//! its aliases come from a reserve made with the aliases
+//! (`Cx::reserve_alias_promises`), whose refused allocation is retried as
+//! any is, and the call's end allocates nothing. Its own test binary, so
+//! that the knob reaches no other test.
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![allow(clippy::undocumented_unsafe_blocks)]
 

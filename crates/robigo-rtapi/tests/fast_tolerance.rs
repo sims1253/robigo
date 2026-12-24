@@ -386,6 +386,10 @@ fn oracle_paths(root: &Path, rel: &str) -> (PathBuf, PathBuf, PathBuf) {
 
 #[test]
 fn fast_mode_conformance_cases_within_tolerance() {
+    // Under GC torture / observation wrapper passes (`scripts/rt-ci.py`), skip
+    // this ~100-subprocess conformance sweep so those shards stay within their
+    // time budgets; `fast_reduction_kernels_obey_ulp_bounds` still exercises
+    // every fast-mode kernel in every wrapper mode.
     if ["ROBIGO_GCTORTURE", "ROBIGO_GC_MOVE", "ROBIGO_NO_INPLACE", "ROBIGO_MATERIALIZE", "ROBIGO_RETRY_TORTURE"]
         .into_iter()
         .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty() && v != "0"))

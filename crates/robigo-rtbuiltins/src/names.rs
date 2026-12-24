@@ -1,3 +1,4 @@
+/// (name, eval), sorted by name's bytes.
 pub static INTERNALS: &[(&str, u16)] = &[
     (".addCondHands", 111),
     (".addGlobHands", 111),
@@ -569,6 +570,11 @@ pub fn internal_eval(name: &[u8]) -> Option<u16> {
     INTERNALS.binary_search_by(|&(n, _)| n.as_bytes().cmp(name)).ok().map(|i| INTERNALS[i].1)
 }
 
+/// names.c's primitives (its rows whose `eval` has `Y = 0`): each name and
+/// its `eval` column, sorted by name's bytes. What a primitive robigo-rt
+/// does not implement yet is (a SPECIALSXP or a BUILTINSXP: cmp.R picks
+/// its inline handler by `typeof()`), and its visibility.
+/// Generated from src/main/names.c (R 4.6.2).
 pub static PRIMITIVES: &[(&str, u16)] = &[
     ("!", 1),
     ("!=", 1),

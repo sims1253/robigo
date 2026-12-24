@@ -372,6 +372,10 @@ pub fn do_dircreate(
             match robigo_inputs::metadata(&*os(prefix)) {
                 Ok(m) => {
                     if !m.is_dir() {
+                        // file already exists but is not a directory
+                        // (on Windows `from_raw_os_error` expects Win32 codes,
+                        // not CRT errnos: `libc::ENOTDIR` (20) would format as
+                        // ERROR_BAD_UNIT).
                         failed = Some(if cfg!(windows) {
                             std::io::Error::other("Not a directory")
                         } else {
@@ -390,6 +394,8 @@ pub fn do_dircreate(
                 }
                 Err(_) => {
                     if let Err(e) = mkdir(prefix) {
+                        // Solaris 10 returns ENOSYS on automount, PR#13834;
+                        // EROFS is allowed by POSIX, so we skip that too
                         if !is_exists(&e) && !matches!(errno(&e), libc::ENOSYS | libc::EROFS) {
                             failed = Some(e);
                             ended = true;
@@ -497,6 +503,11 @@ struct ListFiles<'a> {
 }
 
 impl ListFiles<'_> {
+    /// `tre_regexec(reg, name, 0, NULL, 0) == 0` (no pattern matches all).
+    /// In a UTF-8 locale GNU R matches the name as a multibyte string, which
+    /// TRE's backtracking matcher (back references) walks with a position
+    /// it does not restore on backing up; robigo-text has not ported that
+    /// path, so such a pattern is refused rather than answered differently.
     fn matches(&self, cx: &mut Cx, name: &[u8]) -> RResult<bool> {
         let Some(r) = self.reg else { return Ok(true) };
         let mut m = [];
@@ -606,6 +617,8 @@ pub fn do_listfiles(
     if nodots == NA_LOGICAL {
         return Err(cx.error("invalid 'no..' argument"));
     }
+    // (GNU R checks `nodots` again here, not `fixed`: an NA `fixed` is
+    // read as true)
     let fixed = as_logical(cx, args.get(cx, 8));
     let mut flags = robigo_text::tre::REG_EXTENDED;
     if igcase != 0 {
@@ -683,6 +696,9 @@ fn rc_fopen_name(cx: &mut Cx, x: robigo_rtcore::Root<'_>, i: usize) -> RResult<O
 }
 
 fn os(p: &[u8]) -> std::borrow::Cow<'_, std::ffi::OsStr> {
+    // Note: on Windows `os_bytes` yields WTF-8 while `os_from_bytes` decodes
+    // non-UTF-8 bytes lossily, so NTFS names with unpaired surrogates do not
+    // round-trip through R character vectors.
     robigo_rtcore::clib::os_from_bytes(p)
 }
 
@@ -699,6 +715,10 @@ fn fopen_notdir(cx: &mut Cx, x: robigo_rtcore::Root<'_>, i: usize, append: bool)
     Ok(f.ok().filter(|f| !f.metadata().is_ok_and(|m| m.is_dir())))
 }
 
+/// `file1` as `fopen` gives it to `fwrite`: a glibc stream's buffer
+/// (`st_blksize` when it is below `BUFSIZ`, else `BUFSIZ`) in front of the
+/// file. Dropping it is `fclose`: what is buffered is written and its
+/// error ignored, as GNU R ignores it.
 // R: glibc libio/filedoalloc.c:_IO_file_doallocate
 struct Stdio {
     f: std::fs::File,
@@ -727,6 +747,8 @@ impl Stdio {
         self.f.write_all(data).is_ok()
     }
 
+    /// The buffer written out (`new_do_write`): emptied whether that worked
+    /// or not, as glibc resets its write pointers either way.
     fn flush(&mut self) -> bool {
         let data = std::mem::take(&mut self.buf);
         let ok = self.sys_write(&data);
@@ -970,6 +992,8 @@ pub fn do_syschmod(
         let um = robigo_rtcore::clib::umask_get();
         let mut ans = Vec::with_capacity(n);
         for i in 0..n {
+            // (mode_t) modes[i % m]; NA_INTEGER compares equal after the
+            // conversion
             let mut mode = modes[i % m] as u32;
             if modes[i % m] == i32::MIN {
                 mode = 0o777;

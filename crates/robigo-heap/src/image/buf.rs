@@ -1,3 +1,19 @@
+//! Owned-or-mapped `Sexp` buffers for tables that a heap image keeps in its
+//! body (`CharTable`, `SymTable`, `Core::frozen`, `Core::printnames`):
+//!
+//! - On a normal heap, they own heap-allocated memory (`Box<[Sexp]>` /
+//!   `Vec<Sexp>`).
+//! - On a heap loaded from an image, they point directly at their slice in
+//!   the image's mapping (`Mapping`), with zero copy on load and zero branch
+//!   overhead on the hot lookup paths (`as_slice` / `Deref<[Sexp]>`).
+//! - Mutations in place write through the mapping's private copy-on-write
+//!   pages; growth or rebuild replaces the backing with an owned allocation
+//!   and drops the mapped handle without freeing the mapping.
+//!
+//! Lifetime invariant: every mapped buffer's backing `Mapping` outlives the
+//! buffer (`Core::image` is `Core`'s last field, dropped after every table;
+//! the process arena's table lives in the mapping's `keep` prefix, which is
+//! never unmapped).
 use crate::Sexp;
 use std::mem::ManuallyDrop;
 use std::ops::{Deref, DerefMut};
@@ -73,6 +89,10 @@ impl Drop for SexpSlice {
     }
 }
 
+/// Growable mutable buffer of `Sexp`s: either an owned `Vec<Sexp>` (`cap >=
+/// len`, freed on drop when `cap > 0`) or a mapped slice of an image's body
+/// (`cap == 0 && len > 0`, not freed on drop, copied into an owned `Vec` on
+/// growth).
 pub(crate) struct SexpBuf {
     ptr: NonNull<Sexp>,
     len: usize,

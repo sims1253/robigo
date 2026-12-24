@@ -1,3 +1,11 @@
+//! Chains of binding cells: GNU R's pairlists whose nodes are bindings
+//! (CAR the value, TAG the symbol, gp the binding bits). A hashed
+//! environment's table holds one chain per slot; a cell-backed slot of a
+//! slot frame points to one such cell (`frame/`).
+//!
+//! Every function here is raw: it takes live objects and stores through
+//! `Sexp::store` (the barrier and GNU R's reference counts), and it neither
+//! allocates nor collects.
 #![allow(unsafe_code)]
 
 use crate::sym::{ACTIVE_BINDING, ASSIGNMENT_PENDING, BINDING_LOCK};
@@ -68,6 +76,11 @@ pub(crate) unsafe fn clear_missing(cell: Sexp) {
     unsafe { cell.set_gp(cell.gp() & !MISSING_MASK) }
 }
 
+/// GNU R's `RemoveFromList`: unlink the cell binding `thing` from `list`
+/// and return the list's new head, and whether it was found. The removed
+/// cell is left holding `R_UnboundValue`, locked and detached, "in case
+/// binding is cached" (a global cache entry or a varloc still names it).
+///
 /// # Safety
 /// `list` is a live chain of binding cells ending in `nil`; `unbound` is
 /// `R_UnboundValue`.

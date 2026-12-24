@@ -39,10 +39,31 @@ pub enum SlotInit<'s> {
     Value(Root<'s>),
     Missing,
     Default(Root<'s>),
-    Delayed { expr: Root<'s>, value: Option<Root<'s>>, bytecode: bool },
-    Forced { expr: Root<'s>, value: Root<'s> },
-    Bound { value: Root<'s>, missing: u16 },
-    Alias { frame: Root<'s>, index: usize },
+    Delayed {
+        expr: Root<'s>,
+        value: Option<Root<'s>>,
+        bytecode: bool,
+    },
+    Forced {
+        expr: Root<'s>,
+        value: Root<'s>,
+    },
+    Bound {
+        value: Root<'s>,
+        missing: u16,
+    },
+    /// Supplied by S3 dispatch from the generic's arguments: the promise
+    /// GNU R's generic binds to its delayed or forced argument slot `index`
+    /// of `frame` (whose call is running, below the one this frame is for),
+    /// shared with the generic and not made until something needs it as an
+    /// object (an alias, `env::alias`; one of an alias is made of its
+    /// target). MISSING 0. The caller reserves its promise first
+    /// ([`Cx::reserve_alias_promises`]), so that the call's end can make it
+    /// without allocating; a frame made without one panics.
+    Alias {
+        frame: Root<'s>,
+        index: usize,
+    },
 }
 
 impl Cx {
@@ -82,6 +103,12 @@ impl Cx {
             // is published; every object stored is rooted (the arguments),
             // a symbol of the shape, or immortal; nothing collects.
             unsafe {
+                // (the frame is this attempt's first allocation: a large one
+                // refused while a collection is due is retried right after
+                // the collection, with nothing allocated since, and so is
+                // made: `Core::alloc_large`; taking a pooled frame allocates
+                // nothing)
+                // D5: a pooled frame of this capacity, rewritten (env::recycle)
                 let f = match iso.envs().pool.take(n) {
                     Some(f) => {
                         super::recycle::reinit(f, enclos.bind(cx).sexp());
@@ -95,6 +122,10 @@ impl Cx {
                     iso.check_owns(c);
                     layout::set(f, OFF_CALLER, c);
                 }
+                // every word of every slot, in one pass: a pooled frame's
+                // slots hold leftovers ([`super::recycle::reinit`]) and a new
+                // one's empty slots; the formals stamped from the last, so
+                // they list in formal order
                 let m = args.len();
                 let mut special = false;
                 for i in 0..n {
@@ -161,6 +192,15 @@ impl Cx {
         })
     }
 
+    /// GNU R's `addMissingVarsToNewEnv(env, addVars)` into a closure frame
+    /// just made ([`Cx::new_closure_frame`]) whose shape has a slot for each
+    /// variable (S3 dispatch's method frame): slot `index` bound to `value`
+    /// for each `(index, value)` of `binds`, which list first and in their
+    /// order, before the frame's earlier bindings, as `addVars` heads the
+    /// frame. Each slot is unbound: the caller leaves out a variable the
+    /// frame binds already (a formal of the same name, which GNU R keeps).
+    /// What `defineVar` of each into its unbound slot does, without
+    /// looking the slot up.
     // R: envir.c:addMissingVarsToNewEnv
     pub fn bind_frame_slots(&mut self, env: Root<'_>, binds: &[(usize, Root<'_>)]) -> RResult<()> {
         let r = expect_env(env.bind(self));
@@ -207,6 +247,16 @@ impl Cx {
         self.error(&msg)
     }
 
+    /// D5: the call that ran in `frame` returned `value` (its
+    /// cleanup done; None for an unboxed scalar, which references nothing):
+    /// the frame goes to the pool if nothing can reach it (`env::recycle`).
+    ///
+    /// "Reach" counts heap edges and escapes, not roots: a root is not a
+    /// count. The caller must therefore not read `frame`, or any other root
+    /// of it, after this call. A root that does would see the next closure
+    /// frame of that capacity, rewritten in place. No memory is reused
+    /// behind it: a root keeps the frame live through a collection, which
+    /// empties the pool.
     pub fn recycle_frame(&mut self, frame: Root<'_>, value: Option<Root<'_>>) {
         let iso = self.iso();
         let f = frame.bind(self).sexp();
@@ -430,6 +480,10 @@ impl Cx {
         self.binding_value(Some(l), out)
     }
 
+    /// GNU R's `R_SetVarLocValue(vl, value)`: `SET_BINDING_VALUE` on the
+    /// cell (the lock check, an active binding's function). The frame is
+    /// not known from a cell, so a function-like change moves the search
+    /// epoch, which every version memo also keys on.
     // R: envir.c:R_SetVarLocValue
     pub fn set_var_loc_value(&mut self, cell: Root<'_>, value: Root<'_>) -> RResult<()> {
         self.note_effect();
@@ -468,6 +522,9 @@ impl Cx {
             if !layout::is_slots(r) {
                 return false;
             }
+            // whether any binding is special does not depend on the
+            // listing order: the slots in place, with no list built or
+            // sorted (this runs on every closure call)
             let mut none = true;
             frame::walk_bound(r, iso.nil, |s| {
                 if sym::is_special(s.sym()) {

@@ -8,6 +8,9 @@ use robigo_rtcore::{BindingValue, Cx, Lookup, Ref};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Need {
     Gc(NeedGc),
+    /// A decision needs this promise's value (a lazy base binding, as
+    /// cmp.R's `findFunDef` forces it): force it, then compile again. The
+    /// promise is reachable from a binding or a root.
     Force(Sexp),
     Fail,
     Handoff(crate::purity::Reason),
@@ -288,6 +291,10 @@ impl<'g> Cenv<'g> {
             (None, _) => Ok(None),
             (Some(_), Package::Bad) => Err(Need::Fail),
             (Some(Package::Base), Package::Base) => Ok(Some(InlineInfo { guard: info.guard })),
+            // stats' handlers (cmpSimpleInternal of `safeStatsInternals`)
+            // are not ported: robigo-rt has no stats namespace, so only one
+            // made by hand can name itself "stats"; cmp.R's to compile (a
+            // compile that is not routed leaves it uncompiled)
             (Some(Package::Stats), Package::Stats) => Err(Need::Handoff(crate::purity::Reason::Unported)),
             _ => Ok(None),
         }
@@ -321,6 +328,9 @@ impl<'g> Cenv<'g> {
                     // (findHomeNS of a namespace that binds the name: itself)
                     Some(frame)
                 } else {
+                    // the import frame of the code's top environment
+                    // (`topenv(cntxt$env$env)`: the option the same as at
+                    // `frameTypes`, no code having run since)
                     match self.top {
                         // SAFETY: live environments of the chain.
                         Some(top) if is_ns(top) && unsafe { robigo_heap::env::enclos(top) } == frame => {
@@ -452,6 +462,24 @@ unsafe fn is_imports_frame(cx: &Cx, e: Sexp) -> Result<bool, Need> {
     }
 }
 
+/// A value V2 read at compile time where cmp.R reads it (a binding, an
+/// attribute, an element of a namespace's records), as cmp.R would use
+/// it: one whose use could run a user's method
+/// ([`crate::purity::dispatches`]: an object, a package ALTREP vector)
+/// hands the compile off ([`crate::purity::Reason::Dispatch`]), which is
+/// [`Need::Fail`] outside a routed compile. Every reader here returns its
+/// value through it ([`binding_value`], [`attr_value`], [`attr_partial`]),
+/// so no site can miss it: cmp.R calls `$`, `[[`, `[`, `names`, `length`,
+/// `==` and `as.character` on these values (`findHomeNS`, `nsName`,
+/// `packFrameName` and `getInlineInfo`'s `==`), and the
+/// `topLevelEnvironment` option ([`toplevel_target`]). A function
+/// definition is not read through it ([`Cenv::fun_def`]): of most, cmp.R
+/// takes `typeof`, `args` and `match.call`, none of which dispatches. A
+/// simple internal's is the exception: cmp.R calls generics on its formals
+/// list, its body and its `.Internal` call, and [`simple_internal`] checks
+/// each where cmp.R reaches it. The formals list of the closure being
+/// compiled is the code's, checked with it ([`crate::purity::scan`]).
+///
 /// # Safety
 /// `v` is live.
 // R: cmp.R:findHomeNS, nsName, packFrameName, getInlineInfo
@@ -829,6 +857,12 @@ unsafe fn pack_frame_name(cx: &Cx, frame: Sexp) -> Result<Package, Need> {
     }
 }
 
+/// GNU R 4.6.2's compiler's inline handlers (`inlineHandlers`), by the
+/// package each is set for, sorted by bytes: base's are cmp.R's own and,
+/// set at its load, `cmpSpecial` or `cmpBuiltin` for every special or
+/// builtin of base's; stats' are cmpSimpleInternal for
+/// `safeStatsInternals`. Listed on the oracle (`ls(inlineHandlers)` and
+/// each entry's `package`).
 // R: cmp.R:setInlineHandler (every call), local() (base's specials and builtins)
 pub const BASE_HANDLERS: [&str; 233] = [
     "!",
@@ -1115,6 +1149,7 @@ pub const STATS_HANDLERS: [&str; 46] = [
     "rwilcox",
 ];
 
+/// cmp.R's getter and setter inline handlers, all base's, sorted by bytes.
 // R: cmp.R:setGetterInlineHandler, setSetterInlineHandler
 pub const GETTER_HANDLERS: [&str; 3] = ["$", "[", "[["];
 pub const SETTER_HANDLERS: [&str; 4] = ["$<-", "@<-", "[<-", "[[<-"];
@@ -1495,6 +1530,11 @@ pub fn raise_compile_warnings(cx: &mut Cx) -> robigo_rtcore::RResult<()> {
     raise_warnings(cx, ws)
 }
 
+/// Raise the compile's prelude ([`CompileWarnings::prelude`]: findLocals'
+/// warnings, given before the body's compile) and forget the rest: the
+/// caller compiles again after them, as a handler they run may change what
+/// cmp.R decides (a binding it makes, an option), and that compile gives
+/// the rest again.
 pub fn raise_prelude(cx: &mut Cx) -> robigo_rtcore::RResult<()> {
     let w = &crate::prims::state(cx).compile_warnings;
     let mut ws = w.take();
@@ -1512,6 +1552,8 @@ fn raise_warnings(cx: &mut Cx, ws: Vec<(CompileWarning, String)>) -> robigo_rtco
     let saved = jit.get();
     jit.set(crate::jit::Config { level: 0, ..saved });
     raise_each(cx, ws)?;
+    // (an exit leaves the level as it is then: GNU R's longjmp skips the
+    // restore, so a handler's enableJIT() stands)
     crate::prims::state(cx).jit.set(saved);
     Ok(())
 }
@@ -1677,6 +1719,15 @@ pub(crate) unsafe fn assigned_var(cx: &Cx, e: Sexp) -> Result<Sexp, Need> {
     }
 }
 
+/// `mayCallBrowser(e, cntxt)`: `e` may call `browser()`, outside the
+/// functions it makes (a `function` that is base's). The walk cmp.R makes
+/// of every function body it compiles before anything else of it, in
+/// order to the first `browser`: a call it meets whose function is the
+/// empty symbol stops it (`fun <- e[[1]]` binds the missing argument,
+/// which `typeof(fun)` reads: "argument "fun" is missing, with no
+/// default"), wherever it is (a call's argument, `quote()`'s, an
+/// assignment's place), so cmp.R's other walks of the body never meet one.
+///
 /// # Safety
 /// `e` is live.
 // R: cmp.R:mayCallBrowser, mayCallBrowserList
@@ -1749,6 +1800,22 @@ pub unsafe fn skip_loop_context(cx: &Cx, st: &RtState, cenv: &Cenv<'_>, e: Sexp,
     }
 }
 
+/// `is.simpleInternal(def)` (with `simpleFormals` and `simpleArgs`): `def`
+/// is a closure without `...` whose defaults are constants, and whose body
+/// is one `.Internal` call of a builtin internal with formals or constants
+/// as its arguments. The internal call when it is. The body is `body(def)`
+/// as cmp.R reads it, through R_ClosureExpr: byte code's source.
+///
+/// cmp.R reads more of this definition than of any other (a function
+/// definition is otherwise read raw, [`read`]): `names` and `as.list` of
+/// `formals(def)`, `length` and `[[` of its body, `[[` of a `{` body's
+/// call, and `[[` and `[` of the `.Internal` call's argument (`icall`),
+/// whatever its type. In a routed compile (`routes`) each of these, when it
+/// is an object or a package ALTREP vector ([`crate::purity::dispatches`]),
+/// hands off ([`crate::purity::Reason::Dispatch`]) where cmp.R would first
+/// dispatch on it; the formals first, as `simpleFormals` reads them before
+/// the body.
+///
 /// # Safety
 /// `def` is live.
 // R: cmp.R:is.simpleInternal, simpleFormals, simpleArgs; eval.c:R_ClosureExpr
@@ -1778,6 +1845,9 @@ pub unsafe fn simple_internal(cx: &Cx, st: &RtState, def: Sexp, routes: bool) ->
         if forms.iter().any(|&(d, _)| d != missing && not_simple(d.typ())) {
             return Ok(None);
         }
+        // cmp.R reads `body(def)`, R_ClosureExpr: a byte-code body (base's
+        // closures as the lazy-load database installs them) is judged by
+        // its source, its first constant (tests/simple_internal.rs)
         let mut b = robigo_rtbuiltins::bytecode::expr(cx, Ref::from_sexp(def.cdr(), cx)).sexp();
         // (`typeof(b) == "language" && length(b) == 2 && identical(b[[1]], ...)`)
         if b.typ() == LANGSXP {

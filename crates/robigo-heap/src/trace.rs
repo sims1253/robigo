@@ -1,3 +1,165 @@
+//! What a collection follows: the edges of the embedder's state (the
+//! [`Trace`] trait, derived with `#[derive(Trace)]`) and of each object
+//! (the per-type arms of [`Sexp::trace_fields`]). Both show a [`Visitor`]
+//! each pointer word as `&mut Sexp`: the marking collector reads it, and a
+//! moving one (docs/g3.md §3, `ROBIGO_GC_MOVE=1`) rewrites it, through the
+//! same code.
+//!
+//! The embedder's roots are passed to every collection
+//! ([`crate::Core::collect`], [`crate::Core::safepoint`], ...) rather than
+//! registered once: the isolate's state derives `Trace`, so a field that
+//! holds an object is a traced type or carries
+//! `#[trace(skip = "reason")]`, and a forgotten root is a compile error
+//! (docs/g3.md §3, "What a collection marks", item 1). A raw pointer field
+//! does not compile without the skip:
+//!
+//! ```compile_fail
+//! use robigo_heap::Trace;
+//! #[derive(Trace)]
+//! struct Roots {
+//!     stack: Vec<robigo_heap::Sexp>,
+//!     scratch: *mut robigo_heap::Sexp,
+//! }
+//! ```
+//!
+//! and a skip names its reason:
+//!
+//! ```compile_fail
+//! use robigo_heap::Trace;
+//! #[derive(Trace)]
+//! struct Roots {
+//!     #[trace(skip)]
+//!     scratch: *mut robigo_heap::Sexp,
+//! }
+//! ```
+//!
+//! One form goes on a struct: `#[trace(freeze = "method")]`, the embedder's
+//! freeze roots ([`Trace::trace_freeze`] calls the method):
+//!
+//! ```
+//! use robigo_heap::{Sexp, Trace, Visitor};
+//! #[derive(Trace)]
+//! #[trace(freeze = "freeze_roots")]
+//! struct Roots {
+//!     base: Sexp,
+//!     session: Sexp,
+//! }
+//! impl Roots {
+//!     fn freeze_roots<V: Visitor + ?Sized>(&mut self, v: &mut V) {
+//!         v.edge(&mut self.base);
+//!     }
+//! }
+//! struct Count(usize);
+//! impl Visitor for Count {
+//!     fn edge(&mut self, _: &mut Sexp) {
+//!         self.0 += 1;
+//!     }
+//! }
+//! let mut r = Roots { base: Sexp::NULL, session: Sexp::NULL };
+//! let mut c = Count(0);
+//! assert!(r.trace_freeze(&mut c));
+//! assert_eq!(c.0, 1);
+//! r.trace(&mut c);
+//! assert_eq!(c.0, 3);
+//! ```
+//!
+//! but not on an enum (which has the method, so only the rule refuses it),
+//! nor with a value that is no method name:
+//!
+//! ```compile_fail
+//! use robigo_heap::{Trace, Visitor};
+//! #[derive(Trace)]
+//! #[trace(freeze = "freeze_roots")]
+//! enum Exit {
+//!     Value(robigo_heap::Sexp),
+//! }
+//! impl Exit {
+//!     fn freeze_roots<V: Visitor + ?Sized>(&mut self, _v: &mut V) {}
+//! }
+//! ```
+//!
+//! ```compile_fail
+//! use robigo_heap::Trace;
+//! #[derive(Trace)]
+//! #[trace(freeze = "bad-name")]
+//! struct Roots {
+//!     base: robigo_heap::Sexp,
+//! }
+//! ```
+//!
+//! An annotation that would do nothing does not compile either: any other
+//! `#[trace(...)]` on the type, one on an enum variant (it belongs on
+//! fields), and an empty `#[trace]` or `#[trace()]`:
+//!
+//! ```compile_fail
+//! use robigo_heap::Trace;
+//! #[derive(Trace)]
+//! #[trace(skip = "on the type")]
+//! struct Roots {
+//!     stack: Vec<robigo_heap::Sexp>,
+//! }
+//! ```
+//!
+//! ```compile_fail
+//! use robigo_heap::Trace;
+//! #[derive(Trace)]
+//! enum Exit {
+//!     #[trace(skip = "on a variant")]
+//!     Value(robigo_heap::Sexp),
+//! }
+//! ```
+//!
+//! ```compile_fail
+//! use robigo_heap::Trace;
+//! #[derive(Trace)]
+//! struct Roots {
+//!     #[trace()]
+//!     global: robigo_heap::Sexp,
+//! }
+//! ```
+//!
+//! ```compile_fail
+//! use robigo_heap::Trace;
+//! #[derive(Trace)]
+//! struct Roots {
+//!     #[trace]
+//!     global: robigo_heap::Sexp,
+//! }
+//! ```
+//!
+//! and so does an attribute in another form than a list:
+//!
+//! ```compile_fail
+//! use robigo_heap::Trace;
+//! #[derive(Trace)]
+//! struct Roots {
+//!     #[trace = "a reason without skip"]
+//!     global: robigo_heap::Sexp,
+//! }
+//! ```
+//!
+//! ```
+//! use robigo_heap::{Sexp, Trace, Visitor};
+//! #[derive(Trace)]
+//! struct Roots {
+//!     stack: Vec<Sexp>,
+//!     global: Option<Sexp>,
+//!     depth: u32,
+//!     #[trace(skip = "points into `stack`, which is traced")]
+//!     top: *mut Sexp,
+//! }
+//! // a visitor that counts the edges it is shown
+//! struct Count(usize);
+//! impl Visitor for Count {
+//!     fn edge(&mut self, _: &mut Sexp) {
+//!         self.0 += 1;
+//!     }
+//! }
+//! let mut r = Roots { stack: vec![Sexp::NULL; 3], global: Some(Sexp::NULL), depth: 0, top: std::ptr::null_mut() };
+//! let mut n = Count(0);
+//! r.trace(&mut n);
+//! assert_eq!(n.0, 4);
+//! ```
 use crate::layout::{altrep, extptr, header, node, promise, sym};
 use crate::types::*;
 use crate::{Sexp, flags};
@@ -5,10 +167,21 @@ use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::VecDeque;
 use std::marker::PhantomData;
 
+/// The collector's side of a trace: shown each pointer word (an edge) as
+/// a mutable reference, which it may read (marking) or rewrite (a moving
+/// collector forwards it). An edge may be null, an immortal object or a
+/// live one; never anything else.
 pub trait Visitor {
     fn edge(&mut self, edge: &mut Sexp);
 }
 
+/// State that holds objects: `trace` shows the visitor every pointer word
+/// the value holds, once each. Derive it (`#[derive(Trace)]`): a field is
+/// traced through its own `Trace`, or skipped with
+/// `#[trace(skip = "reason")]`.
+///
+/// A collection is given the embedder's roots as a `Trace` value, and the
+/// caller of that collection vouches that every edge they show is null or a
 /// live object of the heap being collected (the `# Safety` sections of
 /// [`crate::Core::collect`] and its siblings). The trait itself is safe:
 /// what it promises is checked there, where the roots are known.
@@ -20,6 +193,11 @@ pub trait Trace {
     fn trace_freeze<V: Visitor + ?Sized>(&mut self, _v: &mut V) -> bool {
         false
     }
+    /// The search path's environments, a part of [`Trace::trace_freeze`]'s:
+    /// the frozen-reachability pass compares their frozen members at a
+    /// collection after an ENCLOS was written (`gc/freeze.rs`). The freeze
+    /// roots' own walk of the search path must be this one. Whether there
+    /// is one: none by default.
     fn trace_search_path<V: Visitor + ?Sized>(&mut self, _v: &mut V) -> bool {
         false
     }
@@ -200,6 +378,18 @@ impl Sexp {
         unsafe { &mut *(self.0.add(off) as *mut Sexp) }
     }
 
+    /// Show `v` every pointer word of this object that a collection
+    /// follows, once each: the per-type trace arms, and the one place they
+    /// are dispatched. A word that is not an object (an external pointer's
+    /// address, a CHARSXP's hash where attributes go) is never shown, nor
+    /// a weak reference's fields (the weak-reference pass decides them).
+    ///
+    /// Packages that give a type a new body add its arm here, with a row in
+    /// `tests/heap.rs`'s `each_type_traces_exactly_its_pointer_words`, which
+    /// checks that an object of that kind shows exactly its pointer words:
+    /// slot frames (an ENVSXP per slot kind and its overflow area, N1b,
+    /// `trace_slots`), PROMSXP with its tag (C1), code objects (V1).
+    ///
     /// # Safety
     /// `self` must be a live object whose traced fields are null or live
     /// objects (the rules of the raw setters), and `v` must not reach this

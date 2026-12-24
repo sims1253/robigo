@@ -882,6 +882,8 @@ fn ps_device_driver(
         out: None,
     });
 
+    // Open the initial output destination immediately (for onefile=FALSE, page 1)
+    // so invalid paths fail at device creation, matching GNU R.
     let initial_target =
         if onefile || path_str.starts_with('|') { path_str } else { format_page_filename(&path_str, 1) };
     if let Err(msg) = pd.open_sink(&initial_target) {

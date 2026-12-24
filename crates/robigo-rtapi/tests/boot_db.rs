@@ -60,6 +60,8 @@ fn boot_bin_reading(
         .env("R_DEFAULT_PACKAGES", "NULL")
         .env("LC_ALL", "C.UTF-8")
         .env_remove("R_HOME")
+        // the profile's own controls (Common.R's .Last.sys under R_BATCH,
+        // Rprofile.unix's R_TESTS file): not the boot under test
         .env_remove("R_BATCH")
         .env_remove("R_TESTS")
         .env_remove("R_ENVIRON")
@@ -92,6 +94,9 @@ fn boot_bin_reading(
         .spawn()
         .unwrap_or_else(|e| panic!("running robigo-rt: {e}"));
     if let Some(bytes) = stdin {
+        // (all of it, then the end: the console reads it as it goes; a run
+        // that halts first, as a script at a start-up error does, may close
+        // the pipe before the write lands: cli.rs's `run` allows that too)
         let mut w = o.stdin.take().unwrap();
         match std::io::Write::write_all(&mut w, bytes) {
             Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => panic!("writing robigo-rt's stdin: {e}"),
@@ -449,6 +454,10 @@ fn a_verification_stopped_for_a_retry_compares_nothing() {
         ],
         &[
             ("ROBIGO_RT_CHECKOUT", tmp.as_os_str()),
+            // every hit of the start verified (the crosscheck compares,
+            // never trusts), without ROBIGO_TRANSLATION_CACHE=verify's pass
+            // over the whole cache, which under the knob takes half an hour:
+            // the JIT off, a start's hits are about 140
             ("ROBIGO_BC_CROSSCHECK", std::ffi::OsStr::new("1")),
             ("ROBIGO_BC_CROSSCHECK_REPORT", report.as_os_str()),
             ("R_ENABLE_JIT", std::ffi::OsStr::new("0")),
@@ -511,6 +520,8 @@ fn a_start_falls_back_silently_without_a_valid_translation_cache() {
     }
     let (out, err, st) = run();
     assert_eq!((out.as_str(), st, hits(&err)), ("55 \n", Some(0), 0), "stale: {err}");
+    // unreadable, everywhere: a directory where each file is (its read
+    // fails with EISDIR, to root as to anyone; CI's containers run as root)
     std::fs::remove_dir_all(&mine).unwrap();
     std::fs::create_dir_all(&mine).unwrap();
     for f in ["base.rtc", "compiler.rtc"] {
@@ -938,6 +949,17 @@ fn no_frozen_reachability_pass_in_steady_state() {
         let n = line.split(", ").find(|p| p.ends_with("frozen-reachability passes")).and_then(|p| p.split(' ').next());
         n.and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("unreadable: {line}"))
     };
+    // The steady rounds: 5, and 1 with debug assertions on (the
+    // debug-assertions shard's 5-minute budget: the five rounds took boot_db
+    // from 0.7 s to 25-38 s there). One round still fails on any write that
+    // notes each time the body runs, per iteration or per round: S3's memo,
+    // cycling 400 generics through 256 entries, refills every round. Only
+    // the release run's five rounds see a source with a longer period (none
+    // is known). Measured on the debug-assertions binary, seconds per shape
+    // (both JIT levels, 0 and ROUNDS rounds), on a 24-CPU workstation:
+    // dispatch 0.5, conditions 1.6, apply 0.9, environments 0.6, jit 0.3,
+    // deep frames under gctorture 10.7; 14.7 s in all, against 40.4 s with
+    // five rounds and the boot under gctorture.
     const ROUNDS: u32 = if cfg!(debug_assertions) { 1 } else { 5 };
     for &(shape, setup, body, n, torture) in SHAPES {
         let file = |rounds: u32| {
@@ -961,6 +983,13 @@ fn no_frozen_reachability_pass_in_steady_state() {
     }
 }
 
+/// `serialize`'s address-keyed `refs`, `jit`, and `reps` tables
+/// (`robigo-rt/src/serialize/write.rs`) live across `&mut Cx`, because every
+/// collection restarts the walk and clears or rebuilds them. Serializing a
+/// shared structure (shared environment, JIT-compiled closure, and bytecode
+/// with shared language cells) whose `refhook` triggers a moving collection
+/// mid-walk under `ROBIGO_GC_MOVE=young:16` with `gctorture` must produce
+/// the exact bytes of an untortured run.
 #[test]
 fn serialize_mid_walk_moving_gc_matches_untortured_bytes() {
     let script = r#"

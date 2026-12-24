@@ -1,3 +1,59 @@
+//! `args::bind`: a closure call's arguments bound into its frame
+//! (docs/g3.md §6.2-6.4). The one module that decides how arguments are
+//! represented, so that X2's D4 control (a PROMSXP per argument, GNU R's
+//! `promiseArgs`) swaps it on a branch.
+//!
+//! # What a call binds
+//!
+//! GNU R makes a promise per supplied argument (`promiseArgs`), matches
+//! them to the formals (`matchArgs`' three passes, match.c:185), binds
+//! the matched promises and a default promise per missing formal with a
+//! default (`make_applyClosure_env`, eval.c:2240), and clears the
+//! promises at the end (`R_CleanupEnvir`, `unpromiseArgs`). Here a
+//! supplied argument is a *delayed slot* of the callee's frame (its
+//! expression, the caller's environment), not an object; it becomes the
+//! PROMSXP GNU R would have only when something observes it as one
+//! (rtcore's `env::promise`, §6.3), and its slot's kind is the kind GNU R's
+//! binding has at every moment (§6.2):
+//!
+//! | actual | `Eval` profile | `Bc` profile |
+//! |---|---|---|
+//! | an expression | delayed in the caller | delayed; a constant is a value (`PUSHCONSTARG`, marked not mutable) |
+//! | empty (`f(x = )`) | the formal's default (delayed in the frame, MISSING 2) or R_MissingArg (MISSING 1) | same |
+//! | a `...` element `v` | delayed, expression `v` in the caller (GNU R's double promise `mkPROMISE(v, rho)`, no object made) | same |
+//! | an element of a promise list (C, `lapply`) | that object, as GNU R binds it | same |
+//!
+//! The `...` formal gets a DOTSXP of the unmatched actuals: promises made
+//! for them as `promiseArgs` makes them (each element its own promise,
+//! shared by every alias of it). It is built from the call site directly,
+//! with no intermediate argument list to copy.
+//!
+//! # Match plans
+//!
+//! A call site whose arguments contain no `...` has static tags, so its
+//! match against one callee's formals is always the same: the result is a
+//! plan (which actual each formal gets, which go to `...`, which partial
+//! matches it made) memoized in the caller's code object per site, keyed by
+//! the callee code object's stamp (a counter that never repeats, never an
+//! address). A plan replays the partial-match warnings `matchArgs` signals
+//! under `options(warnPartialMatchArgs = TRUE)` (match.c:277-279) in the
+//! same order, for the option in force at the call. Errors are never
+//! memoized: a failing match runs the matcher every time.
+//!
+//! # `promargs`
+//!
+//! The function record's `promargs` is GNU R's argument list. It is made
+//! only when read ([`fill_promargs`]: `match.call`, `UseMethod`, C that
+//! reads the field), from the frame: each argument slot's promise, made
+//! once (rtcore's `Cx::arg_promise`).
+//!
+//! # `ROBIGO_MATERIALIZE=1`
+//!
+//! Every argument slot is made its PROMSXP at call entry: GNU R's
+//! representation, through the same §6.3 transitions, so a run under it
+//! compared with a normal run finds a slot kind that misses an observer
+//! (docs/g3.md §16). CI runs the rt conformance under it against the
+//! production recordings (`scripts/rt-ci.py`).
 #![allow(unsafe_code)]
 
 use crate::ir::{NO_SITE, Profile, R_ENV, Reg};
@@ -15,6 +71,13 @@ use std::ptr::NonNull;
 
 // ---- small stack vectors -------------------------------------------------------
 
+/// A small vector on the stack (the common case: a call's arguments and a
+/// closure's formals), spilling to the heap past [`INLINE`] elements: the
+/// argument matcher runs on every call and must not allocate. The inline
+/// storage is not initialized ahead of use (a call pays for the elements it
+/// writes, not for the capacity). The length alone says where the
+/// elements are: inline up to [`INLINE`], all of them on the heap past it,
+/// so a push or a read on the common path tests one word.
 const INLINE: usize = 8;
 
 pub(crate) struct Buf<T: Copy> {
@@ -185,6 +248,9 @@ unsafe fn call_actuals(cx: &Cx, call: Sexp, rho: Sexp, acts: &mut Buf<Actual>) -
             el = el.cdr();
             pos += 1;
         }
+        // A call of more arguments than NO: refused as the matcher refuses
+        // as many actuals. An empty `...` adds no actual, so the actuals'
+        // count alone does not bound the positions.
         if pos > NO as u32 {
             return Err(ActualsError::TooMany);
         }
@@ -368,6 +434,9 @@ unsafe fn match_args(fs: &[Sexp], acts: &[Actual], nil: Sexp, dots: Sexp, m: &mu
             }
         }
     }
+    // gobble up all unused actuals; with no `...` formal they are the
+    // unused-arguments error's (match.c:360-376: by ARGUSED, not by the
+    // final match, where a positional actual can replace a tagged empty one)
     for (bi, &u) in argused.iter().enumerate() {
         if u == 0 {
             m.dots.push(bi as u16);
@@ -510,6 +579,13 @@ fn method_plan_put(cx: &Cx, stamp: u64, m: &Matched, acts: &[Actual]) {
     plans.0.truncate(METHOD_PLANS);
 }
 
+/// Call site `site`'s plan of the callee code stamped `stamp`, when it
+/// binds the call alone ([`plan_inits`], and [`plan_dots_list`] for the
+/// actuals its `...` formal takes): no partial match whose warning is due.
+/// The pointer is valid until the next safepoint (the plans' RAWSXP may
+/// move then); a call keeps a copy (the site's plan may be replaced while
+/// it runs).
+///
 /// # Safety
 /// `a` is the caller's activation, its code object live.
 #[inline(always)]
@@ -522,6 +598,16 @@ unsafe fn site_plan(a: &Act, site: u16, stamp: u64) -> Option<*const Plan> {
     }
 }
 
+/// The slot inits of `call` from `op`'s formals, as its site's plan `p`
+/// ([`site_plan`]) matched them, pushed to the empty `inits`: what
+/// [`apply`]'s matcher path makes, from the call's arguments (none of them
+/// `...`: a site's plan is made only for such a call) and the formals'
+/// defaults, without the actuals' and the formals' buffers. The arguments'
+/// tags go to `tags` and the mask of those that are R_MissingArg is
+/// returned: what the call's lazy `promargs` reads later ([`FillData`]).
+/// None, with `inits` cleared, when the call's or the formals' count is not
+/// the plan's; nothing observable is done before that is known.
+///
 /// # Safety
 /// `call` is a live call and `op` a live closure, both rooted.
 #[inline(always)]
@@ -677,15 +763,40 @@ pub(crate) fn match_builtin_args_apart<'s>(
 
 #[derive(Clone, Copy)]
 pub(crate) enum Source {
+    /// The call's own arguments, in the caller's environment, from call
+    /// site `site` of the caller's code (or [`NO_SITE`]), with the pool
+    /// index in the caller's code of a translated call's promise codes
+    /// ([`arg_code`]; 0 for none). An index, not the list: it is read from
+    /// the caller's rooted code where it is used, after anything that may
+    /// have collected (and moved it).
     Site(u16, u16),
     List,
     Generic(ContextId),
 }
 
+/// What the lazy `promargs` filler needs of a call: its actuals (tags,
+/// kinds, positions; values are read again from the frame and the call)
+/// and the match. The call's record reads it while the callee runs, so it
+/// lives beside the record, in the fill area of the record's slot
+/// (robigo-rtcore's record stack, X9-1c), not on the C stack: [`apply`]
+/// reserves the slot, [`prepare`] fills it, its variants sharing the
+/// storage.
 enum FillData {
     Unset,
-    Matched { acts: Buf<Actual>, matched: Matched },
-    Plan { plan: Plan, tags: [MaybeUninit<Sexp>; PLAN_DOTS], missing: u16 },
+    Matched {
+        acts: Buf<Actual>,
+        matched: Matched,
+    },
+    /// A call bound by its site's plan ([`plan_inits`]): the actuals are
+    /// the call's own arguments, matched as the plan says, with their tags
+    /// (the first `plan.nactuals` written) and the mask of those that were
+    /// R_MissingArg, read at the call: C may rewrite the call while it
+    /// runs, and GNU R's list was made at the call.
+    Plan {
+        plan: Plan,
+        tags: [MaybeUninit<Sexp>; PLAN_DOTS],
+        missing: u16,
+    },
 }
 
 const _: () =
@@ -785,6 +896,9 @@ impl FillData {
         }
     }
 
+    /// Make this fill data, which owns nothing (`Unset`, or a `Plan` that
+    /// did not bind the call), `new`. The old value is forgotten, not
+    /// dropped: `*self = new` would call the drop glue on every call.
     #[inline(always)]
     fn set(&mut self, new: FillData) {
         debug_assert!(!matches!(self, FillData::Matched { .. }), "robigo: fill data replaced after the match");
@@ -1151,6 +1265,13 @@ pub(crate) fn apply(
     }
 }
 
+/// [`apply`], `GENERIC` when `src` is [`Source::Generic`]. The arguments
+/// are bound and the frame made out of line, by [`prepare`]: what this part
+/// keeps while the callee's body runs (its frame is one of those every R
+/// call level keeps, X9) is a few words. The call's record and the fill
+/// data it reads ([`FillData`]) are in a slot of the record stack, reserved
+/// before [`prepare`] runs (whose warnings and early values may run R code,
+/// whose records take the slots after it).
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn apply_with<const GENERIC: bool, const EXEC: bool>(
@@ -1165,10 +1286,14 @@ fn apply_with<const GENERIC: bool, const EXEC: bool>(
     unpromise: bool,
     out: Out<'_>,
 ) -> RResult<()> {
+    // R code is about to run: values computed early for an earlier call's
+    // arguments are dropped (crate::early)
     cx.note_effect();
     cx.safepoint(Safepoint::Entry)?;
     let a = CallIn { call, op, rho, caller, supplied, src, arglist, unpromise };
     cx.scope(move |cx, s| {
+        // (a method's call stays inline in its one caller, `dispatch_method`:
+        // out of line it cost `s3` 11 instructions more an iteration, X9-1c)
         if GENERIC {
             apply_in::<GENERIC, false>(cx, s, a, out)
         } else if EXEC {
@@ -1218,6 +1343,8 @@ fn apply_out_of_line(cx: &mut Cx, s: Scope<'_>, a: CallIn<'_, '_>, out: Out<'_>)
     apply_in::<false, false>(cx, s, a, out)
 }
 
+/// [`apply_out_of_line`] for a call [`apply_exec`] makes: its own instance,
+/// so that the code every other call runs is unchanged by it.
 #[inline(never)]
 fn apply_exec_out_of_line(cx: &mut Cx, s: Scope<'_>, a: CallIn<'_, '_>, out: Out<'_>) -> RResult<()> {
     apply_in::<false, true>(cx, s, a, out)
@@ -1332,6 +1459,14 @@ fn apply_reserved<'s, const GENERIC: bool, const EXEC: bool, const PROFILED: boo
     let r = unsafe {
         cx.function_context_raw(rec_slot, &spec, out, &mut on_exit, |cx, id, out| {
             let slot = NonNull::new_unchecked(out.root().as_ptr() as *mut Slot);
+            // R_execClosure's R_CheckJIT, in the call's record with its
+            // frame made, when the JIT's compiles may be cmp.R's (the mark
+            // is never set otherwise): the code to run then, in this frame
+            // (its own, or the rooted code's read after the check, which
+            // may have moved it). A compiled closure whose call runs its
+            // code (the common case once the JIT compiled it) has nothing
+            // to decide: R_CheckJIT is false for byte code, and the code
+            // read after it would be this one.
             let f = a.op.bind(cx).sexp();
             let x = f.extra();
             let c = if x & robigo_heap::extra::closure::JIT_CHECK != 0
@@ -1347,6 +1482,8 @@ fn apply_reserved<'s, const GENERIC: bool, const EXEC: bool, const PROFILED: boo
             // R: eval.c:2355: R_Srcref = getAttrib(op, R_SrcrefSymbol)
             // (context entry already saved the caller's srcref and pops restore it).
             let nil = cx.nil().sexp();
+            // Re-bind from `a.op`: `check_in_call` above may have allocated and
+            // triggered moving GC, invalidating the earlier raw `f`.
             let f = a.op.bind(cx).sexp();
             if f.attrib_raw() != nil || cx.srcref().sexp() != nil {
                 set_closure_srcref(cx, a.op);
@@ -1419,6 +1556,11 @@ fn set_closure_srcref(cx: &mut Cx, op: Root<'_>) {
     cx.set_srcref(op_sr);
 }
 
+/// The exit `e` left the call's record: an `Exec` or `Tailcall` that
+/// landed there (`applyClosure`'s `handle_exec_continuation`, run by
+/// [`crate::tailcall::landed`]), or a jump past the call, for which GNU R's
+/// cleanup does not run. Out of line: the error arm of every instance of
+/// [`apply_reserved`] is this one call.
 // R: eval.c:applyClosure, handle_exec_continuation
 #[cold]
 #[inline(never)]
@@ -1437,6 +1579,10 @@ fn call_left<const EXEC: bool>(
     Err(e)
 }
 
+/// Drops the [`FillData`] in a reserved slot's fill area on every path,
+/// before the slot is released. A plan's fill data owns nothing: only the
+/// matcher's is dropped, so that the common call does not call the drop
+/// glue.
 struct FillGuard(NonNull<FillData>);
 
 impl Drop for FillGuard {
@@ -1561,6 +1707,8 @@ fn prepare_inner<'s: 'r, 'r, 'a, const GENERIC: bool, const DEFERRED: bool>(
     if rho.bind(cx).sexptype() != ENVSXP {
         return Err(bad_rho(cx, call, rho));
     }
+    // Sentinel stamp when compilation is deferred (`DEFERRED`): cannot match
+    // zero-initialized plan slots (`0`) or any real `next_code_stamp()`.
     let stamp = if DEFERRED {
         u64::MAX
     } else {
@@ -1687,7 +1835,12 @@ fn prepare_inner<'s: 'r, 'r, 'a, const GENERIC: bool, const DEFERRED: bool>(
                     }
                 }
             }
+            // what was read above stays valid until something runs code or
+            // collects: a warning's handler, the `...` list's allocation
             let mut stale = false;
+            // (a method called with its generic's arguments takes the list,
+            // made before the warnings: their handlers may change the generic's
+            // frame, and GNU R's list was made before the match)
             let (src, arglist) = match src {
                 Source::Generic(g) if GENERIC && !m.partial.is_empty() && cx.warn_partial_match_args() => {
                     generic_list(cx, s, g)?
@@ -1830,6 +1983,9 @@ fn prepare_inner<'s: 'r, 'r, 'a, const GENERIC: bool, const DEFERRED: bool>(
         }
     };
     let nf = inits.len();
+    // a method's aliases: their promises reserved now, while a refusal
+    // is an ordinary error, so that its call's end can make them without
+    // allocating (robigo-rtcore's `env::alias`); every init is rooted
     if GENERIC && aliases > 0 {
         cx.reserve_alias_promises(aliases)?;
     }
@@ -1892,6 +2048,9 @@ fn prepare_inner<'s: 'r, 'r, 'a, const GENERIC: bool, const DEFERRED: bool>(
     Ok((code, newrho))
 }
 
+/// Out-of-line cold path for [`prepare`] when [`crate::call::closure_code_or_defer`]
+/// deferred compilation (`code == R_NilValue`), keeping `prepare`'s hot path
+/// free of extra stack spills (#1110).
 #[cold]
 #[inline(never)]
 fn resolve_deferred_code_and_shape<'s>(
@@ -1910,6 +2069,10 @@ fn resolve_deferred_code_and_shape<'s>(
             Ok((code, shape))
         }
         None => {
+            // Deferred to `check_in_call` inside `function_context_raw`:
+            // build a shape covering formals and body locals without
+            // compiling discarded `Eval` code (#1110), so body locals get
+            // fixed frame slots and native loop compilation works on call 1.
             let sh = cx.retry_alloc(|cx| {
                 // SAFETY: `op` is a rooted closure of `cx`'s isolate.
                 unsafe { crate::compile::closure_frame_shape(cx, op.bind(cx).sexp()) }
@@ -2104,6 +2267,9 @@ pub(crate) fn make_ref_closure_env<'s>(
     // SAFETY: `op` is a rooted CLOSXP; its tag is CLOENV.
     let savedrho = s.root(cx, unsafe { Ref::from_sexp(op.bind(cx).sexp().tag(), cx) });
     let newrho = s.capture(cx, |cx, o| cx.build(o, |cx| cx.new_env(savedrho.bind(cx), false, 0)))?;
+    // Collect formals' defaults rooted before binding in reverse order so
+    // `ls(sorted = FALSE)` lists formals front-to-back as GNU R's
+    // `NewEnvironment` does.
     let mut formal_defs: Vec<Root<'s>> = Vec::with_capacity(nf);
     {
         // SAFETY: `op` is a rooted CLOSXP; its car is FORMALS.
@@ -2200,6 +2366,12 @@ pub(crate) fn make_ref_closure_env<'s>(
 const FILL_ARGS: u32 = 1;
 const FILL_GENERIC: u32 = 2;
 
+/// The record's `promargs`, made when first read (C2's lazy `promargs`):
+/// GNU R's argument list in actual order, each element what
+/// `promiseArgs` put there: the promise of the argument slot it is bound
+/// to (made once, shared with the frame), the `...` list's element, a
+/// `Bc` constant, or R_MissingArg. The list's cells count nothing (the
+/// promises' list reference is kept by rtcore's residues).
 fn fill_promargs(cx: &mut Cx, id: ContextId, data: usize, out: Out<'_>) -> RResult<()> {
     // SAFETY: `data` is the `FillData` of the record's `apply` frame, live
     // while the record is (the filler runs only on a live record).
@@ -2342,6 +2514,8 @@ pub(crate) unsafe fn generic_args(cx: &Cx, g: ContextId, out: &mut Buf<(Sexp, Ge
             Went::Formal { formal, .. } => {
                 // SAFETY: the record's frame.
                 match (formal != NO).then(|| unsafe { cx.arg_slot_raw(frame, formal as usize) }).flatten() {
+                    // the promise the list holds (the slot may hold another
+                    // value since)
                     Some(ArgSlot::Promise(p)) => GenericArg::Obj(p),
                     Some(_) => GenericArg::Slot { frame, index: formal as usize },
                     None => return false,
@@ -2413,6 +2587,11 @@ unsafe fn generic_actuals(cx: &Cx, g: ContextId, acts: &mut Buf<Actual>) -> bool
     true
 }
 
+/// The promises of the actuals the `...` formal of a method called with
+/// record `g`'s arguments gets that are its generic's argument slots
+/// ([`Origin::Alias`]): made now ([`Cx::arg_promise`]), the slots then
+/// holding them, so that the list holds the promise the generic binds.
+/// `acts` is stale after this (it may collect).
 #[cold]
 #[inline(never)]
 fn dots_promises(cx: &mut Cx, s: Scope<'_>, g: ContextId, acts: &Buf<Actual>, m: &Matched) -> RResult<()> {
@@ -2456,6 +2635,11 @@ pub unsafe fn call_closure(cx: &mut Cx, act: &Act, dst: Reg, rf: Reg, call: Sexp
     })
 }
 
+/// [`call_closure`] of a translated call whose promises hold their own
+/// code: the list at pool index `codes_k` of the running code
+/// ([`arg_code`]). Its own function, so that [`call_closure`], which the
+/// VM's `Call` inlines, stays as it is.
+///
 /// # Safety
 /// As for [`call_closure`]; `codes_k` is a pool index of `act`'s code.
 #[inline(never)]

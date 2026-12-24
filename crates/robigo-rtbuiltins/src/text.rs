@@ -194,6 +194,9 @@ pub fn to_native_fp(s: Str<'_>, loc: Locale) -> Result<Cow<'_, [u8]>, String> {
     }
 }
 
+/// GNU R's `Seql(a, b)`: the same CHARSXP, or, for strings whose
+/// `ENC_KNOWN` differ and neither "bytes", the same text in UTF-8. (Two
+/// different cached CHARSXPs with the same `ENC_KNOWN` differ.)
 // R: memory.c:Seql
 pub fn seql(a: Str<'_>, b: Str<'_>, loc: Locale) -> bool {
     // a CHARSXP is its bytes and its mark (ASCII never carries one)
@@ -345,6 +348,11 @@ impl<'c> Scollator<'c> {
         c
     }
 
+    /// `Scollate(a, b)`: `strcoll` of the native translations under C
+    /// collation, else ICU's collator over the UTF-8 translations. It
+    /// decides the collation even for the same string: a caller whose GNU R
+    /// code skips `Scollate` for one CHARSXP (`scmp`, `x != y` tests) checks
+    /// that first.
     // R: util.c:Scollate
     pub fn cmp(&self, a: Str<'_>, b: Str<'_>) -> Result<Ordering, CollateError> {
         let loc = self.loc;

@@ -1,3 +1,27 @@
+//! What `serialize.c` reads and writes of an environment (robigo-rt's
+//! `serialize`): `HASHTAB(env)` as GNU R has it, and the restore of an
+//! environment `R_Unserialize` made before reading its contents (GNU R's
+//! `allocSExp(ENVSXP)`, then `SET_FRAME`, `SET_HASHTAB` and
+//! `R_RestoreHashCount`).
+//!
+//! GNU R registers the environment in its reference table before it reads
+//! the contents, so the object exists first and the contents decide its
+//! representation afterwards. robigo's two representations have different
+//! shapes (a hashed node and a slot frame, `mod.rs`), so the reader looks
+//! ahead in the stream for which one the contents are, makes that shell
+//! with [`Cx::new_env`], and restores into it here:
+//!
+//! - a hashed shell takes the table as read: its chains of GNU R binding
+//!   cells are GNU R's representation bit for bit (`hashtab.rs`), and the
+//!   fill count is recounted as `R_RestoreHashCount` does;
+//! - an unhashed shell (a slot frame with no shape) binds each cell of the
+//!   pairlist FRAME as a cell-backed overflow slot, oldest first, so that
+//!   the frame lists newest first as the pairlist did, and each binding
+//!   keeps its cell: value, symbol and gp bits (`MISSING`, `BINDING_LOCK`,
+//!   `ACTIVE_BINDING`, `ASSIGNMENT_PENDING`) as written.
+//!
+//! The cells are checked to be binding cells (LISTSXP with a symbol tag)
+//! before anything is bound: the raw lookups read them as such.
 #![allow(unsafe_code)]
 
 use super::frame::{self, layout};
@@ -70,6 +94,8 @@ impl Cx {
         let nil = iso.nil;
         // SAFETY: `e` is rooted and live.
         match unsafe { kind(iso, e) } {
+            // a hashed shell for an unhashed environment (robigo-rt's
+            // reader could not look past a native stream's hooked object)
             Kind::Hashed(_) if t == nil => self.restore_frame_hashed(env, frame),
             Kind::Hashed(_) => self.restore_hashed(env, frame, table),
             Kind::Frame => {
@@ -137,6 +163,11 @@ impl Cx {
         Ok(())
     }
 
+    /// [`Cx::restore_env`] of FRAME into a hashed shell: each binding cell
+    /// relinked into its chain (value, symbol and gp bits kept), oldest
+    /// first so the newest heads its chain, in a table grown first to hold
+    /// them all. The environment is then hashed where GNU R's is not: it
+    /// serializes again with a HASHTAB, and lists in its table's order.
     fn restore_frame_hashed(&mut self, env: Root<'_>, frame: Root<'_>) -> RResult<()> {
         let nil = self.iso().nil;
         let f = frame.bind(self).sexp();

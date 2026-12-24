@@ -20,6 +20,8 @@ pub(super) struct Diag {
     to: Option<PinReportTo>,
     report: Option<Option<std::fs::File>>,
     strong: Option<String>,
+    // (BuildFx, not std's RandomState: seeding that can reach a process-global
+    // lazy cell, `/dev/urandom`'s, that a fork could catch mid-way; Sol r8 S14)
     seen: HashSet<(usize, usize, usize), BuildFx>,
     names: HashMap<usize, (String, String), BuildFx>,
     // this collection's

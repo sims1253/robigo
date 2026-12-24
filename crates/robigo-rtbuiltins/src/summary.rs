@@ -525,6 +525,8 @@ fn risum<A: Accumulator>(xs: &[i32], narm: bool) -> (bool, f64) {
     (updated, s.to_f64_clamped())
 }
 
+/// Double addition with SSE NaN propagation (first NaN operand wins),
+/// matching GNU R's compiled C code on x86_64.
 #[inline]
 fn add_sse(a: f64, b: f64) -> f64 {
     if a.is_nan() {
@@ -536,6 +538,7 @@ fn add_sse(a: f64, b: f64) -> f64 {
     }
 }
 
+/// Double multiplication with SSE NaN propagation (first NaN operand wins).
 #[inline]
 fn mul_sse(a: f64, b: f64) -> f64 {
     if a.is_nan() {

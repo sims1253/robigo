@@ -1,3 +1,15 @@
+//! Transactional panic checkpoints and isolate health enforcement (`#1276`).
+//!
+//! A recoverable Rust panic inside R evaluation (e.g. an internal invariant
+//! assertion or fault-injected panic in a builtin/evaluator frame) must never
+//! leave `PendingExits`, `PPACCT`, `RCNTXT` globals, `ValueStack` top, or
+//! active sinks/connections half-updated. Conversely, a panic inside a GC
+//! collection or across an unrecoverable C-boundary invariant leaves the heap
+//! or context chain in an unknown state, promoting [`IsolateHealth::Poisoned`]
+//! so the REPL / embedder disposes of the isolate cleanly rather than
+//! continuing on corrupted state.
+//!
+//! Monotonic [`Isolate::scope_serial`] is intentionally **never** rolled back.
 use crate::console::SinkHook;
 use crate::context::Context;
 use crate::isolate::{Cx, Frame, Isolate, IsolateHealth};
@@ -171,6 +183,9 @@ impl EvalCheckpoint {
     pub fn begin(cx: &Cx) -> Self {
         cx.assert_healthy();
         let iso = cx.iso();
+        // Run fallible higher-layer hook first before pushing any Global roots;
+        // fail-stop (poison) if `begin` itself panics since no checkpoint exists
+        // yet to roll back partial hook mutations.
         let layer_token = iso.checkpoint_hooks.get().map(|h| {
             let tok = match catch_unwind(AssertUnwindSafe(|| (h.begin)(cx))) {
                 Ok(t) => t,
@@ -207,6 +222,16 @@ impl EvalCheckpoint {
         }
     }
 
+    /// Disarm rollback and release the checkpoint's internal root handles.
+    ///
+    /// Runs the fallible higher-layer `commit` hook before releasing roots and
+    /// arming `committed = true`. If the hook panics, `committed` is still
+    /// `false`, so unwinding runs `Drop` -> `drop_fallback` (restoring the
+    /// begin-time scalar snapshot, value-stack frame, and rooted globals while
+    /// releasing the internal roots) before [`Cx::run_transactional`] poisons
+    /// the isolate. Direct callers that invoke `commit` and catch a hook panic
+    /// must poison the isolate themselves or expect begin-time evaluation
+    /// state.
     pub fn commit(mut self, cx: &mut Cx) {
         if let Some((hooks, token)) = self.layer_token.take() {
             (hooks.commit)(cx, token);
@@ -224,6 +249,9 @@ impl EvalCheckpoint {
         self.committed = true;
         let iso = cx.iso();
         if !self.scalars.rollback(iso, "RCNTXT chain corrupted across panic unwind") {
+            // Isolate is poisoned: do not touch heap objects or run higher-layer
+            // rollback; only restore the non-heap value-stack frame (never
+            // `scope_serial`) so isolate Drop stays clean.
             self.layer_token = None;
             iso.restore(self.frame);
             return;
@@ -355,6 +383,9 @@ impl Cx {
                 Ok(v)
             }
             Err(payload) => {
+                // `cp` was captured by mutable reference, so Drop never ran
+                // during unwinding: roll the checkpoint back explicitly here
+                // through `self` now that the unwind has completed.
                 if let Some(c) = cp.take() {
                     c.rollback(self);
                 }

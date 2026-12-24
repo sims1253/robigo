@@ -463,6 +463,9 @@ fn install_first_at<'s>(cx: &mut Cx, s: Scope<'s>, v: Root<'_>, i: usize) -> RRe
     cx.install_rooted(s, &name)
 }
 
+/// `internalsID()`: `R_INTERNALS_UUID`. GNU R's does not check its
+/// arguments (no checkArity, and `.Internal` checks none), so any are
+/// ignored.
 // R: version.c:do_internalsID
 pub fn do_internals_id(cx: &mut Cx, _call: Root<'_>, _args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     // (no checkArity: arguments are ignored)
@@ -519,6 +522,10 @@ pub fn do_envir_name(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
 
 // ---- loading a namespace (C1-BC's seam) -----------------------------------
 
+/// `R_FindNamespace(info)`: `getNamespace(info)` evaluated in base, the
+/// registered namespace of that name, else base's `loadNamespace`'s (an
+/// error in it shows the R calls, `getNamespace -> %||% -> loadNamespace`,
+/// as in GNU R).
 // R: envir.c:R_FindNamespace; namespace.R:getNamespace
 pub fn find_namespace(cx: &mut Cx, name: &[u8], out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {

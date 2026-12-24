@@ -1,3 +1,34 @@
+//! SlotRef frames (docs/g3.md §5.1; the council's Fable round 2 §3.1-3.2):
+//! every unhashed environment (closure frames, `new.env(hash = FALSE)`,
+//! `R_NewEnv(.., FALSE, ..)`) is one ENVSXP with typed slots inline, one
+//! per symbol of its shape, plus an overflow block for names outside the
+//! shape (`assign`, `eval(quote(v <- 1), env)`, `list2env`,
+//! `makeActiveBinding`, `<<-` creating, and every binding of a frame
+//! without a shape). Shape transitions are D2s's measured variant, not
+//! here. The word map is `layout` (`robigo_heap::slots`).
+//!
+//! The rules (§5.1, §6.3):
+//!
+//! - A slot is unbound (reserved by the shape, never defined, or removed
+//!   by `rm`: lookup continues in the enclosure; listing does not see it),
+//!   a value (an object, or an unboxed double, integer or logical), delayed
+//!   or forced (an argument: expression, environment or value, PRSEEN and
+//!   MISSING), active, or cell. Locked is a flag on any of them.
+//! - **Listing order is GNU R's** (`defineVar` prepends, `envir.c:1998`):
+//!   a slot gets a definition stamp when it becomes bound, never on
+//!   reassignment, and bindings list by stamp descending. Formals are
+//!   stamped in reverse formal order at call entry, so they list last and
+//!   in formal order; `rm` then reinsertion moves a binding to the front.
+//! - Reading a slot as an object boxes an unboxed scalar and stores the box
+//!   back (`R_expand_binding_value`), and turns a delayed or forced slot
+//!   into a value holding the PROMSXP GNU R's binding would hold, once
+//!   (`mod.rs`: `ensure_object`).
+//! - `R_findVarLocInFrame` makes a binding cell-backed for good: the slot
+//!   points to a GNU R binding cell, and every read and write goes there.
+//!
+//! Functions here are raw: they take live objects of one isolate's heap
+//! and neither allocate nor collect, except where a function says it takes
+//! a freshly made object from its caller.
 #![allow(unsafe_code)]
 
 pub(crate) mod layout;
@@ -198,6 +229,8 @@ pub(crate) unsafe fn store_value(s: SlotRef, v: Sexp) {
 /// # Safety
 /// `s` a slot of a live frame, of kind VALUE, REAL, INT, LGL or UNBOUND
 /// (an unbound one already stamped by the caller); `kind` one of the three.
+// (always inlined: the VM's local stores in vm::run, whose inlining
+// otherwise turns on the size of its other arms)
 #[inline(always)]
 pub(crate) unsafe fn store_scalar(s: SlotRef, kind: u64, bits: u64) {
     // SAFETY: the caller's contract.
@@ -270,6 +303,13 @@ pub(crate) unsafe fn bindings(f: Sexp, nil: Sexp) -> Vec<SlotRef> {
     }
 }
 
+/// Visit the bound slots of `f` in GNU R's FRAME order where that order
+/// can be observed: `visit` returning false stops the walk (GNU R's
+/// `R_CleanupEnvir` stops at the first shared binding cell). Only a
+/// cell-backed slot can be shared, so a frame without one is walked in slot
+/// order with no allocation (the order of a walk that cannot stop early is
+/// not observable); otherwise in listing order ([`bindings`]).
+///
 /// # Safety
 /// `f` is a live slot frame; `visit` neither allocates nor collects.
 pub(crate) unsafe fn walk_bound(f: Sexp, nil: Sexp, mut visit: impl FnMut(SlotRef) -> bool) {

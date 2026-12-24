@@ -82,6 +82,11 @@ pub fn do_assign(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
             && ![cx.global_env(), cx.base_env(), cx.empty_env()].contains(&aenv.bind(cx))
             && !cx.environment_is_locked(aenv)?
         {
+            // PLANT(A4, env): a second binding GNU R does not make, only in
+            // an environment that takes it (so never an error) and that is
+            // neither the global one (the globals field) nor the value; and
+            // only a new one (an existing `a4plant` could be locked, or
+            // active and run its setter)
             let k = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"a4plant")?.into())))?;
             if !cx.exists_var_in_frame(aenv, k)? {
                 cx.define_var(k, val, aenv)?;
@@ -566,6 +571,10 @@ pub fn do_env2list(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
                 .map(|y| s.root(cx, y))
                 .collect()
         };
+        // FrameValues: each value, a promise forced (`eval(value,
+        // R_GlobalEnv)`), stored in `ans` as it comes (SET_VECTOR_ELT's link:
+        // code a later promise or active binding runs copies a value it
+        // writes), before the names are read
         let k = list.len();
         let ans = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_vector::<Ref<'_>>(k)?.finish().into())))?;
         for (i, &y) in list.iter().enumerate() {
@@ -674,6 +683,10 @@ pub fn do_emptyenv(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     fixed_env(cx, call, args, out, crate::row!("emptyenv"), Cx::empty_env)
 }
 
+/// `.Internal(getBindingType(sym, env))`: the kind of `sym`'s binding in
+/// `env`'s frame, as `R_GetBindingType` reports it ("unbound", "value",
+/// "missing", "delayed", "forced", "active"). An argument not read yet is
+/// "delayed" however robigo holds it (docs/g3.md §6.2).
 // R: envir.c:do_bindingType
 pub fn do_binding_type(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let def = crate::row!("getBindingType", true);
@@ -948,6 +961,8 @@ pub fn do_newenv(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
 
 // R: envir.c:R_findDotsEnv
 fn dots_value<'s>(cx: &mut Cx, s: Scope<'s>, env: Root<'_>) -> RResult<Option<Root<'s>>> {
+    // the frame found, then its `...` read again (an active binding runs
+    // twice, as in GNU R)
     let e = dots_env(cx, s, env)?;
     frame_dots(cx, s, e)
 }
@@ -1373,6 +1388,8 @@ pub fn do_eapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out
             })?;
         }
         if use_nms {
+            // FrameNames, listed again (FUN may have changed the frame; the
+            // vector keeps the length the values had)
             let syms2 = s.capture(cx, |cx, o| cx.env_symbols(env, o))?;
             let names = s.capture(cx, |cx, o| {
                 cx.build(o, |cx| {
@@ -1609,6 +1626,8 @@ pub fn do_as_environment(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<
             }
             None => Err(cx.error_call(Some(call), "S4 object does not extend class \"environment\"")),
         },
+        // as.environment.list(): `list2env(x, NULL, emptyenv())` evaluated in
+        // the caller's environment, so `list2env` is looked up from there
         VECSXP => cx.scope(|cx, s| {
             let x = s.root(cx, args.get(cx, 0));
             let c = s.capture(cx, |cx, o| {

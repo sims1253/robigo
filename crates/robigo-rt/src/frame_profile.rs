@@ -470,6 +470,8 @@ pub fn enable_from_env(cx: &mut Cx) -> bool {
     true
 }
 
+/// Flush the JSON frame-profile report to disk (called before `std::process::exit`
+/// in `repl::exit`, since `exit` does not run `Drop`).
 pub fn flush(cx: &Cx) {
     if let Some(st) = cx.ext::<FrameProfileState>() {
         st.inner.borrow_mut().flush_to_disk();
@@ -525,6 +527,9 @@ fn on_frame_event(cx: &Cx, ev: FrameEvent<'_>) {
             }
         }
         FrameEvent::ForcePromise { promise } => {
+            // Walk active contexts from innermost to outermost to attribute a
+            // materialized PROMSXP force to the owning closure frame (without
+            // forcing any promise or invoking any active binding).
             let mut cur = Some(cx.global_context());
             while let Some(c) = cur {
                 if (c.callflag() & ctxt::FUNCTION) != 0 {
@@ -566,6 +571,8 @@ fn on_frame_event(cx: &Cx, ev: FrameEvent<'_>) {
     }
 }
 
+/// Record entry into a closure call (`#5`) after `newrho` has bound all formals.
+/// Never forces any promise or invokes any active binding.
 #[cold]
 #[inline(never)]
 pub(crate) fn enter_closure(

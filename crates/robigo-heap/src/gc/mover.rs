@@ -4,6 +4,15 @@ pub(super) const FORWARDED: u8 = 0xFE;
 
 pub const POISON_TYPE: u8 = 0xDB;
 
+/// Under `ROBIGO_GC_MOVE=young:N`: a moving collection copied this object
+/// (it is the copy), so the young collections leave it where it is: the
+/// header's `extra` bit [`crate::extra::MOVED`], on every type. Fresh
+/// objects have it clear (an allocation writes the whole header), at
+/// whatever address, so a slot a dead copy leaves starts young again. A
+/// bit of its own, not one of the flags (the byte is full): the boot heap's
+/// [`flags::FROZEN`] means something else and the two may meet. A copy made
+/// by a later code path that copies `extra` keeps it, which only means the
+/// copy waits for a full collection to move.
 pub(super) const OLD: u16 = crate::extra::MOVED;
 
 /// # Safety
@@ -118,6 +127,8 @@ impl Core {
         super::freeze::refuse_check_under_mover(self.freeze_on, self.freeze_check, on);
         assert!(!on || self.image.is_none(), "robigo: the moving collector cannot run on a heap loaded from an image");
         if !on && self.gc_move {
+            // a heap that stops moving keeps none of OLD (Sol r1 S3): a
+            // later start finds every object young
             self.for_each_live_object(|p| {
                 // SAFETY: a live object's header is readable and writable.
                 unsafe { *(p.add(header::OFF_EXTRA) as *mut u16) &= !OLD };
@@ -153,6 +164,9 @@ impl Core {
         self.young.collections + self.move_epoch_base
     }
 
+    /// Whether the collection starting now moves only the young objects;
+    /// counts the moving collections. Not while the pin report watches: its
+    /// scan is the full collection's.
     pub(super) fn young_collection(&mut self) -> bool {
         if !self.gc_move || !self.moves_armed {
             return false;
@@ -164,6 +178,11 @@ impl Core {
         young
     }
 
+    /// A young collection's pins, before anything moves: what a C word may
+    /// point at is recorded as seen by C ([`Core::pin`]), so the marker
+    /// that copies young objects leaves it where it is. Marks nothing: the
+    /// segments are scanned again, as pins, after the weak references.
+    ///
     /// # Safety
     /// At a young collection's start, on the core's thread.
     pub(super) unsafe fn pin_segments(&mut self) {
@@ -373,6 +392,8 @@ impl Core {
     pub(super) unsafe fn evacuate(&mut self) -> Moved {
         let mut small = Vec::new();
         let mut large = Vec::new();
+        // first the list, then the copies: a copy allocates, which changes
+        // the blocks and chunks walked here
         for c in self.heap.chunks.clone() {
             if c.large {
                 let p = (c.base + DATA_OFF) as *mut u8;
@@ -445,6 +466,12 @@ impl Core {
         moved
     }
 
+    /// Charge a small object's copy: its vector cells, returned for the
+    /// copy's allocation to count in its new block ([`Block::cells`]), and
+    /// added to the vector heap's use here. The old copy's block gives them
+    /// back at the sweep that frees it, so the use is unchanged, as a copy
+    /// is the object and not an allocation.
+    ///
     /// # Safety
     /// `p` is a live small object.
     unsafe fn charge_copy(&mut self, p: *mut u8) -> usize {
@@ -499,6 +526,8 @@ impl Core {
                     x.trace_fields(&mut UnloggedFrozen(x));
                 }
                 x.trace_fields(f);
+                // a weak reference's fields are the weak pass's, not
+                // `trace_fields`'s: forwarded here, live or not
                 if x.typ() == WEAKREFSXP && !x.has_flag(flags::ALTREP | flags::EXTDATA) {
                     let d = x.std_data() as *mut Sexp;
                     for i in 0..x.std_len() as usize {
@@ -512,6 +541,8 @@ impl Core {
     /// # Safety
     /// As for [`Core::forward_heap`]; `roots` are the collection's.
     pub(super) unsafe fn forward_roots<R: Trace + ?Sized>(roots: &mut R) {
+        // through `dyn Visitor`: one instance of the embedder's root walk for
+        // both moving modes (`collect_needing`)
         roots.trace::<dyn Visitor>(&mut Forward);
     }
 
@@ -551,6 +582,8 @@ impl Core {
         }
     }
 
+    /// Every marked or immortal object's first byte (old copies included:
+    /// their mark bit is still set).
     fn for_each_marked(&self, mut f: impl FnMut(*mut u8)) {
         let epoch = self.epoch;
         for c in &self.heap.chunks {
@@ -591,6 +624,10 @@ impl Core {
     }
 }
 
+/// Give the old copy `p` a forwarding header to `q`, and no flags: the
+/// copy is the object now (an EXTDATA release call is the copy's alone,
+/// even if the heap is dropped before the old copy is retired).
+///
 /// # Safety
 /// `p` is an object (at least 16 bytes) that nothing reads as one again
 /// before its retirement but [`Forward`].
@@ -599,6 +636,8 @@ unsafe fn forward_to(p: *mut u8, q: *mut u8) {
     unsafe {
         *p.add(header::OFF_TYPE) = FORWARDED;
         *p.add(header::OFF_FLAGS) = 0;
+        // (no OLD either: `mark_young` sends an old copy to the forwarding
+        // test only when OLD is clear)
         *(p.add(header::OFF_EXTRA) as *mut u16) = 0;
         crate::put_ptr_word(p.add(header::OFF_LINK), q);
     }

@@ -1,3 +1,15 @@
+//! The value stack (docs/g3.md §2.3, §9.2): one per isolate, in a reserved
+//! address range ([`crate::sys::Reservation`]: a guard page after it where
+//! the platform maps memory, none where the allocator provides the stack),
+//! so a slot's address never
+//! changes; 16-byte slots tagged object, real, int, logical or empty (D3's
+//! default layout; X1 measures split tags and payloads behind this module).
+//!
+//! Roots, `Out` slots and `Args` windows are slots of this stack, never
+//! `R_PPStack`: C may `UNPROTECT` across a callback, and unwinding restores
+//! `R_PPStackTop`. Value-stack slots do not count towards `REFCNT` (§4).
+//! Only slots below the top are live, and the collector traces exactly the
+//! live object slots ([`crate::Cx::for_each_root`]).
 #![allow(unsafe_code)]
 
 use robigo_heap::{Sexp, Trace, Visitor};
@@ -7,6 +19,7 @@ use std::ptr::NonNull;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u64)]
 pub enum Tag {
+    /// No value. Fresh (zeroed) memory reads as empty.
     Empty = 0,
     Object = 1,
     Real = 2,
@@ -14,11 +27,21 @@ pub enum Tag {
     Logical = 4,
 }
 
+/// One value-stack slot: a tag word and a payload word. Only this module
+/// makes slots (the fields are private), so a slot's tag word is one of
+/// [`Tag`]'s, [`Slot::mark`]'s, or (the `poison-dead` feature) a poison's,
+/// whose payload is a `&'static Location` with its low bit set: a new kind
+/// of slot takes a tag word past the poison's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C, align(16))]
 pub struct Slot {
     tag: u64,
+    /// a pointer, so that an object slot keeps its object's provenance;
+    /// unboxed values are stored as addresses without one
     word: *mut u8,
+    /// A 32-bit target's upper half of a 64-bit payload (a double's or a
+    /// mark's), which `word` cannot hold; 0 in an object slot, so that the
+    /// two words read as the object's [`Sexp`] (a pointer and a zero word).
     #[cfg(target_pointer_width = "32")]
     hi: u32,
 }
@@ -271,6 +294,15 @@ impl ValueStack {
         (self.base.as_ptr() as usize, self.limit.as_ptr() as usize)
     }
 
+    /// Whether `p` is a slot of this stack, live or not: the owner check of
+    /// every root, `Out` and `Args` (docs/g3.md §2.3). Slots of one stack
+    /// are never another's, because each stack has its own reservation.
+    ///
+    /// One compare: the byte offset from `base`, rotated right by the slot
+    /// size's bits, is the slot index for an aligned offset and has its
+    /// high bits set for a misaligned one (or one below `base`, which
+    /// wraps), so it is below `nslots` exactly when `p` is in range and
+    /// aligned, as `off < limit - base && off % size_of::<Slot>() == 0`.
     #[inline(always)]
     pub(crate) fn owns(&self, p: NonNull<Slot>) -> bool {
         let off = (p.as_ptr() as usize).wrapping_sub(self.base.as_ptr() as usize);

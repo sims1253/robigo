@@ -1,3 +1,6 @@
+//! A record's text: the head line, then a line per frame. No allocation
+//! here (a crash handler renders into a buffer on its stack): `dladdr1` and
+//! `core::fmt` into the caller's writer.
 use std::ffi::{c_char, c_int, c_void};
 use std::fmt::Write;
 
@@ -65,6 +68,10 @@ impl<const N: usize> Text<N> {
     }
 }
 
+/// Where a pc is: the object's file name as loaded, the file to read its
+/// DWARF from (empty for the executable, whose map has no name), its load
+/// bias, and the nearest dynamic symbol below. Copies: the loader's strings
+/// die with the object.
 struct Place {
     shown: Text<4096>,
     name: Text<4096>,
@@ -111,6 +118,11 @@ pub(crate) fn bytes(w: &mut dyn Write, b: &[u8]) {
     }
 }
 
+/// `head`, then each frame: `#i  pc in symbol+off (object+off)` and its
+/// source lines, a line where [`GAP`] left robigo's frames out, and one
+/// where [`CUT`] ended the record early. Every pc is a return address,
+/// whose call is the byte before it, except a fault's first
+/// (`first_exact`).
 pub(crate) fn record(w: &mut dyn Write, head: &str, pcs: &[usize], first_exact: bool, lines: &mut dyn Lines) {
     let _ = writeln!(w, "{head}");
     let mut i = 0;

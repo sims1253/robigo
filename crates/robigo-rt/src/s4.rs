@@ -163,6 +163,8 @@ pub(crate) fn restore_builtin_non_generic(st: &S4State) {
     }
 }
 
+/// Re-install built-in pure-Rust S4 dispatch callbacks on a loaded start image
+/// without replacing the already-persisted `methods_ns` root.
 pub fn restore_rust_handlers(cx: &Cx, std_gen: Option<StdGenRustFn>, quick: Option<QuickMethodRustFn>) {
     let st = s4(cx);
     if let Some(f) = std_gen {
@@ -455,6 +457,11 @@ pub fn as_s4(cx: &mut Cx, obj: Root<'_>, flag: bool, complete: i32, out: Out<'_>
     cx.scope(|cx, s| {
         let target =
             if obj.bind(cx).maybe_shared() { s.capture(cx, |cx, o| cx.shallow_duplicate(obj, o))? } else { obj };
+        // Process-shared immutable singletons (NILSXP, SYMSXP, CHARSXP; H5/L6)
+        // cannot have their header S4 bit mutated. `methods` calls
+        // `asS4(as.name("<UNDEFINED>"), TRUE, 0L)` during `.InitBasicClasses`;
+        // leave only that bootstrap prototype untouched and keep the explicit
+        // error for other immutable singletons.
         if matches!(target.bind(cx).sexptype(), NILSXP | SYMSXP | CHARSXP) {
             if flag && complete == 0 && target.bind(cx).as_sym().is_some_and(|sym| sym.name_bytes() == b"<UNDEFINED>") {
                 out.set(cx, target.bind(cx));
@@ -1006,6 +1013,11 @@ pub fn exec_method(cx: &mut Cx, op: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RR
             cx.define_var(sym, val, newrho)?;
         }
 
+        // Evaluate the method body in a function context with `newrho`.
+        // Walk past any non-function frames (e.g. `.Call` / `CTXT_BUILTIN` /
+        // `CTXT_GENERIC` wrappers) to the enclosing generic function context,
+        // and materialize lazy promargs so `sys.calls()` / `match.call()` see
+        // the real argument list.
         let cptr_id = {
             let mut cptr = cx.global_context();
             while cptr.callflag() & robigo_rtcore::ctxt::FUNCTION == 0
@@ -1364,6 +1376,8 @@ pub fn possible_dispatch(
                 }
             }
         }
+        // Re-read and root the generic after any native callback so moving GC
+        // cannot invalidate the handle.
         let fundef = {
             let table = s4(cx).prim_methods.borrow();
             table.get(offset).and_then(|e| e.generic.as_ref()).map(|g| s.root(cx, g.bind(cx)))

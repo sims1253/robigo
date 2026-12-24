@@ -64,6 +64,7 @@ fn ifloor(x: f64) -> i32 {
     r
 }
 
+/// 1-based BLAS `idamax` for unit stride.
 #[inline]
 fn idamax1(n: usize, x: &[f64]) -> usize {
     if n == 0 {
@@ -183,6 +184,8 @@ fn dswap_cols(mat: &mut [f64], ld: usize, n: usize, col1: usize, col2: usize) {
     }
 }
 
+/// Safe slice-based `dsvdc` for square `k x k` matrix (`k <= 15`, `ld = 15`, `job = 21`)
+/// (`appl/dsvdc.f`).
 // R: appl/dsvdc.f
 fn dsvdc_sq15(
     u: &mut [f64; 225],

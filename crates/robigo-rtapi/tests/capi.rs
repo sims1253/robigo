@@ -345,6 +345,9 @@ fn the_attribute_setters_read_a_package_altrep_length() {
     booted(|| {
         for p in PROFILES {
             let mut s = Session::new(p);
+            // production identities: a setter writes an unshared package
+            // ALTREP vector in place (under ROBIGO_NO_INPLACE it would copy it,
+            // through its Duplicate method, which robigo refuses)
             s.cx().set_no_inplace(false);
             s.val("z <- .Call(\"rt_altrep_str\", c(\"ff\", \"10\"))");
             s.val("zi <- .Call(\"rt_altrep_int\", 5:6); zr <- .Call(\"rt_altrep_real\", c(1, 2, 1))");
@@ -502,6 +505,9 @@ fn the_attribute_setters_call_the_length_method_as_gnu_r_does() {
     booted(|| {
         for p in PROFILES {
             let mut s = Session::new(p);
+            // production identities: a setter writes an unshared package
+            // ALTREP vector in place (under ROBIGO_NO_INPLACE it would copy it,
+            // through its Duplicate method, which robigo refuses)
             s.cx().set_no_inplace(false);
             for (setup, assign, calls) in [
                 ("x <- c(1, 2); z <- .Call(\"rt_altrep_str\", c(\"a\", \"b\"))", "names(x) <- z", 2),
@@ -532,6 +538,8 @@ fn the_attribute_setters_call_the_length_method_as_gnu_r_does() {
                 s.val(setup);
                 let v = if setup.starts_with("y <-") { "y" } else { "z" };
                 s.val(&format!(".Call(\"rt_altrep_length_calls\", {v})"));
+                // (an error or not: GNU R's count is the same either way; NULL
+                // last, so that describing the result reads no length)
                 let _ = s.run(&format!("{assign}; NULL"));
                 assert_eq!(
                     s.val(&format!(".Call(\"rt_altrep_length_calls\", {v})")),
@@ -665,6 +673,14 @@ fn an_r_alloc_block_keeps_its_address_across_a_collection() {
     });
 }
 
+/// An element C reads straight out of a payload (`DATAPTR_RO(x)[0]`, from
+/// any of the three accessors) and keeps across a collection stays where
+/// it was under `ROBIGO_GC_MOVE=1`: api.c marks each element of a list's,
+/// a character vector's, an expression vector's or a weak reference's
+/// payload as C's when it hands the payload out (#1073). The elements are made at run time, so they are ordinary
+/// movable objects. The session moves from its heap's creation, the boot
+/// heap's freeze off, as rt-ci's moving step runs (the mover cannot start
+/// after the freeze).
 #[test]
 fn an_element_read_out_of_a_payload_does_not_move() {
     booted(|| {
@@ -675,6 +691,8 @@ fn an_element_read_out_of_a_payload_does_not_move() {
             std::env::set_var("ROBIGO_GC_FREEZE", "0");
         }
         let mut s = Session::new(Profile::Eval);
+        // (a fresh vector and fresh elements for each call: an earlier
+        // call's marks must not stand in for this accessor's)
         for how in 0..3 {
             for x in [
                 format!("list(seq_len(3) + {how}, 2)"),
@@ -719,6 +737,10 @@ fn in_child() -> bool {
     std::env::var_os("ROBIGO_RTAPI_CHILD").is_some()
 }
 
+/// Child: isolate A's object handed by C to an export of isolate B. Two
+/// isolates without base ([`Session::bare`]): two booted ones could not both
+/// start where the C library is older than glibc 2.41 (CI's), whose second
+/// start's system profile `Sys.setenv` is refused while the first lives.
 #[test]
 fn child_cross_isolate_object() {
     if !in_child() {
@@ -942,6 +964,10 @@ fn an_unbalanced_routine_gets_the_stack_imbalance_warning() {
     });
 }
 
+/// `R_UnwindProtect` with `R_NilValue` for its continuation, which is not
+/// the `NULL` that asks for one (context.c): GNU R calls `fun`, then its
+/// `SETCAR(cont, result)` fails with "bad value", and the cleanup never
+/// runs.
 #[test]
 fn unwind_protect_with_r_nil_value_is_setcars_bad_value() {
     booted(|| {
@@ -981,6 +1007,9 @@ fn a_package_altrep_index_matrix_is_not_implemented_yet() {
     booted(|| {
         for p in PROFILES {
             let mut s = Session::new(p);
+            // production identities: `dim<-` writes an unshared package ALTREP
+            // vector in place (under ROBIGO_NO_INPLACE it would copy it, through
+            // its Duplicate method, which robigo refuses)
             s.cx().set_no_inplace(false);
             s.val("x <- matrix(1:4, 2, dimnames = list(c(\"a\", \"b\"), c(\"c\", \"d\")))");
             s.val("mi <- .Call(\"rt_altrep_int\", c(1L, 2L)); dim(mi) <- c(1L, 2L)");
@@ -999,6 +1028,12 @@ fn a_package_altrep_index_matrix_is_not_implemented_yet() {
     });
 }
 
+/// Byte code whose constants are a package ALTREP list translates without
+/// reading them where its instructions do not (`LDNULL; RETURN`): the
+/// translator reads a constant only where an instruction names it, never the
+/// list's length from its header (an ALTREP list's is its class's Length
+/// method). A guard against a constants-pool capacity hint, which a review
+/// found unsafe for NULL, ALTREP and long lists, and which was dropped.
 #[test]
 fn byte_code_with_altrep_constants_translates() {
     booted(|| {

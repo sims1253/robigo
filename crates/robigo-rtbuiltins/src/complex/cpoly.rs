@@ -266,6 +266,8 @@ impl Cpoly {
     fn vrshft(&mut self, l3: i32, zr: f64, zi: f64) -> Option<(f64, f64)> {
         let mut b = false;
         let mut omp = 0.0;
+        // `relstp` is a function-static in the C file; it outlives this
+        // call and even the polynomial, so it lives on the isolate.
         let mut relstp = self.relstp;
         self.sr = zr;
         self.si = zi;

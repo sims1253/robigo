@@ -1,3 +1,12 @@
+//! GNU R's C stack words (`R_CStackStart`, `R_CStackLimit`, `R_CStackDir`)
+//! are process data that packages read and write (rJava lowers the limit
+//! after the JVM's guard pages). They belong to a thread's home isolate
+//! that found them free (tests/cstack_home.rs); its check sees what native
+//! code writes to them, as of the native code's return or its next call
+//! into the isolate. Any other isolate checks against bounds of its own,
+//! which no C code sees: a write to the words there changes only the
+//! holder's limit.
+//! Its own test binary, so that no other test's isolate holds the words.
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 
 use robigo_rtcore::{Char, Cx, OwnedIsolate, RResult};

@@ -109,6 +109,13 @@ static ALLOCATOR: DirtyChunks = DirtyChunks;
 
 // ---- helpers ---------------------------------------------------------------
 
+/// A collection with `roots` (a `Vec<Sexp>`, `()`, ...): every object a
+/// test still needs is in them, or immortal, precious, or held by a C
+/// segment.
+/// A heap for these tests, which read objects through addresses kept in
+/// Rust locals across collections: a non-moving one, whatever
+/// `ROBIGO_GC_MOVE` says (the moving collector's tests turn it on), without
+/// the environment's pin diagnostics (the report's tests set their own).
 fn core() -> Box<Core> {
     let mut c = Core::new();
     // SAFETY: stopping has no condition.
@@ -165,6 +172,8 @@ thread_local! {
 unsafe extern "C" {
     fn robigo_heap_test_hooks(alloc: extern "C" fn() -> *mut c_void, collect: extern "C" fn());
     static robigo_heap_test_hidden: [usize; 2];
+    // Address only: the C definitions take 65 arguments and return SX and
+    // are invoked through `robigo_heap_try_call65`; never call these directly.
     fn robigo_heap_test_stack_params();
     fn robigo_heap_test_stack_params7();
     fn robigo_heap_test_stack_params8();
@@ -177,6 +186,12 @@ extern "C" fn routine_alloc() -> *mut c_void {
     unsafe { (*ROUTINE_CORE.get()).alloc_vector(INTSXP, 1).unwrap().as_ptr() as *mut c_void }
 }
 
+/// The stand-in for an export that collects (`R_gc`, an allocating one),
+/// with the machine entry an export needs for an exact segment (x86-64):
+/// push the callee-saved registers C left in place just below the return
+/// address, and run the export's Rust body below them with the lowest
+/// one's address, where the body closes its caller's C segment. No word of
+/// the body's frame is in the segment.
 #[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 extern "C" fn routine_collect() {
@@ -801,6 +816,8 @@ fn the_overshoot_runs_from_due_to_the_serving_collection() {
 #[test]
 fn a_large_request_while_due_is_counted() {
     let mut c = core();
+    // counted, not refused: whatever ROBIGO_GC_STATS says (CI's rt job sets
+    // `check`, which would make the request below panic)
     c.set_stats_mode(StatsMode::Report);
     c.set_torture(true);
     c.alloc_vector(INTSXP, 1).unwrap();
@@ -1299,6 +1316,13 @@ fn garbage(c: &mut Core) -> usize {
 }
 
 #[cfg(not(robigo_no_c))]
+/// The words a native call leaves unwritten between the caller's frame and
+/// the routine's frame read as anything but a pointer to a dead object:
+/// under pins one would keep its memory (weak-keys-collections lost a
+/// finalizer to one in the trampoline's `jmp_buf` in the old order).
+/// Ported from robigo-capi. x86-64 only, whose stub opens the segment
+/// exactly: elsewhere, and with `ROBIGO_CALL65_PLAIN=1`, the segment opens
+/// at the trampoline's frame, whose stale words legitimately keep it.
 #[test]
 fn native_call_frames_keep_nothing() {
     if std::env::var_os("ROBIGO_CALL65_PLAIN").is_some_and(|v| v == "1") || !cfg!(target_arch = "x86_64") {
@@ -1822,6 +1846,11 @@ fn manually_finalized_weak_reference_is_removed_even_with_nil_key() {
     assert!(c.pop_finalizable().is_none());
 }
 
+/// GNU R's singly-linked weak list can lose a reference registered during a
+/// finalizer batch when a later ready entry is removed at the head
+/// (memory.c:RunFinalizers' `last == R_NilValue` branch overwrites
+/// R_weak_refs). robigo keeps it and runs it on the next round: losing a
+/// resource finalizer is not a behaviour worth reproducing.
 #[test]
 fn a_reference_registered_during_a_finalizer_batch_waits_for_the_next_round() {
     let mut c = core();
@@ -1840,6 +1869,9 @@ fn a_reference_registered_during_a_finalizer_batch_waits_for_the_next_round() {
     assert!(c.pop_finalizable().is_none());
 }
 
+/// GNU R's RunFinalizers walks R_weak_refs once, newest first: of two
+/// references readied by two collections, a pass takes the newer first,
+/// whichever was readied first (tests/rt/builtins/finalizer-order-batches.R).
 #[test]
 fn a_pass_takes_the_newer_of_two_batches_first() {
     let mut c = core();
@@ -2067,6 +2099,21 @@ fn alloc_rooted_rejects_a_non_vector_type() {
 }
 
 #[cfg(not(robigo_no_c))]
+/// A C++ `throw` is `_Unwind_RaiseException`, and `__cxa_throw` calls
+/// `std::terminate` when that returns. It returns end-of-stack only if phase
+/// 1 stops at the shim; otherwise it finds a handler above the shim
+/// (libtest's `catch_unwind` here, a package's `catch` in real life) and
+/// phase 2 takes the exception through Rust frames.
+///
+/// AArch64's libgcc with GCC bug 114843 returns its argument there instead
+/// of the code: the epilogue reloads x0, saved for `__builtin_eh_return`,
+/// over it (Debian trixie's libgcc-s1 14.2.0-19 for arm64, disassembled:
+/// `mov w0, w2` at 0x17618, then `ldp x0, x1, [sp, #0x10]`). The raise then
+/// returns the exception's address, truncated to an `int`, and the test
+/// checks the reason libgcc ends phase 1 with end-of-stack instead: the
+/// shim has no FDE. Any other code is checked as everywhere, so a fixed
+/// libgcc takes the plain branch; the aarch64 branch can go once the
+/// runners' libgcc carries the fix.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_foreign_exception_stops_at_the_c_shim() {
@@ -2593,6 +2640,12 @@ fn a_move_forwards_every_edge() {
     assert_eq!(c.weak_refs().len(), 2);
 }
 
+/// A holder (a VECSXP the export roots, in `ROOTED_ARG`) of an object C
+/// has seen and one it has not, and a node C will pin that names the
+/// holder; their addresses inverted, so that no register or word of the
+/// test's own keeps them (the C segment's pushed registers are C's values,
+/// but a value of the Rust caller that C leaves in a callee-saved register
+/// is among them).
 #[inline(never)]
 fn c_objects(c: &mut Core) -> (usize, usize, usize) {
     let seen = int_vec(c, &[1]);
@@ -2988,6 +3041,10 @@ fn the_pin_report_names_an_unprotected_c_local() {
 }
 
 #[cfg(not(robigo_no_c))]
+/// The probe's key and hook are per thread: another thread's `give` does
+/// not replace this thread's key before its routine reads it (the race that
+/// made `the_strong_library_keeps_what_its_frames_name` fail, rarely, when
+/// the pin report's test ran beside it).
 #[test]
 fn the_probe_keeps_one_key_per_thread() {
     if !cfg!(target_os = "linux") {
@@ -3143,6 +3200,11 @@ fn the_fail_alloc_knob_refuses_one_allocation_once() {
     c.fail_alloc_at(0);
 }
 
+/// The order contract of the weak reference list: kept oldest first (a
+/// registration is a push), and walked newest first wherever GNU R walks
+/// R_weak_refs, which it prepends to (memory.c:NewWeakRef): the finalizers
+/// a collection makes ready, and those that run at exit, come out of the
+/// queue newest first (memory.c:RunFinalizers, R_RunExitFinalizers).
 #[test]
 fn finalizers_come_out_newest_first_as_r_weak_refs_lists_them() {
     let mut c = core();
@@ -3306,6 +3368,9 @@ fn a_fork_child_interns_while_another_thread_interns() {
     assert!(bg.join().unwrap() > 0, "the other thread interned");
 }
 
+/// Allocate dead young vectors until `c.gc_due()` becomes true, stopping
+/// immediately so no `>= LARGE` `&Cx` allocation runs while a collection is
+/// already due (`ROBIGO_GC_STATS=1` checks that contract).
 fn allocate_until_due(c: &mut Core) {
     while !c.gc_due() {
         let _ = c.alloc_vector(REALSXP, 500_000).unwrap();

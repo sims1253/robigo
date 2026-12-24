@@ -191,6 +191,11 @@ fn plan(cx: &mut Cx, args: &[BindArg<'_>], cbind: bool) -> RResult<Plan> {
     Ok(Plan { rows, cols, lenmin, have_rnames, have_cnames })
 }
 
+/// Each argument the fill uses (a matrix, or a vector at least `lenmin`
+/// long) coerced to `mode` (`coerceVector`), with whether it is a matrix
+/// and its rows; for a list result, a value of a type `coerceVector`
+/// does not take into a list is the value itself (`cbind`'s `default:`
+/// case; `rbind` coerces all).
 fn coerced<'s>(
     cx: &mut Cx,
     s: Scope<'s>,

@@ -114,6 +114,9 @@ fn retry_torture_from_env() -> bool {
 }
 
 pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
+    // the parser's reads of the environment (`_R_USE_PIPEBIND_`) through
+    // robigo-inputs, which records them (robigo-syntax, published, does not
+    // depend on it); the first isolate's install sets it for the process
     robigo_syntax::set_env_reader(|name| robigo_inputs::var(name).ok());
     let syms = prims::Syms::new(cx);
     let ref_eval = match robigo_inputs::var("ROBIGO_REF_EVAL").as_deref() {
@@ -229,6 +232,8 @@ fn encode_string_hook(cx: &robigo_rtcore::Cx, b: &[u8], enc: robigo_rtcore::Enco
         Encoding::Latin1 => robigo_text::Enc::Latin1,
         Encoding::Bytes => robigo_text::Enc::Bytes,
     };
+    // (a "bytes" string is read up to its first NUL: EncodeString's
+    // `strlen(CHAR(s))`)
     let b = if enc == Encoding::Bytes { &b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())] } else { b };
     let mut pp = robigo_text::PrintParams::DEFAULT;
     pp.locale = robigo_rtbuiltins::text::ctype(cx.locale());
@@ -286,6 +291,9 @@ pub fn define_builtins(cx: &mut Cx, defs: &[prims::PrimDef]) {
     st.defs.extend_from_slice(defs);
     st.objs.extend(objs);
     st.names.extend(names);
+    // `take_state` installed a fresh `FeedbackVector`; clear the isolate's
+    // inline hot-loop Bloom filter in tandem so stale hot bits from the old
+    // state do not perturb new activations' `backjmp_mask`.
     cx.set_native_hot_bloom(0);
     cx.set_ext(st);
 }
@@ -334,6 +342,10 @@ fn take_state(cx: &mut Cx, more: usize) -> prims::RtState {
         early_baseline: st.early_baseline.clone(),
         watched_fetches: st.watched_fetches.clone(),
         witness: st.witness.clone(),
+        // (`'static`-cast borrow of `run_console`'s frame: valid only while
+        // the `eval_statement_with_input` that installed it is on the stack;
+        // `ConsoleInputScope`'s Drop guard restores the previous pointer on
+        // every exit, including unwinding)
         console_input: std::cell::Cell::new(st.console_input.get()),
         // (another isolate's globals: the new state defers its own)
         crosscheck_deferred: Default::default(),
@@ -380,6 +392,11 @@ pub fn can_snapshot(cx: &Cx) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Restore `robigo-rt`'s persisted and rebuilt per-isolate state onto `cx`
+/// after loading a start image. Leaves `RtState::restoring_defs` enabled so
+/// `robigo-rtapi`'s rebuild pass can replay its `define_builtins` calls into
+/// `RtState::defs` without allocating heap objects; the caller then calls
+/// [`finish_restore_defs`].
 pub fn restore_after_load(
     cx: &mut Cx,
     restored: &mut robigo_rtcore::RestoredExts,
@@ -572,6 +589,12 @@ pub fn torture_after_start_check() -> Result<(), String> {
     }
 }
 
+/// Arm what `ROBIGO_TORTURE_AFTER_START=1` held through the start: the
+/// heap's gctorture and moves, and `ROBIGO_RETRY_TORTURE`, as they were
+/// decided when the heap was made and robigo-rt installed (the environment
+/// is not read again: a profile or `.First` may have changed it). The
+/// embedder calls it where the program under test starts (robigo-rt:
+/// beside `Cx::arm_fail_alloc`); with nothing held it changes nothing.
 pub fn arm_torture_after_start(cx: &mut Cx) {
     if prims::state(cx).retry_held.replace(false) {
         cx.arm_retry_torture();

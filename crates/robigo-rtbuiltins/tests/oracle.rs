@@ -1,3 +1,10 @@
+//! The builtins against GNU R 4.6.2: every case in `tests/oracle/*.out`
+//! (recorded by `tests/oracle/record.sh` with the 4.6.2 oracle image, never
+//! the host's R) is replayed through the registry: its inputs decoded, its
+//! call built, the builtin called, and the value, warnings (in order, with
+//! the call each reports) and error compared with GNU R's, the doubles bit
+//! for bit (NA against NaN) and the strings byte for byte with their
+//! encoding mark. The format is described in `tests/oracle/helpers.R`.
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 mod common;
 
@@ -105,6 +112,10 @@ fn replay(name: &str, text: &str, not_yet: &[&str]) {
 }
 
 fn replay_with(name: &str, text: &str, not_yet: &[&str], hooks: Hooks) {
+    // the cases were recorded under LC_ALL=C.UTF-8 (record.sh), and
+    // Scollate reads the environment's collation once a process
+    // (robigo_rtbuiltins::text): "C" there, or an R_ICU_LOCALE, would
+    // replay the ICU orderings otherwise
     let envl = std::env::var_os("LC_ALL").filter(|v| !v.is_empty()).or_else(|| std::env::var_os("LC_COLLATE"));
     assert!(
         envl.as_deref() != Some("C".as_ref()) && std::env::var_os("R_ICU_LOCALE").is_none_or(|v| v.is_empty()),

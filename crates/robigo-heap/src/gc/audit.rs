@@ -690,6 +690,14 @@ impl Core {
         Ok(ImageAudit { bytes, body, stale_writer_words })
     }
 
+    /// Write a temporary diagnostic image body (admitting stage-2 refusal kinds
+    /// such as `WEAKREFSXP` and non-binary `EXTPTRSXP`, while still refusing
+    /// `EXTDATA`) and scan the written body with [`scan_body`] plus the
+    /// stale-writer-address check.
+    ///
+    /// The temporary image bytes are discarded before returning so an audit
+    /// buffer containing refused kinds can never be passed to [`crate::image::load`].
+    ///
     /// # Safety
     /// As for [`Core::write_image`].
     pub unsafe fn audit_written_body<R: Trace + ?Sized>(

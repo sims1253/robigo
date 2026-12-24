@@ -6,6 +6,8 @@ use robigo_rtcore::{Char, Cx, Encoding, Global, RResult, Ref, Root, Scope, Sexp}
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 
+/// Cached immutable length-1 STRSXPs for `Rf_type2rstr` (`util.c:InitTypeTables`),
+/// initialized in [`install`] so valid `Rf_type2rstr` calls allocate nothing (L8).
 #[derive(robigo_rtcore::Persist)]
 struct TypeRstrs(HashMap<u8, Global>);
 robigo_rtcore::impl_persist_ext!(TypeRstrs, "rtapi::TypeRstrs");
@@ -323,6 +325,10 @@ fn try_find_registered_ns<'s>(cx: &mut Cx, s: Scope<'s>, name: &[u8]) -> RResult
 }
 
 entry! {
+    /// `namesgets(vec, val)`: GNU R allocates on `isList(val)` (including
+    /// `R_NilValue`, which installs blank `""` names), non-`STRSXP` coercion,
+    /// recycling, or adding a new `names` attribute; replacing existing `names`
+    /// with a same-length `STRSXP` does not allocate (L8).
     // R: attrib.c:namesgets
     [2] fn Rf_namesgets(vec: Sexp, val: Sexp) -> Sexp => |cx, s| {
         if val.bind(cx).sexptype() == NILSXP {
@@ -738,6 +744,10 @@ fn copy_vector_impl(cx: &mut Cx, dst: Root<'_>, src: Root<'_>, byrow: Option<(us
     if ns == 0 || nt == 0 || (byrow.is_none() && dst.bind(cx).sexp() == src.bind(cx).sexp() && ns == nt) {
         return Ok(());
     }
+    // the k-th element written: copyVector's s[k] = t[k % nt], or
+    // copyMatrix's by row, FILL_MATRIX_BYROW_ITERATE(0, nr, nc, nt): the
+    // source index runs on across the rows. Reject malformed dims whose
+    // product exceeds the destination length so `d < ns` holds unconditionally.
     let ns = match byrow {
         None => ns,
         Some((nr, nc)) => match nr.checked_mul(nc) {
@@ -753,6 +763,9 @@ fn copy_vector_impl(cx: &mut Cx, dst: Root<'_>, src: Root<'_>, byrow: Option<(us
             (d, k % nt)
         }
     };
+    // For allocating runtime-owned ALTREP sources (e.g. `DeferredString`),
+    // materialize into a rooted standard vector BEFORE binding any raw `Sexp`
+    // pointers so safepoints cannot move `dst` under us.
     if dt == STRSXP && (src_rooted || dst_rooted) {
         return cx.scope(|cx, s| {
             let src_std = if src.bind(cx).needs_rooted_altrep() {
@@ -944,6 +957,9 @@ pub unsafe extern "C" fn Rf_str2type(s: *const c_char) -> c_int {
     robigo_rtbuiltins::util::str2type(bytes).map_or(-1, |t| t as c_int)
 }
 
+/// Read-only attribute lookup on a raw `Sexp` without touching TLS or an
+/// isolate (`#1306`: safe to call from OpenMP worker threads).
+///
 /// # Safety
 /// `x` is a live object whose attribute pairlist is not being mutated
 /// concurrently.
@@ -967,6 +983,9 @@ unsafe fn raw_get_attrib(x: Sexp, name: &[u8]) -> Option<Sexp> {
     }
 }
 
+/// Read-only `inherits(x, what)` on a raw `Sexp` without touching TLS or an
+/// isolate (`#1306`: safe to call from OpenMP worker threads).
+///
 /// # Safety
 /// `x` is a live object not being mutated concurrently.
 #[inline]
@@ -1031,6 +1050,9 @@ unsafe fn raw_dim_len(x: Sexp) -> Option<usize> {
     }
 }
 
+/// `inherits(s, name)`: pure read-only header/attribute inspection (no
+/// TLS/isolate required; safe from OpenMP worker threads).
+///
 /// # Safety
 /// `s` is a live object and `name` is a NUL-terminated string.
 // R: Rinlinedfuns.h:inherits
@@ -1048,6 +1070,9 @@ pub unsafe extern "C" fn Rf_inherits(s: Sexp, name: *const c_char) -> c_int {
 macro_rules! leaf_pred {
     ($($(#[$m:meta])* fn $name:ident($x:ident) => $body:expr;)*) => {$(
         $(#[$m])*
+        /// Pure read-only header/attribute inspection (no TLS/isolate
+        /// required; safe from OpenMP worker threads).
+        ///
         /// # Safety
         /// `s` is a live object.
         #[unsafe(no_mangle)]

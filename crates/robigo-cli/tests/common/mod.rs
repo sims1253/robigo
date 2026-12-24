@@ -135,6 +135,8 @@ pub fn isolate(cmd: &mut Command) {
     for v in USER_VARS {
         cmd.env_remove(v);
     }
+    // GNU R's sources stay where the caller's HOME has them, which the
+    // private HOME would hide (see rtapi's db_tree.rs::command_in).
     if std::env::var_os("ROBIGO_RSRC").is_none() && std::env::var_os("ROBIGO_RESEARCH_CACHE").is_none() {
         if let Some(h) = std::env::var_os("HOME") {
             cmd.env("ROBIGO_RESEARCH_CACHE", Path::new(&h).join(".cache/robigo-research"));

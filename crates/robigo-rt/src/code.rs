@@ -1,3 +1,46 @@
+//! Code objects: what the compiler makes and the VM runs (docs/g3.md §6.1,
+//! §9.2), as ordinary heap objects, so a collection frees them with their
+//! last user and moves them like any object.
+//!
+//! A code object is a VECSXP that counts no references (`NO_TRACKREFS`: the
+//! constants it holds are the source's own objects, and GNU R's `REFCNT` of
+//! them must not change because robigo compiled them, §4):
+//!
+//! | element | contents |
+//! |---|---|
+//! | 0 | a RAWSXP: the [`Header`], then the instructions at [`INS_OFFSET`] |
+//! | 1 | the source: the expression compiled |
+//! | 2 | a closure's formals (R_NilValue otherwise) |
+//! | 3 | a closure's frame shape (R_NilValue otherwise) |
+//! | 4 | the call sites' match plans: a RAWSXP of plain data (`args::Plan`), or R_NilValue |
+//! | 5 | the same expression's code of the other profile, or R_NilValue ([`cached`]) |
+//! | 6 | the shape the `GetVar`/`SetVar` slot indices are for: a closure's own; for other code, the shape of the frame it runs in, or R_NilValue ([`set_index_shape`]) |
+//! | 7 | `Eval` code: a RAWSXP of one `i32` per instruction, its protect offset ([`View::ppk`]); R_NilValue for `Bc` code |
+//! | 8.. | the constant pool, indexed by the instructions' `e`/`f` |
+//!
+//! A code object's header carries a stamp, a per-isolate counter that
+//! never repeats: caches that depend on a code object (a call site's match
+//! plan depends on the callee's formals, which its code was compiled for)
+//! key on the stamp, never on an address (docs/g3.md §9.3).
+//!
+//! The stamp also dates the code against writes into what it was made
+//! from (§9.3's tracked writes): [`build`] marks the cells of an
+//! expression compiled for GNU R's AST, and of a closure's formals
+//! (`Cx::mark_code_source`); a write into a marked cell through a setter
+//! raises the isolate's floor for that kind of code, and [`is_code`] and
+//! [`is_closure_code`] refuse code stamped below it, which is then compiled
+//! again from the cells as they are. Byte code is never refused for a
+//! write into its expression: GNU R's byte code is an object of its own,
+//! which such a write does not change.
+//!
+//! Code objects are private: they hang off the 4th node word of the
+//! expression they compile (a LANGSXP, as GNU R's byte code hangs off a
+//! closure's body) or of a closure, which no R code and no C API reads, so
+//! nothing but [`build`] ever writes an instruction blob ([`set_index_shape`]
+//! writes the slot indices of one before it first runs). The VM derives
+//! raw pointers into a code object only between safepoints and reloads them
+//! from the rooted code register after each (docs/g3.md §3: no derived
+//! pointer across a safepoint).
 #![allow(unsafe_code)]
 
 use crate::ir::{Header, INS_OFFSET, Ins, MAGIC, Profile};
@@ -25,6 +68,18 @@ pub struct Built {
     pub ppk: Vec<i32>,
 }
 
+/// Code that passed [`Verified::new`]'s checks: the only input [`build`]
+/// takes, so every code object the VM runs is well formed (#738).
+///
+/// Its invariant, which the VM's raw reads rely on: every register operand
+/// (and every argument window) is in range and outside the fixed registers
+/// `0..R_FIRST`, every constant index is in range and has the type and shape
+/// the VM reads raw ([`typed_ok`]), every `LdScalar` constant is a plain
+/// scalar, every jump target is an instruction, every call site is below
+/// `nsites` (or `NO_SITE`), the last instruction is terminal, and every
+/// stateful register invariant (`ForPrep`/`ForStep`/`ForDone`,
+/// `PpSave`/`Guard`/`PpCheck`, `SetSrcref`, `Loop`/`LoopEnd`, `Switch`) holds
+/// along all reachable CFG paths ([`check_cfg`]).
 pub struct Verified(Built);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -514,6 +569,12 @@ pub(crate) unsafe fn typed_ok(b: &Built) -> Option<usize> {
     b.ins.iter().position(|i| !unsafe { ins_typed_ok::<false, false>(b, i) })
 }
 
+/// Whether an `Arith`, `Arith1` or `Relop`'s operator code (`g`) is one the
+/// VM's scalar paths decode (`ArithOp::from_code`, `RelOp::from_code`, which
+/// panic on any other). The translator writes only these; a forged
+/// translation cache entry is refused (scripts/rt-tcache-mutate.py --rehash
+/// on an installed package's cache, whose every entry a start runs, found
+/// one). Any other operation: true.
 fn op_code_ok(i: &Ins) -> bool {
     use crate::ir::Op;
     use robigo_rtbuiltins::kernel::{arith, relop};
@@ -1573,6 +1634,10 @@ fn check_cfg_with(
         }
     }
 
+    // Ops that cannot evaluate R code or raise an error (and therefore cannot
+    // run a calling handler that signals `NEXT`/`BREAK` into an enclosing
+    // `Op::Loop`'s `loop_region`). Any op with `F_DEPTH` or `F_TICK` can raise
+    // before running and is treated as able to signal.
     let may_signal_loop = |i: &Ins| {
         i.fl & (F_DEPTH | F_TICK) != 0
             || !matches!(
@@ -1609,6 +1674,10 @@ fn check_cfg_with(
         if slots <= 8 { tracked.iter().position(|&t| t == r) } else { tracked.binary_search(&r).ok() }
     };
 
+    // Fast 1-bit-per-register bitset path for the common `PpCheck`-only,
+    // loop-free case (`slots <= 62` so bit 63 holds `IN_WORK` and `u64::MAX`
+    // is a unique unvisited sentinel). Semantically identical to the general
+    // solver below.
     if has_pp && !has_for && !has_srcref && !has_loop_end && nloops == 0 && slots <= 62 {
         return check_cfg_pp_fast(b, sc, min_r, max_r);
     }
@@ -1692,6 +1761,8 @@ fn check_cfg_with(
     }
     let words = nloops.div_ceil(64);
 
+    // Flat state tables (reused via `RtState::cfg_scratch`, zero heap
+    // allocations on repeated calls; fallible reservation prevents OOM abort).
     let Some(st_cells) = nblocks.checked_mul(slots) else {
         return bad(0, "too many stateful registers");
     };
@@ -2209,6 +2280,12 @@ fn check_cfg_with(
     Ok(())
 }
 
+/// Bitset fast path for [`check_cfg_with`] when only `PpCheck` invariants
+/// exist, there are no `Op::Loop`s, and `sc.tracked.len() <= 63`.
+///
+/// Each tracked register is 1 bit (`1` = `PpSaved`, `0` = `Any`) in a `u64`
+/// (`u64::MAX` = unvisited). When `st == 0` (no `PpSaved` register is live),
+/// clobbering is a no-op and skipped in one branch.
 fn check_cfg_pp_fast(b: &Built, sc: &mut CfgScratchBuf, min_r: u16, max_r: u16) -> Result<(), Malformed> {
     use crate::compile::FOR_STATE;
     use crate::ir::{F_CLR_B, F_CLR_C, F_NAMES, NO_CONST, NO_REG, Op, R_FIRST, SPECIAL_INTERNAL};
@@ -2562,6 +2639,11 @@ pub unsafe fn build(cx: &Cx, v: &Verified, source: Sexp, formals: Option<Sexp>) 
         std::ptr::copy_nonoverlapping(b.ins.as_ptr(), ins, b.ins.len());
         index_slots(cx, ins, b.ins.len(), shape, |e| b.consts[e - FIRST_CONST]);
         if has_backjmp {
+            // Assign each `Op::BackJmp` a static, immutable one-hot bit mask
+            // (`1 << 0` .. `1 << 14`, saturating at `HOT_BIT_OVERFLOW = 0x8000`
+            // for code with >15 loops) so `bc_tick_backjmp` tests
+            // `(act.backjmp_hot() & i.c) != 0` with zero shifts and without
+            // mutating instruction blobs after `build` (#1274).
             let mut loop_bit: u16 = 1;
             for k in 0..b.ins.len() {
                 let i = &mut *ins.add(k);
@@ -2644,6 +2726,15 @@ unsafe fn index_slots(cx: &Cx, ins: *mut Ins, n: usize, shape: Sexp, sym_of: imp
     }
 }
 
+/// Make the slot indices of `code`, code that is not a closure's (a
+/// promise's or an argument's), those of `shape`: the shape of the frames
+/// it runs in (the closure frame its expression belongs to). Its
+/// `GetVar`/`SetVar` then read and store those frames' slots directly, and
+/// its `GetFun`s pass over such a frame when it lacks the name, as a
+/// closure's code does in its own frame; in a frame of another shape the
+/// VM's one compare fails and the full lookup runs. Before `code` first
+/// runs.
+///
 /// # Safety
 /// `code` is a live code object of `cx`'s isolate that has not run, and
 /// `shape` a live shape (a VECSXP of symbols) or R_NilValue.
@@ -2685,6 +2776,16 @@ pub unsafe fn reshape(cx: &Cx, code: Sexp, formals: Sexp) -> Result<Sexp, NeedGc
     }
 }
 
+/// A copy of closure code object `code` whose slot indices are for frames
+/// of `shape`, a frame shape other than its own: the frame the call that
+/// compiled it made for the closure's code before (R_CheckJIT in the call,
+/// [`crate::jit::check_in_call`]), which the code then runs in. Its
+/// `GetVar`/`SetVar` read and store that frame's slots directly, as
+/// [`set_index_shape`] makes another code's, instead of every read taking
+/// the full lookup. The same instructions, constants, formals and frame
+/// shape, a new stamp, empty match plans; for that one call (the closure
+/// keeps `code`, whose frames are made of its own shape).
+///
 /// # Safety
 /// `code` is a live closure code object and `shape` a live shape (a VECSXP
 /// of symbols), both of `cx`'s isolate and reachable from roots.
@@ -2703,6 +2804,16 @@ pub unsafe fn has_shape(code: Sexp, shape: Sexp) -> bool {
     unsafe { *(code.std_data() as *const Sexp).add(SHAPE) == shape }
 }
 
+/// Make `shape`, the frame shape of the closure's other code (whose frame
+/// a call may have made already), the frame shape of closure code object
+/// `code`, which has not run: when `shape` has `code`'s formals first and
+/// every symbol of `code`'s own shape (the `Eval` code's shape has
+/// `*tmp*` too, where the AST binds it), `code`'s slot indices are made
+/// `shape`'s ([`set_index_shape`]) and the frames of both codes are of one
+/// shape, which the VM's reads compare by identity. Before its argument
+/// codes are indexed for its shape (`index_codes`). False, and nothing
+/// changed, otherwise.
+///
 /// # Safety
 /// `code` is a live closure code object that has not run and `shape` a
 /// live shape (a VECSXP of symbols), both of `cx`'s isolate.
@@ -2748,6 +2859,10 @@ unsafe fn copy_closure_code(cx: &Cx, code: Sexp, formals: Sexp, shape: Sexp, ixs
         let nb = cx.alloc_vector_raw(RAWSXP, bytes)?;
         std::ptr::copy_nonoverlapping(el(code, 0).std_data(), nb.std_data(), bytes);
         (*(nb.std_data() as *mut Header)).stamp = cx.next_code_stamp();
+        // the inline verdict (and its formal count) was the old formals':
+        // the copy is judged again for its own (crate::inline; a fresh
+        // header's 0). Also clear `MARK_NATIVE_READY`: `Engine::closures` is
+        // keyed by stamp, so the new stamp has no compiled native entry yet.
         (*(nb.std_data() as *mut Header)).inline = 0;
         (*(nb.std_data() as *mut Header)).marks &=
             !(crate::ir::MARK_NATIVE_READY | crate::ir::MARK_OPT_READY | crate::ir::MARK_TIER1_REJECT);
@@ -2790,6 +2905,10 @@ fn is_single_read(b: &Built) -> bool {
             && t.op == Op::Ret && t.b == R_FIRST && t.fl == 0 && t.g == 0)
 }
 
+/// The read of a live code object marked [`Header::single_read`]: its one
+/// instruction, or None for any other code. Read from the header directly,
+/// not through [`View`] (`vm::run` reads that, and stays as it is).
+///
 /// # Safety
 /// `code` is a live code object ([`build`]).
 #[inline]
@@ -2805,6 +2924,10 @@ pub unsafe fn single_read(code: Sexp) -> Option<Ins> {
     }
 }
 
+/// Whether verified code is all `crate::early`'s evaluator runs: the `Bc`
+/// profile, at most its registers, every instruction a constant load, a
+/// variable read of no `..N`, arithmetic, a clear, or a visible `Ret`, none
+/// with a tick or depth step (`early::run`'s checks, made once here).
 fn is_early_pure(b: &Built) -> bool {
     use crate::ir::{F_DEPTH, F_TICK, Op};
     b.profile == Profile::Bc
@@ -2834,6 +2957,7 @@ pub unsafe fn early_pure(code: Sexp) -> bool {
     }
 }
 
+/// The raw view of a live code object, valid until the next safepoint.
 #[derive(Clone, Copy)]
 pub struct View {
     pub ins: *const Ins,

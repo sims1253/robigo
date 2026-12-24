@@ -194,6 +194,9 @@ impl Ref<'_> {
     }
 }
 
+/// RAII guard for `Core::gc_inhibit`: decrements on return, `?`, or unwind.
+/// Holds `*const Isolate` (not `*mut Core`) so no `&mut Core` reference stays
+/// alive across `call_native6`.
 struct GcInhibit(*const crate::isolate::Isolate);
 
 impl GcInhibit {
@@ -264,6 +267,9 @@ impl Cx {
         None
     }
 
+    /// `R_reinit_altrep_classes(dll)`: reset every class registered with `dll`
+    /// back to default (null) methods so `dyn.unload` cannot leave dangling
+    /// function pointers.
     // R: altrep.c:R_reinit_altrep_classes, reinit_altrep_class
     #[cold]
     #[inline(never)]
@@ -885,6 +891,11 @@ impl Cx {
         Ok(())
     }
 
+    /// GNU R's `ALT<type>_GET_REGION(x, i, n, buf)` for a package ALTREP
+    /// vector of an atomic type: its class's `Get_region`, or the default's
+    /// copy through `Elt`. Returns GNU R's count, `min(n, length - i)`, which
+    /// is negative when `i` is past the end (nothing is copied then).
+    ///
     /// # Safety
     /// `buf` is writable for `n` elements of `x`'s type, and `i >= 0`.
     // R: altrep.c:ALTINTEGER_GET_REGION, altinteger_Get_region_default (and

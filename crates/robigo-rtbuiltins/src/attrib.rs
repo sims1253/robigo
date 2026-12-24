@@ -1,3 +1,12 @@
+//! The part of attrib.c these builtins need: reading attributes (under
+//! `&Cx`, no code runs) and building a fresh result's attribute list the
+//! way GNU R's `installAttrib`, `copyMostAttrib`, `dimgets` and `classgets`
+//! leave it, in GNU R's order (attribute order is observable). Its writers
+//! (`setAttrib` and the replacement builtins) are [`set`]'s.
+//!
+//! GNU R's `getAttrib` also marks the value it returns not mutable; a read
+//! here does not, because nothing returns the value to R code: a builder
+//! that installs it counts the new reference.
 use robigo_rtcore::RSym;
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Cx, FreshVec, NeedGc, Ref, Sym, View};
@@ -121,6 +130,10 @@ pub fn inherits(x: Ref<'_>, what: &[u8]) -> bool {
             .is_some_and(|v| v.as_slice().unwrap().iter().any(|c| c.bytes() == what))
 }
 
+/// A fresh object's attribute list under construction: GNU R's
+/// attribute-setting calls applied in order, then made into new cells
+/// ([`Attrs::apply`]). Never shares cells with another object's list (GNU
+/// R's `installAttrib` writes cells in place).
 #[derive(Default)]
 pub struct Attrs<'g> {
     list: Vec<Attr<'g>>,
@@ -277,6 +290,12 @@ pub fn do_attributes(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
     get_attributes(cx, args.root(0), out)
 }
 
+/// `R_getAttributes(x)`'s value: `attributes(x)`. GNU R first checks the
+/// C stack for an environment ("in case attributes might lead to a
+/// cycle"); the C API's `R_getAttributes` does, `attributes()` does not
+/// yet (its row's cost: a second read of `x`'s type). This function does
+/// not check the stack itself: that check, for an environment, is the
+/// caller's.
 // R: attrib.c:R_getAttributes
 #[inline(always)]
 pub fn get_attributes(cx: &mut Cx, x: Root<'_>, out: Out<'_>) -> RResult<()> {
@@ -552,11 +571,16 @@ pub fn do_short_row_names(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Roo
     })
 }
 
+/// `.Internal(copyDFattr(in, out))`: `out` takes a shallow copy of `in`'s
+/// attributes and its OBJECT and S4 bits, in place (GNU R's comment: "is
+/// allowed to change 'out' (!!)").
 // R: attrib.c:do_copyDFattr
 pub fn do_copy_df_attr(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("copyDFattr", true).check_arity(cx, call, args)?;
     let (inp, x) = (args.root(0), args.root(1));
     let xv = x.bind(cx);
+    // (GNU R would write the attributes of R_NilValue, a symbol or a
+    // primitive: shared constants here)
     if matches!(xv.sexptype(), NILSXP | SYMSXP | BUILTINSXP | SPECIALSXP | CHARSXP) {
         let what = format!("copyDFattr() into a '{}'", crate::util::type_to_char(xv));
         return Err(crate::util::not_yet(cx, Some(call), &what));

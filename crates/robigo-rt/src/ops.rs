@@ -16,6 +16,9 @@ pub enum Num {
 
 #[inline]
 pub fn plain_num(x: Ref<'_>) -> Option<Num> {
+    // (ALTREP is not standard storage, and no instance of robigo's classes
+    // has length 1: one test, after which the views' own-class arms fold
+    // away)
     if x.is_altrep() || x.attrib().is_some_and(|a| a.sexptype() != NILSXP) {
         return None;
     }
@@ -39,6 +42,11 @@ pub fn arith2(op: u8, x: Num, y: Num, bc: bool) -> (Num, bool) {
     let v = match (x, y) {
         // two doubles: x is the destination (scalar against scalar)
         (Num::Real(a), Num::Real(b)) => return real(a, b, arith::x_is_dest(false, 1, 1)),
+        // an integer and a double: the AST's do_arith scalar block makes y
+        // the destination of `+` and `*` (x_is_dest(true, 1, 1)); byte
+        // code, where an NA integer leaves Arith2's fast path for
+        // R_binary's mixed-type loop, x. A logical goes through that loop
+        // in both.
         (Num::Real(a), Num::Int(b)) => return real(a, arith::int_to_real(b), bc),
         (Num::Int(a), Num::Real(b)) => return real(arith::int_to_real(a), b, bc),
         (Num::Real(a), Num::Lgl(b)) => return real(a, arith::int_to_real(b), true),

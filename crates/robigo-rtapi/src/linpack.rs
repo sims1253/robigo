@@ -125,6 +125,9 @@ pub unsafe extern "C" fn dqrls_(
         let (n, p, ny) = (us(*n), us(*p), us(*ny));
         let yv = sl(y, n * ny).to_vec();
         let jpvt = if p == 0 { &mut [] } else { std::slice::from_raw_parts_mut(jpvt, p) };
+        // `dqrls` leaves `qty` untouched when rank `k == 0` (it only calls
+        // `dqrsl` for `k > 0`), so the caller's distinct output buffers can be
+        // written directly without temporary allocations or copy-backs.
         let kv = linpack::dqrls(
             sl_mut(x, n * p),
             n,

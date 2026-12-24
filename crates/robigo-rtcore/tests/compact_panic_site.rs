@@ -1,3 +1,7 @@
+//! In a debug build, the panic of a slice read of an unexpanded compact
+//! sequence (`altrep::own`) names the site that read the slice, not the
+//! accessor: the skew between #802 and #803 panicked deep in `as_slice`.
+//! In a test binary of its own, since it installs a process-wide panic hook.
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![cfg(debug_assertions)]
 
@@ -9,6 +13,8 @@ fn range<'s>(cx: &mut Cx, s: Scope<'s>, n1: i64, n2: i64) -> Root<'s> {
     s.capture(cx, |cx, o| cx.compact_intrange(n1, n2, o)).unwrap()
 }
 
+/// The 1-based line of this file that holds `marker` (a comment that
+/// survives reformatting; the search is written so it does not match itself).
 fn line_of(marker: &str) -> u32 {
     let at = include_str!("compact_panic_site.rs").lines().position(|l| l.trim_end().ends_with(marker));
     at.expect("the marker is in this file") as u32 + 1

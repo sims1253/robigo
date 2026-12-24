@@ -9,6 +9,8 @@ use std::collections::HashMap;
 
 // ---- the oracle ------------------------------------------------------------
 
+/// `TAG : value` lines of a recorded output (compiled in, so that Miri's
+/// isolation does not stop the test).
 fn oracle(text: &str) -> HashMap<String, String> {
     text.lines()
         .filter_map(|l| l.split_once(" : ").map(|(k, v)| (k.trim().to_owned(), v.trim_end().to_owned())))

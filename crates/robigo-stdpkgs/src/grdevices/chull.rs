@@ -1,3 +1,5 @@
+/// Partition the `m` points of `x` whose 1-based subscripts are in `in_idx`
+/// by the line joining points `ii` and `jj` (1-based).
 // R: chull.c:split
 #[allow(clippy::too_many_arguments)]
 fn split(
@@ -59,6 +61,9 @@ fn split(
     }
 }
 
+/// Core Eddy ACM TOMS 523 convex hull algorithm.
+/// Uses 1-based indexing in `in_arr`, `ia`, `ib`, `ih`, `il` (each of length `n + 1`,
+/// with index 0 unused) to preserve exact parity with GNU R's `chull.c:in_chull`.
 // R: chull.c:in_chull
 fn in_chull(n: usize, x: &[f64]) -> Vec<i32> {
     if n == 0 {

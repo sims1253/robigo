@@ -1,3 +1,13 @@
+//! Pure-Rust port of GNU R 4.6.2's `stats/src/optim.c`, `stats/src/optimize.c`,
+//! `stats/src/integrate.c`, and `stats/src/zeroin.c`:
+//! - `optim`, `optimhess` (reusing `crate::appl::{nmmin, samin, vmmin, cgmin, lbfgsb}`)
+//! - `call_dqags`, `call_dqagi` (reusing `crate::appl::{Rdqags, Rdqagi}`)
+//! - `nlm` (reusing `crate::appl::{optif9, fdhess}`)
+//! - `do_fmin` (`Brent_fmin`) and `zeroin2` (`R_zeroin2`)
+//!
+//! The `appl`-calling entry points (`optim`, `optimhess`, `call_dqags`,
+//! `call_dqagi`, `nlm`) stay in C mode (no Rust `Drop` values on the stack
+//! across `R_alloc`/`Rf_eval`/`Rf_error`/`appl::*` calls), matching `crate::appl`.
 #[cfg(not(robigo_no_c))]
 mod c_optim {
     use robigo_heap::{NA_INTEGER, NA_LOGICAL};

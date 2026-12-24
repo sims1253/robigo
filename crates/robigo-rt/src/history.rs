@@ -223,6 +223,8 @@ pub fn do_savehistory(cx: &mut Cx, call: Root<'_>, args: &[Root<'_>]) -> RResult
     }
     let (_default_file, size) = setup_history(cx);
     let entries = entries_snapshot(cx);
+    // GNU R writes history then truncates the file to R_HistorySize without
+    // truncating the in-memory active history.
     let start = entries.len().saturating_sub(size);
     if write_history_file(&path, &entries[start..]).is_err() {
         return Err(cx.error(&format!("problem in saving the history file '{}'", path.display())));

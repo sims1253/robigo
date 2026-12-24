@@ -1,3 +1,13 @@
+//! [`NameBuf`]: the bytes of a name copied out of a CHARSXP, inline for a
+//! short name.
+//!
+//! GNU R reads a CHARSXP's bytes in place (`translateChar` of an ASCII
+//! string is the string itself). robigo-rt cannot hold a borrow of them
+//! across the `&mut Cx` calls that follow: a collection may move the
+//! string. A dispatch or `$` that copied the name into a `Vec` called the
+//! allocator on every evaluation (`malloc`/`free` per S3 dispatch). A
+//! `NameBuf` keeps a name of up to [`NameBuf::INLINE`] bytes on the stack;
+//! only a longer one is copied to the heap.
 use std::ops::Deref;
 
 #[derive(Clone)]

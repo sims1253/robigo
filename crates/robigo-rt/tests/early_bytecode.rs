@@ -29,6 +29,21 @@ fn counts(r: &mut Session, src: &str) -> (Result<(Val, bool), String>, i32, i32)
     (res, cx.evalcount().get(), cx.bc_evalcount().get())
 }
 
+/// `id`, `f` and `rd` as GNU R 4.6.2's compiler makes them (their bodies
+/// BCODESXPs, so their calls are translated `CallCodes` whose arguments are
+/// byte-code objects), rebuilt from `compiler::disassemble`'s opcodes with
+/// `mkCode` and `bcClose`, as cmp.R's assembler does (the crate's sessions
+/// have no compiler namespace). Made from
+///
+/// ```r
+/// id <- compiler::cmpfun(function(a) a)
+/// f <- compiler::cmpfun(function(x) { y <- x; id(y + 1) })
+/// rd <- compiler::cmpfun(function(x) { y <- x; id(y) })
+/// ```
+///
+/// (the `expressionsIndex` constants unclassed: they only place errors).
+/// The arguments read a local `y`, a value: `x` itself is a promise not
+/// yet forced, which no early evaluation reads.
 const PROGRAM: &str = r#"
 id <- .Internal(bcClose(.Internal(formals(function(a) NULL)), .Internal(mkCode(c(12L, 20L, 0L, 1L), list(quote(a), c(NA, 0L, 0L, 0L)))), globalenv()))
 f <- .Internal(bcClose(.Internal(formals(function(x) NULL)), .Internal(mkCode(c(12L, 20L, 1L, 22L, 2L, 4L, 23L, 4L, 29L, 6L, 38L, 5L, 1L), list(quote({
@@ -45,6 +60,10 @@ g <- function(n) { s <- 0; for (i in 1:n) s <- s + f(i) + rd(i); s }
 #[test]
 fn a_byte_code_argument_forced_early_counts_as_the_ordinary_force() {
     let mut r = Session::jit();
+    // argument slots, where early values are made: under
+    // ROBIGO_MATERIALIZE=1 (rt-ci's step) every slot is a promise and
+    // nothing is computed early; disable native JIT so the VM's early-force
+    // path is exercised directly rather than bypassed by Tier-2 closure compilation.
     robigo_rt::set_materialize(r.cx(), false);
     robigo_rt::native_jit::set_config(r.cx(), robigo_rt::native_jit::Config::disabled());
     let cx = r.cx();

@@ -786,6 +786,9 @@ fn as_xlength(cx: &mut Cx, x: Root<'_>) -> RResult<i64> {
     Ok(if !d.is_finite() || d > (1u64 << 52) as f64 || d < 0.0 { -999 } else { d as i64 })
 }
 
+/// A string argument's first element translated to the native encoding
+/// (`translateChar(STRING_ELT(x, 0))`), the vector's length checked by
+/// the caller.
 fn first_native(cx: &Cx, x: Ref<'_>) -> Option<Vec<u8>> {
     let v = x.as_vector::<Char<'_>>()?;
     let c = v.get(0);
@@ -1113,6 +1116,8 @@ pub fn do_scan(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
     }
 }
 
+/// Fill a character vector of `items` (`len == u32::MAX`: NA), marked `enc`,
+/// via `cx.fill_strings` so GC pauses resume in place instead of restarting.
 fn fill_strvec(cx: &mut Cx, out: Out<'_>, col: &StrCol, enc: Encoding) -> RResult<()> {
     cx.fill_strings(out, col.spans.len(), |cx, fill| {
         let mut last_slice: &[u8] = &[];

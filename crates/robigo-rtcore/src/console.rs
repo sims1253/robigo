@@ -1,6 +1,16 @@
 use crate::isolate::Cx;
 use std::io::Write;
 
+/// Hook called by [`Cx::rprintf`] or [`Cx::reprintf`] while an output or
+/// message sink is active (`sink()`).
+///
+/// Return `true` when the hook has delivered `b` and the console write should
+/// be suppressed, or `false` to fall through to the console. A hook that
+/// forwards or splits bytes back to the console must call
+/// [`Cx::write_console_out`] or [`Cx::write_console_err`] (never
+/// [`Cx::rprintf`] or [`Cx::reprintf`], which would recurse into the hook).
+/// The hook always runs with no console `RefCell` borrow held, so calling
+/// `write_console_out` / `write_console_err` from inside it is safe.
 pub type SinkHook = fn(&Cx, &[u8]) -> bool;
 
 pub struct Console {

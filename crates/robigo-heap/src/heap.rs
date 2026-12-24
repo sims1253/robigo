@@ -2,6 +2,9 @@ use crate::layout::{GRANULE, header};
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
 
 pub const BLOCK: usize = 65536;
+/// The block header: 64 bytes of fields, the start bitmap and the mark
+/// bitmap (marks live here, not in object headers, so a collection in a
+/// forked child does not dirty the parent's object pages: docs/core.md §10).
 pub const DATA_OFF: usize = 1072;
 pub const BLOCK_GRANULES: u32 = ((BLOCK - DATA_OFF) / GRANULE) as u32; // 4029
 pub const START_WORDS: usize = (BLOCK_GRANULES as usize).div_ceil(64); // 63
@@ -15,6 +18,10 @@ pub const OWNER_NONE: u8 = 0; // current allocation source of its class
 pub const OWNER_LIST: u8 = 1; // in the class's block list (has free space)
 pub const OWNER_EMPTY: u8 = 2; // in the heap-wide empty pool (pristine)
 
+/// Small classes: 16, 32, ..., 256, 320, 384, ..., 2048. Medium classes
+/// (council item 13): the largest 16-byte multiple of (block data)/k for
+/// k = 31 .. 1, so k objects tile a block; objects up to 64464 bytes
+/// share blocks instead of taking a 64 KiB chunk each.
 pub const SIZES: [usize; 75] = [
     16, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240, 256, 320, 384, 448, 512, 576, 640, 704, 768,
     832, 896, 960, 1024, 1088, 1152, 1216, 1280, 1344, 1408, 1472, 1536, 1600, 1664, 1728, 1792, 1856, 1920, 1984,
@@ -36,12 +43,26 @@ pub fn class_index(size: usize) -> usize {
     }
 }
 
+/// The header of a block: its first `DATA_OFF` bytes, and only those. The
+/// objects that follow are reached through raw pointers ([`Block::data_ptr`]),
+/// so a `&mut Block` does not claim memory that live objects and `SEXP`s held
+/// by C point into. That is also why it has no `align(BLOCK)`, which would
+/// round its size up to the whole block: blocks are aligned by their chunk's
+/// `Layout`.
 #[repr(C)]
 pub struct Block {
     pub magic: u64,
     pub class: u8,
     pub owner: u8,
+    /// Bit 0 (`FLAG_STICKY_LISTED`): ever been on a class block list; guards
+    /// chunk deallocation (a stale list entry must never point at returned
+    /// memory). Bit 1 (`FLAG_YOUNG_TRACKED`): currently queued in
+    /// `Heap::young_blocks` for the next minor sweep.
     pub sticky_listed: u8,
+    /// 1: a boot block ([`Heap::mark_boot_blocks`]), until the lazy freeze
+    /// ends the boundary: its objects below [`Block::boot_bump`] are boot
+    /// objects. Large chunks do not use it (their +8 word is the mark
+    /// epoch): the core keeps their bases instead.
     pub boot: u8,
     pub live_objects: u32,
     pub bump_next: u32, // next granule to carve (data-relative)
@@ -53,11 +74,39 @@ pub struct Block {
     #[cfg(target_pointer_width = "32")]
     pub chunk_base_hi: u32,
     pub marked: u32,
+    /// objects in this block that never die (set once, when the manager
+    /// flags the object immortal — before it can be shared). The sweeper
+    /// adds this to `marked`: immortals need no marking at all, and a
+    /// block skips its bitmap walk when mortals marked + immortals equals
+    /// `live_objects`. Counting them structurally (instead of marking
+    /// them) is what keeps the count exact: the same immortal is reached
+    /// from the intern tables, from traced references (cons tags, env
+    /// bindings containing cached ints) and from the conservative stack
+    /// scan, and each of those encounters must not count twice.
     pub immortals: u32,
     pub remembered: *mut Remembered,
     #[cfg(target_pointer_width = "32")]
     pub remembered_hi: u32,
     pub boot_bump: u32,
+    /// The vector cells (`heapsize::object_cells`, GNU R's VECREC units)
+    /// charged to the vector heap's use (`valloc`) for the objects in this
+    /// block and not yet given back: added by the allocation of each (the
+    /// heap's slot paths take them), and settled by the sweep once per
+    /// walked block (`Core::sweep`), from whichever side is smaller: the
+    /// dead objects' cells, or this less the survivors'.
+    ///
+    /// **The invariant it rests on:** a live object's `object_cells` is its
+    /// charge. A change in place that may alter it goes through
+    /// [`crate::gc::Core::recharge`], which moves the charge with it: the
+    /// frame quarantine's poisoned frames (rtcore's `recycle.rs`) and
+    /// unserialize's levels (`Cx::set_levels`). Every other change robigo-rt
+    /// makes keeps it: a vector shortened in place is GROWABLE with its
+    /// capacity as truelength (rtcore's `fresh.rs`) and grows only within it
+    /// (`edit.rs`); a hashed table's truelength never exceeds its length;
+    /// `set_typ` retypes nodes. robigo-rtapi exports none of the C API's
+    /// SETLENGTH, SET_TRUELENGTH, SET_GROWABLE_BIT or SET_TYPEOF: one that
+    /// does goes through `recharge` too. Debug builds check the invariant
+    /// at each walked block (`Core::sweep`).
     pub cells: u32,
     pub starts: [u64; START_WORDS],
     pub marks: [u64; START_WORDS],
@@ -72,6 +121,9 @@ const _: () = assert!(std::mem::offset_of!(Block, remembered) == REMEMBERED_OFF)
 
 pub const REMEMBERED_OFF: usize = 48;
 
+/// Where a large chunk's header keeps its object's charge to the vector
+/// heap's use (a `u64`): a block's `boot_bump` and `cells` there, which a
+/// large chunk does not use.
 pub const LARGE_CELLS_OFF: usize = 56;
 const _: () = assert!(std::mem::offset_of!(Block, boot_bump) == LARGE_CELLS_OFF);
 const _: () = assert!(std::mem::offset_of!(Block, cells) == LARGE_CELLS_OFF + 4);
@@ -90,6 +142,18 @@ pub struct Remembered(
     pub std::cell::UnsafeCell<Vec<crate::Sexp>>,
 );
 
+/// The late freeze's queue (`gc/freeze.rs`, `Core::freeze_late`): the
+/// frozen promises an object was stored into as their value since the last
+/// collection, the candidates whose value may freeze at the next one. The
+/// store barrier's slow path appends (`gc::store_slow`), so it lives with
+/// the log, reached through the block header. Untraced, and drained at
+/// every collection: a queued promise was frozen when queued, and a frozen
+/// object never moves; a thaw happens only in a collection's pass step,
+/// before the late step reads the queue and before marking, moving and
+/// sweeping. So every queued promise is live when the late step
+/// dereferences it to re-read its flags, tag and value. (The fetched list,
+/// `LateFreeze::fetched`, is only compared against: its values are never
+/// read.)
 #[derive(Default)]
 pub struct LateQueue {
     pub on: std::cell::Cell<bool>,
@@ -158,6 +222,8 @@ impl Block {
     pub fn start_set(&mut self, g: usize) {
         self.starts[g >> 6] |= 1u64 << (g & 63);
     }
+    /// A free slot has no start bit: the sweep walks the start bits, and
+    /// must not take a slot on the free list for an object to free.
     #[inline]
     #[allow(dead_code)]
     pub fn start_clear(&mut self, g: usize) {
@@ -176,6 +242,12 @@ pub struct Chunk {
     pub end: usize,
     pub large: bool,
     pub claimed: u32,
+    /// A chunk of a heap image's mapping (`crate::image`), not of the
+    /// allocator: its blocks are all claimed (`claimed` is its block count,
+    /// which may exceed [`CHUNK_BLOCKS`]), it never hands out a fresh block,
+    /// and it is never given back to the allocator nor cached: a sweep that
+    /// finds it dead drops it from the list, and the image's mapping owns
+    /// the memory until the heap ends.
     pub image: bool,
 }
 
@@ -185,6 +257,8 @@ impl Chunk {
     }
 }
 
+/// The layout of a chunk of `total` bytes: block-aligned, as every block
+/// header lookup (`p & !(BLOCK - 1)`) needs. None if no layout has that size.
 fn chunk_layout(total: usize) -> Option<Layout> {
     Layout::from_size_align(total, BLOCK).ok()
 }
@@ -273,6 +347,12 @@ impl Heap {
         }
     }
 
+    /// A new chunk, or None if the system has no memory for it (GNU R's
+    /// "cannot allocate vector of size ..." for a large object, "memory
+    /// exhausted" for a small one's page). Returns (base, index into
+    /// `self.chunks`): the chunk list is sorted by address and mmap does
+    /// not hand out monotonic addresses, so the new chunk is not
+    /// necessarily the last one.
     fn try_new_chunk(&mut self, large: bool, min_payload: usize) -> Option<(*mut u8, usize)> {
         if self.refuse_chunks {
             return None;
@@ -359,6 +439,11 @@ impl Heap {
         Some(base as *mut Block)
     }
 
+    /// `size` bytes for an object; null if the system refuses the chunk a
+    /// small object needs (GNU R's refused page, `GetNewPage`). A refused
+    /// large chunk aborts: large requests go through `try_alloc_large`.
+    /// `cells` is the object's charge to the vector heap's use, counted in
+    /// its block ([`Block::cells`]) or its large chunk ([`large_cells`]).
     #[inline(always)]
     pub fn alloc(&mut self, size: usize, cells: usize) -> *mut u8 {
         debug_assert!(size >= GRANULE);
@@ -424,6 +509,10 @@ impl Heap {
     #[inline(never)]
     fn alloc_small(&mut self, size: usize, cells: usize) -> *mut u8 {
         let ci = class_index(size);
+        // every slot of a class is carved at the class size: free-list
+        // slots are reused for any request of the class, so a slot cut
+        // to the request's size would be overrun by a larger request
+        // (classes above 256 bytes span four 16-byte sizes)
         let g = (SIZES[ci] / GRANULE) as u32;
         loop {
             let cs = &mut self.classes[ci];
@@ -435,6 +524,10 @@ impl Heap {
                     let p = b.freelist;
                     // SAFETY: as in `alloc`.
                     b.freelist = unsafe { *(p.add(header::OFF_LINK) as *mut *mut u8) };
+                    // the sweeper rebuilds start bits from survivors only,
+                    // so a slot recycled from the free list needs its bit
+                    // back or the next sweep cannot see (nor free, nor
+                    // resolve) the new object
                     b.start_set((p as usize - Block::data_ptr(cur) as usize) / GRANULE);
                     b.live_objects += 1;
                     b.cells += cells as u32;
@@ -493,6 +586,15 @@ impl Heap {
         }
     }
 
+    /// The boot boundary (the lazy freeze, `gc/freeze.rs`): every block
+    /// that holds objects becomes a boot block, its bump position recorded
+    /// and its free list set aside until [`Heap::end_boot_blocks`]. An
+    /// object allocated from now on is carved above that position or in
+    /// another block, so the block and the position tell a boot object from
+    /// a later one; the blocks stay in use (retiring them made each class
+    /// start a fresh block: +5% of the interim loader's peak RSS at start).
+    /// Returns the large chunks' bases, which have no block header to mark,
+    /// and the free lists set aside. O(blocks), no object visited.
     pub fn mark_boot_blocks(&mut self) -> (Vec<usize>, Vec<(usize, usize)>) {
         let mut large = Vec::new();
         let mut lists = Vec::new();
@@ -519,6 +621,9 @@ impl Heap {
         (large, lists)
     }
 
+    /// End the boot boundary: the boot blocks are ordinary again, their free
+    /// lists given back (after any slot freed meanwhile), before the sweep
+    /// that follows adds to them.
     pub fn end_boot_blocks(&mut self, lists: &[(usize, usize)]) {
         for c in &self.chunks {
             if c.large {
@@ -572,6 +677,9 @@ impl Heap {
         Some((base + DATA_OFF) as *mut u8)
     }
 
+    /// Immediate free of a small object (the heap's own tests: it gives
+    /// back no cells, [`Block::cells`]).
+    ///
     /// # Safety
     /// `p` must be a live small object of this heap, freed once, with no
     /// reference to it left: it goes straight on the free list.
@@ -610,6 +718,11 @@ impl Heap {
         if w < c.end { Some(c) } else { None }
     }
 
+    /// Resolve a possibly-interior pointer to the start of the object it
+    /// points into (conservative stack scanning). Bit-scan down from the
+    /// pointed-to granule instead of walking granule by granule: a stack
+    /// word that merely lands inside the heap range (a double, a tag)
+    /// must not cost a thousand-iteration walk.
     pub fn resolve(&self, w: usize) -> Option<*mut u8> {
         let c = self.chunk_of(w)?;
         if c.large {

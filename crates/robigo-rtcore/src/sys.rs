@@ -187,6 +187,16 @@ fn no_memory(len: usize) -> ! {
     std::process::abort()
 }
 
+/// `path`'s contents, mapped read-only for the rest of the process (the
+/// mapping is never released), with `MADV_RANDOM`: a page comes in when it is
+/// read, alone (no read-ahead, no fault-around), as file-backed memory the
+/// system may drop and read again, never an anonymous copy. None when the
+/// file cannot be opened or mapped (a directory), or is empty. The mapping is
+/// private, so a later write to the file by another process is not seen
+/// through a page already read; a truncation of the file under the mapping
+/// would make a read of a page past its new end fault, which the files
+/// mapped here (written once, when their tree is built, and replaced only by
+/// a new tree) never are.
 #[cfg(all(unix, not(miri)))]
 pub fn map_file_readonly(path: &std::path::Path) -> Option<&'static [u8]> {
     use std::os::fd::AsRawFd;
@@ -218,6 +228,9 @@ pub fn map_file_readonly(path: &std::path::Path) -> Option<&'static [u8]> {
     Some(unsafe { std::slice::from_raw_parts(p.cast::<u8>(), len) })
 }
 
+/// Where no file can be mapped (Miri, WebAssembly) or on Windows (where
+/// keeping a file mapped locks it against concurrent replacement): read whole,
+/// kept for the rest of the process.
 #[cfg(any(miri, target_family = "wasm", windows))]
 pub fn map_file_readonly(path: &std::path::Path) -> Option<&'static [u8]> {
     let b = robigo_inputs::read(path).ok()?;

@@ -1666,6 +1666,8 @@ pub fn termsform(cx: &mut Cx, s: Scope<'_>, args: Root<'_>) -> RResult<Sexp> {
         }
     }
 
+    // Attach attributes in exact GNU R order:
+    // variables, [offset], factors, term.labels, [specials], order, intercept, response, class
     let nil = s.root(cx, cx.nil());
     cx.set_attrib_list(ans, nil);
     set_attrib(cx, ans, b"variables", varlist)?;

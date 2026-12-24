@@ -466,6 +466,11 @@ pub fn dqrutl(
 
 // ---- dqrdc, dpofa, dtrsl, dpbfa, dpbsl, dsvdc -------------------------------
 
+/// `dqrdc` (`appl/dqrdc.f`).
+///
+/// All dimensions (`ldx`, `n`, `p`) use `usize`; Fortran ABI shims clamp
+/// signed `c_int` values once at the boundary so negative sizes never reach
+/// this module.
 // R: appl/dqrdc.f
 #[allow(clippy::too_many_arguments)]
 pub fn dqrdc(

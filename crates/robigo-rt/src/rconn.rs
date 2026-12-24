@@ -19,6 +19,11 @@ pub struct RconnC {
     pub open: Option<unsafe extern "C" fn(*mut RconnC) -> Rboolean>,
     pub close: Option<unsafe extern "C" fn(*mut RconnC)>,
     pub destroy: Option<unsafe extern "C" fn(*mut RconnC)>,
+    /// `int (*vfprintf)(struct Rconn *, const char *, va_list)`: held as an
+    /// opaque C function pointer so Rust never declares a target-specific
+    /// `va_list` ABI (which is a 32-byte by-value struct on AAPCS64 Linux,
+    /// a decaying array on x86-64 SysV, and `char *` on Apple arm64; #1274).
+    /// Only C code calls `con->vfprintf(con, fmt, ap)`.
     pub vfprintf: *const c_void,
     pub fgetc: Option<unsafe extern "C" fn(*mut RconnC) -> c_int>,
     pub fgetc_internal: Option<unsafe extern "C" fn(*mut RconnC) -> c_int>,

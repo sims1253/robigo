@@ -537,6 +537,8 @@ pub fn do_subset_dflt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
             let r = o.root();
             cx.build(o, |cx| pairs_to_list(cx, xr.bind(cx)))?;
             if attrib::dims(xr.bind(cx)).is_some_and(|d| d.len() > 1) {
+                // allocArray(VECSXP, dim), then the dimnames, and (as GNU R
+                // does) the dimnames as names; no names from the tags
                 let nil = s.root(cx, cx.nil());
                 set_attrib(cx, r, b"names", nil)?;
                 let dim = s.capture(cx, |cx, o| {
@@ -611,6 +613,8 @@ pub fn do_subset_dflt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
     })
 }
 
+/// `VECTOR_ELT(dimnames, i)`, or `CAR` of a pairlist's cell `i` (dimnames
+/// a C caller left as a pairlist).
 fn dimnames_elt<'g>(cx: &'g Cx, dn: Ref<'g>, i: usize) -> Ref<'g> {
     match dn.view() {
         View::List(l) if i < l.len() => l.get(i),
@@ -625,6 +629,10 @@ fn dimnames_elt<'g>(cx: &'g Cx, dn: Ref<'g>, i: usize) -> Ref<'g> {
     }
 }
 
+/// The elements of the vector `x` at the 1-based positions `flat` (NA,
+/// [`subscript::NA_IDX`], gives NA), rooted in `s`, without attributes.
+/// Matrix/array data extraction uses `Elt` (not `ALTVEC_EXTRACT_SUBSET`),
+/// matching GNU R's `MatrixSubset` and `ArraySubset`.
 fn extract_rooted<'s>(cx: &mut Cx, s: Scope<'s>, x: Root<'_>, flat: Vec<i64>) -> RResult<Root<'s>> {
     let flat = Subscript::of(flat);
     if x.bind(cx).needs_rooted_altrep() {
@@ -1135,6 +1143,8 @@ pub fn vector_index(
                 } else if is_alt {
                     cx.altlist_set_elt(container, offset, d)?;
                 } else {
+                    // the container is this walk's own (the caller's x, or
+                    // the copy stored at the level above): a bare write
                     cx.owned_list(container)?.set(offset, d);
                 }
                 er.replace_from(cx, d);
@@ -1311,6 +1321,8 @@ pub fn subset3_dflt(cx: &mut Cx, x: Root<'_>, input: Root<'_>, call: Root<'_>, o
                 out.set(cx, v);
                 return Ok(());
             }
+            // the first partial match is marked not mutable in a getter call
+            // ("partial matches can cause aliasing in eval.c:evalseq")
             if getter && let Some(i) = first {
                 cx.scope(|cx, s| {
                     let v = s.root(cx, list_elt(cx, x, i));

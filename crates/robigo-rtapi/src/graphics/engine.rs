@@ -154,6 +154,8 @@ pub(crate) fn play_display_list_impl(cx: &mut Cx, dd: *mut GEDevDesc) -> RResult
                 }) else {
                     continue;
                 };
+                // Wrap each already-evaluated argument in `quote(arg)` so replay
+                // passes the exact recorded values without re-evaluating them.
                 let mut arg_list: Vec<(Option<Root<'_>>, Root<'_>)> = Vec::new();
                 {
                     let mut acur = args_r.bind(cx);
@@ -844,6 +846,8 @@ pub unsafe extern "C" fn GECap(dd: *mut GEDevDesc) -> robigo_rtcore::CSexp {
     unsafe { robigo_rtcore::enter_leaf(|cx| cx.nil().sexp().to_c()) }
 }
 
+/// Copy `bytes` into a NUL-terminated stack buffer (no heap allocation / no `Drop`
+/// so a C device callback raising an R error via `longjmp` cannot leak or skip destructors).
 #[inline]
 fn copy_to_stack_cstr<const N: usize>(bytes: &[u8], buf: &mut [u8; N]) -> *const c_char {
     let len = bytes.len().min(N - 1);
@@ -1658,6 +1662,10 @@ fn xspline_last_segment_computing(
     xspline_add_point(cx, ox, oy, max_points, x, y, dd)
 }
 
+/// Evaluate GNU R 4.6.2's adaptive Blanc-Schlick X-spline (`src/main/xspline.c` +
+/// `engine.c:GEXspline`) in device coordinates. When `draw` is true, invokes the
+/// device's polyline/polygon callback with the aspect-scaled coordinates BEFORE
+/// dividing `y` by `asp` for the returned points (matching `engine.c:GEXspline`).
 // R: engine.c:GEXspline + xspline.c:compute_open_spline / compute_closed_spline
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_xspline(
@@ -1820,6 +1828,8 @@ pub(crate) fn compute_xspline(
         }
     }
 
+    // Draw through `GEPolyline`/`GEPolygon` (preserving blank-line / clipping guards)
+    // with aspect-scaled coordinates BEFORE dividing `oy` by `asp`, matching `engine.c:GEXspline`.
     if draw && !ox.is_empty() && !dd.is_null() {
         type Draw = unsafe extern "C" fn(c_int, *mut c_double, *mut c_double, *const RGeGcontext, *mut GEDevDesc);
         let f: Draw = if open { GEPolyline } else { GEPolygon };
@@ -2490,6 +2500,9 @@ pub(crate) fn ge_ljoin_par(cx: &mut Cx, value: Root<'_>, ind: usize) -> RResult<
     Err(cx.error("invalid line join"))
 }
 
+/// `GEregisterSystem(callback, systemRegisterIndex)` shared implementation.
+/// Calls `publish_index(cx, idx)` BEFORE invoking `GE_INIT_STATE` on open devices
+/// so the system's callback can read its own register index during initialization.
 pub(crate) fn ge_register_system(
     cx: &mut Cx,
     cb: GEcallback,

@@ -94,6 +94,21 @@ fn bc_eval_inline(cx: &mut Cx, e: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RRes
     r
 }
 
+/// The code `code` (rooted) marked [`crate::code::single_read`], run in
+/// `rho` with no activation: what [`vm::exec`] does for it, entered at
+/// evaluation depth `entry`. The depth step (`eval`'s
+/// INCREMENT_EVAL_DEPTH), bcEval's entry poll and the entry safepoint; byte
+/// code active around the read (`R_BCIntActive`, inside whatever `eval_in`
+/// saved); then GETVAR's read (its visibility, the frame slot by the
+/// compiled index through the code's shape, a scalar boxed as `Ret` boxes
+/// it, the slow path at the read's own depth) into `slot`, and the depth
+/// back to `entry`. A forced promise of a plain symbol skips the register
+/// frame, the dispatch loop and the return (~570 instructions).
+///
+/// `code` is rooted, and read from its root only after the entry's poll and
+/// safepoint, either of which can collect (and, under a moving collector,
+/// move it), as `vm::run` reads its code register after them.
+///
 /// # Safety
 /// `code` is a rooted code object of `cx`'s isolate with that mark (`g` its
 /// read), and `slot` an empty value-stack slot of the caller's that stays
@@ -404,6 +419,10 @@ pub unsafe fn mark_not_mutable(x: Sexp) {
 
 // ---- the polls ------------------------------------------------------------------
 
+/// `eval`'s evaluation count (eval.c:1091): one per evaluation; past 1000,
+/// GNU R's interrupt check and pending finalizers (docs/g3.md §3 item 7).
+/// True when the poll ran (code may have run, a collection may have moved
+/// objects).
 #[inline(always)]
 pub fn tick(cx: &mut Cx) -> RResult<bool> {
     let c = cx.evalcount().get() + 1;
@@ -460,6 +479,15 @@ fn init_backjmp_state_hot(cx: &Cx, act: &mut crate::vm::Act, stamp: u64) {
     act.set_backjmp_state(mask, hot_bits);
 }
 
+/// `bcEval`'s `BC_CHECK_SIGINT()` at a `BackJmp`, combined with the Tier 1
+/// native loop JIT probe on the single cold path so `vm::run`'s register
+/// allocation stays untouched.
+///
+/// Loop hotness and rejection live in the per-isolate [`crate::feedback::FeedbackVector`]
+/// rather than in the `Code` instruction blob (`#1274`); each activation caches
+/// its non-hot cadence mask (`Act::backjmp_mask`) and per-loop one-hot bitset
+/// (`Act::backjmp_hot`, tested directly against `Op::BackJmp`'s immutable
+/// pre-shifted `Ins::c` bit mask with zero shifts or `FeedbackVector` lookups).
 #[inline(always)]
 pub fn bc_tick_backjmp(
     cx: &mut Cx,
@@ -470,6 +498,11 @@ pub fn bc_tick_backjmp(
 ) -> RResult<(usize, bool)> {
     let c = cx.bc_evalcount().get() + 1;
     cx.bc_evalcount().set(c);
+    // Single-branch mask with zero shifts (avoids pinning `rcx` in `vm::run`):
+    // - hot bit set -> `mask == 0` -> always enter slow path
+    // - hot bit clear -> `mask == act.backjmp_mask()`
+    // `bc_evalcount` is reset to 0 before `poll(cx)?` whenever `c > 1023`, so
+    // `c` stays in `1..=1024` and `(c & mask) == 0` always hits at `c == 1024`.
     let mask = if (act.backjmp_hot() & loop_bit) != 0 { 0 } else { act.backjmp_mask() as i32 };
     if (c & mask) == 0 {
         return Ok((bc_tick_backjmp_slow(cx, act, c, tgt, backjmp_pc, loop_bit)?, true));
@@ -718,6 +751,16 @@ impl ReadPlace for OutPlace<'_> {
     }
 }
 
+/// `eval(sym, rho)` into `place` (`..N` when `dd`), the slow path: active
+/// bindings, promises to force, GNU R's errors. One body for GETVAR's reads
+/// and GETVAR_MISSOK's (`KEEPMISS`): the latter read through `getvar`, not
+/// bcEval's inlined force (DO_GETVAR's fast path excludes `keepmiss`), so a
+/// promise it forces is forced as `forcePromise` does, with byte code
+/// inactive where the force's depth step would overflow ([`Cx::force_arg`]'s
+/// inlined-force check reads the flag only there). The `..N` and symbol
+/// paths force deeper inside: at the limit those reads run with byte code
+/// inactive as a whole (`tests/rt/conditions/promise-setup-missok-errors.R`).
+///
 /// # Safety
 /// `sym` is a live symbol of `cx`'s isolate.
 // R: eval.c:getvar
@@ -784,6 +827,10 @@ unsafe fn get_var_in<const KEEPMISS: bool, P: ReadPlace>(
     }
 }
 
+/// GETVAR_MISSOK's read past `keepmiss_missing`: [`get_var_in`] with
+/// `KEEPMISS`. Out of line: `get_var_missok` is inlined into `vm::run`,
+/// which stays as it is (the arm calls this, with these arguments).
+///
 /// # Safety
 /// As [`get_var`].
 // R: eval.c:getvar
@@ -800,6 +847,12 @@ pub unsafe fn get_var_keepmiss(
     unsafe { get_var_in::<true, _>(cx, &ActPlace { act, a }, sym, dd, bc) }
 }
 
+/// `f`, a read that may force a promise: for a `KEEPMISS` read, with byte
+/// code inactive where the force's depth step would overflow (`getvar`'s
+/// `forcePromise`, not the inlined force's PRSEEN order); else as it is.
+///
+/// The depth test is robigo-rtcore's [`Cx::force_depth_overflows`], the
+/// one the inlined force's own overflow check makes.
 #[inline(always)]
 fn forced_as<const KEEPMISS: bool, T>(cx: &mut Cx, f: impl FnOnce(&mut Cx) -> T) -> T {
     if KEEPMISS && cx.force_depth_overflows() {
@@ -995,6 +1048,8 @@ pub fn eval_promise(cx: &mut Cx, p: Root<'_>, out: Out<'_>) -> RResult<()> {
 // R: eval.c:eval (PROMSXP)
 pub fn force_arg_eval(cx: &mut Cx, frame: Root<'_>, index: usize, out: Out<'_>) -> RResult<()> {
     cx.set_visible(true);
+    // (the poll, rare, continues in a function of its own: the common
+    // path then keeps nothing alive across a call but the force)
     let c = cx.evalcount().get() + 1;
     if c > 1000 {
         return force_arg_eval_polled(cx, frame, index, out);
@@ -1092,6 +1147,8 @@ pub fn do_recall(
     cx: &mut Cx,
     _call: Root<'_>,
     _op: Root<'_>,
+    // (unread: GNU R's do_recall calls again with the closure's own
+    // promargs, never the special's `args`)
     _args: Option<Root<'_>>,
     rho: Root<'_>,
     out: Out<'_>,
@@ -1214,6 +1271,8 @@ pub fn do_eval(cx: &mut Cx, call: Root<'_>, args: robigo_rtcore::Args<'_>, rho: 
                             "eval() in a pairlist with untagged elements",
                         ));
                     }
+                    // NewEnvironment's frame is the list itself: keep duplicate
+                    // tags in order so rm() of the first exposes the next.
                     let rooted: Vec<(Vec<u8>, Root<'_>)> =
                         pairs.into_iter().filter_map(|(n, v)| n.map(|n| (n, s.root(cx, v)))).collect();
                     let mut out = Vec::new();

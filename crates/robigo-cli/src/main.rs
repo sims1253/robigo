@@ -1,5 +1,8 @@
 #![deny(unsafe_code)]
 
+/// The commit this binary was built from (`build.rs`'s `ROBIGO_RT_COMMIT`), as
+/// a marker in the file that `scripts/rt-builder.sh` reads so `rt-home-db.sh`
+/// can build trees with `robigo`.
 #[used]
 static BUILD_COMMIT: [u8; 64] = robigo_session::build_commit(match option_env!("ROBIGO_RT_COMMIT") {
     Some(c) => c,

@@ -1,3 +1,25 @@
+//! The protect stack's logical account: GNU R's `R_PPStackTop` as its
+//! evaluator would have it, for eval.c's `check_stack_balance` warnings
+//! (the foreman's PPACCT decision; docs/g3.md §3, "kept off the hot path"
+//! as L7's `gc()` account is).
+//!
+//! robigo's protect stack holds C's protections only: its evaluator roots
+//! in the value stack. GNU R's holds its evaluator's too (`PROTECT(op)` in
+//! `eval`, `evalList`'s head, `applyClosure`'s `newrho`, ...), so the depths
+//! a C routine's imbalance is reported with are GNU R's evaluator depth plus
+//! C's own protections. The account keeps the evaluator's part as an
+//! *excess* over `R_EvalDepth`, `E = P - R_EvalDepth`, because byte code
+//! never changes it: every transition `bcEval` makes protects one object for
+//! each level of `eval` it nests (a closure call's `newrho` and its body's
+//! `eval`; a promise's `PROTECT(e)` and its code's `eval`), and calls
+//! builtins and specials with neither. Only the AST interpreter's positions
+//! (each with a static offset the compiler derives, `robigo-rt`'s `Eval`
+//! profile) and the builtins that protect before they evaluate (`lapply`,
+//! `do_internal`, a promise's code evaluated by `eval`) move `E`, and each
+//! restores it when it returns or an exit leaves it.
+//!
+//! GNU R's logical top at a point is then `R_EvalDepth + E` plus robigo's
+//! real top ([`Cx::pp_top`]), C's protections.
 use crate::isolate::Cx;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

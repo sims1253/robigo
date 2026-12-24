@@ -15,6 +15,9 @@ fn la_err(cx: &mut Cx, msg: &str) -> robigo_rtcore::RError {
     cx.error(msg)
 }
 
+/// R's interposed `xerbla` report (`BLAS/LAPACK routine '%6s' gave error code
+/// %d`) for an argument LAPACK rejects. Checked before the call so Debian's
+/// Fortran `xerbla` (which STOPs the process) is never reached.
 fn xerbla(cx: &mut Cx, routine: &str, info: i32) -> robigo_rtcore::RError {
     cx.error(&format!("BLAS/LAPACK routine '{routine}' gave error code {info}"))
 }
@@ -237,6 +240,7 @@ fn get_dimnames<'s>(cx: &mut Cx, s: Scope<'s>, x: Root<'_>) -> RResult<Root<'s>>
     s.capture(cx, |cx, o| cx.build(o, |cx| Ok(attrib::get_attrib(cx, x.bind(cx), b"dimnames")?.unwrap_or(cx.nil()))))
 }
 
+/// Pivot the column names (`dn[[2]]`) of `target` according to 1-based `jpvt`.
 fn pivot_dimnames(cx: &mut Cx, target: Root<'_>, adn: Root<'_>, jpvt: &[i32]) -> RResult<()> {
     if adn.bind(cx).sexptype() == NILSXP {
         return Ok(());

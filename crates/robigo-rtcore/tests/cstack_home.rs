@@ -1,3 +1,11 @@
+//! The process's C stack words (`R_CStackStart`, `R_CStackLimit`) belong to
+//! a thread's home isolate: the first isolate made on a thread becomes its
+//! home (the C API's thread-local names it between native calls), and a
+//! home takes the words over if no isolate holds them. The holder keeps
+//! them until it ends; then they have GNU R's initial values
+//! (`(uintptr_t) -1`) until the next home is made, and no living isolate is
+//! promoted. Its own test binary, and one test, so that no other isolate
+//! holds the words.
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 
 use robigo_rtcore::{Cx, OwnedIsolate};

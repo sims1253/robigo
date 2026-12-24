@@ -1,3 +1,24 @@
+//! Symbols and their per-isolate cells (docs/g3.md §5.3).
+//!
+//! Symbols are the process's (H5): robigo-heap's arena makes each name's
+//! symbol once, gives it a global id in the order the arena made them, and
+//! stores GNU R's `R_Newhashpjw` of the name next to it
+//! (`robigo_heap::OFF_SYMID`). A symbol never changes after it is made.
+//! What it carries: its name, its hash, its id, and the bits its name gives
+//! it ([`symbol_bits`]: GNU R's `SPECIAL_SYMBOL`, `DDVAL`, and no reference
+//! counting on `.Last.value`).
+//!
+//! Everything an isolate binds to a symbol lives here, in tables indexed by
+//! the id, never on the symbol:
+//!
+//! - the base binding: GNU R's `SYMVALUE` and the binding bits GNU R keeps
+//!   on the symbol for it (active, locked, assignment pending);
+//! - the symbol's entry of GNU R's `R_GlobalCache` (`envir.c:616-772`);
+//! - its `INTERNAL`.
+//!
+//! The heap keeps the isolate's PRINTNAME of each symbol (`Core::printname`,
+//! [`crate::Sym::name`]). The tables grow on demand, since another isolate
+//! may have made a symbol this one has never seen.
 #![allow(unsafe_code)]
 
 use robigo_heap::{Core, Persist, PersistDecoder, PersistDiff, PersistEncoder, PersistError, Sexp, Trace};
@@ -113,8 +134,18 @@ const SPEC_SHAPES: [u16; 256] = {
     t
 };
 
+/// The cells a heap's first symbol cell makes: one per symbol id, made at
+/// once instead of growing through the boot.
+/// - Measured: a base boot (`--vanilla -e 1`, `ROBIGO_RT_BOOT=rdb`, #922's
+///   head 2ca695862) makes 1,970 symbols, whose ids stay below 2,048. From
+///   1,024 cells it grew twice, for 74,583 instructions.
+/// - Cost: 2,048 × 24 bytes = 48 KiB per isolate, which a boot reached
+///   anyway. Ids are the process's (the arena's), so a later isolate's
+///   are as large as the first's.
 const CELLS: usize = 2048;
 
+/// GNU R's symbol table size (`Defn.h:HSIZE`): the base environment lists
+/// its bindings in the order of a walk over that many chains.
 pub(crate) const HSIZE: u32 = 49157;
 
 pub(crate) use robigo_heap::gp::cell::{ACTIVE_BINDING, ASSIGNMENT_PENDING, BINDING_LOCK};
@@ -154,6 +185,13 @@ pub(crate) unsafe fn is_special(s: Sexp) -> bool {
     unsafe { s.gp() & SPECIAL_SYMBOL != 0 }
 }
 
+/// Every symbol this isolate installed, in the order GNU R's symbol table
+/// is walked (`envir.c:BuiltinNames`): chain `R_Newhashpjw(name) % HSIZE`
+/// ascending, and within a chain newest first, since `install` prepends.
+/// The ids are the order the process's arena made the symbols in, which is
+/// this isolate's install order when it is the only one, so this is GNU
+/// R's order whenever the symbols were installed in GNU R's order.
+/// (`R_UnboundValue` and `R_MissingArg` are not installed, as in GNU R.)
 pub(crate) fn for_each_installed(core: &Core, mut f: impl FnMut(Sexp)) {
     let mut syms: Vec<(u64, Sexp)> = core
         .symbols()
@@ -182,10 +220,15 @@ impl SymCell {
 #[derive(Default, Trace)]
 pub(crate) struct SymCells {
     cells: Vec<SymCell>,
+    /// GNU R's `INTERNAL(sym)`, by id: the `.Internal` function the symbol
+    /// names (null for none). Kept apart from [`SymCell`], which variable
+    /// lookups copy, since few symbols have one.
     internals: Vec<Sexp>,
 }
 
 impl SymCells {
+    /// The base values and `.Internal`s, for the freeze's roots: not the
+    /// global caches (`EnvState::trace_freeze_roots`).
     pub(crate) fn trace_freeze_values<V: robigo_heap::Visitor + ?Sized>(&mut self, v: &mut V) {
         for c in &mut self.cells {
             v.edge(&mut c.value);

@@ -1,3 +1,24 @@
+//! General multi-frame OSR / deoptimization materializer for G8 (`#1277`,
+//! `docs/g3.md` §9.2–§9.3).
+//!
+//! Reconstructs an arbitrary stack of logical R closure frames (outermost to
+//! innermost) from `#1330`'s `FrameState` / `OptFunction` deoptimization
+//! snapshots:
+//! - exact `RCNTXT` (`ctxt::RETURN`) chain with `call`, `cloenv`, `sysparent`,
+//!   `callfun`, `promargs`, and `on.exit` handling,
+//! - slot frames (`cx.new_closure_frame` + `cx.bind_frame_slots`) preserving
+//!   delayed unforced argument promises, forced bindings, missing/default
+//!   formals, and exact local-variable definition order,
+//! - live VM `Act` register windows resumed at exact `vm_pc` via
+//!   [`crate::vm::exec_from_pc`],
+//! - `R_Visible` and `R_EvalDepth`.
+//!
+//! Because outer frames are materialized and pushed onto `R_GlobalContext`
+//! BEFORE recursively materializing and resuming inner inlined frames,
+//! `sys.frames()`, `sys.calls()`, `sys.nframe()`, `parent.frame()`, `on.exit()`,
+//! `return()`, `tryCatch()`, warnings, and moving GC all behave identically to
+//! running unoptimized bytecode in the VM — without ever replaying a committed
+//! side effect.
 #![allow(unsafe_code)]
 
 use crate::ir::Reg;
@@ -9,9 +30,18 @@ use std::ptr::NonNull;
 #[derive(Clone, Copy, Debug)]
 pub enum MaterializedSlot {
     Value(Slot),
+    /// Bound constant ASCII string (index into `const_strings`), allocated
+    /// after all raw `Sexp`s are rooted so moving GC is safe (`#1299`).
     ConstStr(u32),
-    Delayed { expr: Sexp, precomputed: Option<Slot>, bytecode: bool },
-    Forced { expr: Sexp, value: Slot },
+    Delayed {
+        expr: Sexp,
+        precomputed: Option<Slot>,
+        bytecode: bool,
+    },
+    Forced {
+        expr: Sexp,
+        value: Slot,
+    },
     Default(Sexp),
     Missing,
     Unbound,
@@ -60,6 +90,8 @@ pub unsafe fn materialize_and_resume(
 ) -> RResult<bool> {
     assert!(!frames.is_empty(), "robigo: materialize_and_resume called with empty frame stack");
     cx.scope(|cx, s| {
+        // Root EVERY Sexp across the ENTIRE frame chain BEFORE any allocation
+        // so moving GC (`ROBIGO_GC_MOVE=1`) can safely relocate everything!
         let caller_rho_root =
             // SAFETY: caller's contract on `caller_rho`.
             s.root(cx, unsafe { robigo_rtcore::Ref::from_sexp(caller_rho, cx) });
@@ -256,6 +288,8 @@ fn resume_chain(
         let newrho = newrho_out.root();
         cx.new_closure_frame(shape, enclos, caller_rho, &slot_inits, newrho_out)?;
 
+        // 4. Bind any local slots modified before deoptimization in exact
+        //    definition order so `ls(sorted = FALSE)` and reads match GNU R.
         if !f.locals.is_empty() {
             let mut binds: Vec<(usize, Root<'_>)> = Vec::with_capacity(f.locals.len());
             for &(slot_idx, raw, obj) in &f.locals {
@@ -308,11 +342,18 @@ fn resume_chain(
                             f.visible,
                         )
                     } else {
+                        // Outer inlined frame: first resume inner frame(s) under THIS
+                        // live `RCNTXT` and `newrho` (so `sys.frames()`, `sys.calls()`,
+                        // `parent.frame()`, `on.exit()`, and unwinds see this frame!).
+                        // Keep the inner return value rooted in a scope spanning
+                        // `vm::exec_from_pc` so moving GC can never invalidate it.
                         cx.scope(|cx, inner_s| {
                             let inner_out = inner_s.out(cx);
                             let inner_ptr = NonNull::new_unchecked(inner_out.root().as_ptr() as *mut Slot);
                             let _inner_unboxed = resume_chain(cx, frames, idx + 1, newrho, inner_ptr, true)?;
                             let inner_res_slot = inner_ptr.read();
+                            // Reconstruct outer frame's live registers after inner call returns
+                            // (inner call may have triggered moving GC, so re-read rooted objs!).
                             let mut init_regs: Vec<(Reg, Slot)> =
                                 f.regs.iter().map(|&(r, raw, obj)| (r, refresh_slot(cx, raw, obj))).collect();
                             let dst = f.dst_reg.expect("outer inlined frame must specify dst_reg");

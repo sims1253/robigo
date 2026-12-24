@@ -42,6 +42,8 @@ fn open_dest_with_mode(path: &[u8], mode: &[u8]) -> std::io::Result<std::fs::Fil
 
 // R: modules/internet/internet.c:in_do_download
 fn do_rdownload(cx: &mut Cx, s: Scope<'_>, args: Root<'_>) -> RResult<Sexp> {
+    // Walk the pairlist up front and root each argument before any allocation
+    // or warning (in C, CAR(R_NilValue) == CDR(R_NilValue) == R_NilValue).
     let (scmd, sfile, squiet, smode, scache_ok, sheaders) = {
         let mut cur = args.bind(cx);
         let mut next_arg = || -> Root<'_> {

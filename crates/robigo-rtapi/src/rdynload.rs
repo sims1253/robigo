@@ -45,6 +45,9 @@ pub struct DllInfo {
     force_symbols: Cell<bool>,
     on_unload: Option<fn(&mut Cx) -> RResult<()>>,
     tables: RefCell<Tables>,
+    /// The tables a later `R_registerRoutines` replaced: GNU R leaks them,
+    /// and a lookup's result may still point into one; they go with the
+    /// record.
     retired: RefCell<Vec<Tables>>,
     eref: OnceCell<robigo_rtcore::Global>,
 }
@@ -78,6 +81,9 @@ impl DllInfo {
         *self.tables.borrow_mut() = Tables { c, call, fortran, external };
     }
 
+    /// The routines registered for interface `t` (none for `Any`). The
+    /// elements stay where they are while the record is loaded: a lookup
+    /// keeps their addresses.
     fn routines(&self, t: SymType) -> std::cell::Ref<'_, [Routine]> {
         std::cell::Ref::map(self.tables.borrow(), |tb| match t {
             SymType::C => &*tb.c,
@@ -89,13 +95,22 @@ impl DllInfo {
     }
 }
 struct Dlls {
+    /// Boxed: C and the `DLLInfoReference`s hold a record's address, which
+    /// must not move when the list grows.
     #[allow(clippy::vec_box)]
     list: RefCell<Vec<Box<DllInfo>>>,
     symbol_eptrs: robigo_rtcore::Global,
     clean_count: Cell<u32>,
+    /// `R_FindSymbol`'s `.Call` results by (name, `PACKAGE`): what the
+    /// search over `list` returns, so cleared whenever `list` changes. (GNU
+    /// R caches only on Windows, `CACHE_DLL_SYM`; elsewhere every `.Call`
+    /// searches. Cached or not, the routine found is the same.)
     #[allow(clippy::type_complexity)]
     found: RefCell<std::collections::HashMap<Vec<u8>, Vec<(Option<String>, usize, Found)>, robigo_heap::BuildFx>>,
     ccallables: RefCell<std::collections::HashMap<(String, String), (*const c_void, bool)>>,
+    /// Raw `R_HOME` captured at isolate boot (no `canonicalize` syscall at startup)
+    /// so built-in DLL resolution continues to work even if user code calls `Sys.unsetenv("R_HOME")`
+    /// or overrides `R_HOME` at runtime.
     boot_r_home: Option<std::ffi::OsString>,
 }
 robigo_rtcore::impl_rebuilt_ext!(Dlls);
@@ -281,6 +296,10 @@ pub(crate) fn prepare_snapshot(
     Ok((DllSnapshot { dlls: dll_entries, eptrs }, admit, exclude_globals))
 }
 
+/// Detach `SymbolEptrs`'s pairlist in a forked snapshot child BEFORE
+/// `freeze_boot_heap() + collect()` so the rebuilt-on-load `SymbolEptrs` cons
+/// cells and `WEAKREFSXP`s are not frozen into `Core::frozen` and included in
+/// the start image.
 pub(crate) fn detach_symbol_eptrs_for_child(cx: &mut Cx) {
     cx.scope(|cx, s| {
         let head = s.root(cx, dlls(cx).symbol_eptrs.bind(cx));
@@ -833,6 +852,8 @@ fn has_symbol(cx: &Cx, name: &[u8]) -> bool {
     !find_symbol_in(&d.list.borrow(), name, "", &mut symbol).is_null()
 }
 
+/// Match `path` against `<libs_dir>[/<arch>]/<pkg>.(so|dll)`.
+/// Rejects `.` / `..` / multi-segment sub-paths so traversal paths never match.
 #[cold]
 fn matches_builtin_under_libs(libs: &std::path::Path, pkg: &str, path: &[u8]) -> bool {
     let libs_bytes = robigo_rtcore::clib::os_bytes(libs.as_os_str());
@@ -940,10 +961,17 @@ fn is_builtin_dll(cx: &Cx, path: &[u8]) -> bool {
 pub(crate) enum RustDispatch {
     Call(crate::pkgs::RustNativeFn),
     WrongArity(i32, Vec<u8>),
+    /// Target is a built-in pure-Rust routine from a different interface
+    /// (e.g. a `.Call` raw `NativeSymbol` passed to `.External` or `.C`);
+    /// must never fall through to C FFI.
     WrongInterface,
     Foreign,
 }
 
+/// Resolve a pure-Rust built-in routine for `.Call` / `.External` / `.C` /
+/// `.Fortran`, ensuring a built-in Rust function pointer can never fall through
+/// to C FFI even via a raw `NativeSymbol` external pointer, and checking its
+/// declared arity without cloning `r.name` on the happy path.
 pub(crate) fn resolve_rust_fn(
     cx: &Cx,
     symbol: &Found,
@@ -987,6 +1015,12 @@ pub(crate) fn resolve_rust_fn(
     RustDispatch::Foreign
 }
 
+/// Compute the exact `call_indirect` argument count on `wasm32` for a built-in
+/// routine invoked through a raw `NativeSymbol` (`withRegistrationInfo = FALSE`).
+/// WebAssembly traps on any arity mismatch, whereas native C ABIs ignore extra
+/// trailing arguments; this errors cleanly when `nargs` is fewer than the
+/// registered `num_args` (cloning the name only on that error path) and passes
+/// `num_args` otherwise.
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn wasm_call_nargs(
     cx: &mut Cx,
@@ -995,6 +1029,10 @@ pub(crate) fn wasm_call_nargs(
     ty: SymType,
     nargs: usize,
 ) -> RResult<usize> {
+    // The block ends the `Dlls` reference and `RefCell` borrow (both tied to
+    // `cx`) before the `&mut Cx` `error_call` in the match below. `found`
+    // encodes: no matching routine (`None`), a match with enough arguments
+    // (`Some(Ok)`), or too few (`Some(Err)`, the only path that clones `name`).
     let found = {
         let Some(d) = cx.ext::<Dlls>() else { return Ok(nargs) };
         let list = d.list.borrow();
@@ -1227,9 +1265,15 @@ fn symbol_object<'g>(
 
 // R: Rdynload.c:R_getRoutineSymbols
 fn routine_list<'g>(cx: &'g Cx, info: &DllInfo, t: SymType, made: &mut Made) -> Result<Ref<'g>, NeedGc> {
+    // the routines' addresses first: building runs no C, but holds no
+    // borrow of the table while it allocates
     let routines: Vec<*const Routine> = info.routines(t).iter().map(|r| r as *const Routine).collect();
     let mut elts = Vec::with_capacity(routines.len());
     if !routines.is_empty() {
+        // Hoist immutable strings, tags, and the shared DLLInfoReference out of
+        // the per-routine loop while keeping a fresh DLLHandle + DLLInfo per
+        // routine so mutating one routine's handle attributes cannot alias
+        // another's.
         let einfo = match info.eref.get() {
             Some(g) => g.bind(cx),
             None => {
@@ -1303,6 +1347,12 @@ fn routine_list<'g>(cx: &'g Cx, info: &DllInfo, t: SymType, made: &mut Made) -> 
     list_with(cx, &elts, &[(RSym::Class, class)])
 }
 
+/// What a build hands out that needs work once it is done: the copies
+/// "RegisteredNativeSymbol" references hold, the references made in the
+/// build's last (successful) run, and the external pointers to enter in
+/// `SymbolEptrs`, each with its object's `DLLInfoReference`. A run that
+/// needs a collection is retried from the start: its copies are reused in
+/// order.
 #[derive(Default)]
 struct Made {
     all: Vec<*mut Found>,
@@ -1332,6 +1382,8 @@ impl Made {
             // SAFETY: ours, never handed out.
             drop(unsafe { Box::from_raw(p) });
         }
+        // the rest belong to the references now: their finalizers free them
+        // (one whose registration fails below is leaked, never freed twice)
         self.all.clear();
         for &r in regs {
             crate::memory::register_c_finalizer(cx, r, free_registered_symbol as *const c_void, DLL_TABLE)?;
@@ -1468,6 +1520,9 @@ fn do_get_registered_routines(
 ) -> RResult<()> {
     robigo_rt::prims::check_arity(cx, call, args.len(), "getRegisteredRoutines", 1, true)?;
     let dll = args.get(cx, 0);
+    // GNU R tests `TYPEOF(dll) != EXTPTRSXP && R_ExternalPtrTag(dll) !=
+    // install("DLLInfo")`: the tag is read only when `dll` is not an
+    // external pointer, so R_ExternalPtrTag's own check raises
     if dll.sexptype() != EXTPTRSXP {
         let t = robigo_rtbuiltins::util::sexptype2char(dll.sexptype());
         return Err(cx.error(&format!("R_ExternalPtrTag: argument of type {t} is not an external pointer")));
@@ -1897,6 +1952,8 @@ fn delete_dll(cx: &mut Cx, path: &str) -> RResult<bool> {
             None => return Ok(false),
         }
     };
+    // Intern the tag symbol before any mutating unload step so once `info`
+    // is removed from `list` and `dlclose`d, pointer clearing is infallible.
     let registered = cx.scope(|cx, s| -> RResult<Sexp> {
         let o = s.out(cx);
         let r = o.root();
@@ -1906,6 +1963,8 @@ fn delete_dll(cx: &mut Cx, path: &str) -> RResult<bool> {
     // R: Rdynload.c:DeleteDLL resets ALTREP classes before calling R_unload_<name>.
     crate::altrep::reinit_classes(cx, rec.cast_mut().cast())?;
     call_dll_unload(cx, rec)?;
+    // no cached lookup may name the record once it goes (`R_unload_<name>`
+    // may have looked routines up by name)
     dlls(cx).found.borrow_mut().clear();
     let mut info = {
         let mut l = dlls(cx).list.borrow_mut();
@@ -1915,6 +1974,9 @@ fn delete_dll(cx: &mut Cx, path: &str) -> RResult<bool> {
         }
     };
     let close_res = if !info.handle.is_null() {
+        // the library's finalizers run as its initializers did (`add_dll`):
+        // inside a native entry so destructors can call `R_ReleaseObject` etc.,
+        // with `loader::with_loader` and `ENV` held shared outside the landing.
         let h = info.handle;
         Some(robigo_rtcore::loader::with_loader(cx, |cx| {
             robigo_rtcore::clib::with_env_shared_for(cx, |cx| {

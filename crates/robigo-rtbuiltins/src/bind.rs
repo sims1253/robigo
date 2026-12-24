@@ -384,6 +384,9 @@ fn string_answer(
                             r.copy_from(k, sv);
                             k += sv.len();
                         }
+                        // `all_str` only checks SEXPTYPE (STRSXP); a nested
+                        // package ALTREP string has `View::Alt` and must not
+                        // be silently skipped.
                         _ => return Err(Fill::Type(type_to_char(leaf), "StringAnswer")),
                     }
                     Ok(())
@@ -549,6 +552,10 @@ fn mk_utf8<'g>(cx: &'g Cx, s: &[u8]) -> Result<Char<'g>, NeedGc> {
     cx.mk_char(s, if s.is_ascii() { Encoding::Native } else { Encoding::Utf8 })
 }
 
+/// `NewBase`'s value held without allocating a fresh unrooted CHARSXP:
+/// either an existing `Char` from the rooted input (preserving its original
+/// encoding mark when returned verbatim for `count == 1`), or combined
+/// UTF-8 bytes owned in Rust (`b1.b2...`).
 enum Base<'g> {
     Char(Char<'g>),
     Utf8(Vec<u8>),

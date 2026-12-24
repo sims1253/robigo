@@ -107,6 +107,12 @@ crate::entry_internal! {
         Err(cx.error(&format!("{fun}: argument of type {t} is not an external pointer")))
     }
 
+    /// `PROTECT` past `R_PPStackSize`, from api.c's
+    /// `R_signal_protect_error` (its context restores the size as the exit
+    /// leaves): the `protectStackOverflowError` condition (NULL call). With
+    /// the red zone still closed it is opened and the condition's calling
+    /// handlers run; once it is open they are skipped (they might overflow
+    /// again).
     // R: memory.c:R_signal_protect_error
     [0] fn robigo_rtapi_protect_error() -> () => |cx, _s| {
         let cond = if cx.pp_size() < cx.pp_real_size() {
@@ -198,6 +204,10 @@ pub(crate) unsafe extern "C" fn robigo_rtapi_print(to_stderr: c_int, buf: *const
     }
 }
 
+/// C's first writable `DATAPTR` of a frozen vector of objects (api.c): the
+/// object is logged as a root, once, so that C's raw writes into its
+/// elements are traced (robigo-heap's `freeze.rs`).
+///
 /// # Safety
 /// `x` is a live object of the thread's isolate.
 pub(crate) unsafe extern "C" fn robigo_rtapi_remember(x: Sexp) {
@@ -206,6 +216,12 @@ pub(crate) unsafe extern "C" fn robigo_rtapi_remember(x: Sexp) {
     unsafe { robigo_rtcore::enter_leaf(|cx| cx.remember_raw(x)) };
 }
 
+/// The heap's barrier store of `v` into the traced field `slot` of `x`
+/// (GNU R's `FIX_REFCNT` and `CHECK_OLD_TO_NEW`, then the write): what
+/// `api.c`'s setters call. A cell robigo-rt made code from makes that code
+/// stale (`Cx::note_code_write`, docs/g3.md §9.3: the C API's setters are
+/// tracked writes). Cannot collect or exit.
+///
 /// # Safety
 /// `x` is a live object, `slot` one of its traced pointer fields, `v` null
 /// or a live object of the same heap.
@@ -236,6 +252,10 @@ pub(crate) unsafe extern "C" fn robigo_rtapi_store(x: Sexp, slot: *mut Sexp, v: 
     unsafe { x.store(slot, v) }
 }
 
+/// `R_typeToChar(x)` (`util.c:R_typeToChar`): leaf returning a static C string.
+/// Reads only `x`'s header word (no TLS/isolate required; safe from OpenMP
+/// worker threads).
+///
 /// # Safety
 /// `x` is a live object.
 // R: util.c:R_typeToChar
@@ -279,6 +299,11 @@ pub unsafe extern "C" fn R_typeToChar(x: Sexp) -> *const c_char {
     s.as_ptr()
 }
 
+/// `PRINTNAME(x)` of a symbol, which `api.c`'s `PRINTNAME` and `CAR` call:
+/// the isolate's CHARSXP of the name, as Rust's `Sym::name` gives it.
+/// Symbols are the process's (H5), so their own CAR is the arena's copy of
+/// the name, which C must never see. Cannot collect or exit.
+///
 /// # Safety
 /// `x` is a live SYMSXP, from C code a native entry of the thread's
 /// isolate runs.

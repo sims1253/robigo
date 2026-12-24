@@ -1,3 +1,46 @@
+//! Complex assignment in compiled code (docs/g3.md §9.1): what GNU R's
+//! byte-code compiler makes of `f(x, args) <- value`, `x[i] <- value`,
+//! `names(x)[2] <- value`, `x$a <<- value` (cmp.R's `cmpComplexAssign`,
+//! `cmpGetterCall`, `cmpSetterCall`, the getter and setter inline handlers
+//! of `$`, `[`, `[[`), run as bcEval runs it (`STARTASSIGN`,
+//! `GETTER_CALL`, `SWAP`, `SETTER_CALL`, `DOLLAR`, `DOLLARGETS`, the
+//! subset and subassign dispatch ops, `ENDASSIGN`). The AST's `applydefine`
+//! ([`crate::assign`]) stays for the `Eval` profile.
+//!
+//! Where the two differ, observably:
+//!
+//! - **`*tmp*` is never bound.** The object goes to a getter or setter as
+//!   an argument: an evaluated promise of `*tmp*` for a closure or a
+//!   special, the value for a builtin.
+//! - **The calls are the compiler's.** A getter's is the place with
+//!   `*tmp*` (`` `[`(`*tmp*`, i) ``), a setter's is `` `f<-`(`*tmp*`,
+//!   args, value = vexpr) `` with the right-hand side's *expression* (and
+//!   `*vtmp*` for the inner setters), where the AST's holds a promise of
+//!   the value. `sys.call()`, `match.call()` and errors reported against
+//!   the call show it.
+//! - **No `CTXT_CCODE` record.** `error()` in a setter reports what
+//!   `getCurrentCall` finds: the setter's call on the original object,
+//!   inflated back into an assignment (`R_getBCInterpreterExpression`).
+//! - **`$`, `[`, `[[` and their setters are frozen** when base's at
+//!   compile time (their handlers), with indices compiled into the code:
+//!   an object dispatches (`tryDispatch`, `tryAssignDispatch`), anything
+//!   else goes to the default methods with the evaluated indices.
+//!
+//! # The plan
+//!
+//! [`crate::compile`] makes a plan per assignment, a VECSXP the code's
+//! pool keeps: the target symbol ([`P_SYM`]), the getter steps from the
+//! inside out ([`P_GETTERS`]) and the setter steps from the outside in
+//! ([`P_SETTERS`]). A step ([`make_step`]) is its kind, its call constant,
+//! what it calls (a function symbol or expression; `$`'s member), the
+//! setter's value expression, and the expression `error()` reports.
+//!
+//! An index's code is kept on its expression (its fourth word, as a
+//! call's argument code is), except a code with a RETURN that ends the
+//! code the assignment is part of (a translation's, [`S_PARTS`]): the
+//! step holds that one, as bcEval's code holds the index's instructions
+//! inline, so another compile of the same expression (a promise's, with
+//! RETURNJMP) never replaces it.
 #![allow(unsafe_code)]
 
 use crate::ir::{R_ENV, Reg};
@@ -387,6 +430,9 @@ pub(crate) unsafe fn simple_subassign_head(cx: &Cx, plan: Sexp) -> Option<(Sexp,
     }
 }
 
+/// Resolve a simple index AST expression (a local symbol or numeric literal)
+/// to a positive 1-based `i64` index without allocating or running user code.
+///
 /// # Safety
 /// `expr` and `rho` are live objects of this isolate.
 #[inline]
@@ -445,6 +491,8 @@ unsafe fn try_simple_subassign_fast(cx: &mut Cx, act: &Act, dst: Reg, rhs: Reg, 
             return false;
         }
         let is_1d = a3.cdr() == nil;
+        // Skip 1D `[<-` (so growing `x[i] <- v` pays no extra lookup) and check
+        // cheap AST index shape before touching the environment frame.
         if is_1d && !sub2 {
             return false;
         }
@@ -547,6 +595,10 @@ unsafe fn try_simple_subassign_fast(cx: &mut Cx, act: &Act, dst: Reg, rhs: Reg, 
     }
 }
 
+/// Cheap inline pre-filter before calling [`try_simple_subassign_fast`]:
+/// rejects non-`[<-`/`[[<-`, multi-step, 1D `[<-`, and expression-index plans
+/// in ~10 instructions with no out-of-line call.
+///
 /// # Safety
 /// `plan` is a live `Op::BcAssign` plan constant of this isolate.
 #[inline(always)]
@@ -749,6 +801,8 @@ fn getter<'s>(cx: &mut Cx, s: Scope<'s>, step: Root<'_>, lhs: Root<'_>, rho: Roo
                 cx.set_visible(true);
                 return Ok(v);
             }
+            // an index bcEval loads (LDCONST) sets R_Visible; a punt step's
+            // (PUSHCONSTARG) does not
             let ev = if matches!(k, K_SUB | K_SUB2) {
                 default_args::<true>(cx, s, call, step, lhs, rho, None)?
             } else {
@@ -808,6 +862,8 @@ fn setter<'s>(
                     return Ok(v);
                 }
             }
+            // an index bcEval loads (LDCONST) sets R_Visible; a punt step's
+            // (PUSHCONSTARG) does not
             let ev = if matches!(k, K_SUB | K_SUB2) {
                 default_args::<true>(cx, s, call, step, lhs, rho, Some(rhs))?
             } else {
@@ -926,6 +982,16 @@ fn dollar_call<'s>(
 
 // ---- the default methods' arguments ------------------------------------------------
 
+/// The arguments of a subset or subassign default method: the object,
+/// then the call's arguments after `*tmp*` (but a setter's `value`),
+/// evaluated as compiled code evaluates them (`cmpIndices`,
+/// `cmpBuiltinArgs(missingOK = TRUE)`: an empty argument, or a symbol
+/// bound to the missing argument, is R_MissingArg; tags kept), then the
+/// setter's value tagged `value`. `LOAD_CONST`: a constant index is a
+/// load that sets R_Visible (cmpIndices' LDCONST); not on a punt step
+/// (empty or named arguments: cmpBuiltinArgs' PUSHCONSTARG). One instance
+/// each, so the common one has no test. A call whose code the step holds
+/// ([`S_PARTS`]) runs that code.
 fn default_args<'s, const LOAD_CONST: bool>(
     cx: &mut Cx,
     s: Scope<'s>,
@@ -1025,6 +1091,8 @@ fn eval_arg<const LOAD_CONST: bool>(
             unsafe { crate::eval::symbol_value(cx, sym, rho, out) }
         }
         _ => {
+            // (an index's LDCONST sets R_Visible; a builtin's argument is
+            // PUSHCONSTARG, which does not)
             out.set(cx, e);
             if LOAD_CONST {
                 cx.set_visible(true);
@@ -1367,6 +1435,9 @@ fn promise<'s>(cx: &mut Cx, s: Scope<'s>, e: Root<'_>, rho: Root<'_>, bytecode: 
     Ok(s.root(cx, unsafe { Ref::from_sexp(p, cx) }))
 }
 
+/// Call the builtin `fun` with `args` for `call`, `R_Visible` as the
+/// builtin leaves it: GETTER_CALL and SETTER_CALL call `PRIMFUN` without
+/// its `PRIMPRINT` (`return(attr(z, "a") <- invisible(9))` is invisible).
 // R: eval.c:bcEval (GETTER_CALL, SETTER_CALL: BUILTINSXP)
 fn call_builtin(
     cx: &mut Cx,
@@ -1380,6 +1451,8 @@ fn call_builtin(
     let def = *unsafe { prims::def(cx, fun.bind(cx).sexp()) };
     let Kind::Builtin(f, _) = def.kind else { unreachable!("robigo: a special called as a builtin") };
     crate::call::enter_builtin(cx, &def, args)?;
+    // a builtin may change what an argument expression evaluates to or
+    // look at an argument: values computed early are dropped (crate::early)
     cx.note_effect();
     f(cx, call, args, rho, out)
 }

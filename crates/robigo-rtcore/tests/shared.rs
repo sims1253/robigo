@@ -199,6 +199,8 @@ fn a_symbol_another_isolate_made_is_adopted_under_contention() {
             n
         })
     };
+    // B first: a failed assertion there is the failure, not A's SendError
+    // (and A, waiting on B, would not end)
     let n = b.join().unwrap();
     a.join().unwrap();
     assert_eq!(n, NAMES);

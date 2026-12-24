@@ -6,6 +6,10 @@ use robigo_rtcore::{Args, Char, Cx, Encoding, Out, RResult, Ref, Root, Scope, Vi
 
 use robigo_heap::gp::cell::ACTIVE_BINDING;
 
+/// The binding cells `attach` hashes: a list's named elements in order
+/// (`VectorToPairList`, then `shallow_duplicate`); an environment's
+/// bindings as `defineVar` onto the new frame conses them, so newest first
+/// (`set_attach_frame_value`; an active binding stays one).
 // R: envir.c:do_attach, set_attach_frame_value
 fn attach_frame<'s>(cx: &mut Cx, s: Scope<'s>, what: Root<'_>) -> RResult<Root<'s>> {
     let w = what.bind(cx);

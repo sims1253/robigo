@@ -135,6 +135,8 @@ crate::entry_internal! {
 
     [4] fn robigo_rtapi_conn_read(ptr: *mut c_void, size: usize, nitems: usize, con: *mut RconnC) -> usize => |cx, _s| {
         let n = size.saturating_mul(nitems);
+        // (an empty request still goes to the method: file_read moves to the
+        // read position first, which writes pending output)
         let buf: &mut [u8] = if n == 0 {
             &mut []
         } else {
@@ -146,6 +148,8 @@ crate::entry_internal! {
 
     [4] fn robigo_rtapi_conn_write(ptr: *const c_void, size: usize, nitems: usize, con: *mut RconnC) -> usize => |cx, _s| {
         let n = size.saturating_mul(nitems);
+        // (an empty request still goes to the method, as file_write's
+        // move to the write position does)
         let buf: &[u8] = if n == 0 {
             &[]
         } else {

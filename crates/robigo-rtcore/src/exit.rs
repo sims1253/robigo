@@ -158,6 +158,13 @@ impl Cx {
         if ctx.bc_expr_final.get() {
             return e;
         }
+        // an assignment call is shown: `x <<- v` as itself, where
+        // inflateAssignmentCall leaves it as it is (its last argument is
+        // not tagged `value`). INTERIM(C1): one it would inflate (a direct
+        // `` `f<-`(x, value = v) ``, GNU R's `f(x) <- v`) is not made here,
+        // under `&Cx` on an error's path; it falls through to the
+        // function's call, as before this check (robigo-rt's complex
+        // assignments set theirs inflated, `set_bc_expression_final`)
         if maybe_assignment_call(e) && !inflates(e) {
             return e;
         }
@@ -514,6 +521,8 @@ mod cut_tests {
         // "a\u00e9" cut inside the 2-byte character drops it
         assert_eq!(vsnprintf_cut("ab\u{e9}".as_bytes(), 4, true), b"ab");
         assert_eq!(vsnprintf_cut("ab\u{e9}x".as_bytes(), 5, true), "ab\u{e9}".as_bytes());
+        // from the last lead byte only, as mbcsTruncateToValid scans: an
+        // invalid byte before it stays, one after a whole character goes
         assert_eq!(vsnprintf_cut(b"a\x80bcd", 5, true), b"a\x80bc");
         assert_eq!(vsnprintf_cut(b"ab\x80d", 4, true), b"ab");
         // the C locale cuts bytes

@@ -13,6 +13,9 @@ pub struct BootOpts {
 }
 
 impl Default for BootOpts {
+    /// GNU R's `R` front end restores the saved workspace unless told not to
+    /// (its opt-outs are `--no-restore-data`/`--no-restore`/`--vanilla`);
+    /// `Rscript` gets the same by passing `--no-restore` itself.
     fn default() -> Self {
         Self { site_file: true, init_file: true, restore: true }
     }
@@ -295,6 +298,8 @@ pub struct PreRtState {
 /// `iso`.
 #[allow(unsafe_code)]
 pub unsafe fn apply_process_state_pre_rt(iso: &mut OwnedIsolate, state: PreRtState) -> Result<(), StartError> {
+    // (before anything polls: the process's interrupt words are this
+    // isolate's from its start, #1272)
     if state.process_runtime && !robigo_rtcore::ProcessRuntime::claim(iso) {
         return Err(StartError::ProcessRuntime);
     }
@@ -327,6 +332,8 @@ pub unsafe fn apply_process_state_pre_rt(iso: &mut OwnedIsolate, state: PreRtSta
         cx.replace_console(c);
     }
     cx.set_startup_locale_names(state.loc_names);
+    // R_NoEcho and R_Quiet before InitOptions, whose `echo` is the first's
+    // negation and `quiet` the second
     cx.set_no_echo(state.no_echo);
     cx.set_quiet(state.quiet);
     robigo_rtbuiltins::sysutils::seed_rand();
@@ -334,6 +341,8 @@ pub unsafe fn apply_process_state_pre_rt(iso: &mut OwnedIsolate, state: PreRtSta
     Ok(())
 }
 
+/// Apply per-process isolate state that must follow `robigo_rt::install` so
+/// `RtState` stays at `Isolate::ext_index[0]`.
 pub fn apply_process_state_post_rt(cx: &mut Cx, command_args: Option<Vec<Vec<u8>>>, interactive: bool, sigint: bool) {
     if let Some(args) = command_args {
         robigo_rtbuiltins::sysutils::set_command_args(cx, args);

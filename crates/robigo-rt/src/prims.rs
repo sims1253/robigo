@@ -406,6 +406,8 @@ pub(crate) fn resolve_error_call_msg(cx: &Cx, kind: u16, raw: &[u8]) -> Vec<u8> 
         ERROR_KIND_ASSIGN_ARITY => cx.tr_r_fmt("incorrect number of arguments to \"%s\"", &[raw]),
         ERROR_KIND_LOGIC2_ARITY => cx.tr_r_fmt("'%s' operator requires 2 arguments", &[raw]),
         ERROR_KIND_CHECK1ARG => {
+            // `formal` is a fixed ASCII identifier (never contains 0x1f), while
+            // `supplied` is an arbitrary R symbol name: split from the right.
             let (supplied, formal) = match raw.iter().rposition(|&b| b == 0x1f) {
                 Some(pos) => (&raw[..pos], &raw[pos + 1..]),
                 None => (raw, b"".as_slice()),
@@ -599,6 +601,11 @@ pub struct RtState {
     pub cond: std::rc::Rc<crate::conditions::CondState>,
     #[persist(rebuild = "Default::default()")]
     pub links: crate::links::Marks,
+    /// `R_ReplaceFunsTable`: each function symbol's assignment function
+    /// symbol (`names` to `names<-`), keyed by the symbol's id; the values
+    /// are symbols (immortal).
+    /// (Fixed-seed hashing: a lookup costs the same every run. The values
+    /// are symbols, immortal, so the table roots nothing.)
     #[persist(rebuild = "Default::default()")]
     pub assign_fns: std::cell::RefCell<std::collections::HashMap<robigo_rtcore::SymId, Sexp, robigo_heap::BuildFx>>,
     #[persist(rebuild = "Default::default()")]
@@ -799,6 +806,8 @@ pub(crate) fn make_prims(
                 // SAFETY: an immortal symbol of this heap.
                 let sr = s.root(cx, unsafe { Ref::from_sexp(sym, cx) });
                 let v = s.root(cx, g.bind(cx));
+                // SET_SYMVALUE(install(name), prim), as names.c binds them
+                // (no lock check: a definition after the boot locked base)
                 cx.set_symvalue(sr, v);
             });
         }
@@ -816,6 +825,12 @@ mod tests {
     use super::*;
     use robigo_rtbuiltins::names::{internal_eval, primitive_eval};
 
+    /// Every row of the primitive table (B1's registry and the evaluator's
+    /// own) has names.c's eval column, and its kind is the column's: a
+    /// BUILTINSXP for `Z = 1`, a SPECIALSXP (a language special or a function
+    /// over its call) for `Z = 0`. cmp.R picks a call's handler by that kind
+    /// (`typeof()` of a primitive; `is.builtin.internal` of an `.Internal`,
+    /// which `typeof()` cannot reach), and visibility follows the column's X.
     // R: names.c:R_FunTab
     #[test]
     fn every_row_has_names_cs_eval_column_and_kind() {
@@ -839,6 +854,10 @@ mod tests {
         assert!(bad.is_empty(), "rows that are not names.c's:\n{}", bad.join("\n"));
     }
 
+    /// Issue #1119: GNU R's `PrimCache` holds a counted reference to every
+    /// primitive (`SET_VECTOR_ELT`, dstruct.c:62). Every primitive keeps that
+    /// one count; base-bound primitives get a second count from their base
+    /// `SYMVALUE` binding.
     #[test]
     fn primitive_table_holds_counted_reference() {
         let mut iso = robigo_rtcore::OwnedIsolate::new();

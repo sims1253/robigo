@@ -316,6 +316,8 @@ crate::entry_spilled! {
             } else {
                 CStr::from_ptr(*ss_ptr).to_bytes()
             };
+            // `loess.R` passes scalar `1` for the unused weight vector:
+            // "*/none" uses `robust` only; all other modes use `weights` only.
             let uses_robust = matches!(ss, b"interpolate/none" | b"direct/none");
             let w_sl = if uses_robust { &[] } else { c_sl(weights, nv) };
             let r_sl = if uses_robust { c_sl(robust, nv) } else { &[] };
@@ -604,6 +606,8 @@ pub(crate) unsafe extern "C" fn robigo_rtapi_stats2_HoltWinters(
         let len = (*xl).max(0) as usize;
         let st = (*start_time).max(1) as usize;
         let per = (*period).max(0) as usize;
+        // R allocates `len_r = xl - start_time + 1`, `level = double(len_r + 1)`,
+        // `trend = double(len_r + 1)`, `seasonal = double(len_r + period)`.
         let len_r = len.saturating_sub(st - 1);
         let n_out = len_r + 1;
         let do_trend = *dotrend == 1;

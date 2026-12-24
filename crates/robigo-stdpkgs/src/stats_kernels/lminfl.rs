@@ -1,5 +1,14 @@
 use robigo_numerics::linpack::{Qrsl, dqrsl};
 
+/// Linear model influence diagnostics (`lminfl.f:lminfl`).
+///
+/// - `x`: `ldx x k` column-major QR decomposition from `dqrdc`/`dqrdc2`.
+/// - `ldx`, `n`, `k`, `q`: dimensions (`ldx >= n`, `k <= n`).
+/// - `qraux`: length `k` auxiliary QR information.
+/// - `resid`: `n x q` column-major residuals.
+/// - `hat`: length `n` output diagonal of the hat matrix.
+/// - `sigma`: `n x q` column-major output leave-one-out residual standard deviations.
+/// - `tol`: tolerance for snapping `hat[i]` to `1.0`.
 // R: lminfl.f:lminfl
 #[cold]
 #[allow(clippy::too_many_arguments)]

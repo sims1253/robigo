@@ -1,3 +1,27 @@
+//! A table of symbols by name: the heap's own (`Core::install`'s cache of
+//! every symbol it has taken) and the arena's (every symbol of the
+//! process). Flat open addressing with linear probing, one word per slot,
+//! as the CHARSXP cache (`chars.rs`). A slot holds the symbol alone: the
+//! key is the symbol's arena name record, whose header holds the name's
+//! hash ([`crate::hash_bytes`]) and whose bytes are the name. So an insert
+//! copies no key and a probe compares the hash before the bytes.
+//!
+//! **Why reading a record is sound.** A symbol in a table is published (the
+//! arena's `install` returned it), and its name record:
+//! - is made only by the arena (`arena::Inner::new_name`), under the arena's
+//!   lock, complete (hash, length, bytes, NUL) before the symbol that names
+//!   it is published;
+//! - lives in an arena segment, which is never freed, moved or reallocated;
+//! - is never written again.
+//!
+//! A thread that probes a record another thread made reads it after taking
+//! the arena's lock in the `install` that returned the symbol to it (or
+//! after its own heap got it from such an install), so the record's writes
+//! happen before its reads. A forked child has the parent's memory, taken
+//! while the fork handlers held the arena's lock, so no record is half
+//! written there.
+//!
+//! Symbols are immortal and are never removed: the table only grows.
 use crate::Sexp;
 use crate::image::buf::SexpSlice;
 use std::ptr::NonNull;
@@ -5,6 +29,8 @@ use std::ptr::NonNull;
 pub(crate) const SLOTS: usize = 4096;
 
 pub(crate) struct SymTable {
+    /// Open addressing; the length is a power of two, which `find`'s masked
+    /// probe relies on.
     slots: SexpSlice,
     len: usize,
 }
@@ -56,6 +82,8 @@ impl SymTable {
         }
     }
 
+    /// Add `s`, a symbol not in the table.
+    ///
     /// # Safety
     /// `s` must be a symbol the arena published (its name record complete).
     #[inline]

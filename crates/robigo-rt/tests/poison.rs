@@ -1,3 +1,13 @@
+//! Dead-slot poisoning (C1-PZ, `ROBIGO_POISON_DEAD=1`, robigo-rt's
+//! `poison-dead` feature): a register cleared before its last read is
+//! caught where it is read, naming the register and the clearing
+//! instruction, in the VM and in the evaluators that run compiled code
+//! outside it. The early clear is planted by the compiler
+//! (`ROBIGO_POISON_PLANT=1`: each closure's value register emptied just
+//! before its Ret).
+//!
+//! One test, as the two variables are process-wide: the poison's is read
+//! once, the plant's at each compile.
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![cfg(feature = "poison-dead")]
 

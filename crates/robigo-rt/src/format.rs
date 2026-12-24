@@ -35,6 +35,8 @@ fn format_string_elt<'a>(
         return Ok((scratch.as_slice(), Encoding::Native));
     }
     match robigo_rtbuiltins::text::to_native(robigo_rtbuiltins::coerce::text(c), loc) {
+        // (translateChar returns CHAR(x) itself when nothing changes: the
+        // element keeps its CHARSXP, and so its mark)
         Ok(Cow::Borrowed(b)) => Ok((b, c.enc())),
         Ok(Cow::Owned(b)) if b.as_slice() == c.bytes() => Ok((c.bytes(), c.enc())),
         Ok(Cow::Owned(b)) => {

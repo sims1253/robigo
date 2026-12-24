@@ -27,6 +27,10 @@ impl SourceSpan {
     }
 }
 
+/// Stable logical identity of an R closure or script code object across VM,
+/// `native_jit`, profiling (`#138`), debugging (`#148`), and event tracing
+/// (`#5`). Uses `code_stamp` rather than raw `Sexp` addresses so identities
+/// survive moving GC (`docs/g3.md` §9.3).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct LogicalFrameId {
     pub code_stamp: u64,
@@ -145,8 +149,18 @@ pub struct ResolvedNativePc<'a> {
 }
 
 pub struct FrameStateRegistry {
+    /// Lock-free sorted range slice pointer for allocation-free / signal-safe
+    /// binary search in [`Self::lookup_native_pc`].
     sorted_ranges: Cell<(*const NativePcRange, usize)>,
+    /// Backing slabs for `sorted_ranges`. When `pc_map_pins == 0`, superseded
+    /// slabs are dropped at the next `register_native` or `retire_metas` swap so
+    /// slab memory stays bounded (`#1332`); while any [`PcMapPinGuard`] is live,
+    /// slabs are retained so profiler/debugger lookups remain valid until unpin.
     range_slabs: RefCell<Vec<Box<[NativePcRange]>>>,
+    /// Stable boxed `NativeCodeMeta` entries indexed by `meta_idx`.
+    /// Each live entry keeps a stable heap address across `Vec` growth because
+    /// `NativePcRange.meta_ptr` holds a raw pointer into the `Box`. Retired
+    /// generations replace their slots with `None` at safepoints (`#1332`).
     #[allow(clippy::vec_box)]
     metas: RefCell<Vec<Option<Box<NativeCodeMeta>>>>,
     pc_map_pins: std::rc::Rc<Cell<u32>>,
@@ -264,6 +278,12 @@ impl FrameStateRegistry {
         self.pc_map_pins.get() > 0
     }
 
+    /// Remove `retired_indices` from the live sorted PC-range slab and free
+    /// their [`NativeCodeMeta`] boxes at a safepoint (`#1332`).
+    ///
+    /// No-ops defensively if `self.is_pc_map_pinned()` is true. Caller must
+    /// guarantee (e.g. via [`active_native_meta_indices`]) that no
+    /// [`ActiveNativeFrame`] references any index in `retired_indices`.
     pub fn retire_metas(&self, retired_indices: &[u32]) {
         if retired_indices.is_empty() || self.is_pc_map_pinned() {
             return;
@@ -385,6 +405,8 @@ pub fn registry(cx: &Cx) -> Option<&FrameStateRegistry> {
 
 // ---- Active Native Leaf Frame Intrusive Stack (0 hot-path RCNTXT cost) ----
 
+/// Stack-allocated intrusive frame pushed once at a VM -> native JIT boundary
+/// (never pushed on recursive native calls inside a compiled closure).
 #[repr(C)]
 pub struct ActiveNativeFrame {
     pub prev: *const ActiveNativeFrame,
@@ -397,6 +419,13 @@ pub struct ActiveNativeFrame {
     pub deopt_pc_ptr: *const u32,
 }
 
+/// RAII guard pushing an [`ActiveNativeFrame`] onto `RtState::active_native`
+/// and popping it on exit (including unwinds).
+///
+/// Stores a raw pointer to `RtState::active_native` so `&mut Cx` safepoints
+/// and callbacks can run while an active native frame is on the stack (`#1332`,
+/// `#1277`). `RtState` must keep a stable box address while any guard is live
+/// (enforced by the `active_native.is_null()` check in `take_state`).
 #[must_use = "popping happens when this guard drops; dropping it at once leaves no active frame"]
 pub struct ActiveNativeGuard {
     head: *const Cell<*const ActiveNativeFrame>,

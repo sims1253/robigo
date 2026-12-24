@@ -20,12 +20,20 @@ fn seen(r: &mut Session, src: &str) -> Seen {
     Seen { result, evalcount: cx.evalcount().get(), bc_evalcount: cx.bc_evalcount().get() }
 }
 
+/// A session with the Tier 1 native JIT disabled from the start so
+/// `inline_runs` measures `crate::inline` alone, including warm-up runs (a
+/// natively compiled closure's `hdr.inline` mark is permanent and would
+/// silence the VM inliner for it even after `set_config(Config::disabled())`).
 fn jit_isolated() -> Session {
     let mut s = Session::jit();
     robigo_rt::native_jit::set_config(s.cx(), robigo_rt::native_jit::Config::disabled());
     s
 }
 
+/// `src` run with inlining on and then off: what each leaves, and the calls
+/// run inline. Two runs first settle the JIT's decisions (a closure is
+/// compiled at its second call), which would differ between the two
+/// otherwise.
 fn both(r: &mut Session, src: &str) -> (Seen, Seen, u64) {
     let _ = (r.run(src), r.run(src));
     let before = robigo_rt::inline_runs(r.cx());

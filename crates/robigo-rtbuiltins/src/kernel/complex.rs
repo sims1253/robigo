@@ -1,3 +1,11 @@
+//! complex.c's arithmetic, bit for bit with the C library GNU R runs on:
+//! libgcc's `__muldc3`/`__divdc3` for C99's `*` and `/` on `double
+//! complex`, glibc's `clog`/`cexp` for `cpow`, and R's own `mycpow`/
+//! `R_cpow_n` for `^`. Every operation goes through [`super::nan`], so NaN
+//! payloads (NA against NaN) are those of the compiled C; the operand
+//! orders below are gcc 14's, measured by the old runtime's oracle tests
+//! (`crates/robigo-runtime/src/builtins/complex.rs`, which this ports to
+//! safe code) and re-checked on 4.6.2 by this crate's tests.
 use super::arith::{ArithOp, r_pow};
 use super::nan::{INDEFINITE, add, div, hw_sub, mul, sub};
 use super::zip2;
@@ -15,6 +23,8 @@ fn c(r: f64, i: f64) -> Rcomplex {
     Rcomplex { r, i }
 }
 
+/// complex_binary's `x1 + x2`: gcc commuted the compiled adds, so the
+/// second operand's NaN payload wins (`(0/0+1i) + (1+NA)` is NA).
 // R: complex.c:complex_binary
 #[inline(always)]
 pub fn cadd(a: Rcomplex, b: Rcomplex) -> Rcomplex {
@@ -39,6 +49,8 @@ pub fn cmul(x: Rcomplex, y: Rcomplex) -> Rcomplex {
     let ac = mul(a, cc);
     let bd = mul(b, d);
     let ad = mul(a, d);
+    // gcc 14's compiled __muldc3 computes `c * b` (the destination of its
+    // mulsd holds c): with two NaN operands c's payload wins.
     let bc = mul(cc, b);
     let x = sub(ac, bd);
     let y = add(ad, bc);
@@ -149,6 +161,8 @@ pub fn cmul_sq_fast(z: Rcomplex) -> Rcomplex {
     cmul_sq_recover_rare(a, b, aa, bb, ab, re, im, a_inf, b_inf)
 }
 
+/// Fast `x * y` with inline infinity recovery. Exact on x86-64 whenever no
+/// operand component is a NaN other than [`INDEFINITE`].
 #[inline(always)]
 pub fn cmul_fast(x: Rcomplex, y: Rcomplex) -> Rcomplex {
     let (a, b, cc, d) = (x.r, x.i, y.r, y.i);
@@ -333,6 +347,8 @@ pub fn complex_binary_inplace(op: ArithOp, dst: &mut [Rcomplex], other: &[Rcompl
     match (op, dst_is_x) {
         #[cfg(target_arch = "x86_64")]
         (ArithOp::Plus, _) => {
+            // If `other` contains no NaN, at most one operand per lane can be NaN,
+            // so x86-64 addpd/addsd preserves exact NaN payloads in a single pass.
             let mut other_has_nan = false;
             for &o in other {
                 other_has_nan |= o.r.is_nan() | o.i.is_nan();
@@ -536,6 +552,8 @@ fn r_cpow_n(mut x: Rcomplex, mut k: i32) -> Rcomplex {
     z
 }
 
+/// C's `(int)` of a double on x86-64 (`cvttsd2si`): out of range and NaN
+/// give `INT_MIN`.
 fn c_int(x: f64) -> i32 {
     if (-2147483648.0..2147483648.0).contains(&x) { x as i32 } else { i32::MIN }
 }
@@ -556,6 +574,8 @@ pub fn cpow(x: Rcomplex, y: Rcomplex) -> Rcomplex {
     }
 }
 
+/// `x^2 + y^2 - 1` without large cancellation: glibc's `__x2y2m1`, built
+/// for x86-64 without `__FP_FAST_FMA` (Dekker multiplication).
 // R: glibc dbl-64/x2y2m1.c:__x2y2m1
 fn x2y2m1(x: f64, y: f64) -> f64 {
     fn mul_split(x: f64, y: f64) -> (f64, f64) {

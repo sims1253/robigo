@@ -156,6 +156,8 @@ pub fn call_toplevel_handlers(cx: &mut Cx, expr: Root<'_>, value: Root<'_>, succ
         s.running = true;
     }
 
+    // Walk handlers in order; re-lookup by id each step so removals/additions
+    // during a callback cannot corrupt iteration.
     let mut visited: Vec<u64> = Vec::new();
     loop {
         let again = cx.scope(|cx, s| {

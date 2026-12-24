@@ -1,3 +1,23 @@
+//! The translation cache's file format: plain data, no R objects.
+//!
+//! A file (`<pkg>.rtc`) is
+//! - a header: the magic `RTC1`, the format version, the build ID of the
+//!   binary that wrote it, the stamp of the tree it was written for (the
+//!   tree's `.rt-home-db`), and the number of entries;
+//! - the entry table, sorted by key: per entry its key (the record's
+//!   offset in the `.rdb`, the BCODESXP's ordinal in that record's
+//!   unserialize order, the forcing frame's shape hash, 0 for a closure
+//!   body) and where its data is;
+//! - the entries' data, each with a checksum in its row ([`checksum`]): an
+//!   entry whose bytes changed after the file was written (a damaged
+//!   disk, a hand edit) is a miss rather than other code that passes the
+//!   checks, which could run wrong or never end.
+//!
+//! Integers are little-endian. Nothing here trusts the bytes: every read is
+//! bounds-checked, every length is bounded by what is left, recursion is
+//! bounded, and an instruction is decoded field by field (its operation by
+//! [`Op::from_u8`]). A malformed file or entry decodes to `None`: a miss,
+//! never a panic.
 use crate::ir::{Ins, Op};
 
 pub const MAGIC: [u8; 4] = *b"RTC1";
@@ -176,6 +196,10 @@ fn u32_(out: &mut Vec<u8>, n: usize) {
     out.extend_from_slice(&u32::try_from(n).expect("robigo: a translation cache length past u32").to_le_bytes());
 }
 
+/// A whole file: the header, then the entries sorted by key.
+/// The entries' data is laid out in `entries`' order (the writer's: the order
+/// they were first translated, so a start's own come together and are read
+/// in few reads); the table is sorted by key. One entry per key: the first.
 pub fn encode_file(build_id: &[u8], stamp: &[u8], entries: &[(Key, Vec<u8>)]) -> Vec<u8> {
     let mut seen = std::collections::HashSet::new();
     let entries: Vec<&(Key, Vec<u8>)> = entries.iter().filter(|e| seen.insert(e.0)).collect();
@@ -212,6 +236,12 @@ pub fn encode_file(build_id: &[u8], stamp: &[u8], entries: &[(Key, Vec<u8>)]) ->
     out
 }
 
+/// An entry's checksum: a 64-bit multiply-rotate hash, eight bytes at a
+/// time (about half an instruction a byte). It detects damage, not an
+/// adversary, who could as well write a matching sum. Damage makes an entry
+/// a miss; a forged entry with a matching sum has no safety guarantee
+/// (`code::Verified::from_cached_translation`'s contract): the cache is
+/// trusted as the tree's base.rdb is.
 #[inline(never)]
 pub fn checksum(b: &[u8]) -> u64 {
     const K: u64 = 0x9e37_79b9_7f4a_7c15;

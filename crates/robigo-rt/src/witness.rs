@@ -276,6 +276,12 @@ pub fn installed_fetch(cx: &Cx, v: Ref<'_>) {
     }
 }
 
+/// The walk of [`installed_base`]: the bindings of `envs` (and of the
+/// environments they bind, but other namespaces and the global and empty
+/// ones), with `values`, each function's formals and body (and, of a
+/// promise, its code and value), and of a list its functions; then every
+/// cell of that code, a byte code's constants included, marked
+/// `extra::cell::THEIRS`. It allocates nothing.
 fn mark_code(cx: &Cx, mut envs: Vec<Sexp>, values: Vec<Sexp>) {
     // address-key: one walk's, which allocates nothing (no collection)
     let mut seen = HashSet::new();

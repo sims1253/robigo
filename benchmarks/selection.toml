@@ -48,8 +48,7 @@ numerics = [
   '^rbench/real/',
 ]
 # Whole programs, start to finish: the smoke set for the parser (every
-# benchmark parses its own source; parse throughput proper is
-# not in CI).
+# benchmark parses its own source).
 programs = [
   '^robigo/',
 ]

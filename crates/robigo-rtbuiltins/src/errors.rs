@@ -187,6 +187,8 @@ pub fn do_gettext(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
 
 // R: errors.c:do_ngettext
 pub fn do_ngettext(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    // asInteger(CAR(args)) before checkArity: CAR of no arguments is NULL,
+    // whose asInteger is NA
     let n = if !args.is_empty() { crate::coerce::vector::as_integer_warn(cx, args.root(0))? } else { i32::MIN };
     crate::row!("ngettext", true).check_arity(cx, call, args)?;
     if n == i32::MIN || n < 0 {
@@ -497,6 +499,10 @@ pub fn gettext_hook(cx: &Cx, domain: &[u8], msg1: &[u8], plural: Option<(&[u8], 
     lookup_translated(cx, domain, msg1, plural, false)
 }
 
+/// `BindDomain(R_Home)` at start-up: "R" and "R-base" bound to
+/// `R_TRANSLATIONS`, or `R_HOME/library/translations` (no binding without
+/// an R home). An empty `R_TRANSLATIONS` is GNU R's fatal error
+/// (`Rasprintf_malloc` of "" fails): its message, for `R_Suicide`.
 // R: main.c:BindDomain
 pub fn bind_domain(cx: &mut Cx) -> Result<(), &'static str> {
     let localedir = match robigo_inputs::var_os("R_TRANSLATIONS") {

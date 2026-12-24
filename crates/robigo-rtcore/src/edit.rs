@@ -1,3 +1,23 @@
+//! Writing existing objects (docs/g3.md §2.4, §4): GNU R's
+//! `shallow_duplicate`, `cx.unique_mut` (`if (MAYBE_SHARED(x)) x =
+//! shallow_duplicate(x)`, then write in place), `cx.unique_list` for list
+//! and string elements, `cx.owned_mut` and `cx.owned_list` for GNU R's bare
+//! writes into an object the caller made its own, and `cx.edit_pair`, a
+//! kernel that writes one vector while it reads another, with GNU R's
+//! aliasing check.
+//!
+//! `ROBIGO_NO_INPLACE=1` (docs/g3.md §16) turns every `MAYBE_SHARED` and
+//! `MAYBE_REFERENCED` decision into a copy ([`Cx::shared`],
+//! [`Cx::referenced`]): `unique_*` and `edit_pair` copy into their root
+//! every time. A write that must show through a binding or a parent list
+//! is GNU R's bare write after an earlier decision, so it is an `owned_*`
+//! write, which the mode leaves alone.
+//!
+//! All take `&mut Cx`: a duplicate may collect first (its allocation is
+//! GNU R's `allocVector`), and a write into an existing object must not
+//! coexist with a slice of it. Reference counts are GNU R's: the copy's
+//! elements gain a reference each, as `SET_VECTOR_ELT` gives them; roots and
+//! value-stack slots count nothing (§4).
 #![allow(unsafe_code)]
 
 use crate::exit::RResult;
@@ -141,6 +161,8 @@ impl Cx {
                 if from.gp() & gp::vector::GROWABLE == 0 {
                     copy.set_truelen(from.truelen());
                 }
+                // duplicate1's common exit: OBJECT and S4 whenever the types
+                // match, attributes or not
                 copy_object_bits(copy, from);
             }
             x.bind(cx).attrib().is_some_and(|a| a != cx.nil())
@@ -173,6 +195,9 @@ impl Cx {
         if r.needs_rooted_altrep() {
             return Err(self.error_call(None, "robigo: 'writing into an ALTREP vector' is not implemented yet"));
         }
+        // an instance of one of robigo's classes is never written: it is
+        // marked not mutable when made (GNU R's MARK_NOT_MUTABLE), and is
+        // duplicated here as a standard vector whatever its count
         if !self.shared(r) && r.own_class().is_none() {
             return Ok(());
         }
@@ -264,6 +289,13 @@ impl Cx {
         Ok(UniqueList { x: sx, n, cx: self })
     }
 
+    /// The vector of plain data in root `x`, written as it is: GNU R's bare
+    /// `INTEGER(x)[i] = v` on a vector the caller has made its own (it
+    /// allocated it, or it made its `MAYBE_SHARED` decision earlier and kept
+    /// the result where the write must show, such as a binding or a parent
+    /// list). No decision is made here, so `ROBIGO_NO_INPLACE=1` copies
+    /// nothing: a copy would not reach the binding or the parent. Panics
+    /// unless `x` holds a vector of `T` that is not shared.
     pub fn owned_mut<'u, T: Plain>(&'u mut self, x: Root<'_>) -> RResult<Unique<'u, T>> {
         self.check_owned(x, |t| t == T::SEXPTYPE)?;
         let r = x.bind(self);
@@ -280,6 +312,13 @@ impl Cx {
         Ok(UniqueList { x: sx, n, cx: self })
     }
 
+    /// GNU R's bare `SET_VECTOR_ELT(x, i, v)` on a list that R code may
+    /// share: the write shows through every reference to `x`, as in GNU R
+    /// (`do_putconst` writes cmp.R's constant buffer so, eval.c:9230). The
+    /// barrier and the counts are kept. For ports whose C writes an
+    /// argument in place on purpose; anything else goes through
+    /// [`Cx::unique_list`]. Panics unless `x` holds a standard list and `i`
+    /// is in range.
     pub fn set_vector_elt_shared(&mut self, x: Root<'_>, i: usize, v: Root<'_>) -> RResult<()> {
         let r = x.bind(self);
         assert!(
@@ -300,6 +339,12 @@ impl Cx {
         Ok(())
     }
 
+    /// GNU R's bare `INTEGER(x)[i] = v` (or `REAL(x)[i] = v`) on a vector
+    /// that R code may share: the write shows through every reference to
+    /// `x`, as in GNU R (`do_mapply` writes the index constants of the call
+    /// it makes so, mapply.c). For ports whose C writes in place on purpose;
+    /// anything else goes through [`Cx::unique_mut`]. Panics unless `x`
+    /// holds a standard vector of `T` and `i` is in range.
     pub fn set_plain_shared<T: Plain>(&mut self, x: Root<'_>, i: usize, v: T) -> RResult<()> {
         let r = x.bind(self);
         assert!(
@@ -764,6 +809,11 @@ impl Cx {
         })
     }
 
+    /// GNU R's `installAttrib(vec, name, val)` on an object the caller may
+    /// write (made unique first, or fresh): the value of the attribute
+    /// tagged with the symbol `name` replaced in place, else a new cell
+    /// appended. `R_FixupRHS` is the caller's, as are setAttrib's special
+    /// names (`namesgets`, `dimgets`, `classgets`).
     // R: attrib.c:installAttrib
     pub fn install_attrib(&mut self, x: Root<'_>, name: Root<'_>, val: Root<'_>) -> RResult<()> {
         let t = x.bind(self).sexptype();
@@ -982,6 +1032,10 @@ impl Cx {
         unsafe { v.mark_not_mutable() }
     }
 
+    /// GNU R's `MARK_ASSIGNMENT_CALL(call)`: a replacement call built by a
+    /// complex assignment, which `IS_ASSIGNMENT_CALL` ([`Ref::is_assignment_call`])
+    /// reads. Only a call is marked: the bit is read on nothing else, and
+    /// R_NilValue, a shared constant, is never written.
     pub fn mark_assignment_call(&mut self, call: Root<'_>) {
         let v = call.bind(self).sexp();
         // SAFETY: a rooted object; the bit changes no body.
@@ -992,6 +1046,30 @@ impl Cx {
         }
     }
 
+    /// `EnlargeVector`'s first case: if the vector in `x` is not shared,
+    /// growable and has room (`TRUELENGTH >= newlen`), its length becomes
+    /// `newlen` and the result is true; otherwise nothing changes. The new
+    /// elements are GNU R's fill (NA, `NA_STRING`, R_NilValue, 0), which
+    /// [`FreshVec::set_growable`]'s caller wrote: a list's or character
+    /// vector's are written again, so that the collector, which traces a
+    /// vector's elements up to its length, never reads an old word.
+    ///
+    /// A `newlen` past `isize::MAX` is no vector's length (`R_XLEN_T_MAX`
+    /// is 2^52): the result is false, and the caller's checked allocation
+    /// raises its "cannot allocate vector" error. (A subscript of 2^63 gives
+    /// such a stretch, `x[2^63] <- v`; compared as an `isize` it wrapped
+    /// negative and passed the capacity test, #1121. GNU R's own C
+    /// overflows there too: its result is no behaviour to port.)
+    ///
+    /// # Panics
+    /// If `newlen` is less than the length: it only grows, as
+    /// `EnlargeVector` does (equal is allowed: GNU R may call it with no
+    /// expansion). A shrink is a caller's bug: the elements past the new
+    /// length would keep the counts they add, and nothing would release
+    /// them. Since #1120 a frozen vector at count 1 is not shared, so it
+    /// can reach here; its shrink would still be noted (`Sexp::set_std_len`
+    /// notes DIRTY when a frozen vector shortens), but the assertion keeps
+    /// the function to its one contract.
     // R: subassign.c:EnlargeVector
     pub fn grow_in_place(&mut self, x: Root<'_>, newlen: usize) -> bool {
         let r = x.bind(self);
@@ -1016,6 +1094,8 @@ impl Cx {
                 debug_assert!(fill.has_flag(robigo_heap::flags::IMMORTAL));
                 let d = v.std_data() as *mut Sexp;
                 for i in len..newlen {
+                    // an immortal value needs neither a count nor the
+                    // barrier, and the old word is not an object
                     d.offset(i).write(fill);
                 }
             }

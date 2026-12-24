@@ -128,6 +128,8 @@ fn replace_call<'s>(
     Ok(r)
 }
 
+/// `R_mkEVPROMISE_NR(expr, value)`: the right-hand side's promise, which
+/// counts no references.
 pub(crate) fn rhs_promise<'s>(cx: &mut Cx, s: Scope<'s>, expr: Root<'_>, value: Root<'_>) -> RResult<Root<'s>> {
     let p = cx.retry_alloc(|cx| {
         let (unbound, nil) = (cx.unbound().sexp(), cx.nil().sexp());

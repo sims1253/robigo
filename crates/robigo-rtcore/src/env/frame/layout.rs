@@ -99,6 +99,10 @@ impl SlotRef {
         unsafe { Sexp::from_ptr((self.key() & !KIND_MASK) as usize as *mut u8) }
     }
 
+    /// Set the key: `sym` and `kind`. The words the new kind traces must be
+    /// valid by the next collection (the callers set them in the same
+    /// interval).
+    ///
     /// # Safety
     /// As for [`SlotRef::key`]; `sym` is a symbol (16-byte aligned) or null.
     #[inline(always)]
@@ -132,6 +136,10 @@ impl SlotRef {
         unsafe { *(self.base().add(SLOT_AUX) as *const Sexp) }
     }
 
+    /// Store an object (or null) into `val`, through the owner's barrier
+    /// and counts. The old word must be an object or null: a slot holding
+    /// raw bits is cleared with [`SlotRef::clear_raw_val`] first.
+    ///
     /// # Safety
     /// As for [`SlotRef::key`]; `v` null or live.
     #[inline(always)]
@@ -148,6 +156,10 @@ impl SlotRef {
         unsafe { self.owner.store(self.base().add(SLOT_AUX) as *mut Sexp, v) }
     }
 
+    /// Write raw bits into `val` (an unboxed scalar; the slot's kind says
+    /// so). The old word must hold no object (or one whose count the caller
+    /// has already dropped).
+    ///
     /// # Safety
     /// As for [`SlotRef::key`].
     #[inline(always)]
@@ -172,6 +184,9 @@ impl SlotRef {
         unsafe { *(self.base().add(SLOT_AUX) as *const u64) }
     }
 
+    /// Write raw bits into `aux`. The old word must hold no object (or one
+    /// whose count the caller has already dropped).
+    ///
     /// # Safety
     /// As for [`SlotRef::key`].
     #[inline(always)]
@@ -188,6 +203,9 @@ impl SlotRef {
         unsafe { self.set_val_bits(0) }
     }
 
+    /// Zero `aux` without touching any count (its object's count was taken
+    /// over or is leaked on purpose).
+    ///
     /// # Safety
     /// As for [`SlotRef::key`].
     #[inline(always)]

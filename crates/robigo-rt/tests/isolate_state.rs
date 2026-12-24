@@ -8,6 +8,9 @@ const MARKER: &str = concat!("L6: the isolate", " thread-local");
 const KNOWN: &[&str] =
     &["robigo-rt", "robigo-rtapi", "robigo-rtbuiltins", "robigo-rtcore", "robigo-session", "robigo-stdpkgs"];
 
+/// G3's runtime crate directories under `crates/` (kept in step with
+/// `RT_CRATES` in `scripts/rt-ci.py`), by exact name so non-runtime crates
+/// stay out of the scan.
 const RT_CRATES: &[&str] = &[
     "robigo-heap",
     "robigo-heap-derive",
@@ -313,6 +316,10 @@ fn thread_starts(label: &str, src: &str) -> Vec<String> {
     out
 }
 
+/// A forked child must start no thread (robigo-heap's `fork.rs`, "A forked
+/// child never starts a thread"): std's thread-start lock may be held at
+/// the fork by another thread of the parent. So the rt crates start none
+/// outside their tests (the fork tests' own file is test code).
 #[test]
 fn the_runtime_starts_no_threads() {
     let mut bad = Vec::new();

@@ -143,16 +143,19 @@ mod native {
         std::process::exit(3)
     }
 
+    /// A loaded heap's first collection (callgrind's `--toggle-collect`).
     #[inline(never)]
     fn first_collection(c: &mut Core, roots: &mut Roots) {
         assert!(unsafe { c.safepoint(Safepoint::Return, roots) }, "no collection was served");
     }
 
+    /// Its second (callgrind's `--toggle-collect`).
     #[inline(never)]
     fn second_collection(c: &mut Core, roots: &mut Roots) {
         assert!(unsafe { c.safepoint(Safepoint::Return, roots) }, "no collection was served");
     }
 
+    /// The load the measurement counts (callgrind's `--toggle-collect`).
     #[inline(never)]
     fn timed_load(path: &std::path::Path, s: &Spec) -> Result<image::Loaded, image::Miss> {
         // SAFETY: the image is `write_image`'s of this build, unchanged (or it fails the keyed checksum, a miss).
@@ -173,6 +176,9 @@ mod native {
                     eprintln!("heap_image: {}", image::Refusal::Mover);
                     std::process::exit(2);
                 }
+                // (as the tests' writer(): a frozen heap's image whatever
+                // ROBIGO_GC_FREEZE says, so the bytes and digest do not
+                // depend on the environment; before any allocation)
                 c.set_freeze_enabled(true);
                 let mut roots = synthetic(&mut c, n, m);
                 let d = unsafe { image::graph_digest(&c, &roots.0) };

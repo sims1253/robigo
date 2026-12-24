@@ -1,3 +1,13 @@
+//! GNU R's lazy-load databases read record by record, for the tests that
+//! read the oracle image's (`ROBIGO_ORACLE_LIBRARY`): robigo-rt's
+//! rdb_roundtrip.rs and robigo-rtapi's rdb_crosscheck.rs, which includes
+//! this file by its path (`#[path = ...] mod rdb;`). The hooks restore each
+//! persistent name and namespace reference to a stand-in environment of its
+//! own, and write the same name back.
+//!
+//! Compiled into robigo-rtapi's test target too: every `use` here resolves
+//! against robigo-rtapi's dependencies as well (its Cargo.toml keeps flate2
+//! for this file), and moving or renaming the file breaks that crate's tests.
 #![allow(dead_code)]
 
 use robigo_rt::serialize::unserialize_bytes;

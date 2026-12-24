@@ -268,6 +268,9 @@ fn run_env(dir: &Path, args: &[&str], stdin: Option<&str>, env: &[(&str, &str)])
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().expect("run robigo-rt");
     let input = stdin.map(|f| std::fs::read(dir.join(f)).unwrap()).unwrap_or_default();
+    // from a thread, so a large input cannot block against a full stdout
+    // pipe; a program that exits before reading all of it (an error, q())
+    // leaves the rest unread, as GNU R does, and the transcript is the judge
     let mut pipe = child.stdin.take().unwrap();
     let writer = std::thread::spawn(move || match pipe.write_all(&input) {
         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
@@ -702,6 +705,13 @@ cat("ALL_1114_OK\n")
     assert!(out_s.contains("ALL_1114_OK"), "stdout={out_s:?}\nstderr={err_s:?}");
 }
 
+// #1136's edge cases, as three tests rather than one: the script in each
+// compiler mode and the return() probes. libtest runs them side by side, so
+// rt-ci's two gctorture crate-test steps (modes shard) no longer wait on the
+// six robigo-rt runs one after another: as one test it came last, alone,
+// for 18.7 and 12.5 minutes of the steps' 26.1 and 16.3 on a slow runner
+// (CI job 149021232004, 2026-12-10), most of it the script's `always` run
+// (cmp.R compiles every closure under gctorture).
 const C1_1136_SCRIPT: &str = r#"
 # #1136 (1): `next` from a `for` sequence in an assignment's value inside a
 # loop with no flagged context translates cleanly instead of failing with

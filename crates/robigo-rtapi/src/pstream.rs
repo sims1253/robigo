@@ -1,3 +1,17 @@
+//! serialize.c's persistent streams in the C API: the streams a package
+//! makes (`R_InitOutPStream`, `R_InitInPStream`, the structs of
+//! `Rinternals.h`) and `R_Serialize`/`R_Unserialize` over them, by
+//! robigo-rt's serializer (`robigo_rt::serialize`) through the stream's
+//! own callbacks and persistent-name hooks.
+//!
+//! GNU R's serializer writes and reads the stream as it walks, and a
+//! stream's hook may write or read the stream itself: nanonext's hooks
+//! write a custom object's bytes between the serializer's (`OutBytes` in
+//! the hook) and read them back (`InBytes` in the hook). robigo-rt's
+//! writer gives the stream every byte before each call of its hook
+//! ([`robigo_rt::serialize::stream::NativeOut`]); its reader takes exactly
+//! the bytes each read needs, so the hook's reads find the bytes after the
+//! ones the reader has taken.
 #![allow(unsafe_code)]
 
 use crate::entry;
@@ -95,6 +109,8 @@ impl NativeOut for COut {
         let Some(f) = out_bytes else {
             return Err(not_yet(cx, "R_Serialize to a stream without OutBytes"));
         };
+        // one call per write (a write of no bytes too: OutString's of ""),
+        // split only past an int's range
         let mut rest = bytes;
         loop {
             let (piece, tail) = rest.split_at(rest.len().min(c_int::MAX as usize));

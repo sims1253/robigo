@@ -463,6 +463,8 @@ fn cat(
     fill_int: i32,
     nlsep: bool,
 ) -> RResult<()> {
+    // The elements' text is computed under `&Cx`; an error found on the
+    // way is raised after what was written so far (GNU R writes as it goes).
     let failure: Option<String> = {
         let cx: &Cx = cx;
         let pp = data.params(cx);

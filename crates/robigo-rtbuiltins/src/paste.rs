@@ -71,6 +71,10 @@ pub fn do_paste<const CODE: u8>(
     }
     cx.scope(|cx, s| {
         let mut elts: Vec<Option<Root<'_>>> = Vec::with_capacity(nx);
+        // GNU R stores an object's as.character() value back into the list
+        // (SET_VECTOR_ELT(x, j, ...)), whose link keeps a later method from
+        // writing it in place; robigo leaves the argument as it is and links
+        // the values from a list of its own, made at the first object
         let mut held: Option<Root<'_>> = None;
         let mut maxlen = 0usize;
         let mut has0 = false;
@@ -151,6 +155,8 @@ pub fn do_paste<const CODE: u8>(
                 })
             });
         }
+        // one CHARSXP per element: a collection may run between two (the
+        // arguments are in roots: `x`, and `held` for the coerced ones)
         cx.fill_strings(out, maxlen, |cx, fill| {
             let sv = paste_srcs(cx, x, &elts);
             Ok(match paste_all(cx, x, &elts, &sv, sep.map(|s| first(cx, s)), maxlen, fill)? {
@@ -161,6 +167,10 @@ pub fn do_paste<const CODE: u8>(
     })
 }
 
+/// Outlined single-vector collapse fast path (`paste(x, collapse = ...)`).
+/// Kept `#[inline(never)]` and using `cx.mk_char` so `do_paste<CODE>` stays
+/// compact and `cx.mk_char_joined` keeps its single hot call site in
+/// `paste_all` (critical for `e7-paste` / `d0-paste0` inlining).
 #[inline(never)]
 fn try_collapse_fast<'a>(cx: &mut Cx, x: Root<'_>, collapse: Root<'_>, out: Out<'a>) -> RResult<Option<Out<'a>>> {
     let fast = {
@@ -233,6 +243,11 @@ pub fn do_filepath(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, o
         return Err(cx.error("invalid separator"));
     }
     cx.scope(|cx, s| {
+        // the arguments as strings: an object through as.character(), a
+        // symbol its name, anything else coerceVector(xj, STRSXP). GNU R
+        // stores an object's value back into the list (SET_VECTOR_ELT),
+        // whose link keeps a later method from writing it in place;
+        // robigo links the values from a list of its own, as do_paste does
         let mut elts: Vec<Option<Root<'_>>> = Vec::with_capacity(nx);
         let mut held: Option<Root<'_>> = None;
         let mut maxlen = 0usize;

@@ -1,3 +1,11 @@
+//! Pure-Rust built-in base-package native implementations (`docs/g3.md` §10, §14.2 M8 L4).
+//!
+//! Intercepts `dyn.load` and `file.exists` for `<R_HOME>/library/<pkg>/libs[/<arch>]/<pkg>.so`
+//! without `dlopen()`, registering the package's `DllInfo` and routines in-process.
+//!
+//! All registration and entry points are `#[cold]` so `--vanilla -e 1`
+//! (`R_DEFAULT_PACKAGES=NULL`) faults zero extra `.text` pages and adds zero
+//! startup instructions or allocations.
 pub(crate) mod graphics;
 pub(crate) mod grdevices;
 pub(crate) mod grid;
@@ -29,6 +37,10 @@ pub(crate) fn install(cx: &mut Cx) {
     parallel::install(cx);
 }
 
+/// Lazily install the `robigo-stdpkgs` host callbacks (`StdPkgsHost` and
+/// `GraphicsHost`) when the first built-in native package is loaded, so
+/// `R_DEFAULT_PACKAGES=NULL` startup never faults `.text.cold` pages from
+/// `robigo_stdpkgs` or allocates host slots.
 #[cold]
 pub(crate) fn ensure_host_installed(cx: &mut Cx) {
     if !robigo_stdpkgs::host::is_host_installed(cx) {

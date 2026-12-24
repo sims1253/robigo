@@ -12,11 +12,17 @@ pub use robigo_numerics::policy::NumericPolicy;
 pub const DEFAULT_BASE: usize = 0x1e00_0000_0000;
 #[cfg(target_pointer_width = "64")]
 pub const DEFAULT_SPAN: usize = 1 << 32;
+/// (A 32-bit target: a link address its words can hold. WebAssembly maps
+/// no image, so every load there is a miss and the range is only the
+/// writer's numbering. Avoid `0x8000_0000`, which equals zero-extended
+/// `NA_INTEGER`/`NA_LOGICAL` (`i32::MIN`) in atomic vector payloads.)
 #[cfg(target_pointer_width = "32")]
 pub const DEFAULT_BASE: usize = 0x9000_0000;
 #[cfg(target_pointer_width = "32")]
 pub const DEFAULT_SPAN: usize = 1 << 30;
 
+/// What an image is written for and checked against. Its `Debug` shows
+/// no key: the key is a secret.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Spec {
     pub base: usize,
@@ -152,6 +158,16 @@ pub struct Loaded {
     pub report: LoadReport,
 }
 
+/// Write `bytes` to `path` as a new file: a temporary file in the same
+/// directory, then a rename, so a mapping of the old file never sees it
+/// change and a reader never sees half of it. The file is synced before the
+/// rename and the directory after it, so after a crash the path names the
+/// old image or the whole new one. Mode 0600 (WASI has no permission bits:
+/// the host's default there).
+///
+/// A crash between the temporary file's creation and the rename leaves the
+/// temporary file (`.NAME.TAG.tmp`): a later `publish` cannot tell it from
+/// another writer's file in progress, so it does not remove it.
 pub fn publish(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
@@ -203,6 +219,10 @@ pub unsafe fn load(path: &std::path::Path, spec: &Spec) -> Result<Loaded, Miss> 
     unsafe { load_checked(path, spec, |_| true) }
 }
 
+/// Like [`load`], but invokes `accept_meta` on the checksum-verified embedder
+/// metadata bytes BEFORE mapping the body or modifying any process state.
+/// Returning `false` aborts cleanly with [`Miss::Rejected`].
+///
 /// # Safety
 /// Same safety contract as [`load`].
 #[cfg(all(unix, not(miri)))]

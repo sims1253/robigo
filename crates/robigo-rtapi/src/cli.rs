@@ -115,6 +115,8 @@ fn usage(name: &str, front: FrontEnd) -> String {
 /// environment (`init_r_home`, `process_*_renviron`, `EnvWrites::assume`) and
 /// installs a `SIGINT` signal handler under that single-threaded precondition.
 pub unsafe fn run_main(meta: CliMeta) -> ! {
+    // ROBIGO_START_IMAGE=0|1|verify: parsed before reading any start input
+    // (never an input itself); invalid values fail fast with exit 2.
     let start_image_mode = match crate::start_image::mode_from_env() {
         Ok(m) => m,
         Err(m) => {
@@ -122,6 +124,9 @@ pub unsafe fn run_main(meta: CliMeta) -> ! {
             std::process::exit(2);
         }
     };
+    // ROBIGO_START_INPUTS / ROBIGO_START_IMAGE: the start's inputs recorded
+    // from here on (G6, docs/namespace-snapshot.md); first, before anything
+    // reads one. The start owns them: `run` hands them to its isolate.
     let inputs =
         robigo_inputs::StartInputs::from_env_for_start_image(start_image_mode != crate::start_image::Mode::Off);
     let mut raw_args = std::env::args_os();
@@ -163,6 +168,9 @@ pub unsafe fn run_main(meta: CliMeta) -> ! {
             match first {
                 "parse" => std::process::exit(parse_cmd(meta.name, &args[1..])),
                 "--list-builtins" => {
+                    // (it installs the runtime, which reads ROBIGO_NUMERIC:
+                    // an unknown value is refused here, as in `run`, not by
+                    // `robigo_rt::numeric_policy_from_env`'s panic)
                     if let Err(m) = select_numeric_policy(None) {
                         eprintln!("{}: {m}", meta.name);
                         std::process::exit(2);
@@ -174,6 +182,10 @@ pub unsafe fn run_main(meta: CliMeta) -> ! {
         }
     }
 
+    // For Rscript, handle top-level --version / -h / --help before boot/R_HOME.
+    // For R and Robigo, -h/--help is handled inside r_sh_args's argument loop
+    // (as in R.sh.in) so `R -d --help` reports -d's missing argument instead of
+    // printing usage, and --version is checked after r_sh_args validates options.
     if front == FrontEnd::Rscript {
         let opts_end = opts_end_index(&args);
         if has_top_level_flag(&args, opts_end, |b| b == b"--version") {
@@ -310,6 +322,12 @@ fn take_numeric_option(args: &mut Vec<std::ffi::OsString>, opts_end: usize) -> O
     given
 }
 
+/// `R CMD`'s `--numeric=` choice, forwarded through the tool `bin/Rcmd`
+/// runs to each session it starts (R_HOME's `bin/R`), which takes it as
+/// its own `--numeric=` (unless its command line has one) and removes it,
+/// so that it outranks the session's Renviron files as the option does in
+/// `run`. The session's child processes inherit the choice as
+/// `ROBIGO_NUMERIC`, as `run`'s do.
 const NUMERIC_OPTION_VAR: &str = "ROBIGO_NUMERIC_OPTION";
 
 fn select_numeric_policy(given: Option<&[u8]>) -> Result<Option<robigo_numerics::policy::NumericPolicy>, String> {
@@ -552,6 +570,10 @@ fn r_sh_value_option(o: &[u8]) -> Option<&'static str> {
     }
 }
 
+/// The script's test for an option's value, `test -n "`echo ${2} | ${SED}
+/// 's/^-.*//'`"`: `${2}` unquoted is split into words (none: empty) and
+/// echoed joined, and the line goes when it starts with "-": a value is
+/// there when its first word does not start with "-".
 fn r_sh_is_value(v: Option<&std::ffi::OsString>) -> bool {
     v.and_then(|v| v.as_encoded_bytes().split(|b| matches!(b, b' ' | b'\t' | b'\n')).find(|w| !w.is_empty()))
         .is_some_and(|w| w[0] != b'-')
@@ -744,6 +766,15 @@ impl RHome {
     }
 }
 
+/// The front end's `R_HOME` (m2m3-plan F7b): robigo's own R_HOME tree, as GNU
+/// R's `R` script exports its own `R_HOME_DIR` with `R_SHARE_DIR`,
+/// `R_INCLUDE_DIR` and `R_DOC_DIR` under it. An installed binary's is
+/// `<prefix>/lib/robigo` (the binary in `<prefix>/bin`); else the tree of the
+/// checkout it was built from, `.robigo/rt-home-db` (`scripts/rt-home-db.sh`),
+/// as an uninstalled GNU R's is its build directory. As the script does, an
+/// `R_HOME` the environment has that is another (GNU R's own, say) is ignored
+/// with GNU R's warning (to stdout: the script's `echo`), and the three
+/// directories are always the tree's. Returns that `R_HOME`.
 // R: scripts/R.sh.in
 fn init_r_home() -> RHome {
     let home = default_r_home();
@@ -790,6 +821,11 @@ fn init_r_home() -> RHome {
 }
 
 fn default_r_home() -> RHome {
+    // Canonicalize `current_exe()` so symlinked installs (and macOS
+    // `_NSGetExecutablePath()`, which does not dereference symlinks the way
+    // Linux's `/proc/self/exe` does) resolve to the real prefix's `lib/robigo`.
+    // Also recognize launchers placed directly inside `<R_HOME>/bin/` (e.g.
+    // Windows `lib/robigo/bin/{R,Rterm,Rscript,Rcmd}.exe`).
     let installed = robigo_inputs::current_exe()
         .ok()
         .map(|e| robigo_session::env::strip_win_verbatim(robigo_inputs::canonicalize(&e).unwrap_or(e)))
@@ -1340,6 +1376,13 @@ fn run(
         for (k, v) in &given {
             robigo_inputs::given(k, v);
         }
+        // the whole command line is an input only where `commandArgs()`
+        // reads it before a boundary (that read records it), so another
+        // `-e` or script still compares equal.
+        // Note: opt-in `ROBIGO_START_INPUTS` record files and
+        // `ROBIGO_START_INPUTS_COMPARE` reports store/print verbatim `argv`
+        // (including `-e` script text) and read environment values; keep
+        // records private if credentials are passed via argv or the env.
         given.push(("argv".into(), command_args.join(&0u8)));
         inputs.compare_if_asked(&given);
         given
@@ -1476,6 +1519,9 @@ fn run(
         ok = robigo_rt::compile::translate_for_cache(cx).is_ok() && robigo_rt::write_translation_cache(cx);
     }
     if ok && robigo_rt::verifying_translation_cache() {
+        // (a writer's own run never reads the cache, so its verify pass
+        // would find every body already translated by the write pass and
+        // compare nothing: the combination is refused, not faked)
         if robigo_rt::writing_translation_cache() {
             cx.reprintf(
                 b"robigo: ROBIGO_TRANSLATION_CACHE_WRITE and ROBIGO_TRANSLATION_CACHE=verify together verify nothing: \
@@ -1486,9 +1532,13 @@ fn run(
             ok = robigo_rt::compile::translate_for_cache(cx).is_ok() && robigo_rt::translation_cache_mismatches() == 0;
         }
     }
+    // (the translation cache's counts, under ROBIGO_TRANSLATION_CACHE_STATS:
+    // before the exits below, which do not return)
     robigo_rt::report_translation_cache();
     if !ok {
         if !cx.is_healthy() {
+            // Isolate was poisoned by an unrecoverable panic (`#1276`): drop
+            // cleanly without touching the R heap, finalizers, or `.Last`.
             drop(iso);
             return 1;
         }

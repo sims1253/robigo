@@ -984,6 +984,8 @@ fn a_late_frozen_value_stays_put_and_its_stopped_child_moves() {
             let big1 = *(v.std_data() as *const Sexp).add(1);
             force(&mut c, p, v);
             c.collect(&mut roots);
+            // (addresses first, through the frozen promise and the live
+            // parent: a header is read only once its object is known live)
             assert_eq!(value(p), v, "young {young}: the value stayed put");
             assert!(c.is_frozen(v), "young {young}: frozen in place");
             let (raw2, big2) = (*(v.std_data() as *const Sexp), *(v.std_data() as *const Sexp).add(1));

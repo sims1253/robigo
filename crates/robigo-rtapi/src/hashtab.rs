@@ -269,6 +269,8 @@ fn rehash(cx: &mut Cx, s: Scope<'_>, h: Root<'_>, resize: bool) -> RResult<()> {
     }
     // Single allocation (may trigger a moving GC); `old_table` and `h` are rooted.
     let new_table_sexp = alloc_vector(cx, s, VECSXP as u32, new_size as isize)?;
+    // Record the post-GC move epoch and relink existing LISTSXP cells with
+    // zero further R-heap allocations so no GC can invalidate buckets mid-rehash.
     ht_validate(cx, h);
     // SAFETY: `h` and `new_table_sexp` are live objects of this isolate.
     unsafe { h.bind(cx).sexp().set_cdr(new_table_sexp) };

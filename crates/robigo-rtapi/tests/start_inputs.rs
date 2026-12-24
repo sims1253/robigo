@@ -53,6 +53,8 @@ fn start_e(cwd: &Path, home: &Path, pkgs: Option<&str>, vanilla: bool, env: &[(&
     if vanilla {
         cmd.arg("--vanilla");
     } else {
+        // (`-e` alone restores no .RData: `--restore` makes the start look
+        // for it, as an interactive one does)
         cmd.args(["--no-echo", "--restore"]);
     }
     cmd.args(["-e", expr]);

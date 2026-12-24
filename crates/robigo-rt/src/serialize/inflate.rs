@@ -31,6 +31,13 @@ impl Decompressor {
         NonNull::new(unsafe { libdeflate_alloc_decompressor() }).map(Decompressor)
     }
 
+    /// `libdeflate_zlib_decompress(d, input, len, out, out.len(),
+    /// &actual_out)`: the zlib stream `input` decompressed into `out`,
+    /// `Ok(actual_out)` (which may be less than `out.len()`: with a
+    /// non-NULL `actual_out` a short stream is a success, never
+    /// `LIBDEFLATE_SHORT_OUTPUT`), or `Err(code)` with libdeflate's
+    /// `enum libdeflate_result`: 1 `LIBDEFLATE_BAD_DATA`, 3
+    /// `LIBDEFLATE_INSUFFICIENT_SPACE`.
     pub(crate) fn zlib_decompress(&mut self, input: &[u8], out: &mut [u8]) -> Result<usize, i32> {
         let mut actual = 0usize;
         // SAFETY: `self.0` is a live decompressor this value owns, used by

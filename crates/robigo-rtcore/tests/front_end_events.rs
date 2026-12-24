@@ -1,3 +1,11 @@
+//! Front-end `R_ProcessEvents` polling (`FRONT_END_EVENTS`) vs
+//! `Cx::has_pending_interrupt` (#1238), reconciled with per-isolate interrupt
+//! flags and `ProcessRuntime::claim` (#1289), and GNU R 4.6.2's
+//! `R_CheckUserInterrupt` suspended-interrupt semantics (`errors.c:141-158`).
+//!
+//! Runs in its own integration test binary because `set_front_end` installs a
+//! process-wide `OnceLock<FrontEnd>`. Not under Miri or on a target without C
+//! (`robigo_no_c`): `process_events` crosses `transition_host` (`robigo_heap_try_call6`).
 #![cfg(not(any(miri, robigo_no_c)))]
 
 use robigo_rtcore::{ExitKind, FrontEnd, OwnedIsolate, ProcessRuntime, R_interrupts_pending, Unhonoured};

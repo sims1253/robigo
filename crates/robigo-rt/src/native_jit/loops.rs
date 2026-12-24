@@ -56,6 +56,7 @@ type LoopFn = unsafe extern "C" fn(*mut JitCtx, *mut u64, *mut u8, *mut VecDesc,
 #[derive(Clone, Copy, Debug)]
 struct VarSpec {
     sym: Sexp,
+    /// Slot index + 1 in `v.shape` (`0` = read-only enclosing variable).
     slot: u16,
     ty: JType,
     buf_idx: usize,
@@ -130,6 +131,15 @@ pub(crate) enum LoopEntry {
     Rejected,
 }
 
+/// Hook called from `vm::run` at `Op::BackJmp` when `v.profile == Profile::Bc`
+/// and either `(bc_evalcount & act.backjmp_mask()) == 0` (where `act.backjmp_mask()`
+/// is `ALL_DECIDED_MASK` once every loop in the code object is hot or rejected
+/// and `Cx::native_loop_mask()` otherwise) or the loop's bit in
+/// `act.backjmp_hot()` is set (immediate hot-loop re-entry).
+///
+/// Kept `#[inline(never)]` so it does not perturb `vm::run`'s register allocation.
+/// Returns `Some(next_pc)` if native code ran (either exiting the loop normally
+/// or deoptimizing at `next_pc`); returns `None` to continue in the VM.
 #[cold]
 #[inline(never)]
 pub(crate) fn on_backjmp(cx: &mut Cx, act: &mut Act, target: usize, backjmp_pc: usize) -> RResult<usize> {
@@ -139,6 +149,9 @@ pub(crate) fn on_backjmp(cx: &mut Cx, act: &mut Act, target: usize, backjmp_pc: 
     let v = unsafe { View::of(code) };
     let stamp = v.stamp;
     let st = crate::prims::state(cx);
+    // (`bc_tick_backjmp_slow` already filtered `LoopState::Rejected` for this
+    // pc, and `all_rejected` implies no `Hot` loop, so no `FeedbackVector`
+    // re-check is needed on hot re-entry.)
     let cfg = st.native_jit_cfg.get();
     if !cfg.loops
         || target >= backjmp_pc
@@ -169,6 +182,9 @@ fn summarize_code_loops(
     let mut hot_bits = 0u16;
     let mut all_decided = true;
     let mut all_rejected = true;
+    // Track ranges `(head, end)` of `Hot` loops so any enclosing undecided
+    // (`Default`) outer loop also sets its bit in `hot_bits` and probes on its
+    // very next back-edge (eliminating `gcd(inner_iters, 128)` phase-locks).
     let mut hot_ranges: [(usize, usize); 16] = [(0, 0); 16];
     let mut n_hot = 0usize;
     for k in 0..v.nins {
@@ -216,6 +232,10 @@ fn summarize_code_loops(
 fn mark_loop_hot(cx: &Cx, act: &Act, v: &View, stamp: u64, backjmp_pc: usize, fresh_compile: bool) {
     // SAFETY: `backjmp_pc` is a validated `Op::BackJmp` index in `v`.
     let loop_bit = unsafe { v.at(backjmp_pc).c };
+    // Steady-state hot re-entry: already recorded in `act.backjmp_hot()`, so
+    // skip scanning `v` and touching `FeedbackVector`. When `fresh_compile` is
+    // true, an outer loop may have had its bit speculatively set by an inner
+    // hot loop, so still record `LoopState::Hot` in `FeedbackVector`.
     if !fresh_compile && loop_bit != crate::feedback::HOT_BIT_OVERFLOW && (act.backjmp_hot() & loop_bit) != 0 {
         return;
     }
@@ -289,6 +309,11 @@ fn enter_loop(
         return Ok(Some(next_pc));
     }
 
+    // One-shot outer-loop promotion: when an uncompiled inner loop triggers
+    // inside an enclosing undecided (`Default`) outer loop whose hot bit is not
+    // yet set on `act`, promote the outermost enclosing loop so it gets the
+    // first chance to compile on its very next back-edge (compiling 1 outer
+    // loop instead of 3-4 nested inner loops on `fannkuch`, `nbody`, etc.).
     let for_step_total_len = |a: crate::ir::Reg| -> i64 {
         match act.get(a + 5).as_object() {
             // SAFETY: `c` is rooted in `act`.
@@ -300,6 +325,10 @@ fn enter_loop(
         }
     };
 
+    // Skip deferral when the inner loop is a `ForStep` with >= 128 remaining
+    // iterations (e.g. `convolution` `1:291`): deferring would still trigger a
+    // second inner compile before the outer back-edge fires, wasting 128 VM
+    // iterations for zero saved compiles.
     if !cfg.eager {
         // SAFETY: `head` is a validated instruction index in `v`.
         let head_ins = unsafe { v.at(head) };
@@ -335,6 +364,11 @@ fn enter_loop(
         }
     }
 
+    // Skip Cranelift compilation on tiny leaf `for` loops (total trip count <
+    // `LOOP_THRESHOLD` = 16, e.g. `fannkuch`'s `1:r` or `pidigits`'s short
+    // bigint loops): they cannot reach `ran_iters >= 16` to promote to hot and
+    // would waste 15-25M compile instructions. Do not mark rejected so a later
+    // call with a larger trip count still compiles.
     if !cfg.eager {
         // SAFETY: `head` is a validated instruction index in `v`.
         let head_ins = unsafe { v.at(head) };
@@ -1234,6 +1268,8 @@ fn analyze_loop(
         // SAFETY: `pc <= end < v.nins`.
         let ins = unsafe { v.at(pc) };
         if matches!(ins.op, Op::Loop | Op::LoopEnd) {
+            // Even under a cold-exit branch (`!can_reach_end`), never lower
+            // or elide `STARTLOOPCNTXT`/`ENDLOOPCNTXT` regions in native loops.
             return Err(RejectReason::UnsupportedOp);
         }
         if !can_reach_end[pc - head] {
@@ -1401,6 +1437,8 @@ fn analyze_loop(
                 }
             }
             Op::SetVis | Op::Nop => {}
+            // Pre-argument primitive trace check (`emit_prim_trace`): a no-op
+            // because `on_backjmp` guards `!cx.any_fun_trace()` on entry.
             Op::SpecialFn if ins.a == crate::ir::NO_REG => {}
             Op::BaseGuard => {
                 // SAFETY: call constant whose CAR is a symbol.
@@ -2118,6 +2156,8 @@ fn analyze_loop(
                             if !ok {
                                 return None;
                             }
+                            // Reject if any other live register already captured `vi` (e.g.
+                            // `x[[{ x <- y; 1L }]]`): overwriting `vi` in place would clobber it.
                             if state.iter().enumerate().any(|(r, rk)| {
                                 r != ins.a as usize
                                     && matches!(rk, Some(RegValKind::VecVar(v) | RegValKind::Slice(v)) if *v == vi)
@@ -2339,6 +2379,9 @@ fn analyze_loop(
                 Op::BcAssign => {
                     let sa = subassigns.get(&pc)?;
                     let vty = vars[sa.target_var].ty;
+                    // Reject if any other live register (outside `ins.b`) already captured
+                    // `sa.target_var` (e.g. `z <- x[[{ x[[1L]] <- i; 1L }]]`), because
+                    // mutating in place would clobber the value that register must retain.
                     if state.iter().enumerate().any(|(r, rk)| {
                         r != ins.b as usize
                             && matches!(rk, Some(RegValKind::VecVar(v) | RegValKind::Slice(v)) if *v == sa.target_var)
@@ -3665,6 +3708,8 @@ fn compile_loop(
                         let d_bi = plan.vars[vi].buf_idx;
                         let dst_w = vec_writable[d_bi];
                         let deopt = make_deopt(pc, &mut fb);
+                        // Require an existing writable local binding even for `x <- x`
+                        // (an inherited `x <- x` must create a local binding in `rho`).
                         let not_w = fb.ins().icmp_imm_s(IntCC::Equal, dst_w, 0);
                         let w_ok = fb.create_block();
                         fb.ins().brif(not_w, deopt, &[], w_ok, &[]);
@@ -5695,6 +5740,9 @@ fn emit_scalar_expr(
     }
 }
 
+/// Promote a scalar (`Complex`/`Real`/`Int`/`Lgl`) to `(re, im)` `F64` pair,
+/// deopting on any `NaN` or `NA_INTEGER` so the VM preserves exact NaN payloads
+/// and `__muldc3` recovery semantics (`#486`).
 fn emit_to_complex(
     fb: &mut FunctionBuilder,
     re: CValue,
@@ -5733,6 +5781,9 @@ fn emit_to_complex(
     }
 }
 
+/// Emit complex scalar `+`, `-`, `*` on non-NaN operands; deopt whenever either
+/// input or either output part is `NaN` so the VM computes exact NaN payloads
+/// and `__muldc3` infinity recovery (`#486`).
 #[allow(clippy::too_many_arguments)]
 fn emit_complex_arith(
     fb: &mut FunctionBuilder,
@@ -6156,6 +6207,11 @@ fn run_compiled_loop(
         }
     }
 
+    // 2. Populate entry scalar and vector buffers, verifying runtime types match.
+    // S1: Commit deferred VM value-stack links BEFORE checking vector `refcnt()`
+    // so operands live on the VM stack (e.g. `x + { for (...) x[i] <- ... }`)
+    // are counted as shared and never mutated in place. Release before step 6
+    // modifies VM registers on deopt (and on any early bail).
     let committed_links = if n_vecs > 0 { Some(crate::links::commit(cx)) } else { None };
     // Stack buffers avoid 6 heap allocations on every native loop entry.
     let mut scalars_stack = [0u64; 32];
@@ -6179,6 +6235,10 @@ fn run_compiled_loop(
 
     let prep_ok = (|| -> Option<()> {
         for (vi, vs) in vars.iter().enumerate() {
+            // S1: every deferred write (`SetVar` / `ForStep`) must target a writable
+            // local binding (not locked, active, pending, aliased, or an unbound
+            // binding in a locked frame). Otherwise fall back to the VM so R's exact
+            // error is raised at the right iteration.
             if vs.written {
                 if vs.super_assign {
                     // SAFETY: `rho` and `vs.sym` are live.
@@ -6561,6 +6621,11 @@ fn run_compiled_loop(
         mark_loop_hot(cx, act, v, v.stamp, end, fresh_compile);
     }
 
+    // 5. Commit `bc_evalcount` and `R_Visible`.
+    // On a clean loop exit (`STATUS_OK`), position `bc_evalcount` right before
+    // the next `(c & mask) == 0` trigger (alternating `mask` and `mask - 1` by
+    // `entries` parity) so an enclosing outer loop's next `BackJmp` probes
+    // `on_backjmp` whether 0 or 1 evals occur between inner exit and outer back-edge.
     let mut next_evalcount = jctx.bc_evalcount;
     if jctx.status == STATUS_OK {
         let mask = cx.native_loop_mask();
@@ -6576,6 +6641,10 @@ fn run_compiled_loop(
         _ => {}
     }
 
+    // 6. Restore live VM registers on deopt FIRST (before any `commit_scalar`
+    // or `materialize_inner_for` that might allocate/collect under `ROBIGO_GC_MOVE=1`),
+    // so `vec_sexps` and `callee_sexps` are rooted in `act`'s value-stack slots
+    // before anything can move them.
     let next_pc = jctx.deopt_pc as usize;
     let mut pending_slice: Option<(Reg, Option<usize>)> = None;
     let mut pending_complex: Vec<(Reg, robigo_rtcore::Rcomplex)> = Vec::new();
@@ -6756,6 +6825,9 @@ unsafe fn sync_compact_for_chunk(act: &Act, a: Reg, fd: ForDesc) {
     // SAFETY: caller's contract.
     unsafe {
         if fd.idx >= fd.len {
+            // S2: always initialize `a + 1`, `a + 2`, and `a + 6` so an exhausted
+            // materialized inner loop triggers `for_refill` cleanly (`cur_i >= cur_n`
+            // and `base + cur_n == fd.len >= total`) without reading an uninitialized `a + 2`.
             act.set(a + 1, Slot::real(0.0));
             act.set(a + 2, Slot::real(0.0));
             act.set(a + 6, Slot::real(fd.len as f64));

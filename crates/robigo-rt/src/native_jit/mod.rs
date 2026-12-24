@@ -1,3 +1,18 @@
+//! The native tier above the bytecode VM, and the one seam the VM calls it
+//! through: [`Tier`] (`docs/g3.md` §9.2, §9.3, M6; G5 track W).
+//!
+//! robigo-rt's `jit` feature (default on) selects [`Active`]: with it, the
+//! Tier 1 Cranelift JIT (`Cranelift` and the modules it owns:
+//! `abi`, `closures`, `loops`, `apply`); without it, `Off`, whose every
+//! entry declines, so the VM runs everything as it does under `ROBIGO_JIT=0`
+//! with the feature on, and Cranelift is not compiled at all (wasm32). Every
+//! `cfg` on the feature in `src` is in this file; the rest of the runtime names only
+//! the items below.
+//!
+//! The configuration ([`Config`], `ROBIGO_JIT`, `ROBIGO_JIT_OPT`), the
+//! statistics and the back-edge mask are the same in both builds; without
+//! the feature the configuration's tiers are off whatever the environment
+//! says (its tokens are still checked).
 #![allow(unsafe_code)]
 
 use crate::vm::Act;
@@ -48,6 +63,10 @@ pub(crate) const FUSION_MIN_LEN: usize = 64;
 /// The per-isolate hotness state `RtState` holds for the active tier.
 pub type Hot = <Active as Tier>::Hot;
 
+/// What the VM and the call paths ask of the native tier. Each entry may
+/// decline (the VM then runs the code itself), and declining is always
+/// correct: `Off`, the tier of a build without the `jit` feature, declines
+/// everything.
 pub trait Tier {
     type Hot: Default;
 
@@ -228,6 +247,8 @@ pub fn stats(cx: &Cx) -> Stats {
     Active::stats(cx)
 }
 
+/// Compute `Cx::native_loop_mask()` for `cfg`: always `(1 << k) - 1` with `k <= 10`
+/// so `c == 1024` always hits the single `bc_tick_backjmp` branch.
 pub(crate) const fn loop_mask(cfg: Config) -> i32 {
     if !cfg.loops {
         1023

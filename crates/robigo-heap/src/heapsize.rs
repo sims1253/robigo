@@ -1,3 +1,23 @@
+//! When the collector runs: GNU R's heap-size constants and their
+//! adjustment (memory.c). A collection is due when the nodes in use reach
+//! `R_NSize` or the vector heap has less free space than an allocation needs
+//! (`NO_FREE_NODES()`, `VHEAP_FREE() < alloc_size`); after it, the two
+//! sizes move towards an occupancy between the shrink and grow fractions
+//! (`AdjustHeapSize`).
+//!
+//! The counts follow GNU R's: every object is one node, and a vector's data
+//! takes its size in 8-byte VECRECs, rounded up to the small-vector classes
+//! (`allocVector3`). The heap's own sizes (size classes, headers) do not
+//! enter into it, so collections come due when they would in GNU R for the
+//! same allocations. robigo's collector is not generational: each
+//! collection is full, so every one ends in `AdjustHeapSize`.
+//!
+//! The limits (`R_MaxVSize`, `R_MaxNSize`: `mem.maxVSize()`,
+//! `mem.maxNSize()`, `R_MAX_VSIZE`) bound what an allocation may take. The
+//! allocator that never collects ([`crate::Core`]'s poll-only path) checks
+//! them against everything allocated since the last collection, garbage
+//! included; the allocation that may collect checks them after collecting,
+//! as GNU R does.
 use crate::types::*;
 use crate::{Sexp, flags, gp};
 
@@ -44,12 +64,21 @@ pub fn vec_cells(t: u8, n: usize) -> usize {
     NODE_CLASS_SIZE[2..].iter().copied().find(|&c| size <= c).unwrap_or(size)
 }
 
+/// [`vec_cells`] of a vector of an atomic type, a character vector or a
+/// list whose payload is `bytes` bytes, at most 16 VECRECs' worth or not:
+/// the same count with no type dispatch, for the allocation fast path
+/// ([`crate::Core::alloc_vector_quiet`]). Not for a CHARSXP (its NUL).
 #[inline(always)]
 pub const fn payload_cells(bytes: usize) -> usize {
     let c = bytes.div_ceil(VSFAC);
     if c <= LARGEST_SMALL_CLASS { c.next_power_of_two() } else { c }
 }
 
+/// The vector heap a live object takes: what its allocation counted (a
+/// slot frame's too, which GNU R does not have). External data (zero-copy vectors) and ALTREP instances
+/// are nodes without heap data (GNU R's custom allocator is not counted
+/// either).
+///
 /// # Safety
 /// `x` must be a live object (its header and length words readable).
 // R: memory.c:getVecSizeInVEC
@@ -69,6 +98,8 @@ pub unsafe fn object_cells(x: Sexp) -> usize {
             return 0;
         }
         let mut n = x.std_len();
+        // a growable vector's allocation is its true length (on a CHARSXP
+        // the bit is CACHED)
         if t != CHARSXP && x.gp() & gp::vector::GROWABLE != 0 && x.truelen() > n {
             n = x.truelen();
         }
@@ -269,16 +300,35 @@ fn settings() -> &'static Settings {
     })
 }
 
+/// The vector heap size in VECRECs, as InitMemory computes it from the
+/// bytes: `R_VSize = (R_VSize + 1)/vsfac` in R_size_t, unsigned, so it
+/// wraps as C does (`R_VSIZE=-1` reaches here as R_SIZE_T_MAX: Max_Vsize
+/// is R_SIZE_T_MAX, so R_SizeFromEnv accepts it).
 // R: memory.c:InitMemory
 fn vsize_vecrecs(vsize: usize) -> usize {
     vsize.wrapping_add(1) / VSFAC
 }
 
+/// Optional initial heap sizes overriding the environment (`R_SetParams`'s
+/// `vsize`, `nsize`, `max_vsize`, `max_nsize`; `None` keeps what
+/// `R_SizeFromEnv` read from the environment).
+///
+/// Note the asymmetric GNU R units: `vsize` and `max_vsize` are in **bytes**,
+/// while `nsize` and `max_nsize` are in **nodes** (cons cells), not bytes.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HeapSizeOverrides {
+    /// Initial vector heap size in bytes (`R_VSize`, `startup.c:SetSize`).
+    /// `Some(usize::MAX)` leaves the environment/default value unchanged;
+    /// values below `MIN_VSIZE` are clamped to `MIN_VSIZE`.
     pub vsize: Option<usize>,
+    /// Initial node heap size in nodes (`R_NSize`), not bytes.
+    /// `Some(usize::MAX)` leaves the environment/default value unchanged;
+    /// values outside `MIN_NSIZE..=MAX_NSIZE` are clamped.
     pub nsize: Option<usize>,
+    /// Vector heap limit in bytes (`R_MaxVSize`); `Some(usize::MAX)` lifts the limit.
     pub max_vsize: Option<usize>,
+    /// Node heap limit in nodes (`R_MaxNSize`), not bytes; `Some(usize::MAX)`
+    /// lifts the limit.
     pub max_nsize: Option<usize>,
 }
 
@@ -391,6 +441,13 @@ impl HeapSizes {
         self.nodes_in_use >= self.n_size || self.vheap_free() < cells
     }
 
+    /// The poll-only allocator's fast test: must an object of `cells`
+    /// VECRECs take the slow path? An object without vector data (`cells`
+    /// 0, a constant for nodes) tests only the node count: `valloc` passes
+    /// `v_trigger` only through an allocation with cells, which takes the
+    /// slow path, and that sets the triggers to the limits (a collection is
+    /// due) or refuses; when the triggers are 0, `n_trigger` sends every
+    /// allocation there anyway.
     #[inline(always)]
     pub fn over_trigger(&self, cells: usize) -> bool {
         self.nodes_in_use >= self.n_trigger || (cells != 0 && self.valloc + cells > self.v_trigger)
@@ -426,6 +483,10 @@ impl HeapSizes {
         self.vheap_free() < cells && self.valloc.saturating_add(cells).saturating_add(min_v_free) >= self.max_v_size
     }
 
+    /// The vector trigger while a collection is due: the limit, or, with a
+    /// limit set, the first point at which [`HeapSizes::short_after_collection`]
+    /// can hold (past `v_size`, and within `R_MinVFree` of the limit), so
+    /// that the slow path still sees those requests.
     #[inline]
     pub fn due_v_trigger(&self) -> usize {
         if self.max_v_size == usize::MAX {
@@ -488,6 +549,10 @@ impl HeapSizes {
             // for early adjustments grow more aggressively
             if self.adjust_count < 50 {
                 self.adjust_count += 1;
+                // estimate next in-use count by assuming linear growth
+                // (C's unsigned difference wraps when the count fell, and
+                // converting the quotient is then undefined: no growth is
+                // assumed instead)
                 let next_in_use = self.nodes_in_use + self.nodes_in_use.saturating_sub(self.last_in_use);
                 self.last_in_use = self.nodes_in_use;
                 // try to achieve an occupancy rate of R_NGrowFrac

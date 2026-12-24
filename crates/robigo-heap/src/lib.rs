@@ -91,6 +91,50 @@ pub mod ce {
     pub const ANY: i32 = 99;
 }
 
+/// One R object: a pointer to its header. The same value C code has as
+/// `SEXP`.
+///
+/// A `Sexp` is a plain address and says nothing about what it points at, so
+/// every accessor that reads through it is `unsafe`. Their contracts share
+/// one word: a *live* object is one a [`Core`] allocated, has not swept,
+/// and still exists (dropping the `Core` frees every chunk unswept).
+/// Liveness is not a property of the `Sexp`: an object stays live only while
+/// the rooting rule (docs/core.md section 3) is met for it, so an unrooted one
+/// can be freed by anything that allocates.
+///
+/// A live object's *address* is stable only between collections: the
+/// moving debug collector (`ROBIGO_GC_MOVE=1`, [`Core::set_gc_move`]) moves
+/// every object it may at every collection and poisons the old copy. So a
+/// `Sexp` kept across a collection must be a root the collection forwards,
+/// and an address derived from an object (a payload pointer, a byte slice)
+/// lasts until the next collection, unless the object never moves: an
+/// immortal one, or one handed to C ([`extra::SEEN_BY_C`]). Every accessor reads or writes
+/// the fixed layout of [`layout`], and a store through one of
+/// the `_raw` setters is invisible to the reference counts and the barrier.
+///
+/// The field is private (#736): outside this crate a `Sexp` is made only by
+/// the heap, by [`Sexp::NULL`], or by the `unsafe` constructors, so safe
+/// code cannot name an object that was never one: [`Sexp::from_ptr`] for an
+/// object's address, [`Sexp::from_word`] for a word only compared or kept.
+/// No safe public function of the runtime crates (heap, rtcore, rt, rtapi,
+/// rtbuiltins) takes one either. `scripts/check-sexp-safety.py` (run by
+/// `scripts/lint.sh`) refuses a safe `pub fn`, `pub extern "C" fn`, macro
+/// `fn $name` or `pub trait` method whose parameters, generic bounds or
+/// `where` clause name `Sexp` outside a closure type; its `ALLOWED` list
+/// names the trait methods that take one by design (`Visitor::edge`). The
+/// check is textual, so it does not see a `Sexp` reached through another
+/// name: one inside another public type (a struct's field, a tuple), or a
+/// type alias. Such a type keeps its fields crate-private, or its readers
+/// are `unsafe`.
+///
+/// A `Sexp` is a 64-bit word on every target, as every pointer field of the
+/// layout is (`layout::WORD`): on a 32-bit target (wasm32) the address and
+/// a high half that is written as zero and never read, so an array of
+/// `Sexp` (a list's elements, a frame's slots) has one stride everywhere.
+/// This crate writes every pointer word whole (a `Sexp` store, or
+/// [`put_ptr_word`]); identity is still the address alone, so a word
+/// written through a narrower type elsewhere cannot split one object
+/// into two.
 #[cfg(target_pointer_width = "64")]
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -123,6 +167,11 @@ impl std::fmt::Debug for Sexp {
 }
 const _: () = assert!(size_of::<Sexp>() == 8 && align_of::<Sexp>() == 8);
 
+/// C ABI `SEXP` (`struct SEXPREC *`): a single target pointer word (4 bytes
+/// on `wasm32`, 8 bytes on 64-bit targets). Used across C-ABI boundaries
+/// (`CWord`, `entry.rs`, package `.Call`/`.External` trampolines) where C's
+/// `SEXP` is pointer-sized while heap [`Sexp`] stays 8-byte aligned on all
+/// targets.
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct CSexp(*mut u8);
@@ -165,6 +214,13 @@ impl Default for CSexp {
     }
 }
 
+/// Store the pointer `v` into the pointer word at `p`, the whole 64-bit
+/// word: on a 32-bit target the high half is written 0 (D1, the layout's
+/// rule that every pointer word read as a `u64` is the address), whatever
+/// the word held before (a free slot's link, an unboxed double). Through
+/// a `Sexp`, so the stored word keeps the pointer's provenance; on a
+/// 64-bit target one pointer store.
+///
 /// # Safety
 /// `p` is an 8-aligned word of an allocation, writable.
 #[inline(always)]
@@ -290,6 +346,9 @@ impl Sexp {
         // SAFETY: the caller's contract: `self` is live, `slot` is one of its
         // traced fields, and the old and new values are null or live.
         unsafe {
+            // the slow path does the whole store (a tail call), so the
+            // fast path keeps no registers across a call: a logged
+            // object's first store, or any store into a frozen one
             if self.flags() & (flags::BARRIER | flags::FROZEN) != 0 {
                 return gc::store_slow(self, slot, v);
             }
@@ -392,6 +451,10 @@ pub mod env {
         // shared object's pseudo block names no heap's remembered set.
         unsafe {
             if !crate::shared::is_shared(x) {
+                // the boot heap's freeze: the next collection compares the
+                // search path's frozen members with its snapshot (a
+                // deferred test: `attach` writes the global environment's
+                // ENCLOS before the new environment's parent)
                 (*crate::heap::remembered_of(x.0)).note(crate::heap::Remembered::PATH_WRITTEN);
             }
             x.store(x.field(OFF_ENCLOS), v)
@@ -445,6 +508,13 @@ pub mod env {
     }
 }
 
+/// GNU R's `R_Newhashpjw` (envir.c, the Dragon Book's hashpjw): the hash
+/// of a name that the symbol table, hashed environments and saved images
+/// use, so listing orders depend on it. Each byte enters as C's `char`:
+/// signed, as on x86-64, where GNU R's output is the spec, on every target
+/// (aarch64 Linux's `char` is unsigned, and GNU R built there orders
+/// environments with non-ASCII names differently). The result is below
+/// 2^28: the top nibble is folded away at every step.
 // R: envir.c:R_Newhashpjw
 #[inline]
 pub fn sym_hash(name: &[u8]) -> u32 {

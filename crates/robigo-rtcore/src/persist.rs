@@ -342,6 +342,15 @@ impl Cx {
 }
 
 impl OwnedIsolate {
+    /// Reconstruct an isolate from a loaded heap image ([`Loaded`]), returning
+    /// `(isolate, extra_bytes, restored_exts)`.
+    ///
+    /// Layers (`robigo-rt` first so `RtState` stays at `Isolate::ext_index[0]`,
+    /// then `robigo-rtcore::altrep`, `robigo-rtbuiltins`, and `robigo-rtapi`)
+    /// claim their extensions from `restored_exts`, decode `extra_bytes` via
+    /// `restored_exts.decode_extra`, rebuild per-process state, and call
+    /// `restored_exts.finish()`.
+    ///
     /// # Safety
     /// `loaded` must come from [`robigo_heap::image::load`] or `load_bytes`
     /// of an image written by [`Cx::snapshot_image`] of this build.

@@ -46,6 +46,8 @@ pub fn apply_special_args(
     match def.kind {
         Kind::Fn(f) => {
             let flag = def.print();
+            // a builtin may change what an argument expression evaluates to or
+            // look at an argument: values computed early are dropped (crate::early)
             cx.note_effect();
             cx.set_visible(flag != 1);
             f(cx, call, fun, args, rho, out)?;
@@ -63,6 +65,9 @@ pub fn apply_special_args(
                 // SAFETY: fresh.
                 let code = s.root(cx, unsafe { Ref::from_sexp(code, cx) });
                 let slot = NonNull::new(out.root().as_ptr() as *mut Slot).unwrap();
+                // the code's root is the call's own `eval` (its operands are
+                // compiled under eval's PROTECT(op) and PROTECT(e)), two
+                // protections below the special's entry
                 cx.with_pp_excess(-2, |cx| {
                     // SAFETY: the code and environment rooted; the destination
                     // is an empty slot.
@@ -166,6 +171,8 @@ fn force_and_call_with(
                 // the first n arguments forced: promises, else GNU R's errors
                 let mut i = 0;
                 while i < n {
+                    // the i-th cell, read again after each forcing (which
+                    // may collect)
                     let p = {
                         let mut a = pargs.bind(cx).as_cons();
                         for _ in 0..i {
@@ -207,10 +214,43 @@ fn force_and_call_with(
     })
 }
 
+/// The levels below the caller the general force of `X[[i]]`'s promise
+/// reaches: `eval` of the promise, of `X[[i]]`, and of `[[`'s argument `X`
+/// (or `i`), each `INCREMENT_EVAL_DEPTH` (S1 checked them against eval.c
+/// and subset.c). The guard asks one level more, a margin: at exactly the
+/// limit the general path runs, and is exact there.
 pub(crate) const X_I_DEPTH: i32 = 3;
 
 pub(crate) const X_I_STACK: usize = 256 * 1024;
 
+/// `forcePromise` of lapply's `X[[i]]` promise `p` with its value computed
+/// directly, when GNU R's force of it is unobservable (true; false: the
+/// caller forces it as usual, nothing done here that it would not do).
+///
+/// GNU R's `R_forceAndCall` forces the first argument before the closure's
+/// frame is made: `eval(p)` → `forcePromise` → `eval(X[[i]])` →
+/// `do_subset2` → `R_DispatchOrEvalSP`, which evaluates `X` and `i` and
+/// dispatches on nothing for an unclassed `X` → `do_subset2_dflt`. Four
+/// `eval`s, so four evaluation-count ticks.
+///
+/// Taken only when none of that can be seen, all decided before anything
+/// is done (otherwise the general path, untouched):
+/// - none of the four ticks polls (`evalcount + 4 <= 1000`): no interrupt
+///   check or finalizer could run between the reads GNU R makes, so the
+///   ticks are the count alone, added at once;
+/// - no safepoint work is pending (the general force serves it at its
+///   entry: a collection, then the finalizers it makes pending, run at
+///   GNU R's next poll);
+/// - the depth and C stack checks of the four `eval`s cannot fail
+///   (headroom first; the general path raises where GNU R does);
+/// - the guards: `p` is the call's own unforced `X[[i]]` in `rho`, `X` in
+///   `rho` is still `x` with no class, `i` still `ind`, and `[[` from `rho`
+///   is base's primitive.
+///
+/// The value is `do_subset2_dflt`'s own, after the special's
+/// `materialize_subset_args`; the promise is left as `forcePromise` leaves
+/// it (PRVALUE, PRSEEN 0, PRENV R_NilValue; PRCODE the call's `X[[i]]`,
+/// which `substitute` and `sys.call()` show).
 // R: eval.c:R_forceAndCall, forcePromise, eval; subset.c:do_subset2
 #[allow(clippy::too_many_arguments)]
 fn force_x_i(
@@ -398,6 +438,8 @@ pub fn eval_call(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RR
     cx.eval_depth_at(depthsave + 1)?;
     // R_BCIntActive = 0, saved and restored
     let bc_saved = cx.bc_deactivate();
+    // the call's `eval` one level deeper with no protection more
+    // (robigo_rtcore's ppacct)
     let r = cx.with_pp_excess(-1, |cx| {
         cx.scope(|cx, s| {
             let f = s.out(cx);
@@ -426,6 +468,9 @@ pub fn eval_call(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RR
     r
 }
 
+/// Apply an already-resolved function `fr` to `call` in `rho` (shared by
+/// [`eval_call`] and `debug::try_eval_debug_special` so an active binding
+/// returning a non-matching function is invoked only once).
 pub(crate) fn apply_resolved(cx: &mut Cx, call: Root<'_>, fr: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     // R: eval.c:1223 (RTRACE on runtime-constructed calls, e.g. do.call;
     // BUILTINSXP traces inside `builtin_evallist`).

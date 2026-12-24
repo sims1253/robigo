@@ -32,6 +32,13 @@ pub(crate) fn arg_call<'s>(
     }
 }
 
+/// A special `f` run again on [`arg_call`]'s call over `applyMethod`'s
+/// promises (`args` Some), its own arguments then: `f(cx, ac, op, None,
+/// rho, out)`. For the specials that read their arguments from their call
+/// and name it in their messages (`withVisible`, `forceAndCall`, `cbind`,
+/// `NextMethod`, ...): their body stays in `f`, inline as before, and this
+/// cold path passes `None` for them, so the promises cannot be handed twice.
+/// (`UseMethod` keeps its own inline prologue: see `dispatch::do_usemethod`.)
 #[cold]
 #[inline(never)]
 pub(crate) fn rerun_apart(
@@ -279,6 +286,11 @@ fn eval_list_keep_missing<'s>(
     Ok(())
 }
 
+/// `log(x, base)`: its arguments evaluated, missing ones kept, then
+/// `do_log_builtin` (robigo_rtbuiltins::math), which matches and
+/// dispatches. An argument that is one of robigo's compact sequences is
+/// expanded first, as a builtin's are ([`crate::call::run_builtin`]):
+/// GNU R's `math1`/`math2` read it through `REAL()`.
 // R: arithmetic.c:do_log, memory.c:DATAPTR
 pub fn do_log(
     cx: &mut Cx,
@@ -494,6 +506,9 @@ fn dispatch_or_eval_sp<'s>(
                 cur_r = c.cdr();
             }
             let mut ev = Evaluated::new(cx, s, 1 + n_rest);
+            // x is `R_DispatchOrEvalSP`'s object and the window's values are
+            // evalList's: each holds a link while R code runs across dispatch
+            // and later arguments' evaluation, as GNU R's do.
             let mut lk = ev.linked_from(0);
             ev.next(first_tag_sexp).set(cx, x.bind(cx));
             // SAFETY: the slot just written holds x.
@@ -1304,6 +1319,8 @@ fn switch_in(cx: &mut Cx, call: Root<'_>, ac: Root<'_>, rho: Root<'_>, out: Out<
             let nil = cx.nil().sexp();
             let is_str = x.bind(cx).sexptype() == STRSXP;
             if is_str {
+                // pmatch(STRING_ELT(x, 0), TAG(y), exact): the CHARSXP's
+                // bytes (no translation) against the tag's name
                 let key = x.bind(cx).as_vector::<Char<'_>>().unwrap().get(0).bytes().to_vec();
                 let mut dflt = None;
                 let mut i = 0;
@@ -1565,6 +1582,8 @@ fn list_env<'s>(cx: &mut Cx, s: Scope<'s>, env: Root<'_>) -> RResult<Root<'s>> {
     if let Some(msg) = bad {
         return Err(cx.error(&msg));
     }
+    // a frame lookup finds a name's first cell: defined in reverse, the
+    // first element of a repeated name is the binding that stays
     for (name, i) in pairs.into_iter().rev() {
         let Some(name) = name.filter(|n| !n.is_empty()) else { continue };
         cx.scope(|cx, t| {
@@ -1630,6 +1649,8 @@ fn unwrap_prexpr<'g>(cx: &'g Cx, s: Sexp) -> Ref<'g> {
     r
 }
 
+/// Recursive `substituteList(el, rho)` (`coerce.c:substituteList`), looking up
+/// each symbol occurrence on demand so repeated active bindings are invoked each time.
 // R: coerce.c:substituteList
 fn substitute_list_env(cx: &mut Cx, el: Root<'_>, env: Option<Root<'_>>, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {

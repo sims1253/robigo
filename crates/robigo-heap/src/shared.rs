@@ -1,3 +1,25 @@
+//! The process's shared immutable objects (H5, docs/g3.md §5.3):
+//! `R_NilValue`, `NA_STRING`, `R_BlankString`, `R_UnboundValue` and
+//! `R_MissingArg`, one of each for every heap of the process.
+//!
+//! They live in one segment, made once and never freed or written after it
+//! is published. The segment is 64 KiB-aligned, as a block is. Its first
+//! bytes are a pseudo block header whose remembered-set word
+//! ([`REMEMBERED_OFF`]) holds [`SHARED_ID`]'s address, so that
+//! [`Sexp::heap_id`] answers "shared" for them. Its magic word is not a
+//! block's, so no heap takes it for one of its blocks.
+//!
+//! Every object is flagged `IMMORTAL | BARRIER` and points only at the
+//! others:
+//! - Marking and the mover stop at `IMMORTAL`, and no heap sweeps memory
+//!   outside its own chunks.
+//! - Reference counts, `SEEN_BY_C` and `MARK_NOT_MUTABLE` skip immortal
+//!   objects.
+//! - A store into one reaches the barrier's slow path, which refuses it
+//!   (`barrier_slow`) before it writes anything.
+//!
+//! The objects are built as `Core::new` built its own until H5: the same
+//! headers, gp bits, hashes and symbol ids.
 use crate::heap::{BLOCK, DATA_OFF, REMEMBERED_OFF};
 use crate::layout::{GRANULE, charsxp, charsxp_bytes, flags, gp, header, node, sym};
 use crate::types::*;
@@ -186,6 +208,8 @@ fn make() -> Shared {
             [nil, na, blank, unbound, missing].map(|x| (x.typ(), x.0 as usize - base as usize)),
             std::array::from_fn(|k| (OBJECT_KINDS[k].0, OFFSETS[k]))
         );
+        // the maximum count: every isolate reads these, so none counts them
+        // (`Sexp::incref`); GNU R marks R_NilValue not mutable too
         for x in [nil, na, blank, unbound, missing] {
             x.set_flag_raw(flags::IMMORTAL | flags::BARRIER, true);
             x.set_refcnt(u16::MAX);

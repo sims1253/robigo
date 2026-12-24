@@ -150,6 +150,10 @@ impl Cx {
         self.node(LANGSXP, car, cdr)
     }
 
+    /// A closure of `formals`, `body` and `env`, with no code object yet
+    /// (the evaluator compiles one at its first call): GNU R's
+    /// `mkCLOSXP`'s node. The caller has made `mkCLOSXP`'s and its own
+    /// checks (a body that is not a function or `...`, a formal list).
     pub fn closure<'g>(&'g self, formals: Ref<'g>, body: Ref<'g>, env: Ref<'g>) -> Result<Ref<'g>, NeedGc> {
         let iso = self.iso();
         for x in [formals, body, env] {
@@ -171,6 +175,11 @@ impl Cx {
         self.emit_frame_event(crate::FrameEvent::FrameReflect { env, op: crate::FrameReflectOp::EscapedClosure });
     }
 
+    /// A BCODESXP node holding `code` and `consts`, its expression
+    /// R_NilValue: GNU R's `CONS(code, consts)` and `SET_TYPEOF(...,
+    /// BCODESXP)`. `code` is the decoded INTSXP that
+    /// `robigo_rtbuiltins::bytecode::mk_code` has checked; anything else
+    /// makes an object the evaluator cannot run.
     pub fn bytecode<'g>(&'g self, code: Ref<'g>, consts: Ref<'g>) -> Result<Ref<'g>, NeedGc> {
         self.node(BCODESXP, code, consts)
     }
@@ -250,6 +259,14 @@ impl Cx {
         Ok(unsafe { Ref::from_sexp(x, self) })
     }
 
+    /// GNU R's `R_MakeExternalPtr(p, tag, prot)` for an address robigo
+    /// only compares, never dereferences (a context record's, a
+    /// connection's id): `addr` is the pointer's untraced word, `tag` and
+    /// `prot` its traced fields.
+    ///
+    /// Inline, so its allocation is compiled where it is called: a call
+    /// of the heap's `alloc_node` with `EXTPTRSXP` here made the copy
+    /// rtcore's `cons` and `lcons` share slower (s3 +0.3%).
     // R: memory.c:R_MakeExternalPtr
     #[inline]
     pub fn extptr<'g>(&'g self, addr: usize, tag: Ref<'g>, prot: Ref<'g>) -> Result<Ref<'g>, NeedGc> {
@@ -267,6 +284,12 @@ impl Cx {
         }
     }
 
+    /// GNU R's `mkCharLenCE`: the cached CHARSXP for `bytes`, marked `enc`
+    /// unless ASCII. `bytes` with a NUL is GNU R's error "embedded nul in
+    /// string: '...'": under `&Cx` it is a refusal (its
+    /// [`NeedGc::sexptype`] is [`EMBEDDED_NUL`]) that [`Cx::need_gc`], the
+    /// `&mut Cx` frame every refusal reaches (`build`, `retry_alloc`),
+    /// raises instead of collecting.
     // R: envir.c:mkCharLenCE
     pub fn mk_char<'g>(&'g self, bytes: &[u8], enc: Encoding) -> Result<Char<'g>, NeedGc> {
         if bytes.contains(&0) {
@@ -280,6 +303,9 @@ impl Cx {
         Ok(unsafe { Ref::from_sexp(c, self) }.as_char().unwrap())
     }
 
+    /// [`Cx::mk_char`] for bytes put together from CHARSXPs (which hold no
+    /// NUL) whose ASCII-ness the caller knows (`ascii` must be
+    /// `bytes.is_ascii()`): neither is scanned for. `paste`'s results.
     #[inline]
     pub fn mk_char_joined<'g>(&'g self, bytes: &[u8], ascii: bool, enc: Encoding) -> Result<Char<'g>, NeedGc> {
         debug_assert!(!bytes.contains(&0), "robigo: a NUL in bytes joined from CHARSXPs");
@@ -290,6 +316,8 @@ impl Cx {
         Ok(unsafe { Ref::from_sexp(c, self) }.as_char().unwrap())
     }
 
+    /// GNU R's `install`: the symbol named `name`. GNU R's name rules (no
+    /// empty name, `MAXIDSIZE`) are the caller's.
     pub fn install<'g>(&'g self, name: &[u8]) -> Result<Sym<'g>, NeedGc> {
         // SAFETY: one call into the core, which calls nothing of ours.
         // (DDVAL, names.c:mkSYMSXP's, comes with a new symbol: `sym::symbol_bits`)
@@ -326,6 +354,10 @@ impl Cx {
         Ok(unsafe { Ref::from_sexp(s, self) }.as_sym().unwrap())
     }
 
+    /// The symbol named `name` if the isolate has one: what GNU R's
+    /// `install` returns without allocating (L8's allocation parity: an
+    /// export collects only where GNU R's allocates, and `install` of a
+    /// known name never does).
     pub fn find_symbol<'g>(&'g self, name: &[u8]) -> Option<Sym<'g>> {
         // SAFETY: one read of the core, which calls nothing of ours.
         let s = unsafe { self.iso().core() }.find_symbol(name)?;
@@ -416,6 +448,14 @@ impl<'g, T> FreshVec<'g, T> {
         }
     }
 
+    /// Make this a growable vector of length `len` whose `len()` elements
+    /// so far are its capacity (GNU R's `SET_GROWABLE_BIT`,
+    /// `SET_TRUELENGTH` and `SET_STDVEC_LENGTH` in `EnlargeVector`): the
+    /// elements past `len` keep their values, the fill that
+    /// [`Cx::grow_in_place`] later exposes. A list's or character vector's
+    /// elements past `len` must be immortal (R_NilValue, `NA_STRING`): the
+    /// collector does not trace them. Panics if `len` exceeds the capacity,
+    /// or (debug builds) on a mortal element past it.
     pub fn set_growable(&mut self, len: usize) {
         assert!(len <= self.n, "robigo: a growable length {len} past the capacity {}", self.n);
         // SAFETY: a fresh vector of `n` elements: a pointer vector's are

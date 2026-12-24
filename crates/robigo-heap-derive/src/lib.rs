@@ -138,6 +138,10 @@ fn container_hooks(input: &DeriveInput) -> syn::Result<Hooks> {
     Ok(hooks)
 }
 
+/// The visitor's name in the generated body: a local variable with
+/// `Span::mixed_site()` hygiene (local variables resolve at the macro's
+/// definition site, everything else at the call site), so a field bound
+/// under its own name (even `__robigo_v`) cannot shadow it.
 fn visitor() -> Ident {
     Ident::new("__robigo_v", Span::mixed_site())
 }

@@ -399,6 +399,17 @@ rclear <- .Internal(bcClose(.Internal(formals(function(n) NULL)), .Internal(mkCo
 }), quote(i), 1L, quote(i + 1L), quote(i <- i + 1L), quote(n), quote(i > n), quote(if (i > n) break), quote(break), quote(O[[i]] <- if (i == 2L) next else i), 2L, quote(i == 2L), quote(if (i == 2L) next else i), quote(next), quote(O), quote(`[[<-`(`*tmp*`, i, value = if (i == 2L) next else i)), quote(`[[<-`(O, i, value = if (i == 2L) next else i)), 3L, quote(i == 3L), quote(if (i == 3L) id(next)), quote(id), quote(id(next)), .Internal(mkCode(c(12L, 40L, 0L, 1L), list(quote(next), `class<-`(c(NA, 0L, 0L, 0L), "expressionsIndex")))), `class<-`(c(NA, 0L, 0L, 0L, 1L, 1L, 2L, 2L, 3L, 3L, 4L, 4L, 4L, 1L, 1L, 5L, 5L, 6L, 6L, 7L, 7L, 7L, 8L, 8L, 7L, 7L, 7L, 7L, 9L, 1L, 1L, 10L, 10L, 11L, 11L, 12L, 12L, 12L, 13L, 13L, 12L, 12L, 1L, 1L, 9L, 9L, 16L, 16L, 16L, 1L, 1L, 16L, 16L, 9L, 9L, 9L, 9L, 1L, 1L, 17L, 17L, 18L, 18L, 19L, 19L, 19L, 21L, 21L, 21L, 21L, 21L, 21L, 19L, 19L, 19L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L), "expressionsIndex")))), `class<-`(c(NA, 1L, 1L, 1L, 1L, 1L, 1L, 1L, 4L, 4L, 4L, 5L, 5L, 7L, 7L, 7L, 9L, 9L, 9L, 9L, 9L, 9L, 9L, 3L, 3L, 3L), "expressionsIndex")))), globalenv()))
 "#;
 
+/// The translation's flag for bcEval's stale `INCLNKSTK` entry (#1115): a
+/// `next` or `break` taken out of a complex assignment's value, in a loop
+/// that is an argument, leaves the entry on bcEval's stack, and the loop's
+/// own step or end reads its state with the entry above it, where GNU R
+/// 4.6.2 fails (an error such as "invalid sequence argument in for loop",
+/// a C stack overflow or a segfault, as the stack's contents fall): the
+/// translation sets
+/// its flag before the jump and raises at the step (`fnext`) or the end
+/// (`fbreak`; `wcond`, left by its condition). A context `next` (from a
+/// promise: findcontext drops the stack's entries) clears the flag, so a
+/// plain `break` after it ends the loop with GNU R's value (`rclear`).
 #[test]
 fn a_loops_step_or_end_after_a_jump_out_of_an_assignments_value_raises() {
     let mut s = Session::jit();

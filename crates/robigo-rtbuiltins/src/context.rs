@@ -1,3 +1,12 @@
+//! context.c's `.Internal`s over C2's frame walks (`Cx::sys_context`,
+//! `Cx::sys_frame`, ...): `sys.parent`, `sys.call`, `sys.frame`,
+//! `sys.nframe`, `sys.calls`, `sys.frames`, `sys.on.exit`, `sys.parents`
+//! and `sys.function` (`do_sys`, one function for the nine), and
+//! `parent.frame`.
+//!
+//! `sys.function` returns the record's closure itself where GNU R returns
+//! a `duplicate` of it: the same closure value (`identical`), a different
+//! object only to code that modifies the result in place.
 use crate::coerce::vector::as_integer_warn as as_integer;
 use robigo_rtcore::{Args, ContextId, Cx, Frame, Out, RResult, Ref, Root, WalkError};
 

@@ -1,3 +1,56 @@
+//! Machine entries of the C API's exports (docs/g3.md §3 item 6, §6.5;
+//! the foreman's decision on H2's question): every export that may collect
+//! or exit is entered through a naked stub, generated per argument-count
+//! class by [`entry!`], that pushes the callee-saved registers C left in
+//! place just below its return address and calls the export's Rust body
+//! with the lowest of their addresses as one more argument. The body closes
+//! the C segment there ([`robigo_rtcore::enter_export`]): the segment holds
+//! C's frames and registers and no word of a Rust frame, which is never
+//! scanned (§3).
+//!
+//! The class is the number of integer-class arguments (x86-64 SysV: rdi,
+//! rsi, rdx, rcx, r8, r9; AAPCS64: x0-x7; a `double` goes in an SSE or
+//! SIMD register and does not count): the stub hands `lo` over in the next
+//! integer register, so the body is the export's own signature plus
+//! `lo: usize`. Classes 0 to [`INT_ARG_REGS`] - 1 exist; an export with
+//! more integer arguments is an [`entry_spilled!`] one, whose stub stores
+//! the argument registers below `lo` and hands the body their address and
+//! that of C's stack arguments. A constant assertion checks each export's
+//! class against its argument types ([`CArg::INT`]).
+//!
+//! The stubs are the only per-architecture code of the entries: each
+//! target's stubs push the callee-saved registers ([`__entry_stub`] and
+//! [`__entry_spill_stub`]; x86-64: rbp, rbx, r12-r15; aarch64: x19-x28 and
+//! the frame record x29/x30). Their one contract with the collector is that
+//! `lo` is the lowest of the saved-register slots: the scan of C's segment
+//! covers [`lo`, `hi`) as plain words, so the slots' order and the exact
+//! register set are free. They differ from robigo-heap's
+//! `spill_callee_saved`, which stores x19-x29 into a buffer of its own for
+//! the scan of a Rust caller's registers; neither reads the other's layout.
+//!
+//! The entries assume a little-endian target: [`SpilledArgs::next`] reads
+//! an argument narrower than a word from the low bytes of its saved
+//! register, so a big-endian target fails to compile.
+//!
+//! The body's arguments are rooted for its duration ([`CArg::enter`]: a
+//! `SEXP` becomes a [`Root`] of the export's scope, marked as seen by C
+//! under `ROBIGO_GC_MOVE=1`), and its result is handed back to C
+//! ([`CRet::to_c`]). An exit leaves through [`robigo_rtcore::Landing::jump`]
+//! once the body's frames hold nothing to drop.
+//!
+//! Exports that cannot collect, exit or run R code (accessors, `Rprintf`)
+//! are plain `extern "C"` functions or C (`api.c`), with no stub.
+//!
+//! The machine entries exist for x86-64 SysV and AAPCS64 (Linux and
+//! Apple's variant): other targets fail to compile (a naked stub per target
+//! is the way to add one; a register spill into the body's frame would put
+//! a Rust frame in the C segment, which §3 rules out).
+//!
+//! Two assumptions outside the Rust Reference are trusted here, as GNU R's
+//! own C trusts them: a `longjmp` over Rust frames that hold nothing to
+//! drop (RFC 2945's "plain old frames"; [`run`], `native.rs`), and a C++
+//! exception stopping at a frame without unwind tables (libgcc's
+//! behaviour), so it never unwinds through a body.
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "wasm32")))]
 compile_error!(
     "robigo-rtapi's machine entries (entry.rs) exist for x86-64, AAPCS64, and wasm32 only; another target needs its own entries"
@@ -211,6 +264,12 @@ pub unsafe fn run<T: CRet>(lo: usize, seg: &mut ScanSegment, f: impl FnOnce(&mut
     }
 }
 
+/// [`run`] for an export's machine entry ([`entry!`] and [`entry_spilled!`]):
+/// an exit leaving C through it is also traced when `ROBIGO_NATIVE_TRACE` is
+/// set ([`crate::native_trace`]), from the registers the stub pushed at `lo`
+/// (the one other caller of [`run`], grDevices' `run_native`, is robigo's
+/// own native, whose `lo` is laid out otherwise).
+///
 /// # Safety
 /// As [`run`], and `lo` is the stub's: the callee-saved registers
 /// `__entry_one!` / `__entry_spill_stub!` pushes, then the return address
@@ -392,6 +451,9 @@ macro_rules! __entry_stub {
     };
 }
 
+/// The machine stub of class `$n` (x86-64's above says what it does). The
+/// frame record (x29, x30) goes first and x29 points at it, so a frame-
+/// pointer walk crosses the stub; six pairs keep sp 16-byte aligned.
 #[cfg(target_arch = "aarch64")]
 #[macro_export]
 #[doc(hidden)]
@@ -642,6 +704,10 @@ macro_rules! entry {
     )*};
 }
 
+/// Like [`entry!`], but defines a crate-private (`pub(crate)`) machine entry
+/// without `#[unsafe(no_mangle)]`. Used for internal C-ABI callbacks inside
+/// `cdylib` crates such as `robigo-libr` so `rustc` does not add internal
+/// helper names to the dynamic symbol export table.
 #[macro_export]
 macro_rules! entry_internal {
     ($(

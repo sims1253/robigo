@@ -69,6 +69,9 @@ pub struct GTrans {
     pub by: c_double,
 }
 
+/// `Graphics.h:GPar` — C-compatible field ordering; snapshot bytes are produced and
+/// consumed only by `to_snapshot_bytes`/`from_snapshot_bytes` (self-consistent with
+/// this runtime, not byte-compatible with GNU R's C `GPar` RAWSXP snapshots).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct GPar {
@@ -219,6 +222,8 @@ impl SnapshotField for c_double {
     }
 }
 
+// (i8, not c_char: c_char is u8 on aarch64, c_uchar's impl below; the
+// byte is the same either way)
 impl SnapshotField for i8 {
     fn encode(&self, dst: &mut [u8]) {
         dst[0] = *self as u8;
@@ -529,6 +534,8 @@ impl GPar {
             };
         }
         let gp = gpar_snapshot_fields!(decode_all);
+        // `family` is read as a C string via `CStr::from_ptr(dp.family.as_ptr())`
+        // when querying `par("family")`, so restored snapshots must be NUL-terminated.
         if !gp.family.contains(&0) {
             return None;
         }
@@ -663,6 +670,8 @@ pub fn copy_gpar(src: &GPar, dst: &mut GPar) {
     *dst = *src;
 }
 
+/// Per-isolate storage for `BaseSystemState` instances keyed by 1-based tags
+/// stored in `GESystemDesc::system_specific`.
 struct BaseGraphicsTable(RefCell<Vec<Option<Box<BaseSystemState>>>>);
 robigo_rtcore::impl_blocking_ext!(BaseGraphicsTable);
 

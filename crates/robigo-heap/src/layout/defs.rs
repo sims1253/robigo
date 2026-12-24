@@ -1,3 +1,8 @@
+// The definitions of `robigo_heap::layout` (docs/g3.md §8, the appendix's
+// layout row): constants and `const fn`s only, reading nothing but
+// `crate::types`. robigo-heap's build.rs includes this file as a module of
+// its own and writes `robigo_layout.h` from [`TABLE`], so C reads the same
+// numbers (robigo-rtapi's api.c, robigo-rtcore's Defn.h).
 use crate::types::*;
 
 pub const GRANULE: usize = 16;
@@ -49,6 +54,12 @@ pub mod extdata {
     pub const SIZE: usize = OFF_RELEASE + super::WORD;
 }
 
+/// A compact sequence of robigo-rt's (`extra::vector::ALTREP_STORAGE_COMPACT_SEQ` /
+/// `AltrepStorage::CompactSeq`, owned by `OwnClass::CompactIntseq` or
+/// `OwnClass::CompactRealseq`): its data1 is the info, a standard REALSXP of
+/// `INFO_FIELDS` doubles whose payload is inline (`REAL0(info)` in `altclasses.c`).
+/// robigo-rtcore's `altrep::own` makes and reads it, and so does api.c
+/// (`RB_IS_COMPACT_SEQ_EXTRA`).
 // R: altclasses.c:compact_intseq_Length, compact_intseq_Elt
 pub mod own_seq {
     pub const INFO_LENGTH: usize = 0;
@@ -117,6 +128,26 @@ pub mod altrep {
     pub const OFF_CLASS: usize = super::node::OFF_TAG;
 }
 
+/// The word map of a slot frame (an ENVSXP with [`super::flags::SLOTS`],
+/// `crate::slots`; docs/g3.md §5.1): a node's words, reused, then the
+/// caller, the meta word and the slots.
+///
+/// ```text
+/// ENVSXP with flags::SLOTS: 64 + 32n bytes
+/// +0   header      flags SLOTS; gp ENVFLAGS (FRAME_LOCK, GLOBAL_FRAME, NO_SPECIAL_SYMBOLS)
+/// +8   ATTRIB
+/// +16  overflow    R_NilValue, or an overflow block (the same map, no shape)
+/// +24  ENCLOS      (the heap's one fixed environment field)
+/// +32  shape       R_NilValue, or the shape: a VECSXP of the inline slots' symbols
+/// +40  version     R_NilValue, or the frame's version box (fn_version)
+/// +48  caller      R_NilValue, or the environment the delayed slots of ORIGIN caller evaluate in
+/// +56  meta        capacity u32 (inline slots) | frame: next stamp u32; overflow block: slots used u32
+/// +64  slot[n]     32 bytes each:
+///        +0  key   symbol address | kind (bits 0-3)
+///        +8  val   by kind: an object, raw scalar bits, or null
+///        +16 aux   by kind: the expression of a delayed or forced slot, else null
+///        +24 meta  definition stamp (bits 0-31) | flags (bits 32-40)
+/// ```
 pub mod slots {
     pub const OFF_OVERFLOW: usize = super::node::OFF_CAR;
     pub const OFF_ENCLOS: usize = super::env::OFF_ENCLOS;
@@ -188,8 +219,43 @@ pub mod flags {
     pub const OBJECT: u8 = 0x01;
     pub const ALTREP: u8 = 0x02;
     pub const EXTDATA: u8 = 0x04;
+    /// Never marked, moved or freed (`Core::make_immortal`, and the
+    /// process's shared constants). The contract that comes with it:
+    /// - The collector does not trace an immortal object, so what it points
+    ///   at must be immortal too, or kept alive some other way, until a
+    ///   store into it passes the barrier ([`BARRIER`], set with this flag),
+    ///   which makes it a root of its heap.
+    /// - `SEEN_BY_C` skips it, unless it is frozen ([`FROZEN`]).
+    /// - Its reference count goes on as an ordinary object's does: the
+    ///   counts skip only the maximum ([`crate::Sexp::incref`]). The
+    ///   process's objects (the shared constants, the symbols and their
+    ///   names) are made with the maximum, so no isolate writes their
+    ///   headers.
+    /// - A shared constant (H5, `shared.rs`) takes no store at all: the
+    ///   barrier's slow path refuses it before writing anything.
     pub const IMMORTAL: u8 = 0x08;
     pub const BARRIER: u8 = 0x10;
+    /// One of the boot heap's frozen objects (`gc/freeze.rs`): set with
+    /// [`IMMORTAL`] by the freeze, cleared when the frozen-reachability pass
+    /// makes the object ordinary again. The store barrier's fast path tests
+    /// it with [`BARRIER`] (a store into a frozen object takes the slow
+    /// path, which notes a frozen value overwritten), and "is this frozen"
+    /// is this bit. The moving collector's `OLD` mark is a bit of its own
+    /// ([`super::extra::MOVED`]). Was the second
+    /// header mark color, retired when marks moved to the side bitmaps
+    /// (docs/core.md §10); RGenGC's "write-barrier unprotected" role it was
+    /// kept for is `extra::SEEN_BY_C`'s.
+    ///
+    /// A frozen object keeps its reference count, and the counts go on
+    /// ([`crate::Sexp::incref`]), so its count is the one it would have
+    /// with the freeze off, and a thaw keeps it (docs/ledger/g3/
+    /// 2026-12-03-h-frozen-counts.md, which replaced the boot bar's
+    /// amendment 3). So the bit is the heap's alone, set by the freeze's
+    /// walks on its own objects only: a frozen object's header is written
+    /// by its isolate's thread, and no object another isolate can read may
+    /// carry it. A segment shared between isolates (docs/core.md §10's
+    /// "frozen segment") is `IMMORTAL` without `FROZEN`, its objects at the
+    /// maximum count.
     pub const FROZEN: u8 = 0x20;
     pub const SLOTS: u8 = 0x40;
     pub const NO_TRACKREFS: u8 = 0x80;
@@ -258,6 +324,11 @@ pub mod gp {
         pub const ASSIGNMENT_PENDING: u16 = 1 << 11;
         pub const BINDING_LOCK: u16 = 1 << 14;
         pub const ACTIVE_BINDING: u16 = 1 << 15;
+        /// robigo's: a binding cell of an environment whose writes
+        /// robigo-rt's JIT routing counts ([`crate::extra::env::WATCH_WRITE`]).
+        /// The stores that skip the binding checks (`SET_BINDING_VALUE`'s
+        /// fast path) skip such a cell as they skip a locked one, so the
+        /// store that counts it takes it.
         pub const WATCHED: u16 = 1 << 13;
         const _: () = assert!(super::super::disjoint(&[
             super::S4 as u64,
@@ -308,8 +379,19 @@ pub mod gp {
 }
 
 pub mod extra {
+    /// The object was handed to C (a native routine's argument, an export's
+    /// result, a word a C frame pinned): sticky, since C may keep the
+    /// address where no collection looks. `ROBIGO_GC_MOVE=1` never moves
+    /// such an object. Set it with `Sexp::mark_seen_by_c`, which keeps the
+    /// other bits. On every type.
     pub const SEEN_BY_C: u16 = 1 << 4;
     pub const MOVED: u16 = 1 << 15;
+    /// The bits code tests without knowing the type: [`SEEN_BY_C`] and
+    /// [`MOVED`], and the code-source marks of [`cell`], which every
+    /// setter's write barrier tests on whatever node it writes into
+    /// (robigo-rtcore's `note_code_write`, the C API's setters). Every map
+    /// but the one that sets a bit leaves it clear, so these reads see 0 on
+    /// other types.
     pub const TYPE_BLIND: u16 = SEEN_BY_C | MOVED | cell::AST_SOURCE | cell::FORMALS_SOURCE;
 
     pub mod closure {
@@ -343,7 +425,17 @@ pub mod extra {
 
     pub mod cell {
         pub const TRACE: u16 = 1 << 1;
+        /// robigo-rt compiled code for GNU R's AST (its `Eval` profile)
+        /// from an expression this cell is part of. GNU R walks such an
+        /// expression live, so a write into the cell through a setter
+        /// (`SETCAR`, `SETCDR`, `SET_TAG`) makes that code stale
+        /// (robigo-rtcore's code floors, docs/g3.md §9.3). `duplicate` does
+        /// not copy it.
         pub const AST_SOURCE: u16 = 1 << 7;
+        /// Part of the formals (the spine or a default) of a closure
+        /// robigo-rt compiled. GNU R reads a closure's formals at every
+        /// call, whatever runs its body, so a write into the cell makes
+        /// every closure's code stale. `duplicate` does not copy it.
         pub const FORMALS_SOURCE: u16 = 1 << 13;
         pub const THEIRS: u16 = 1 << 10;
         const _: () = assert!(super::vector::TRACE == TRACE && super::closure::TRACE == TRACE);
@@ -363,6 +455,10 @@ pub mod extra {
         pub const WATCH_UNLOCK: u16 = 1 << 8;
         pub const WATCH_WRITE: u16 = 1 << 9;
         pub const CALL_LIVE: u16 = 1 << 6;
+        /// On a slot frame: R code or C had the frame as a value (a
+        /// context's `cloenv` or `sysparent` read as one), where no count
+        /// shows it, so the frame is never recycled (robigo-rtcore's
+        /// `env::recycle`, D5). Sticky until the frame is reused.
         pub const ESCAPED: u16 = 1 << 14;
         const _: () = assert!(super::super::disjoint(&[
             super::TYPE_BLIND as u64,
@@ -396,13 +492,31 @@ pub mod extra {
 
     pub mod vector {
         pub const TRACE: u16 = 1 << 1;
+        /// Class ownership bit (`#1273`): this ALTREP vector (`flags::ALTREP`)
+        /// is an instance of one of robigo-rt's own classes (TAG is robigo's
+        /// RAWSXP class object, not a package C method table).
+        ///
+        /// Ownership does **not** imply compact-sequence storage: fast paths
+        /// across Rust, Tier 1 JIT, and C (`api.c`) must branch on the
+        /// layout-generated [`ALTREP_STORAGE_MASK`] / [`super::super::AltrepStorage`]
+        /// representation discriminator, not on `OWN_ALTREP` alone.
+        /// Bit 2 is free on main and in all four X3 layout cells (a code
+        /// object takes bit 8, the h24 cells bit 0): H, 2026-11-17.
         pub const OWN_ALTREP: u16 = 1 << 2;
+        /// The boot heap's freeze leaves this object ordinary (robigo-heap's
+        /// `gc/freeze.rs`): set on a RAWSXP that is replaced soon after the
+        /// boot, so that its replacement writes over no frozen object. C1's
+        /// translation-cache stub sets it. The freeze tests it on RAWSXPs only.
         pub const NO_FREEZE: u16 = 1 << 3;
         pub const ALTREP_STORAGE_SHIFT: u32 = 5;
         pub const ALTREP_STORAGE_MASK: u16 = 0b11 << ALTREP_STORAGE_SHIFT;
         pub const ALTREP_STORAGE_PACKAGE: u16 = 0;
         pub const ALTREP_STORAGE_COMPACT_SEQ: u16 = 1 << ALTREP_STORAGE_SHIFT;
         pub const ALTREP_STORAGE_DEFERRED_STRING: u16 = 2 << ALTREP_STORAGE_SHIFT;
+        // `COMPACT_SEQ` is a single bit disjoint from `DEFERRED_STRING` and
+        // `PACKAGE` (0), and pattern `0b11` is never emitted (`AltrepStorage::extra_bits`),
+        // so hot paths (`Sexp::is_compact_seq`, C's `RB_IS_COMPACT_SEQ_EXTRA`) can
+        // test `(extra & ALTREP_STORAGE_COMPACT_SEQ) != 0` in one instruction.
         const _: () = assert!(ALTREP_STORAGE_PACKAGE == 0);
         const _: () = assert!(ALTREP_STORAGE_COMPACT_SEQ.is_power_of_two());
         const _: () = assert!((ALTREP_STORAGE_COMPACT_SEQ & ALTREP_STORAGE_MASK) == ALTREP_STORAGE_COMPACT_SEQ);
@@ -417,6 +531,11 @@ pub mod extra {
     }
 
     pub mod code {
+        /// The code object holds weak cache words (inline caches that
+        /// name an object without keeping it alive: docs/g3.md §6.1, the
+        /// appendix's `trace` row), which a collection clears after marking
+        /// when their object died. Reserved for C1: nothing sets it yet,
+        /// and the trace arm that reads it comes with the first cache.
         pub const WEAK_CACHE: u16 = 1 << 8;
         const _: () = assert!(super::super::disjoint(&[
             super::TYPE_BLIND as u64,
@@ -429,6 +548,14 @@ pub mod extra {
     }
 
     pub mod extptr {
+        /// The address word holds a move-epoch tag, not an address: an odd
+        /// integer, `(epoch << 1) | 1` ([`crate::Sexp::set_extptr_epoch`]),
+        /// the C API's `R_hashtab` validity stamp (its `HT_VALIDATE`, which
+        /// compares it with the heap's [`crate::Core::move_epoch`] and
+        /// rehashes on a mismatch). A heap image writes the word as it is
+        /// and refuses any other address outside the binary. Every address
+        /// store clears it: [`crate::Sexp::set_extptr_addr`], and the C API's
+        /// `R_SetExternalPtrAddr` and `R_ClearExternalPtr`.
         pub const EPOCH_TAG: u16 = 1 << 0;
         const _: () = assert!(super::super::disjoint(&[super::TYPE_BLIND as u64, EPOCH_TAG as u64]));
     }
@@ -446,12 +573,22 @@ impl AltrepStorage {
     #[inline(always)]
     pub const fn decode(is_altrep: bool, extra: u16) -> Self {
         if !is_altrep {
+            // Do not inspect `extra` here: callers such as `Ref::altrep_storage`
+            // and `Ref::needs_rooted_altrep` run on arbitrary SEXPs (e.g.
+            // `CHARSXP`, `ENVSXP`, `PROMSXP`, `SYMSXP`) whose `extra` bits
+            // belong to type-specific namespaces outside `extra::vector`.
             return Self::Contiguous;
         }
         match extra & extra::vector::ALTREP_STORAGE_MASK {
             extra::vector::ALTREP_STORAGE_COMPACT_SEQ => Self::CompactSeq,
             extra::vector::ALTREP_STORAGE_DEFERRED_STRING => Self::DeferredString,
             other => {
+                // Nobody writes 0b11 (`extra_bits` never emits it; C only
+                // reads these bits), so any nonzero value here is header
+                // corruption. The `PackageAltrep` fallback is deliberate and
+                // safe even in release builds: it routes every read through
+                // the rooted fallible `&mut Cx` tier rather than an inline
+                // layout read.
                 debug_assert!(
                     other == extra::vector::ALTREP_STORAGE_PACKAGE,
                     "robigo: unassigned ALTREP storage bits set in extra"

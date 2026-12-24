@@ -12,6 +12,17 @@ impl KmnsCallbacks for NoopKmnsCallbacks {}
 
 const BIG: f64 = 1.0e30;
 
+/// Hartigan-Wong k-means (`kmns.f:KMNS`).
+///
+/// - `a`: `m x n` column-major data matrix.
+/// - `c`: `k x n` column-major initial/output cluster centers.
+/// - `ic1`, `ic2`: length `m` (1-based cluster assignments).
+/// - `nc`, `an1`, `an2`, `ncp`, `live`, `wss`: length `k`.
+/// - `d`: length `m`.
+/// - `itran`: length `k + 1` (`itran[0]` on input holds `iMaxQtr`, the quick-transfer step limit).
+/// - `iter`: on input max iterations; on output number of iterations performed.
+/// - `ifault`: on input trace level (`iTrace`); on output fault code (`0` = ok, `1` = empty cluster,
+///   `2` = did not converge in `iter` steps, `3` = invalid `k`, `4` = quick-transfer step limit).
 // R: kmns.f:KMNS
 #[cold]
 #[allow(clippy::too_many_arguments)]

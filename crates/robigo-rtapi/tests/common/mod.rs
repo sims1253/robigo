@@ -1,3 +1,17 @@
+//! A session for the C API's tests: an isolate with the evaluator and the
+//! C API, its console captured, and `tests/support/capi_test.c` loaded:
+//! built once per test binary with `cc -fPIC -shared` against GNU R's public
+//! headers, robigo's `Rinternals.h` in front, as a package is.
+//!
+//! A [`Session::new`] has base, started GNU R's way ([`robigo_rtapi::boot`]:
+//! base's database tree of cargo's robigo-rt, the system profile and the
+//! rest of the start, the JIT's start), and so only in a process of its own:
+//! the start writes the process environment (the Renviron files, the system
+//! profile's `Sys.setenv`), which no test may do while libtest runs others
+//! beside it. A test that needs one is wrapped in [`booted`], which runs it
+//! again alone in a child of the test binary (the council's ruling 3 on
+//! deleting M1's loader, 2026-11-29). A [`Session::bare`] has no base and
+//! runs anywhere.
 #![allow(dead_code)]
 
 #[path = "db_tree.rs"]
@@ -43,11 +57,16 @@ pub fn support_so() -> &'static Path {
     })
 }
 
+/// `tests/support/<src>` built with `defines` (`-D...` flags) into
+/// `<name>.so`, in a directory named by what goes into it: `dyn.load` names
+/// an object by its file (`R_init_<name>`), so the name is the file's.
 pub fn support_object(src: &str, name: &str, defines: &[&str]) -> PathBuf {
     let src = root().join("crates/robigo-rtapi/tests/support").join(src);
     let defines: Vec<String> = defines.iter().map(|d| d.to_string()).collect();
     let key = support_key(&src, &defines);
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("capi_test-{name}-{key:016x}"));
+    // (made in build_support, under the lock: another test's cleanup, made
+    // under it too, would otherwise see the new directory empty and remove it)
     let out = dir.join(format!("{name}.so"));
     build_support(&src, &defines, &out);
     out
@@ -84,6 +103,9 @@ fn support_key(src: &Path, extra: &[String]) -> u64 {
 fn build_support(src: &Path, extra: &[String], out: &Path) {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
     let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
+    // the lookup, the refresh, a build and the cleanup under one lock of
+    // the directory's, which other processes take for theirs: a cleanup
+    // never removes an object between another run's lookup and refresh
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -94,6 +116,8 @@ fn build_support(src: &Path, extra: &[String], out: &Path) {
     std::fs::create_dir_all(out.parent().expect("a support object's directory"))
         .expect("making a support object's directory");
     if out.exists() {
+        // each use dates the object (before it is loaded): the cleanup
+        // below removes only what no run has used for a day
         if let Ok(f) = std::fs::OpenOptions::new().write(true).open(out) {
             let _ = f.set_modified(std::time::SystemTime::now());
         }
@@ -133,6 +157,8 @@ pub fn remove_stale_objects(dir: &Path, keep: &Path) {
         if p.is_dir() {
             let objects: Vec<PathBuf> =
                 std::fs::read_dir(&p).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+            // (an empty directory is dated by itself: `all` of none is true,
+            // and a directory made a moment ago must stay)
             let stale = if objects.is_empty() { old(&p) } else { objects.iter().all(|o| old(o)) };
             if stale {
                 let _ = std::fs::remove_dir_all(&p);
@@ -227,6 +253,13 @@ impl Drop for RemoveOnDrop {
     }
 }
 
+/// How long a child of [`booted`] may run before it is killed with its
+/// process group and reported as hung: well below every CI job that runs
+/// these tests (the rt job's 28 minutes is the shortest), so a hang reports
+/// its child's output before the runner kills the job, and far above the
+/// longest child measured (rdb_crosscheck's compiles of base's closures,
+/// about 20 s on the quick profile; a tortured boot without
+/// `ROBIGO_TORTURE_AFTER_START` takes seconds per session).
 const CHILD_SECS: u64 = 600;
 
 pub fn this_test() -> String {
@@ -245,6 +278,11 @@ pub fn booted(f: impl FnOnce()) {
     }
 }
 
+/// Whether this process is the child [`booted`] started for test `name`,
+/// and runs that one test alone: the marker names the test, the process
+/// that started it is this one's parent, and its arguments are exactly
+/// those [`run_child`] gave (so libtest runs this test and no other, on
+/// one test thread: the condition the environment's writes rest on).
 fn in_booted_child(name: &str) -> bool {
     let parent = std::os::unix::process::parent_id().to_string();
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
@@ -296,6 +334,9 @@ fn run_child(name: &str) {
     cmd.process_group(0).stdin(std::process::Stdio::null()).stdout(out).stderr(err);
     let mut child = cmd.spawn().expect("the booted test's process");
     let pid = child.id() as i32;
+    // the leader's end observed without reaping it (waitid's WNOWAIT): its
+    // zombie keeps the group's id, so the kill below cannot reach a group
+    // that reused it (robigo-rtcore's fork_tests.rs `isolated`)
     let until = Instant::now() + Duration::from_secs(CHILD_SECS);
     let ended = loop {
         // SAFETY: a zeroed siginfo is plain data, valid as an out-argument.
@@ -317,6 +358,8 @@ fn run_child(name: &str) {
         }
         std::thread::sleep(Duration::from_millis(10));
     };
+    // the group's other members (what the test left running), killed, as is
+    // the leader if it did not end; only then the leader reaped
     let others = group_members(pid);
     if !ended || !others.is_empty() {
         // SAFETY: our own process group, its id held by the unreaped leader.
@@ -444,6 +487,8 @@ impl Session {
         let mut s = Session { iso, out, err };
         // (the path as an R string literal)
         s.val(&format!("invisible(dyn.load({}))", lit(support_so())));
+        // (the library's log is per thread: a test that failed before it
+        // read the log must not leave entries for the next one)
         s.val("invisible(.Call(\"rt_log_take\"))");
         s
     }

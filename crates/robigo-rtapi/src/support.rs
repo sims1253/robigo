@@ -89,6 +89,9 @@ fn print_params_from_c(cx: &Cx) -> PrintParams<'static> {
     }
 }
 
+/// `R_opendir`'s (api.c) directory listed: recorded as a start's input
+/// (robigo-inputs) before the C library lists it.
+///
 /// # Safety
 /// `name` is null or a NUL-terminated string.
 pub(crate) unsafe extern "C" fn robigo_rtapi_note_dir_listed(name: *const c_char) {
@@ -270,6 +273,8 @@ pub unsafe extern "C" fn R_system(command: *const c_char) -> c_int {
     r
 }
 
+/// `R_tmpnam(prefix, tempdir)`: returns a `malloc`-allocated unique filename
+/// inside `tempdir` (caller frees with `free()`).
 // R: sysutils.c:R_tmpnam
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn R_tmpnam(prefix: *const c_char, tempdir: *const c_char) -> *mut c_char {
@@ -711,6 +716,7 @@ pub unsafe extern "C" fn Rf_utf8Valid(s: *const c_char) -> c_int {
     unsafe { Rf_mbcsValid(s) }
 }
 
+/// `Rf_utf8Toutf8NoPUA(s)`: pass-through UTF-8 string (no PUA remapping needed for ASCII/standard text).
 // R: util.c:utf8Toutf8NoPUA
 #[unsafe(no_mangle)]
 pub extern "C" fn Rf_utf8Toutf8NoPUA(s: *const c_char) -> *const c_char {

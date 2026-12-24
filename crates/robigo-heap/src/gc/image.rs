@@ -369,6 +369,12 @@ impl Tables {
         })
     }
 
+    /// Every address a small list names is a slot of a kind the list may
+    /// hold, so that even a forged compact table (its checksum recomputed)
+    /// makes the heap read nothing outside the image's segments for these
+    /// lists. The in-body tables (`ArenaSymTab`, `chars`, `core_syms`,
+    /// `printnames`, `frozen`) live in the unchecksummed body and are
+    /// trusted as `write_image`'s unmodified output (`crate::image::load`'s
     /// `# Safety` contract); only their descriptors (alignment, bounds,
     /// disjointness, power-of-two size, load factor) are checked in `parse`.
     fn check_lists(&self) -> Result<(), Miss> {
@@ -400,6 +406,14 @@ pub(crate) fn preflight(t: &Tables) -> Result<(), Miss> {
     Ok(())
 }
 
+/// Store `v`, an address, in the body's word `p` as a pointer: the same
+/// bits, and under Miri the provenance of the allocation it points into
+/// (one the loader exposed: the body, the process's objects), so that the
+/// heap's pointer reads of the word are valid there too. The whole 64-bit
+/// word ([`crate::put_ptr_word`], D1): on a 32-bit target the address and a
+/// zero high half. A value no address of this target can be (only a
+/// damaged body's, on a 32-bit target) is stored as the bits it is.
+///
 /// # Safety
 /// `p` is a writable, aligned word.
 #[inline(always)]
@@ -439,6 +453,16 @@ unsafe fn relocate(bitmap: &[u8], from: *mut u8, link: u64, len: u64, f: impl Fn
 
 // ---- the load ----------------------------------------------------------
 
+/// Make a heap of the image whose checked tables are `t` and whose body is
+/// `m` (at the link address if `fixed`). `read_reloc` supplies and verifies
+/// the trailing pointer bitmap on demand; it is not called on a fixed load
+/// into a pristine process.
+///
+/// Validation happens before any process global (`shared`, `arena`) is
+/// mutated, and the `!fast_arena` fallback verifies `reloc` and inspects
+/// symbols before calling `arena::adopt` or keeping the symbol segments.
+/// On the pristine fixed fast path, the in-body tables and symbol copies are
+/// trusted as `write_image`'s unmodified output without scanning O(N) body
 /// entries (`crate::image::load`'s `# Safety` contract).
 ///
 /// # Safety
@@ -462,6 +486,8 @@ pub(crate) unsafe fn install<'a>(
     // SAFETY: a word of the body (above).
     let wr = |off: usize, v: u64| unsafe {
         let p = body.add(off) as *mut u64;
+        // (written only when it changes: a page no load writes stays the
+        // file's, shared with every process that maps it)
         if *p != v || cfg!(miri) {
             put_word(p, v);
         }
@@ -496,9 +522,16 @@ pub(crate) unsafe fn install<'a>(
         }
     }
 
+    // Read and verify the relocation bitmap BEFORE touching process globals
+    // whenever we expect to relocate (either not fixed, or the process
+    // already has shared constants or symbols). On a fixed pristine load
+    // `reloc` is never read or checksummed.
     let pristine_hint = !crate::shared::made() && crate::arena::is_pristine();
     let mut reloc_buf = if !(fixed && pristine_hint && !cfg!(miri)) { Some(read_reloc()?) } else { None };
 
+    // Validate symbols read-only up front when we already know we'll take
+    // the non-pristine per-symbol adoption path, so a miss leaves the
+    // process untouched.
     struct SymInfo {
         id: u32,
         marker: bool,
@@ -551,6 +584,8 @@ pub(crate) unsafe fn install<'a>(
     };
     let mut sym_infos = if !pristine_hint { Some(inspect_syms(false)?) } else { None };
 
+    // -- the process segments' pseudo headers name "shared" (an address of
+    // this binary), before any of their objects is published
     let id = crate::shared::id_word() as u64;
     for seg in t.segments.iter().filter(|s| matches!(s.kind, Kind::Shared | Kind::Symbols | Kind::Names)) {
         let step = if seg.kind == Kind::Names { seg.len } else { BLOCK };
@@ -629,6 +664,10 @@ pub(crate) unsafe fn install<'a>(
     let mut finals: Vec<Sexp> = Vec::new();
     let mut img_ids: Vec<u32> = Vec::new();
     if !fast_arena {
+        // If the upfront read was skipped on a stale pristine hint (another
+        // thread initialized `shared` or `arena` before adoption), read and
+        // verify `reloc` and inspect symbols BEFORE mutating the arena or
+        // keeping the symbol segments.
         if reloc_buf.is_none() {
             reloc_buf = Some(read_reloc()?);
         }
@@ -768,6 +807,12 @@ pub(crate) unsafe fn install<'a>(
                 wr(off, tr(v));
             }
         }
+        // Every non-null slot of `core_syms` names an installed image symbol
+        // (never a marker); on a non-uniform load `tr(v)` (`translate(v)`)
+        // replaces it in place with `finals[i]`, the process's canonical
+        // symbol of that name, which hashes to the same linear-probe bucket
+        // (`sym_name_hash` depends only on the name bytes) and carries the
+        // `sym_id` the rebuilt `core.printnames` is keyed by.
         for slot in 0..t.core_syms.slots {
             let off = t.core_syms.off + 8 * slot;
             let v = rd(off);
@@ -853,10 +898,22 @@ pub(crate) unsafe fn install<'a>(
     core.precious = t.list(t.precious).map(obj).collect();
     core.arena_nodes = s[5] as usize;
     core.boundary_done = s[1] != 0;
+    // the image's ordinary objects load young: unmarked, their barrier not
+    // armed. The first collection is a full one (a new heap's first always
+    // is; this says so for the image too), which marks them and arms the
+    // barrier of each survivor, so they are old from then on. The test
+    // `a_loaded_heaps_first_collection_is_full_and_leaves_its_ordinary_survivors_old`
+    // pins it; the ledger's "Generation on load" has why and what it costs.
     core.next_major = true;
     core.sizes.nodes_in_use += heap_objects + core.arena_nodes;
     core.sizes.valloc += s[8] as usize;
     core.sizes.set_image_words([s[9], s[10], s[11], s[12], s[13], s[14]]);
+    // a new move epoch, one past the writer's, at every load: the writer
+    // lays every object out anew in the image's range, so no object is at
+    // the address it had when a table of the writer's heap was keyed on it,
+    // even at the link address. An address-keyed table (an `R_hashtab`,
+    // whose stamp is an epoch tag the image keeps as written) then rehashes
+    // at its first use.
     core.move_epoch_base = s[15].wrapping_add(1);
     core.retrigger();
     let roots = t.list(t.roots).map(|a| if a == 0 { Sexp::NULL } else { obj(a) }).collect();
@@ -867,6 +924,13 @@ pub(crate) unsafe fn install<'a>(
 
 // ---- the writer --------------------------------------------------------
 
+/// The bytes of `x`'s slot of `slot` bytes that hold the object: a standard
+/// vector's header and its `length` elements (a CHARSXP's with its NUL), a
+/// slot frame's header and its `capacity` slots, or a node's size. The rest
+/// (a slot's padding, a growable vector's spare capacity, a reused slot's
+/// stale tail) the heap may never have written: the image has zeros there,
+/// so its bytes are a function of the graph alone and carry no stale words.
+///
 /// # Safety
 /// `x` is a live object.
 pub(crate) unsafe fn defined_bytes(x: Sexp, slot: usize) -> usize {
@@ -940,6 +1004,13 @@ impl ObjectRefusal {
     }
 }
 
+/// Classify whether a live heap object `x` belongs to a kind that
+/// [`Core::write_image`] refuses to serialize.
+///
+/// Shared between [`Walk::reach`] and [`super::audit::AuditWalk::reach`] so
+/// the live-heap audit's refusal inventory stays in lockstep with the image
+/// writer.
+///
 /// # Safety
 /// `x` is a live object of the current heap (not null, not shared).
 pub(crate) unsafe fn classify_object_refusal(x: Sexp, bin: usize) -> Option<ObjectRefusal> {
@@ -961,6 +1032,9 @@ pub(crate) unsafe fn classify_object_refusal(x: Sexp, bin: usize) -> Option<Obje
         if t == EXTPTRSXP {
             let p = x.sexp_at(extptr::OFF_ADDR).addr();
             if e & crate::extra::extptr::EPOCH_TAG != 0 {
+                // a move-epoch tag (`R_hashtab`'s stamp), written as it
+                // is: a load that moves objects starts a new epoch, so
+                // the stamp no longer matches and the table rehashes
                 if p & 1 == 0 {
                     return Some(ObjectRefusal::ExternalPointer);
                 }
@@ -1039,6 +1113,9 @@ impl Walk<'_> {
             }
             if let Some(kind) = classify_object_refusal(x, self.bin) {
                 let admitted = kind == ObjectRefusal::ExternalPointer && self.admit.extptrs.contains(&a);
+                // EXTDATA stays refused even in audit mode: its payload pointer
+                // is neither image-range nor writer-heap addressable, so neither
+                // the bitmap scan nor the stale-address check can report it.
                 if !admitted && (!self.audit_only || kind == ObjectRefusal::ExternalData) {
                     return Err(kind.into_refusal());
                 }
@@ -1427,6 +1504,8 @@ impl Core {
                 }
                 if x.typ() == EXTPTRSXP && x.extptr_epoch().is_none() {
                     if admit.extptrs.contains(&x.addr()) {
+                        // Zero the rebuilt external pointer's address word so
+                        // no stale writer C-heap address enters the image body.
                         *(bp.add(o.off + extptr::OFF_ADDR) as *mut u64) = 0;
                     } else {
                         let p = x.sexp_at(extptr::OFF_ADDR).addr();

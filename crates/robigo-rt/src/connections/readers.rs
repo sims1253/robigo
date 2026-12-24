@@ -761,6 +761,8 @@ pub fn do_readdcf(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
                     return Err(cx.error(&format!("Line starting '{} ...' is malformed!", dcf_head(line))));
                 }
             }
+            // (a last line without a newline: Rconn_getline2 is called
+            // again, and reads the end, as GNU R's loop does)
         }
         if blank_skip {
             recs.pop();

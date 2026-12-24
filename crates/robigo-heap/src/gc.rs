@@ -1,3 +1,23 @@
+//! The collector and the allocation entry points: a non-moving
+//! mark-region heap (blocks, size classes: `heap.rs`) with precise roots
+//! (the embedder's [`Trace`] state, the precious set, weak references) and
+//! a conservative scan of the C segments of the machine stack. Ported from
+//! the bake-off's `mm-gc` (`experiments/memory`), which measured this
+//! design against reference counting (`docs/ledger/memory.md`).
+//!
+//! **Allocation never collects** (docs/g3.md §3). The poll-only path
+//! counts GNU R's heap sizes and, when the trigger is crossed, sets
+//! [`GC_DUE`] in the poll word; it refuses ([`NeedGc`]) only what it cannot
+//! serve without collecting (a limit, a refused mapping). Collections run
+//! when the embedder asks for one, with its roots: at a safepoint
+//! ([`Core::safepoint`]), before an allocation under `&mut Cx`
+//! ([`Core::alloc_rooted`], [`Core::make_room`]), or explicitly
+//! ([`Core::collect`]).
+//!
+//! **No Rust frame is ever scanned.** The conservative scan reads only C
+//! segments: the frames of package code between a native entry, which
+//! opens one (`robigo_heap_try_call65`), and the export it called, which
+//! closes it ([`Core::close_scan_segment`]) before it may collect.
 use crate::heap::{
     BLOCK, Block, CLASS_NONE, DATA_OFF, Heap, MAX_MEDIUM, OWNER_EMPTY, OWNER_NONE, Remembered, SIZES, START_WORDS,
     remembered_of,
@@ -22,6 +42,10 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
+/// Free slots or bump space left in a block (the sweep re-lists such
+/// blocks: it resets the allocation cursors, and a block left off every
+/// list would keep its unused space until all its objects died).
+///
 /// # Safety
 /// `b` must be a block of this heap assigned to a size class.
 unsafe fn block_has_room(b: *mut Block) -> bool {
@@ -31,6 +55,8 @@ unsafe fn block_has_room(b: *mut Block) -> bool {
     }
 }
 
+/// `alloc_vector` of a type without elements: tracing the result would read
+/// its length word as a car.
 #[cold]
 #[inline(never)]
 #[track_caller]
@@ -62,8 +88,17 @@ fn request_cells(req: NeedGc) -> Result<usize, AllocError> {
 
 pub type ReleaseFn = unsafe extern "C" fn(usize);
 
+// Stored at OFF_EXTDATA_RELEASE of EXTDATA objects, which C can see: one
+// word, and null for None (a guarantee of `Option<fn>`, so capi's disarming
+// write of 0 is `None`).
 const _: () = assert!(std::mem::size_of::<Option<ReleaseFn>>() == std::mem::size_of::<usize>());
 
+/// Take an EXTDATA object's release call, leaving `None` in its place: the
+/// call is spent once taken, so of the sweep that finds the object dead and
+/// the heap's drop, whichever takes it first is the only one to run it
+/// (also when a panic unwinds out of a collection and the heap is dropped
+/// mid-sweep).
+///
 /// # Safety
 /// `p` must be an object made by [`Core::alloc_extdata`] (flag EXTDATA)
 /// whose slot has not been reused.
@@ -77,18 +112,41 @@ unsafe fn take_extdata_release(p: *mut u8) -> Option<(ReleaseFn, usize)> {
     }
 }
 
+/// The poll word's bit the allocator sets when a collection is due (docs/g3.md
+/// §3 item 1: `cx.poll |= GC_DUE`). The heap owns this bit only: the
+/// embedder may keep other reasons to stop in the same word
+/// ([`Core::set_poll_word`]).
 pub const GC_DUE: u32 = 1;
 
 pub const PROF_DUE: u32 = 1 << 1;
 
 pub const JIT_RETIRE_DUE: u32 = 1 << 2;
 
+/// The size from which an allocation under `&Cx` should go through
+/// [`Core::alloc_rooted`] instead (docs/g3.md §3 item 3; measured, starting
+/// at 1 MiB): a `&Cx` request this large made while a collection is due is
+/// counted ([`GcStats::large_while_due`]), and fails CI. A slot frame
+/// ([`Core::alloc_slot_frame`]) this large is never counted: it is refused
+/// ([`NeedGc::SLOT_FRAME`]) where `alloc_rooted` would collect first, and
+/// its maker collects and retries; with collections inhibited, when none
+/// can run first, it is made and the collection waits.
 pub const LARGE: usize = 1 << 20;
 
 pub fn overshoot_bound(live_bytes: u64) -> u64 {
     (32u64 << 20).max(live_bytes / 10)
 }
 
+/// An allocation the poll-only path refused: it could not be served
+/// without collecting first, or at all (a vector or node limit, a refused
+/// mapping, a size past the address space). The request, so that the
+/// caller can retry exactly it through `&mut Cx` ([`Core::make_room`],
+/// [`Core::alloc_rooted`]), where the answer is a collection or GNU R's
+/// error ([`AllocError`]); docs/g3.md §3 item 5.
+///
+/// One word, so that `Result<Sexp, NeedGc>` comes back in two registers:
+/// the SEXPTYPE in the top byte, the length below. A length of 2^56 or
+/// more (no R vector has one: `R_XLEN_T_MAX` is 2^52) is kept as 2^56 - 1,
+/// past the address space either way.
 #[must_use = "an allocation failed: retry it through &mut Cx"]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct NeedGc(u64);
@@ -98,6 +156,10 @@ impl NeedGc {
 
     pub const SLOT_FRAME: u8 = 0xfe;
 
+    /// A request for `length` elements of SEXPTYPE `sexptype`. For a node,
+    /// `length` is 1; for an external-data vector, which GNU R counts as a
+    /// node, 0; for a CHARSXP, its bytes without the NUL; for a slot frame
+    /// ([`NeedGc::SLOT_FRAME`]), its slots.
     #[inline(always)]
     pub const fn new(sexptype: u8, length: usize) -> NeedGc {
         let n = if length as u64 > Self::LENGTH { Self::LENGTH } else { length as u64 };
@@ -124,6 +186,8 @@ impl std::fmt::Debug for NeedGc {
     }
 }
 
+/// An allocation that failed after collecting: GNU R's errors (memory.c),
+/// which the embedder raises with no call (`errorcall(R_NilValue, ...)`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AllocError {
     VectorMemory { limit: Option<usize> },
@@ -239,6 +303,9 @@ pub struct GcStats {
     pub bytes_allocated: u64,
     pub collections: u64,
     pub frees: u64,
+    /// The bytes and objects of this heap's memory the last sweep kept:
+    /// not the process-shared constants and symbols, which `nodes_in_use`
+    /// (GNU R's count) includes.
     pub live_bytes: u64,
     pub live_objects: u64,
     pub collect_total_ns: u64,
@@ -286,6 +353,13 @@ fn torture_from_env() -> (i32, i32) {
     (if wait > 0 { wait } else { gap }, gap)
 }
 
+/// `ROBIGO_TORTURE_BUDGET=N,G`: a test hook, not a GNU R setting. The
+/// environment's torture (gctorture's forced collections; robigo-rtcore's
+/// `ROBIGO_RETRY_TORTURE` refusals) runs in full for its first `N` events,
+/// then at every `G`-th: a long loop meets the same allocation sites
+/// millions of times, and its later rounds repeat its first. Unset or empty
+/// (the default): every event. A torture the program sets itself
+/// (`gctorture(TRUE)`) is never thinned.
 #[derive(Clone, Copy, Debug)]
 pub struct TortureBudget {
     full: u64,
@@ -323,6 +397,18 @@ impl TortureBudget {
     }
 }
 
+/// `ROBIGO_TORTURE_AFTER_START`: a test hook, not a GNU R setting. `1`
+/// asks the embedder that arms it (robigo-rt's front end: where it arms
+/// `ROBIGO_FAIL_ALLOC_AT`) to hold the environment's gctorture
+/// (`R_GCTORTURE`, `ROBIGO_GCTORTURE`) and `ROBIGO_GC_MOVE`'s moves through
+/// the start ([`Core::hold_torture_until_armed`], then
+/// [`Core::arm_after_start`]), so a torture run does not torture every
+/// case's start. The heap never reads it itself: an embedder that would not
+/// arm must not hold. Unset (the default) is GNU R's: InitMemory reads the
+/// torture settings, and the whole start runs under them.
+///
+/// # Panics
+/// On a value other than unset, empty, `0` or `1`.
 pub fn torture_after_start_from_env() -> bool {
     match robigo_inputs::var("ROBIGO_TORTURE_AFTER_START").as_deref() {
         Ok("1") => true,
@@ -359,6 +445,10 @@ pub struct Core {
     sweep_kinds: [u64; 3],
     mark_stack: Vec<Sexp>,
     epoch: u64,
+    /// the epoch of the most recent major (full) collection (starts at 1 so
+    /// freshly allocated large chunks with epoch 0 are young): a large chunk
+    /// with stored epoch >= `full_epoch` is marked (old or marked in this
+    /// collection).
     full_epoch: u64,
     gen_gc_enabled: bool,
     minor_since_major: u32,
@@ -366,16 +456,32 @@ pub struct Core {
     has_sticky_marks: bool,
     arm_barriers: bool,
     young_chars: Vec<Sexp>,
+    /// Mortal old pointer-bearing vectors (`VECSXP`/`STRSXP`/`EXPRSXP`) whose
+    /// writable payload C may hold (`extra::SEEN_BY_C`), rescanned on every
+    /// minor collection and rebuilt on every major collection (Ruby RGenGC
+    /// write-barrier-unprotected rule, docs/core.md §11).
     unprotected_old: Vec<Sexp>,
     in_minor_mark: bool,
+    /// Set by `mark_obj` during minor tracing when it touches a non-tenured
+    /// (`age < 2`) large chunk, so the parent stays in `old_dirty` until the
+    /// large chunk is either freed or tenured.
     saw_young_large: bool,
     keep_dirty: Vec<Sexp>,
     alloc_since_gc: usize,
     sizes: HeapSizes,
+    /// cached CHARSXPs marked by this collection, and immortal ones: when
+    /// they add up to the table's size nothing in it died, and the prune
+    /// (a cache miss per entry: 1.3 s for 10M strings) is skipped
     marked_chars: usize,
     immortal_chars: usize,
+    /// Positive: safepoints do not collect, and a collection due stays due
+    /// (GNU R's `R_GCEnabled` off: `R_gc_internal` postpones). Allocation
+    /// never collects either way; [`Core::collect`] still does.
     pub gc_inhibit: u32,
     collecting: bool,
+    /// a panic unwound out of a collection's marking or moving: objects may
+    /// be forwarded copies and marks half set, so no collection runs again
+    /// (the heap can only be dropped)
     poisoned: bool,
     #[cfg(feature = "test-support")]
     fault_panic_on_collect: bool,
@@ -388,6 +494,9 @@ pub struct Core {
     stack_top: usize,
     stack_lo: usize,
     open: OpenSegment,
+    /// The closed C segments, innermost first: C code that called an
+    /// export (see [`Core::close_scan_segment`]). The nodes live in the
+    /// exports' frames.
     scan_chain: *const ScanSegment,
     force_wait: i32,
     force_gap: i32,
@@ -406,6 +515,11 @@ pub struct Core {
 
     chars: crate::chars::CharTable,
     syms: crate::symtab::SymTable,
+    /// each symbol's PRINTNAME in this heap, by its (global) id: a CHARSXP
+    /// of this heap's cache, immortal (null: not installed here). Symbols
+    /// are shared and immutable, a PRINTNAME is what R code sees of a name,
+    /// so it is the isolate's (H5, §4 (B)): GNU R's one CHARSXP per string
+    /// holds in every isolate.
     printnames: crate::image::buf::SexpBuf,
     arena_nodes: usize,
 
@@ -447,11 +561,27 @@ pub struct Core {
     freeze_full_now: bool,
     freeze_checking: bool,
     freeze_reach: Vec<Sexp>,
+    /// GNU R's `R_weak_refs`: the weak references (WEAKREFSXP) not yet
+    /// finalized, ready ones (`READY_TO_FINALIZE`, their key dead or the
+    /// session ending) included, oldest first (`R_weak_refs` reversed).
+    /// A reference leaves it when its finalizer is about to run
+    /// ([`Core::pop_finalizable_before`]): a null entry until the pass
+    /// ends, so a pass's positions never move and taking one out is O(1)
+    /// (a removal would shift every newer one: a pass quadratic in the
+    /// list). Every walk of the list skips them.
     weak_refs: Vec<Sexp>,
     finalizers_pending: bool,
     releases: Vec<(ReleaseFn, usize)>,
+    /// The store barrier's log ([`Sexp::store`]): immortal objects
+    /// something was stored into (a symbol's value, attributes set on a
+    /// shared constant), traced on every collection. Each is logged once:
+    /// the log clears the object's [`flags::BARRIER`]. Its own allocation,
+    /// which every block header points at ([`crate::heap::Remembered`]).
     remembered: Box<Remembered>,
     move_epoch_base: u64,
+    /// The image this heap was loaded from (`crate::image`): its mapping,
+    /// which holds the image's blocks until the heap ends. Last, so that
+    /// every other field (the heap's chunk list among them) drops first.
     image: Option<crate::image::map::Mapping>,
 }
 
@@ -509,6 +639,20 @@ unsafe fn queue_late(x: Sexp, slot: *mut Sexp, v: Sexp) {
     }
 }
 
+/// [`note_overwritten`] for a store of `v` into frozen `x` at `slot`. A
+/// frozen promise's PRENV cleared over a pinned lazy-load frame (forcing one
+/// of base's promises, step 2's (b)) takes no note while another counted
+/// promise uses the frame: a counted promise is one the freeze roots show
+/// directly (a base binding's value), so it reaches the frame by a path
+/// that does not go through the frame (Sol step 2 r5 S18), and removing it
+/// from those roots is noted itself. The frame's count drops, and the last
+/// counted promise's clear unpins it with a note, so the next pass decides
+/// the frame as GNU R's collector would once every promise using it was
+/// forced (Sol step 2 r4 S15). Writing the frame back is no clear (r5 S20).
+/// The count is a lower bound between walks: an uncounted promise (one the
+/// frame binds itself) clearing its PRENV takes one as well, which can only
+/// bring the pass early, never miss it (r6 S21).
+///
 /// # Safety
 /// As for [`store_slow`]; `x` is frozen.
 #[inline]
@@ -539,6 +683,10 @@ unsafe fn note_overwritten_in(x: Sexp, slot: *mut Sexp, v: Sexp) {
     }
 }
 
+/// The barrier of [`crate::Sexp::store_uncounted`]. Its old word may hold
+/// raw bits (an argument alias's slot), so it is not read: a store into a
+/// frozen object through it is noted as dirty whatever it overwrites.
+///
 /// # Safety
 /// As for [`store_slow`].
 #[cold]
@@ -598,6 +746,10 @@ unsafe fn barrier_slow(x: Sexp) {
             shared_store();
         }
         x.set_flag_raw(flags::BARRIER, false);
+        // A CHARSXP has nothing to trace, and must not be: `trace` would
+        // count it in `marked_chars` on top of `immortal_chars`, and with
+        // the sum inflated `prune_chars` could skip a table with dead
+        // entries.
         if x.typ() == CHARSXP {
             return;
         }
@@ -638,6 +790,18 @@ fn stack_pointer() -> usize {
     std::hint::black_box(&marker) as *const usize as usize
 }
 
+/// Can a word one past the end of `p`'s allocation be a C loop bound over
+/// `p`'s data (`REAL(x) + n`)? Only if `p` is a standard vector with its
+/// data inline. One at the end of a node, an environment or an external
+/// pointer is a pointer to the next slot's object (or a stale one), and it
+/// kept a dead neighbour's finalizer from running (capi
+/// `weak-keys-collections`, ledger 2026-11-11). The caller found `p`
+/// through `w - 1` with `w` on a granule boundary, so `w` is either inside
+/// `p`'s slot (then `resolve(w)` marked `p` already) or the end of `p`'s
+/// slot or large chunk: the allocation's end, whatever `p`'s length says
+/// now (`SETLENGTH` shortens a vector in place, and C may keep the end of
+/// the buffer it allocated).
+///
 /// # Safety
 /// `p` must be an allocated object (what `resolve` returns).
 #[inline]
@@ -679,6 +843,19 @@ impl ScanSegment {
         ScanSegment { lo: 0, hi: 0, prev: std::ptr::null(), routine: 0, regs: [0; 12] }
     }
 
+    /// The closed segments of the chain from `head`, innermost first, into
+    /// `out` as (its `lo`, the node's own address); how many, and whether
+    /// the walk stopped before the chain's end. For a diagnostic that walks
+    /// the chain from a fault handler (robigo-rtapi's `ROBIGO_NATIVE_TRACE`),
+    /// where a fault in the middle of an export's entry or return can leave
+    /// the chain half updated: nothing outside `[lo, hi)` is read. A node is
+    /// read only if it lies 8-aligned and whole in that range, above the
+    /// node before it (each node is in the frame of an export the next
+    /// inner one's export runs inside, so the chain goes outward, to higher
+    /// addresses, and a cycle is cut), and its `lo` is kept only if 8-aligned
+    /// in the range; the walk stops at the first that fails, or when `out`
+    /// is full.
+    ///
     /// # Safety
     /// `[lo, hi)` is readable memory (a live part of the thread's stack).
     pub unsafe fn walk_chain(
@@ -710,6 +887,10 @@ impl ScanSegment {
         (n, false)
     }
 
+    /// Store the callee-saved registers into the node, for an export whose
+    /// machine entry did not push them below its return address: first
+    /// thing in the export, before it changes one (registers its prologue
+    /// already saved are in its frame, above the node).
     #[inline(always)]
     pub fn spill_registers(&mut self) {
         spill_callee_saved(&mut self.regs);
@@ -722,6 +903,9 @@ impl Default for ScanSegment {
     }
 }
 
+/// The callee-saved registers, stored into `buf`: called first thing in an
+/// export, it keeps every value the C frames have in such a register, which
+/// later frames below would otherwise save out of the scan's reach.
 #[inline(always)]
 fn spill_callee_saved(buf: &mut [usize; 12]) {
     #[cfg(robigo_no_c)]
@@ -832,6 +1016,12 @@ fn parse_freeze_check(v: &str) -> Option<(u32, u32, u64)> {
 const QUIET_MAX_BYTES: usize = 256 - crate::layout::vector::OFF_DATA;
 const _: () = assert!(QUIET_MAX_BYTES.is_multiple_of(crate::heapsize::VSFAC));
 const _: () = assert!(crate::heapsize::payload_cells(QUIET_MAX_BYTES) <= u8::MAX as usize);
+// For each type the path makes (not CHARSXP, EXPRSXP or WEAKREFSXP):
+// its element size, the allocator's own `elt_size` so that the two
+// cannot drift, and one more than the longest vector whose payload
+// is at most QUIET_MAX_BYTES. Every other type has (0, 0), so that every
+// length declines, and so does a length past the limit, also a
+// negative one from C (a huge usize): one compare for all three
 const QUIET_SMALL: [(u8, u8); 32] = {
     const MADE: [u8; 7] = [LGLSXP, INTSXP, REALSXP, CPLXSXP, STRSXP, VECSXP, RAWSXP];
     let mut e = [(0u8, 0u8); 32];
@@ -846,6 +1036,11 @@ const QUIET_SMALL: [(u8, u8); 32] = {
     }
     e
 };
+// payload_cells of a payload of up to QUIET_MAX_BYTES, by its VECRECs,
+// padded with zeros to a power of two, so that the mask NCELLS - 1 keeps
+// every index in bounds with no check. The index of a payload the path
+// makes is at most QUIET_MAX_BYTES / VSFAC, which is below NCELLS, so the
+// mask never changes it and no padding entry is read.
 const QUIET_NCELLS: usize = (QUIET_MAX_BYTES / crate::heapsize::VSFAC + 1).next_power_of_two();
 const QUIET_CELLS: [u8; QUIET_NCELLS] = {
     let mut c = [0u8; QUIET_NCELLS];
@@ -873,6 +1068,8 @@ fn quiet_slot(bytes: usize) -> (usize, usize, usize) {
     use crate::heapsize::VSFAC;
     // (every type QUIET_SMALL takes has a vector's data offset)
     let size = granule_round(crate::layout::vector::OFF_DATA + bytes);
+    // (written out, not `div_ceil`: the sum cannot wrap, and it compiles
+    // to two instructions where div_ceil's remainder test takes five)
     #[allow(clippy::manual_div_ceil)]
     let cells = QUIET_CELLS[((bytes + VSFAC - 1) / VSFAC) & (QUIET_NCELLS - 1)] as usize;
     (size, cells, size / GRANULE - 1)
@@ -887,6 +1084,16 @@ impl Core {
         Self::new_inner(false, ov)
     }
 
+    /// A new heap for [`crate::image::load`]: leaves `chars`, `syms` and
+    /// `printnames` as empty placeholders so the loader can wire the image's
+    /// in-body tables without allocating and zeroing 64 KiB of throwaway
+    /// tables first.
+    ///
+    /// Contract with `crate::gc::image::install`: no table lookup or insert
+    /// may happen on the returned `Core` before `install` wires `chars`,
+    /// `syms`, `printnames`, `frozen`, and restores `immortal_chars` and the
+    /// shared constants' `blank_string`/`unbound`/`missing_arg` entries on
+    /// both its uniform and non-uniform paths.
     pub(crate) fn new_for_image() -> Box<Core> {
         Self::new_inner(true, crate::heapsize::HeapSizeOverrides::default())
     }
@@ -1005,7 +1212,13 @@ impl Core {
             move_epoch_base: 0,
             image: None,
         });
+        // every block and large chunk header points at the log, before the
+        // first allocation makes one
         c.heap.remembered = &*c.remembered as *const Remembered as *mut Remembered;
+        // R_NilValue, NA_STRING, R_BlankString, R_UnboundValue and
+        // R_MissingArg are the process's (`shared`, H5): counted here as if
+        // this heap had allocated them, as GNU R's InitMemory does, with ""
+        // in this heap's CHARSXP cache and the symbol ids after theirs
         let sh = crate::shared::shared();
         (c.nil, c.na_string, c.blank_string) = (sh.nil, sh.na_string, sh.blank_string);
         (c.unbound, c.missing_arg) = (sh.unbound, sh.missing_arg);
@@ -1027,6 +1240,9 @@ impl Core {
             }
             c.count(bytes, cells);
         }
+        // like InitMemory: once the constants exist. (ROBIGO_TORTURE_AFTER_START
+        // is not read here: the embedder that arms the hold decides it,
+        // Core::hold_torture_until_armed; every other one never holds)
         (c.force_wait, c.force_gap) = torture_from_env();
         if c.force_gap > 0 {
             c.torture_budget = TortureBudget::from_env();
@@ -1036,6 +1252,9 @@ impl Core {
         c
     }
 
+    /// Flag `x` immortal: never marked, never freed. Only for objects no
+    /// other object can be traced through to anything mortal.
+    ///
     /// # Safety
     /// `x` must be a live object of this heap. From here on the collector
     /// does not trace `x`: whatever it points at now must be immortal, or be
@@ -1060,6 +1279,18 @@ impl Core {
         }
     }
 
+    /// A frozen object asked to be immortal for good (a symbol's PRINTNAME
+    /// made of a frozen CHARSXP: Sol r1 S1): pinned, so that no
+    /// frozen-reachability pass thaws it. It stays on the frozen list until
+    /// the next pass drops it there. Pinned, it leaves the frozen graph, so
+    /// its frozen children may lose their last frozen edge: a dirty note
+    /// (Sol r2 S8), only if it has one (a CHARSXP has none: the first
+    /// symbols installed from frozen names ran a pass, step 2). Out of line:
+    /// `make_immortal` stays the flag store it was (#984's start).
+    ///
+    /// Its count goes on, as every immortal object's of a heap does
+    /// ([`Sexp::incref`]; docs/ledger/g3/2026-12-03-h-frozen-counts.md).
+    ///
     /// # Safety
     /// As for [`Core::make_immortal`]; `x` is frozen.
     #[cold]
@@ -1076,6 +1307,11 @@ impl Core {
         }
     }
 
+    /// An immortal object that is not frozen and holds a frozen one is a
+    /// root from now on (the remembered set): a frozen-reachability pass may
+    /// thaw that child, and ordinary marking traces an immortal object's
+    /// fields only when it is logged (Sol r2 S8).
+    ///
     /// # Safety
     /// `x` is live; its fields are null or live.
     #[inline(never)]
@@ -1109,6 +1345,9 @@ impl Core {
         }
     }
 
+    /// [`Core::make_immortal`] without the frozen-child check: the boot
+    /// heap's freeze, whose walk logs what it freezes itself.
+    ///
     /// # Safety
     /// As for [`Core::make_immortal`].
     pub(crate) unsafe fn make_immortal_raw(&mut self, x: Sexp) {
@@ -1202,6 +1441,17 @@ impl Core {
         }
     }
 
+    /// Take a symbol this heap did not install (one another isolate made:
+    /// symbols are the process's) as `install` of its name would: this
+    /// heap's PRINTNAME of it, from its own cache, and its entry in the
+    /// heap's table. A marker (a symbol named "" in no table, another
+    /// isolate's `R_RestartToken`) gets the shared "". Nothing for a symbol
+    /// this heap already has. Never collects.
+    ///
+    /// The one way, besides `install`, for a heap to take a symbol it did
+    /// not make: callers are the boundaries where a symbol of another
+    /// isolate enters (docs/core.md §10, A.2), which can return the error.
+    ///
     /// # Safety
     /// `s` must be a live SYMSXP.
     pub unsafe fn adopt_symbol(&mut self, s: Sexp) -> Result<(), NeedGc> {
@@ -1266,6 +1516,12 @@ impl Core {
         }
     }
 
+    /// Set [`GC_DUE`] in `word` from now on instead of in the heap's own
+    /// word: an embedder that polls one word for several reasons
+    /// (interrupts, pending finalizers) keeps it where its safepoints load
+    /// it. The bit's current state moves to `word`; the other bits of
+    /// `word` are the embedder's, and the heap only sets and clears its own.
+    ///
     /// # Safety
     /// `word` must stay valid, at this address, until the core is dropped
     /// or another word replaces it, and every access to it is atomic (the
@@ -1327,12 +1583,17 @@ impl Core {
         if self.force_wait > 0 || self.stats_mode != StatsMode::Off || self.fail_armed || self.profmem_cb.is_some() {
             (s.n_trigger, s.v_trigger) = (0, 0);
         } else if self.due {
+            // (near a vector limit the slow path refuses what GNU R's
+            // collection could not serve: `due_v_trigger` keeps it reached)
             (s.n_trigger, s.v_trigger) = (s.max_n_size, s.due_v_trigger());
         } else {
             (s.n_trigger, s.v_trigger) = (s.n_size, s.v_size);
         }
     }
 
+    /// A collection is due from here: set the poll word's bit and start
+    /// counting the overshoot (from the allocation that crossed, which is
+    /// not counted yet).
     #[cold]
     fn set_due(&mut self) {
         self.due = true;
@@ -1361,8 +1622,12 @@ impl Core {
         }
         #[cfg(debug_assertions)]
         let collections = self.stats.collections;
+        // (with collections inhibited, GNU R checks the vector limit only:
+        // R_gc_internal's `!R_GCEnabled` branch grows R_NSize unchecked)
         let within =
             if self.gc_inhibit > 0 { self.sizes.within_vector_limit(cells) } else { self.sizes.within_limits(cells) };
+        // near a vector limit, a request GNU R's collection could not make
+        // room for: refused, so the retry collects and reports as GNU R does
         if !within || (self.gc_inhibit == 0 && self.sizes.short_after_collection(cells)) {
             return Err(self.refused_at_limit(t, n, cells));
         }
@@ -1493,6 +1758,9 @@ impl Core {
         Ok(x)
     }
 
+    /// A `&Cx` request of [`LARGE`] bytes or more while a collection is
+    /// due: it should have collected first (docs/g3.md §3 item 3). Not a
+    /// slot frame, which [`Core::alloc_large`] refuses instead.
     #[cold]
     #[inline(never)]
     fn large_while_due(&mut self, t: u8, n: usize, bytes: usize) {
@@ -1540,6 +1808,16 @@ impl Core {
         Ok(x)
     }
 
+    /// A node (cons cell shape): LISTSXP, LANGSXP, CLOSXP, ENVSXP, ...
+    /// Never collects.
+    ///
+    /// One out-of-line body, compiled in this crate only: its machine code
+    /// cannot change with what else a calling crate allocates (LLVM gave
+    /// each crate's copy of an `#[inline]` one a shape of its own, from the
+    /// set of types that crate passed). The body is the fast path, with no
+    /// call, so it saves no registers; every other case goes to
+    /// [`Core::alloc_node_slow`].
+    ///
     /// # Safety
     /// `car`, `cdr` and `tag` must be live objects of this heap: they are
     /// reference counted here and traced by every later collection. Only
@@ -1578,6 +1856,8 @@ impl Core {
     /// `x` is a fresh node of type `t`; as for [`Core::alloc_node`].
     #[inline(always)]
     unsafe fn init_node(&self, x: Sexp, t: u8, car: Sexp, cdr: Sexp, tag: Sexp) {
+        // read before the field stores, which the compiler cannot tell from
+        // a store to `self.nil`: one load, shared with the header's
         let nil = self.nil;
         // SAFETY: `x` has node fields; `car`, `cdr` and `tag` are live (the
         // caller's contract, and nothing collected), and only an object's
@@ -1589,6 +1869,11 @@ impl Core {
             if node::has_aux(t) {
                 x.set_sexp_at(node::OFF_AUX, nil);
             }
+            // GNU R's constructors count the children they store; an
+            // external pointer's car is an address and a primitive's an
+            // offset, not objects
+            // (R_NilValue, the commonest child, is immortal: a pointer
+            // comparison spares reading its flags)
             if car != nil && !matches!(t, EXTPTRSXP | BUILTINSXP | SPECIALSXP) {
                 car.incref();
             }
@@ -1767,6 +2052,8 @@ impl Core {
             x.set_truelen(0);
             crate::put_ptr_word(x.0.add(extdata::OFF_PTR), data);
             *(x.0.add(extdata::OFF_OWNER) as *mut u64) = owner as u64;
+            // the whole word first: a function pointer is narrower on a
+            // 32-bit target (D1)
             #[cfg(target_pointer_width = "32")]
             {
                 *(x.0.add(extdata::OFF_RELEASE) as *mut u64) = 0;
@@ -1853,6 +2140,9 @@ impl Core {
         // a refusal after this one is told apart afresh
         self.refusal = None;
         let cells = request_cells(req)?;
+        // A poll-only refusal may be due to a hard limit or an OS allocator
+        // refusal: force a major collection so dead old objects and cached
+        // large chunks are reclaimed before giving up.
         self.next_major = true;
         // SAFETY: the caller's contract.
         unsafe { self.room_for(cells, Safepoint::Retry, roots)? };
@@ -1909,6 +2199,10 @@ impl Core {
         Ok(x)
     }
 
+    /// The cached CHARSXP for `bytes` with encoding bits `encbits` (a
+    /// combination of `gp::charsxp::{UTF8, LATIN1, BYTES}`; ASCII is computed here
+    /// and replaces the others, as mkCharLenCE does). The caller has
+    /// rejected embedded NULs. Never collects.
     pub fn mk_char(&mut self, bytes: &[u8], encbits: u16) -> Result<Sexp, NeedGc> {
         self.mk_char_or(bytes, encbits, || {})
     }
@@ -1918,6 +2212,8 @@ impl Core {
         self.mk_char_ascii_or(bytes, bytes.is_ascii(), encbits, on_miss)
     }
 
+    /// `mk_char` for bytes whose ASCII-ness the caller knows (`ascii`
+    /// must be `bytes.is_ascii()`): no scan.
     #[inline]
     pub fn mk_char_ascii(&mut self, bytes: &[u8], ascii: bool, encbits: u16) -> Result<Sexp, NeedGc> {
         debug_assert_eq!(ascii, bytes.is_ascii());
@@ -1957,6 +2253,11 @@ impl Core {
         let c = self.alloc_char(bytes, bits, h)?;
         // SAFETY: `c` is a new CHARSXP of this heap, and this table is its.
         unsafe { self.chars.insert(c) };
+        // The first collection is always major (prunes the whole table), so
+        // deferring young_chars tracking until after collection 0 avoids a
+        // 32 KiB allocation on startup (`--vanilla -e 1`), and skipping it
+        // under torture/gc_move/ROBIGO_GC_GEN=0 avoids dead work when minor
+        // collections are disabled.
         if self.stats.collections > 0 && self.gen_gc_enabled && !self.gc_move && !self.torture() {
             self.young_chars.push(c);
         }
@@ -2133,6 +2434,9 @@ impl Core {
         self.pop_finalizable_before(usize::MAX).map(|(w, _)| w)
     }
 
+    /// Release callbacks of external buffers the last
+    /// collections found dead. They never run inside a collection; the
+    /// API runs them at safe points.
     pub fn take_releases(&mut self) -> Vec<(ReleaseFn, usize)> {
         std::mem::take(&mut self.releases)
     }
@@ -2145,6 +2449,14 @@ impl Core {
         self.open.top
     }
 
+    /// Where the open segment's top is stored, for the C trampoline that
+    /// opens one at a native entry (`unwind::robigo_heap_try_call65`).
+    ///
+    /// Two words: the top, then the routine whose frames the segment holds
+    /// (the native callee's entry point, for the pin report's attribution:
+    /// `diag.rs`). A native entry writes both and restores both. The
+    /// address is good while the core neither moves nor is dropped: a
+    /// trampoline keeps it for as long as its routine runs.
     pub fn scan_top_slot(&mut self) -> *mut usize {
         (&raw mut self.open).cast()
     }
@@ -2153,6 +2465,25 @@ impl Core {
         self.call65_plain
     }
 
+    /// C code called an export: close the open C segment, from `lo` up to
+    /// its top, recorded in `seg`. From here until
+    /// [`Core::reopen_scan_segment`] nothing below `lo` is scanned: the
+    /// export and the code it runs keep objects only through precise roots,
+    /// and their stack words, stale ones of earlier frames included, decide
+    /// nothing.
+    ///
+    /// `lo` is exact, and the segment holds no Rust word, when the export's
+    /// machine entry pushed the callee-saved registers C left in place just
+    /// below its return address, before any Rust code of the export ran,
+    /// and passes the lowest of their addresses: the mirror of the native
+    /// entry's stub (`tests/heap.rs`'s `routine_collect` is such an entry
+    /// on x86-64). An export without one spills the registers into `seg`
+    /// ([`ScanSegment::spill_registers`]), whose `regs` are scanned with
+    /// the segment, and passes `seg`'s address: then the words of its own
+    /// frame above the node are in the segment too, and stale ones among
+    /// them keep what they point at alive (and, under today's order, a weak
+    /// reference's key: H2 step 6 ends that).
+    ///
     /// # Safety
     /// Every word of the C frames, and every callee-saved register value C
     /// left in place, must be in `[lo, top)` or in `seg`'s spilled
@@ -2184,6 +2515,13 @@ impl Core {
         }
     }
 
+    /// The C segments' whole state: the open segment (top and routine) and
+    /// the innermost closed one. A context saves it when it is pushed and a
+    /// jump to the context restores it (docs/g3.md §6.5, as GNU R restores
+    /// `R_PPStackTop`), so a `longjmp` that skipped an export's reopen (C
+    /// code leaving a cleanup by its own `longjmp`, cpp11) lands with the
+    /// state of the frame it lands in, and no dead segment node stays
+    /// linked.
     #[inline(always)]
     pub fn scan_state(&self) -> ScanState {
         ScanState { top: self.open.top, routine: self.open.routine, chain: self.scan_chain }
@@ -2229,6 +2567,10 @@ impl Core {
     }
 
     pub fn hold_torture_until_armed(&mut self) {
+        // (only a gctorture that is on is held: with moves alone held, a
+        // gctorture(TRUE) the start itself calls is not undone at the
+        // arming; and one held gives way to any setting the start makes,
+        // [`Core::gc_torture`])
         if self.force_wait > 0 {
             self.torture_held = Some((self.force_wait, self.force_gap));
             (self.force_wait, self.force_gap) = (0, 0);
@@ -2266,6 +2608,10 @@ impl Core {
 
     // R: memory.c:R_gc_torture (without PROTECTCHECK: no inhibit_release)
     pub fn gc_torture(&mut self, gap: i32, wait: i32) {
+        // (during ROBIGO_TORTURE_AFTER_START's hold, a setting the start
+        // makes itself, gctorture(FALSE) or another gap, is the start's:
+        // the held counters give way and the arming does not override it;
+        // a negative gap, NA's, sets nothing and keeps them)
         if gap >= 0 {
             self.torture_held = None;
             // (the program's own torture, not the environment's)
@@ -2295,6 +2641,8 @@ impl Core {
         (self.heap.min_addr, self.heap.max_addr)
     }
 
+    /// Whether `w` lies in memory this heap reserved (an object, free
+    /// space or a block header): no claim that an object starts there.
     pub fn in_heap(&self, w: usize) -> bool {
         self.heap.chunk_of(w).is_some()
     }
@@ -2326,6 +2674,8 @@ impl Core {
             if Some(p) == self.late.probe.skip_mark {
                 return;
             }
+            // marks live beside the objects (the block's mark bitmap, a
+            // large chunk's header word): marking never writes an object
             let b = (p.0 as usize & !(BLOCK - 1)) as *mut Block;
             if (*b).magic == 0x524f4249474f4241 {
                 let g = (p.0 as usize - Block::data_ptr(b) as usize) / GRANULE;
@@ -2361,6 +2711,10 @@ impl Core {
                     return;
                 }
                 *m = self.epoch;
+                // Still young (not yet tenured): do not arm BARRIER yet
+                // so it cannot enter `old_dirty` and become dangling if it
+                // dies in the next minor GC; `sweep_minor` arms BARRIER
+                // when `age` reaches 2.
                 false
             } else {
                 if *m >= self.full_epoch {
@@ -2532,6 +2886,15 @@ impl Core {
         unsafe { *(w.std_data() as *const Sexp).add(i) }
     }
 
+    /// GNU R's weak-reference protocol (memory.c RunGenCollect): values
+    /// and finalizers of references with live keys are live; references
+    /// whose key died are ready to finalize; every reference keeps its key,
+    /// value and finalizer alive this round (its finalizer pass clears
+    /// them). In three steps, so that the pin report can watch the C
+    /// segments between the decision and the keeping
+    /// ([`Core::weak_fixpoint`], [`Core::classify_weak_refs`],
+    /// [`Core::keep_weak_fields`]).
+    ///
     /// # Safety
     /// Only during a collection, after the roots are marked.
     unsafe fn process_weak_refs<const Y: bool>(&mut self) {
@@ -2602,6 +2965,13 @@ impl Core {
         }
     }
 
+    /// Every reference keeps its key, value and finalizer alive for this
+    /// round (RunFinalizers clears them). After the classification:
+    /// memory.c:RunGenCollect determines every ready key before keeping
+    /// keys and finalizers alive, and marking during the classification
+    /// would defer another finalizer of the same key (or a mutually
+    /// reachable key) by one collection.
+    ///
     /// # Safety
     /// As for [`Core::process_weak_refs`], after the classification.
     unsafe fn keep_weak_fields<const Y: bool>(&mut self) {
@@ -2651,6 +3021,12 @@ impl Core {
         }
     }
 
+    /// Mark what the words in `[from, to)` point at: a range of this
+    /// thread's stack, or a segment node's spilled registers. C reads the
+    /// words (shim.c's `robigo_heap_scan_words`, #745): they can be
+    /// uninitialized or exclusively borrowed by a suspended frame, which
+    /// Rust may not read. Rust sees only the values in the heap's range.
+    ///
     /// # Safety
     /// `[from, to)` is readable memory of this thread, read while marking.
     unsafe fn scan_words(&mut self, from: usize, to: usize) {
@@ -2683,6 +3059,8 @@ impl Core {
 
     fn scan_candidates(&self, v: usize) -> [Option<*mut u8>; 2] {
         let (min, max) = (self.heap.min_addr, self.heap.max_addr);
+        // (`max` itself is no object's address, but it is one past the end
+        // of the highest chunk's last object)
         let a = if v < max { self.heap.resolve(v) } else { None };
         let b = if v.is_multiple_of(GRANULE) && v > min {
             // SAFETY: `resolve` returns allocated objects, whose header
@@ -2728,6 +3106,11 @@ impl Core {
         true
     }
 
+    /// A full collection before allocating `size_needed` VECRECs; the heap
+    /// sizes are adjusted for it afterwards. Generic in the roots only:
+    /// the rest is [`Core::begin_collection`] and
+    /// [`Core::finish_collection`].
+    ///
     /// # Safety
     /// As for [`Core::collect`].
     // R: memory.c:R_gc_internal (RunGenCollect, then AdjustHeapSize after a
@@ -2746,12 +3129,27 @@ impl Core {
         // contracts of `preserve`, `register_weak_ref` and the store
         // barrier); the caller vouches for `roots`.
         unsafe {
+            // a panic out of marking and moving leaves the heap halfway
+            // (forwarded objects, `collecting` set): poisoned until both
+            // end, so an unwinding panic leaves it set and the heap is
+            // never collected again
+            // the lazy freeze (`freeze.rs`): the first collection after the
+            // boot boundary freezes, before anything is marked
+            // (poisoned first: a panic inside the freeze leaves headers
+            // flagged and a partial frozen list, Sol step 2 r1 S1)
             self.poisoned = true;
             #[cfg(feature = "test-support")]
             if self.fault_panic_on_collect {
                 self.fault_panic_on_collect = false;
                 panic!("robigo: fault-injected panic during GC collection");
             }
+            // Decide whether this collection runs as a minor (young-only) or
+            // major (full-heap) collection. Explicit `gc()`, debug modes
+            // (`gc_move`, `freeze_check`), freeze passes with pending work,
+            // OOM refusal tests, and scheduled major collections run full.
+            // Late-freeze batches are deferred to the next natural major
+            // collection so first-time base function calls on a large live
+            // heap do not force a full-heap scan.
             const MINOR_MAX: u32 = 100;
             let is_major = kind == Safepoint::Explicit
                 || self.stats.collections == 0
@@ -2801,6 +3199,8 @@ impl Core {
                 }
             }
 
+            // Major (full) collection: clear all sticky marks before any
+            // freeze pass or full mark runs.
             self.clear_all_marks();
 
             if self.boundary_drawn() {
@@ -2809,6 +3209,8 @@ impl Core {
             if self.boot_boundary.is_some() {
                 self.freeze_at_boundary(roots);
             }
+            // the frozen-reachability pass (`freeze.rs`) before anything is
+            // marked: what the frozen graph no longer reaches thaws
             self.frozen_pass(roots);
             let batch = self.freeze_late();
             // (this collection's snapshot only: r4 S10)
@@ -2852,8 +3254,14 @@ impl Core {
                 }
             }
             if self.young_collection() {
+                // ROBIGO_GC_MOVE=young:N (mover.rs): the pins first, then a
+                // marking that copies the young objects as it reaches them
                 self.pin_segments();
                 self.mark_heap_roots_young();
+                // the root walk's `dyn Visitor` instance, the full mover's
+                // too (`forward_roots`): no third instance of it in the
+                // embedder's crate, where its size moved inlining (H8: s3
+                // +0.9% instructions)
                 roots.trace::<dyn Visitor>(&mut mover::MarkYoung(self));
                 self.mark_rest_young();
                 self.retire_young();
@@ -2874,6 +3282,9 @@ impl Core {
     }
 
     fn begin_collection(&mut self) -> (Instant, usize) {
+        // the stack bounds below are Miri's empty stub, and the collection
+        // would call the C shim: say so rather than fail at either (a
+        // branch, so that what follows stays reachable code under Miri)
         if cfg!(miri) {
             panic!(
                 "robigo: a collection under Miri (the collector calls the heap's C shim): mark the test #[cfg(not(miri))]"
@@ -2933,6 +3344,10 @@ impl Core {
                     self.weak_refs[i] = w;
                 }
             }
+            // immortal objects are never marked, but their fields can
+            // change (a symbol's value, attributes set on a constant): the
+            // store barrier logged them (nothing stores during a collection,
+            // so the log is not borrowed elsewhere)
             let log = &*self.remembered.0.get();
             self.mark_stack.extend_from_slice(log);
         }
@@ -2945,6 +3360,8 @@ impl Core {
         // context of matching types, on the core's thread.
         unsafe {
             self.trace_y::<Y>();
+            // ROBIGO_GC_FREEZE_CHECK: after the strong trace, before weak
+            // references and C segments can mark what it missed (Sol r2 S5)
             if self.freeze_checking && !Y {
                 self.check_frozen_marked();
                 if std::mem::take(&mut self.freeze_full_now) {
@@ -2952,6 +3369,10 @@ impl Core {
                     freeze::note_full_check(self.freeze_full_checks);
                 }
             }
+            // docs/g3.md §3, "What a collection marks" (L8): precise roots
+            // (above), weak references and finalizers decided on them alone,
+            // then the C segments as pins: what a C word reaches stays
+            // allocated, and decides nothing.
             if !Y && self.diag.is_some() {
                 self.weak_and_segments_diag();
             } else {
@@ -3265,6 +3686,17 @@ impl Core {
         self.chars = chars;
     }
 
+    /// Change a live object in place (`change`) where the change may alter
+    /// its vector cells (`heapsize::object_cells`), keeping its charge to
+    /// the vector heap's use exact: the cells before and after are read
+    /// around the change, and the difference moves in its block's count
+    /// ([`Block::cells`]) or its large chunk's charge, and in `valloc`. The
+    /// one way a live object's cells may change (the invariant of
+    /// `Block::cells`): the frame quarantine's poisoned frames, which lose
+    /// SLOTS (rtcore's `recycle.rs`), unserialize setting a vector's `gp`
+    /// levels (its `GROWABLE` bit, via rtcore's `Cx::set_levels` in
+    /// `collect.rs`), and the heap's own tests.
+    ///
     /// # Safety
     /// `x` is a live object of this heap whose charge is its `object_cells`
     /// (as every live object's is), and `change` leaves it an object whose
@@ -3417,6 +3849,9 @@ impl Core {
                 continue;
             }
             if mark_ep == epoch {
+                // Survived this minor GC: increment age; keep in `young_large`
+                // until it survives 2 minor GCs (prevents premature promotion
+                // of transient large vectors held across a single safepoint).
                 let next_age = age + 1;
                 // SAFETY: `base` is a live large chunk.
                 unsafe {
@@ -3525,6 +3960,9 @@ impl Core {
         let mut dead_chunks: Vec<usize> = Vec::new();
         let mut dead_small_chunks: Vec<(usize, usize, usize)> = Vec::new();
         let chunks = self.heap.chunks.clone();
+        // a moving collection leaves its old copies poisoned (no type, no
+        // length) among the dead: their cells are read from the charge, as
+        // the block's count less its survivors'
         let moved = self.gc_move && self.moves_armed;
         for (idx, c) in chunks.iter().enumerate() {
             if c.large {
@@ -3583,6 +4021,8 @@ impl Core {
                             (*b).marks = [0; START_WORDS];
                         }
                         chunk_dead = false;
+                        // the allocation cursors are reset below: a block
+                        // with room left must be findable again
                         if (*b).owner == OWNER_NONE && block_has_room(b) {
                             to_list.push(((*b).class as usize, b));
                         }
@@ -3592,6 +4032,14 @@ impl Core {
                     if !keep_sticky {
                         (*b).marks = [0; START_WORDS];
                     }
+                    // the walk adds to the free list rather than rebuilding
+                    // it: slots already there have no start bit, so it could
+                    // not find them again, and for the same reason it cannot
+                    // add one twice. The block keeps its start bits until the
+                    // walk is done: a panic unwinding out of the walk leaves
+                    // every object it has not reached findable by the heap's
+                    // drop (`for_each_live_object`), and the ones it freed
+                    // flagless, their release calls taken
                     let mut new_starts = [0u64; START_WORDS];
                     let mut live: u32 = 0;
                     let survivors = (*b).marked + (*b).immortals;
@@ -3614,6 +4062,8 @@ impl Core {
                                 }
                                 new_starts[w] |= 1u64 << (g & 63);
                             } else {
+                                // (its header is read before the free list's
+                                // writes below)
                                 if sum && (count_dead || check) && *p.add(header::OFF_TYPE) != POISON_TYPE {
                                     dead_cells += crate::heapsize::object_cells(Sexp::of(p));
                                 }
@@ -3786,6 +4236,22 @@ fn not_adopted(id: u32) -> ! {
     panic!("robigo: symbol {id} is another isolate's: adopt it first (Cx::adopt_symbol)")
 }
 
+/// Register the rule that gives a new symbol its name's bits (GNU R's
+/// `DDVAL` in `mkSYMSXP`, `SPECIAL_SYMBOL` in `InitNames`,
+/// `DISABLE_REFCNT(R_LastvalueSymbol)`): every heap's `install` applies it
+/// before the symbol is used, so nothing writes a symbol after it is made
+/// (H5: symbols become process-shared and immutable). The first rule
+/// registered stays; the runtime is the one caller. (Function pointers
+/// cannot be compared to check that a later call gives the same rule: one
+/// function may have several addresses.)
+///
+/// Its header flags may be `flags::NO_TRACKREFS` only: `install` panics on
+/// any other bit before it makes the symbol (a heap bit such as FROZEN on a
+/// process-shared symbol would let two isolates write its header).
+///
+/// The rule runs under the symbol arena's lock (`arena::install`): it must
+/// take no lock and must not reach a cold `once_excluding_fork` cell, whose
+/// `FORK` comes before the arena's lock in the process's order (`fork.rs`).
 pub fn set_symbol_bits(bits: SymbolBits) {
     crate::fork::once_excluding_fork(&SYMBOL_BITS, || bits);
 }
@@ -4226,6 +4692,14 @@ mod tests {
 
     const OBJECTS: usize = 16;
 
+    /// `alloc_node`'s fast path copies `alloc_object`'s steps by hand
+    /// (#816): for the same requests it must leave the same header, fields,
+    /// slot, counts and trigger state as `alloc_object` (`alloc_node_slow`,
+    /// the path every other allocation takes). The setups start from no
+    /// statistics, torture or injection, whatever the environment says, and
+    /// each asserts the paths it is for were taken: the fast path through
+    /// block refills; a node trigger crossed (the collection comes due); a
+    /// node limit reached (requests refused); torture; an injected failure.
     #[test]
     fn alloc_node_and_alloc_object_agree() {
         #[derive(Debug, PartialEq)]

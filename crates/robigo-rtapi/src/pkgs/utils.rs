@@ -291,6 +291,10 @@ fn char_class(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], _env: Root<'_>, o
         if !ok {
             return Err(cx.error("argument 'x' must be UTF-8 encoded (including ASCII)"));
         }
+        // Match GNU R's `Rf_wtransChar` / `utf8towcs` (`util.c:utf8toucs`):
+        // decodes 1..4-byte UTF-8 sequences (including 4-byte sequences above
+        // U+10FFFF as GNU R's `utf8toucs` does on glibc), and expands each
+        // invalid byte to `<xx>` (4 ASCII chars).
         let mut ans = Vec::with_capacity(bytes.len());
         let mut i = 0;
         while i < bytes.len() {
@@ -460,6 +464,10 @@ fn gnu_objectsize(cx: &Cx, s: Ref<'_>, depth: usize) -> usize {
                     )
                 };
                 cnt = cnt.saturating_add(gnu_objectsize(cx, tag, depth + 1));
+                // On 64-bit GNU R with threaded bytecode (`THREADED_CODE`),
+                // `BCODE_CODE(s)` (`CAR(s)`) is an `INTSXP` of length
+                // `2 * n_ops` (one 8-byte `BCODE` slot per op), whereas
+                // robigo stores compact 32-bit `INTSXP` of length `n_ops`.
                 if is_bcode && car.sexptype() == INTSXP {
                     let n = car.len().unwrap_or(0);
                     cnt = cnt.saturating_add(vec_node_size(int2vec(n.saturating_mul(2))));
@@ -481,6 +489,9 @@ fn gnu_objectsize(cx: &Cx, s: Ref<'_>, depth: usize) -> usize {
                     }
                 }
             }
+            // Note: in size.c, after breaking out of the loop (non-null non-list tail),
+            // it falls through to add sizeof(SEXPREC) and ATTRIB(s) for the final `s`.
+            // However `s` was already advanced to the tail and counted above, matching size.c:73,159,161.
         }
         CLOSXP => {
             if let View::Closure(c) = cur.view() {

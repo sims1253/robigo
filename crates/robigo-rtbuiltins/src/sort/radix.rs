@@ -6,6 +6,9 @@ use std::collections::HashMap;
 
 const NA_INTEGER: i32 = i32::MIN;
 
+/// `icheck`, as an order-preserving unsigned key (`icheck` of every value
+/// fits in `i32`). With `nalast == 0`, exactly the NAs have key `0`, as
+/// `dtwiddle` gives NaN.
 // R: radixsort.c:icheck
 #[inline(always)]
 fn ikey(x: i32, order: i32, nalast: i32) -> u64 {
@@ -343,6 +346,8 @@ fn sort_by_keys(
         }
         return;
     }
+    // With NAs and `nalast == 0` R sorts even sorted input; a stable sort
+    // of it changes nothing, so the shortcuts apply all the same.
     if st.asc {
         if let Some(runs) = runs {
             push_runs(runs, sc.keys.iter().copied());
@@ -531,6 +536,8 @@ impl<'g> Ustr<'g> {
         if self.list.len() == old {
             return;
         }
+        // Stable sort preserves first-appearance order for distinct CHARSXPs
+        // with identical bytes (matching GNU R's `cradix_r` + `SET_TRLEN`).
         self.list.sort_by(|a, b| a.bytes().cmp(b.bytes()));
         for (i, &s) in self.list.iter().enumerate() {
             self.ranks.insert(s, i as i32);

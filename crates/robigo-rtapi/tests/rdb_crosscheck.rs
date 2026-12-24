@@ -14,6 +14,11 @@ const CROSSCHECK_CLOSURES: usize = 1000;
 
 const CROSSCHECK_COMPARED: usize = 1100;
 
+/// At most this many of base.rdb's closures are skipped (their compile would
+/// force a binding the forcing pass left a promise) or untranslated. The
+/// forcing pass swallows each binding's error, so a regression there turns
+/// would-be differences into skips: these bounds make it fail loudly. Lower
+/// them as the counts fall.
 const CROSSCHECK_SKIPPED: usize = 6;
 const CROSSCHECK_UNTRANSLATED: usize = 0;
 

@@ -399,6 +399,12 @@ fn make_condition<'s>(
     Ok(r)
 }
 
+/// `R_signalCondition(cond, call, FALSE, exitOnly)`: each handler for the
+/// condition's classes, innermost first, each popped as it is tried. A
+/// calling handler is called with the condition in the global environment
+/// (skipped under `exit_only`); the restart token ends the walk (to the
+/// default handling); an exiting handler is a jump. `Some`: the exit that
+/// leaves; `None`: the walk ended (the caller restores the stack).
 // R: errors.c:R_signalCondition
 fn signal_condition_c(cx: &mut Cx, cond: Root<'_>, call: Option<Root<'_>>, exit_only: bool) -> Option<RError> {
     cx.scope(|cx, s| {
@@ -439,6 +445,13 @@ fn signal_condition_c(cx: &mut Cx, cond: Root<'_>, call: Option<Root<'_>>, exit_
     })
 }
 
+/// `vsignalError(call, msg)`: the handlers for simple errors, innermost
+/// first, each popped as it is tried (the stack is not restored: an exit
+/// restores it). A calling handler runs `.handleSimpleError(h, msg,
+/// base::quote(call))` in base; an exiting one is a jump to its frame.
+/// `Some`: the exit that leaves (a handler's, or the jump); `None`: no
+/// handler took the error, or a restart-token entry sent it to the
+/// default handling.
 // R: errors.c:vsignalError
 fn signal_error(cx: &mut Cx, call: Option<Root<'_>>, msg: &[u8]) -> Option<RError> {
     let localbuf = trunc(msg, BUFSIZE - 2).to_vec();
@@ -521,6 +534,49 @@ fn goto_exiting_handler(cx: &mut Cx, cond: Root<'_>, call: Option<Root<'_>>, ent
     })
 }
 
+/// cmp.R's `tryCmpfun(f)` and `tryCompile(e)` around a JIT compile, `body`:
+/// `tryCatch(cmpfun(f), error = function(e) { notifyCompilerError(paste(
+/// e$message, "at", deparse(e$call))); f })`, made here because robigo's
+/// compiler is Rust. An exiting handler for class `"error"` is the
+/// innermost while `body` runs, so an error inside the compile (an R error
+/// of code it runs: a promise it forces, a warning made an error, a
+/// handler's `stop()`, the evaluation depth) ends the compile and nothing
+/// outside sees it. Then the compiler's message is given (silent under
+/// `compilerOptions$suppressAll`, the default) and the result is None: the
+/// closure or loop runs uncompiled. Other exits pass: interrupts,
+/// restarts, another condition's exiting handler, `return`s.
+///
+/// The entry is `mkHandlerEntry("error", R_GlobalEnv, <unbound>, target,
+/// result, FALSE)`: `goto_exiting_handler` sends an entry whose handler is
+/// R_UnboundValue to a `CTXT_CCODE` record whose `cloenv` is `target`, the
+/// one this function makes (GNU R's goes to `doTryCatch`'s frame). The
+/// record has the innermost record's call, so `error()` and `warning()`
+/// report what they report without it.
+///
+/// The JIT is off while the compile and the handler run, and the level is
+/// restored only when they return: an exit that leaves them (a handler's
+/// error, a jump to another condition's exiting handler, an interrupt)
+/// leaves the level as it is then, 0 unless code they ran changed it, as
+/// GNU R's callers set `R_jit_enabled = 0` around `R_cmpfun` and restore
+/// it after the call, which a longjmp skips.
+///
+/// R code that runs inside the compile (a promise it forces, a warning's
+/// handler, the compiler's message) sees no R frame of the compile:
+/// `sys.call()`, `sys.function()`, `parent.frame()` and `sys.calls()`
+/// there see the frames outside the compiled call's (the record is
+/// CTXT_CCODE, which they skip, and its fresh `cloenv` is no frame of
+/// theirs), where GNU R's see `tryCmpfun`, `tryCatch`, `tryCatchList`,
+/// `tryCatchOne`, `doTryCatch` and cmp.R's own frames below the called
+/// function's; a traceback of an error that leaves the compile differs
+/// the same way (`tests/rt/jit/compile-error-frames.R`, not ratcheted).
+/// The record's call is the innermost record's, so `error()` and
+/// `warning()` report the call they report without it; cmp.R's warnings
+/// carry cmp.R's own calls ([`crate::cenv::raise_compile_warnings`]), as
+/// in GNU R.
+///
+/// INTERIM(V4 step 3): when cmp.R's own code compiles, its `tryCmpfun`
+/// runs and this function goes, with its one call per compile entry
+/// (compile.rs) and the CCODE case above.
 // R: cmp.R:tryCmpfun, tryCompile; conditions.R:tryCatch, tryCatchOne
 pub(crate) fn try_cmpfun(
     cx: &mut Cx,
@@ -539,6 +595,10 @@ pub(crate) fn try_cmpfun(
         })?;
         let call = s.root(cx, cx.global_context().call());
         let base = s.root(cx, cx.base_env());
+        // the JIT off for the compile and its handler (R_execClosure's and
+        // R_compileAndExecute's `R_jit_enabled = 0`), restored only when
+        // the compile returns: an exit that leaves it leaves the JIT off,
+        // as GNU R's longjmp skips the restore
         let jit = &crate::prims::state(cx).jit;
         let saved = jit.get();
         jit.set(crate::jit::Config { level: 0, ..saved });
@@ -571,6 +631,16 @@ pub(crate) fn try_cmpfun(
     })
 }
 
+/// tryCmpfun's handler after the jump: `tryCatchOne`'s condition from the
+/// result vector, then the handler, `function(e) notifyCompilerError(
+/// paste(e$message, "at", deparse(e$call)))`, called with it in the
+/// compiler's namespace: always, as GNU R's does, so that the option is
+/// read as cmp.R reads it then (`compilerOptions$suppressAll`, which `!`
+/// and `if` take, their errors included) and a `notifyCompilerError` that
+/// was replaced or traced runs. It runs only after a failed compile.
+/// Nothing runs when the compiler is not loaded: an isolate without base
+/// (a test's) compiles without it, where a started R has loaded it with the
+/// JIT (`R_init_jit_enabled`, `enableJIT`, `compilePKGS`).
 // R: cmp.R:tryCmpfun, notifyCompilerError; conditions.R:tryCatchOne
 fn notify_compiler_error(cx: &mut Cx, s: Scope<'_>, result: Root<'_>) -> RResult<()> {
     let pkg = sym(cx, s, b"compiler")?;
@@ -605,6 +675,10 @@ fn notify_compiler_error(cx: &mut Cx, s: Scope<'_>, result: Root<'_>) -> RResult
     crate::eval(cx, e, env, o)
 }
 
+/// `R_FixupExitingHandlerResult(result)`: before `on.exit` code runs while
+/// a simple error jumps to its exiting handler, the message (in `errbuf`)
+/// is saved into the result, in case the code raises an error that
+/// overwrites the buffer.
 // R: errors.c:R_FixupExitingHandlerResult
 pub fn fixup_exiting_handler_result(cx: &mut Cx, result: Root<'_>) {
     let ok = {
@@ -1299,6 +1373,8 @@ pub fn print_warnings(cx: &mut Cx) {
     let mut out: Vec<u8> = Vec::new();
     {
         let ws = cx.collected_warnings();
+        // `whole`: the one-warning branch in an MBCS locale measures all of
+        // `msg`, not its first line (it takes `wd(msg)` where it meant `msg1`).
         let item = |out: &mut Vec<u8>, call: Ref<'_>, msg: &[u8], indent: usize, whole: bool| {
             if call.sexptype() == NILSXP {
                 out.extend_from_slice(msg);

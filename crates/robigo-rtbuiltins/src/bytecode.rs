@@ -145,6 +145,11 @@ pub fn argc(op: i32) -> Option<usize> {
     usize::try_from(op).ok().and_then(|i| OPCODES.get(i)).map(|&(_, n)| n as usize)
 }
 
+/// `INTEGER(bytes)[0..n]` as `R_bcEncode` reads it. An integer or logical
+/// vector is its elements. GNU R reads a double vector's memory as ints
+/// (`INTEGER` does not check here): the low word first, as on the
+/// little-endian targets robigo runs on. Anything else is not
+/// implemented.
 fn code_ints(cx: &mut Cx, bytes: Root<'_>) -> RResult<Vec<i32>> {
     let b = bytes.bind(cx);
     Ok(match b.view() {
@@ -406,6 +411,10 @@ pub fn do_growconst(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     })
 }
 
+/// `.Internal(putconst(constBuf, constCount, x))`: the index of the first
+/// of the `constCount` constants that is `x` or identical to it (closure
+/// environments compared); else `x` is written at `constCount`, in place,
+/// as GNU R writes the buffer whoever else holds it, and that index.
 // R: eval.c:do_putconst
 pub fn do_putconst(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("putconst", true).check_arity(cx, call, args)?;

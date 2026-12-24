@@ -194,6 +194,9 @@ impl Reason {
     }
 }
 
+/// The licence to evaluate one fold of a routed compile: its function is
+/// the canonical primitive and its arguments plain constants
+/// ([`fold_licence`], the only maker).
 pub struct PureFold {
     _sealed: (),
 }
@@ -257,6 +260,13 @@ unsafe fn plain_constant(cx: &Cx, v: Sexp) -> bool {
         && !r.needs_rooted_altrep()
 }
 
+/// Whether cmp.R's use of `v` could run a user's code: an object, whose
+/// S3 or S4 methods its generic calls dispatch to (`length`, `$`, `[[`,
+/// `==`, `names`, ...), or a vector of a package's ALTREP class, whose
+/// length and elements are its class's methods. The one rule for every
+/// value a routed compile takes from outside the code's own cells: a
+/// literal of the code ([`literal`], [`scan`]) and a value read from an
+/// environment or an attribute (`crate::cenv`'s readers).
 pub fn dispatches(v: Ref<'_>) -> bool {
     v.is_object() || v.needs_rooted_altrep()
 }
@@ -330,6 +340,16 @@ pub unsafe fn lazy_load_fetch(cx: &Cx, st: &RtState, p: Sexp) -> bool {
     }
 }
 
+/// Whether forcing lazy-load fetch `p` ([`lazy_load_fetch`]) would run R
+/// code besides its read: its record's read would call a hook,
+/// `findPackageEnv` or `..getNamespace` for a namespace not registered
+/// (which loads it, its hooks and `.onLoad` among it), or force a promise
+/// (`crate::serialize::fetch_runs_code`). GNU R runs that code under cmp.R's
+/// frames (`sys.calls()` shows them), so the routing hands the compile off
+/// ([`Reason::Force`]) without forcing it, and cmp.R forces it. `datafile`
+/// and `compressed` are read from the promise's environment as its
+/// evaluation would read them (bound plainly, [`lazy_load_fetch`]): a
+/// promise there not forced yet counts as code.
 // R: serialize.c:do_lazyLoadDBfetch, ReadItem
 pub fn fetch_runs_code(cx: &mut Cx, p: robigo_rtcore::Root<'_>) -> robigo_rtcore::RResult<bool> {
     cx.scope(|cx, s| {
@@ -397,6 +417,13 @@ pub unsafe fn entry(cx: &Cx, st: &RtState) -> Result<(), Need> {
     }
 }
 
+/// Whether the compiler's namespace registered now, `ns`, is the one whose
+/// unlocks the routing counts ([`crate::jit::init_jit_enabled`] marked it,
+/// [`robigo_rtcore::Cx::watch_unlocks`]). One loaded later (the compiler
+/// unloaded and loaded again, or loaded first after start-up) is not:
+/// what changed its bindings between its load and now is not known, so
+/// the watch is not armed on it, and every compile goes to cmp.R.
+///
 /// # Safety
 /// `ns` is a live environment.
 unsafe fn watched(ns: Sexp) -> bool {
@@ -410,6 +437,24 @@ pub struct Baseline {
     pub defs: u64,
 }
 
+/// The method names cmp.R's S3 dispatches may look up in a compile the
+/// routing keeps, as (generic, class): `tests/rt/cmp-dispatch.txt`'s
+/// `watch` rows (a unit test holds the two equal), which says how the
+/// table was made (every dispatch logged while cmp.R ran,
+/// `ROBIGO_DISPATCH_LOG`, over tests/rt, the corpora and a compile of every
+/// closure of base and the compiler, then cmp.R read for the generic calls
+/// the runs did not reach). The classes are those of the values cmp.R
+/// makes itself: the implicit classes of the code it walks (`as.list` on a
+/// call's arguments, `e[-1]`, whose implicit class is lang2str's of its
+/// first element: `call`, `if`, `while`, `for`, `(`, `{`, `=`, `<-`; or
+/// `NULL`), of its name vectors (`unique`, `union`), of an index sequence
+/// (`rev`), the lists it classes (`compiler_context`,
+/// `compiler_environment`), and a srcref of GNU R's own class (`length`,
+/// `[[` in `extractSrcref`); usemethod tries `default` after them. A
+/// srcref, call or literal of another class hands off where the code is
+/// scanned ([`scan`], [`srcref_attr`]). [`watch`] marks each name
+/// (`generic.class`, GNU R's `installS3Signature`), and a definition of
+/// one anywhere hands every compile off ([`Reason::Dispatch`]).
 // R: objects.c:usemethod, R_LookupMethod, installS3Signature; attrib.c:lang2str
 pub const WATCHED_METHODS: &[(&str, &str)] = &[
     ("$", "compiler_context"),
@@ -530,6 +575,18 @@ pub(crate) mod watched_fetches_persist {
 pub const WATCHED_BASE_VALUES: [&[u8]; 8] =
     [b"pi", b"T", b"F", b".BaseNamespaceEnv", b".GlobalEnv", b".ArgsEnv", b".GenericArgsEnv", b".__S3MethodsTable__."];
 
+/// The routing's watch of base, armed as base is locked (`lock_base`,
+/// right after the system profile: GNU R's `setup_Rmainloop` runs the
+/// site and user profiles, `.RData`, `.First` and `.First.sys` after it
+/// and enables the JIT last, main.c:1081-1212, so user code may run
+/// before the JIT's init): each of [`WATCHED_METHODS`]' names has every
+/// definition counted from now on, each of [`WATCHED_BASE_VALUES`] its
+/// writes in base (with every write of a function-like value there), and
+/// the counts now ([`Baseline`]) are the ones the routing compares with
+/// once armed ([`watch`]). Base's own unlocks (`.Device`, `.Devices`) are
+/// before it; anything after it that can change a compile, a profile's
+/// write of a function into base or a method of a watched name among them,
+/// hands every compile off.
 pub fn watch_base(cx: &mut Cx) -> robigo_rtcore::RResult<()> {
     cx.scope(|cx, s| {
         for &(generic, class) in WATCHED_METHODS {
@@ -549,6 +606,30 @@ pub fn watch_base(cx: &mut Cx) -> robigo_rtcore::RResult<()> {
     Ok(())
 }
 
+/// The routing's watch of the compiler, armed by the JIT's init
+/// ([`crate::jit::init_jit_enabled`]) when it loaded the compiler's
+/// namespace itself (`fresh`): one loaded before it was loaded by a
+/// profile, `.First` or a package, which may have written the handler
+/// tables before the watch could count it. Armed, the namespace has its
+/// unlocks and enclosure changes counted with base's writes, and each of
+/// [`WATCHED_TABLES`] every write; the baseline is the counts taken as
+/// base was locked ([`watch_base`]). A namespace without the tables, or
+/// one not hashed, or one loaded before, is not armed: every compile then
+/// goes to cmp.R ([`watched`]).
+///
+/// A table still behind its lazy-load binding is not fetched here (the
+/// three hold every inline handler's code: some 4 MB that V2 never
+/// reads): its record is noted ([`crate::prims::RtState::watched_fetches`])
+/// and the value armed as it is fetched ([`watch_fetched`]). The
+/// namespace's bindings are locked (an unlock is counted), so the binding's
+/// promise is the only way to the table, and no code holds it before the
+/// fetch returns.
+///
+/// Counts never go down: a method defined and then removed hands off for
+/// the rest of the session, as a table written back does. Counting live
+/// definitions exactly would take a count per name kept through every
+/// binding's removal and every frame's collection (a method in a frame
+/// that dies), for a case no ordinary program has.
 pub fn watch(cx: &mut Cx, fresh: bool) -> robigo_rtcore::RResult<()> {
     if !fresh {
         return Ok(());
@@ -788,6 +869,8 @@ unsafe fn srcref_attr(cx: &Cx, x: Sexp) -> Result<(), Need> {
         if r.is_s4() {
             return handoff;
         }
+        // (extractSrcref dispatches on a list's or an integer vector's
+        // only: `is.list`, `is.integer` first)
         if !matches!(sref.typ(), VECSXP | LISTSXP | EXPRSXP | INTSXP) {
             return Ok(());
         }

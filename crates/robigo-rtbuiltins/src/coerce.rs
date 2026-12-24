@@ -16,6 +16,9 @@ pub fn real_string_scipen(out: &mut Vec<u8>, x: f64, dec: &[u8], scipen: i32) ->
     if robigo_text::is_na(x) {
         return false;
     }
+    // Exact small integers format identically to `int_string` when scipen >= 0
+    // (scientific notation begins at 1e+05 for scipen = 0, higher for scipen > 0).
+    // Skip `-0.0` so signed-zero handling stays in `encode_real_drop0`.
     if scipen >= 0
         && x.is_finite()
         && x.trunc() == x

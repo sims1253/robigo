@@ -1,3 +1,14 @@
+//! memory.c's `.Internal(gc(verbose, reset, full))` and
+//! `.Internal(reg.finalizer(e, f, onexit))`, over the heap's collection and
+//! weak references ([`crate::fin`]).
+//!
+//! `gc()`'s numbers, `gcinfo`'s reports and `memory.profile()`'s counts are
+//! the robigo heap's, in GNU R's units and shape: nodes counted as
+//! `sizeof(SEXPREC)` = 56 bytes, the vector heap in 8-byte VECRECs, every
+//! collection a full one (GNU R's level 2). By docs/g3.md's L7 (amended
+//! 2026-11-24), the shape, limits, `reset` and max-used semantics, trigger
+//! rules, report format and retained-data deltas are exact, while absolute
+//! totals, triggers and collection counts/levels are robigo's own.
 use robigo_heap::types::*;
 use robigo_rtcore::{Args, Char, Cx, Encoding, Out, RResult, Ref, Root};
 
@@ -65,6 +76,8 @@ pub fn do_reg_finalizer(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
 // R: memory.c:do_maxVSize
 pub fn do_max_vsize(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     const MB: f64 = 1048576.0;
+    // asReal(CAR(args)), with no checkArity: other arguments are ignored,
+    // none is R_NilValue's
     let newval = cx.scope(|cx, s| {
         let x = if args.is_empty() { s.root(cx, cx.nil()) } else { args.root(0) };
         robigo_rtbuiltins::coerce::vector::as_real_warn(cx, x)
@@ -126,6 +139,9 @@ pub fn do_gctime(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     cx.build(out, |cx| Ok(cx.alloc_copy(&t)?.finish().into()))
 }
 
+/// `.Internal(gctorture2(step, wait, inhibit_release))`: torture every
+/// `step` allocations after `wait` of them; the previous step. GNU R reads
+/// `inhibit_release` only in a PROTECTCHECK build, but checks it always.
 // R: memory.c:do_gctorture2
 pub fn do_gctorture2(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "gctorture2", 3, true)?;

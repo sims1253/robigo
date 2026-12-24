@@ -1,3 +1,18 @@
+//! GNU R's hashed frames, ported as written (`envir.c:200-560`): a VECSXP
+//! of chains of binding cells (`chain.rs`), its TRUELENGTH the fill count
+//! `HASHPRI`, chains indexed by `R_Newhashpjw(name) % HASHSIZE`. Listing
+//! order, `env.profile()` and the bytes `serialize` writes follow from it.
+//!
+//! Two of GNU R's quirks are kept on purpose, since `env.profile()`'s
+//! `nchains` and the resize points are observable: `R_HashSet` counts every
+//! new binding into `HASHPRI`, not only one that starts a chain (its test
+//! reads the loop variable after the loop, always `R_NilValue`), and
+//! `R_HashDelete` uncounts only a chain that becomes empty. A resize
+//! recounts.
+//!
+//! Raw functions: callers pass live objects; nothing here allocates, so
+//! the new table and new cells are made by the caller (`mod.rs`, which
+//! retries an allocation after a collection).
 #![allow(unsafe_code)]
 
 use super::chain;
@@ -73,6 +88,8 @@ pub(crate) fn grown_size(old_size: usize) -> usize {
 pub(crate) unsafe fn insert(table: Sexp, i: usize, cell: Sexp) {
     // SAFETY: the caller's contract.
     unsafe {
+        // GNU R tests `ISNULL(chain)` after its search loop, where `chain`
+        // is always R_NilValue: every new binding counts
         set_pri(table, pri(table) + 1);
         table.set_elt(i, cell);
     }

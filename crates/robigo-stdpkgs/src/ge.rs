@@ -74,6 +74,16 @@ pub const fn r_transparent(col: c_int) -> bool {
     r_alpha(col) == 0
 }
 
+/// Opaque handle to a `GEDevDesc` device managed by `robigo-rtapi`.
+///
+/// Only constructed on the host side via [`GeDevice::from_raw`]; safe callers
+/// in `robigo-stdpkgs` cannot forge arbitrary pointers.
+///
+/// # Validity contract
+/// A `GeDevice` handle is only valid within the same synchronous operation
+/// that obtained it (e.g. from [`GraphicsHost::current_device`] or a graphics
+/// callback) while the device remains open and alive. Closing or destroying
+/// the device invalidates any previously obtained handle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct GeDevice(usize);
 
@@ -117,6 +127,12 @@ pub struct GContext<'a> {
 }
 
 impl<'a> GContext<'a> {
+    /// R's baseline `R_GE_gcontext` defaults (not all-zero: `gamma = 1.0`,
+    /// `lwd = 1.0`, `lty = LTY_SOLID`, round cap/join, `lmitre = 10.0`,
+    /// `cex = 1.0`, `ps = 12.0`, `lineheight = 1.2`, `fontface = 1`).
+    ///
+    /// Single source of truth: `RGeGcontext::zeroed` in `robigo-rtapi` derives
+    /// its field defaults directly from here.
     #[inline]
     pub const fn baseline() -> Self {
         Self {

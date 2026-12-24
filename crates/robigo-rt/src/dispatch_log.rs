@@ -19,6 +19,9 @@ pub fn enabled() -> bool {
     file().is_some()
 }
 
+/// The search a log line comes from: its first field, which
+/// scripts/rt-cmp-dispatch.py's `KINDS` lists and its keys() switches on
+/// (which searches try `default`, which look up two names).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SearchKind {
     UseMethod,
@@ -29,6 +32,7 @@ pub enum SearchKind {
 }
 
 impl SearchKind {
+    /// Every kind, in the order of rt-cmp-dispatch.py's `KINDS`.
     pub const ALL: [SearchKind; 5] =
         [SearchKind::UseMethod, SearchKind::Internal, SearchKind::Group, SearchKind::NextMethod, SearchKind::Bind];
 
@@ -78,6 +82,10 @@ pub fn note(cx: &Cx, kind: SearchKind, generic: &[u8], klass: Ref<'_>, from: usi
     }
 }
 
+/// A class name as the log writes it: `%`, the separators `,` and `;`, a
+/// tab, a newline and a carriage return as `%XX` (their byte in hex), and
+/// the empty name as a bare `%`, so a field splits back into the classes it
+/// was made of (rt-cmp-dispatch.py's `unescape`).
 fn escape(c: &str) -> String {
     if c.is_empty() {
         return "%".to_owned();

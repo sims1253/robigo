@@ -68,9 +68,16 @@ pub(crate) fn lower_known(cx: &Cx, e: &Expr<'_>, known: bool) -> Result<Sexp, Lo
     lower_in(cx, e, known, ())
 }
 
+/// What a parse with source references (`keep.source = TRUE`) attaches
+/// srcrefs from: the position after each byte of its text, the srcfile in
+/// effect at each point (`#line` directives switch it), and the class
+/// vector "srcref". All live objects, rooted by the caller.
 pub(crate) struct SrcCtx<'p> {
     pub src: &'p [u8],
     pub pos: &'p crate::srcref::Positions,
+    /// The parse's srcfile, then each `#line` alias from its offset on:
+    /// never empty (its first entry, at offset 0, is the parse's srcfile;
+    /// reader.rs's two makers seed it).
     pub files: Vec<(usize, Sexp)>,
     pub class: Sexp,
     pub attached: std::cell::Cell<bool>,
@@ -115,6 +122,10 @@ impl SrcCtx<'_> {
     }
 }
 
+/// Where [`lower_in`] takes source references from: `()` for none, a
+/// [`SrcCtx`] for a parse that keeps them. A type, not an `Option`, so
+/// that the lowering without them is its own instance with no argument
+/// and no tests for them (keep.source = FALSE costs nothing).
 pub(crate) trait Src: Copy {
     fn ctx(&self) -> Option<&SrcCtx<'_>>;
 }

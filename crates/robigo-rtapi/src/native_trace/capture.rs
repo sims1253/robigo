@@ -1,3 +1,22 @@
+//! The C frames on the stack, taken with libgcc's unwinder (glibc's
+//! `backtrace`) while they are still there.
+//!
+//! The unwinder cannot walk out of robigo's runtime by itself: an export's
+//! machine entry ([`crate::entry`]) is a naked stub without unwind tables,
+//! and so is the heap's trampoline that calls C (on purpose: a C++
+//! exception must stop there). So the C code of each native call on the
+//! stack is walked on its own, from a [`Block`] of the registers at a call
+//! into robigo: [`walk`] calls `grab` through `robigo_native_trace_thunk`,
+//! whose unwind table says, in DWARF expressions over `rbx` (= the
+//! block), that its caller is the block's (return address, `rsp`, the
+//! callee-saved registers). libgcc then unwinds from `grab` into the thunk
+//! and on into C, up to the trampoline. The C frames are only read.
+//!
+//! The isolate's chain of closed C segments
+//! ([`robigo_rtcore::closed_scan_segments`]) has the `lo` of every export
+//! running, where its stub pushed the registers of its C caller: a block
+//! each ([`segments`]), innermost first. A record is those walks one after
+//! another, with a [`GAP`] where robigo's own frames were.
 use super::MAX_FRAMES;
 use std::ffi::{c_int, c_void};
 
@@ -6,6 +25,10 @@ unsafe extern "C" {
     fn robigo_native_trace_thunk(block: *const Block, f: unsafe extern "C" fn(*mut c_void), arg: *mut c_void);
 }
 
+/// The registers of a call into robigo, as the unwinder needs them to go
+/// on into the caller: the stub's six pushes in their order (r15 at the
+/// lowest address), the return address, and the caller's `rsp` after the
+/// return (the CFA).
 #[repr(C)]
 pub(crate) struct Block {
     pub(crate) r15: usize,
@@ -100,6 +123,11 @@ impl Grab {
         Grab { pcs: [0; MAX_FRAMES + 16], n: 0 }
     }
 
+    /// Fill from the calling frame up. After [`preload`] nothing allocates
+    /// or loads lazily (libgcc_s is in, and its unwinder reads the unwind
+    /// tables in place), but the unwinder and [`readable`] still take the
+    /// dynamic loader's lock (`dl_iterate_phdr`): a signal inside the
+    /// loader's own `dlopen` can hang, as crash.rs says of `dladdr1`.
     #[inline(never)]
     pub(crate) fn fill(&mut self) {
         // SAFETY: a buffer of pcs.len() pointer-sized slots.
@@ -113,6 +141,8 @@ impl Grab {
     }
 }
 
+/// glibc loads libgcc_s on `backtrace`'s first call (`dlopen`, which a
+/// signal handler must not do): done once at start.
 pub(crate) fn preload() {
     Grab::new().fill();
 }
@@ -122,6 +152,22 @@ unsafe extern "C" fn grab(arg: *mut c_void) {
     unsafe { (*arg.cast::<Grab>()).fill() };
 }
 
+/// `[addr, addr + len)` lies inside one loaded `PT_LOAD` segment, so it is
+/// mapped and readable: libgcc reads the code at a pc it finds no unwind
+/// table for, and [`stub_block`] reads a stub's epilogue.
+///
+/// `dladdr` would not prove that. glibc (`_dl_find_dso_for_object`,
+/// elf/dl-open.c) accepts any address in an object's
+/// `[l_map_start, l_map_end)` when `l_contiguous` is set, and the loader
+/// sets it for every shared object (elf/dl-map-segments.h). The holes
+/// between that object's segments are mapped `PROT_NONE`, so a read there
+/// faults. `dl_iterate_phdr` gives each object's program headers, and a
+/// range inside one `PT_LOAD`'s `[p_vaddr, p_vaddr + p_memsz)` is mapped
+/// (the file's bytes, then zero-filled pages) and readable if it has
+/// `PF_R`, unless the object changed its own pages' protection, which
+/// nothing robigo or R loads does. (`PF_X` alone is not enough: with
+/// protection keys Linux maps an execute-only segment unreadable.) Like `dladdr`,
+/// it takes the loader's lock: a crash inside the loader can hang here.
 pub(crate) fn readable(addr: usize, len: usize) -> bool {
     struct Want {
         lo: usize,
@@ -155,6 +201,8 @@ pub(crate) fn readable(addr: usize, len: usize) -> bool {
 }
 
 pub(crate) fn walk(b: &Block, f: &mut Frames) {
+    // 9 bytes: with no unwind entry for the pc, libgcc's x86-64 fallback
+    // reads the instruction there (a 0x48 byte and the 8 after it).
     if !readable(b.ra, 9) {
         f.push(b.ra);
         return;
@@ -172,6 +220,12 @@ pub(crate) fn walk(b: &Block, f: &mut Frames) {
 const STUB_EPILOGUE: [u8; 15] =
     [0x48, 0x83, 0xc4, 0x08, 0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5b, 0x5d, 0xc3];
 
+/// The registers an `entry!` stub pushed at `lo`, if a running export's
+/// stub did: its `call` of the body pushed its return address at `lo - 16`,
+/// which returns into [`STUB_EPILOGUE`]. (Other callers of `entry::run`,
+/// robigo's own stats and grDevices natives, close segments at other
+/// places.) `stack` is the range the chain was read from
+/// ([`robigo_rtcore::ClosedSegments`]); nothing outside it is read.
 fn stub_block(lo: usize, stack: (usize, usize)) -> Option<Block> {
     // (lo is 8-aligned and in the range: closed_scan_segments checked)
     if lo < stack.0 + 16 || lo + 56 > stack.1 {
@@ -199,6 +253,8 @@ fn stub_block(lo: usize, stack: (usize, usize)) -> Option<Block> {
 pub(crate) fn segments(f: &mut Frames, sp: usize) {
     let mut segs = [(0usize, 0usize); 32];
     let c = robigo_rtcore::closed_scan_segments(sp, &mut segs);
+    // (grDevices' run_native closes its segment at the node itself: a
+    // stale word below it could look like a stub's return address)
     for &(lo, node) in &segs[..c.n] {
         // (the record is full: push discards anything more)
         if f.as_slice().last() == Some(&CUT) {

@@ -70,6 +70,10 @@ fn c_text(b: &[u8]) -> String {
 }
 
 entry! {
+    /// `parseError(call, linenum)`: GNU R's error for the parse the
+    /// globals describe. robigo's own parser records no `R_ParseErrorCol`
+    /// or `R_ParseErrorFile` yet: the column is 0 and there is no file name,
+    /// GNU R's values before any R-level parse error.
     // R: source.c:parseError, getParseFilename
     [2] fn parseError(call: Sexp, linenum: c_int) -> () => |cx, _s| {
         let _ = call;

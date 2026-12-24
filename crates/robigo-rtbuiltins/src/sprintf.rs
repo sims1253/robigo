@@ -66,6 +66,8 @@ fn try_compile_fmt(cx: &Cx, fmt_arg: Root<'_>, a: &[Root<'_>]) -> Option<Vec<Com
     if !fc.is_ascii() || fc.bytes().len() > MAXLINE {
         return None;
     }
+    // Require all string arguments to be ASCII so `use_utf8` is always false
+    // and `c.bytes()` needs no translation.
     for r in a {
         if let View::Str(v) = r.bind(cx).view() {
             let s = v.as_slice()?;
@@ -404,6 +406,10 @@ fn row_use_utf8(cx: &Cx, fc: Char<'_>, a: &[Root<'_>], lens: &[usize], ns: usize
     false
 }
 
+/// Format row `ns >= 1` under `&Cx` (no coercions or R callbacks run after
+/// row 0), reusing `bufs`. Returns `(use_utf8, row_trunc_warns)` on success,
+/// or `(diag, row_trunc_warns)` on failure so any truncation warnings counted
+/// earlier in the failing row are preserved ahead of the error.
 #[allow(clippy::too_many_arguments)]
 fn format_row_n<'r>(
     cx: &Cx,
@@ -587,6 +593,9 @@ pub fn do_sprintf(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, ou
         let mut used = vec![false; nargs];
         let mut bufs = RowBufs::new();
 
+        // Row 0 runs first under `&mut Cx` because minimal coercion (including
+        // `as.double` / `as.character` R calls) may replace `a[k]` and adjust
+        // `maxlen` before `allocVector(STRSXP, maxlen)` (sprintf.c:469).
         let (row0, row0_utf8) = {
             let (format, use_utf8) = {
                 let fv = fmt_arg.bind(cx).as_vector::<Char<'_>>().unwrap();
@@ -769,6 +778,8 @@ pub fn do_sprintf(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, ou
                     Ok((use_utf8, row_warns)) => {
                         let enc = if use_utf8 { Encoding::Utf8 } else { Encoding::Native };
                         let stop = fill.put(ns, mk_char_checked(cx, &bufs.output, enc))?;
+                        // Only count warnings after `fill.put` succeeds so a
+                        // GC refusal retry on `ns` never double-counts.
                         trunc_warns += row_warns;
                         if stop {
                             return Ok(Ok(()));

@@ -1788,6 +1788,8 @@ fn do_substitute_direct(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], _env: R
     })
 }
 
+/// Populate `env` from a tagged pairlist (first occurrence of a symbol wins,
+/// matching `Rf_NewEnvironment`).
 fn populate_env_from_pairlist(cx: &mut Cx, env: Root<'_>, pl: Root<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
         let mut pairs: Vec<(Root<'_>, Root<'_>)> = Vec::new();

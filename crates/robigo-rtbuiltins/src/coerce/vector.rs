@@ -180,6 +180,8 @@ pub fn integer_from_string(s: Option<&[u8]>, loc: Locale, warn: &mut u8) -> Resu
                 *warn |= WARN_INT_NA;
                 return Ok(NA_INTEGER);
             }
+            // C's (int) of a NaN ("NaN" parses) is INT_MIN, NA_INTEGER
+            // (Rust's cast would give 0)
             if x.is_nan() {
                 return Ok(NA_INTEGER);
             }
@@ -222,6 +224,8 @@ pub fn real_from_string(s: Option<&[u8]>, loc: Locale, warn: &mut u8) -> Result<
     Ok(NA_REAL)
 }
 
+/// `ComplexFromLogical`, `ComplexFromInteger` (no `NA_TO_COMPLEX_NA` in
+/// 4.6.2: NA is `NA_REAL + 0i`).
 // R: coerce.c:ComplexFromInteger
 #[inline]
 pub fn complex_from_integer(x: i32) -> Rcomplex {
@@ -316,6 +320,8 @@ pub fn as_real(cx: &Cx, x: Ref<'_>) -> Result<(f64, u8), Vec<u8>> {
         View::Real(v) => v.get(0),
         View::Cplx(v) => real_from_complex(v.get(0), &mut w),
         View::Str(v) => real_from_string(str_of(v.get(0), cx.na_string()), cx_locale(cx), &mut w)?,
+        // UNIMPLEMENTED_TYPE("asReal", x) in GNU R; the callers here
+        // never pass a raw vector (`asReal` of raw is an error there)
         _ => NA_REAL,
     };
     Ok((v, w))
@@ -410,6 +416,19 @@ fn vectorizable_refusal(ty: u8, n: usize, fun: &str, v: Ref<'_>) -> Option<Strin
     })
 }
 
+/// Whether [`coerce`]`(v, ty)` ends in an error that names `ty` through
+/// `type2char`, as GNU R's does for a target no type names: the C API's
+/// `coerceVector` then gives type2char's warning before it. It follows
+/// [`coerce`]'s dispatch, and is false where that returns or errors before
+/// naming the target:
+/// - a source of that type;
+/// - a package ALTREP vector or an S4 object, which robigo-rt does not
+///   coerce yet;
+/// - an environment ("environments cannot be coerced to other types");
+/// - a vectorizable pairlist or list to a type allocVector accepts but
+///   coercePairList/coerceVectorList does not fill: UNIMPLEMENTED_TYPE.
+///
+/// (compact ALTREP coerces only to types with a name.)
 // R: coerce.c:coerceVector, coerce.c:coercePairList, memory.c:allocVector3
 pub fn error_names_target(v: Ref<'_>, ty: u8) -> bool {
     let t = v.sexptype();
@@ -708,6 +727,10 @@ fn pairlist_tag_elt<'g>(
     Ok(Ok((Some(sym), untranslated)))
 }
 
+/// `coerceToPairList(v)` of an atomic vector via [`Cx::fill_pairlist`]:
+/// front-to-back chain of scalars, tags installed from `names(v)` skipping
+/// `""` and `NA_STRING` (`namesgets` semantics), with collections and
+/// per-element `installTrChar` warnings served between cells.
 // R: coerce.c:coerceToPairList, attrib.c:namesgets
 pub fn atomic_to_pairlist_fill(cx: &mut Cx, v: Root<'_>, out: Out<'_>) -> RResult<()> {
     let n = v.bind(cx).len().unwrap_or(0);
@@ -738,6 +761,10 @@ pub fn atomic_to_pairlist_fill(cx: &mut Cx, v: Root<'_>, out: Out<'_>) -> RResul
     })
 }
 
+/// `VectorToPairList(v)` of a list or expression vector via
+/// [`Cx::fill_pairlist`]: front-to-back chain of elements, tags installed
+/// from `names(v)` skipping `""` only (`VectorToPairList` semantics), with
+/// collections and per-element `installTrChar` warnings served between cells.
 // R: coerce.c:VectorToPairList
 pub fn vector_to_pair_list_fill(cx: &mut Cx, v: Root<'_>, out: Out<'_>) -> RResult<()> {
     let n = match v.bind(cx).view() {
@@ -1396,6 +1423,10 @@ pub fn pair_to_vector_list<'g>(cx: &'g Cx, x: Ref<'g>) -> Result<Ref<'g>, NeedGc
     Ok(r.finish().into())
 }
 
+/// `VectorToPairList(x)`: a list's elements as a pairlist, its non-empty
+/// names installed as tags via `installTrChar`; for a list whose only
+/// attribute is its names (the caller refuses others: GNU R's
+/// `copyMostAttrib` onto a pairlist).
 // R: coerce.c:VectorToPairList
 pub fn vector_to_pair_list<'g>(cx: &'g Cx, x: Ref<'g>) -> Result<Coerced<'g>, NeedGc> {
     let items: Vec<Ref<'g>> = match x.view() {

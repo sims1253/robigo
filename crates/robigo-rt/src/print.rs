@@ -234,6 +234,11 @@ fn print_object_s3(cx: &mut Cx, s: Root<'_>, data: &PrintData) -> RResult<()> {
     })
 }
 
+/// Whether `x` is a package ALTREP vector, or a vector/array whose special
+/// printing attributes (`names`, `dimnames`, `names(dimnames)`) hold one.
+/// Arbitrary attributes are printed by `print_attributes` -> `print_value_rec`
+/// recursively, so non-duplicable objects like environments with ALTREP
+/// attributes do not re-enter `print_package_altrep`.
 fn has_package_altrep_for_print(x: Ref<'_>) -> bool {
     if x.needs_rooted_altrep() {
         return true;
@@ -329,6 +334,9 @@ fn materialize_for_print_limit(
                 let is_names = tag_bytes == Some(b"names");
                 let is_dimnames = tag_bytes == Some(b"dimnames");
                 let is_dim = tag_bytes == Some(b"dim");
+                // When printing (vs deparsing), only pre-materialize `names`,
+                // `dimnames`, and `dim`; arbitrary attributes are printed lazily by
+                // `print_attributes` -> `print_value_rec` after the vector/footer.
                 if !materialize_all_attrs && !is_names && !is_dimnames && !is_dim {
                     mat_pairs.push((tag, val));
                     continue;
@@ -441,8 +449,13 @@ fn print_package_altrep(cx: &mut Cx, s: Root<'_>, data: &PrintData) -> RResult<(
         let mat = o.root();
         let omitted = materialize_for_print_limit(cx, s, limit, false, o)?;
         if let Some(rem) = omitted {
+            // Print the truncated vector (keeping only `names`, if any) so the
+            // omitted-entries footer appears immediately after the elements and
+            // BEFORE any custom attributes (matching GNU R's PrintValueRec).
             let has_other_attrs = attrib::attrs(mat.bind(cx)).any(|a| a.tag.name_bytes() != b"names");
             if limit == Some(0) {
+                // Nonempty vector with max.print == 0 prints newline + omission footer,
+                // never the empty-vector header (e.g. `integer(0)`).
                 let msg = max_print_footer(rem, true);
                 cx.rprintf(msg.as_bytes());
                 if has_other_attrs {
@@ -699,12 +712,17 @@ fn print_atomic(cx: &mut Cx, s: Root<'_>, data: &PrintData) -> RResult<()> {
     Ok(())
 }
 
+/// Whether `print_atomic` should take the streaming path for `v` so calling
+/// handlers on `OutDec` warnings can mutate `options(OutDec = ...)` mid-vector.
 fn outdec_streams(cx: &Cx, v: Ref<'_>, data: &PrintData) -> bool {
     matches!(v.sexptype(), REALSXP | CPLXSXP)
         && v.len().unwrap_or(0) > 0
         && robigo_text::num::decimal_mark_warning(&cx.out_dec(), &data.params(cx)).is_some()
 }
 
+/// Encode a single complex element, emitting `OutDec` warnings before each
+/// non-NA part and re-reading `cx.out_dec()` after each warning so calling
+/// handlers that mutate `options(OutDec = ...)` take effect immediately.
 fn encode_complex_streaming(
     cx: &mut Cx,
     out: &mut Vec<u8>,
@@ -1037,6 +1055,9 @@ fn print_generic_vector(cx: &mut Cx, s: Root<'_>, data: &PrintData) -> RResult<(
     print_attributes(cx, s, data, false)
 }
 
+/// `printList(s, data)`: a pairlist, each element under its tag. (GNU R
+/// then prints the attributes of the end of the list, so a pairlist's own
+/// attributes are not printed.)
 // R: print.c:printList
 fn print_list(cx: &mut Cx, s: Root<'_>, data: &PrintData) -> RResult<()> {
     if attrib::get_value(s.bind(cx), b"dim").is_some_and(|d| d.len().unwrap_or(0) > 1) {
@@ -1060,6 +1081,8 @@ fn print_list(cx: &mut Cx, s: Root<'_>, data: &PrintData) -> RResult<()> {
             });
             c = cell.cdr().as_cons();
         }
+        // (GNU R reads the dimnames of the list's end, R_NilValue, after
+        // its loop: an array-like pairlist prints without labels)
         print_summaries(cx, &sums, s, false, data.quote, adj(data.right), data)?;
         // (and its attributes are not printed)
         return Ok(());

@@ -1,9 +1,36 @@
+//! The heap image's file format (docs/ledger/g6/2026-12-09-heap-image.md
+//! has the layout table): a header, the tables, then the body, which is the
+//! image's address range as it is mapped. Plain bytes in and out: nothing
+//! here reads or writes an object, so Miri runs all of it.
+//!
+//! ```text
+//! 0          header       HEADER_LEN bytes, little-endian words
+//! HEADER_LEN tables       u64 words: segments, shared offsets, in-body
+//!                         table descriptors, binary-relative words, the
+//!                         heap's state and small root/log lists
+//! body_off   body         body_len bytes, BODY_ALIGN-aligned in the file,
+//!                         the bytes of [link_base, link_base + body_len):
+//!                         process segments (shared, symbols, names, arena
+//!                         symtab), heap blocks, and in-body heap tables
+//!                         (CHARSXP cache, symtab, printnames, frozen list)
+//! reloc_off  reloc        reloc_len bytes: pointer bitmap for relocated or
+//!                         non-pristine loads (never read on a fixed
+//!                         pristine load)
+//! ```
+//!
+//! The checksum is keyed ([`keyed_sum`]) and covers the header (with the
+//! checksum field zeroed) and the compact tables. A second keyed checksum in
+//! the header (`RELOC_SUM`) covers `reloc` and is verified when `reloc` is
+//! read. The body is not hashed at load (docs/namespace-snapshot.md, "Where
+//! images live, and trust").
 use super::Miss;
 use robigo_numerics::policy::NumericPolicy;
 
 pub(crate) const MAGIC: [u8; 8] = *b"RBGOHEAP";
 pub(crate) const FORMAT: u32 = 4;
 pub const HEADER_LEN: usize = 256;
+/// The body's alignment in the file and in memory: a block's, so a 64 KiB
+/// page size maps it too.
 pub const BODY_ALIGN: usize = crate::heap::BLOCK;
 pub(crate) mod off {
     pub const MAGIC: usize = 0;
@@ -132,6 +159,10 @@ impl Header {
         b
     }
 
+    /// The header of `b`'s first bytes, its fixed parts checked (magic,
+    /// format, length, then `want`'s keys: layout, ABI, numeric policy,
+    /// build id), its numbers in bounds of `file_len` and of each other. The
+    /// checksum is the caller's ([`verify`]).
     pub(crate) fn decode(b: &[u8], want: &Keys, actual_len: u64) -> Result<Header, Miss> {
         if b.len() < HEADER_LEN {
             return Err(Miss::Truncated);
@@ -225,6 +256,12 @@ pub(crate) fn verify_reloc(reloc: &[u8], want: &[u8; 16], key: &[u8; 16]) -> boo
     keyed_sum(key, &[reloc]) == *want
 }
 
+/// A keyed 128-bit checksum of `parts`, each a multiple of 8 bytes long:
+/// two lanes of multiply-rotate over the little-endian words, seeded from
+/// the key, finished with the length. A damage check that the key's owner
+/// alone can recompute; not a MAC against an attacker who can read the
+/// key's directory (the trust section of docs/namespace-snapshot.md: that
+/// attacker can already edit `~/.Rprofile`). About 4 instructions a byte.
 pub(crate) fn keyed_sum(key: &[u8; 16], parts: &[&[u8]]) -> [u8; 16] {
     const P1: u64 = 0x9e37_79b9_7f4a_7c15;
     const P2: u64 = 0xc2b2_ae3d_27d4_eb4f;
@@ -256,6 +293,10 @@ pub(crate) fn keyed_sum(key: &[u8; 16], parts: &[&[u8]]) -> [u8; 16] {
     out
 }
 
+/// The heap layout's version: a hash of every size, offset and bit this
+/// format copies blocks and objects by (the layout's table, the block
+/// header, the size classes, the shared segment, the slot map), so that an
+/// image of another layout is a miss, never a misread.
 pub(crate) fn layout_version() -> u64 {
     use crate::heap::{BLOCK, DATA_OFF, SIZES, START_WORDS};
     use crate::layout::{TABLE, node, slots};
@@ -296,6 +337,9 @@ pub(crate) fn layout_version() -> u64 {
         mix(t as u64);
         mix(len as u64);
     }
+    // what a vector's ALTREP storage bits mean (#1290: decoupled from
+    // `OWN_ALTREP`): the image copies `extra` words as they are, so a build
+    // that reads them as another storage must not take them
     {
         use crate::layout::{AltrepStorage, extra::vector};
         mix(vector::ALTREP_STORAGE_SHIFT as u64);
@@ -321,6 +365,14 @@ pub(crate) fn layout_version() -> u64 {
     h
 }
 
+/// The target ABI facts an image's bytes depend on beyond the layout: byte
+/// order (every word is read as stored), the word size, C's `char`
+/// signedness (GNU R's `R_Newhashpjw` reads names as `char`), and the hashes
+/// stored in the body themselves: a symbol's name hash ([`crate::sym_hash`],
+/// in its id word) and a CHARSXP's cache hash ([`crate::hash_bytes`]),
+/// probed on bytes past ASCII, where a signedness change shows. An image of
+/// another ABI is [`Miss::Abi`], never a heap whose hashes disagree with
+/// this process's.
 pub(crate) fn abi_version() -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut mix = |w: u64| {
@@ -364,6 +416,10 @@ impl TableWriter {
     }
 }
 
+/// The tables as they are read: every read is bounds-checked, and a count
+/// is checked against what is left before anything is allocated for it,
+/// so damaged tables are a miss, never a panic or an allocation of garbage
+/// size.
 pub(crate) struct TableReader<'a> {
     b: &'a [u8],
     at: usize,

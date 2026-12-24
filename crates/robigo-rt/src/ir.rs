@@ -1,6 +1,8 @@
 pub type Reg = u16;
 
 pub const R_ENV: Reg = 0;
+/// The running code object (rooted here; the VM reloads its instruction
+/// pointer from it after every safepoint).
 pub const R_CODE: Reg = 1;
 pub const R_SCRATCH: Reg = 2;
 pub const R_SCRATCH2: Reg = 3;
@@ -34,6 +36,9 @@ operations! {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
     LdConst,
+    /// `a <- consts[e]` as an unboxed scalar (a plain length-1 double,
+    /// integer or logical constant consumed by arithmetic: its identity is
+    /// not observable there).
     LdScalar,
     GetVar,
     GetDdVar,
@@ -89,6 +94,18 @@ pub enum Op {
     Resume,
     LoopResume,
     Math1,
+    /// [`Op::Call`] of a translated call whose promises hold their own
+    /// code: `consts[f]`, its arguments' `MAKEPROM` BCODESXPs (a list by
+    /// argument, R_NilValue for one that has none; `args::arg_code`), each
+    /// promise's code as GNU R's PRCODE. Its own op, so that `Call`, the
+    /// from-source compiler's, stays as it is on the hot path.
+    ///
+    /// Not inlined yet: `crate::inline` runs `Call` only (`qualifies`, the
+    /// fused `GetFun`+`Call` step, the run's op match), so a translated
+    /// closure whose body calls with codes is no candidate, and a call
+    /// with codes is always the real call. It comes back with an entry of
+    /// its own once translated code is the common path (V4 step 3, after
+    /// L5; docs/ledger/g3/2026-11-17-v4-2-promise-code.md).
     CallCodes,
     BcAssignTop,
 }
@@ -102,6 +119,14 @@ pub const MATH_LOGBASE: u16 = 103;
 pub const NO_REG: Reg = Reg::MAX;
 pub const NO_CONST: u16 = u16::MAX;
 
+/// What an operation may do that a native tier must keep in order.
+///
+/// Note on instruction flags (`Ins::fl`): [`Op::effect`] classifies only the
+/// opcode's intrinsic behaviour. Any instruction — including an [`Effect::Pure`]
+/// opcode such as [`Op::LdConst`] or [`Op::Nop`] — may still carry `F_TICK`
+/// (interrupt/GC poll, `vm.rs`), `F_DEPTH` (evaluation-depth check), or `F_VIS`
+/// (setting `R_Visible`). Callers inspecting a full instruction should use
+/// [`Ins::effect`] so those flag-driven effects are never dropped or reordered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Effect {
     Pure,
@@ -116,6 +141,13 @@ impl Op {
 }
 
 impl Op {
+    /// The operation's intrinsic effect class (docs/g3.md §9.2).
+    ///
+    /// Note that `Op::Not` falls back to `do_logic` (S3/S4 `!` dispatch) on
+    /// classed or non-scalar values, and `Op::BrFalse` falls back to package
+    /// ALTREP C callbacks (`as_logical_no_na_package_altrep`), so both are
+    /// [`Effect::Any`]. See [`Ins::effect`] for the full instruction effect
+    /// including `F_TICK` / `F_DEPTH` / `F_VIS`.
     pub const fn effect(self) -> Effect {
         match self {
             Op::LdConst | Op::LdScalar | Op::Jmp | Op::LoopEnd | Op::Clear | Op::ClearRange | Op::Move | Op::Nop => {
@@ -183,8 +215,14 @@ pub const MARK_SINGLE_READ: u8 = 1;
 pub const MARK_EARLY_PURE: u8 = 2;
 pub const MARK_NATIVE_REJECT: u8 = 4;
 pub const MARK_HAS_BACKJMP: u8 = 8;
+/// [`Header::marks`]: closure has a compiled Tier 1 native entry in
+/// `Engine::closures`. Cleared by [`crate::code::copy_closure_code`] when it
+/// copies the code under a new stamp (the copy has no entry yet).
 pub const MARK_NATIVE_READY: u8 = 16;
 pub const MARK_OPT_READY: u8 = 32;
+/// [`Header::marks`]: Tier 1 pure closure JIT rejected this code, while the G8
+/// optimizing tier may still specialize it once it reaches
+/// `OPT_CLOSURE_THRESHOLD`. Cleared by [`crate::code::copy_closure_code`].
 pub const MARK_TIER1_REJECT: u8 = 64;
 
 #[repr(C)]
@@ -199,6 +237,8 @@ pub struct Header {
     pub nins: u32,
     pub max_depth: u32,
     pub nsites: u32,
+    /// This code object's identity for caches that must not key on an
+    /// address (docs/g3.md §9.3): a per-isolate counter that never repeats.
     pub stamp: u64,
 }
 

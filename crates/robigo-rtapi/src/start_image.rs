@@ -42,9 +42,15 @@ pub struct Config {
     /// Settled front-end inputs for `robigo_inputs::Record::compare`.
     pub given: Vec<(String, Vec<u8>)>,
     pub received_env: std::sync::Arc<robigo_inputs::ReceivedEnv>,
+    /// Cache root (`${XDG_CACHE_HOME:-~/.cache}/robigo/start`) resolved once
+    /// from the pre-start environment so lookup and capture always agree even
+    /// if Renviron or startup R code mutates `XDG_CACHE_HOME` or `HOME`.
     pub cache_root: Option<PathBuf>,
 }
 
+/// Boxed [`Config`] with an out-of-line cold `Drop` so `Option<ConfigBox>`
+/// uses niche optimization (a single nullable pointer) and dropping `None` on
+/// `ROBIGO_START_IMAGE=0` never calls into `.text.cold`.
 #[derive(Clone, Debug)]
 pub struct ConfigBox(Box<Config>);
 
@@ -98,6 +104,11 @@ pub(crate) fn debug_enabled() -> bool {
     std::env::var_os("ROBIGO_START_IMAGE_DEBUG").is_some_and(|v| v == "1")
 }
 
+/// Parse `ROBIGO_START_IMAGE` (`0`, `1`, `verify`, or unset/empty -> `Off`).
+/// When `ROBIGO_START_IMAGE=1` and `ROBIGO_START_IMAGE_WRITE_TREE=1`, selects
+/// [`Mode::WriteTree`] (zero extra env lookups on the `Off` path).
+/// Marked `#[inline(always)]` so callers on the `ROBIGO_START_IMAGE=0` path do
+/// not fault in `start_image`'s cold `.text.cold` pages.
 #[inline(always)]
 pub fn mode_from_env() -> Result<Mode, String> {
     match robigo_inputs::start_image_env() {
@@ -137,6 +148,12 @@ fn check_mover_refusal_slow() -> Result<(), String> {
     Ok(())
 }
 
+/// Whether this start configuration is eligible for start images (`rdb` boot,
+/// default heap sizes, no torture/fault-injection/recording overrides).
+/// Works for ALL `R_DEFAULT_PACKAGES` configurations (`NULL`, `utils,stats`,
+/// and the default 6 packages `datasets,utils,grDevices,graphics,stats,methods`).
+/// Checks the live post-Renviron environment so overrides set in site/user
+/// Renviron are respected as well.
 pub(crate) fn is_eligible(has_custom_heap: bool, _received_env: &robigo_inputs::ReceivedEnv) -> bool {
     if !robigo_inputs::RECORDS || has_custom_heap {
         return false;
@@ -176,6 +193,12 @@ pub(crate) fn is_eligible(has_custom_heap: bool, _received_env: &robigo_inputs::
     true
 }
 
+/// Unrecorded heuristic check used ONLY on a cold miss to decide whether to
+/// capture at Boundary 1 (`Methods`, when a site profile, user profile, or
+/// `.RData` file is present) or at Boundary 2 (`Start`, when none is present).
+/// Correctness never relies on this check: `after_boundary1` tracks whether
+/// any profile/`.RData`/`.First` actually ran, and warm loads verify the full
+/// authenticated `StartInputs` manifest.
 #[cold]
 #[inline(never)]
 pub(crate) fn has_startup_profile_or_rdata(home: &Path, site_file: bool, init_file: bool, restore: bool) -> bool {
@@ -216,6 +239,10 @@ pub(crate) fn has_startup_profile_or_rdata(home: &Path, site_file: bool, init_fi
     false
 }
 
+/// Whether this process currently has exactly one OS thread (Linux
+/// `/proc/self/status` `Threads:` == 1). Fail-closed: returns `false` on any
+/// read/parse failure or non-Linux platform so we never `fork()` in a
+/// multi-threaded process.
 pub fn is_single_threaded() -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -402,6 +429,10 @@ fn gnu_build_id() -> Option<Vec<u8>> {
     st.id
 }
 
+/// 32-byte build identity for this binary (combines `CliMeta.build_id`,
+/// package version, `ISOLATE_PERSIST_VERSION`, and the binary's ELF
+/// `NT_GNU_BUILD_ID` so copies / unpacked tarballs of the exact same binary
+/// share one build ID while local rebuilds never reuse stale images).
 pub fn build_id_bytes(build_id_str: &str) -> [u8; 32] {
     #[cfg(target_os = "linux")]
     let elf_id = gnu_build_id();
@@ -474,6 +505,9 @@ fn lookup_key_base(
         h.write_bytes(k.as_bytes());
         h.write_bytes(v);
     }
+    // Always read from `received_env` (immutable snapshot from before
+    // `stage0`/`Rprofile` mutations) so `try_load_any` and `capture_forked`
+    // compute the exact same lookup key.
     for var in [
         "R_DEFAULT_PACKAGES",
         "R_ENABLE_JIT",
@@ -540,6 +574,9 @@ fn lookup_key_hex(
 
 // ---- cache directory, 0700 trust checks, .key, and pruning -----------------
 
+/// Resolve the start-image cache root (`${XDG_CACHE_HOME:-~/.cache}/robigo/start`)
+/// from the pre-start received environment so lookup and capture always agree
+/// even if Renviron or startup R code mutates `XDG_CACHE_HOME` or `HOME`.
 pub fn cache_root_from_received_env(received_env: &robigo_inputs::ReceivedEnv) -> Option<PathBuf> {
     if let Some(base) = received_env.get(b"XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(OsStr::from_bytes(base)).join("robigo").join("start"));
@@ -598,6 +635,17 @@ fn read_tree_stamp(home: &Path) -> Option<Vec<u8>> {
     (!bytes.is_empty()).then_some(bytes)
 }
 
+/// Deterministic 16-byte integrity and domain-separation key for read-only
+/// tree-built start images under `<R_HOME>-cache/start/`, bound to `build_id`
+/// (ELF `NT_GNU_BUILD_ID`) and `<R_HOME>/.rt-home-db`.
+///
+/// Security note: both inputs are publicly readable, so `tree_key` is NOT a
+/// secret and only provides corruption detection and build/tree domain
+/// separation. The actual trust boundary for tree images is filesystem
+/// ownership and non-writability across `<R_HOME>`, `<R_HOME>-cache`,
+/// `start/`, `<build_hex>/`, and `<key>.rsi` (enforced by
+/// [`trusted_tree_home_uid`], [`is_trusted_tree_dir`], and
+/// [`is_trusted_tree_file`]).
 fn tree_key(build_id: &[u8; 32], home: &Path) -> Option<[u8; 16]> {
     let stamp = read_tree_stamp(home)?;
     let mut h = Hasher128::new(0x7472_6565_5f6b_6579, 0x726f_6269_676f_7334);
@@ -638,6 +686,8 @@ fn ensure_tree_cache_dirs(home: &Path, root: &Path, build_hex: &str, create: boo
     }
     #[allow(clippy::disallowed_methods)] // inputs: creating <R_HOME>-cache/start dir
     let _ = std::fs::DirBuilder::new().mode(0o755).create(root);
+    // Validate non-symlink / trusted owner BEFORE touching permissions so a
+    // planted symlink is never chmodded through to its target.
     if !is_trusted_tree_dir(root, home_uid) {
         return None;
     }
@@ -827,6 +877,10 @@ fn load_or_create_key(root: &Path, create: bool) -> Option<[u8; 16]> {
     }
 }
 
+/// Prune stale `<build-id>` subdirectories under `root`, keeping `current_hex`
+/// and `.key`. Only directories whose name is a 64-char lowercase hex build ID
+/// are removed so unrelated user data under the cache root is never touched.
+/// Errors are silently ignored.
 fn prune_other_build_ids(root: &Path, current_hex: &str) {
     #[allow(clippy::disallowed_methods)] // inputs: pruning stale build-id subdirectories in start-image cache
     let Ok(entries) = std::fs::read_dir(root) else {
@@ -858,6 +912,9 @@ struct SigbusPath {
 
 static MAPPED_START: AtomicUsize = AtomicUsize::new(0);
 static MAPPED_END: AtomicUsize = AtomicUsize::new(0);
+/// Immutable published path for the active mapped start image (leaked `Box`
+/// swapped via `AtomicPtr`; never mutated after publish so the signal handler
+/// reads it without `static mut` or data races).
 static MAPPED_PATH: AtomicPtr<SigbusPath> = AtomicPtr::new(std::ptr::null_mut());
 static PREV_SIGBUS: AtomicPtr<libc::sigaction> = AtomicPtr::new(std::ptr::null_mut());
 static SIGBUS_STATE: AtomicUsize = AtomicUsize::new(0);
@@ -911,6 +968,8 @@ fn install_sigbus_guard(range: (usize, usize), path: &Path) {
     let len = bytes.len().min(4096);
     let mut buf = [0u8; 4096];
     buf[..len].copy_from_slice(&bytes[..len]);
+    // Leaked immutable box (allocated at most once per warm image load) so a
+    // concurrent SIGBUS handler can never observe a freed or torn path buffer.
     let path_ptr = Box::into_raw(Box::new(SigbusPath { buf, len }));
 
     // Clear active range before swapping path, then publish start then end.
@@ -1010,6 +1069,8 @@ fn accept_authenticated_meta(
     if name != boundary.name() || record.blocked() {
         return false;
     }
+    // Authenticated cache file (keyed HMAC over header + tables passed before
+    // this callback ran): safe to replay recorded probes/exec checks.
     let mut now = Now::new(received_env.to_pairs(), given.to_vec()).with_allow_exec(true);
     if let Some(roots) = tree_roots {
         now = now.with_tree_roots(roots.to_vec());
@@ -1028,6 +1089,8 @@ fn restore_isolate_from_loaded(loaded: Loaded) -> Result<(OwnedIsolate, Option<(
     let extra: ExtraPayload = restored.decode_extra(&extra_bytes)?;
     {
         let cx = iso.cx();
+        // Restore `robigo-rt` FIRST so `RtState` stays at `Isolate::ext_index[0]`
+        // on warm starts, matching the cold `boot::begin` installation order.
         robigo_rt::restore_after_load(cx, &mut restored)?;
         robigo_rtcore::altrep::restore_after_load(cx, &mut restored)?;
         robigo_rtbuiltins::restore_after_load(cx, &mut restored)?;
@@ -1136,6 +1199,10 @@ pub(crate) fn resolve_tree_location(
 #[cold]
 #[inline(never)]
 fn finish_loaded(loaded: Loaded, path: &Path, source: &str, debug: bool) -> Option<OwnedIsolate> {
+    // Install the SIGBUS truncation guard as soon as the file is mapped (before
+    // `restore_isolate_from_loaded` touches the body); `SigbusScope` clears it
+    // automatically if restore fails, and transfers ownership to `SigbusGuardExt`
+    // on the restored isolate if restore succeeds.
     let mut sigbus = SigbusScope::activate(loaded.report.mapped_range, path);
     let (mut iso, _) = match restore_isolate_from_loaded(loaded) {
         Ok(r) => r,
@@ -1328,6 +1395,8 @@ pub(crate) fn write_tree_at_boundary(
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
 
+    // Re-check thread count immediately before forking to narrow the TOCTOU
+    // window (same pattern as `capture_forked`).
     if !is_single_threaded() {
         return Err("start-image write-tree: thread appeared before fork".into());
     }
@@ -1385,6 +1454,11 @@ pub(crate) fn write_tree_at_boundary(
     Ok(())
 }
 
+/// Serialize `cx`'s current boundary-1 state into heap-image bytes.
+/// When `freeze_in_child` is true (called only inside a forked writer child),
+/// runs a pre-freeze collection, captures `DllSnapshot` + `RebuiltAdmit`,
+/// detaches `SymbolEptrs` so its rebuilt weakrefs are not frozen into
+/// `Core::frozen`, freezes the boot heap, collects, and writes the image.
 #[cold]
 #[inline(never)]
 fn serialize_boundary1(cx: &mut Cx, spec: &Spec, manifest: &[u8], freeze_in_child: bool) -> Result<Vec<u8>, String> {
@@ -1514,6 +1588,10 @@ pub(crate) fn capture_forked(
         unsafe { libc::_exit(0) };
     }
 
+    // ---- detached writer grandchild ----
+    // Do all manifest formatting, cache directory/key setup, freezing,
+    // serialization, publish, and pruning in the grandchild so the parent pays
+    // minimal cold-miss overhead.
     match cx.start_inputs().and_then(|i| i.snapshot_record()) {
         None => {
             if debug {

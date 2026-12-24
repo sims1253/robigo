@@ -37,6 +37,10 @@ fn eval<'s>(cx: &mut Cx, s: Scope<'s>, e: Root<'_>, rho: Root<'_>) -> RResult<Ro
     Ok(r)
 }
 
+/// `R_getVarEx(sym, rho, inherits, ifnotfound)`: `ifnotfound` (what C
+/// passed, which may be a C NULL) returned as it is for an unbound `sym`.
+/// The checks' messages name `R_getVarEx` (its `__func__`), also under
+/// `R_getVar`, as GNU R's do.
 // R: envir.c:R_getVarEx
 fn get_var_ex(
     cx: &mut Cx,
@@ -163,6 +167,8 @@ entry! {
         Ok(r.bind(cx).sexp())
     }
 
+    /// `R_ParseVector(text, n, status, srcfile)`: robigo-rt is Rscript,
+    /// where `keep.source` is FALSE, so `srcfile` adds no references.
     // R: source.c:R_ParseVector
     [4] fn R_ParseVector(text: Sexp, n: c_int, status: *mut c_int, srcfile: Sexp) -> Sexp => |cx, s| {
         let _ = srcfile;
@@ -286,6 +292,9 @@ crate::entry_internal! {
         let r = x.bind(cx);
         match r.sexptype() {
             ENVSXP => Ok(crate::envir::env_len(cx, r) as isize),
+            // ALTREP_LENGTH: one of robigo's classes has its `Length` in
+            // Rust (it runs no code); a package class's is not dispatched
+            // from C yet
             t if robigo_heap::is_vector_type(t) => match r.len() {
                 Some(n) => Ok(n as isize),
                 None => Ok(cx.altrep_length(x)? as isize),
@@ -298,6 +307,10 @@ crate::entry_internal! {
     }
 }
 
+/// `coerceVector(v, type)`'s COERCE_ERROR for a type code too large for any
+/// SEXPTYPE, with the code the caller gave: type2char's fallback, its
+/// warning and then "unknown type #N" (GNU R itself reads past its
+/// type table for such a code).
 // R: coerce.c:coerceVector (COERCE_ERROR), util.c:type2char
 #[cold]
 fn coerce_to_unknown(cx: &mut Cx, v: Root<'_>, t: c_uint) -> RError {
@@ -317,6 +330,10 @@ entry! {
         let Ok(t8) = u8::try_from(t) else {
             return Err(coerce_to_unknown(cx, v, t));
         };
+        // A code no type names: GNU R's type2char warns where the
+        // coercion's error names the target (the error itself says
+        // "unknown type #N", type2char's text), so the warning comes first,
+        // here, for the coercions whose error does name it.
         if robigo_rtbuiltins::util::type_name(t8).is_none()
             && robigo_rtbuiltins::coerce::vector::error_names_target(v.bind(cx), t8)
         {
@@ -387,6 +404,10 @@ entry! {
     }
 }
 
+/// `isInteger(s)`: an integer vector that is not a factor.
+/// Pure read-only header/attribute inspection (no TLS/isolate required; safe
+/// from OpenMP worker threads).
+///
 /// # Safety
 /// `s` is a live object.
 // R: Rinlinedfuns.h:isInteger

@@ -1,3 +1,24 @@
+//! The C library's buffered stream (`FILE`) under a file connection, as GNU
+//! R's `file()` has it: connections.c's `file_*` methods call `fopen`,
+//! `fwrite`, `vfprintf`, `fread`, `fgetc`, `ftello`, `fseeko`, `fflush` and
+//! `fclose`, and what reaches the file, when, and which call reports a failed
+//! write follow from glibc's buffer. This is a port of that buffer, read in
+//! glibc 2.41 (`libio/fileops.c`, `libio/genops.c`, `libio/filedoalloc.c`,
+//! `libio/iofwrite.c`, `libio/iofread.c`, `libio/iofflush.c`,
+//! `libio/iofclose.c`, `libio/ioftell.c`, `libio/ioseekoff.c`,
+//! `stdio-common/printf_buffer_to_file.c` and the `Xprintf_buffer_*` it
+//! uses), for the narrow, byte-oriented stream connections.c opens: no
+//! wide orientation, no push-back (`ungetc`) or backup area, no markers, no
+//! `mmap` mode, no locking (a stream is the isolate's own), no `setvbuf`
+//! (GNU R calls none, so the buffer is `_IO_file_doallocate`'s).
+//!
+//! The descriptor is a [`SysFile`], so the unit tests can make the system
+//! fail on the Nth call. `errno` is the stream's own: [`Stream::errno`] is
+//! what the system call that failed last set (or what glibc set itself), and
+//! its callers clear it first as GNU R clears the C library's.
+//!
+//! glibc's buffer pointers are indices into [`Stream::buf`]; a stream with
+//! no buffer yet has them all 0, as glibc's are all NULL.
 use std::io::{self, SeekFrom};
 
 const BUFSIZ: usize = 8192;
@@ -39,6 +60,8 @@ impl SysFile for std::fs::File {
     }
     fn seek(&mut self, off: i64, whence: Whence) -> io::Result<i64> {
         let to = match whence {
+            // (std gives lseek the offset's bits: a negative one reaches it
+            // as _IO_file_seek passes it, for the system to refuse or not)
             Whence::Set => SeekFrom::Start(off as u64),
             Whence::Cur => SeekFrom::Current(off),
             Whence::End => SeekFrom::End(off),
@@ -94,6 +117,8 @@ pub(crate) struct Stream<F: SysFile> {
     err_seen: bool,
     line_buf: bool,
     pub errno: i32,
+    /// `vfprintf`'s stage (`struct __printf_buffer_to_file`'s, on glibc's
+    /// stack): kept here so a call does not initialize it.
     stage: [u8; STAGE],
 }
 
@@ -175,6 +200,8 @@ impl<F: SysFile> Stream<F> {
         self.put_errno(e.raw_os_error().unwrap_or(EIO));
     }
 
+    /// `errno = e`: the stream's, and the C library's, for C code that
+    /// reads it after a connection method (glibc sets the thread's).
     fn put_errno(&mut self, e: i32) {
         self.errno = e;
         robigo_rtcore::clib::set_errno(e);
@@ -229,6 +256,8 @@ impl<F: SysFile> Stream<F> {
     fn doallocate(&mut self) {
         let mut size = BUFSIZ;
         if let Ok(st) = self.fd().stat() {
+            // Possibly a tty: `local_isatty`, which keeps errno (isatty sets
+            // ENOTTY for a character device that is not a terminal)
             if st.is_chr {
                 let saved = robigo_rtcore::clib::errno();
                 let tty = self.fd().isatty();
@@ -284,6 +313,8 @@ impl<F: SysFile> Stream<F> {
         n
     }
 
+    /// Write `data`, then mark the buffer empty (whether or not the write
+    /// succeeded: what a failed write held is dropped).
     // glibc: libio/fileops.c:new_do_write
     fn new_do_write(&mut self, data: Data<'_>) -> usize {
         if self.is_appending {
@@ -391,6 +422,8 @@ impl<F: SysFile> Stream<F> {
         if !self.allocated() {
             self.doallocbuf();
         }
+        // (a line-buffered stream's read flushes the C library's stdout
+        // first: robigo's console output is not written through it)
         self.switch_to_get_mode();
         self.read_base = 0;
         self.read_ptr = 0;
@@ -533,6 +566,8 @@ impl<F: SysFile> Stream<F> {
         if to_do + usize::from(must_flush) > 0 {
             // Next flush the (full) buffer.
             if self.overflow(None) == EOF {
+                // If nothing else has to be written we must not signal the
+                // caller that everything has been written.
                 return if to_do == 0 { EOF_SIZE } else { n - to_do };
             }
             // Try to maintain alignment: write a whole number of blocks.
@@ -652,6 +687,10 @@ impl<F: SysFile> Stream<F> {
         self.write_end.saturating_sub(self.write_ptr)
     }
 
+    /// What `vfprintf` does with output that fits in [`Self::room`]: the
+    /// bytes copied into the buffer, no flush (a fill to the end leaves it
+    /// full, for the next write to flush). `vfprintf`'s checks are the
+    /// caller's: the stream is writing (it has room).
     fn put(&mut self, b: &[u8]) {
         debug_assert!(b.len() <= self.room());
         self.buf[self.write_ptr..self.write_ptr + b.len()].copy_from_slice(b);
@@ -733,6 +772,8 @@ impl<F: SysFile> Stream<F> {
 
     // glibc: libio/fileops.c:_IO_new_file_seekoff
     fn seekoff(&mut self, mut offset: i64, mut dir: Whence) -> i64 {
+        // POSIX.1 8.2.3.7 says that after a call the fflush() the file
+        // offset of the underlying file must be exact.
         let must_be_exact = self.read_base == self.read_end && self.write_base == self.write_ptr;
         let was_writing = self.write_ptr > self.write_base || self.currently_putting;
         // Flush unwritten characters.
@@ -944,6 +985,8 @@ impl PrintfBuf {
                 // Mark the bytes as written.
                 fp.write_ptr = self.write_ptr;
                 if self.write_ptr == self.write_end {
+                    // The buffer in fp has been filled: one more byte, for
+                    // a regular __overflow call (glibc bug 28949).
                     self.target = Target::One;
                     self.write_ptr = 0;
                     self.write_end = 1;

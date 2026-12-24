@@ -56,6 +56,10 @@ impl Default for HotTable {
 impl HotTable {
     #[inline(always)]
     fn set_base(key: u64) -> usize {
+        // SplitMix64-style single multiply; 2-way set-associative over
+        // `HOT_SLOTS` (16 sets × 2 ways) so two nested hot callees (e.g.
+        // `g` -> `id`, or inner + outer loops) never ping-pong evict each
+        // other and stay stuck below `CLOSURE_THRESHOLD`.
         let h = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         (((h ^ (h >> 32)) as usize) & (HOT_SLOTS - 1)) & !1
     }
@@ -82,6 +86,10 @@ impl HotTable {
             self.entries[i1].set(HotEntry { key, count: c, _pad: 0 });
             return c;
         }
+        // Never pin a `REJECTED` tombstone over an active warmup counter:
+        // closures already carry `NO_NATIVE` + `MARK_NATIVE_REJECT` on their
+        // headers and loops already record `LoopState::Rejected` in
+        // `FeedbackVector`.
         let victim = if e1.key == 0 || e1.count == REJECTED {
             i1
         } else if e0.key == 0 || e0.count == REJECTED || e0.count <= e1.count {
@@ -190,6 +198,11 @@ pub(crate) struct Helpers {
     pub read_free_scalar: FuncId,
 }
 
+/// One self-contained Cranelift executable-code generation (`#1332`).
+///
+/// Functions in a generation only emit direct calls to runtime helpers or to
+/// other functions inside the *same* generation (`id`), so retiring and freeing
+/// a generation at a safepoint can never leave a dangling cross-generation call.
 pub(crate) struct CodeGeneration {
     pub(crate) id: u64,
     pub(crate) module: Option<JITModule>,
@@ -518,6 +531,14 @@ impl EngineInner {
         self.stats.retired_code_bytes = self.retired_code_bytes as u64;
     }
 
+    /// Enforce generation rollover, invalidation retirement, and the executable-
+    /// memory budget before compiling a new function (`#1332`).
+    ///
+    /// Returns [`PrepareOutcome::Proceed`] if compilation may emit into
+    /// `active_gen`, or [`PrepareOutcome::Deferred`] if total live + retired
+    /// executable memory exceeds the hard ceiling (`2 * budget_bytes`) awaiting
+    /// a safepoint to reclaim retired generations. Callers MUST NOT permanently
+    /// cache a rejection on `Deferred`.
     pub(crate) fn prepare_for_compile(&mut self, cx: &Cx) -> PrepareOutcome {
         let cur_watched = cx.watched_changes();
         if cur_watched != self.last_sweep_watched || self.live_code_bytes >= self.budget_bytes {
@@ -528,6 +549,10 @@ impl EngineInner {
             self.rollover_active_gen();
         }
 
+        // Evict coldest off-stack sealed generations until live executable bytes
+        // fit within `budget_bytes`. Generations with active frames on
+        // `RtState::active_native` are never unlinked so post-call deopt maps
+        // remain intact until those frames return.
         let active_metas = crate::framestate::active_native_meta_indices(cx);
         let active_set: std::collections::HashSet<u32> = active_metas.into_iter().collect();
         while self.live_code_bytes >= self.budget_bytes {
@@ -573,6 +598,8 @@ impl EngineInner {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PrepareOutcome {
     Proceed,
+    /// Over the hard cap awaiting safepoint reclamation: callers must bail
+    /// without caching a permanent rejection so the site retries later.
     Deferred,
 }
 

@@ -287,6 +287,8 @@ fn a_slot_read_of_an_object_frame_takes_the_full_lookup() {
     assert!(m.contains("user-defined database environments (R_ObjectTable) are not implemented yet"), "{m}");
 }
 
+/// Issue #1118: iterating over a list or pairlist in the bytecode VM must not
+/// mark elements not mutable (`ENSURE_NAMEDMAX` is a no-op under REFCNT).
 #[test]
 fn for_loop_over_list_does_not_saturate_element_refcnt() {
     let want = if std::env::var("ROBIGO_NO_INPLACE").as_deref() == Ok("1") {

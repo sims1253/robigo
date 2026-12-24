@@ -342,6 +342,9 @@ pub(crate) fn tre_fail(e: tre::Error, pat: Option<&str>, rep: &mut Report) -> Fa
             let errbuf = s.message();
             match pat {
                 Some(pat) => {
+                    // PR#16600 - the regex may be so long that the TRE error
+                    // description is truncated out from the message, so give
+                    // also a warning
                     rep.warn(format!("TRE pattern compilation error '{errbuf}'"));
                     Fail::Error(format!("invalid regular expression '{pat}', reason '{errbuf}'"))
                 }
@@ -485,6 +488,9 @@ pub(crate) fn fgrep_one_bytes(
         return Some(0);
     }
     let mbcs = loc.utf8;
+    // UTF-8 allows for byte-based search of valid pattern string inside
+    // valid target string, because lead and continuation bytes are taken
+    // from distinct ranges.
     if plen == 1 && (use_bytes || use_utf8 || !mbcs) {
         return memchr::memchr(pat[0], target);
     }
@@ -503,6 +509,11 @@ pub(crate) fn fgrep_one_bytes(
     }
 }
 
+/// Whether `pat` is a non-empty short literal pattern with no POSIX ERE /
+/// PCRE2 metacharacters (or NUL), so case-sensitive byte-mode matching is
+/// equivalent to fixed substring search. The length cap keeps huge patterns
+/// on the real regex engine so engine-specific compile limits (e.g. PCRE2's
+/// pattern size limit) still fire.
 #[inline]
 pub(crate) fn is_posix_ere_literal(pat: &[u8]) -> bool {
     !pat.is_empty()
@@ -784,6 +795,11 @@ pub(crate) fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 
 // ---- PCRE -----------------------------------------------------------------
 
+/// Whether `PCRE2_NOTBOL` could change a match of `pattern` from an offset
+/// past 0: only a lookbehind can reach back to a `^` at the subject's start.
+/// A plain byte search for both, so it never misses one (a `[^a]` or `\^`
+/// only costs a not_yet when there is also a lookbehind); parsing PCRE's
+/// syntax to be finer is not worth its corners.
 fn notbol_matters(p: &[u8]) -> bool {
     // (?<=, (?<!, (?<* and whatever else is not a group name (?<name>
     let lookbehind = p.windows(3).enumerate().any(|(i, w)| {
@@ -931,6 +947,9 @@ fn encode_pcre_byte_pattern(pattern: &[u8]) -> (String, Vec<usize>) {
             if next == b'c' && i + 2 < pattern.len() {
                 let op = pattern[i + 2];
                 out.push_str("\\c");
+                // PCRE2 requires a printable ASCII byte (0x20..=0x7e) after `\c`.
+                // For non-ASCII bytes (>= 0x80), emit DEL (0x7f) so PCRE2 raises
+                // the same compile error at the mapped offset.
                 out.push(if op < 0x80 { op as char } else { '\x7f' });
                 map.extend_from_slice(&[i, i + 1, i + 2]);
                 i += 3;

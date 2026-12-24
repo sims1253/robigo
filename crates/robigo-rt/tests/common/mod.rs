@@ -52,6 +52,9 @@ impl Session {
         let mut iso = OwnedIsolate::new();
         let cx = iso.cx();
         install_with(cx, p);
+        // (no base R code and no compiler package: cmp.R cannot run, so
+        // every JIT compile is V2's, as it was before `auto` became the
+        // default)
         robigo_rt::set_compiler(cx, robigo_rt::jit::Compiler::V2);
         robigo_rt::define_builtin(cx, ":", colon, 1, 2);
         robigo_rt::define_builtin(cx, "record", record, 101, 1);

@@ -86,6 +86,21 @@ impl Cx {
         }
     }
 
+    /// Build a result under `&Cx` and write it to `out`, or raise the error
+    /// the attempt found: `f` reads its inputs (through roots or `Args`)
+    /// and returns [`Built::Done`] with the result and any plain data the
+    /// caller needs afterwards (warnings to signal, in GNU R's order, once
+    /// this returns), or [`Built::Fail`].
+    ///
+    /// When an allocation in `f` is refused, [`Cx::need_gc`] collects and
+    /// `f` runs again from the start; the same request refused again after
+    /// that is GNU R's error for the cause the heap noted
+    /// ([`Cx::refused_again`]: the vector or node limit, "memory exhausted",
+    /// else "cannot allocate vector of size ..."). Re-running `f`
+    /// is always allowed: under `&Cx` it can commit no observable effect,
+    /// and what it returns comes from the attempt that succeeded, so it
+    /// needs no state reset between attempts. (A host effect inside `f`, a
+    /// counter or a file write, would repeat: keep those outside.)
     pub fn build_with<'r, M>(
         &mut self,
         out: Out<'_>,
@@ -119,6 +134,13 @@ impl Cx {
         self.build(out, |cx| Ok(cx.alloc_copy(&[x])?.finish().into()))
     }
 
+    /// A raw allocation step under `&Cx` (a node, a symbol: what is not a
+    /// built result), retried as [`Cx::build_with`] retries: after a
+    /// refusal [`Cx::need_gc`] collects and `f` runs again; the same request
+    /// refused again is GNU R's error for its cause ([`Cx::refused_again`]),
+    /// so a refusal that a collection cannot answer ends instead of looping. The
+    /// result is unrooted: the caller stores it before anything can
+    /// collect.
     pub fn retry_alloc<T>(&mut self, mut f: impl FnMut(&Cx) -> Result<T, NeedGc>) -> RResult<T> {
         let mut retried = None;
         #[cfg(feature = "retry-torture")]

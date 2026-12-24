@@ -121,6 +121,7 @@ pub fn i7copy(n: usize, dest: &mut [i32], src: &[i32]) {
     }
 }
 
+/// Invert 1-based permutation `y` into `x` (`port.c:i7pnvr`).
 // R: port.c:i7pnvr
 #[cold]
 pub fn i7pnvr(n: usize, x: &mut [i32], y: &[i32]) {
@@ -129,6 +130,7 @@ pub fn i7pnvr(n: usize, x: &mut [i32], y: &[i32]) {
     }
 }
 
+/// Shift `x[k-1..n]` left circularly by one position (`portsrc.f:DV7SHF`, `k` 1-based).
 // R: portsrc.f:DV7SHF
 pub fn dv7shf(n: usize, k: usize, x: &mut [f64]) {
     if k >= n || k == 0 {

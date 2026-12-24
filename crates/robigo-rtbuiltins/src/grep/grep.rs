@@ -74,6 +74,8 @@ pub fn do_grep<const CODE: u8>(
         rep.finish(cx, call, r)?
     };
     let nmatches = ind.iter().filter(|&&m| invert ^ m).count();
+    // Separate large `ans` and `names` vectors across two `&Cx` intervals so
+    // Rule 1 holds if the first crosses the GC trigger.
     if !grepl
         && value_opt
         && nmatches.saturating_mul(std::mem::size_of::<usize>()) >= LARGE

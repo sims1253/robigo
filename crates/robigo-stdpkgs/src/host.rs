@@ -1,5 +1,16 @@
 use robigo_rtcore::{Cx, RResult, Root};
 
+/// Opaque handle to an R connection (`RconnC`) managed by `robigo-rtapi`.
+///
+/// Only constructed on the host side via [`ConnHandle::from_raw`]; safe callers
+/// in `robigo-stdpkgs` cannot forge arbitrary pointers.
+///
+/// # Validity contract
+/// Validity is by contract, not checked: a `ConnHandle` is only meaningful
+/// within the same synchronous operation that obtained it from
+/// [`StdPkgsHost::conn_get`] (no R evaluation, GC finalization, or connection
+/// destroy in between). `con_destroy` drops the underlying `RconnC`, so a
+/// stale handle would dangle if retained across operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConnHandle(usize);
 

@@ -317,6 +317,9 @@ fn shadowed_builtin_invalidates_native_closure() {
         assert!(native_jit::stats(jit.cx()).closures_compiled >= 1);
     }
 
+    // Shadowing `+` in `.GlobalEnv` after `f` is already byte-compiled: GNU R's
+    // byte-code compiler lowers `+` to `ADD_OP` (without `BASEGUARD`), so both
+    // the VM and Tier 1 native JIT continue to evaluate `f(3)` as `2.0`.
     let shadow = r#"
         `+` <- function(a, b) a * 10 - b
         f(3)
@@ -768,6 +771,10 @@ fn nested_loop_context_break_next_not_elided() {
     let mut jit = jit_session(eager_verify_cfg());
     let mut vm = jit_session(Config::disabled());
 
+    // Inner `for` emits `Op::Loop` / `Op::LoopEnd` (`STARTLOOPCNTXT` / `ENDLOOPCNTXT`)
+    // because `next()` / `break()` appear inside a call argument (`x[next()]`).
+    // Native JIT must reject enclosing loops containing `Op::Loop` / `Op::LoopEnd`
+    // so cold exits / deopts never resume without the inner `CTXT_LOOP` context.
     let next_in_idx = r#"
         f <- function(x) {
             for (i in 1L) NULL
@@ -1030,6 +1037,9 @@ fn deferred_string_own_altrep_routes_through_rooted_tier_in_jit_loops() {
     );
 }
 
+/// Issue #1274 (item 2): `Code` instruction blobs must stay strictly immutable
+/// after `code::build`, even as loops are promoted to hot or permanently
+/// rejected in the per-isolate `FeedbackVector`.
 #[test]
 fn code_instruction_blobs_are_immutable_after_build() {
     let mut s = jit_session(Config::disabled());

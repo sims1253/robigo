@@ -1,8 +1,26 @@
+//! An embedding application's front end: the callbacks of GNU R's
+//! `Rinterface.h` (`ptr_R_ShowMessage`, `ptr_R_FlushConsole`, ...), which
+//! GNU R calls from its evaluator, its error handling and its console.
+//! robigo-libr (`libR.so`) installs them ([`set_front_end`]) as
+//! `setup_Rmainloop` hands R to the application; the robigo executable
+//! installs none, and every call site then does what robigo's own front end
+//! does (one load of an empty cell).
+//!
+//! The callbacks are process globals in GNU R, so this is one per process,
+//! read at every call as GNU R reads the pointers: an application may
+//! change them at any time.
 use crate::RResult;
 use crate::isolate::Cx;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::OnceLock;
 
+/// A callback of the application's front end as the runtime calls it: a C
+/// function of one data word, called from a bounded
+/// [`crate::NativeTransition::Host`] transition ([`Cx::transition_host`]),
+/// so that the application's code under it may call back into R through
+/// the C API, or raise an R error, which then lands at the call. C, not
+/// Rust: no Rust frame lies between the transition's trampoline and the
+/// application's code, which a jump out of it would skip.
 pub type HostFn = unsafe extern "C" fn(*mut c_void) -> usize;
 
 pub struct FrontEnd {

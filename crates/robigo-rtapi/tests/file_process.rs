@@ -47,6 +47,10 @@ const GNU_R: &str = r#"[1] 4096
 [1] "after"
 "#;
 
+// (Linux's: `ulimit -f` counts 1024-byte blocks in Linux's bash and 512-byte
+// ones on macOS, so the recorded sizes are Linux's; it also needs bash and a
+// SIGXFSZ ignore that the child inherits. The workspace's macOS runs,
+// platforms.yml, skip it, as front_end.rs's /dev/full test is skipped.)
 #[cfg(target_os = "linux")]
 #[test]
 fn a_write_after_a_failed_flush_succeeds_and_the_dropped_bytes_are_gone() {

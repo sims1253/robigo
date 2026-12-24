@@ -838,6 +838,11 @@ pub fn typeconvert(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], env: Root<'_
                 for i in 0..len {
                     let c = sv.get(i);
                     let c_sexp = c.as_ref().sexp();
+                    // Pointer equality is byte equality: CHARSXP bytes never
+                    // change and stay pinned for `'g`, so the cached value is
+                    // exactly what a re-parse would yield. `warn_loss` and
+                    // NA/blank elements stay uncached so their warnings and
+                    // classification are still recomputed per occurrence.
                     if let Some((_, val)) = last.filter(|(s, _)| *s == c_sexp) {
                         v.push(val);
                         continue;

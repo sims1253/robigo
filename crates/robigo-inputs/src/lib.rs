@@ -86,6 +86,9 @@ thread_local! {
 
 struct Session {
     live: AtomicBool,
+    /// The recorder, while `live`. Its lock is held only while an entry is
+    /// added (nothing it calls records or takes another lock), so it is a
+    /// leaf of the process's lock order (robigo-heap fork.rs).
     rec: Mutex<Option<Recorder>>,
 }
 
@@ -116,6 +119,11 @@ impl std::fmt::Debug for ReceivedEnv {
 }
 
 impl ReceivedEnv {
+    /// Capture the current process environment into a flat buffer.
+    ///
+    /// Must be called once at process startup, on the main thread, before any
+    /// environment mutations (`set_var` / `remove_var` / native `setenv`) and
+    /// before other threads can concurrently modify `environ`.
     pub fn capture() -> Self {
         let (buf, spans) = sys::capture_received_env();
         Self { buf, spans }
@@ -153,6 +161,9 @@ struct Recorder {
     inos_read: HashSet<u64, BuildFx>,
     inos_loaded: bool,
     seen_extptrs: HashSet<(usize, usize), BuildFx>,
+    /// External pointer observations deferred until `snapshot_record()` or
+    /// `boundary()` flushes them through `sys::object_of(addr)` (keeping
+    /// `dladdr` out of the parent's cold-miss path).
     pending_extptrs: Vec<(usize, &'static std::panic::Location<'static>)>,
     seen_volatile: HashSet<(Kind, usize, &'static str), BuildFx>,
     pending_volatile: Vec<(Kind, Why, &'static std::panic::Location<'static>)>,
@@ -317,6 +328,9 @@ struct StartInputsActive {
     received_env: Option<Arc<ReceivedEnv>>,
 }
 
+/// Boxed [`StartInputsActive`] with an out-of-line cold `Drop` so an inactive
+/// `StartInputs(None)` is a single nullable pointer that never calls into
+/// `.text.cold` when dropped.
 struct StartInputsBox(Box<StartInputsActive>);
 
 impl Drop for StartInputsBox {
@@ -342,6 +356,14 @@ pub fn start_image_write_tree_env() -> bool {
 }
 
 impl StartInputs {
+    /// Reads `ROBIGO_START_INPUTS` (record this start's inputs into that
+    /// file), `ROBIGO_START_INPUTS_COMPARE` (compare the inputs that
+    /// file records with this start's, [`StartInputs::compare_if_asked`]),
+    /// and `ROBIGO_START_INPUTS_COMPARE_EXEC=1` (explicit opt-in to replay
+    /// recorded `cmd` and `dlopen` entries during comparison).
+    /// The front end calls it first, on the thread the start runs on,
+    /// before any other read; none of these variables is an input. An empty
+    /// value is unset.
     #[inline]
     pub fn from_env() -> StartInputs {
         Self::from_env_for_start_image(false)
@@ -391,6 +413,12 @@ impl StartInputs {
         StartInputs(Some(StartInputsBox(Box::new(StartInputsActive { session, compare, received_env }))))
     }
 
+    /// A start that records every read made on this thread from now on
+    /// into `out` (written at each [`StartInputs::boundary`]). For
+    /// [`StartInputs::from_env`] and tests; only where [`RECORDS`].
+    ///
+    /// Must be called on the main thread before any concurrent environment
+    /// mutations (see [`ReceivedEnv::capture`]).
     #[cold]
     #[inline(never)]
     pub fn record_into(out: PathBuf) -> StartInputs {
@@ -522,6 +550,8 @@ impl StartInputs {
             pending_extptrs.into_iter().map(|(a, at)| resolve_extptr_entry(a, at)).collect();
         let resolved_volatile: Vec<Entry> =
             pending_volatile.into_iter().map(|(k, w, at)| resolve_volatile_entry(k, w, at)).collect();
+        // Probe loaded objects outside the recorder lock so `s.lock()` stays
+        // a fast leaf lock with no blocking I/O or syscalls under it.
         let libs: Vec<(Vec<u8>, record::Probe)> = sys::loaded_objects()
             .into_iter()
             .map(|l| {
@@ -652,6 +682,8 @@ fn note_probe(path: &[u8], follow: bool, probe: record::Probe, read: bool) {
         if r.paths_written.contains(path) {
             return;
         }
+        // Always record the current working directory anchor for relative paths
+        // even when `path` was already probed (e.g. after `set_current_dir`).
         if path.first() != Some(&b'/') {
             r.record.add(Entry::Cwd { path: sys::cwd() });
         }
@@ -675,6 +707,9 @@ fn note_info(path: &[u8], probe: record::OwnerProbe, at: &std::panic::Location<'
         }
     });
     if need_load_inos {
+        // Probe the process's own binary and already-loaded objects outside the
+        // recorder lock so `Session.rec` stays a fast leaf lock with no
+        // blocking I/O or dynamic-loader lock nesting (mirrors `boundary()`).
         let mut loaded = sys::loaded_objects();
         loaded.extend(sys::exe());
         let inos: Vec<u64> = loaded.into_iter().filter_map(|p| sys::probe(&p, true).ok().map(|s| s.ino)).collect();
@@ -739,6 +774,14 @@ pub fn writeable_dir(path: &[u8]) -> bool {
     yes
 }
 
+/// The C library's `fopen(path, mode)` just ran with success `ok`:
+/// - `w*` / `a*` (including `w+`, `a+`): truncates, creates or appends, so
+///   the path is noted in `paths_written` only when `ok` is true;
+/// - `r` / `r+`: records the file's `stat` (or absence), and for `r+` also
+///   notes `paths_written` when `ok` is true.
+///
+/// Preserves the calling thread's `errno`. (Callers that hold only C pointers
+/// check [`recording`] first, so the strings are not measured otherwise.)
 #[inline]
 pub fn note_fopen(path: &CStr, mode: &CStr, ok: bool) {
     if recording() {
@@ -947,6 +990,11 @@ pub fn vars_os() -> Vec<(OsString, OsString)> {
     v
 }
 
+/// Snapshot of `std::env::vars_os()` SOLELY for forwarding the inherited
+/// process environment to a child process (`system()`), without recording
+/// `Entry::EnvAll`: the child's execution itself is recorded by
+/// [`note_command`] (which replays the command in the new environment on
+/// compare) or blocked by [`command`].
 pub fn vars_os_for_child() -> Vec<(OsString, OsString)> {
     std::env::vars_os().collect()
 }
@@ -1008,6 +1056,8 @@ fn path_bytes(p: &Path) -> &[u8] {
 fn note_result<T>(path: &Path, r: &io::Result<T>, stat: impl FnOnce(&T) -> Option<Stat>, read: bool) {
     if recording() {
         let p = path_bytes(path);
+        // Only short-circuit absolute paths: relative paths must still reach
+        // `note_probe` so a post-`set_current_dir` `Entry::Cwd` anchor is recorded.
         if !read && p.first() == Some(&b'/') {
             let mut already = false;
             with(|rec| {
@@ -1028,6 +1078,10 @@ fn note_result<T>(path: &Path, r: &io::Result<T>, stat: impl FnOnce(&T) -> Optio
     }
 }
 
+/// On WASI, `wasi-libc` / Wasmtime resolve an empty path `""` relative to the
+/// preopened `.` directory instead of returning `ENOENT` as POSIX requires.
+/// Threading the synthesized error through the caller's normal `io::Result`
+/// preserves any start-input recording on the error path.
 #[inline]
 fn with_nonempty_path<'a, T>(p: &'a Path, f: impl FnOnce(&'a Path) -> io::Result<T>) -> io::Result<T> {
     #[cfg(target_os = "wasi")]
@@ -1399,6 +1453,10 @@ pub fn dlopen(name: &CStr, flags: libc::c_int) -> *mut libc::c_void {
     h
 }
 
+/// `std::env::set_current_dir`: preserves the initial working directory
+/// anchor before changing it, and records the target directory's `realpath`.
+/// Because `Entry::Cwd` is keyed by its value, any relative path read after
+/// `set_current_dir` also records the new working directory anchor.
 pub fn set_current_dir<P: AsRef<Path>>(path: P) -> io::Result<()> {
     let p = path.as_ref();
     if recording() {
@@ -1441,6 +1499,9 @@ pub fn uname() -> Option<[Vec<u8>; 5]> {
 }
 
 #[cfg(unix)]
+/// The login name on the controlling terminal (`getlogin_r`), recorded.
+/// The caller holds whatever lock keeps the environment still (the name
+/// service's modules read it).
 pub fn login_name() -> Option<Vec<u8>> {
     let n = sys::login_name();
     note_fact(|| "login".to_string(), || sys::maybe(n.as_deref()));
@@ -1451,6 +1512,9 @@ pub fn login_name() -> Option<Vec<u8>> {
 pub use sys::{Account, PwField};
 
 #[cfg(unix)]
+/// A password database entry's `field` (`getpwuid_r`, `getpwnam_r`),
+/// recorded: `None` when there is no such entry. The caller holds whatever
+/// lock keeps the environment still.
 pub fn passwd(who: Account<'_>, field: PwField) -> Option<Vec<u8>> {
     let v = sys::passwd(who, field);
     note_fact(
@@ -1514,6 +1578,10 @@ pub fn command<S: AsRef<OsStr>>(program: S, why: Why) -> std::process::Command {
     std::process::Command::new(program)
 }
 
+/// An observation made elsewhere, recorded as it is (its recomputation is
+/// [`Entry::recompute`]'s for its kind, so the caller observes what that
+/// does: `readlink`, `realpath`, ...). The caller makes the entry only
+/// while [`recording`].
 pub fn note_entry(e: Entry) {
     if recording() {
         with(|r| note(r, e));
@@ -1552,6 +1620,16 @@ fn note_time_zone_slow() {
 }
 
 #[cfg(unix)]
+/// `newlocale(mask, name, NULL)`, recorded: the category names and observed
+/// `nl_langinfo`/`localeconv` values it made (or that the C library has no
+/// such locale), and for the environment's locale (`name` empty) the
+/// variables the C library reads for it (`LC_ALL`, each category's, `LANG`,
+/// `LOCPATH`). When any of `LC_ALL`, the category's `LC_*`, or `LANG` was
+/// written by the start itself (`env_written`, e.g. from `Renviron` or
+/// `Sys.setenv`), each category is recorded by its effective resolved locale
+/// name so compare-side recomputation matches the record side instead of
+/// reading the stale received environment. The caller frees a non-null result
+/// (`freelocale`). "C" and "POSIX" are the C library's own and not recorded.
 pub fn newlocale(mask: libc::c_int, name: &CStr) -> libc::locale_t {
     let l = sys::newlocale(mask, name);
     if recording() && !matches!(name.to_bytes(), b"C" | b"POSIX") {

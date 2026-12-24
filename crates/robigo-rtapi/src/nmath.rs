@@ -1,3 +1,11 @@
+//! GNU R 4.6.2's `Rmath.h` (nmath) and `R_ext/Random.h` (RNG.c) C API exports,
+//! backed by `robigo-numerics` and the isolate's RNG state (`robigo_rtbuiltins::rng`).
+//!
+//! Every distribution and special function that may emit a `MATHLIB_WARNING` or
+//! allocation error is entered through `entry!` so warnings/errors go through
+//! `Cx` with C frames properly closed. Pure arithmetic helpers and direct RNG
+//! draws (`unif_rand`, `norm_rand`, `exp_rand`, `R_unif_index`) neither
+//! allocate nor exit, so they are leaves.
 use crate::entry;
 use robigo_numerics::ldouble::LDouble;
 use robigo_numerics::rng::Rng;
@@ -294,6 +302,7 @@ entry! {
         Ok(r)
     }
 
+    /// `Rtanpi(x)`: GNU R's own `tan(pi * x)` (not the C library's).
     // R: nmath/cospi.c:Rtanpi
     [0] fn Rtanpi(x: f64) -> f64 => |cx, _s| {
         let r = robigo_numerics::r_tanpi(x);

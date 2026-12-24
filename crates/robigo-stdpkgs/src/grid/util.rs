@@ -5,6 +5,7 @@ use robigo_rtcore::types::*;
 use robigo_rtcore::{Char, Cx, Encoding, Lgl, RResult, Ref, Root, Scope};
 use std::ffi::{c_int, c_uint};
 
+/// An arbitrarily-oriented rectangle (vertices in anticlockwise order).
 #[derive(Clone, Copy, Default)]
 pub(crate) struct LRect {
     pub(crate) x1: f64,

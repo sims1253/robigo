@@ -69,6 +69,8 @@ unsafe fn setenv(name: &[u8], value: &[u8]) -> bool {
     r
 }
 
+/// `Renviron_warning` before R runs: `R_ShowMessage`, the message and a
+/// newline, on stdout this early.
 fn warn(msg: &[u8]) {
     use std::io::Write;
     let mut line = Vec::with_capacity(msg.len() + 1);

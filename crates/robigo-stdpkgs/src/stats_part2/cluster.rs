@@ -230,6 +230,7 @@ pub fn cdist(
     Ok(ans.bind(cx).sexp())
 }
 
+/// `.Call(C_DoubleCentre, A)` — mutates `A` in place, matching GNU R.
 // R: stats/src/dblcen.c:DoubleCentre
 #[cold]
 pub fn double_centre(cx: &mut Cx, _s: Scope<'_>, sa: Root<'_>) -> RResult<Sexp> {

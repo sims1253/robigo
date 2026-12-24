@@ -25,6 +25,11 @@ use std::ptr::NonNull;
 
 const MAX_INLINE_DEPTH: u16 = 3;
 
+/// Minimum call count in `HotTable` before compiling a specialized contextual
+/// version in the G8 optimizing tier (`#1299`). Set above typical package-load
+/// startup helper counts so `base`/`utils`/`stats` startup triggers zero
+/// Cranelift compiles while hot loops (`n >= 1000`) compile well before steady
+/// state. (`cfg.eager` still compiles on call 1 for tests.)
 pub(crate) const OPT_CLOSURE_THRESHOLD: u32 = 256;
 
 const OPT_SECONDARY_CTX_THRESHOLD: u32 = 8;
@@ -46,6 +51,8 @@ pub(crate) struct OptClosureKey {
 #[repr(C)]
 pub(crate) struct OptCtx {
     pub cx: *mut (),
+    /// Live `CLOENV` addresses indexed by `frame_depth` (`0..=MAX_INLINE_DEPTH`),
+    /// populated fresh on every entry so moving GC never invalidates compiled code.
     pub enclos_table: *const u64,
     pub status: u8,
     pub visible: u8,
@@ -73,7 +80,12 @@ pub struct CompiledOptClosure {
     pub eligible_deopt_steps: usize,
     pub(crate) guard_syms: Vec<Sexp>,
     pub(crate) watched: u64,
+    /// Exact `(formal_idx, text)` bindings for constant-string / default-string
+    /// specializations so dispatch never trusts a 32-bit hash alone (`#1299`).
     pub(crate) expected_const_strs: Vec<(usize, String)>,
+    /// True iff any instruction performs `<<-` (`WriteSuperVar`), in which case
+    /// non-literal caller arguments (`SYMSXP`/`LANGSXP`) must not be forced
+    /// eagerly before entry because `<<-` can mutate variables they read.
     pub(crate) has_super_assign: bool,
 }
 
@@ -377,6 +389,8 @@ impl<'a> Lowerer<'a> {
                         self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
                         return Ok(());
                     };
+                    // Pre-deopt resumes AT `vm_pc` (before store commits);
+                    // Post-deopt resumes STRICTLY PAST `vm_pc` (`vm_pc + 1`, never replaying store!).
                     let pre_deopt = self.capture_deopt(outer_frames, cur, vm_pc, visible);
                     let post_deopt = self.capture_deopt(outer_frames, cur, vm_pc + 1, visible);
                     self.opt_fn.push_inst(
@@ -917,6 +931,9 @@ impl<'a> Lowerer<'a> {
                         *slot_out = Some((val, ty, cur_blk));
                         return Ok(());
                     }
+                    // Callers decode `raw_res` via the single `opt_fn.ret_ty`;
+                    // mixed return types across branches would mis-decode, so
+                    // deopt instead of committing a conflicting return type.
                     if let Some(prev_ty) = self.committed_ret_ty
                         && prev_ty != ty
                     {
@@ -1336,6 +1353,9 @@ unsafe fn compile_opt_ir_to_cranelift(
             db
         };
 
+        // Compute reverse post-order of blocks reachable from entry (stopping a
+        // block's outgoing CFG edges at `ForceDeopt` so dead blocks downstream
+        // of a forced deopt are never emitted with undefined SSA operands).
         let mut visited = vec![false; opt_fn.blocks.len()];
         let mut postorder: Vec<usize> = Vec::with_capacity(opt_fn.blocks.len());
         fn dfs_rpo(bi: usize, opt_fn: &OptFunction, visited: &mut [bool], postorder: &mut Vec<usize>) {
@@ -1885,6 +1905,9 @@ pub unsafe fn execute_opt_closure(
         raw_args[k] = a.raw_bits;
     }
     let mut spill_buf = vec![0u64; compiled.spill_len];
+    // Freshly resolve & validate all inlined callees from live enclosures so
+    // moving GC never leaves stale heap pointers AND redefined/debugged callees
+    // immediately deopt safely at entry before running any native code.
     let mut enclos_table = [0u64; (MAX_INLINE_DEPTH as usize) + 1];
     let mut resolved_callees: Vec<(u16, u64, Sexp, Sexp)> = Vec::with_capacity(compiled.opt_fn.inlined_callees.len());
     // SAFETY: `fun.tag()` is `fun`'s live enclosure (`CLOENV`).
@@ -1935,6 +1958,10 @@ pub unsafe fn execute_opt_closure(
     }
 
     if !guards_ok {
+        // Guard invalidated (shadowed base op or redefined/debugged inlined callee)
+        // BEFORE any native instruction ran: materialize a clean single-frame entry
+        // at `resume_pc = 0` without touching `compiled.opt_fn.deopts[0]` (which may
+        // belong to an inlined callee whose `resolved_callees` was not populated).
         let entry_frame = DeoptFrame {
             fun,
             code,
@@ -2377,6 +2404,9 @@ unsafe fn eval_pure_opt_arg(cx: &Cx, expr: Sexp, rho: Sexp) -> Option<ResolvedAr
     None
 }
 
+/// Local plain-scalar check mirroring `crate::code::plain_scalar` without adding
+/// call sites to `code::plain_scalar` in the shared `robigo-rt` codegen unit.
+///
 /// # Safety
 /// `x` must be a live `Sexp`.
 #[inline]
@@ -2391,6 +2421,10 @@ unsafe fn opt_plain_scalar(x: Sexp) -> bool {
     }
 }
 
+/// Local cold symbol-slot lookup mirroring `crate::early::symbol` without adding
+/// call sites to `early::symbol` / `early::read` (preserving LLVM inlining into
+/// `early::value`).
+///
 /// # Safety
 /// `sym` must be an immortal `SYMSXP` and `rho` a live environment of `cx`.
 #[cold]
@@ -2645,6 +2679,16 @@ unsafe fn resolved_has_non_literal(resolved: &[ResolvedArg]) -> bool {
     })
 }
 
+/// Ř-style contextual dispatch entry point for hot `Profile::Bc` closures
+/// (`#1299`). Specializes compiled closure versions per [`CallContext`]
+/// (argument types, named-argument reordering, constant defaults, string
+/// literals, 0-arg closures, and effectful `<<-` / multi-frame inlined bodies)
+/// backed by per-isolate [`crate::feedback::FeedbackVector`] and `#1332`
+/// generational executable memory.
+///
+/// The steady-state cache-hit path is **100% heap-allocation-free** (stack
+/// argument/spill arrays, `FastMap` lookup, no `Rc::clone`, no `String` alloc).
+///
 /// # Safety
 /// `fun`, `code`, `call`, and `act.rho()` must be live objects of `cx`'s
 /// isolate; `out_slot` must be a live empty value-stack slot.

@@ -1,3 +1,22 @@
+//! A `bzfile` connection's read side: libbzip2's `BZFILE` read functions
+//! (bzlib.c 1.0.8: `BZ2_bzReadOpen`, `BZ2_bzRead`, `BZ2_bzReadGetUnused`)
+//! over the bzip2 crate's raw stream, and GNU R's `bzfile_read` on top.
+//!
+//! The stream is libbz2-rs-sys's port of libbzip2's `BZ2_bzDecompress`
+//! state machine, so input that is not bzip2 behaves as in GNU R where
+//! GNU R is deterministic. An error in a stream or block header
+//! (`BZ_DATA_ERROR_MAGIC`, `BZ_DATA_ERROR`) leaves the stream in that
+//! header's state, and the next read goes on from the following input. A
+//! bad header followed by more bad bytes warns on every read; a bad byte
+//! followed by a valid stream reads that stream. Reading again after an
+//! error inside a block's data is undefined in libbzip2 (GNU R can
+//! overrun its stack there) and aborts here with the port's bounds-check
+//! panic.
+//!
+//! The reopen at a stream's end hands over the input the stream has not
+//! consumed. That is exact because the end-of-stream states read one byte
+//! at a time (earlier states read up to 7 bytes ahead into the bit
+//! buffer).
 use bzip2::{Decompress, Status};
 use std::fs::File;
 use std::io::{BufRead, BufReader, ErrorKind, Read};
@@ -50,6 +69,13 @@ impl BzRead {
         while nread < out.len() {
             let (n, err) = self.bz_read(&mut out[nread..]);
             match err {
+                // "this could mean multiple streams so we need to check".
+                // BZ2_bzReadGetUnused gives BZ_OK after BZ_STREAM_END, and
+                // BZ2_bzReadOpen does not look at the magic, so the
+                // reopen's "has trailing content that appears not to be
+                // compressed by bzip2" warning cannot fire: bytes after a
+                // stream that start no other fail at the next read, with
+                // BZ_DATA_ERROR_MAGIC.
                 BzErr::StreamEnd => {
                     let unused = self.buf_n - self.next_in;
                     if unused > 0 || !self.eof {
@@ -73,6 +99,10 @@ impl BzRead {
         self.strm = Decompress::new(false);
     }
 
+    /// `myfeof`: `fgetc` then `ungetc`. A read error counts as the end, and
+    /// sets `ferror` as `fgetc` does. glibc's `fgetc` returns `EOF` without
+    /// reading once the end-of-file flag is set, even if the file has
+    /// grown since.
     // R: bzlib.c:myfeof
     fn myfeof(&mut self) -> bool {
         if self.eof {

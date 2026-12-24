@@ -197,6 +197,8 @@ pub fn dl7nvr(n: usize, lin: &mut [f64], l: &[f64]) {
     }
 }
 
+/// Rows `n1..=n` of Cholesky factor `l` of `a = l * l^T` (`portsrc.f:DL7SRT`).
+/// Returns `0` on success or `j` (1-based) if leading `j x j` submatrix is not PD.
 // R: portsrc.f:DL7SRT
 pub fn dl7srt(n1: usize, n: usize, l: &mut [f64], a: &[f64]) -> i32 {
     let mut i0 = n1 * (n1 - 1) / 2;
@@ -413,6 +415,8 @@ pub fn dh2rfa1(a: &mut f64, b: &mut f64, x: f64, y: f64, z: f64) {
     *b += t * z;
 }
 
+/// Permute column `k` (1-based) of packed upper-triangular `r` to column `p`
+/// (`portsrc.f:DQ7RSH`).
 // R: portsrc.f:DQ7RSH
 pub fn dq7rsh(k: usize, p: usize, havqtr: bool, qtr: &mut [f64], r: &mut [f64], w: &mut [f64]) {
     if k >= p {
@@ -467,6 +471,8 @@ pub fn dq7rsh(k: usize, p: usize, havqtr: bool, qtr: &mut [f64], r: &mut [f64], 
     dv7cpy(p, &mut r[k1..], w);
 }
 
+/// Apply symmetric permutation `ip` (1-based) to packed lower-triangular `h`
+/// (`portsrc.f:DS7IPR`).
 // R: portsrc.f:DS7IPR
 pub fn ds7ipr(p: usize, ip: &mut [i32], h: &mut [f64]) {
     for i in 1..=p {
@@ -800,6 +806,8 @@ pub fn dw7zbf(l: &[f64], n: usize, s: &[f64], w: &mut [f64], y: &[f64], z: &mut 
     }
 }
 
+/// Compute secant update `lplus` of Cholesky factor `l` (`portsrc.f:DL7UPD`).
+/// Works in-place on `l` (matching callers where `lplus` aliases `l`).
 // R: portsrc.f:DL7UPD
 #[allow(clippy::too_many_arguments)]
 pub fn dl7upd_inplace(

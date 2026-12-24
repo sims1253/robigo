@@ -1,5 +1,9 @@
 use std::path::{Path, PathBuf};
 
+/// Strip Win32 `\\?\` / `\\?\UNC\` verbatim prefixes emitted by
+/// `std::fs::canonicalize` / `std::path::absolute` on Windows so MSYS2 `sh`,
+/// `make`, and GNU R's `R CMD` tools receive normal drive/UNC paths.
+/// Operates on wide code units so non-UTF-8 WTF-16 paths are preserved losslessly.
 pub fn strip_win_verbatim(p: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {

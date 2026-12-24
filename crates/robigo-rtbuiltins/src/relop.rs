@@ -364,6 +364,8 @@ fn alloc_relop_real<'g>(
     }
 }
 
+/// Specialize `zip2` by `RelOp` outside the loop so LLVM hoists the operator
+/// dispatch and auto-vectorizes tight comparison loops (`x > 0`, `x < -0.9`).
 fn relop_real_vec(op: RelOp, p: &[f64], q: &[f64], out: &mut [Lgl]) {
     match op {
         RelOp::Eq => zip2(p, q, out, |s, t| Lgl(if s.is_nan() || t.is_nan() { NA_LOGICAL } else { (s == t) as i32 })),

@@ -18,6 +18,12 @@ pub struct Scope<'s> {
 
 impl Cx {
     #[cfg_attr(feature = "poison-dead", track_caller)]
+    // (`inline` for the quick profile, which has 256 codegen units and no
+    // LTO: without it, a caller's instance of a generic `Cx` method was
+    // emitted in a codegen unit apart from its caller's, so each scope was a
+    // call with a 208-byte frame, two on the VM's path per R call level, and
+    // tests/r/conditions/eval-depth-limit.R overflowed the 8 MiB C stack,
+    // #1035. The release binary's .text is byte for byte the same with it.)
     #[inline]
     pub fn scope<R>(&mut self, f: impl for<'s> FnOnce(&mut Cx, Scope<'s>) -> R) -> R {
         let iso = self.iso();
@@ -419,6 +425,11 @@ impl Global {
         self.idx
     }
 
+    /// The root-table index without the foreign-isolate check of
+    /// [`Global::index_checked`]. Only for callers that already know the
+    /// `Global` belongs to the isolate the index is resolved against
+    /// (e.g. `EvalCheckpoint`'s unwind-time `Drop` fallback, where no
+    /// capability is available to check with).
     #[inline]
     pub(crate) fn raw_index(&self) -> u32 {
         self.idx
@@ -447,12 +458,21 @@ impl Persist for Global {
     }
 }
 
+/// The global table: entries with free ones reused. A free entry is null
+/// (a null edge, which a collection skips). Roots, but not the boot heap's
+/// freeze roots (step 2): what only a global holds is never frozen, so
+/// releasing one removes no edge the frozen graph depends on and takes no
+/// note (S3 dispatch's method memo replaces its entries' globals as it
+/// runs, a pass each, before).
 #[derive(Trace)]
 pub(crate) struct Globals {
     slots: Vec<Sexp>,
     free: Vec<u32>,
 }
 
+/// The slots a start fills (3,220 at the interim boot's peak, 2,986 under
+/// rdb with the JIT on, 2,904 with it off; 2026-11-23): reserved at once,
+/// so that the table never grows by realloc during the start.
 const GLOBALS_AT_START: usize = 4096;
 
 impl Default for Globals {

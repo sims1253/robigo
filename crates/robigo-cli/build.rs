@@ -1,3 +1,7 @@
+// The robigo executable exports GNU R's C API (robigo-rtapi) to the shared
+// objects it dlopens, and orders non-startup subsystems into `.text.cold`
+// (matching robigo-rtapi/build.rs: `cargo:rustc-link-arg-bins` only applies to
+// binaries in the crate that emits it).
 fn main() {
     let sha = commit();
     build_id(sha.as_deref());
@@ -25,6 +29,12 @@ fn main() {
             }
             println!("cargo:rustc-link-arg-bins=-Wl,-T,{cold_ld}");
             println!("cargo:rustc-link-arg-bins=-Wl,-z,pack-relative-relocs");
+            // DT_SONAME libR.so: a package linked with `-lR` (GNU R's
+            // LIBR, where R is built as a shared library, as robigo's
+            // libR.so is: scripts/libr.sh) finds its DT_NEEDED satisfied by
+            // this executable, which glibc matches by soname, so it loads
+            // the executable's C API instead of a second runtime
+            // (docs/distribution.md, Native packages)
             println!("cargo:rustc-link-arg-bins=-Wl,-soname,libR.so");
         }
         Ok("macos") => {
@@ -32,6 +42,12 @@ fn main() {
         }
         Ok("windows") => {}
         Ok("wasi") => {
+            // WASI has no dlopen / dynamic C package loading; all 9 base
+            // packages are linked in-process as pure Rust. Give the LLVM
+            // linear shadow stack 8 MiB (matching Linux's default RLIMIT_STACK,
+            // up from lld's 1 MiB default) so deep R evaluation at default
+            // `options(expressions = 5000)` has full headroom and `R_CheckStack`
+            // raises `CStackOverflowError` cleanly.
             println!("cargo:rustc-link-arg-bins=-zstack-size=8388608");
         }
         _ => println!(
@@ -48,6 +64,9 @@ fn build_id(sha: Option<&str>) {
     println!("cargo:rustc-env=ROBIGO_BUILD_ID={release}");
 }
 
+/// `ROBIGO_RT_COMMIT`: the 40-char git SHA checked out when `robigo` was built,
+/// read directly from git files (same logic as `robigo-rtapi/build.rs`, so CI
+/// containers with dubious-ownership checkouts still embed the real commit).
 fn commit() -> Option<String> {
     use std::path::{Path, PathBuf};
     let watch = |path: &Path| println!("cargo:rerun-if-changed={}", path.display());

@@ -1,3 +1,25 @@
+//! Sampling profiler (`Rprof()`) and allocation memory profiler (`Rprofmem()`)
+//! (`#138`).
+//!
+//! Matches GNU R 4.6.2's `src/main/eval.c:do_Rprof` / `doprof` and
+//! `src/main/memory.c:do_Rprofmem` / `R_ReportAllocation`, emitting
+//! `summaryRprof()`-compatible `Rprof.out` and `Rprofmem.out` files while
+//! surfacing active Tier 1 native JIT leaf frames via [`crate::framestate`].
+//!
+//! Design invariants:
+//! - **Zero background threads & `fork()`-safe**: `event = "cpu"` / `"default"`
+//!   on Unix uses POSIX `ITIMER_PROF` delivering `SIGPROF` to an async-signal-safe
+//!   handler that sets `robigo_heap::PROF_DUE` in the isolate's poll word (no
+//!   threads spawned, automatically reset across `fork()`). `event = "elapsed"`
+//!   (and Windows / WASI) uses monotonic `Instant` interval checks at safepoints
+//!   and 1024-tick polls — also with zero threads.
+//! - **Zero disabled-mode hot-path overhead**: `ProfilerState` is installed
+//!   lazily on the first `Rprof()` / `Rprofmem()` call, `Isolate::poll` stays
+//!   `0` when off, and `Core::profmem_threshold` stays `usize::MAX` when off.
+//! - **Start Image persistence policy**: `ProfilerState` declares
+//!   [`robigo_rtcore::impl_blocking_ext!`] so starting profiling before a Start
+//!   Image boundary explicitly refuses snapshotting (`BlockingExtension`) while
+//!   normal startups (which never install `ProfilerState`) are unaffected.
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -360,6 +382,9 @@ pub fn poll_sample(cx: &mut Cx) {
     }
 }
 
+/// Cold hook called on native JIT exit while `ActiveNativeGuard` is still live
+/// when `PROF_DUE` fired during native execution, so Tier 1 native leaf
+/// closures and loops are captured in `Rprof.out` before the guard drops.
 #[cfg(feature = "jit")]
 #[cold]
 #[inline(never)]

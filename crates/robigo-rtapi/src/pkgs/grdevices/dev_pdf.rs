@@ -1780,6 +1780,8 @@ fn pdf_device_driver(
                 let exp = robigo_rt::connections::r_expand_file_name(cx, f.as_bytes())?;
                 String::from_utf8_lossy(&exp).into_owned()
             };
+            // Open initial output destination (page 1 when onefile=FALSE) up-front so
+            // invalid paths fail immediately at device creation, matching GNU R.
             let initial_target = if onefile || s.starts_with('|') { s.clone() } else { format_page_filename(&s, 1) };
             let sink = OutputSink::open(&initial_target).map_err(|msg| cx.error(&msg))?;
             (Some(s), Some(sink))

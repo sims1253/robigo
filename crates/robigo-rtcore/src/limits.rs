@@ -283,6 +283,10 @@ impl Cx {
         }
     }
 
+    /// Fold process-wide signal and exported C-symbol pending flags (only when
+    /// this isolate owns [`ProcessRuntime`]) plus per-isolate `Defn.h` C flags
+    /// into the isolate's interrupt flags without clearing
+    /// `R_interrupts_pending` while interrupts may still be suspended.
     #[inline]
     fn pickup_pending_interrupt(&self) {
         let st = self.ctxs();
@@ -307,6 +311,8 @@ impl Cx {
         self.pickup_pending_interrupt();
         let st = self.ctxs();
         let flags = st.intr_flags.get();
+        // Fast path: 1-byte load on `Contexts`, never touching `TimeLimits`
+        // unless a time limit or interrupt is actually active.
         if flags == 0 || self.interrupts_suspended() {
             return Ok(());
         }
@@ -494,6 +500,15 @@ impl Cx {
         true
     }
 
+    /// Whether a user interrupt (a SIGINT or [`Cx::set_interrupt_pending`])
+    /// or active time limit is waiting and interrupts are not suspended,
+    /// without consuming it.
+    ///
+    /// Does not treat an installed embedding front end (`FRONT_END_EVENTS`)
+    /// as a pending interrupt, so native loops, closures, and apply fast
+    /// paths can enter; native poll points check [`Cx::has_front_end_events`]
+    /// separately so host `R_ProcessEvents` callbacks still run at interrupt
+    /// checks.
     #[inline(always)]
     pub fn has_pending_interrupt(&self) -> bool {
         let st = self.ctxs();
@@ -577,6 +592,10 @@ impl ProcessRuntime {
     }
 }
 
+/// GNU R's `handleInterrupt` (main.c), the SIGINT handler's work:
+/// `R_interrupts_pending = 1`, noted for the next
+/// [`Cx::check_user_interrupt`] to take. Async-signal-safe: one atomic
+/// store.
 pub fn note_sigint() {
     SIGINT.store(true, Ordering::Relaxed);
 }
@@ -593,6 +612,23 @@ fn c_stack_usage(start: usize, dir: isize) -> isize {
     dir * (start as isize).wrapping_sub(here as isize)
 }
 
+/// GNU R's `R_CStackStart`, `R_CStackLimit` (`(uintptr_t) -1`: none) and
+/// `R_CStackDir` (Rinterface.h, Defn.h): process data that packages declare
+/// `extern` themselves, read, and set (rJava's `init.c` measures the stack
+/// from all three and lowers `R_CStackLimit` after the JVM adds guard
+/// pages). They are C-boundary state of the isolate that holds them
+/// ([`CStackWords`]), always a thread's home isolate (the C API's
+/// thread-local names it between native calls, `capi::adopt_home`): its
+/// check reads its own fields (`Contexts::cstack_start`, `cstack_limit`),
+/// which it writes to these words when it takes them over and whenever it
+/// changes its limit, and reads back from them where native code can have
+/// written them: both when native code returns ([`Cx::call_out`]'s end,
+/// also around `dlopen` and `dlclose`), and the limit when it enters the
+/// isolate (`enter_raw`). Only native code writes them, on the isolate's
+/// thread, so the limit is current at every check; a start written by
+/// native code that then calls back in before it returns is seen only at
+/// its return (no package does that; the G4 ledger names it). While no
+/// isolate holds them they have GNU R's initial values (Defn.h:1616-1621).
 // SAFETY: unique C API data symbols exported for native R packages
 // (Rinterface.h, Defn.h); atomics of uintptr_t's and int's layout.
 #[allow(unsafe_code, non_upper_case_globals)]
@@ -633,6 +669,10 @@ fn reset_c_stack_words() {
 
 pub(crate) struct CStackWords {
     own_limit: AtomicUsize,
+    /// the word the isolate reads its limit back from and writes it to:
+    /// `own_limit`, or [`R_CStackLimit`] while it holds the words. So a C
+    /// export's entry reads its limit back with no branch on which isolate
+    /// it is. Dangling until [`CStackWords::place`].
     limit_word: Cell<NonNull<AtomicUsize>>,
     holder: Cell<bool>,
 }
@@ -704,11 +744,21 @@ impl crate::context::Contexts {
         }
     }
 
+    /// Read back `R_CStackLimit`, where a C export enters the isolate: a
+    /// limit native code lowered holds for R code it calls before it
+    /// returns. One load of the word and no branch, as every export pays
+    /// it. `R_CStackStart` is read back only at the native call's return
+    /// (no package writes it on a call back in; ledgered).
     #[inline(always)]
     pub(crate) fn sync_c_stack_limit(&self) {
         self.cstack_limit.set(self.cstack_words.limit_word().load(Ordering::Relaxed));
     }
 
+    /// Set `R_CStackLimit`: the isolate's word, then its field, so native
+    /// code reading the process's word sees GNU R's value. The word first,
+    /// so it is never behind the field: a read-back between the two stores
+    /// would find the new limit. (None can happen today: both callers run
+    /// R code, and `enter_raw` refuses an entry then before reading.)
     pub(crate) fn set_c_stack_limit(&self, limit: usize) {
         self.cstack_words.limit_word().store(limit, Ordering::Relaxed);
         self.cstack_limit.set(limit);

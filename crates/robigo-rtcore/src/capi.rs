@@ -40,6 +40,9 @@ pub struct CGlobals {
     pub(crate) mbcslocale: Cell<c_int>,
     pub(crate) mb_cur_max: Cell<c_int>,
     pub(crate) isolate: *mut std::ffi::c_void,
+    /// `R_NamespaceRegistry` (Rinternals.h's legacy non-API variable): last,
+    /// so a library built against an older robigo_capi.h reads every other
+    /// field where it was
     pub(crate) namespace_registry: Sexp,
 }
 
@@ -61,6 +64,12 @@ const _: () = {
     assert!(std::mem::size_of::<[u8; PARSE_CONTEXT_SIZE]>() == 256);
 };
 
+/// GNU R's `mbcslocale` and `R_MB_CUR_MAX` as process data, for a native
+/// that declares them itself rather than through `Defn.h` (tools' `text.c`:
+/// `LibExtern Rboolean mbcslocale;`), which cannot reach the isolate's
+/// block. [`CGlobals::set_locale`] sets them with the block's, so they are
+/// the locale of the isolate that set one last: per isolate only through
+/// `Defn.h`'s macros (L6's exception for unedited C declaring a global).
 #[unsafe(no_mangle)]
 #[allow(non_upper_case_globals)]
 pub static mbcslocale: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(INITIAL_MBCSLOCALE);
@@ -258,6 +267,26 @@ const FALLBACK_BUSY: usize = 1;
 #[cfg(not(any(miri, robigo_no_c)))]
 static FALLBACK_OWNER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Populate the process-wide fallback C globals block (`robigo_cg_fallback`,
+/// `#1306`) for foreign threads (such as OpenMP workers):
+///
+/// - **Process-wide immortal constants** (`R_NilValue`, `R_UnboundValue`,
+///   `R_MissingArg`, `R_NaString`, `R_BlankString`, and all 41
+///   `ROBIGO_CAPI_SYMBOLS`): identical across every isolate
+///   (`robigo-heap/src/shared.rs` & `arena.rs`), populated once on first
+///   isolate creation and never cleared. Safe for concurrent multi-isolate
+///   execution (`#149`).
+/// - **Per-isolate fields** (`R_GlobalEnv`, `R_EmptyEnv`, `R_BaseEnv`,
+///   `R_BaseNamespace`, `R_BlankScalarString`, `R_NamespaceRegistry`,
+///   `mbcslocale`, `R_MB_CUR_MAX`): owned by the first live isolate that
+///   claims the slot (never by a poisoned isolate), updated on
+///   [`CGlobals::set_locale`], and cleared back to NULL/0 on
+///   [`unregister_fallback`] in `OwnedIsolate::drop` so dangling heap
+///   pointers never outlive the isolate.
+/// - **Isolate-private fields** (`isolate`, `R_PPStack*`, `R_VStack`,
+///   `gc_move`, `R_ParseError*`): permanently NULL/0 on the fallback block so
+///   foreign threads can never enter an isolate, touch a protect stack, or
+///   race on GC flags.
 pub(crate) fn register_fallback(g: *const CGlobals) {
     #[cfg(not(any(miri, robigo_no_c)))]
     {
@@ -269,6 +298,8 @@ pub(crate) fn register_fallback(g: *const CGlobals) {
                 unsafe { robigo_rtcore_fallback_set_shared(g) };
                 FALLBACK_SHARED_STATE.store(2, Release);
             } else {
+                // `robigo_rtcore_fallback_set_shared` is a non-unwinding C
+                // function writing 46 static fields, so state 1 is transient.
                 while FALLBACK_SHARED_STATE.load(Acquire) != 2 {
                     std::hint::spin_loop();
                 }
@@ -385,6 +416,13 @@ pub(crate) fn is_home(g: *mut CGlobals) -> bool {
     !g.is_null() && home_get() == g
 }
 
+/// Make `g` the thread's home block, if it has none: the isolate made on
+/// this thread (an `OwnedIsolate` is `!Send`, so it stays here), which the
+/// thread-local names between native calls too. GNU R's globals are valid
+/// whenever C runs on its thread, also in a signal handler that interrupts
+/// R code (processx's SIGCHLD handler reads `R_WeakRefKey`); robigo's are
+/// while the thread-local names the isolate.
+/// Whether it did.
 pub(crate) fn adopt_home(g: *mut CGlobals) -> bool {
     if !home_get().is_null() {
         return false;
@@ -396,6 +434,9 @@ pub(crate) fn adopt_home(g: *mut CGlobals) -> bool {
     true
 }
 
+/// Undo [`adopt_home`] when the isolate ends. Inside another isolate's
+/// native call the thread-local names that one: its end restores the home
+/// as it is then ([`restore_current`]), not this freed block.
 pub(crate) fn release_home(g: *mut CGlobals) {
     if home_get() == g {
         home_set(std::ptr::null_mut());
@@ -486,6 +527,12 @@ impl CApi {
 }
 
 impl CApi {
+    /// The C API's constants, symbols and logicals: the first part of its
+    /// `Trace`. The block's fields are named exhaustively: a field added to
+    /// `CGlobals` does not compile until it is traced here or said not to
+    /// be an object. Not the protect stack or `R_VStack`: `Trace` adds
+    /// those. Not freeze roots (`Roots::trace_freeze_roots`): C may write
+    /// the slots without a note.
     pub(crate) fn trace_constants<V: Visitor + ?Sized>(&mut self, v: &mut V) {
         // (the session's protect stack: `Trace for CApi`)
         let CApi { g, stack: _, logicals } = self;
@@ -826,6 +873,8 @@ mod tests {
             } else if cfg!(windows) {
                 assert_eq!((mbcs, max), if utf8 { (1, 4) } else { (0, 1) });
             }
+            // (only the UTF-8 pair: another test's new isolate also sets
+            // the statics, always from the default UTF-8 locale)
             if utf8 {
                 assert_eq!((super::mbcslocale.load(Relaxed), super::R_MB_CUR_MAX.load(Relaxed)), (mbcs, max));
             }
@@ -966,6 +1015,8 @@ mod tests {
                 assert_eq!((*fb).unbound.addr(), unbound);
                 assert_eq!((*fb).missing_arg.addr(), missing);
                 assert_eq!((*fb).symbols.map(robigo_heap::Sexp::addr), syms);
+                // Re-check owner before and after reading so a concurrent test
+                // isolate claiming the freed slot cannot cause a false failure.
                 if is_owner && super::FALLBACK_OWNER.load(std::sync::atomic::Ordering::Acquire) == 0 {
                     let vals = [
                         (*fb).global_env.is_null(),

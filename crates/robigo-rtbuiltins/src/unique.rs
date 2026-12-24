@@ -1,3 +1,21 @@
+//! unique.c: `.Internal(match(x, table, nomatch, incomparables))`
+//! (`match5`), `duplicated`, `unique` and `anyDuplicated`
+//! (`do_duplicated`), and `.Internal(pmatch(x, table, nomatch,
+//! duplicates.ok))`.
+//!
+//! GNU R's open-addressing hash table: `M` the smallest power of two not
+//! below `2n`, keys scattered by Knuth's multiplier, collisions resolved by
+//! linear probing. Strings are hashed by their CHARSXP's address unless an
+//! element carries a known encoding (latin1 or UTF-8): then by the bytes
+//! of their UTF-8 translation (docs/g3.md §7). The table is an INTSXP on
+//! the heap, as `HashTableSetup` allocates it, built and read within one
+//! `&Cx` interval, which is GNU R's `PROTECT` for it: nothing collects, so
+//! neither it nor the keys' addresses move under it.
+//!
+//! The results do not depend on the hash function (only the probe order
+//! does), so the keys are compared exactly as GNU R's `equal` functions
+//! do: `NA` and `NaN` apart, `-0 == 0`, strings by `Seql`, list elements
+//! by `R_compute_identical`.
 use crate::attrib::{self, Attrs};
 use crate::coerce::vector::{as_integer, coerce_vector};
 use crate::identical::{NotYet, compute_identical};
@@ -969,6 +987,8 @@ fn match5(
         let ty = if tx >= STRSXP || tt >= STRSXP { STRSXP } else { tx.max(tt) };
         let x = if tx == ty { x } else { s.capture(cx, |cx, o| coerce_vector(cx, x, ty, o))? };
         let table = if tt == ty { table } else { s.capture(cx, |cx, o| coerce_vector(cx, table, ty, o))? };
+        // Recompute lengths after `match_transform` / `coerce_vector` (e.g. a
+        // POSIXlt list has 11 fields before `mtfrm()` transforms it to N keys).
         let n = crate::coerce::xlength(x.bind(cx));
         if n == 0 {
             return cx.build(out, |cx| Ok(cx.alloc_vector::<i32>(0)?.finish().into()));
@@ -985,6 +1005,10 @@ fn match5(
     })
 }
 
+/// C API `matchE(itable, ix, nmatch, env)` (`Rf_matchE`; `Rf_match` passes
+/// the base environment): [`match5`] without incomparables. Unlike
+/// `.Internal(match())` it neither checks for vector arguments nor coerces
+/// `nmatch`.
 // R: unique.c:matchE
 pub fn match_e(cx: &mut Cx, itable: Root<'_>, ix: Root<'_>, nmatch: i32, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     expand_operands(cx, &[itable, ix])?;
@@ -1479,6 +1503,15 @@ pub fn do_matchcall(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     })
 }
 
+/// A string as `duplicated2`'s table tells strings apart: by its CHARSXP
+/// (`NA_STRING` apart from "NA"), which the cache makes one per bytes and
+/// mark.
+///
+/// GNU R's `duplicated2` skips `duplicatedInit`, so its table hashes
+/// strings by address (`cshash`) even where `Seql` would equate two
+/// CHARSXPs (the same text marked UTF-8 and native, say): such a pair is
+/// found only when its probe sequences happen to meet, which depends on
+/// the addresses. robigo takes the outcome when they do not.
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum CharKey {
     Na,

@@ -1,3 +1,46 @@
+//! Argument aliases: an S3 method's frame shares the arguments it gets from
+//! its generic without making their promises ([`ALIAS`] slots).
+//!
+//! GNU R's `dispatchMethod` calls the method with the generic's `promargs`,
+//! so the method's binding of an argument is the very promise the
+//! generic's binding holds: one PROMSXP, whose value a fresh object is
+//! counted by once. The generic's arguments here are slots (`promise.rs`),
+//! and making each one's promise for the method is an allocation, a
+//! residue and a `clearPromise` per argument per dispatch. An alias slot
+//! of the method's frame stands for that promise instead, until something
+//! needs it as an object.
+//!
+//! The rules:
+//!
+//! - An alias is made only by [`Cx::new_closure_frame`]
+//!   ([`super::SlotInit::Alias`]), of a delayed or forced argument slot of a
+//!   frame whose call is running (the generic's, below the method's); an
+//!   alias of an alias is made of its target. Its `val` is the target's
+//!   frame (traced, not counted), its `aux` the target's index, MISSING 0.
+//!   The target slot has [`META_ALIASED`], and the residue list holds one
+//!   entry per alias ([`super::promise::Residues`]).
+//! - A read through an alias is a read of the target: forcing it forces
+//!   the target in place, with the target's early-value bookkeeping
+//!   ([`Cx::force_arg`]); `missing()` reads the target's expression.
+//! - Before anything needs the binding as an object, or changes the target
+//!   (a write or removal into it, its materialization, a cell made of it),
+//!   the target becomes the argument's promise and every alias of it a value
+//!   holding that promise ([`resolve`], from [`Cx::ensure_object`]): what
+//!   GNU R's bindings held all along.
+//! - A write or removal of the alias itself drops it ([`unalias`]),
+//!   counting nothing, and so does `R_CleanupEnvir` of the method's frame.
+//! - When the method's call ends ([`Cx::end_call`], by a return or a jump),
+//!   every alias the cleanup did not drop becomes the promise. No alias
+//!   outlives its method's call, so its target, whose call runs below the
+//!   method's, outlives it.
+//! - The call's end allocates nothing, so nothing there can be refused:
+//!   its promises are nodes from a reserve that holds one per alias. The
+//!   method's caller tops it up before the frame is made
+//!   ([`Cx::reserve_alias_promises`]), where a refusal is an ordinary
+//!   allocation's, retried or raised; a frame made with an alias the
+//!   reserve does not cover panics. The nodes are kept for the next
+//!   method, so the reserve allocates only when more aliases are live
+//!   than ever before.
 #![allow(unsafe_code)]
 
 use super::frame::layout::{self, ALIAS, DELAYED, FORCED, META_ALIASED, META_LOCKED, META_PENDING, SlotRef, VALUE};
@@ -63,6 +106,10 @@ pub(super) unsafe fn unalias(iso: &Isolate, s: SlotRef) {
     }
 }
 
+/// An alias slot's frame word cleared raw: in a frozen frame, the target
+/// frame it held is noted, as a barriered store over it would be (the boot
+/// heap's freeze: Sol r3 S12).
+///
 /// # Safety
 /// `s` is a live slot of kind [`ALIAS`].
 unsafe fn note_alias_cut(s: SlotRef) {
@@ -138,6 +185,12 @@ pub(super) unsafe fn resolve(iso: &Isolate, t: SlotRef, p: Sexp) {
 }
 
 impl Cx {
+    /// [`Cx::end_call`]'s step for a method's frame `f` that still has
+    /// aliases (the cleanup did not drop them: the frame outlives the call,
+    /// or the call was left by a jump): each target is made the argument's
+    /// promise, which every alias of it then holds. The promises are nodes
+    /// from the reserve ([`Cx::reserve_alias_promises`]), which holds one
+    /// per alias: nothing is allocated, so nothing can be refused here.
     #[cold]
     #[inline(never)]
     pub(super) fn end_aliases(&self, f: Sexp) {
@@ -171,6 +224,9 @@ impl Cx {
             assert!(t.owner.extra() & layout::CALL_LIVE != 0, "robigo: an alias read after its target's call");
             let entry = self.iso().envs().residues.alias_target(s.owner, s.index as u32);
             assert_eq!(entry, Some((t.owner, t.index as u32)), "robigo: an alias without its entry");
+            // the records' frames, innermost first: the generic's is below
+            // the method's innermost one (an `eval` in the generic's frame
+            // may run above the method)
             let envs: Vec<Sexp> = self.ctxs().chain().map(|r| r.cloenv()).collect();
             let from = envs.iter().position(|&e| e == s.owner).unwrap_or(0);
             assert!(

@@ -1,3 +1,11 @@
+//! PORT optimization library (nlminb & nls algorithm="port").
+//!
+//! Pure-Rust, 100% safe port of the complete transitive call graph from
+//! GNU R 4.6.2 `src/library/stats/src/port.c` into `portsrc.f` (58 Fortran
+//! units), plus the pure-numeric helpers from `port.c`. The 11 unreachable
+//! sparse/separable NLS routines in `portsrc.f` (`drnsg`, `drnsgb`, `dq7rfh`,
+//! `dsm`, `s7etr`, `s7rtdt`, `d7egr`, `i7do`, `m7slo`, `m7seq`, `n7msrt`) are
+//! never called by R's `port.c` and are intentionally omitted.
 mod assess;
 mod drivers;
 mod linalg;

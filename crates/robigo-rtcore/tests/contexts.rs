@@ -559,6 +559,9 @@ fn frame_walks_count_as_gnu_r_does() {
                             assert_eq!(cx.nargs(env(cx)), i32::MIN, "NA outside a function");
                             assert_eq!(cx.nargs(henv.bind(cx)), 0);
                             assert!(cx.context(hid).unwrap().promargs().is_none());
+                            // its filler, data and kind until it is made (the
+                            // kind tells the owner its filler: a function's
+                            // address does not); g's was given
                             let (_, d, k) = cx.context(hid).unwrap().promargs_filler().unwrap();
                             assert_eq!((d, k), (0, 7));
                             assert!(
@@ -805,6 +808,8 @@ fn concurrent_isolates_isolate_interrupts() {
     use robigo_rtcore::ProcessRuntime;
     use std::sync::mpsc;
 
+    // Channels unblock immediately via disconnect if either thread panics,
+    // so a failing assertion never hangs `join()`.
     let (a_ready_tx, a_ready_rx) = mpsc::channel();
     let (b_done_tx, b_done_rx) = mpsc::channel();
 

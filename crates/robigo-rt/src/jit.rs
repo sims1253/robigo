@@ -65,6 +65,12 @@ pub fn cmpfun1(cx: &mut Cx, fun: Root<'_>, out: Out<'_>) -> RResult<()> {
     Ok(())
 }
 
+/// The settings while R starts: `R_jit_enabled` 0 ("has to be 0 during R startup"),
+/// `R_compile_pkgs` and `R_disable_bytecode` 0; the strategy and minimum
+/// score as `R_CheckJIT`'s first call reads them, at base's first closure
+/// call, the JIT still off (so `R_ENABLE_JIT=1` does not pick
+/// `STRATEGY_NO_SMALL`). [`init_jit_enabled`] sets the rest at the end of
+/// `setup_Rmainloop`.
 // R: Defn.h (R_jit_enabled, R_compile_pkgs, R_disable_bytecode); eval.c:R_CheckJIT
 pub fn at_startup(cx: &mut Cx) {
     let get = |n: &str| robigo_inputs::var_os(n).map(|v| atoi(v.as_encoded_bytes()));
@@ -218,6 +224,9 @@ impl Compiler {
     }
 }
 
+/// `f`, a routed compile of a top-level loop, with `R_jit_enabled` 0 as
+/// `R_compileAndExecute` has it around `R_compileExpr`, set back after it
+/// (not when an exit leaves the compile: GNU R's longjmp skips it).
 // R: eval.c:R_compileAndExecute
 pub(crate) fn routed<T>(cx: &mut Cx, f: impl FnOnce(&mut Cx) -> RResult<T>) -> RResult<T> {
     let jit = &prims::state(cx).jit;
@@ -243,6 +252,15 @@ pub(crate) fn count_handoff(cx: &Cx, why: crate::purity::Reason) {
     report_line(s, why.name());
 }
 
+/// A V2 compile for the `Bc` profile that no routing decided, made under
+/// `ROBIGO_RT_COMPILER=auto` without a forced profile ([`Stats`]): at
+/// `site`, `closure` (a closure whose kept code is gone, recompiled from
+/// its source: [`crate::compile::compile_closure_bc`]) or `promise` (a
+/// promise's code compiled lazily: [`crate::compile::compile`]). Such a
+/// compile may evaluate a fold the classifier did not prove pure (#1029's
+/// class), so none may happen: each is a line `unrouted-SITE` of
+/// `ROBIGO_JIT_HANDOFF_REPORT`'s file, which rt-ci's census fails on, and
+/// a `debug_assert!` failure.
 pub(crate) fn count_unrouted(cx: &Cx, site: &'static str) {
     let st = prims::state(cx);
     if !crate::purity::routes(st) || st.forced.is_some() {
@@ -451,6 +469,9 @@ pub unsafe fn check(cx: &Cx, cfg: &Config, f: Sexp) -> bool {
     // SAFETY: the caller's contract.
     unsafe {
         let gp = f.gp();
+        // TYPEOF(body) != BCODESXP: a byte-code BODY (cmp.R's, the cache's,
+        // even of a version bcEval runs as its source) is never compiled
+        // again; robigo's mark stands for one robigo-rt keeps as source
         if cfg.level > 0 && !compiled(f) && f.cdr().typ() != BCODESXP && !cfg.disable_bytecode && gp & NOJIT_MASK == 0 {
             if gp & MAYBEJIT_MASK != 0 {
                 f.set_gp(gp & !MAYBEJIT_MASK);
@@ -540,6 +561,8 @@ pub unsafe fn score(cx: &Cx, e: Sexp, loop_score: i32) -> i32 {
 
 // R: eval.c:R_execClosure
 pub fn closure_profile(cx: &mut Cx, op: Root<'_>) -> RResult<Profile> {
+    // the JIT state is a closure's gp bits: never another object's (NULL's
+    // would be every isolate's, H5)
     assert_eq!(op.bind(cx).sexptype(), CLOSXP, "robigo: the JIT profile of an object that is not a closure");
     let st = prims::state(cx);
     if let Some(p) = st.forced {
@@ -572,6 +595,31 @@ pub fn closure_profile(cx: &mut Cx, op: Root<'_>) -> RResult<Profile> {
     Ok(if unsafe { compiled(op.bind(cx).sexp()) } { Profile::Bc } else { Profile::Eval })
 }
 
+/// `R_execClosure`'s JIT decision for a call of closure `op` marked by
+/// [`closure_profile`] ([`Compiler::Always`]), whose code is `code`, made
+/// in the call's record with the arguments matched and the frame made, as
+/// GNU R makes it before the body runs, from the closure's state then:
+/// `R_CheckJIT`, and when it says compile, `R_cmpfun` with
+/// `R_jit_enabled` 0, set back after it. There is no cleanup: an exit that
+/// leaves the compile (an error of R code it runs that cmp.R does not
+/// catch, a jump to an outer handler or restart) leaves the JIT off, as
+/// GNU R's longjmp skips the restore (eval.c:2340-2349). Then the body
+/// `R_execClosure` reads, BODY(op) now: when it is byte code (compiled by
+/// this call, by the cache, or by another call while this one matched its
+/// arguments: a warning's handler that calls the closure) and its code
+/// ([`crate::call::closure_code`]: its translation, or bcEval's fallback
+/// to the source for a version it does not run) is not `code`, that code,
+/// fresh and kept by the closure; else None, and the call runs `code`.
+///
+/// The mark is the closure's, not the call's, so it stays: each call of a
+/// marked closure decides here for itself, and none takes another's
+/// decision. The frame `rho` was made for `code`'s shape, as GNU R's one
+/// `newrho` serves both. So that a call that compiles its closure (a
+/// loop's only call) does not read every variable by name, the routed
+/// compile gives the new code that shape when it has the same symbols
+/// ([`crate::code::adopt_shape`]); code of another shape (a cache hit, a
+/// translation) runs as a copy whose slot indices are the frame's
+/// ([`crate::code::indexed_for`]).
 // R: eval.c:R_execClosure, R_CheckJIT, R_cmpfun
 #[cold]
 #[inline(never)]
@@ -620,6 +668,14 @@ pub fn check_in_call(cx: &mut Cx, op: Root<'_>, code: Root<'_>, rho: Root<'_>) -
     })
 }
 
+/// `R_compileAndExecute(call, rho)`'s compile when the JIT's compiles are
+/// cmp.R's ([`Compiler::Always`]): `R_jit_enabled` 0 while `R_compileExpr`
+/// runs `compiler:::tryCompile`, set back before the byte code runs (not
+/// when an exit leaves the compile: GNU R's longjmp skips it); the code of
+/// its byte code ([`crate::compile::bytecode_code`]: its translation, made
+/// for `rho`; for byte code of a version bcEval does not run, the code of
+/// its source expression, bcEval's fallback), or None when cmp.R leaves the loop uncompiled (`tryCompile`
+/// returns the call), which then runs as it is.
 // R: eval.c:R_compileAndExecute (eval.c:1928-1946)
 #[cold]
 #[inline(never)]
@@ -647,6 +703,17 @@ pub fn compile_top_loop(cx: &mut Cx, call: Root<'_>, rho: Root<'_>) -> RResult<O
     })
 }
 
+/// `R_compileExpr(expr, rho)`: `compiler:::tryCompile(quote(expr), rho,
+/// NULL, R_getCurrentSrcref())` evaluated in base, into `out` (byte code,
+/// or the expression where cmp.R fails), `R_Visible` kept.
+///
+/// INTERIM(S3), step 6 of the council's ruling of 2026-12-01 (the
+/// 2026-12-02 tiebreak; docs/ledger/g3/2026-11-23-srcref-s1.md):
+/// `R_getCurrentSrcref()` is `R_Srcref`, which robigo-rt leaves NULL until
+/// S3 lands its writers (`do_eval`, `do_begin`, `eval`'s save and
+/// restore, `applyClosure`, bcEval's `srcrefsIndex`) with its readers
+/// (traceback, `sys.call`, error locations) together; GNU R passes the
+/// srcref of the statement running (`tests/rt/srcref/`).
 // R: eval.c:R_compileExpr, R_getCurrentSrcref
 pub(crate) fn compile_expr(cx: &mut Cx, expr: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     let vis = cx.visible();

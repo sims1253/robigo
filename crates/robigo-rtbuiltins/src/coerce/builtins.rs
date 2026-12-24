@@ -77,6 +77,8 @@ fn without_attrib<'g>(cx: &'g Cx, x: Ref<'g>) -> Result<Ref<'g>, NeedGc> {
     copy_with(cx, x, &none)
 }
 
+/// Replace `res` with a copy stripped of its attributes (rooting the previous
+/// value before [`Root::reset`] clears the slot to `NULL`).
 fn strip_attrib_in_place(cx: &mut Cx, res: Root<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
         let prev = s.root(cx, res.bind(cx));
@@ -439,6 +441,11 @@ fn cars(x: Ref<'_>) -> Vec<Ref<'_>> {
     v
 }
 
+/// GNU R's `xlength(x)`: a vector's length, a pairlist's or call's number
+/// of cells, an environment's number of bindings is not needed here (1 for
+/// any other object). A package ALTREP vector's length is its class's
+/// Length method, which this cannot run: such an object reads as 1, so a
+/// caller that can meet one uses [`xlength_mut`].
 pub fn xlength(x: Ref<'_>) -> usize {
     match x.sexptype() {
         NILSXP => 0,

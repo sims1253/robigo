@@ -1,3 +1,7 @@
+//! The observations themselves, unrecorded: what both a recording read
+//! and a recomputation ([`crate::record::Entry::recompute`]) ask of the
+//! system. Nothing here records, so a recomputation is no input of its
+//! own.
 #![allow(unsafe_code)]
 
 #[cfg(unix)]
@@ -27,6 +31,13 @@ impl OsStrExt for OsStr {
 
 pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Capture the process's received environment into a single flat byte buffer
+/// plus `(name_start, name_end, val_start, val_end)` spans without allocating
+/// per-variable `OsString`s.
+///
+/// Must only be invoked via `ReceivedEnv::capture` / `StartInputs::from_env*`
+/// once at process startup, on the main thread, before any `set_var`/`remove_var`
+/// or concurrent native `setenv`/`putenv` mutations.
 pub(crate) fn capture_received_env() -> (Vec<u8>, Vec<(u32, u32, u32, u32)>) {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut buf = Vec::with_capacity(2048);
@@ -275,6 +286,10 @@ pub(crate) fn isatty(fd: i32) -> bool {
     }
     #[cfg(windows)]
     {
+        // UCRT `_isatty` invokes the invalid-parameter handler (aborting the
+        // process by default) on closed or invalid fds, unlike POSIX `isatty`
+        // which returns EBADF. Runtime callers only probe stdio fds `0..=2`,
+        // so query via `std::io::IsTerminal` without CRT fd validation.
         use std::io::IsTerminal;
         match fd {
             0 => std::io::stdin().is_terminal(),
@@ -614,6 +629,9 @@ pub(crate) fn loaded_objects() -> Vec<Vec<u8>> {
     out
 }
 
+/// The process's file mode creation mask, from `/proc/self/status`
+/// (`Umask:`), which reads it without changing it; `None` when the kernel
+/// does not say.
 pub(crate) fn umask() -> Option<u32> {
     #[cfg(not(windows))]
     {
@@ -650,6 +668,9 @@ pub(crate) fn dlopen(name: &CStr, flags: libc::c_int) -> *mut libc::c_void {
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
+/// The file of a loaded object's handle, empty when the dynamic linker
+/// does not say. glibc's handle is the object's `struct link_map`, whose
+/// second field is its file's name.
 pub(crate) fn handle_path(h: *mut libc::c_void) -> Vec<u8> {
     if h.is_null() {
         return Vec::new();

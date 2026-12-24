@@ -49,6 +49,8 @@ const SA_SAVE: c_int = 4;
 const SA_SAVEASK: c_int = 5;
 const SA_SUICIDE: c_int = 6;
 
+/// Internal Rust callbacks handed to `embed.c` via `robigo_libr_set_rust_hooks`
+/// so no un-allowlisted `robigo_libr_*` symbols are exported by the `cdylib`.
 #[repr(C)]
 struct RustHooks {
     set_params: extern "C" fn(c_int, c_int, c_int, c_int, c_int, usize, usize, usize, usize, usize),
@@ -212,6 +214,15 @@ fn c_panic_message(entry: &str, payload: &(dyn std::any::Any + Send)) -> String 
     format!("robigo: fatal panic in {entry}: {msg}\n")
 }
 
+/// Contain any Rust panic inside a plain `extern "C"` entry point of
+/// `robigo-libr` before it can cross the C ABI boundary (`#1276`).
+///
+/// `AssertUnwindSafe` is sound here solely because this helper never resumes
+/// execution after catching a panic: the `Err` branch unconditionally calls
+/// `std::process::abort()`. Destructors of captured state (`PARAMS` lock
+/// guards, raw `argv` pointers) run during unwind, but their post-state is
+/// never observed; a caught panic must never be rethrown or logged-and-continued
+/// from this boundary.
 fn contain_c_panic<R>(entry: &str, f: impl FnOnce() -> R) -> R {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(v) => v,
@@ -266,6 +277,8 @@ pub unsafe extern "C" fn Rf_initialize_R(ac: c_int, av: *mut *mut c_char) -> c_i
 /// environment meanwhile (nor until `Rf_endEmbeddedR`).
 unsafe fn rf_initialize_r_inner(ac: c_int, av: *mut *mut c_char) -> c_int {
     if INITIALIZED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        // Avoid `eprintln!` panicking across the `extern "C"` ABI boundary on
+        // a closed stderr pipe; report best-effort and exit cleanly.
         use std::io::Write;
         let _ = std::io::stderr().write_all(b"R is already initialized\n");
         std::process::exit(1);
@@ -428,6 +441,9 @@ impl std::io::Write for HostErr {
     }
 }
 
+/// The embedded session, given to the application's C code for the life
+/// of the process (leaked: never dropped, as GNU R's state is never
+/// freed).
 struct Session {
     _iso: robigo_rtcore::OwnedIsolate,
     _hosted: robigo_rtcore::Hosted,
@@ -454,6 +470,8 @@ unsafe fn setup_r_mainloop_inner() {
     };
     // SAFETY: embed.c's globals, on the thread starting R.
     let (no_echo, interactive, sigint) = unsafe { (R_NoEcho != 0, R_Interactive != 0, R_SignalHandlers != 0) };
+    // the C stack words as the application left them, read before the
+    // isolate takes them over (it writes its own measurement to them)
     let c_stack = robigo_session::read_cstack_globals();
     let cfg = SessionBuilder::new(&p.home)
         .no_echo(no_echo)
@@ -467,6 +485,9 @@ unsafe fn setup_r_mainloop_inner() {
         .restore(p.restore)
         .c_stack(c_stack)
         .heap_opt(p.heap)
+        // the process's one R, as GNU R's embedded R is: SIGINT (with
+        // R_SignalHandlers) and R_interrupts_pending/R_interrupts_suspended,
+        // which embed.c's R_SelectEx reads and writes, are the session's
         .process_runtime(true)
         // R_Interactive, R_DirtyImage, and SaveAction bound live to embed.c's globals.
         .host_interactive(host_interactive())
@@ -808,6 +829,10 @@ robigo_rtapi::entry_internal! {
     }
 }
 
+/// Embedding functions and data globals exported exclusively by `libR.so`
+/// (in addition to `robigo-rtapi`'s C API exports and the 41 symbol-shortcut
+/// `SEXP` globals from `ROBIGO_CAPI_SYMBOLS` in `robigo_capi.h`), parsed by
+/// `scripts/gen-exports.py` to generate `libr-exports.{ver,exp,def}`.
 macro_rules! libr_exports {
     (funcs => $($f:ident)*; data => $($d:ident)*;) => {
         pub static LIBR_FUNC_EXPORTS: &[&str] = &[$(stringify!($f),)*];

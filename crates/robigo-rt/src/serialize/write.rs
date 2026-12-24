@@ -79,10 +79,22 @@ pub(super) struct Writer<'h> {
     count: i32,
     hook: Option<Root<'h>>,
     effects: Vec<Global>,
+    /// This pass's closures robigo-rt's JIT compiled, by address, and the
+    /// position in `effects` of the R_cmpfun1 result written for each: a
+    /// closure the graph reaches again is written from it, not compiled
+    /// again (reset with each pass, as `refs` is: a restart may move them).
+    /// Only compiles that gave byte code are kept. The position is valid
+    /// because [`Writer::cmpfun1`] is exactly one [`Writer::effect`], whose
+    /// result `effects` keeps at the walk's position (`seq`) for the whole
+    /// call, across restarts (a debug assertion checks the one).
     // address-key: cleared at the top of every WErr::Restart pass after any collection
     jit: HashMap<usize, usize>,
     seq: usize,
     depth: usize,
+    /// A C API stream's (`R_Serialize(s, stream)`), and how much of the
+    /// output it has been given: the bytes and the writes (`out.chunks`).
+    /// A walk that starts over writes the same bytes again, and the stream
+    /// gets only those past what it has.
     native: Option<&'h mut dyn NativeOut>,
     delivered: usize,
     delivered_chunks: usize,
@@ -94,6 +106,8 @@ const OBJECT_CHANGED: &str = "robigo: R_Serialize's object changed while a C str
 
 const STREAM_AT: usize = 1 << 16;
 
+/// GNU R's blocks of a vector's elements (`OutIntegerVec`, `OutRealVec`,
+/// `OutComplexVec`: 8096 elements; a RAWSXP's `CHUNK_SIZE`, 8096 bytes).
 const VEC_BLOCK: usize = 8096;
 
 // R: serialize.c:R_Serialize
@@ -125,6 +139,8 @@ pub(super) fn serialize_to<'h>(
         base: 0,
         chunk_base: 0,
     };
+    // (a walk that starts over starts with `R_compile_pkgs` as the first
+    // did: it is off while a closure compiled on write is written)
     let compile_pkgs = crate::prims::state(cx).compile_pkgs.get();
     let r = loop {
         crate::prims::state(cx).compile_pkgs.set(compile_pkgs);
@@ -327,6 +343,14 @@ impl Writer<'_> {
         Ok(self.effects[self.seq - 1].bind(cx).sexp())
     }
 
+    /// Give the C API stream the writes made since it was last given
+    /// some ([`Writer::native`]); a walk that started over and has not yet
+    /// written them again has none to give.
+    /// A write that fails ends the stream's writes: GNU R's longjmp leaves
+    /// the stream there, with no write after it.
+    /// What the stream has is then dropped from the buffer (`base`,
+    /// `chunk_base`: the counts stay absolute, so a walk that started over
+    /// drops its writes up to `delivered` as it makes them again).
     fn deliver(&mut self, cx: &mut Cx) -> RResult<()> {
         let Some(native) = self.native.as_deref_mut() else { return Ok(()) };
         let Some(chunks) = &mut self.out.chunks else { return Ok(()) };
@@ -359,6 +383,9 @@ impl Writer<'_> {
         r
     }
 
+    /// Give a C API stream what has been written once there is
+    /// [`STREAM_AT`] of it, as GNU R streams each write; its writes run C
+    /// code, so a collection in them starts the walk over.
     #[inline]
     fn stream_out(&mut self, cx: &mut Cx) -> W<()> {
         if self.native.is_none() || self.out.buf.len() < STREAM_AT {
@@ -372,6 +399,13 @@ impl Writer<'_> {
         Ok(())
     }
 
+    /// `put(out, xs)`, or for a C API stream block by block
+    /// ([`VEC_BLOCK`] elements: GNU R's writes), each given to the stream
+    /// ([`Writer::stream_out`]) before the next.
+    /// Each block is borrowed only while it is encoded: the stream's
+    /// writes run C code, which may collect and move the vector (then
+    /// the walk starts over, before `data` is read again).
+    ///
     /// # Safety
     /// `data` points to `n` elements of a live vector the walk holds.
     unsafe fn put_blocks<T>(
@@ -461,6 +495,14 @@ impl Writer<'_> {
         }
     }
 
+    /// Whether `s` is a closure robigo-rt's JIT has compiled (its own
+    /// code, no BCODESXP for its body): GNU R's JIT has installed
+    /// `R_cmpfun1`'s byte code as its BODY by now (eval.c:R_cmpfun), and
+    /// serialize writes that, `R_disable_bytecode` or not: that setting
+    /// stops byte code running, not an installed body being written. Not
+    /// one marked NOJIT: the compiler declined it (R_cmpfun), and GNU R
+    /// never offers a NOJIT closure to the JIT's compile again.
+    ///
     /// # Safety
     /// As for [`Self::compile_on_write`].
     unsafe fn jit_compiled(s: Sexp) -> bool {
@@ -565,6 +607,8 @@ impl Writer<'_> {
                                 let k = self.seq;
                                 let new_s = self.cmpfun1(cx, s)?;
                                 debug_assert_eq!(self.seq, k + 1, "robigo: R_cmpfun1 is not one effect point");
+                                // (a decline is not kept: the closure is NOJIT
+                                // from here, so the walk never asks again)
                                 if new_s.typ() == CLOSXP && new_s.cdr().typ() == BCODESXP {
                                     self.jit.insert(s.addr(), k);
                                 }

@@ -247,6 +247,18 @@ fn dyn_unload_calls_r_unload_and_clears_the_references() {
     });
 }
 
+/// `so`'s handshake (tests/support/dlinit_test.c) on another thread: wait
+/// (60 s at most) for the object's constructor or destructor to signal from
+/// inside `dlopen` or `dlclose`, read whether the environment's lock is held
+/// then, and let it go on: `Some(held)`, or None when nothing signalled.
+/// Neither side waits without a bound, so a failure on either never hangs
+/// the test, and the thread never panics: one the test left behind (after
+/// it failed elsewhere and its `Disarm` removed the markers) stays quiet.
+///
+/// It returns once the thread runs: a thread that starts while `dlopen` runs
+/// a constructor waits for it, since a new thread registers its
+/// thread-locals' destructors with glibc's `__cxa_thread_atexit_impl`, which
+/// takes the loader's lock that `dlopen` holds across the constructors.
 fn handshake(so: &std::path::Path) -> std::thread::JoinHandle<Option<bool>> {
     let ready = std::path::PathBuf::from(format!("{}.ready", so.display()));
     let go = std::path::PathBuf::from(format!("{}.go", so.display()));
@@ -271,6 +283,11 @@ fn handshake(so: &std::path::Path) -> std::thread::JoinHandle<Option<bool>> {
     t
 }
 
+/// The object's markers, removed however the test ends: on a failed assert
+/// or an R error (`s.val` panics) the object stays loaded, and without its
+/// `.armed` its destructor returns at once at the process's exit instead of
+/// waiting 60 s for a `.go`; `.go` is written too, for a handshake still
+/// waiting.
 struct Disarm {
     so: std::path::PathBuf,
     dir: std::path::PathBuf,

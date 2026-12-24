@@ -171,6 +171,10 @@ struct CurlStream {
     hnd: *mut Curl,
     mhnd: *mut CurlM,
     headers: *mut c_void,
+    /// Heap-allocated interior-mutable buffer whose `Rc::as_ptr` address is
+    /// registered as `CURLOPT_WRITEDATA`. `Rc` preserves pointer provenance
+    /// across moves of `CurlStream` (unlike `Box`), and `CurlStream::drop`
+    /// cleans up libcurl handles before `self.buf` is dropped.
     buf: std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
     pos: usize,
     running: bool,
@@ -921,6 +925,9 @@ pub fn do_curldownload(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
     let mode_c = CString::new(mode_str.as_str()).unwrap_or_default();
     let paths: Vec<CString> =
         raw_files.iter().map(|f| CString::new(expand_file_name(f).0).unwrap_or_default()).collect();
+    // Declared BEFORE `d` so Rust's reverse-declaration drop order cleans up
+    // `Download`'s curl handles before any callback state is freed.
+    // Interior mutability (`Cell` / `RefCell`) avoids aliasing UB with curl callbacks.
     let current_time: Box<std::cell::Cell<f64>> = Box::new(std::cell::Cell::new(now()));
     let single_prog = Box::new(std::cell::RefCell::new(SingleProgress {
         hnd: std::ptr::null_mut(),

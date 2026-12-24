@@ -82,6 +82,8 @@ fn oracle_databases_round_trip() {
         return;
     };
     let lib = std::path::PathBuf::from(lib);
+    // set but incomplete is a broken setup, never a skip: CI sets it only
+    // after restoring the data (ci.yml's rdb-data job)
     for pkg in PACKAGES {
         for ext in ["rdb", "rdx", "roundtrip"] {
             let f = lib.join(pkg).join("R").join(format!("{pkg}.{ext}"));
@@ -98,6 +100,8 @@ fn oracle_databases_round_trip() {
     let mut session = common::Session::jit();
     session.val(".Internal(options(show.error.messages = FALSE))");
     let cx = session.cx();
+    // the databases were written in the build's C locale (their headers
+    // say "ANSI_X3.4-1968"): the same native encoding writes the same bytes
     cx.set_locale(Locale { utf8: false, collation: robigo_rtcore::Collation::C });
     robigo_rt::define_builtin(cx, "rdb_in_hook", in_hook, 1, 1);
     robigo_rt::define_builtin(cx, "rdb_out_hook", out_hook, 1, 1);

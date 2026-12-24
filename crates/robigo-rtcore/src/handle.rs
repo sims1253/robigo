@@ -1,3 +1,19 @@
+//! The branded layer (docs/g3.md §2.1, §2.4): `Ref<'g>`, its one match
+//! point `View<'g>`, and the typed views.
+//!
+//! Every read here is token-free: a header or node field of an object, or
+//! a slice of standard storage. They are sound because of the minting
+//! rule (lib.rs): during `'g` the object is live, does not move, and
+//! nothing writes the fields or storage read here, since every such write
+//! takes `&mut Cx`, which ends `'g`, or goes through a `FreshVec` whose
+//! object no `Ref` can name yet.
+//!
+//! ALTREP: non-allocating runtime-owned classes (`AltrepStorage::CompactSeq`)
+//! appear as their typed views: their length and elements are read token-free,
+//! and a slice of their data exists once materialized ([`Cx::materialize`];
+//! [`Vector::elements`] reads either). Every allocating ALTREP object
+//! (`AltrepStorage::DeferredString` and `AltrepStorage::PackageAltrep`) appears
+//! as [`View::Alt`], whose length and data need `&mut Cx` (R1b, T2).
 #![allow(unsafe_code)]
 
 use crate::isolate::Cx;
@@ -111,6 +127,12 @@ impl<'g> Ref<'g> {
         unsafe { self.child(self.sexp().tag()) }
     }
 
+    /// Whether this ALTREP vector's class is runtime-owned (`extra::vector::OWN_ALTREP`:
+    /// TAG is robigo's RAWSXP class object, not a package C method table).
+    ///
+    /// Ownership does not imply compact-sequence storage (`#1273`): check
+    /// [`Ref::altrep_storage`], [`Ref::is_compact_seq`], or
+    /// [`Ref::needs_rooted_altrep`] to branch on representation.
     #[inline(always)]
     pub fn is_own_altrep(self) -> bool {
         // SAFETY: live; `flags` and `extra` are header fields.
@@ -134,6 +156,12 @@ impl<'g> Ref<'g> {
         self.altrep_storage().needs_rooted_access()
     }
 
+    /// Whether this object is a package-defined C ALTREP vector
+    /// (`AltrepStorage::PackageAltrep`).
+    ///
+    /// Kernel dispatch that guards non-allocating `Vector<T>` access should
+    /// use [`Ref::needs_rooted_altrep`], which covers both package ALTREP and
+    /// runtime-owned allocating ALTREP representations (`DeferredString`).
     #[inline(always)]
     pub fn is_package_altrep(self) -> bool {
         self.altrep_storage() == AltrepStorage::PackageAltrep
@@ -269,6 +297,8 @@ impl<'g> Ref<'g> {
 
     #[inline]
     pub fn as_scalar<T: Elt<'g>>(self) -> Option<T> {
+        // (no instance of robigo's classes has length 1: a length-1 range is
+        // the standard scalar, `new_compact`; so one test of the header)
         if !T::accepts(self.sexptype()) || self.is_altrep() {
             return None;
         }
@@ -397,6 +427,9 @@ pub unsafe trait Elt<'g>: Copy + 'g {
     }
 }
 
+/// Plain-data elements: every bit pattern is a valid value, zero included,
+/// so a fresh vector can be zeroed and handed out as a `&mut [Self]`.
+///
 /// # Safety
 /// As for [`Elt`], and any bit pattern of `Self`'s size is a valid `Self`.
 pub unsafe trait Plain: Copy + 'static {
@@ -493,6 +526,14 @@ impl<'g, T: Elt<'g>> Vector<'g, T> {
         self.dataptr_or_null()
     }
 
+    /// The elements, for storage no method will write again: standard
+    /// storage, or the expansion of an instance of one of robigo's own
+    /// ALTREP classes, which must be materialized first ([`Cx::materialize`],
+    /// GNU R's `DATAPTR`: the builtins' entry does it for their arguments,
+    /// and robigo's stores into containers for what they store). `Some`
+    /// always; panics on an instance that is not materialized, a bug in the
+    /// caller, which reads it with [`Vector::get`] or materializes it.
+    /// [`Vector::dataptr_or_null`] is GNU R's `DATAPTR_OR_NULL`.
     #[inline(always)]
     #[cfg_attr(debug_assertions, track_caller)]
     pub fn as_slice(self) -> Option<&'g [T]> {
@@ -546,6 +587,10 @@ impl<'g, T: Elt<'g>> Vector<'g, T> {
         n
     }
 
+    /// [`Vector::get`] of a `CompactSeq` instance. Out of line: the formula is
+    /// larger than the standard read, and the hot callers (the VM's) make calls
+    /// anyway, so a call costs them no prologue, where the inline formula costs
+    /// their register use.
     #[inline(never)]
     fn compact_get(self, i: usize) -> T {
         let n = self.len();
@@ -795,6 +840,9 @@ node_view!(Cons { car: car, cdr: cdr, tag: tag });
 node_view!(Bytecode { code: car, consts: cdr, expr: tag });
 node_view!(Clo { formals: car, body: cdr, env: tag });
 impl<'g> Clo<'g> {
+    /// Whether this closure was JIT-compiled by robigo-rt (keeping its AST
+    /// body with `extra::closure::BYTECODE` set, where GNU R replaces BODY
+    /// with a BCODESXP).
     #[inline]
     pub fn is_bytecode(self) -> bool {
         // SAFETY: `self.0` is a live CLOSXP bound to the capability.

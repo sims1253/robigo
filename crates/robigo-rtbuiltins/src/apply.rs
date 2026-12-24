@@ -55,6 +55,26 @@ enum Which {
     Vapply,
 }
 
+/// The call `FUN(X[[i]], ...)` of base's `lapply` and of its `vapply`, one
+/// each per isolate, built at the first invocation and kept (rooted as
+/// globals) for every later one. GNU R builds `R_fcall` afresh on each
+/// invocation, and evaluates it by the AST interpreter, which compiles
+/// nothing; robigo-rt's first evaluation of a call compiles it and caches
+/// the code on it (`X[[i]]`'s, when its promise is forced), so a fresh
+/// call cost every invocation one compile (docs/ledger/g3/
+/// 2026-11-23-apply-fcall.md). The kept call is not mutable
+/// (MARK_NOT_MUTABLE, its `X[[i]]` too): `sys.call()` copies its spine,
+/// and R code's change to the `X[[i]]` it shares copies that first.
+///
+/// Kept, with the closure it was made for, only when that closure is base's
+/// own `lapply` (or `vapply`), and reused only in a call of that same
+/// closure: under the `Bc` profile (`ROBIGO_RT_PROFILE`) the code compiled
+/// on the call takes cmp.R's decisions (a local `[[`, for one) from the
+/// closure's frame and body, which are the same in every call of it and no
+/// other. Before each reuse the call's whole shape is checked again (C code
+/// can write into a call it gets from `sys.call()`, as GNU R allows), and a
+/// call that no longer has it is replaced. Any other `.Internal(lapply())`
+/// builds its call afresh, as before.
 #[derive(Default, robigo_rtcore::Persist)]
 #[persist(crate = "robigo_rtcore")]
 struct BaseCalls {
@@ -217,6 +237,9 @@ fn keep_call(cx: &mut Cx, which: Which, fcall: Root<'_>, tmp: Root<'_>, clo: Roo
 
 impl<'s> Loop<'s> {
     fn call(&self, cx: &mut Cx, i: usize, out: Out<'_>) -> RResult<()> {
+        // `i`'s binding must see the write: GNU R's bare `INTEGER(ind)[0]`,
+        // in place even when R code shares `ind` (an active `i` whose setter
+        // kept it): the write shows through every reference, as in GNU R
         cx.set_plain_shared(self.ind, 0, (i + 1) as i32)?;
         // (under the builtin's own protections: robigo_rtcore's ppacct)
         cx.with_pp_excess(self.pp, |cx| match self.xx {
@@ -225,6 +248,10 @@ impl<'s> Loop<'s> {
         })
     }
 
+    /// lapply's check after an element's value is stored (`SET_VECTOR_ELT`
+    /// first, so a value that is `ind` itself shares it): `i`'s vector made
+    /// fresh again if the callee captured or replaced it. vapply has no such
+    /// check (apply.c: its index is written in place throughout).
     // R: apply.c:do_lapply
     fn fix_index(&self, cx: &mut Cx) -> RResult<()> {
         // R: ind != R_GetVarLocValue(loc) || MAYBE_SHARED(ind), in that
@@ -255,7 +282,21 @@ impl<'s> Loop<'s> {
     }
 }
 
+/// First 0-based element index eligible for native batch `lapply` / `vapply`.
+///
+/// Aligns with the Tier-1 closure JIT warm-up (`CLOSURE_THRESHOLD = 16`):
+/// elements `0..17` run through the normal path (handling `i == 0` row-names in
+/// `do_vapply` and warming the closure's apply counter) so the first batch
+/// attempt at `17` can compile instead of bouncing. Only consecutive
+/// no-progress batches disable batching for the remainder of the call, so a
+/// transient poll or safepoint boundary (`bc_evalcount == 1023` with active
+/// `R_ProcessEvents`, `evalcount == 1000`, or `GC_DUE`) resumes batching once
+/// the single VM element serves the poll.
 const APPLY_BATCH_FROM: usize = 17;
+/// Consecutive zero-progress batch calls before disabling batching for the
+/// remainder of an `lapply`/`vapply` call (high enough to survive adjacent
+/// `evalcount`/`bc_evalcount` poll boundaries, small enough to stop quickly
+/// on ineligible closures).
 const APPLY_BATCH_MAX_ZERO: u8 = 3;
 
 // R: apply.c:do_lapply
@@ -272,6 +313,9 @@ pub fn do_lapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out
         };
         let fun = args.root(1);
         check_symbol(cx, fun)?;
+        // the answer, named by XX's names before FUN runs; each result goes
+        // in as FUN returns it (SET_VECTOR_ELT's link), so a later call of
+        // FUN that writes a result an earlier one returned copies it
         let ans = s.capture(cx, |cx, o| {
             cx.build(o, |cx| {
                 let mut ans = cx.alloc_vector::<Ref<'_>>(n)?;
@@ -383,6 +427,10 @@ pub fn do_vapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out
         };
         let fun_sym = fun;
         let lp = Loop::new(cx, s, Which::Vapply, x, xx, fun_sym, rho, 7 + 2 * use_names as i32)?;
+        // each value goes into `ans` as FUN returns it: its data copied, its
+        // elements linked (SET_STRING_ELT, SET_VECTOR_ELT), so a later call
+        // of FUN that writes a value an earlier one returned writes an
+        // object `ans` does not hold
         let mut buf = Buf::default();
         let mut i = 0;
         let mut allow_batch = true;
@@ -712,6 +760,8 @@ pub fn do_mapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out
                 coerce::vector::vector_to_pair_list_fill(cx, constant, o)?;
                 r
             }
+            // a pairlist passes the check but is not used: fcall stays
+            // R_NilValue
             LISTSXP | LANGSXP | DOTSXP => s.root(cx, cx.nil()),
             _ => return Err(cx.error("argument 'MoreArgs' of 'mapply' is not a list or pairlist")),
         };
@@ -879,6 +929,9 @@ pub fn do_rapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out
     cx.scope(|cx, s| {
         let root_ans = s.capture(cx, |cx, o| rapply_container(cx, x, replace, o))?;
         let root_len = crate::coerce::xlength(x.bind(cx));
+        // Keep active `(src, dst)` containers on two R pairlists rooted in two
+        // constant value-stack slots so both deep (40k) and wide (500k+) inputs
+        // use O(1) Rust stack AND O(1) value-stack slots.
         let src_stack = s.capture(cx, |cx, o| cx.build(o, |cx| cx.cons(x.bind(cx), cx.nil())))?;
         let dst_stack = s.capture(cx, |cx, o| cx.build(o, |cx| cx.cons(root_ans.bind(cx), cx.nil())))?;
         let mut frames: Vec<(usize, usize)> = vec![(0, root_len)];

@@ -282,6 +282,8 @@ pub fn do_options(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
                     })?;
                     values[i].replace_from(cx, oldr);
                     l.replace_from(cx, nlr);
+                    // (GNU R's SETCAR changes the bound list in place: past
+                    // base's locks, as SET_SYMVALUE)
                     cx.set_symvalue(sym, l);
                 }
                 None => {

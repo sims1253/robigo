@@ -9,6 +9,8 @@ pub(crate) struct Pos {
     pub line: i32,
     pub byte: i32,
     pub col: i32,
+    /// `xxparseno`: lines read ("it counts parsed lines, not official
+    /// lines"): `#line` does not change it.
     pub parsed: i32,
 }
 
@@ -28,6 +30,18 @@ pub(crate) struct Positions {
 const START: Pos = Pos { line: 1, byte: 0, col: 0, parsed: 1 };
 
 impl Positions {
+    /// The state after each byte of `src` (as the lexer reads it; `in_string`
+    /// says whether a byte lies inside a string constant, whose multibyte
+    /// characters count their bytes twice). Two flags, each GNU R's:
+    /// `known_utf8` is the parse's `known_to_be_utf8` (whether a byte from
+    /// 0x80 advances the column only as a UTF-8 lead byte), and `mbcs` the
+    /// session's `mbcslocale` (a UTF-8 locale here: whether a string's
+    /// multibyte characters count their bytes twice). They differ: text of
+    /// unknown encoding in a UTF-8 session has the double count and a
+    /// column per byte (recorded on GNU R 4.6.2, C.UTF-8 and C).
+    /// `directives` are the lexer's `#line` directives
+    /// ([`robigo_syntax::lexer::Lexed::line_directives`]): each sets the
+    /// line once its line is read, and one with a file makes an alias.
     // R: gram.y:xxgetc, SkipComment, processLineDirective
     pub(crate) fn new(
         src: &[u8],
@@ -49,6 +63,10 @@ impl Positions {
                 s.col = 0;
                 s.byte = 0;
                 s.parsed += 1;
+                // processLineDirective, its line read: "we don't change
+                // xxparseno here: it counts parsed lines, not official lines"
+                // (a directive's `at` is past its newline, or the end of a
+                // text that ends on its line: that one sets no line here)
                 while let Some(d) = directives.next_if(|d| d.at <= i + 1) {
                     if d.at == i + 1 {
                         s.line = d.line;

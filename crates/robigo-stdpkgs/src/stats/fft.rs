@@ -146,6 +146,9 @@ impl FftPlan {
     }
 }
 
+/// Singleton's mixed-radix FFT (`stats/src/fft.c:fftmx`).
+/// `ab` stores interleaved `[re0, im0, re1, im1, ...]` so with `inc = |isn| = 2`,
+/// 1-based `a[k]` is `ab[(k - 1) as usize]` and `b[k]` is `ab[k as usize]`.
 // R: stats/src/fft.c:fftmx
 #[cold]
 #[allow(clippy::too_many_arguments, clippy::many_single_char_names)]

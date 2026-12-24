@@ -188,6 +188,9 @@ pub fn not_yet_diag<'r>(call: Option<Root<'r>>, what: &str) -> Diag<'r> {
     Diag::error_call(call, format!("robigo: {what} is not implemented yet"))
 }
 
+/// [`Cx::mk_char`] upholding H's Rule 1 for `fill_strings`: refuse a `LARGE`
+/// (`>= 1 MiB`) CHARSXP request while a collection is due so the fill serves
+/// the safepoint before allocating it.
 #[inline]
 pub fn mk_char_checked<'g>(cx: &'g Cx, bytes: &[u8], enc: Encoding) -> Result<Char<'g>, NeedGc> {
     if bytes.len() >= LARGE && cx.gc_due() {
@@ -650,6 +653,8 @@ pub fn do_enc2<const CODE: i32>(
     cx.scope(|cx, s| {
         let d = s.capture(cx, |cx, o| cx.duplicate(x, o))?;
         for (i, b, enc) in &changed {
+            // one scope per string: its root ends with it (a scope for all
+            // of them would hold one value-stack slot per string)
             cx.scope(|cx, s| {
                 let c = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.mk_char(b, *enc)?.into())))?;
                 cx.owned_list(d)?.set(*i, c);

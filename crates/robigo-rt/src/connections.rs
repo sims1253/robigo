@@ -1,3 +1,30 @@
+//! connections.c, the part serialization needs (L1): the connection table
+//! (`Connections[]`, 128 slots, 0 to 2 the standard ones), `file()` and
+//! `gzfile()` (`do_url`'s file branch, `do_gzfile`), `gzcon()` and
+//! `close()`, and the reads and writes `serialize.c`'s connection streams
+//! make (`R_ReadConnection`, `R_WriteConnection`, a connection's `read` and
+//! `write`).
+//!
+//! The table lives in the isolate ([`Cx::ext`], docs/g3.md §11). A
+//! connection object is GNU R's: the slot number as an integer of class
+//! `c(<class>, "connection")` with a `conn_id` attribute, an external
+//! pointer to the connection's id.
+//!
+//! What is not here says so when reached ("robigo: ... is not implemented
+//! yet"): URLs, clipboards and fifos, `bzfile`/`xzfile`/`zstdfile` (and
+//! `file()`/`gzfile()` of a file compressed that way), re-encoding
+//! (`encoding` other than `""` and `"native.enc"` on a text connection),
+//! and the finalizer that closes a connection nothing refers to (GNU R's
+//! "closing unused connection" warning).
+//!
+//! gzip: GNU R's own `gzio.h` (a gzip header with no name and no time, OS
+//! code 3, raw deflate, the CRC-32 and length trailer; reading accepts a
+//! file without the magic as uncompressed, and concatenated members) over
+//! the zlib-rs backend. Deflate's output is a valid stream of the same
+//! data but not byte for byte zlib's at the same level: zlib-rs makes
+//! different choices than GNU R's zlib (its window and memory level are
+//! the same), so a file `gzfile` writes may differ from GNU R's in its
+//! compressed bytes, never in what it decompresses to.
 use crate::rconn::{CMethods, RconnC};
 use flate2::{Crc, Decompress, FlushDecompress, Status};
 use robigo_heap::types::*;
@@ -173,6 +200,9 @@ struct InConv {
 }
 
 pub struct Conn {
+    /// GNU R's state of the connection (`struct Rconn`, the A5 note's
+    /// decision C): C reads and writes it through `Rconnection`, so these
+    /// fields are the connection's (the accessors below read them).
     pub c: RconnC,
     pub class: &'static str,
     pub description: Vec<u8>,
@@ -181,8 +211,13 @@ pub struct Conn {
     buff: Vec<u8>,
     pub id: usize,
     ex_ptr: Option<Global>,
+    /// Weak reference whose key is `conn_id` (for custom connections so GC can finalize it,
+    /// while `getConnection()` can still recover the live `conn_id`).
     ex_ptr_weak: Option<Global>,
     imp: Imp,
+    /// `PushBack`'s lines, GNU R's order (the last is the line being read);
+    /// `c.push_back` points at `push_back_ptrs`, their addresses, so C
+    /// reads `con->PushBack` as GNU R lays it out ([`Conn::sync_push_back`]).
     push_back: Vec<CString>,
     push_back_ptrs: Vec<*mut c_char>,
     inconv: Option<InConv>,
@@ -257,6 +292,8 @@ impl Conn {
         self.c.n_push_back = self.push_back.len() as c_int;
     }
 
+    /// The lines C left (`nPushBack` lowered from C, as a package's own
+    /// clear would: the lines above it are gone).
     fn push_back_len(&mut self) -> usize {
         let n = self.c.n_push_back.max(0) as usize;
         if n < self.push_back.len() {
@@ -288,6 +325,11 @@ impl Conn {
         self.sync_push_back();
     }
 
+    /// The warnings `R_ExpandFileName` gives in this connection's open
+    /// (`file_open`'s and `gzfile_open`'s, before they open anything; a
+    /// `gzcon`'s when it opens the wrapped connection). The callback has
+    /// no `Cx` to give them, so the open's caller gives them first
+    /// ([`run_open`]).
     fn open_warnings(&self) -> Vec<String> {
         match &self.imp {
             Imp::File(_) if !self.description.is_empty() => expand_file_name(&self.description).1,
@@ -489,6 +531,9 @@ struct GzconConn {
 }
 
 impl GzconConn {
+    /// `f` on the reader, the wrapped connection lent to it for the call:
+    /// the pointer it reads through ([`ConnReader::con`]) is made from the
+    /// `Box` here and cleared before anything uses the `Box` again.
     fn reading<T>(&mut self, f: impl FnOnce(&mut GzReader<ConnReader>) -> T) -> Option<T> {
         let GzconConn { inner, io, .. } = self;
         let Some(GzconIo::Read(r)) = io else { return None };
@@ -543,6 +588,9 @@ impl Write for ConnWriter {
         // SAFETY: as for `ConnReader::src_read` ([`GzconConn::writing`]).
         #[allow(unsafe_code)]
         let c = unsafe { &mut *self.0 };
+        // gzcon_write's one `icon->write` per block: a short count is the
+        // write error, not a request to write the rest (a file's short count
+        // is a flush that failed and dropped the buffer)
         let n = match conn_write(c, buf, false)? {
             WriteRes::Done(n) | WriteRes::Interrupted(n) => n,
         };
@@ -1279,11 +1327,22 @@ fn close_conn(c: &mut Conn) -> Option<String> {
     err
 }
 
+/// What a gzip stream's read warned or printed where no R code may run
+/// (the reader unserialize streams from, a gzcon's read of the connection
+/// it wraps): the read ran on, and the caller gives these after it, in
+/// order ([`raise_held`]).
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Held {
-    Warn { msg: &'static str, z: Zerr, depth: u8, undo: Undo },
+    Warn {
+        msg: &'static str,
+        z: Zerr,
+        depth: u8,
+        undo: Undo,
+    },
     WarnOwned(String),
     Print(String),
+    /// A libcurl streaming error on a wrapped URL connection: warn first, then
+    /// close the inner URL connection.
     UrlError(String),
     Interrupted,
 }
@@ -1337,6 +1396,8 @@ fn conn_read_raw(c: &mut Conn, buf: &mut [u8], allow_intr: bool) -> std::io::Res
             let Some(stdout) = p.stdout.as_mut() else {
                 return Err(std::io::Error::other("cannot read from this connection"));
             };
+            // Loop like fread(3) so blocking binary reads don't return short
+            // when the child writes in bursts.
             let mut total = 0;
             while total < buf.len() {
                 match stdout.read(&mut buf[total..]) {
@@ -1526,6 +1587,11 @@ fn conn_read_held(c: &mut Conn, buf: &mut [u8], depth: u8, held: &mut Vec<Held>)
     Ok(after_buffer(k, n, buf.len() - k))
 }
 
+/// `con->read(buf, 1, buf.len(), con)` of connection `n`, what a gzip
+/// stream's reader warns or prints given where GNU R gives it, in the read:
+/// the connection is not borrowed then, and is in the state GNU R's is (a
+/// handler that reads it sees that; one that leaves the read leaves it
+/// so). The bytes read, or [`GZ_NEG`].
 // R: gzio.h:R_gzread, connections.c:gzcon_read
 pub(crate) fn read_cx(cx: &mut Cx, n: i32, buf: &mut [u8]) -> RResult<std::io::Result<usize>> {
     read_items(cx, n, buf, 1)
@@ -1618,6 +1684,9 @@ fn conn_read_on(c: &mut Conn, buf: &mut [u8]) -> std::io::Result<GzStep> {
     }
 }
 
+/// [`with_conn`] on the connection `id` names, still in slot `n`: a handler
+/// that ran in a read may have closed it, and another taken its slot (GNU
+/// R's read goes on with freed memory).
 fn with_conn_id<T>(cx: &mut Cx, n: i32, id: usize, f: impl FnOnce(&mut Conn) -> T) -> RResult<T> {
     match with_conn_quiet(cx, n, |c| (c.id == id).then(|| f(c))) {
         Some(Some(v)) => Ok(v),
@@ -1630,6 +1699,9 @@ pub(crate) fn with_conn_quiet<T>(cx: &Cx, n: i32, f: impl FnOnce(&mut Conn) -> T
     usize::try_from(n).ok().filter(|&i| i < NCONNECTIONS).and_then(|i| t[i].as_deref_mut()).map(f)
 }
 
+/// Close connection `n` if it is still the one `id` names and open (the
+/// cleanup of a reader that opened it, on its error: a handler may have
+/// closed it and another taken its slot): `checkClose`'s warning, if any.
 pub(crate) fn close_quiet(cx: &mut Cx, n: i32, id: usize) -> Option<String> {
     let custom = with_conn_quiet(cx, n, |c| {
         if c.id == id && c.isopen() && c.is_custom() { Some((&mut c.c as *mut RconnC, c.c.close)) } else { None }
@@ -1904,6 +1976,8 @@ fn fgetc_internal(c: &mut Conn) -> Result<c_int, FgetcErr> {
         let v = match fp.fgetc() {
             Some(b) => b as c_int,
             None => {
+                // Clear the end-of-file indicator so that data appended to
+                // the file may be read by later calls.
                 if fp.feof() {
                     fp.clearerr();
                 }
@@ -2179,11 +2253,20 @@ pub(crate) trait Getc {
 
     fn warning(&mut self, msg: &'static str) -> Result<bool, IoErr>;
 
+    /// Fast buffered read peek: returns `Some((bytes, is_text_eof_ff))` when
+    /// the underlying connection can serve raw bytes directly without pushback,
+    /// saved characters, iconv, or custom `fgetc`. `is_text_eof_ff` is true for
+    /// `textConnection`, where byte `0xFF` means `R_EOF`.
     #[inline]
     fn peek_avail(&mut self) -> Option<(&[u8], bool)> {
         None
     }
 
+    /// Consume `n` bytes previously returned by [`Self::peek_avail`].
+    ///
+    /// Every impl whose [`Self::peek_avail`] can return `Some` must override
+    /// this; the default no-op is only for impls that always return `None`
+    /// (returning `Some` without advancing would loop callers forever).
     #[inline]
     fn consume(&mut self, _n: usize) {}
 }
@@ -2235,6 +2318,8 @@ impl<'a> Shared<'a> {
         Self { cx, n, ours, buf: [0u8; 4096], pos: 0, len: 0 }
     }
 
+    /// Put any unconsumed buffered bytes back into the connection before
+    /// yielding control (warning, error, or end of scan).
     fn rewind(&mut self) -> Result<(), IoErr> {
         if self.pos < self.len {
             let rem = self.len - self.pos;
@@ -2575,6 +2660,9 @@ pub fn c_fgetc_internal(cx: &mut Cx, con: *mut RconnC) -> RResult<c_int> {
 // R: connections.c:file_read (fread), gzfile_read
 pub fn c_read(cx: &mut Cx, buf: &mut [u8], size: usize, con: *mut RconnC) -> RResult<usize> {
     let n = slot_c(cx, con)?;
+    // (an empty request still reaches the method: file_read moves to the
+    // read position first, which writes what is buffered; the division is
+    // kept off 0, and 0 items come back)
     match read_items(cx, n, buf, size.max(1))? {
         Ok(_) if size == 0 => Ok(0),
         Ok(k) => Ok(k),
@@ -2601,6 +2689,11 @@ pub fn c_write(cx: &mut Cx, buf: &[u8], size: usize, con: *mut RconnC) -> RResul
     }
 }
 
+/// What the process's `exit` does for the isolate's file connections left
+/// open: each stream's buffered output written, failures ignored (glibc's
+/// `_IO_cleanup`, after the `atexit` handlers; GNU R does not close them).
+/// glibc walks its list of streams, the newest opened first, and reaches a
+/// file a `gzcon` wraps as any other.
 // glibc: libio/genops.c:_IO_cleanup, _IO_flush_all
 pub fn flush_at_exit(cx: &Cx) {
     fn streams<'a>(c: &'a mut Conn, out: &mut Vec<&'a mut stdio::Stream<File>>) {
@@ -2958,6 +3051,9 @@ fn our_fgetc(cx: &Cx) -> Option<usize> {
 }
 
 impl Conn {
+    /// Whether `conn_fgetc` yields a pending character before reading from
+    /// the underlying stream. Kept next to [`conn_fgetc`] and shared by
+    /// `Shared::getc_slow`'s drain guard and `read_to_end`'s pre-stream loop.
     fn pending_fgetc(&mut self) -> bool {
         self.cr_pending
             || self.c.save2 != crate::rconn::NO_SAVE
@@ -2965,6 +3061,13 @@ impl Conn {
             || self.c.save != crate::rconn::NO_SAVE
     }
 
+    /// Borrow a chunk of raw unread bytes directly when no pushback, saved
+    /// byte, unread buffer, iconv, or custom `fgetc` is active; a connection
+    /// with an `RconnC::buff` is served from that buffer, filled in-borrow
+    /// when empty (`None` if reading needs `Cx`, such as a gzip connection).
+    /// Returns `Some((slice, is_text_eof_ff))`, where `slice.is_empty()` means
+    /// EOF for `File`/`Raw`/`Text`, and `None` means the caller must use
+    /// [`conn_fgetc`].
     #[inline]
     pub(crate) fn fast_read_avail(&mut self, ours: Option<usize>) -> Option<(&[u8], bool)> {
         if self.pending_fgetc()
@@ -3129,6 +3232,9 @@ enum GzKind {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum GzStep {
     Done(usize),
+    /// gzcon_read's count returned as it is, not divided by the item size:
+    /// `avail_in` after the wrapped connection's negative count, and the
+    /// transparent branch's `avail_out` when `(int) avail_out < 0`.
     Whole(usize),
     Warn(&'static str, Cont),
     WarnOwned(String, Cont),
@@ -3195,6 +3301,17 @@ impl<T: Read> GzSrc for T {
     }
 }
 
+/// R_gzread and gzcon_read: a gzip reader over `src` that takes a stream
+/// without the magic as uncompressed (`transparent`, when `allow`),
+/// concatenated members, and stops at trailing data that is not a member.
+/// A read returns the bytes it made, or [`GZ_NEG`] for R_gzread's -1, in
+/// steps: what GNU R's reader warns or prints as it reads ([`GzStep`]).
+/// When `seek` and `tell` on gz connections are ported: a seek drops the
+/// block buffer (`obuf`, `opos`, `oend`, `ahead`), and `tell` is a position
+/// counted across members and transparent reads (gzio.h's `s->out`, which
+/// `R_gztell` returns), less the bytes not yet read from the buffer
+/// (`oend - opos`): not the inflater's `total_out`, which a new member
+/// resets and a transparent read never moves.
 struct GzReader<R> {
     src: R,
     kind: GzKind,
@@ -3216,6 +3333,8 @@ struct GzReader<R> {
     pending_src: Option<usize>,
     partial: Option<usize>,
     inflate_init: bool,
+    /// gzcon_read returned a wrapped connection's negative count: GNU R's
+    /// `avail_in` holds it, and its next read inflates a stale buffer.
     stale: bool,
     out_pos: u64,
 }
@@ -3268,6 +3387,8 @@ impl<R: GzSrc> GzReader<R> {
             return Ok(());
         }
         let Some(n) = self.src_read_at(0)? else {
+            // gzcon_byte assigns avail_in before it checks the count: a
+            // negative one stays, 2^32 - 1 bytes of stale input
             self.stale = true;
             return Err(std::io::Error::other(msg.to_owned()));
         };
@@ -3449,6 +3570,8 @@ impl<R: GzSrc> GzReader<R> {
     // R: gzio.h:R_gzread, connections.c:gzcon_read
     fn step(&mut self, dst: &mut [u8]) -> std::io::Result<(usize, Option<Stop>)> {
         if self.stale {
+            // GNU R's avail_in is 2^32 - 1: no read of the source; a stream
+            // never set up fails, and one set up inflates a stale buffer
             if !self.inflate_init {
                 return Ok((0, Some(Stop::at(Zerr::StreamError))));
             }
@@ -3608,6 +3731,8 @@ impl<R: GzSrc> GzReader<R> {
                 return Ok(GzStep::Whole(avail_out as usize));
             }
         }
+        // (size_t) len/size: after the wrapped connection's -1 with nothing
+        // in the buffer, `(uInt) -1` divided
         let len = len.wrapping_sub(avail_out);
         if len == 0 {
             self.src_eof = true;
@@ -3888,6 +4013,12 @@ pub(crate) fn raise_pending(cx: &mut Cx, n: i32, held: Vec<Held>) -> RResult<()>
     raise_held(cx, n, id, held)
 }
 
+/// `InBytesConn`: exactly `buf.len()` bytes from connection `n`
+/// (`CheckInConn`'s messages, then "error reading from connection"). A
+/// text connection is read through its buffer, as `Rconn_fgetc` reads it
+/// (a fill's error is "error reading from the connection"). What a gzip
+/// stream's reads warn or print is held in `held` ([`Held`]): the caller
+/// is reading into objects no R code may see yet.
 // R: serialize.c:InBytesConn, CheckInConn; connections.c:buff_fgetc
 pub(crate) fn read_raw(cx: &Cx, n: i32, buf: &mut [u8], held: &mut Vec<Held>) -> Result<(), String> {
     let allow_intr = !cx.interrupts_suspended();
@@ -3961,6 +4092,12 @@ pub(crate) fn read_raw(cx: &Cx, n: i32, buf: &mut [u8], held: &mut Vec<Held>) ->
     }
 }
 
+/// Like [`read_raw`], appending at least `need` bytes into `dst`, and for an
+/// unbuffered binary `gzfile` connection also appending any additional
+/// already-inflated bytes available in its `obuf` (short of the block boundary,
+/// so guaranteed error/warning-free). Returns the number of extra bytes
+/// appended beyond `need`; the caller must return any unconsumed suffix via
+/// [`unread_gz`] before leaving the connection.
 pub(crate) fn read_raw_buffered(
     cx: &Cx,
     n: i32,
@@ -4257,6 +4394,9 @@ pub fn printf_write(cx: &mut Cx, n: i32, buf: &[u8]) -> RResult<()> {
     Ok(())
 }
 
+/// Run an open `f` on connection `n`, after the warnings `R_ExpandFileName`
+/// gives in it (GNU R gives them inside the open, before it opens the file,
+/// so before the open's own warning, which is the caller's).
 fn run_open(cx: &mut Cx, n: i32, f: impl FnOnce(&mut Conn) -> OpenResult) -> RResult<OpenResult> {
     let custom = with_conn(cx, n, |c| if c.is_custom() { Some((&mut c.c as *mut RconnC, c.c.open)) } else { None })?;
     if let Some((con_ptr, open_fn)) = custom {
@@ -4307,6 +4447,10 @@ pub fn open_with_mode(cx: &mut Cx, n: i32, mode: &str) -> RResult<bool> {
     })?;
     let r = run_open(cx, n, |c| open_conn(c, allow_intr, temp_dir.as_deref(), utf8locale))?;
     match r {
+        // strcpy(con->mode, mode) after the open: an open that is left or
+        // refused leaves `mode` set; one whose handler closed the
+        // connection leaves it to whatever took the slot (GNU R writes
+        // freed memory)
         Ok(()) => {
             with_conn_id(cx, n, id, |c| c.set_mode(&old))?;
             Ok(true)
@@ -4793,6 +4937,8 @@ pub fn with_output_to<T>(cx: &mut Cx, icon: i32, f: impl FnOnce(&mut Cx) -> RRes
             }
             flush_dirty_outtext(cx)?;
             sync_outtext_slot(cx, icon)?;
+            // (the line before might have closed it); con->close(con), whose
+            // status no one checks (checkClose is close()'s)
             with_conn(cx, icon, |c| {
                 if !wasopen && c.isopen() {
                     close_conn(c);
@@ -4802,6 +4948,9 @@ pub fn with_output_to<T>(cx: &mut Cx, icon: i32, f: impl FnOnce(&mut Cx) -> RRes
         }
         Err(payload) => {
             if cx.is_healthy() {
+                // Cleanup can run R-level work (`con_destroy` -> `close_outtext`)
+                // on nested sink entries; contain any panic inside cleanup so we
+                // never abort with a double panic during unwind.
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let _ = with_conn(cx, icon, conn_fflush);
                     if changed {
@@ -5572,6 +5721,8 @@ fn pipe_open(c: &mut Conn) -> OpenResult {
             &shell,
             robigo_inputs::Why::blocks("pipe(): a child process read from or written to"),
         );
+        // `cmd.exe /C` expects the command tail verbatim (matching `_popen`);
+        // `.arg(&cmd_str)` would re-quote spaces and escape inner quotes as `\"`.
         cmd.raw_arg("/C").raw_arg(&cmd_str);
         cmd
     };
@@ -6086,6 +6237,17 @@ pub fn snapshot_buff(cx: &mut Cx, n: i32) -> RResult<Option<FileBuffSnap>> {
     })
 }
 
+/// Give the last `k` bytes read from a file connection back, so the next
+/// read starts there (what `R_ParseConn` leaves unread when it stops after
+/// the `n`-th expression), and with `held` the character Rconn_fgetc holds
+/// to give first (`con->save`: what it read after a CR, the newline a
+/// second CR stands for, or [`R_EOF`]). `held` replaces only that one
+/// character: input pushed back before it is not given back here. False
+/// for any other connection.
+///
+/// When `snap` is `Some` (a buffered text file), restores the 4096-byte
+/// read-ahead buffer to the exact chunk `buff_fgetc` would hold after
+/// reading `raw.len() - k` bytes, matching GNU R's `seek()` positions.
 pub fn unread(
     cx: &mut Cx,
     n: i32,
@@ -6130,6 +6292,8 @@ pub fn unread(
                     }
                 } else {
                     match f.fp.as_mut() {
+                        // nothing to give back but the held character: no seek (a
+                        // fifo cannot)
                         Some(_) if k == 0 && !f.last_was_write => true,
                         Some(fp) if !f.last_was_write => fp.fseeko(-(k as i64), stdio::Whence::Cur) == 0,
                         _ => false,
@@ -6745,6 +6909,8 @@ mod gz_cx_tests {
 
     type Seen = (String, Option<Zerr>, usize, bool);
 
+    /// The hook's orders and record, in the isolate (no thread-locals in
+    /// the runtime's crates, tests/isolate_state.rs).
     struct Probe {
         then: Cell<Then>,
         seen: RefCell<Vec<Seen>>,

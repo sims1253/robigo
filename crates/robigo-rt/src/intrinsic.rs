@@ -257,6 +257,8 @@ pub(crate) fn seq_s3_clean_in(cx: &Cx, rho: Ref<'_>) -> bool {
         }
     }
 
+    // 3. Check base's `.__S3MethodsTable__.` live (covers `registerS3method`,
+    //    which updates the table without bumping `search_epoch()`).
     let tbl_sym_sexp = match cache.s3_methods_tbl_sym.get() {
         Some(s) => Some(s),
         None => cx.find_symbol(b".__S3MethodsTable__.").map(|sym| {
@@ -935,6 +937,9 @@ fn try_base_in<'s>(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'s>) -> 
 
 // R: base/R/stop.R:stop
 fn try_base_stop<'s>(cx: &mut Cx, call: Root<'_>, out: Out<'s>) -> RResult<Option<Out<'s>>> {
+    // When NLS is active, `base::stop` resolves the caller's package domain
+    // via `.makeMessage()` / `gettext()`; bypass the literal shortcut so
+    // package translations are honored.
     if cx.nls_active() {
         return Ok(Some(out));
     }
@@ -957,6 +962,10 @@ fn try_base_stop<'s>(cx: &mut Cx, call: Root<'_>, out: Out<'s>) -> RResult<Optio
         if ch.as_ref().sexp() == cx.na_string().as_ref().sexp() || !ch.is_ascii() || ch.enc() == Encoding::Bytes {
             return Ok(Some(out));
         }
+        // Require an exiting handler for `"error"` or `"simpleError"` or `"condition"`
+        // before any calling handler on `R_HandlerStack`, AND verify its target context
+        // is reachable before a TOPLEVEL barrier (otherwise `find_context` errors with
+        // "no function to return from" and reports `stop(...)`'s own frame as the call).
         let mut h = cx.handler_stack().as_cons();
         let mut target = None;
         while let Some(cell) = h {
@@ -999,6 +1008,8 @@ fn try_base_stop<'s>(cx: &mut Cx, call: Root<'_>, out: Out<'s>) -> RResult<Optio
         ch.bytes().to_vec()
     };
 
+    // Match `conditions::find_call(cx)` from inside `stop`'s frame: since we did
+    // not push `stop`'s frame, start at `cx.global_context()` itself.
     cx.scope(|cx, s| {
         let mut c = Some(cx.global_context());
         let mut found = cx.nil();
@@ -1456,6 +1467,10 @@ fn match_arg_select(
     Some(choices[idx])
 }
 
+/// Local cold symbol-slot lookup mirroring `crate::early::symbol` without
+/// adding call sites to `early::symbol` / `early::read` (preserving LLVM's
+/// `LastCallToStaticBonus` inlining into `early::value`).
+///
 /// # Safety
 /// `sym` must be an immortal `SYMSXP` and `rho` a live environment of `cx`.
 #[cold]

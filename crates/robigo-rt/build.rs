@@ -1,9 +1,19 @@
+// libdeflate's zlib decompressor (vendor/libdeflate in this crate, MIT, so
+// that the package carries it: docs/distribution.md): what GNU R's
+// R_decompress1 calls for the lazy-load databases' records
+// (serialize::inflate). Built with upstream's release flags (CMakeLists.txt:
+// `-O2 -DNDEBUG`), fixed here rather than taken from cargo's profile, so the
+// decoder's instructions are the same in every profile the perf rows build.
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 
 const _: Option<&str> = option_env!("ROBIGO_WORKTREE");
 fn main() {
     // Rerun when another checkout built last (.cargo/config.toml).
     println!("cargo:rerun-if-env-changed=ROBIGO_WORKTREE");
+    // (the package's directory now, from cargo's environment, not
+    // `env!` when this script was compiled: cargo reuses a compiled build
+    // script across the checkouts that share a target directory, so a
+    // compile-time path would build another checkout's sources)
     let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("robigo-rt: cargo sets CARGO_MANIFEST_DIR");
     emit_tcache_fingerprint(std::path::Path::new(&manifest));
     let dir = std::path::Path::new(&manifest).join("vendor/libdeflate");
@@ -58,6 +68,10 @@ fn emit_tcache_fingerprint(manifest: &std::path::Path) {
         sha.update(feat.as_bytes());
         sha.update(if std::env::var_os(feat).is_some() { b"=1\0" } else { b"=0\0" });
     }
+    // Toolchain version and build flags: they can change what the translator
+    // emits or what debug checks accept without any source file changing,
+    // while remaining identical across `robigo`, `robigo-rt`, and `libR.so`
+    // built from the same profile and toolchain.
     for key in ["PROFILE", "OPT_LEVEL", "DEBUG", "CARGO_ENCODED_RUSTFLAGS"] {
         sha.update(key.as_bytes());
         sha.update(b"=");

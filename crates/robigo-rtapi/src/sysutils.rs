@@ -5,9 +5,13 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 
+/// Fixed-address per-isolate buffer for `R_ExpandFileName` (matches GNU R's
+/// static `newFileName[PATH_MAX]` buffer without violating L6).
 struct ExpandBuf(RefCell<Box<[u8; 4096]>>);
 robigo_rtcore::impl_rebuilt_ext!(ExpandBuf);
 
+/// Per-isolate `R_PrintData` (matching `internal/Defn.h:R_PrintData`),
+/// boxed so `robigo_rtapi_r_print()` returns a stable pointer (L6).
 #[repr(C)]
 pub struct RPrintDataC {
     pub width: c_int,
@@ -30,6 +34,9 @@ pub struct RPrintDataC {
 struct PrintDataCell {
     data: Box<std::cell::UnsafeCell<RPrintDataC>>,
     encode_buf: RefCell<Vec<u8>>,
+    /// Permanent isolate roots for `R_print.na_string` (`"NA"`) and
+    /// `R_print.na_string_noquote` (`"<NA>"`) so GC never collects them while
+    /// cached in the untraced `RPrintDataC` struct.
     na_roots: RefCell<Option<(robigo_rtcore::Global, robigo_rtcore::Global)>>,
 }
 robigo_rtcore::impl_rebuilt_ext!(PrintDataCell);
@@ -138,6 +145,7 @@ entry! {
         install_tr_char(cx, s, x)
     }
 
+    /// `Rstrdup(s)`: `malloc`-allocated copy of `s` (freed by caller with `free()`).
     // R: util.c:Rstrdup
     [1] fn Rstrdup(s: *const c_char) -> *mut c_void => |cx, _s| {
         // SAFETY: C's contract: NUL-terminated string.
@@ -210,6 +218,10 @@ entry! {
                 Ok(used)
             }
             None => {
+                // a readable version: the characters as they are, `<xx>`
+                // for each byte that is not one
+                // (n is GNU R's size_t: it counts down past 0 by wrapping,
+                // and with no bytes left a character is incomplete)
                 let mut err = Vec::new();
                 let mut p = 0;
                 let mut left = n;
@@ -338,6 +350,11 @@ entry! {
         Ok(ptr.cast_mut().cast())
     }
 
+    /// `R_ReadConsole(prompt, buf, len, addtohistory)` (src/unix/sys-std.c;
+    /// declared in Rinterface.h): reads from the isolate's shared `ConsoleStdin`
+    /// so interactive `menu()` / `scan()` see lines already buffered by the REPL.
+    /// In an embedding application that replaced `ptr_R_ReadConsole`, its
+    /// callback (unix/system.c's `R_ReadConsole`).
     // R: unix/sys-std.c:Rstd_ReadConsole, unix/system.c:R_ReadConsole
     [4] fn R_ReadConsole(prompt: *const c_char, buf: *mut c_void, len: c_int, addtohistory: c_int) -> c_int => |cx, _s| {
         // (a bounded host transition: the callback may call back into R)
@@ -479,6 +496,12 @@ entry! {
         Ok(())
     }
 
+    /// `Rf_EncodeElement0(x, indx, quote, dec)` (src/main/printutils.c; called
+    /// by utils/src/io.c:writetable): formats into the isolate's reusable
+    /// buffer (no R heap allocation, no GC safepoint). The returned pointer is
+    /// valid only until the next `Rf_EncodeElement0` call on this isolate: the
+    /// shared buffer is cleared (and may reallocate) then, so C callers must
+    /// consume or copy it before calling again.
     // R: printutils.c:EncodeElement0
     [4] fn Rf_EncodeElement0(x: Sexp, indx: isize, quote: c_int, dec: *const c_char) -> *const c_char => |cx, _s| {
         let r = x.bind(cx);
@@ -575,6 +598,13 @@ pub unsafe extern "C" fn Ri18n_iswctype(wc: libc::c_uint, desc: libc::c_ulong) -
     unsafe { robigo_rtcore::clib::iswctype_in_locale(wc, desc, utf8) }
 }
 
+// The front end's callbacks through C's entry points: in libR.so each
+// runs in a bounded host transition under an export's capability, as the
+// evaluator's calls of them do (robigo_rtcore::HostFn's contract), so the
+// application's code may call back into R, and an R error it raises lands
+// at the call and goes on from the export as GNU R's would jump from it.
+// In the executable (no front end) none enters the isolate but
+// R_FlushConsole, which flushes its console.
 crate::entry_internal! {
     [0] fn robigo_rtapi_fe_flush_console() -> () => |cx, _s| {
         cx.r_flush_console()

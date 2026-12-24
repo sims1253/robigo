@@ -1,3 +1,23 @@
+//! Heap images (`robigo_heap::image`, G6 stage 1): a heap after the freeze
+//! written, loaded at its link address and elsewhere, and collected.
+//!
+//! The gates (docs/ledger/g6/2026-12-09-heap-image.md):
+//! - a load is the written graph from the roots ([`graph_digest`]: types,
+//!   lengths, payloads, attributes, header bits, symbol identity, CHARSXP
+//!   cache identity), at the link address and relocated;
+//! - the loaded heap collects: churn under gctorture, its ordinary objects
+//!   freed when unreachable, its frozen ones never swept, a store into a
+//!   frozen object keeping its value alive;
+//! - in a fresh process (a child of this test binary) a load at the link
+//!   address takes over the image's constants and symbols and rewrites no
+//!   word.
+//!
+//! Each test writes for its own range, since one process's loads keep the
+//! process objects they took over.
+//!
+//! Native targets only: WebAssembly maps no image file (`image::load` is
+//! `Miss::NoMappedImages` there); the in-memory seam's tests
+//! (`gc::image::tests`, `load_bytes`) run on every target.
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
 #![cfg(all(not(target_family = "wasm"), target_pointer_width = "64"))]
 #![allow(clippy::undocumented_unsafe_blocks)]

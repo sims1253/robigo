@@ -64,6 +64,8 @@ pub fn do_makelazy(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
             let d = s.out(cx);
             let expr0 = d.root();
             cx.duplicate(expr, d)?;
+            // SETCAR(CDR(expr0), val): SETCAR's "bad value" for a call with no
+            // second element (CDR is R_NilValue)
             let Some(rest) = expr0.bind(cx).as_cons().map(|c| c.cdr()) else {
                 return Err(cx.error("robigo: makeLazy() of an 'expr' that is not a call is not implemented yet"));
             };
@@ -76,6 +78,11 @@ pub fn do_makelazy(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
             cx.define_var(name, prom, aenv)
         })?;
     }
+    // base's own lazy-load frame: pinned at the boot boundary
+    // (robigo-heap's freeze.rs, step 2's (b)). Only from base's loader: it
+    // bound names into base before base is locked (a profile cannot: it
+    // runs after the locks, and a call binding nothing pins nothing, Sol
+    // step 2 r2 S8)
     if n > 0 && !cx.environment_is_locked(aenv)? {
         cx.note_lazy_load_frame(eenv, aenv);
     }
@@ -266,6 +273,8 @@ pub fn do_save_to_conn(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
                     let tag = robigo_rtbuiltins::text::install_tr_char(cx, s, list, j)?;
                     let cell = s.root(cx, t.bind(cx));
                     cx.set_tag(cell, tag);
+                    // SETCAR(t, R_findVar(TAG(t), source)), then the lookup
+                    // again (an active binding runs twice)
                     let fo = s.out(cx);
                     let first = fo.root();
                     cx.find_var(tag, source, fo)?;
@@ -381,6 +390,8 @@ fn restore_to_env(cx: &mut Cx, ans: Root<'_>, aenv: Root<'_>, out: Out<'_>) -> R
     })
 }
 
+/// `isValidStringF(x)`: a character vector whose first string is not
+/// empty (NA's "NA" is not).
 fn valid_string_f(x: Ref<'_>) -> bool {
     x.as_vector::<Char<'_>>().is_some_and(|v| !v.is_empty() && !v.get(0).bytes().is_empty())
 }

@@ -478,6 +478,7 @@ entry! {
         })
     }
 
+    /// `R_DotsElt(i, env)`: 1-based index `i` into `...` in `env`.
     // R: envir.c:R_DotsElt, ddfindInFrame
     [2] fn R_DotsElt(i: c_int, env: Sexp) -> Sexp => |cx, s| {
         if i <= 0 {
@@ -695,6 +696,8 @@ entry! {
             }
             vcur = v_next;
         }
+        // Define in reverse order so the first occurrence of duplicate symbols wins,
+        // matching GNU R pairlist FRAME lookup.
         for (sym, val) in pairs.into_iter().rev() {
             cx.define_var(sym, val, env)?;
         }
@@ -711,6 +714,9 @@ entry! {
         Ok(unsafe { robigo_heap::env::enclos(r.sexp()) })
     }
 
+    /// `R_findVarLocInFrame(rho, symbol)` (`envir.c:R_findVarLocInFrame`).
+    /// Returns `R_varloc_t` (`struct { SEXP cell; }`, ABI-identical to `Sexp`:
+    /// null pointer when not found).
     // R: envir.c:R_findVarLocInFrame
     [2] fn R_findVarLocInFrame(rho: Sexp, symbol: Sexp) -> Sexp => |cx, s| {
         let o = s.out(cx);
@@ -737,6 +743,9 @@ pub unsafe extern "C" fn R_GetVarLocMISSING(cell: Sexp) -> c_int {
     unsafe { (cell.gp() & robigo_heap::gp::cell::MISSING) as c_int }
 }
 
+/// `R_isResizable(x)`: pure read-only header inspection (no TLS/isolate
+/// required; safe from OpenMP worker threads).
+///
 /// # Safety
 /// `x` is a live object.
 // R: memory.c:R_isResizable
@@ -756,6 +765,10 @@ pub unsafe extern "C" fn R_isResizable(x: Sexp) -> bool {
     }
 }
 
+/// `R_maxLength(x)`: pure read-only header/length inspection for vectors and
+/// pairlists (no TLS/isolate required; safe from OpenMP worker threads). Only
+/// `ENVSXP` and unmaterialized non-compact ALTREP objects require the isolate.
+///
 /// # Safety
 /// `x` is a live object.
 // R: memory.c:R_maxLength

@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 #[path = "common/db_tree.rs"]
 mod db_tree;
 
+// Rebuild when another checkout built this test last (.cargo/config.toml):
+// the repository root below is compiled in.
 const _: Option<&str> = option_env!("ROBIGO_WORKTREE");
 
 fn rt_bin() -> PathBuf {
@@ -109,6 +111,11 @@ fn the_r_home_tools_probe_fails_on_a_failing_probe() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// What a case runs under beside the modes ([`db_tree::MODE_VARS`]): the
+/// boot and the vector limits a step sets. A test that runs one case as the
+/// plain binary does clears both lists for it (scripts/test-rt-ci.py checks
+/// that every variable a crate-test step sets is in one of them or is known
+/// not to change the binary's behaviour).
 const CASE_VARS: &[&str] = &["ROBIGO_RT_BOOT", "R_VSIZE", "R_MAX_VSIZE"];
 
 #[test]
@@ -132,6 +139,8 @@ fn a_lost_crosscheck_record_fails_the_run() {
     let mut o = conf::Options::from_env(&conf::RT, rt_bin()).unwrap_or_else(|e| panic!("{e}"));
     let checkout = db_tree::ensure_db_tree(&o.bin);
     o.env.push(("ROBIGO_RT_CHECKOUT".into(), Some(checkout.into())));
+    // (and none of the caller's start-up files: a ~/.Rprofile that quits
+    // would end the case before its record; db_tree's private HOME)
     o.env.push(("HOME".into(), Some(db_tree::private_home().into())));
     for v in db_tree::USER_VARS {
         o.env.push((v.into(), None));
@@ -142,6 +151,10 @@ fn a_lost_crosscheck_record_fails_the_run() {
     // (the caller's case lists name the checkout's cases, not this tree's)
     o.case_timeouts.clear();
     o.skip.clear();
+    // the case runs as the plain binary does, whatever mode the step that
+    // runs this test is in (rt-ci runs the crates' tests under gctorture,
+    // the moving collector, ...: under them the case would time out, and a
+    // timeout is no lost record)
     for k in db_tree::MODE_VARS.iter().chain(CASE_VARS) {
         o.env.push((k.into(), None));
     }

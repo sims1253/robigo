@@ -37,6 +37,7 @@ impl Subscript {
         Subscript::many((1..=n as i64).collect())
     }
 
+    /// The positions `idx` (1-based, [`NA_IDX`] for NA).
     pub fn of(idx: Vec<i64>) -> Subscript {
         Subscript::many(idx)
     }
@@ -284,6 +285,12 @@ fn integer_one_index(i: i32, len: usize) -> Result<i64, SubErr> {
     }
 }
 
+/// `get1index(s, names, len, pok, pos, call)`: the one 0-based position
+/// `s` (element `pos`, or its only element for None) selects among `len`
+/// elements named `names`; -1 for no match, -2 for several partial
+/// matches. `pok`: 1 partial matching allowed, 0 not, -1 allowed with a
+/// warning (returned as the second value, in order, for the caller to
+/// signal: `(message, against the call)`).
 // R: subscript.c:get1index
 pub fn get1index(
     cx: &Cx,
@@ -321,6 +328,9 @@ pub fn get1index(
             let d = v.get(pos);
             if !d.is_nan() {
                 if d >= 1.0 {
+                    // On x86-64 C, `(R_xlen_t)(d - 1)` for Inf or d >= 2^63 wraps to
+                    // INT64_MIN (< 0 -> out of bounds), whereas Rust `as i64` saturates
+                    // to i64::MAX. Keep indx = -1 when out of i64 range.
                     if d.is_finite() && d < 9223372036854775808.0 {
                         indx = (d - 1.0) as i64;
                     }
@@ -566,6 +576,9 @@ pub(crate) fn logical_subscript(ps: &[i32], nx: usize, stretch: &mut usize) -> R
     Ok(out)
 }
 
+/// `negativeSubscript(s, ns, nx, call)`: allocate the logical mask through the
+/// R allocator (matching GNU R's `allocVector(LGLSXP, nx)` OOM behavior) and
+/// return the positions not excluded.
 // R: subscript.c:negativeSubscript
 #[cold]
 #[inline(never)]
@@ -794,6 +807,12 @@ fn match_self(cx: &Cx, s: &[Char<'_>]) -> Vec<usize> {
 }
 
 // R: subscript.c:makeSubscript
+/// Package ALTREP slow path for [`make_subscript`]: computes `nx` via
+/// `altrep_length` and materializes a package ALTREP subscript `s`.
+/// Lazy `stringSubscript` when `names` is a package ALTREP character vector:
+/// reads elements via `altstring_elt` during the linear scan and stops at the
+/// first match (matching GNU R's `stringSubscript`, so later elements whose
+/// `Elt` might error are never forced).
 #[cold]
 #[inline(never)]
 fn string_subscript_altrep_names(
@@ -804,6 +823,9 @@ fn string_subscript_altrep_names(
     can_stretch: bool,
 ) -> RResult<Result<Subscript, Option<usize>>> {
     let ns = s.bind(cx).len().unwrap_or(0);
+    // Match GNU R's `stringSubscript` hashing threshold: when hashing is used,
+    // all elements of `names` are read up front; otherwise linear scan reads
+    // `STRING_ELT(names, j)` per query and stops at the first match.
     let usehashing = (ns > 1000 && nx > 0) || (nx > 1000 && ns > 0) || ns.saturating_mul(nx) > 15 * nx + ns;
     if usehashing {
         return cx.scope(|cx, sc| {

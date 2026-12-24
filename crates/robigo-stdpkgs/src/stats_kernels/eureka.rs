@@ -1,3 +1,12 @@
+/// Levinson-Durbin Toeplitz solver (`eureka.f:eureka`).
+///
+/// - `lr`: number of equations (`>= 1`).
+/// - `r`: autocorrelation/autocovariance vector of length `>= lr + 1`.
+/// - `g`: right-hand side vector of length `>= lr + 1`.
+/// - `f`: column-major `lr x lr` output matrix (length `>= lr * lr`); row `l`,
+///   column `j` (1-based) is stored at `(j - 1) * lr + (l - 1)`.
+/// - `var`: output innovations variance vector of length `>= lr`.
+/// - `a`: scratch workspace of length `>= lr`.
 // R: eureka.f:eureka
 #[cold]
 pub fn eureka(lr: usize, r: &[f64], g: &[f64], f: &mut [f64], var: &mut [f64], a: &mut [f64]) {

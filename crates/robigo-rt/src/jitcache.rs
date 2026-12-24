@@ -1,3 +1,42 @@
+//! GNU R's JIT cache and `R_cmpfun` (eval.c:1612-1909): compiling a
+//! closure the JIT decided to compile reuses the code of an identical body
+//! compiled for a compatible environment, so closures that share a body
+//! (one `function` evaluated again, a file sourced twice) share its code
+//! and the decisions cmp.R made for it.
+//!
+//! The cache is GNU R's: `JIT_CACHE_SIZE` entries, direct mapped by a hash
+//! of the body (`hashfun`). An entry holds the body, the compiled code, and
+//! a snapshot of its compile environment (`make_cached_cmpenv`: the top
+//! environment and the names of the formals and of every binding between
+//! the closure's environment and the top). Code is reused for a closure
+//! whose top environment is the entry's and whose formals and frame
+//! bindings are all among the entry's names (`jit_env_match`), when the
+//! bodies are identical (`jit_expr_match`) and, for a body without a
+//! srcref, so are the closures' srcrefs. A closure whose environment does
+//! not match an entry of its hash is marked `NOJIT`.
+//!
+//! The hash is GNU R's walk (`hashexpr1`: types, lengths, scalar values by
+//! value) except that what GNU R hashes by address (symbols, longer
+//! vectors) is hashed by symbol id or not at all: an address is not stable
+//! under a moving collection, and GNU R's addresses are its own, so which
+//! bodies share a slot (and evict each other) can differ from GNU R's.
+//!
+//! An entry's code is either robigo-rt's Rust compiler's (V2's code object)
+//! or, when the JIT's compiles are cmp.R's (`ROBIGO_RT_COMPILER=always`,
+//! [`crate::jit::Compiler`]), GNU R's: the BCODESXP `tryCmpfun` made, which
+//! a hit installs as the closure's BODY (`SET_BODY(fun,
+//! jit_cache_code(entry))`), its translation shared through the BCODESXP.
+//! Either kind is found whatever the switch says.
+//!
+//! The numeric policy ([`Cx::numeric_policy`]) is part of the key: cmp.R
+//! folds `sum`, `prod` and `c` of constants into the code
+//! (`constantFoldCall`), and those values depend on it (`sum(c(1e16, 1,
+//! -1e16))` is 1 under exact, 0 under fast). Exact's hash is GNU R's;
+//! fast's is salted ([`policy_salt`]), and [`lookup`] compares the whole
+//! hash, so identical bodies compiled under the two never share an entry.
+//!
+//! The cache's objects hang off one VECSXP the isolate roots (GNU R's
+//! `R_PreserveObject(JIT_cache)`).
 #![allow(unsafe_code)]
 
 use crate::jit;
@@ -200,6 +239,11 @@ unsafe fn env_match(cx: &Cx, entry: Sexp, f: Sexp) -> bool {
     }
 }
 
+/// The salt mixed into an entry's hash under the fast policy (any constant
+/// that is not 0 would do; it is deliberately distinct from the golden-ratio
+/// mixing constant the native JIT's hot-table keys use, so a future
+/// `^ policy_salt(cx)` there cannot cancel with it). Exact salts with 0, so
+/// its hashes and slots stay GNU R's bit for bit.
 const FAST_POLICY_SALT: u64 = 0xd6e8_feb8_6659_7b93;
 
 fn policy_salt(cx: &Cx) -> u64 {
@@ -248,6 +292,9 @@ pub fn try_cmpfun_pure(cx: &mut Cx, op: Root<'_>, strategy: i32) -> RResult<bool
                 return Ok(true);
             }
             Hit::Bytecode(_) => {
+                // Translating GNU R bytecode may retry after GC or run a
+                // crosscheck fold: defer to `check_in_call` inside the call's
+                // context (#1110).
                 return Ok(false);
             }
             Hit::EnvMismatch => {
@@ -286,6 +333,8 @@ pub fn cmpfun(cx: &mut Cx, op: Root<'_>, strategy: i32) -> RResult<()> {
 }
 
 pub fn cmpfun_in_frame(cx: &mut Cx, op: Root<'_>, strategy: i32, frame: Option<Root<'_>>) -> RResult<()> {
+    // the JIT state is a closure's: never another object's (NULL's would be
+    // every isolate's, H5)
     assert_eq!(op.bind(cx).sexptype(), CLOSXP, "robigo: compiling an object that is not a closure");
     let cached = strategy != jit::STRATEGY_NO_CACHE;
     // SAFETY: a rooted closure.
@@ -397,6 +446,15 @@ fn cmpfun1_installed(cx: &mut Cx, op: Root<'_>, hash: Option<u64>) -> RResult<()
     })
 }
 
+/// `SET_BODY(f, code)` for the byte code `code`: what robigo-rt keeps of
+/// `f`'s old body goes with it, its code object (the 4th word, made for
+/// that body) and robigo's mark that the body is compiled code it holds
+/// ([`jit::compiled`], set by a compile of the old body: one a call made
+/// while this compile ran, a compiler hook calling the closure), so that
+/// the next call reads the new BODY as GNU R's does: its translation, or
+/// for a version bcEval does not run the source of its fallback
+/// (`bytecodeExpr`, chosen by the version check the mark would skip).
+///
 /// # Safety
 /// `f` is a live closure, `code` a live BCODESXP.
 unsafe fn set_body(cx: &Cx, f: Sexp, code: Sexp) {
@@ -478,6 +536,8 @@ fn lookup(cx: &mut Cx, op: Root<'_>, h: u64) -> Hit {
     }
 }
 
+/// Like [`enter`], but never triggers GC (which could run R finalizers before
+/// the callee's context exists, #1110).
 fn try_enter_no_gc(cx: &mut Cx, op: Root<'_>, h: u64) -> Result<(), NeedGc> {
     if prims::state(cx).jit_cache.borrow().entries.is_none() {
         let v = cx.alloc_vector_raw(VECSXP, JIT_CACHE_SIZE)?;

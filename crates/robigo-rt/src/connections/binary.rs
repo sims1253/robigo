@@ -54,6 +54,7 @@ fn swap_each(buf: &mut [u8], size: usize) {
     }
 }
 
+/// The bytes of raw vector `x` (not a package ALTREP one).
 fn raw_bytes<'g>(cx: &'g Cx, x: Root<'_>) -> &'g [u8] {
     x.bind(cx).as_vector::<u8>().and_then(|v| v.dataptr_or_null()).expect("a raw vector in standard storage")
 }
@@ -64,6 +65,13 @@ enum Source<'r> {
 }
 
 impl Source<'_> {
+    /// Up to `n` elements of `size` bytes, appended to `out`: `rawRead`, or
+    /// `con->read(p, size, n, con)` in blocks of [`BLOCK`] elements, which
+    /// stops at the first block that comes back short. How many it read, as
+    /// GNU R counts them (`R_xlen_t m`): a damaged gzfile's -1 is a count
+    /// of `SIZE_MAX / size` elements, an error for one byte and for larger
+    /// elements as many as were asked for (`out` has zeros for them: GNU R
+    /// leaves the memory as it was), which the sum then wraps.
     // R: connections.c:rawRead, do_readbin
     fn read(&mut self, cx: &mut Cx, size: usize, n: usize, out: &mut Vec<u8>) -> RResult<i64> {
         match self {
@@ -156,6 +164,12 @@ impl Source<'_> {
     }
 }
 
+/// `if (m < n) ans = xlengthgets(ans, m)`: the elements `readBin` returns
+/// of the `m` it counted ([`Source::read`]) and the `n` it allocated
+/// (`bytes` made that many elements of `size`), or `xlengthgets`'s error
+/// for a count the sum wrapped below 0. (GNU R swaps the bytes of `m`
+/// elements, past its vector for a count above `n`; robigo-rt swaps the
+/// elements it returns.)
 // R: connections.c:do_readbin, builtin.c:xlengthgets
 fn lengthgets(cx: &mut Cx, m: i64, n: usize, size: usize, bytes: &mut Vec<u8>) -> RResult<usize> {
     if m < 0 {
@@ -272,6 +286,10 @@ enum Read {
     Raw(Vec<u8>),
 }
 
+/// `do_readbin`'s read, after the connection is open: the size checks, the
+/// elements of the type's own size read as they are, other sizes element
+/// by element. (GNU R allocates the `n` elements first; this grows to what
+/// it reads, so an `n` too large to allocate reads what there is.)
 // R: connections.c:do_readbin
 fn read_bin(cx: &mut Cx, src: &mut Source, what: &[u8], n: usize, size: i32, signd: bool, swap: bool) -> RResult<Read> {
     if let Source::Conn(ncon) = *src
@@ -521,6 +539,10 @@ fn write_bin(
     Ok(None)
 }
 
+/// The elements of a logical, integer, double, complex or raw vector as
+/// `size`-byte C values, in the machine's order (not a package ALTREP
+/// vector: an instance of robigo's own classes computes its elements); the
+/// error `R_Calloc` gives when the buffer cannot be allocated.
 // R: connections.c:do_writebin, memory.c:R_chk_calloc
 fn encode(x: Ref<'_>, size: usize) -> Result<Vec<u8>, String> {
     let len = x.len().unwrap_or(0);

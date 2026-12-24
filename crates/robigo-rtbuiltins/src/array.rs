@@ -225,6 +225,11 @@ pub fn do_lengths(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, ou
     }
     let x = args.root(0);
     let use_names = use_names != 0;
+    // Allocate the result directly into `out` (like GNU R's `allocVector(INTSXP, x_len)`)
+    // instead of buffering all lengths in a temporary Rust `Vec<i64>`, which would
+    // double peak memory on large lists (e.g. `benchmarks/rt/mem/listgrow.R`).
+    // If any element length passes `INT_MAX`, restart from scratch into a double
+    // vector (`do_lengths_long` calls the methods again).
     let ans = out.root();
     let n = dispatch_xlength(cx, x, call, env)?;
     if n < 0 {
@@ -290,6 +295,9 @@ pub fn do_lengths(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, ou
     })
 }
 
+/// C's `(R_xlen_t) d` as GNU R's x86-64 builds compute it (`cvttsd2si`):
+/// truncation toward zero, and `INT64_MIN` for NaN or a value outside the
+/// 64-bit range (where Rust's `as` would give 0 or saturate).
 fn c_double_to_xlen(d: f64) -> i64 {
     // 2^63, exactly representable
     const LIM: f64 = 9_223_372_036_854_775_808.0;
@@ -786,6 +794,8 @@ pub fn do_aperm(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
                     return Err(cx.error(no_names()));
                 };
                 let dnna = s.root(cx, dnna);
+                // translated as the search reaches each name, as GNU R's
+                // loop does (stopping at the first match)
                 for (i, p) in pp.iter_mut().enumerate() {
                     let this = translated_elt(cx, perm, i)?;
                     let mut found = None;
@@ -1004,6 +1014,8 @@ pub fn do_asplit(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
             let msg = format!("unimplemented type '{}' in 'asplit'\n", crate::util::type2char(x.bind(cx).sexptype()));
             return Err(cx.error(&msg));
         }
+        // each piece's allocVector(TYPEOF(x), n1), inside the loop (none
+        // when n2 is 0)
         if n2 > 0 && n1 < 0 {
             return Err(cx.error("negative length vectors are not allowed"));
         }
@@ -1177,6 +1189,8 @@ const fn name(op: i32) -> &'static str {
     }
 }
 
+/// `mayHaveNaNOrInf(x, n)`: TRUE when x has a NaN or an infinity, and
+/// also when two neighbours sum to one (1e308 + 1e308).
 // R: array.c:mayHaveNaNOrInf
 fn may_have_nan_or_inf(x: &[f64]) -> bool {
     let n = x.len();
@@ -1209,6 +1223,9 @@ fn cmay_have_nan_or_inf(x: &[Rcomplex]) -> bool {
     false
 }
 
+/// The C99 `xij * yjk` of the simple complex loops (`CMATPROD_BODY` /
+/// `CCROSSPROD_BODY` / `CTCROSSPROD_BODY`), preserving GNU R's NaN payload
+/// selection and `__muldc3` infinity recovery.
 // R: array.c:simple_cmatprod, simple_ccrossprod, simple_tccrossprod
 #[inline]
 fn cmul_matprod(a: Rcomplex, b: Rcomplex, reverse: bool) -> Rcomplex {

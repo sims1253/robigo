@@ -105,6 +105,8 @@ fn match_finds_an_adopted_symbol_name_under_contention() {
             n
         })
     };
+    // B first: a failed assertion there is the failure, not A's SendError
+    // (and A, waiting on B, would not end)
     let n = b.join().unwrap();
     a.join().unwrap();
     assert_eq!(n, NAMES);

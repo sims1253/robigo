@@ -1,9 +1,23 @@
+//! What the heap asks of the operating system, one function per question,
+//! each with its native (unix) and WebAssembly (`wasm32-wasip1`) answer;
+//! locks and thread ids also have a portable non-unix fallback. The rest of
+//! the crate calls only these (`os` is the `OsPal` boundary for `robigo-heap`;
+//! #1274): no `libc::pthread_mutex_t` or raw pthread calls live outside this
+//! module.
+//!
+//! WASI has one thread, no `fork`, no memory protection, no shared
+//! libraries, no `mmap` and no clock for a process's system or children's
+//! time; each function says what it does there.
 #[cfg(any(unix, target_os = "windows", target_family = "wasm"))]
 use std::cell::UnsafeCell;
 
 #[cfg(target_pointer_width = "64")]
 pub(crate) const VA48_LIMIT: usize = 1usize << 48;
 
+/// Enforce the 48-bit virtual-address invariant for heap chunks, arena
+/// segments, and shared segments on 64-bit targets (`Loc` packs pointers into
+/// 48 bits; relevant on LA57 / 5-level paging Linux and high-VA platforms).
+/// No-op on 32-bit targets.
 #[inline(always)]
 pub(crate) fn assert_va48(base: usize, len: usize) {
     #[cfg(target_pointer_width = "64")]
@@ -152,6 +166,8 @@ pub(crate) fn this_thread_id() -> usize {
     1
 }
 
+/// Windows thread identifier via `GetCurrentThreadId` (always non-zero; no
+/// process TLS slot, honoring docs/g3.md L6).
 #[cfg(target_os = "windows")]
 pub(crate) fn this_thread_id() -> usize {
     #[link(name = "kernel32")]
@@ -163,6 +179,8 @@ pub(crate) fn this_thread_id() -> usize {
     unsafe { GetCurrentThreadId() as usize }
 }
 
+/// Targets outside Unix, Windows, and Wasm must supply an OS thread-id call
+/// (without `thread_local!`, honoring docs/g3.md L6).
 #[cfg(not(any(unix, target_os = "windows", target_family = "wasm")))]
 compile_error!("robigo-heap::os::this_thread_id() requires a platform thread-id implementation");
 
@@ -444,6 +462,27 @@ pub(crate) fn routine_name(f: usize) -> (String, String) {
     ("?".into(), format!("{f:#x}"))
 }
 
+/// A private, writable mapping of `len` bytes of the open file `fd` from
+/// offset `off` (both multiples of `align`, a power of two that the page
+/// size divides: [`page_size`]): at `at` if that range is free, else at
+/// another `align`-aligned address. The mapping's base and whether it is at
+/// `at`, or an errno. A heap image's body ([`crate::image::load`]).
+///
+/// No mapping that is not this function's own is ever replaced. On Linux
+/// and Android the link address is asked for with `MAP_FIXED_NOREPLACE`,
+/// which fails if anything is mapped there. Elsewhere (macOS, the BSDs)
+/// there is no such flag, and `MAP_FIXED` would replace what is there: the
+/// address is passed as a hint, which the kernel follows when the range is
+/// free, and a mapping it put anywhere else is kept only if it happens to be
+/// `align`-aligned, else given back. Either way, a range that is taken
+/// leads to the reservation below.
+///
+/// On a failure of both attempts the error is the first one's, unless that
+/// was only "the range is taken" (then the second's): the one that says
+/// why the file could not be mapped at all.
+///
+/// WASI has no `mmap`: nothing calls this there ([`crate::image::load`] is
+/// a miss, `Miss::NoMappedImages`), and Miri has no file mappings either.
 #[cfg(all(unix, not(miri)))]
 pub(crate) fn map_file(fd: i32, off: u64, len: usize, at: usize, align: usize) -> Result<(*mut u8, bool), i32> {
     let errno = || std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
@@ -463,6 +502,9 @@ pub(crate) fn map_file(fd: i32, off: u64, len: usize, at: usize, align: usize) -
         if p as usize == at {
             return Ok((p as *mut u8, true));
         }
+        // (a hint not followed, or a Linux before 4.17, which takes the
+        // flag as one): somewhere else, which is as good as the
+        // reservation's address if it is aligned
         if (p as usize).is_multiple_of(align) {
             return Ok((p as *mut u8, false));
         }
@@ -572,6 +614,9 @@ pub(crate) fn object_base(_addr: usize) -> Option<usize> {
     None
 }
 
+/// A tag for a temporary file name that no other process writing the same
+/// file at the same time uses: the process id. WASI has no process id
+/// (`std::process::id` panics there): the wall clock's nanoseconds.
 #[cfg(not(target_family = "wasm"))]
 #[allow(clippy::disallowed_methods)] // inputs: unique temp suffix for image publish, renamed away
 pub(crate) fn temp_tag() -> u64 {

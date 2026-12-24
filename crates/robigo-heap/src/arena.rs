@@ -1,3 +1,26 @@
+//! The process's symbol arena (H5, docs/g3.md §5.3, L6): every symbol of
+//! every heap, one per name, made once and never written after it is
+//! published.
+//!
+//! - **Memory.** Segments are 64 KiB-aligned, as the shared constants' is
+//!   (`shared.rs`): a pseudo block header whose remembered-set word says
+//!   "shared", so [`crate::Sexp::heap_id`] is the shared constants' id. They
+//!   are never freed, moved or reallocated.
+//! - **Symbols.** A symbol has the layout it had in a heap. Its CAR is the
+//!   arena's own copy of the name, a CHARSXP-shaped record that only the
+//!   arena and [`crate::Sexp::sym_name_bytes`] read: no heap's cache holds it
+//!   and nothing hands it to R. A heap gives each symbol its own PRINTNAME
+//!   from its own cache (`Core::printname`), so GNU R's one CHARSXP per
+//!   string holds within every isolate (the foreman's §4 (B)). The CDR is
+//!   `R_UnboundValue` and the TAG and attributes are `R_NilValue`: values
+//!   and INTERNALs are rtcore's per-isolate tables. The id is global, and
+//!   the bits the name gives (`set_symbol_bits`) are set before the symbol
+//!   is published.
+//! - **The lock.** One `pthread_mutex_t` guards the name table and the
+//!   segments. A heap takes it only when a name is new to it: its own
+//!   table caches every symbol it has installed. The process's fork
+//!   handlers (`fork.rs`) take it before a fork and release it on both
+//!   sides, so a child forked while another thread interns can intern too.
 use crate::heap::{BLOCK, DATA_OFF, REMEMBERED_OFF};
 use crate::layout::{GRANULE, charsxp, charsxp_bytes, flags, gp, header, node, sym};
 use crate::symtab::SymTable;
@@ -27,6 +50,9 @@ static ARENA: Arena = Arena(UnsafeCell::new(Inner {
 
 static LOCK: crate::os::RawMutex = crate::os::RawMutex::new();
 
+/// The lock taken outside `locked`: by the fork handlers' `prepare`, after
+/// every other lock of the process (`fork.rs`), and by
+/// [`hold_lock_for_test`].
 pub(crate) fn lock_for_fork() {
     LOCK.lock();
 }
@@ -66,6 +92,9 @@ fn locked<R>(f: impl FnOnce(&mut Inner) -> R) -> R {
     unsafe { f(&mut *ARENA.0.get()) }
 }
 
+/// How many bytes a new segment has: a block's, or more for a name that
+/// needs more (a segment's objects must start in its first 64 KiB, where
+/// their pseudo header is).
 fn segment_bytes(need: usize) -> usize {
     (DATA_OFF + need).max(BLOCK)
 }
@@ -147,6 +176,10 @@ impl Inner {
         }
     }
 
+    /// The arena's copy of a name, whose [`hash_bytes`] is `h`: a
+    /// CHARSXP-shaped record, immortal, complete before the symbol that
+    /// names it is published, and never written after (the symbol tables
+    /// read it: `symtab.rs`).
     fn new_name(&mut self, bytes: &[u8], h: u32) -> Sexp {
         debug_assert_eq!(h, hash_bytes(bytes));
         let p = self.take(charsxp_bytes(bytes.len()));
@@ -172,12 +205,22 @@ impl Inner {
 
 pub(crate) const SYMBOL_RULE_FLAGS: u8 = flags::NO_TRACKREFS;
 
+/// The symbol named `name`, whose [`hash_bytes`] is `h`, made if no heap of
+/// the process has made it; `bits` gives a new one its name's bits. Never
+/// collects.
 pub(crate) fn install(name: &[u8], h: u32, bits: impl FnOnce() -> (u8, u16)) -> Sexp {
+    // the shared objects (`new_symbol` reads them) made before the arena's
+    // lock: their first making takes `FORK`, which comes first in the
+    // process's lock order (`fork.rs`)
     let _ = crate::shared::shared();
     locked(|a| {
         if let Some(s) = a.names.as_ref().and_then(|t| t.find(h, name)) {
             return s;
         }
+        // the rule's bits before anything is made: a symbol is the
+        // process's, and its header is never written after it is published,
+        // so the heap's own bits (IMMORTAL, BARRIER, FROZEN, SLOTS ...) are
+        // refused, not stored (Sol's PR (i) code review, finding 1)
         let b = bits();
         assert!(
             b.0 & !SYMBOL_RULE_FLAGS == 0,
@@ -250,6 +293,10 @@ pub(crate) unsafe fn adopt(syms: &[ImageSymbol<'_>]) -> Adopted {
     let _ = crate::shared::shared();
     locked(|a| {
         let pristine = a.names.is_none() && a.next_id == crate::shared::FIRST_SYMBOL_ID;
+        // (a pristine arena keeps the image's ids, which must then be
+        // distinct, above the shared symbols' and below u32::MAX, so that
+        // the next id follows the largest: the tables are checked, but a
+        // forged one is refused here rather than trusted)
         let keep_ids = pristine && {
             let mut ids: Vec<u32> = syms.iter().map(|s| s.id).collect();
             ids.sort_unstable();
@@ -354,6 +401,13 @@ mod tests {
         assert!(ids.iter().all(|&id| id >= crate::shared::FIRST_SYMBOL_ID));
     }
 
+    /// A table of one thread probes name records another thread made
+    /// (Miri checks the reads against the writes): thread A makes the
+    /// symbols, thread B takes them from the arena as a heap's install
+    /// would, puts them in its own table, and finds each by name. The two
+    /// run at once, and B learns that A is done from a relaxed flag, so only
+    /// the arena's lock orders A's writes of the records before B's reads
+    /// (Sol S2).
     #[test]
     #[cfg_attr(all(target_family = "wasm", not(target_feature = "atomics")), ignore = "spawns a thread")]
     fn a_table_probes_records_another_thread_made() {

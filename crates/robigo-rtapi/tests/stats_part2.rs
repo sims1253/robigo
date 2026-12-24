@@ -494,6 +494,8 @@ fn group2_time_series_parity() {
         assert_eq!(get_reals(cx, resid).len(), 8);
         let _ = call_sym(cx, s, b"free_starma", &[ptr]).unwrap();
 
+        // HoltWinters (.C): exact R buffer sizes — season has length (xl - start_time + 1 + period),
+        // and s.start is a 1-element scalar when doseasonal == 0 even if period > 1.
         let hw_x = [10.0, 12.0, 13.0, 16.0, 19.0, 23.0];
         let mut xl = hw_x.len() as c_int;
         let mut alpha = 0.5;
@@ -971,6 +973,8 @@ fn group5_loess_port_and_fortran_abi() {
         call_fort_raw(cx, s, b"pppred", &mut pred_compact_ptrs).unwrap();
         assert!(y_new.iter().all(|v| v.is_finite()), "pppred compact smod produced finite predictions");
 
+        // Fortran ABI: rbart with exact smooth.spline() scratch size (9 + 2*ld4 + ldnk)*nk + 1
+        // and 1-element lev when iparms[0] == 0 (cv = NA).
         let n_sp = 10usize;
         let nk_sp = 12usize; // n + 2
         let xs_sp: Vec<f64> = (0..n_sp).map(|i| i as f64 / (n_sp - 1) as f64).collect();

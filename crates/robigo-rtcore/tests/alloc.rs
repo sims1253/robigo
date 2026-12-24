@@ -147,6 +147,8 @@ fn a_build_refused_a_page_again_is_memory_exhausted() {
             panic!("no page was needed");
         })
     }));
+    // the knob off on every path, a panic's too: the isolate's teardown
+    // must not run with its pages refused
     cx.set_refuse_chunks(false);
     let e = r.unwrap_or_else(|p| std::panic::resume_unwind(p));
     assert_eq!(error_message(cx, e), "memory exhausted");
@@ -269,6 +271,8 @@ fn unique_mut_writes_in_place_unless_shared() {
         l.set(1, x.bind(cx));
         let l = s.root(cx, l.finish());
         assert!(x.bind(cx).maybe_shared());
+        // (identity through the list's slots, not an address kept across
+        // `unique_mut`, which may collect: ROBIGO_GC_MOVE=1 moves objects)
         cx.unique_mut::<f64>(x).unwrap().as_mut_slice()[1] = 20.0;
         let lv = l.bind(cx).as_vector::<Ref<'_>>().unwrap();
         assert_ne!(x.bind(cx).sexp(), lv.get(0).sexp());

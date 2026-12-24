@@ -42,6 +42,9 @@ pub fn run_pending_finalizers(cx: &mut Cx) {
     }
     st.running_finalizers.set(true);
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // one walk of R_weak_refs, newest first: each reference taken is older
+        // than the last, so one readied or registered meanwhile above the walk
+        // waits for the next pass
         let mut at = usize::MAX;
         while let Some((w, i)) = cx.pop_finalizable_raw(at) {
             at = i;
@@ -72,6 +75,9 @@ pub fn run_pending_finalizers(cx: &mut Cx) {
         }
     }));
     crate::prims::state(cx).running_finalizers.set(false);
+    // Deliberately finish the pass even when a finalizer panicked: the
+    // interrupted weakref was already removed by `pop_finalizable_raw`, and any
+    // remaining ready weakrefs will be re-queued on the next collection pass.
     if cx.is_healthy() {
         cx.end_finalizer_pass();
     }

@@ -493,6 +493,8 @@ pub fn do_nzchar(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     }
     crate::util::check1arg(cx, args, call, "x")?;
     if cfg!(feature = "diff-plant") && nargs == 2 && args.get(cx, 0).len() == Some(3) {
+        // PLANT(A4, stdout): output GNU R does not print (for two arguments:
+        // the driver's and base's own calls pass one)
         cx.rprintf(b"a4plant\n");
     }
     let x0 = args.get(cx, 0);
@@ -967,6 +969,11 @@ struct TrRange {
     last: u32,
 }
 
+/// `tr_build_spec(s, trs)` / `wtr_build_spec(s, trs)`: `s` as characters
+/// and ranges (`a-z`), the decreasing range's error raised as each is
+/// read. `fmt` writes a character into the message (`%c` / `%lc`). With
+/// `bytes` (tr_build_spec's `const char *`) the range ends compare as
+/// x86's signed `char`.
 // R: character.c:wtr_build_spec, character.c:tr_build_spec
 fn tr_build_spec(cx: &mut Cx, s: &[u32], bytes: bool, fmt: impl Fn(u32, &mut Vec<u8>)) -> RResult<Vec<TrRange>> {
     let key = |c: u32| if bytes { c as u8 as i8 as i64 } else { c as i64 };
@@ -996,6 +1003,11 @@ fn tr_build_spec(cx: &mut Cx, s: &[u32], bytes: bool, fmt: impl Fn(u32, &mut Vec
     Ok(out)
 }
 
+/// The characters a specification stands for, in order, as
+/// `tr_get_next_char_from_spec` gives them: a range counts up from its
+/// first to its last (an `unsigned char` wraps, `mask` 0xff, for a range
+/// the signed check let through), and `'\0'` once the spec is done (or
+/// where a wrapped range reaches it).
 // R: character.c:wtr_get_next_char_from_spec, character.c:tr_get_next_char_from_spec
 fn tr_chars(spec: &[TrRange], mask: u32) -> impl Iterator<Item = u32> + '_ {
     spec.iter()
@@ -1305,6 +1317,8 @@ pub fn do_strtoi(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     cx.build(out, |cx| Ok(cx.alloc_copy(&vals)?.finish().into()))
 }
 
+/// Replace the substring `buf[sa..=so]` (1-based character or byte indices)
+/// by `str`, matching `character.c:substrset`.
 // R: character.c:substrset
 fn substrset(
     cx: &mut Cx,

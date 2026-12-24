@@ -540,6 +540,8 @@ fn join(paths: Vec<HashMap<u16, u32>>, phis: &mut HashMap<Vec<u32>, u32>) -> Has
             open.push((vals, r));
         }
     }
+    // (numbered in the order of the definitions, not of the registers,
+    // which the two codes allocate differently)
     open.sort();
     for (vals, r) in open {
         let n = phis.len() as u32;
@@ -1230,6 +1232,21 @@ fn show(cx: &Cx, x: Option<&Norm>) -> String {
     )
 }
 
+/// A line of the report. The conformance runner's parallel cases append to
+/// one file: `writeln!` on an unbuffered `File` wrote the record and its
+/// newline apart, another process's record landed between them, and two
+/// lines merged into one (rt-ci counted 87,318 closures compared instead of
+/// 97,485 with 24 jobs). So the whole record, newline and DUMP lines
+/// included, is written under the file's exclusive lock: a short write's
+/// remainder still follows it at once. A record that cannot be written
+/// leaves `<report>.lost` (an empty file, which a full disk still allows),
+/// which rt-ci's check of the report fails on whatever case lost it, and
+/// is said on stderr; when even that cannot be made, the stderr line says
+/// "record lost", which the conformance runner fails the run on.
+/// The start of the stderr line that says a record is gone: neither the
+/// report nor `<report>.lost` could be written. The conformance runner fails
+/// the run on it (robigo-conformance's `UNWRITTEN_REPORT`, the same string;
+/// robigo-rtapi's tests/conformance.rs ties the two together end to end).
 pub const RECORD_LOST: &str = "robigo: bc crosscheck: record lost:";
 
 fn record_lost_line(
@@ -1263,6 +1280,9 @@ pub fn report(line: &str) {
                 lost.push(".lost");
                 match robigo_inputs::open_with(std::fs::OpenOptions::new().create(true).append(true), &lost, false) {
                     Ok(_) => eprintln!("robigo: bc crosscheck: cannot write the report {}: {e}", p.to_string_lossy()),
+                    // neither file: only this line says the record is gone,
+                    // and the conformance runner fails the run on it
+                    // (robigo-conformance's UNWRITTEN_REPORT)
                     Err(e2) => eprintln!("{}", record_lost_line(&p, &e, &lost, &e2)),
                 }
             }

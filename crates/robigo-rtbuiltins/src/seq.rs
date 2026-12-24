@@ -164,10 +164,16 @@ fn seq_colon(cx: &mut Cx, n1: f64, n2: f64, call: Root<'_>, out: Out<'_>) -> RRe
     cx.build(out, |cx| Ok(cx.alloc_with(n, |i| if up { n1 + i as f64 } else { n1 - i as f64 })?.finish().into()))
 }
 
+/// C's `(R_xlen_t) x` as x86-64 computes it (`cvttsd2si`): truncation, and
+/// the "integer indefinite" `i64::MIN` for NaN and out-of-range values,
+/// where Rust's `as` saturates.
 fn c_ftoi(x: f64) -> i64 {
     if x.is_nan() || x >= 9223372036854775808.0 || x < -9223372036854775808.0 { i64::MIN } else { x as i64 }
 }
 
+/// C's `(int) x` as x86-64 computes it (a 32-bit `cvttsd2si`): truncation,
+/// and the "integer indefinite" `i32::MIN` for NaN and out-of-range values,
+/// where Rust's `as` saturates.
 fn c_ftoi32(x: f64) -> i32 {
     if x.is_nan() || x >= 2147483648.0 || x < -2147483648.0 { i32::MIN } else { x as i32 }
 }
@@ -292,6 +298,7 @@ fn replicate<'g>(
     })
 }
 
+/// Fill a plain atomic vector for `rep4` out-of-line so `rep4` stays small.
 #[inline(never)]
 fn plain_rep_typed<'g, T: robigo_rtcore::Plain + robigo_rtcore::Elt<'g>>(
     cx: &'g Cx,
@@ -343,6 +350,9 @@ fn plain_rep_typed<'g, T: robigo_rtcore::Plain + robigo_rtcore::Elt<'g>>(
                 }
             }
         } else {
+            // Callers guarantee `times.iter().sum::<usize>() >= len` (rep_dflt sums
+            // `times` when `nt > 1`; rep2_counts returns the sum), so the fills below
+            // cover `dst[..len]` without leaving trailing zeroes.
             debug_assert!(times.iter().sum::<usize>() >= len);
             let mut pos = 0;
             let mut k = 0;
@@ -434,6 +444,9 @@ const REP: Generic = Generic { name: "rep", group: None, drop_missing: false, ar
 // R: seq.c:do_rep
 pub fn do_rep(cx: &mut Cx, call: Root<'_>, raw_args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
+        // DispatchOrEval(..., argsevald = 0): when invoked through NextMethod,
+        // `raw_args` holds the method's promises (applyMethod), so evaluate
+        // those instead of re-evaluating `call`'s unevaluated expressions.
         let eval_call = if (0..raw_args.len()).any(|i| raw_args.get(cx, i).sexptype() == PROMSXP) {
             s.capture(cx, |cx, o| {
                 cx.build(o, |cx| {
@@ -1096,6 +1109,8 @@ fn seq_int(
             }
             let nn = nn as usize;
             return cx.build(out, |cx| {
+                // `(int)(ifrom + i * iby)`: `i` is an R_xlen_t, so the
+                // arithmetic is i64 and the int cast truncates
                 Ok(cx.alloc_with::<i32>(nn + 1, |i| (ifrom as i64 + i as i64 * iby as i64) as i32)?.finish().into())
             });
         }
@@ -1104,6 +1119,9 @@ fn seq_int(
             return Err(cx.error("negative length vectors are not allowed"));
         }
         let nn = nn as usize;
+        // C divides its copies before the loop when the difference is
+        // infinite; the overshoot test then reads the divided `rby` (its
+        // sign is unchanged)
         let (mut rfrom, mut rby) = (rfrom, rby);
         if !finite_del {
             // |from - to| is infinite, but n = (from-to)/by is not

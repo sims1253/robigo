@@ -521,6 +521,8 @@ mod pal {
         sin_zero: [u8; 8],
     }
 
+    /// Opaque `WSADATA` stand-in (408 bytes on x86_64 with an 8-aligned
+    /// `lpVendorInfo` pointer member, so 8-byte alignment is required).
     #[repr(C, align(8))]
     struct WsaData {
         data: [u8; 512],

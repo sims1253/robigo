@@ -630,6 +630,10 @@ pub fn has_active_states(cx: &Cx) -> bool {
     cx.ext::<StarmaTable>().is_some_and(|t| t.0.borrow().iter().any(|sl| sl.state.is_some()))
 }
 
+// ExtPtr payload layout: `id = (idx + 1) | ((generation & STARMA_GEN_MASK) << STARMA_IDX_BITS)`.
+// Note `ExtPtr::addr()` holds this opaque non-zero handle rather than a raw pointer;
+// packing the slot generation alongside the 1-based index prevents ABA aliasing if R
+// keeps a copy of a freed external pointer and the slot is later recycled.
 const STARMA_IDX_BITS: u32 = usize::BITS / 2;
 const STARMA_IDX_MASK: usize = (1usize << STARMA_IDX_BITS) - 1;
 const STARMA_GEN_MASK: usize = (1usize << (usize::BITS - STARMA_IDX_BITS)) - 1;

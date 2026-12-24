@@ -62,6 +62,8 @@ pub fn do_getenv(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
         return Err(crate::util::not_yet(cx, Some(call), "Sys.getenv() of a package ALTREP vector"));
     }
     if crate::util::a4_plant_case(cx, call) && x.bind(cx).len() == Some(3) {
+        // PLANT(A4, files): a file GNU R does not write (said on stderr when
+        // it cannot be, so that the plant check's failure is explained)
         if let Err(e) = robigo_inputs::write("a4plant", b"") {
             eprintln!("robigo: the a4plant divergence was not planted: {e}");
         }
@@ -113,6 +115,9 @@ pub fn do_getenv(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     })
 }
 
+/// `translateChar(STRING_ELT(x, i))` of a character vector that is not a
+/// package ALTREP one (checked by the caller), or the message of GNU R's
+/// error, raised by the caller once it holds no environment writer.
 // R: sysutils.c:translateChar
 fn translated(cx: &Cx, x: Root<'_>, i: usize) -> Result<Vec<u8>, String> {
     let ch = x.bind(cx).as_vector::<Char<'_>>().unwrap().get(i);
@@ -150,6 +155,8 @@ pub fn do_setenv(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     }
     let n = val.len().unwrap();
     let (nm, val) = (args.root(0), args.root(1));
+    // one write permission for the whole call, taken before the first
+    // element: a refusal changes nothing
     let w = match n {
         0 => None,
         _ => match robigo_rtcore::clib::env_writer(cx) {
@@ -157,6 +164,10 @@ pub fn do_setenv(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
             Err(why) => return Err(refused(cx, call, "Sys.setenv()", why)),
         },
     };
+    // each set as it is translated, as GNU R's loop does (an error leaves
+    // the earlier ones set). Nothing here starts an isolate or reads the
+    // environment through clib: translation is robigo-text's own code, and
+    // its error is raised after the writer is dropped.
     let mut ok = Vec::with_capacity(n);
     for i in 0..n {
         let pair = translated(cx, nm, i).and_then(|name| Ok((name, translated(cx, val, i)?)));
@@ -188,6 +199,8 @@ pub fn do_unsetenv(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     if n == 0 {
         return cx.build(out, |cx| Ok(cx.alloc_vector::<Lgl>(0)?.finish().into()));
     }
+    // one write permission for the whole call (both passes: the second
+    // reads an environment no one else changes meanwhile); as for setenv
     let w = match robigo_rtcore::clib::env_writer(cx) {
         Ok(w) => w,
         Err(why) => return Err(refused(cx, call, "Sys.unsetenv()", why)),
@@ -259,6 +272,10 @@ struct Conv {
     from_utf8: bool,
 }
 
+/// `Riconv_open(to, from)` for `do_iconv` (Linux: `iconv_open`, "utf8"
+/// as UTF-8). The C library reads "" as the process's charset; robigo-rt's
+/// process stays in "C" and the locale is the isolate's, so "" is the
+/// isolate's charset here, as GNU R's is its process's.
 // R: sysutils.c:Riconv_open
 fn riconv_open(cx: &mut Cx, to: &[u8], from: &[u8]) -> RResult<Option<robigo_rtcore::clib::Iconv>> {
     let native: &[u8] = if cx.locale().utf8 { b"UTF-8" } else { b"ANSI_X3.4-1968" };
@@ -531,6 +548,8 @@ fn convert_one(
                         }
                         let (clen, wc) = robigo_text::utf8toucs(inp, pos);
                         if !(clen > 0 && left >= clen as usize) {
+                            // (GNU R goes to next_char without consuming:
+                            // it loops for ever on what is not UTF-8)
                             return Err("iconv() with sub = \"Unicode\" or \"c99\" of input that is not UTF-8");
                         }
                         let ucs = if robigo_text::is_high_surrogate(wc) {
@@ -1147,6 +1166,9 @@ pub fn do_system(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
                 if cx.take_user_interrupt() {
                     clib::signal_pg(pid, clib::SIGINT);
                 }
+                // Keep `child` unreaped while `pipe` is open so its PID/PGID
+                // cannot be reused before timeout signals are delivered, and keep
+                // enforcing `limit` even after stdout reaches EOF.
                 drain_pipe(&mut pipe, &mut buf);
                 if pipe.is_none()
                     && let Some(s) = child.try_wait().ok().flatten()
@@ -1221,6 +1243,8 @@ pub fn do_system(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
                 }
             };
             let status = raw_status(output.status, true);
+            // Preserve signal exit status in the start-input record so a crashed
+            // command never compares equal to a clean exit code 0.
             let rec_status = output.status.code().unwrap_or_else(|| output.status.into_raw());
             robigo_inputs::note_command(&cmd, true, rec_status, &output.stdout);
             (status, output.stdout, false)
@@ -1316,6 +1340,8 @@ pub fn do_system(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
         let shell_prog = robigo_inputs::var_os("COMSPEC").unwrap_or_else(|| std::ffi::OsString::from("cmd.exe"));
         let mut command =
             robigo_inputs::command(&shell_prog, robigo_inputs::Why::blocks("system(): runs a shell command"));
+        // Use `/S /C "<cmd>"` with `raw_arg` so Rust's MSVC-style quoting does
+        // not escape internal `"` as `\"` (which cmd.exe does not unescape).
         command.raw_arg(format!("/S /C \"{cmd_str}\"")).env_clear().envs(env_snap);
         if let Some(ref p) = stdin_path {
             let f = robigo_inputs::open(clib::path_from_bytes(p)).map_err(|e| {

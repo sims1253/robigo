@@ -188,6 +188,11 @@ pub struct Column {
     pub suites: &'static [Suite],
     pub corpus: &'static str,
     pub boot_record: Option<&'static str>,
+    /// Environment variables each case's child runs without: robigo-rt
+    /// ignores an inherited `R_HOME` (GNU R's) with GNU R's warning on
+    /// stdout, which every compared output would carry. They seed
+    /// [`Options::env`] ([`Column::case_env`]), the one place a case's
+    /// environment changes.
     pub env_remove: &'static [&'static str],
 }
 
@@ -207,6 +212,50 @@ pub const RT: Column = Column {
     env_remove: &["R_HOME"],
 };
 
+/// The feature requirements a `.requires` sidecar may name:
+/// `bytecode-fidelity`, and the production identities the observation
+/// modes give up. `inplace-identity`: the recording depends on objects
+/// being written in place (REFCNT and `inspect` fields, `tracemem`, a
+/// deliberate alias mutation), so the case does not run under
+/// `ROBIGO_NO_INPLACE=1`. `promise-identity`: it depends on arguments not
+/// being PROMSXPs from the start (their REFCNT, `inspect` fields), so it
+/// does not run under `ROBIGO_MATERIALIZE=1`. `volume`: it makes so many
+/// allocations that a collection at each (`ROBIGO_GCTORTURE=1`, whose
+/// cost is allocations times the heap) or at each build (retry torture,
+/// `ROBIGO_RETRY_TORTURE=1`) does not finish it in the case timeout, so it
+/// does not run under either; a smaller case covers its paths there.
+/// `inplace-speed`: a loop of replacements on a large object, each written
+/// in place: under `ROBIGO_NO_INPLACE=1` every write copies its target, so
+/// the loop is quadratic and does not finish in the case timeout, though
+/// its values do not change; the case does not run there.
+/// `r-home-tools`: it loads tools' native code from the
+/// binary's `R_HOME` tree (`library/tools/libs/tools.so`, which
+/// `scripts/rt-home.sh` builds), so it runs where the caller found that
+/// tree, its stamp and the file (robigo-rtapi's conformance test).
+/// `collection-schedule`: the recording depends on where collections
+/// happen (a `gcinfo(TRUE)` report on stderr), so the case does not run
+/// under gctorture, which collects at every allocation, or under retry
+/// torture (`ROBIGO_RETRY_TORTURE=1`), which collects at every build.
+/// `default-vsize`: the recording depends on GNU R's default vector heap
+/// sizes (how far from its limit a heap starts), so the case does not run
+/// where `R_VSIZE` or `R_MAX_VSIZE` sets them (rt-ci's small vector limit).
+/// `address-identity`: the recording compares raw object addresses printed
+/// by `.Internal(inspect())` across allocations, so the case does not run
+/// under a moving collector (`ROBIGO_GC_MOVE`).
+/// `arch-x86_64`, `arch-aarch64`: the case's subject is the platform's
+/// identity (`R.version`'s platform and arch), which GNU R reports
+/// honestly, so it runs only on the architecture it was recorded on. The
+/// one platform condition a case may carry: every other output is the same
+/// on every target (#1192).
+/// `pcre2-pre-10-49`: the recording checks PCRE2 compile `erroffset` slices
+/// recorded on PCRE2 10.42 (Ubuntu 24.04); PCRE2 10.49 (`pcre2#549`)
+/// shifted `ERR9`/`ERR22` offsets from `FAILED_BACK` to `FAILED`.
+/// `glibc-locpath`: the case runs under a locale the machine need not have
+/// (its `.locale`, e.g. en_US.UTF-8), which `scripts/locale-path.sh` makes
+/// from glibc's C.UTF-8 for `LOCPATH` ([`command`]); it runs where the
+/// binary under test is a linux-gnu one, which the harness takes its own
+/// target to mean unless the lane withholds the tag
+/// (`ROBIGO_CONF_WITHHOLD`).
 pub const KNOWN_FEATURES: &[&str] = &[
     "address-identity",
     "arch-aarch64",
@@ -390,6 +439,10 @@ pub fn write_times(path: &Path, times: &[(Duration, String, bool)], o: &Options)
     }
 }
 
+/// The GNU R version from `ROBIGO_R_VERSION`'s value, or the column's gated
+/// version when unset. A value that is set but not a version is an error,
+/// never the gated version: a run that silently checked the ratchet would
+/// claim a comparison that was not asked for.
 pub fn r_version(value: Option<&OsStr>, column: &Column) -> Result<String, String> {
     let Some(v) = value else { return Ok(column.gated.to_string()) };
     let v = v.to_str().ok_or_else(|| format!("ROBIGO_R_VERSION={v:?} is not UTF-8"))?;
@@ -431,6 +484,11 @@ pub fn scripts(dir: &Path, features: &[&str]) -> Vec<PathBuf> {
     out
 }
 
+/// Ambient R start-up variables cleared before every conformance run and every
+/// host-oracle recording (`scripts/regen-expected.sh` keeps the same list,
+/// verified by `scripts/test-rt-ci.py`). A step or test that wants one of
+/// these variables (e.g. `R_ENABLE_JIT=0`) sets it explicitly after calling
+/// [`command`].
 pub const STARTUP_VARS: &[&str] = &[
     "R_HOME",
     "R_ENVIRON",
@@ -607,6 +665,12 @@ pub struct Outcome {
     pub report_unwritten: Option<String>,
 }
 
+/// What robigo-rt's crosscheck prints when it can write neither its report
+/// nor `<report>.lost` (crates/robigo-rt/src/compile/crosscheck.rs,
+/// `RECORD_LOST`, the same string: robigo-rtapi's tests/conformance.rs runs
+/// the two together; with `.lost` made, rt-ci's report check fails on that file
+/// instead). For a ratcheted case the stderr diff already fails the run;
+/// for an unratcheted one the record would otherwise be lost silently.
 pub const UNWRITTEN_REPORT: &[u8] = b"robigo: bc crosscheck: record lost:";
 
 impl Outcome {
@@ -627,6 +691,12 @@ fn case_command(o: &Options, script: &Path) -> Command {
     cmd
 }
 
+/// The case starts with SIGINT at its default, as GNU R's recordings were
+/// made: a runner started from a background shell (`cmd &`, which ignores
+/// SIGINT for what it runs) would pass SIG_IGN on, and robigo-rt keeps an
+/// ignored SIGINT ignored as GNU R does (main.c:setup_Rmainloop), so a
+/// case that raises one (tests/rt/capi/interrupt.R) failed in every such
+/// run and passed in the foreground.
 #[cfg(unix)]
 #[allow(unsafe_code)]
 fn default_sigint(cmd: &mut Command) {
@@ -660,6 +730,9 @@ fn slots_from_env() -> Result<Option<(PathBuf, usize)>, String> {
     Ok(Some((dir, n)))
 }
 
+/// `dir` made private (0700) if missing: another user able to write in a
+/// pool's directory could replace a slot file (scripts/rt-ci.py refuses a
+/// pool that is not private).
 #[cfg(unix)]
 fn private_dir(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -701,6 +774,8 @@ fn take_slot(pool: &Option<(PathBuf, usize)>) -> Slot {
                 Ok(()) => return Slot(Some(f)),
                 // another case holds it: try the next
                 Err(std::fs::TryLockError::WouldBlock) => {}
+                // a filesystem that does not lock would make every worker
+                // wait forever, before any case's timeout starts
                 Err(std::fs::TryLockError::Error(e)) => panic!("lock {}: {e}", path.display()),
             }
         }
@@ -724,6 +799,11 @@ fn thread_index() -> usize {
     h.finish() as usize
 }
 
+/// `f`, again while it fails with ETXTBSY: a binary a test has just written
+/// can be held open for writing by a child another thread of this process
+/// forked before the file was closed (its copy of the descriptor lives
+/// until that child execs), so its exec briefly fails with "Text file
+/// busy". The retry outlasts that window, as Go's os/exec does.
 fn retry_etxtbsy<T>(mut f: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
     let mut tries = 0;
     loop {
@@ -751,6 +831,9 @@ pub fn output_retrying(cmd: &mut Command) -> std::io::Result<std::process::Outpu
 fn run_command(mut cmd: Command, o: &Options, timeout: Duration) -> (Vec<u8>, Vec<u8>, i32, bool, Duration) {
     let bin = &o.bin;
     let slot = take_slot(&o.slots);
+    // the case's clock from the moment it may run: the slot taken, before
+    // the spawn that started it (a loaded machine may run the child before
+    // this thread gets back from spawning it and its readers)
     let (mut child, start) = spawn_retrying(cmd.stdout(Stdio::piped()).stderr(Stdio::piped()))
         .unwrap_or_else(|e| panic!("spawn {}: {e}", bin.display()));
     let mut out = child.stdout.take().unwrap();
@@ -780,6 +863,9 @@ fn run_command(mut cmd: Command, o: &Options, timeout: Duration) -> (Vec<u8>, Ve
         std::thread::sleep(Duration::from_millis(5));
     };
     let ran = start.elapsed();
+    // the slot goes with the case's process, not with its pipes: a
+    // descendant that keeps one open must not hold a slot (the readers
+    // below wait for it)
     drop(slot);
     (t_out.join().unwrap(), t_err.join().unwrap(), status, timed_out, ran)
 }
@@ -813,6 +899,10 @@ fn boot_record(column: &Column, o: &Options) -> String {
     std::fs::write(&script, "invisible(NULL)\n").unwrap_or_else(|e| panic!("write {}: {e}", script.display()));
     let mut cmd = case_command(o, &script);
     cmd.env(var, "1");
+    // (no byte-code crosscheck: the probe is no case, and its records would
+    // land in the report the cases' are counted from, unchecked; nor the
+    // freeze check's report, where its full-check tally would count for the
+    // cases, Sol's R1 on the check-cost PR)
     cmd.env_remove("ROBIGO_BC_CROSSCHECK")
         .env_remove("ROBIGO_BC_CROSSCHECK_REPORT")
         .env_remove("ROBIGO_GC_FREEZE_CHECK_REPORT");
@@ -873,6 +963,9 @@ fn check(
         }
     };
     let timeout = o.case_timeouts.get(&id).copied().unwrap_or(o.timeout);
+    // the case's own run, timed alone: neither the wait for a slot nor the
+    // boot probe below (the first failure's, which other failing cases wait
+    // for) is its time
     let (out, err, status, timed_out, ran) = run_command(case_command(o, script), o, timeout);
     let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
     let mut diff = String::new();
@@ -998,6 +1091,9 @@ pub fn run(root: &Path, column: &Column, o: &Options) -> Result<Report, String> 
         return Err(format!("no enabled conformance scripts in {} match {:?}", suite_dirs(column), o.filter));
     }
 
+    // the workers take cases from the end: the ones given a longer timeout
+    // (ROBIGO_CONF_TIMEOUTS) are the slow ones, so they go last and start
+    // first, and the run does not wait on one that began late
     jobs.sort_by_key(|(_, p)| o.case_timeouts.contains_key(&case_id(root, p)));
     // no more workers than cases
     let workers = o.jobs.min(jobs.len()).max(1);
@@ -1023,6 +1119,8 @@ pub fn run(root: &Path, column: &Column, o: &Options) -> Result<Report, String> 
     });
     let mut outcomes: Vec<Outcome> = results.into_inner().unwrap();
     outcomes.sort_by(|a, b| a.id.cmp(&b.id));
+    // (before any check below can end the run: a run that fails on a
+    // timeout is the one whose times matter)
     if let Some(path) = &o.times {
         write_times(path, &times.into_inner().unwrap(), o);
     }
@@ -1199,6 +1297,8 @@ fn write_results(path: &Path, column: &Column, results: &[Outcome], pass: &BTree
     let q = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
     let rows: Vec<String> =
         results.iter().map(|r| format!("{{\"id\": {}, \"pass\": {}}}", q(&r.id), pass.contains(&r.id))).collect();
+    // Only another version's results name theirs, and scripts/history.py
+    // skips summaries that do: the progress page reads the gated ones.
     let r_version = if version == column.gated { String::new() } else { format!(", \"r_version\": {}", q(version)) };
     let doc = format!(
         "{{\"summary\": {{\"corpus\": {}{}, \"cases\": {}, \"pass\": {}}},\n\"results\": [\n{}\n]}}\n",

@@ -25,6 +25,9 @@ fn here() -> PathBuf {
     common::root().join("tests/embedding")
 }
 
+/// robigo-libr's Cargo-built `cdylib` among this test's dependencies (the
+/// newest, as a rebuild leaves the old one): beside the test in cargo's `deps`
+/// layout, or in `target/<profile>/librobigo_libr.so`.
 fn cdylib() -> PathBuf {
     let exe = std::env::current_exe().unwrap();
     let mut dirs = vec![exe.parent().unwrap().to_path_buf()];
@@ -105,6 +108,10 @@ fn fixture() -> &'static Fixture {
         program("exports", &[here().join("exports.c")], &link);
         program("dlopen", &[here().join("dlopen.c")], &["-ldl".into()]);
 
+        // embedpkg links libR.so (its Makevars): what GNU R's LIBR is in an
+        // install with the shared library. Its test load runs in the
+        // robigo executable, which is libR.so by its SONAME. (From a copy:
+        // INSTALL builds in the source directory.)
         let pkg = work.join("embedpkg");
         for rel in ["DESCRIPTION", "NAMESPACE", "R/embedpkg.R", "src/embedpkg.c", "src/Makevars"] {
             std::fs::create_dir_all(pkg.join(rel).parent().unwrap()).unwrap();
@@ -122,6 +129,9 @@ fn fixture() -> &'static Fixture {
     })
 }
 
+/// A terminal for the program's stdin (GNU R starts non-interactive
+/// without --no-save only on a terminal): both ends, the primary kept open
+/// while the program runs.
 fn pty() -> (OwnedFd, OwnedFd) {
     let (mut primary, mut secondary) = (-1, -1);
     // SAFETY: openpty writes two descriptors through the pointers, which
@@ -134,6 +144,11 @@ fn pty() -> (OwnedFd, OwnedFd) {
     unsafe { (OwnedFd::from_raw_fd(primary), OwnedFd::from_raw_fd(secondary)) }
 }
 
+/// `cmd` with run-case.py's environment: nothing but PATH, the locale, the
+/// time zone, a private HOME, and the case's R_HOME, R_LIBS and
+/// EMBED_LIBR_SO; and ROBIGO_LIBR_STUB_ABORT, so that a host whose
+/// workflow reaches one of libR's "not implemented yet" stubs ends there
+/// (robigo-rtapi's api.c), even where it would catch the R error.
 fn case_command(f: &Fixture, program: &Path, dir: &Path) -> Command {
     let mut cmd = Command::new(program);
     cmd.env_clear();
@@ -160,6 +175,8 @@ fn run_case(mut cmd: Command, deadline: Duration) -> String {
     use std::io::Read;
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     let (_primary, secondary) = pty();
+    // (its own process group, so that the kill reaches what it started,
+    // which would hold the pipes open)
     let mut child = cmd
         .stdin(Stdio::from(secondary))
         .stdout(Stdio::piped())
@@ -178,6 +195,10 @@ fn run_case(mut cmd: Command, deadline: Duration) -> String {
     let err = drain(Box::new(child.stderr.take().unwrap()));
     let start = Instant::now();
     let pgid = i32::try_from(child.id()).unwrap();
+    // Past the deadline, or once the leader has exited (seen without
+    // reaping it, WNOWAIT: it stays a zombie, so its pid, the group's id,
+    // cannot be reused before the kill), its process group is killed: what
+    // it left behind would hold the pipes open and the drains with them.
     let timed_out = loop {
         // SAFETY: an all-zero siginfo_t is storage for waitid to fill.
         let mut si: libc::siginfo_t = unsafe { std::mem::zeroed() };
@@ -283,6 +304,12 @@ fn nm(path: &Path, args: &[&str]) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Every libR symbol the hosts use is a port, not one of libR's weak "not
+/// implemented yet" stubs (robigo-rtapi's build.rs: NAME is a weak alias of
+/// `robigo_libr_stub_NAME`, at the same address, until a port replaces
+/// it), which a clean link or `dlopen` no longer tells apart: the programs
+/// linked with `-lR` and embedpkg's library by their imports, dlopen.c by
+/// the names it looks up (its `SYM(type, NAME)`).
 #[test]
 fn hosts_use_no_libr_stub() {
     let f = fixture();
@@ -334,6 +361,11 @@ fn package_linked_with_lib_r_loads_in_the_executable() {
     assert!(got.contains("libR.so mapped: FALSE \n"), "{got}");
 }
 
+/// init → eval (a value, an R error, a C error) → end → exit under
+/// valgrind's memcheck, when there is a valgrind (ROBIGO_VALGRIND, else
+/// `valgrind` on PATH). Its uninitialised-value checks are off: the
+/// collector scans the C stack conservatively, which reads what memcheck
+/// calls uninitialised.
 #[test]
 fn init_eval_end_exit_under_valgrind() {
     let valgrind = std::env::var_os("ROBIGO_VALGRIND").map(PathBuf::from).or_else(|| {

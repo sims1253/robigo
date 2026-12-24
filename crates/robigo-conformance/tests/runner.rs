@@ -6,6 +6,10 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+/// The fake binaries, written once before any test spawns one: a binary
+/// written while another thread forks can fail to exec ("text file busy").
+/// A runtime that fails every case at once, and whose boot probe (the
+/// runner's record of what it does not run, ROBIGO_BOOT_VERBOSE) takes 3 s.
 fn slow_probe() -> PathBuf {
     static P: OnceLock<PathBuf> = OnceLock::new();
     P.get_or_init(|| {
@@ -45,6 +49,11 @@ fn fakes() -> &'static (PathBuf, PathBuf, PathBuf, PathBuf) {
 
 const FAKES_PREFIX: &str = "robigo-conformance-fakes-";
 
+/// Removes `parent`'s fakes directories whose test process no longer runs
+/// (`robigo-conformance-fakes-<pid>-<time>` with no `/proc/<pid>`; without
+/// a /proc, none), and only this user's that nothing has touched for a day:
+/// an absent `/proc/<pid>` alone could be another pid namespace's or a
+/// hidepid /proc's process.
 fn sweep_fakes(parent: &Path) {
     use std::os::unix::fs::MetadataExt;
     let Ok(me) = std::fs::metadata("/proc/self") else { return };
@@ -57,6 +66,10 @@ fn sweep_fakes(parent: &Path) {
         else {
             continue;
         };
+        // the cheap checks first: a live pid keeps the directory with no
+        // stat and no walk; then this user's, and the newest write anywhere
+        // in it (not the directory's own mtime: a write to an existing file,
+        // order.log, leaves that unchanged)
         if pid.parse::<u32>().is_ok()
             && !Path::new("/proc").join(pid).exists()
             && e.metadata().is_ok_and(|m| m.uid() == me.uid())
@@ -607,6 +620,9 @@ fn a_cases_clock_starts_when_it_takes_its_slot() {
     qo.timeout = std::time::Duration::from_secs(2);
     qo.slots = Some((pool.clone(), 1));
     qo.times = Some(report.clone());
+    // (an owned thread, not a scoped one: a slow run stuck before its start
+    // must not keep the bound below from failing the test, as a scope's
+    // join at the unwind would)
     let slow_root = slow.root().to_path_buf();
     let h = std::thread::spawn(move || run(&slow_root, &RT, &so).unwrap());
     let since = std::time::Instant::now();
@@ -852,6 +868,10 @@ fn sha256_matches_sha256sum() {
     assert_eq!(sha256_hex(&long), "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3");
 }
 
+/// The pool is one pool across implementations: a slot the Python tools
+/// hold (scripts/conf_slots.py, `fcntl.flock`) is held for the runner too
+/// (std's `File::try_lock` is `flock(2)` on Linux), so a one-slot run
+/// waits for it.
 #[test]
 fn a_slot_held_by_the_python_tools_is_held_for_the_runner() {
     let pool = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("slots-cross-{}", std::process::id()));

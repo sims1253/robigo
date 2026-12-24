@@ -13,6 +13,9 @@ pub enum ParseStatus {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParseFailure {
+    /// `R_ParseError`: the line of the error, gram.y's `int` as `#line`
+    /// directives number it (1-based without one; zero or negative after
+    /// one).
     pub line: i32,
     pub col: usize,
     pub message: String,
@@ -38,6 +41,12 @@ pub fn parse_vector(cx: &mut Cx, text: Root<'_>, n: i32, out: Out<'_>) -> RResul
     parse_bytes(cx, &src, n, out)
 }
 
+/// [`parse_vector`] of source bytes in the native (UTF-8) encoding.
+///
+/// The lexer's warnings are those of the tokens GNU R's parse reads: R_Parse
+/// lexes on demand, expression by expression, so it stops after the `n`-th
+/// expression's terminator, and a syntax error stops it at the token it
+/// rejects (the warnings before it are still signalled).
 // R: gram.y:R_Parse, R_Parse1
 pub fn parse_bytes(cx: &mut Cx, src: &[u8], n: i32, out: Out<'_>) -> RResult<(ParseStatus, Option<ParseFailure>)> {
     let text = robigo_syntax::lexable(src);
@@ -65,6 +74,8 @@ pub fn parse_bytes(cx: &mut Cx, src: &[u8], n: i32, out: Out<'_>) -> RResult<(Pa
         Ok(r) => r,
         Err(e) => {
             if n >= 0 {
+                // R_Parse stops after the n-th expression, so an error
+                // after it is no error there; this parse does not stop.
                 return Err(
                     cx.error("robigo: R_ParseVector with n >= 0 on text with a parse error is not implemented yet")
                 );
@@ -401,6 +412,14 @@ pub fn lower_one(cx: &mut Cx, e: &robigo_syntax::Expr<'_>, out: Out<'_>) -> RRes
     })
 }
 
+/// In a locale that is not UTF-8, GNU R's lexer reads bytes with the C
+/// library's single-byte classes (`isalpha`, `isspace`: a non-ASCII byte
+/// starts no name and is no white space), where robigo-syntax's classifies
+/// Unicode characters. So a non-ASCII byte outside a string literal, a
+/// backquoted name and a comment is refused, anywhere in the input: R_Parse
+/// may stop after the requested expressions, but where its lexer stops is
+/// past white space the expressions' spans do not show, so all of it is
+/// checked (refusing more than GNU R rejects, never accepting what it does).
 // R: gram.y:token, SkipSpace, SymbolValue (mbcslocale FALSE)
 pub(crate) fn check_non_ascii_locale(cx: &mut Cx, src: &[u8]) -> RResult<()> {
     if non_ascii_refused(cx, src) {

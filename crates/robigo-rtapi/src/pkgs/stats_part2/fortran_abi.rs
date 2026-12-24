@@ -275,6 +275,8 @@ pub(crate) unsafe extern "C" fn f_pppred(np: *const c_int, x: *const f64, smod: 
         let p = (*smod.add(1) + 0.1) as usize;
         let q = (*smod.add(2) + 0.1) as usize;
         let n = (*smod.add(3) + 0.1) as usize;
+        // R's `predict.ppr()` passes a compact `smod` of length `q + 6 + m * (p + q + 2 * n)`,
+        // and both `ppr()` and `predict.ppr()` allocate `sc` as `double(2 * smod[4L])`.
         let nsmod = m * (p + q + 2 * n) + q + 6;
         pppred(npv, sl(x, npv * p), sl_mut(smod, nsmod), sl_mut(y, npv * q), sl_mut(sc, 2 * n));
     }

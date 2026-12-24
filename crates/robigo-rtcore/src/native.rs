@@ -1,3 +1,25 @@
+//! Native entries (docs/g3.md §6.5, `docs/core.md` §5): C code called
+//! from a context record whose `cjmpbuf` is the jump record of the heap's
+//! trampoline (`robigo_heap::unwind`), and the jump back out of C.
+//!
+//! - Rust calls C only through these: the record is pushed in the Rust
+//!   frame, flagged `LANDING`, the capability is suspended
+//!   ([`Cx::call_out`]), and the trampoline sets the record and calls the
+//!   code with no Rust frame in between. It also opens a C segment of the
+//!   conservative scan for the callee (H2's protocol).
+//! - C leaves only through an export wrapper: the Rust part of the export
+//!   returns an `Err`, [`Cx::prepare_jump`] runs what GNU R's `R_jumpctxt`
+//!   runs before its `LONGJMP` (the leg's `cend`s, innermost first, from the
+//!   record C runs in), and once the export's Rust frames are gone the
+//!   wrapper calls [`Landing::jump`]: the innermost native entry's
+//!   trampoline returns 1, and its Rust owner sees the exit as an `Err`
+//!   reaching its record.
+//!
+//! The records GNU R has (`R_ToplevelExec`'s `CTXT_TOPLEVEL`,
+//! `R_UnwindProtect`'s `CTXT_UNWIND`, `R_ExecWithCleanup`'s `CTXT_CCODE`, a
+//! foreign call's `CTXT_BUILTIN`) are these records; the native entries GNU
+//! R makes no context for (package ALTREP methods, `cend`s) push a hidden
+//! one.
 #![allow(unsafe_code)]
 
 use crate::context::{Arrival, ContextId, Init, Rec, ctxt, rflags};
@@ -27,6 +49,10 @@ pub enum Native6 {
     Void,
 }
 
+/// A parameter type that is one integer or pointer word of the C ABI: what
+/// a callee of [`Cx::call_native6`] may take. Not `f64` (a target such as
+/// x86-64 passes it elsewhere), not a struct.
+///
 /// # Safety
 /// The type is passed as one integer register or stack word on every
 /// target robigo builds for.
@@ -143,6 +169,10 @@ impl Cx {
         self.iso().transition_mode.get()
     }
 
+    /// [`NativeTransition::Leaf`]: suspend the capability for a non-reentrant C
+    /// call (e.g., `dlopen`/`dlclose` static initializers) without opening a
+    /// `ScanSegment` or `JmpBuf`. Any allocating/re-entering C API export called
+    /// from inside `f` aborts in [`enter_export`].
     #[cfg_attr(feature = "poison-dead", track_caller)]
     pub fn transition_leaf<R>(&mut self, f: impl FnOnce(crate::isolate::Reentry<'_>) -> R) -> R {
         self.suspend_for_transition(NativeTransition::Leaf, f)
@@ -299,6 +329,11 @@ impl Cx {
         })
     }
 
+    /// An exit jumped to a native entry's record `c` that is not its
+    /// target (`.Call`, ALTREP and `cend` records are never targets): it
+    /// passes. If the jump carried a poisoned-isolate unwind from a C export,
+    /// propagate [`crate::checkpoint::PoisonedLanding`] immediately without
+    /// touching R heap state.
     fn leave_native(&mut self, c: Rec) -> RError {
         if self.is_poisoned() {
             panic_poisoned_native(self);
@@ -308,6 +343,16 @@ impl Cx {
         }
     }
 
+    /// A callback of `N` word arguments, at most six (a package ALTREP
+    /// method, a C finalizer, ...), as a native entry from a hidden record
+    /// (GNU R calls these directly: R code sees no context for them). `N`
+    /// is the callee's whole signature: every parameter is a pointer or an
+    /// integer (a target where the call must match the callee's type
+    /// exactly, wasm32, calls it by `N` and `ret`). Bit `i` of `objects`
+    /// says that `a[i]` is an object: it is marked as seen by C
+    /// (`ROBIGO_GC_MOVE=1` then leaves it in place, as `.Call`'s object
+    /// arguments; the other words are C's: data pointers, integers).
+    ///
     /// # Safety
     /// `f` takes exactly `N` integer or pointer arguments and returns as
     /// `ret` says; the objects among `a` are live objects of this isolate,
@@ -466,6 +511,13 @@ impl Cx {
         self.toplevel_with(global_env, base_env, TopLevel::Exec, |cx, _| body(cx).map_err(Some))
     }
 
+    /// The REPL's top level around one statement (GNU R's `R_Toplevel`,
+    /// the session record `run_Rmainloop` evaluates in): [`Cx::toplevel`]
+    /// but for the stacks. `R_HandlerStack` and `R_RestartStack` are saved
+    /// as `begincontext` saves them, left as they are while `body` runs, and
+    /// restored from the record at its end, so the global calling handlers
+    /// (`.addGlobHands`, which rewrites the top level's saved stack) last
+    /// from one statement to the next.
     pub fn repl_toplevel(
         &mut self,
         global_env: Root<'_>,
@@ -509,6 +561,19 @@ impl Cx {
         self.cons(nil, c2)
     }
 
+    /// `R_UnwindProtect(fun, data, ..., cont)` up to its cleanup: `fun(data)`
+    /// as a native entry from a `CTXT_UNWIND` record. Ok(false): `fun`
+    /// returned, and its result is the car of `cont`. Ok(true): an exit
+    /// stopped at the record, which every exit does (`first_jump_target`);
+    /// `cont` now owns its record (value, condition, call, kind, mask,
+    /// target), and the caller calls `cleanfun(cleandata, TRUE)` and then
+    /// [`Cx::continue_unwind`]. Err: an exit passed (it was not one this
+    /// record stops: never for a well-formed chain).
+    ///
+    /// The cleanup is the caller's (the export's) to call, from its own
+    /// frame, as GNU R does: cpp11 and Rcpp leave it by `longjmp` and resume
+    /// the exit later with `R_ContinueUnwind`.
+    ///
     /// # Safety
     /// `fun` is a C function `SEXP fun(void *)` callable with `data`;
     /// `cont` is a continuation from [`Cx::make_unwind_cont`].
@@ -577,6 +642,13 @@ impl Cx {
         RError::new()
     }
 
+    /// `R_ExecWithCleanup(fun, data, cleanfun, cleandata)`: `fun(data)` as
+    /// a native entry from a `CTXT_CCODE` record whose `cend` is `cleanfun`;
+    /// then `cleanfun(cleandata)` (still in the record) and the record ends.
+    /// `fun`'s result is written to `out`. An exit out of `fun` runs the
+    /// `cend` in its leg before the jump; one out of `cleanfun` runs it
+    /// again, as GNU R does.
+    ///
     /// # Safety
     /// `fun` is `SEXP fun(void *)` callable with `data`, returning a live
     /// object; `cleanfun` is `void cleanfun(void *)` callable with
@@ -647,6 +719,11 @@ fn panic_poisoned_native(cx: &Cx) -> ! {
 }
 
 impl crate::isolate::Isolate {
+    /// Locate the innermost `LANDING` context, make it `R_GlobalContext`, and
+    /// return its [`Landing`]. Deliberately runs no `on.exit`/`cend` and does
+    /// no heap allocation, so it is shared by normal `prepare_jump` (after
+    /// `start_leg`), `prepare_poisoned_jump`, and `enter_export`'s poisoned
+    /// re-entry guard.
     pub(crate) fn innermost_landing(&self) -> Option<Landing> {
         let st = self.contexts();
         let l = st.chain().find(|r| r.landing())?;
@@ -667,6 +744,24 @@ fn abort_c_boundary(msg: &str) -> ! {
     std::process::abort()
 }
 
+/// Snapshot for [`enter_export`] panic containment: zero `Global` root
+/// allocations on the healthy happy path, reusing
+/// [`crate::checkpoint::ScalarSnapshot`] (for `PendingExits`, `PPACCT`,
+/// `RCNTXT` scalar globals, sink hooks, and `gc_inhibit`) together with the
+/// isolate's optional higher-layer [`crate::checkpoint::CheckpointHooks`] (for
+/// `Connections` sinks and `RtState` transient state) so a recoverable panic
+/// converted to an R error never leaves higher-layer runtime state dirty.
+///
+/// Unlike [`crate::checkpoint::EvalCheckpoint`], this snapshot does not root
+/// or restore `bc_expr`, `handler_stack`, `restart_stack`, `srcref`, `vmax`,
+/// or the value-stack frame: that is safe because every setter of those fields
+/// runs inside an unwind guard (`bc_activation`'s `RestoreBc*` guards, context
+/// `Unlink`, `enter_raw`'s `EndCallback` frame restore), a moving collection
+/// rewrites traced context fields in place, and the subsequent `longjmp` to
+/// the native `LANDING` restores `handler_stack`, `restart_stack`, `srcref`,
+/// and `vmax` via `R_restore_globals`. When a `Contexts` scalar global is
+/// added, update [`crate::checkpoint::ScalarSnapshot`] so both paths stay in
+/// lockstep.
 struct CExportSnapshot {
     scalars: crate::checkpoint::ScalarSnapshot,
     layer_token: Option<(crate::checkpoint::CheckpointHooks, u64)>,
@@ -699,6 +794,9 @@ impl CExportSnapshot {
     #[cold]
     #[inline(never)]
     fn rollback(self, cx: &mut Cx) {
+        // `ScalarSnapshot::rollback` marks the isolate poisoned whenever it
+        // returns `false` (corrupt chain or already poisoned), so `enter_export`
+        // takes the fatal path below. Poison defensively in release builds too.
         if !self.scalars.rollback(cx.iso(), "RCNTXT chain corrupted across C export panic") {
             debug_assert!(cx.is_poisoned());
             if !cx.is_poisoned() {
@@ -714,6 +812,24 @@ impl CExportSnapshot {
     }
 }
 
+/// The Rust half of a C API export (robigo-rtapi's machine entries,
+/// docs/g3.md §3 item 6, §6.5): C code of the isolate whose block is the
+/// thread's (`robigo_cg`) called the export, whose machine entry pushed the
+/// callee-saved registers C left in place and passes `lo`, the lowest of
+/// their addresses. Closes the open C segment at `lo` into `seg` (a node in
+/// the caller's frame), runs `f` with a capability of that isolate
+/// ([`enter_raw`]), and reopens the segment. An `Err` from `f` has had what
+/// GNU R's `R_jumpctxt` runs before its `LONGJMP` ([`Cx::prepare_jump`]):
+/// the caller jumps to the returned [`Landing`] once its own frame holds
+/// nothing to drop.
+///
+/// No Rust frame is ever scanned: `[lo, top)` holds C's frames and the
+/// registers the entry pushed, and the export's own frames are below `lo`.
+///
+/// Aborts if no isolate runs C code on this thread, or if no C segment is
+/// open (an export called from outside a native entry: a thread of C's own,
+/// or Rust code).
+///
 /// # Safety
 /// `lo` is the address of the lowest register the export's machine entry
 /// pushed, every callee-saved register value C left in place is in
@@ -882,6 +998,19 @@ pub struct ClosedSegments {
     pub stack: (usize, usize),
 }
 
+/// Each closed C segment of the thread's isolate, innermost first, into
+/// `out` as (its `lo`, the segment node's own address). A diagnostic walks
+/// the C frames of every native call on the stack from them (robigo-rtapi's
+/// `ROBIGO_NATIVE_TRACE`), from a fault handler too: plain loads only, and
+/// best effort, since a fault in the middle of an export's entry or return
+/// can leave the chain half updated. So it reads nothing outside the live
+/// part of the thread's stack, from `sp` (the caller's stack pointer, or
+/// the interrupted one in a signal handler) to the top of the stack the
+/// heap scans, and stops at the first node that is out of that range,
+/// misaligned or not above the one before
+/// ([`robigo_heap::ScanSegment::walk_chain`]).
+/// The range is the thread's own stack even when a handler runs on an
+/// alternate signal stack; a thread with no isolate gets nothing.
 pub fn closed_scan_segments(sp: usize, out: &mut [(usize, usize)]) -> ClosedSegments {
     let g = crate::capi::current();
     if g.is_null() {
@@ -964,6 +1093,12 @@ pub unsafe fn enter_leaf<R>(f: impl FnOnce(&Cx) -> R) -> R {
     }
 }
 
+/// Like [`enter_leaf`], but returns `None` if no isolate is currently
+/// executing native C code on this thread (`capi::current().is_null()` or
+/// `scan_top() == 0`). Used by libc-interposed symbols (`dgettext`,
+/// `bindtextdomain`, ...) so calls from Rust/glibc internals fall through
+/// cleanly without aliasing an active `&mut Cx`.
+///
 /// # Safety
 /// `f` must not collect, exit, or call back into R or C code.
 pub unsafe fn try_enter_native_leaf<R>(f: impl FnOnce(&Cx) -> R) -> Option<R> {
@@ -991,6 +1126,21 @@ pub unsafe fn try_enter_native_leaf<R>(f: impl FnOnce(&Cx) -> R) -> Option<R> {
     }
 }
 
+/// A small vector for C's `allocVector` with no machine entry: the heap's
+/// quiet path ([`robigo_heap::Core::alloc_vector_quiet`]) when C code a
+/// native entry runs calls it (the entry's C segment is open:
+/// `Core::scan_top` is not 0), no safepoint is due (the poll word is clear,
+/// so the entry's safepoint would do nothing), the moving debug collector
+/// is off (an object handed to C is then marked, which the export does)
+/// and so is `ROBIGO_RETRY_TORTURE`. None otherwise, with nothing changed:
+/// the caller makes the export's call, which aborts where no segment is
+/// open ([`enter_export`]). The thread's block names its isolate for the
+/// isolate's whole life on the thread that made it, also between native
+/// calls (C run by a bare [`crate::Cx::call_out`], such as a library's
+/// constructor in `dlopen`, or an embedder's C), so the open segment is
+/// what says C of a native entry runs. The result is C's, as an export's
+/// result is: it never collects, so nothing needs a root.
+///
 /// # Safety
 /// `g` is the thread's block (`robigo_cg`), not null, with `(*g).isolate` not
 /// null (callers in `api.c` check `g->isolate != NULL` to exclude the

@@ -1,3 +1,35 @@
+//! V3: GNU R's byte code translated into the IR under the `Bc` profile
+//! (docs/g3.md §6.1, §9.1; lead decision F9). A BCODESXP is GNU R's
+//! compiler's (cmp.R's) code: its decisions (what it inlined, behind which
+//! guard, what it folded) are in its opcodes, so the translation follows
+//! them and never decides again.
+//!
+//! GNU R runs the code on a value stack (bcEval). The translation walks
+//! the reachable opcodes in order, keeping that stack as registers
+//! allocated in order, so code paths that join at a label meet with the
+//! same registers. A call's frame (`GETFUN`, `GETBUILTIN`) holds its
+//! arguments as the pushes made them. The IR it emits is the from-source
+//! compiler's ([`Comp`]'s emitters) in its register layout: an operation's
+//! value register is allocated before the code of its operands, below
+//! them. The stack code does not say where an operand's code begins, so a
+//! first pass follows the stack to learn it (an entry's *starts*) and the
+//! second reserves the register there. Equal decisions give equal code,
+//! which `ROBIGO_BC_CROSSCHECK` compares.
+//!
+//! Where the shapes differ:
+//! - **`RETURN`** at the end of each branch of a tail `if` becomes a jump
+//!   to the code's one `Ret`, the shape the from-source compiler emits.
+//! - **A promise's code** (`MAKEPROM`'s BCODESXP) is the promise's, as
+//!   GNU R's PRCODE: the call carries its arguments' codes
+//!   ([`Op::CallCodes`]'s `f`)
+//!   untranslated, each translated at its promise's first force with that
+//!   frame's slot indices and kept on itself (`compile::bytecode_code`);
+//!   what reads the promise's
+//!   expression reads the code's first constant (`bytecodeExpr`). The
+//!   from-source compiler's promises hold their expressions, its code
+//!   cached on them.
+//! - An opcode not translated yet raises "robigo: ... is not implemented
+//!   yet" when it runs (AGENTS rule 6).
 #![allow(unsafe_code)]
 
 mod check;
@@ -182,6 +214,8 @@ fn returns_after(code: &[BcIns], j: usize) -> bool {
     code.get(j).is_some_and(|n| WALKS_TO_RETURN[n.op as usize]) && returns_after_walk(code, j)
 }
 
+/// The instructions [`returns_after_walk`] ends at or goes on through: at
+/// any other, it is false at once.
 const WALKS_TO_RETURN: [bool; 256] = {
     let mut t = [false; 256];
     let ops = [RETURN, RETURNJMP, STARTFOR, SETVAR, SETVAR2, STARTASSIGN, STARTASSIGN2, GOTO, DECLNKSTK];
@@ -280,6 +314,8 @@ fn decode(code: &[i32], check: Option<&check::Checker>) -> Result<Vec<BcIns>, Un
         let mut a = [0; 4];
         a[..n].copy_from_slice(&code[at + 1..at + 1 + n]);
         let i = BcIns { at, op: op as u8, a };
+        // the operands, as each instruction is decoded, before anything
+        // reads them (#976)
         if let Some(c) = check {
             // SAFETY: the checker's constants are live (its maker's
             // contract).
@@ -296,6 +332,12 @@ enum Undecoded {
     Operand(String),
 }
 
+/// Where a stack entry's computation begins: the instructions (one per
+/// path to it) whose code first pushes toward it. Pass 2 reserves a
+/// consumer's result register at its first operand's starts, below the
+/// operands, where the from-source compiler allocates `dst` before it
+/// compiles them: the IR's operations take their value's register outside
+/// their operands' window ([`crate::code::Verified`] checks it).
 type Starts = Vec<usize>;
 
 fn union(into: &mut Starts, from: &[usize]) {
@@ -306,6 +348,11 @@ fn union(into: &mut Starts, from: &[usize]) {
     }
 }
 
+/// The two passes, or two paths to one label, disagree about the stack:
+/// byte code GNU R's compiler does not make (hostile or damaged code can
+/// reach it, so it is refused, never a panic), or a translator bug. GNU R's
+/// own code never gets here: the rdb crosscheck reports a malformed
+/// closure as an error, so a translator bug still fails CI.
 fn mismatch() -> Need {
     Need::Malformed
 }
@@ -443,6 +490,10 @@ struct Tr {
     eindex: Option<Option<Sexp>>,
 }
 
+/// What a loop's step or end raises after a `break` or `next` of the loop
+/// left an `INCLNKSTK` region ([`link_regions_left`]), where bcEval reads
+/// its loop's state off a stack that still holds the region's entry: the
+/// crosscheck's tests read the message.
 pub(crate) const LINK_REGION_JUMP: &str = "a loop's step or end after a 'break' or 'next' left the value \
      of a complex assignment, in a loop of an argument";
 
@@ -554,6 +605,13 @@ fn merge(into: &mut [Item], from: &[Item]) -> Result<(), Need> {
     Ok(())
 }
 
+/// A path reaching the label `to` with the stack `st` and `next`
+/// registers: the label's state, or met with it. The stacks must be the
+/// same; the register counts may differ above them: a `break` or `next`
+/// GOTO leaves an expression whose consumers pass 2 has reserved value
+/// registers for below their operands (`!sqrt(break)`: NOT's, reserved at
+/// the guard), registers nothing on the stack holds, dead at the label,
+/// which counts the fewer.
 // R: eval.c:bcEval (GOTO: the stack as the jump leaves it)
 fn meet(t: &mut Tr, to: usize, st: Vec<Item>, next: Reg) -> Result<(), Need> {
     let k = t.ix.get(to).ok_or(Need::Fail)?;
@@ -568,6 +626,15 @@ fn meet(t: &mut Tr, to: usize, st: Vec<Item>, next: Reg) -> Result<(), Need> {
     }
 }
 
+/// A jump carrying the value on top of `st` to the label `to`, as
+/// [`meet`]: the construct whose value it is ends at the label, so the
+/// code toward the slot above begins there. A dispatch's jump past its
+/// subset's or setter's end (`m[m[return(i), 1L], 2L] <- 9L`, whose inner
+/// end is dead code: the outer index's code is the whole inner subset)
+/// and the GOTO ending an arm of a switch or an if, right after the arm's
+/// value (`m[switch(k, a = 1L, b = 2L), j] <- v`, whose last arm jumps
+/// too, so no path falls into the label: the first index's code is the
+/// whole switch, its last GOTO included).
 // R: cmp.R:cmpSubsetDispatch, cmpSubassignDispatch, cmpSwitch, cmpIf
 fn meet_carrying(t: &mut Tr, to: usize, st: Vec<Item>, next: Reg) -> Result<(), Need> {
     let k = t.ix.get(to).ok_or(Need::Fail)?;
@@ -605,6 +672,15 @@ fn join_open(into: &mut Vec<usize>, from: &[usize]) {
     }
 }
 
+/// The `_N` subset the instruction being translated (a `VECSUBSET`,
+/// `MATSUBSET`, `SUBSET_N` or their assignments') ends: the one whose label
+/// is the next instruction (cmpSubsetDispatch and cmpSubassignDispatch put
+/// it there). Any begun inside it is over too: its own end was dead code
+/// (`x[[x[[return(7L)]]]]`: the inner `VECSUBSET2` after the RETURN never
+/// runs, and its label, where the outer one's is, is reached by the inner
+/// dispatch's jump only). A complex assignment's getter or setter is not
+/// dropped so: pass 1 walks to its end when it is dead code ([`Tr::walk`]),
+/// and its assignment's end counts the steps ([`Assign::begun`]).
 // R: cmp.R:cmpSubsetDispatch, cmpSubassignDispatch
 fn end_subset(t: &mut Tr) -> Result<Sub, Need> {
     let next = t.code.get(t.cur + 1).map(|c| c.at).ok_or_else(mismatch)?;
@@ -679,6 +755,35 @@ enum Label {
     Tables,
 }
 
+/// bcEval's jumping instructions, each with its labels and what it leaves
+/// there: the closed list. [`successors`] reads it, and so does every jump
+/// the translation meets: through [`meet_jump`], except `BASEGUARD`'s,
+/// whose carry is made at its label (the last row). A jumping opcode is in
+/// it or is not translated (`Need::Fail`).
+///
+/// | opcode | label | carries |
+/// |---|---|---|
+/// | `GOTO` | operand 0 | an arm's value ([`Carry::ArmValue`]) |
+/// | `BRIFNOT` | operand 1 | nothing (the test popped) |
+/// | `SWITCH` | its offset tables | nothing (the value popped) |
+/// | `STARTFOR` | operand 2 | nothing (the loop's state) |
+/// | `STEPFOR` | operand 0 | nothing (back to the body) |
+/// | `STARTLOOPCNTXT` | operand 1 | nothing (a `break`'s landing) |
+/// | `AND1ST`, `OR1ST` | operand 1 | the first operand's value, the result |
+/// | `STARTSUBSET`, `STARTSUBSET2` and their `_N` | operand 1 | a method's value |
+/// | `STARTSUBASSIGN`, `STARTSUBASSIGN2` and their `_N` | operand 1 | a method's value |
+/// | `BASEGUARD` | operand 1 | the call's value `eval` pushes, where its label is reached ([`Comp::guard_joins`]; the failed guard's path alone: [`carry_open`]) |
+///
+/// Not in it, as they jump to no label:
+/// - `RETURNJMP` leaves through the function's context (`findcontext`);
+///   it is translated, and [`falls_through`] says it does not fall
+///   through;
+/// - `DOLOOPNEXT` and `DOLOOPBREAK` leave through the loop's context;
+///   cmp.R never emits them, they are not translated, and
+///   [`falls_through`] counts them as falling through.
+///
+/// `STARTC` (bcEval: "no longer used") jumps to a label; cmp.R never emits
+/// it, and it is not translated.
 // R: eval.c:bcEval (every `pc = codebase + label`), DO_STARTDISPATCH,
 // DO_START_ASSIGN_DISPATCH and their _N forms, DO_BASEGUARD
 fn jump_of(op: u8) -> Option<(Label, Carry)> {
@@ -922,6 +1027,9 @@ impl<'g> Comp<'g> {
         let cenv =
             if self.bc.as_ref().is_some_and(|c| c.is_check()) { Cenv::for_check() } else { Cenv::for_translation() };
         let mut p = Comp::new(self.cx, self.st, Profile::Bc, Some(cenv));
+        // (the constants pool grows as constants are used, not sized from
+        // the code's constants: `mkCode` takes any, and a code may use few
+        // of a long list's)
         let r = p.alloc();
         // SAFETY: the caller's contract.
         let plan = match unsafe {
@@ -941,6 +1049,17 @@ impl<'g> Comp<'g> {
         unsafe { self.pass::<false>(dec, &reach, consts, PosIndex::default(), Some(plan), dst) }.map(drop)
     }
 
+    /// The code of instructions `from..to` of `t`'s code (an argument's,
+    /// which leaves its value), a code object for `arg`, kept on it as a
+    /// call's argument code is ([`crate::code::cache_on`]: what
+    /// [`crate::bcassign`]'s evaluation of the argument runs). A code with
+    /// a RETURN that ends this code (its own or a part's inside it,
+    /// [`Comp::part_returns`]) is returned instead, for the step to hold
+    /// (`S_PARTS`): another compile of the same expression (a promise's,
+    /// whose RETURN is RETURNJMP) would replace it on the expression. A
+    /// RETURN counts whether or not it is reachable, as V2 counts each
+    /// `return` it compiles (`{ repeat stop(); return(1) }`).
+    ///
     /// # Safety
     /// `t`'s constants are live; `arg` is a live call.
     unsafe fn slice_code(&mut self, t: &Tr, from: usize, to: usize, arg: Sexp) -> Result<Option<Sexp>, Need> {
@@ -985,6 +1104,9 @@ impl<'g> Comp<'g> {
         // SAFETY: as above.
         unsafe {
             if returns > 0 {
+                // (the step's own: neither on the expression nor in the
+                // translation cache, whose plans hold no code; a check's
+                // parts inside it are checked)
                 let built = sub.build_verified(v, arg, None)?;
                 if let (Some(parts), Some(inner)) = (self.check_parts.as_mut(), sub.check_parts.as_mut()) {
                     parts.append(inner);
@@ -1056,9 +1178,19 @@ impl<'g> Comp<'g> {
             loop_ends: Vec::new(),
             eindex: None,
         };
+        // the instructions a jump reaches backwards (a loop's head, a for
+        // body): reached first by falling in, their stack is kept as their
+        // label, so the back-edge's `meet` checks the stack it brings
+        // against the one the instruction was translated with, as it does
+        // for a forward jump (#976: a mutated STEPFOR jumping elsewhere ran
+        // the loop's step on another stack)
+        // ([`reachable`] found them, as it walked the reached jumps: in
+        // ascending order, with a cursor the walk below advances)
         let (live, back) = (&reach.live, &reach.back);
         // (empty, allocating nothing, in code without a `for` loop)
         let vis_all = if reach.has_for { vis_all_at(&t.code) } else { Vec::new() };
+        // (set at each instruction in code with a loop; false throughout
+        // otherwise, whatever a pass that failed before left)
         self.vis_all = false;
         let mut back_at = 0;
         let mut next_back = back.first().copied().unwrap_or(usize::MAX);
@@ -1115,6 +1247,13 @@ impl<'g> Comp<'g> {
             }
             // a label: the stack a jump left there, met by control falling in
             match (t.at[k].label.clone(), fell) {
+                // a path falling in with values the label's state lacks: a
+                // non-tail numeric switch's empty alternative, whose stop()
+                // call cmp.R lets fall into the default. Should `stop`
+                // return (a redefinition), bcEval goes on with that value
+                // left on its stack, a later operation's operand: that path
+                // raises "not implemented yet" instead (AGENTS rule 6);
+                // the jumps to the label go on as the code says
                 (Some((st, next, open)), true)
                     if st.len() < t.stack.len()
                         && next <= self.next
@@ -1193,6 +1332,12 @@ impl<'g> Comp<'g> {
                     }
                 }
             }
+            // (a value `RETURN` or `RETURNJMP` returns, next or through
+            // GOTOs: `return(x)`'s operand is in tail position, its
+            // visibility the function's, though cmp.R compiles it outside
+            // the tail (make.nonTailCallContext), so a branch of
+            // `return(if ...)` jumps to the RETURN; bcEval's loads set
+            // R_Visible either way)
             let tail = returns_after(&t.code, k + 1);
             if reach.has_for {
                 self.vis_all = vis_all[k];
@@ -1258,6 +1403,10 @@ impl<'g> Comp<'g> {
                     unsafe { self.start_walk(&mut t, k, end)? };
                 }
             }
+            // the code toward the next slot begins after an instruction that
+            // wrote the top one (not after a pop or a jump; a RETURN walked
+            // past leaves its operand: the next index's code begins after
+            // it)
             if exit || !matches!(i.op, POP | BRIFNOT | SWITCH | RETURN | RETURNJMP | ENDLOOPCNTXT | GOTO | BASEGUARD) {
                 let d = t.stack.len();
                 if t.open.len() <= d {
@@ -1525,6 +1674,12 @@ impl<'g> Comp<'g> {
         self.emit(ld);
     }
 
+    /// At a loop's STEPFOR or ENDLOOPCNTXT, which read the loop's state
+    /// off bcEval's stack from its top: with the loop's flag `f` set, a
+    /// region's entry is above it, and GNU R fails (an empty error, a C
+    /// stack overflow, a segfault); that path raises "not implemented
+    /// yet" (AGENTS rule 6). The `BrFalse` and the `ErrorCall` are
+    /// `F_LINK` (the crosscheck's).
     // R: eval.c:bcEval (STEPFOR, ENDLOOPCNTXT: GET_FOR_LOOP_INFO,
     // POP_LOOP_LOCALS, BCNPOP_AND_END_CNTXT)
     fn link_check(&mut self, f: Reg) -> Result<(), Need> {
@@ -1618,6 +1773,12 @@ impl<'g> Comp<'g> {
                         // (no value carried: the loop's label)
                         return meet(t, to, st, self.next);
                     }
+                    // No enclosing flagged `LoopCtx`: jumping out of an
+                    // `INCLNKSTK` region leaves a stale entry on GNU R's
+                    // `R_BCNodeStackTop` (leaking until `nodeStackOverflowError`
+                    // or corrupting an enclosing `STEPFOR`/`ENDFOR`). Translate
+                    // the site as a runtime refusal rather than failing
+                    // translation or diverging from GNU R's stack semantics.
                     let nil = self.nil();
                     self.unimplemented(nil, LINK_REGION_JUMP)?;
                     let raise = self.pc() - 1;
@@ -1828,6 +1989,11 @@ impl<'g> Comp<'g> {
                 let Fun::Builtin { prim, internal } = f.fun else { return Err(Need::Fail) };
                 // SAFETY: a live constant.
                 if !unsafe { check::proper_call(call) } {
+                    // cmpBuiltin's `e` of `.Internal(list(f, ...))` is the
+                    // list (cmpDotInternalCall), and bcEval hands the
+                    // builtin that list as its call; robigo-rt's builtins
+                    // take a call. The instruction raises; the rest of the
+                    // code runs as GNU R's
                     self.unimplemented(call, "CALLBUILTIN of a constant that is not a call")?;
                     self.push_at(t, f.dst, starts);
                     return Ok(());
@@ -1860,6 +2026,8 @@ impl<'g> Comp<'g> {
                 // SAFETY: a live primitive.
                 let special = |o: usize| unsafe { self.st.objs[o].bind(self.cx).sexp().typ() } == SPECIALSXP;
                 match off.map(|o| (o, self.st.defs[o].kind)) {
+                    // pass 1 wants the stack only (a special's code caches
+                    // its arguments' code on them)
                     Some((o, _)) if planning && special(o) => {}
                     // a language special: what its PRIMFUN does, compiled
                     // (except `quote`, so CALLSPECIAL keeps live RTRACE(quote))
@@ -1904,6 +2072,11 @@ impl<'g> Comp<'g> {
                 let r = self.push(t);
                 // SAFETY: a live constant.
                 if !unsafe { check::proper_pairlist(formals) } {
+                    // GNU R's MAKECLOSURE makes a closure of any formals
+                    // (mkCLOSXP checks only the body: cmp.R compiles
+                    // `function`(x, body) so); robigo-rt's closures take a
+                    // pairlist. The instruction raises; the rest of the code
+                    // runs as GNU R's
                     return self.unimplemented(fb, "MAKECLOSURE of formals that are not a pairlist");
                 }
                 let mut m = Ins::new(Op::MkClosure);
@@ -2160,6 +2333,10 @@ impl<'g> Comp<'g> {
                 self.push_at(t, f.dst, starts);
             }
             CHECKFUN => {
+                // the function computed into its register: a call's frame,
+                // its value's register below it (`attempt to apply
+                // non-function` is the call's to raise, before any
+                // argument is evaluated)
                 let from = t.open.get(t.stack.len().wrapping_sub(1)).copied().unwrap_or(0);
                 let Some(Item { what: What::Val(r), starts }) = t.stack.pop() else { return Err(Need::Fail) };
                 let dst = self.reserve(t, r, &starts)?;

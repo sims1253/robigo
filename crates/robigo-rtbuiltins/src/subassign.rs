@@ -163,6 +163,9 @@ pub fn enlarge_vector(cx: &mut Cx, x: Root<'_>, newlen: usize) -> RResult<()> {
             RAWSXP => 1,
             _ => unreachable!("robigo: EnlargeVector of a non-vector"),
         };
+        // Count header + alignment slack (64 bytes) so a payload just under
+        // LARGE whose total allocation size reaches LARGE still uses
+        // alloc_rooted (docs/g3.md §3 item 3).
         if cap.saturating_mul(elem_bytes).saturating_add(64) >= robigo_rtcore::LARGE {
             enlarge_rooted(cx, s, x, st, len, newlen, cap, names, o)?;
         } else {
@@ -528,6 +531,8 @@ fn delete_list_elements(cx: &mut Cx, x: Root<'_>, which: &Subscript, out: Out<'_
     })
 }
 
+/// `CLEAR_VECTOR(x)`: a list's elements set to NULL (releasing their
+/// counts) once it has been replaced by a new one.
 fn clear_vector(cx: &mut Cx, x: Root<'_>) -> RResult<()> {
     if matches!(x.bind(cx).sexptype(), VECSXP | EXPRSXP) && !cx.shared(x.bind(cx)) {
         cx.owned_list(x)?.set_all_na();
@@ -545,6 +550,9 @@ fn assign_loop(idx: &Subscript, ny: usize, mut f: impl FnMut(usize, usize)) {
     }
 }
 
+/// `VectorAssign(call, rho, x, s, y)`: the vector in root `x` (made unique
+/// by the caller) assigned `y` at the positions of the subscript `s`; the
+/// root then holds the result.
 // R: subassign.c:VectorAssign
 fn vector_assign(cx: &mut Cx, call: Root<'_>, x: Root<'_>, s: Root<'_>, y: Root<'_>, env: Root<'_>) -> RResult<()> {
     // the simple scalar case
@@ -916,6 +924,15 @@ fn assign_elements_package_altrep(
     })
 }
 
+/// `XLENGTH(y)` as `MatrixAssign` and `ArrayAssign` read it, with no type
+/// check: a vector's length; of a node that is not a vector, the word that
+/// is its first field. That is a pointer for NULL (its CAR, R_NilValue),
+/// a symbol, pairlist, call, closure, environment or byte code, so a huge
+/// length ("not a multiple of replacement length" for any element); an
+/// external pointer's address (0 for a NULL one: "replacement has length
+/// zero"); 4 for a weak reference (a list of 4). A builtin's or special's
+/// is its offset in GNU R's `R_FunTab`, which robigo's primitives do not
+/// carry, and an S4 object's is not set: both refused.
 // R: subassign.c:MatrixAssign, ArrayAssign (XLENGTH of a non-vector)
 fn array_value_length(cx: &mut Cx, y: Root<'_>) -> RResult<usize> {
     let yv = y.bind(cx);
@@ -948,6 +965,9 @@ fn is_matrix(x: Ref<'_>) -> bool {
     attrib::dims(x).is_some_and(|d| d.len() == 2)
 }
 
+/// The checks `MatrixAssign` and `ArrayAssign` make of `n` positions
+/// (`any_na`: one is NA) and a value of length `ny`, in their order
+/// (`na_first`: MatrixAssign tests the NAs before the lengths).
 fn array_assign_checks(cx: &mut Cx, n: usize, ny: usize, any_na: bool, na_first: bool) -> RResult<()> {
     let na = |cx: &mut Cx| {
         if ny > 1 && any_na {
@@ -1002,6 +1022,8 @@ fn array_assign_elements(
     })
 }
 
+/// `MatrixAssign(call, rho, x, s, y)`: `x[i, j] <- y` of the matrix in root
+/// `x` (made unique by the caller), each subscript along its extent.
 // R: subassign.c:MatrixAssign
 fn matrix_assign(
     cx: &mut Cx,
@@ -1031,6 +1053,9 @@ fn matrix_assign(
     array_assign_elements(cx, call, x, y, flat, "matrix", env)
 }
 
+/// `ArrayAssign(call, rho, x, s, y)`: `x[i, j, k, ...] <- y` of the array
+/// in root `x` (made unique by the caller), the first subscript varying
+/// fastest.
 // R: subassign.c:ArrayAssign
 fn array_assign(
     cx: &mut Cx,
@@ -1654,6 +1679,11 @@ fn simple_list_assign(cx: &mut Cx, x: Root<'_>, sub: Root<'_>, y: Root<'_>, ind:
         let mut nx = rlength(cx, x.bind(cx));
         let stretch = indx.stretch;
         if stretch > 0 {
+            // allocList(stretch - nx), tagged by a character subscript of
+            // that length, appended (listAppend). GNU R passes `(int)(stretch - nx)`
+            // to `allocList` (subassign.c:1437) and converts `stretch` to `int`,
+            // so bound `stretch` at `i32::MAX` and raise an R error past it
+            // rather than consing without bound (#1123).
             if stretch > i32::MAX as usize {
                 return Err(cx.error(&format!("cannot allocate vector of length {stretch}")));
             }

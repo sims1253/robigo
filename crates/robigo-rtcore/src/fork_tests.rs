@@ -1,3 +1,23 @@
+//! The process's fork handlers (robigo-heap's `fork.rs`), one test per lock:
+//! another thread holds the lock while this one forks, and the child must
+//! still start an isolate, write the environment (`Sys.setenv`'s writer)
+//! and intern a new symbol. Without the handlers the child inherits the
+//! lock held by a thread it does not have, and blocks forever.
+//!
+//! **Each test runs in a process of its own** ([`isolated`]): the test
+//! binary run again for that test alone. A fork copies every lock of the
+//! process, std's own included, and libtest's other threads start and end
+//! all the time (each test is a thread): a fork while one of them holds
+//! std's thread-start lock (`thread_info::set_current_info`) leaves the
+//! child a lock no thread of it releases, and the child's first thread
+//! start hangs there. No fork handler of ours can cover std's locks, so a
+//! test whose child starts threads forks while its process has no other
+//! thread starting or ending (libtest's runs the one test, started before
+//! it); a test's own holder threads may end during its fork only when its
+//! child starts none. The timeout is
+//! the outer process's: it kills the test's process group (the test, and
+//! any child it forked) and reports it, so the forking process starts no
+//! watchdog thread either.
 #![allow(unsafe_code)]
 
 use crate::OwnedIsolate;
@@ -34,6 +54,8 @@ fn child_work(steps: i32) -> i32 {
         }
         step(b'N');
         let _ = cx.install(format!("robigo_fork_test_{}", std::process::id()).as_bytes()).unwrap();
+        // a session's temporary directory registered and forgotten (the
+        // registry's lock; no `rm` process: a child may not be allowed one)
         step(b'T');
         let d = crate::clib::mkdtemp(b"/tmp/robigo-fork-test-XXXXXX", robigo_inputs::Why::blocks("a test"))
             .expect("the child's mkdtemp");
@@ -84,6 +106,9 @@ pub(crate) fn isolated(name: &str, secs: u64) -> bool {
         .spawn()
         .expect("the fork test's process");
     let pid = child.id() as i32;
+    // the leader's end observed without reaping it (waitid's WNOWAIT): its
+    // zombie keeps the group's id, so nothing below can reach a group that
+    // reused it
     let until = Instant::now() + Duration::from_secs(secs);
     let ended = loop {
         // SAFETY: a zeroed siginfo is plain data, valid as an out-argument.
@@ -105,6 +130,9 @@ pub(crate) fn isolated(name: &str, secs: u64) -> bool {
         }
         std::thread::sleep(Duration::from_millis(10));
     };
+    // the group's other members (the test's children it left behind),
+    // killed, as is the leader if it did not end; only then the leader
+    // reaped and the outcome reported
     let others = group_members(pid);
     if !ended || !others.is_empty() {
         // SAFETY: our own process group, its id held by the unreaped leader.
@@ -163,6 +191,10 @@ pub(crate) fn watchdog(what: &'static str, secs: u64) -> Watchdog {
     Watchdog(done)
 }
 
+/// Abort the process, saying why on fd 2 if that does not block: the raw
+/// `write(2)` (not `eprintln!`: std's stderr lock may be the stuck one)
+/// runs on a thread of its own, and the abort follows a short wait whether
+/// or not it finished (a full stderr pipe can block it).
 pub(crate) fn abort_saying(msg: &str) -> ! {
     let msg = msg.to_owned();
     let _ = std::thread::Builder::new().spawn(move || {
@@ -189,6 +221,9 @@ pub(crate) fn reap(pid: i32) {
     {}
 }
 
+/// The fork tests, one at a time: each forks while its own lock is held,
+/// and another test's fork would enter `prepare` and release this one's
+/// holder before this test's fork does.
 fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     ONE.lock().unwrap_or_else(|e| e.into_inner())
@@ -245,8 +280,24 @@ fn step_pipe(what: &str) -> [i32; 2] {
     fds
 }
 
+/// Fork while another thread holds a lock (`hold` returns its guard), and
+/// check that the child finishes `child_work`.
+///
+/// The overlap is observed, not timed: the holder releases only once a fork
+/// has entered the `prepare` handler (`robigo_heap::fork_prepares`). The
+/// counter is bumped before `prepare` takes its locks. `prepare` takes
+/// every one of them, so it must wait until the holder releases this one,
+/// and the fork happens only once `prepare` holds it. The child therefore
+/// starts with the lock owned by its own (forking) thread, which `child`
+/// releases. Without the handlers no `prepare` runs: the holder gives up
+/// after 2 s, by which time the fork has happened with the lock held, and
+/// the child blocks for ever (the negative control: with registration
+/// disabled, every one of these tests times out).
 fn fork_while_held<G: 'static>(what: &'static str, hold: fn() -> G) {
     let _one = one_at_a_time();
+    // load-bearing: starting an isolate publishes this crate's fork locks
+    // (`with_options` repeats the constructor's `set_fork_locks`), so the
+    // test means the same if a linker dropped the constructor
     drop(OwnedIsolate::new());
     let _dog = watchdog(what, 60);
     let (held_tx, held_rx) = mpsc::channel();

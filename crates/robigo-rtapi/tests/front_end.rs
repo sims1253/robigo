@@ -5,6 +5,10 @@ use std::process::Command;
 #[path = "common/db_tree.rs"]
 mod db_tree;
 
+/// cargo's robigo-rt by its resolved path: the binary names itself by
+/// `current_exe()`, which on some systems keeps the spelling it was started
+/// by, on others resolves it (Linux), so the cases that read its own path
+/// back start it by the one spelling both give.
 fn rt_bin() -> std::path::PathBuf {
     std::fs::canonicalize(env!("CARGO_BIN_EXE_robigo-rt")).expect("resolving robigo-rt's path")
 }
@@ -62,12 +66,16 @@ fn normalized(p: &Path) -> std::path::PathBuf {
 fn r_home_defaults_to_the_checkout_s_tree() {
     let tree = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.robigo/rt-home");
     let mut cmd = front_end(&[("ROBIGO_RT_CHECKOUT", ""), ("ROBIGO_RT_BOOT", "stage0")]);
+    // (base's whole source, evaluated: rt-ci's modes are not this case's
+    // subject, and torture would make that slow)
     db_tree::without_modes(&mut cmd);
     cmd.args(["-e", r#"cat(R.home(), Sys.getenv(c("R_SHARE_DIR", "R_INCLUDE_DIR", "R_DOC_DIR")), sep = "\n")"#]);
     let out = cmd.output().expect("running robigo-rt");
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let got: Vec<String> = String::from_utf8(out.stdout).unwrap().lines().map(str::to_owned).collect();
     assert!(Path::new(&got[0]).is_absolute(), "{got:?}");
+    // compared lexically: `R_HOME` is spelled as the front end resolved it,
+    // not canonicalized (no symlinks resolved)
     assert_eq!(normalized(Path::new(&got[0])), normalized(&std::path::absolute(tree).unwrap()), "{got:?}");
     for (i, d) in ["share", "include", "doc"].iter().enumerate() {
         assert_eq!(got[i + 1], format!("{}/{d}", got[0]));
@@ -415,6 +423,8 @@ fn r_cmd_forwards_the_numeric_option_past_the_renviron_files() {
     );
     std::fs::write(&user_exact, "ROBIGO_NUMERIC=exact\n").unwrap();
     let run = |checkout: &Path, user: bool, args: &[&str]| {
+        // (INSTALL sets LC_COLLATE to C, which robigo does not do yet from
+        // another locale)
         let mut cmd =
             front_end(&[("ROBIGO_RT_CHECKOUT", checkout.as_os_str()), ("LC_ALL", std::ffi::OsStr::new("C.UTF-8"))]);
         if user {
@@ -583,6 +593,8 @@ fn r_cmd_install_runs_in_an_en_us_session() {
     .unwrap();
     let run_in = |var: &str, args: &[&str]| {
         let mut cmd = front_end(&[(var, std::ffi::OsStr::new("en_US.UTF-8")), ("LOCPATH", locpath.as_os_str())]);
+        // (what it tests is the locale and the front end, not the collector:
+        // under the gctorture step's modes this test ran past an hour)
         db_tree::without_modes(&mut cmd);
         for v in ["LC_ALL", "LC_COLLATE", "LC_CTYPE", "LC_TIME", "LC_MONETARY", "LC_MESSAGES", "R_ICU_LOCALE"] {
             if v != var {
@@ -624,6 +636,8 @@ fn r_cmd_install_runs_in_an_en_us_session() {
 
 #[test]
 fn r_cmd_exports_r_ostype() {
+    // (cargo's own scratch directory: the configure script must be
+    // executable where it is, and a noexec /tmp would refuse it)
     let dir = db_tree::home_in(Path::new(env!("CARGO_TARGET_TMPDIR")), "robigo-rt-install-ostype");
     let pkg = dir.join("pkgo");
     for d in [pkg.join("R"), dir.join("lib")] {

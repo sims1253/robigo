@@ -460,6 +460,9 @@ impl Entry {
                 Entry::Locale { mask: *mask, name: name.clone(), result }
             }
             Entry::Given { key, .. } => Entry::Given { key: key.clone(), value: now.given(key).map(<[u8]>::to_vec) },
+            // A record file may come from an untrusted source: never re-load
+            // recorded shared objects or re-run recorded shell commands unless
+            // the caller explicitly opted in (`Now::with_allow_exec(true)`).
             Entry::Dlopen { name, .. } if !now.allow_exec => Entry::Volatile {
                 kind: Kind::Machine,
                 what: format!("a recorded dlopen, not re-loaded without opt-in: {}", String::from_utf8_lossy(name)),
@@ -567,6 +570,8 @@ impl Entry {
             })
         };
         let hex = |i: usize| f.get(i).and_then(|s| u64::from_str_radix(s, 16).ok()).ok_or_else(bad);
+        // (absence is the bare tag with no field: every escaped string, "?"
+        // included, can be a real file name)
         let opt_path = |i: usize| -> Result<Option<Vec<u8>>, String> {
             match f.len() {
                 n if n == i => Ok(None),
@@ -818,6 +823,9 @@ impl Record {
         self.entries.is_empty()
     }
 
+    /// Hash an `Entry::Env` key name with `FxHasher` (shared by both
+    /// `Entry::key_hash`'s `Env` arm and `Recorder`'s flat env arena dedup so
+    /// arena-level and record-level deduplication stay byte-for-byte identical).
     #[inline]
     pub(crate) fn hash_env_name(name: &[u8]) -> u64 {
         use std::hash::Hasher;
@@ -869,6 +877,9 @@ impl Record {
         self.contains_hash(e.key_hash(), e)
     }
 
+    /// `e`, unless the same input is recorded already (the first
+    /// observation is the start's input; a later one may be the start's
+    /// own doing). Whether it was added.
     pub fn add(&mut self, e: Entry) -> bool {
         let hash = e.key_hash();
         if self.contains_hash(hash, &e) {
@@ -995,6 +1006,10 @@ impl Comparison {
     }
 }
 
+/// Compare two `Stat` values for a file under a trusted read-only tree root
+/// (`<R_HOME>`, `<R_HOME>-cache`, or executable path). Unpacking a release
+/// tarball changes inodes, truncates sub-second mtime, and may clear mode bits
+/// via umask, but never adds setuid/setgid or group/world write bits.
 fn tree_stat_matches(old: Stat, cur: Stat) -> bool {
     cur.kind == old.kind
         && cur.size == old.size
@@ -1002,11 +1017,33 @@ fn tree_stat_matches(old: Stat, cur: Stat) -> bool {
         && cur.mtime_ns.div_euclid(1_000_000_000) == old.mtime_ns.div_euclid(1_000_000_000)
 }
 
+/// What a recomputation reads besides the system: the environment as the
+/// process received it (a start writes its own variables before it reads
+/// most of them, the Renviron files' among them, and those are no
+/// input), and the front end's settled values.
 #[derive(Clone, Debug, Default)]
 pub struct Now {
     env: Vec<(Vec<u8>, Vec<u8>)>,
     given: Vec<(String, Vec<u8>)>,
+    /// Whether `Entry::Command` and `Entry::Dlopen` entries from the record
+    /// may be re-executed during comparison. Defaults to `false` so comparing
+    /// an untrusted record file cannot execute arbitrary commands or load
+    /// arbitrary shared objects.
     allow_exec: bool,
+    /// Optional prefix paths (`<R_HOME>`, `<R_HOME>-cache`, executable path)
+    /// for tree-built start images (`<R_HOME>-cache/start/`).
+    ///
+    /// Threat model: tree caches live in read-only, trusted-owner directories
+    /// (owned by the invoking user, root, or the `<R_HOME>` tree owner, with no
+    /// group/world write bits on any path component or the `.rsi` file). Within
+    /// those trusted tree roots, unpacking a release tarball (`tar -xzf`) assigns
+    /// fresh inodes, truncates sub-second mtimes to whole seconds, and may clear
+    /// mode bits via umask. [`tree_stat_matches`] therefore compares
+    /// `(kind, size, mtime_secs)` and rejects any added setuid/setgid or
+    /// group/world write bits (`(cur.mode & !old.mode) & 0o6022 == 0`); same-size,
+    /// same-second content spoofing inside a trusted read-only tree is outside
+    /// this threat model because an attacker who can write into `<R_HOME>` can
+    /// already modify R's base code directly.
     tree_roots: Vec<Vec<u8>>,
 }
 

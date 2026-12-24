@@ -1,3 +1,15 @@
+//! attrib.c's writers (B2a): GNU R's `setAttrib` with the setters of its
+//! special names (`namesgets`, `dimgets`, `dimnamesgets`, `classgets`,
+//! `tspgets`, `commentgets`, `row_names_gets`), and the replacement
+//! builtins over them: `attr<-`, `attributes<-`, `oldClass<-`, `class<-`
+//! (coerce.c's `R_set_class`), `unclass` (objects.c), `names<-`, `dim<-`,
+//! `dimnames<-`, `levels<-` and `.Internal(comment<-)`.
+//!
+//! A setter writes the object in its root in place, as GNU R's do: the
+//! caller has made it one it may write (a builtin by GNU R's rule,
+//! [`writable`]). Values the setters store are rooted throughout; they
+//! reach the object through the facade's writers (`install_attrib`,
+//! `remove_attrib`, `set_tag`, ...), which keep the barrier and the counts.
 use super::{dims, get_value, has_attrib, inherits, is_array, is_vector};
 use crate::coerce::vector::{NA_INTEGER, as_character_factor, as_real, coerce_vector, coerce_vector_with};
 use crate::coerce::{dispatch_or_eval, xlength, xlength_mut};
@@ -148,6 +160,8 @@ pub fn namesgets(cx: &mut Cx, x: Root<'_>, val: Root<'_>) -> RResult<()> {
                 }
                 Ok(i + 1)
             })?;
+            // the loop's test `i < length(vec)` reads the length at each of
+            // its `steps` checks (a package class's Length method each time)
             if x.bind(cx).needs_rooted_altrep() {
                 for _ in 0..steps {
                     cx.altrep_length(x)?;
@@ -220,6 +234,11 @@ pub fn namesgets(cx: &mut Cx, x: Root<'_>, val: Root<'_>) -> RResult<()> {
     })
 }
 
+/// [`namesgets`]' length checks when the object or its names are a
+/// package ALTREP vector: the lengths read in GNU R's order and as often
+/// (each a Length method call): the recycling test, then `checkNames` (if
+/// `checked`: `x` a vector, pairlist or call), whose message reads both
+/// again. Recycling package ALTREP names reads their elements: refused.
 // R: attrib.c:namesgets, attrib.c:checkNames
 #[cold]
 #[inline(never)]
@@ -617,6 +636,9 @@ fn writable<'s>(cx: &mut Cx, s: Scope<'s>, call: Root<'_>, x: Root<'_>, how: Cop
     Ok(r)
 }
 
+/// `attr(x, which) <- value`: `x` is the first argument as given (GNU R
+/// takes `CAR(args)` before matching), `which` and `value` are matched to
+/// `(x, which, value)`.
 // R: attrib.c:do_attrgets (PRIMVAL 0)
 pub fn do_attrgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("attr<-").check_arity(cx, call, args)?;
@@ -643,6 +665,8 @@ pub fn do_attrgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     })
 }
 
+/// `attributes(x) <- value`: the attributes replaced by the named list's
+/// (`dim` first, so that `dimnames` finds it); NULL takes them all away.
 // R: attrib.c:do_attributesgets
 pub fn do_attributesgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("attributes<-").check_arity(cx, call, args)?;
@@ -694,6 +718,9 @@ pub fn do_attributesgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root
         if obj.bind(cx).sexptype() == LISTSXP {
             remove_named(cx, obj, RSym::Names)?;
         }
+        // SET_ATTRIB(object, R_NilValue), SET_OBJECT(object, 0) and, with
+        // no attributes to set, UNSET_S4_OBJECT: each written only when it
+        // changes something (a symbol is a shared constant)
         if has_attrib(obj.bind(cx)) {
             let nil = s.root(cx, cx.nil());
             cx.set_attrib_list(obj, nil);
@@ -980,6 +1007,9 @@ pub fn do_namesgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, 
     })
 }
 
+/// `eval(as.character(value), env)` (R's, which dispatches), and then
+/// `SETCADR(call, R_NilValue)`: the call no longer counts a reference to the
+/// value.
 // R: attrib.c:do_namesgets
 fn as_character<'s>(cx: &mut Cx, s: Scope<'s>, v: Root<'_>, env: Root<'_>) -> RResult<Root<'s>> {
     let call = s.capture(cx, |cx, out| cx.build(out, |cx| cx.lang2(cx.sym(RSym::AsCharacter).into(), v.bind(cx))))?;

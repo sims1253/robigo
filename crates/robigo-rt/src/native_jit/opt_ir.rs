@@ -1,3 +1,23 @@
+//! Verified effectful optimizing IR for G8 whole-closure compilation (`#1277`,
+//! `#1299`, `docs/g3.md` §9.2–§9.3).
+//!
+//! # Core safety & correctness invariants (enforced by [`OptFunction::verify`])
+//!
+//! 1. **SSA dominance:** Every [`ValueId`] is defined once before use and its
+//!    defining block dominates every use (including every [`DeoptState`] snapshot
+//!    that captures it).
+//! 2. **Effect-ordered zero-replay deoptimization:** Every [`OptOp`] is
+//!    classified by [`EffectKind`] (`Pure`, `MayDeopt`, `Effectful`). Whenever a
+//!    deoptimization edge is reachable after an `Effectful` operation at
+//!    `vm_pc = e` in logical frame `d`, that frame's resumed `vm_pc` in the
+//!    [`DeoptState`] MUST be strictly greater than `e` (`vm_pc > e`). Thus no
+//!    committed warning, callback, promise force, or visible store can ever be
+//!    replayed on deoptimization.
+//! 3. **Multi-frame inlining soundness:** Every [`DeoptState`] carries an
+//!    ordered stack of [`FrameSnapshot`]s (`outermost -> innermost`). Every
+//!    non-innermost frame specifies the exact caller register (`dst_reg`) and
+//!    post-call continuation PC (`vm_pc`) where the inner callee's result lands
+//!    when materialized via [`super::deopt::materialize_and_resume`].
 use robigo_heap::Sexp;
 use std::collections::{HashMap, HashSet};
 
@@ -68,6 +88,8 @@ pub struct FrameSnapshot {
     pub dst_reg: Option<u16>,
     pub nargs: u16,
     pub nslots: u16,
+    /// Slot bindings `(slot_index, value)` for formals and any modified locals
+    /// (in exact definition order for GNU R `ls(sorted = FALSE)` fidelity).
     pub slots: Vec<(u16, OptSlotValue)>,
     pub regs: Vec<(u16, OptSlotValue)>,
 }
@@ -104,21 +126,61 @@ pub enum OptOp {
     ConstStr(u32),
     Param(u16),
     ReadSlot(u16),
-    Arith { op: u8, lhs: ValueId, rhs: ValueId, deopt: DeoptId },
-    Arith1 { op: u8, val: ValueId },
-    Relop { op: u8, lhs: ValueId, rhs: ValueId },
+    Arith {
+        op: u8,
+        lhs: ValueId,
+        rhs: ValueId,
+        deopt: DeoptId,
+    },
+    Arith1 {
+        op: u8,
+        val: ValueId,
+    },
+    Relop {
+        op: u8,
+        lhs: ValueId,
+        rhs: ValueId,
+    },
     Not(ValueId),
-    Logic { op: u8, lhs: ValueId, rhs: ValueId },
+    Logic {
+        op: u8,
+        lhs: ValueId,
+        rhs: ValueId,
+    },
 
     // ---- Speculative guards (MayDeopt) ----
-    GuardBase { sym: Sexp, deopt: DeoptId },
-    GuardType { val: ValueId, expected: OptType, deopt: DeoptId },
-    ReadFreeScalar { sym: Sexp, expected: OptType, deopt: DeoptId },
+    GuardBase {
+        sym: Sexp,
+        deopt: DeoptId,
+    },
+    GuardType {
+        val: ValueId,
+        expected: OptType,
+        deopt: DeoptId,
+    },
+    ReadFreeScalar {
+        sym: Sexp,
+        expected: OptType,
+        deopt: DeoptId,
+    },
     ForceDeopt(DeoptId),
 
     // ---- Effectful ops (never reordered across effects, never replayed) ----
-    WriteSlot { slot: u16, val: ValueId, post_deopt: DeoptId },
-    WriteSuperVar { sym: Sexp, val: ValueId, pre_deopt: DeoptId, post_deopt: DeoptId },
+    WriteSlot {
+        slot: u16,
+        val: ValueId,
+        post_deopt: DeoptId,
+    },
+    /// Super-assign `sym <<- val` in the closure's enclosing environment
+    /// (`setVar` via runtime ABI helper). Deopts at `pre_deopt` BEFORE
+    /// committing if the binding is locked/active/missing; once committed,
+    /// subsequent deopts resume strictly past `vm_pc` (`post_deopt`).
+    WriteSuperVar {
+        sym: Sexp,
+        val: ValueId,
+        pre_deopt: DeoptId,
+        post_deopt: DeoptId,
+    },
     SetVis(bool),
 }
 
@@ -187,6 +249,12 @@ pub struct OptBlock {
     pub term: OptTerm,
 }
 
+/// Descriptor of an inlined callee attached to an [`OptFunction`].
+///
+/// Stores ONLY immortal symbols and stable `code_stamp`s (never movable heap
+/// `CLOSXP` / `Code` pointers), so a compiled unit stays 100% safe across
+/// moving GC (`ROBIGO_GC_MOVE=1`) and automatically validates callee identity
+/// on entry!
 #[derive(Clone, Debug)]
 pub struct InlinedCalleeMeta {
     pub frame_depth: u16,

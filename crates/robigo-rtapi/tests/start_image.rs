@@ -75,6 +75,9 @@ fn run_rt_with_pkgs(cache: &Path, default_pkgs: Option<&str>, args: &[&str], env
     cmd.env("LC_ALL", "C.UTF-8")
         .env("LANG", "C.UTF-8")
         .env("TZ", "UTC")
+        // Distinct from tree-built images (which unset PAGER) so user-cache
+        // capture/invalidation/corruption/pruning tests always exercise the
+        // user cache rather than short-circuiting on the test tree's image.
         .env("PAGER", "cat")
         .env("XDG_CACHE_HOME", cache);
     if let Some(p) = default_pkgs {
@@ -211,6 +214,9 @@ fn invalidation_on_env_var_and_file_change() {
     let renv = tmp.path().join("Renviron.user");
     std::fs::write(&renv, "ROBIGO_TEST_VAR=one\n").unwrap();
 
+    // Capture with PAGER=cat and Renviron.user=one (neither PAGER nor
+    // Renviron.user's contents are in lookup_key_hex: invalidation MUST come
+    // from the authenticated StartInputs manifest!).
     let base_env = [
         ("ROBIGO_START_IMAGE", "1"),
         ("ROBIGO_START_IMAGE_DEBUG", "1"),
@@ -594,6 +600,8 @@ fn stage4_tree_cache_hit_and_moved_tree_fallback() {
         &tree_a.join(".robigo").join("rt-home-db-cache"),
     );
     let _ = std::fs::remove_dir_all(tree_a.join(".robigo").join("rt-home-db-cache").join("start"));
+    // Normalize `<R_HOME>` and `<R_HOME>-cache` to 0755 so hosts with umask 0002
+    // do not produce group-writable 0775 dirs that the tree trust gate refuses.
     std::fs::set_permissions(tree_a.join(".robigo").join("rt-home-db"), std::fs::Permissions::from_mode(0o755))
         .unwrap();
     std::fs::set_permissions(tree_a.join(".robigo").join("rt-home-db-cache"), std::fs::Permissions::from_mode(0o755))

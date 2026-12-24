@@ -268,6 +268,8 @@ fn r_binary(cx: &mut Cx, op: ArithOp, call: Root<'_>, x: Root<'_>, y: Root<'_>, 
             return Ok(());
         }
     }
+    // the integer overflow flag and the count of accuracy losses come back
+    // from the attempt that succeeded: its warnings follow, in GNU R's order
     let (naflag, lost) = cx.build_with(out, |cx| {
         let (xv, yv) = (x.bind(cx), y.bind(cx));
         let (mut naflag, mut lost) = (false, 0usize);
@@ -629,6 +631,8 @@ fn alloc_real_binary<'g>(
     Ok((v, lost))
 }
 
+/// Out-of-line `alloc_with` fast path for mixed `REALSXP`/`INTSXP` `+ - * /`
+/// so `alloc_real_binary`'s `(Real, Real)` path stays compact and inlined.
 #[inline(never)]
 fn alloc_real_int_binary<'g>(
     cx: &'g Cx,
@@ -820,6 +824,11 @@ impl Plan {
     }
 }
 
+/// The errors GNU R raises after computing, setting the result's
+/// attributes: `tspgets` (a time series of the wrong length) and
+/// `classgets` (a factor class on a non-integer). With `error()`, so they
+/// come after the computation's warnings.
+/// `dimgets` product-vs-length check for a binary array result of length `n`.
 // R: attrib.c:dimgets
 pub(crate) fn dim_late_error(shape: Shape, strip: Option<Side>, x: Ref<'_>, y: Ref<'_>, n: usize) -> Option<String> {
     if let Shape::Array(Some(side)) = shape
@@ -922,6 +931,11 @@ where
     Ok(v.finish().into())
 }
 
+/// `R_binary`/`do_relop_dflt`/`lbinary`'s shape attributes on a result of
+/// length `n`: `dim` and `dimnames`, or `names`. `R_binary` installs the
+/// first names whose length is `n`'s (`XLENGTH(val) == xlength(xnames)`,
+/// a missing one counting as length 0); `do_relop_dflt` and `lbinary` the
+/// first that exists and has `n`'s length (`present_first`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn binary_shape<'g>(
     cx: &'g Cx,
@@ -999,6 +1013,9 @@ fn real_arg<'g>(x: Ref<'g>) -> RealArg<'g> {
     }
 }
 
+/// An operand coerced to complex (`ComplexFromInteger`,
+/// `ComplexFromLogical`, `ComplexFromReal`): an NA is NA in the real part
+/// and 0 in the imaginary (GNU R is built without `NA_TO_COMPLEX_NA`).
 // R: coerce.c:ComplexFromInteger, coerce.c:ComplexFromReal
 fn cplx<'g>(x: Ref<'g>) -> std::borrow::Cow<'g, [Rcomplex]> {
     use std::borrow::Cow;

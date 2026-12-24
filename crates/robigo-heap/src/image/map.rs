@@ -5,6 +5,9 @@ pub(crate) struct Mapping {
     base: *mut u8,
     len: usize,
     how: How,
+    /// Bytes from `base` that hold process objects the process took over
+    /// (the shared constants, adopted symbols): they stay until the process
+    /// ends, so a dropped heap gives back only what follows.
     keep: usize,
 }
 
@@ -72,6 +75,8 @@ impl Drop for Mapping {
                     // process kept points into it.
                     unsafe { std::alloc::dealloc(self.base, layout) }
                 }
+                // (with a part kept, the whole allocation is: one cannot be
+                // given back in part)
             }
         }
     }

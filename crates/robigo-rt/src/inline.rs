@@ -1,3 +1,46 @@
+//! Pure-closure inlining (docs/g3.md §9.2's carry-over from perf-vm; §12:
+//! "a context per call GNU R makes one for, or deopt before it can be
+//! read").
+//!
+//! A call from compiled code of a closure whose body is pure runs the body
+//! inline when nothing a real call would make can be observed. A pure body
+//! loads constants, reads its formals, its locals and its enclosure's
+//! bindings, assigns its locals (not its formals), does scalar arithmetic
+//! and comparisons, branches, and calls other pure closures. It has no
+//! frame, context or promise objects. Its registers and its frame's slots
+//! are local arrays, and its arguments are forced lazily, as the real call
+//! would force them, from the caller's expressions.
+//!
+//! The run keeps GNU R's counts as the real call keeps them: the entry's
+//! depth and `bcEval` poll count, each force's counts ([`crate::early::early_force`]),
+//! the evaluation points, `R_Visible`. It gives up before anything
+//! observable: a count that would poll, the depth limit, a slow path (an
+//! error, a warning, a coercion), a value it cannot read without running
+//! code (an unforced promise, an active binding), or a call it cannot run
+//! inline. Nothing has happened by then but those counts, so they are put
+//! back and the real call runs from where the inline run began, after the
+//! call's entry safepoint. The run reaches no safepoint and never collects:
+//! its one allocation, a `<<-` value's box, is refused when a collection
+//! is due (and the run gives up), so nothing can move or free the raw
+//! objects it holds.
+//!
+//! A body may be byte code or `Eval` code, GNU R's AST, which is what GNU R
+//! runs for a closure its JIT never compiles (a small one defined inside
+//! another function). `Eval` code counts every evaluation it makes, and its
+//! instructions say where. It also checks at each statement whether its
+//! source was written ([`Op::Resume`]), and calls guarded functions by
+//! name. An `Eval` body may call the builtins [`pure_builtin`] knows, not
+//! closures.
+//!
+//! A `<<-` (`setVar` from the enclosure) is a buffered write ([`WriteLog`]):
+//! the run boxes the value, finds the binding `setVar` would write (none:
+//! give up), and logs it. Its own later reads of that variable from the
+//! same enclosure see the logged value; a read of the name from anywhere
+//! else (another enclosure, the caller's frame) or a lookup of it as a
+//! function gives up. Reads never take a caller's early values, which a
+//! real call's entry would have dropped. A run that ends commits the log
+//! as `setVar` would have written it; a give-up drops it, so the real call
+//! writes once.
 #![allow(unsafe_code)]
 
 use crate::code::View;
@@ -56,6 +99,13 @@ unsafe fn decide(cx: &Cx, code: Sexp, op: Sexp, hdr: *mut Header) -> bool {
     nf.is_some()
 }
 
+/// Decode the qualifying `code` once ([`decode`]) and keep the table on it:
+/// its attribute word, a one-cell pairlist whose CAR is the table (a
+/// RAWSXP), so the collector traces it with the code and moves it with
+/// it. Nothing is kept when an allocation is refused for a due collection
+/// (this allocates without collecting): the run then takes each
+/// instruction alone.
+///
 /// # Safety
 /// `code` is live qualifying closure code; nothing collects meanwhile.
 #[cold]
@@ -66,6 +116,8 @@ unsafe fn store_program(cx: &Cx, code: Sexp) {
     unsafe {
         let table = decode(&View::of(code));
         let steps: Vec<Fused> = table.iter().copied().filter(|f| f.kind != F_NONE).collect();
+        // (a table costs every instruction a byte's test: kept only where a
+        // compare-and-branch or a call is fused, which save several)
         if !steps.iter().any(|f| matches!(f.kind, F_CMP_BR | F_CALL_FUN)) || steps.len() > u8::MAX as usize {
             return;
         }
@@ -102,6 +154,9 @@ unsafe fn program(cx: &Cx, code: Sexp, nins: usize) -> (*const u8, *const Fused)
         if a == cx.nil().sexp() {
             return (std::ptr::null(), std::ptr::null());
         }
+        // (a table is its bytes, 8-aligned, then at least one step: never
+        // as short as an argument shape the code got as argument code,
+        // MIN_TABLE)
         let raw = a.car();
         let (len, head) = (raw.std_len() as usize, nins.next_multiple_of(8));
         if len < head + size_of::<Fused>() {
@@ -173,6 +228,12 @@ unsafe fn qualifies(cx: &Cx, code: Sexp, op: Sexp) -> Option<usize> {
                 | Op::SetVis
                 | Op::Nop => true,
                 Op::GetVar => v.k(i.e).gp() & robigo_rtcore::DDVAL == 0 && (i.f as usize) <= n,
+                // a store into a local's slot. Not a formal's: the real
+                // call's promise for it, dropped from the frame by the
+                // store, keeps the references to its expression and value
+                // that GNU R's cleanup releases only for promises the frame
+                // still binds (eval.c:R_CleanupEnvir), so the counts would
+                // differ after an inline run
                 Op::SetVar => v.k(i.e).gp() & robigo_rtcore::DDVAL == 0 && (i.f as usize) > nf && (i.f as usize) <= n,
                 Op::GetFun => i.f != 0 || n == 0,
                 Op::Guard => !in_shape(v.k(i.e)),
@@ -238,6 +299,9 @@ trait Scope {
 
     fn st(&self) -> *const crate::prims::RtState;
 
+    /// `R_Expressions`, read once at the run's site: nothing an inline run
+    /// does changes it (`options()` is not run inline, and a run gives up
+    /// before an error's handling raises it).
     fn limit(&self) -> i32;
 }
 
@@ -275,6 +339,8 @@ impl Scope for Real {
             match e.typ() {
                 SYMSXP if self.log().has(e) => None,
                 SYMSXP => symbol(cx, e, self.rho),
+                // (`early::run`'s reads, through this scope: early::run
+                // keeps its one caller)
                 LANGSXP => crate::code::cached(cx, e.aux(), Profile::Bc).and_then(|c| arg_value(cx, c, self)),
                 _ => None,
             }
@@ -512,6 +578,16 @@ impl Saved {
     }
 }
 
+/// The VM's call `call` of the closure `f` (in a register of `act`, whose
+/// code is byte code: its constant arguments are values, its promises byte
+/// code, as the counts here assume), run inline into register `dst` when
+/// `f`'s code is a
+/// [`candidate`]: true when it ran. False with nothing changed otherwise
+/// (`f` is then marked [`extra::closure::NO_INLINE`] if its code can never run
+/// inline): the real call runs. The call's entry safepoint comes first in
+/// a real call, so a safepoint with work to do gives up (the real call
+/// serves it).
+///
 /// # Safety
 /// `call` is a constant of `act`'s live code; `f` is live.
 #[cold]
@@ -581,6 +657,10 @@ struct Write {
     target: SetVarTarget,
 }
 
+/// The `<<-` writes of the inline run under way, in order: committed when
+/// it ends, dropped when it gives up (the real call then writes them).
+/// Empty outside a run. Its objects are raw: nothing collects while a run
+/// holds them, and a commit neither allocates on the R heap nor collects.
 #[derive(Default)]
 pub(crate) struct WriteLog {
     writes: std::cell::RefCell<Vec<Write>>,
@@ -805,6 +885,13 @@ enum GiveUp {
 }
 use GiveUp::*;
 
+/// The call `call` of the closure `op` (whose code `code` is a
+/// [`candidate`]) from compiled code running in `rho`, run inline: its
+/// value, with GNU R's counts and `R_Visible` as the real call leaves them,
+/// or why not, with nothing changed (the real call then runs). Called with
+/// the depth the call's evaluation point set, where a real call's entry
+/// safepoint would have nothing to do.
+///
 /// # Safety
 /// `code`, `op`, `call` and `rho` are live objects of this isolate, rooted
 /// by the caller.
@@ -1212,6 +1299,8 @@ unsafe fn body_loop<const FUSED: bool>(
                 unsafe { Slot::object(cx.fun_lookup_cached_raw(sym, fr.enclos)?) }
             }
             Op::Call => {
+                // (the callee's entry safepoints: nothing allocated here, so
+                // a collection is due only if one was before)
                 if nest + 1 >= MAX_NEST || cx.safepoint_pending() {
                     return None;
                 }
@@ -1498,6 +1587,8 @@ unsafe fn decode(v: &View) -> Vec<Fused> {
         let mut target = vec![false; n + 1];
         for pc in 0..n {
             let i = v.at(pc);
+            // (StartSubset's jump past its default, taken only by a
+            // dispatch, which an inline run gives up on)
             if matches!(i.op, Op::Jmp | Op::BrFalse | Op::AndOr1 | Op::Guard | Op::BaseGuard | Op::StartSubset) {
                 if let Some(t) = target.get_mut(i.target()) {
                     *t = true;
@@ -1634,6 +1725,8 @@ fn arith_slots(cx: &Cx, op: u8, x: Slot, y: Slot, bc: bool) -> Option<Slot> {
     arith_nums(cx, op, x, y, bc)
 }
 
+/// [`arith_slots`] for operands that are not two unboxed doubles (inline:
+/// a call here costs the rows whose operands mix integers and doubles).
 #[inline(always)]
 fn arith_nums(cx: &Cx, op: u8, x: Slot, y: Slot, bc: bool) -> Option<Slot> {
     // SAFETY: `num` only reads: every caller (`pure`, `arg_value` and
@@ -1853,6 +1946,13 @@ struct ArgShape {
 
 const _: () = assert!(size_of::<ArgShape>() == 24);
 
+/// The shortest fused table: one instruction's byte, 8-aligned, and one
+/// step ([`store_program`] keeps a table only with a step). A table and an
+/// argument shape share a code object's attribute word, and their readers
+/// tell them apart by length: [`program`] takes nothing shorter than its
+/// bytes and one step, [`arg_value`] a shape's exact length. Both hold as
+/// long as a shape is shorter than any table, which this assert pins
+/// against any change of either size.
 const MIN_TABLE: usize = 8 + size_of::<Fused>();
 const _: () = assert!(size_of::<ArgShape>() < MIN_TABLE);
 
@@ -1925,6 +2025,16 @@ unsafe fn shape_of(v: &View) -> ArgShape {
     }
 }
 
+/// The value of the argument code `code`, as [`pure`] computes it: through
+/// its shape when it has one ([`ArgShape`], decoded at the first force and
+/// kept on the code's attribute word as the fused table is), else by
+/// running it. A call's 4th word can hold closure code too (an `Eval`
+/// closure's code is cached on its body: `call::closure_code_slow`), and a
+/// fused table and a shape share the attribute word, so each reader checks
+/// the length of what it finds: a shape is exactly `size_of::<ArgShape>()`
+/// bytes, and a table is longer ([`MIN_TABLE`], whose assert pins the
+/// bound). A verdict's table replaces a shape.
+///
 /// # Safety
 /// As for [`pure`].
 #[inline(always)]

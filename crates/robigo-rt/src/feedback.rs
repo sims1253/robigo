@@ -1,8 +1,23 @@
+//! Per-isolate side feedback state for compiled bytecode loops
+//! ([`FeedbackVector`]).
+//!
+//! Loop hotness and permanent rejection live here — never in `Code`
+//! instruction blobs (`Ins::c` or `Header::marks`) — so instruction memory
+//! stays strictly immutable after [`crate::code::build`] (required for CoW
+//! start images, debugger breakpoints, and background JIT readers; #1274).
+//!
+//! Startup-clean: `FeedbackVector::new()` allocates nothing on the heap; the
+//! backing maps only allocate when a loop is first promoted to hot or
+//! permanently rejected.
 use robigo_rtcore::Cx;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
+/// Back-edge poll mask used once every `Op::BackJmp` in a code object has been
+/// decided (`Hot` or `Rejected`). Matches `bc_evalcount`'s 1024-tick SIGINT
+/// wraparound and `native_jit::loop_mask`'s `k <= 10` upper bound so
+/// `c == 1024` always reaches `poll(cx)` while avoiding redundant probes.
 pub(crate) const ALL_DECIDED_MASK: i32 = 1023;
 
 pub(crate) const HOT_BIT_OVERFLOW: u16 = 0x8000;

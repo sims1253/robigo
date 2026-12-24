@@ -1,3 +1,44 @@
+//! The translation cache (C1): translations of the byte code in lazy-load
+//! databases, read where a translation would be made ([`crate::compile`]'s
+//! `translate_code`). The tree's are written when the tree is built
+//! (`scripts/rt-home-db.sh`, with `ROBIGO_TRANSLATION_CACHE_WRITE=1`, for
+//! every package's code database); an installed package's when its database
+//! is written (`lazyLoadDBinsertValue`, at `R CMD INSTALL`'s lazy-load step:
+//! [`install_record_key`], [`write_installed`]). A start never writes it. A
+//! file that does not match the running binary (its GNU build ID) or its
+//! stamp (the tree's `.rt-home-db`; for an installed package's, also its
+//! `.rdx`'s checksum) is ignored whole, and robigo-rt translates as it does
+//! without one; `ROBIGO_TRANSLATION_CACHE=0` turns it off.
+//!
+//! **Where it is.** The tree's, beside R_HOME, never inside it:
+//! `<R_HOME>-cache/<pkg>.rtc` (`<prefix>/lib/robigo-cache` for an installed
+//! tree, whose R_HOME is `<prefix>/lib/robigo`; `.robigo/rt-home-db-cache`
+//! for the development tree). Nothing under R_HOME changes, and the `.rdb`
+//! files stay GNU R's bytes. An installed package's, beside its database:
+//! `<lib>/<pkg>/R/.<pkg>.rtc` (a dot file: `list.files()` and `dir()` show
+//! what GNU R's would), so it moves with the package from a staged install's
+//! directory. Nowhere else: nothing a user sets points the reader at
+//! another file (the tree is chosen as R_HOME is, a package's database by
+//! its path).
+//!
+//! **The key.** A record of `<R_HOME>/library/<pkg>/R/<pkg>.rdb` (or of an
+//! installed package's `<lib>/<pkg>/R/<pkg>.rdb`) is read by
+//! `lazyLoadDBfetch` with its offset; its reader numbers the BCODESXPs it
+//! makes, in order ([`RecordKey`]), and marks one that has an entry with a
+//! stub in its fourth word (`aux`): a 16-byte RAWSXP naming the database,
+//! the record and the ordinal. `aux` holds R_NilValue (no translation), a
+//! code object (the translation) or a stub, nothing else; every reader tests
+//! for a code object first (`code::cached`), so a stub reads as "not
+//! translated yet" everywhere, and only the translation's miss path looks it
+//! up. A promise's code is keyed with its forcing frame's shape too.
+//!
+//! **Untrusted input.** An entry is decoded field by field ([`format`]),
+//! its constants resolved by checked paths from the BCODESXP's own pool,
+//! and passed through [`crate::code::Verified::from_cached_translation_with`]
+//! (which enforces both [`crate::code::typed_ok`] and the cache-only
+//! invariants in one pass; the writer and verify-mode reference decoder use
+//! [`typed_ok`]). Any failure is a miss: the code is translated as it would
+//! be with no cache.
 #![allow(unsafe_code)]
 
 pub(crate) mod format;
@@ -47,6 +88,8 @@ impl Stub {
     pub(crate) unsafe fn of(x: Sexp) -> Option<Stub> {
         // SAFETY: the caller's contract; a RAWSXP's data is its length.
         unsafe {
+            // (the NO_FREEZE bit is set on stubs only: the identity; the
+            // magic is the check)
             if x.typ() != RAWSXP
                 || x.std_len() != STUB_BYTES as isize
                 || x.extra() & robigo_heap::extra::vector::NO_FREEZE == 0
@@ -157,6 +200,12 @@ impl Db {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Home {
     Tree,
+    /// An installed package's (`<lib>/<pkg>/R/<pkg>.rdb`, any other
+    /// library): `<lib>/<pkg>/R/.<pkg>.rtc`, beside its database, so it
+    /// moves with the package (a staged install's `00LOCK-<pkg>/00new`);
+    /// a dot file, which `list.files()` and `dir()` do not show. Stamped
+    /// with the tree's stamp and the checksum of the package's `.rdx`
+    /// ([`package_stamp`]).
     Package,
 }
 
@@ -242,6 +291,8 @@ fn db_of_file(file: &[u8], policy: robigo_rtcore::NumericPolicy) -> Option<(u16,
         let tree_write = e.write && e.home == Home::Tree;
         return (tree_write || e.db.is_some()).then_some((i as u16, tree_write));
     }
+    // If an install-time writer is rewriting this database under any policy,
+    // never open its stale on-disk cache.
     if r.dbs.iter().any(|e| e.file == file && e.write && e.home == Home::Package) {
         return None;
     }
@@ -253,11 +304,34 @@ fn db_of_file(file: &[u8], policy: robigo_rtcore::NumericPolicy) -> Option<(u16,
     (write || opened.is_some()).then_some((i, write))
 }
 
+/// Snapshot the process's opened translation-cache database slots
+/// `(file_path, NumericPolicy)` in slot-index order so `Stub::db: u16` values
+/// stored inside a start image's `BCODESXP::aux` stubs map to the same
+/// database slots in a fresh process. Uses `try_lock()` so a forked writer
+/// child can never deadlock if another thread held the registry lock (and
+/// returns `None` if locked or poisoned so capture skips cleanly).
 pub fn snapshot_registry() -> Option<Vec<(Vec<u8>, robigo_rtcore::NumericPolicy)>> {
     let Ok(r) = registry().try_lock() else { return None };
     Some(r.dbs.iter().map(|s| (s.file.clone(), s.policy)).collect())
 }
 
+/// Ensure each `(file_path, NumericPolicy)` entry from a start image is
+/// registered in `tcache::registry()` at its exact expected slot index
+/// (`0..entries.len()`) before any R code runs on the loaded heap.
+///
+/// Slot existence with matching `(file, policy)` — including a slot whose
+/// `.rtc` file is absent or stale (`db: None`, which safely takes
+/// `Outcome::NoDb` on lookup) — preserves `Stub::db` index alignment for all
+/// subsequent slots. Returns `Err(idx)` naming the first entry that failed to
+/// occupy its expected slot (e.g. translation cache disabled with non-empty
+/// `entries`, poisoned registry lock, active install-time writer, or an
+/// earlier in-process isolate already claimed an incompatible slot), so the
+/// caller can reject the load and fall back to a cold start.
+///
+/// Note: the process-wide registry is append-only (`open` leaks `Db` mappings
+/// for the lifetime of the process), so on `Err(idx)` any earlier slots
+/// `0..idx` registered during this pass remain in the registry; subsequent
+/// loads still check exact per-slot identity and reject incompatible layouts.
 pub fn restore_registry(entries: &[(Vec<u8>, robigo_rtcore::NumericPolicy)]) -> Result<(), usize> {
     for (idx, (file, policy)) in entries.iter().enumerate() {
         let _ = db_of_file(file, *policy);
@@ -320,6 +394,10 @@ fn open(file: &[u8], pkg: &[u8], home: Home, policy: robigo_rtcore::NumericPolic
     Some(Box::leak(Box::new(Db { bytes, header, policy })))
 }
 
+/// Write `bytes` as the file `path`, replacing it by rename: into a new
+/// file beside it (created, never an existing one opened), then moved over
+/// `path`. A cache file is never written or truncated in place, so a
+/// process that maps the old one keeps reading its bytes ([`open`]'s map).
 fn replace_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let mut tmp = path.as_os_str().to_owned();
@@ -349,6 +427,13 @@ fn tree_stamp() -> Option<Vec<u8>> {
     Some(s)
 }
 
+/// The runtime's portable 21-byte translation-cache compatibility identity
+/// for `policy`: the 20-byte compile-time SHA-256 fingerprint of `robigo-rt`
+/// and its workspace runtime dependencies (`ROBIGO_TCACHE_FINGERPRINT` from
+/// `build.rs`) followed by the isolate's live [`robigo_rtcore::NumericPolicy`]
+/// tag. Computed without reading `/proc/self/exe` or re-reading the
+/// environment, so `robigo`, `robigo-rt`, and `libR.so` built from the same
+/// tree share the exact same identity and reuse one another's `.rtc` caches.
 fn compat_id_for(policy: robigo_rtcore::NumericPolicy) -> [u8; 21] {
     let hex = env!("ROBIGO_TCACHE_FINGERPRINT").as_bytes();
     assert!(
@@ -374,6 +459,9 @@ fn compat_id_for(policy: robigo_rtcore::NumericPolicy) -> [u8; 21] {
 
 // ---- the shape key -----------------------------------------------------------------
 
+/// The key's shape for code translated for frames of `index` (a VECSXP of
+/// symbols): a hash of its names, never 0; 0 for none.
+///
 /// # Safety
 /// `index`, when given, is a live VECSXP of symbols.
 unsafe fn shape_key(index: Option<Sexp>) -> u64 {
@@ -436,6 +524,12 @@ pub fn mismatches() -> usize {
         .sum()
 }
 
+/// A hit's code (or one of its argument codes) the verifier refuses
+/// (`why`): a miss, always counted (so the tree's verify step, which
+/// fails on `mismatches()`, fails on it), and reported only where hits are
+/// compared (`verify_enabled`: a crosscheck finding, and on stderr under
+/// `ROBIGO_TRANSLATION_CACHE=verify`). An ordinary start says nothing: a
+/// refused entry there is a miss like any other (#994's bot).
 pub(crate) fn refused(why: &crate::code::Malformed) {
     count(Outcome::Refused);
     if !verify_enabled() {
@@ -472,6 +566,11 @@ pub(crate) struct Hit {
     pub entry: Option<Entry>,
 }
 
+/// The cached translation of BCODESXP `bc` for frames of `index`, if `bc`
+/// has a stub and its entry decodes, resolves and passes every check;
+/// None on any miss. Allocates (symbols, a plan's lists) without
+/// collecting.
+///
 /// # Safety
 /// `bc` is a live BCODESXP of `cx`'s isolate and `index` None or a live
 /// shape, read in the caller's interval; nothing collects in it.
@@ -977,6 +1076,8 @@ unsafe fn resolve(cx: &Cx, bc: Sexp, k: &KRef, depth: usize) -> Result<Option<Se
                     }
                     parts.push((a, t));
                 }
+                // built from the last cell; nothing collects meanwhile, so
+                // the cells made so far need no root
                 let mut tail = cx.nil().sexp();
                 for (i, (a, t)) in parts.into_iter().enumerate().rev() {
                     let typ = if i == 0 && *lang { LANGSXP } else { LISTSXP };
@@ -1064,6 +1165,12 @@ struct Writer {
     verified: Option<Result<Entry, &'static str>>,
 }
 
+/// The cache's per-isolate state (`RtState::tcache`): one word, empty until
+/// the writer or a verification first needs it (only the tree's build and
+/// `ROBIGO_TRANSLATION_CACHE=verify` do). An inline writer made `RtState`
+/// 248 bytes larger for every start, which moved the heap's layout and with
+/// it the interim start's count (#979's first CI run; the ledger's "A
+/// start's count follows the heap's layout").
 #[derive(Default)]
 pub struct State(std::cell::OnceCell<Box<Inner>>);
 
@@ -1250,6 +1357,9 @@ fn skip_in(writer: &RefCell<Option<Writer>>, why: &'static str) {
     *writer.borrow_mut().get_or_insert_with(Writer::default).skipped.entry(why).or_insert(0) += 1;
 }
 
+/// The translation under way was abandoned (an attempt that returned a
+/// `Need`): forget its argument codes, so no Sexp stays in the capture
+/// across the collection that may follow.
 pub(crate) fn writer_abort(cx: &Cx) {
     if let Some(s) = peek(cx)
         && let Some(w) = s.writer.borrow_mut().as_mut()
@@ -1394,6 +1504,8 @@ unsafe fn to_ref<'g>(
         if let Some(p) = paths.get(&Ref::from_sexp(x, cx)) {
             return Ok(KRef::Pool(p.clone()));
         }
+        // (attributes are read of a vector only: a CHARSXP's word there is
+        // the string cache's)
         let plain = |x: Sexp| x.attrib_raw().typ() == NILSXP;
         match x.typ() {
             BUILTINSXP | SPECIALSXP => {

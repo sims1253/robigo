@@ -173,6 +173,7 @@ pub fn int_binary_real(op: ArithOp, xs: &[i32], ys: &[i32], out: &mut [f64]) {
 
 // ---- doubles ----------------------------------------------------------------
 
+/// `R_pow(x, y)`, with the NaN payload of its compiled `x + y` (y's wins).
 // R: arithmetic.c:R_pow
 pub fn r_pow(x: f64, y: f64) -> f64 {
     r_pow_lost(x, y).0
@@ -219,6 +220,14 @@ fn mod_lost(x: f64, y: f64) -> (f64, bool) {
     (myfmod(x, y), fmod_warns(x, y))
 }
 
+/// Which operand of a double `+` or `*` is the destination in GNU R's
+/// compiled loops (measured on the oracle: NA against NaN). Two doubles:
+/// `x` for scalar against scalar, `n2 == 1` and equal lengths, `y` for
+/// `n1 == 1` and general recycling (real_binary's four loops); an integer
+/// operand: `y` for scalar against scalar (do_arith's fast path), `x`
+/// otherwise (the mixed-type MOD_ITERATE2 loops). Byte code reaches those
+/// loops for scalars too: an NA integer leaves `Arith2`'s fast path for
+/// `cmp_arith2`, which calls `R_binary`, not `do_arith`.
 #[inline(always)]
 pub fn x_is_dest(int_operand: bool, n1: usize, n2: usize) -> bool {
     if int_operand {
@@ -299,6 +308,9 @@ fn repair_real_inplace_eq(op: ArithOp, orig: &[f64], other: &[f64], dst: &mut [f
     }
 }
 
+/// Whether `a op s` (with scalar `s` finite, and non-zero for `*` and `/`)
+/// can never produce a fresh NaN or have two NaN operands, so plain IEEE
+/// arithmetic is bit-for-bit identical to [`nan`] without any repair pass.
 #[inline(always)]
 pub fn scalar_needs_no_repair(op: ArithOp, s: f64) -> bool {
     match op {
@@ -565,6 +577,8 @@ pub fn real_binary_inplace(op: ArithOp, dst: &mut [f64], other: &[f64], dst_is_x
     if robigo_numerics::sse::vec_inplace_eq(to_vec_op(op), dst, other, dst_is_x, x_dest) {
         return;
     }
+    // On x86-64, `-` and `/` are non-commutative: subpd/divpd always keep the
+    // left operand's NaN payload and produce QNaN indefinite for invalid ops.
     #[cfg(target_arch = "x86_64")]
     match (op, dst_is_x) {
         (ArithOp::Minus, true) => {
@@ -650,6 +664,11 @@ pub fn real_binary_inplace(op: ArithOp, dst: &mut [f64], other: &[f64], dst_is_x
     }
 }
 
+/// `real_binary`: `out[i] = x op y` over recycled operands; the number of
+/// `%%` and `^` elements that lose all accuracy in `myfmod` (GNU R warns
+/// "probable complete loss of accuracy in modulus" once for each). `int_operand`: an operand
+/// is an integer vector (a logical one is coerced to double first, so it
+/// counts as a double for [`x_is_dest`] although it is read as ints).
 // R: arithmetic.c:real_binary
 pub fn real_binary(op: ArithOp, x: RealArg<'_>, y: RealArg<'_>, int_operand: bool, out: &mut [f64]) -> usize {
     let d = x_is_dest(int_operand, x.len(), y.len());

@@ -39,6 +39,8 @@ pub fn do_tzone_name(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
     cx.build(out, |cx| cx.mk_string(&tz, Encoding::Native))
 }
 
+/// C's `(int) d` on x86-64 (`cvttsd2si`): truncation, and `INT_MIN` for NaN
+/// and values outside `int` (where Rust's `as` saturates).
 fn c_int(d: f64) -> i32 {
     if d.is_nan() || d >= 2147483648.0 || d <= -2147483649.0 { i32::MIN } else { d as i32 }
 }
@@ -235,6 +237,8 @@ fn localtime0(d: f64, local: Option<&mut clib::TzSession>) -> Option<Tm> {
 }
 
 fn time_t_of(d: f64) -> i64 {
+    // (time_t) d, as C converts (NaN and out of range give INT64_MIN on
+    // x86-64)
     let mut t = if d.is_nan() || d >= 9.223372036854776e18 || d < -9.223372036854776e18 { i64::MIN } else { d as i64 };
     if d < 0.0 && d != t as f64 {
         t = t.wrapping_sub(1);
@@ -325,6 +329,11 @@ fn gisleap(year: i32) -> bool {
     year.wrapping_rem(4) == 0 && (year.wrapping_rem(100) != 0 || year.wrapping_rem(400) == 0)
 }
 
+/// `__mon_yday[leap][t_mon - 1]` as C reads it: the two rows are one array,
+/// so `t_mon` 0 of the leap row is the normal row's last entry (a negative
+/// `yday` from `%U`/`%W` gets there). Before the normal row C reads outside
+/// the table; `None` makes that element's day of the month NA, which its
+/// month of -1 makes invalid in GNU R anyway.
 fn mon_yday_prev(leap: usize, t_mon: usize) -> Option<i32> {
     let k = (leap * 13 + t_mon).checked_sub(1)?;
     Some(MON_YDAY[k / 13][k % 13])
@@ -811,6 +820,12 @@ impl Strptime<'_> {
     }
 }
 
+/// `R_strptime(buf, format, tm, psecs, poffset)`: whether `buf` matched
+/// `format`. In a multibyte locale both are converted to wide characters
+/// first (`mbstowcs`, at most 1000 of them): `buf` here, into `chars` (a
+/// buffer the caller keeps across elements), `format` once for every
+/// element it serves ([`strptime_format`]), its error raised after
+/// `buf`'s, as GNU R converts `buf` first.
 // R: Rstrptime.h:R_strptime
 fn r_strptime(
     p: &mut Strptime<'_>,
@@ -952,6 +967,9 @@ fn in_tz<R>(
     }
 }
 
+/// GNU R's `error(msg)` after `prepare_reset_tz`: its `CTXT_CCODE`
+/// context, begun with the call R_NilValue, is the one `error()` finds, so
+/// the call is NULL (the byte code's expression while byte code runs).
 // R: datetime.c:prepare_reset_tz
 fn tz_error(cx: &mut Cx, msg: &str) -> robigo_rtcore::RError {
     cx.error_in_ccode_context(msg)
@@ -1009,6 +1027,12 @@ pub fn do_strptime(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
         };
         let mut rows: Vec<LtRow> = Vec::with_capacity(nn);
         let mut zones = Zones::default();
+        // kept across elements: x's bytes and characters, and the formats as
+        // r_strptime reads them, each made at its first use (a format that
+        // only NA elements would use is never translated, as in GNU R).
+        // A short format that recycles keeps each element's (`per_index`);
+        // any other keeps the last one, reused while the next element's
+        // bytes are the same (`rep(f, n)`), so what is kept stays bounded.
         let (mut xs, mut chars) = (Vec::new(), Vec::new());
         let per_index = m <= 64 && m < nn;
         let mut fmts: Vec<Option<Result<Vec<u32>, StrptimeError>>> = if per_index { vec![None; m] } else { Vec::new() };
@@ -1103,6 +1127,10 @@ pub fn do_strptime(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
                 }
                 tm.isdst = -1;
                 if offset != NA_INTEGER {
+                    // the offset is known but not the time zone: to
+                    // time_t, adjusted, and back
+                    // (GNU R's `invalid = true` when mktime0 fails is
+                    // overwritten by validate_tm's verdict below)
                     let mut tm2 = tm.clone();
                     let (t0, _) = mktime0(&mut tm2, None);
                     if t0 != -1.0 {
@@ -1119,6 +1147,8 @@ pub fn do_strptime(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
                     if mktime0(&mut tm2, sess.as_deref_mut()).0 != -1.0 {
                         tm.wday = tm2.wday;
                         tm.yday = tm2.yday;
+                        // not when the hours or minutes were moved
+                        // across a gap (PR#18581)
                         if !is_utc && tm.hour == tm2.hour && tm.min == tm2.min {
                             tm.isdst = tm2.isdst;
                         }
@@ -1268,6 +1298,8 @@ fn valid_posixlt<'s>(
     nm: usize,
     mutate: bool,
 ) -> RResult<Vec<Root<'s>>> {
+    // LENGTH(x): of anything but a vector, the bytes where a vector keeps
+    // its length (a pointer, here) read as one too long (R_BadLongVector)
     if !matches!(
         x.bind(cx).sexptype(),
         NILSXP | LGLSXP | INTSXP | REALSXP | CPLXSXP | STRSXP | VECSXP | EXPRSXP | RAWSXP | CHARSXP

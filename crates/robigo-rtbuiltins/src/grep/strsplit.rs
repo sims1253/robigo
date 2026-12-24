@@ -45,6 +45,8 @@ pub fn do_strsplit(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     if x.bind(cx).sexptype() != STRSXP || tok.bind(cx).sexptype() != STRSXP {
         return Err(cx.error("non-character argument"));
     }
+    // Fast path: splitting a single short ASCII string on `""` (or `NULL`).
+    // Avoids allocating a `Vec<u8>` per byte (150k+ mallocs in reversecomplement).
     {
         let xv = strings(x.bind(cx));
         let tv = strings(tok.bind(cx));
@@ -101,6 +103,9 @@ pub fn do_strsplit(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     };
     let pieces = rep.finish(cx, call, res)?;
     let res = out.root();
+    // Elements with many pieces or a `>= LARGE` piece fill their inner STRSXP
+    // via `Cx::fill_strings` so collections run between pieces and Rule 1 holds
+    // even under `gctorture`. All other calls fill directly via `Cx::fill_list`.
     let needs_inner_fill =
         pieces.iter().any(|p| p.as_ref().is_some_and(|v| v.len() >= 4096 || v.iter().any(|e| e.byte_len() >= LARGE)));
     if !needs_inner_fill {
@@ -345,6 +350,8 @@ fn split_perl(
                         t.push(Elt::Str(rest[..so].to_vec(), enc));
                         p += eo;
                     } else {
+                        // Match was empty: the next character.
+                        // Only use_UTF8 input has been validated as UTF-8.
                         let clen = if m.use_utf8 { utf8clen(rest[0]) } else { 1 };
                         t.push(Elt::Str(rest[..clen.min(rest.len())].to_vec(), enc));
                         p += clen;
@@ -406,6 +413,8 @@ fn split_wide(
                 t.push(Elt::Str(wide_utf8(&rest[..so], so, maybe_ascii), Encoding::Utf8));
                 p += eo;
             } else {
+                // Match was empty: the next character, made with length
+                // rm_so (0) as the C does
                 t.push(Elt::Str(wide_utf8(&rest[..1], so, maybe_ascii), Encoding::Utf8));
                 p += 1;
             }

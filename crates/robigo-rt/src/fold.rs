@@ -7,6 +7,17 @@ use robigo_rtcore::RSym;
 use robigo_rtcore::{Cx, Global, RResult, Ref};
 use std::cell::{Cell, RefCell};
 
+/// The source of the closure that evaluates one fold, given the handlers'
+/// classes `cl` (`c("error", "warning")`) and handlers `h` (unused, as an
+/// exiting handler's result is returned): `list(value)`, or (a handler
+/// took a condition) `.addCondHands`'s result vector of four. A value
+/// longer than `checkConst`'s `maxConstSize` (10) does not fold, and is
+/// never put in a list, which would expand one of robigo's compact
+/// sequences (`1:4000` in a `for` loop): `list(NULL, NULL)` says so. Its frame
+/// comes from `.Internal(environment(NULL))` in a closure it calls
+/// (base's `environment` may not be bound: an isolate without base's R
+/// code). Its body holds no call that folds, so compiling it (the `Bc`
+/// profile forced) asks for no fold.
 const HELPER: &[u8] = b"function(f, a, cl, h) {
     env <- (function() .Internal(environment(NULL)))()
     .Internal(.addCondHands(cl, h, env, env, FALSE))
@@ -45,6 +56,11 @@ impl Folds {
         self.view.borrow().iter().find(|e| e.0 == call).map(|e| e.1)
     }
 
+    /// Whether a compile may ask for folds now. Under a forced profile
+    /// (`ROBIGO_RT_PROFILE`, tests) `eval` compiles too, so the call
+    /// `do.call` makes while a fold is evaluated is compiled, and folding it
+    /// would evaluate it again without end: such compiles fold nothing
+    /// (GNU R evaluates that call as the AST).
     pub fn may_request(&self, forced: bool) -> bool {
         !forced || self.busy.get() == 0
     }
@@ -91,6 +107,9 @@ impl Round {
         f.asked.set(0);
     }
 
+    /// The end of a try: the view gone (a nested compile sets its own), the
+    /// requests it made. Their objects are live until the next allocation
+    /// that may collect.
     pub(crate) fn end(cx: &Cx) -> Vec<FoldReq> {
         let f = &prims::state(cx).folds;
         f.view.borrow_mut().clear();
@@ -101,6 +120,19 @@ impl Round {
         std::mem::take(&mut *prims::state(cx).folds.forces.borrow_mut())
     }
 
+    /// Evaluate `reqs`, made by the try that just ended (nothing allocated
+    /// since): each call's value from now on, or that it does not fold.
+    /// `R_Visible` is kept. An exit no handler of the fold takes (a
+    /// restart, an interrupt) propagates.
+    ///
+    /// Each fold is evaluated under the licence the classifier gives it
+    /// ([`crate::purity::fold_licence`]), with its arguments as they come
+    /// to it, an earlier fold's value among them. In a `routed` compile a
+    /// fold the classifier does not prove pure, or a pure one whose
+    /// evaluation signalled a condition (which its exiting handler took,
+    /// as cmp.R's `tryCatch` does), ends the round: its reason, the
+    /// compile going to cmp.R; the folds before it were pure, and nothing
+    /// they did can be seen.
     pub(crate) fn resolve(
         &mut self,
         cx: &mut Cx,

@@ -14,6 +14,24 @@ const MC_MAX_CHUNK: usize = 0x4000_0000;
 
 const SELECT_SLICE_SECS: f64 = 0.05;
 
+/// Fixed-size lock-free slot table of detached child PIDs so `parent_sig_handler`
+/// can reap detached children asynchronously without touching any heap-allocated
+/// isolate state.
+///
+/// Each slot packs `(epoch << 8) | state` into one `AtomicU64` so every CAS
+/// atomically checks both the generation and the state (eliminating ABA when a
+/// `SLOT_REAPED` slot is reclaimed across isolates):
+/// - `SLOT_FREE (0)` or `SLOT_REAPED (4)` -> `SLOT_ATTACHED (5)` (with `epoch + 1`)
+///   on `mc_fork` (reserved before `fork()`, so detaching can never overflow and
+///   reaped slots from idle isolates are immediately reclaimable).
+/// - `SLOT_ATTACHED (5)` -> `SLOT_ACTIVE (1)` when a child is detached (or immediately
+///   for an estranged child).
+/// - Both `parent_sig_handler` and isolate threads must CAS `SLOT_ACTIVE -> SLOT_BUSY (2)`
+///   before calling `waitpid` or `kill`, preventing concurrent reaping and PID reuse.
+/// - If `parent_sig_handler` sees `SLOT_BUSY`, it transitions to `SLOT_BUSY_RETRY (3)`
+///   (retrying if CAS fails) so whoever holds `SLOT_BUSY` re-polls `waitpid(WNOHANG)`
+///   upon release (no lost `SIGCHLD`).
+/// - When `parent_sig_handler` reaps a child, it sets `SLOT_REAPED (4)`.
 const MAX_DETACHED_SLOTS: usize = 1024;
 const SLOT_FREE: u64 = 0;
 const SLOT_ACTIVE: u64 = 1;
@@ -50,6 +68,12 @@ impl DetachedSlot {
 
 static DETACHED_SLOTS: [DetachedSlot; MAX_DETACHED_SLOTS] = [const { DetachedSlot::new() }; MAX_DETACHED_SLOTS];
 
+/// Process-wide fork/SIGCHLD coordination:
+/// - Reference-counted `SIGCHLD` disposition so shutting down one isolate does
+///   not uninstall the handler while another isolate still uses it.
+/// - Process-wide list of open master-side pipe fds across all isolates, held
+///   across `pipe()` + `fork()` so a forked child closes every unrelated
+///   isolate's inherited pipe endpoints.
 struct ProcessForkState {
     sigchld_refcount: usize,
     old_sigchld: Option<libc::sigaction>,
@@ -80,7 +104,10 @@ struct ChildInfo {
 
 static CHILD_CAN_EXIT: AtomicBool = AtomicBool::new(false);
 
+/// Per-isolate state for `parallel` (never touched from signal handlers).
 struct ParallelState {
+    /// Stored in creation order; iterated in reverse to match `fork.c`'s
+    /// LIFO linked list for `mc_prepare_cleanup` / `mc_cleanup`.
     children: RefCell<Vec<ChildInfo>>,
     master_fd: Cell<c_int>,
     is_master: Cell<bool>,
@@ -172,6 +199,10 @@ fn close_non_child_fd(cx: &mut Cx, fd: c_int) -> RResult<()> {
     Ok(())
 }
 
+/// Reserve a `SLOT_ATTACHED` slot in `DETACHED_SLOTS` before `fork()` so
+/// neither estranged forks nor later detaches can ever overflow the table.
+/// Reclaims both `SLOT_FREE` and `SLOT_REAPED` slots (bumping the generation
+/// so stale child records in idle isolates cannot act on the reused slot).
 fn reserve_child_slot() -> Option<(usize, u64)> {
     for (idx, slot) in DETACHED_SLOTS.iter().enumerate() {
         loop {
@@ -291,6 +322,8 @@ fn sync_detached_state(ci: &mut ChildInfo) {
     }
 }
 
+/// Detach an attached child, send `sig`, and try a non-blocking reap.
+/// Returns `Some(errno)` if `kill` failed (caller emits any R warning outside borrows).
 // R: parallel/src/fork.c:kill_and_detach_child_ci
 fn kill_and_detach_child_ci(ci: &mut ChildInfo, sig: c_int) -> Option<c_int> {
     close_fds_child_ci(ci);
@@ -397,6 +430,8 @@ extern "C" fn child_sig_handler(sig: c_int) {
     }
 }
 
+/// Reap detached children asynchronously from the fixed-size `DETACHED_SLOTS`
+/// table without touching any heap-allocated isolate state.
 // R: parallel/src/fork.c:parent_sig_handler
 extern "C" fn parent_sig_handler(_sig: c_int) {
     // SAFETY: only async-signal-safe `waitpid(WNOHANG)` and atomic slot CAS; preserves `errno`.
@@ -734,6 +769,10 @@ crate::entry_internal! {
         // SAFETY: flushing C stdio streams before `fork()`.
         unsafe { libc::fflush(ptr::null_mut()) };
 
+        // Synchronize pipe creation, SIGCHLD registration, and `fork()` under
+        // `PROCESS_FORK_STATE` so the child owns the lock after `fork()`, closes
+        // every unrelated isolate's inherited pipe endpoints, and restores SIGCHLD
+        // without deadlocking on an inherited mutex.
         let mut pstate = PROCESS_FORK_STATE.lock().unwrap_or_else(|e| e.into_inner());
         if !estranged {
             // SAFETY: POSIX `pipe`.
@@ -823,6 +862,8 @@ crate::entry_internal! {
                 }
             }
         } else {
+            // Master process: close child's pipe ends and register master's pipe ends
+            // before releasing `pstate`, so no concurrent fork can miss them.
             let (detached, pfd, sifd) = if estranged {
                 res_vals = [pid, NA_INTEGER, NA_INTEGER];
                 (true, -1, -1)

@@ -8,6 +8,16 @@ use robigo_heap::env;
 use robigo_heap::types::*;
 
 impl Cx {
+    /// `R_HashFrame(s)` over `attach`'s frame, then `while
+    /// (R_HashSizeCheck(HASHTAB(s))) SET_HASHTAB(s, R_HashResize(...))`:
+    /// `attach`'s way to fill the new hashed environment `env` (a shell
+    /// from [`Cx::new_env`] of the table size GNU R asks for, nothing bound
+    /// yet). Each binding cell of the pairlist `frame` goes, in order, to
+    /// the head of its chain, counting only the chains it starts. The cells
+    /// are relinked, not copied, so `frame` is consumed: GNU R's
+    /// `SET_FRAME(s, frame)` before it has no counterpart, a hashed
+    /// environment's bindings being its table's alone, and `frame` must not
+    /// be used as a frame afterwards.
     // R: envir.c:R_HashFrame, do_attach
     pub fn hash_frame(&mut self, env: Root<'_>, frame: Root<'_>) -> RResult<()> {
         let iso = self.iso();
@@ -19,6 +29,8 @@ impl Cx {
         let Kind::Hashed(t) = (unsafe { kind(iso, e) }) else {
             return Err(env_error(self, "robigo: hash_frame of an environment that is not hashed"));
         };
+        // the frame's cells, each checked to be a binding cell before any
+        // is relinked
         let mut cells = Vec::new();
         let mut c = f;
         while c != nil {

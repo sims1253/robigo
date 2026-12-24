@@ -1,3 +1,9 @@
+// robigo-libr's C half (src/embed.c: the embedding globals and callbacks
+// of GNU R's Rinterface.h), compiled against robigo-rtcore's robigo_capi.h
+// as robigo-rtapi's api.c is: no unwind tables, as no C frame of the API
+// may be unwound through; plus Cargo `cdylib` linker flags so `cargo build
+// -p robigo-libr` links `libR.so` / `libR.dylib` directly with the exact
+// generated export allowlists and section ordering.
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/embed.c");

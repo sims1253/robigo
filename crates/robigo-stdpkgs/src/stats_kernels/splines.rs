@@ -10,6 +10,10 @@ pub trait SplinesCallbacks {
 pub struct NoopSplinesCallbacks;
 impl SplinesCallbacks for NoopSplinesCallbacks {}
 
+/// Safe slice-based `interv` (`appl/interv.c:findInterval2` with `rightmost_closed = false`,
+/// `all_inside = false`, `left_open = false`).
+///
+/// Returns 1-based interval index `ilo` and sets `mflag` (`-1`, `0`, `+1`).
 // R: appl/interv.c:findInterval2
 fn interv(xt: &[f64], n: usize, x: f64, ilo_in: usize) -> (usize, i32) {
     if n == 0 {
@@ -186,6 +190,16 @@ fn bsplvb(t: &[f64], jhigh: usize, index: usize, x: f64, left: usize, biatx: &mu
     }
 }
 
+/// Evaluate all non-vanishing B-splines and their derivatives at `x`
+/// (`bsplvd.f:bsplvd`).
+///
+/// - `t`: knot array of length `>= left + k`.
+/// - `k`: B-spline order.
+/// - `x`: evaluation point (`t[left - 1] <= x <= t[left]`).
+/// - `left`: 1-based left knot index.
+/// - `a`: column-major `k x k` scratch array.
+/// - `dbiatx`: column-major `k x nderiv` output array.
+/// - `nderiv`: number of derivative orders (`1` = values only).
 // R: bsplvd.f:bsplvd
 #[cold]
 #[allow(clippy::too_many_arguments)]
@@ -1036,6 +1050,10 @@ pub fn sbart<Cb: SplinesCallbacks>(
     *crit = fx;
 }
 
+/// Top-level `rbart` entry point (`qsbart.f:rbart`) used by R's `smooth.spline`.
+///
+/// `scrtch` must have length at least `(9 + 2 * ld4 + ldnk) * nk` (or
+/// `(9 + 2 * ld4) * nk` when `ldnk == 0`).
 // R: qsbart.f:rbart
 #[cold]
 #[allow(clippy::too_many_arguments)]

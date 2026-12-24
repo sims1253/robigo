@@ -1,3 +1,23 @@
+//! Arguments a caller computes early (docs/g3.md §6.2's precomputed
+//! arguments; perf-vm's caller-forced arguments, m1-plan P1).
+//!
+//! GNU R evaluates an argument when the callee first reads it. When the
+//! expression runs no code and reads only bindings (a variable bound to a
+//! value, or compiled arithmetic of variables and constants on its fast
+//! path), its value cannot change before that read unless something else
+//! happens first: R code runs, a builtin runs, a binding outside the
+//! callee's frame is written. So the call computes it and binds the
+//! argument delayed with that value ([`robigo_rtcore::SlotInit::Delayed`]),
+//! and the isolate keeps the frame as its early frame. The first such event
+//! drops every early value it holds ([`Cx::note_effect`]: closure calls in
+//! `args::apply`, builtins in `Builtin::invoke`, writes in the environment
+//! layer). A value still there at the callee's read is the value GNU R's
+//! evaluation would give then; the force takes it and makes the counts the
+//! evaluation would ([`early_force`]): `R_Visible`, the depth, `eval`'s or
+//! `bcEval`'s evaluation count, and none of that when the evaluation would
+//! poll or raise the depth error (it then evaluates as usual). Nothing is
+//! evaluated twice where it is observable: the early evaluation itself is
+//! pure, and a dropped value is evaluated at the force as GNU R does.
 #![allow(unsafe_code)]
 
 use crate::code::View;
@@ -8,6 +28,8 @@ use robigo_heap::Sexp;
 use robigo_heap::types::*;
 use robigo_rtcore::{Cx, RResult, RawBinding, Ref, Root, Slot};
 
+/// The most registers a code object computed early may use (its
+/// registers are a local array: nothing allocates while it runs).
 pub(crate) const MAX_REGS: usize = 12;
 
 pub(crate) fn value<'s>(
@@ -34,6 +56,9 @@ pub(crate) fn value<'s>(
                 None => return Ok(None),
             }
         }
+        // byte code itself (a translated call's promise code): out of line,
+        // so that `value` is the code it was for a symbol and a call (its
+        // arm inlined here moved the call arm's code: binarytrees +0.1%)
         BCODESXP => match bytecode_value(cx, expr, rho) {
             Some(x) => x,
             None => return Ok(None),
@@ -60,6 +85,9 @@ fn bytecode_value(cx: &Cx, expr: Root<'_>, rho: Root<'_>) -> Option<Slot> {
     // SAFETY: the code is live, the environment rooted, and nothing
     // collects before the run ends.
     let x = unsafe { run(cx, c, rho.bind(cx).sexp()) }?;
+    // (the arm's own conditions last: they matter only for a value, and a
+    // run declines at its first read of a formal not yet forced, base's
+    // commonest argument: lapply +0.25% with them first)
     bytecode_runs(cx, expr).then_some(x)
 }
 
@@ -160,6 +188,8 @@ pub fn poison_deaths(regs: &mut [Slot], i: &Ins, at: usize) {
 /// # Safety
 /// `code` is a live code object and `rho` a live environment; nothing may
 /// collect while this runs (it does not allocate).
+// (inlined into `value` and into `bytecode_value`: called from two places
+// it was not, +0.49% on binarytrees, step 1a)
 #[inline(always)]
 pub(crate) unsafe fn run(cx: &Cx, code: Sexp, rho: Sexp) -> Option<Slot> {
     // SAFETY: the caller's contract.
@@ -247,6 +277,9 @@ pub(crate) unsafe fn run(cx: &Cx, code: Sexp, rho: Sexp) -> Option<Slot> {
 
 // R: eval.c:eval, eval.c:bcEval (the entry's BC_CHECK_SIGINT)
 pub fn early_force(cx: &mut Cx, bytecode: bool, kind: u8) -> bool {
+    // a call's argument takes one type test, as before byte-code objects
+    // came here (rtcore's caller tested for a call itself then): the
+    // byte-code test only off the call's path
     let call = kind == LANGSXP;
     if !call && kind == BCODESXP {
         // (a tail call to a cold function: the common path keeps no frame)
@@ -255,6 +288,13 @@ pub fn early_force(cx: &mut Cx, bytecode: bool, kind: u8) -> bool {
     early_force_ast(cx, bytecode, call)
 }
 
+/// [`early_force`] for a symbol (`call` false) or a call: one count each,
+/// `eval`'s or `bcEval`'s entry poll's. Inlined into the inliner's `enter`,
+/// whose arguments are never byte-code objects (a translated call's
+/// `CallCodes` does not reach `inline::site`): the byte-code case kept out
+/// of it, as an extra compare there cost 7 instructions a call (step 1a).
+/// (No inline attribute, as the one function before it had none: forcing
+/// it inline shifted the inliner's own inlining, +0.1% on binarytrees.)
 pub(crate) fn early_force_ast(cx: &mut Cx, bytecode: bool, call: bool) -> bool {
     if !bytecode {
         return false;

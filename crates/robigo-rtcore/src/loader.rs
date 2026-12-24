@@ -1,3 +1,21 @@
+//! Loader-lock depth tracking for `dlopen` / `dlclose` (`#1266`).
+//!
+//! While a thread holds glibc's dynamic-loader lock (inside `dyn.load`'s
+//! `dlopen` or `dyn.unload`'s `dlclose`), formatting an `errno` through
+//! glibc's `strerror` / `strerror_r` invokes `dcgettext` and takes
+//! `__libc_setlocale_lock` shared — deadlocking against any other thread that
+//! holds `__libc_setlocale_lock` exclusively (e.g., loading a gconv module)
+//! and waits for the loader lock.
+//!
+//! Tracking depth on the thread's `Isolate` (reached through the sole
+//! `robigo_cg` thread-local, preserving L6) lets [`crate::clib::strerror_code`]
+//! switch to lock-free `strerrordesc_np` whenever code runs under the loader.
+//!
+//! Invariant: every `dlopen`/`dlclose` entry that can run package constructors
+//! or finalizers must wrap the call in [`with_loader`], and every R-reachable
+//! OS-error formatter must go through [`crate::clib::strerror`] or
+//! [`crate::clib::strerror_code`] rather than displaying `std::io::Error`
+//! directly.
 #![allow(unsafe_code)]
 
 use crate::isolate::{Cx, Isolate};
@@ -27,6 +45,9 @@ pub fn with_loader<R>(cx: &mut Cx, f: impl FnOnce(&mut Cx) -> R) -> R {
             iso.loader_depth.set(d.saturating_sub(1));
         }
     }
+    // Prime lazy `once_excluding_fork` and `dlsym` caches before entering
+    // `dlopen`/`dlclose` (and before `with_env_shared` takes `ENV` shared) so
+    // code running under the loader never calls `dlsym` or acquires `FORK`.
     let iso_ptr = cx.iso_ptr();
     // SAFETY: `cx` borrows this live isolate on its thread.
     let iso = unsafe { iso_ptr.as_ref() };

@@ -1,6 +1,9 @@
 use robigo_heap::types::*;
 use robigo_rtcore::{Args, Char, Cx, Out, RResult, Ref, Root, View};
 
+/// `getParseFilename`: the srcfile's name, a string's first element or an
+/// environment's `filename` (keep.source = TRUE: srcfilecopy's), "" when
+/// there is none. (A `#line` directive's file is not taken here yet.)
 // R: source.c:getParseFilename
 fn parse_filename(cx: &mut Cx, srcfile: Root<'_>) -> String {
     if srcfile.bind(cx).sexptype() == ENVSXP {
@@ -79,6 +82,14 @@ pub fn do_parse(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
                     return Err(cx.error("cannot read from this connection"));
                 }
                 let num = if num == i32::MIN { -1 } else { num };
+                // Single-pass fast path for seekable, text-mode regular files
+                // parsed to EOF (`num < 0`): avoids byte-by-byte `Rconn_fgetc`
+                // on `source()` / `parse(file)`. For an already-open file
+                // (`wasopen`), snapshot the read-ahead buffer first; if the
+                // parse hits an error or lexer warning (or non-ASCII in a
+                // non-UTF-8 locale), rewind to the exact pre-read position and
+                // fall through to `parse_conn_demand` so the stream cursor and
+                // warning timing match GNU R byte-for-byte.
                 if num < 0
                     && fl.text
                     && crate::connections::is_file(cx, ifile)?
@@ -386,6 +397,9 @@ fn parse_text_inner<'s>(
     let consumed = if num < 0 { src.len() } else { end };
     signal(cx, if num < 0 { usize::MAX } else { end.saturating_sub(1) })?;
     match srcfile {
+        // what the parse read, no further: R_Parse stops after the n-th
+        // expression, so its wholeSrcref ends there and a later `#line` is
+        // unread
         Some(f) => {
             let read = &src[..consumed];
             let dirs = &directives[..directives.partition_point(|d| d.at <= read.len())];

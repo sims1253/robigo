@@ -85,7 +85,12 @@ pub unsafe fn begin_session(
 pub unsafe fn begin(mut s: Setup<'_>) -> Result<Begun, StartError> {
     let loc = robigo_session::check_env_locale()?;
     let utf8 = loc.utf8;
+    // the torture settings as the heap made below reads them, after every
+    // Renviron (a test hook with nothing to hold would silently do nothing)
     robigo_rt::torture_after_start_check().map_err(StartError::Torture)?;
+    // the libR stubs' trap (api.c), read through robigo-inputs on the thread
+    // whose isolate will own the environment's writes, not where a stub is
+    // called
     #[cfg(not(robigo_no_c))]
     {
         let stub_abort = robigo_inputs::var_os("ROBIGO_LIBR_STUB_ABORT").is_some_and(|v| !v.is_empty());
@@ -155,6 +160,8 @@ pub unsafe fn begin(mut s: Setup<'_>) -> Result<Begun, StartError> {
     }
     // `.Call` and `dyn.load`, before base binds its stubs
     crate::install(cx);
+    // CommandArgs/interactive/SIGINT after robigo_rt::install so RtState stays
+    // at ext_index[0] (every hot `prims::state(cx)` lookup scans ext_index).
     robigo_session::apply_process_state_post_rt(cx, s.command_args.take(), s.interactive, s.sigint);
     let o = Opts { site_file: s.site_file, init_file: s.init_file, restore: s.restore };
     let boundary2_mode =
@@ -191,6 +198,8 @@ pub unsafe fn begin(mut s: Setup<'_>) -> Result<Begun, StartError> {
     Ok(Begun { iso, started })
 }
 
+/// Outlined warm-start load and finish path (`ROBIGO_START_IMAGE=1`) so cold
+/// starts (`=0`) keep [`begin`] compact in hot `.text`.
 #[cold]
 #[inline(never)]
 fn try_warm_start(
@@ -353,6 +362,11 @@ fn start_with_boundaries(
         // R_Suicide: base's file did not open
         robigo_rt::base::Stage0::Suicide => Ok(Started::Suicide),
         robigo_rt::base::Stage0::Done { exprs, stubs } => {
+            // On WASI, `base.rdb` was built on a Unix host where `base::Sys.which`
+            // shells out via `system("/usr/bin/which ...")`, which fails with ENOSYS
+            // during `utils:::.onLoad` -> `.osVersion()`. Rebind `Sys.which` to
+            // GNU R's non-forking `.Internal(Sys.which(...))` form before
+            // `.First.sys()` attaches `utils` and `stats`.
             #[cfg(target_os = "wasi")]
             {
                 let _: robigo_rtcore::RResult<()> = cx.scope(|cx, s| {
@@ -428,6 +442,8 @@ fn finish(
         }
         robigo_rt::base::JitStart::Suicide => return Started::Suicide,
     }
+    // Boundary 2 capture/verify (when no startup warnings were emitted, while
+    // `start_inputs` is still recording and before `freeze_boot_heap`).
     if !had_warnings && cx.collected_warnings().is_empty() {
         on_boundary2(cx);
     } else if let Some(mode) = boundary2_mode {

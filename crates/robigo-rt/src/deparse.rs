@@ -41,6 +41,7 @@ pub type Fail = String;
 
 enum Stop {
     Msg(Fail),
+    /// (a handle the forcing caller releases)
     Unforced(robigo_rtcore::Global),
     Source(robigo_rtcore::Global),
     S4(robigo_rtcore::Global),
@@ -87,6 +88,13 @@ pub fn deparse1_with_cutoff(
     deparse_run(cx, call, abbrev, cutoff, backtick, opts, nlines, false, &[], &[], &[]).map_err(Stop::message)
 }
 
+/// [`deparse1_with_cutoff`] forcing the promises it meets, as GNU R's
+/// `deparse2buff` forces each (`eval(s, R_EmptyEnv)`): the deparse stops
+/// at the first unforced promise, which is forced here, and starts again;
+/// so promises are forced in the order GNU R's walk forces them, and the
+/// text is made once all of them are values. The outer error is one the
+/// forcing raised; the inner one the deparse's message, for the caller to
+/// raise as it raises it.
 // R: deparse.c:deparse2buff (case PROMSXP)
 #[allow(clippy::too_many_arguments)]
 pub fn deparse1_with_cutoff_forcing(
@@ -104,6 +112,9 @@ pub fn deparse1_with_cutoff_forcing(
     let mut s4_held: Vec<robigo_rtcore::Global> = Vec::new();
     let mut altreps: Vec<(robigo_rtcore::Global, robigo_rtcore::Global)> = Vec::new();
     let r = loop {
+        // the addresses now: a collection since the text was evaluated may
+        // have moved its srcref (and put another object where it was); a
+        // run reads with &Cx, so they hold through it
         for ((k, _), g) in sources.iter_mut().zip(&held) {
             *k = g.bind(cx).sexp().as_ptr() as usize;
         }

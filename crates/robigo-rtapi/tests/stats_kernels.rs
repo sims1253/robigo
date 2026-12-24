@@ -973,6 +973,9 @@ fn test_supsmu_small_samples_no_panic() {
     let third = 4.0 / 3.0;
     assert_slice_close(&smo3, &[third, third, third], 1e-12, "supsmu.n3");
 
+    // n = 4 periodic smooth (both ends wrap simultaneously when j = 3;
+    // upstream ppr.f:1182 reads x(5)/y(5) out of bounds, so safe Rust
+    // intentionally wraps both endpoints independently instead of replicating UB)
     let x4 = [0.1, 0.4, 0.6, 0.8];
     let y4 = [1.0, 2.0, 3.0, 4.0];
     let w4 = [1.0; 4];
