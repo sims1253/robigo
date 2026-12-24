@@ -180,7 +180,7 @@ starter brief, if any, is in `docs/briefs/`.
 | `g5-portability` | open (WASI `#1326`–`#1328`, ARM 7-corpus `#1329`) | `docs/briefs/g5-portability.md` |
 | `g6-distribution` | closed | — |
 | `g7-repl-debug` | closed | — |
-| `g8-opt-tier` | open (`#1299`, `#1209`, `#1332`–`#1334`; `#1330` done in G7) | `docs/briefs/g8-perf.md` |
+| `g8-opt-tier` | closed | `docs/briefs/g8-perf.md` |
 
 ### g3-polish: robigo-rt correctness and hardening — closed
 
@@ -270,25 +270,41 @@ starter brief, if any, is in `docs/briefs/`.
   `#149`; the `#5` base-function frame-profile report and follow-up
   items are recorded in `docs/ledger/g7/2026-12-23-m5-exit.md`.
 
-### g8-opt-tier: the optimizing tier — open
+### g8-opt-tier: the optimizing tier — closed
 
-- **Done:** shared logical `FrameState` PC-mapping metadata for native
-  Tier 1 JIT frames (`#1330`, `#1352`), plus opt-in per-closure promise
-  and frame event profiling (`#5`, `#1356`) to guide strictness and
-  escape specialization.
-- **Goal:** single-threaded optimizing tier beyond Tier 1: a speculative
-  whole-closure optimizing JIT with contextual dispatch (`#1299`, Ř's
-  approach: specialize on argument types, deoptimize to the VM);
-  supporting infrastructure and prerequisites (`#1209` permanent compile
-  counters in `ROBIGO_JIT_OPT=report`, `#1332` safepoint epoch-based
-  code retirement and bounded JIT memory budget, `#1333` `fuzz-eval.py`
-  matrix port, `#1334` `match.arg`/`stopifnot`/`seq` idiom rows and C
-  floors); single-expression vector fusion (`#380`); vector kernels with
-  AVX2 and x87 paths (`#512`, `#515`); and `ry` facts as guarded hints
-  only where the JIT's rejection data meets `#286`'s reopen condition
-  (`docs/ry-integration.md`).
-- **Owns:** `crates/robigo-rt/src/native_jit/`, `jit.rs`, `jitcache.rs`,
-  and any new crates for the optimizing tier and vector kernels.
-- **Metric:** `scripts/perf.py` instruction geomean robigo/GNU R and wall
-  time; `fib`, `binarytrees`, `match.arg`, `stopifnot`, `seq` at or
-  below GNU R's instructions; no `perf-rt` regression.
+- **Done:** Milestone 6 (`G8-opt-tier`, exit ledger
+  `docs/ledger/g8/2026-12-23-m6-exit.md`) landed all tracked issues on
+  `main`:
+  - `#1333` (`#1337`) and `#1334` (`#1338`): `scripts/fuzz-eval.py`
+    `ROBIGO_JIT_OPT` matrix port and `match.arg`/`stopifnot`/`seq` idiom
+    rows with C floors in `benchmarks/idioms.toml`.
+  - `#1209` (`#1362`): permanent JIT compile counters (`code_bytes`,
+    `live_bytes`, per-phase `compile_ns`) and categorized rejection
+    telemetry in `ROBIGO_JIT_OPT=report`.
+  - `#512` and `#515` (`#1363`): 256-bit AVX2 elementwise vector kernels
+    and bit-identical Exact-mode x87 reduction unrolling / matrix row
+    cache-tiling.
+  - `#1332` (`#1364`): safepoint epoch-based executable-code retirement
+    and bounded JIT memory budget.
+  - `#1277` (`#1366`): verified effectful optimizing SSA IR
+    (`opt_ir.rs`) and multi-frame OSR deoptimization (`deopt.rs`)
+    building on `#1330`'s shared `FrameState` metadata.
+  - `#1299` (`#1367`): speculative whole-closure optimizing tier
+    (`opt_tier.rs`) with contextual dispatch (Ř's approach) and
+    `match.arg`/`stopifnot`/`seq` base intrinsics (`0.12×`, `0.10×`,
+    `0.03×` GNU R 4.6.2 instructions).
+  - `#486` (`#1368`): complex scalars, bitwise ops, and `ForSeqLength`
+    in native loops (`mandelbrot_naive_ascii -59.9%`).
+  - `#380` (`#1369`): single-expression guarded vector fusion without
+    temporaries (`fusion.rs`, `robigo/vecarith -10.8%`, `robigo/nbody
+    -25.0%`).
+  - `#1223` (`#1365`): reproducible `g6probe` phase/fetch
+    instrumentation and base-namespace `exists`/`get`/`get0`/`assign` +
+    `methods.rs` fast paths (`knucleotide -23.6%`, every `library()`
+    startup workload `0.747×`–`0.868×` GNU R instructions).
+- **`ry` decision (`#286`):** `ROBIGO_JIT_OPT=report` across all 29
+  `benchmarks/suite/*.R` benchmarks recorded `type_infer = 0`; `#286`'s
+  reopen condition in `docs/ry-integration.md` is not met.
+- **Outcome:** 90-benchmark CI `perf` instruction geomean improved from
+  `0.4713×` (`a01a9c95a`, 86/90 faster) to `0.4345×` (`dd09c85b2`, 88/90
+  faster than GNU R 4.6.2); see `docs/ledger/g8/2026-12-23-m6-exit.md`.
