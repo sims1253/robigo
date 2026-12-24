@@ -467,7 +467,7 @@ impl Cx {
         if ans.bind(self) != x.bind(self) {
             let (has_attr, is_obj, is_s4) = {
                 let xv = x.bind(self);
-                (xv.attrib().is_some(), xv.is_object(), xv.is_s4())
+                (xv.attrib().is_some_and(|a| a.sexptype() != NILSXP), xv.is_object(), xv.is_s4())
             };
             if has_attr {
                 self.scope(|cx, s| {
@@ -484,7 +484,7 @@ impl Cx {
                     cx.set_s4_bit(ans, is_s4);
                     Ok(())
                 })?;
-            } else if ans.bind(self).attrib().is_some() {
+            } else if ans.bind(self).attrib().is_some_and(|a| a.sexptype() != NILSXP) {
                 self.scope(|cx, s| {
                     let nil = s.root(cx, cx.nil());
                     cx.set_attrib_list(ans, nil);

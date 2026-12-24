@@ -413,7 +413,7 @@ pub fn scalar_needs_no_repair(op: ArithOp, s: f64) -> bool {
 }
 
 #[inline(always)]
-fn to_vec_op(op: ArithOp) -> robigo_numerics::sse::VecOp {
+pub fn to_vec_op(op: ArithOp) -> robigo_numerics::sse::VecOp {
     match op {
         ArithOp::Plus => robigo_numerics::sse::VecOp::Add,
         ArithOp::Minus => robigo_numerics::sse::VecOp::Sub,

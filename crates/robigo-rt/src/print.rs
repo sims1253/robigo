@@ -360,7 +360,7 @@ fn materialize_for_print_limit(
     cx.check_c_stack()?;
     let (is_alt, has_attr, is_obj, is_s4) = {
         let v = x.bind(cx);
-        (v.needs_rooted_altrep(), v.attrib().is_some(), v.is_object(), v.is_s4())
+        (v.needs_rooted_altrep(), v.attrib().is_some_and(|a| a.sexptype() != NILSXP), v.is_object(), v.is_s4())
     };
     let res = out.root();
     let omitted = if is_alt {
@@ -422,7 +422,7 @@ fn materialize_for_print_limit(
                             Ok(())
                         })?;
                     }
-                    if val.bind(cx).attrib().is_some() {
+                    if val.bind(cx).attrib().is_some_and(|a| a.sexptype() != NILSXP) {
                         s.capture(cx, |cx, o| {
                             // Copy attributes of `val` onto `list_copy`, materializing any package ALTREP attrs.
                             let mut inner = Vec::new();

@@ -249,6 +249,385 @@ pub(crate) unsafe fn probe_pure_callee(
     })
 }
 
+/// Whether a pure scalar closure is a small, acyclic, call-free leaf that can
+/// be inlined directly into a compiled loop's Cranelift IR (eliminating call
+/// ABI overhead, `bc_evalcount` spills, and callee prologue checks).
+///
+/// # Safety
+/// `fun` and `code` must be live objects of `cx`'s isolate.
+pub(crate) unsafe fn can_inline_leaf_into_loop(
+    cx: &Cx,
+    fun: Sexp,
+    code: Sexp,
+    nargs: usize,
+    arg_types: &[JType; MAX_ARGS],
+) -> Option<PureCalleeProbe> {
+    // SAFETY: caller guarantees `fun` and `code` are live.
+    let plan = unsafe { analyze_closure(cx, fun, code, nargs, arg_types, false, 0) }.ok()?;
+    if plan.self_sym.is_some() || !plan.sub_callee_guards.is_empty() {
+        return None;
+    }
+    // SAFETY: `code` is a live verified code object.
+    let v = unsafe { View::of(code) };
+    if v.nins > 24 {
+        return None;
+    }
+    for pc in 0..v.nins {
+        if !plan.reachable[pc] {
+            continue;
+        }
+        // SAFETY: `pc < v.nins`.
+        let op = unsafe { v.at(pc) }.op;
+        if matches!(op, Op::BackJmp | Op::Call) {
+            return None;
+        }
+    }
+    Some(PureCalleeProbe {
+        ret_ty: plan.ret_ty,
+        self_sym: plan.self_sym,
+        guard_syms: plan.guard_syms,
+        free_scalars: plan.free_scalars,
+        sub_callees: plan.sub_callee_guards,
+    })
+}
+
+/// Emit a small acyclic leaf pure closure inline into the caller loop's
+/// `FunctionBuilder`, updating `caller_vis_var` on return and jumping to
+/// `deopt_blk` on any guard/overflow/domain bail (before side effects).
+///
+/// # Safety
+/// `fun` and `code` must be live objects of `cx`'s isolate, and
+/// [`can_inline_leaf_into_loop`] must have returned `Some` for them.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn emit_inline_leaf_into_loop(
+    fb: &mut FunctionBuilder,
+    cx: &Cx,
+    fun: Sexp,
+    code: Sexp,
+    nargs: usize,
+    arg_types: &[JType; MAX_ARGS],
+    arg_vals: &[CValue],
+    ctx_ptr: CValue,
+    caller_vis_var: Variable,
+    deopt_blk: Block,
+    pow_ref: FuncRef,
+    fmod_ref: FuncRef,
+    floor_ref: FuncRef,
+    math1_ref: FuncRef,
+    logbase_ref: FuncRef,
+) -> Option<CValue> {
+    // SAFETY: caller guarantees `fun` and `code` are live.
+    let plan = unsafe { analyze_closure(cx, fun, code, nargs, arg_types, false, 0) }.ok()?;
+    if plan.self_sym.is_some() || !plan.sub_callee_guards.is_empty() {
+        return None;
+    }
+    // SAFETY: `code` is a live verified code object.
+    let v = unsafe { View::of(code) };
+    if v.nins > 24 {
+        return None;
+    }
+
+    let zero_f64 = fb.ins().f64const(0.0);
+    let zero_i32 = fb.ins().iconst(types::I32, 0);
+
+    let mut slot_vars: Vec<Option<Variable>> = vec![None; plan.nslots];
+    for k in 0..plan.nslots {
+        if let Some(ty) = plan.slot_types[k] {
+            let cv = fb.declare_var(cl_type(ty));
+            if k < plan.nargs {
+                fb.def_var(cv, arg_vals[k]);
+            } else {
+                let z = if ty == JType::Real { zero_f64 } else { zero_i32 };
+                fb.def_var(cv, z);
+            }
+            slot_vars[k] = Some(cv);
+        }
+    }
+
+    let mut reg_f64: Vec<Variable> = Vec::with_capacity(v.nregs);
+    let mut reg_i32: Vec<Variable> = Vec::with_capacity(v.nregs);
+    for _ in 0..v.nregs {
+        let vf = fb.declare_var(types::F64);
+        fb.def_var(vf, zero_f64);
+        reg_f64.push(vf);
+        let vi = fb.declare_var(types::I32);
+        fb.def_var(vi, zero_i32);
+        reg_i32.push(vi);
+    }
+
+    let callee_vis_var = fb.declare_var(types::I8);
+    let vis_init = fb.ins().iconst(types::I8, VIS_TRUE as i64);
+    fb.def_var(callee_vis_var, vis_init);
+
+    let ins_blks: Vec<Block> = (0..v.nins).map(|_| fb.create_block()).collect();
+    let done_blk = fb.create_block();
+    fb.append_block_param(done_blk, cl_type(plan.ret_ty));
+    fb.ins().jump(ins_blks[0], &[]);
+
+    let read_reg = |fb: &mut FunctionBuilder, r: Reg, ty: JType| -> CValue {
+        match ty {
+            JType::Real => fb.use_var(reg_f64[r as usize]),
+            _ => fb.use_var(reg_i32[r as usize]),
+        }
+    };
+    let write_reg = |fb: &mut FunctionBuilder, r: Reg, ty: JType, val: CValue| match ty {
+        JType::Real => fb.def_var(reg_f64[r as usize], val),
+        _ => fb.def_var(reg_i32[r as usize], val),
+    };
+
+    for pc in 0..v.nins {
+        fb.switch_to_block(ins_blks[pc]);
+        if !plan.reachable[pc] {
+            fb.ins().jump(deopt_blk, &[]);
+            continue;
+        }
+        // SAFETY: `pc < v.nins`.
+        let ins = unsafe { v.at(pc) };
+        let rtypes = &plan.reg_types_before[pc];
+
+        match ins.op {
+            Op::LdScalar | Op::LdConst => {
+                // SAFETY: plain scalar constant or `R_NilValue`.
+                unsafe {
+                    let k = v.k(ins.e);
+                    if k != cx.nil().sexp() {
+                        let d = k.inline_data();
+                        match k.typ() {
+                            REALSXP => {
+                                let c = fb.ins().f64const(*(d as *const f64));
+                                write_reg(fb, ins.a, JType::Real, c);
+                            }
+                            INTSXP => {
+                                let c = fb.ins().iconst(types::I32, *(d as *const i32) as i64);
+                                write_reg(fb, ins.a, JType::Int, c);
+                            }
+                            LGLSXP => {
+                                let c = fb.ins().iconst(types::I32, *(d as *const i32) as i64);
+                                write_reg(fb, ins.a, JType::Lgl, c);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if ins.fl & F_VIS != 0 {
+                    let vt = fb.ins().iconst(types::I8, VIS_TRUE as i64);
+                    fb.def_var(callee_vis_var, vt);
+                }
+                fb.ins().jump(ins_blks[pc + 1], &[]);
+            }
+            Op::GetVar => {
+                if ins.f == 0 {
+                    let (ty, raw) = plan.free_var_reads[&pc];
+                    let val = match ty {
+                        JType::Real => fb.ins().f64const(f64::from_bits(raw)),
+                        _ => fb.ins().iconst(types::I32, raw as u32 as i32 as i64),
+                    };
+                    write_reg(fb, ins.a, ty, val);
+                } else {
+                    let sidx = ins.f as usize - 1;
+                    let ty = plan.slot_types[sidx].unwrap();
+                    let val = fb.use_var(slot_vars[sidx].unwrap());
+                    write_reg(fb, ins.a, ty, val);
+                }
+                if ins.fl & F_VIS != 0 {
+                    let vt = fb.ins().iconst(types::I8, VIS_TRUE as i64);
+                    fb.def_var(callee_vis_var, vt);
+                }
+                fb.ins().jump(ins_blks[pc + 1], &[]);
+            }
+            Op::SetVar => {
+                let sidx = ins.f as usize - 1;
+                let ty = plan.slot_types[sidx].unwrap();
+                let val = read_reg(fb, ins.a, ty);
+                fb.def_var(slot_vars[sidx].unwrap(), val);
+                fb.ins().jump(ins_blks[pc + 1], &[]);
+            }
+            Op::Arith => {
+                let tb = rtypes[ins.b as usize].unwrap();
+                let tc = rtypes[ins.c as usize].unwrap();
+                let vb = read_reg(fb, ins.b, tb);
+                let vc = read_reg(fb, ins.c, tc);
+                let res_ty = if tb == JType::Real || tc == JType::Real || ins.g as u8 == DIVOP || ins.g as u8 == POWOP {
+                    JType::Real
+                } else {
+                    JType::Int
+                };
+                let res = emit_arith(fb, ctx_ptr, ins.g as u8, vb, tb, vc, tc, deopt_blk, pow_ref, fmod_ref, floor_ref);
+                write_reg(fb, ins.a, res_ty, res);
+                if ins.fl & F_VIS != 0 {
+                    let vt = fb.ins().iconst(types::I8, VIS_TRUE as i64);
+                    fb.def_var(callee_vis_var, vt);
+                }
+                fb.ins().jump(ins_blks[pc + 1], &[]);
+            }
+            Op::Arith1 => {
+                let tb = rtypes[ins.b as usize].unwrap();
+                let vb = read_reg(fb, ins.b, tb);
+                let res_ty = if tb == JType::Real { JType::Real } else { JType::Int };
+                let res = if ins.g as u8 == PLUSOP {
+                    vb
+                } else if tb == JType::Real {
+                    fb.ins().fneg(vb)
+                } else {
+                    let na = fb.ins().iconst(types::I32, NA_INTEGER as i64);
+                    let is_na = fb.ins().icmp(IntCC::Equal, vb, na);
+                    let neg = fb.ins().ineg(vb);
+                    fb.ins().select(is_na, na, neg)
+                };
+                write_reg(fb, ins.a, res_ty, res);
+                if ins.fl & F_VIS != 0 {
+                    let vt = fb.ins().iconst(types::I8, VIS_TRUE as i64);
+                    fb.def_var(callee_vis_var, vt);
+                }
+                fb.ins().jump(ins_blks[pc + 1], &[]);
+            }
+            Op::Math1 => {
+                let tb = rtypes[ins.b as usize].unwrap();
+                let vb = read_reg(fb, ins.b, tb);
+                let arg2 = if ins.c == 2 {
+                    let tc = rtypes[(ins.b + 1) as usize].unwrap();
+                    Some((read_reg(fb, ins.b + 1, tc), tc))
+                } else {
+                    None
+                };
+                let res = emit_math1(fb, ctx_ptr, ins.g, vb, tb, arg2, deopt_blk, math1_ref, logbase_ref);
+                write_reg(fb, ins.a, JType::Real, res);
+                let vt = fb.ins().iconst(types::I8, VIS_TRUE as i64);
+                fb.def_var(callee_vis_var, vt);
+                fb.ins().jump(ins_blks[pc + 1], &[]);
+            }
+            Op::Relop => {
+                let tb = rtypes[ins.b as usize].unwrap();
+                let tc = rtypes[ins.c as usize].unwrap();
+                let vb = read_reg(fb, ins.b, tb);
+                let vc = read_reg(fb, ins.c, tc);
+                let res = emit_relop(fb, ins.g as u8, vb, tb, vc, tc);
+                write_reg(fb, ins.a, JType::Lgl, res);
+                if ins.fl & F_VIS != 0 {
+                    let vt = fb.ins().iconst(types::I8, VIS_TRUE as i64);
+                    fb.def_var(callee_vis_var, vt);
+                }
+                fb.ins().jump(ins_blks[pc + 1], &[]);
+            }
+            Op::Not => {
+                let tb = rtypes[ins.b as usize].unwrap();
+                let vb = read_reg(fb, ins.b, tb);
+                let lgl = emit_to_lgl(fb, vb, tb);
+                let na = fb.ins().iconst(types::I32, NA_LOGICAL as i64);
+                let is_na = fb.ins().icmp(IntCC::Equal, lgl, na);
+                let is_z = fb.ins().icmp_imm_s(IntCC::Equal, lgl, 0);
+                let inv = fb.ins().uextend(types::I32, is_z);
+                let res = fb.ins().select(is_na, na, inv);
+                write_reg(fb, ins.a, JType::Lgl, res);
+                fb.ins().jump(ins_blks[pc + 1], &[]);
+            }
+            Op::Logic => {
+                let tb = rtypes[ins.b as usize].unwrap();
+                let tc = rtypes[ins.c as usize].unwrap();
+                let vb = read_reg(fb, ins.b, tb);
+                let lb = emit_to_lgl(fb, vb, tb);
+                let vc = read_reg(fb, ins.c, tc);
+                let lc = emit_to_lgl(fb, vc, tc);
+                let res = emit_logic(fb, ins.g == 1, lb, lc);
+                write_reg(fb, ins.a, JType::Lgl, res);
+                fb.ins().jump(ins_blks[pc + 1], &[]);
+            }
+            Op::AndOr1 => {
+                let tb = rtypes[ins.b as usize].unwrap();
+                let vb = read_reg(fb, ins.b, tb);
+                let lb = emit_to_lgl(fb, vb, tb);
+                write_reg(fb, ins.a, JType::Lgl, lb);
+                let vt = fb.ins().iconst(types::I8, VIS_TRUE as i64);
+                fb.def_var(callee_vis_var, vt);
+                let dec_val = if ins.c == 1 { 0 } else { 1 };
+                let dec = fb.ins().icmp_imm_s(IntCC::Equal, lb, dec_val);
+                fb.ins().brif(dec, ins_blks[ins.target()], &[], ins_blks[pc + 1], &[]);
+            }
+            Op::AndOr2 => {
+                let tb = rtypes[ins.b as usize].unwrap();
+                let vb = read_reg(fb, ins.b, tb);
+                let lb = emit_to_lgl(fb, vb, tb);
+                let prev = read_reg(fb, ins.a, JType::Lgl);
+                let decides = if ins.c == 1 {
+                    let is_z = fb.ins().icmp_imm_s(IntCC::Equal, lb, 0);
+                    let is_na = fb.ins().icmp_imm_s(IntCC::Equal, lb, NA_LOGICAL as i64);
+                    fb.ins().bor(is_z, is_na)
+                } else {
+                    fb.ins().icmp_imm_s(IntCC::NotEqual, lb, 0)
+                };
+                let res = fb.ins().select(decides, lb, prev);
+                write_reg(fb, ins.a, JType::Lgl, res);
+                let vt = fb.ins().iconst(types::I8, VIS_TRUE as i64);
+                fb.def_var(callee_vis_var, vt);
+                fb.ins().jump(ins_blks[pc + 1], &[]);
+            }
+            Op::BrFalse => {
+                let tb = rtypes[ins.b as usize].unwrap();
+                let vb = read_reg(fb, ins.b, tb);
+                let false_blk = ins_blks[ins.target()];
+                let cont_blk = ins_blks[pc + 1];
+                match tb {
+                    JType::Lgl | JType::Int => {
+                        let is_na = fb.ins().icmp_imm_s(IntCC::Equal, vb, NA_LOGICAL as i64);
+                        let check_blk = fb.create_block();
+                        fb.ins().brif(is_na, deopt_blk, &[], check_blk, &[]);
+                        fb.switch_to_block(check_blk);
+                        let is_false = fb.ins().icmp_imm_s(IntCC::Equal, vb, 0);
+                        fb.ins().brif(is_false, false_blk, &[], cont_blk, &[]);
+                    }
+                    JType::Real => {
+                        let is_nan = fb.ins().fcmp(FloatCC::Unordered, vb, vb);
+                        let check_blk = fb.create_block();
+                        fb.ins().brif(is_nan, deopt_blk, &[], check_blk, &[]);
+                        fb.switch_to_block(check_blk);
+                        let z = fb.ins().f64const(0.0);
+                        let is_false = fb.ins().fcmp(FloatCC::Equal, vb, z);
+                        fb.ins().brif(is_false, false_blk, &[], cont_blk, &[]);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            Op::Jmp => {
+                fb.ins().jump(ins_blks[ins.target()], &[]);
+            }
+            Op::Move => {
+                if let Some(t) = rtypes[ins.b as usize] {
+                    let val = read_reg(fb, ins.b, t);
+                    write_reg(fb, ins.a, t, val);
+                }
+                fb.ins().jump(ins_blks[pc + 1], &[]);
+            }
+            Op::SetVis => {
+                let vv = fb.ins().iconst(types::I8, if ins.g != 0 { VIS_TRUE } else { VIS_FALSE } as i64);
+                fb.def_var(callee_vis_var, vv);
+                fb.ins().jump(ins_blks[pc + 1], &[]);
+            }
+            Op::GetFun | Op::Clear | Op::ClearRange | Op::Nop | Op::Resume | Op::BaseGuard => {
+                fb.ins().jump(ins_blks[pc + 1], &[]);
+            }
+            Op::SpecialFn if ins.a == crate::ir::NO_REG => {
+                fb.ins().jump(ins_blks[pc + 1], &[]);
+            }
+            Op::Ret | Op::Return => {
+                let val = read_reg(fb, ins.b, plan.ret_ty);
+                let vis = if ins.op == Op::Ret && ins.g == 1 {
+                    fb.ins().iconst(types::I8, VIS_TRUE as i64)
+                } else if ins.op == Op::Ret && ins.g == 2 {
+                    fb.ins().iconst(types::I8, VIS_FALSE as i64)
+                } else {
+                    fb.use_var(callee_vis_var)
+                };
+                fb.def_var(caller_vis_var, vis);
+                fb.ins().jump(done_blk, &[val.into()]);
+            }
+            _ => return None,
+        }
+    }
+
+    fb.switch_to_block(done_blk);
+    Some(fb.block_params(done_blk)[0])
+}
+
 /// Compile (or reuse from `inner.closures`) a pure scalar closure so a native
 /// loop or closure can call its Cranelift `FuncId` directly without crossing FFI.
 ///

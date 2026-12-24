@@ -345,7 +345,7 @@ fn pty_sigint_interrupts_continuation_and_busy_loop() {
     off = s.wait_for(off, "> ");
 
     // Ctrl-C during busy loop returns cleanly to `> `
-    s.send(b"{ cat(\"IN_\", \"LOOP\\n\", sep=\"\"); flush.console(); while (TRUE) {} }\r");
+    s.send(b"{ cat(\"IN_\", \"LOOP\\n\", sep=\"\"); flush(stdout()); while (TRUE) {} }\r");
     off = s.wait_for(off, "IN_LOOP");
     s.send(b"\x03");
     off = s.wait_for(off, "> ");

@@ -81,9 +81,7 @@ pub fn cdqrls(cx: &mut Cx, s: Scope<'_>, sx: Root<'_>, sy: Root<'_>, stol: Root<
         let o = s.out(cx);
         let r = o.root();
         cx.shallow_duplicate(sx, o)?;
-        for (i, &v) in qr_data.iter().enumerate() {
-            cx.set_plain_shared::<f64>(r, i, v)?;
-        }
+        cx.unique_mut::<f64>(r)?.as_mut_slice().copy_from_slice(&qr_data);
         r
     } else {
         alloc_real_root(cx, s, &qr_data)?
@@ -96,9 +94,7 @@ pub fn cdqrls(cx: &mut Cx, s: Scope<'_>, sx: Root<'_>, sy: Root<'_>, stol: Root<
         let o = s.out(cx);
         let r = o.root();
         cx.shallow_duplicate(sy, o)?;
-        for (i, &v) in rsd_data.iter().enumerate() {
-            cx.set_plain_shared::<f64>(r, i, v)?;
-        }
+        cx.unique_mut::<f64>(r)?.as_mut_slice().copy_from_slice(&rsd_data);
         r
     } else {
         alloc_real_root(cx, s, &rsd_data)?
@@ -108,9 +104,7 @@ pub fn cdqrls(cx: &mut Cx, s: Scope<'_>, sx: Root<'_>, sy: Root<'_>, stol: Root<
         let o = s.out(cx);
         let r = o.root();
         cx.shallow_duplicate(sy, o)?;
-        for (i, &v) in eff_data.iter().enumerate() {
-            cx.set_plain_shared::<f64>(r, i, v)?;
-        }
+        cx.unique_mut::<f64>(r)?.as_mut_slice().copy_from_slice(&eff_data);
         r
     } else {
         alloc_real_root(cx, s, &eff_data)?
