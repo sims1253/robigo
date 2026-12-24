@@ -110,6 +110,43 @@ impl HotTable {
         1
     }
 
+    /// Add `delta` to the counter for `key` (capped below [`REJECTED`]) and
+    /// return the updated total, or [`REJECTED`] if already rejected.
+    #[inline(always)]
+    pub(crate) fn bump_by(&self, key: u64, delta: u32) -> u32 {
+        let cap = REJECTED - 1;
+        let i0 = Self::set_base(key);
+        let i1 = i0 + 1;
+        let e0 = self.entries[i0].get();
+        if e0.key == key {
+            if e0.count == REJECTED {
+                return REJECTED;
+            }
+            let c = e0.count.saturating_add(delta).min(cap);
+            self.entries[i0].set(HotEntry { key, count: c, _pad: 0 });
+            return c;
+        }
+        let e1 = self.entries[i1].get();
+        if e1.key == key {
+            if e1.count == REJECTED {
+                return REJECTED;
+            }
+            let c = e1.count.saturating_add(delta).min(cap);
+            self.entries[i1].set(HotEntry { key, count: c, _pad: 0 });
+            return c;
+        }
+        let c = delta.min(cap);
+        let victim = if e1.key == 0 || e1.count == REJECTED {
+            i1
+        } else if e0.key == 0 || e0.count == REJECTED || e0.count <= e1.count {
+            i0
+        } else {
+            i1
+        };
+        self.entries[victim].set(HotEntry { key, count: c, _pad: 0 });
+        c
+    }
+
     /// Remove `key` from the table so a closure that just stamped permanent
     /// header flags (`NO_NATIVE` / `MARK_NATIVE_REJECT`) frees its slot.
     #[inline(always)]

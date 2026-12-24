@@ -1306,7 +1306,8 @@ fn math1_fast(kind: u16, x: Option<Num>, y: Option<Num>) -> Option<(f64, bool)> 
 
 /// [`Op::Math1`]: bcEval's scalar math on the operands' registers
 /// ([`math1_fast`]), nmath's queued warnings and "NaNs produced" after it
-/// ([`math1_warnings`]); else the builtin ([`math1_slow`]). Out of
+/// ([`math1_warnings`]); else guarded single-expression vector fusion (`#380`,
+/// `sqrt` on plain `REALSXP` vectors) or the builtin ([`math1_slow`]). Out of
 /// `vm::run`, whose register allocation an inline arm shifted (every
 /// closure-call row of perf-rt paid ~8 instructions a call).
 // R: eval.c:FastMath1, DO_MATH1, DO_LOG, DO_LOGBASE
@@ -1314,7 +1315,7 @@ fn math1_fast(kind: u16, x: Option<Num>, y: Option<Num>) -> Option<(f64, bool)> 
 fn math1(cx: &mut Cx, act: &mut Act, pc_after: &mut usize) -> RResult<()> {
     let pc = *pc_after - 1;
     // SAFETY: `act.obj(R_CODE)` is the live rooted code object and `pc < v.nins`.
-    let v = unsafe { View::of(act.obj(R_CODE)) };
+    let mut v = unsafe { View::of(act.obj(R_CODE)) };
     // SAFETY: `pc` is the executing `Op::Math1` instruction index.
     let i = unsafe { v.at(pc) };
     // SAFETY: registers of the running activation: their objects are live, rooted.
@@ -1334,10 +1335,15 @@ fn math1(cx: &mut Cx, act: &mut Act, pc_after: &mut usize) -> RResult<()> {
             && unsafe {
                 o.typ() == REALSXP && !o.is_altrep() && o.std_len() >= crate::native_jit::FUSION_MIN_LEN as isize
             }
-            && let Some(next_pc) = crate::native_jit::Active::try_fuse_vec(cx, act, pc)?
         {
-            *pc_after = next_pc;
-            return Ok(());
+            if let Some(next_pc) = crate::native_jit::Active::try_fuse_vec(cx, act, pc)? {
+                *pc_after = next_pc;
+                return Ok(());
+            }
+            // Reload `v` in case `try_fuse_vec` allocated and triggered a moving GC
+            // before bailing back to the unfused path.
+            // SAFETY: `act.obj(R_CODE)` is rooted across `try_fuse_vec`.
+            v = unsafe { View::of(act.obj(R_CODE)) };
         }
         return math1_slow(cx, act, &v, &i, pc);
     };
@@ -1422,7 +1428,7 @@ fn math1_slow(cx: &mut Cx, act: &mut Act, v: &View, i: &Ins, pc: usize) -> RResu
 fn slow_builtin(cx: &mut Cx, act: &mut Act, pc_after: &mut usize, n: usize) -> RResult<()> {
     let pc = *pc_after - 1;
     // SAFETY: `act.obj(R_CODE)` is the live rooted code object of this activation.
-    let v = unsafe { View::of(act.obj(R_CODE)) };
+    let mut v = unsafe { View::of(act.obj(R_CODE)) };
     // SAFETY: `pc` is the executing instruction index.
     let i = unsafe { v.at(pc) };
     if v.profile == Profile::Bc && matches!(i.op, Op::Arith | Op::Arith1) {
@@ -1436,9 +1442,15 @@ fn slow_builtin(cx: &mut Cx, act: &mut Act, pc_after: &mut usize, n: usize) -> R
                     o.typ() == REALSXP && !o.is_altrep() && o.std_len() >= crate::native_jit::FUSION_MIN_LEN as isize
                 }
             }));
-        if has_long_real && let Some(next_pc) = crate::native_jit::Active::try_fuse_vec(cx, act, pc)? {
-            *pc_after = next_pc;
-            return Ok(());
+        if has_long_real {
+            if let Some(next_pc) = crate::native_jit::Active::try_fuse_vec(cx, act, pc)? {
+                *pc_after = next_pc;
+                return Ok(());
+            }
+            // Reload `v` in case `try_fuse_vec` allocated and triggered a moving GC
+            // before bailing back to the unfused path.
+            // SAFETY: `act.obj(R_CODE)` is rooted across `try_fuse_vec`.
+            v = unsafe { View::of(act.obj(R_CODE)) };
         }
     }
     // SAFETY: constants of the code.

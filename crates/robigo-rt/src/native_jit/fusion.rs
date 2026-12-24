@@ -21,12 +21,12 @@
 //!   recycling warnings, S3 dispatch, or attribute merges can occur.
 //! - Every base operator/builtin in the fused span is guarded via
 //!   [`super::loops::base_guard_ok`] before execution.
-//! - Every potentially warning op (`sqrt`, `log`, `log1p`, `^`, etc.) checks
-//!   whether a non-NaN input produced a NaN output (or `op_lost != 0`). If so,
-//!   the native loop immediately returns `1` and the unfused bytecode runs
-//!   from `start_pc` in exact left-to-right operand order — preserving exact
-//!   warning text, call attribution, and `withCallingHandlers` / `options(warn=2)`
-//!   ordering without replaying any side effect (all leaves are pure reads).
+//! - Hardware-inline elementwise ops (`+`, `-`, `*`, `/`, unary `-`, `abs`,
+//!   `trunc`, `sqrt`) are fused; `sqrt` checks `< 0.0` before computing and
+//!   immediately bails (`1`) so the unfused bytecode runs from `start_pc` in
+//!   exact left-to-right operand order — preserving exact warning text, call
+//!   attribution, and `withCallingHandlers` / `options(warn=2)` ordering
+//!   without replaying any side effect (all leaves are pure reads).
 //! - Binary `+`, `-`, `*`, `/` preserve exact x86-64 SSE NaN payload semantics
 //!   (using hardware SSE on `x86_64` and [`super::loops::emit_x86_nan`] elsewhere).
 
@@ -49,10 +49,22 @@ use robigo_rtcore::{Cx, RResult, RawBinding, Scalar, Slot, Tag};
 use std::collections::HashMap;
 
 use super::FUSION_MIN_LEN;
+/// Cumulative element volume required at a `(stamp, start_pc)` site before
+/// paying Cranelift compile cost (~3M instructions). Single vectors of length
+/// `>= FUSION_COMPILE_WORK` (e.g. 1M-element `vecarith`) compile on their first
+/// call, while run-once medium vectors (e.g. `spectralnorm` N=267..335) stay on
+/// the unfused AVX2 kernels without incurring wasted JIT compile overhead.
+const FUSION_COMPILE_WORK: u32 = 262_144;
 /// Maximum number of bytecode instructions scanned ahead from `start_pc`.
 const MAX_SCAN_INS: usize = 96;
 /// Maximum number of distinct vector/scalar inputs in one fused expression.
 const MAX_FUSED_INPUTS: usize = 16;
+
+/// 16-byte aligned broadcast buffer for scalar operands so SIMD `F64X2` loads
+/// from `ptrs[k]` are guaranteed aligned on all architectures.
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct AlignedScalar([f64; 4]);
 
 /// Native kernel ABI:
 /// `fn(ctx, out_ptr, input_ptrs, input_strides_bytes, n) -> u32`
@@ -241,7 +253,7 @@ fn quick_vec_len(cx: &Cx, act: &Act, v: &View, start_pc: usize) -> Option<usize>
     }
 }
 
-/// Entry point called from `vm::run` (`slow_arith`, `math1`) on non-scalar
+/// Entry point called from `vm::run` (`slow_builtin`, `math1`) on non-scalar
 /// vector arithmetic/math ops.
 ///
 /// Reconstructs [`View`] from `act.obj(R_CODE)` out-of-line so `vm::run` does
@@ -311,6 +323,13 @@ pub(crate) fn try_fuse_vec(cx: &mut Cx, act: &mut Act, start_pc: usize) -> RResu
     };
 
     if need_compile {
+        if !cfg.eager {
+            let delta = (vec_len as u64).min(FUSION_COMPILE_WORK as u64) as u32;
+            let work = st.native_hot.bump_by(hot_key, delta);
+            if work == super::engine::REJECTED || work < FUSION_COMPILE_WORK {
+                return Ok(None);
+            }
+        }
         let t_analyze = super::jit_now();
         let Some(plan) = analyze_fusion(cx, v, start_pc, is_slot_frame) else {
             st.native_hot.reject(hot_key);
@@ -1390,7 +1409,7 @@ fn run_compiled_fusion(
 
     // Validate all inputs BEFORE allocating the output vector (if any binding
     // is unforced, active, attributed, or wrong length, bail cleanly).
-    let mut scalar_buf = [[0.0f64; 4]; MAX_FUSED_INPUTS];
+    let mut scalar_buf = [AlignedScalar([0.0f64; 4]); MAX_FUSED_INPUTS];
     let mut input_is_vec = [false; MAX_FUSED_INPUTS];
     for (k, &inp) in inputs.iter().enumerate() {
         let oval = match inp {
@@ -1440,7 +1459,7 @@ fn run_compiled_fusion(
         };
         match oval {
             OperandVal::Scalar(d) => {
-                scalar_buf[k] = [d, d, d, d];
+                scalar_buf[k] = AlignedScalar([d, d, d, d]);
                 input_is_vec[k] = false;
             }
             OperandVal::VecReal(len) => {
@@ -1464,7 +1483,7 @@ fn run_compiled_fusion(
     let mut strides: [usize; MAX_FUSED_INPUTS] = [0; MAX_FUSED_INPUTS];
     for (k, &inp) in inputs.iter().enumerate() {
         if !input_is_vec[k] {
-            ptrs[k] = scalar_buf[k].as_ptr();
+            ptrs[k] = scalar_buf[k].0.as_ptr();
             strides[k] = 0;
             continue;
         }
