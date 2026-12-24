@@ -341,6 +341,30 @@ pub(crate) fn try_fuse_vec(cx: &mut Cx, act: &mut Act, start_pc: usize) -> RResu
             return Ok(None);
         };
         let analyze_ns = t_analyze.elapsed().as_nanos() as u64;
+        // Validate guards and every input BEFORE paying Cranelift compile cost
+        // (avoids compiling kernels for attributed/matrix or length-mismatched
+        // expressions that would immediately bail on every invocation).
+        let mut pre_scalars = [AlignedScalar([0.0f64; 4]); MAX_FUSED_INPUTS];
+        let mut pre_is_vec = [false; MAX_FUSED_INPUTS];
+        if !validate_fusion_operands(
+            cx,
+            act,
+            v,
+            &plan.base_guards,
+            &plan.inputs,
+            vec_len,
+            is_slot_frame,
+            &mut pre_scalars,
+            &mut pre_is_vec,
+        ) {
+            st.native_hot.reject(hot_key);
+            if let Some(eng) = cx.ext::<super::Engine>() {
+                let mut inner = eng.inner.borrow_mut();
+                inner.stats.analyze_ns += analyze_ns;
+                inner.fused_vecs.insert((stamp, start_pc), FusedEntry::Rejected);
+            }
+            return Ok(None);
+        }
         ensure_engine(cx);
         let compiled = {
             let eng = cx.ext::<super::Engine>().expect("robigo: native JIT engine");
@@ -1367,6 +1391,90 @@ fn compile_fusion(
     })
 }
 
+/// Validate base-builtin guards and all inputs for a fusion plan or compiled
+/// kernel, populating `scalar_buf` and `input_is_vec`. Returns `false` if any
+/// guard fails or any operand is unforced, active, attributed, non-`REALSXP`,
+/// or has a length mismatch (`!= vec_len`).
+#[allow(clippy::too_many_arguments)]
+fn validate_fusion_operands(
+    cx: &Cx,
+    act: &Act,
+    v: &View,
+    base_guards: &[Sexp],
+    inputs: &[FusionInput],
+    vec_len: usize,
+    is_slot_frame: bool,
+    scalar_buf: &mut [AlignedScalar; MAX_FUSED_INPUTS],
+    input_is_vec: &mut [bool; MAX_FUSED_INPUTS],
+) -> bool {
+    let rho = act.rho();
+    for &sym in base_guards {
+        if !base_guard_ok(cx, sym, rho) {
+            return false;
+        }
+    }
+    for (k, &inp) in inputs.iter().enumerate() {
+        let oval = match inp {
+            FusionInput::EntryReg(r) => {
+                // SAFETY: `r` is a rooted activation register.
+                let Some(ov) = (unsafe { classify_slot(act.get(r)) }) else {
+                    return false;
+                };
+                ov
+            }
+            FusionInput::Var { sym, slot } => {
+                // SAFETY: `rho`, `v.shape`, and immortal `sym` are live.
+                let b = unsafe {
+                    if is_slot_frame {
+                        if slot != 0 {
+                            match cx.frame_slot_raw(rho, v.shape, slot as usize - 1) {
+                                Some(b) => b,
+                                None => cx.var_lookup_raw(sym, rho),
+                            }
+                        } else {
+                            cx.var_lookup_skip_raw(sym, rho, v.shape)
+                        }
+                    } else {
+                        cx.var_lookup_raw(sym, rho)
+                    }
+                };
+                match b {
+                    RawBinding::Scalar(Scalar::Real(d)) => OperandVal::Scalar(d),
+                    RawBinding::Scalar(Scalar::Int(i)) => {
+                        OperandVal::Scalar(if i == NA_INTEGER { NA_REAL } else { i as f64 })
+                    }
+                    RawBinding::Scalar(Scalar::Lgl(l)) => {
+                        OperandVal::Scalar(if l.0 == NA_INTEGER { NA_REAL } else { l.0 as f64 })
+                    }
+                    RawBinding::Forced(x) | RawBinding::Value(x) => {
+                        // SAFETY: `x` is a live binding value.
+                        let x = unsafe { if x.typ() == PROMSXP && x.promise_tag() == 0 { x.car() } else { x } };
+                        // SAFETY: `x` is live.
+                        let Some(ov) = (unsafe { classify_sexp(x) }) else {
+                            return false;
+                        };
+                        ov
+                    }
+                    _ => return false,
+                }
+            }
+        };
+        match oval {
+            OperandVal::Scalar(d) => {
+                scalar_buf[k] = AlignedScalar([d, d, d, d]);
+                input_is_vec[k] = false;
+            }
+            OperandVal::VecReal(len) => {
+                if len != vec_len {
+                    return false;
+                }
+                input_is_vec[k] = true;
+            }
+        }
+    }
+    true
+}
+
 /// Validate guards & operands, allocate one output `REALSXP`, run the fused
 /// kernel, and commit `act[out_reg]` on success (or discard and return `None`
 /// on domain-error NaN / poll bail).
@@ -1400,75 +1508,22 @@ fn run_compiled_fusion(
         )
     };
 
-    let rho = act.rho();
-    for &sym in &base_guards {
-        if !base_guard_ok(cx, sym, rho) {
-            return Ok(None);
-        }
-    }
-
     // Validate all inputs BEFORE allocating the output vector (if any binding
     // is unforced, active, attributed, or wrong length, bail cleanly).
     let mut scalar_buf = [AlignedScalar([0.0f64; 4]); MAX_FUSED_INPUTS];
     let mut input_is_vec = [false; MAX_FUSED_INPUTS];
-    for (k, &inp) in inputs.iter().enumerate() {
-        let oval = match inp {
-            FusionInput::EntryReg(r) => {
-                // SAFETY: `r` is a rooted activation register.
-                let Some(ov) = (unsafe { classify_slot(act.get(r)) }) else {
-                    return Ok(None);
-                };
-                ov
-            }
-            FusionInput::Var { sym, slot } => {
-                // SAFETY: `rho`, `v.shape`, and immortal `sym` are live.
-                let b = unsafe {
-                    if is_slot_frame {
-                        if slot != 0 {
-                            match cx.frame_slot_raw(rho, v.shape, slot as usize - 1) {
-                                Some(b) => b,
-                                None => cx.var_lookup_raw(sym, rho),
-                            }
-                        } else {
-                            cx.var_lookup_skip_raw(sym, rho, v.shape)
-                        }
-                    } else {
-                        cx.var_lookup_raw(sym, rho)
-                    }
-                };
-                match b {
-                    RawBinding::Scalar(Scalar::Real(d)) => OperandVal::Scalar(d),
-                    RawBinding::Scalar(Scalar::Int(i)) => {
-                        OperandVal::Scalar(if i == NA_INTEGER { NA_REAL } else { i as f64 })
-                    }
-                    RawBinding::Scalar(Scalar::Lgl(l)) => {
-                        OperandVal::Scalar(if l.0 == NA_INTEGER { NA_REAL } else { l.0 as f64 })
-                    }
-                    RawBinding::Forced(x) | RawBinding::Value(x) => {
-                        // SAFETY: `x` is a live binding value.
-                        let x = unsafe { if x.typ() == PROMSXP && x.promise_tag() == 0 { x.car() } else { x } };
-                        // SAFETY: `x` is live.
-                        let Some(ov) = (unsafe { classify_sexp(x) }) else {
-                            return Ok(None);
-                        };
-                        ov
-                    }
-                    _ => return Ok(None),
-                }
-            }
-        };
-        match oval {
-            OperandVal::Scalar(d) => {
-                scalar_buf[k] = AlignedScalar([d, d, d, d]);
-                input_is_vec[k] = false;
-            }
-            OperandVal::VecReal(len) => {
-                if len != vec_len {
-                    return Ok(None);
-                }
-                input_is_vec[k] = true;
-            }
-        }
+    if !validate_fusion_operands(
+        cx,
+        act,
+        v,
+        &base_guards,
+        &inputs,
+        vec_len,
+        is_slot_frame,
+        &mut scalar_buf,
+        &mut input_is_vec,
+    ) {
+        return Ok(None);
     }
 
     // Allocate the single output `REALSXP` BEFORE deriving raw data pointers
