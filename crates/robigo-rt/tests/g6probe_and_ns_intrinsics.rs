@@ -96,6 +96,11 @@ fn base_namespace_setup_intrinsics_match_r_semantics() {
         )
     "#;
     assert_eq!(fast.val(script), slow.val(script));
+    assert_eq!(
+        fast.cx().bc_evalcount().get(),
+        slow.cx().bc_evalcount().get(),
+        "base-namespace intrinsics must preserve exact bc_evalcount parity"
+    );
     assert_eq!(fast.val(script), Val::Int(vec![1, 0, 42, 42, -99, 7, 0, 1, 1, 1]));
 
     // Locked binding and locked environment must still raise the exact R error.

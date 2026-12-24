@@ -13,6 +13,7 @@
 use crate::args::Source;
 use crate::dispatch::S3Vars;
 use crate::prims;
+use crate::vm::Act;
 use robigo_heap::extra;
 use robigo_heap::types::*;
 use robigo_rtcore::{
@@ -140,6 +141,7 @@ pub(crate) fn try_base_intrinsic<'s>(
     src: Source,
     arglist: Option<Root<'_>>,
     rho: Root<'_>,
+    caller: Option<&Act>,
     supplied: Option<&S3Vars<'_>>,
     out: Out<'s>,
 ) -> RResult<Option<Out<'s>>> {
@@ -178,14 +180,14 @@ pub(crate) fn try_base_intrinsic<'s>(
         return Ok(Some(out));
     };
     match which {
-        0 => try_base_exists(cx, call, src, arglist, rho, out),
-        1 => try_base_get0(cx, call, src, arglist, rho, out),
-        2 if matches!(src, Source::Site(..)) => try_base_assign(cx, call, rho, out),
+        0 => try_base_exists(cx, call, src, arglist, rho, caller, out),
+        1 => try_base_get0(cx, call, src, arglist, rho, caller, out),
+        2 if matches!(src, Source::Site(..)) => try_base_assign(cx, call, src, rho, caller, out),
         3 => try_base_rank(cx, call, src, arglist, rho, out),
         4 if matches!(src, Source::Site(..)) => try_base_structure(cx, call, rho, out),
         5 if matches!(src, Source::Site(..)) => try_base_in(cx, call, rho, out),
         6 if matches!(src, Source::Site(..)) => try_base_stop(cx, call, out),
-        7 => try_base_get(cx, call, src, arglist, rho, out),
+        7 => try_base_get(cx, call, src, arglist, rho, caller, out),
         8 if matches!(src, Source::Site(..)) => try_base_match_arg(cx, call, rho, out),
         9 if matches!(src, Source::Site(..)) => try_base_stopifnot(cx, call, rho, out),
         10 if matches!(src, Source::Site(..)) => try_base_seq(cx, call, rho, true, out),
@@ -1111,12 +1113,14 @@ fn try_base_get<'s>(
     src: Source,
     arglist: Option<Root<'_>>,
     rho: Root<'_>,
+    caller: Option<&Act>,
     out: Out<'s>,
 ) -> RResult<Option<Out<'s>>> {
     if cx.has_frame_event_hook() {
         return Ok(Some(out));
     }
     let (found, extra_ticks) = {
+        let codes = call_codes(src, caller);
         let list_head = match src {
             Source::List => arglist.and_then(|a| a.bind(cx).as_cons()),
             Source::Site(..) => call.bind(cx).as_cons().and_then(|c| c.cdr().as_cons()),
@@ -1125,16 +1129,18 @@ fn try_base_get<'s>(
         let mut x_val: Option<Ref<'_>> = None;
         let mut env_val: Option<Ref<'_>> = None;
         let mut env_from_pos = false;
-        let mut sym_ticks = 0usize;
+        let mut eval_ticks = 0usize;
+        let mut bc_ticks = 0usize;
         let mut inherits_val: Option<bool> = None;
         let mut mode_seen = false;
         let mut pos_idx = 0usize;
+        let mut arg_idx = 0usize;
         let mut cur = list_head;
         while let Some(cell) = cur {
             let raw = cell.car();
-            if matches!(src, Source::Site(..)) && raw.sexptype() == SYMSXP {
-                sym_ticks += 1;
-            }
+            let (et, bt) = arg_force_ticks(cx, codes, src, arg_idx, raw);
+            eval_ticks += et;
+            bc_ticks += bt;
             let Some(val) = (match src {
                 Source::List => peek_value(cx, raw),
                 Source::Site(..) => read_simple_arg(cx, raw, rho.bind(cx)),
@@ -1176,6 +1182,7 @@ fn try_base_get<'s>(
                     pos_idx += 1;
                 }
             }
+            arg_idx += 1;
             cur = cell.cdr().as_cons();
         }
         let Some(xv) = x_val else {
@@ -1218,15 +1225,20 @@ fn try_base_get<'s>(
         let Some(v) = val else {
             return Ok(Some(out));
         };
-        let extra = if multi_arg { sym_ticks + usize::from(env_from_pos) } else { 0 };
+        let extra = if multi_arg {
+            (
+                eval_ticks + usize::from(env_from_pos) + usize::from(!mode_seen) + usize::from(inherits_val.is_none()),
+                bc_ticks,
+            )
+        } else {
+            (0, 0)
+        };
         (v.sexp(), extra)
     };
     // SAFETY: `found` is a live object bound in the target environment (no GC occurred).
     out.set(cx, unsafe { Ref::from_sexp(found, cx) });
     cx.set_visible(true);
-    for _ in 0..=extra_ticks {
-        crate::eval::bc_tick(cx)?;
-    }
+    intrinsic_ticks(cx, extra_ticks.0, extra_ticks.1)?;
     Ok(None)
 }
 
@@ -2211,6 +2223,89 @@ fn try_base_seq<'s>(
     Ok(None)
 }
 
+/// Read the caller's `CallCodes` vector (`Op::CallCodes`) when present, so
+/// base intrinsics account for the exact `early_force_bc` ticks a translated
+/// R bytecode caller's `BCODESXP` promises would have executed.
+#[inline]
+fn call_codes(src: Source, caller: Option<&Act>) -> robigo_heap::Sexp {
+    match (src, caller) {
+        (Source::Site(_, k), Some(a)) if k != 0 => {
+            // SAFETY: `a` is the active caller frame whose `R_CODE` register
+            // holds a rooted code object and `k` is a pool index from `CallCodes`.
+            unsafe { crate::code::View::of(a.obj(crate::ir::R_CODE)).k(k) }
+        }
+        _ => robigo_heap::Sexp::NULL,
+    }
+}
+
+/// Exact `(eval_ticks, bc_ticks)` that forcing argument `raw` at `arg_idx`
+/// would perform via `early::early_force` in the un-intrinsified base closure:
+/// - `BCODESXP` promise (`CallCodes` entry or unforced `PROMSXP` holding
+///   `BCODESXP`): `(1, 1)` (`early_force_bc`),
+/// - `SYMSXP` arg at `Source::Site`: `(1, 0)` (`early_force_ast(..., false)`),
+/// - literal or already-forced promise: `(0, 0)`.
+#[inline]
+fn arg_force_ticks(cx: &Cx, codes: robigo_heap::Sexp, src: Source, arg_idx: usize, raw: Ref<'_>) -> (usize, usize) {
+    match src {
+        Source::Site(..) => {
+            if raw.sexptype() == SYMSXP {
+                // SAFETY: `codes` is either `Sexp::NULL` or a live VECSXP from `call_codes`.
+                if !unsafe { crate::args::arg_code(codes, arg_idx) }.is_null() { (1, 1) } else { (1, 0) }
+            } else {
+                (0, 0)
+            }
+        }
+        Source::List => {
+            let unbound = cx.unbound().sexp();
+            let mut cur = raw;
+            let mut eval_t = 0usize;
+            let mut bc_t = 0usize;
+            for _ in 0..8 {
+                let View::Promise(p) = cur.view() else {
+                    break;
+                };
+                if p.value().sexp() != unbound {
+                    break;
+                }
+                let code = p.code();
+                if code.sexptype() == BCODESXP {
+                    eval_t += 1;
+                    bc_t += 1;
+                    let inner = robigo_rtbuiltins::bytecode::expr(cx, code);
+                    if inner.sexptype() == PROMSXP {
+                        cur = inner;
+                        continue;
+                    }
+                    break;
+                }
+                eval_t += 1;
+                if code.sexptype() == PROMSXP {
+                    cur = code;
+                    continue;
+                }
+                break;
+            }
+            (eval_t, bc_t)
+        }
+        Source::Generic(_) => (0, 0),
+    }
+}
+
+/// Account for the exact `bc_evalcount` / `evalcount` ticks that the
+/// un-intrinsified base closure and its `early::early_force` argument thunks
+/// would have executed.
+#[inline]
+fn intrinsic_ticks(cx: &mut Cx, eval_ticks: usize, bc_ticks: usize) -> RResult<()> {
+    crate::eval::bc_tick(cx)?;
+    for _ in 0..eval_ticks {
+        crate::eval::tick(cx)?;
+    }
+    for _ in 0..bc_ticks {
+        crate::eval::bc_tick(cx)?;
+    }
+    Ok(())
+}
+
 /// Fast path for `base::exists(x, where = -1, envir = ..., mode = "any", inherits = TRUE)`
 /// when `frame` is omitted, `mode == "any"`, `x` is a plain ASCII length-1 string,
 /// and `envir` (or `where` when an `ENVSXP`) is a plain non-object environment (`#1223`).
@@ -2221,12 +2316,14 @@ fn try_base_exists<'s>(
     src: Source,
     arglist: Option<Root<'_>>,
     rho: Root<'_>,
+    caller: Option<&Act>,
     out: Out<'s>,
 ) -> RResult<Option<Out<'s>>> {
     if cx.has_frame_event_hook() {
         return Ok(Some(out));
     }
     let (exists_res, extra_ticks) = {
+        let codes = call_codes(src, caller);
         let list_head = match src {
             Source::List => arglist.and_then(|a| a.bind(cx).as_cons()),
             Source::Site(..) => call.bind(cx).as_cons().and_then(|c| c.cdr().as_cons()),
@@ -2235,16 +2332,18 @@ fn try_base_exists<'s>(
         let mut x_val: Option<Ref<'_>> = None;
         let mut env_val: Option<Ref<'_>> = None;
         let mut env_from_pos = false;
-        let mut sym_ticks = 0usize;
+        let mut eval_ticks = 0usize;
+        let mut bc_ticks = 0usize;
         let mut inherits_val: Option<bool> = None;
         let mut mode_seen = false;
         let mut pos_idx = 0usize;
+        let mut arg_idx = 0usize;
         let mut cur = list_head;
         while let Some(cell) = cur {
             let raw = cell.car();
-            if matches!(src, Source::Site(..)) && raw.sexptype() == SYMSXP {
-                sym_ticks += 1;
-            }
+            let (et, bt) = arg_force_ticks(cx, codes, src, arg_idx, raw);
+            eval_ticks += et;
+            bc_ticks += bt;
             let Some(val) = (match src {
                 Source::List => peek_value(cx, raw),
                 Source::Site(..) => read_simple_arg(cx, raw, rho.bind(cx)),
@@ -2286,6 +2385,7 @@ fn try_base_exists<'s>(
                     pos_idx += 1;
                 }
             }
+            arg_idx += 1;
             cur = cell.cdr().as_cons();
         }
         let Some(xv) = x_val else {
@@ -2303,7 +2403,10 @@ fn try_base_exists<'s>(
         let View::Env(env) = ev.view() else {
             return Ok(Some(out));
         };
-        let extra = sym_ticks + usize::from(env_from_pos);
+        let extra = (
+            eval_ticks + usize::from(env_from_pos) + usize::from(!mode_seen) + usize::from(inherits_val.is_none()),
+            bc_ticks,
+        );
         let Some(sym) = cx.find_symbol(name) else {
             // Uninterned symbol cannot exist in any plain environment chain.
             // (If `inherits`, verify no user-database `is_object()` env sits on the chain.)
@@ -2323,9 +2426,7 @@ fn try_base_exists<'s>(
             return {
                 cx.build_scalar(out, Lgl(0))?;
                 cx.set_visible(true);
-                for _ in 0..=extra {
-                    crate::eval::bc_tick(cx)?;
-                }
+                intrinsic_ticks(cx, extra.0, extra.1)?;
                 Ok(None)
             };
         };
@@ -2346,9 +2447,7 @@ fn try_base_exists<'s>(
     };
     cx.build_scalar(out, Lgl(i32::from(exists_res)))?;
     cx.set_visible(true);
-    for _ in 0..=extra_ticks {
-        crate::eval::bc_tick(cx)?;
-    }
+    intrinsic_ticks(cx, extra_ticks.0, extra_ticks.1)?;
     Ok(None)
 }
 
@@ -2361,12 +2460,14 @@ fn try_base_get0<'s>(
     src: Source,
     arglist: Option<Root<'_>>,
     rho: Root<'_>,
+    caller: Option<&Act>,
     out: Out<'s>,
 ) -> RResult<Option<Out<'s>>> {
     if cx.has_frame_event_hook() {
         return Ok(Some(out));
     }
     let (found, extra_ticks) = {
+        let codes = call_codes(src, caller);
         let list_head = match src {
             Source::List => arglist.and_then(|a| a.bind(cx).as_cons()),
             Source::Site(..) => call.bind(cx).as_cons().and_then(|c| c.cdr().as_cons()),
@@ -2374,16 +2475,18 @@ fn try_base_get0<'s>(
         };
         let mut x_val: Option<Ref<'_>> = None;
         let mut env_val: Option<Ref<'_>> = None;
-        let mut sym_ticks = 0usize;
+        let mut eval_ticks = 0usize;
+        let mut bc_ticks = 0usize;
         let mut inherits_val: Option<bool> = None;
         let mut mode_seen = false;
         let mut pos_idx = 0usize;
+        let mut arg_idx = 0usize;
         let mut cur = list_head;
         while let Some(cell) = cur {
             let raw = cell.car();
-            if matches!(src, Source::Site(..)) && raw.sexptype() == SYMSXP {
-                sym_ticks += 1;
-            }
+            let (et, bt) = arg_force_ticks(cx, codes, src, arg_idx, raw);
+            eval_ticks += et;
+            bc_ticks += bt;
             let Some(val) = (match src {
                 Source::List => peek_value(cx, raw),
                 Source::Site(..) => read_simple_arg(cx, raw, rho.bind(cx)),
@@ -2418,6 +2521,7 @@ fn try_base_get0<'s>(
                     pos_idx += 1;
                 }
             }
+            arg_idx += 1;
             cur = cell.cdr().as_cons();
         }
         let Some(xv) = x_val else {
@@ -2472,14 +2576,12 @@ fn try_base_get0<'s>(
                 }
             }
         };
-        (res, sym_ticks)
+        (res, (eval_ticks + usize::from(!mode_seen) + usize::from(inherits_val.is_none()), bc_ticks))
     };
     // SAFETY: `found` is a live object (no GC occurred).
     out.set(cx, unsafe { Ref::from_sexp(found, cx) });
     cx.set_visible(true);
-    for _ in 0..=extra_ticks {
-        crate::eval::bc_tick(cx)?;
-    }
+    intrinsic_ticks(cx, extra_ticks.0, extra_ticks.1)?;
     Ok(None)
 }
 
@@ -2487,11 +2589,19 @@ fn try_base_get0<'s>(
 /// `e` is a plain non-object unlocked environment and the binding is writable
 /// (`#1223`).
 // R: base/R/assign.R:assign
-fn try_base_assign<'s>(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'s>) -> RResult<Option<Out<'s>>> {
+fn try_base_assign<'s>(
+    cx: &mut Cx,
+    call: Root<'_>,
+    src: Source,
+    rho: Root<'_>,
+    caller: Option<&Act>,
+    out: Out<'s>,
+) -> RResult<Option<Out<'s>>> {
     if cx.has_frame_event_hook() {
         return Ok(Some(out));
     }
     let (name_bytes, val_sexp, env_sexp, extra_ticks) = {
+        let codes = call_codes(src, caller);
         let Some(list_head) = call.bind(cx).as_cons().and_then(|c| c.cdr().as_cons()) else {
             return Ok(Some(out));
         };
@@ -2499,19 +2609,19 @@ fn try_base_assign<'s>(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'s>)
         let mut value_val: Option<Ref<'_>> = None;
         let mut env_val: Option<Ref<'_>> = None;
         let mut env_from_pos = false;
-        let mut sym_ticks = 0usize;
+        let mut eval_ticks = 0usize;
+        let mut bc_ticks = 0usize;
         let mut inherits_seen = false;
         let mut immediate_seen = false;
         let mut pos_idx = 0usize;
+        let mut arg_idx = 0usize;
         let mut cur = Some(list_head);
         while let Some(cell) = cur {
             let raw = cell.car();
-            if raw.sexptype() == SYMSXP {
-                sym_ticks += 1;
-            }
             let Some(val) = read_simple_arg(cx, raw, rho.bind(cx)) else {
                 return Ok(Some(out));
             };
+            let mut is_immediate = false;
             match cell.tag().as_sym() {
                 Some(t) => match t.name(cx).bytes() {
                     b"x" if x_val.is_none() => x_val = Some(val),
@@ -2532,6 +2642,7 @@ fn try_base_assign<'s>(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'s>)
                             return Ok(Some(out));
                         }
                         immediate_seen = true;
+                        is_immediate = true;
                     }
                     _ => return Ok(Some(out)),
                 },
@@ -2548,6 +2659,12 @@ fn try_base_assign<'s>(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'s>)
                     pos_idx += 1;
                 }
             }
+            if !is_immediate {
+                let (et, bt) = arg_force_ticks(cx, codes, src, arg_idx, raw);
+                eval_ticks += et;
+                bc_ticks += bt;
+            }
+            arg_idx += 1;
             cur = cell.cdr().as_cons();
         }
         let (Some(xv), Some(vv)) = (x_val, value_val) else {
@@ -2594,7 +2711,7 @@ fn try_base_assign<'s>(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'s>)
         } else if env_locked {
             return Ok(Some(out));
         }
-        (name.to_vec(), vv.sexp(), es, sym_ticks + usize::from(env_from_pos))
+        (name.to_vec(), vv.sexp(), es, (eval_ticks + usize::from(env_from_pos) + usize::from(!inherits_seen), bc_ticks))
     };
     cx.scope(|cx, s| {
         // SAFETY: `val_sexp` and `env_sexp` are live before any allocation.
@@ -2607,8 +2724,6 @@ fn try_base_assign<'s>(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'s>)
         Ok(())
     })?;
     cx.set_visible(false);
-    for _ in 0..=extra_ticks {
-        crate::eval::bc_tick(cx)?;
-    }
+    intrinsic_ticks(cx, extra_ticks.0, extra_ticks.1)?;
     Ok(None)
 }
