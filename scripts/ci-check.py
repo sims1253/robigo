@@ -16,10 +16,6 @@ import sys
 HEAVY = {"build", "release-tests", "test", "corpora", "fuzz", "cran", "package-gate", "perf", "perf-rt", "perf-rt-starts"}
 
 
-# A stacked pull request (select's `stacked`) skips every job in HEAVY:
-# only select, lint and rt (with rdb-data) run there.
-
-
 # Never run on a pull request: main's pushes and a manual dispatch only (the
 # header of ci.yml says why). There they must run, like every other job. The
 # corpora's `vm` tier is main-only too, as an axis of `corpora`'s matrix.
@@ -30,6 +26,8 @@ def allowed_skip(job, sel, pull_request):
     if job in MAIN_ONLY and pull_request:
         return True
     if sel.get("stacked") == "true" and job in HEAVY:
+        # a stacked pull request (select's `stacked`) skips every job in HEAVY:
+        # only select, lint and rt (with rdb-data) run there
         return True
     if job in HEAVY:
         return sel.get("heavy") == "false"

@@ -1602,6 +1602,8 @@ jobs:
           name: robigo
           path: dist
       - uses: actions/download-artifact@v8
+        # pull requests only (matches perf-base / perf): on a manual dispatch to
+        # a branch perf-base does not run, so the --main comparison is skipped
         if: github.event_name == 'pull_request'
         with:
           name: robigo-base
@@ -1623,7 +1625,8 @@ jobs:
           echo "CPU: $model, signature $sig; ${pkgs% }; oracle image $IMAGE" | tee -a "$GITHUB_STEP_SUMMARY"
           # rt-gnur-2: the rival is GNU R's literal default build (the lead's
           # F2, docs/ledger/g3/2026-11-17-a0b-stock-rival.md), not the image's;
-          # rt-gnur-3: churn.R starts with a full collection (m1-bars.toml)
+          # rt-gnur-3: churn.R starts with a full collection (m1-bars.toml);
+          # keep byte-identical with perf-rt-starts' restore key below
           echo "key=rt-gnur-3-$image-$sig-$(printf '%s' "$pkgs" | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
           echo "image=$image" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v6
@@ -1713,6 +1716,8 @@ jobs:
           name: robigo
           path: dist
       - uses: actions/download-artifact@v8
+        # pull requests only (matches perf-base / perf-rt): on a manual dispatch
+        # to a branch perf-base does not run, so the --main comparison is skipped
         if: github.event_name == 'pull_request'
         with:
           name: robigo-base
@@ -1729,6 +1734,9 @@ jobs:
           pkgs=$(dpkg-query -W -f '${Package}=${Version} ' libc6 valgrind)
           image=$(printf '%s' "$IMAGE" | sha256sum | cut -c1-16)
           echo "CPU: $model, signature $sig; ${pkgs% }; oracle image $IMAGE" | tee -a "$GITHUB_STEP_SUMMARY"
+          # Must stay byte-identical to perf-rt's key inputs (valgrind install,
+          # pkgs/image/sig above, and hashFiles below): any drift silently
+          # restores nothing and rt-starts runs without GNU R numbers.
           echo "key=rt-gnur-3-$image-$sig-$(printf '%s' "$pkgs" | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v6
         id: gnur

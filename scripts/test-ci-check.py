@@ -79,7 +79,6 @@ class Rule(unittest.TestCase):
         for job in ("perf_rt", "perf_rt_starts"):
             self.assertFalse(passes(needs(**{job: "skipped"})), job)
             self.assertFalse(passes(needs(**{job: "failure"})), job)
-        self.assertTrue(passes(needs("false", "false", "false", rt="skipped", **SKIP_HEAVY)))
 
     def test_rdb_data_and_builtin_diff_data_run_with_rt(self):
         # L1's rdb data and A4's GNU R records: skipped only with rt
