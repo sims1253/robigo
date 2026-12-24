@@ -1374,8 +1374,11 @@ def shard_steps(crates, shard):
 
 
 # The shards of `steps` besides modes (where they are) that run the release
-# binary at the default boot: each builds it and writes its tree first
-TREE_SHARDS = ("jit", "crate-torture", "gctorture", "builtin-diff")
+# binary at the default boot: each builds it and writes its tree first.
+# `builtin-diff` is excluded: `scripts/builtin-diff.py ci` builds the plain
+# `robigo-rt` binary (without test dev-dependencies) and writes its database
+# tree itself, so building `conformance` here was duplicate work.
+TREE_SHARDS = ("jit", "crate-torture", "gctorture")
 
 
 # the environment that decides what cargo builds (the modes' variables are

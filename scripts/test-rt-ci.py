@@ -796,7 +796,7 @@ class RtCi(unittest.TestCase):
         plans["full-move"] = rt.full_move_steps()
         plans["freeze-check"] = rt.freeze_check_steps()
         binary_scripts = ("scripts/rt-stress.sh", "scripts/rt-overshoot.py", "scripts/rt-fail-alloc.py",
-                          "scripts/rt-tcache-mutate.py", "scripts/rt-bc-mutate.py", "scripts/builtin-diff.py")
+                          "scripts/rt-tcache-mutate.py", "scripts/rt-bc-mutate.py")
 
         def build_of(cmd):
             # (a release cargo command's build: its features, or plain)
@@ -819,8 +819,6 @@ class RtCi(unittest.TestCase):
                     self.assertEqual(exe, rt.rt_binary(target or None), f"{name}: {title}: another binary")
                     tree[target] = binary.get(target)
                     continue
-                if "scripts/builtin-diff.py" in cmd:
-                    binary[target] = "plain"       # (it builds the release binary first)
                 # (or the binary run outright: the start-torture steps)
                 runs = (release and "--no-run" not in cmd or any(x in cmd for x in binary_scripts)
                         or cmd[:1] == [rt.rt_binary(target or None)])
@@ -859,8 +857,8 @@ class RtCi(unittest.TestCase):
     # until it is listed here with its way.
     TREE_CALLERS = {
         "scripts/rt-ci.py": "its plans: each binary's tree before its steps (the walk test above)",
-        "scripts/builtin-diff.py": "run/show: rt_trees.ensure (ci: rt-ci's builtin-diff shard wrote it); the "
-                                   "planted binary boots the plain one's tree; both with ROBIGO_TRANSLATION_CACHE=0",
+        "scripts/builtin-diff.py": "run/show/ci: rt_trees.ensure builds the tree for the plain robigo-rt "
+                                   "binary; the planted quick binary boots that tree; both with ROBIGO_TRANSLATION_CACHE=0",
         "scripts/corpus.py": "rt_trees.ensure in robigo_path / robigo_rt_path; CI unpacks dist/rt-trees.tar",
         "scripts/cran-gate.py": "CI unpacks dist/rt-trees.tar; --rt calls corpus.robigo_rt_path; local runs use .robigo/rt-home-db",
         "scripts/pkglib.py": "robigo CMD INSTALL and loads; package-suite.py hands it the CI artifact's rt-trees.tar, or ROBIGO_RT_CHECKOUT's .robigo/rt-home-db",
