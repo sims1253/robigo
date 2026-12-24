@@ -248,6 +248,22 @@ pub fn dgemm_cols(
     if m == 0 || nc == 0 {
         return;
     }
+    assert!(jc.checked_add(nc).is_some_and(|end| end <= n), "column panel [{jc}, +{nc}) out of range for n = {n}");
+    let (a_rows, a_cols) = match t {
+        Trans::NN | Trans::NT => (m, k),
+        Trans::TN => (k, m),
+    };
+    let (b_rows, b_cols) = match t {
+        Trans::NN | Trans::TN => (k, n),
+        Trans::NT => (n, k),
+    };
+    assert!(ldc >= m);
+    if k > 0 {
+        assert!(lda >= a_rows && ldb >= b_rows);
+        assert!(a.len() >= (a_cols - 1) * lda + a_rows);
+        assert!(b.len() >= (b_cols - 1) * ldb + b_rows);
+    }
+    assert!(c_panel.len() >= (nc - 1) * ldc + m);
     let allow_fma = mode == BlasMode::Fast;
     if !try_dgemm_cols_avx2(t, m, n, k, jc, nc, a, lda, b, ldb, c_panel, ldc, allow_fma, scratch) {
         dgemm_cols_with::<Bare>(t, m, k, jc, nc, a, lda, b, ldb, c_panel, ldc);
@@ -519,6 +535,14 @@ pub fn dsyrk_upper_cols(
     if n == 0 || nc == 0 {
         return;
     }
+    assert!(jc.checked_add(nc).is_some_and(|end| end <= n), "column panel [{jc}, +{nc}) out of range for n = {n}");
+    let (a_rows, a_cols) = if trans { (k, n) } else { (n, k) };
+    assert!(ldc >= n);
+    if k > 0 {
+        assert!(lda >= a_rows);
+        assert!(a.len() >= (a_cols - 1) * lda + a_rows);
+    }
+    assert!(c_panel.len() >= (nc - 1) * ldc + (jc + nc).min(n));
     let allow_fma = mode == BlasMode::Fast;
     if !try_dsyrk_upper_cols_avx2(trans, n, k, jc, nc, a, lda, c_panel, ldc, allow_fma, scratch) {
         dsyrk_upper_cols_with::<Bare>(trans, k, jc, nc, a, lda, c_panel, ldc);

@@ -563,9 +563,19 @@ def_math3_1!(do_dnbinom, nbinom::dnbinom);
 def_math3_1!(do_dnbinom_mu, nbinom::dnbinom_mu_462);
 
 #[cold]
-pub fn do_dnorm(cx: &mut Cx, s: Scope<'_>, sa: Root<'_>, sb: Root<'_>, sc: Root<'_>, si: Root<'_>) -> RResult<Sexp> {
+#[allow(clippy::too_many_arguments)]
+fn math3_par<F: Copy>(
+    cx: &mut Cx,
+    s: Scope<'_>,
+    sa: Root<'_>,
+    sb: Root<'_>,
+    sc: Root<'_>,
+    read_flags: impl FnOnce(&mut Cx) -> RResult<F>,
+    serial: impl FnOnce(&mut Cx, Scope<'_>, Root<'_>, Root<'_>, Root<'_>) -> RResult<Sexp>,
+    kernel: impl Fn(&[f64], &[f64], &[f64], F, &mut [f64], Option<&std::sync::atomic::AtomicBool>) -> (bool, bool),
+) -> RResult<Sexp> {
     if robigo_kernels::effective_threads() <= 1 {
-        return math3_1(cx, s, sa, sb, sc, si, |_, a, b, c, l| Ok(norm::dnorm(a, b, c, l)));
+        return serial(cx, s, sa, sb, sc);
     }
     crate::util::safepoint(cx)?;
     if !is_numeric(cx, sa) || !is_numeric(cx, sb) || !is_numeric(cx, sc) {
@@ -583,7 +593,7 @@ pub fn do_dnorm(cx: &mut Cx, s: Scope<'_>, sa: Root<'_>, sb: Root<'_>, sc: Root<
     }
     let n = na.max(nb).max(nc);
     if n < robigo_kernels::threshold(robigo_kernels::elem::COMPUTE_ELEM_DEFAULT_MIN) || n < 2 {
-        return math3_1(cx, s, sa, sb, sc, si, |_, a, b, c, l| Ok(norm::dnorm(a, b, c, l)));
+        return serial(cx, s, sa, sb, sc);
     }
     let sa = coerce_vec(cx, s, sa, REALSXP)?;
     let sb = coerce_vec(cx, s, sb, REALSXP)?;
@@ -591,22 +601,25 @@ pub fn do_dnorm(cx: &mut Cx, s: Scope<'_>, sa: Root<'_>, sb: Root<'_>, sc: Root<
     let a = read_real_vec(cx, sa)?;
     let b = read_real_vec(cx, sb)?;
     let c = read_real_vec(cx, sc)?;
-    let i1 = as_integer(cx, si)? != 0;
+    let flags = read_flags(cx)?;
 
-    let mut y = vec![0.0; n];
+    let sy = alloc_real(cx, s, n)?;
     let mut cancel = cx.interrupt_cancel_flag();
     let naflag = loop {
-        let (naflag, cancelled) = robigo_kernels::elem::dnorm_real(&a, &b, &c, i1, &mut y, cancel);
+        let (naflag, cancelled) = {
+            let mut y = cx.owned_mut::<f64>(sy)?;
+            kernel(&a, &b, &c, flags, y.as_mut_slice(), cancel)
+        };
         if !cancelled {
             break naflag;
         }
         cx.check_user_interrupt()?;
         cancel = None;
     };
+    flush_nmath(cx)?;
     if naflag {
         cx.warning(R_MSG_NA)?;
     }
-    let sy = alloc_real_copy(cx, s, &y)?;
     if n == na {
         shallow_duplicate_attrib(cx, sy, sa)?;
     } else if n == nb {
@@ -615,6 +628,20 @@ pub fn do_dnorm(cx: &mut Cx, s: Scope<'_>, sa: Root<'_>, sb: Root<'_>, sc: Root<
         shallow_duplicate_attrib(cx, sy, sc)?;
     }
     Ok(sexp(cx, sy))
+}
+
+#[cold]
+pub fn do_dnorm(cx: &mut Cx, s: Scope<'_>, sa: Root<'_>, sb: Root<'_>, sc: Root<'_>, si: Root<'_>) -> RResult<Sexp> {
+    math3_par(
+        cx,
+        s,
+        sa,
+        sb,
+        sc,
+        |cx| Ok(as_integer(cx, si)? != 0),
+        |cx, s, sa, sb, sc| math3_1(cx, s, sa, sb, sc, si, |_, a, b, c, l| Ok(norm::dnorm(a, b, c, l))),
+        robigo_kernels::elem::dnorm_real,
+    )
 }
 
 def_math3_1!(do_dweibull, nd::dweibull);
@@ -697,58 +724,16 @@ pub fn do_pnorm(
     si: Root<'_>,
     sj: Root<'_>,
 ) -> RResult<Sexp> {
-    if robigo_kernels::effective_threads() <= 1 {
-        return math3_2(cx, s, sa, sb, sc, si, sj, |_, a, b, c, lt, lp| Ok(norm::pnorm(a, b, c, lt, lp)));
-    }
-    crate::util::safepoint(cx)?;
-    if !is_numeric(cx, sa) || !is_numeric(cx, sb) || !is_numeric(cx, sc) {
-        return Err(cx.error(R_MSG_NONNUM_MATH));
-    }
-    let na = xlength(cx, sa)?;
-    let nb = xlength(cx, sb)?;
-    let nc = xlength(cx, sc)?;
-    if na == 0 || nb == 0 || nc == 0 {
-        let sy = alloc_real(cx, s, 0)?;
-        if na == 0 {
-            shallow_duplicate_attrib(cx, sy, sa)?;
-        }
-        return Ok(sexp(cx, sy));
-    }
-    let n = na.max(nb).max(nc);
-    if n < robigo_kernels::threshold(robigo_kernels::elem::COMPUTE_ELEM_DEFAULT_MIN) || n < 2 {
-        return math3_2(cx, s, sa, sb, sc, si, sj, |_, a, b, c, lt, lp| Ok(norm::pnorm(a, b, c, lt, lp)));
-    }
-    let sa = coerce_vec(cx, s, sa, REALSXP)?;
-    let sb = coerce_vec(cx, s, sb, REALSXP)?;
-    let sc = coerce_vec(cx, s, sc, REALSXP)?;
-    let a = read_real_vec(cx, sa)?;
-    let b = read_real_vec(cx, sb)?;
-    let c = read_real_vec(cx, sc)?;
-    let i1 = as_integer(cx, si)? != 0;
-    let i2 = as_integer(cx, sj)? != 0;
-
-    let mut y = vec![0.0; n];
-    let mut cancel = cx.interrupt_cancel_flag();
-    let naflag = loop {
-        let (naflag, cancelled) = robigo_kernels::elem::pnorm_real(&a, &b, &c, i1, i2, &mut y, cancel);
-        if !cancelled {
-            break naflag;
-        }
-        cx.check_user_interrupt()?;
-        cancel = None;
-    };
-    if naflag {
-        cx.warning(R_MSG_NA)?;
-    }
-    let sy = alloc_real_copy(cx, s, &y)?;
-    if n == na {
-        shallow_duplicate_attrib(cx, sy, sa)?;
-    } else if n == nb {
-        shallow_duplicate_attrib(cx, sy, sb)?;
-    } else if n == nc {
-        shallow_duplicate_attrib(cx, sy, sc)?;
-    }
-    Ok(sexp(cx, sy))
+    math3_par(
+        cx,
+        s,
+        sa,
+        sb,
+        sc,
+        |cx| Ok((as_integer(cx, si)? != 0, as_integer(cx, sj)? != 0)),
+        |cx, s, sa, sb, sc| math3_2(cx, s, sa, sb, sc, si, sj, |_, a, b, c, lt, lp| Ok(norm::pnorm(a, b, c, lt, lp))),
+        |a, b, c, (i1, i2), y, cancel| robigo_kernels::elem::pnorm_real(a, b, c, i1, i2, y, cancel),
+    )
 }
 
 def_math3_2!(do_qnorm, norm::qnorm);
