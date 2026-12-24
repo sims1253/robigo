@@ -40,3 +40,6 @@ set.seed(1); before <- .Random.seed
 tryCatch(rwilcox(3, c(5, 2^31), 4), error = conditionMessage)
 identical(before, .Random.seed)
 rwilcox(3, c(5, NA), 4)
+# the generator's state is read before the parameters are looked at
+.Random.seed <- c(10403L, 1L)
+tryCatch(rwilcox(1, 2^31, 1), error = conditionMessage)

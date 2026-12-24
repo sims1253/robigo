@@ -73,3 +73,4 @@ NA
 [1] "m+n(2.14748e+09) > INT_MAX"
 [1] TRUE
 [1] 11 NA  7
+[1] "'.Random.seed' has wrong length"
