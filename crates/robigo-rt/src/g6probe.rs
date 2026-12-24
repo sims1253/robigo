@@ -23,8 +23,8 @@ use std::cell::RefCell;
 use std::io::Write as _;
 use std::path::PathBuf;
 
-/// Maximum number of distinct `G6_MARK` phase slots (`mark_00`..`mark_31`).
-pub const MAX_MARKS: usize = 32;
+/// Maximum number of distinct `G6_MARK` phase slots (`mark_00`..`mark_15`).
+pub const MAX_MARKS: usize = 16;
 
 struct MarkSlot {
     name: String,
@@ -182,8 +182,9 @@ pub fn snapshot(cx: &Cx) -> Vec<(String, u64, u64, u64)> {
 /// Enable the phase/fetch probe from environment variables (`G6_MARK`,
 /// `G6_MARK_REPORT`, `G6_FETCH_LOG`), read through `robigo-inputs`.
 ///
-/// The fast check returns `false` without entering the cold setup path so
-/// unprofiled sessions do not fault `g6probe`'s cold code pages into RSS.
+/// Inlined at session startup so unprofiled sessions never jump into
+/// `g6probe`'s cold code pages.
+#[inline(always)]
 pub fn enable_from_env(cx: &mut Cx) -> bool {
     let mark_env = robigo_inputs::var_os("G6_MARK");
     let fetch_env = robigo_inputs::var_os("G6_FETCH_LOG");
@@ -385,7 +386,7 @@ macro_rules! define_marks {
         $(
             #[cold]
             #[inline(never)]
-            pub fn $fn_name(cx: &mut Cx, f: &mut dyn FnMut(&mut Cx) -> RResult<()>) -> RResult<()> {
+            fn $fn_name(cx: &mut Cx, f: &mut dyn FnMut(&mut Cx) -> RResult<()>) -> RResult<()> {
                 let tag = std::hint::black_box($idx as usize);
                 let r = f(cx);
                 std::hint::black_box(tag);
@@ -421,20 +422,4 @@ define_marks! {
     13 => mark_13,
     14 => mark_14,
     15 => mark_15,
-    16 => mark_16,
-    17 => mark_17,
-    18 => mark_18,
-    19 => mark_19,
-    20 => mark_20,
-    21 => mark_21,
-    22 => mark_22,
-    23 => mark_23,
-    24 => mark_24,
-    25 => mark_25,
-    26 => mark_26,
-    27 => mark_27,
-    28 => mark_28,
-    29 => mark_29,
-    30 => mark_30,
-    31 => mark_31,
 }

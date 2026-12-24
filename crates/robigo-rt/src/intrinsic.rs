@@ -189,8 +189,8 @@ pub(crate) fn try_base_intrinsic<'s>(
         6 if matches!(src, Source::Site(..)) => try_base_stopifnot(cx, call, rho, out),
         7 if matches!(src, Source::Site(..)) => try_base_seq(cx, call, rho, true, out),
         8 if matches!(src, Source::Site(..)) => try_base_seq(cx, call, rho, false, out),
-        9 => try_base_exists(cx, call, src, arglist, rho, caller, out),
-        10 => try_base_get0(cx, call, src, arglist, rho, caller, out),
+        9 => try_base_env_lookup(cx, EnvArgKind::Exists, call, src, arglist, rho, caller, out),
+        10 => try_base_env_lookup(cx, EnvArgKind::Get0, call, src, arglist, rho, caller, out),
         11 if matches!(src, Source::Site(..)) => try_base_assign(cx, call, src, rho, caller, out),
         _ => Ok(Some(out)),
     }
@@ -1183,76 +1183,7 @@ fn try_base_get<'s>(
         crate::eval::bc_tick(cx)?;
         return Ok(None);
     }
-    try_base_get_multi(cx, call, src, arglist, rho, caller, out)
-}
-
-#[cold]
-#[inline(never)]
-fn try_base_get_multi<'s>(
-    cx: &mut Cx,
-    call: Root<'_>,
-    src: Source,
-    arglist: Option<Root<'_>>,
-    rho: Root<'_>,
-    caller: Option<&Act>,
-    out: Out<'s>,
-) -> RResult<Option<Out<'s>>> {
-    if cx.has_frame_event_hook() {
-        return Ok(Some(out));
-    }
-    let (found, extra_ticks) = {
-        let Some(parsed) =
-            parse_env_args(cx, EnvArgKind::Get, call.bind(cx), src, arglist.map(|a| a.bind(cx)), rho.bind(cx), caller)
-        else {
-            return Ok(Some(out));
-        };
-        let multi_arg = parsed.env.is_some() || parsed.inherits.is_some() || parsed.mode_seen;
-        let env_ref = match parsed.env {
-            Some(ev) => ev,
-            None => rho.bind(cx),
-        };
-        let View::Env(env) = env_ref.view() else {
-            return Ok(Some(out));
-        };
-        let Some(sym) = cx.find_symbol(parsed.name) else {
-            return Ok(Some(out));
-        };
-        let inherits = parsed.inherits.unwrap_or(true);
-        let lookup = if inherits { cx.var_binding(sym, env) } else { cx.frame_binding(env, sym) };
-        let val = match lookup {
-            Lookup::Bound(b) => match b.get(cx) {
-                BindingValue::Value(v)
-                    if v.sexptype() != PROMSXP
-                        && v.sexp() != cx.missing_arg().sexp()
-                        && v.sexp() != cx.unbound().sexp() =>
-                {
-                    Some(v)
-                }
-                _ => None,
-            },
-            Lookup::Special | Lookup::Unbound => None,
-        };
-        let Some(v) = val else {
-            return Ok(Some(out));
-        };
-        let extra = if multi_arg {
-            (
-                parsed.eval_ticks
-                    + usize::from(parsed.env_from_pos)
-                    + usize::from(!parsed.mode_seen)
-                    + usize::from(parsed.inherits.is_none()),
-                parsed.bc_ticks,
-            )
-        } else {
-            (0, 0)
-        };
-        (v.sexp(), extra)
-    };
-    // SAFETY: `found` is a live object bound in the target environment (no GC occurred).
-    out.set(cx, unsafe { Ref::from_sexp(found, cx) });
-    cx.set_visible(true);
-    intrinsic_ticks(cx, extra_ticks.0, extra_ticks.1)?;
-    Ok(None)
+    try_base_env_lookup(cx, EnvArgKind::Get, call, src, arglist, rho, caller, out)
 }
 
 /// Stack-inline buffer for `match.arg` constant choices (zero heap allocation
@@ -2463,14 +2394,16 @@ fn parse_env_args<'g>(
     })
 }
 
-/// Fast path for `base::exists(x, where = -1, envir = ..., mode = "any", inherits = TRUE)`
-/// when `frame` is omitted, `mode == "any"`, `x` is a plain ASCII length-1 string,
-/// and `envir` (or `where` when an `ENVSXP`) is a plain non-object environment (`#1223`).
-// R: base/R/get.R:exists
+/// Shared fast path for `base::exists`, `base::get0`, and multi-arg `base::get`
+/// when `mode == "any"`, `x` is a plain ASCII length-1 string, and `envir` is a
+/// plain non-object environment (`#1223`).
+// R: base/R/get.R:exists,get,get0
 #[cold]
 #[inline(never)]
-fn try_base_exists<'s>(
+#[allow(clippy::too_many_arguments)]
+fn try_base_env_lookup<'s>(
     cx: &mut Cx,
+    kind: EnvArgKind,
     call: Root<'_>,
     src: Source,
     arglist: Option<Root<'_>>,
@@ -2481,23 +2414,71 @@ fn try_base_exists<'s>(
     if cx.has_frame_event_hook() {
         return Ok(Some(out));
     }
-    let (exists_res, extra_ticks) = {
-        let Some(parsed) = parse_env_args(
-            cx,
-            EnvArgKind::Exists,
-            call.bind(cx),
-            src,
-            arglist.map(|a| a.bind(cx)),
-            rho.bind(cx),
-            caller,
-        ) else {
+    enum LookupOut {
+        Bool(bool),
+        Sexp(robigo_heap::Sexp),
+    }
+    let (res, extra_ticks) = {
+        let Some(parsed) =
+            parse_env_args(cx, kind, call.bind(cx), src, arglist.map(|a| a.bind(cx)), rho.bind(cx), caller)
+        else {
             return Ok(Some(out));
         };
-        let Some(ev) = parsed.env else {
+        let env_ref = match parsed.env {
+            Some(ev) => ev,
+            None if kind == EnvArgKind::Get => rho.bind(cx),
+            None => return Ok(Some(out)),
+        };
+        let View::Env(env) = env_ref.view() else {
             return Ok(Some(out));
         };
-        let View::Env(env) = ev.view() else {
-            return Ok(Some(out));
+        let inherits = parsed.inherits.unwrap_or(true);
+        let val = match cx.find_symbol(parsed.name) {
+            None => {
+                if kind == EnvArgKind::Get {
+                    return Ok(Some(out));
+                }
+                if inherits {
+                    let mut cur_e = env;
+                    let empty = cx.empty_env().sexp();
+                    while cur_e.as_ref().sexp() != empty {
+                        if cur_e.as_ref().is_object() {
+                            return Ok(Some(out));
+                        }
+                        let View::Env(next) = cur_e.enclos().view() else {
+                            break;
+                        };
+                        cur_e = next;
+                    }
+                }
+                if kind == EnvArgKind::Exists { LookupOut::Bool(false) } else { LookupOut::Sexp(cx.nil().sexp()) }
+            }
+            Some(sym) => {
+                let lookup = if inherits { cx.var_binding(sym, env) } else { cx.frame_binding(env, sym) };
+                match lookup {
+                    Lookup::Unbound => match kind {
+                        EnvArgKind::Exists => LookupOut::Bool(false),
+                        EnvArgKind::Get0 => LookupOut::Sexp(cx.nil().sexp()),
+                        EnvArgKind::Get | EnvArgKind::Assign => return Ok(Some(out)),
+                    },
+                    Lookup::Bound(b) => match b.get(cx) {
+                        BindingValue::Value(v)
+                            if v.sexp() != cx.missing_arg().sexp() && v.sexp() != cx.unbound().sexp() =>
+                        {
+                            if kind == EnvArgKind::Exists {
+                                LookupOut::Bool(true)
+                            } else if v.sexptype() != PROMSXP {
+                                LookupOut::Sexp(v.sexp())
+                            } else {
+                                return Ok(Some(out));
+                            }
+                        }
+                        BindingValue::Active(_) if kind == EnvArgKind::Exists => LookupOut::Bool(true),
+                        _ => return Ok(Some(out)),
+                    },
+                    Lookup::Special => return Ok(Some(out)),
+                }
+            }
         };
         let extra = (
             parsed.eval_ticks
@@ -2506,127 +2487,13 @@ fn try_base_exists<'s>(
                 + usize::from(parsed.inherits.is_none()),
             parsed.bc_ticks,
         );
-        let inherits = parsed.inherits.unwrap_or(true);
-        let res = match cx.find_symbol(parsed.name) {
-            None => {
-                // Uninterned symbol cannot exist in any plain environment chain.
-                // (If `inherits`, verify no user-database `is_object()` env sits on the chain.)
-                if inherits {
-                    let mut cur_e = env;
-                    let empty = cx.empty_env().sexp();
-                    while cur_e.as_ref().sexp() != empty {
-                        if cur_e.as_ref().is_object() {
-                            return Ok(Some(out));
-                        }
-                        let View::Env(next) = cur_e.enclos().view() else {
-                            break;
-                        };
-                        cur_e = next;
-                    }
-                }
-                false
-            }
-            Some(sym) => {
-                let lookup = if inherits { cx.var_binding(sym, env) } else { cx.frame_binding(env, sym) };
-                match lookup {
-                    Lookup::Unbound => false,
-                    Lookup::Bound(b) => match b.get(cx) {
-                        BindingValue::Value(v)
-                            if v.sexp() != cx.missing_arg().sexp() && v.sexp() != cx.unbound().sexp() =>
-                        {
-                            true
-                        }
-                        BindingValue::Active(_) => true,
-                        _ => return Ok(Some(out)),
-                    },
-                    Lookup::Special => return Ok(Some(out)),
-                }
-            }
-        };
-        (res, extra)
+        (val, extra)
     };
-    cx.build_scalar(out, Lgl(i32::from(exists_res)))?;
-    cx.set_visible(true);
-    intrinsic_ticks(cx, extra_ticks.0, extra_ticks.1)?;
-    Ok(None)
-}
-
-/// Fast path for `base::get0(x, envir = ..., mode = "any", inherits = TRUE)`
-/// (`#1223`).
-// R: base/R/get.R:get0
-#[cold]
-#[inline(never)]
-fn try_base_get0<'s>(
-    cx: &mut Cx,
-    call: Root<'_>,
-    src: Source,
-    arglist: Option<Root<'_>>,
-    rho: Root<'_>,
-    caller: Option<&Act>,
-    out: Out<'s>,
-) -> RResult<Option<Out<'s>>> {
-    if cx.has_frame_event_hook() {
-        return Ok(Some(out));
+    match res {
+        LookupOut::Bool(b) => cx.build_scalar(out, Lgl(i32::from(b)))?,
+        // SAFETY: `s` is a live object (no GC occurred).
+        LookupOut::Sexp(s) => out.set(cx, unsafe { Ref::from_sexp(s, cx) }),
     }
-    let (found, extra_ticks) = {
-        let Some(parsed) =
-            parse_env_args(cx, EnvArgKind::Get0, call.bind(cx), src, arglist.map(|a| a.bind(cx)), rho.bind(cx), caller)
-        else {
-            return Ok(Some(out));
-        };
-        let Some(ev) = parsed.env else {
-            return Ok(Some(out));
-        };
-        let View::Env(env) = ev.view() else {
-            return Ok(Some(out));
-        };
-        let inherits = parsed.inherits.unwrap_or(true);
-        let fallback_sexp = cx.nil().sexp();
-        let res = match cx.find_symbol(parsed.name) {
-            None => {
-                if inherits {
-                    let mut cur_e = env;
-                    let empty = cx.empty_env().sexp();
-                    while cur_e.as_ref().sexp() != empty {
-                        if cur_e.as_ref().is_object() {
-                            return Ok(Some(out));
-                        }
-                        let View::Env(next) = cur_e.enclos().view() else {
-                            break;
-                        };
-                        cur_e = next;
-                    }
-                }
-                fallback_sexp
-            }
-            Some(sym) => {
-                let lookup = if inherits { cx.var_binding(sym, env) } else { cx.frame_binding(env, sym) };
-                match lookup {
-                    Lookup::Unbound => fallback_sexp,
-                    Lookup::Bound(b) => match b.get(cx) {
-                        BindingValue::Value(v)
-                            if v.sexptype() != PROMSXP
-                                && v.sexp() != cx.missing_arg().sexp()
-                                && v.sexp() != cx.unbound().sexp() =>
-                        {
-                            v.sexp()
-                        }
-                        _ => return Ok(Some(out)),
-                    },
-                    Lookup::Special => return Ok(Some(out)),
-                }
-            }
-        };
-        (
-            res,
-            (
-                parsed.eval_ticks + usize::from(!parsed.mode_seen) + usize::from(parsed.inherits.is_none()),
-                parsed.bc_ticks,
-            ),
-        )
-    };
-    // SAFETY: `found` is a live object (no GC occurred).
-    out.set(cx, unsafe { Ref::from_sexp(found, cx) });
     cx.set_visible(true);
     intrinsic_ticks(cx, extra_ticks.0, extra_ticks.1)?;
     Ok(None)
