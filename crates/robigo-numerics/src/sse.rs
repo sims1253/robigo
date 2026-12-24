@@ -748,6 +748,16 @@ pub fn has_avx2() -> bool {
     }
 }
 
+/// Minimum vector length eligible for [`vec_binary_eq_uninit`] and friends.
+pub const AVX2_MIN_LEN: usize = 8;
+
+/// Whether a length-`n` vector is eligible for the `vec_binary_*_uninit` AVX2
+/// kernels on this CPU (single source of truth for callers and kernels).
+#[inline(always)]
+pub fn avx2_binary_eligible(n: usize) -> bool {
+    n >= AVX2_MIN_LEN && has_avx2()
+}
+
 /// Runtime-dispatched 256-bit AVX2 equal-length `out[i] = xs[i] op ys[i]` into
 /// an uninitialized slice, preserving exact x86-64 SSE/AVX NaN operand
 /// semantics (`#512`). Returns `Some(initialized)` iff handled by AVX2.
@@ -761,13 +771,9 @@ pub fn vec_binary_eq_uninit<'a>(
 ) -> Option<&'a mut [f64]> {
     #[cfg(target_arch = "x86_64")]
     {
-        if out.len() >= 8
-            && xs.len() == out.len()
-            && ys.len() == out.len()
-            && std::arch::is_x86_feature_detected!("avx2")
-        {
+        if avx2_binary_eligible(out.len()) && xs.len() == out.len() && ys.len() == out.len() {
             #[allow(unsafe_code)]
-            // SAFETY: `is_x86_feature_detected!("avx2")` verified, slice lengths equal,
+            // SAFETY: `avx2_binary_eligible` verified `avx2`, slice lengths equal,
             // and `avx2::binary_eq` writes every element `0..out.len()`.
             unsafe {
                 avx2::binary_eq(op, xs, ys, out, x_dest);
@@ -791,9 +797,9 @@ pub fn vec_binary_scalar_r_uninit<'a>(
 ) -> Option<&'a mut [f64]> {
     #[cfg(target_arch = "x86_64")]
     {
-        if out.len() >= 8 && xs.len() == out.len() && std::arch::is_x86_feature_detected!("avx2") {
+        if avx2_binary_eligible(out.len()) && xs.len() == out.len() {
             #[allow(unsafe_code)]
-            // SAFETY: `is_x86_feature_detected!("avx2")` verified, slice lengths equal,
+            // SAFETY: `avx2_binary_eligible` verified `avx2`, slice lengths equal,
             // and `avx2::binary_scalar_r` writes every element `0..out.len()`.
             unsafe {
                 avx2::binary_scalar_r(op, xs, s, out, x_dest);
@@ -817,9 +823,9 @@ pub fn vec_binary_scalar_l_uninit<'a>(
 ) -> Option<&'a mut [f64]> {
     #[cfg(target_arch = "x86_64")]
     {
-        if out.len() >= 8 && ys.len() == out.len() && std::arch::is_x86_feature_detected!("avx2") {
+        if avx2_binary_eligible(out.len()) && ys.len() == out.len() {
             #[allow(unsafe_code)]
-            // SAFETY: `is_x86_feature_detected!("avx2")` verified, slice lengths equal,
+            // SAFETY: `avx2_binary_eligible` verified `avx2`, slice lengths equal,
             // and `avx2::binary_scalar_l` writes every element `0..out.len()`.
             unsafe {
                 avx2::binary_scalar_l(op, s, ys, out, x_dest);

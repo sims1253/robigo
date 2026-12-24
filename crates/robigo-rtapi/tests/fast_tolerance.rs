@@ -344,7 +344,16 @@ fn tokens_match_within_tolerance(exact_out: &str, fast_out: &str, rel_tol: f64, 
             if et == ft {
                 continue;
             }
-            match (parse_r_float(et), parse_r_float(ft)) {
+            // Also compare quoted numeric literals (e.g. `sprintf("%.17g", z)` in
+            // `matprod-row-vector.R`) within the same fast-mode tolerance.
+            let (ep, fp) = match (
+                et.strip_prefix('"').and_then(|s| s.strip_suffix('"')),
+                ft.strip_prefix('"').and_then(|s| s.strip_suffix('"')),
+            ) {
+                (Some(a), Some(b)) => (a, b),
+                _ => (*et, *ft),
+            };
+            match (parse_r_float(ep), parse_r_float(fp)) {
                 (Some(a), Some(b)) if a.is_finite() && b.is_finite() => {
                     let diff = (a - b).abs();
                     let scale = a.abs().max(b.abs());
