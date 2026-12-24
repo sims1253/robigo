@@ -67,6 +67,7 @@ pub mod fold;
 mod format;
 pub mod frame_profile;
 pub mod framestate;
+pub mod g6probe;
 pub mod history;
 mod inline;
 pub mod inspect;
@@ -265,6 +266,7 @@ pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
         frame_profile_active: std::cell::Cell::new(false),
         prof_active: std::cell::Cell::new(false),
     });
+    g6probe::enable_from_env(cx);
     // the connection table, lazy-load databases' cache (L1), and S4 state
     cx.set_ext(connections::Connections::new());
     cx.set_ext(repl::ConsoleStdin::default());
@@ -517,6 +519,9 @@ pub fn restore_after_load(
     let ref_eval = st.ref_eval.get();
     cx.set_native_loop_mask(native_jit::loop_mask(native_jit_cfg));
     cx.set_ext(st);
+    if cx.ext::<g6probe::G6ProbeState>().is_none() {
+        g6probe::enable_from_env(cx);
+    }
     let conns = restored
         .take_tagged::<connections::Connections>()?
         .ok_or(robigo_rtcore::PersistError::Invalid("missing rt::Connections"))?;

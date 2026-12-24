@@ -40,6 +40,8 @@ mod finalizers;
 mod frame_profile;
 #[path = "framestate.rs"]
 mod framestate;
+#[path = "g6probe_and_ns_intrinsics.rs"]
+mod g6probe_and_ns_intrinsics;
 #[path = "hook_cost.rs"]
 mod hook_cost;
 #[path = "inline.rs"]

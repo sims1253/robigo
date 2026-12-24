@@ -13,23 +13,27 @@
 use crate::args::Source;
 use crate::dispatch::S3Vars;
 use crate::prims;
+use crate::vm::Act;
 use robigo_heap::extra;
 use robigo_heap::types::*;
-use robigo_rtcore::{BindingValue, Char, Cx, Encoding, Global, Lgl, Lookup, Out, RResult, RSym, Ref, Root, View, ctxt};
+use robigo_rtcore::{
+    BindingValue, Char, Cx, Encoding, Global, Lgl, Lookup, Out, RResult, RSym, RawBinding, Ref, Root, Scalar, View,
+    ctxt,
+};
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 
-/// Cached handles for the 9 base-namespace closures handled by this module,
+/// Cached handles for the 12 base-namespace closures handled by this module,
 /// keyed by `Cx::search_epoch()`. Zero work at startup; avoids repeated symbol
 /// lookups and `environment_is_locked` checks on unrelated base closures
 /// (e.g. `unlist`, `unique`).
 pub(crate) struct Cache {
     epoch: Cell<u64>,
     base_locked: Cell<bool>,
-    /// `[rank, structure, %in%, stop, get, match.arg, stopifnot, seq, seq.default]`
+    /// `[rank, structure, %in%, stop, get, match.arg, stopifnot, seq, seq.default, exists, get0, assign]`
     /// (each may be a `CLOSXP` or its lazy-load `PROMSXP` whose forced `prvalue`
     /// is the `CLOSXP`).
-    slots: RefCell<[Option<Global>; 9]>,
+    slots: RefCell<[Option<Global>; 12]>,
     /// Cached immortal `seq.default` symbol, `base::.__S3MethodsTable__.`
     /// symbol, and `c` symbol so hot intrinsics avoid repeated `find_symbol` hashing.
     seq_default_sym: Cell<Option<robigo_heap::Sexp>>,
@@ -41,15 +45,27 @@ pub(crate) struct Cache {
     match_arg_seen: Cell<bool>,
 }
 
-const NAMES: [&[u8]; 9] =
-    [b"rank", b"structure", b"%in%", b"stop", b"get", b"match.arg", b"stopifnot", b"seq", b"seq.default"];
+const NAMES: [&[u8]; 12] = [
+    b"rank",
+    b"structure",
+    b"%in%",
+    b"stop",
+    b"get",
+    b"match.arg",
+    b"stopifnot",
+    b"seq",
+    b"seq.default",
+    b"exists",
+    b"get0",
+    b"assign",
+];
 
 impl Cache {
     pub(crate) fn new() -> Self {
         Self {
             epoch: Cell::new(u64::MAX),
             base_locked: Cell::new(false),
-            slots: RefCell::new([None, None, None, None, None, None, None, None, None]),
+            slots: RefCell::new([const { None }; 12]),
             seq_default_sym: Cell::new(None),
             s3_methods_tbl_sym: Cell::new(None),
             c_sym: Cell::new(None),
@@ -125,6 +141,7 @@ pub(crate) fn try_base_intrinsic<'s>(
     src: Source,
     arglist: Option<Root<'_>>,
     rho: Root<'_>,
+    caller: Option<&Act>,
     supplied: Option<&S3Vars<'_>>,
     out: Out<'s>,
 ) -> RResult<Option<Out<'s>>> {
@@ -167,11 +184,14 @@ pub(crate) fn try_base_intrinsic<'s>(
         1 if matches!(src, Source::Site(..)) => try_base_structure(cx, call, rho, out),
         2 if matches!(src, Source::Site(..)) => try_base_in(cx, call, rho, out),
         3 if matches!(src, Source::Site(..)) => try_base_stop(cx, call, out),
-        4 if matches!(src, Source::Site(..)) => try_base_get(cx, call, rho, out),
+        4 => try_base_get(cx, call, src, arglist, rho, caller, out),
         5 if matches!(src, Source::Site(..)) => try_base_match_arg(cx, call, rho, out),
         6 if matches!(src, Source::Site(..)) => try_base_stopifnot(cx, call, rho, out),
         7 if matches!(src, Source::Site(..)) => try_base_seq(cx, call, rho, true, out),
         8 if matches!(src, Source::Site(..)) => try_base_seq(cx, call, rho, false, out),
+        9 => try_base_env_lookup(cx, EnvArgKind::Exists, call, src, arglist, rho, caller, out),
+        10 => try_base_env_lookup(cx, EnvArgKind::Get0, call, src, arglist, rho, caller, out),
+        11 if matches!(src, Source::Site(..)) => try_base_assign(cx, call, src, rho, caller, out),
         _ => Ok(Some(out)),
     }
 }
@@ -330,7 +350,7 @@ fn refresh_cache(cx: &mut Cx) -> RResult<()> {
         cx.environment_is_locked(b)
     })?;
     let next = if locked {
-        let mut arr = [None, None, None, None, None, None, None, None, None];
+        let mut arr = [const { None }; 12];
         for (slot, name) in arr.iter_mut().zip(NAMES) {
             if let Some(sym) = cx.find_symbol(name) {
                 let v = cx.symvalue(sym);
@@ -341,7 +361,7 @@ fn refresh_cache(cx: &mut Cx) -> RResult<()> {
         }
         arr
     } else {
-        [None, None, None, None, None, None, None, None, None]
+        [const { None }; 12]
     };
     let epoch = cx.search_epoch();
     let cache = &prims::state(cx).intrinsics;
@@ -381,17 +401,47 @@ fn peek_value<'g>(cx: &'g Cx, mut v: Ref<'g>) -> Option<Ref<'g>> {
     None
 }
 
-/// Read a simple argument expression (literal scalar or local binding in `rho`)
-/// without running R code.
+/// Read a simple argument expression (literal scalar, `NULL`, or already-bound
+/// local variable in `rho`) without running R code.
 fn read_simple_arg<'g>(cx: &'g Cx, raw: Ref<'g>, rho: Ref<'g>) -> Option<Ref<'g>> {
     match raw.sexptype() {
-        STRSXP | LGLSXP | INTSXP | REALSXP => Some(raw),
+        NILSXP | STRSXP | LGLSXP | INTSXP | REALSXP => Some(raw),
         SYMSXP => {
             let sym = raw.as_sym()?;
             if sym == cx.sym(RSym::Dots) {
                 return None;
             }
             frame_binding_sym(cx, rho, sym)
+        }
+        _ => None,
+    }
+}
+
+/// Read an argument expression for the base environment intrinsics (`exists`,
+/// `get`, `get0`, `assign`), resolving already-forced bindings across `rho`'s
+/// enclosing chain (including unboxed logical scalars) without running R code.
+#[cold]
+#[inline(never)]
+fn read_env_arg<'g>(cx: &'g Cx, raw: Ref<'g>, rho: Ref<'g>) -> Option<Ref<'g>> {
+    match raw.sexptype() {
+        NILSXP | STRSXP | LGLSXP | INTSXP | REALSXP => Some(raw),
+        SYMSXP => {
+            let sym = raw.as_sym()?;
+            if sym == cx.sym(RSym::Dots) {
+                return None;
+            }
+            let s = sym.as_ref().sexp();
+            // SAFETY: `s` is an immortal symbol.
+            if unsafe { s.gp() } & robigo_rtcore::DDVAL != 0 {
+                return None;
+            }
+            // SAFETY: `s` is immortal and `rho` is a live environment.
+            match unsafe { cx.var_lookup_raw(s, rho.sexp()) } {
+                // SAFETY: `v` is live in `rho`'s chain.
+                RawBinding::Value(v) | RawBinding::Forced(v) => peek_value(cx, unsafe { Ref::from_sexp(v, cx) }),
+                RawBinding::Scalar(Scalar::Lgl(l)) => Some(cx.logical_value(l.0)),
+                _ => None,
+            }
         }
         _ => None,
     }
@@ -1028,66 +1078,112 @@ fn try_base_stop<'s>(cx: &mut Cx, call: Root<'_>, out: Out<'s>) -> RResult<Optio
     })
 }
 
-/// Fast path for `base::get(x)` (1-arg form: `pos = -1L, mode = "any", inherits = TRUE`)
-/// when `x` is a non-empty, non-NA length-1 character vector and the binding is
-/// found without running R code (no active binding, no unforced promise).
+/// Validate a plain non-object length-1 non-NA ASCII non-empty character vector
+/// and return its byte slice.
+#[inline]
+fn plain_ascii_name<'g>(cx: &'g Cx, v: Ref<'g>) -> Option<&'g [u8]> {
+    if v.is_object() {
+        return None;
+    }
+    let sv = v.as_vector::<Char<'_>>()?;
+    if sv.len() != 1 {
+        return None;
+    }
+    let ch = sv.get(0);
+    if ch.as_ref().sexp() == cx.na_string().as_ref().sexp() || !ch.is_ascii() || ch.enc() == Encoding::Bytes {
+        return None;
+    }
+    let b = ch.bytes();
+    (!b.is_empty()).then_some(b)
+}
+
+/// Extract a non-NA scalar logical (`TRUE`/`FALSE`) without coercion warnings.
+#[inline]
+fn plain_bool(v: Ref<'_>) -> Option<bool> {
+    if v.is_object() {
+        return None;
+    }
+    let lv = v.as_vector::<Lgl>()?;
+    if lv.len() != 1 {
+        return None;
+    }
+    match lv.get(0).0 {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+/// Check that `mode` argument is plain `"any"`.
+#[inline]
+fn is_mode_any(cx: &Cx, v: Ref<'_>) -> bool {
+    plain_ascii_name(cx, v) == Some(b"any")
+}
+
+/// Fast path for `base::get(x, pos = -1L, envir = ..., mode = "any", inherits = TRUE)`
+/// when `x` is a non-empty ASCII length-1 string, `envir` (or 2nd positional `pos`
+/// when already an `ENVSXP`) is a plain non-object environment, `mode == "any"`,
+/// and the binding is found without running R code (`#1223`).
 // R: base/R/get.R:get
-fn try_base_get<'s>(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'s>) -> RResult<Option<Out<'s>>> {
-    let found = {
-        let Some(a1) = call.bind(cx).as_cons().and_then(|c| c.cdr().as_cons()) else {
-            return Ok(Some(out));
+fn try_base_get<'s>(
+    cx: &mut Cx,
+    call: Root<'_>,
+    src: Source,
+    arglist: Option<Root<'_>>,
+    rho: Root<'_>,
+    caller: Option<&Act>,
+    out: Out<'s>,
+) -> RResult<Option<Out<'s>>> {
+    // Fast inline 1-arg `get(x)` path (hot in S3 `get(.Generic)` dispatch):
+    // avoids calling out-of-line `parse_env_args` / `arg_force_ticks` / `intrinsic_ticks`.
+    if matches!(src, Source::Site(..))
+        && !cx.has_frame_event_hook()
+        && let Some(a1) = call.bind(cx).as_cons().and_then(|c| c.cdr().as_cons())
+        && a1.cdr().as_cons().is_none()
+    {
+        let found = {
+            if let Some(t1) = a1.tag().as_sym()
+                && t1.name(cx).bytes() != b"x"
+            {
+                return Ok(Some(out));
+            }
+            let Some(xv) = read_simple_arg(cx, a1.car(), rho.bind(cx)) else {
+                return Ok(Some(out));
+            };
+            let Some(name) = plain_ascii_name(cx, xv) else {
+                return Ok(Some(out));
+            };
+            let Some(sym) = cx.find_symbol(name) else {
+                return Ok(Some(out));
+            };
+            let View::Env(env) = rho.bind(cx).view() else {
+                return Ok(Some(out));
+            };
+            let val = match cx.var_binding(sym, env) {
+                Lookup::Bound(b) => match b.get(cx) {
+                    BindingValue::Value(v)
+                        if v.sexptype() != PROMSXP
+                            && v.sexp() != cx.missing_arg().sexp()
+                            && v.sexp() != cx.unbound().sexp() =>
+                    {
+                        Some(v)
+                    }
+                    _ => None,
+                },
+                Lookup::Special | Lookup::Unbound => None,
+            };
+            let Some(v) = val else {
+                return Ok(Some(out));
+            };
+            v.sexp()
         };
-        if a1.cdr().as_cons().is_some() {
-            return Ok(Some(out));
-        }
-        if let Some(t1) = a1.tag().as_sym()
-            && t1.name(cx).bytes() != b"x"
-        {
-            return Ok(Some(out));
-        }
-        let Some(xv) = read_simple_arg(cx, a1.car(), rho.bind(cx)) else {
-            return Ok(Some(out));
-        };
-        if xv.is_object() {
-            return Ok(Some(out));
-        }
-        let Some(sv) = xv.as_vector::<Char<'_>>() else {
-            return Ok(Some(out));
-        };
-        if sv.len() != 1 {
-            return Ok(Some(out));
-        }
-        let ch = sv.get(0);
-        if ch.as_ref().sexp() == cx.na_string().as_ref().sexp() || !ch.is_ascii() || ch.enc() == Encoding::Bytes {
-            return Ok(Some(out));
-        }
-        let name = ch.bytes();
-        if name.is_empty() {
-            return Ok(Some(out));
-        }
-        let Some(sym) = cx.find_symbol(name) else {
-            return Ok(Some(out));
-        };
-        let View::Env(env) = rho.bind(cx).view() else {
-            return Ok(Some(out));
-        };
-        let val = match cx.var_binding(sym, env) {
-            Lookup::Bound(b) => match b.get(cx) {
-                BindingValue::Value(v) => peek_value(cx, v),
-                _ => None,
-            },
-            Lookup::Special | Lookup::Unbound => None,
-        };
-        let Some(v) = val else {
-            return Ok(Some(out));
-        };
-        v.sexp()
-    };
-    // SAFETY: `found` is a live object bound in `rho`'s search chain (no GC occurred).
-    out.set(cx, unsafe { Ref::from_sexp(found, cx) });
-    cx.set_visible(true);
-    crate::eval::bc_tick(cx)?;
-    Ok(None)
+        // SAFETY: `found` is a live object bound in `rho`'s chain (no GC occurred).
+        out.set(cx, unsafe { Ref::from_sexp(found, cx) });
+        cx.set_visible(true);
+        crate::eval::bc_tick(cx)?;
+        return Ok(None);
+    }
+    try_base_env_lookup(cx, EnvArgKind::Get, call, src, arglist, rho, caller, out)
 }
 
 /// Stack-inline buffer for `match.arg` constant choices (zero heap allocation
@@ -2068,5 +2164,418 @@ fn try_base_seq<'s>(
     }
     cx.set_visible(true);
     crate::eval::bc_tick(cx)?;
+    Ok(None)
+}
+
+/// Read the caller's `CallCodes` vector (`Op::CallCodes`) when present, so
+/// base intrinsics account for the exact `early_force_bc` ticks a translated
+/// R bytecode caller's `BCODESXP` promises would have executed.
+#[inline]
+fn call_codes(src: Source, caller: Option<&Act>) -> robigo_heap::Sexp {
+    match (src, caller) {
+        (Source::Site(_, k), Some(a)) if k != 0 => {
+            // SAFETY: `a` is the active caller frame whose `R_CODE` register
+            // holds a rooted code object and `k` is a pool index from `CallCodes`.
+            unsafe { crate::code::View::of(a.obj(crate::ir::R_CODE)).k(k) }
+        }
+        _ => robigo_heap::Sexp::NULL,
+    }
+}
+
+/// Exact `(eval_ticks, bc_ticks)` that forcing argument `raw` at `arg_idx`
+/// would perform via `early::early_force` in the un-intrinsified base closure:
+/// - `BCODESXP` promise (`CallCodes` entry or unforced `PROMSXP` holding
+///   `BCODESXP`): `(1, 1)` (`early_force_bc`),
+/// - `SYMSXP` arg at `Source::Site`: `(1, 0)` (`early_force_ast(..., false)`),
+/// - literal or already-forced promise: `(0, 0)`.
+#[cold]
+#[inline(never)]
+fn arg_force_ticks(cx: &Cx, codes: robigo_heap::Sexp, src: Source, arg_idx: usize, raw: Ref<'_>) -> (usize, usize) {
+    match src {
+        Source::Site(..) => {
+            if raw.sexptype() == SYMSXP {
+                // SAFETY: `codes` is either `Sexp::NULL` or a live VECSXP from `call_codes`.
+                if !unsafe { crate::args::arg_code(codes, arg_idx) }.is_null() { (1, 1) } else { (1, 0) }
+            } else {
+                (0, 0)
+            }
+        }
+        Source::List => {
+            let unbound = cx.unbound().sexp();
+            let mut cur = raw;
+            let mut eval_t = 0usize;
+            let mut bc_t = 0usize;
+            for _ in 0..8 {
+                let View::Promise(p) = cur.view() else {
+                    break;
+                };
+                if p.value().sexp() != unbound {
+                    break;
+                }
+                let code = p.code();
+                if code.sexptype() == BCODESXP {
+                    eval_t += 1;
+                    bc_t += 1;
+                    let inner = robigo_rtbuiltins::bytecode::expr(cx, code);
+                    if inner.sexptype() == PROMSXP {
+                        cur = inner;
+                        continue;
+                    }
+                    break;
+                }
+                eval_t += 1;
+                if code.sexptype() == PROMSXP {
+                    cur = code;
+                    continue;
+                }
+                break;
+            }
+            (eval_t, bc_t)
+        }
+        Source::Generic(_) => (0, 0),
+    }
+}
+
+/// Account for the exact `bc_evalcount` / `evalcount` ticks that the
+/// un-intrinsified base closure and its `early::early_force` argument thunks
+/// would have executed.
+#[cold]
+#[inline(never)]
+fn intrinsic_ticks(cx: &mut Cx, eval_ticks: usize, bc_ticks: usize) -> RResult<()> {
+    crate::eval::bc_tick(cx)?;
+    for _ in 0..eval_ticks {
+        crate::eval::tick(cx)?;
+    }
+    for _ in 0..bc_ticks {
+        crate::eval::bc_tick(cx)?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EnvArgKind {
+    Exists,
+    Get,
+    Get0,
+    Assign,
+}
+
+struct ParsedEnvArgs<'g> {
+    name: &'g [u8],
+    value: Option<Ref<'g>>,
+    env: Option<Ref<'g>>,
+    inherits: Option<bool>,
+    mode_seen: bool,
+    env_from_pos: bool,
+    eval_ticks: usize,
+    bc_ticks: usize,
+}
+
+/// Shared non-evaluating argument parser for the four base environment
+/// intrinsics (`exists`, `get`, `get0`, `assign`). Kept out-of-line and
+/// `#[cold]` to avoid duplicating the argument scan across four handlers and
+/// keep cold text out of startup/listgrow RSS.
+#[cold]
+#[inline(never)]
+fn parse_env_args<'g>(
+    cx: &'g Cx,
+    kind: EnvArgKind,
+    call: Ref<'g>,
+    src: Source,
+    arglist: Option<Ref<'g>>,
+    rho: Ref<'g>,
+    caller: Option<&Act>,
+) -> Option<ParsedEnvArgs<'g>> {
+    let codes = call_codes(src, caller);
+    let list_head = match src {
+        Source::List if kind != EnvArgKind::Assign => arglist.and_then(|a| a.as_cons()),
+        Source::Site(..) => call.as_cons().and_then(|c| c.cdr().as_cons()),
+        _ => return None,
+    };
+    let mut x_val: Option<Ref<'g>> = None;
+    let mut value_val: Option<Ref<'g>> = None;
+    let mut env_val: Option<Ref<'g>> = None;
+    let mut env_from_pos = false;
+    let mut eval_ticks = 0usize;
+    let mut bc_ticks = 0usize;
+    let mut inherits_val: Option<bool> = None;
+    let mut mode_seen = false;
+    let mut immediate_seen = false;
+    let mut pos_idx = 0usize;
+    let mut arg_idx = 0usize;
+    let mut cur = list_head;
+    while let Some(cell) = cur {
+        let raw = cell.car();
+        let val = match src {
+            Source::List => peek_value(cx, raw)?,
+            Source::Site(..) => read_env_arg(cx, raw, rho)?,
+            Source::Generic(_) => return None,
+        };
+        let mut is_immediate = false;
+        match cell.tag().as_sym() {
+            Some(t) => match t.name(cx).bytes() {
+                b"x" if x_val.is_none() => x_val = Some(val),
+                b"value" if kind == EnvArgKind::Assign && value_val.is_none() => value_val = Some(val),
+                b"envir" if env_val.is_none() => env_val = Some(val),
+                b"where" if kind == EnvArgKind::Exists && env_val.is_none() => {
+                    env_val = Some(val);
+                    env_from_pos = true;
+                }
+                b"pos" if matches!(kind, EnvArgKind::Get | EnvArgKind::Assign) && env_val.is_none() => {
+                    env_val = Some(val);
+                    env_from_pos = true;
+                }
+                b"mode" if kind != EnvArgKind::Assign && !mode_seen => {
+                    if !is_mode_any(cx, val) {
+                        return None;
+                    }
+                    mode_seen = true;
+                }
+                b"inherits" if inherits_val.is_none() => {
+                    let b = plain_bool(val)?;
+                    if kind == EnvArgKind::Assign && b {
+                        return None;
+                    }
+                    inherits_val = Some(b);
+                }
+                b"immediate" if kind == EnvArgKind::Assign && !immediate_seen => {
+                    plain_bool(val)?;
+                    immediate_seen = true;
+                    is_immediate = true;
+                }
+                _ => return None,
+            },
+            None => {
+                match (kind, pos_idx) {
+                    (_, 0) if x_val.is_none() => x_val = Some(val),
+                    (EnvArgKind::Assign, 1) if value_val.is_none() => value_val = Some(val),
+                    (EnvArgKind::Assign, 2) if env_val.is_none() => {
+                        env_val = Some(val);
+                        env_from_pos = true;
+                    }
+                    (EnvArgKind::Exists | EnvArgKind::Get, 1) if env_val.is_none() => {
+                        env_val = Some(val);
+                        env_from_pos = true;
+                    }
+                    (EnvArgKind::Get0, 1) if env_val.is_none() => env_val = Some(val),
+                    _ => return None,
+                }
+                pos_idx += 1;
+            }
+        }
+        if !is_immediate {
+            let (et, bt) = arg_force_ticks(cx, codes, src, arg_idx, raw);
+            eval_ticks += et;
+            bc_ticks += bt;
+        }
+        arg_idx += 1;
+        cur = cell.cdr().as_cons();
+    }
+    let name = plain_ascii_name(cx, x_val?)?;
+    if kind == EnvArgKind::Assign && value_val.is_none() {
+        return None;
+    }
+    if let Some(ev) = env_val {
+        if ev.sexptype() != ENVSXP || ev.is_object() {
+            return None;
+        }
+    } else if kind != EnvArgKind::Get {
+        return None;
+    }
+    Some(ParsedEnvArgs {
+        name,
+        value: value_val,
+        env: env_val,
+        inherits: inherits_val,
+        mode_seen,
+        env_from_pos,
+        eval_ticks,
+        bc_ticks,
+    })
+}
+
+/// Shared fast path for `base::exists`, `base::get0`, and multi-arg `base::get`
+/// when `mode == "any"`, `x` is a plain ASCII length-1 string, and `envir` is a
+/// plain non-object environment (`#1223`).
+// R: base/R/get.R:exists,get,get0
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn try_base_env_lookup<'s>(
+    cx: &mut Cx,
+    kind: EnvArgKind,
+    call: Root<'_>,
+    src: Source,
+    arglist: Option<Root<'_>>,
+    rho: Root<'_>,
+    caller: Option<&Act>,
+    out: Out<'s>,
+) -> RResult<Option<Out<'s>>> {
+    if cx.has_frame_event_hook() {
+        return Ok(Some(out));
+    }
+    enum LookupOut {
+        Bool(bool),
+        Sexp(robigo_heap::Sexp),
+    }
+    let (res, extra_ticks) = {
+        let Some(parsed) =
+            parse_env_args(cx, kind, call.bind(cx), src, arglist.map(|a| a.bind(cx)), rho.bind(cx), caller)
+        else {
+            return Ok(Some(out));
+        };
+        let env_ref = match parsed.env {
+            Some(ev) => ev,
+            None if kind == EnvArgKind::Get => rho.bind(cx),
+            None => return Ok(Some(out)),
+        };
+        let View::Env(env) = env_ref.view() else {
+            return Ok(Some(out));
+        };
+        let inherits = parsed.inherits.unwrap_or(true);
+        let val = match cx.find_symbol(parsed.name) {
+            None => {
+                if kind == EnvArgKind::Get {
+                    return Ok(Some(out));
+                }
+                if inherits {
+                    let mut cur_e = env;
+                    let empty = cx.empty_env().sexp();
+                    while cur_e.as_ref().sexp() != empty {
+                        if cur_e.as_ref().is_object() {
+                            return Ok(Some(out));
+                        }
+                        let View::Env(next) = cur_e.enclos().view() else {
+                            break;
+                        };
+                        cur_e = next;
+                    }
+                }
+                if kind == EnvArgKind::Exists { LookupOut::Bool(false) } else { LookupOut::Sexp(cx.nil().sexp()) }
+            }
+            Some(sym) => {
+                let lookup = if inherits { cx.var_binding(sym, env) } else { cx.frame_binding(env, sym) };
+                match lookup {
+                    Lookup::Unbound => match kind {
+                        EnvArgKind::Exists => LookupOut::Bool(false),
+                        EnvArgKind::Get0 => LookupOut::Sexp(cx.nil().sexp()),
+                        EnvArgKind::Get | EnvArgKind::Assign => return Ok(Some(out)),
+                    },
+                    Lookup::Bound(b) => match b.get(cx) {
+                        BindingValue::Value(v)
+                            if v.sexp() != cx.missing_arg().sexp() && v.sexp() != cx.unbound().sexp() =>
+                        {
+                            if kind == EnvArgKind::Exists {
+                                LookupOut::Bool(true)
+                            } else if v.sexptype() != PROMSXP {
+                                LookupOut::Sexp(v.sexp())
+                            } else {
+                                return Ok(Some(out));
+                            }
+                        }
+                        BindingValue::Active(_) if kind == EnvArgKind::Exists => LookupOut::Bool(true),
+                        _ => return Ok(Some(out)),
+                    },
+                    Lookup::Special => return Ok(Some(out)),
+                }
+            }
+        };
+        let extra = (
+            parsed.eval_ticks
+                + usize::from(parsed.env_from_pos)
+                + usize::from(!parsed.mode_seen)
+                + usize::from(parsed.inherits.is_none()),
+            parsed.bc_ticks,
+        );
+        (val, extra)
+    };
+    match res {
+        LookupOut::Bool(b) => cx.build_scalar(out, Lgl(i32::from(b)))?,
+        // SAFETY: `s` is a live object (no GC occurred).
+        LookupOut::Sexp(s) => out.set(cx, unsafe { Ref::from_sexp(s, cx) }),
+    }
+    cx.set_visible(true);
+    intrinsic_ticks(cx, extra_ticks.0, extra_ticks.1)?;
+    Ok(None)
+}
+
+/// Fast path for `base::assign(x, value, envir = e, inherits = FALSE)` when
+/// `e` is a plain non-object unlocked environment and the binding is writable
+/// (`#1223`).
+// R: base/R/assign.R:assign
+#[cold]
+#[inline(never)]
+fn try_base_assign<'s>(
+    cx: &mut Cx,
+    call: Root<'_>,
+    src: Source,
+    rho: Root<'_>,
+    caller: Option<&Act>,
+    out: Out<'s>,
+) -> RResult<Option<Out<'s>>> {
+    if cx.has_frame_event_hook() {
+        return Ok(Some(out));
+    }
+    let (name_bytes, val_sexp, env_sexp, extra_ticks) = {
+        let Some(parsed) = parse_env_args(cx, EnvArgKind::Assign, call.bind(cx), src, None, rho.bind(cx), caller)
+        else {
+            return Ok(Some(out));
+        };
+        let (Some(vv), Some(env_ref)) = (parsed.value, parsed.env) else {
+            return Ok(Some(out));
+        };
+        let es = env_ref.sexp();
+        if es == cx.empty_env().sexp() || es == cx.base_env().sexp() || es == cx.base_namespace().sexp() {
+            return Ok(Some(out));
+        }
+        let View::Env(env) = env_ref.view() else {
+            return Ok(Some(out));
+        };
+        // SAFETY: `es` is a live plain ENVSXP.
+        let env_locked = unsafe { es.gp() & robigo_heap::gp::env::FRAME_LOCK != 0 };
+        if let Some(sym) = cx.find_symbol(parsed.name) {
+            match cx.frame_binding(env, sym) {
+                Lookup::Bound(b) => {
+                    if b.is_locked(cx) || b.is_active(cx) {
+                        return Ok(Some(out));
+                    }
+                    if let Some(cell) = b.cell(cx)
+                        && cx.assignment_pending(cell)
+                    {
+                        return Ok(Some(out));
+                    }
+                }
+                Lookup::Unbound => {
+                    if env_locked {
+                        return Ok(Some(out));
+                    }
+                }
+                Lookup::Special => return Ok(Some(out)),
+            }
+        } else if env_locked {
+            return Ok(Some(out));
+        }
+        (
+            parsed.name.to_vec(),
+            vv.sexp(),
+            es,
+            (
+                parsed.eval_ticks + usize::from(parsed.env_from_pos) + usize::from(parsed.inherits.is_none()),
+                parsed.bc_ticks,
+            ),
+        )
+    };
+    cx.scope(|cx, s| {
+        // SAFETY: `val_sexp` and `env_sexp` are live before any allocation.
+        let val_r = s.root(cx, unsafe { Ref::from_sexp(val_sexp, cx) });
+        // SAFETY: `env_sexp` is live before any allocation.
+        let env_r = s.root(cx, unsafe { Ref::from_sexp(env_sexp, cx) });
+        let sym_r = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(&name_bytes)?.into())))?;
+        cx.define_var(sym_r, val_r, env_r)?;
+        out.set(cx, val_r.bind(cx));
+        Ok(())
+    })?;
+    cx.set_visible(false);
+    intrinsic_ticks(cx, extra_ticks.0, extra_ticks.1)?;
     Ok(None)
 }

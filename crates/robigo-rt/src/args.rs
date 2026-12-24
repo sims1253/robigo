@@ -1514,6 +1514,21 @@ fn apply_with<const GENERIC: bool, const EXEC: bool>(
     })
 }
 
+/// Out-of-line trampoline used only when opt-in `G6_MARK` / `G6_FETCH_LOG`
+/// (`#1223`) is active. Wraps `apply_in_profiled` without duplicating
+/// `try_base_intrinsic` or `apply_in_debug`, keeping `try_base_intrinsic`
+/// single-caller and cold text minimal.
+#[cold]
+#[inline(never)]
+fn apply_out_of_line_g6probe(cx: &mut Cx, s: Scope<'_>, a: CallIn<'_, '_>, out: Out<'_>) -> RResult<()> {
+    let call = a.call;
+    let mut run_once = Some((s, a, out));
+    crate::g6probe::wrap_apply(cx, call, &mut |cx| {
+        let (s, a, out) = run_once.take().expect("robigo: g6probe wrap_apply invoked twice");
+        apply_in_profiled::<false, false>(cx, s, a, out)
+    })
+}
+
 /// [`apply_in`] out of line, so that the reservation is in this frame only,
 /// not in its callers' (the VM's `run` loop: with the reservation inlined
 /// there, LLVM laid `run` out again and `plain` cost 13 instructions more
@@ -1523,13 +1538,18 @@ fn apply_out_of_line(cx: &mut Cx, s: Scope<'_>, a: CallIn<'_, '_>, out: Out<'_>)
     let op_sexp = a.op.bind(cx).sexp();
     // SAFETY: `op_sexp` is a live rooted CLOSXP.
     let out = if unsafe { op_sexp.extra() & robigo_heap::extra::closure::NO_INTRINSIC == 0 } {
-        match crate::intrinsic::try_base_intrinsic(cx, a.call, a.op, a.src, a.arglist, a.rho, a.supplied, out)? {
+        match crate::intrinsic::try_base_intrinsic(
+            cx, a.call, a.op, a.src, a.arglist, a.rho, a.caller, a.supplied, out,
+        )? {
             None => return Ok(()),
             Some(out) => out,
         }
     } else {
         out
     };
+    if cx.g6_probe_active() {
+        return apply_out_of_line_g6probe(cx, s, a, out);
+    }
     apply_in::<false, false>(cx, s, a, out)
 }
 
