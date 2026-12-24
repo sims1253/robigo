@@ -1011,6 +1011,9 @@ jobs:
         with:
           # the merge commit and its parents: the base is HEAD^1
           fetch-depth: 2
+      # Restore rlapack before checking out HEAD^1 so the action exists even on
+      # branches whose base predates .github/actions/rlapack-cache.
+      - uses: ./.github/actions/rlapack-cache
       - name: The merge's base
         run: |
           git config --global --add safe.directory '*'
@@ -1030,7 +1033,6 @@ jobs:
           key: r-4.6.2-tarball
       - name: GNU R 4.6.2 sources
         run: scripts/r-src.sh
-      - uses: ./.github/actions/rlapack-cache
       - name: Build and pack trees for perf
         run: |
           mkdir -p dist
