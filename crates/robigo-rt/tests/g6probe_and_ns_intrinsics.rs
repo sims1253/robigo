@@ -96,12 +96,26 @@ fn base_namespace_setup_intrinsics_match_r_semantics() {
         )
     "#;
     assert_eq!(fast.val(script), slow.val(script));
+    assert_eq!(fast.val(script), Val::Int(vec![1, 0, 42, 42, -99, 7, 0, 1, 1, 1]));
+
+    // Explicit `envir =` calls must preserve exact `bc_evalcount` parity with
+    // un-intrinsified R closures (including under `ROBIGO_MATERIALIZE=1`).
+    let parity_script = r#"
+        pe <- .Internal(new.env(TRUE, baseenv(), 29L))
+        assign("k1", 10L, envir = pe, inherits = FALSE)
+        r1 <- exists("k1", envir = pe, inherits = FALSE)
+        r2 <- get("k1", envir = pe, inherits = FALSE)
+        r3 <- get0("k1", envir = pe, inherits = FALSE)
+        c(as.integer(r1), r2, r3)
+    "#;
+    fast.cx().bc_evalcount().set(0);
+    slow.cx().bc_evalcount().set(0);
+    assert_eq!(fast.val(parity_script), slow.val(parity_script));
     assert_eq!(
         fast.cx().bc_evalcount().get(),
         slow.cx().bc_evalcount().get(),
         "base-namespace intrinsics must preserve exact bc_evalcount parity"
     );
-    assert_eq!(fast.val(script), Val::Int(vec![1, 0, 42, 42, -99, 7, 0, 1, 1, 1]));
 
     // Locked binding and locked environment must still raise the exact R error.
     let locked_err = r#"

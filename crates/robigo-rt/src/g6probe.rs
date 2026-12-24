@@ -65,6 +65,8 @@ impl Drop for G6ProbeState {
 }
 
 impl Inner {
+    #[cold]
+    #[inline(never)]
     fn flush_once(&mut self) {
         if self.flushed {
             return;
@@ -136,6 +138,8 @@ fn now() -> std::time::Instant {
 }
 
 /// Programmatically enable the phase probe on `cx` (for tests and tooling).
+#[cold]
+#[inline(never)]
 pub fn enable(cx: &mut Cx, names: &[&str], report_path: Option<PathBuf>) {
     let mut marks: Vec<MarkSlot> = Vec::new();
     for &name in names {
@@ -166,6 +170,8 @@ pub fn enable(cx: &mut Cx, names: &[&str], report_path: Option<PathBuf>) {
 
 /// Snapshot current `(name, outer_calls, total_calls, fetches)` per configured
 /// phase (empty if the probe is inactive).
+#[cold]
+#[inline(never)]
 pub fn snapshot(cx: &Cx) -> Vec<(String, u64, u64, u64)> {
     let Some(st) = cx.ext::<G6ProbeState>() else {
         return Vec::new();
@@ -175,6 +181,8 @@ pub fn snapshot(cx: &Cx) -> Vec<(String, u64, u64, u64)> {
 
 /// Enable the phase/fetch probe from environment variables (`G6_MARK`,
 /// `G6_MARK_REPORT`, `G6_FETCH_LOG`), read through `robigo-inputs`.
+#[cold]
+#[inline(never)]
 pub fn enable_from_env(cx: &mut Cx) -> bool {
     let mark_env = robigo_inputs::var_os("G6_MARK");
     let fetch_env = robigo_inputs::var_os("G6_FETCH_LOG");
@@ -224,7 +232,16 @@ pub fn enable_from_env(cx: &mut Cx) -> bool {
 }
 
 /// Flush any pending `G6_MARK_REPORT` / `G6_FETCH_LOG` output before process exit.
+#[inline]
 pub fn flush(cx: &Cx) {
+    if cx.g6_probe_active() {
+        flush_slow(cx);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn flush_slow(cx: &Cx) {
     if let Some(st) = cx.ext::<G6ProbeState>() {
         st.inner.borrow_mut().flush_once();
     }
@@ -232,6 +249,8 @@ pub fn flush(cx: &Cx) {
 
 /// Extract the closure name bytes from a call head (`foo(...)`, `pkg::foo(...)`,
 /// `pkg:::foo(...)`).
+#[cold]
+#[inline(never)]
 fn call_head_name<'g>(cx: &'g Cx, call: Ref<'g>) -> Option<&'g [u8]> {
     if call.sexptype() != LANGSXP {
         return None;
@@ -354,6 +373,7 @@ pub(crate) fn wrap_apply(cx: &mut Cx, call: Root<'_>, f: &mut dyn FnMut(&mut Cx)
 macro_rules! define_marks {
     ($($idx:literal => $fn_name:ident),* $(,)?) => {
         $(
+            #[cold]
             #[inline(never)]
             pub fn $fn_name(cx: &mut Cx, f: &mut dyn FnMut(&mut Cx) -> RResult<()>) -> RResult<()> {
                 let tag = std::hint::black_box($idx as usize);
@@ -363,6 +383,7 @@ macro_rules! define_marks {
             }
         )*
 
+        #[cold]
         #[inline(never)]
         fn dispatch_mark(idx: usize, cx: &mut Cx, f: &mut dyn FnMut(&mut Cx) -> RResult<()>) -> RResult<()> {
             match idx {
