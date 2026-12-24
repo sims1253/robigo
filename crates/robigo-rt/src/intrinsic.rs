@@ -1116,7 +1116,7 @@ fn try_base_get<'s>(
     if cx.has_frame_event_hook() {
         return Ok(Some(out));
     }
-    let found = {
+    let (found, extra_ticks) = {
         let list_head = match src {
             Source::List => arglist.and_then(|a| a.bind(cx).as_cons()),
             Source::Site(..) => call.bind(cx).as_cons().and_then(|c| c.cdr().as_cons()),
@@ -1124,12 +1124,17 @@ fn try_base_get<'s>(
         };
         let mut x_val: Option<Ref<'_>> = None;
         let mut env_val: Option<Ref<'_>> = None;
+        let mut env_from_pos = false;
+        let mut sym_ticks = 0usize;
         let mut inherits_val: Option<bool> = None;
         let mut mode_seen = false;
         let mut pos_idx = 0usize;
         let mut cur = list_head;
         while let Some(cell) = cur {
             let raw = cell.car();
+            if matches!(src, Source::Site(..)) && raw.sexptype() == SYMSXP {
+                sym_ticks += 1;
+            }
             let Some(val) = (match src {
                 Source::List => peek_value(cx, raw),
                 Source::Site(..) => read_simple_arg(cx, raw, rho.bind(cx)),
@@ -1140,7 +1145,11 @@ fn try_base_get<'s>(
             match cell.tag().as_sym() {
                 Some(t) => match t.name(cx).bytes() {
                     b"x" if x_val.is_none() => x_val = Some(val),
-                    b"envir" | b"pos" if env_val.is_none() => env_val = Some(val),
+                    b"envir" if env_val.is_none() => env_val = Some(val),
+                    b"pos" if env_val.is_none() => {
+                        env_val = Some(val);
+                        env_from_pos = true;
+                    }
                     b"mode" if !mode_seen => {
                         if !is_mode_any(cx, val) {
                             return Ok(Some(out));
@@ -1158,7 +1167,10 @@ fn try_base_get<'s>(
                 None => {
                     match pos_idx {
                         0 if x_val.is_none() => x_val = Some(val),
-                        1 if env_val.is_none() => env_val = Some(val),
+                        1 if env_val.is_none() => {
+                            env_val = Some(val);
+                            env_from_pos = true;
+                        }
                         _ => return Ok(Some(out)),
                     }
                     pos_idx += 1;
@@ -1172,13 +1184,17 @@ fn try_base_get<'s>(
         let Some(name) = plain_ascii_name(cx, xv) else {
             return Ok(Some(out));
         };
-        let Some(ev) = env_val else {
-            return Ok(Some(out));
+        let multi_arg = env_val.is_some() || inherits_val.is_some() || mode_seen;
+        let env_ref = match env_val {
+            Some(ev) => {
+                if ev.sexptype() != ENVSXP || ev.is_object() {
+                    return Ok(Some(out));
+                }
+                ev
+            }
+            None => rho.bind(cx),
         };
-        if ev.sexptype() != ENVSXP || ev.is_object() {
-            return Ok(Some(out));
-        }
-        let View::Env(env) = ev.view() else {
+        let View::Env(env) = env_ref.view() else {
             return Ok(Some(out));
         };
         let Some(sym) = cx.find_symbol(name) else {
@@ -1202,12 +1218,15 @@ fn try_base_get<'s>(
         let Some(v) = val else {
             return Ok(Some(out));
         };
-        v.sexp()
+        let extra = if multi_arg { sym_ticks + usize::from(env_from_pos) } else { 0 };
+        (v.sexp(), extra)
     };
     // SAFETY: `found` is a live object bound in the target environment (no GC occurred).
     out.set(cx, unsafe { Ref::from_sexp(found, cx) });
     cx.set_visible(true);
-    crate::eval::bc_tick(cx)?;
+    for _ in 0..=extra_ticks {
+        crate::eval::bc_tick(cx)?;
+    }
     Ok(None)
 }
 
@@ -2207,7 +2226,7 @@ fn try_base_exists<'s>(
     if cx.has_frame_event_hook() {
         return Ok(Some(out));
     }
-    let exists_res = {
+    let (exists_res, extra_ticks) = {
         let list_head = match src {
             Source::List => arglist.and_then(|a| a.bind(cx).as_cons()),
             Source::Site(..) => call.bind(cx).as_cons().and_then(|c| c.cdr().as_cons()),
@@ -2215,12 +2234,17 @@ fn try_base_exists<'s>(
         };
         let mut x_val: Option<Ref<'_>> = None;
         let mut env_val: Option<Ref<'_>> = None;
+        let mut env_from_pos = false;
+        let mut sym_ticks = 0usize;
         let mut inherits_val: Option<bool> = None;
         let mut mode_seen = false;
         let mut pos_idx = 0usize;
         let mut cur = list_head;
         while let Some(cell) = cur {
             let raw = cell.car();
+            if matches!(src, Source::Site(..)) && raw.sexptype() == SYMSXP {
+                sym_ticks += 1;
+            }
             let Some(val) = (match src {
                 Source::List => peek_value(cx, raw),
                 Source::Site(..) => read_simple_arg(cx, raw, rho.bind(cx)),
@@ -2231,7 +2255,11 @@ fn try_base_exists<'s>(
             match cell.tag().as_sym() {
                 Some(t) => match t.name(cx).bytes() {
                     b"x" if x_val.is_none() => x_val = Some(val),
-                    b"envir" | b"where" if env_val.is_none() => env_val = Some(val),
+                    b"envir" if env_val.is_none() => env_val = Some(val),
+                    b"where" if env_val.is_none() => {
+                        env_val = Some(val);
+                        env_from_pos = true;
+                    }
                     b"mode" if !mode_seen => {
                         if !is_mode_any(cx, val) {
                             return Ok(Some(out));
@@ -2249,7 +2277,10 @@ fn try_base_exists<'s>(
                 None => {
                     match pos_idx {
                         0 if x_val.is_none() => x_val = Some(val),
-                        1 if env_val.is_none() => env_val = Some(val),
+                        1 if env_val.is_none() => {
+                            env_val = Some(val);
+                            env_from_pos = true;
+                        }
                         _ => return Ok(Some(out)),
                     }
                     pos_idx += 1;
@@ -2272,6 +2303,7 @@ fn try_base_exists<'s>(
         let View::Env(env) = ev.view() else {
             return Ok(Some(out));
         };
+        let extra = sym_ticks + usize::from(env_from_pos);
         let Some(sym) = cx.find_symbol(name) else {
             // Uninterned symbol cannot exist in any plain environment chain.
             // (If `inherits`, verify no user-database `is_object()` env sits on the chain.)
@@ -2291,13 +2323,15 @@ fn try_base_exists<'s>(
             return {
                 cx.build_scalar(out, Lgl(0))?;
                 cx.set_visible(true);
-                crate::eval::bc_tick(cx)?;
+                for _ in 0..=extra {
+                    crate::eval::bc_tick(cx)?;
+                }
                 Ok(None)
             };
         };
         let inherits = inherits_val.unwrap_or(true);
         let lookup = if inherits { cx.var_binding(sym, env) } else { cx.frame_binding(env, sym) };
-        match lookup {
+        let res = match lookup {
             Lookup::Unbound => false,
             Lookup::Bound(b) => match b.get(cx) {
                 BindingValue::Value(v) if v.sexp() != cx.missing_arg().sexp() && v.sexp() != cx.unbound().sexp() => {
@@ -2307,11 +2341,14 @@ fn try_base_exists<'s>(
                 _ => return Ok(Some(out)),
             },
             Lookup::Special => return Ok(Some(out)),
-        }
+        };
+        (res, extra)
     };
     cx.build_scalar(out, Lgl(i32::from(exists_res)))?;
     cx.set_visible(true);
-    crate::eval::bc_tick(cx)?;
+    for _ in 0..=extra_ticks {
+        crate::eval::bc_tick(cx)?;
+    }
     Ok(None)
 }
 
@@ -2329,7 +2366,7 @@ fn try_base_get0<'s>(
     if cx.has_frame_event_hook() {
         return Ok(Some(out));
     }
-    let found = {
+    let (found, extra_ticks) = {
         let list_head = match src {
             Source::List => arglist.and_then(|a| a.bind(cx).as_cons()),
             Source::Site(..) => call.bind(cx).as_cons().and_then(|c| c.cdr().as_cons()),
@@ -2337,12 +2374,16 @@ fn try_base_get0<'s>(
         };
         let mut x_val: Option<Ref<'_>> = None;
         let mut env_val: Option<Ref<'_>> = None;
+        let mut sym_ticks = 0usize;
         let mut inherits_val: Option<bool> = None;
         let mut mode_seen = false;
         let mut pos_idx = 0usize;
         let mut cur = list_head;
         while let Some(cell) = cur {
             let raw = cell.car();
+            if matches!(src, Source::Site(..)) && raw.sexptype() == SYMSXP {
+                sym_ticks += 1;
+            }
             let Some(val) = (match src {
                 Source::List => peek_value(cx, raw),
                 Source::Site(..) => read_simple_arg(cx, raw, rho.bind(cx)),
@@ -2396,7 +2437,7 @@ fn try_base_get0<'s>(
         };
         let inherits = inherits_val.unwrap_or(true);
         let fallback_sexp = cx.nil().sexp();
-        match cx.find_symbol(name) {
+        let res = match cx.find_symbol(name) {
             None => {
                 if inherits {
                     let mut cur_e = env;
@@ -2430,12 +2471,15 @@ fn try_base_get0<'s>(
                     Lookup::Special => return Ok(Some(out)),
                 }
             }
-        }
+        };
+        (res, sym_ticks)
     };
     // SAFETY: `found` is a live object (no GC occurred).
     out.set(cx, unsafe { Ref::from_sexp(found, cx) });
     cx.set_visible(true);
-    crate::eval::bc_tick(cx)?;
+    for _ in 0..=extra_ticks {
+        crate::eval::bc_tick(cx)?;
+    }
     Ok(None)
 }
 
@@ -2447,26 +2491,36 @@ fn try_base_assign<'s>(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'s>)
     if cx.has_frame_event_hook() {
         return Ok(Some(out));
     }
-    let (name_bytes, val_sexp, env_sexp) = {
+    let (name_bytes, val_sexp, env_sexp, extra_ticks) = {
         let Some(list_head) = call.bind(cx).as_cons().and_then(|c| c.cdr().as_cons()) else {
             return Ok(Some(out));
         };
         let mut x_val: Option<Ref<'_>> = None;
         let mut value_val: Option<Ref<'_>> = None;
         let mut env_val: Option<Ref<'_>> = None;
+        let mut env_from_pos = false;
+        let mut sym_ticks = 0usize;
         let mut inherits_seen = false;
         let mut immediate_seen = false;
         let mut pos_idx = 0usize;
         let mut cur = Some(list_head);
         while let Some(cell) = cur {
-            let Some(val) = read_simple_arg(cx, cell.car(), rho.bind(cx)) else {
+            let raw = cell.car();
+            if raw.sexptype() == SYMSXP {
+                sym_ticks += 1;
+            }
+            let Some(val) = read_simple_arg(cx, raw, rho.bind(cx)) else {
                 return Ok(Some(out));
             };
             match cell.tag().as_sym() {
                 Some(t) => match t.name(cx).bytes() {
                     b"x" if x_val.is_none() => x_val = Some(val),
                     b"value" if value_val.is_none() => value_val = Some(val),
-                    b"envir" | b"pos" if env_val.is_none() => env_val = Some(val),
+                    b"envir" if env_val.is_none() => env_val = Some(val),
+                    b"pos" if env_val.is_none() => {
+                        env_val = Some(val);
+                        env_from_pos = true;
+                    }
                     b"inherits" if !inherits_seen => {
                         if plain_bool(val) != Some(false) {
                             return Ok(Some(out));
@@ -2485,7 +2539,10 @@ fn try_base_assign<'s>(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'s>)
                     match pos_idx {
                         0 if x_val.is_none() => x_val = Some(val),
                         1 if value_val.is_none() => value_val = Some(val),
-                        2 if env_val.is_none() => env_val = Some(val),
+                        2 if env_val.is_none() => {
+                            env_val = Some(val);
+                            env_from_pos = true;
+                        }
                         _ => return Ok(Some(out)),
                     }
                     pos_idx += 1;
@@ -2537,7 +2594,7 @@ fn try_base_assign<'s>(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'s>)
         } else if env_locked {
             return Ok(Some(out));
         }
-        (name.to_vec(), vv.sexp(), es)
+        (name.to_vec(), vv.sexp(), es, sym_ticks + usize::from(env_from_pos))
     };
     cx.scope(|cx, s| {
         // SAFETY: `val_sexp` and `env_sexp` are live before any allocation.
@@ -2550,6 +2607,8 @@ fn try_base_assign<'s>(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'s>)
         Ok(())
     })?;
     cx.set_visible(false);
-    crate::eval::bc_tick(cx)?;
+    for _ in 0..=extra_ticks {
+        crate::eval::bc_tick(cx)?;
+    }
     Ok(None)
 }
