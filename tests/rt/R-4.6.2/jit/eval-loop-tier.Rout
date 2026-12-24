@@ -1,0 +1,42 @@
+[1] 9003000    3000
+[1] 4 1
+[1] "integer"
+[1] 2250750    1500
+[1] 700
+[1] NA
+[1] 700
+[1] NA
+[1] 2000
+[1] "a" "b" ""  "" 
+[1] 1800
+[1] 600
+[1] "v"
+[1] 7235946
+[1] 60 60
+[1] 6001 6002    0 6004
+[1] 5001
+[1] 4000
+[1] 524
+[1] FALSE
+simpleError | replacement has length zero | x[[2]] <- integer(0) 
+subscriptOutOfBoundsError | subscript out of bounds | x[[9]] 
+simpleWarning | number of items to replace is not a multiple of replacement length | x[1:2] <- 1:3 
+simpleWarning | NAs produced by integer overflow | x + 1L 
+simpleWarning | NaNs produced | sqrt(-1) 
+simpleError | non-numeric argument to binary operator | x + "a" 
+simpleError | missing value where TRUE/FALSE needed | if (if (i == n) NA else TRUE) x <- i 
+simpleWarning | longer object length is not a multiple of shorter object length | 1:2 + 1:3 
+subscriptOutOfBoundsError | subscript out of bounds | x[3, 1] 
+NULL
+[1] TRUE
+[1] NA
+[1] -500500
+[1] 1000
+[1] 500500   1000
+simpleError | cannot change value of locked binding for 'y' | NULL 
+forced
+[1] 1000
+[1] 5
+simpleError | object 'nosuch' not found | u(2000) 
+simpleWarning | number of items to replace is not a multiple of replacement length | x[1:2] = 1:3 
+simpleWarning | NAs introduced by coercion | x[as.integer("a")] <- 1L 

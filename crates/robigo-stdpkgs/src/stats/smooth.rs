@@ -13,7 +13,6 @@ fn fcube(x: f64) -> f64 {
     x * x * x
 }
 
-#[cold]
 fn r_psort(arr: &mut [f64], k: usize) {
     // Partial sort so arr[k] has the k-th order statistic (matching R's rPsort for finite doubles).
     if k < arr.len() {
@@ -21,12 +20,10 @@ fn r_psort(arr: &mut [f64], k: usize) {
     }
 }
 
-#[cold]
 fn r_rsort(arr: &mut [f64]) {
     arr.sort_by(|a, b| a.total_cmp(b));
 }
 
-#[cold]
 #[allow(clippy::too_many_arguments)]
 fn lowest(
     x: &[f64],
@@ -92,7 +89,6 @@ fn lowest(
     Some(ys)
 }
 
-#[cold]
 fn clowess(x: &[f64], y: &[f64], f: f64, nsteps: i32, delta: f64, ys: &mut [f64]) {
     let n = x.len();
     if n < 2 {
@@ -195,7 +191,6 @@ fn clowess(x: &[f64], y: &[f64], f: f64, nsteps: i32, delta: f64, ys: &mut [f64]
 }
 
 // R: stats/src/lowess.c:lowess
-#[cold]
 #[allow(clippy::too_many_arguments)]
 pub fn lowess(
     cx: &mut Cx,
@@ -246,7 +241,6 @@ fn dokern(x: f64, kern: i32) -> f64 {
 }
 
 // R: stats/src/ksmooth.c:ksmooth
-#[cold]
 #[allow(clippy::too_many_arguments)]
 pub fn ksmooth(
     cx: &mut Cx,
@@ -323,7 +317,6 @@ fn iu(n: usize, x: f64) -> usize {
 }
 
 // R: stats/src/line.c:tukeyline
-#[cold]
 pub fn tukeyline(
     cx: &mut Cx,
     s: Scope<'_>,
@@ -443,7 +436,6 @@ fn imed3(u: f64, v: f64, w: f64) -> isize {
     }
 }
 
-#[cold]
 fn sm_do_endrule(cx: &mut Cx, x: &[f64], y: &mut [f64], end_rule: i32, chg: &mut bool) -> RResult<()> {
     let n = x.len();
     match end_rule {
@@ -464,7 +456,6 @@ fn sm_do_endrule(cx: &mut Cx, x: &[f64], y: &mut [f64], end_rule: i32, chg: &mut
     }
 }
 
-#[cold]
 fn sm_3(cx: &mut Cx, x: &[f64], y: &mut [f64], end_rule: i32) -> RResult<bool> {
     let n = x.len();
     if n <= 2 {
@@ -481,7 +472,6 @@ fn sm_3(cx: &mut Cx, x: &[f64], y: &mut [f64], end_rule: i32) -> RResult<bool> {
     Ok(chg)
 }
 
-#[cold]
 fn sm_3r(cx: &mut Cx, x: &[f64], y: &mut [f64], z: &mut [f64], end_rule: i32) -> RResult<i32> {
     let n = x.len();
     let mut chg = sm_3(cx, x, y, SM_COPY_ENDRULE)?;
@@ -510,7 +500,6 @@ fn sptest(x: &[f64], i: usize) -> bool {
     true
 }
 
-#[cold]
 fn sm_split3(x: &[f64], y: &mut [f64], do_ends: bool) -> bool {
     let n = x.len();
     y[..n].copy_from_slice(&x[..n]);
@@ -545,7 +534,6 @@ fn sm_split3(x: &[f64], y: &mut [f64], do_ends: bool) -> bool {
     chg
 }
 
-#[cold]
 fn sm_3rs3r(
     cx: &mut Cx,
     x: &[f64],
@@ -563,7 +551,6 @@ fn sm_3rs3r(
     Ok(iter + i32::from(chg))
 }
 
-#[cold]
 fn sm_3rss(cx: &mut Cx, x: &[f64], y: &mut [f64], z: &mut [f64], end_rule: i32, split_ends: bool) -> RResult<i32> {
     let iter = sm_3r(cx, x, y, z, end_rule)?;
     let chg = sm_split3(y, z, split_ends);
@@ -573,7 +560,6 @@ fn sm_3rss(cx: &mut Cx, x: &[f64], y: &mut [f64], z: &mut [f64], end_rule: i32, 
     Ok(iter + i32::from(chg))
 }
 
-#[cold]
 fn sm_3rsr(
     cx: &mut Cx,
     x: &[f64],
@@ -603,7 +589,6 @@ fn sm_3rsr(
 }
 
 // R: stats/src/smooth.c:Rsm
-#[cold]
 pub fn rsm(cx: &mut Cx, s: Scope<'_>, x: Root<'_>, stype: Root<'_>, send: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let iend = as_integer(cx, send)?;

@@ -789,7 +789,6 @@ pub fn cdist(
 
 /// `.Call(C_DoubleCentre, A)` — mutates `A` in place, matching GNU R.
 // R: stats/src/dblcen.c:DoubleCentre
-#[cold]
 pub fn double_centre(cx: &mut Cx, _s: Scope<'_>, sa: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let n = nrows(cx, sa)?.max(0) as usize;
@@ -821,7 +820,6 @@ pub fn double_centre(cx: &mut Cx, _s: Scope<'_>, sa: Root<'_>) -> RResult<Sexp> 
 }
 
 // R: stats/src/hclust-utils.c:cutree
-#[cold]
 pub fn cutree(cx: &mut Cx, s: Scope<'_>, smerge: Root<'_>, swhich: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let n = (nrows(cx, smerge)?.max(0) as usize) + 1;
@@ -911,7 +909,6 @@ pub fn cutree(cx: &mut Cx, s: Scope<'_>, smerge: Root<'_>, swhich: Root<'_>) -> 
 
 // R: stats/src/kmeans.c:kmeans_Lloyd
 #[allow(clippy::too_many_arguments)]
-#[cold]
 pub fn kmeans_lloyd_impl(
     x: &[f64],
     n: usize,
@@ -977,7 +974,6 @@ pub fn kmeans_lloyd_impl(
 
 // R: stats/src/kmeans.c:kmeans_MacQueen
 #[allow(clippy::too_many_arguments)]
-#[cold]
 pub fn kmeans_macqueen_impl(
     x: &[f64],
     n: usize,

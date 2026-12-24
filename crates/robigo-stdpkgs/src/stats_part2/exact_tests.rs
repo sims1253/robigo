@@ -139,7 +139,6 @@ fn draw_table(
 }
 
 // R: stats/src/d2x2xk.c:d2x2xk
-#[cold]
 pub fn d2x2xk(
     cx: &mut Cx,
     s: Scope<'_>,
@@ -250,7 +249,6 @@ pub fn chisq_sim(cx: &mut Cx, s: Scope<'_>, sr: Root<'_>, sc: Root<'_>, sb: Root
 }
 
 // R: stats/src/permdist.c:dpermdist2
-#[cold]
 pub fn dpermdist2(cx: &mut Cx, _s: Scope<'_>, x: Root<'_>, m: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let iscore_b = read_int_vec(cx, x)?;
@@ -308,7 +306,6 @@ pub fn dpermdist2(cx: &mut Cx, _s: Scope<'_>, x: Root<'_>, m: Root<'_>) -> RResu
 }
 
 // R: stats/src/permdist.c:dpermdist1
-#[cold]
 pub fn dpermdist1(cx: &mut Cx, _s: Scope<'_>, x: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let iscores = read_int_vec(cx, x)?;
@@ -378,7 +375,6 @@ fn k2l(x: f64, lower: bool, tol: f64) -> f64 {
 }
 
 // R: stats/src/ks.c:pkolmogorov_two_limit
-#[cold]
 pub fn pkolmogorov_two_limit(
     cx: &mut Cx,
     _s: Scope<'_>,
@@ -494,7 +490,6 @@ fn psmirnov_exact_ties_upper(q: f64, m: usize, n: usize, z: &[i32], two: bool) -
 }
 
 // R: stats/src/ks.c:psmirnov_exact
-#[cold]
 pub fn psmirnov_exact(
     cx: &mut Cx,
     _s: Scope<'_>,
@@ -611,7 +606,6 @@ fn k2x(n: i32, d: f64) -> f64 {
 }
 
 // R: stats/src/ks.c:pkolmogorov_two_exact
-#[cold]
 pub fn pkolmogorov_two_exact(cx: &mut Cx, _s: Scope<'_>, sq: Root<'_>, sn: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let n = as_int(cx, sn)?;
@@ -621,7 +615,6 @@ pub fn pkolmogorov_two_exact(cx: &mut Cx, _s: Scope<'_>, sq: Root<'_>, sn: Root<
 }
 
 // R: stats/src/ks.c:Smirnov_sim
-#[cold]
 pub fn smirnov_sim(
     cx: &mut Cx,
     s: Scope<'_>,
@@ -1508,7 +1501,6 @@ fn f4xact(nrow: usize, irow: &[i32], ncol: usize, icol: &[i32], dspt: f64, fact:
 
 // R: stats/src/fexact.c:fexact + f2xact
 #[allow(clippy::too_many_arguments)]
-#[cold]
 fn fexact_impl(
     cx: &mut Cx,
     nrow: usize,
@@ -1972,7 +1964,6 @@ fn fexact_impl(
 }
 
 // R: stats/src/fexact.c:Fexact
-#[cold]
 pub fn fexact(
     cx: &mut Cx,
     s: Scope<'_>,

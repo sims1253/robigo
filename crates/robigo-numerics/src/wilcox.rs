@@ -2,50 +2,77 @@
 
 use super::gamma::{choose, lchoose};
 use super::*;
-use std::collections::HashMap;
+use std::cell::RefCell;
 
-/// `cwilcox()`'s memo table (`w[i][j][k]` in C): the number of choices
-/// with statistic = k.
-#[derive(Default)]
-struct Cwilcox {
-    memo: HashMap<(i32, i32, i32), f64>,
+/// wilcox.c's static table: one half of the distribution for the sizes it
+/// was made for, filled up to `w.len() - 1` (`max_k`).
+///
+/// GNU R keeps it from one element of `x`, `m` and `n` to the next (the R
+/// wrappers free it, [`wilcox_free`]) and makes a new one only for a larger
+/// `m` or `n`: a call for smaller sizes reads what the larger ones filled.
+/// The results show it, so robigo keeps it as long.
+struct Table {
+    m: i32,
+    n: i32,
+    w: Vec<f64>,
+    sigma: Vec<i32>,
 }
 
-impl Cwilcox {
-    /// R: nmath/wilcox.c:cwilcox
-    fn get(&mut self, k: i32, m: i32, n: i32) -> f64 {
-        let u = m * n;
-        if k < 0 || k > u {
-            return 0.0;
-        }
-        let c = u / 2;
-        let mut k = k;
-        if k > c {
-            k = u - k; // hence k <= floor(u / 2)
-        }
-        let (i, j) = if m < n { (m, n) } else { (n, m) }; // hence i <= j
+thread_local! {
+    static TABLE: RefCell<Table> = const { RefCell::new(Table { m: 0, n: 0, w: Vec::new(), sigma: Vec::new() }) };
+}
 
-        if j == 0 {
-            // and hence i == 0
-            return if k == 0 { 1.0 } else { 0.0 };
-        }
+/// Free the table the last `[dpq]wilcox` left.
+// R: nmath/wilcox.c:wilcox_free
+pub fn wilcox_free() {
+    TABLE.with_borrow_mut(|t| *t = Table { m: 0, n: 0, w: Vec::new(), sigma: Vec::new() });
+}
 
-        // We can simplify things if k is small.  Consider the Mann-Whitney
-        // definition, and sort y.  Then if the statistic is k, no more
-        // than k of the y's can be <= any x[i], and since they are sorted
-        // these can only be in the first k.  So the count is the same as
-        // if there were just k y's.
-        if j > 0 && k < j {
-            return self.get(k, i, k);
-        }
+/// `sigma(k)`: the divisors of `k` up to `m`, less those from `n + 1` to
+/// `m + n`.
+// R: nmath/wilcox.c:cwilcox_sigma
+fn cwilcox_sigma(k: i32, m: i32, n: i32) -> i32 {
+    let divisors = |r: std::ops::RangeInclusive<i32>| r.filter(|d| k % d == 0).sum::<i32>();
+    divisors(1..=m.min(k)) - divisors(n + 1..=(m + n).min(k))
+}
 
-        if let Some(&v) = self.memo.get(&(i, j, k)) {
-            return v;
+impl Table {
+    // R: nmath/wilcox.c:w_fill_to_k
+    fn fill_to(&mut self, m: i32, n: i32, k: i32) {
+        for k in self.w.len()..=k as usize {
+            self.sigma.push(cwilcox_sigma(k as i32, m, n));
+            let v = if k == 0 {
+                1.0
+            } else {
+                // the recursion formula: w[i] * sigma[k - i], in order
+                let terms = self.w.iter().zip(self.sigma[1..].iter().rev());
+                terms.fold(0.0, |s, (&w, &g)| s + w * g as f64) / k as f64
+            };
+            self.w.push(v);
         }
-        let v = self.get(k - j, i - 1, j) + self.get(k, i, j - 1);
-        self.memo.insert((i, j, k), v);
-        v
     }
+}
+
+/// The number of choices with statistic `k`.
+// R: nmath/wilcox.c:cwilcox
+fn cwilcox(k: i32, m: i32, n: i32) -> f64 {
+    let u = m.wrapping_mul(n);
+    if k < 0 || k > u {
+        return 0.0;
+    }
+    let k = if k > u / 2 { u - k } else { k }; // hence k <= floor(u / 2)
+    let (i, j) = (m.min(n), m.max(n));
+    if i == 0 || k == 0 {
+        return if k == 0 { 1.0 } else { 0.0 };
+    }
+    TABLE.with_borrow_mut(|t| {
+        // w_init_maybe
+        if i > t.m || j > t.n {
+            *t = Table { m: i, n: j, w: Vec::new(), sigma: Vec::new() };
+        }
+        t.fill_to(i, j, k);
+        t.w[k as usize]
+    })
 }
 
 /// R: nmath/wilcox.c:dwilcox
@@ -68,8 +95,7 @@ pub fn dwilcox(x: f64, m: f64, n: f64, give_log: bool) -> f64 {
     }
 
     let (mm, nn, xx) = (m as i32, n as i32, x as i32);
-    let mut w = Cwilcox::default();
-    if give_log { w.get(xx, mm, nn).ln() - lchoose(m + n, n) } else { w.get(xx, mm, nn) / choose(m + n, n) }
+    if give_log { cwilcox(xx, mm, nn).ln() - lchoose(m + n, n) } else { cwilcox(xx, mm, nn) / choose(m + n, n) }
 }
 
 /// R: nmath/wilcox.c:pwilcox
@@ -96,7 +122,6 @@ pub fn pwilcox(q: f64, m: f64, n: f64, lower_tail: bool, log_p: bool) -> f64 {
     }
 
     let (mm, nn) = (m as i32, n as i32);
-    let mut w = Cwilcox::default();
     let c = choose(m + n, n);
     let mut p = 0.0;
     let mut lower_tail = lower_tail;
@@ -104,14 +129,14 @@ pub fn pwilcox(q: f64, m: f64, n: f64, lower_tail: bool, log_p: bool) -> f64 {
     if q <= m * n / 2.0 {
         let mut i = 0.0;
         while i <= q {
-            p += w.get(i as i32, mm, nn) / c;
+            p += cwilcox(i as i32, mm, nn) / c;
             i += 1.0;
         }
     } else {
         q = m * n - q;
         let mut i = 0.0;
         while i < q {
-            p += w.get(i as i32, mm, nn) / c;
+            p += cwilcox(i as i32, mm, nn) / c;
             i += 1.0;
         }
         lower_tail = !lower_tail; // p = 1 - p;
@@ -151,14 +176,13 @@ pub fn qwilcox(x: f64, m: f64, n: f64, lower_tail: bool, log_p: bool) -> f64 {
     }
 
     let (mm, nn) = (m as i32, n as i32);
-    let mut w = Cwilcox::default();
     let c = choose(m + n, n);
     let mut p = 0.0;
     let mut q = 0;
     if x <= 0.5 {
         x -= 10.0 * DBL_EPSILON;
         loop {
-            p += w.get(q, mm, nn) / c;
+            p += cwilcox(q, mm, nn) / c;
             if p >= x {
                 break;
             }
@@ -167,7 +191,7 @@ pub fn qwilcox(x: f64, m: f64, n: f64, lower_tail: bool, log_p: bool) -> f64 {
     } else {
         x = 1.0 - x + 10.0 * DBL_EPSILON;
         loop {
-            p += w.get(q, mm, nn) / c;
+            p += cwilcox(q, mm, nn) / c;
             if p > x {
                 q = (m * n - q as f64) as i32;
                 break;

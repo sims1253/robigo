@@ -136,7 +136,14 @@ pub fn int_mod(x: i32, y: i32) -> i32 {
 // R: arithmetic.c:integer_binary
 #[inline(always)]
 pub fn int_idiv(x: i32, y: i32) -> i32 {
-    if x == NA_INTEGER || y == NA_INTEGER || y == 0 { NA_INTEGER } else { (x as f64 / y as f64).floor() as i32 }
+    if x == NA_INTEGER || y == NA_INTEGER || y == 0 {
+        return NA_INTEGER;
+    }
+    // (int)floor(q): truncated, then one less for a negative non-integer
+    // (`f64::floor` is a library call on baseline x86-64)
+    let q = x as f64 / y as f64;
+    let t = q as i32;
+    t - (t as f64 > q) as i32
 }
 
 #[inline(always)]
@@ -744,6 +751,12 @@ mod tests {
         assert_eq!(int_mod(-7, 2), 1);
         assert_eq!(int_mod(7, -2), -1);
         assert_eq!(int_mod(7, 0), NA_INTEGER);
+        for x in [-i32::MAX, -8, -7, -1, 0, 1, 7, 8, 46341, i32::MAX] {
+            for y in [-i32::MAX, -46341, -3, -2, -1, 1, 2, 3, 7, i32::MAX] {
+                assert_eq!(int_idiv(x, y), (x as f64 / y as f64).floor() as i32, "{x} %/% {y}");
+            }
+        }
+        assert_eq!(int_idiv(7, 0), NA_INTEGER);
         assert!(int_divide(1, 0).is_infinite());
     }
 }

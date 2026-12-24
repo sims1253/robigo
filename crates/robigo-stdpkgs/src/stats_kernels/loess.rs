@@ -12,7 +12,6 @@ pub struct NoopLoessCallbacks;
 impl LoessCallbacks for NoopLoessCallbacks {}
 
 // R: loessc.c:loesswarn
-#[cold]
 pub fn loesswarn_message(code: i32) -> &'static str {
     match code {
         100 => "wrong version number in lowesd.   Probably typo in caller.",
@@ -994,7 +993,6 @@ fn ehg141<Cb: LoessCallbacks>(
 }
 
 // R: loessf.f:lowesc
-#[cold]
 pub fn lowesc(n: usize, l: &mut [f64], ll: &mut [f64], trl: &mut f64, delta1: &mut f64, delta2: &mut f64) {
     for i in 0..n {
         l[i * n + i] -= 1.0;
@@ -1025,7 +1023,6 @@ pub fn lowesc(n: usize, l: &mut [f64], ll: &mut [f64], trl: &mut f64, delta1: &m
 }
 
 // R: loessf.f:ehg169
-#[cold]
 #[allow(clippy::too_many_arguments)]
 pub fn ehg169<Cb: LoessCallbacks>(
     d: usize,
@@ -1117,7 +1114,6 @@ fn ehg176<Cb: LoessCallbacks>(z: f64, cb: &mut Cb) -> f64 {
 }
 
 // R: loessf.f:lowesa
-#[cold]
 pub fn lowesa<Cb: LoessCallbacks>(
     trl: f64,
     n: usize,
@@ -1195,7 +1191,6 @@ fn ehg191<Cb: LoessCallbacks>(
 }
 
 // R: loessf.f:ehg196
-#[cold]
 pub fn ehg196(tau: usize, d: usize, f: f64, trl: &mut f64) {
     let (dka, trla) = ehg197(1, d, f);
     let (dkb, trlb) = ehg197(2, d, f);
@@ -1878,7 +1873,6 @@ fn ehg139<Cb: LoessCallbacks>(
 }
 
 // R: loessf.f:lowesd
-#[cold]
 #[allow(clippy::too_many_arguments)]
 pub fn lowesd<Cb: LoessCallbacks>(
     iv: &mut [i32],
@@ -1960,7 +1954,6 @@ pub fn lowesd<Cb: LoessCallbacks>(
 }
 
 // R: loessf.f:lowesb
-#[cold]
 #[allow(clippy::too_many_arguments)]
 pub fn lowesb<Cb: LoessCallbacks>(
     xx: &[f64],
@@ -2063,7 +2056,6 @@ pub fn lowesb<Cb: LoessCallbacks>(
 }
 
 // R: loessf.f:lowese
-#[cold]
 pub fn lowese<Cb: LoessCallbacks>(iv: &[i32], wv: &[f64], m: usize, z: &[f64], s: &mut [f64], cb: &mut Cb) {
     if iv[27] == 172 {
         cb.warn_code(172);
@@ -2095,7 +2087,6 @@ pub fn lowese<Cb: LoessCallbacks>(iv: &[i32], wv: &[f64], m: usize, z: &[f64], s
 }
 
 // R: loessf.f:lowesf
-#[cold]
 #[allow(clippy::too_many_arguments)]
 pub fn lowesf<Cb: LoessCallbacks>(
     xx: &[f64],
@@ -2176,7 +2167,6 @@ pub fn lowesf<Cb: LoessCallbacks>(
 }
 
 // R: loessf.f:lowesl
-#[cold]
 pub fn lowesl<Cb: LoessCallbacks>(iv: &mut [i32], wv: &mut [f64], m: usize, z: &[f64], l: &mut [f64], cb: &mut Cb) {
     if iv[27] == 172 {
         cb.warn_code(172);
@@ -2236,7 +2226,6 @@ pub fn lowesl<Cb: LoessCallbacks>(iv: &mut [i32], wv: &mut [f64], m: usize, z: &
 }
 
 // R: loessf.f:lowesr
-#[cold]
 pub fn lowesr<Cb: LoessCallbacks>(yy: &[f64], iv: &[i32], wv: &mut [f64], cb: &mut Cb) {
     if iv[27] == 172 {
         cb.warn_code(172);
@@ -2259,7 +2248,6 @@ pub fn lowesr<Cb: LoessCallbacks>(yy: &[f64], iv: &[i32], wv: &mut [f64], cb: &m
 }
 
 // R: loessf.f:lowesw
-#[cold]
 pub fn lowesw(res: &[f64], n: usize, rw: &mut [f64], pi: &mut [i32]) {
     for i in 0..n {
         rw[i] = res[i].abs();
@@ -2291,7 +2279,6 @@ pub fn lowesw(res: &[f64], n: usize, rw: &mut [f64], pi: &mut [i32]) {
 }
 
 // R: loessf.f:lowesp
-#[cold]
 pub fn lowesp(n: usize, y: &[f64], yhat: &[f64], pwgts: &[f64], rwgts: &[f64], pi: &mut [i32], ytilde: &mut [f64]) {
     for i in 0..n {
         ytilde[i] = (y[i] - yhat[i]).abs() * pwgts[i].sqrt();

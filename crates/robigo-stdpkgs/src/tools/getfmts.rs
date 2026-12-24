@@ -5,7 +5,6 @@ const MAXLINE: usize = 8192; // MAXELTSIZE
 const MAXNARGS: usize = 100;
 
 // R: tools/src/getfmts.c:getfmts
-#[cold]
 pub fn getfmts(cx: &mut Cx, s: Scope<'_>, format: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let fmt_res = {

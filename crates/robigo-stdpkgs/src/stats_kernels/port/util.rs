@@ -28,7 +28,6 @@ impl PortCallbacks for NoopPortCallbacks {}
 /// - `5`: `sqrt(big / 256) * 16`
 /// - `6`: largest finite `f64` (`d1mach(2)`)
 // R: portsrc.f:DR7MDC
-#[cold]
 pub fn dr7mdc(k: i32) -> f64 {
     let big = f64::MAX;
     let eta = f64::MIN_POSITIVE;
@@ -45,13 +44,11 @@ pub fn dr7mdc(k: i32) -> f64 {
 }
 
 // R: port.c:dd7tpr
-#[cold]
 pub fn dd7tpr(p: usize, x: &[f64], y: &[f64]) -> f64 {
     ddot(p, x, y)
 }
 
 // R: port.c:dv2axy
-#[cold]
 pub fn dv2axy(n: usize, w: &mut [f64], a: f64, x: &[f64], y: &[f64]) {
     for i in 0..n {
         w[i] = a * x[i] + y[i];
@@ -66,13 +63,11 @@ pub fn dv2axy_inplace_y(n: usize, a: f64, x: &[f64], y: &mut [f64]) {
 }
 
 // R: port.c:dv2nrm
-#[cold]
 pub fn dv2nrm(n: usize, x: &[f64]) -> f64 {
     dnrm2(n, x)
 }
 
 // R: port.c:dv7cpy
-#[cold]
 pub fn dv7cpy(n: usize, dest: &mut [f64], src: &[f64]) {
     if n > 0 {
         dest[..n].copy_from_slice(&src[..n]);
@@ -81,7 +76,6 @@ pub fn dv7cpy(n: usize, dest: &mut [f64], src: &[f64]) {
 
 /// Apply forward permutation: `x[i] = x_old[ip[i] - 1]` (`port.c:dv7ipr`).
 // R: port.c:dv7ipr
-#[cold]
 pub fn dv7ipr(n: usize, ip: &[i32], x: &mut [f64]) {
     let mut xcp = vec![0.0_f64; n];
     for i in 0..n {
@@ -92,7 +86,6 @@ pub fn dv7ipr(n: usize, ip: &[i32], x: &mut [f64]) {
 
 /// Apply reverse permutation: `x[ip[i] - 1] = x_old[i]` (`port.c:dv7prm`).
 // R: port.c:dv7prm
-#[cold]
 pub fn dv7prm(n: usize, ip: &[i32], x: &mut [f64]) {
     let mut xcp = vec![0.0_f64; n];
     for i in 0..n {
@@ -102,7 +95,6 @@ pub fn dv7prm(n: usize, ip: &[i32], x: &mut [f64]) {
 }
 
 // R: port.c:dv7scl
-#[cold]
 pub fn dv7scl(n: usize, dest: &mut [f64], scal: f64, src: &[f64]) {
     for i in 0..n {
         dest[i] = scal * src[i];
@@ -117,19 +109,16 @@ pub fn dv7scl_inplace(n: usize, x: &mut [f64], scal: f64) {
 }
 
 // R: port.c:dv7scp
-#[cold]
 pub fn dv7scp(n: usize, dest: &mut [f64], c: f64) {
     dest[..n].fill(c);
 }
 
 // R: port.c:dv7swp
-#[cold]
 pub fn dv7swp(n: usize, x: &mut [f64], y: &mut [f64]) {
     x[..n].swap_with_slice(&mut y[..n]);
 }
 
 // R: port.c:i7copy
-#[cold]
 pub fn i7copy(n: usize, dest: &mut [i32], src: &[i32]) {
     if n > 0 {
         dest[..n].copy_from_slice(&src[..n]);
@@ -138,7 +127,6 @@ pub fn i7copy(n: usize, dest: &mut [i32], src: &[i32]) {
 
 /// Invert 1-based permutation `y` into `x` (`port.c:i7pnvr`).
 // R: port.c:i7pnvr
-#[cold]
 pub fn i7pnvr(n: usize, x: &mut [i32], y: &[i32]) {
     for i in 0..n {
         x[(y[i] - 1) as usize] = (i + 1) as i32;
@@ -234,7 +222,6 @@ pub fn drldst(p: usize, d: &[f64], x: &[f64], x0: &[f64]) -> f64 {
 ///
 /// `alg == 1` for regression (`nls`), `alg == 2` for general optimization (`nlminb`).
 // R: portsrc.f:DV7DFL
-#[cold]
 pub fn dv7dfl(alg: i32, _lv: usize, v: &mut [f64]) {
     let machep = dr7mdc(3);
     v[30] = if machep > 1.0e-10 { machep * machep } else { 1.0e-20 }; // AFCTOL = 31
@@ -283,7 +270,6 @@ pub fn dv7dfl(alg: i32, _lv: usize, v: &mut [f64]) {
 ///
 /// `alg == 1` for regression (`nls`), `alg == 2` for general optimization (`nlminb`).
 // R: port.c:Rf_divset
-#[cold]
 pub fn divset(alg: i32, iv: &mut [i32], liv: usize, lv: usize, v: &mut [f64]) -> Result<(), &'static str> {
     const MINIV: [usize; 5] = [0, 82, 59, 103, 103];
     const MINV: [usize; 5] = [0, 98, 71, 101, 85];

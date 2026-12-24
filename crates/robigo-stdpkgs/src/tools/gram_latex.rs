@@ -132,7 +132,6 @@ struct LatexParser {
 }
 
 impl LatexParser {
-    #[cold]
     fn new(
         input: Vec<u8>,
         debug_tokens: bool,
@@ -169,7 +168,6 @@ impl LatexParser {
         }
     }
 
-    #[cold]
     fn raw_getc(&mut self) -> i32 {
         if self.pos < self.input.len() {
             let b = self.input[self.pos];
@@ -180,7 +178,6 @@ impl LatexParser {
         }
     }
 
-    #[cold]
     fn xxgetc(&mut self) -> i32 {
         let c = if let Some(ch) = self.pushback.pop() { ch } else { self.raw_getc() };
 
@@ -213,7 +210,6 @@ impl LatexParser {
         c
     }
 
-    #[cold]
     fn xxungetc(&mut self, c: i32) {
         self.lineno = self.prevlines[self.prevpos];
         self.byteno = self.prevbytes[self.prevpos];
@@ -224,28 +220,24 @@ impl LatexParser {
         self.pushback.push(c);
     }
 
-    #[cold]
     fn set_first_loc(&mut self) {
         self.cur_loc.first_line = self.lineno;
         self.cur_loc.first_column = self.colno;
         self.cur_loc.first_byte = self.byteno;
     }
 
-    #[cold]
     fn set_last_loc(&mut self) {
         self.cur_loc.last_line = self.prevlines[self.prevpos];
         self.cur_loc.last_column = self.prevcols[self.prevpos];
         self.cur_loc.last_byte = self.prevbytes[self.prevpos];
     }
 
-    #[cold]
     fn set_error(&mut self, loc: Loc, msg: String) {
         if self.error_msg.is_none() {
             self.error_msg = Some(format!("Parse error at {}:{}: {msg}", loc.first_line, loc.first_column));
         }
     }
 
-    #[cold]
     fn unexpected_token(&mut self, tok: &Token, expecting: Option<&str>) {
         let mut detail = if tok.kind.is_named() {
             let s = String::from_utf8_lossy(&tok.text);
@@ -260,7 +252,6 @@ impl LatexParser {
         self.set_error(tok.loc, detail);
     }
 
-    #[cold]
     fn keyword_lookup(&self, s: &[u8]) -> TokKind {
         if self.ignore_keywords != 0 {
             return TokKind::Macro;
@@ -287,7 +278,6 @@ impl LatexParser {
         TokKind::Macro
     }
 
-    #[cold]
     fn lex_text(&mut self, mut c: i32) -> (TokKind, Vec<u8>) {
         let mut buf = Vec::new();
         loop {
@@ -303,7 +293,6 @@ impl LatexParser {
         (TokKind::Text, buf)
     }
 
-    #[cold]
     fn lex_comment(&mut self, mut c: i32) -> (TokKind, Vec<u8>) {
         let mut buf = Vec::new();
         loop {
@@ -321,7 +310,6 @@ impl LatexParser {
         (TokKind::Comment, buf)
     }
 
-    #[cold]
     fn lex_dollar(&mut self, c: i32) -> (TokKind, Vec<u8>) {
         if self.get_args > 0 {
             return (TokKind::Text, vec![c as u8]);
@@ -336,7 +324,6 @@ impl LatexParser {
         (TokKind::Char(b'$'), Vec::new())
     }
 
-    #[cold]
     fn lex_verb(&mut self, c: i32) -> (TokKind, Vec<u8>) {
         let mut buf = b"\\verb".to_vec();
         let delim = c;
@@ -356,7 +343,6 @@ impl LatexParser {
         (TokKind::Verb, buf)
     }
 
-    #[cold]
     fn lex_verb2(&mut self, macro_name: &[u8], mut c: i32) -> (TokKind, Vec<u8>) {
         let mut buf = macro_name.to_vec();
         while c == b' ' as i32 || c == b'\t' as i32 || c == b'\n' as i32 {
@@ -388,7 +374,6 @@ impl LatexParser {
         (TokKind::Verb, buf)
     }
 
-    #[cold]
     fn lex_verb_env(&mut self) -> (TokKind, Vec<u8>) {
         let target = self.in_verb_env.clone().unwrap();
         let mut buf = Vec::new();
@@ -431,7 +416,6 @@ impl LatexParser {
         (TokKind::Verb, buf)
     }
 
-    #[cold]
     fn lex_markup(&mut self, c: i32) -> (TokKind, Vec<u8>) {
         let mut buf = vec![c as u8];
         let mut next = self.xxgetc();
@@ -458,7 +442,6 @@ impl LatexParser {
         }
     }
 
-    #[cold]
     fn next_token(&mut self, cx: &Cx) -> Token {
         if let Some(t) = self.peeked.take() {
             return t;
@@ -511,7 +494,6 @@ impl LatexParser {
         Token { kind, text, loc }
     }
 
-    #[cold]
     fn peek(&mut self, cx: &Cx) -> &Token {
         if self.peeked.is_none() {
             let t = self.next_token(cx);
@@ -520,7 +502,6 @@ impl LatexParser {
         self.peeked.as_ref().unwrap()
     }
 
-    #[cold]
     fn enter_math_mode(&mut self) -> SavedMode {
         let saved = SavedMode {
             get_args: self.get_args,
@@ -536,7 +517,6 @@ impl LatexParser {
         saved
     }
 
-    #[cold]
     fn push_mode(&mut self, get_args: i32, ignore_keywords: i32, math_mode: i32, optional_equals: i32) -> SavedMode {
         let saved = SavedMode {
             get_args: self.get_args,
@@ -555,7 +535,6 @@ impl LatexParser {
         saved
     }
 
-    #[cold]
     fn pop_mode(&mut self, saved: SavedMode) {
         self.get_args = saved.get_args;
         self.ignore_keywords = saved.ignore_keywords;
@@ -565,7 +544,6 @@ impl LatexParser {
         self.optional_equals = saved.optional_equals;
     }
 
-    #[cold]
     fn xx_arg(&mut self, arg: Option<&[u8]>) {
         if self.get_args == 0 || self.brace_depth > 0 || self.bracket_depth > 0 {
             return;
@@ -589,7 +567,6 @@ impl LatexParser {
         }
     }
 
-    #[cold]
     fn can_start_item(kind: &TokKind) -> bool {
         matches!(
             kind,
@@ -609,12 +586,10 @@ impl LatexParser {
         )
     }
 
-    #[cold]
     fn can_start_items(kind: &TokKind) -> bool {
         Self::can_start_item(kind) || matches!(kind, TokKind::Char(b'$') | TokKind::TwoDollars)
     }
 
-    #[cold]
     fn parse_items(&mut self, cx: &Cx) -> Result<(Vec<LatexNode>, Loc), ()> {
         self.depth += 1;
         if self.depth > MAX_NEST_DEPTH {
@@ -638,7 +613,6 @@ impl LatexParser {
         res
     }
 
-    #[cold]
     fn parse_non_math(&mut self, cx: &Cx) -> Result<(Vec<LatexNode>, Loc), ()> {
         self.depth += 1;
         if self.depth > MAX_NEST_DEPTH {
@@ -662,7 +636,6 @@ impl LatexParser {
         res
     }
 
-    #[cold]
     fn parse_one_items_elt(&mut self, cx: &Cx) -> Result<(LatexNode, Loc), ()> {
         match self.peek(cx).kind {
             TokKind::Char(b'$') => {
@@ -693,7 +666,6 @@ impl LatexParser {
         }
     }
 
-    #[cold]
     fn parse_item(&mut self, cx: &Cx) -> Result<(LatexNode, Loc), ()> {
         let tok = self.next_token(cx);
         match tok.kind {
@@ -815,7 +787,6 @@ impl LatexParser {
         }
     }
 
-    #[cold]
     fn parse_init(&mut self, cx: &Cx) -> Result<(Option<Vec<LatexNode>>, Loc), ()> {
         if self.peek(cx).kind == TokKind::EndOfInput {
             let eof = self.next_token(cx);
@@ -831,7 +802,6 @@ impl LatexParser {
     }
 }
 
-#[cold]
 fn make_srcref<'g>(cx: &'g Cx, loc: Loc, srcfile: Ref<'g>) -> Result<Ref<'g>, NeedGc> {
     let mut v = cx.alloc_copy(&[
         loc.first_line,
@@ -849,7 +819,6 @@ fn make_srcref<'g>(cx: &'g Cx, loc: Loc, srcfile: Ref<'g>) -> Result<Ref<'g>, Ne
     Ok(v.finish().into())
 }
 
-#[cold]
 fn alloc_list<'g>(cx: &'g Cx, elts: &[Ref<'g>]) -> Result<robigo_rtcore::FreshVec<'g, Ref<'g>>, NeedGc> {
     let mut v = cx.alloc_vector::<Ref<'g>>(elts.len())?;
     for (i, &e) in elts.iter().enumerate() {
@@ -858,7 +827,6 @@ fn alloc_list<'g>(cx: &'g Cx, elts: &[Ref<'g>]) -> Result<robigo_rtcore::FreshVe
     Ok(v)
 }
 
-#[cold]
 fn mk_str_utf8<'g>(cx: &'g Cx, bytes: &[u8]) -> Result<Ref<'g>, NeedGc> {
     let ch = cx.mk_char(bytes, Encoding::Utf8)?;
     let mut v = cx.alloc_vector::<Char<'_>>(1)?;
@@ -866,7 +834,6 @@ fn mk_str_utf8<'g>(cx: &'g Cx, bytes: &[u8]) -> Result<Ref<'g>, NeedGc> {
     Ok(v.finish().into())
 }
 
-#[cold]
 fn mk_str_ascii<'g>(cx: &'g Cx, s: &str) -> Result<Ref<'g>, NeedGc> {
     let ch = cx.mk_char(s.as_bytes(), Encoding::Native)?;
     let mut v = cx.alloc_vector::<Char<'_>>(1)?;
@@ -874,7 +841,6 @@ fn mk_str_ascii<'g>(cx: &'g Cx, s: &str) -> Result<Ref<'g>, NeedGc> {
     Ok(v.finish().into())
 }
 
-#[cold]
 fn build_node<'g>(cx: &'g Cx, node: &LatexNode, srcfile: Ref<'g>, tag_sym: Ref<'g>) -> Result<Ref<'g>, NeedGc> {
     let tag_sym = tag_sym.as_sym().unwrap();
     match node {
@@ -928,7 +894,6 @@ fn build_node<'g>(cx: &'g Cx, node: &LatexNode, srcfile: Ref<'g>, tag_sym: Ref<'
 }
 
 // R: tools/src/gramLatex.y:parseLatex
-#[cold]
 pub fn parse_latex(
     cx: &mut Cx,
     s: Scope<'_>,

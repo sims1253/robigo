@@ -202,7 +202,6 @@ fn bsplvb(t: &[f64], jhigh: usize, index: usize, x: f64, left: usize, biatx: &mu
 /// - `dbiatx`: column-major `k x nderiv` output array.
 /// - `nderiv`: number of derivative orders (`1` = values only).
 // R: bsplvd.f:bsplvd
-#[cold]
 #[allow(clippy::too_many_arguments)]
 pub fn bsplvd(
     t: &[f64],
@@ -268,7 +267,6 @@ pub fn bsplvd(
 }
 
 // R: bvalue.f:bvalue
-#[cold]
 pub fn bvalue_with_hint<Cb: SplinesCallbacks>(
     t: &[f64],
     bcoef: &[f64],
@@ -369,7 +367,6 @@ pub fn bvalue_with_hint<Cb: SplinesCallbacks>(
 }
 
 // R: bvalue.f:bvalue
-#[cold]
 pub fn bvalue(t: &[f64], bcoef: &[f64], n: usize, k: usize, x: f64, jderiv: usize) -> f64 {
     let mut ilo = 1usize;
     let mut cb = NoopSplinesCallbacks;
@@ -377,7 +374,6 @@ pub fn bvalue(t: &[f64], bcoef: &[f64], n: usize, k: usize, x: f64, jderiv: usiz
 }
 
 // R: bvalus.f:bvalus
-#[cold]
 pub fn bvalus<Cb: SplinesCallbacks>(
     n: usize,
     knot: &[f64],
@@ -395,7 +391,6 @@ pub fn bvalus<Cb: SplinesCallbacks>(
 }
 
 // R: sgram.f:sgram
-#[cold]
 pub fn sgram(sg0: &mut [f64], sg1: &mut [f64], sg2: &mut [f64], sg3: &mut [f64], tb: &[f64], nb: usize) {
     let lentb = nb + 4;
     sg0[..nb].fill(0.0);
@@ -470,7 +465,6 @@ pub fn sgram(sg0: &mut [f64], sg1: &mut [f64], sg2: &mut [f64], sg3: &mut [f64],
 }
 
 // R: stxwx.f:stxwx
-#[cold]
 #[allow(clippy::too_many_arguments)]
 pub fn stxwx(
     x: &[f64],
@@ -540,7 +534,6 @@ pub fn stxwx(
 }
 
 // R: sinerp.f:sinerp
-#[cold]
 pub fn sinerp(abd: &[f64], ld4: usize, nk: usize, p1ip: &mut [f64], p2ip: &mut [f64], ldnk: usize, flag: i32) {
     let mut wjm3 = [0.0_f64; 3];
     let mut wjm2 = [0.0_f64; 2];
@@ -612,7 +605,6 @@ pub fn sinerp(abd: &[f64], ld4: usize, nk: usize, p1ip: &mut [f64], p2ip: &mut [
 }
 
 // R: sslvrg.f:sslvrg
-#[cold]
 #[allow(clippy::too_many_arguments)]
 pub fn sslvrg<Cb: SplinesCallbacks>(
     penalt: f64,
@@ -799,7 +791,6 @@ fn fmt_c_g(val: f64, width: usize, prec: usize) -> String {
 }
 
 // R: sbart.c:sbart
-#[cold]
 #[allow(clippy::too_many_arguments)]
 pub fn sbart<Cb: SplinesCallbacks>(
     penalt: f64,
@@ -1056,7 +1047,6 @@ pub fn sbart<Cb: SplinesCallbacks>(
 /// `scrtch` must have length at least `(9 + 2 * ld4 + ldnk) * nk` (or
 /// `(9 + 2 * ld4) * nk` when `ldnk == 0`).
 // R: qsbart.f:rbart
-#[cold]
 #[allow(clippy::too_many_arguments)]
 pub fn rbart<Cb: SplinesCallbacks>(
     penalt: f64,

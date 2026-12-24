@@ -388,7 +388,7 @@ pub(crate) struct EngineInner {
     pub(crate) next_fn: u64,
     pub(crate) loops: HashMap<loops::LoopKey, loops::LoopEntry>,
     pub(crate) loop_sites: HashMap<(u64, usize, usize, robigo_rtcore::NumericPolicy), loops::LoopKey>,
-    pub(crate) closures: HashMap<closures::ClosureKey, closures::ClosureEntry>,
+    pub(crate) closures: crate::feedback::FastMap<closures::ClosureKey, closures::ClosureEntry>,
     pub(crate) opt_closures:
         crate::feedback::FastMap<super::opt_tier::OptClosureKey, std::rc::Rc<super::opt_tier::CompiledOptClosure>>,
     pub(crate) fused_vecs: crate::feedback::FastMap<(u64, usize), fusion::FusedEntry>,
@@ -659,7 +659,7 @@ impl Engine {
                 next_fn: 0,
                 loops: HashMap::new(),
                 loop_sites: HashMap::new(),
-                closures: HashMap::new(),
+                closures: crate::feedback::FastMap::default(),
                 opt_closures: crate::feedback::FastMap::default(),
                 fused_vecs: crate::feedback::FastMap::default(),
                 stats: Stats::default(),

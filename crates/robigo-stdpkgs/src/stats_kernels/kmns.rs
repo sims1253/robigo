@@ -25,7 +25,6 @@ const BIG: f64 = 1.0e30;
 /// - `ifault`: on input trace level (`iTrace`); on output fault code (`0` = ok, `1` = empty cluster,
 ///   `2` = did not converge in `iter` steps, `3` = invalid `k`, `4` = quick-transfer step limit).
 // R: kmns.f:KMNS
-#[cold]
 #[allow(clippy::too_many_arguments)]
 pub fn kmns<Cb: KmnsCallbacks>(
     a: &[f64],
@@ -196,7 +195,6 @@ pub fn kmns<Cb: KmnsCallbacks>(
 }
 
 // R: kmns.f:OPTRA
-#[cold]
 #[allow(clippy::too_many_arguments)]
 pub fn optra(
     a: &[f64],
@@ -306,7 +304,6 @@ pub fn optra(
 }
 
 // R: kmns.f:QTRAN
-#[cold]
 #[allow(clippy::too_many_arguments)]
 pub fn qtran<Cb: KmnsCallbacks>(
     a: &[f64],

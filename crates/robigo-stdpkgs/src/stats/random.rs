@@ -9,7 +9,6 @@ use robigo_rtcore::{Cx, RResult, Root, Scope, Sexp};
 
 const R_XLEN_T_MAX: f64 = 4_503_599_627_370_496.0;
 
-#[cold]
 fn result_length(cx: &mut Cx, length_arg: Root<'_>) -> RResult<usize> {
     if !is_vector(cx, length_arg) {
         return Err(cx.error("invalid arguments"));
@@ -26,7 +25,6 @@ fn result_length(cx: &mut Cx, length_arg: Root<'_>) -> RResult<usize> {
     }
 }
 
-#[cold]
 fn fill_with_nas<'s>(cx: &mut Cx, s: Scope<'s>, n: usize, ty: u8) -> RResult<Root<'s>> {
     let ans = if ty == INTSXP {
         let r = alloc_int(cx, s, n)?;
@@ -240,7 +238,6 @@ pub fn do_rhyper(cx: &mut Cx, s: Scope<'_>, sn: Root<'_>, sa: Root<'_>, sb: Root
     random(cx, s, sn, [sa, sb, sc], INTSXP, |rng, [a, b, c]| Ok(rhyper_462(rng, a, b, c)), None)
 }
 
-#[cold]
 fn fixup_prob(cx: &mut Cx, p: &mut [f64]) -> RResult<()> {
     let mut sum = 0.0;
     let mut npos = 0usize;
@@ -333,7 +330,6 @@ pub fn do_rmultinom(cx: &mut Cx, s: Scope<'_>, sn: Root<'_>, ssize: Root<'_>, pr
 pub use crate::stats_part2::exact_tests::rcont2 as rcont2_impl;
 
 // R: stats/src/random.c:r2dtable
-#[cold]
 pub fn r2dtable(cx: &mut Cx, s: Scope<'_>, n: Root<'_>, r: Root<'_>, c: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let nr = xlength(cx, r)?;

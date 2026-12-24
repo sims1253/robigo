@@ -465,7 +465,6 @@ pub fn in_rgb_par3_impl(cx: &mut Cx, xr: robigo_rtcore::Root<'_>, i: usize, bg: 
 // ---- .Call implementations ------------------------------------------------
 
 // R: colors.c:hsv
-#[cold]
 pub fn hsv_impl(cx: &mut Cx, sc: Scope<'_>, hr: Root<'_>, sr: Root<'_>, vr: Root<'_>, ar: Root<'_>) -> RResult<Sexp> {
     let has_a = ar.bind(cx).sexptype() != NILSXP;
 
@@ -536,7 +535,6 @@ pub fn hsv_impl(cx: &mut Cx, sc: Scope<'_>, hr: Root<'_>, sr: Root<'_>, vr: Root
 }
 
 // R: colors.c:hcl
-#[cold]
 pub fn hcl_impl(
     cx: &mut Cx,
     sc: Scope<'_>,
@@ -643,7 +641,6 @@ pub fn hcl_impl(
 }
 
 // R: colors.c:rgb
-#[cold]
 pub fn rgb_impl(
     cx: &mut Cx,
     sc: Scope<'_>,
@@ -765,7 +762,6 @@ pub fn rgb_impl(
 }
 
 // R: colors.c:gray
-#[cold]
 pub fn gray_impl(cx: &mut Cx, sc: Scope<'_>, lr: Root<'_>, ar: Root<'_>) -> RResult<Sexp> {
     let has_a = ar.bind(cx).sexptype() != NILSXP;
 
@@ -829,7 +825,6 @@ pub fn gray_impl(cx: &mut Cx, sc: Scope<'_>, lr: Root<'_>, ar: Root<'_>) -> RRes
 }
 
 // R: colors.c:RGB2hsv
-#[cold]
 pub fn rgb2hsv_impl(cx: &mut Cx, sc: Scope<'_>, rr: Root<'_>) -> RResult<Sexp> {
     let rv = sc.capture(cx, |cx, o| robigo_rtbuiltins::coerce::coerce_vector(cx, rr, REALSXP, o))?;
     let dim = robigo_rtbuiltins::attrib::get_value(rv.bind(cx), b"dim");
@@ -880,7 +875,6 @@ pub fn rgb2hsv_impl(cx: &mut Cx, sc: Scope<'_>, rr: Root<'_>) -> RResult<Sexp> {
 }
 
 // R: colors.c:col2rgb
-#[cold]
 pub fn col2rgb_impl(cx: &mut Cx, sc: Scope<'_>, cr: Root<'_>, ar: Root<'_>) -> RResult<Sexp> {
     let alph = robigo_rtbuiltins::util::as_logical(cx, ar.bind(cx));
     if alph == NA_LOGICAL {
@@ -933,7 +927,6 @@ pub fn col2rgb_impl(cx: &mut Cx, sc: Scope<'_>, cr: Root<'_>, ar: Root<'_>) -> R
 }
 
 // R: colors.c:colors
-#[cold]
 pub fn colors_impl(cx: &mut Cx, sc: Scope<'_>) -> RResult<Sexp> {
     let out = sc.out(cx);
     let out_r = out.root();
@@ -948,7 +941,6 @@ pub fn colors_impl(cx: &mut Cx, sc: Scope<'_>) -> RResult<Sexp> {
 }
 
 // R: colors.c:palette
-#[cold]
 pub fn palette_impl(cx: &mut Cx, sc: Scope<'_>, vr: Root<'_>) -> RResult<Sexp> {
     if vr.bind(cx).sexptype() != STRSXP {
         return Err(cx.error("invalid argument type"));
@@ -1007,7 +999,6 @@ pub fn palette_impl(cx: &mut Cx, sc: Scope<'_>, vr: Root<'_>) -> RResult<Sexp> {
 }
 
 // R: colors.c:palette2
-#[cold]
 pub fn palette2_impl(cx: &mut Cx, sc: Scope<'_>, vr: Root<'_>) -> RResult<Sexp> {
     let prev: Vec<i32> = {
         let st = state(cx);

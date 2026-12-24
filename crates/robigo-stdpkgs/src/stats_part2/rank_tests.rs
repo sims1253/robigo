@@ -41,7 +41,6 @@ fn cansari(k: i32, m: usize, n: usize, w: &mut [Vec<Option<Vec<f64>>>]) -> f64 {
 }
 
 // R: stats/src/ansari.c:pAnsari
-#[cold]
 pub fn p_ansari(cx: &mut Cx, s: Scope<'_>, q: Root<'_>, sm: Root<'_>, sn: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let m = as_int(cx, sm)?;
@@ -75,7 +74,6 @@ pub fn p_ansari(cx: &mut Cx, s: Scope<'_>, q: Root<'_>, sm: Root<'_>, sn: Root<'
 }
 
 // R: stats/src/ansari.c:qAnsari
-#[cold]
 pub fn q_ansari(cx: &mut Cx, s: Scope<'_>, p: Root<'_>, sm: Root<'_>, sn: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let m = as_int(cx, sm)?;
@@ -140,7 +138,6 @@ fn ckendall(k: i32, n: usize, w: &mut [Option<Vec<f64>>]) -> f64 {
 }
 
 // R: stats/src/kendall.c:pKendall
-#[cold]
 pub fn p_kendall(cx: &mut Cx, s: Scope<'_>, q: Root<'_>, sn: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let qv = coerce_real_vec(cx, s, q)?;
@@ -171,7 +168,6 @@ pub fn p_kendall(cx: &mut Cx, s: Scope<'_>, q: Root<'_>, sn: Root<'_>) -> RResul
 }
 
 // R: stats/src/prho.c:prho
-#[cold]
 fn prho_impl(n: i32, is: f64, lower_tail: bool) -> Result<f64, i32> {
     const C1: f64 = 0.2274;
     const C2: f64 = 0.2531;
@@ -256,7 +252,6 @@ fn prho_impl(n: i32, is: f64, lower_tail: bool) -> Result<f64, i32> {
 }
 
 // R: stats/src/prho.c:pRho
-#[cold]
 pub fn p_rho(cx: &mut Cx, _s: Scope<'_>, q: Root<'_>, sn: Root<'_>, lower: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let s_val = as_real(cx, q)?;
@@ -283,7 +278,6 @@ fn poly(cc: &[f64], x: f64) -> f64 {
 }
 
 // R: stats/src/swilk.c:swilk
-#[cold]
 fn swilk_impl(x: &[f64]) -> (f64, f64, i32) {
     let n = x.len();
     let nn2 = n / 2;
@@ -409,7 +403,6 @@ fn swilk_impl(x: &[f64]) -> (f64, f64, i32) {
 }
 
 // R: stats/src/swilk.c:SWilk
-#[cold]
 pub fn swilk(cx: &mut Cx, s: Scope<'_>, x: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let xv = coerce_real_vec(cx, s, x)?;

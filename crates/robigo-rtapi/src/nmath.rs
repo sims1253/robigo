@@ -267,10 +267,12 @@ pub unsafe extern "C" fn Rf_dpsifn(
 #[unsafe(no_mangle)]
 pub extern "C" fn signrank_free() {}
 
-/// `wilcox_free()`: robigo-numerics uses stack/per-call buffers, nothing to free.
+/// `wilcox_free()`: free the table `[dpq]wilcox` left.
 // R: nmath/wilcox.c:wilcox_free
 #[unsafe(no_mangle)]
-pub extern "C" fn wilcox_free() {}
+pub extern "C" fn wilcox_free() {
+    robigo_numerics::wilcox::wilcox_free();
+}
 
 // ---- Entries (may warn, error, or allocate) ---------------------------------
 

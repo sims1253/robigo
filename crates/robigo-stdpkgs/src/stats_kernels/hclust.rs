@@ -25,7 +25,6 @@ fn ioffst0(n: usize, i: usize, j: usize) -> usize {
 /// - `diss`: lower-triangle dissimilarities of length `>= len` (modified in
 ///   place).
 // R: hclust.f:HCLUST
-#[cold]
 #[allow(clippy::too_many_arguments)]
 pub fn hclust(
     n: usize,
@@ -170,7 +169,6 @@ pub fn hclust(
 /// `(iia, iib)` (negative entries are leaves) and dendrogram leaf order
 /// `iorder` (`hclust.f:HCASS2`). All indices are 1-based.
 // R: hclust.f:HCASS2
-#[cold]
 pub fn hcass2(n: usize, ia: &[i32], ib: &[i32], iorder: &mut [i32], iia: &mut [i32], iib: &mut [i32]) {
     if n < 2 {
         if n == 1 {

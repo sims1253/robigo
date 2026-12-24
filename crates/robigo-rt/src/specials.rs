@@ -604,6 +604,114 @@ pub(crate) fn ev_promise<'s>(cx: &mut Cx, s: Scope<'s>, expr: Root<'_>, value: R
     Ok(s.root(cx, unsafe { Ref::from_sexp(p, cx) }))
 }
 
+/// The value of the call `x[[k]]` when `x` is a variable that holds an
+/// unclassed list with that element, `k` a number and `[[` base's; read
+/// without evaluating anything.
+///
+/// # Safety
+/// `e` (a call) and `rho` are live objects of this isolate.
+unsafe fn list_element_expr(cx: &Cx, e: Sexp, rho: Sexp) -> Option<Sexp> {
+    let nil = cx.nil().sexp();
+    // SAFETY: the caller's contract; read in one `&Cx` interval.
+    unsafe {
+        let a1 = e.cdr();
+        if e.car().typ() != SYMSXP || a1 == nil {
+            return None;
+        }
+        let a2 = a1.cdr();
+        if a2 == nil || a2.cdr() != nil || a1.tag() != nil || a2.tag() != nil {
+            return None;
+        }
+        let (x, k) = (a1.car(), a2.car());
+        if x.typ() != SYMSXP || x.gp() & robigo_rtcore::DDVAL != 0 || !matches!(k.typ(), INTSXP | REALSXP) {
+            return None;
+        }
+        let l = crate::bcassign::forced_value(cx, cx.var_lookup_raw(x, rho))?;
+        if l.typ() != VECSXP || l.is_object() || l.is_altrep() {
+            return None;
+        }
+        let k = crate::bcassign::fast_idx_expr(cx, k, rho)? as usize - 1;
+        let f = cx.fun_lookup_raw(e.car(), rho)?;
+        if prims::prim_name(cx, Ref::from_sexp(f, cx)) != Some("[[") {
+            return None;
+        }
+        match Ref::from_sexp(l, cx).view() {
+            robigo_rtcore::View::List(v) if k < v.len() => Some(v.get(k).sexp()),
+            _ => None,
+        }
+    }
+}
+
+/// `x[i]` or (`SUB2`) `x[[i]]` for a variable `x` that holds an unclassed
+/// vector with that element (for `[` without attributes) and a variable or
+/// number `i`: the element; also `x[[k]][[i]]` over a list `x` (the
+/// arguments of `mapply`'s call). Else `out` back, with nothing done. Only when
+/// GNU R's evaluation of the two arguments cannot be seen: no poll, no
+/// pending safepoint work, no depth error ([`crate::apply`]'s `force_x_i`).
+// R: subset.c:do_subset, do_subset2
+fn subset_scalar<'o, const SUB2: bool>(
+    cx: &mut Cx,
+    call: Root<'_>,
+    rho: Root<'_>,
+    out: Out<'o>,
+) -> RResult<Option<Out<'o>>> {
+    let nil = cx.nil().sexp();
+    // SAFETY: the rooted call's cells and the rooted environment, read in
+    // this `&Cx` interval.
+    let found = unsafe {
+        let a1 = call.bind(cx).sexp().cdr();
+        if a1 == nil {
+            return Ok(Some(out));
+        }
+        let a2 = a1.cdr();
+        if a2 == nil || a2.cdr() != nil || a1.tag() != nil || a2.tag() != nil {
+            return Ok(Some(out));
+        }
+        let (x, i) = (a1.car(), a2.car());
+        let ddval = |s: Sexp| s.typ() == SYMSXP && s.gp() & robigo_rtcore::DDVAL != 0;
+        if !(x.typ() == SYMSXP || SUB2 && x.typ() == LANGSXP)
+            || !matches!(i.typ(), SYMSXP | INTSXP | REALSXP)
+            || ddval(x)
+            || ddval(i)
+        {
+            return Ok(Some(out));
+        }
+        // eval's count: the inner call and its own two arguments
+        let nested = x.typ() == LANGSXP;
+        let ticks = 1 + i32::from(i.typ() == SYMSXP) + if nested { 2 } else { 0 };
+        if cx.evalcount().get() + ticks > 1000
+            || cx.safepoint_pending()
+            || cx.eval_depth() + 3 > cx.expressions()
+            || !cx.c_stack_headroom(crate::apply::X_I_STACK)
+        {
+            return Ok(Some(out));
+        }
+        let rho = rho.bind(cx).sexp();
+        let v = if nested {
+            list_element_expr(cx, x, rho)
+        } else {
+            crate::bcassign::forced_value(cx, cx.var_lookup_raw(x, rho))
+        };
+        let Some(v) = v else { return Ok(Some(out)) };
+        let bare = || Ref::from_sexp(v, cx).attrib().is_none_or(|a| a == cx.nil());
+        if v.is_object() || !robigo_heap::is_vector_type(v.typ()) || !(SUB2 || (v.typ() != VECSXP && bare())) {
+            return Ok(Some(out));
+        }
+        let Some(i) = crate::bcassign::fast_idx_expr(cx, i, rho) else { return Ok(Some(out)) };
+        (v, i as usize - 1, ticks)
+    };
+    let (v, i, ticks) = found;
+    cx.scope(|cx, s| {
+        // SAFETY: live, found in this interval.
+        let x = s.root(cx, unsafe { Ref::from_sexp(v, cx) });
+        let left = crate::apply::element(cx, x, i, out)?;
+        if left.is_none() {
+            cx.evalcount().set(cx.evalcount().get() + ticks);
+        }
+        Ok(left)
+    })
+}
+
 // R: subset.c:do_subset
 pub fn do_subset(
     cx: &mut Cx,
@@ -613,6 +721,13 @@ pub fn do_subset(
     rho: Root<'_>,
     out: Out<'_>,
 ) -> RResult<()> {
+    let out = match args {
+        None => match subset_scalar::<false>(cx, call, rho, out)? {
+            None => return Ok(()),
+            Some(out) => out,
+        },
+        Some(_) => out,
+    };
     cx.scope(|cx, s| {
         let ac = match arg_call(cx, s, call, args)? {
             Some(a) => a,
@@ -638,6 +753,13 @@ pub fn do_subset2(
     rho: Root<'_>,
     out: Out<'_>,
 ) -> RResult<()> {
+    let out = match args {
+        None => match subset_scalar::<true>(cx, call, rho, out)? {
+            None => return Ok(()),
+            Some(out) => out,
+        },
+        Some(_) => out,
+    };
     cx.scope(|cx, s| {
         let ac = match arg_call(cx, s, call, args)? {
             Some(a) => a,

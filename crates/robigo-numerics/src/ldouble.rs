@@ -331,6 +331,62 @@ mod imp {
         out
     }
 
+    /// [`sum_cross_dev`] of `xs` with each of four columns, their sums
+    /// interleaved: each sum adds its terms in order (the same bits), and
+    /// the FPU's adder works on the other three while one waits.
+    pub fn sum_cross_dev4(xm: f64, xs: &[f64], ym: &[f64; 4], ys: [&[f64]; 4]) -> [LDouble; 4] {
+        assert!(ys.iter().all(|y| y.len() >= xs.len()));
+        let mut out = [LDouble([0; 16]); 4];
+        x87!(
+            "fldz",
+            "fldz",
+            "fldz",
+            "fldz",
+            "test {n}, {n}",
+            "jz 3f",
+            "xor {i:e}, {i:e}",
+            "2:",
+            // st: d = xs[i] - xm, then the sums 0..3
+            "fld qword ptr [{p} + 8*{i}]",
+            "fsub qword ptr [{xm}]",
+            "fld qword ptr [{y0} + 8*{i}]",
+            "fsub qword ptr [{ym}]",
+            "fmul st(0), st(1)",
+            "faddp st(2), st(0)",
+            "fld qword ptr [{y1} + 8*{i}]",
+            "fsub qword ptr [{ym} + 8]",
+            "fmul st(0), st(1)",
+            "faddp st(3), st(0)",
+            "fld qword ptr [{y2} + 8*{i}]",
+            "fsub qword ptr [{ym} + 16]",
+            "fmul st(0), st(1)",
+            "faddp st(4), st(0)",
+            "fld qword ptr [{y3} + 8*{i}]",
+            "fsub qword ptr [{ym} + 24]",
+            "fmulp st(1), st(0)",
+            "faddp st(4), st(0)",
+            "inc {i}",
+            "cmp {i}, {n}",
+            "jne 2b",
+            "3:",
+            "fstp tbyte ptr [{o}]",
+            "fstp tbyte ptr [{o} + 16]",
+            "fstp tbyte ptr [{o} + 32]",
+            "fstp tbyte ptr [{o} + 48]",
+            xm = in(reg) &raw const xm,
+            ym = in(reg) ym.as_ptr(),
+            p = in(reg) xs.as_ptr(),
+            y0 = in(reg) ys[0].as_ptr(),
+            y1 = in(reg) ys[1].as_ptr(),
+            y2 = in(reg) ys[2].as_ptr(),
+            y3 = in(reg) ys[3].as_ptr(),
+            n = in(reg) xs.len(),
+            i = out(reg) _,
+            o = in(reg) out.as_mut_ptr(),
+        );
+        out
+    }
+
     /// `acc[i] += xs[i]` for each `i`.
     ///
     /// Loop control is unrolled 2x strictly per-row (zero reassociation) to
@@ -656,6 +712,15 @@ impl LDouble {
     /// `sum(((long double) xs[i] - self) * ((long double) ys[i] - ym))`.
     pub fn sum_cross_dev(self, xs: &[f64], ym: LDouble, ys: &[f64]) -> LDouble {
         imp::sum_cross_dev(&self, xs, &ym, ys)
+    }
+
+    /// [`LDouble::sum_cross_dev`] of `xs` (less `xm`) with each of four
+    /// columns (less its `ym`), the same bits in a fraction of the time.
+    pub fn sum_cross_dev4(xm: f64, xs: &[f64], ym: &[f64; 4], ys: [&[f64]; 4]) -> [LDouble; 4] {
+        #[cfg(all(target_arch = "x86_64", not(feature = "soft-ldouble")))]
+        return imp::sum_cross_dev4(xm, xs, ym, ys);
+        #[cfg(any(not(target_arch = "x86_64"), feature = "soft-ldouble"))]
+        std::array::from_fn(|j| LDouble::from_f64(xm).sum_cross_dev(xs, LDouble::from_f64(ym[j]), ys[j]))
     }
 
     /// `acc[i] += xs[i]` for each `i` (R's row sums by column).
@@ -1123,6 +1188,15 @@ mod x87_vs_soft {
                 check_one("prod_from", i, &init, &imp::prod_from(&init, &xs), &soft::prod_from(&init, &xs), &mut fails);
                 check_one("sum_dev", i, &m, &imp::sum_dev(&m, &xs), &soft::sum_dev(&m, &xs), &mut fails);
                 check_one("sum_sq_dev", i, &m, &imp::sum_sq_dev(&m, &xs), &soft::sum_sq_dev(&m, &xs), &mut fails);
+                // four columns at once, each the bits of its own sum
+                let ym = [m.to_f64(), 0.0, -1.5, 1e300];
+                let rev: Vec<f64> = ys.iter().rev().copied().collect();
+                let cols = [&ys[..], &xs[..], &rev[..], &ys[..]];
+                let four = LDouble::sum_cross_dev4(m.to_f64(), &xs, &ym, cols);
+                for j in 0..4 {
+                    let one = LDouble::from_f64(m.to_f64()).sum_cross_dev(&xs, LDouble::from_f64(ym[j]), cols[j]);
+                    check_one("sum_cross_dev4", i, &m, &four[j], &one, &mut fails);
+                }
                 check_one(
                     "sum_cross_dev",
                     i,

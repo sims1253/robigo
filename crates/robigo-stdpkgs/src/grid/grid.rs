@@ -55,7 +55,6 @@ fn device_changed(cx: &mut Cx, s: Scope<'_>, dev_w: f64, dev_h: f64, currentvp: 
 }
 
 // R: grid/src/grid.c:L_initGrid
-#[cold]
 pub fn l_init_grid(cx: &mut Cx, _s: Scope<'_>, eval_env: Root<'_>) -> RResult<Sexp> {
     set_grid_eval_env(cx, eval_env);
     let idx = ge_host(cx).register_grid_system(cx)?;
@@ -64,7 +63,6 @@ pub fn l_init_grid(cx: &mut Cx, _s: Scope<'_>, eval_env: Root<'_>) -> RResult<Se
 }
 
 // R: grid/src/grid.c:L_killGrid
-#[cold]
 pub fn l_kill_grid(cx: &mut Cx, _s: Scope<'_>) -> RResult<Sexp> {
     let reg = grid_register_index(cx);
     ge_host(cx).unregister_system(cx, reg);
@@ -95,7 +93,6 @@ pub(crate) fn dirty_grid_device(cx: &mut Cx, s: Scope<'_>, dd: GeDevice) -> RRes
 }
 
 // R: grid/src/grid.c:L_gridDirty
-#[cold]
 pub fn l_grid_dirty(cx: &mut Cx, s: Scope<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     dirty_grid_device(cx, s, dd)?;
@@ -103,7 +100,6 @@ pub fn l_grid_dirty(cx: &mut Cx, s: Scope<'_>) -> RResult<Sexp> {
 }
 
 // R: grid/src/grid.c:L_currentViewport
-#[cold]
 pub fn l_current_viewport(cx: &mut Cx, s: Scope<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     Ok(grid_state_element(cx, s, dd, GSS_VP).bind(cx).sexp())
@@ -274,7 +270,6 @@ pub(crate) fn do_set_viewport<'s>(
 }
 
 // R: grid/src/grid.c:L_setviewport
-#[cold]
 pub fn l_setviewport(cx: &mut Cx, s: Scope<'_>, invp: Root<'_>, has_parent: Root<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     let vp = duplicate_root(cx, s, invp)?;
@@ -382,7 +377,6 @@ fn find_viewport<'s>(
 }
 
 // R: grid/src/grid.c:L_downviewport
-#[cold]
 pub fn l_downviewport(cx: &mut Cx, s: Scope<'_>, name: Root<'_>, strict: Root<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     let gvp = grid_state_element(cx, s, dd, GSS_VP);
@@ -474,7 +468,6 @@ fn find_vppath<'s>(
 }
 
 // R: grid/src/grid.c:L_downvppath
-#[cold]
 pub fn l_downvppath(cx: &mut Cx, s: Scope<'_>, path: Root<'_>, name: Root<'_>, strict: Root<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     let gvp = grid_state_element(cx, s, dd, GSS_VP);
@@ -524,7 +517,6 @@ fn restore_parent_clip_and_mask(cx: &mut Cx, s: Scope<'_>, newvp: Root<'_>, dd: 
 }
 
 // R: grid/src/grid.c:L_unsetviewport
-#[cold]
 pub fn l_unsetviewport(cx: &mut Cx, s: Scope<'_>, n: Root<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     let mut gvp = grid_state_element(cx, s, dd, GSS_VP);
@@ -575,7 +567,6 @@ pub fn l_unsetviewport(cx: &mut Cx, s: Scope<'_>, n: Root<'_>) -> RResult<Sexp> 
 }
 
 // R: grid/src/grid.c:L_upviewport
-#[cold]
 pub fn l_upviewport(cx: &mut Cx, s: Scope<'_>, n: Root<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     let mut gvp = grid_state_element(cx, s, dd, GSS_VP);
@@ -607,20 +598,17 @@ pub fn l_upviewport(cx: &mut Cx, s: Scope<'_>, n: Root<'_>) -> RResult<Sexp> {
 
 // ---- Display list & state accessors ----
 
-#[cold]
 pub fn l_get_display_list(cx: &mut Cx, s: Scope<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     Ok(grid_state_element(cx, s, dd, GSS_DL).bind(cx).sexp())
 }
 
-#[cold]
 pub fn l_set_display_list(cx: &mut Cx, _s: Scope<'_>, dl: Root<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     set_grid_state_element(cx, dd, GSS_DL, dl);
     Ok(cx.nil().sexp())
 }
 
-#[cold]
 pub fn l_get_dl_elt(cx: &mut Cx, s: Scope<'_>, index: Root<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     let dl = grid_state_element(cx, s, dd, GSS_DL);
@@ -628,7 +616,6 @@ pub fn l_get_dl_elt(cx: &mut Cx, s: Scope<'_>, index: Root<'_>) -> RResult<Sexp>
     Ok(vec_elt(cx, s, dl, idx).bind(cx).sexp())
 }
 
-#[cold]
 pub fn l_set_dl_elt(cx: &mut Cx, s: Scope<'_>, value: Root<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     let dl = grid_state_element(cx, s, dd, GSS_DL);
@@ -637,26 +624,22 @@ pub fn l_set_dl_elt(cx: &mut Cx, s: Scope<'_>, value: Root<'_>) -> RResult<Sexp>
     Ok(cx.nil().sexp())
 }
 
-#[cold]
 pub fn l_get_dl_index(cx: &mut Cx, s: Scope<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     Ok(grid_state_element(cx, s, dd, GSS_DLINDEX).bind(cx).sexp())
 }
 
-#[cold]
 pub fn l_set_dl_index(cx: &mut Cx, _s: Scope<'_>, index: Root<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     set_grid_state_element(cx, dd, GSS_DLINDEX, index);
     Ok(cx.nil().sexp())
 }
 
-#[cold]
 pub fn l_get_dl_on(cx: &mut Cx, s: Scope<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     Ok(grid_state_element(cx, s, dd, GSS_DLON).bind(cx).sexp())
 }
 
-#[cold]
 pub fn l_set_dl_on(cx: &mut Cx, s: Scope<'_>, value: Root<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     let prev = grid_state_element(cx, s, dd, GSS_DLON);
@@ -664,53 +647,45 @@ pub fn l_set_dl_on(cx: &mut Cx, s: Scope<'_>, value: Root<'_>) -> RResult<Sexp> 
     Ok(prev.bind(cx).sexp())
 }
 
-#[cold]
 pub fn l_get_engine_dl_on(cx: &mut Cx, s: Scope<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     Ok(grid_state_element(cx, s, dd, GSS_ENGINEDLON).bind(cx).sexp())
 }
 
-#[cold]
 pub fn l_set_engine_dl_on(cx: &mut Cx, _s: Scope<'_>, value: Root<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     set_grid_state_element(cx, dd, GSS_ENGINEDLON, value);
     Ok(cx.nil().sexp())
 }
 
-#[cold]
 pub fn l_get_current_grob(cx: &mut Cx, s: Scope<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     Ok(grid_state_element(cx, s, dd, GSS_CURRGROB).bind(cx).sexp())
 }
 
-#[cold]
 pub fn l_set_current_grob(cx: &mut Cx, _s: Scope<'_>, value: Root<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     set_grid_state_element(cx, dd, GSS_CURRGROB, value);
     Ok(cx.nil().sexp())
 }
 
-#[cold]
 pub fn l_get_engine_recording(cx: &mut Cx, s: Scope<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     Ok(grid_state_element(cx, s, dd, GSS_ENGINERECORDING).bind(cx).sexp())
 }
 
-#[cold]
 pub fn l_set_engine_recording(cx: &mut Cx, _s: Scope<'_>, value: Root<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     set_grid_state_element(cx, dd, GSS_ENGINERECORDING, value);
     Ok(cx.nil().sexp())
 }
 
-#[cold]
 pub fn l_current_gpar(cx: &mut Cx, s: Scope<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     Ok(grid_state_element(cx, s, dd, GSS_GPAR).bind(cx).sexp())
 }
 
 // R: grid/src/grid.c:L_newpagerecording
-#[cold]
 pub fn l_newpagerecording(cx: &mut Cx, _s: Scope<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     ge_host(cx).init_display_list(cx, dd)?;
@@ -718,7 +693,6 @@ pub fn l_newpagerecording(cx: &mut Cx, _s: Scope<'_>) -> RResult<Sexp> {
 }
 
 // R: grid/src/grid.c:L_newpage
-#[cold]
 pub fn l_newpage(cx: &mut Cx, s: Scope<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     let device_dirty = ge_host(cx).dev_is_dirty(cx, dd);
@@ -737,7 +711,6 @@ pub fn l_newpage(cx: &mut Cx, s: Scope<'_>) -> RResult<Sexp> {
 }
 
 // R: grid/src/grid.c:L_clearDefinitions
-#[cold]
 pub fn l_clear_definitions(cx: &mut Cx, s: Scope<'_>, clear_groups: Root<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     let f = scalar_logical(cx, s, false)?;
@@ -747,21 +720,18 @@ pub fn l_clear_definitions(cx: &mut Cx, s: Scope<'_>, clear_groups: Root<'_>) ->
     Ok(cx.nil().sexp())
 }
 
-#[cold]
 pub fn l_init_gpar(cx: &mut Cx, s: Scope<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     init_gpar(cx, s, dd)?;
     Ok(cx.nil().sexp())
 }
 
-#[cold]
 pub fn l_init_viewport_stack(cx: &mut Cx, s: Scope<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     init_vp(cx, s, dd)?;
     Ok(cx.nil().sexp())
 }
 
-#[cold]
 pub fn l_init_display_list(cx: &mut Cx, s: Scope<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     init_dl(cx, s, dd)?;
@@ -796,7 +766,6 @@ pub(crate) fn get_viewport_transform(
 }
 
 // R: grid/src/grid.c:L_convert
-#[cold]
 pub fn l_convert(
     cx: &mut Cx,
     s: Scope<'_>,
@@ -964,7 +933,6 @@ pub fn l_convert(
 }
 
 // R: grid/src/grid.c:L_devLoc
-#[cold]
 pub fn l_dev_loc(cx: &mut Cx, s: Scope<'_>, x: Root<'_>, y: Root<'_>, device: Root<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     let currentvp = grid_state_element(cx, s, dd, GSS_VP);
@@ -998,7 +966,6 @@ pub fn l_dev_loc(cx: &mut Cx, s: Scope<'_>, x: Root<'_>, y: Root<'_>, device: Ro
 }
 
 // R: grid/src/grid.c:L_devDim
-#[cold]
 pub fn l_dev_dim(cx: &mut Cx, s: Scope<'_>, x: Root<'_>, y: Root<'_>, device: Root<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     let currentvp = grid_state_element(cx, s, dd, GSS_VP);
@@ -1032,7 +999,6 @@ pub fn l_dev_dim(cx: &mut Cx, s: Scope<'_>, x: Root<'_>, y: Root<'_>, device: Ro
 }
 
 // R: grid/src/grid.c:L_layoutRegion
-#[cold]
 pub fn l_layout_region(cx: &mut Cx, s: Scope<'_>, layout_pos_row: Root<'_>, layout_pos_col: Root<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     let currentvp = grid_state_element(cx, s, dd, GSS_VP);

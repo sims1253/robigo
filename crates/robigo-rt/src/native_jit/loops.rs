@@ -21,6 +21,7 @@ use super::abi::{
     OFF_FOR_START, OFF_FOR_STEP, OFF_FOR_STEPPED, OFF_VEC_DATA, OFF_VEC_LEN, OFF_VEC_START, OFF_VEC_STEP,
     OFF_VEC_WRITABLE, STATUS_DEOPT, STATUS_OK, VEC_DESC_SIZE, VIS_FALSE, VIS_KEEP, VIS_TRUE, VecDesc,
 };
+use super::base_guard_ok;
 use super::closures::{FreeScalarGuard, MAX_ARGS, MAX_NATIVE_DEPTH, SubCalleeGuard};
 use super::scalar_builtin::{ScalarBuiltin, emit_integer_from_real};
 use super::{LOOP_THRESHOLD, ensure_engine};
@@ -2841,19 +2842,6 @@ fn probe_for_elem_type(act: &Act, state_reg: Reg) -> Option<JType> {
             INTSXP => Some(JType::Int),
             REALSXP => Some(JType::Real),
             _ => None,
-        }
-    }
-}
-
-pub(crate) fn base_guard_ok(cx: &Cx, sym: Sexp, rho: Sexp) -> bool {
-    // SAFETY: `sym` is immortal, `rho` is rooted, `base_env` is immortal.
-    unsafe {
-        let base = cx.base_env().sexp();
-        if let (Some(f), RawBinding::Value(b)) = (cx.fun_lookup_raw(sym, rho), cx.var_lookup_raw(sym, base)) {
-            let b = if b.typ() == PROMSXP && b.promise_tag() == 0 { b.car() } else { b };
-            b != cx.unbound().sexp() && f == b
-        } else {
-            false
         }
     }
 }

@@ -728,8 +728,23 @@ fn compile_loop_routed(cx: &mut Cx, call: Root<'_>, rho: Root<'_>) -> RResult<Ro
             if !st.compile_warnings.is_empty() {
                 return Err(Need::Handoff(crate::purity::Reason::Warning));
             }
-            Ok(c.build(b, e, None)?)
+            let code = c.build(b, e, None)?;
+            // (a loop of a closure's `Eval` code, crate::eval_tier: the
+            // frame's variables are read and written in its slots)
+            if let Some(shape) = cx.frame_shape_raw(env) {
+                index_codes(cx, code, &c.arg_codes, Some(shape));
+            }
+            Ok(code)
         }
+    })
+}
+
+/// The loop `call` compiled as [`compile_top_loop`] compiles one, in
+/// `rho`; None where that would hand it to cmp.R (nothing is seen of it).
+pub(crate) fn compile_loop_pure(cx: &mut Cx, call: Root<'_>, rho: Root<'_>) -> RResult<Option<Sexp>> {
+    Ok(match compile_loop_routed(cx, call, rho)? {
+        Routed::Code(code) => Some(code),
+        Routed::Handoff(_) => None,
     })
 }
 

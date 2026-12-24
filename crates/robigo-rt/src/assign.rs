@@ -330,6 +330,69 @@ fn set_tempvarloc(cx: &mut Cx, s: Scope<'_>, tmploc: Root<'_>, v: Root<'_>) -> R
     cx.set_var_loc_value(tmploc, v)
 }
 
+/// The assignment `call` when it is `x[i] <- v`, `x[[i]] <- v` or either
+/// with two indices, stored in place ([`crate::bcassign::store_element`]):
+/// false, and nothing done, otherwise, and when what applydefine does on the
+/// way could be seen: a `[<-` that is not base's, a poll, `*tmp*` already
+/// there or in a locked frame, a trace.
+///
+/// # Safety
+/// As for [`applydefine`].
+// R: eval.c:applydefine
+unsafe fn applydefine_element(cx: &mut Cx, act: &Act, dst: Reg, rhs: Reg, call: Sexp) -> RResult<bool> {
+    // the evaluations of the replacement call, `*tmp*`, the indices and the
+    // value's promise
+    const TICKS: i32 = 5;
+    let nil = cx.nil().sexp();
+    // SAFETY: the caller's contract: the call's cells, the running code's
+    // rooted environment.
+    unsafe {
+        let target = call.cdr().car();
+        if target.typ() != LANGSXP {
+            return Ok(false);
+        }
+        let syms = &prims::state(cx).syms;
+        let (sub2, setter, tmpval) = match target.car() {
+            f if f == syms.subset => (false, syms.subassign, syms.tmpval),
+            f if f == syms.subset2 => (true, syms.subassign2, syms.tmpval),
+            _ => return Ok(false),
+        };
+        let a1 = target.cdr();
+        if a1 == nil || a1.car().typ() != SYMSXP || a1.cdr() == nil {
+            return Ok(false);
+        }
+        let a2 = a1.cdr();
+        let a3 = a2.cdr();
+        if a2.tag() != nil || (a3 != nil && (a3.tag() != nil || a3.cdr() != nil)) {
+            return Ok(false);
+        }
+        let rho = act.obj(R_ENV);
+        if cx.any_fun_trace()
+            || cx.safepoint_pending()
+            || cx.evalcount().get() + TICKS > 1000
+            || cx.eval_depth() + 4 > cx.expressions()
+            || !cx.c_stack_headroom(crate::apply::X_I_STACK)
+            || rho.gp() & robigo_heap::gp::env::FRAME_LOCK != 0
+            || !crate::native_jit::base_guard_ok(cx, setter, rho)
+        {
+            return Ok(false);
+        }
+        let (t, robigo_rtcore::View::Env(e)) = (Ref::from_sexp(tmpval, cx).as_sym(), Ref::from_sexp(rho, cx).view())
+        else {
+            return Ok(false);
+        };
+        if !matches!(cx.frame_binding(e, t.unwrap()), robigo_rtcore::Lookup::Unbound) {
+            return Ok(false);
+        }
+        let idx = (a2.car(), (a3 != nil).then(|| a3.car()));
+        if !crate::bcassign::store_element(cx, act, dst, rhs, a1.car(), idx, sub2)? {
+            return Ok(false);
+        }
+        cx.evalcount().set(cx.evalcount().get() + TICKS);
+        Ok(true)
+    }
+}
+
 /// # Safety
 /// `call` is the live assignment call (a constant of `act`'s code, or
 /// rooted).
@@ -337,6 +400,11 @@ fn set_tempvarloc(cx: &mut Cx, s: Scope<'_>, tmploc: Root<'_>, v: Root<'_>) -> R
 // (never inlined into the VM loop: its body would shape the loop's code)
 #[inline(never)]
 pub unsafe fn applydefine(cx: &mut Cx, act: &Act, dst: Reg, rhs: Reg, call: Sexp, code: u16) -> RResult<()> {
+    // SAFETY: the caller's contract.
+    if code != 2 && unsafe { applydefine_element(cx, act, dst, rhs, call) }? {
+        cx.set_visible(false);
+        return Ok(());
+    }
     cx.scope(|cx, s| {
         // SAFETY: a constant of the rooted code; a register's value.
         let callr = s.root(cx, unsafe { Ref::from_sexp(call, cx) });

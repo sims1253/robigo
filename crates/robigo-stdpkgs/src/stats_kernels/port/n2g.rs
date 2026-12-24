@@ -1764,7 +1764,6 @@ pub fn dg7itb<Cb: PortCallbacks>(
 }
 
 // R: portsrc.f:DRN2G
-#[cold]
 #[allow(clippy::too_many_arguments)]
 pub fn drn2g<Cb: PortCallbacks>(
     d: &mut [f64],
@@ -2205,7 +2204,6 @@ pub fn drn2g<Cb: PortCallbacks>(
 }
 
 // R: portsrc.f:DRN2GB
-#[cold]
 #[allow(clippy::too_many_arguments)]
 pub fn drn2gb<Cb: PortCallbacks>(
     b: &[f64],
@@ -2573,7 +2571,6 @@ pub fn drn2gb<Cb: PortCallbacks>(
 }
 
 // R: port.c:nlsb_iterate
-#[cold]
 #[allow(clippy::too_many_arguments)]
 pub fn nlsb_iterate<Cb: PortCallbacks>(
     b: Option<&[f64]>,

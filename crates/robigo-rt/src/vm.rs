@@ -277,6 +277,34 @@ fn not_an_object(r: Reg) -> ! {
 /// by the caller for the call; `out` is an empty value-stack slot of this
 /// isolate that stays live.
 pub unsafe fn exec(cx: &mut Cx, code: Sexp, rho: Sexp, out: NonNull<Slot>, body: bool, unboxed: bool) -> RResult<bool> {
+    // SAFETY: the caller's contract.
+    unsafe { exec_in::<false>(cx, code, rho, out, body, unboxed) }
+}
+
+/// [`exec`] of a loop's `Bc` code in place of `Eval` code
+/// ([`crate::eval_tier`]): `R_BCIntActive` stays 0, so `error()` and
+/// `warning()` report what they do from the AST.
+///
+/// # Safety
+/// As for [`exec`].
+pub(crate) unsafe fn exec_as_eval(cx: &mut Cx, code: Sexp, rho: Sexp, out: NonNull<Slot>) -> RResult<bool> {
+    // SAFETY: the caller's contract.
+    unsafe { exec_in::<true>(cx, code, rho, out, false, false) }
+}
+
+/// [`exec`], and with `AS_EVAL` [`exec_as_eval`].
+///
+/// # Safety
+/// As for [`exec`].
+#[inline(always)]
+unsafe fn exec_in<const AS_EVAL: bool>(
+    cx: &mut Cx,
+    code: Sexp,
+    rho: Sexp,
+    out: NonNull<Slot>,
+    body: bool,
+    unboxed: bool,
+) -> RResult<bool> {
     // (`Ret` leaves a scalar unboxed on `unboxed` alone: only a closure's
     // body may have it)
     debug_assert!(body || !unboxed, "robigo: an unboxed result for code that is not a closure's body");
@@ -324,7 +352,7 @@ pub unsafe fn exec(cx: &mut Cx, code: Sexp, rho: Sexp, out: NonNull<Slot>, body:
         }
         cx.safepoint(Safepoint::Entry)?;
         // R_BCIntActive: set by bcEval, cleared by eval
-        let flow = cx.bc_activation(v.profile == Profile::Bc, |cx| act.execute(cx, 0))?;
+        let flow = cx.bc_activation(!AS_EVAL && v.profile == Profile::Bc, |cx| run(cx, &mut act, 0))?;
         if flow == Flow::Return && v.profile == Profile::Eval {
             // R: eval.c:do_return, findcontext's longjmp to the function's
             // record (the innermost now) restores R_PPStackTop
@@ -1141,6 +1169,12 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                         let (next_pc, ticked) = crate::eval::bc_tick_backjmp(cx, act, i.target(), pc - 1, i.c)?;
                         moved |= ticked;
                         next_pc
+                    } else if crate::eval_tier::tick(cx) {
+                        moved = true;
+                        // (the safepoint above may have moved the code)
+                        reload!();
+                        pp_point(cx, act, &v, pc - 1);
+                        crate::eval_tier::enter(cx, act, i.target())?.unwrap_or(i.target())
                     } else {
                         i.target()
                     };

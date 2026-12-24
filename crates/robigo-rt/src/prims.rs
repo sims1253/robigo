@@ -705,6 +705,9 @@ pub struct RtState {
     /// restores the outer one holds it without the isolate's borrow.
     #[persist(rebuild = "Default::default()")]
     pub(crate) part_host: std::rc::Rc<std::cell::Cell<Option<robigo_rtcore::ContextId>>>,
+    /// Hot loops of `Eval` code ([`crate::eval_tier`]).
+    #[persist(rebuild = "Default::default()")]
+    pub(crate) eval_tier: crate::eval_tier::State,
     #[persist(rebuild = "std::cell::Cell::new(crate::native_jit::Config::from_env())")]
     pub native_jit_cfg: std::cell::Cell<crate::native_jit::Config>,
     /// Inline hotness counter table for Tier 1 loops & closures (zero startup alloc).

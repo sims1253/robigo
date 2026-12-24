@@ -227,6 +227,12 @@ impl Cx {
         if e == self.nil() { g.call() } else { e }
     }
 
+    /// `R_BCIntActive`: whether the innermost record runs byte code.
+    #[inline(always)]
+    pub fn in_byte_code(&self) -> bool {
+        self.iso().contexts().bc_active.get()
+    }
+
     #[inline(always)]
     #[must_use = "the saved flag goes back to `Cx::bc_restore`, or byte code stays inactive"]
     pub fn bc_deactivate(&self) -> bool {

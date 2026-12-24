@@ -315,10 +315,10 @@ fn rng_kind(cx: &mut Cx, newkind: i32) -> RResult<()> {
 
 // R: RNG.c:unif_rand
 pub fn unif_rand(cx: &mut Cx) -> RResult<f64> {
-    if with_rng(cx, |r| r.kind) == RngKind::UserUnif {
-        return Err(not_yet(cx, None, "a user-supplied random number generator ('user_unif_rand')"));
+    match with_rng(cx, |r| (r.kind != RngKind::UserUnif).then(|| r.unif_rand())) {
+        Some(u) => Ok(u),
+        None => Err(not_yet(cx, None, "a user-supplied random number generator ('user_unif_rand')")),
     }
-    Ok(with_rng(cx, |r| r.unif_rand()))
 }
 
 // R: RNG.c:Norm_kind

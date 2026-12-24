@@ -60,6 +60,7 @@ pub mod dispatch;
 pub mod dispatch_log;
 mod early;
 pub mod eval;
+pub(crate) mod eval_tier;
 pub mod feedback;
 pub mod fin;
 pub mod fold;
@@ -241,6 +242,7 @@ pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
         console_input: std::cell::Cell::new(std::ptr::null_mut()),
         crosscheck_deferred: Default::default(),
         part_host: Default::default(),
+        eval_tier: Default::default(),
         native_jit_cfg: std::cell::Cell::new(native_jit_cfg),
         native_hot: Default::default(),
         feedback: feedback::FeedbackVector::new(),
@@ -401,6 +403,7 @@ fn take_state(cx: &mut Cx, more: usize) -> prims::RtState {
         // (another isolate's globals: the new state defers its own)
         crosscheck_deferred: Default::default(),
         part_host: Default::default(),
+        eval_tier: Default::default(),
         native_jit_cfg: st.native_jit_cfg.clone(),
         native_hot: Default::default(),
         // (`Cx::native_hot_bloom` lives on `Contexts` outside `RtState`;

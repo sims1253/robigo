@@ -43,7 +43,6 @@ struct DerivSyms<'s> {
 }
 
 impl<'s> DerivSyms<'s> {
-    #[cold]
     fn new(cx: &mut Cx, s: Scope<'s>) -> RResult<Self> {
         Ok(Self {
             paren: install(cx, s, b"(")?,
@@ -120,17 +119,14 @@ fn caddr<'s>(cx: &Cx, s: Scope<'s>, x: Root<'_>) -> Root<'s> {
     s.root(cx, node_car(cx, node_cdr(cx, node_cdr(cx, x.bind(cx)))))
 }
 
-#[cold]
 fn is_zero(cx: &mut Cx, x: Root<'_>) -> bool {
     is_numeric(cx, x) && as_real(cx, x).is_ok_and(|v| v == 0.0)
 }
 
-#[cold]
 fn is_one(cx: &mut Cx, x: Root<'_>) -> bool {
     is_numeric(cx, x) && as_real(cx, x).is_ok_and(|v| v == 1.0)
 }
 
-#[cold]
 fn is_uminus(cx: &mut Cx, syms: &DerivSyms<'_>, x: Root<'_>) -> RResult<bool> {
     let is_minus_call = {
         let r = x.bind(cx);
@@ -150,22 +146,18 @@ fn is_uminus(cx: &mut Cx, syms: &DerivSyms<'_>, x: Root<'_>) -> RResult<bool> {
     }
 }
 
-#[cold]
 fn lang2<'s>(cx: &mut Cx, s: Scope<'s>, f: Root<'_>, a1: Root<'_>) -> RResult<Root<'s>> {
     make_call(cx, s, f, &[a1])
 }
 
-#[cold]
 fn lang3<'s>(cx: &mut Cx, s: Scope<'s>, f: Root<'_>, a1: Root<'_>, a2: Root<'_>) -> RResult<Root<'s>> {
     make_call(cx, s, f, &[a1, a2])
 }
 
-#[cold]
 fn lang4<'s>(cx: &mut Cx, s: Scope<'s>, f: Root<'_>, a1: Root<'_>, a2: Root<'_>, a3: Root<'_>) -> RResult<Root<'s>> {
     make_call(cx, s, f, &[a1, a2, a3])
 }
 
-#[cold]
 fn lang5<'s>(
     cx: &mut Cx,
     s: Scope<'s>,
@@ -178,7 +170,6 @@ fn lang5<'s>(
     make_call(cx, s, f, &[a1, a2, a3, a4])
 }
 
-#[cold]
 fn simplify<'s>(
     cx: &mut Cx,
     s: Scope<'s>,
@@ -313,7 +304,6 @@ fn simplify<'s>(
     }
 }
 
-#[cold]
 fn inherits_str(cx: &mut Cx, x: Root<'_>, what: &[u8]) -> RResult<bool> {
     if !x.bind(cx).is_object() {
         return Ok(false);
@@ -334,7 +324,6 @@ fn inherits_str(cx: &mut Cx, x: Root<'_>, what: &[u8]) -> RResult<bool> {
 }
 
 // R: stats/src/deriv.c:D
-#[cold]
 fn deriv_d<'s>(cx: &mut Cx, s: Scope<'s>, syms: &DerivSyms<'s>, expr: Root<'s>, var: Root<'s>) -> RResult<Root<'s>> {
     let m = missing(cx, s);
     match expr.bind(cx).sexptype() {
@@ -633,7 +622,6 @@ fn is_binop(cx: &Cx, expr: Root<'_>, sym: Root<'_>) -> bool {
     c1.sexptype() == LISTSXP && c2.sexptype() == LISTSXP && node_cdr(cx, c2).sexptype() == NILSXP
 }
 
-#[cold]
 fn add_parens<'s>(cx: &mut Cx, s: Scope<'s>, syms: &DerivSyms<'s>, expr: Root<'s>) -> RResult<Root<'s>> {
     if expr.bind(cx).sexptype() == LANGSXP {
         let mut e = cdr(cx, s, expr);
@@ -696,7 +684,6 @@ fn add_parens<'s>(cx: &mut Cx, s: Scope<'s>, syms: &DerivSyms<'s>, expr: Root<'s
     Ok(expr)
 }
 
-#[cold]
 fn type_name_for_deriv(ty: u8) -> &'static str {
     match ty {
         NILSXP => "NULL",
@@ -722,7 +709,6 @@ fn type_name_for_deriv(ty: u8) -> &'static str {
 }
 
 // R: stats/src/deriv.c:doD
-#[cold]
 pub fn do_d(cx: &mut Cx, s: Scope<'_>, args: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let items = pairlist_to_vec(cx, s, args);
@@ -765,7 +751,6 @@ pub fn do_d(cx: &mut Cx, s: Scope<'_>, args: Root<'_>) -> RResult<Sexp> {
     Ok(sexp(cx, ans))
 }
 
-#[cold]
 fn expr_equal(cx: &mut Cx, s: Scope<'_>, e1: Root<'_>, e2: Root<'_>) -> RResult<bool> {
     let t1 = e1.bind(cx).sexptype();
     let t2 = e2.bind(cx).sexptype();
@@ -788,7 +773,6 @@ fn expr_equal(cx: &mut Cx, s: Scope<'_>, e1: Root<'_>, e2: Root<'_>) -> RResult<
     }
 }
 
-#[cold]
 fn accumulate(cx: &mut Cx, s: Scope<'_>, expr: Root<'_>, exprlist: Root<'_>) -> RResult<usize> {
     let mut e = exprlist;
     let mut k = 0usize;
@@ -805,7 +789,6 @@ fn accumulate(cx: &mut Cx, s: Scope<'_>, expr: Root<'_>, exprlist: Root<'_>) -> 
     Ok(k + 1)
 }
 
-#[cold]
 fn accumulate2(cx: &mut Cx, s: Scope<'_>, expr: Root<'_>, exprlist: Root<'_>) -> RResult<usize> {
     let mut e = exprlist;
     let mut k = 0usize;
@@ -818,7 +801,6 @@ fn accumulate2(cx: &mut Cx, s: Scope<'_>, expr: Root<'_>, exprlist: Root<'_>) ->
     Ok(k + 1)
 }
 
-#[cold]
 fn make_variable<'s>(cx: &mut Cx, s: Scope<'s>, k: usize, tag: &str) -> RResult<Root<'s>> {
     let name = format!("{tag}{k}");
     if name.len() >= 64 {
@@ -827,7 +809,6 @@ fn make_variable<'s>(cx: &mut Cx, s: Scope<'s>, k: usize, tag: &str) -> RResult<
     install(cx, s, name.as_bytes())
 }
 
-#[cold]
 fn find_subexprs(
     cx: &mut Cx,
     s: Scope<'_>,
@@ -869,7 +850,6 @@ fn find_subexprs(
     }
 }
 
-#[cold]
 fn count_occurrences(cx: &Cx, s: Scope<'_>, sym: Root<'_>, lst: Root<'_>) -> usize {
     match lst.bind(cx).sexptype() {
         SYMSXP => usize::from(same(cx, lst, sym)),
@@ -882,7 +862,6 @@ fn count_occurrences(cx: &Cx, s: Scope<'_>, sym: Root<'_>, lst: Root<'_>) -> usi
     }
 }
 
-#[cold]
 fn replace_sym<'s>(cx: &mut Cx, s: Scope<'s>, sym: Root<'_>, expr: Root<'s>, lst: Root<'s>) -> Root<'s> {
     match lst.bind(cx).sexptype() {
         SYMSXP => {
@@ -905,14 +884,12 @@ fn replace_sym<'s>(cx: &mut Cx, s: Scope<'s>, sym: Root<'_>, expr: Root<'s>, lst
     }
 }
 
-#[cold]
 fn scalar_char<'s>(cx: &mut Cx, s: Scope<'s>, ch: Root<'_>) -> RResult<Root<'s>> {
     let out = alloc_str(cx, s, 1)?;
     set_str_char(cx, out, 0, ch)?;
     Ok(out)
 }
 
-#[cold]
 fn create_grad<'s>(cx: &mut Cx, s: Scope<'s>, names: Root<'_>) -> RResult<Root<'s>> {
     let n = xlength(cx, names)?;
     let c_sym = install(cx, s, b"c")?;
@@ -943,7 +920,6 @@ fn create_grad<'s>(cx: &mut Cx, s: Scope<'s>, names: Root<'_>) -> RResult<Root<'
     lang3(cx, s, assign_sym, grad_sym, arr)
 }
 
-#[cold]
 fn create_hess<'s>(cx: &mut Cx, s: Scope<'s>, names: Root<'_>) -> RResult<Root<'s>> {
     let n = xlength(cx, names)?;
     let c_sym = install(cx, s, b"c")?;
@@ -978,7 +954,6 @@ fn create_hess<'s>(cx: &mut Cx, s: Scope<'s>, names: Root<'_>) -> RResult<Root<'
     lang3(cx, s, assign_sym, hess_sym, arr)
 }
 
-#[cold]
 fn deriv_assign<'s>(cx: &mut Cx, s: Scope<'s>, name_ch: Root<'_>, expr: Root<'_>) -> RResult<Root<'s>> {
     let newname = scalar_char(cx, s, name_ch)?;
     let bracket = install(cx, s, b"[")?;
@@ -989,7 +964,6 @@ fn deriv_assign<'s>(cx: &mut Cx, s: Scope<'s>, name_ch: Root<'_>, expr: Root<'_>
     lang3(cx, s, assign, lhs, expr)
 }
 
-#[cold]
 fn hess_assign1<'s>(cx: &mut Cx, s: Scope<'s>, name_ch: Root<'_>, expr: Root<'_>) -> RResult<Root<'s>> {
     let newname = scalar_char(cx, s, name_ch)?;
     let bracket = install(cx, s, b"[")?;
@@ -1000,7 +974,6 @@ fn hess_assign1<'s>(cx: &mut Cx, s: Scope<'s>, name_ch: Root<'_>, expr: Root<'_>
     lang3(cx, s, assign, lhs, expr)
 }
 
-#[cold]
 fn hess_assign2<'s>(
     cx: &mut Cx,
     s: Scope<'s>,
@@ -1020,7 +993,6 @@ fn hess_assign2<'s>(
     lang3(cx, s, assign, tmp1, tmp3)
 }
 
-#[cold]
 fn add_attr_assign<'s>(cx: &mut Cx, s: Scope<'s>, attr_name: &[u8], rhs_name: &[u8]) -> RResult<Root<'s>> {
     let attr_str = scalar_str(cx, s, attr_name)?;
     let attr_sym = install(cx, s, b"attr")?;
@@ -1031,7 +1003,6 @@ fn add_attr_assign<'s>(cx: &mut Cx, s: Scope<'s>, attr_name: &[u8], rhs_name: &[
     lang3(cx, s, assign, lhs, rhs)
 }
 
-#[cold]
 fn prune<'s>(cx: &mut Cx, s: Scope<'s>, lst: Root<'s>) -> Root<'s> {
     if lst.bind(cx).sexptype() == NILSXP {
         return lst;
@@ -1043,7 +1014,6 @@ fn prune<'s>(cx: &mut Cx, s: Scope<'s>, lst: Root<'s>) -> Root<'s> {
     if is_missing(cx, c) { pruned_d } else { lst }
 }
 
-#[cold]
 fn dup<'s>(cx: &mut Cx, s: Scope<'s>, x: Root<'_>) -> RResult<Root<'s>> {
     let o = s.out(cx);
     let r = o.root();
@@ -1051,7 +1021,6 @@ fn dup<'s>(cx: &mut Cx, s: Scope<'s>, x: Root<'_>) -> RResult<Root<'s>> {
     Ok(r)
 }
 
-#[cold]
 fn install_char<'s>(cx: &mut Cx, s: Scope<'s>, names: Root<'_>, idx: usize) -> RResult<Root<'s>> {
     let bytes = {
         let nv = names.bind(cx).as_vector::<Char<'_>>().unwrap();
@@ -1066,13 +1035,11 @@ fn install_char<'s>(cx: &mut Cx, s: Scope<'s>, names: Root<'_>, idx: usize) -> R
     install(cx, s, &bytes)
 }
 
-#[cold]
 fn mk_closure<'s>(cx: &mut Cx, s: Scope<'s>, formals: Root<'_>, body: Root<'_>, rho: Root<'_>) -> RResult<Root<'s>> {
     build_root(cx, s, |cx| cx.closure(formals.bind(cx), body.bind(cx), rho.bind(cx)))
 }
 
 // R: stats/src/deriv.c:deriv
-#[cold]
 pub fn deriv(cx: &mut Cx, s: Scope<'_>, args: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let items = pairlist_to_vec(cx, s, args);

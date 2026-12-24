@@ -3,7 +3,6 @@ use robigo_heap::NA_LOGICAL;
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Char, Cx, RResult, Ref, Root, Scope, Sexp};
 
-#[cold]
 fn get_list_element<'s>(
     cx: &Cx,
     s: Scope<'s>,
@@ -23,12 +22,10 @@ fn get_list_element<'s>(
     None
 }
 
-#[cold]
 fn is_function(cx: &Cx, x: Root<'_>) -> bool {
     matches!(x.bind(cx).sexptype(), CLOSXP | BUILTINSXP | SPECIALSXP)
 }
 
-#[cold]
 fn conv_info_msg<'s>(
     cx: &mut Cx,
     s: Scope<'s>,
@@ -52,7 +49,6 @@ fn conv_info_msg<'s>(
     Ok(ans)
 }
 
-#[cold]
 fn eval_in<'s>(cx: &mut Cx, s: Scope<'s>, expr: Root<'_>, env: Root<'_>) -> RResult<Root<'s>> {
     let o = s.out(cx);
     let r = o.root();
@@ -61,7 +57,6 @@ fn eval_in<'s>(cx: &mut Cx, s: Scope<'s>, expr: Root<'_>, env: Root<'_>) -> RRes
 }
 
 // R: stats/src/nls.c:nls_iter
-#[cold]
 pub fn nls_iter(cx: &mut Cx, s: Scope<'_>, m: Root<'_>, control: Root<'_>, do_trace_arg: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let do_trace = as_logical(cx, do_trace_arg)? != 0;
@@ -234,7 +229,6 @@ pub fn nls_iter(cx: &mut Cx, s: Scope<'_>, m: Root<'_>, control: Root<'_>, do_tr
     Ok(sexp(cx, ans))
 }
 
-#[cold]
 fn check_fn_val<'s>(cx: &mut Cx, s: Scope<'s>, val: Root<'s>) -> RResult<(Root<'s>, Vec<f64>)> {
     let val = if val.bind(cx).sexptype() != REALSXP { coerce_vec(cx, s, val, REALSXP)? } else { val };
     let r = read_real_vec(cx, val)?;
@@ -247,7 +241,6 @@ fn check_fn_val<'s>(cx: &mut Cx, s: Scope<'s>, val: Root<'s>) -> RResult<(Root<'
 }
 
 // R: stats/src/nls.c:numeric_deriv
-#[cold]
 #[allow(clippy::too_many_arguments)]
 pub fn numeric_deriv(
     cx: &mut Cx,

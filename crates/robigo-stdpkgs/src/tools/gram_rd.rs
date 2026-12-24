@@ -248,7 +248,6 @@ struct RdParser<'s> {
     had_error: bool,
 }
 
-#[cold]
 fn tok_name(tok: i32) -> &'static str {
     match tok {
         END_OF_INPUT => "END_OF_INPUT",
@@ -298,7 +297,6 @@ fn tok_name(tok: i32) -> &'static str {
     }
 }
 
-#[cold]
 fn tok_user_name(tok: i32) -> &'static str {
     match tok {
         SECTIONHEADER | RSECTIONHEADER | VSECTIONHEADER | LISTSECTION | SECTIONHEADER2 => "section header",
@@ -310,7 +308,6 @@ fn tok_user_name(tok: i32) -> &'static str {
     }
 }
 
-#[cold]
 fn closing_raw_string_delim(c: i32) -> i32 {
     match c {
         0x28 => 0x29, // '(' -> ')'
@@ -322,7 +319,6 @@ fn closing_raw_string_delim(c: i32) -> i32 {
 }
 
 impl<'s> RdParser<'s> {
-    #[cold]
     fn con_getc(&mut self, cx: &mut Cx) -> RResult<i32> {
         let mut c = host(cx).conn_fgetc(cx, self.con)?;
         if c == -1 && self.last_getc != b'\n' as i32 {
@@ -332,7 +328,6 @@ impl<'s> RdParser<'s> {
         Ok(c)
     }
 
-    #[cold]
     fn xxgetc(&mut self, cx: &mut Cx) -> RResult<i32> {
         let c = loop {
             let ch = if let Some(p) = self.pushback.pop() {
@@ -383,7 +378,6 @@ impl<'s> RdParser<'s> {
         Ok(c)
     }
 
-    #[cold]
     fn xxungetc(&mut self, c: i32) {
         if c == END_MACRO {
             self.macrolevel += 1;
@@ -400,26 +394,22 @@ impl<'s> RdParser<'s> {
         self.pushback.push(c);
     }
 
-    #[cold]
     fn set_first_loc(&mut self) {
         self.cur_loc.first_line = self.lineno;
         self.cur_loc.first_column = self.colno;
         self.cur_loc.first_byte = self.byteno;
     }
 
-    #[cold]
     fn set_last_loc(&mut self) {
         self.cur_loc.last_line = self.prevlines[self.prevpos];
         self.cur_loc.last_column = self.prevcols[self.prevpos];
         self.cur_loc.last_byte = self.prevbytes[self.prevpos];
     }
 
-    #[cold]
     fn warn_msg(&self, cx: &mut Cx, msg: &str) -> RResult<()> {
         if self.w_calls { cx.warning(msg) } else { cx.warning_call(None, msg) }
     }
 
-    #[cold]
     fn warn_newline(&self, cx: &mut Cx) -> RResult<()> {
         if self.newline_in_string != 0 {
             self.warn_msg(
@@ -430,7 +420,6 @@ impl<'s> RdParser<'s> {
         Ok(())
     }
 
-    #[cold]
     fn yyerror(&mut self, cx: &mut Cx, loc: Loc, msg: &str) -> RResult<()> {
         self.warn_newline(cx)?;
         let full = if loc.first_line != loc.last_line {
@@ -441,7 +430,6 @@ impl<'s> RdParser<'s> {
         self.warn_msg(cx, &full)
     }
 
-    #[cold]
     fn unexpected(&mut self, cx: &mut Cx, tok: &Token, expecting: Option<&str>) -> RResult<()> {
         let mut msg = if tok.kind < 256 {
             format!("unexpected {}", tok_user_name(tok.kind))
@@ -456,7 +444,6 @@ impl<'s> RdParser<'s> {
         self.yyerror(cx, tok.loc, &msg)
     }
 
-    #[cold]
     fn keyword_lookup(&self, cx: &mut Cx, name: &[u8]) -> RResult<i32> {
         cx.scope(|cx, s| {
             let sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(name)?.into())))?;
@@ -474,7 +461,6 @@ impl<'s> RdParser<'s> {
         })
     }
 
-    #[cold]
     fn user_macro_lookup(&self, cx: &mut Cx, name: &[u8]) -> RResult<Option<Vec<u8>>> {
         cx.scope(|cx, s| {
             let sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(name)?.into())))?;
@@ -500,7 +486,6 @@ impl<'s> RdParser<'s> {
         })
     }
 
-    #[cold]
     fn push_mode(&mut self, newmode: i32, newitem: i32, neweqn: bool) -> SavedMode {
         let saved = SavedMode {
             mode: self.mode,
@@ -519,7 +504,6 @@ impl<'s> RdParser<'s> {
         saved
     }
 
-    #[cold]
     fn pop_mode(&mut self, saved: SavedMode) {
         self.mode = saved.mode;
         self.item_type = saved.item_type;
@@ -530,7 +514,6 @@ impl<'s> RdParser<'s> {
         self.in_eqn = saved.in_eqn;
     }
 
-    #[cold]
     fn lex_text(&mut self, cx: &mut Cx, mut c: i32) -> RResult<(i32, Vec<u8>)> {
         let mut buf = Vec::new();
         loop {
@@ -568,7 +551,6 @@ impl<'s> RdParser<'s> {
         Ok((TEXT, buf))
     }
 
-    #[cold]
     fn lex_comment(&mut self, cx: &mut Cx, mut c: i32) -> RResult<(i32, Vec<u8>)> {
         let mut buf = Vec::new();
         loop {
@@ -582,7 +564,6 @@ impl<'s> RdParser<'s> {
         Ok((COMMENT, buf))
     }
 
-    #[cold]
     fn lex_code(&mut self, cx: &mut Cx, mut c: i32) -> RResult<(i32, Vec<u8>)> {
         let mut buf = Vec::new();
         if c == b'{' as i32 && self.in_r_string == 0 {
@@ -756,7 +737,6 @@ impl<'s> RdParser<'s> {
         Ok((RCODE, buf))
     }
 
-    #[cold]
     fn lex_markup(&mut self, cx: &mut Cx, c: i32) -> RResult<(i32, Vec<u8>)> {
         let mut buf = vec![c as u8];
         let mut next = self.xxgetc(cx)?;
@@ -791,7 +771,6 @@ impl<'s> RdParser<'s> {
         Ok((retval, buf))
     }
 
-    #[cold]
     fn lex_ifdef(&mut self, cx: &mut Cx, c: i32) -> RResult<(i32, Vec<u8>)> {
         let mut buf = vec![c as u8];
         let mut next = self.xxgetc(cx)?;
@@ -827,7 +806,6 @@ impl<'s> RdParser<'s> {
         }
     }
 
-    #[cold]
     fn lex_verb(&mut self, cx: &mut Cx, mut c: i32) -> RResult<(i32, Vec<u8>)> {
         let mut buf = Vec::new();
         if c == b'{' as i32 {
@@ -878,7 +856,6 @@ impl<'s> RdParser<'s> {
         Ok((VERB, buf))
     }
 
-    #[cold]
     fn next_token(&mut self, cx: &mut Cx) -> RResult<Token> {
         if let Some(t) = self.peeked.take() {
             return Ok(t);
@@ -943,7 +920,6 @@ impl<'s> RdParser<'s> {
         Ok(Token { kind, text, loc })
     }
 
-    #[cold]
     fn lex_by_mode(&mut self, cx: &mut Cx, c: i32) -> RResult<(i32, Vec<u8>)> {
         match self.mode {
             RLIKE => self.lex_code(cx, c),
@@ -953,7 +929,6 @@ impl<'s> RdParser<'s> {
         }
     }
 
-    #[cold]
     fn peek(&mut self, cx: &mut Cx) -> RResult<&Token> {
         if self.peeked.is_none() {
             let t = self.next_token(cx)?;
@@ -962,7 +937,6 @@ impl<'s> RdParser<'s> {
         Ok(self.peeked.as_ref().unwrap())
     }
 
-    #[cold]
     fn parse_arg(&mut self, cx: &mut Cx) -> RResult<(Vec<RdNode>, i32, Loc)> {
         let open = self.next_token(cx)?;
         if open.kind != b'{' as i32 {
@@ -995,7 +969,6 @@ impl<'s> RdParser<'s> {
         Ok((items, flag, Loc::span(open.loc, close.loc)))
     }
 
-    #[cold]
     fn parse_latex_arg(&mut self, cx: &mut Cx) -> RResult<(Vec<RdNode>, i32, Loc)> {
         let saved = self.push_mode(LATEXLIKE, UNKNOWN, false);
         let res = self.parse_arg(cx)?;
@@ -1003,7 +976,6 @@ impl<'s> RdParser<'s> {
         Ok(res)
     }
 
-    #[cold]
     fn parse_latex_arg2(&mut self, cx: &mut Cx) -> RResult<(Vec<RdNode>, i32, Loc)> {
         let saved = self.push_mode(LATEXLIKE, UNKNOWN, false);
         let res = if self.peek(cx)?.kind == TEXT {
@@ -1021,7 +993,6 @@ impl<'s> RdParser<'s> {
         Ok(res)
     }
 
-    #[cold]
     fn parse_item0_arg(&mut self, cx: &mut Cx) -> RResult<(Vec<RdNode>, i32, Loc)> {
         let saved = self.push_mode(LATEXLIKE, ESCAPE, false);
         let res = self.parse_arg(cx)?;
@@ -1029,7 +1000,6 @@ impl<'s> RdParser<'s> {
         Ok(res)
     }
 
-    #[cold]
     fn parse_item2_arg(&mut self, cx: &mut Cx) -> RResult<(Vec<RdNode>, i32, Loc)> {
         let saved = self.push_mode(LATEXLIKE, LATEXMACRO2, false);
         let res = self.parse_arg(cx)?;
@@ -1037,7 +1007,6 @@ impl<'s> RdParser<'s> {
         Ok(res)
     }
 
-    #[cold]
     fn parse_rlike_arg(&mut self, cx: &mut Cx) -> RResult<(Vec<RdNode>, i32, Loc)> {
         let saved = self.push_mode(RLIKE, UNKNOWN, false);
         let res = self.parse_arg(cx)?;
@@ -1045,7 +1014,6 @@ impl<'s> RdParser<'s> {
         Ok(res)
     }
 
-    #[cold]
     fn parse_rlike_arg2(&mut self, cx: &mut Cx) -> RResult<(Vec<RdNode>, i32, Loc)> {
         let open = self.next_token(cx)?;
         if open.kind != b'{' as i32 {
@@ -1070,7 +1038,6 @@ impl<'s> RdParser<'s> {
         Ok((items, flag, Loc::span(open.loc, close.loc)))
     }
 
-    #[cold]
     fn parse_verbatim_arg(&mut self, cx: &mut Cx) -> RResult<(Vec<RdNode>, i32, Loc)> {
         let saved = self.push_mode(VERBATIM, UNKNOWN, false);
         let res = self.parse_arg(cx)?;
@@ -1078,7 +1045,6 @@ impl<'s> RdParser<'s> {
         Ok(res)
     }
 
-    #[cold]
     fn parse_verbatim_arg1(&mut self, cx: &mut Cx) -> RResult<(Vec<RdNode>, i32, Loc)> {
         let saved = self.push_mode(VERBATIM, UNKNOWN, true);
         let res = self.parse_arg(cx)?;
@@ -1086,7 +1052,6 @@ impl<'s> RdParser<'s> {
         Ok(res)
     }
 
-    #[cold]
     fn parse_verbatim_arg2(&mut self, cx: &mut Cx) -> RResult<(Vec<RdNode>, i32, Loc)> {
         let open = self.next_token(cx)?;
         self.brace_depth -= 1;
@@ -1106,7 +1071,6 @@ impl<'s> RdParser<'s> {
         Ok((items, flag, Loc::span(open.loc, close.loc)))
     }
 
-    #[cold]
     fn parse_ifdef_target(&mut self, cx: &mut Cx) -> RResult<(Vec<RdNode>, i32, Loc)> {
         let saved = self.push_mode(LATEXLIKE, UNKNOWN, false);
         let t = self.next_token(cx)?;
@@ -1120,7 +1084,6 @@ impl<'s> RdParser<'s> {
         Ok((vec![RdNode::Atom { text: t.text, tag: "TEXT", loc, flag: 0 }], 0, loc))
     }
 
-    #[cold]
     fn parse_option(&mut self, cx: &mut Cx) -> RResult<RdNode> {
         let _open = self.next_token(cx)?; // '['
         let item = self.parse_item(cx)?;
@@ -1131,7 +1094,6 @@ impl<'s> RdParser<'s> {
         Ok(item)
     }
 
-    #[cold]
     fn handle_newcommand(
         &mut self,
         cx: &mut Cx,
@@ -1190,7 +1152,6 @@ impl<'s> RdParser<'s> {
         Ok(RdNode::NewCommand { val, cmd: cmd.text, defn: defn_buf, loc })
     }
 
-    #[cold]
     fn handle_usermacro(
         &mut self,
         cx: &mut Cx,
@@ -1252,7 +1213,6 @@ impl<'s> RdParser<'s> {
         Ok(RdNode::UserMacro { elts, macro_name: macro_tok.text, loc })
     }
 
-    #[cold]
     fn parse_usermacro(&mut self, cx: &mut Cx, tok: Token) -> RResult<RdNode> {
         if tok.kind == NEWCOMMAND {
             let (name, _, _) = self.parse_verbatim_arg1(cx)?;
@@ -1272,7 +1232,6 @@ impl<'s> RdParser<'s> {
         self.handle_usermacro(cx, tok, args, loc)
     }
 
-    #[cold]
     fn can_start_item(kind: i32) -> bool {
         matches!(
             kind,
@@ -1299,7 +1258,6 @@ impl<'s> RdParser<'s> {
         )
     }
 
-    #[cold]
     fn can_start_section(kind: i32) -> bool {
         matches!(
             kind,
@@ -1318,7 +1276,6 @@ impl<'s> RdParser<'s> {
         )
     }
 
-    #[cold]
     fn parse_arg_items(&mut self, cx: &mut Cx) -> RResult<(Vec<RdNode>, i32, Loc)> {
         let mut items = Vec::new();
         let mut flag = 0i32;
@@ -1352,7 +1309,6 @@ impl<'s> RdParser<'s> {
         Ok((items, flag, Loc::span(first_loc.unwrap_or_default(), last_loc)))
     }
 
-    #[cold]
     fn parse_item(&mut self, cx: &mut Cx) -> RResult<RdNode> {
         let k = self.peek(cx)?.kind;
         if k == b'{' as i32 {
@@ -1489,7 +1445,6 @@ impl<'s> RdParser<'s> {
         }
     }
 
-    #[cold]
     fn parse_section_list(&mut self, cx: &mut Cx) -> RResult<(Vec<RdNode>, i32, Loc)> {
         let mut sections = Vec::new();
         let mut flag = 0i32;
@@ -1523,7 +1478,6 @@ impl<'s> RdParser<'s> {
         Ok((sections, flag, Loc::span(first_loc.unwrap_or_default(), last_loc)))
     }
 
-    #[cold]
     fn parse_section(&mut self, cx: &mut Cx) -> RResult<RdNode> {
         let tok = self.next_token(cx)?;
         match tok.kind {
@@ -1603,7 +1557,6 @@ impl<'s> RdParser<'s> {
     }
 }
 
-#[cold]
 fn make_srcref<'g>(cx: &'g Cx, loc: Loc, srcfile: Ref<'g>) -> Result<Ref<'g>, NeedGc> {
     let mut v = cx.alloc_copy(&[
         loc.first_line,
@@ -1621,7 +1574,6 @@ fn make_srcref<'g>(cx: &'g Cx, loc: Loc, srcfile: Ref<'g>) -> Result<Ref<'g>, Ne
     Ok(v.finish().into())
 }
 
-#[cold]
 fn alloc_list<'g>(cx: &'g Cx, elts: &[Ref<'g>]) -> Result<robigo_rtcore::FreshVec<'g, Ref<'g>>, NeedGc> {
     let mut v = cx.alloc_vector::<Ref<'g>>(elts.len())?;
     for (i, &e) in elts.iter().enumerate() {
@@ -1630,7 +1582,6 @@ fn alloc_list<'g>(cx: &'g Cx, elts: &[Ref<'g>]) -> Result<robigo_rtcore::FreshVe
     Ok(v)
 }
 
-#[cold]
 fn mk_str_utf8<'g>(cx: &'g Cx, bytes: &[u8]) -> Result<Ref<'g>, NeedGc> {
     let ch = cx.mk_char(bytes, Encoding::Utf8)?;
     let mut v = cx.alloc_vector::<Char<'_>>(1)?;
@@ -1638,7 +1589,6 @@ fn mk_str_utf8<'g>(cx: &'g Cx, bytes: &[u8]) -> Result<Ref<'g>, NeedGc> {
     Ok(v.finish().into())
 }
 
-#[cold]
 fn mk_str_ascii<'g>(cx: &'g Cx, s: &str) -> Result<Ref<'g>, NeedGc> {
     let ch = cx.mk_char(s.as_bytes(), Encoding::Native)?;
     let mut v = cx.alloc_vector::<Char<'_>>(1)?;
@@ -1646,7 +1596,6 @@ fn mk_str_ascii<'g>(cx: &'g Cx, s: &str) -> Result<Ref<'g>, NeedGc> {
     Ok(v.finish().into())
 }
 
-#[cold]
 fn set_dyn_flag<'g>(cx: &'g Cx, a: Ref<'g>, flag: i32) -> Result<Ref<'g>, NeedGc> {
     if flag != 0 {
         let sym = cx.install(b"dynamicFlag")?;
@@ -1657,7 +1606,6 @@ fn set_dyn_flag<'g>(cx: &'g Cx, a: Ref<'g>, flag: i32) -> Result<Ref<'g>, NeedGc
     }
 }
 
-#[cold]
 fn build_rd_node<'g>(cx: &'g Cx, node: &RdNode, srcfile: Ref<'g>) -> Result<Ref<'g>, NeedGc> {
     let tag_sym = cx.install(b"Rd_tag")?;
     match node {
@@ -1745,7 +1693,6 @@ fn build_rd_node<'g>(cx: &'g Cx, node: &RdNode, srcfile: Ref<'g>) -> Result<Ref<
     }
 }
 
-#[cold]
 fn install_keywords<'s>(cx: &mut Cx, s: Scope<'s>) -> RResult<Root<'s>> {
     let env = s.capture(cx, |cx, o| cx.build(o, |cx| cx.new_env(cx.empty_env(), true, KEYWORDS.len() as i32)))?;
     for &(name, tok) in KEYWORDS {
@@ -1759,7 +1706,6 @@ fn install_keywords<'s>(cx: &mut Cx, s: Scope<'s>) -> RResult<Root<'s>> {
 }
 
 // R: tools/src/gramRd.y:parseRd
-#[cold]
 pub fn parse_rd(
     cx: &mut Cx,
     s: Scope<'_>,
@@ -1945,7 +1891,6 @@ pub fn parse_rd(
 }
 
 // R: tools/src/gramRd.y:deparseRd
-#[cold]
 pub fn deparse_rd(cx: &mut Cx, s: Scope<'_>, e: Root<'_>, state: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let input = match e.bind(cx).as_vector::<Char<'_>>() {

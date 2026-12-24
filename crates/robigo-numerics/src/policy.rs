@@ -133,6 +133,10 @@ pub trait Accumulator:
     fn sum_dev(self, xs: &[f64]) -> Self;
     fn sum_sq_dev(self, xs: &[f64]) -> Self;
     fn sum_cross_dev(self, xs: &[f64], ym: Self, ys: &[f64]) -> Self;
+    /// [`Accumulator::sum_cross_dev`] of `xs` with each of four columns.
+    fn sum_cross_dev4(xm: f64, xs: &[f64], ym: &[f64; 4], ys: [&[f64]; 4]) -> [Self; 4] {
+        std::array::from_fn(|j| Self::from_f64(xm).sum_cross_dev(xs, Self::from_f64(ym[j]), ys[j]))
+    }
     fn add_each(acc: &mut [Self], xs: &[f64]);
 
     fn is_nan(self) -> bool {
@@ -205,6 +209,10 @@ impl Accumulator for LDouble {
     fn sum_cross_dev(self, xs: &[f64], ym: Self, ys: &[f64]) -> Self {
         assert_eq!(xs.len(), ys.len());
         self.sum_cross_dev(xs, ym, ys)
+    }
+    #[inline]
+    fn sum_cross_dev4(xm: f64, xs: &[f64], ym: &[f64; 4], ys: [&[f64]; 4]) -> [Self; 4] {
+        Self::sum_cross_dev4(xm, xs, ym, ys)
     }
     #[inline]
     fn add_each(acc: &mut [Self], xs: &[f64]) {
