@@ -44,8 +44,12 @@ CHECKS=(
 )
 
 if [ -n "${LINT_JOB_CHECKS:-}" ]; then
-  # Test hook: newline-separated stub commands exercising the bounded pool.
-  mapfile -t CHECKS <<< "$LINT_JOB_CHECKS"
+  # Test hook: newline-separated stub commands exercising the bounded pool
+  # (skip empty lines so a trailing newline does not add a phantom check).
+  CHECKS=()
+  while IFS= read -r line; do
+    [ -n "$line" ] && CHECKS+=("$line")
+  done <<< "$LINT_JOB_CHECKS"
 fi
 
 failed=()

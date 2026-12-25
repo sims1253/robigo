@@ -919,19 +919,20 @@ jobs:
             -p robigo-heap -p robigo-inputs -p robigo-rtcore
           cargo test --profile quick --locked --target wasm32-wasip1 --no-default-features \
             -p robigo-stdpkgs -p robigo-session -p robigo-rtbuiltins -p robigo-rt --lib
-      - name: Build and precompile VM-only robigo.wasm
+      - name: Build VM-only robigo.wasm
         run: |
           cargo build --profile quick --locked --target wasm32-wasip1 --no-default-features -p robigo-cli --bin robigo
           target=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
           mkdir -p .robigo/bin
-          .robigo/wasmtime/wasmtime compile -o .robigo/bin/robigo.cwasm "$target/wasm32-wasip1/quick/robigo.wasm"
+          cp "$target/wasm32-wasip1/quick/robigo.wasm" .robigo/bin/robigo.wasm
       - uses: actions/upload-artifact@v7
         with:
           name: robigo-wasm
-          # Ship wasmtime alongside robigo.cwasm so rt-wasm always runs the
-          # exact Wasmtime binary that AOT-compiled the module (no duplicated pin).
+          # Ship portable robigo.wasm alongside wasmtime; rt-wasm AOT-compiles
+          # .cwasm on its own runner CPU (GitHub x86_64 runners mix CPU feature
+          # sets like AVX-512 BITALG, so cross-runner .cwasm can fail to load).
           path: |
-            .robigo/bin/robigo.cwasm
+            .robigo/bin/robigo.wasm
             .robigo/wasmtime/wasmtime
           retention-days: 1
 
@@ -957,15 +958,17 @@ jobs:
           # evict it from the wasm32 cache on main.
           key: rt-wasm-conformance
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Download precompiled robigo.cwasm and Wasmtime
+      - name: Download robigo.wasm and Wasmtime
         if: needs.build.result == 'success'
         uses: actions/download-artifact@v8
         with:
           name: robigo-wasm
           path: .robigo
-      - name: Mark downloaded Wasmtime executable
+      - name: Precompile robigo.wasm for this runner's CPU
         if: needs.build.result == 'success'
-        run: chmod +x .robigo/wasmtime/wasmtime
+        run: |
+          chmod +x .robigo/wasmtime/wasmtime
+          .robigo/wasmtime/wasmtime compile -o .robigo/bin/robigo.cwasm .robigo/bin/robigo.wasm
       - name: Download prebuilt R_HOME database trees
         if: needs.build.result == 'success'
         uses: actions/download-artifact@v8
