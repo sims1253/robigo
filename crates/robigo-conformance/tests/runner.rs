@@ -228,6 +228,7 @@ fn opts(column: &Column, bin: PathBuf) -> Options {
         bin,
         version: column.gated.to_string(),
         filter: None,
+        shard: None,
         diff: false,
         update: false,
         sweep: false,
@@ -964,4 +965,44 @@ fn opts_filtered(bin: PathBuf, filter: &str) -> Options {
     let mut o = opts(&RT, bin);
     o.filter = Some(filter.into());
     o
+}
+
+#[test]
+fn shard_partitions_cases_disjointly_and_completely() {
+    let f = Fixture::new("shard-partition");
+    let cases = [
+        "tests/rt/s/c1.R",
+        "tests/rt/s/c2.R",
+        "tests/rt/s/c3.R",
+        "tests/rt/s/c4.R",
+        "tests/rt/s/c5.R",
+        "tests/rt/s/c6.R",
+    ];
+    for c in cases {
+        f.case(c, c).record("tests/rt", c, "4.6.2", c).mark(&RT, "tests/rt", c);
+    }
+    let mut seen = Vec::new();
+    for k in 1..=3 {
+        let mut o = opts(&RT, cat());
+        o.shard = Some((k, 3));
+        // Validate slow-case timeout names against the full suite even when sharded
+        o.case_timeouts.insert("tests/rt/s/c1.R".into(), std::time::Duration::from_secs(60));
+        o.case_timeouts.insert("tests/rt/s/c2.R".into(), std::time::Duration::from_secs(60));
+        o.case_timeouts.insert("tests/rt/s/c3.R".into(), std::time::Duration::from_secs(60));
+        let r = run(f.root(), &RT, &o).unwrap();
+        assert_eq!(r.outcomes.len(), 2, "shard {k}/3 should get 2 of 6 cases");
+        seen.extend(r.outcomes.into_iter().map(|c| c.id));
+    }
+    seen.sort();
+    let mut want: Vec<String> = cases.iter().map(|s| (*s).to_string()).collect();
+    want.sort();
+    assert_eq!(seen, want);
+
+    // Hand-constructed Options with out-of-range shard tuples must fail loudly.
+    for bad in [(0, 2), (1, 0), (0, 0), (4, 3)] {
+        let mut o = opts(&RT, cat());
+        o.shard = Some(bad);
+        let err = run(f.root(), &RT, &o).expect_err("out-of-range shard should fail");
+        assert!(err.contains("out of range"), "{bad:?}: {err}");
+    }
 }

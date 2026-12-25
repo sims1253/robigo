@@ -89,9 +89,18 @@ jobs:
         run: scripts/ci-image.sh refs | tee -a "$GITHUB_OUTPUT"
 
   rt-full-move:
+    name: rt-full-move (${{ matrix.shard.spec }})
     needs: [check, rt-image]
     if: needs.check.outputs.proceed == 'true'
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard:
+          - { spec: "1/4", tag: "1of4" }
+          - { spec: "2/4", tag: "2of4" }
+          - { spec: "3/4", tag: "3of4" }
+          - { spec: "4/4", tag: "4of4" }
     permissions:
       contents: read
       packages: read
@@ -100,7 +109,8 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 120
+    # preamble (checkout, builds) + FULL_MOVE_SLOW cap (3000 s = 50 min) must fit
+    timeout-minutes: 85
     steps:
       - uses: actions/checkout@v7
         with:
@@ -120,13 +130,14 @@ jobs:
       - name: rt conformance, every collection moving everything (gctorture), the boot heap frozen
         env:
           RT_CI_TIMES_DIR: ${{ runner.temp }}/rt-case-times
+          ROBIGO_CONF_SHARD: ${{ matrix.shard.spec }}
         run: python3 scripts/rt-ci.py --full-move
       # each conformance case's wall time (rt-ci.py's TIMES_DIR), for the
       # slow-case rule and the shards' balance; failed runs too
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: rt-case-times-full-move
+          name: rt-case-times-full-move-${{ matrix.shard.tag }}
           path: ${{ runner.temp }}/rt-case-times
           if-no-files-found: ignore
           retention-days: 14
@@ -188,9 +199,18 @@ jobs:
   # move after the start too (rt-full-move leaves them frozen in place); the
   # cases that do not finish so are scripts/rt-ci.py's BOOT_MOVE_SKIP
   rt-boot-move:
+    name: rt-boot-move (${{ matrix.shard.spec }})
     needs: [check, rt-image]
     if: needs.check.outputs.proceed == 'true'
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard:
+          - { spec: "1/4", tag: "1of4" }
+          - { spec: "2/4", tag: "2of4" }
+          - { spec: "3/4", tag: "3of4" }
+          - { spec: "4/4", tag: "4of4" }
     permissions:
       contents: read
       packages: read
@@ -199,7 +219,8 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 120
+    # preamble (checkout, builds) + FULL_MOVE_SLOW cap remaining after BOOT_MOVE_SKIP (1800 s = 30 min) + remaining cases must fit
+    timeout-minutes: 85
     steps:
       - uses: actions/checkout@v7
         with:
@@ -219,13 +240,14 @@ jobs:
       - name: rt conformance, every collection moving everything (gctorture), the boot heap's freeze off
         env:
           RT_CI_TIMES_DIR: ${{ runner.temp }}/rt-case-times
+          ROBIGO_CONF_SHARD: ${{ matrix.shard.spec }}
         run: python3 scripts/rt-ci.py --boot-move
       # each conformance case's wall time (rt-ci.py's TIMES_DIR), for the
       # slow-case rule and the shards' balance; failed runs too
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: rt-case-times-boot-move
+          name: rt-case-times-boot-move-${{ matrix.shard.tag }}
           path: ${{ runner.temp }}/rt-case-times
           if-no-files-found: ignore
           retention-days: 14
@@ -236,9 +258,16 @@ jobs:
   # and every 16th after, the cases that need it given longer
   # (scripts/rt-ci.py's FREEZE_CHECK_SLOW)
   rt-freeze-check:
+    name: rt-freeze-check (${{ matrix.shard.spec }})
     needs: [check, rt-image]
     if: needs.check.outputs.proceed == 'true'
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard:
+          - { spec: "1/2", tag: "1of2" }
+          - { spec: "2/2", tag: "2of2" }
     permissions:
       contents: read
       packages: read
@@ -247,7 +276,8 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 120
+    # preamble (checkout, builds) + largest FREEZE_CHECK_SLOW cap (4400 s = 73.3 min) must fit
+    timeout-minutes: 105
     steps:
       - uses: actions/checkout@v7
         with:
@@ -267,12 +297,13 @@ jobs:
       - name: rt conformance under gctorture, the freeze checked at every collection (in full at every 16th)
         env:
           RT_CI_TIMES_DIR: ${{ runner.temp }}/rt-case-times
+          ROBIGO_CONF_SHARD: ${{ matrix.shard.spec }}
         run: python3 scripts/rt-ci.py --freeze-check
       # each conformance case's wall time, for FREEZE_CHECK_SLOW; failed runs too
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: rt-case-times-freeze-check
+          name: rt-case-times-freeze-check-${{ matrix.shard.tag }}
           path: ${{ runner.temp }}/rt-case-times
           if-no-files-found: ignore
           retention-days: 14
@@ -282,12 +313,19 @@ jobs:
   # LAPACK 3.12.1 (`-ffp-contract=off`), keeping per-PR `rt-aarch64` fast
   # while verifying every corpus continuously on main.
   rt-aarch64-corpora:
-    name: rt-aarch64-corpora
+    name: rt-aarch64-corpora (${{ matrix.tier.label }})
     needs: check
     if: needs.check.outputs.proceed == 'true'
     runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        tier:
+          - { label: jit, flag: "" }
+          - { label: vm, flag: "--tier vm" }
     container: debian:trixie
-    timeout-minutes: 180
+    # per leg: setup + release build + tree packing + one tier's 7 corpora
+    timeout-minutes: 120
     steps:
       - run: apt-get update -qq && apt-get install -y -qq --no-install-recommends git ca-certificates gfortran > /dev/null
       - uses: actions/checkout@v7
@@ -326,23 +364,23 @@ jobs:
           cp "$target/release/robigo" dist/robigo
           python3 scripts/rt-startup.py --robigo-rt dist/robigo --pack-trees dist/rt-trees.tar
           tar -xf dist/rt-trees.tar
-      - name: All 7 corpora on aarch64 (default JIT tier and --tier vm)
+      - name: All 7 corpora on aarch64 (${{ matrix.tier.label }})
+        env:
+          TIER_FLAG: ${{ matrix.tier.flag }}
+          TIER_LABEL: ${{ matrix.tier.label }}
         run: |
           status=0
-          for tier in "" "--tier vm"; do
-            label="${tier:-jit}"
-            echo "### aarch64 corpora (${label})" >> "$GITHUB_STEP_SUMMARY"
-            for corpus in gnur-tests gnur-examples gnur-demos r-intro cran-purer capi fastr; do
-              # shellcheck disable=SC2086
-              python3 scripts/corpus.py run "$corpus" $tier --net-fixture \
-                --robigo dist/robigo --jobs "$(nproc)" | tee -a "$GITHUB_STEP_SUMMARY" || status=1
-            done
+          echo "### aarch64 corpora (${TIER_LABEL})" >> "$GITHUB_STEP_SUMMARY"
+          for corpus in gnur-tests gnur-examples gnur-demos r-intro cran-purer capi fastr; do
+            # shellcheck disable=SC2086
+            python3 scripts/corpus.py run "$corpus" $TIER_FLAG --net-fixture \
+              --robigo dist/robigo --jobs "$(nproc)" | tee -a "$GITHUB_STEP_SUMMARY" || status=1
           done
           exit "$status"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: aarch64-corpora-results
+          name: aarch64-corpora-results-${{ matrix.tier.label }}
           path: .robigo/results/
           if-no-files-found: ignore
           retention-days: 14
