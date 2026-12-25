@@ -80,3 +80,8 @@ r; typeof(r)
 g <- function(v) { x <- numeric(0); for (i in 1:40) x[i] <- v; x }
 for (k in 1:3) r <- list(g(2L), g(NA), g(c(a = 3L)))
 str(r); g(factor("b"))[1:3]
+# `..1` as the target: interpreted code reads the dots, byte code the variable
+b <- quote({ `..1` <- c(1, 2, 3); ..1[[2]] <- 9; ..1[3] <- 8; get("..1") })
+(function(...) eval(b))(c(5, 6, 7))
+tryCatch((function(...) eval(b))(), error = conditionMessage)
+f <- function(...) NULL; body(f) <- b; compiler::cmpfun(f)(c(5, 6, 7))

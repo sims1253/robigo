@@ -362,6 +362,12 @@ unsafe fn applydefine_element(cx: &mut Cx, act: &Act, dst: Reg, rhs: Reg, call: 
         if a1 == nil || a1.car().typ() != SYMSXP || a1.cdr() == nil {
             return Store::No;
         }
+        // `..1[i] <- v` reads its target from the dots, not from a variable
+        // of that name (byte code reads the variable)
+        // R: eval.c:evalseq, EnsureLocal
+        if a1.car().gp() & robigo_rtcore::DDVAL != 0 {
+            return Store::No;
+        }
         let a2 = a1.cdr();
         let a3 = a2.cdr();
         if a2.tag() != nil || (a3 != nil && (a3.tag() != nil || a3.cdr() != nil)) {
