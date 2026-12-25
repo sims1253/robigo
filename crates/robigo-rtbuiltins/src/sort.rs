@@ -2,7 +2,7 @@
 //! sorted_fpass)` and the `xtfrm` primitive; radixsort.c's
 //! `.Internal(radixsort())` ([`radix`]); altclasses.c's `wrap_meta`.
 //!
-//! The sorts are GNU R's algorithms, ported as they are: Shell sort with
+//! Where comparisons are observable, use GNU R's algorithms: Shell sort with
 //! Sedgewick's increments (`sort2_body`, `sort2_with_index`,
 //! `orderVector`), `Psort`'s quickselect and Singleton's quicksort
 //! (qsort-body.c). Where the comparison is a total order (an index breaks
@@ -429,11 +429,30 @@ pub fn ssort2_positions(
         }
     }
     let mut p: Vec<usize> = (0..n).collect();
-    sort2(&mut p, |&a, &b| {
-        let c = scmp(x[a], x[b], true, na, coll)?;
-        Ok::<_, CollateError>(if decreasing { c < 0 } else { c > 0 })
-    })?;
+    sort_strings(&mut p, x, decreasing, na, coll)?;
     Ok(Some(p))
+}
+
+fn sort_strings(
+    p: &mut [usize],
+    x: &[Char<'_>],
+    decreasing: bool,
+    na: Char<'_>,
+    coll: &Scollator<'_>,
+) -> Result<(), CollateError> {
+    if (32..=i32::MAX as usize).contains(&x.len())
+        && let Ok(r) = rank_strings(x, na, coll)
+        && !r.tied
+    {
+        r.order(p, !decreasing, decreasing);
+        return Ok(());
+    }
+    // Preserve ssort2's permutation of distinct but equivalent strings
+    // and its first error when collation fails.
+    sort2(p, |&a, &b| {
+        let c = scmp(x[a], x[b], true, na, coll)?;
+        Ok(if decreasing { c < 0 } else { c > 0 })
+    })
 }
 
 /// The data `sortVector` sorts, out of the duplicate: values, or for
@@ -483,10 +502,7 @@ fn sort_vector(x: Ref<'_>, decreasing: bool, na: Char<'_>, coll: &Scollator<'_>)
             let v = v.as_slice().unwrap_or(&[]);
             let mut p: Vec<usize> = (0..n).collect();
             if sort {
-                sort2(&mut p, |&a, &b| {
-                    let c = scmp(v[a], v[b], true, na, coll)?;
-                    Ok::<_, CmpErr>(if decreasing { c < 0 } else { c > 0 })
-                })?;
+                sort_strings(&mut p, v, decreasing, na, coll)?;
             }
             Vals::Str(p)
         }
@@ -837,60 +853,117 @@ fn sort2_with_index<E>(
     Ok(())
 }
 
-/// Assign dense integer ranks (`0..`, `NA_INTEGER` for `NA_STRING`) to a
-/// character vector `x` according to `collate`, deduplicating identical
-/// `(bytes, enc)` strings first so ICU collation runs only on unique values.
-fn rank_strings(x: &[Char<'_>], na: Char<'_>, coll: &Scollator<'_>) -> Result<Vec<i32>, CollateError> {
-    let mut map: std::collections::HashMap<(&[u8], u8), u32> = std::collections::HashMap::new();
-    let mut unique: Vec<Char<'_>> = Vec::new();
-    let mut uid: Vec<u32> = Vec::with_capacity(x.len());
-    for &c in x {
-        if c == na {
-            uid.push(u32::MAX);
-        } else {
-            let key = (c.bytes(), c.enc() as u8);
-            let id = match map.get(&key) {
-                Some(&id) => id,
-                None => {
-                    let id = unique.len() as u32;
-                    unique.push(c);
-                    map.insert(key, id);
-                    id
-                }
-            };
-            uid.push(id);
+/// Dense ranks of the non-missing values, with one extra bucket for NA.
+/// Distinct CHARSXPs can collate equal. The distinction matters for
+/// sortVector, where the order of those ties is observable.
+struct StringRanks {
+    ranks: Vec<i32>,
+    groups: usize,
+    tied: bool,
+}
+
+impl StringRanks {
+    /// Stable counting sort. Reverse the buckets, never the positions in
+    /// a bucket. This also partitions missing values in linear time.
+    fn order(&self, out: &mut [usize], nalast: bool, decreasing: bool) {
+        let bucket = |r: i32| {
+            if r == NA_INTEGER {
+                if nalast { self.groups } else { 0 }
+            } else {
+                let k = if decreasing { self.groups - 1 - r as usize } else { r as usize };
+                k + usize::from(!nalast)
+            }
+        };
+        let mut offsets = vec![0; self.groups + 1];
+        for &r in &self.ranks {
+            offsets[bucket(r)] += 1;
+        }
+        let mut pos = 0;
+        for count in &mut offsets {
+            let n = *count;
+            *count = pos;
+            pos += n;
+        }
+        for (i, &r) in self.ranks.iter().enumerate() {
+            let p = &mut offsets[bucket(r)];
+            out[*p] = i;
+            *p += 1;
         }
     }
-    let u = unique.len();
-    let mut uorder: Vec<usize> = (0..u).collect();
-    let mut err: Option<CollateError> = None;
-    uorder.sort_by(|&a, &b| {
+}
+
+/// Sort one representative per CHARSXP. A primary prefix is decisive
+/// only when the entire set is ASCII and the collator is the root one.
+fn rank_strings(x: &[Char<'_>], na: Char<'_>, coll: &Scollator<'_>) -> Result<StringRanks, CollateError> {
+    let mut index = crate::unique::CharIndex::new(x.len());
+    let mut first = Vec::with_capacity(x.len());
+    let mut unique = Vec::new();
+    let mut ascii = true;
+    for (i, &c) in x.iter().enumerate() {
+        let j = index.insert(c, i, |j| x[j]);
+        first.push(j);
+        if i == j && c != na {
+            unique.push((0u64, i));
+            ascii &= c.is_ascii();
+        }
+    }
+    drop(index);
+    let root_ascii = unique.len() > 1 && ascii && coll.uses_root();
+    let mut skip = 0;
+    if root_ascii {
+        // Skip a shared byte prefix so identifiers with a long common
+        // stem still get useful keys. ASCII has no contractions.
+        let first = x[unique[0].1].bytes();
+        skip = first.len();
+        for &(_, i) in &unique[1..] {
+            let other = x[i].bytes();
+            skip = first[..skip].iter().zip(other).take_while(|(a, b)| a == b).count();
+            if skip == 0 {
+                break;
+            }
+        }
+        for (prefix, i) in &mut unique {
+            *prefix = robigo_text::collate::root_ascii_prefix(&x[*i].bytes()[skip..]);
+        }
+    }
+    let compare = |i: usize, j: usize| {
+        if root_ascii {
+            Ok(robigo_text::collate::root_ascii_cmp(&x[i].bytes()[skip..], &x[j].bytes()[skip..]))
+        } else {
+            coll.cmp(crate::coerce::text(x[i]), crate::coerce::text(x[j]))
+        }
+    };
+    let mut err = None;
+    unique.sort_unstable_by(|&(p, i), &(q, j)| {
         if err.is_some() {
             return std::cmp::Ordering::Equal;
         }
-        match collate(unique[a], unique[b], coll) {
-            Ok(c) => c.cmp(&0),
-            Err(e) => {
+        p.cmp(&q).then_with(|| {
+            compare(i, j).unwrap_or_else(|e| {
                 err = Some(e);
                 std::cmp::Ordering::Equal
-            }
-        }
+            })
+        })
     });
     if let Some(e) = err {
         return Err(e);
     }
-    let mut urank = vec![0i32; u];
-    if u > 0 {
-        let mut r = 0i32;
-        urank[uorder[0]] = r;
-        for w in uorder.windows(2) {
-            if collate(unique[w[0]], unique[w[1]], coll)? != 0 {
-                r += 1;
-            }
-            urank[w[1]] = r;
-        }
+    let mut ranks = vec![NA_INTEGER; x.len()];
+    let mut groups = 0;
+    let mut prev = None;
+    for &(prefix, i) in &unique {
+        let equal = match prev {
+            Some((p, j)) if p == prefix => compare(j, i)?.is_eq(),
+            _ => false,
+        };
+        groups += usize::from(!equal);
+        ranks[i] = (groups - 1) as i32;
+        prev = Some((prefix, i));
     }
-    Ok(uid.into_iter().map(|id| if id == u32::MAX { NA_INTEGER } else { urank[id as usize] }).collect())
+    for (i, j) in first.into_iter().enumerate() {
+        ranks[i] = ranks[j];
+    }
+    Ok(StringRanks { ranks, groups, tied: groups < unique.len() })
 }
 
 /// `orderVector(indx, n, key, nalast, decreasing, listgreater)`: the
@@ -922,7 +995,7 @@ fn order_vector(
                 Key::Real(s) => ranked.push(Key::Real(s)),
                 Key::Cplx(s) => ranked.push(Key::Cplx(s)),
                 Key::Str(s) => match rank_strings(s, na, coll) {
-                    Ok(r) => ranked.push(Key::Int(Cow::Owned(r))),
+                    Ok(r) => ranked.push(Key::Int(Cow::Owned(r.ranks))),
                     Err(e) if ki == 0 => return Err(e.into()),
                     Err(_) => {
                         ok = false;
@@ -1000,31 +1073,77 @@ pub(crate) fn order_vector1(
     if n < 2 {
         return Ok(());
     }
-    let k = Key::of(key);
-    let isna: Vec<bool> = match &k {
-        Key::Int(x) => x.iter().map(|&v| v == NA_INTEGER).collect(),
-        Key::Real(x) => x.iter().map(|v| v.is_nan()).collect(),
-        Key::Cplx(x) => x.iter().map(|v| v.r.is_nan() || v.i.is_nan()).collect(),
-        Key::Str(x) => x.iter().map(|&v| v == na).collect(),
-        Key::Other(t) => return Err(CmpErr::Type(t, "orderVector1")),
-    };
-    let numna = isna.iter().filter(|&&b| b).count();
-    let (mut lo, mut hi) = (0, n - 1);
-    if numna > 0 {
-        let isna: Vec<bool> = if nalast { isna } else { isna.iter().map(|b| !b).collect() };
-        sort2_with_index(indx, 0, n - 1, first_inc(n), |a, b| {
-            Ok::<_, CmpErr>((isna[a] && !isna[b]) || (isna[a] == isna[b] && a > b))
-        })?;
-        if n - numna < 2 {
-            return Ok(());
-        }
-        if nalast {
-            hi -= numna;
-        } else {
-            lo += numna;
+    order_key(indx, &mut Key::of(key), Some(nalast), decreasing, na, coll)
+}
+
+/// `rank` passes no NA placement. Its R wrapper has already removed
+/// missing values, but a direct .Internal call need not have done so.
+/// Keep the original comparisons in that case (notably NaN vs a number).
+/// Replace a ranked string key so rank's equality pass reuses its ranks.
+fn order_key(
+    indx: &mut [usize],
+    k: &mut Key<'_>,
+    nalast: Option<bool>,
+    decreasing: bool,
+    na: Char<'_>,
+    coll: &Scollator<'_>,
+) -> Result<(), CmpErr> {
+    let n = indx.len();
+    if (32..=i32::MAX as usize).contains(&n) {
+        match k {
+            Key::Real(x) if nalast.is_none() && x[..n].iter().any(|v| v.is_nan()) => {}
+            Key::Int(_) | Key::Real(_) => {
+                radix::order_numeric(indx, k, nalast.unwrap_or(false), decreasing);
+                return Ok(());
+            }
+            Key::Str(x) if nalast.is_some() || !x[..n].contains(&na) => {
+                if let Ok(r) = rank_strings(&x[..n], na, coll) {
+                    // Unlike scmp, orderVector1 calls Scollate even for
+                    // two identical strings. This decides the locale and
+                    // can raise a translation error for a bytes string.
+                    if r.groups == 1 && !r.tied {
+                        let mut values = x[..n].iter().copied().filter(|&v| v != na);
+                        if let (Some(a), Some(b)) = (values.next(), values.next()) {
+                            collate(a, b, coll)?;
+                        }
+                    }
+                    r.order(indx, nalast.unwrap_or(true), decreasing);
+                    *k = Key::Int(Cow::Owned(r.ranks));
+                    return Ok(());
+                }
+            }
+            _ => {}
         }
     }
-    order_values(indx, lo, hi, &k, decreasing, coll)
+    let Some(nalast) = nalast else {
+        return order_values(indx, 0, n - 1, k, decreasing, coll);
+    };
+    let missing = |i: usize| match &*k {
+        Key::Int(x) => x[i] == NA_INTEGER,
+        Key::Real(x) => x[i].is_nan(),
+        Key::Cplx(x) => x[i].r.is_nan() || x[i].i.is_nan(),
+        Key::Str(x) => x[i] == na,
+        Key::Other(_) => unreachable!(),
+    };
+    if let Key::Other(t) = k {
+        return Err(CmpErr::Type(t, "orderVector1"));
+    }
+    let numna = (0..n).filter(|&i| missing(i)).count();
+    let lo = if nalast { 0 } else { numna };
+    let len = n - numna;
+    if numna > 0 {
+        let mut m = if nalast { len } else { 0 };
+        let mut v = lo;
+        for i in 0..n {
+            let pos = if missing(i) { &mut m } else { &mut v };
+            indx[*pos] = i;
+            *pos += 1;
+        }
+    }
+    if len < 2 {
+        return Ok(());
+    }
+    order_values(indx, lo, lo + len - 1, k, decreasing, coll)
 }
 
 /// `orderVector1`'s sort of `indx[lo..=hi]` by the values of an atomic key
@@ -1105,8 +1224,7 @@ pub fn do_order(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
             return Err(e.raise(cx, call));
         }
     }
-    let ans: Vec<i32> = indx.iter().map(|&i| i as i32 + 1).collect();
-    cx.build(out, |cx| Ok(cx.alloc_copy(&ans)?.finish().into()))
+    cx.build(out, |cx| Ok(cx.alloc_with(n, |i| indx[i] as i32 + 1)?.finish().into()))
 }
 
 /// `.gt(x, i, j)` in `rho` (1-based `i`, `j`) as `asInteger` reads it: how
@@ -1205,8 +1323,8 @@ pub fn do_rank(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: 
             }
         } else {
             let (na, coll) = (cx.na_string(), &crate::text::Scollator::new(cx));
-            let k = Key::of(x.bind(cx));
-            let r = order_values(&mut indx, 0, n - 1, &k, false, coll).and_then(|()| {
+            let mut k = Key::of(x.bind(cx));
+            let r = order_key(&mut indx, &mut k, None, false, na, coll).and_then(|()| {
                 (0..n - 1)
                     .map(|w| Ok(k.cmp(indx[w], indx[w + 1], true, na, coll, "equal")? == 0))
                     .collect::<Result<Vec<bool>, CmpErr>>()

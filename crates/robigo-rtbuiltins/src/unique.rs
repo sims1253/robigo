@@ -1534,34 +1534,37 @@ pub fn do_matchcall(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     })
 }
 
-/// A string as `duplicated2`'s table tells strings apart: by its CHARSXP
-/// (`NA_STRING` apart from "NA"), which the cache makes one per bytes and
-/// mark.
-///
-/// GNU R's `duplicated2` skips `duplicatedInit`, so its table hashes
-/// strings by address (`cshash`) even where `Seql` would equate two
-/// CHARSXPs (the same text marked UTF-8 and native, say): such a pair is
-/// found only when its probe sequences happen to meet, which depends on
-/// the addresses. robigo takes the outcome when they do not.
-#[derive(Clone, PartialEq, Eq, Hash)]
-enum CharKey {
-    Na,
-    Char(Vec<u8>, u8),
+/// First positions of interned CHARSXPs, including NA_STRING. Like Table,
+/// valid only within one read interval. The caller owns the strings and
+/// supplies the lookup, so a hit never copies or scans the string's bytes.
+pub(crate) struct CharIndex {
+    slots: Vec<usize>,
+    shift: u32,
 }
 
-// R: unique.c:duplicated2, cshash, sequal
-fn char_key(cx: &Cx, c: Char<'_>) -> CharKey {
-    if c == cx.na_string() {
-        return CharKey::Na;
+impl CharIndex {
+    pub(crate) fn new(n: usize) -> Self {
+        let size = (n.max(1) * 2).next_power_of_two();
+        Self { slots: vec![0; size], shift: usize::BITS - size.trailing_zeros() }
     }
-    let mark = match c.enc() {
-        _ if c.is_ascii() => 0,
-        Encoding::Native => 0,
-        Encoding::Utf8 => 1,
-        Encoding::Latin1 => 2,
-        Encoding::Bytes => 3,
-    };
-    CharKey::Char(c.bytes().to_vec(), mark)
+
+    /// Return the first position of `c`, inserting `i` if absent.
+    #[inline]
+    pub(crate) fn insert<'g>(&mut self, c: Char<'g>, i: usize, get: impl Fn(usize) -> Char<'g>) -> usize {
+        let address = c.as_ref().sexp().as_ptr() as usize;
+        let mut p = address.wrapping_mul(0x9e3779b97f4a7c15u64 as usize) >> self.shift;
+        loop {
+            let slot = self.slots[p];
+            if slot == 0 {
+                self.slots[p] = i + 1;
+                return i;
+            }
+            if get(slot - 1) == c {
+                return slot - 1;
+            }
+            p = (p + 1) & (self.slots.len() - 1);
+        }
+    }
 }
 
 /// `.Internal(make.unique(names, sep))`: each string equal to an earlier
@@ -1578,81 +1581,66 @@ pub fn do_make_unique(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
     if names.bind(cx).needs_rooted_altrep() || sep.needs_rooted_altrep() {
         return Err(not_yet(cx, Some(call), "make.unique() of a package ALTREP vector"));
     }
-    let sep = match sep.as_vector::<Char<'_>>() {
-        Some(v) if sep.sexptype() == STRSXP && v.len() == 1 => v.get(0),
-        _ => return Err(cx.error("'sep' must be a character string")),
-    };
+    if sep.sexptype() != STRSXP || sep.len() != Some(1) {
+        return Err(cx.error("'sep' must be a character string"));
+    }
     let n = names.bind(cx).len().unwrap();
     let loc = cx.locale();
-    let bytes_error = |cx: &mut Cx| cx.error("translating strings with \"bytes\" encoding is not allowed");
-    let Ok(csep) = crate::text::to_native(crate::coerce::text(sep), loc).map(Cow::into_owned) else {
-        return Err(bytes_error(cx));
-    };
-    let mut native: Vec<Vec<u8>> = Vec::with_capacity(n);
-    let mut keys: Vec<CharKey> = Vec::with_capacity(n);
-    for i in 0..n {
-        let c = names.bind(cx).as_vector::<Char<'_>>().unwrap().get(i);
-        let Ok(t) = crate::text::to_native(crate::coerce::text(c), loc).map(Cow::into_owned) else {
-            return Err(bytes_error(cx));
+    let bytes_error = || Built::fail(Diag::error("translating strings with \"bytes\" encoding is not allowed"));
+    cx.build_with(out, |cx| {
+        use std::io::Write;
+        let sep = args.get(cx, 1).as_vector::<Char<'_>>().unwrap().get(0);
+        let Ok(csep) = crate::text::to_native(crate::coerce::text(sep), loc) else {
+            return Ok(bytes_error());
         };
-        native.push(t);
-        keys.push(char_key(cx, c));
-    }
-    // the new names: (index, native bytes)
-    let mut renamed: Vec<(usize, Vec<u8>)> = Vec::new();
-    if n > 1 {
-        use std::collections::HashMap;
-        use std::collections::hash_map::Entry;
-        let mut first: HashMap<CharKey, usize> = HashMap::with_capacity(n);
-        let mut dup = vec![0usize; n];
-        for (i, k) in keys.iter().enumerate() {
-            match first.entry(k.clone()) {
-                Entry::Occupied(e) => dup[i] = *e.get() + 1,
-                Entry::Vacant(e) => {
-                    e.insert(i);
-                }
-            }
-        }
-        let mut cnts = vec![1usize; n];
-        // mkChar(buf): a native string
-        let key = |b: &[u8]| CharKey::Char(b.to_vec(), 0);
-        // allocVector(STRSXP, 1): ""
-        let mut newx: Vec<u8> = Vec::new();
-        for i in 1..n {
-            // first cannot be a duplicate
-            let dp = dup[i];
-            if dp == 0 {
-                continue;
-            }
-            // try appending 1, 2, 3, ..., n-1 until it is not already in use
-            let mut cnt = cnts[dp - 1];
-            while cnt < n {
-                newx.clear();
-                newx.extend_from_slice(&native[i]);
-                newx.extend_from_slice(&csep);
-                newx.extend_from_slice(cnt.to_string().as_bytes());
-                if !first.contains_key(&key(&newx)) {
-                    break;
-                }
-                cnt += 1;
-            }
-            // insert it
-            first.entry(key(&newx)).or_insert(i);
-            renamed.push((i, newx.clone()));
-            // cache the first unused cnt value
-            cnts[dp - 1] = cnt + 1;
-        }
-    }
-    cx.build(out, |cx| {
         let src = names.bind(cx).as_vector::<Char<'_>>().unwrap();
         let mut ans = cx.alloc_vector::<Char<'_>>(n)?;
+        let mut first = CharIndex::new(n);
+        let mut duplicates = Vec::new();
+        // R: unique.c:duplicated2 skips duplicatedInit, so hash by
+        // CHARSXP even for mixed marks. As before, distinct cache entries
+        // stay distinct (GNU R can equate them if probe paths intersect).
         for i in 0..n {
-            ans.set(i, src.get(i));
+            let c = src.get(i);
+            // translateChar checks even names that never need a suffix.
+            if c.enc() == Encoding::Bytes && !c.is_ascii() {
+                return Ok(bytes_error());
+            }
+            ans.set(i, c);
+            let j = first.insert(c, i, |j| src.get(j));
+            if j != i {
+                duplicates.push((i, j));
+            }
         }
-        for (i, b) in &renamed {
-            ans.set(*i, cx.mk_char(b, Encoding::Native)?);
+        if duplicates.is_empty() {
+            return Ok(Built::done(ans.finish()));
         }
-        Ok(ans.finish().into())
+
+        // All original names are reserved before trying the first suffix.
+        // Generated names are interned in this same interval, so a retry
+        // after GC rebuilds the index with the new addresses.
+        let mut next = vec![1usize; n];
+        let mut buf = Vec::new();
+        for (i, j) in duplicates {
+            let Ok(name) = crate::text::to_native(crate::coerce::text(src.get(i)), loc) else {
+                return Ok(bytes_error());
+            };
+            buf.clear();
+            buf.extend_from_slice(&name);
+            buf.extend_from_slice(&csep);
+            let prefix = buf.len();
+            loop {
+                buf.truncate(prefix);
+                write!(buf, "{}", next[j]).unwrap();
+                next[j] += 1;
+                let candidate = cx.mk_char_joined(&buf, buf.is_ascii(), Encoding::Native)?;
+                if first.insert(candidate, i, |k| ans.get(k)) == i {
+                    ans.set(i, candidate);
+                    break;
+                }
+            }
+        }
+        Ok(Built::done(ans.finish()))
     })
 }
 

@@ -53,11 +53,76 @@ pub fn prime() {
     let _ = &*ROOT;
 }
 
+// ICU 76.1 root, in increasing primary order. ASCII has no contractions,
+// all secondaries agree, and only case distinguishes equal primaries.
+// Zero marks a completely ignorable control, not a string terminator.
+const ASCII_PRIMARY: [u8; 128] = {
+    let order = b"\t\n\x0b\x0c\r _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut weights = [0; 128];
+    let mut i = 0;
+    while i < order.len() {
+        let c = order[i];
+        weights[c as usize] = i as u8 + 1;
+        weights[c.to_ascii_uppercase() as usize] = i as u8 + 1;
+        i += 1;
+    }
+    weights
+};
+
+#[inline]
+fn elements(s: &[u8]) -> impl Iterator<Item = (u8, u8)> {
+    s.iter().filter_map(|&c| {
+        let p = ASCII_PRIMARY[c as usize];
+        (p != 0).then_some((p, c))
+    })
+}
+
+/// The first nine primary weights of an ASCII string, packed high first
+/// (seven bits each). A difference decides root order. On a tie compare
+/// the full strings, including case, with [`root_strcoll`].
+///
+/// # Panics
+/// The input must be ASCII.
+pub fn root_ascii_prefix(s: &[u8]) -> u64 {
+    let mut key = 0;
+    for ((p, _), shift) in elements(s).zip((0..=56).rev().step_by(7)) {
+        key |= u64::from(p) << shift;
+    }
+    key
+}
+
+/// Root collation for callers that already know both inputs are ASCII.
+///
+/// # Panics
+/// A non-ASCII byte can index past the weight table.
+pub fn root_ascii_cmp(a: &[u8], b: &[u8]) -> Ordering {
+    let mut a = elements(a);
+    let mut b = elements(b);
+    let mut case = Ordering::Equal;
+    loop {
+        match (a.next(), b.next()) {
+            (Some((p, x)), Some((q, y))) if p == q => {
+                if case.is_eq() && x != y {
+                    // Lowercase before uppercase, the reverse of byte order.
+                    case = y.cmp(&x);
+                }
+            }
+            (Some((p, _)), Some((q, _))) => return p.cmp(&q),
+            (Some(_), None) => return Ordering::Greater,
+            (None, Some(_)) => return Ordering::Less,
+            (None, None) => return case,
+        }
+    }
+}
+
 /// `ucol_strcollIter(root, a, b)` for UTF-8 `a` and `b`, ill-formed
 /// sequences read as U+FFFD (as ICU's UTF-8 iterator and ICU4X read them),
 /// or [`NotFcd`] when either is not in FCD form.
 // R: util.c:Scollate
 pub fn root_strcoll(a: &[u8], b: &[u8]) -> Result<Ordering, NotFcd> {
+    if a.is_ascii() && b.is_ascii() {
+        return Ok(root_ascii_cmp(a, b));
+    }
     // ICU compares a string equal to itself, whatever its form
     if a == b {
         return Ok(Ordering::Equal);
@@ -134,6 +199,43 @@ mod tests {
         assert_eq!(s("\u{0f57}\u{0344}", "\u{0f57}\u{0344}x"), Ok(Less));
         assert_eq!(root_strcoll(b"\xff\xfe", "\u{fffd}\u{fffd}".as_bytes()), Ok(Equal));
         assert_eq!(root_strcoll(b"\xe2\x82", "\u{fffd}".as_bytes()), Ok(Equal));
+    }
+
+    #[test]
+    fn ascii_matches_icu() {
+        let check = |a: &[u8], b: &[u8]| {
+            let expected = ROOT.collator.compare_utf8(a, b);
+            assert_eq!(root_strcoll(a, b), Ok(expected), "{a:?} vs {b:?}");
+            let prefix = super::root_ascii_prefix(a).cmp(&super::root_ascii_prefix(b));
+            assert_eq!(prefix.then(expected), expected, "{a:?} vs {b:?}");
+        };
+        for x in 0..128 {
+            check(&[x], b"");
+            for y in 0..128 {
+                check(&[x], &[y]);
+                check(&[x, y], &[x.to_ascii_uppercase(), y.to_ascii_lowercase()]);
+                check(&[x, 0, y], &[x, y]);
+            }
+        }
+        let cases: &[&[u8]] = &[b"", b"aA", b"Aa", b"ab", b"aB", b"a", b"A", b"a ", b"\t", b"\n", b"\x7f", b"\x01"];
+        for a in cases {
+            for b in cases {
+                check(a, b);
+            }
+        }
+        let mut seed = 42u32;
+        let mut random = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 25) as u8
+        };
+        for _ in 0..10_000 {
+            let a: Vec<_> = (0..random() % 32).map(|_| random()).collect();
+            let mut b = a.to_ascii_uppercase();
+            check(&a, &b);
+            b.truncate(random() as usize % 32);
+            b.extend((0..random() % 16).map(|_| random()));
+            check(&a, &b);
+        }
     }
 
     #[test]
