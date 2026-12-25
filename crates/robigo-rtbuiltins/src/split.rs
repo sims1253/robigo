@@ -11,8 +11,8 @@ const NA_INTEGER: i32 = i32::MIN;
 fn pick<'g>(cx: &'g Cx, x: Ref<'g>, idx: &[usize]) -> Result<Option<Ref<'g>>, robigo_rtcore::NeedGc> {
     macro_rules! plain {
         ($ty:ty) => {{
-            let xs = x.as_vector::<$ty>().unwrap();
-            Some(cx.alloc_with::<$ty>(idx.len(), |k| xs.get(idx[k]))?.finish().into())
+            let xs = x.as_vector::<$ty>().unwrap().as_slice().unwrap();
+            Some(cx.alloc_with::<$ty>(idx.len(), |k| xs[idx[k]])?.finish().into())
         }};
     }
     Ok(match x.sexptype() {
@@ -77,14 +77,30 @@ fn split<'s>(cx: &mut Cx, s: Scope<'s>, x: Root<'_>, f: Root<'_>, out: Out<'_>) 
     // R: split-incl.c. Count into a flat index, then scatter backwards
     // so the end offsets become starts while preserving input order.
     let mut offsets = vec![0usize; nlevs + 1];
-    let fs = f.bind(cx).as_vector::<i32>().unwrap();
-    for i in 0..nobs {
-        let j = fs.get(i % nfac);
-        if j != NA_INTEGER {
-            if j < 1 || j as usize > nlevs {
-                return Err(cx.error("factor has bad level"));
+    let fs = f.bind(cx).as_vector::<i32>().unwrap().as_slice().unwrap();
+    if nfac == nobs {
+        for &j in fs {
+            if j != NA_INTEGER {
+                if j < 1 || j as usize > nlevs {
+                    return Err(cx.error("factor has bad level"));
+                }
+                offsets[j as usize - 1] += 1;
             }
-            offsets[j as usize - 1] += 1;
+        }
+    } else if nobs > 0 {
+        let mut k = 0;
+        for _ in 0..nobs {
+            let j = fs[k];
+            k += 1;
+            if k == nfac {
+                k = 0;
+            }
+            if j != NA_INTEGER {
+                if j < 1 || j as usize > nlevs {
+                    return Err(cx.error("factor has bad level"));
+                }
+                offsets[j as usize - 1] += 1;
+            }
         }
     }
     let mut total = 0;
@@ -93,12 +109,24 @@ fn split<'s>(cx: &mut Cx, s: Scope<'s>, x: Root<'_>, f: Root<'_>, out: Out<'_>) 
         *end = total;
     }
     let mut idx = vec![0usize; total];
-    for i in (0..nobs).rev() {
-        let j = fs.get(i % nfac);
-        if j != NA_INTEGER {
-            let start = &mut offsets[j as usize - 1];
-            *start -= 1;
-            idx[*start] = i;
+    if nfac == nobs {
+        for (i, &j) in fs.iter().enumerate().rev() {
+            if j != NA_INTEGER {
+                let start = &mut offsets[j as usize - 1];
+                *start -= 1;
+                idx[*start] = i;
+            }
+        }
+    } else if nobs > 0 {
+        let mut k = nobs % nfac;
+        for i in (0..nobs).rev() {
+            k = if k == 0 { nfac - 1 } else { k - 1 };
+            let j = fs[k];
+            if j != NA_INTEGER {
+                let start = &mut offsets[j as usize - 1];
+                *start -= 1;
+                idx[*start] = i;
+            }
         }
     }
     // the second pass's copy, for a type its switch takes; another type is
@@ -161,7 +189,14 @@ fn split<'s>(cx: &mut Cx, s: Scope<'s>, x: Root<'_>, f: Root<'_>, out: Out<'_>) 
                 if let Some(nm) = names {
                     let ix = &idx[offsets[j]..offsets[j + 1]];
                     let nmj = group.capture(cx, |cx, o| {
-                        cx.build(o, |cx| Ok(pick(cx, nm.bind(cx), ix)?.expect("checked character names")))
+                        cx.build(o, |cx| {
+                            let src = nm.bind(cx).as_vector::<Char<'_>>().expect("robigo: checked: character names");
+                            let mut r = cx.alloc_vector::<Char<'_>>(ix.len())?;
+                            for (k, &i) in ix.iter().enumerate() {
+                                r.set(k, src.get(i));
+                            }
+                            Ok(r.finish().into())
+                        })
                     })?;
                     crate::attrib::set::set_attrib(cx, piece, b"names", nmj)?;
                 }
