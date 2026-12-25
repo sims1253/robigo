@@ -1484,6 +1484,17 @@ pub(crate) enum Elts<'g> {
 }
 
 impl<'g> Elts<'g> {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Elts::Lgl(v) => v.len(),
+            Elts::Int(v) => v.len(),
+            Elts::Real(v) => v.len(),
+            Elts::Cplx(v) => v.len(),
+            Elts::Str(v) => v.len(),
+            Elts::Raw(v) => v.len(),
+        }
+    }
+
     pub(crate) fn of(cx: &'g Cx, v: Ref<'g>, n: usize) -> Elts<'g> {
         match v.view() {
             View::Lgl(a) => Elts::Lgl((0..n).map(|i| a.get(i).0).collect()),

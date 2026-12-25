@@ -1512,13 +1512,30 @@ fn onexit_in(cx: &mut Cx, call: Root<'_>, ac: Root<'_>, rho: Root<'_>, out: Out<
     })
 }
 
+/// Threshold above which `substitute` switches symbol deduplication and lookup
+/// from linear slices to sorted-slice binary search, avoiding heap/hash overhead
+/// on common small expressions while eliminating O(U^2) / O(N*U) traps.
+const SMALL_SUBSTITUTE_SYMS: usize = 16;
+
+type Found<'g> = Option<Vec<(Sexp, Option<Ref<'g>>)>>;
+
+#[inline]
+fn found_get<'g>(f: &[(Sexp, Option<Ref<'g>>)], s: Sexp) -> Option<Option<Ref<'g>>> {
+    if f.len() <= SMALL_SUBSTITUTE_SYMS {
+        f.iter().find(|&&(k, _)| k == s).map(|&(_, r)| r)
+    } else {
+        // Symbols are immortal (never moved by GC), so `addr()` is stable.
+        f.binary_search_by_key(&s.addr(), |&(k, _)| k.addr()).ok().map(|i| f[i].1)
+    }
+}
+
 // R: coerce.c:substitute
 fn substitute<'g>(cx: &'g Cx, lang: Ref<'g>, found: &Found<'g>) -> Result<Ref<'g>, robigo_rtcore::NeedGc> {
     match lang.sexptype() {
         PROMSXP => substitute(cx, prexpr(cx, lang), found),
         SYMSXP => {
             if let Some(f) = found
-                && let Some(&Some(t)) = f.get(&lang)
+                && let Some(Some(t)) = found_get(f, lang.sexp())
             {
                 if t.sexptype() == PROMSXP {
                     let mut t = t;
@@ -1551,18 +1568,14 @@ fn prexpr<'g>(cx: &'g Cx, p: Ref<'g>) -> Ref<'g> {
     }
 }
 
-type Found<'g> = Option<std::collections::HashMap<Ref<'g>, Option<Ref<'g>>>>;
-
 // R: coerce.c:substituteList
 fn substitute_list<'g>(cx: &'g Cx, el: Ref<'g>, found: &Found<'g>) -> Result<Ref<'g>, robigo_rtcore::NeedGc> {
     let dots = prims::state(cx).syms.dots;
-    // SAFETY: `dots` is an immortal symbol of this isolate.
-    let dots_ref = unsafe { Ref::from_sexp(dots, cx) };
     let mut items: Vec<(Ref<'g>, Ref<'g>, bool)> = Vec::new(); // (value, tag, lang cell)
     let mut c = el.as_cons();
     while let Some(cell) = c {
         if cell.car().sexp() == dots {
-            let h = found.as_ref().and_then(|f| f.get(&dots_ref).copied());
+            let h = found.as_ref().and_then(|f| found_get(f, dots));
             match h {
                 // R: coerce.c:substituteList: unbound `...` becomes LCONS(R_DotsSymbol, R_NilValue)
                 None | Some(None) => items.push((cell.car(), cx.nil(), true)),
@@ -1597,18 +1610,19 @@ fn substitute_list<'g>(cx: &'g Cx, el: Ref<'g>, found: &Found<'g>) -> Result<Ref
     Ok(tail)
 }
 
-fn symbols_of<'g>(cx: &'g Cx, e: Ref<'g>, seen: &mut std::collections::HashSet<Ref<'g>>, acc: &mut Vec<Sexp>) {
+fn symbols_of<'g>(cx: &'g Cx, e: Ref<'g>, acc: &mut Vec<Sexp>) {
     match e.sexptype() {
         SYMSXP => {
-            if seen.insert(e) {
-                acc.push(e.sexp());
+            let s = e.sexp();
+            if acc.len() >= SMALL_SUBSTITUTE_SYMS || !acc.contains(&s) {
+                acc.push(s);
             }
         }
-        PROMSXP => symbols_of(cx, prexpr(cx, e), seen, acc),
+        PROMSXP => symbols_of(cx, prexpr(cx, e), acc),
         LANGSXP | LISTSXP => {
             let mut c = e.as_cons();
             while let Some(cell) = c {
-                symbols_of(cx, cell.car(), seen, acc);
+                symbols_of(cx, cell.car(), acc);
                 c = cell.cdr().as_cons();
             }
         }
@@ -1621,6 +1635,8 @@ fn symbols_of<'g>(cx: &'g Cx, e: Ref<'g>, seen: &mut std::collections::HashSet<R
 const LIST_ENV_HASH_MIN: usize = 29;
 
 // R: coerce.c:do_substitute, VectorToPairList
+#[cold]
+#[inline(never)]
 fn list_env<'s>(cx: &mut Cx, s: Scope<'s>, env: Root<'_>) -> RResult<Root<'s>> {
     let base = s.root(cx, cx.base_env());
     let (is_list, n) = {
@@ -1912,6 +1928,148 @@ fn check_found<'s>(cx: &mut Cx, dots: Sexp, sym: Sexp, r: Root<'s>) -> RResult<O
     Ok(Some(r))
 }
 
+/// Direct O(N log U) scan of a pairlist for `substitute(expr, pairlist)` without
+/// allocating an environment; first match for a duplicate tag wins.
+/// Requires `syms` to be sorted by `Sexp::addr` when `syms.len() > SMALL_SUBSTITUTE_SYMS`.
+#[cold]
+#[inline(never)]
+fn substitute_find_pairlist<'s>(
+    cx: &mut Cx,
+    s: Scope<'s>,
+    pl: Root<'_>,
+    syms: &[Sexp],
+    dots: Sexp,
+    found: &mut Vec<(Sexp, Option<Root<'s>>)>,
+) -> RResult<()> {
+    let matched: Vec<Option<Root<'s>>> = {
+        let mut vals: Vec<Option<Ref<'_>>> = vec![None; syms.len()];
+        if !syms.is_empty() {
+            let mut remaining = syms.len();
+            let mut c = pl.bind(cx).as_cons();
+            while let Some(cell) = c {
+                let tag = cell.tag();
+                if tag.sexptype() == SYMSXP {
+                    let ts = tag.sexp();
+                    let idx = if syms.len() <= SMALL_SUBSTITUTE_SYMS {
+                        syms.iter().position(|&k| k == ts)
+                    } else {
+                        syms.binary_search_by_key(&ts.addr(), |k| k.addr()).ok()
+                    };
+                    if let Some(idx) = idx
+                        && vals[idx].is_none()
+                    {
+                        vals[idx] = Some(cell.car());
+                        remaining -= 1;
+                        if remaining == 0 {
+                            break;
+                        }
+                    }
+                }
+                c = cell.cdr().as_cons();
+            }
+        }
+        vals.into_iter().map(|opt| opt.map(|r| s.root(cx, r))).collect()
+    };
+    for (&sym, r_opt) in syms.iter().zip(matched) {
+        let entry = match r_opt {
+            Some(r) => check_found(cx, dots, sym, r)?,
+            None => None,
+        };
+        found.push((sym, entry));
+    }
+    Ok(())
+}
+
+/// Direct O(N log U) scan of a `VECSXP` + `names` for `substitute(expr, list)`
+/// without allocating an environment; validates non-ASCII names left-to-right
+/// like `VectorToPairList` and keeps the first match for duplicate names.
+#[cold]
+#[inline(never)]
+fn substitute_find_list<'s>(
+    cx: &mut Cx,
+    s: Scope<'s>,
+    list_r: Root<'_>,
+    syms: &[Sexp],
+    dots: Sexp,
+    found: &mut Vec<(Sexp, Option<Root<'s>>)>,
+) -> RResult<()> {
+    let loc = cx.locale();
+    let mut bad_enc: Option<String> = None;
+    let matched: Vec<Option<Root<'s>>> = {
+        let v = list_r.bind(cx);
+        let mut vals: Vec<Option<Ref<'_>>> = vec![None; syms.len()];
+        if let View::List(l) = v.view()
+            && let Some(nms) = robigo_rtbuiltins::attrib::names(v).and_then(|n| n.as_vector::<Char<'_>>())
+        {
+            let mut names: Vec<(&[u8], usize)> = Vec::with_capacity(syms.len());
+            for (idx, &sym) in syms.iter().enumerate() {
+                // SAFETY: immortal symbol of this isolate.
+                let sr = unsafe { Ref::from_sexp(sym, cx) }.as_sym().unwrap();
+                names.push((sr.name_bytes(), idx));
+            }
+            if names.len() > SMALL_SUBSTITUTE_SYMS {
+                names.sort_unstable_by_key(|&(k, _)| k);
+            }
+            let find_idx = |b: &[u8]| -> Option<usize> {
+                if names.len() <= SMALL_SUBSTITUTE_SYMS {
+                    names.iter().find(|&&(k, _)| k == b).map(|&(_, i)| i)
+                } else {
+                    names.binary_search_by_key(&b, |&(k, _)| k).ok().map(|p| names[p].1)
+                }
+            };
+            let len = l.len().min(nms.len());
+            for i in 0..len {
+                let c = nms.get(i);
+                let b = c.bytes();
+                if b.is_empty() {
+                    continue;
+                }
+                if c.is_ascii() {
+                    if let Some(idx) = find_idx(b)
+                        && vals[idx].is_none()
+                    {
+                        vals[idx] = Some(l.get(i));
+                    }
+                } else {
+                    match robigo_rtbuiltins::text::to_native(robigo_rtbuiltins::coerce::text(c), loc) {
+                        Ok(nb) => {
+                            if let Some(idx) = find_idx(nb.as_ref())
+                                && vals[idx].is_none()
+                            {
+                                vals[idx] = Some(l.get(i));
+                            }
+                        }
+                        Err(err) => {
+                            bad_enc = Some(err.to_string());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        vals.into_iter().map(|opt| opt.map(|r| s.root(cx, r))).collect()
+    };
+    if let Some(msg) = bad_enc {
+        return Err(cx.error(&msg));
+    }
+    for (&sym, r_opt) in syms.iter().zip(matched) {
+        let entry = match r_opt {
+            Some(r) => check_found(cx, dots, sym, r)?,
+            None => None,
+        };
+        found.push((sym, entry));
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn sort_syms_dedup(v: &mut Vec<Sexp>) {
+    // Symbols are immortal (never moved by GC), so `addr()` is stable.
+    v.sort_unstable_by_key(|s| s.addr());
+    v.dedup();
+}
+
 fn substitute_in(cx: &mut Cx, call: Root<'_>, ac: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
         let a = match_formals(cx, s, call, ac, &[b"expr", b"env"])?;
@@ -1942,16 +2100,20 @@ fn substitute_in(cx: &mut Cx, call: Root<'_>, ac: Root<'_>, rho: Root<'_>, out: 
         let o = s.out(cx);
         let expr = o.root();
         cx.duplicate(a[0], o)?;
-        // Collect unique symbols referenced in `expr` in O(E).
+        // Collect unique symbols referenced in `expr` (linear up to
+        // `SMALL_SUBSTITUTE_SYMS`, sorted + deduped above that).
         let syms = {
-            let mut seen = std::collections::HashSet::new();
             let mut v = Vec::new();
-            symbols_of(cx, expr.bind(cx), &mut seen, &mut v);
+            symbols_of(cx, expr.bind(cx), &mut v);
+            if v.len() > SMALL_SUBSTITUTE_SYMS {
+                sort_syms_dedup(&mut v);
+            }
             v
         };
         let dots = prims::state(cx).syms.dots;
-        let mut found: Vec<(Sexp, Option<Root<'_>>)> = Vec::with_capacity(syms.len());
         let has_env = !matches!(sub_env, SubEnv::None);
+        let mut found: Vec<(Sexp, Option<Root<'_>>)> =
+            if has_env { Vec::with_capacity(syms.len()) } else { Vec::new() };
         match sub_env {
             SubEnv::None => {}
             SubEnv::Env(env) => {
@@ -1971,118 +2133,11 @@ fn substitute_in(cx: &mut Cx, call: Root<'_>, ac: Root<'_>, rho: Root<'_>, out: 
                     found.push((sym, check_found(cx, dots, sym, r)?));
                 }
             }
-            SubEnv::Pairlist(pl) => {
-                // Direct O(N + U) scan: walk the pairlist once without allocating
-                // an environment or copying the list; first match for a duplicate tag wins.
-                let matched: Vec<Option<Root<'_>>> = {
-                    let mut vals: Vec<Option<Ref<'_>>> = vec![None; syms.len()];
-                    if !syms.is_empty() {
-                        let mut sym_idx: std::collections::HashMap<Ref<'_>, usize> =
-                            std::collections::HashMap::with_capacity(syms.len());
-                        for (idx, &sym) in syms.iter().enumerate() {
-                            // SAFETY: immortal symbol of this isolate.
-                            sym_idx.insert(unsafe { Ref::from_sexp(sym, cx) }, idx);
-                        }
-                        let mut remaining = syms.len();
-                        let mut c = pl.bind(cx).as_cons();
-                        while let Some(cell) = c {
-                            let tag = cell.tag();
-                            if tag.sexptype() == SYMSXP
-                                && let Some(&idx) = sym_idx.get(&tag)
-                                && vals[idx].is_none()
-                            {
-                                vals[idx] = Some(cell.car());
-                                remaining -= 1;
-                                if remaining == 0 {
-                                    break;
-                                }
-                            }
-                            c = cell.cdr().as_cons();
-                        }
-                    }
-                    vals.into_iter().map(|opt| opt.map(|r| s.root(cx, r))).collect()
-                };
-                for (sym, r_opt) in syms.into_iter().zip(matched) {
-                    let entry = match r_opt {
-                        Some(r) => check_found(cx, dots, sym, r)?,
-                        None => None,
-                    };
-                    found.push((sym, entry));
-                }
-            }
-            SubEnv::List(list_r) => {
-                // Direct O(N + U) scan over VECSXP + names without allocating an
-                // environment; validates non-ASCII names left-to-right like VectorToPairList
-                // and keeps the first match for duplicate names.
-                let loc = cx.locale();
-                let mut bad_enc: Option<String> = None;
-                let matched: Vec<Option<Root<'_>>> = {
-                    let v = list_r.bind(cx);
-                    let mut vals: Vec<Option<Ref<'_>>> = vec![None; syms.len()];
-                    if let View::List(l) = v.view()
-                        && let Some(nms) = robigo_rtbuiltins::attrib::names(v).and_then(|n| n.as_vector::<Char<'_>>())
-                    {
-                        let mut name_idx: std::collections::HashMap<&[u8], usize> =
-                            std::collections::HashMap::with_capacity(syms.len());
-                        for (idx, &sym) in syms.iter().enumerate() {
-                            // SAFETY: immortal symbol of this isolate.
-                            let sr = unsafe { Ref::from_sexp(sym, cx) }.as_sym().unwrap();
-                            name_idx.insert(sr.name_bytes(), idx);
-                        }
-                        let len = l.len().min(nms.len());
-                        for i in 0..len {
-                            let c = nms.get(i);
-                            let b = c.bytes();
-                            if b.is_empty() {
-                                continue;
-                            }
-                            if c.is_ascii() {
-                                if let Some(&idx) = name_idx.get(b)
-                                    && vals[idx].is_none()
-                                {
-                                    vals[idx] = Some(l.get(i));
-                                }
-                            } else {
-                                match robigo_rtbuiltins::text::to_native(robigo_rtbuiltins::coerce::text(c), loc) {
-                                    Ok(nb) => {
-                                        if let Some(&idx) = name_idx.get(nb.as_ref())
-                                            && vals[idx].is_none()
-                                        {
-                                            vals[idx] = Some(l.get(i));
-                                        }
-                                    }
-                                    Err(err) => {
-                                        bad_enc = Some(err.to_string());
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    vals.into_iter().map(|opt| opt.map(|r| s.root(cx, r))).collect()
-                };
-                if let Some(msg) = bad_enc {
-                    return Err(cx.error(&msg));
-                }
-                for (sym, r_opt) in syms.into_iter().zip(matched) {
-                    let entry = match r_opt {
-                        Some(r) => check_found(cx, dots, sym, r)?,
-                        None => None,
-                    };
-                    found.push((sym, entry));
-                }
-            }
+            SubEnv::Pairlist(pl) => substitute_find_pairlist(cx, s, pl, &syms, dots, &mut found)?,
+            SubEnv::List(list_r) => substitute_find_list(cx, s, list_r, &syms, dots, &mut found)?,
         }
         cx.build(out, |cx| {
-            let f: Found<'_> = has_env.then(|| {
-                let mut map = std::collections::HashMap::with_capacity(found.len());
-                for &(sym, r) in &found {
-                    // SAFETY: immortal symbol of this isolate.
-                    let key = unsafe { Ref::from_sexp(sym, cx) };
-                    map.insert(key, r.map(|r| r.bind(cx)));
-                }
-                map
-            });
+            let f: Found<'_> = has_env.then(|| found.iter().map(|&(sym, r)| (sym, r.map(|r| r.bind(cx)))).collect());
             let lst = cx.cons(expr.bind(cx), cx.nil())?;
             let r = substitute_list(cx, lst, &f)?;
             Ok(r.as_cons().map_or(cx.nil(), |c| c.car()))

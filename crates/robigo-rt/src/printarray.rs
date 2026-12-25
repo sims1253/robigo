@@ -127,6 +127,7 @@ fn print_typed_matrix(
     warnings: &mut Vec<(usize, &'static str)>,
 ) -> Result<(), String> {
     let dec_warn = robigo_text::num::decimal_mark_warning(dec, pp);
+    debug_assert!(!print_ij || offset.saturating_add(c.saturating_mul(r)) <= elts.len());
     let gap = data.gap;
     // _PRINT_INIT_rl_rn
     let mut rlabw = match &labels.rl {

@@ -2511,6 +2511,7 @@ const FILL_GENERIC: u32 = 2;
 /// to (made once, shared with the frame), the `...` list's element, a
 /// `Bc` constant, or R_MissingArg. The list's cells count nothing (the
 /// promises' list reference is kept by rtcore's residues).
+#[cold]
 fn fill_promargs(cx: &mut Cx, id: ContextId, data: usize, out: Out<'_>) -> RResult<()> {
     // SAFETY: `data` is the `FillData` of the record's `apply` frame, live
     // while the record is (the filler runs only on a live record).
@@ -2533,8 +2534,10 @@ fn fill_promargs(cx: &mut Cx, id: ContextId, data: usize, out: Out<'_>) -> RResu
         let missing = cx.missing_arg().sexp();
         let dots_sym = prims::state(cx).syms.dots;
         // Advancing GC-rooted cursors for `...` and `call.cdr()` to avoid O(N^2) walks.
-        let mut dots_cur: Option<(usize, Root<'_>)> = None;
-        let mut call_cur: Option<(usize, Root<'_>)> = None;
+        let dots_r = s.root(cx, cx.nil());
+        let mut dots_k = usize::MAX;
+        let call_r = s.root(cx, cx.nil());
+        let mut call_p = usize::MAX;
         for j in 0..n {
             // SAFETY: slot `j` of this scope's frame.
             let slot = unsafe { vals.add(j) };
@@ -2545,41 +2548,26 @@ fn fill_promargs(cx: &mut Cx, id: ContextId, data: usize, out: Out<'_>) -> RResu
                     // the k-th element of the frame's `...` list
                     // SAFETY: the rooted frame and cursor, read without running code.
                     let (cell, car) = unsafe {
-                        if let Some((cur_k, cur_r)) = dots_cur
-                            && cur_k <= k
-                        {
-                            let mut h = cur_r.bind(cx).sexp();
-                            for _ in cur_k..k {
-                                h = h.cdr();
-                            }
-                            (h, h.car())
+                        let (mut h, start) = if dots_k <= k {
+                            (dots_r.bind(cx).sexp(), dots_k)
                         } else {
                             match cx.var_lookup_raw(dots_sym, frame.bind(cx).sexp()) {
-                                RawBinding::Value(mut h) if h.typ() == DOTSXP => {
-                                    for _ in 0..k {
-                                        h = h.cdr();
-                                    }
-                                    (h, h.car())
-                                }
+                                RawBinding::Value(h) if h.typ() == DOTSXP => (h, 0),
                                 _ => {
                                     return Err(
                                         cx.error("robigo: 'promargs' after '...' was rebound is not implemented yet")
                                     );
                                 }
                             }
+                        };
+                        for _ in start..k {
+                            h = h.cdr();
                         }
+                        (h, h.car())
                     };
-                    match &mut dots_cur {
-                        Some((cur_k, cur_r)) => {
-                            *cur_k = k;
-                            // SAFETY: `cell` is a live DOTSXP cell reachable from `frame`.
-                            cur_r.reset(cx).set(cx, unsafe { Ref::from_sexp(cell, cx) });
-                        }
-                        None => {
-                            // SAFETY: `cell` is a live DOTSXP cell reachable from `frame`.
-                            dots_cur = Some((k, s.root(cx, unsafe { Ref::from_sexp(cell, cx) })));
-                        }
-                    }
+                    dots_k = k;
+                    // SAFETY: `cell` is a live DOTSXP cell reachable from `frame`.
+                    dots_r.reset(cx).set(cx, unsafe { Ref::from_sexp(cell, cx) });
                     car
                 }
                 Went::Formal { formal, pos } => {
@@ -2594,26 +2582,19 @@ fn fill_promargs(cx: &mut Cx, id: ContextId, data: usize, out: Out<'_>) -> RResu
                     let pos = pos as usize;
                     // SAFETY: the rooted call's arguments and cursor.
                     let (cell, car) = unsafe {
-                        let (mut el, start) = match call_cur {
-                            Some((cur_p, cur_r)) if cur_p <= pos => (cur_r.bind(cx).sexp(), cur_p),
-                            _ => (call.bind(cx).sexp().cdr(), 0),
+                        let (mut el, start) = if call_p <= pos {
+                            (call_r.bind(cx).sexp(), call_p)
+                        } else {
+                            (call.bind(cx).sexp().cdr(), 0)
                         };
                         for _ in start..pos {
                             el = el.cdr();
                         }
                         (el, el.car())
                     };
-                    match &mut call_cur {
-                        Some((cur_p, cur_r)) => {
-                            *cur_p = pos;
-                            // SAFETY: `cell` is a live cons cell of `call`.
-                            cur_r.reset(cx).set(cx, unsafe { Ref::from_sexp(cell, cx) });
-                        }
-                        None => {
-                            // SAFETY: `cell` is a live cons cell of `call`.
-                            call_cur = Some((pos, s.root(cx, unsafe { Ref::from_sexp(cell, cx) })));
-                        }
-                    }
+                    call_p = pos;
+                    // SAFETY: `cell` is a live cons cell of `call`.
+                    call_r.reset(cx).set(cx, unsafe { Ref::from_sexp(cell, cx) });
                     car
                 }
             };

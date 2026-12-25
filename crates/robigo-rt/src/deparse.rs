@@ -99,224 +99,246 @@ impl Stop {
 
 type DResult = Result<(), Stop>;
 
-/// Capability interface for deparsing: [`ReadOnly`] runs under `&Cx` with zero
-/// rooting overhead and errors if forcing/evaluation is needed; [`Forcing`]
-/// runs under `&mut Cx` in a single pass with zero restarts, pinning active
-/// ancestors in a scoped global stack and releasing them as frames unwind.
-trait DeparseCx {
-    type Handle: Copy;
-
-    fn cx(&self) -> &Cx;
-    fn bind(&self, h: Self::Handle) -> Ref<'_>;
-    fn pin_child(&mut self, parent: Self::Handle, f: impl for<'a> FnOnce(&'a Cx, Ref<'a>) -> Ref<'a>) -> Self::Handle;
-    fn pin_child_opt(
-        &mut self,
-        parent: Self::Handle,
-        f: impl for<'a> FnOnce(&'a Cx, Ref<'a>) -> Option<Ref<'a>>,
-    ) -> Option<Self::Handle>;
-    fn replace_pin(
-        &mut self,
-        slot: Self::Handle,
-        f: impl for<'a> FnOnce(&'a Cx, Ref<'a>) -> Option<Ref<'a>>,
-    ) -> Option<Self::Handle>;
-    fn mark(&self) -> usize;
-    fn release_to(&mut self, mark: usize);
-
-    fn force_promise(&mut self, h: Self::Handle) -> Result<Self::Handle, Stop>;
-    fn eval_s4(&mut self, h: Self::Handle) -> Result<(Option<Self::Handle>, Option<Self::Handle>), Stop>;
-    fn eval_srcref(&mut self, h: Self::Handle) -> Result<Vec<Vec<u8>>, Stop>;
-    fn materialize_altrep(&mut self, h: Self::Handle) -> Result<Self::Handle, Stop>;
+/// Unified object handle for [`State`]: either a direct `Ref` under
+/// [`DeparseMode::ReadOnly`] (zero rooting overhead) or an index into
+/// [`DeparseMode::Forcing`]'s global root stack (updated across moving GCs).
+#[derive(Clone, Copy)]
+enum Handle<'g> {
+    Ref(Ref<'g>),
+    Pin(usize),
 }
 
-struct ReadOnly<'g>(&'g Cx);
-
-impl<'g> DeparseCx for ReadOnly<'g> {
-    type Handle = Ref<'g>;
-
-    #[inline(always)]
-    fn cx(&self) -> &Cx {
-        self.0
-    }
-
-    #[inline(always)]
-    fn bind(&self, h: Ref<'g>) -> Ref<'_> {
-        h
-    }
-
-    #[inline(always)]
-    fn pin_child(&mut self, parent: Ref<'g>, f: impl for<'a> FnOnce(&'a Cx, Ref<'a>) -> Ref<'a>) -> Ref<'g> {
-        f(self.0, parent)
-    }
-
-    #[inline(always)]
-    fn pin_child_opt(
-        &mut self,
-        parent: Ref<'g>,
-        f: impl for<'a> FnOnce(&'a Cx, Ref<'a>) -> Option<Ref<'a>>,
-    ) -> Option<Ref<'g>> {
-        f(self.0, parent)
-    }
-
-    #[inline(always)]
-    fn replace_pin(
-        &mut self,
-        slot: Ref<'g>,
-        f: impl for<'a> FnOnce(&'a Cx, Ref<'a>) -> Option<Ref<'a>>,
-    ) -> Option<Ref<'g>> {
-        f(self.0, slot)
-    }
-
-    #[inline(always)]
-    fn mark(&self) -> usize {
-        0
-    }
-
-    #[inline(always)]
-    fn release_to(&mut self, _mark: usize) {}
-
-    fn force_promise(&mut self, _h: Ref<'g>) -> Result<Ref<'g>, Stop> {
-        Err(UNFORCED.into())
-    }
-
-    fn eval_s4(&mut self, _h: Ref<'g>) -> Result<(Option<Ref<'g>>, Option<Ref<'g>>), Stop> {
-        Err("robigo: deparse of an S4 object is not implemented yet".into())
-    }
-
-    fn eval_srcref(&mut self, _h: Ref<'g>) -> Result<Vec<Vec<u8>>, Stop> {
-        Err("robigo: deparse from a srcref outside print and deparse is not implemented yet".into())
-    }
-
-    fn materialize_altrep(&mut self, _h: Ref<'g>) -> Result<Ref<'g>, Stop> {
-        Err("robigo: deparse of a package ALTREP vector is not implemented yet".into())
-    }
+enum DeparseMode<'g> {
+    ReadOnly(&'g Cx),
+    Forcing {
+        cx: &'g mut Cx,
+        globals: Vec<robigo_rtcore::Global>,
+        /// Cached `methods::getClassDef` for the duration of this deparse call
+        /// (GNU R caches `R_getClassDef` statically in `deparse.c:906`).
+        get_class_def: Option<robigo_rtcore::Global>,
+    },
 }
 
-struct Forcing<'m> {
-    cx: &'m mut Cx,
-    globals: Vec<robigo_rtcore::Global>,
-    /// Cached `methods::getClassDef` for the duration of this deparse call
-    /// (GNU R caches `R_getClassDef` statically in `deparse.c:906`).
-    get_class_def: Option<robigo_rtcore::Global>,
-}
+/// Non-generic capability wrapper for deparsing: avoids monomorphizing the
+/// entire deparse traversal twice across `&Cx` and `&mut Cx`.
+struct DeparseCx<'g>(DeparseMode<'g>);
 
-impl<'m> Forcing<'m> {
-    fn new(cx: &'m mut Cx, root: robigo_rtcore::Root<'_>) -> (Self, usize) {
-        let g = cx.global(root.bind(cx));
-        (Self { cx, globals: vec![g], get_class_def: None }, 0)
-    }
-
-    #[inline]
-    fn push_global(&mut self, g: robigo_rtcore::Global) -> usize {
-        let idx = self.globals.len();
-        self.globals.push(g);
-        idx
-    }
-}
-
-impl Drop for Forcing<'_> {
+impl Drop for DeparseCx<'_> {
     fn drop(&mut self) {
-        for g in self.globals.drain(..) {
-            self.cx.release_global(g);
-        }
-        if let Some(g) = self.get_class_def.take() {
-            self.cx.release_global(g);
+        if let DeparseMode::Forcing { cx, globals, get_class_def } = &mut self.0 {
+            for g in globals.drain(..) {
+                cx.release_global(g);
+            }
+            if let Some(g) = get_class_def.take() {
+                cx.release_global(g);
+            }
         }
     }
 }
 
-impl DeparseCx for Forcing<'_> {
-    type Handle = usize;
+impl<'g> DeparseCx<'g> {
+    fn read_only(cx: &'g Cx) -> Self {
+        Self(DeparseMode::ReadOnly(cx))
+    }
+
+    fn forcing(cx: &'g mut Cx, root: robigo_rtcore::Root<'_>) -> (Self, Handle<'g>) {
+        let g = cx.global(root.bind(cx));
+        (Self(DeparseMode::Forcing { cx, globals: vec![g], get_class_def: None }), Handle::Pin(0))
+    }
 
     #[inline(always)]
     fn cx(&self) -> &Cx {
-        self.cx
+        match &self.0 {
+            DeparseMode::ReadOnly(cx) => cx,
+            DeparseMode::Forcing { cx, .. } => cx,
+        }
     }
 
     #[inline(always)]
-    fn bind(&self, h: usize) -> Ref<'_> {
-        self.globals[h].bind(self.cx)
+    fn bind(&self, h: Handle<'g>) -> Ref<'_> {
+        match (&self.0, h) {
+            (DeparseMode::ReadOnly(_), Handle::Ref(r)) => r,
+            (DeparseMode::Forcing { cx, globals, .. }, Handle::Pin(i)) => globals[i].bind(cx),
+            _ => unreachable!("robigo: mismatched DeparseCx handle"),
+        }
     }
 
-    #[inline]
-    fn pin_child(&mut self, parent: usize, f: impl for<'a> FnOnce(&'a Cx, Ref<'a>) -> Ref<'a>) -> usize {
-        let g = {
-            let r = f(&*self.cx, self.globals[parent].bind(&*self.cx));
-            self.cx.global(r)
-        };
-        self.push_global(g)
+    #[inline(never)]
+    fn pin_child(&mut self, parent: Handle<'g>, f: for<'a> fn(&'a Cx, Ref<'a>) -> Ref<'a>) -> Handle<'g> {
+        match (&mut self.0, parent) {
+            (DeparseMode::ReadOnly(cx), Handle::Ref(r)) => Handle::Ref(f(cx, r)),
+            (DeparseMode::Forcing { cx, globals, .. }, Handle::Pin(i)) => {
+                let g = {
+                    let r = f(cx, globals[i].bind(cx));
+                    cx.global(r)
+                };
+                let idx = globals.len();
+                globals.push(g);
+                Handle::Pin(idx)
+            }
+            _ => unreachable!("robigo: mismatched DeparseCx handle"),
+        }
     }
 
-    #[inline]
+    #[inline(never)]
     fn pin_child_opt(
         &mut self,
-        parent: usize,
-        f: impl for<'a> FnOnce(&'a Cx, Ref<'a>) -> Option<Ref<'a>>,
-    ) -> Option<usize> {
-        let g = {
-            let r = f(&*self.cx, self.globals[parent].bind(&*self.cx))?;
-            self.cx.global(r)
-        };
-        Some(self.push_global(g))
+        parent: Handle<'g>,
+        f: for<'a> fn(&'a Cx, Ref<'a>) -> Option<Ref<'a>>,
+    ) -> Option<Handle<'g>> {
+        match (&mut self.0, parent) {
+            (DeparseMode::ReadOnly(cx), Handle::Ref(r)) => f(cx, r).map(Handle::Ref),
+            (DeparseMode::Forcing { cx, globals, .. }, Handle::Pin(i)) => {
+                let g = {
+                    let r = f(cx, globals[i].bind(cx))?;
+                    cx.global(r)
+                };
+                let idx = globals.len();
+                globals.push(g);
+                Some(Handle::Pin(idx))
+            }
+            _ => unreachable!("robigo: mismatched DeparseCx handle"),
+        }
     }
 
-    #[inline]
+    #[inline(never)]
     fn replace_pin(
         &mut self,
-        slot: usize,
-        f: impl for<'a> FnOnce(&'a Cx, Ref<'a>) -> Option<Ref<'a>>,
-    ) -> Option<usize> {
-        let g = {
-            let r = f(&*self.cx, self.globals[slot].bind(&*self.cx))?;
-            self.cx.global(r)
-        };
-        let old = std::mem::replace(&mut self.globals[slot], g);
-        self.cx.release_global(old);
-        Some(slot)
+        slot: Handle<'g>,
+        f: for<'a> fn(&'a Cx, Ref<'a>) -> Option<Ref<'a>>,
+    ) -> Option<Handle<'g>> {
+        match (&mut self.0, slot) {
+            (DeparseMode::ReadOnly(cx), Handle::Ref(r)) => f(cx, r).map(Handle::Ref),
+            (DeparseMode::Forcing { cx, globals, .. }, Handle::Pin(i)) => {
+                let g = {
+                    let r = f(cx, globals[i].bind(cx))?;
+                    cx.global(r)
+                };
+                let old = std::mem::replace(&mut globals[i], g);
+                cx.release_global(old);
+                Some(Handle::Pin(i))
+            }
+            _ => unreachable!("robigo: mismatched DeparseCx handle"),
+        }
+    }
+
+    #[inline(never)]
+    fn pin_list_elt(&mut self, parent: Handle<'g>, k: usize) -> Handle<'g> {
+        #[inline(always)]
+        fn get(r: Ref<'_>, k: usize) -> Ref<'_> {
+            match r.view() {
+                robigo_rtcore::View::List(l) | robigo_rtcore::View::Expr(l) => l.get(k),
+                _ => unreachable!(),
+            }
+        }
+        match (&mut self.0, parent) {
+            (DeparseMode::ReadOnly(_), Handle::Ref(r)) => Handle::Ref(get(r, k)),
+            (DeparseMode::Forcing { cx, globals, .. }, Handle::Pin(i)) => {
+                let g = cx.global(get(globals[i].bind(cx), k));
+                let idx = globals.len();
+                globals.push(g);
+                Handle::Pin(idx)
+            }
+            _ => unreachable!("robigo: mismatched DeparseCx handle"),
+        }
+    }
+
+    #[inline(never)]
+    fn pin_list_elt_non_nil(&mut self, parent: Handle<'g>, k: usize) -> Option<Handle<'g>> {
+        #[inline(always)]
+        fn get(r: Ref<'_>, k: usize) -> Option<Ref<'_>> {
+            match r.view() {
+                robigo_rtcore::View::List(l) if l.len() > k => {
+                    let elt = l.get(k);
+                    (elt.sexptype() != NILSXP).then_some(elt)
+                }
+                _ => None,
+            }
+        }
+        match (&mut self.0, parent) {
+            (DeparseMode::ReadOnly(_), Handle::Ref(r)) => get(r, k).map(Handle::Ref),
+            (DeparseMode::Forcing { cx, globals, .. }, Handle::Pin(i)) => {
+                let g = cx.global(get(globals[i].bind(cx), k)?);
+                let idx = globals.len();
+                globals.push(g);
+                Some(Handle::Pin(idx))
+            }
+            _ => unreachable!("robigo: mismatched DeparseCx handle"),
+        }
     }
 
     #[inline(always)]
     fn mark(&self) -> usize {
-        self.globals.len()
-    }
-
-    #[inline]
-    fn release_to(&mut self, mark: usize) {
-        while self.globals.len() > mark {
-            let g = self.globals.pop().unwrap();
-            self.cx.release_global(g);
+        match &self.0 {
+            DeparseMode::ReadOnly(_) => 0,
+            DeparseMode::Forcing { globals, .. } => globals.len(),
         }
     }
 
-    fn force_promise(&mut self, h: usize) -> Result<usize, Stop> {
-        let g = self.globals[h].bind(self.cx);
-        let pg = self.cx.global(g);
-        let res = self.cx.scope(|cx, s| {
+    #[inline(never)]
+    fn release_to(&mut self, mark: usize) {
+        if let DeparseMode::Forcing { cx, globals, .. } = &mut self.0 {
+            while globals.len() > mark {
+                let g = globals.pop().unwrap();
+                cx.release_global(g);
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn force_promise(&mut self, h: Handle<'g>) -> Result<Handle<'g>, Stop> {
+        let (DeparseMode::Forcing { cx, globals, .. }, Handle::Pin(i)) = (&mut self.0, h) else {
+            return Err(UNFORCED.into());
+        };
+        let pg = cx.global(globals[i].bind(cx));
+        let res = cx.scope(|cx, s| {
             let p = s.root(cx, pg.bind(cx));
             let e = s.root(cx, cx.empty_env());
             // eval uses env of promise
             let v = s.capture(cx, |cx, o| crate::eval(cx, p, e, o))?;
             Ok::<_, robigo_rtcore::RError>(cx.global(v.bind(cx)))
         });
-        self.cx.release_global(pg);
+        cx.release_global(pg);
         let val_g = res.map_err(Stop::Err)?;
-        Ok(self.push_global(val_g))
+        let idx = globals.len();
+        globals.push(val_g);
+        Ok(Handle::Pin(idx))
     }
 
-    fn eval_s4(&mut self, h: usize) -> Result<(Option<usize>, Option<usize>), Stop> {
-        let pg = self.cx.global(self.globals[h].bind(self.cx));
-        let entry = eval_s4_deparse(self.cx, &pg, &mut self.get_class_def);
-        self.cx.release_global(pg);
+    #[cold]
+    #[inline(never)]
+    fn eval_s4(&mut self, h: Handle<'g>) -> Result<(Option<Handle<'g>>, Option<Handle<'g>>), Stop> {
+        let (DeparseMode::Forcing { cx, globals, get_class_def }, Handle::Pin(i)) = (&mut self.0, h) else {
+            return Err("robigo: deparse of an S4 object is not implemented yet".into());
+        };
+        let pg = cx.global(globals[i].bind(cx));
+        let entry = eval_s4_deparse(cx, &pg, get_class_def);
+        cx.release_global(pg);
         let (sl, s3) = entry.map_err(Stop::Err)?;
-        let sl_h = sl.map(|g| self.push_global(g));
-        let s3_h = s3.map(|g| self.push_global(g));
+        let sl_h = sl.map(|g| {
+            let idx = globals.len();
+            globals.push(g);
+            Handle::Pin(idx)
+        });
+        let s3_h = s3.map(|g| {
+            let idx = globals.len();
+            globals.push(g);
+            Handle::Pin(idx)
+        });
         Ok((sl_h, s3_h))
     }
 
-    fn eval_srcref(&mut self, h: usize) -> Result<Vec<Vec<u8>>, Stop> {
+    #[cold]
+    #[inline(never)]
+    fn eval_srcref(&mut self, h: Handle<'g>) -> Result<Vec<Vec<u8>>, Stop> {
+        let (DeparseMode::Forcing { cx, globals, .. }, Handle::Pin(i)) = (&mut self.0, h) else {
+            return Err("robigo: deparse from a srcref outside print and deparse is not implemented yet".into());
+        };
         // src2buff1: as.character(srcref) evaluated in base
         // R: deparse.c:src2buff1
-        let pg = self.cx.global(self.globals[h].bind(self.cx));
-        let lines = self.cx.scope(|cx, s| {
+        let pg = cx.global(globals[i].bind(cx));
+        let lines = cx.scope(|cx, s| {
             let sr = s.root(cx, pg.bind(cx));
             let f = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"as.character")?.into())))?;
             let call = s.capture(cx, |cx, o| {
@@ -331,31 +353,38 @@ impl DeparseCx for Forcing<'_> {
             let v = v.bind(cx);
             let mut lines = Vec::new();
             if let Some(c) = v.as_vector::<robigo_rtcore::Char<'_>>() {
-                for i in 0..c.len() {
+                for j in 0..c.len() {
                     // translateChar: the line in the native encoding
-                    let st = robigo_rtbuiltins::coerce::text(c.get(i));
+                    let st = robigo_rtbuiltins::coerce::text(c.get(j));
                     match robigo_rtbuiltins::text::to_native(st, cx.locale()) {
                         Ok(b) => lines.push(b.to_vec()),
-                        Err(_) => lines.push(c.get(i).bytes().to_vec()),
+                        Err(_) => lines.push(c.get(j).bytes().to_vec()),
                     }
                 }
             }
             Ok::<_, robigo_rtcore::RError>(lines)
         });
-        self.cx.release_global(pg);
+        cx.release_global(pg);
         lines.map_err(Stop::Err)
     }
 
-    fn materialize_altrep(&mut self, h: usize) -> Result<usize, Stop> {
-        let pg = self.cx.global(self.globals[h].bind(self.cx));
-        let mat = self.cx.scope(|cx, s| {
+    #[cold]
+    #[inline(never)]
+    fn materialize_altrep(&mut self, h: Handle<'g>) -> Result<Handle<'g>, Stop> {
+        let (DeparseMode::Forcing { cx, globals, .. }, Handle::Pin(i)) = (&mut self.0, h) else {
+            return Err("robigo: deparse of a package ALTREP vector is not implemented yet".into());
+        };
+        let pg = cx.global(globals[i].bind(cx));
+        let mat = cx.scope(|cx, s| {
             let orig = s.root(cx, pg.bind(cx));
             let m = s.capture(cx, |cx, o| crate::print::materialize_for_print(cx, orig, o))?;
             Ok::<_, robigo_rtcore::RError>(cx.global(m.bind(cx)))
         });
-        self.cx.release_global(pg);
+        cx.release_global(pg);
         let mg = mat.map_err(Stop::Err)?;
-        Ok(self.push_global(mg))
+        let idx = globals.len();
+        globals.push(mg);
+        Ok(Handle::Pin(idx))
     }
 }
 
@@ -372,7 +401,8 @@ pub fn deparse1_with_cutoff(
     opts: i32,
     nlines: i32,
 ) -> Result<Deparsed, Fail> {
-    deparse_run(ReadOnly(cx), call, abbrev, cutoff, backtick, opts, nlines).map_err(Stop::message)
+    deparse_run(DeparseCx::read_only(cx), Handle::Ref(call), abbrev, cutoff, backtick, opts, nlines)
+        .map_err(Stop::message)
 }
 
 /// [`deparse1_with_cutoff`] forcing promises and evaluating S4 objects,
@@ -391,7 +421,7 @@ pub fn deparse1_with_cutoff_forcing(
     opts: i32,
     nlines: i32,
 ) -> robigo_rtcore::RResult<Result<Deparsed, Fail>> {
-    let (dcx, root_h) = Forcing::new(cx, call);
+    let (dcx, root_h) = DeparseCx::forcing(cx, call);
     match deparse_run(dcx, root_h, abbrev, cutoff, backtick, opts, nlines) {
         Ok(d) => Ok(Ok(d)),
         Err(Stop::Msg(m)) => Ok(Err(m)),
@@ -400,6 +430,8 @@ pub fn deparse1_with_cutoff_forcing(
 }
 
 // R: deparse.c:deparse2buff (IS_S4_OBJECT)
+#[cold]
+#[inline(never)]
 fn eval_s4_deparse(
     cx: &mut Cx,
     g: &robigo_rtcore::Global,
@@ -486,9 +518,9 @@ fn eval_s4_deparse(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn deparse_run<M: DeparseCx>(
-    dcx: M,
-    call: M::Handle,
+fn deparse_run<'g>(
+    dcx: DeparseCx<'g>,
+    call: Handle<'g>,
     abbrev: bool,
     cutoff: i32,
     backtick: bool,
@@ -568,8 +600,8 @@ pub fn deparse1line_forcing(
     Ok(d.map(|d| d.lines.join(&b'\n')))
 }
 
-struct State<M: DeparseCx> {
-    dcx: M,
+struct State<'g> {
+    dcx: DeparseCx<'g>,
     lines: Vec<Vec<u8>>,
     linenumber: usize,
     len: usize,
@@ -800,7 +832,7 @@ impl<'g> Names<'g> {
     }
 }
 
-impl<M: DeparseCx> State<M> {
+impl<'g> State<'g> {
     // R: deparse.c:print2buff
     fn print(&mut self, s: &[u8]) {
         if self.startline {
@@ -848,7 +880,7 @@ impl<M: DeparseCx> State<M> {
     }
 
     // R: deparse.c:quotify
-    fn quotify_sym(&mut self, h: M::Handle, quote: u8) -> Result<(), Fail> {
+    fn quotify_sym(&mut self, h: Handle<'g>, quote: u8) -> Result<(), Fail> {
         let mut out = None;
         let print_raw = {
             let cx = self.dcx.cx();
@@ -889,7 +921,7 @@ impl<M: DeparseCx> State<M> {
     }
 
     // R: deparse.c:attr1
-    fn attr1(&mut self, s: M::Handle) -> AttrType {
+    fn attr1(&mut self, s: Handle<'g>) -> AttrType {
         let attr = {
             let cx = self.dcx.cx();
             let sr = self.dcx.bind(s);
@@ -928,7 +960,7 @@ impl<M: DeparseCx> State<M> {
     }
 
     // R: deparse.c:attr2
-    fn attr2(&mut self, s: M::Handle, not_names: bool) -> DResult {
+    fn attr2(&mut self, s: Handle<'g>, not_names: bool) -> DResult {
         let mark = self.dcx.mark();
         let mut cur = self.dcx.pin_child_opt(s, |_cx, r| r.attrib().filter(|a| a.sexptype() != NILSXP));
         while let Some(cell) = cur {
@@ -986,7 +1018,7 @@ impl<M: DeparseCx> State<M> {
     }
 
     // R: deparse.c:deparse2buff
-    fn deparse2buff(&mut self, s: M::Handle) -> DResult {
+    fn deparse2buff(&mut self, s: Handle<'g>) -> DResult {
         let fnarg = self.fnarg;
         let d_opts_in = self.opts;
         self.fnarg = false;
@@ -1004,13 +1036,13 @@ impl<M: DeparseCx> State<M> {
         res
     }
 
-    fn deparse2buff_inner(&mut self, s: M::Handle, fnarg: bool, prev_left: u8, d_opts_in: i32) -> DResult {
+    fn deparse2buff_inner(&mut self, s: Handle<'g>, fnarg: bool, prev_left: u8, d_opts_in: i32) -> DResult {
         if self.dcx.bind(s).is_s4() {
             // R: deparse.c:deparse2buff (IS_S4_OBJECT)
             enum S4Kind {
                 Regular(Vec<u8>),
                 Prototype,
-                Fallback(bool),
+                Fallback,
             }
             let kind = {
                 let cx = self.dcx.cx();
@@ -1027,7 +1059,7 @@ impl<M: DeparseCx> State<M> {
                 } else if class.is_none() && !robigo_rtbuiltins::attrib::has_attrib(sr) {
                     S4Kind::Prototype
                 } else {
-                    S4Kind::Fallback(class.is_some())
+                    S4Kind::Fallback
                 }
             };
             match kind {
@@ -1048,15 +1080,11 @@ impl<M: DeparseCx> State<M> {
                 S4Kind::Prototype => {
                     self.print(b"getClass(\"S4\")@prototype");
                 }
-                S4Kind::Fallback(has_class) => {
+                S4Kind::Fallback => {
                     self.sourceable = false;
                     self.print(b"<S4 object of class ");
                     let cls_h = self.dcx.pin_child(s, |cx, r| {
-                        if has_class {
-                            robigo_rtbuiltins::attrib::get_value(r, b"class").unwrap_or_else(|| cx.nil())
-                        } else {
-                            cx.nil()
-                        }
+                        robigo_rtbuiltins::attrib::get_value(r, b"class").unwrap_or_else(|| cx.nil())
                     });
                     self.deparse2buff(cls_h)?;
                     self.print(b">");
@@ -1285,7 +1313,7 @@ impl<M: DeparseCx> State<M> {
     }
 
     // R: deparse.c:deparse2buff (case LANGSXP)
-    fn language(&mut self, s0: M::Handle, fnarg: bool, prev_left: u8, d_opts_in: i32) -> DResult {
+    fn language(&mut self, s0: Handle<'g>, fnarg: bool, prev_left: u8, d_opts_in: i32) -> DResult {
         let (has_attr, op_is_sym, op_is_tilde) = {
             let r = self.dcx.bind(s0);
             let op = r.as_cons().unwrap().car();
@@ -1372,7 +1400,7 @@ impl<M: DeparseCx> State<M> {
                 let s = self.dcx.pin_child(s0, |_cx, r| r.as_cons().unwrap().cdr());
                 let car = self.dcx.pin_child(s, |cx, r| nth(cx, r, 0));
                 let cadr = self.dcx.pin_child(s, |cx, r| nth(cx, r, 1));
-                let needs_parens = |state: &Self, arg: M::Handle, left: bool, deep_left: u8| {
+                let needs_parens = |state: &Self, arg: Handle<'g>, left: bool, deep_left: u8| {
                     needsparens(state.dcx.cx(), fop, state.dcx.bind(arg), left, deep_left)
                 };
                 match fop.kind {
@@ -1709,7 +1737,7 @@ impl<M: DeparseCx> State<M> {
     }
 
     // R: deparse.c:deparse2buf_name
-    fn name_eq_attr(&mut self, nv: Option<M::Handle>, i: usize) -> DResult {
+    fn name_eq_attr(&mut self, nv: Option<Handle<'g>>, i: usize) -> DResult {
         let Some(nv_h) = nv else { return Ok(()) };
         let res = {
             let r = self.dcx.bind(nv_h);
@@ -1739,7 +1767,7 @@ impl<M: DeparseCx> State<M> {
     }
 
     // R: deparse.c:vector2buff
-    fn vector2buff(&mut self, vector: M::Handle) -> DResult {
+    fn vector2buff(&mut self, vector: Handle<'g>) -> DResult {
         let d_opts_in = self.opts;
         let (t, tlen, int_seq, has_names) = {
             let cx = self.dcx.cx();
@@ -1801,19 +1829,13 @@ impl<M: DeparseCx> State<M> {
             // We treat integer separately, as S_compatible is relevant.
             if int_seq {
                 // m:n
-                let first = {
-                    buf.clear();
-                    encode_element(self.dcx.cx(), self.dcx.bind(vector), 0, b'"', &self.pp, &mut buf);
-                    buf.clone()
-                };
-                self.print(&first);
+                buf.clear();
+                encode_element(self.dcx.cx(), self.dcx.bind(vector), 0, b'"', &self.pp, &mut buf);
+                self.print(&buf);
                 self.print(b":");
-                let last = {
-                    buf.clear();
-                    encode_element(self.dcx.cx(), self.dcx.bind(vector), tlen - 1, b'"', &self.pp, &mut buf);
-                    buf.clone()
-                };
-                self.print(&last);
+                buf.clear();
+                encode_element(self.dcx.cx(), self.dcx.bind(vector), tlen - 1, b'"', &self.pp, &mut buf);
+                self.print(&buf);
             } else {
                 let add_l = self.opts & KEEPINTEGER != 0 && self.opts & S_COMPAT == 0;
                 let mut all_na = self.opts & KEEPNA != 0 || add_l;
@@ -2031,7 +2053,7 @@ impl<M: DeparseCx> State<M> {
     }
 
     // R: deparse.c:src2buff1
-    fn src2buff1(&mut self, sr: M::Handle) -> DResult {
+    fn src2buff1(&mut self, sr: Handle<'g>) -> DResult {
         let lines = self.dcx.eval_srcref(sr)?;
         let n = lines.len();
         for (i, l) in lines.iter().enumerate() {
@@ -2044,22 +2066,15 @@ impl<M: DeparseCx> State<M> {
     }
 
     // R: deparse.c:src2buff
-    fn src2buff(&mut self, sv: Option<M::Handle>, k: usize) -> Result<bool, Stop> {
+    fn src2buff(&mut self, sv: Option<Handle<'g>>, k: usize) -> Result<bool, Stop> {
         let Some(sv_h) = sv else { return Ok(false) };
-        let t = self.dcx.pin_child_opt(sv_h, |_cx, r| match r.view() {
-            robigo_rtcore::View::List(l) if l.len() > k => {
-                let elt = l.get(k);
-                (elt.sexptype() != NILSXP).then_some(elt)
-            }
-            _ => None,
-        });
-        let Some(t_h) = t else { return Ok(false) };
+        let Some(t_h) = self.dcx.pin_list_elt_non_nil(sv_h, k) else { return Ok(false) };
         self.src2buff1(t_h)?;
         Ok(true)
     }
 
     // R: deparse.c:vec2buff
-    fn vec2buff(&mut self, v: M::Handle, do_names: bool) -> DResult {
+    fn vec2buff(&mut self, v: Handle<'g>, do_names: bool) -> DResult {
         let mark = self.dcx.mark();
         let mut lbreak = false;
         let n = self.dcx.bind(v).len().unwrap();
@@ -2092,10 +2107,7 @@ impl<M: DeparseCx> State<M> {
             }
             let step_mark = self.dcx.mark();
             if !self.src2buff(sv, i)? {
-                let elt = self.dcx.pin_child(v, |_cx, r| match r.view() {
-                    robigo_rtcore::View::List(l) | robigo_rtcore::View::Expr(l) => l.get(i),
-                    _ => unreachable!(),
-                });
+                let elt = self.dcx.pin_list_elt(v, i);
                 self.deparse2buff(elt)?;
             }
             self.dcx.release_to(step_mark);
@@ -2108,7 +2120,7 @@ impl<M: DeparseCx> State<M> {
     }
 
     // R: deparse.c:args2buff
-    fn args2buff(&mut self, arglist: M::Handle, _lineb: bool, formals: bool) -> DResult {
+    fn args2buff(&mut self, arglist: Handle<'g>, _lineb: bool, formals: bool) -> DResult {
         let mark = self.dcx.mark();
         let mut lbreak = false;
         let mut cur = self.dcx.pin_child_opt(arglist, |_cx, r| (r.sexptype() != NILSXP).then_some(r));
