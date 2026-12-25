@@ -341,8 +341,8 @@ fn set_tempvarloc(cx: &mut Cx, s: Scope<'_>, tmploc: Root<'_>, v: Root<'_>) -> R
 /// As for [`applydefine`].
 // R: eval.c:applydefine
 unsafe fn applydefine_element(cx: &mut Cx, act: &Act, dst: Reg, rhs: Reg, call: Sexp) -> Store {
-    // the evaluations of the replacement call, `*tmp*`, the indices and the
-    // value's promise
+    // the evaluations of the replacement call, `*tmp*`, one index and the
+    // value's promise; a second index is one more
     const TICKS: i32 = 5;
     let nil = cx.nil().sexp();
     // SAFETY: the caller's contract: the call's cells, the running code's
@@ -367,10 +367,11 @@ unsafe fn applydefine_element(cx: &mut Cx, act: &Act, dst: Reg, rhs: Reg, call: 
         if a2.tag() != nil || (a3 != nil && (a3.tag() != nil || a3.cdr() != nil)) {
             return Store::No;
         }
+        let ticks = TICKS + i32::from(a3 != nil);
         let rho = act.obj(R_ENV);
         if cx.any_fun_trace()
             || cx.safepoint_pending()
-            || cx.evalcount().get() + TICKS > 1000
+            || cx.evalcount().get() + ticks > 1000
             || cx.eval_depth() + 4 > cx.expressions()
             || !cx.c_stack_headroom(crate::apply::X_I_STACK)
             || rho.gp() & robigo_heap::gp::env::FRAME_LOCK != 0
@@ -378,17 +379,18 @@ unsafe fn applydefine_element(cx: &mut Cx, act: &Act, dst: Reg, rhs: Reg, call: 
         {
             return Store::No;
         }
-        let (t, robigo_rtcore::View::Env(e)) = (Ref::from_sexp(tmpval, cx).as_sym(), Ref::from_sexp(rho, cx).view())
+        let (Some(t), robigo_rtcore::View::Env(e)) =
+            (Ref::from_sexp(tmpval, cx).as_sym(), Ref::from_sexp(rho, cx).view())
         else {
             return Store::No;
         };
-        if !matches!(cx.frame_binding(e, t.unwrap()), robigo_rtcore::Lookup::Unbound) {
+        if !matches!(cx.frame_binding(e, t), robigo_rtcore::Lookup::Unbound) {
             return Store::No;
         }
         let idx = (a2.car(), (a3 != nil).then(|| a3.car()));
         let store = crate::bcassign::store_element(cx, act, dst, rhs, a1.car(), idx, sub2);
         if store == Store::Done {
-            cx.evalcount().set(cx.evalcount().get() + TICKS);
+            cx.evalcount().set(cx.evalcount().get() + ticks);
         }
         store
     }

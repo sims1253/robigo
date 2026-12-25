@@ -806,7 +806,7 @@ fn body_as_eval(
     super_: bool,
 ) -> RResult<()> {
     let setters = s.root(cx, field(cx, plan, P_SETTERS));
-    debug_assert_eq!(setters.bind(cx).len(), Some(1), "robigo: eval_tier takes one-step targets only");
+    assert_eq!(setters.bind(cx).len(), Some(1), "robigo: eval_tier takes one-step targets only");
     let step = s.root(cx, field(cx, setters, 0));
     let call = s.root(cx, field(cx, step, S_REPORT));
     let base = s.root(cx, cx.base_env());

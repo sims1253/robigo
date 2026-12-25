@@ -126,3 +126,39 @@ fn the_early_path_declines_where_the_force_would_poll_or_overflow() {
     // not byte code's slot: never
     assert!(!force(cx, false, BCODESXP));
 }
+
+/// `x[i]`, `x[[i]]` and `x[i] <- v` done without evaluating their arguments
+/// add what GNU R's evaluations add to eval's count, constants included
+/// (eval.c:1091 counts before it looks at the type): the same as where the
+/// general way does it.
+#[test]
+fn elements_read_and_stored_in_place_count_every_evaluation() {
+    let mut r = Session::jit();
+    let mut n = |setup: &str, src: &str| {
+        r.val(setup);
+        let (res, e, _) = counts(&mut r, src);
+        assert!(res.is_ok(), "{src}: {res:?}");
+        e
+    };
+    let read = "i <- 2; j <- 1; x <- c(1, 2, 3); l <- list(x, 2)";
+    // (names: `[` keeps them, the general way)
+    let general = "i <- 2; j <- 1; x <- c(a = 1, b = 2, c = 3)";
+    let mut bad = Vec::new();
+    for src in ["x[i]", "x[2]"] {
+        bad.push((src, n(read, src), n(general, src)));
+    }
+    bad.push(("x[[2]]", n(read, "x[[2]]"), n(read, "x[[i]]")));
+    // the inner call, its list and its index in place of the variable
+    bad.push(("l[[1]][[2]]", n(read, "l[[1]][[2]]"), n(read, "x[[i]]") + 2));
+    bad.push(("l[[1]][[i]]", n(read, "l[[1]][[i]]"), n(read, "x[[i]]") + 2));
+    // (a double for an integer vector: the general way)
+    let store = "i <- 2; j <- 1; x <- c(1, 2, 3); m <- c(1, 2, 3, 4); dim(m) <- c(2L, 2L)";
+    let coerce = "i <- 2; j <- 1; x <- c(1L, 2L, 3L); m <- c(1L, 2L, 3L, 4L); dim(m) <- c(2L, 2L)";
+    for src in
+        ["x[i] <- 5", "x[2] <- 5", "x[[i]] <- 5", "x[[2]] <- 5", "m[i, j] <- 5", "m[2, 1] <- 5", "m[[i, j]] <- 5"]
+    {
+        bad.push((src, n(store, src), n(coerce, src)));
+    }
+    bad.retain(|&(_, fast, general)| fast != general);
+    assert!(bad.is_empty(), "(expression, count in place, count the general way): {bad:?}");
+}

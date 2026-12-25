@@ -676,9 +676,10 @@ fn subset_scalar<'o, const SUB2: bool>(
         {
             return Ok(Some(out));
         }
-        // eval's count: the inner call and its own two arguments
+        // eval's count (constants too): `x` and `i`, and the inner call's
+        // own two arguments
         let nested = x.typ() == LANGSXP;
-        let ticks = 1 + i32::from(i.typ() == SYMSXP) + if nested { 2 } else { 0 };
+        let ticks = if nested { 4 } else { 2 };
         if cx.evalcount().get() + ticks > 1000
             || cx.safepoint_pending()
             || cx.eval_depth() + 3 > cx.expressions()
