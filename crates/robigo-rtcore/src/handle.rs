@@ -168,16 +168,14 @@ impl<'g> Ref<'g> {
     /// allocation.
     #[inline(always)]
     pub fn is_expanded_deferred_string(self) -> bool {
-        self.altrep_storage() == AltrepStorage::DeferredString && own_expansion(self).is_some()
+        // SAFETY: live; `flags` and `extra` are header fields.
+        unsafe { self.sexp().is_expanded_deferred_string() }
     }
 
     #[inline(always)]
     pub fn needs_rooted_altrep(self) -> bool {
-        match self.altrep_storage() {
-            AltrepStorage::Contiguous | AltrepStorage::CompactSeq => false,
-            AltrepStorage::DeferredString => own_expansion(self).is_none(),
-            AltrepStorage::PackageAltrep => true,
-        }
+        // SAFETY: live; `flags` and `extra` are header fields.
+        unsafe { self.sexp().needs_rooted_altrep() }
     }
 
     /// Known sortedness metadata (`SORTED_INCR`, `SORTED_DECR`, etc.) from a
@@ -189,7 +187,7 @@ impl<'g> Ref<'g> {
         }
         if !self.is_altrep() {
             // SAFETY: live vector header.
-            return unsafe { self.sexp().sorted_meta() };
+            return unsafe { self.sexp().sorted_meta() }.map(robigo_heap::layout::Sortedness::to_gnur);
         }
         None
     }
@@ -296,9 +294,9 @@ impl<'g> Ref<'g> {
                 if self.is_compact_seq() {
                     return Some(compact_seq_len(self));
                 }
-                if self.altrep_storage() == AltrepStorage::DeferredString {
-                    // SAFETY: materialized `DeferredString` holds a standard STRSXP in `cdr()`.
-                    return own_expansion(self).map(|e| unsafe { e.std_len() as usize });
+                if self.is_expanded_deferred_string() {
+                    // SAFETY: `ALTREP_EXPANDED` is set iff `cdr()` holds the materialized STRSXP.
+                    return Some(unsafe { self.sexp().cdr().std_len() as usize });
                 }
                 return None;
             }
@@ -355,13 +353,13 @@ impl<'g> Ref<'g> {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn as_vector<T: Elt<'g>>(self) -> Option<Vector<'g, T>> {
         let alt_ok = if T::COMPACT_SEQ || T::OWN_EXPANDABLE { !self.needs_rooted_altrep() } else { !self.is_altrep() };
         (T::accepts(self.sexptype()) && alt_ok).then_some(Vector { r: self, _t: PhantomData })
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn as_scalar<T: Elt<'g>>(self) -> Option<T> {
         if !T::accepts(self.sexptype()) {
             return None;
@@ -370,7 +368,8 @@ impl<'g> Ref<'g> {
             if !(T::OWN_EXPANDABLE && self.is_expanded_deferred_string()) {
                 return None;
             }
-            own_expansion(self)?
+            // SAFETY: `ALTREP_EXPANDED` is set iff `cdr()` holds the materialized STRSXP.
+            unsafe { self.sexp().cdr() }
         } else {
             self.sexp()
         };
@@ -587,16 +586,19 @@ impl<'g, T> Vector<'g, T> {
 impl<'g, T: Elt<'g>> Vector<'g, T> {
     #[inline(always)]
     pub fn len(self) -> usize {
-        if (T::COMPACT_SEQ || T::OWN_EXPANDABLE) && self.r.is_altrep() {
-            if T::COMPACT_SEQ && self.r.is_compact_seq() {
-                return compact_seq_len(self.r);
-            }
-            let exp = own_expansion(self.r).expect("robigo: unexpanded ALTREP in Vector::len");
-            // SAFETY: materialized own ALTREP holds a standard vector in `cdr()`.
-            return unsafe { exp.std_len() as usize };
+        if T::COMPACT_SEQ && self.r.is_altrep() {
+            return compact_seq_len(self.r);
         }
+        let x = if T::OWN_EXPANDABLE && self.r.is_altrep() {
+            // SAFETY: `Vector<Char>` is only constructed when `!needs_rooted_altrep()`,
+            // so an ALTREP `Char` vector always has `ALTREP_EXPANDED` set and its
+            // materialized standard `STRSXP` in `cdr()`.
+            unsafe { self.r.sexp().cdr() }
+        } else {
+            self.r.sexp()
+        };
         // SAFETY: a live vector in standard storage, which has a length word.
-        unsafe { self.r.sexp().std_len() as usize }
+        unsafe { x.std_len() as usize }
     }
 
     #[inline(always)]
@@ -633,8 +635,11 @@ impl<'g, T: Elt<'g>> Vector<'g, T> {
     /// expanded `CompactSeq`; None for an unexpanded `CompactSeq`.
     #[inline(always)]
     pub fn dataptr_or_null(self) -> Option<&'g [T]> {
-        let x = if (T::COMPACT_SEQ || T::OWN_EXPANDABLE) && self.r.is_altrep() {
+        let x = if T::COMPACT_SEQ && self.r.is_altrep() {
             own_expansion(self.r)?
+        } else if T::OWN_EXPANDABLE && self.r.is_altrep() {
+            // SAFETY: materialized `DeferredString` holds its standard `STRSXP` in `cdr()`.
+            unsafe { self.r.sexp().cdr() }
         } else {
             self.r.sexp()
         };
@@ -650,7 +655,8 @@ impl<'g, T: Elt<'g>> Vector<'g, T> {
             return self.compact_get(i);
         }
         let x = if T::OWN_EXPANDABLE && self.r.is_altrep() {
-            own_expansion(self.r).expect("robigo: unexpanded ALTREP in Vector::get")
+            // SAFETY: materialized `DeferredString` holds its standard `STRSXP` in `cdr()`.
+            unsafe { self.r.sexp().cdr() }
         } else {
             self.r.sexp()
         };
@@ -760,12 +766,13 @@ impl<'g> StdVec<'g> {
             return 0;
         }
         if self.0.is_altrep() {
-            if self.0.is_compact_seq() {
-                return compact_seq_len(self.0);
-            }
-            let exp = own_expansion(self.0).expect("robigo: unexpanded ALTREP in StdVec::len");
-            // SAFETY: materialized own ALTREP holds a standard vector in `cdr()`.
-            return unsafe { exp.std_len() as usize };
+            return if self.0.is_compact_seq() {
+                compact_seq_len(self.0)
+            } else {
+                // SAFETY: `StdVec` is only constructed when `!needs_rooted_altrep()`,
+                // so a non-`CompactSeq` ALTREP here is an expanded `DeferredString`.
+                unsafe { self.0.sexp().cdr().std_len() as usize }
+            };
         }
         // SAFETY: a live vector in standard storage, which has a length word.
         unsafe { self.0.sexp().std_len() as usize }

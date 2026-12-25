@@ -1211,10 +1211,13 @@ fn materialize_args_slow(cx: &mut Cx, def: &prims::PrimDef, args: Args<'_>) -> R
 ///   `asLogical` and `asVecSize` (robigo's `writeBin` reads the object by
 ///   element, as `memcpy` of its expansion gives the same bytes).
 ///
-/// `list` (`do_makelist`) only stores its arguments, but it materializes
-/// them here: the builtins that take a list of values (`attributes<-`,
-/// `dimnames<-`, `.Internal(paste(list(...)))`, ...) read its elements as
-/// their own arguments, and not all of them read by element yet (AC2).
+/// `list` (`do_makelist`) is in both `reads_by_element` and
+/// `reads_deferred_lazily` so `list(1:1e7)` and `dimnames.data.frame`
+/// (`list(row.names(x), names(x))`, which backs `rownames(df)`) never
+/// materialize compact sequences or `DeferredString`s. List consumers that
+/// inspect elements directly (`paste`, `file.path`, `lengths`, `names<-`,
+/// `dimnames<-`, `attributes<-`, `deparse`) handle or materialize nested
+/// `DeferredString` elements themselves.
 // R: names.c's rows of these
 fn reads_by_element(name: &str) -> bool {
     matches!(

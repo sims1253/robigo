@@ -17,6 +17,7 @@
 //! - `access`: `Sexp`'s field accessors over those offsets.
 mod access;
 mod defs;
+pub use access::Sortedness;
 pub use defs::*;
 
 #[cfg(test)]
@@ -27,6 +28,27 @@ mod tests {
     /// Today's layout (X3's cell h32-n48): the numbers docs/g3.md §8 and
     /// the measured variants start from. A variant changes these with the
     /// definitions.
+    #[test]
+    fn sortedness_codec_round_trips_and_matches_gnur_rinternals() {
+        let cases = [
+            (Sortedness::KnownUnsorted, 1u16, 0i32),
+            (Sortedness::SortedIncr, 2u16, 1i32),
+            (Sortedness::SortedIncrNa1st, 3u16, 2i32),
+            (Sortedness::SortedDecr, 4u16, -1i32),
+            (Sortedness::SortedDecrNa1st, 5u16, -2i32),
+        ];
+        for (s, code, gnur) in cases {
+            assert_eq!(s.code(), code);
+            assert_eq!(Sortedness::from_code(code), Some(s));
+            assert_eq!(s.to_gnur(), gnur);
+            assert_eq!(Sortedness::from_gnur(gnur), Some(s));
+        }
+        assert_eq!(Sortedness::from_code(0), None);
+        assert_eq!(Sortedness::from_code(6), None);
+        assert_eq!(Sortedness::from_gnur(i32::MIN), None);
+        assert_eq!(Sortedness::from_gnur(3), None);
+    }
+
     #[test]
     fn the_layout_is_h32_n48() {
         assert_eq!((header::SIZE, vector::OFF_LEN, vector::OFF_TRUELEN, vector::OFF_DATA), (16, 16, 24, 32));

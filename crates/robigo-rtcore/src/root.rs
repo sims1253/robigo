@@ -470,13 +470,7 @@ impl<'a> Args<'a> {
             let s = unsafe { *self.base.add(i).as_ptr() };
             s.check_live();
             // SAFETY: a live object of the window's isolate.
-            s.as_object().is_some_and(|x| unsafe {
-                match x.altrep_storage() {
-                    robigo_heap::AltrepStorage::Contiguous | robigo_heap::AltrepStorage::CompactSeq => false,
-                    robigo_heap::AltrepStorage::DeferredString => crate::altrep::own::expanded(x).is_none(),
-                    robigo_heap::AltrepStorage::PackageAltrep => true,
-                }
-            })
+            s.as_object().is_some_and(|x| unsafe { x.needs_rooted_altrep() })
         })
     }
 

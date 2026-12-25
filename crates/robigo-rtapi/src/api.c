@@ -1166,7 +1166,7 @@ GET_REGION(COMPLEX_GET_REGION, Rcomplex, DATAPTR_OR_NULL, no_own_region)
 #undef GET_REGION
 #undef no_own_region
 
-/* R: altrep.c:INTEGER_IS_SORTED, INTEGER_NO_NA and the others' */
+/* R: altrep.c:INTEGER_IS_SORTED, Rinternals.h:1155 SORTED_* enum */
 static inline int std_is_sorted(SEXP x)
 {
     switch ((RB_EXTRA(x) & 0x0e00u) >> 9) {

@@ -417,6 +417,9 @@ fn do_dotcall(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: O
     check_num_args(cx, call, &r, nargs)?;
     match crate::rdynload::resolve_rust_fn(cx, &r.symbol, r.fun, SymType::Call, Some(nargs)) {
         crate::rdynload::RustDispatch::Call(rust_fn) => {
+            if args.any_altrep() {
+                cx.materialize_deferred_args(args)?;
+            }
             let mut roots = [args.root(0); MAX_ARGS];
             for (k, slot) in roots.iter_mut().enumerate().take(nargs) {
                 let i = r.keep.as_ref().map_or(k + 1, |v| v[k]);
@@ -437,6 +440,14 @@ fn do_dotcall(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: O
             return Err(cx.error_call(Some(call), "NULL value passed as symbol address"));
         }
         crate::rdynload::RustDispatch::Foreign => {}
+    }
+    // Pure-Rust built-in packages (`stats`, `graphics`, `grDevices`, ...) whose
+    // shims go through `call_routine` read character vectors via Tier-1
+    // `as_vector::<Char>()`; materialize only `DeferredString` arguments here
+    // (leaving `CompactSeq` and external C packages untouched).
+    // SAFETY: `r.symbol.dll`, when non-null, points to a loaded `DllInfo`.
+    if args.any_altrep() && !r.symbol.dll.is_null() && unsafe { (*r.symbol.dll).handle.is_null() } {
+        cx.materialize_deferred_args(args)?;
     }
     let nil = cx.nil().sexp();
     let mut a = [nil.as_ptr().cast::<c_void>(); MAX_ARGS];
@@ -483,6 +494,9 @@ fn external(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out
     check_num_args(cx, call, &r, nargs)?;
     match crate::rdynload::resolve_rust_fn(cx, &r.symbol, r.fun, SymType::External, Some(nargs)) {
         crate::rdynload::RustDispatch::Call(rust_fn) => {
+            if args.any_altrep() {
+                cx.materialize_deferred_args(args)?;
+            }
             if two {
                 cx.set_visible(true);
             }
@@ -509,6 +523,10 @@ fn external(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out
             return Err(cx.error_call(Some(call), "NULL value passed as symbol address"));
         }
         crate::rdynload::RustDispatch::Foreign => {}
+    }
+    // SAFETY: `r.symbol.dll`, when non-null, points to a loaded `DllInfo`.
+    if args.any_altrep() && !r.symbol.dll.is_null() && unsafe { (*r.symbol.dll).handle.is_null() } {
+        cx.materialize_deferred_args(args)?;
     }
     cx.scope(|cx, s| {
         let o = s.out(cx);

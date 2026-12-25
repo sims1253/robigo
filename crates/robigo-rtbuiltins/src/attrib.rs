@@ -613,7 +613,7 @@ pub fn do_short_row_names(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Roo
                 let v = r.bind(cx).as_ints().expect("robigo: an expanded integer vector");
                 if v[0] == i32::MIN { v[1] } else { 2 }
             }
-            Some(r) => crate::coerce::xlength(r.bind(cx)) as i32,
+            Some(r) => crate::coerce::xlength_mut(cx, r)? as i32,
         };
         let n = if ty == 1 { n } else { n.wrapping_abs() };
         cx.build_scalar(out, n)

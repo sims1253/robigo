@@ -1740,6 +1740,13 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                 if !matches!(arg.bind(cx).sexptype(), INTSXP | REALSXP) {
                     return Err(self.inp.error(cx, "cannot unserialize this ALTREP object"));
                 }
+                // Normalize stream-supplied info to the documented shape:
+                // NIL cdr (or a non-INTSXP payload) rebuilds scipen/OutDec
+                // from current options, like the legacy (`None`) branch.
+                let ds_info = match ds_info {
+                    Some(i) if i.bind(cx).sexptype() == INTSXP => Some(i),
+                    _ => None,
+                };
                 let res = s.capture(cx, |cx, o| cx.new_deferred_string_with_info(arg, ds_info, o))?;
                 if attr.bind(cx).sexptype() != NILSXP {
                     let pairs: Vec<_> = {

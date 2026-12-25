@@ -330,13 +330,17 @@ impl Cx {
     /// Make the class objects of this isolate the first time: all of them
     /// at once, so that a method under `&Cx` can make an instance of
     /// another class ([`Cx::coerce_compact`]).
+    #[cold]
+    #[inline(never)]
     fn make_own_classes(&mut self) -> RResult<()> {
         if self.ext::<OwnClasses>().is_some_and(|c| c.0.borrow().iter().all(Option::is_some)) {
+            self.iso().own_classes_ready.set(true);
             return Ok(());
         }
         for c in OwnClass::ALL {
             self.make_own_class_object(c)?;
         }
+        self.iso().own_classes_ready.set(true);
         Ok(())
     }
 
@@ -419,7 +423,11 @@ impl Cx {
     /// Ensure all runtime-owned ALTREP class objects exist in this isolate
     /// so `&Cx` paths (like `attrib::get_attrib` returning compact `row.names`)
     /// can allocate compact sequences without `&mut Cx`.
+    #[inline(always)]
     pub fn ensure_own_classes(&mut self) -> RResult<()> {
+        if self.iso().own_classes_ready.get() {
+            return Ok(());
+        }
         self.make_own_classes()
     }
 
@@ -428,6 +436,8 @@ impl Cx {
     /// empty integer vector when `n == 0`. Falls back to a standard vector if
     /// `OwnClasses` has not been initialized yet in this isolate.
     // R: altclasses.c:R_compact_intrange
+    #[cold]
+    #[inline(never)]
     pub fn compact_intrange_ref<'g>(&'g self, n1: i64, n2: i64) -> Result<Ref<'g>, crate::NeedGc> {
         let n = if n1 <= n2 { n2 - n1 + 1 } else { n1 - n2 + 1 } as usize;
         if n == 0 {
@@ -481,6 +491,8 @@ impl Cx {
     /// GNU R's `R_deferred_coerceToString(v, info)` used by `unserialize` and
     /// `deferred_string_Extract_subset`.
     // R: altclasses.c:R_deferred_coerceToString
+    #[cold]
+    #[inline(never)]
     pub fn new_deferred_string_with_info(
         &mut self,
         src: Root<'_>,
@@ -550,6 +562,8 @@ impl Cx {
     /// `Serialized_state` and `Inspect`. Returns `Ok(true)` and writes `state`
     /// to `out` when unexpanded, or `Ok(false)` when already fully expanded.
     // R: altclasses.c:deferred_string_Serialized_state, DEFERRED_STRING_FIXUP_ARG_ATTRIBS
+    #[cold]
+    #[inline(never)]
     pub fn deferred_string_fixup_and_state(&mut self, x: Root<'_>, out: Out<'_>) -> RResult<bool> {
         let Some((arg_has_attr, state_is_cons)) = ({
             let xv = x.bind(self);
@@ -707,6 +721,8 @@ impl Cx {
         self.deferred_string_elt_of_len(x, i, len)
     }
 
+    #[cold]
+    #[inline(never)]
     fn fill_deferred_string(&mut self, x: Root<'_>, n: usize, ans: Root<'_>) -> RResult<()> {
         for i in 0..n {
             self.scope(|cx, t| {
@@ -842,6 +858,7 @@ impl Cx {
                     let sx = x.bind(cx).sexp();
                     sx.set_cdr(ans.bind(cx).sexp());
                     sx.set_car(cx.nil().sexp());
+                    sx.mark_altrep_expanded();
                 }
                 Ok(())
             });
@@ -950,7 +967,8 @@ impl Cx {
     /// leaving `CompactSeq` arguments unexpanded. Used for builtins that read
     /// `CompactSeq` by element/metadata but need a materialized `STRSXP` for
     /// character inputs.
-    #[inline(always)]
+    #[cold]
+    #[inline(never)]
     pub fn materialize_deferred_args(&mut self, args: crate::Args<'_>) -> RResult<()> {
         if args.any_altrep() { self.materialize_deferred_each(args) } else { Ok(()) }
     }

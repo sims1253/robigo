@@ -438,7 +438,7 @@ pub fn do_isna(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: 
                     }
                     match arg.view() {
                         View::Int(v) => lgl_like(cx, xv, v.len(), |i| v.get(i) == i32::MIN),
-                        View::Real(v) => lgl_like(cx, xv, v.len(), |i| v.get(i).is_nan()),
+                        View::Real(v) => lgl_like(cx, xv, v.len(), |i| robigo_text::is_na(v.get(i))),
                         _ => unreachable!("robigo: deferred_string source is INTSXP or REALSXP"),
                     }
                 });

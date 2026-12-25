@@ -217,12 +217,12 @@ impl Cx {
     /// the caller's, with [`Ref::maybe_referenced`] and
     /// [`Cx::shallow_duplicate`]. Panics unless `x` holds a vector of `T`.
     /// Record `wrap_meta` sortedness and `no_na` metadata on a standard vector.
-    /// No-op for ALTREP, immortal, or frozen objects.
+    /// No-op for ALTREP, non-atomic, immortal, or frozen objects.
     pub fn set_sorted_meta(&mut self, x: Root<'_>, srt: i32, no_na: bool) {
         let r = x.bind(self);
         // SAFETY: live rooted vector of this isolate; `set_sorted_meta` skips
-        // ALTREP, immortal, and frozen objects.
-        unsafe { r.sexp().set_sorted_meta(srt, no_na) };
+        // ALTREP, non-atomic, immortal, and frozen objects.
+        unsafe { r.sexp().set_sorted_meta(robigo_heap::layout::Sortedness::from_gnur(srt), no_na) };
     }
 
     pub fn unique_mut<'u, T: Plain>(&'u mut self, x: Root<'_>) -> RResult<Unique<'u, T>> {
@@ -308,8 +308,10 @@ impl Cx {
         self.make_unique(x, |t| matches!(t, VECSXP | EXPRSXP | STRSXP))?;
         let r = x.bind(self);
         let (sx, n) = (r.sexp(), r.len().expect("robigo: a standard vector has a length"));
-        // SAFETY: `sx` is a live unique standard vector about to be mutated.
-        unsafe { sx.clear_sorted_meta() };
+        if r.sexptype() == STRSXP {
+            // SAFETY: `sx` is a live unique standard STRSXP about to be mutated.
+            unsafe { sx.clear_sorted_meta() };
+        }
         Ok(UniqueList { x: sx, n, cx: self })
     }
 
@@ -336,8 +338,10 @@ impl Cx {
         self.check_owned(x, |t| matches!(t, VECSXP | EXPRSXP | STRSXP))?;
         let r = x.bind(self);
         let (sx, n) = (r.sexp(), r.len().expect("robigo: a standard vector has a length"));
-        // SAFETY: `sx` is a live owned standard vector about to be mutated.
-        unsafe { sx.clear_sorted_meta() };
+        if r.sexptype() == STRSXP {
+            // SAFETY: `sx` is a live owned standard STRSXP about to be mutated.
+            unsafe { sx.clear_sorted_meta() };
+        }
         Ok(UniqueList { x: sx, n, cx: self })
     }
 
@@ -1180,7 +1184,9 @@ impl Cx {
                     d.offset(i).write(fill);
                 }
             }
-            v.clear_sorted_meta();
+            if !matches!(t, VECSXP | EXPRSXP) {
+                v.clear_sorted_meta();
+            }
             v.set_std_len(newlen);
         }
         if t == STRSXP {

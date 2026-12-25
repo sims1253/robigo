@@ -227,7 +227,16 @@ fn inspect_tree(cx: &mut Cx, pre: usize, vr: Root<'_>, deep: i32, pvec: usize, b
                         if cx.deferred_string_fixup_and_state(vr, st_out)? {
                             buf.push_str("  <deferred string conversion>\n");
                             if deep != 0 {
-                                let arg = s.root(cx, st_root.bind(cx).as_cons().unwrap().car());
+                                let arg = s.root(
+                                    cx,
+                                    st_root
+                                        .bind(cx)
+                                        .as_cons()
+                                        .expect(
+                                            "robigo: deferred_string_fixup_and_state(Ok(true)) implies a cons state",
+                                        )
+                                        .car(),
+                                );
                                 inspect_tree(cx, pre + 2, arg, deep - 1, pvec, buf)?;
                             }
                         } else {
