@@ -266,7 +266,7 @@ SECTIONS
     *(.text._R*17robigo_rtbuiltins5arith16try_r_binary_par* .text.unlikely._R*17robigo_rtbuiltins5arith16try_r_binary_par*)
     *(.text._R*13robigo_rtcore7isolate31configure_kernels_from_env_slow* .text.unlikely._R*13robigo_rtcore7isolate31configure_kernels_from_env_slow*)
     *(.text._R*13robigo_inputs21available_parallelism* .text.unlikely._R*13robigo_inputs21available_parallelism*)
-    /* The evaluator's loop tier past its entry check and text-connection output */
+    /* The evaluator's loop tier past its entry check, and text-connection output */
     *(.text._R*9robigo_rt9eval_tier4scan* .text.unlikely._R*9robigo_rt9eval_tier4scan*)
     *(.text._R*9robigo_rt9eval_tier11scan_* .text.unlikely._R*9robigo_rt9eval_tier11scan_*)
     *(.text._R*9robigo_rt9eval_tier10scan_* .text.unlikely._R*9robigo_rt9eval_tier10scan_*)
@@ -278,7 +278,6 @@ SECTIONS
     *(.text._R*9robigo_rt8bcassign12body_as_eval* .text.unlikely._R*9robigo_rt8bcassign12body_as_eval*)
     *(.text._R*9robigo_rt8bcassign15with_expression* .text.unlikely._R*9robigo_rt8bcassign15with_expression*)
     *(.text._R*9robigo_rt2vm12exec_as_eval* .text.unlikely._R*9robigo_rt2vm12exec_as_eval*)
-    *(.text._R*9robigo_rt11connections12append_lines* .text.unlikely._R*9robigo_rt11connections12append_lines*)
     *(.text._R*9robigo_rt11connections17sync_outtext_slot* .text.unlikely._R*9robigo_rt11connections17sync_outtext_slot*)
     /* Start images, Persist encode/decode/diff, heap image capture/load, and start-inputs record/compare */
     *(.text._R*7Persist* .text.unlikely._R*7Persist*)
