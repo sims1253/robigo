@@ -1259,63 +1259,62 @@ fn strmat2intmat(cx: &mut Cx, s: Root<'_>, x: Root<'_>, call: Option<Root<'_>>, 
         let d = attrib::dims(s.bind(cx)).unwrap();
         (d[0].max(0) as usize, d[1].max(0) as usize)
     };
-    // the positions, or the first unmatched element (column, index)
-    let found: Result<Vec<i32>, (usize, usize)> = {
-        let cx = &*cx;
-        let xv = x.bind(cx);
-        let dnl = attrib::get_value(xv, b"dimnames").unwrap();
-        let sv = s.bind(cx).as_vector::<Char<'_>>().unwrap();
-        let na = cx.na_string();
-        let mut psi = vec![0i32; nr * nc];
-        let mut bad = None;
-        'cols: for i in 0..nc {
+    let mut psi = vec![0i32; nr * nc];
+    let mut positions = vec![0; nr];
+    for i in 0..nc {
+        let start = i * nr;
+        let column = &mut psi[start..start + nr];
+        cx.scope(|cx, sc| {
+            let dnl = attrib::get_value(x.bind(cx), b"dimnames").unwrap();
             let names = match dnl.view() {
-                View::List(l) if i < l.len() => Names::of_vector(l.get(i)),
-                _ => Names::None,
+                View::List(l) if i < l.len() => l.get(i),
+                _ => cx.nil(),
             };
-            for j in 0..nr {
-                let idx = j + i * nr;
-                let e = sv.get(idx);
-                // match(dnames, snames, 0): the first equal name
-                let mut v = (0..names.len())
-                    .find(|&k| {
-                        let t = names.get(cx, k);
-                        e == t
-                            || (e != na
-                                && t != na
-                                && text::seql(crate::coerce::text(e), crate::coerce::text(t), cx.locale()))
+            let queries = &s.bind(cx).as_vector::<Char<'_>>().unwrap().as_slice().unwrap()[start..start + nr];
+            if !names.is_object()
+                && let Some(nm) = names.as_vector::<Char<'_>>()
+                && cx.name_cache_lookup_batch(names, nm.as_slice().unwrap(), queries, nm.len(), &mut positions)
+            {
+                for (v, &pos) in column.iter_mut().zip(&positions) {
+                    *v = pos as i32;
+                }
+            } else {
+                // Use GNU R's match path for mixed encodings (including
+                // bytes), small tables and classed dimnames.
+                let table = sc.root(cx, names);
+                let base = sc.root(cx, cx.base_env());
+                let query = sc.capture(cx, |cx, o| {
+                    cx.build(o, |cx| {
+                        let src = s.bind(cx).as_vector::<Char<'_>>().unwrap();
+                        let mut q = cx.alloc_vector::<Char<'_>>(nr)?;
+                        for j in 0..nr {
+                            q.set(j, src.get(start + j));
+                        }
+                        Ok(q.finish().into())
                     })
-                    .map_or(0, |k| k as i32 + 1);
-                if e == na {
-                    v = NA_INTEGER;
-                } else if e.bytes().is_empty() {
-                    v = 0; // disallow "" match
-                }
-                if v == 0 {
-                    bad = Some((i, idx));
-                    break 'cols;
-                }
-                psi[idx] = v;
+                })?;
+                let matched = sc.capture(cx, |cx, o| crate::unique::match_e(cx, table, query, 0, base, o))?;
+                column.copy_from_slice(matched.bind(cx).as_ints().unwrap());
             }
-        }
-        match bad {
-            Some(b) => Err(b),
-            None => Ok(psi),
-        }
-    };
-    match found {
-        Err((i, idx)) => Err(out_of_bounds(cx, call, x, i as i32, Sindex::StrElt(s, idx), None)),
-        Ok(psi) => cx.scope(|cx, sc| {
-            let o = sc.out(cx);
-            let r = o.root();
-            cx.build(o, |cx| Ok(cx.alloc_copy(&psi)?.finish().into()))?;
-            // dimgets(si, dim)
-            let d = sc.root(cx, attrib::get_value(s.bind(cx), b"dim").unwrap());
-            crate::attrib::set::dimgets(cx, r, d)?;
-            out.set(cx, r.bind(cx));
+            let sv = s.bind(cx).as_vector::<Char<'_>>().unwrap();
+            for (j, v) in column.iter_mut().enumerate() {
+                let e = sv.get(start + j);
+                if e == cx.na_string() {
+                    *v = NA_INTEGER;
+                } else if *v == 0 || e.bytes().is_empty() {
+                    return Err(out_of_bounds(cx, call, x, i as i32, Sindex::StrElt(s, start + j), None));
+                }
+            }
             Ok(())
-        }),
+        })?;
     }
+    cx.scope(|cx, sc| {
+        let r = sc.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&psi)?.finish().into())))?;
+        let d = sc.root(cx, attrib::get_value(s.bind(cx), b"dim").unwrap());
+        crate::attrib::set::dimgets(cx, r, d)?;
+        out.set(cx, r.bind(cx));
+        Ok(())
+    })
 }
 
 /// `mat2indsub(dim(x), s, call, x)`: each row of the numeric matrix `s` as

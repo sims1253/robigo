@@ -1236,19 +1236,85 @@ fn pstrmatch(target: Option<&[u8]>, input: &[u8]) -> u8 {
     if !input.is_empty() && st.starts_with(input) { if st.len() == input.len() { 2 } else { 1 } } else { 0 }
 }
 
+// R: subset.c:R_subset3_dflt, isVectorList branch. Borrow the translated
+// name until we have the match. Only a warning needs owned text across a
+// safepoint. Exact hits need neither a getter check nor warning setup.
+fn subset3_list(cx: &mut Cx, x: Root<'_>, input: Root<'_>, call: Root<'_>, out: Out<'_>) -> RResult<()> {
+    let want = input.bind(cx).as_char().expect("robigo: '$' takes a CHARSXP name");
+    let inp = match crate::text::to_native(crate::coerce::text(want), cx.locale()) {
+        Ok(b) => b,
+        Err(e) => return Err(cx.error(&e.to_string())),
+    };
+    let Some(names) = attrib::names(x.bind(cx)).and_then(|n| n.as_vector::<Char<'_>>()) else {
+        out.set(cx, cx.nil());
+        return Ok(());
+    };
+    let names_slice = names.as_slice().unwrap();
+    // pstrmatch translates NA_STRING to "NA". An exact hit takes
+    // precedence over every prefix, even an earlier one.
+    if let Some(Some(i)) = cx.name_cache_lookup(names.as_ref(), names_slice, want, false, true) {
+        out.set(cx, list_elt(cx, x, i));
+        return Ok(());
+    }
+    let mut first = None;
+    let mut ambiguous = false;
+    for (i, &nm) in names_slice.iter().enumerate() {
+        if nm == want && !inp.is_empty() {
+            out.set(cx, list_elt(cx, x, i));
+            return Ok(());
+        }
+        let b = match crate::text::to_native(crate::coerce::text(nm), cx.locale()) {
+            Ok(b) => b,
+            Err(e) => return Err(cx.error(&e.to_string())),
+        };
+        match pstrmatch(Some(&b), &inp) {
+            2 => {
+                out.set(cx, list_elt(cx, x, i));
+                return Ok(());
+            }
+            1 if first.is_none() => first = Some((i, b)),
+            1 => ambiguous = true,
+            _ => {}
+        }
+    }
+    let Some((i, target)) = first else {
+        out.set(cx, cx.nil());
+        return Ok(());
+    };
+    let warning = (!ambiguous && cx.warn_partial_match_dollar()).then(|| {
+        format!("partial match of '{}' to '{}'", String::from_utf8_lossy(&inp), String::from_utf8_lossy(&target))
+    });
+    // The first partial match is marked not mutable in a getter call
+    // ("partial matches can cause aliasing in eval.c:evalseq").
+    if is_getter_call(cx, call) {
+        cx.scope(|cx, s| {
+            let v = s.root(cx, list_elt(cx, x, i));
+            cx.mark_not_mutable(v);
+        });
+    }
+    if let Some(msg) = warning {
+        cx.warning_call(Some(call), &msg)?;
+    }
+    out.set(cx, if ambiguous { cx.nil() } else { list_elt(cx, x, i) });
+    Ok(())
+}
+
 // R: subset.c:R_subset3_dflt
 pub fn subset3_dflt(cx: &mut Cx, x: Root<'_>, input: Root<'_>, call: Root<'_>, out: Out<'_>) -> RResult<()> {
     let (xt, s4, alt) = {
         let xv = x.bind(cx);
         (xv.sexptype(), xv.is_s4(), xv.needs_rooted_altrep())
     };
+    if matches!(xt, VECSXP | EXPRSXP) && !alt {
+        return subset3_list(cx, x, input, call, out);
+    }
     let inp = {
         let c = input.bind(cx).as_char().expect("robigo: '$' takes a CHARSXP name");
         // (one copy, on the stack for a short name: the name outlives the
         // `&mut Cx` uses below; GNU R reads translateChar(input) in place)
         match crate::text::to_native(crate::coerce::text(c), cx.locale()) {
             Ok(b) => robigo_rtcore::NameBuf::new(&b),
-            Err(_) => robigo_rtcore::NameBuf::new(c.bytes()),
+            Err(e) => return Err(cx.error(&e.to_string())),
         }
     };
     match xt {
@@ -1316,69 +1382,7 @@ pub fn subset3_dflt(cx: &mut Cx, x: Root<'_>, input: Root<'_>, call: Root<'_>, o
             }
             Ok(())
         }
-        VECSXP | EXPRSXP => {
-            if alt {
-                return Err(util::not_yet(cx, Some(call), "'$' of an ALTREP list"));
-            }
-            let getter = is_getter_call(cx, call);
-            let warn_dollar = cx.warn_partial_match_dollar();
-            let (exact, first, nmatch, matched_st) = {
-                let cx = &*cx;
-                let names = attrib::names(x.bind(cx)).and_then(|n| n.as_vector::<Char<'_>>());
-                let n = names.map_or(0, |v| v.len());
-                let (mut exact, mut first, mut nmatch) = (None, None, 0);
-                let mut matched_st = None;
-                for i in 0..n {
-                    let nm = names.unwrap().get(i);
-                    let b = match crate::text::to_native(crate::coerce::text(nm), cx.locale()) {
-                        Ok(b) => b,
-                        Err(_) => std::borrow::Cow::Borrowed(nm.bytes()),
-                    };
-                    match pstrmatch(Some(&b), &inp) {
-                        2 => {
-                            exact = Some(i);
-                            break;
-                        }
-                        1 => {
-                            nmatch += 1;
-                            if first.is_none() {
-                                first = Some(i);
-                                if warn_dollar {
-                                    matched_st = Some(String::from_utf8_lossy(&b).into_owned());
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                (exact, first, nmatch, matched_st)
-            };
-            if let Some(i) = exact {
-                let v = list_elt(cx, x, i);
-                out.set(cx, v);
-                return Ok(());
-            }
-            // the first partial match is marked not mutable in a getter call
-            // ("partial matches can cause aliasing in eval.c:evalseq")
-            if getter && let Some(i) = first {
-                cx.scope(|cx, s| {
-                    let v = s.root(cx, list_elt(cx, x, i));
-                    cx.mark_not_mutable(v);
-                });
-            }
-            if nmatch == 1 {
-                let idx = first.unwrap();
-                if let Some(st) = matched_st {
-                    let inp_s = String::from_utf8_lossy(&inp);
-                    cx.warning_call(Some(call), &format!("partial match of '{inp_s}' to '{st}'"))?;
-                }
-                let v = list_elt(cx, x, idx);
-                out.set(cx, v);
-            } else {
-                out.set(cx, cx.nil());
-            }
-            Ok(())
-        }
+        VECSXP | EXPRSXP => Err(util::not_yet(cx, Some(call), "'$' of an ALTREP list")),
         ENVSXP => {
             // installTrChar(input): a name that needs translating is
             // translated with its warning (translateChar's, for a list or
