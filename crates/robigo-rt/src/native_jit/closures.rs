@@ -250,7 +250,12 @@ pub(crate) unsafe fn can_inline_leaf_into_loop(
 ) -> Option<PureCalleeProbe> {
     // SAFETY: caller guarantees `fun` and `code` are live.
     let plan = unsafe { analyze_closure(cx, fun, code, nargs, arg_types, false, 0) }.ok()?;
-    if plan.self_sym.is_some() || !plan.sub_callee_guards.is_empty() {
+    if plan.self_sym.is_some()
+        || !plan.sub_callee_guards.is_empty()
+        || !plan.edge_promotes.is_empty()
+        || !plan.bail_edges.is_empty()
+        || plan.has_bail_ret
+    {
         return None;
     }
     // SAFETY: `code` is a live verified code object.
@@ -304,7 +309,12 @@ pub(crate) unsafe fn emit_inline_leaf_into_loop(
 ) -> Option<CValue> {
     // SAFETY: caller guarantees `fun` and `code` are live.
     let plan = unsafe { analyze_closure(cx, fun, code, nargs, arg_types, false, 0) }.ok()?;
-    if plan.self_sym.is_some() || !plan.sub_callee_guards.is_empty() {
+    if plan.self_sym.is_some()
+        || !plan.sub_callee_guards.is_empty()
+        || !plan.edge_promotes.is_empty()
+        || !plan.bail_edges.is_empty()
+        || plan.has_bail_ret
+    {
         return None;
     }
     // SAFETY: `code` is a live verified code object.
@@ -475,7 +485,7 @@ pub(crate) unsafe fn emit_inline_leaf_into_loop(
                 };
                 let a = arg(ins.b);
                 let b = (ins.c == 2).then(|| arg(ins.b + 1));
-                let res = kind.emit(fb, a, b, &mut |_| deopt_blk);
+                let res = kind.emit(fb, ctx_ptr, logbase_ref, a, b, &mut |_| deopt_blk);
                 write_reg(fb, ins.a, kind.result(a.1, b.map(|x| x.1)), res);
                 let vt = fb.ins().iconst(types::I8, VIS_TRUE as i64);
                 fb.def_var(callee_vis_var, vt);
@@ -1819,6 +1829,9 @@ struct ClosurePlan {
     fresh_result: bool,
     reachable: Vec<bool>,
     reg_types_before: Vec<Vec<Option<JType>>>,
+    edge_promotes: HashMap<(usize, usize), Vec<Reg>>,
+    bail_edges: HashMap<(usize, usize), ()>,
+    has_bail_ret: bool,
 }
 
 /// # Safety
@@ -1958,9 +1971,12 @@ fn compile_ast_apply_closure(
     let pow_id = inner.helpers().r_pow;
     let fmod_id = inner.helpers().myfmod;
     let floor_id = inner.helpers().myfloor;
+    let logbase_id = inner.helpers().logbase;
     let pow_ref = inner.active_gen.module.as_mut().unwrap().declare_func_in_func(pow_id, &mut inner.cl_ctx.func);
     let fmod_ref = inner.active_gen.module.as_mut().unwrap().declare_func_in_func(fmod_id, &mut inner.cl_ctx.func);
     let floor_ref = inner.active_gen.module.as_mut().unwrap().declare_func_in_func(floor_id, &mut inner.cl_ctx.func);
+    let logbase_ref =
+        inner.active_gen.module.as_mut().unwrap().declare_func_in_func(logbase_id, &mut inner.cl_ctx.func);
     let ret_ty = expr.ty();
 
     {
@@ -1990,7 +2006,8 @@ fn compile_ast_apply_closure(
             slot_vars.push(Some(var));
         }
 
-        let res = emit_self_arg(&mut fb, ctx_ptr, expr, &slot_vars, bail_blk, pow_ref, fmod_ref, floor_ref);
+        let res =
+            emit_self_arg(&mut fb, ctx_ptr, expr, &slot_vars, bail_blk, pow_ref, fmod_ref, floor_ref, logbase_ref);
         let vis_t = fb.ins().iconst(types::I8, VIS_TRUE as i64);
         fb.ins().store(MemFlagsData::trusted(), vis_t, ctx_ptr, OFF_CTX_VISIBLE);
         let raw_ret = match ret_ty {
@@ -2187,8 +2204,8 @@ unsafe fn analyze_closure(
                 }
             }
             Op::SetVar => {
-                // Only local slots (not formals, to keep semantics simple & exact).
-                if (ins.f as usize) <= nargs || (ins.f as usize) > nslots {
+                // Allow both formal parameter slots (`1..=nargs`) and local slots (`<= nslots`).
+                if ins.f == 0 || (ins.f as usize) > nslots {
                     return Err(RejectReason::UnsupportedType);
                 }
             }
@@ -2251,13 +2268,75 @@ unsafe fn analyze_closure(
                     if exprs.len() != nargs {
                         return Err(RejectReason::CallTarget);
                     }
-                    // Self-recursive calls must pass the same specialized argument types!
-                    for k in 0..nargs {
-                        if exprs[k].ty() != arg_types[k] {
-                            return Err(RejectReason::CallTarget);
+                    let same_types = (0..nargs).all(|k| exprs[k].ty() == arg_types[k]);
+                    if same_types {
+                        self_calls.insert(pc, exprs);
+                    } else if depth < 3
+                        && (0..nargs).all(|k| {
+                            let et = exprs[k].ty();
+                            let at = arg_types[k];
+                            et == at
+                                || (at == JType::Int && et == JType::Real)
+                                || (at == JType::Lgl && matches!(et, JType::Int | JType::Real))
+                        })
+                    {
+                        // Promote self-recursive call (e.g. `fib(30L)` calling `fib(n - 1)`
+                        // with `Real` arg) to a specialized `sub_call` of `fun` with the
+                        // widened argument types.
+                        let mut promoted = [JType::Real; MAX_ARGS];
+                        for k in 0..nargs {
+                            promoted[k] = exprs[k].ty();
                         }
+                        // SAFETY: `fun` and `code` are live objects of this isolate.
+                        let cplan = unsafe { analyze_closure(cx, fun, code, nargs, &promoted, false, depth + 1) }
+                            .map_err(|_| RejectReason::CallTarget)?;
+                        // SAFETY: `fun.tag()` is `fun`'s live enclosure.
+                        let c_cloenv = unsafe { fun.tag() };
+                        // SAFETY: `c_cloenv` is live.
+                        if !unsafe {
+                            closure_guards_ok(
+                                cx,
+                                c_cloenv,
+                                &cplan.guard_syms,
+                                &cplan.free_scalars,
+                                &cplan.sub_callee_guards,
+                            )
+                        } {
+                            return Err(RejectReason::GuardFailed);
+                        }
+                        for gs in cplan.guard_syms {
+                            if !guard_syms.contains(&gs) {
+                                guard_syms.push(gs);
+                            }
+                        }
+                        for fg in cplan.free_scalars {
+                            if !free_scalars.iter().any(|x| x.sym == fg.sym) {
+                                free_scalars.push(fg);
+                            }
+                        }
+                        for scg in cplan.sub_callee_guards {
+                            if !sub_callee_guards.iter().any(|g| g.sym == scg.sym && g.code_stamp == scg.code_stamp) {
+                                sub_callee_guards.push(scg);
+                            }
+                        }
+                        // SAFETY: `code` is a live verified code object.
+                        let cstamp = unsafe { crate::code::stamp(code) };
+                        sub_calls.insert(
+                            pc,
+                            SubCallPlan {
+                                sym: self_sym.expect("self_sym set by GetFun"),
+                                fun,
+                                code,
+                                code_stamp: cstamp,
+                                nargs,
+                                arg_types: promoted,
+                                ret_ty: cplan.ret_ty,
+                                args: exprs,
+                            },
+                        );
+                    } else {
+                        return Err(RejectReason::CallTarget);
                     }
-                    self_calls.insert(pc, exprs);
                 } else if let Some((csym, cfun, ccode, cstamp)) = fun_reg_sub[ins.b as usize] {
                     let cnargs = exprs.len();
                     if cnargs == 0 || cnargs > MAX_ARGS {
@@ -2385,12 +2464,16 @@ unsafe fn analyze_closure(
     let mut ret_ty: Option<JType> = None;
     let infer = (|| -> Option<ClosurePlan> {
         for _pass in 0..2 {
-            let mut reg_in: Vec<Option<Vec<Option<JType>>>> = vec![None; v.nins];
+            // Each register slot holds `Option<(JType, bool /* widened */)>`.
+            let mut reg_in: Vec<Option<Vec<Option<(JType, bool)>>>> = vec![None; v.nins];
+            let mut reg_after: Vec<Option<Vec<Option<(JType, bool)>>>> = vec![None; v.nins];
             reg_in[0] = Some(vec![None; v.nregs]);
             let mut work = vec![0usize];
             let mut in_work = vec![false; v.nins];
             in_work[0] = true;
             let mut found_ret: Option<JType> = None;
+            let mut has_bail_ret = false;
+            let mut any_ret_widened = false;
 
             while let Some(pc) = work.pop() {
                 in_work[pc] = false;
@@ -2399,10 +2482,10 @@ unsafe fn analyze_closure(
                 let ins = unsafe { v.at(pc) };
 
                 let push = |tgt: usize,
-                            st: &Vec<Option<JType>>,
+                            st: &Vec<Option<(JType, bool)>>,
                             work: &mut Vec<usize>,
                             in_work: &mut Vec<bool>,
-                            reg_in: &mut Vec<Option<Vec<Option<JType>>>>|
+                            reg_in: &mut Vec<Option<Vec<Option<(JType, bool)>>>>|
                  -> Option<()> {
                     if tgt >= v.nins {
                         return None;
@@ -2419,12 +2502,24 @@ unsafe fn analyze_closure(
                             let mut changed = false;
                             for k in 0..ex.len() {
                                 if ex[k] != st[k] {
-                                    if ex[k].is_some() && st[k].is_some() {
-                                        return None;
-                                    }
-                                    if ex[k].is_some() && st[k].is_none() {
-                                        ex[k] = None;
-                                        changed = true;
+                                    match (ex[k], st[k]) {
+                                        (Some((t1, w1)), Some((t2, w2))) => {
+                                            let wt = if t1 == JType::Real || t2 == JType::Real {
+                                                JType::Real
+                                            } else {
+                                                JType::Int
+                                            };
+                                            let w = w1 || w2 || t1 != t2;
+                                            if ex[k] != Some((wt, w)) {
+                                                ex[k] = Some((wt, w));
+                                                changed = true;
+                                            }
+                                        }
+                                        (Some(_), None) => {
+                                            ex[k] = None;
+                                            changed = true;
+                                        }
+                                        _ => {}
                                     }
                                 }
                             }
@@ -2437,7 +2532,7 @@ unsafe fn analyze_closure(
                     Some(())
                 };
 
-                let clear_bc = |st: &mut Vec<Option<JType>>| {
+                let clear_bc = |st: &mut Vec<Option<(JType, bool)>>| {
                     if ins.fl & F_CLR_B != 0 && ins.b != ins.a {
                         st[ins.b as usize] = None;
                     }
@@ -2460,17 +2555,22 @@ unsafe fn analyze_closure(
                                 LGLSXP => JType::Lgl,
                                 _ => return None,
                             };
-                            state[ins.a as usize] = Some(ty);
+                            state[ins.a as usize] = Some((ty, false));
                         }
+                        reg_after[pc] = Some(state.clone());
                         push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                     }
                     Op::GetVar => {
                         let ty = if ins.f == 0 { free_var_reads.get(&pc)?.0 } else { slot_types[ins.f as usize - 1]? };
-                        state[ins.a as usize] = Some(ty);
+                        state[ins.a as usize] = Some((ty, false));
+                        reg_after[pc] = Some(state.clone());
                         push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                     }
                     Op::SetVar => {
-                        let ty = state[ins.a as usize]?;
+                        let (ty, widened) = state[ins.a as usize]?;
+                        if widened {
+                            return None;
+                        }
                         let slot = ins.f as usize - 1;
                         if let Some(prev) = slot_types[slot] {
                             if prev != ty {
@@ -2479,10 +2579,12 @@ unsafe fn analyze_closure(
                         } else {
                             slot_types[slot] = Some(ty);
                         }
+                        reg_after[pc] = Some(state.clone());
                         push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                     }
                     Op::GetFun => {
                         state[ins.a as usize] = None;
+                        reg_after[pc] = Some(state.clone());
                         push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                     }
                     Op::Call => {
@@ -2492,36 +2594,62 @@ unsafe fn analyze_closure(
                             // Self-recursive call: use inferred `ret_ty` (or `arg_types[0]` on pass 0).
                             ret_ty.or(found_ret).unwrap_or(arg_types[0])
                         };
-                        state[ins.a as usize] = Some(ct);
+                        state[ins.a as usize] = Some((ct, false));
                         if ins.fl & F_CLR_B != 0 && ins.b != ins.a {
                             state[ins.b as usize] = None;
                         }
+                        reg_after[pc] = Some(state.clone());
                         push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                     }
                     Op::Arith => {
-                        let tb = state[ins.b as usize]?;
-                        let tc = state[ins.c as usize]?;
-                        let r =
-                            if tb == JType::Real || tc == JType::Real || ins.g as u8 == DIVOP || ins.g as u8 == POWOP {
-                                JType::Real
-                            } else {
-                                JType::Int
-                            };
-                        state[ins.a as usize] = Some(r);
+                        let (tb, wb) = state[ins.b as usize]?;
+                        let (tc, wc) = state[ins.c as usize]?;
+                        let op = ins.g as u8;
+                        let r = if tb == JType::Real || tc == JType::Real || op == DIVOP || op == POWOP {
+                            if (wb && tb == JType::Real && tc != JType::Real && !matches!(op, DIVOP | POWOP))
+                                || (wc && tc == JType::Real && tb != JType::Real && !matches!(op, DIVOP | POWOP))
+                            {
+                                return None;
+                            }
+                            JType::Real
+                        } else {
+                            JType::Int
+                        };
+                        state[ins.a as usize] = Some((r, false));
                         clear_bc(&mut state);
+                        reg_after[pc] = Some(state.clone());
                         push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                     }
                     Op::Arith1 => {
-                        let tb = state[ins.b as usize]?;
-                        state[ins.a as usize] = Some(if tb == JType::Real { JType::Real } else { JType::Int });
+                        let (tb, wb) = state[ins.b as usize]?;
+                        let (rt, rw) = if tb == JType::Real { (JType::Real, wb) } else { (JType::Int, false) };
+                        state[ins.a as usize] = Some((rt, rw));
                         clear_bc(&mut state);
+                        reg_after[pc] = Some(state.clone());
                         push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                     }
                     Op::CallBuiltin => {
-                        let a = state[ins.b as usize]?;
-                        let b = if ins.c == 2 { Some(state[ins.b as usize + 1]?) } else { None };
+                        let kind = builtins[pc].expect("analyzed builtin");
+                        let (a, wa) = state[ins.b as usize]?;
+                        let b_pair = if ins.c == 2 { Some(state[ins.b as usize + 1]?) } else { None };
+                        let b = b_pair.map(|x| x.0);
+                        let wb = b_pair.is_some_and(|x| x.1);
+                        let res_ty = kind.result(a, b);
+                        let res_w = match kind {
+                            ScalarBuiltin::Abs if a == JType::Real && wa => true,
+                            ScalarBuiltin::Min | ScalarBuiltin::Max => {
+                                if (wa && a == JType::Real && b != Some(JType::Real))
+                                    || (wb && b == Some(JType::Real) && a != JType::Real)
+                                {
+                                    return None;
+                                }
+                                false
+                            }
+                            _ => false,
+                        };
                         state[ins.b as usize..(ins.b + ins.c) as usize].fill(None);
-                        state[ins.a as usize] = Some(builtins[pc].expect("analyzed builtin").result(a, b));
+                        state[ins.a as usize] = Some((res_ty, res_w));
+                        reg_after[pc] = Some(state.clone());
                         push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                     }
                     Op::Math1 => {
@@ -2532,34 +2660,39 @@ unsafe fn analyze_closure(
                         for r in ins.b..ins.b + ins.c {
                             state[r as usize] = None;
                         }
-                        state[ins.a as usize] = Some(JType::Real);
+                        state[ins.a as usize] = Some((JType::Real, false));
+                        reg_after[pc] = Some(state.clone());
                         push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                     }
                     Op::Relop | Op::Logic => {
                         let _ = state[ins.b as usize]?;
                         let _ = state[ins.c as usize]?;
-                        state[ins.a as usize] = Some(JType::Lgl);
+                        state[ins.a as usize] = Some((JType::Lgl, false));
                         clear_bc(&mut state);
+                        reg_after[pc] = Some(state.clone());
                         push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                     }
                     Op::Not => {
                         let _ = state[ins.b as usize]?;
-                        state[ins.a as usize] = Some(JType::Lgl);
+                        state[ins.a as usize] = Some((JType::Lgl, false));
                         clear_bc(&mut state);
+                        reg_after[pc] = Some(state.clone());
                         push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                     }
                     Op::AndOr1 => {
                         let _ = state[ins.b as usize]?;
-                        state[ins.a as usize] = Some(JType::Lgl);
+                        state[ins.a as usize] = Some((JType::Lgl, false));
+                        reg_after[pc] = Some(state.clone());
                         push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                         push(ins.target(), &state, &mut work, &mut in_work, &mut reg_in)?;
                     }
                     Op::AndOr2 => {
                         let _ = state[ins.b as usize]?;
-                        state[ins.a as usize] = Some(JType::Lgl);
+                        state[ins.a as usize] = Some((JType::Lgl, false));
                         if ins.fl & F_CLR_B != 0 && ins.b != ins.a {
                             state[ins.b as usize] = None;
                         }
+                        reg_after[pc] = Some(state.clone());
                         push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                     }
                     Op::BrFalse => {
@@ -2567,37 +2700,55 @@ unsafe fn analyze_closure(
                         if ins.fl & F_CLR_B != 0 {
                             state[ins.b as usize] = None;
                         }
+                        reg_after[pc] = Some(state.clone());
                         push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                         push(ins.target(), &state, &mut work, &mut in_work, &mut reg_in)?;
                     }
                     Op::Jmp | Op::BackJmp => {
+                        reg_after[pc] = Some(state.clone());
                         push(ins.target(), &state, &mut work, &mut in_work, &mut reg_in)?;
                     }
                     Op::Move => {
                         state[ins.a as usize] = state[ins.b as usize];
+                        reg_after[pc] = Some(state.clone());
                         push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                     }
                     Op::Clear => {
                         state[ins.a as usize] = None;
+                        reg_after[pc] = Some(state.clone());
                         push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                     }
                     Op::ClearRange => {
                         for r in ins.a..ins.b {
                             state[r as usize] = None;
                         }
+                        reg_after[pc] = Some(state.clone());
                         push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                     }
                     Op::SetVis | Op::Nop | Op::Resume | Op::BaseGuard => {
+                        reg_after[pc] = Some(state.clone());
                         push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                     }
                     Op::SpecialFn if ins.a == crate::ir::NO_REG => {
+                        reg_after[pc] = Some(state.clone());
                         push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                     }
                     Op::Ret | Op::Return => {
-                        let rt = state[ins.b as usize]?;
+                        let (rt, rw) = state[ins.b as usize]?;
+                        if rw {
+                            if rt != JType::Real {
+                                return None;
+                            }
+                            any_ret_widened = true;
+                        }
                         if let Some(prev) = found_ret {
                             if prev != rt {
-                                return None;
+                                if prev == JType::Real || rt == JType::Real {
+                                    found_ret = Some(JType::Real);
+                                    has_bail_ret = true;
+                                } else {
+                                    return None;
+                                }
                             }
                         } else {
                             found_ret = Some(rt);
@@ -2608,7 +2759,57 @@ unsafe fn analyze_closure(
             }
 
             let rt = found_ret?;
-            if ret_ty == Some(rt) || self_sym.is_none() {
+            if ret_ty == Some(rt) || self_sym.is_none() || self_calls.is_empty() {
+                // Compute edge promotions (i32 -> f64) or bail edges (when a widened
+                // register reaches `Ret`/`Return`, preserving exact R `typeof()` on
+                // base cases like `fib(1L)` -> `1L` while `fib(30L)` -> `832040.0`).
+                let mut edge_promotes: HashMap<(usize, usize), Vec<Reg>> = HashMap::new();
+                let mut bail_edges: HashMap<(usize, usize), ()> = HashMap::new();
+                for pc in 0..v.nins {
+                    let Some(after) = &reg_after[pc] else { continue };
+                    // SAFETY: `pc < v.nins`.
+                    let ins = unsafe { v.at(pc) };
+                    let mut succs = [usize::MAX; 2];
+                    let mut nsucc = 0usize;
+                    match ins.op {
+                        Op::Jmp | Op::BackJmp => {
+                            succs[0] = ins.target();
+                            nsucc = 1;
+                        }
+                        Op::BrFalse | Op::AndOr1 => {
+                            succs[0] = pc + 1;
+                            succs[1] = ins.target();
+                            nsucc = 2;
+                        }
+                        Op::Ret | Op::Return => {}
+                        _ => {
+                            succs[0] = pc + 1;
+                            nsucc = 1;
+                        }
+                    }
+                    for &tgt in &succs[..nsucc] {
+                        let Some(dst) = &reg_in[tgt] else { continue };
+                        let mut proms = Vec::new();
+                        let mut need_bail = false;
+                        for r in 0..v.nregs {
+                            if let (Some((st, _)), Some((dt, true))) = (after[r], dst[r])
+                                && st != JType::Real
+                                && dt == JType::Real
+                            {
+                                if any_ret_widened {
+                                    need_bail = true;
+                                } else {
+                                    proms.push(r as Reg);
+                                }
+                            }
+                        }
+                        if need_bail {
+                            bail_edges.insert((pc, tgt), ());
+                        } else if !proms.is_empty() {
+                            edge_promotes.insert((pc, tgt), proms);
+                        }
+                    }
+                }
                 // Conservative freshness check: true iff every reachable `Ret`/`Return`
                 // register is written solely by fresh-allocating compute ops (never
                 // `GetVar` or `Move` from a formal/free var), so `lapply` never
@@ -2636,8 +2837,12 @@ unsafe fn analyze_closure(
                     }
                 }
                 let fresh_result = !ret_regs.is_empty() && ret_regs.iter().all(|&r| !reg_may_be_input[r]);
-                let reg_types_before: Vec<Vec<Option<JType>>> =
-                    reg_in.into_iter().map(|opt| opt.unwrap_or_else(|| vec![None; v.nregs])).collect();
+                let reg_types_before: Vec<Vec<Option<JType>>> = reg_in
+                    .into_iter()
+                    .map(|opt| {
+                        opt.map_or_else(|| vec![None; v.nregs], |s| s.into_iter().map(|x| x.map(|p| p.0)).collect())
+                    })
+                    .collect();
                 return Some(ClosurePlan {
                     builtins,
                     nargs,
@@ -2654,6 +2859,9 @@ unsafe fn analyze_closure(
                     fresh_result,
                     reachable,
                     reg_types_before,
+                    edge_promotes,
+                    bail_edges,
+                    has_bail_ret,
                 });
             }
             ret_ty = Some(rt);
@@ -2749,6 +2957,8 @@ unsafe fn parse_self_arg_expr_bounded(
                     "-" => Some(MINUSOP),
                     "*" => Some(TIMESOP),
                     "/" => Some(DIVOP),
+                    "%%" => Some(MODOP),
+                    "%/%" => Some(IDIVOP),
                     _ => None,
                 };
                 let builtin = ScalarBuiltin::parse(def.name, if a1.cdr() == nil { 1 } else { 2 });
@@ -2841,14 +3051,22 @@ unsafe fn compile_closure_in_active_gen(
         let pc_compiled =
             unsafe { compile_pure_callee(inner, cx, sc.fun, sc.code, sc.code_stamp, sc.nargs, &sc.arg_types, cfg) }?;
         sub_func_ids.insert(pc, pc_compiled.func_id);
-        emitted_sub_callees.push(SubCalleeGuard {
-            sym: sc.sym,
-            code_stamp: sc.code_stamp,
-            self_sym: pc_compiled.self_sym,
-            guard_syms: pc_compiled.guard_syms,
-            free_scalars: pc_compiled.free_scalars,
-            sub_callees: pc_compiled.sub_callees,
-        });
+        if sc.fun != fun {
+            emitted_sub_callees.push(SubCalleeGuard {
+                sym: sc.sym,
+                code_stamp: sc.code_stamp,
+                self_sym: pc_compiled.self_sym,
+                guard_syms: pc_compiled.guard_syms,
+                free_scalars: pc_compiled.free_scalars,
+                sub_callees: pc_compiled.sub_callees,
+            });
+        } else {
+            for sub in pc_compiled.sub_callees {
+                if !emitted_sub_callees.iter().any(|g| g.sym == sub.sym && g.code_stamp == sub.code_stamp) {
+                    emitted_sub_callees.push(sub);
+                }
+            }
+        }
     }
 
     let t_clif = super::jit_now();
@@ -2996,6 +3214,40 @@ unsafe fn compile_closure_in_active_gen(
             JType::Real => fb.def_var(reg_f64[r as usize], val),
             _ => fb.def_var(reg_i32[r as usize], val),
         };
+        let emit_jump = |fb: &mut FunctionBuilder, from_pc: usize, tgt: usize| {
+            if plan.bail_edges.contains_key(&(from_pc, tgt)) {
+                fb.ins().jump(bail_blk, &[]);
+                return;
+            }
+            if let Some(proms) = plan.edge_promotes.get(&(from_pc, tgt)) {
+                for &r in proms {
+                    let iv = fb.use_var(reg_i32[r as usize]);
+                    let fv = emit_int_to_real(fb, iv);
+                    fb.def_var(reg_f64[r as usize], fv);
+                }
+            }
+            fb.ins().jump(ins_blks[tgt], &[]);
+        };
+        let emit_branch_tgt = |fb: &mut FunctionBuilder, from_pc: usize, tgt: usize| -> Block {
+            if plan.bail_edges.contains_key(&(from_pc, tgt)) {
+                return bail_blk;
+            }
+            if let Some(proms) = plan.edge_promotes.get(&(from_pc, tgt)) {
+                let tramp = fb.create_block();
+                let cur = fb.current_block().unwrap();
+                fb.switch_to_block(tramp);
+                for &r in proms {
+                    let iv = fb.use_var(reg_i32[r as usize]);
+                    let fv = emit_int_to_real(fb, iv);
+                    fb.def_var(reg_f64[r as usize], fv);
+                }
+                fb.ins().jump(ins_blks[tgt], &[]);
+                fb.switch_to_block(cur);
+                tramp
+            } else {
+                ins_blks[tgt]
+            }
+        };
 
         // 3. Emit each instruction of the closure body.
         for pc in 0..v.nins {
@@ -3037,7 +3289,7 @@ unsafe fn compile_closure_in_active_gen(
                         let vt = fb.ins().iconst(types::I8, VIS_TRUE as i64);
                         fb.def_var(vis_var, vt);
                     }
-                    fb.ins().jump(ins_blks[pc + 1], &[]);
+                    emit_jump(&mut fb, pc, pc + 1);
                 }
                 Op::GetVar => {
                     if ins.f == 0 {
@@ -3057,17 +3309,17 @@ unsafe fn compile_closure_in_active_gen(
                         let vt = fb.ins().iconst(types::I8, VIS_TRUE as i64);
                         fb.def_var(vis_var, vt);
                     }
-                    fb.ins().jump(ins_blks[pc + 1], &[]);
+                    emit_jump(&mut fb, pc, pc + 1);
                 }
                 Op::SetVar => {
                     let sidx = ins.f as usize - 1;
                     let ty = plan.slot_types[sidx].unwrap();
                     let val = read_reg(&mut fb, ins.a, ty);
                     fb.def_var(slot_vars[sidx].unwrap(), val);
-                    fb.ins().jump(ins_blks[pc + 1], &[]);
+                    emit_jump(&mut fb, pc, pc + 1);
                 }
                 Op::GetFun => {
-                    fb.ins().jump(ins_blks[pc + 1], &[]);
+                    emit_jump(&mut fb, pc, pc + 1);
                 }
                 Op::Call => {
                     // Direct native call (either self-recursive or to another pure scalar closure).
@@ -3078,8 +3330,17 @@ unsafe fn compile_closure_in_active_gen(
                     };
                     let mut call_args = [fb.ins().iconst(types::I64, 0); MAX_ARGS];
                     for (k, ex) in exprs.iter().enumerate() {
-                        let val =
-                            emit_self_arg(&mut fb, ctx_ptr, ex, &slot_vars, bail_blk, pow_ref, fmod_ref, floor_ref);
+                        let val = emit_self_arg(
+                            &mut fb,
+                            ctx_ptr,
+                            ex,
+                            &slot_vars,
+                            bail_blk,
+                            pow_ref,
+                            fmod_ref,
+                            floor_ref,
+                            logbase_ref,
+                        );
                         call_args[k] = match ex.ty() {
                             JType::Real => fb.ins().bitcast(types::I64, MemFlagsData::new(), val),
                             _ => fb.ins().uextend(types::I64, val),
@@ -3106,7 +3367,7 @@ unsafe fn compile_closure_in_active_gen(
                         _ => fb.ins().ireduce(types::I32, res_raw),
                     };
                     write_reg(&mut fb, ins.a, call_ret_ty, res_val);
-                    fb.ins().jump(ins_blks[pc + 1], &[]);
+                    emit_jump(&mut fb, pc, pc + 1);
                 }
                 Op::Arith => {
                     let tb = rtypes[ins.b as usize].unwrap();
@@ -3137,7 +3398,7 @@ unsafe fn compile_closure_in_active_gen(
                         let vt = fb.ins().iconst(types::I8, VIS_TRUE as i64);
                         fb.def_var(vis_var, vt);
                     }
-                    fb.ins().jump(ins_blks[pc + 1], &[]);
+                    emit_jump(&mut fb, pc, pc + 1);
                 }
                 Op::Arith1 => {
                     let tb = rtypes[ins.b as usize].unwrap();
@@ -3158,7 +3419,7 @@ unsafe fn compile_closure_in_active_gen(
                         let vt = fb.ins().iconst(types::I8, VIS_TRUE as i64);
                         fb.def_var(vis_var, vt);
                     }
-                    fb.ins().jump(ins_blks[pc + 1], &[]);
+                    emit_jump(&mut fb, pc, pc + 1);
                 }
                 Op::CallBuiltin => {
                     let kind = plan.builtins[pc].expect("analyzed builtin");
@@ -3168,11 +3429,11 @@ unsafe fn compile_closure_in_active_gen(
                     };
                     let a = arg(ins.b);
                     let b = (ins.c == 2).then(|| arg(ins.b + 1));
-                    let res = kind.emit(&mut fb, a, b, &mut |_| bail_blk);
+                    let res = kind.emit(&mut fb, ctx_ptr, logbase_ref, a, b, &mut |_| bail_blk);
                     write_reg(&mut fb, ins.a, kind.result(a.1, b.map(|x| x.1)), res);
                     let vt = fb.ins().iconst(types::I8, VIS_TRUE as i64);
                     fb.def_var(vis_var, vt);
-                    fb.ins().jump(ins_blks[pc + 1], &[]);
+                    emit_jump(&mut fb, pc, pc + 1);
                 }
                 Op::Math1 => {
                     let tb = rtypes[ins.b as usize].unwrap();
@@ -3187,7 +3448,7 @@ unsafe fn compile_closure_in_active_gen(
                     write_reg(&mut fb, ins.a, JType::Real, res);
                     let vt = fb.ins().iconst(types::I8, VIS_TRUE as i64);
                     fb.def_var(vis_var, vt);
-                    fb.ins().jump(ins_blks[pc + 1], &[]);
+                    emit_jump(&mut fb, pc, pc + 1);
                 }
                 Op::Relop => {
                     let tb = rtypes[ins.b as usize].unwrap();
@@ -3200,7 +3461,7 @@ unsafe fn compile_closure_in_active_gen(
                         let vt = fb.ins().iconst(types::I8, VIS_TRUE as i64);
                         fb.def_var(vis_var, vt);
                     }
-                    fb.ins().jump(ins_blks[pc + 1], &[]);
+                    emit_jump(&mut fb, pc, pc + 1);
                 }
                 Op::Not => {
                     let tb = rtypes[ins.b as usize].unwrap();
@@ -3212,7 +3473,7 @@ unsafe fn compile_closure_in_active_gen(
                     let inv = fb.ins().uextend(types::I32, is_z);
                     let res = fb.ins().select(is_na, na, inv);
                     write_reg(&mut fb, ins.a, JType::Lgl, res);
-                    fb.ins().jump(ins_blks[pc + 1], &[]);
+                    emit_jump(&mut fb, pc, pc + 1);
                 }
                 Op::Logic => {
                     let tb = rtypes[ins.b as usize].unwrap();
@@ -3223,7 +3484,7 @@ unsafe fn compile_closure_in_active_gen(
                     let lc = emit_to_lgl(&mut fb, vc, tc);
                     let res = emit_logic(&mut fb, ins.g == 1, lb, lc);
                     write_reg(&mut fb, ins.a, JType::Lgl, res);
-                    fb.ins().jump(ins_blks[pc + 1], &[]);
+                    emit_jump(&mut fb, pc, pc + 1);
                 }
                 Op::AndOr1 => {
                     let tb = rtypes[ins.b as usize].unwrap();
@@ -3234,7 +3495,9 @@ unsafe fn compile_closure_in_active_gen(
                     fb.def_var(vis_var, vt);
                     let dec_val = if ins.c == 1 { 0 } else { 1 };
                     let dec = fb.ins().icmp_imm_s(IntCC::Equal, lb, dec_val);
-                    fb.ins().brif(dec, ins_blks[ins.target()], &[], ins_blks[pc + 1], &[]);
+                    let taken_blk = emit_branch_tgt(&mut fb, pc, ins.target());
+                    let fall_blk = emit_branch_tgt(&mut fb, pc, pc + 1);
+                    fb.ins().brif(dec, taken_blk, &[], fall_blk, &[]);
                 }
                 Op::AndOr2 => {
                     let tb = rtypes[ins.b as usize].unwrap();
@@ -3252,13 +3515,13 @@ unsafe fn compile_closure_in_active_gen(
                     write_reg(&mut fb, ins.a, JType::Lgl, res);
                     let vt = fb.ins().iconst(types::I8, VIS_TRUE as i64);
                     fb.def_var(vis_var, vt);
-                    fb.ins().jump(ins_blks[pc + 1], &[]);
+                    emit_jump(&mut fb, pc, pc + 1);
                 }
                 Op::BrFalse => {
                     let tb = rtypes[ins.b as usize].unwrap();
                     let vb = read_reg(&mut fb, ins.b, tb);
-                    let false_blk = ins_blks[ins.target()];
-                    let cont_blk = ins_blks[pc + 1];
+                    let false_blk = emit_branch_tgt(&mut fb, pc, ins.target());
+                    let cont_blk = emit_branch_tgt(&mut fb, pc, pc + 1);
                     match tb {
                         JType::Lgl | JType::Int => {
                             let is_na = fb.ins().icmp_imm_s(IntCC::Equal, vb, NA_LOGICAL as i64);
@@ -3281,7 +3544,7 @@ unsafe fn compile_closure_in_active_gen(
                     }
                 }
                 Op::Jmp => {
-                    fb.ins().jump(ins_blks[ins.target()], &[]);
+                    emit_jump(&mut fb, pc, ins.target());
                 }
                 Op::BackJmp => {
                     let p_ptr = fb.ins().load(ptr_ty, MemFlagsData::trusted(), ctx_ptr, OFF_CTX_POLL_PTR);
@@ -3295,7 +3558,7 @@ unsafe fn compile_closure_in_active_gen(
                     fb.ins().store(MemFlagsData::trusted(), cnt1, ctx_ptr, OFF_CTX_BC_EVALCOUNT);
                     let over = fb.ins().icmp_imm_s(IntCC::UnsignedGreaterThan, cnt1, 1023);
                     let slow_poll = fb.create_block();
-                    let tgt_blk = ins_blks[ins.target()];
+                    let tgt_blk = emit_branch_tgt(&mut fb, pc, ins.target());
                     fb.ins().brif(over, slow_poll, &[], tgt_blk, &[]);
                     fb.switch_to_block(slow_poll);
                     let cx_p = fb.ins().load(ptr_ty, MemFlagsData::trusted(), ctx_ptr, OFF_CTX_CX);
@@ -3314,20 +3577,25 @@ unsafe fn compile_closure_in_active_gen(
                         let val = read_reg(&mut fb, ins.b, t);
                         write_reg(&mut fb, ins.a, t, val);
                     }
-                    fb.ins().jump(ins_blks[pc + 1], &[]);
+                    emit_jump(&mut fb, pc, pc + 1);
                 }
                 Op::SetVis => {
                     let vv = fb.ins().iconst(types::I8, if ins.g != 0 { VIS_TRUE } else { VIS_FALSE } as i64);
                     fb.def_var(vis_var, vv);
-                    fb.ins().jump(ins_blks[pc + 1], &[]);
+                    emit_jump(&mut fb, pc, pc + 1);
                 }
                 Op::Clear | Op::ClearRange | Op::Nop | Op::Resume | Op::BaseGuard => {
-                    fb.ins().jump(ins_blks[pc + 1], &[]);
+                    emit_jump(&mut fb, pc, pc + 1);
                 }
                 Op::SpecialFn if ins.a == crate::ir::NO_REG => {
-                    fb.ins().jump(ins_blks[pc + 1], &[]);
+                    emit_jump(&mut fb, pc, pc + 1);
                 }
                 Op::Ret | Op::Return => {
+                    let rt = rtypes[ins.b as usize].unwrap();
+                    if rt != plan.ret_ty {
+                        fb.ins().jump(bail_blk, &[]);
+                        continue;
+                    }
                     let val = read_reg(&mut fb, ins.b, plan.ret_ty);
                     let raw = match plan.ret_ty {
                         JType::Real => fb.ins().bitcast(types::I64, MemFlagsData::new(), val),
@@ -3455,6 +3723,7 @@ fn emit_self_arg(
     pow_ref: FuncRef,
     fmod_ref: FuncRef,
     floor_ref: FuncRef,
+    logbase_ref: FuncRef,
 ) -> CValue {
     match ex {
         SelfArgExpr::ConstReal(d) => fb.ins().f64const(*d),
@@ -3463,14 +3732,14 @@ fn emit_self_arg(
         SelfArgExpr::Slot(idx, _) => fb.use_var(slot_vars[*idx].unwrap()),
         SelfArgExpr::Builtin(kind, a, b) => {
             let mut arg = |e: &SelfArgExpr| {
-                (emit_self_arg(fb, ctx_ptr, e, slot_vars, bail, pow_ref, fmod_ref, floor_ref), e.ty())
+                (emit_self_arg(fb, ctx_ptr, e, slot_vars, bail, pow_ref, fmod_ref, floor_ref, logbase_ref), e.ty())
             };
             let left = arg(a);
             let right = b.as_deref().map(arg);
-            kind.emit(fb, left, right, &mut |_| bail)
+            kind.emit(fb, ctx_ptr, logbase_ref, left, right, &mut |_| bail)
         }
         SelfArgExpr::Unary(op, inner) => {
-            let v = emit_self_arg(fb, ctx_ptr, inner, slot_vars, bail, pow_ref, fmod_ref, floor_ref);
+            let v = emit_self_arg(fb, ctx_ptr, inner, slot_vars, bail, pow_ref, fmod_ref, floor_ref, logbase_ref);
             let t = inner.ty();
             if *op == PLUSOP {
                 v
@@ -3484,8 +3753,8 @@ fn emit_self_arg(
             }
         }
         SelfArgExpr::Binary(op, a, b) => {
-            let va = emit_self_arg(fb, ctx_ptr, a, slot_vars, bail, pow_ref, fmod_ref, floor_ref);
-            let vb = emit_self_arg(fb, ctx_ptr, b, slot_vars, bail, pow_ref, fmod_ref, floor_ref);
+            let va = emit_self_arg(fb, ctx_ptr, a, slot_vars, bail, pow_ref, fmod_ref, floor_ref, logbase_ref);
+            let vb = emit_self_arg(fb, ctx_ptr, b, slot_vars, bail, pow_ref, fmod_ref, floor_ref, logbase_ref);
             let ta = a.ty();
             let tb = b.ty();
             // Promote to real if needed by emit_arith.
