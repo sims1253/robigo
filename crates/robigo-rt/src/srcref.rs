@@ -16,7 +16,7 @@
 
 use robigo_heap::types::*;
 use robigo_heap::{NeedGc, Sexp};
-use robigo_rtcore::Cx;
+use robigo_rtcore::{Cx, RSym};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Pos {
@@ -164,8 +164,8 @@ pub(crate) unsafe fn make(cx: &Cx, v: [i32; 8], srcfile: Sexp, class: Sexp) -> R
             *p.add(k) = f;
         }
         let nil = cx.nil().sexp();
-        let srcfile_sym = cx.install(b"srcfile")?.as_ref().sexp();
-        let class_sym = cx.install(b"class")?.as_ref().sexp();
+        let srcfile_sym = cx.sym(RSym::Srcfile).as_ref().sexp();
+        let class_sym = cx.sym(RSym::Class).as_ref().sexp();
         let attrs = cx.alloc_node_raw(LISTSXP, class, nil, class_sym)?;
         let attrs = cx.alloc_node_raw(LISTSXP, srcfile, attrs, srcfile_sym)?;
         x.set_attrib(attrs);

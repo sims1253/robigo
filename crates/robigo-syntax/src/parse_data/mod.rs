@@ -10,7 +10,7 @@ mod tables;
 use tables::*;
 
 use crate::ast::{Const, Span};
-use crate::lexer::{Lexer, Tok};
+use crate::lexer::{Lexer, Tok, Token};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Record {
@@ -23,6 +23,9 @@ pub struct Record {
     pub parent: i32,
     pub text: Vec<u8>,
 }
+
+/// Number of token codes, including the nonterminal codes used by reductions.
+pub const TOKEN_COUNT: usize = YYTRANSLATE.len();
 
 impl Record {
     pub fn token_name(&self) -> &'static str {
@@ -39,28 +42,69 @@ fn translate(token: i16) -> i16 {
 }
 
 #[derive(Clone, Copy, Default, Debug)]
+struct Position {
+    line: usize,
+    col: usize,
+}
+
+#[derive(Clone, Copy, Default, Debug)]
 struct Loc {
-    span: Span,
+    first: Position,
+    last: Position,
     id: usize,
 }
 
 struct Input {
     token: i16,
     span: Span,
+    first: Position,
+    last: Position,
+}
+
+// R: gram.y:xxgetc. Physical lines, unaffected by #line directives.
+// The cursor is just after the last byte read, with inclusive columns.
+struct Cursor<'a> {
+    raw: &'a [u8],
+    known_utf8: bool,
+    offset: usize,
+    pos: Position,
+}
+
+impl Cursor<'_> {
+    fn advance(&mut self, end: usize) {
+        for &b in &self.raw[self.offset..end] {
+            match b {
+                b'\n' => {
+                    self.pos.line += 1;
+                    self.pos.col = 0;
+                }
+                b'\t' => self.pos.col = (self.pos.col + 8) & !7,
+                0x80..=0xbf if self.known_utf8 => {}
+                _ => self.pos.col += 1,
+            }
+        }
+        self.offset = end;
+    }
+
+    fn input(&mut self, token: i16, span: Span) -> Input {
+        self.advance(span.start as usize);
+        let first = Position { col: self.pos.col + 1, ..self.pos };
+        self.advance(span.end as usize);
+        Input { token, span, first, last: self.pos }
+    }
 }
 
 struct Recorder<'a> {
-    src: &'a str,
     raw: &'a [u8],
-    known_utf8: bool,
     input: Vec<Input>,
     pos: usize,
-    id: usize,
     parents: Vec<usize>,
+    // One-based row numbers. Zero means the symbol has no recorded row.
+    id_to_rec: Vec<u32>,
+    last_rec_child: Vec<u32>,
     records: Vec<Record>,
     context: Vec<i16>,
     eat_lines: bool,
-    pending: Option<(i16, Span)>,
 }
 
 /// Record a validated complete program. Errors identify unsupported metadata
@@ -102,102 +146,106 @@ fn record_parse_data_impl(
     let src: &str = &lexable;
     let source = crate::Source::new(src, raw).known_to_be_utf8(known_utf8).utf8_locale(utf8_locale);
     let (tokens, _) = Lexer::new(source).tokenize().map_err(|e| e.message)?;
-    let mut input = Vec::new();
-    let mut end = 0;
-    for t in tokens {
-        // Comments live in gaps between lexer tokens, never inside strings.
-        let gap = &raw[end..t.span.start as usize];
-        let mut offset = end;
-        for line in gap.split_inclusive(|&b| b == b'\n') {
-            if let Some(hash) = line.iter().position(|&b| b == b'#') {
-                let start = offset + hash;
-                let stop = offset + line.strip_suffix(b"\n").unwrap_or(line).len();
-                let token = if start == 0 || raw[start - 1] == b'\n' {
-                    if raw[start..stop].strip_prefix(b"#line").is_some_and(|tail| {
-                        let rest = tail
-                            .iter()
-                            .position(|&b| !matches!(b, b' ' | b'\t' | b'\x0c'))
-                            .map_or(&[][..], |i| &tail[i..]);
-                        rest.first().is_some_and(u8::is_ascii_digit)
-                    }) {
-                        291
+    ParseDataInput::new(source, &tokens)?.record(allow_partial)
+}
+
+/// Lexer output needed by the LR recorder after the AST parser consumes
+/// the tokens. Retains spans and positions, without cloning token values.
+pub struct ParseDataInput<'a> {
+    raw: &'a [u8],
+    input: Vec<Input>,
+}
+
+impl<'a> ParseDataInput<'a> {
+    /// Use the tokens lexed from this complete, newline-terminated source.
+    pub fn new(source: crate::Source<'a>, tokens: &[Token<'_>]) -> Result<Self, String> {
+        let raw = source.raw;
+        let known_utf8 = source.known_to_be_utf8;
+        let mut cursor = Cursor { raw, known_utf8, offset: 0, pos: Position { line: 1, col: 0 } };
+        let mut input = Vec::with_capacity(tokens.len());
+        let mut end = 0;
+        for t in tokens {
+            // Comments live in gaps between lexer tokens, never inside strings.
+            let gap = &raw[end..t.span.start as usize];
+            let mut offset = end;
+            for line in gap.split_inclusive(|&b| b == b'\n') {
+                if let Some(hash) = line.iter().position(|&b| b == b'#') {
+                    let start = offset + hash;
+                    let stop = offset + line.strip_suffix(b"\n").unwrap_or(line).len();
+                    let token = if start == 0 || raw[start - 1] == b'\n' {
+                        if raw[start..stop].strip_prefix(b"#line").is_some_and(|tail| {
+                            let rest = tail
+                                .iter()
+                                .position(|&b| !matches!(b, b' ' | b'\t' | b'\x0c'))
+                                .map_or(&[][..], |i| &tail[i..]);
+                            rest.first().is_some_and(u8::is_ascii_digit)
+                        }) {
+                            291
+                        } else {
+                            290
+                        }
                     } else {
                         290
-                    }
-                } else {
-                    290
-                };
-                input.push(Input { token, span: Span { start: start as u32, end: stop as u32 } });
+                    };
+                    input.push(cursor.input(token, Span { start: start as u32, end: stop as u32 }));
+                }
+                offset += line.len();
             }
-            offset += line.len();
+            end = t.span.end as usize;
+            input.push(cursor.input(token_number(&t.tok)?, t.span));
         }
-        end = t.span.end as usize;
-        input.push(Input { token: token_number(&t.tok)?, span: t.span });
+        Ok(Self { raw, input })
     }
-    let mut r = Recorder {
-        src,
-        raw,
-        known_utf8,
-        input,
-        pos: 0,
-        id: 0,
-        parents: vec![0],
-        records: Vec::new(),
-        context: vec![0],
-        eat_lines: false,
-        pending: None,
-    };
-    while r.pos < r.input.len() {
-        match r.statement() {
-            Ok(true) => {}
-            Ok(false) => break,
-            Err(_) if allow_partial => break,
-            Err(e) => return Err(e),
+
+    /// Record the validated program, or the prefix before a syntax error.
+    pub fn record(self, allow_partial: bool) -> Result<Vec<Record>, String> {
+        let Self { raw, input } = self;
+        let mut r = Recorder {
+            raw,
+            input,
+            pos: 0,
+            parents: vec![0],
+            id_to_rec: vec![0],
+            last_rec_child: vec![0],
+            records: Vec::new(),
+            context: vec![0],
+            eat_lines: false,
+        };
+        while r.pos < r.input.len() {
+            match r.statement() {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(_) if allow_partial => break,
+                Err(e) => return Err(e),
+            }
         }
+        r.finalize();
+        Ok(r.records)
     }
-    r.finalize();
-    Ok(r.records)
 }
 
 impl Recorder<'_> {
     fn next_id(&mut self) -> usize {
-        self.id += 1;
+        let id = self.parents.len();
         self.parents.push(0);
-        self.id
-    }
-
-    fn pos_line_col(&self, byte_off: usize) -> (usize, usize) {
-        if self.known_utf8 {
-            crate::line_col(self.src, byte_off)
-        } else {
-            let mut line = 1usize;
-            let mut col = 1usize;
-            for &b in &self.raw[..byte_off.min(self.raw.len())] {
-                if b == b'\n' {
-                    line += 1;
-                    col = 1;
-                } else if b == b'\t' {
-                    col = ((col - 1) & !7) + 9;
-                } else {
-                    col += 1;
-                }
-            }
-            (line, col)
-        }
+        self.id_to_rec.push(0);
+        self.last_rec_child.push(0);
+        id
     }
 
     // R: gram.y:record_, token_. Newlines and EOF consume IDs but have no row.
     fn record(&mut self, token: i16, loc: Loc, text: Vec<u8>) {
-        let (line1, col1) = self.pos_line_col(loc.span.start as usize);
-        let stop = loc.span.end as usize;
-        let (line2, col2) = if stop > loc.span.start as usize {
-            let last = if self.known_utf8 { self.src[..stop].char_indices().next_back().unwrap().0 } else { stop - 1 };
-            let (line, col) = self.pos_line_col(last);
-            (line, if self.raw[last] == b'\t' { (col + 7) & !7 } else { col })
-        } else {
-            (line1, col1.saturating_sub(1))
-        };
-        self.records.push(Record { line1, col1, line2, col2, token, id: loc.id, parent: 0, text });
+        self.records.push(Record {
+            line1: loc.first.line,
+            col1: loc.first.col,
+            line2: loc.last.line,
+            col2: loc.last.col,
+            token,
+            id: loc.id,
+            parent: 0,
+            text,
+        });
+        self.id_to_rec[loc.id] = self.records.len() as u32;
     }
 
     fn pop_if(&mut self) {
@@ -209,16 +257,11 @@ impl Recorder<'_> {
     // R: gram.y:token_, SkipComment, SavedToken.
     fn raw(&mut self) -> Result<(i16, Loc), String> {
         loop {
-            let (token, span) = if let Some(saved) = self.pending.take() {
-                saved
-            } else {
-                let Some(t) = self.input.get(self.pos) else {
-                    return Err("robigo: parse-data input lacks a statement terminator".into());
-                };
-                self.pos += 1;
-                (t.token, t.span)
+            let Some(&Input { token, span, first, last }) = self.input.get(self.pos) else {
+                return Err("robigo: parse-data input lacks a statement terminator".into());
             };
-            let loc = Loc { span, id: self.next_id() };
+            self.pos += 1;
+            let loc = Loc { first, last, id: self.next_id() };
             if token != 10 && token != 258 {
                 let text = if token == 291
                     || (token == 290
@@ -264,9 +307,11 @@ impl Recorder<'_> {
                         }
                         _ => {
                             self.pop_if();
-                            self.pending = Some((token, loc.span));
+                            // SavedToken replays this input with a fresh ID.
+                            self.pos -= 1;
                             if token != 258 {
                                 self.records.pop();
+                                self.id_to_rec[loc.id] = 0;
                             }
                             return Ok((10, loc));
                         }
@@ -369,24 +414,21 @@ impl Recorder<'_> {
             let start = locs.len() - count;
             // R: gram.y:YYLLOC_DEFAULT starts an empty production at the
             // preceding symbol's last column and gives it no identifier.
-            let end = locs.last().unwrap().span.end as usize;
-            let empty_start = if self.known_utf8 {
-                self.src[..end].char_indices().next_back().map_or(0, |(at, _)| at) as u32
+            let last = locs.last().unwrap().last;
+            let loc = if count == 0 {
+                Loc { first: last, last: Position { col: last.col.saturating_sub(1), ..last }, id: 0 }
             } else {
-                end.saturating_sub(1) as u32
-            };
-            let mut loc = Loc { span: Span { start: empty_start, end: empty_start }, id: 0 };
-            if count > 0 {
-                loc = Loc {
-                    span: Span { start: locs[start].span.start, end: locs.last().unwrap().span.end },
-                    id: self.next_id(),
-                };
+                let id = self.next_id();
                 for child in &locs[start..] {
                     if child.id != 0 {
-                        self.parents[child.id] = loc.id;
+                        self.parents[child.id] = id;
+                        // The reverse search in modif_token picks the latest
+                        // recorded direct child, even with lexer lookahead.
+                        self.last_rec_child[id] = self.last_rec_child[id].max(self.id_to_rec[child.id]);
                     }
                 }
-            }
+                Loc { first: locs[start].first, last, id }
+            };
             // prog's actions use YYACCEPT, so the next statement starts fresh.
             if (2..=5).contains(&rule) {
                 return Ok(rule != 2);
@@ -400,14 +442,12 @@ impl Recorder<'_> {
                     continue;
                 }
                 let id = locs[(locs.len() as isize - 1 + offset) as usize].id;
-                if token == 296 {
-                    if let Some(row) = self.records.iter_mut().rev().find(|r| self.parents[r.id] == id) {
-                        if row.token == 263 {
-                            row.token = token;
-                        }
+                let index = if token == 296 { self.last_rec_child[id] } else { self.id_to_rec[id] };
+                if index != 0 {
+                    let row = &mut self.records[index as usize - 1];
+                    if token != 296 || row.token == 263 {
+                        row.token = token;
                     }
-                } else if let Some(row) = self.records.iter_mut().find(|r| r.id == id) {
-                    row.token = token;
                 }
             }
             // R: gram.y:xxexprlist.
@@ -435,34 +475,57 @@ impl Recorder<'_> {
 
     // R: gram.y:finalizeData. Skip reductions that have no parse-data row.
     fn finalize(&mut self) {
-        let mut recorded = vec![false; self.parents.len()];
-        for row in &self.records {
-            recorded[row.id] = true;
+        // A reduction always has a larger ID than its children. Resolve
+        // chains of unrecorded reductions (e.g. sublist) once, top down.
+        for id in (1..self.parents.len()).rev() {
+            let parent = self.parents[id];
+            if self.id_to_rec[parent] == 0 {
+                self.parents[id] = self.parents[parent];
+            }
         }
         for row in &mut self.records {
-            let mut parent = self.parents[row.id];
-            while parent != 0 && !recorded[parent] {
-                parent = self.parents[parent];
-            }
-            row.parent = parent as i32;
+            row.parent = self.parents[row.id] as i32;
         }
-        for i in 0..self.records.len() {
-            if self.records[i].token != 290 {
+
+        // R: gram.y:finalizeData. Nonterminals are in end-position order,
+        // children before parents on ties. Lookahead can record a comment
+        // before a reduction that ends *before* it. Advance a separate
+        // cursor over reductions so those stay available for earlier comments.
+        let mut enclosing = Vec::new();
+        let mut end = self.records.len();
+        for i in (0..self.records.len()).rev() {
+            let comment = &self.records[i];
+            if comment.token != 290 {
                 continue;
             }
-            let comment = &self.records[i];
-            let parent = self.records[i + 1..]
-                .iter()
-                .find(|r| {
-                    !r.terminal() && (r.line1, r.col1) <= (comment.line1, comment.col1) && r.line2 > comment.line1
-                })
-                .map_or(0, |r| r.id as i32);
-            self.records[i].parent = parent;
+            while end > i + 1 {
+                let row = &self.records[end - 1];
+                if !row.terminal() {
+                    if row.line2 <= comment.line1 {
+                        break;
+                    }
+                    if row.line1 < row.line2 {
+                        enclosing.push(((row.line1, row.col1), row.id));
+                    }
+                }
+                end -= 1;
+            }
+            // Comments move strictly backwards, so a later start can
+            // never enclose this or any remaining comment.
+            while enclosing.last().is_some_and(|&(start, _)| start > (comment.line1, comment.col1)) {
+                enclosing.pop();
+            }
+            self.records[i].parent = enclosing.last().map_or(0, |&(_, id)| id as i32);
         }
-        for i in 0..self.records.len() {
-            if self.records[i].token == 290 && self.records[i].parent == 0 {
-                self.records[i].parent =
-                    self.records[i..].iter().find(|r| r.token != 290 && r.parent == 0).map_or(0, |r| -(r.id as i32));
+
+        let mut next_root = 0;
+        for row in self.records.iter_mut().rev() {
+            if row.parent == 0 {
+                if row.token == 290 {
+                    row.parent = -next_root;
+                } else {
+                    next_root = row.id as i32;
+                }
             }
         }
     }

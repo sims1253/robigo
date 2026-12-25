@@ -1,5 +1,6 @@
 use robigo_heap::types::{ENVSXP, LISTSXP, VECSXP};
 use robigo_rtcore::{Char, Cx, Encoding, Out, RResult, Ref, Root};
+use robigo_syntax::parse_data::ParseDataInput;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i32)]
@@ -64,10 +65,8 @@ pub fn parse_bytes(cx: &mut Cx, src: &[u8], n: i32, out: Out<'_>) -> RResult<(Pa
     let arena = robigo_syntax::Arena::new();
     // every token's warnings with their positions (the lexer never fails:
     // a lexical error is a token the parser rejects)
-    let warnings = match robigo_syntax::lexer::Lexer::new(source).lex() {
-        Ok(l) => l.warnings,
-        Err(_) => Vec::new(),
-    };
+    let mut parser = robigo_syntax::parser::Parser::new(&arena, source);
+    let warnings = parser.as_mut().map(|p| std::mem::take(&mut p.warnings)).unwrap_or_default();
     let signal = |cx: &mut Cx, upto: usize| -> RResult<()> {
         for w in warnings.iter().filter(|w| (w.at as usize) <= upto) {
             cx.warning(&w.message)?;
@@ -77,7 +76,7 @@ pub fn parse_bytes(cx: &mut Cx, src: &[u8], n: i32, out: Out<'_>) -> RResult<(Pa
     // (how far the lexer had read at an error: an action's lookahead)
     let mut frontier = None;
     let stack_ok = || cx.c_stack_headroom(crate::lower::PARSE_STACK_HEADROOM);
-    let parsed = robigo_syntax::parser::Parser::new(&arena, source).and_then(|p| {
+    let parsed = parser.and_then(|p| {
         let mut p = p.with_stack_check(&stack_ok);
         p.program().inspect_err(|_| frontier = Some(p.error_frontier()))
     });
@@ -138,7 +137,23 @@ pub fn lower_all_src(
     directives: &[robigo_syntax::LineDirective],
     out: Out<'_>,
 ) -> RResult<()> {
-    let pos = crate::srcref::Positions::new(src, known, cx.locale().utf8, |i| in_string[i], directives);
+    lower_with_parse_data(cx, src, exprs, known, srcfile, in_string, directives, None, out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lower_with_parse_data(
+    cx: &mut Cx,
+    src: &[u8],
+    exprs: &[robigo_syntax::Expr<'_>],
+    known: bool,
+    srcfile: Root<'_>,
+    in_string: &[bool],
+    directives: &[robigo_syntax::LineDirective],
+    parse_data: Option<ParseDataInput<'_>>,
+    out: Out<'_>,
+) -> RResult<()> {
+    let pos =
+        crate::srcref::Positions::new(src, known, cx.locale().utf8, |i| in_string.get(i) == Some(&true), directives);
     cx.scope(|cx, s| {
         let class = s.capture(cx, |cx, o| cx.build(o, |cx| cx.mk_string(b"srcref", Encoding::Native)))?;
         let files = src_files(cx, s, &pos, srcfile, known)?;
@@ -167,7 +182,7 @@ pub fn lower_all_src(
                 Ok(v)
             }
         })?;
-        attach_parse_data(cx, s, src, known, srcfile, false)
+        attach_parse_data(cx, s, src, known, srcfile, parse_data, false)
     })
 }
 
@@ -179,6 +194,7 @@ pub(crate) fn attach_parse_data(
     src: &[u8],
     known_utf8: bool,
     srcfile: Root<'_>,
+    parse_data: Option<ParseDataInput<'_>>,
     partial: bool,
 ) -> RResult<()> {
     if srcfile.bind(cx).sexptype() != ENVSXP {
@@ -188,7 +204,9 @@ pub(crate) fn attach_parse_data(
     if robigo_rtbuiltins::util::as_logical(cx, opt.bind(cx)) != 1 {
         return Ok(());
     }
-    let res = if partial {
+    let res = if let Some(input) = parse_data {
+        input.record(partial)
+    } else if partial {
         robigo_syntax::parse_data::record_parse_data_partial_bytes(src, known_utf8, cx.locale().utf8)
     } else {
         robigo_syntax::parse_data::record_parse_data_bytes(src, known_utf8, cx.locale().utf8)
@@ -197,32 +215,40 @@ pub(crate) fn attach_parse_data(
         return Ok(());
     };
     let n = records.len();
-    let mut vals = Vec::with_capacity(n * 8);
-    for rec in &records {
-        vals.extend([
-            rec.line1 as i32,
-            rec.col1 as i32,
-            rec.line2 as i32,
-            rec.col2 as i32,
-            i32::from(rec.terminal()),
-            rec.token as i32,
-            rec.id as i32,
-            rec.parent,
-        ]);
-    }
     let data = s.capture(cx, |cx, o| {
         cx.build(o, |cx| {
-            let mut v = cx.alloc_copy(&vals)?;
+            let mut v = cx.alloc_vector::<i32>(n * 8)?;
             let dim = cx.alloc_copy(&[8i32, n as i32])?.finish();
             let mut tokens = cx.alloc_vector::<Char<'_>>(n)?;
             let mut text = cx.alloc_vector::<Char<'_>>(n)?;
-            for (i, rec) in records.iter().enumerate() {
-                let tn = rec.token_name().as_bytes();
-                let enc_tn = if tn.is_ascii() { Encoding::Native } else { Encoding::Utf8 };
-                tokens.set(i, cx.mk_char(tn, enc_tn)?);
-                let tb: &[u8] = &rec.text;
-                let enc_tb = if tb.is_ascii() || !known_utf8 { Encoding::Native } else { Encoding::Utf8 };
-                text.set(i, cx.mk_char(tb, enc_tb)?);
+            // Keep handles local to this allocation attempt. A GC retry
+            // creates a new cache with the new heap addresses.
+            let mut names = [None; robigo_syntax::parse_data::TOKEN_COUNT];
+            let empty = cx.blank_string();
+            for (i, (column, rec)) in v.as_mut_slice().chunks_exact_mut(8).zip(&records).enumerate() {
+                column.copy_from_slice(&[
+                    rec.line1 as i32,
+                    rec.col1 as i32,
+                    rec.line2 as i32,
+                    rec.col2 as i32,
+                    i32::from(rec.terminal()),
+                    rec.token as i32,
+                    rec.id as i32,
+                    rec.parent,
+                ]);
+                let name = &mut names[rec.token as usize];
+                let token = match *name {
+                    Some(c) => c,
+                    None => {
+                        let tn = rec.token_name().as_bytes();
+                        let enc = if tn.is_ascii() { Encoding::Native } else { Encoding::Utf8 };
+                        *name.insert(cx.mk_char(tn, enc)?)
+                    }
+                };
+                tokens.set(i, token);
+                let tb = &rec.text;
+                let enc = if !known_utf8 || tb.is_ascii() { Encoding::Native } else { Encoding::Utf8 };
+                text.set(i, if tb.is_empty() { empty } else { cx.mk_char(tb, enc)? });
             }
             let tokens = tokens.finish();
             let text = text.finish();
@@ -283,8 +309,12 @@ fn src_files<'s>(
 /// backquoted names): where StringValue double-counts a multibyte
 /// character's bytes and a `#line` is no directive. From the tokens, so a
 /// parse that fails has them up to its error too.
-pub(crate) fn string_bytes(toks: &[robigo_syntax::lexer::Token<'_>], src: &[u8]) -> Vec<bool> {
+pub(crate) fn string_bytes(toks: &[robigo_syntax::lexer::Token<'_>], src: &[u8], utf8_locale: bool) -> Vec<bool> {
     use robigo_syntax::lexer::Tok;
+    // Positions consults this mask only for multibyte string characters.
+    if !utf8_locale || src.is_ascii() {
+        return Vec::new();
+    }
     let mut m = vec![false; src.len()];
     for t in toks {
         let quoted = match &t.tok {
@@ -386,10 +416,11 @@ pub fn lower_console(cx: &mut Cx, src: &[u8], e: &robigo_syntax::Expr<'_>, out: 
     let text = robigo_syntax::lexable(src);
     let source = robigo_syntax::Source::new(&text, src).known_to_be_utf8(known);
     let (in_string, directives) = match robigo_syntax::lexer::Lexer::new(source).lex() {
-        Ok(l) => (string_bytes(&l.toks, src), l.line_directives),
+        Ok(l) => (string_bytes(&l.toks, src, known), l.line_directives),
         Err(_) => (vec![false; src.len()], Vec::new()),
     };
-    let pos = crate::srcref::Positions::new(src, known, cx.locale().utf8, |i| in_string[i], &directives);
+    let pos =
+        crate::srcref::Positions::new(src, known, cx.locale().utf8, |i| in_string.get(i) == Some(&true), &directives);
     cx.scope(|cx, s| {
         let class = s.capture(cx, |cx, o| cx.build(o, |cx| cx.mk_string(b"srcref", Encoding::Native)))?;
         let srcfile = s.capture(cx, |cx, o| cx.build(o, |cx| cx.new_env(cx.empty_env(), false, 0)))?;
