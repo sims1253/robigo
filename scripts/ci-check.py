@@ -19,7 +19,7 @@ HEAVY = {"build", "release-tests", "test", "corpora", "fuzz", "cran", "package-g
 # Never run on a pull request: main's pushes and a manual dispatch only (the
 # header of ci.yml says why). There they must run, like every other job. The
 # corpora's `vm` tier is main-only too, as an axis of `corpora`'s matrix.
-MAIN_ONLY = {"miri", "package-gate", "rt-crate-torture", "rt-gctorture", "rt-feature-builds", "rt-release-crate-tests"}
+MAIN_ONLY = {"miri", "package-gate", "rt-crate-torture", "rt-start-torture", "rt-gctorture", "rt-feature-builds", "rt-no-jit", "rt-release-crate-tests"}
 
 
 def allowed_skip(job, sel, pull_request):
@@ -31,7 +31,7 @@ def allowed_skip(job, sel, pull_request):
         return True
     if job in HEAVY:
         return sel.get("heavy") == "false"
-    if job in ("rt", "rt-crate-modes", "rt-jit", "rt-crate-torture", "rt-gctorture", "rt-feature-builds", "rt-builtin-diff",
+    if job in ("rt", "rt-crate-modes", "rt-jit", "rt-crate-torture", "rt-start-torture", "rt-gctorture", "rt-feature-builds", "rt-no-jit", "rt-builtin-diff",
                "rt-debug-assertions", "rt-release-crate-tests", "rt-arm", "rt-wasm-build", "rt-wasm", "rdb-data", "builtin-diff-data"):
         # G3's runtime crates (with L1's rdb data and A4's GNU R records for
         # their tests): skipped only when nothing but docs changed. (Its M1

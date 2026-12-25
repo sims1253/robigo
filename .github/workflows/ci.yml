@@ -37,8 +37,9 @@ on:
 # A manual dispatch has a group of its own.
 #
 # Main-only jobs (since 2026-12-23): miri, package-gate, rt-crate-torture,
-# rt-gctorture, rt-feature-builds, and the corpora's `vm` tier run on main's
-# pushes and on a manual dispatch, not on pull requests. They were more than
+# rt-start-torture, rt-gctorture, rt-feature-builds, rt-no-jit, and the
+# corpora's `vm` tier run on main's pushes and on a manual dispatch, not on
+# pull requests. They were more than
 # half of a pull request's runner minutes and its longest jobs, and were the
 # only failure in 3 of the 170 runs before
 # (docs/ledger/test-infra.md, 2026-12-23). rt-release-crate-tests was already
@@ -295,7 +296,7 @@ jobs:
           compression-level: 0
           retention-days: 1
 
-  # G3's runtime crates: scripts/rt-ci.py's steps in nine jobs, one shard
+  # G3's runtime crates: scripts/rt-ci.py's steps in eleven jobs, one shard
   # each (rt-ci.py's SHARDS, which says what each runs), built in each job
   # and run in parallel. One job ran them all until 2026-11-21, in 29-38
   # minutes against a 40-minute limit (docs/ledger/g3/2026-11-21-a1-rt-shards.md).
@@ -484,8 +485,8 @@ jobs:
 
 
   # the crates' tests under gctorture (with the stats check, and with
-  # ROBIGO_GC_MOVE=1), and the tortured start (ROBIGO_GC_MOVE=1 + gctorture
-  # from creation with R_ENABLE_JIT=3). Main only.
+  # ROBIGO_GC_MOVE=1). Main only; quick profile only (the release tortured start
+  # runs in parallel in rt-start-torture).
   rt-crate-torture:
     needs: select
     if: ${{ needs.select.outputs.rt == 'true' && github.event_name != 'pull_request' }}
@@ -495,7 +496,7 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 190
+    timeout-minutes: 118
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
@@ -517,6 +518,35 @@ jobs:
       - uses: ./.github/actions/rlapack-cache
       - name: rt-ci.py, shard crate-torture
         run: python3 scripts/rt-ci.py --shard crate-torture
+
+  # the tortured start (ROBIGO_GC_MOVE=1 + gctorture from creation with
+  # R_ENABLE_JIT=3). Main only; release build only, in parallel with rt-crate-torture.
+  rt-start-torture:
+    needs: select
+    if: ${{ needs.select.outputs.rt == 'true' && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ needs.select.outputs.image_rust }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    timeout-minutes: 76
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: rt
+          save-if: false
+      - uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
+          key: r-4.6.2-tarball
+      - name: GNU R 4.6.2 sources
+        run: scripts/r-src.sh
+      - uses: ./.github/actions/rlapack-cache
+      - name: rt-ci.py, shard start-torture
+        run: python3 scripts/rt-ci.py --shard start-torture
 
   # the two long conformance runs under gctorture, plain and with
   # GC_MOVE=young:16: a conformance build only (the crates' tests under
@@ -650,9 +680,8 @@ jobs:
         run: python3 scripts/rt-ci.py --shard release-crate-tests
 
   # retry-torture's conformance (robigo-rtcore/retry-torture), then in its
-  # build (CHECK_FEATURES) the poison-dead steps (robigo-rt/poison-dead);
-  # then the build without the native JIT (no `jit` feature), its tree and
-  # its conformance. Main only.
+  # build (CHECK_FEATURES) the poison-dead steps (robigo-rt/poison-dead).
+  # Main only; the no-JIT build runs in parallel in rt-no-jit.
   rt-feature-builds:
     needs: select
     if: ${{ needs.select.outputs.rt == 'true' && github.event_name != 'pull_request' }}
@@ -662,7 +691,7 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 136
+    timeout-minutes: 124
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
@@ -692,6 +721,44 @@ jobs:
         if: always()
         with:
           name: rt-case-times-feature-builds
+          path: ${{ runner.temp }}/rt-case-times
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # robigo-rt built without the native JIT (`--no-default-features`), its tree
+  # and its conformance. Main only; runs in parallel with rt-feature-builds.
+  rt-no-jit:
+    needs: select
+    if: ${{ needs.select.outputs.rt == 'true' && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ needs.select.outputs.image_rust }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    timeout-minutes: 24
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: rt
+          save-if: false
+      - uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
+          key: r-4.6.2-tarball
+      - name: GNU R 4.6.2 sources
+        run: scripts/r-src.sh
+      - uses: ./.github/actions/rlapack-cache
+      - name: rt-ci.py, shard no-jit
+        env:
+          RT_CI_TIMES_DIR: ${{ runner.temp }}/rt-case-times
+        run: python3 scripts/rt-ci.py --shard no-jit
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: rt-case-times-no-jit
           path: ${{ runner.temp }}/rt-case-times
           if-no-files-found: ignore
           retention-days: 14
@@ -1516,9 +1583,17 @@ jobs:
           mode: save
 
   perf:
+    name: perf${{ github.event_name == 'pull_request' && format(' ({0})', matrix.shard) || '' }}
     needs: [select, build, perf-base]
     if: ${{ !cancelled() && !failure() && needs.select.outputs.heavy == 'true' }}
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        # Shard pull-request perf 3 ways in parallel (~3x faster wall time,
+        # including on GNU R cache misses); main runs 1/1 so perf-main and
+        # progress keep one unified perf.json.
+        shard: ${{ fromJSON(github.event_name == 'pull_request' && '["1/3", "2/3", "3/3"]' || '["1/1"]') }}
     container:
       image: ${{ needs.select.outputs.image_oracle_4_6_2 }}
       credentials:
@@ -1532,6 +1607,7 @@ jobs:
     # environment, so the measurement, extract and fill must see one)
     env:
       VALGRIND: valgrind
+      PERF_SHARD: ${{ matrix.shard }}
     steps:
       - name: git and valgrind
         run: |
@@ -1539,6 +1615,7 @@ jobs:
           apt-get update -qq
           apt-get install -y -qq --no-install-recommends git valgrind ca-certificates > /dev/null
           valgrind --version
+          echo "SHARD_TAG=$(printf '%s' "$PERF_SHARD" | sed 's|/|of|g')" >> "$GITHUB_ENV"
       - uses: actions/checkout@v7
         with:
           # A pull request's test merge commit and both its parents: the diff
@@ -1622,9 +1699,9 @@ jobs:
           echo "baseline: $(cat base/BASELINE), built from the merge's base and measured on this runner" | tee -a "$GITHUB_STEP_SUMMARY"
           filter_flag=()
           if [ -n "$PERF_FILTER" ]; then filter_flag=(--filter "$PERF_FILTER"); fi
-          python3 scripts/perf-gnur.py fill gnur.json "$PERF_FILTER" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 scripts/perf-gnur.py fill --shard "$PERF_SHARD" gnur.json "$PERF_FILTER" | tee -a "$GITHUB_STEP_SUMMARY"
           ROBIGO_RT_CHECKOUT="$PWD/base-checkout" python3 scripts/perf.py run --metric instr --runtime robigo --oracle gnur.json \
-            --robigo base/robigo --jobs "$(nproc)" --out base/perf.json --quiet "${filter_flag[@]}"
+            --shard "$PERF_SHARD" --robigo base/robigo --jobs "$(nproc)" --out base/perf.json --quiet "${filter_flag[@]}"
       - name: Measure robigo (and GNU R on main)
         if: steps.select.outputs.run == 'true'
         env:
@@ -1644,8 +1721,8 @@ jobs:
             else
               runtime="both"
             fi
-            ROBIGO_RT_CHECKOUT="$PWD/dist-checkout" python3 scripts/perf.py run --metric instr --runtime "$runtime" "${oracle_flag[@]}" --robigo dist/robigo \
-              --jobs "$(nproc)" --out perf.json --quiet "${filter_flag[@]}"
+            ROBIGO_RT_CHECKOUT="$PWD/dist-checkout" python3 scripts/perf.py run --metric instr --runtime "$runtime" "${oracle_flag[@]}" \
+              --shard "$PERF_SHARD" --robigo dist/robigo --jobs "$(nproc)" --out perf.json --quiet "${filter_flag[@]}"
           fi
       - name: Compare with main
         if: github.event_name == 'pull_request' && steps.select.outputs.run == 'true'
@@ -1680,12 +1757,12 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always() && github.event_name == 'pull_request' && steps.select.outputs.run == 'true'
         with:
-          name: perf-paired-profiles
+          name: perf-paired-profiles-${{ env.SHARD_TAG }}
           path: .robigo/perf-paired
       - uses: actions/upload-artifact@v7
         if: steps.select.outputs.run == 'true'
         with:
-          name: ${{ github.ref == 'refs/heads/main' && 'perf-main' || 'perf' }}
+          name: ${{ github.ref == 'refs/heads/main' && 'perf-main' || format('perf-{0}', env.SHARD_TAG) }}
           path: perf.json
           retention-days: 90
 
@@ -1910,7 +1987,7 @@ jobs:
   check:
     name: Check
     if: ${{ always() }}
-    needs: [select, lint, miri, rdb-data, builtin-diff-data, rt, rt-crate-modes, rt-jit, rt-crate-torture, rt-gctorture, rt-feature-builds, rt-builtin-diff, rt-debug-assertions, rt-release-crate-tests, rt-arm, rt-wasm-build, rt-wasm, build, perf-base, release-tests, test, corpora, fuzz, cran, package-gate, perf, perf-rt, perf-rt-starts]
+    needs: [select, lint, miri, rdb-data, builtin-diff-data, rt, rt-crate-modes, rt-jit, rt-crate-torture, rt-start-torture, rt-gctorture, rt-feature-builds, rt-no-jit, rt-builtin-diff, rt-debug-assertions, rt-release-crate-tests, rt-arm, rt-wasm-build, rt-wasm, build, perf-base, release-tests, test, corpora, fuzz, cran, package-gate, perf, perf-rt, perf-rt-starts]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

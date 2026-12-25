@@ -1180,14 +1180,15 @@ def steps(crates):
 #                 (ROBIGO_RT_COMPILER=always, cmp.R dispatches, jit sweep,
 #                 routing witness)
 #   crate-torture the crates' tests under gctorture (with the stats check;
-#                 with ROBIGO_GC_MOVE=1), and the tortured start
-#                 (ROBIGO_GC_MOVE=1 and gctorture from creation, with
-#                 R_ENABLE_JIT=3)
+#                 with ROBIGO_GC_MOVE=1)
+#   start-torture the tortured start (ROBIGO_GC_MOVE=1 and gctorture from
+#                 creation, with R_ENABLE_JIT=3)
 #   gctorture     the two long conformance runs under gctorture: plain, and
 #                 with GC_MOVE=young:16 (a conformance build only)
 #   feature-builds  retry-torture's conformance, then, in its build
-#                 (CHECK_FEATURES), the poison-dead steps; then the
-#                 conformance of the build without the native JIT (NO_JIT)
+#                 (CHECK_FEATURES), the poison-dead steps
+#   no-jit        the build without the native JIT (NO_JIT), its tree and
+#                 its conformance
 #   builtin-diff  A4's builtin differential with its planted divergences
 #                 (their own build), against builtin-diff-data's GNU R records
 #   debug-assertions  the crates' tests (quick) and the conformance (release)
@@ -1202,7 +1203,7 @@ def steps(crates):
 #                 merge); a plain local run does not build it either
 # The R_HOME tree (seconds) is made in every shard; every other step is in
 # exactly one (scripts/test-rt-ci.py checks both).
-SHARDS = ("modes", "crate-modes", "jit", "crate-torture", "gctorture", "feature-builds", "builtin-diff", "debug-assertions", "release-crate-tests")
+SHARDS = ("modes", "crate-modes", "jit", "crate-torture", "start-torture", "gctorture", "feature-builds", "no-jit", "builtin-diff", "debug-assertions", "release-crate-tests")
 # the shards whose steps are their own, not a part of a plain run's
 OWN_STEPS = ("debug-assertions", "release-crate-tests")
 
@@ -1246,8 +1247,10 @@ BUDGETS = {  # shard: (budget, measured minutes, where measured)
     # (docs/ledger/g4/2026-12-08-release-crate-tests.md)
     # (2026-12-23: the tortured start left for crate-torture)
     "jit": (19, 15.33, "2026-12-20, run 50643725747 (job 156269580392): its 38.14 less the tortured start's 22.81, now crate-torture's; the largest such rest of the five slowest of 121 rt-jit jobs"),
-    # projected, not yet run as a shard: remeasure from main's first runs
-    "crate-torture": (95, 78.41, "2026-12-23, a sum of the slowest measured parts: the crates' two gctorture steps 41.63 (run 50814874143) + the tortured start 24.56 (run 50596367769) + the builds and trees 12.22 (run 51082171074)"),
+    # (2026-12-24: start_torture split into start-torture so crate-torture builds
+    # only quick and start-torture builds only release; no-jit split from feature-builds)
+    "crate-torture": (59, 49.0, "2026-12-24, split from run 50814874143 / 51633346244: crates' two gctorture steps 41.63 + quick build and quick test db tree ~7.4"),
+    "start-torture": (38, 31.0, "2026-12-24, split from run 50596367769 / 51633346244: tortured start 24.56 + release build and db tree ~6.4"),
     # gctorture's conformance steps run about 1,542 cases (tests/rt 913 +
     # ratcheted tests/r 629, before .requires exclusions) against about 723
     # (560 + 163) on 2026-11-23, when 21.53 was measured
@@ -1258,7 +1261,8 @@ BUDGETS = {  # shard: (budget, measured minutes, where measured)
     # plus G5 W1's build without the native JIT (NO_JIT): its three steps
     # in #1228's run 48194714000 (job 147951055763, head 37f258222): 2.01
     # build + 1.40 tree + 1.76 conformance = 5.17, added to main's 51.3
-    "feature-builds": (68, 56.47, "2026-12-09: 51.3 (2026-12-08, run 48107656236, slowest completed of 30 runs; mean 39.9 against the old 28) + 5.17 the build without the native JIT (run 48194714000, job 147951055763: 2.01 build + 1.40 tree + 1.76 conformance) = 56.47: ceil(56.47 * 1.2) = 68"),
+    "feature-builds": (62, 51.3, "2026-12-24, split from run 48107656236 (51.3 min slowest completed of 30 runs; NO_JIT moved to no-jit): ceil(51.3 * 1.2) = 62"),
+    "no-jit": (12, 10.0, "2026-12-24, split from feature-builds (5.17 min fast runner in run 48194714000, ~9.5 min main run 51633346244): ceil(10.0 * 1.2) = 12"),
     # re-set 2026-12-09 from the slowest completed job of 30 runs (2026-12-08/09,
     # job wall time: about a minute over the shard's own total; the 30-run
     # mean was above 83% of the old budget, so the rule's 1.2 no longer held)
@@ -1347,13 +1351,16 @@ def shard_of(title):
         return None
     if title.startswith("conformance under gctorture") or title.startswith("conformance under ROBIGO_GC_MOVE"):
         return "gctorture"
-    if (title.startswith("the start tortured")
-            or title.startswith("gctorture (collect at every allocation)")
+    if title.startswith("the start tortured"):
+        return "start-torture"
+    if (title.startswith("gctorture (collect at every allocation)")
             or title.startswith("ROBIGO_GC_MOVE (move every movable object")):
         return "crate-torture"
     if title.startswith("builtin differential"):
         return "builtin-diff"
-    if "RETRY_TORTURE" in title or "POISON_DEAD" in title or NO_JIT in title:
+    if NO_JIT in title:
+        return "no-jit"
+    if "RETRY_TORTURE" in title or "POISON_DEAD" in title:
         return "feature-builds"
     if (title.startswith("hostile byte code")
             or "ROBIGO_BC_CROSSCHECK" in title
@@ -1382,11 +1389,14 @@ def shard_steps(crates, shard):
     shared = (RELEASE_BUILD_TITLE, db_tree("")[0])
     plan = builds_first([s for s in steps(crates)
                          if shard_of(s[0]) in (None, shard) or (s[0] in shared and shard in TREE_SHARDS)])
-    if shard == "crate-modes":
-        # crate-modes builds only the quick profile (no release build); warm
-        # the quick binary's test database tree right after its --no-run build
-        # so ensure_db_tree finds it fresh and its time is reported on its own line.
-        build_idx = next(i for i, (_, _, c) in enumerate(plan) if c[:2] == ["cargo", "test"] and "--no-run" in c)
+    if shard in ("crate-modes", "crate-torture"):
+        # crate-modes and crate-torture build only the quick profile (no release
+        # build); warm the quick binary's test database tree right after its
+        # --no-run build so ensure_db_tree finds it fresh and its time is
+        # reported on its own line.
+        build_idx = next((i for i, (_, _, c) in enumerate(plan) if c[:2] == ["cargo", "test"] and "--no-run" in c), None)
+        if build_idx is None:
+            raise SystemExit(f"rt-ci: shard {shard} has no quick --no-run build to warm the quick test tree after")
         plan.insert(build_idx + 1,
                     ("base's database tree for the crates' tests (scripts/rt-test-tree.sh --profile quick)", {},
                      ["scripts/rt-test-tree.sh", "--profile", "quick"]))
@@ -1398,7 +1408,7 @@ def shard_steps(crates, shard):
 # `builtin-diff` is excluded: `scripts/builtin-diff.py ci` builds the plain
 # `robigo-rt` binary (without test dev-dependencies) and writes its database
 # tree itself, so building `conformance` here was duplicate work.
-TREE_SHARDS = ("jit", "crate-torture", "gctorture")
+TREE_SHARDS = ("jit", "start-torture", "gctorture")
 
 
 # the environment that decides what cargo builds (the modes' variables are

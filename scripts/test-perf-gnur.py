@@ -113,6 +113,22 @@ class Gnur(unittest.TestCase):
         self.assertEqual(pg.fill(g, None, lambda names: {}), 1)  # GNU R gave nothing for a/y, a/z
         self.assertEqual(pg.fill(g, "a/x", lambda names: {}), 0)  # ...unless they are not selected
 
+    def test_shard_partitions_benchmarks_disjointly_and_completely(self):
+        items = [f"b/{i}" for i in range(10)]
+        parts = [pg.perf.shard_items(items, f"{k}/3") for k in (1, 2, 3)]
+        self.assertEqual(sorted(x for p in parts for x in p), sorted(items))
+        self.assertEqual(sum(len(p) for p in parts), len(items))
+        self.assertEqual(pg.perf.shard_items(items, "1/1"), items)
+        with self.assertRaises(SystemExit):
+            pg.perf.shard_items(items, "4/3")
+        # fill --shard only measures benchmarks in its shard
+        asked = []
+        g = self.write("gnur_sharded.json", {})
+        with mock.patch.object(pg, "selected", lambda rx=None, shard=None: pg.perf.shard_items(self.progs, shard)):
+            self.assertEqual(pg.fill(g, None, lambda names: (asked.append(list(names)), {n: {"gnur": OK} for n in names})[1],
+                                     shard="2/3"), 0)
+        self.assertEqual(asked, [["a/y"]])
+
 
 class Digests(unittest.TestCase):
     """A record is reused only if its program's and the code's digest still

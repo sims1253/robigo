@@ -148,8 +148,8 @@ class RtCi(unittest.TestCase):
         for shard in [s for s in rt.SHARDS if s not in rt.OWN_STEPS]:
             plan = rt.shard_steps(crates, shard)
             # (crate-torture builds the crates' tests under its own first
-            # run's name; crate-modes warms its quick test database tree after
-            # its quick --no-run build)
+            # run's name; crate-modes and crate-torture warm their quick test
+            # database tree after their quick --no-run build)
             own = [c for t, _, c in plan if t not in everything]
             self.assertTrue(all(("--no-run" in c and c in [x[2] for x in rt.builds_first(rt.steps(crates))])
                                 or c == ["scripts/rt-test-tree.sh", "--profile", "quick"] for c in own), own)
@@ -180,9 +180,10 @@ class RtCi(unittest.TestCase):
         self.assertEqual(where["the crates' tests (quick profile)"], "crate-modes")
         # (gctorture's steps and the tortured start, the longest, apart: main's only)
         self.assertEqual([t for t, s in where.items() if s == "crate-torture"],
-                         [rt.start_torture_step()[0],
-                          "gctorture (collect at every allocation) and the GC stats check",
+                         ["gctorture (collect at every allocation) and the GC stats check",
                           "ROBIGO_GC_MOVE (move every movable object at every collection), with gctorture"])
+        self.assertEqual([t for t, s in where.items() if s == "start-torture"],
+                         [rt.start_torture_step()[0]])
         self.assertEqual(where["ROBIGO_MATERIALIZE=1 (every argument slot materialized)"], "crate-modes")
         self.assertEqual([t for t, s in where.items() if s == "jit"],
                          ["hostile byte code through the translator (scripts/rt-bc-mutate.py, #976)",
@@ -204,8 +205,9 @@ class RtCi(unittest.TestCase):
                           "a translation-cache verification under ROBIGO_RETRY_TORTURE=1 compares nothing for a "
                           "retry (tests/boot_db.rs)",
                           "ROBIGO_POISON_DEAD=1 (dead slots poisoned), robigo-rt's tests and the planted early clear",
-                          "ROBIGO_POISON_DEAD=1, conformance",
-                          f"{rt.NO_JIT}, built (cargo test --release --no-run --no-default-features)",
+                          "ROBIGO_POISON_DEAD=1, conformance"])
+        self.assertEqual([t for t, s in where.items() if s == "no-jit"],
+                         [f"{rt.NO_JIT}, built (cargo test --release --no-run --no-default-features)",
                           f"base's database tree for {rt.NO_JIT} (scripts/rt-home-db.sh)",
                           f"conformance of {rt.NO_JIT}"])
 
@@ -291,8 +293,8 @@ class RtCi(unittest.TestCase):
                 for i in runs:
                     self.assertEqual(steps[i][1].get("ROBIGO_RT_HOME_DB"), "1", f"{shard}: {steps[i][0]}")
                 # the binary that writes the tree is built before it (quick in
-                # crate-modes, release elsewhere)
-                profile_flag = "--profile" if shard == "crate-modes" else "--release"
+                # crate-modes and crate-torture, release elsewhere)
+                profile_flag = "--profile" if shard in ("crate-modes", "crate-torture") else "--release"
                 built = [i for i, (_, _, c) in enumerate(steps) if "--no-run" in c and profile_flag in c]
                 self.assertTrue(built and built[0] < tree[0], shard)
 
@@ -340,7 +342,7 @@ class RtCi(unittest.TestCase):
         self.assertEqual(build[2][:build[2].index("--no-run")], conf[2][:conf[2].index("--")])
         self.assertEqual({k for k in conf[1] if k not in ("ROBIGO_CONF_JOBS", "ROBIGO_CONF_TIMEOUTS")}, set())
         self.assertEqual(conf[2][conf[2].index("--"):], ["--", "--exact", rt.CONFORMANCE, "--nocapture"])
-        self.assertEqual({rt.shard_of(titles[i]) for i in mine}, {"feature-builds"})
+        self.assertEqual({rt.shard_of(titles[i]) for i in mine}, {"no-jit"})
         self.assertEqual(mine[-1], len(steps) - 1)
 
     def test_every_crate_test_step_builds_what_the_first_built(self):

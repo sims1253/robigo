@@ -64,8 +64,8 @@ def glob_re(pattern):
 
 
 # ci.yml's main-only jobs (ci-check.py's MAIN_ONLY), as the summary names them
-MAIN_ONLY = ("miri, package-gate, rt-crate-torture, rt-gctorture, rt-feature-builds, rt-release-crate-tests, "
-             "the corpora's vm tier")
+MAIN_ONLY = ("miri, package-gate, rt-crate-torture, rt-start-torture, rt-gctorture, rt-feature-builds, rt-no-jit, "
+             "rt-release-crate-tests, the corpora's vm tier")
 
 # From least to most work: a diff gets the most demanding mode any of its paths asks for.
 MODES = ("light", "full")

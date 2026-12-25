@@ -364,9 +364,30 @@ def rt_robigo_path(explicit=None):
     raise SystemExit("perf.py: no robigo-rt binary found (pass --robigo PATH or build robigo-rtapi)")
 
 
+def parse_shard(spec):
+    """Parse a `K/N` shard specification (1-based K, 1 <= K <= N)."""
+    parts = spec.split("/")
+    if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+        raise SystemExit(f"perf.py: --shard {spec!r} must be K/N (e.g. 1/3)")
+    k, n = int(parts[0]), int(parts[1])
+    if n < 1 or k < 1 or k > n:
+        raise SystemExit(f"perf.py: --shard {spec!r} out of range (need 1 <= K <= N)")
+    return k, n
+
+
+def shard_items(items, spec):
+    """Round-robin partition of `items` for shard `K/N` (None or '1/1' returns all)."""
+    if not spec:
+        return list(items)
+    k, n = parse_shard(spec)
+    if n == 1:
+        return list(items)
+    return [item for i, item in enumerate(items) if i % n == k - 1]
+
+
 def cmd_run(a):
     c = conf()
-    progs = programs(c, a.suite, a.filter)
+    progs = shard_items(programs(c, a.suite, a.filter), getattr(a, "shard", None))
     use_rt = bool(getattr(a, "rt", False)) or is_rt_binary(a.robigo)
     robigo = rt_robigo_path(a.robigo) if getattr(a, "rt", False) else robigo_path(a.robigo)
     runtimes = ["robigo", "gnur"] if a.runtime == "both" else [a.runtime]
@@ -433,10 +454,12 @@ def cmd_run(a):
     out = a.out or os.path.join(STATE, "perf", "latest.json")
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
     doc = {"metric": a.metric, "robigo": robigo, "results": results}
-    if a.filter or a.suite:
-        # A narrowed run (pull requests, scripts/perf-select.py): the gate
-        # then does not call the benchmarks left out "removed".
+    if a.filter or a.suite or getattr(a, "shard", None):
+        # A narrowed run (pull requests, scripts/perf-select.py, --shard): the
+        # gate then does not call the benchmarks left out "removed".
         doc["selection"] = {"filter": a.filter, "suite": a.suite}
+        if getattr(a, "shard", None):
+            doc["selection"]["shard"] = a.shard
     if os.path.exists(out) and a.merge:
         with open(out) as f:
             old = json.load(f)
@@ -1268,6 +1291,7 @@ def main():
     p.add_argument("--runtime", choices=["robigo", "gnur", "both"], default="both")
     p.add_argument("--suite")
     p.add_argument("--filter")
+    p.add_argument("--shard", help="run only shard K/N (1-based round-robin, e.g. 1/3)")
     p.add_argument("--jobs", type=int, default=os.cpu_count())
     p.add_argument("--runs", type=int, default=3)
     p.add_argument("--timeout", type=int, default=120, help="seconds per run (x60 under callgrind)")
