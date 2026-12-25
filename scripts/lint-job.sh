@@ -43,8 +43,23 @@ CHECKS=(
   "python3 scripts/test-dist.py"
 )
 
+if [ -n "${LINT_JOB_CHECKS:-}" ]; then
+  # Test hook: newline-separated stub commands exercising the bounded pool
+  # (skip empty lines so a trailing newline does not add a phantom check).
+  CHECKS=()
+  while IFS= read -r line; do
+    [ -n "$line" ] && CHECKS+=("$line")
+  done <<< "$LINT_JOB_CHECKS"
+fi
+
 failed=()
-for c in "${CHECKS[@]}"; do
+# Run the first two checks (cargo fmt and scripts/lint.sh, which runs clippy
+# across all cores) sequentially, then run the independent script suites in
+# parallel bounded by nproc, printing each check's group as soon as it finishes
+# (completion order, not CHECKS order; only the failure summary at the end is
+# in CHECKS order, and each check's output stays buffered until it finishes).
+for ((i = 0; i < 2 && i < ${#CHECKS[@]}; i++)); do
+  c=${CHECKS[$i]}
   echo "::group::$c"
   # (word-split on purpose: each entry is a command and its arguments)
   # shellcheck disable=SC2086
@@ -53,6 +68,71 @@ for c in "${CHECKS[@]}"; do
   fi
   echo "::endgroup::"
 done
+
+log_dir=$(mktemp -d)
+trap 'rm -rf "$log_dir"' EXIT
+if [ -n "${LINT_JOB_JOBS:-}" ]; then
+  max_jobs=$LINT_JOB_JOBS
+elif command -v nproc >/dev/null 2>&1; then
+  max_jobs=$(nproc)
+else
+  max_jobs=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
+fi
+[ "$max_jobs" -ge 1 ] 2>/dev/null || max_jobs=1
+
+run_pids=()
+run_idxs=()
+reap_done() {
+  local next_pids=() next_idxs=() j p idx c
+  for ((j = 0; j < ${#run_pids[@]}; j++)); do
+    p=${run_pids[$j]}
+    idx=${run_idxs[$j]}
+    if kill -0 "$p" 2>/dev/null; then
+      next_pids+=("$p")
+      next_idxs+=("$idx")
+    else
+      wait "$p" || true
+      c=${CHECKS[$idx]}
+      echo "::group::$c"
+      cat "$log_dir/$idx.log"
+      echo "::endgroup::"
+    fi
+  done
+  run_pids=("${next_pids[@]+"${next_pids[@]}"}")
+  run_idxs=("${next_idxs[@]+"${next_idxs[@]}"}")
+}
+
+for ((i = 2; i < ${#CHECKS[@]}; i++)); do
+  while [ "${#run_pids[@]}" -ge "$max_jobs" ]; do
+    reap_done
+    if [ "${#run_pids[@]}" -ge "$max_jobs" ]; then
+      sleep 0.05
+    fi
+  done
+  c=${CHECKS[$i]}
+  (
+    # shellcheck disable=SC2086
+    $c >"$log_dir/$i.log" 2>&1
+    echo $? >"$log_dir/$i.rc"
+  ) &
+  run_pids+=($!)
+  run_idxs+=("$i")
+done
+while [ "${#run_pids[@]}" -gt 0 ]; do
+  reap_done
+  if [ "${#run_pids[@]}" -gt 0 ]; then
+    sleep 0.05
+  fi
+done
+
+for ((i = 2; i < ${#CHECKS[@]}; i++)); do
+  c=${CHECKS[$i]}
+  rc=$(cat "$log_dir/$i.rc" 2>/dev/null || echo 1)
+  if [ "$rc" -ne 0 ]; then
+    failed+=("$c")
+  fi
+done
+
 if [ ${#failed[@]} -gt 0 ]; then
   for c in "${failed[@]}"; do
     echo "::error::lint-job: $c failed"

@@ -32,7 +32,7 @@ def allowed_skip(job, sel, pull_request):
     if job in HEAVY:
         return sel.get("heavy") == "false"
     if job in ("rt", "rt-crate-modes", "rt-jit", "rt-crate-torture", "rt-gctorture", "rt-feature-builds", "rt-builtin-diff",
-               "rt-debug-assertions", "rt-release-crate-tests", "rt-arm", "rt-wasm", "rdb-data", "builtin-diff-data"):
+               "rt-debug-assertions", "rt-release-crate-tests", "rt-arm", "rt-wasm-build", "rt-wasm", "rdb-data", "builtin-diff-data"):
         # G3's runtime crates (with L1's rdb data and A4's GNU R records for
         # their tests): skipped only when nothing but docs changed. (Its M1
         # bars, perf-rt and perf-rt-starts, gate on heavy now: see HEAVY.)
