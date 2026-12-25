@@ -48,3 +48,36 @@ Keeping that choice preserves `tracemem` and aliases. The index follows
 the copied prefix and `set_name_elt` inserts the new key. Repeated list
 appends still copy a quadratic number of elements. Named vector growth
 via `[<-` reuses spare capacity and updates the index until reallocation.
+
+## Callgrind follow-up on PR #1385
+
+The original PR (`8dc21f49c`) crossed the 0.5% instruction threshold on
+two rows. The comparison below uses the same base as above and a release
+build of `8dc21f49c` with the follow-up edits in the working tree
+(SHA-256 `5c268c3716ffbe59bded8d710063ab59497719fe3d5e3d9b5c1b956ac8060eca`).
+Each binary used its own boot database. Counts vary slightly from CI.
+
+| Row | Base | Original PR | Follow-up | Change vs base |
+| --- | ---: | ---: | ---: | ---: |
+| `superassign`, instructions per iteration | 4,590.7 | 4,631.7 | 4,404.8 | −4.05% |
+| `reversecomplement_naive`, instructions | 3,350,627,908 | 3,368,031,454 | 3,354,311,713 | +0.11% |
+
+Use `scripts/idiom-vs-r.py --rows benchmarks/rt/calls-rows.toml --filter '^superassign$' --no-r --robigo BIN --robigo-env ROBIGO_RT_BOOT=rdb --robigo-env ROBIGO_RT_CHECKOUT=HOME_DIR`
+and `ROBIGO_RT_CHECKOUT=HOME_DIR scripts/perf.py run --metric instr --filter 'reversecomplement_naive$' --runtime robigo --robigo BIN`.
+The first row collected zero times at both 4,000 and 8,000 iterations.
+The second produced GNU R's output and exit status.
+
+The two-element list in `superassign` paid for a cache call just to reject
+its length. Inlining that guard, borrowing the input text and returning on
+an interned exact match avoid that work. In reverse-complement the new
+out-of-line slot helper accounted for about 24 million instructions.
+Inlining the hit path and moving admission and eviction out of line saved
+13.7 million instructions overall. Slots remain in a vector whose length
+is the active count.
+
+A back-to-back rerun of `benchmarks/named-indexing.R` (median of five CPU
+times after warmup, ms) gave 557 → 2 for matrix reads, 558 → 2 for writes,
+151 → 2 and 122 → 3 for five and twelve vectors, 120 → 1 for list reads,
+120 → 5 for data frame reads, 148 → 5 for list replacement and 231 → 21
+for named vector growth. Four-vector rotation stayed at 3 ms. List append
+measured 115 ms on both builds in this run and still copies each prefix.

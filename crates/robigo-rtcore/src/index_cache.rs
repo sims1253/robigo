@@ -342,7 +342,8 @@ impl IndexCache {
     }
 
     /// One scalar probe records the identity only. A second probe or a
-    /// batch pays for the index. Touch both kinds of entry on every hit.
+    /// batch pays for the index. Keep admission and eviction off the hit path.
+    #[inline(always)]
     fn name_slot(
         &mut self,
         key: usize,
@@ -355,27 +356,7 @@ impl IndexCache {
         let i = match self.name_slot_idx(key) {
             Some(i) if self.names[i].len == names.len() => i,
             existing => {
-                let fresh = NameSlot {
-                    sexp: key,
-                    len: names.len(),
-                    last_used: self.name_clock,
-                    table: Vec::new(),
-                    count: 0,
-                    first_na: None,
-                    unindexable: false,
-                };
-                let i = if let Some(i) = existing {
-                    self.names[i] = fresh;
-                    i
-                } else if self.names.len() < NAME_SLOTS {
-                    self.names.push(fresh);
-                    has_names.set(true);
-                    self.names.len() - 1
-                } else {
-                    let (i, victim) = self.names.iter_mut().enumerate().min_by_key(|(_, s)| s.last_used).unwrap();
-                    *victim = fresh;
-                    i
-                };
+                let i = self.admit_name_slot(existing, key, names.len(), has_names);
                 if !hash_now {
                     return None;
                 }
@@ -384,10 +365,10 @@ impl IndexCache {
         };
         let slot = &mut self.names[i];
         slot.last_used = self.name_clock;
-        if slot.unindexable {
-            return None;
-        }
         if slot.table.is_empty() {
+            if slot.unindexable {
+                return None;
+            }
             let Some((table, count, first_na)) = NameSlot::build(names, na, self.utf8_locale) else {
                 slot.unindexable = true;
                 return None;
@@ -397,6 +378,34 @@ impl IndexCache {
             slot.first_na = first_na;
         }
         Some(slot)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn admit_name_slot(
+        &mut self,
+        existing: Option<usize>,
+        key: usize,
+        len: usize,
+        has_names: &std::cell::Cell<bool>,
+    ) -> usize {
+        let fresh = NameSlot {
+            sexp: key,
+            len,
+            last_used: self.name_clock,
+            table: Vec::new(),
+            count: 0,
+            first_na: None,
+            unindexable: false,
+        };
+        if existing.is_none() && self.names.len() < NAME_SLOTS {
+            self.names.push(fresh);
+            has_names.set(true);
+            return self.names.len() - 1;
+        }
+        let i = existing.unwrap_or_else(|| self.names.iter().enumerate().min_by_key(|(_, s)| s.last_used).unwrap().0);
+        self.names[i] = fresh;
+        i
     }
 
     fn attr_slot_idx(&self, owner: Sexp) -> Option<usize> {
@@ -455,6 +464,7 @@ impl Cx {
         }
     }
 
+    #[inline(always)]
     pub fn name_cache_lookup<'g>(
         &self,
         names_obj: Ref<'g>,
@@ -466,6 +476,17 @@ impl Cx {
         if names.len() < NAME_MIN_LEN {
             return None;
         }
+        self.lookup_indexed_name(names_obj, names, want, hash_now, match_na_text)
+    }
+
+    fn lookup_indexed_name<'g>(
+        &self,
+        names_obj: Ref<'g>,
+        names: &[Char<'g>],
+        want: Char<'g>,
+        hash_now: bool,
+        match_na_text: bool,
+    ) -> Option<Option<usize>> {
         let na = self.na_string();
         if want == na {
             return if match_na_text { None } else { Some(None) };
