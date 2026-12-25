@@ -1578,6 +1578,7 @@ fn run_compiled_fusion(
     let out_ptr = unsafe { out_sexp.std_data() as *mut f64 };
     let cx_ref: &Cx = cx;
     let mut jctx = JitCtx {
+        evalcount: 0,
         cx: std::ptr::from_ref(&cx_ref).cast(),
         poll_ptr: cx.poll_word_ptr(),
         bc_evalcount: cx.bc_evalcount().get(),

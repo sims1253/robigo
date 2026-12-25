@@ -1777,3 +1777,49 @@ fn single_expression_guarded_vector_fusion_matches_vm_and_preserves_warnings() {
     "#;
     assert_eq!(jit.val(recycle_script), vm.val(recycle_script));
 }
+
+#[test]
+fn scalar_builtins_in_local_callees_use_the_current_function() {
+    let mut jit = jit_session(eager_verify_cfg());
+    let mut vm = jit_session(Config::disabled());
+    let setup = r#"
+        run <- function(f, x) {
+            s <- 0
+            for (i in 1:length(x)) s <- s + f(x[i])
+            s
+        }
+        f <- function(x) abs(x)
+        g <- function(x) trunc(x)
+        x <- c(-2.5, 1.5, -4.5, 0)
+        f(1); g(1)
+        run(f, x)
+    "#;
+    assert_eq!(jit.val(setup), real(8.5));
+    assert_eq!(vm.val(setup), real(8.5));
+    if !materialize_env() {
+        assert!(native_jit::stats(jit.cx()).loop_entries > 0);
+    }
+    for src in [
+        "run(g, x)",
+        "run(f, x)",
+        "h <- function(x) max(min(abs(x), 2), 1); h(1); run(h, x)",
+        "abs <- function(x) -99; run(f, x)",
+    ] {
+        assert_eq!(jit.val(src), vm.val(src), "{src}");
+    }
+}
+
+#[test]
+fn named_double_brackets_and_scalar_builtins_enter_native_loops() {
+    let mut jit = jit_session(eager_verify_cfg());
+    let mut vm = jit_session(Config::disabled());
+    for src in [
+        "f <- function(x) { s <- 0; for (i in 1:4) s <- s + x[[i]]; s }; f(c(a=1,b=2,c=3,d=4))",
+        "f <- function(x) { s <- 0; for (i in 1:20) s <- s + as.integer(x+i); s }; f(-3.9)",
+        "f <- function(x) { s <- 0; for (i in 1:20) s <- s + as.double(is.finite(x+i)); s }; f(1)",
+    ] {
+        let before = native_jit::stats(jit.cx()).loop_entries;
+        assert_eq!(jit.val(src), vm.val(src), "{src}");
+        assert!(native_jit::stats(jit.cx()).loop_entries > before, "{src}");
+    }
+}

@@ -88,6 +88,8 @@ pub struct JitCtx {
     pub cx: *const std::ffi::c_void,
     pub poll_ptr: *const u32,
     pub bc_evalcount: i32,
+    /// Eval ticks committed by inlined expression closures in a native loop.
+    pub evalcount: i32,
     pub depth_budget: i32,
     pub deopt_pc: u32,
     pub status: u8,
@@ -103,6 +105,7 @@ pub struct JitCtx {
 
 pub const OFF_CTX_CX: i32 = offset_of!(JitCtx, cx) as i32;
 pub const OFF_CTX_POLL_PTR: i32 = offset_of!(JitCtx, poll_ptr) as i32;
+pub const OFF_CTX_EVALCOUNT: i32 = offset_of!(JitCtx, evalcount) as i32;
 pub const OFF_CTX_BC_EVALCOUNT: i32 = offset_of!(JitCtx, bc_evalcount) as i32;
 pub const OFF_CTX_DEPTH_BUDGET: i32 = offset_of!(JitCtx, depth_budget) as i32;
 pub const OFF_CTX_DEOPT_PC: i32 = offset_of!(JitCtx, deopt_pc) as i32;

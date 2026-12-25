@@ -41,6 +41,8 @@ mod off;
 pub mod opt_ir;
 #[cfg(feature = "jit")]
 pub mod opt_tier;
+#[cfg(feature = "jit")]
+mod scalar_builtin;
 
 pub use config::Config;
 #[cfg(feature = "jit")]
