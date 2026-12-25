@@ -1107,12 +1107,11 @@ pub fn do_capabilities(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
 
 struct SoftVersions {
     libdeflate: &'static str,
-    pcre: fn() -> String,
 }
 robigo_rtcore::impl_rebuilt_ext!(SoftVersions);
 
-pub fn set_soft_versions(cx: &mut Cx, libdeflate: &'static str, pcre: fn() -> String) {
-    cx.set_ext(SoftVersions { libdeflate, pcre });
+pub fn set_soft_versions(cx: &mut Cx, libdeflate: &'static str) {
+    cx.set_ext(SoftVersions { libdeflate });
 }
 
 // R: platform.c:do_eSoftVersion
@@ -1126,13 +1125,8 @@ pub fn do_esoftversion(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
     } else {
         "unknown".to_string()
     };
-    let (libdeflate, pcre) = match cx.ext::<SoftVersions>() {
-        Some(sv) => (sv.libdeflate, (sv.pcre)()),
-        None => {
-            let (pmaj, pmin) = pcre2::version();
-            ("", format!("{pmaj}.{pmin}"))
-        }
-    };
+    let libdeflate = cx.ext::<SoftVersions>().map_or("", |sv| sv.libdeflate);
+    let pcre = robigo_rtcore::pcre2::version();
     let entries: [(&[u8], &[u8]); 11] = [
         (b"zlib", b""),
         (b"bzlib", b""),

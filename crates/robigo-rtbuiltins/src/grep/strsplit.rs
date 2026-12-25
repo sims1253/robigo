@@ -88,6 +88,9 @@ pub fn do_strsplit(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
             }
         }
     }
+    if perl {
+        Pcre::ensure_cache(cx);
+    }
     let loc = cx.locale();
     let mut rep = Report::default();
     let res = {
@@ -329,7 +332,8 @@ fn split_perl(
     rep: &mut Report,
 ) -> Result<(), Fail> {
     let split = split_string(m, this, itok, rep)?;
-    let re = Pcre::prepare(&split, m.use_utf8, false, m.loc, rep)?;
+    let re = Pcre::prepare_cached(cx, &split, m.use_utf8, false, m.loc, rep)?;
+    let mut pm = re.matcher(cx);
     for i in elts {
         let xi = xs[i];
         if xi == cx.na_string() {
@@ -337,18 +341,20 @@ fn split_perl(
         }
         let Some(buf) = input(xi, i, m.use_bytes, m.use_utf8, m.loc, rep) else { continue };
         let enc = piece_mark(m, xi);
+        let subject = buf.subject();
         let mut t = Vec::new();
         let mut p = 0;
         // each match on the rest of the string, without PCRE2_NOTBOL
         while p < buf.len() {
-            let rest = &buf[p..];
-            if m.use_utf8 && rest[0] & 0xc0 == 0x80 {
+            let Some(tail) = subject.tail(p) else {
                 // after a match ending inside a character (`\C`): GNU R goes
-                // on with PCRE2_NO_UTF_CHECK, which the `pcre2` crate does not pass
+                // on with PCRE2_NO_UTF_CHECK, which PCRE2 leaves undefined
                 return Err(Fail::NotYet("a PCRE match from inside a UTF-8 character (strsplit after '\\C')".into()));
-            }
-            match re.find_at(rest, 0) {
-                Ok(Some((so, eo))) => {
+            };
+            let rest = tail.as_bytes();
+            match pm.match_at(tail, 0, false) {
+                Ok(true) => {
+                    let (so, eo) = pm.get(0).expect("robigo: a match has offsets");
                     if eo > 0 {
                         // Match was non-empty.
                         t.push(Elt::Str(rest[..so].to_vec(), enc));
@@ -361,9 +367,9 @@ fn split_perl(
                         p += clen;
                     }
                 }
-                Ok(None) => break,
-                Err(msg) => {
-                    rep.warn(pcre_exec_error(&msg, i));
+                Ok(false) => break,
+                Err(e) => {
+                    rep.warn(pcre_exec_error(e, i));
                     break;
                 }
             }

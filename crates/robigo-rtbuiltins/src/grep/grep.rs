@@ -1,17 +1,18 @@
 use super::{
-    Fail, FixedLenAlt, Pcre, Report, Subj, Text, fgrep_one, have, input, is_posix_ere_literal, only_ascii, pattern,
+    Fail, FixedLenAlt, Pcre, Report, Text, fgrep_one, have, input, is_posix_ere_literal, only_ascii, pattern,
     pcre_exec_error, strings, tre_exec, tre_fail, wide_input, wtrans,
 };
 use crate::attrib::{self, Attr, Attrs};
 use crate::util::as_bool2;
+use robigo_rtcore::pcre2;
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Built, Char, Cx, Encoding, LARGE, Lgl, Locale, Out, RResult, RSym, Ref, Root};
 use robigo_text::tre::{self, Regex};
 
-enum Matcher {
+enum Matcher<'r> {
     Fixed(Vec<u8>),
     FixedAlt(FixedLenAlt),
-    Perl(std::rc::Rc<Pcre>),
+    Perl(pcre2::Matcher<'r>),
     Tre(Regex),
 }
 
@@ -223,7 +224,8 @@ fn matches(cx: &Cx, p0: Char<'_>, xs: &[Char<'_>], o: Opts, rep: &mut Report) ->
         use_utf8 = false;
     }
     let what = || "regular expression".to_string();
-    let m = if use_wc {
+    let re; // (what `m` borrows)
+    let mut m = if use_wc {
         let Some(wpat) = wtrans(p0, loc, rep) else {
             return Err(Fail::Error("regular expression is invalid".into()));
         };
@@ -245,7 +247,8 @@ fn matches(cx: &Cx, p0: Char<'_>, xs: &[Char<'_>], o: Opts, rep: &mut Report) ->
             }
             Matcher::FixedAlt(alt)
         } else if perl {
-            Matcher::Perl(Pcre::prepare_cached(cx, &spat, use_utf8, igcase, loc, rep)?)
+            re = Pcre::prepare_cached(cx, &spat, use_utf8, igcase, loc, rep)?;
+            Matcher::Perl(re.matcher(cx))
         } else {
             let cflags = tre::REG_NOSUB | tre::REG_EXTENDED | if igcase { tre::REG_ICASE } else { 0 };
             Matcher::Tre(
@@ -270,17 +273,17 @@ fn matches(cx: &Cx, p0: Char<'_>, xs: &[Char<'_>], o: Opts, rep: &mut Report) ->
                 None => continue,
             }
         };
-        ind[i] = match (&m, s.subj()) {
-            (Matcher::Fixed(p), Subj::Bytes(b)) => fgrep_one(p, b, use_bytes, use_utf8, loc).is_some(),
-            (Matcher::FixedAlt(alt), Subj::Bytes(b)) => alt.is_match(b),
-            (Matcher::Perl(re), Subj::Bytes(b)) => match re.is_match(b) {
+        ind[i] = match (&mut m, &s) {
+            (Matcher::Fixed(p), Text::Bytes(b)) => fgrep_one(p, b, use_bytes, use_utf8, loc).is_some(),
+            (Matcher::FixedAlt(alt), Text::Bytes(b)) => alt.is_match(b),
+            (Matcher::Perl(pm), Text::Bytes(b)) => match pm.match_at(b.subject(), 0, false) {
                 Ok(m) => m,
-                Err(msg) => {
-                    rep.warn(pcre_exec_error(&msg, i));
+                Err(e) => {
+                    rep.warn(pcre_exec_error(e, i));
                     false
                 }
             },
-            (Matcher::Tre(re), s) => match tre_exec(re, s, &mut [], 0)? {
+            (Matcher::Tre(re), s) => match tre_exec(re, s.subj(), &mut [], 0)? {
                 Ok(m) => m,
                 Err(st) => {
                     // AFAICS the only possible error report is REG_ESPACE

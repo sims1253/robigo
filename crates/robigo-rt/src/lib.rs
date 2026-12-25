@@ -264,7 +264,7 @@ pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
     // R: platform.c:Init_R_Variables (.Machine, then .Platform)
     platform::init_machine(cx).expect("robigo: no room for .Machine");
     platform::init(cx).expect("robigo: no room for .Platform");
-    robigo_rtbuiltins::platform::set_soft_versions(cx, env!("ROBIGO_LIBDEFLATE_VERSION"), pcre2_version_string);
+    robigo_rtbuiltins::platform::set_soft_versions(cx, env!("ROBIGO_LIBDEFLATE_VERSION"));
     if let Err(msg) = robigo_rtbuiltins::errors::bind_domain(cx) {
         println!("Fatal error: {msg}");
         // R_Suicide's R_CleanUp(SA_SUICIDE, 2, 0): an embedding
@@ -494,7 +494,7 @@ pub fn restore_after_load(
     }
 
     install_runtime_hooks(cx, ref_eval);
-    robigo_rtbuiltins::platform::set_soft_versions(cx, env!("ROBIGO_LIBDEFLATE_VERSION"), pcre2_version_string);
+    robigo_rtbuiltins::platform::set_soft_versions(cx, env!("ROBIGO_LIBDEFLATE_VERSION"));
     Ok(())
 }
 
@@ -660,34 +660,4 @@ pub fn arm_torture_after_start(cx: &mut Cx) {
         cx.arm_retry_torture();
     }
     cx.arm_torture_after_start();
-}
-
-// R: platform.c:do_eSoftVersion (PCRE2_CONFIG_VERSION)
-fn pcre2_version_string() -> String {
-    const PCRE2_CONFIG_VERSION: u32 = 11;
-    #[allow(unsafe_code)]
-    unsafe extern "C" {
-        fn pcre2_config_8(what: u32, where_: *mut std::ffi::c_void) -> std::ffi::c_int;
-    }
-    // SAFETY: `pcre2-sys` is linked through `robigo-rtbuiltins`; passing a null
-    // pointer to `pcre2_config_8(PCRE2_CONFIG_VERSION, NULL)` returns the
-    // required buffer size including the trailing NUL.
-    #[allow(unsafe_code)]
-    let needed = unsafe { pcre2_config_8(PCRE2_CONFIG_VERSION, std::ptr::null_mut()) };
-    if needed <= 0 {
-        return String::new();
-    }
-    let mut buf = vec![0u8; needed as usize];
-    // SAFETY: `buf` has length `needed` as returned by `pcre2_config_8`.
-    #[allow(unsafe_code)]
-    let n = unsafe { pcre2_config_8(PCRE2_CONFIG_VERSION, buf.as_mut_ptr().cast()) };
-    if n <= 0 {
-        return String::new();
-    }
-    if let Some(last) = buf.last_mut() {
-        *last = 0;
-    }
-    // SAFETY: `buf` is NUL-terminated.
-    #[allow(unsafe_code)]
-    unsafe { std::ffi::CStr::from_ptr(buf.as_ptr().cast()) }.to_string_lossy().into_owned()
 }

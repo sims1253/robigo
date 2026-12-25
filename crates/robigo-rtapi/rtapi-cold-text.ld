@@ -182,6 +182,13 @@ SECTIONS
     *(.text._R*13robigo_syntax4cfmt* .text.unlikely._R*13robigo_syntax4cfmt*)
     *(.text._R*13robigo_syntax4dump* .text.unlikely._R*13robigo_syntax4dump*)
     *(.text._R*5pcre2* .text.unlikely._R*5pcre2*)
+    *(.text._R*17robigo_rtbuiltins4grep*4Pcre* .text.unlikely._R*17robigo_rtbuiltins4grep*4Pcre*)
+    *(.text._R*17robigo_rtbuiltins4grep*9PcreCache* .text.unlikely._R*17robigo_rtbuiltins4grep*9PcreCache*)
+    *(.text._R*17robigo_rtbuiltins4grep*11pcre_native* .text.unlikely._R*17robigo_rtbuiltins4grep*11pcre_native*)
+    *(.text._R*17robigo_rtbuiltins4grep*15pcre_exec_error* .text.unlikely._R*17robigo_rtbuiltins4grep*15pcre_exec_error*)
+    *(.text._R*17robigo_rtbuiltins4grep*15pcre_string_adj* .text.unlikely._R*17robigo_rtbuiltins4grep*15pcre_string_adj*)
+    *(.text._R*17robigo_rtbuiltins4grep*8perl_sub* .text.unlikely._R*17robigo_rtbuiltins4grep*8perl_sub*)
+    *(.text._R*17robigo_rtbuiltins4grep*10perl_split* .text.unlikely._R*17robigo_rtbuiltins4grep*10perl_split*)
     *(.text._R*14target_lexicon* .text.unlikely._R*14target_lexicon*)
     *(.text._R*11miniz_oxide* .text.unlikely._R*11miniz_oxide*)
     /* Non-startup approximate regex, network/binary/compressed connections, CFG check, and cold builtins */
@@ -450,7 +457,6 @@ SECTIONS
     *(.text._R*17robigo_rtbuiltins5times* .text.unlikely._R*17robigo_rtbuiltins5times*)
     *(.text._R*17robigo_rtbuiltins11maththreads* .text.unlikely._R*17robigo_rtbuiltins11maththreads*)
     *(.text._R*17robigo_rtbuiltins6errors10do_gettext* .text.unlikely._R*17robigo_rtbuiltins6errors10do_gettext*)
-    *(.text._R*17robigo_rtbuiltins4grep24encode_pcre_byte_pattern* .text.unlikely._R*17robigo_rtbuiltins4grep24encode_pcre_byte_pattern*)
     *(.text._R*17robigo_rtbuiltins6attrib3set12dimnamesgets* .text.unlikely._R*17robigo_rtbuiltins6attrib3set12dimnamesgets*)
     /* Cold std/core sort, compression, process, and network helpers */
     *(.text._R*5slice4sort* .text.unlikely._R*5slice4sort*)

@@ -1,0 +1,3 @@
+ [1] 69 6e 76 61 6c 69 64 20 72 65 67 75 6c 61 72 20 65 78 70 72 65 73 73 69 6f
+[26] 6e 20 27 e9 28 27
+[1] "PCRE error\n\t'nested recursion at the same subject position'\n\tfor element 1"

@@ -1,0 +1,19 @@
+Warning message:
+In regexpr("([0-9]+)", bad, perl = TRUE) : input string 2 is invalid UTF-8
+Warning message:
+In grepl("[0-9]", bad, perl = TRUE) : input string 2 is invalid UTF-8
+Warning message:
+In grepl(limited, cata, perl = TRUE) :
+  PCRE error
+	'match limit exceeded'
+	for element 2
+Warning message:
+In regexpr(limited, cata, perl = TRUE) :
+  PCRE error
+	'match limit exceeded'
+	for element 2
+Warning message:
+In sub(limited, "<\\1>", cata, perl = TRUE) :
+  PCRE error
+	'match limit exceeded'
+	for element 2

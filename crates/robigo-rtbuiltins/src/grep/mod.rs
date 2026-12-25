@@ -32,10 +32,12 @@ pub use sub::do_gsub;
 use crate::coerce::text;
 use crate::text::ctype;
 use crate::util::not_yet;
+use robigo_rtcore::pcre2;
 use robigo_rtcore::{Char, Cx, Encoding, Locale, RError, Root};
 use robigo_text::tre::{self, Match, Regex};
 use robigo_text::{Untranslatable, WideError};
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::sync::OnceLock;
 
 pub(crate) const NWARN: usize = 5;
@@ -295,6 +297,37 @@ pub(crate) fn wtrans<'a>(c: Char<'a>, loc: Locale, rep: &mut Report) -> Option<V
     }
 }
 
+/// Keep the result of UTF-8 validation through matching, including when
+/// translation produced a new buffer. Byte-mode subjects can be arbitrary.
+pub(crate) enum Input<'a> {
+    Bytes(Cow<'a, [u8]>),
+    Utf8(Cow<'a, str>),
+}
+
+impl<'a> Input<'a> {
+    fn utf8(bytes: Cow<'a, [u8]>) -> Option<Self> {
+        Some(Self::Utf8(match bytes {
+            Cow::Borrowed(b) => Cow::Borrowed(std::str::from_utf8(b).ok()?),
+            Cow::Owned(b) => Cow::Owned(String::from_utf8(b).ok()?),
+        }))
+    }
+
+    fn subject(&self) -> pcre2::Subject<'_> {
+        match self {
+            Self::Bytes(b) => pcre2::Subject::Bytes(b),
+            Self::Utf8(s) => pcre2::Subject::Utf8(s),
+        }
+    }
+}
+
+impl std::ops::Deref for Input<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.subject().as_bytes()
+    }
+}
+
 // R: grep.c (the `useBytes` / `use_UTF8` / native preamble of each loop)
 pub(crate) fn input<'a>(
     c: Char<'a>,
@@ -303,11 +336,11 @@ pub(crate) fn input<'a>(
     use_utf8: bool,
     loc: Locale,
     rep: &mut Report,
-) -> Option<Cow<'a, [u8]>> {
+) -> Option<Input<'a>> {
     if use_bytes {
-        Some(Cow::Borrowed(c.bytes()))
+        Some(Input::Bytes(Cow::Borrowed(c.bytes())))
     } else if use_utf8 {
-        let b = tr_utf8(c, loc, rep).filter(|b| utf8_valid(b));
+        let b = tr_utf8(c, loc, rep).and_then(Input::utf8);
         if b.is_none() {
             rep.warn_capped(|| format!("input string {} is invalid UTF-8", i + 1));
         }
@@ -317,7 +350,7 @@ pub(crate) fn input<'a>(
         if b.is_none() {
             rep.warn_capped(|| format!("input string {} is invalid in this locale", i + 1));
         }
-        b
+        b.map(Input::Bytes)
     }
 }
 
@@ -365,7 +398,7 @@ pub(crate) fn tre_fail(e: tre::Error, pat: Option<&str>, rep: &mut Report) -> Fa
 }
 
 pub(crate) enum Text<'a> {
-    Bytes(Cow<'a, [u8]>),
+    Bytes(Input<'a>),
     Wide(Vec<i32>),
 }
 
@@ -812,278 +845,39 @@ pub(crate) fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 
 // ---- PCRE -----------------------------------------------------------------
 
-/// Whether `PCRE2_NOTBOL` could change a match of `pattern` from an offset
-/// past 0: only a lookbehind can reach back to a `^` at the subject's start.
-/// A plain byte search for both, so it never misses one (a `[^a]` or `\^`
-/// only costs a not_yet when there is also a lookbehind); parsing PCRE's
-/// syntax to be finer is not worth its corners.
-fn notbol_matters(p: &[u8]) -> bool {
-    // (?<=, (?<!, (?<* and whatever else is not a group name (?<name>
-    let lookbehind = p.windows(3).enumerate().any(|(i, w)| {
-            w == b"(?<" && !p.get(i + 3).is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_')
-        })
-        // (*plb:...), (*negative_lookbehind:...), (*naplb:...), ...
-        || p.windows(2).enumerate().any(|(i, w)| {
-            w == b"(*" && {
-                let name = &p[i + 2..];
-                let name = &name[..name.iter().position(|&b| b == b':' || b == b')').unwrap_or(name.len())];
-                name.ends_with(b"lb") || name.ends_with(b"lookbehind")
-            }
-        });
-    lookbehind && p.contains(&b'^')
-}
-
-pub(crate) struct Pcre {
-    re: pcre2::bytes::Regex,
-    /// Whether `PCRE2_NOTBOL` could change a match from an offset past 0:
-    /// only a lookbehind reaches back to a `^` at the subject's start.
-    notbol_matters: bool,
-}
-
-/// The PCRE2 JIT stack's maximum (`jit_stack_size`), and whether
-/// `R_PCRE_JIT_STACK_MAXSIZE` was invalid. GNU R reads it when it first
-/// allocates the stack, once.
-// R: grep.c:jit_stack_size
-fn jit_stack_size() -> (usize, bool) {
-    static S: OnceLock<(usize, bool)> = OnceLock::new();
-    *robigo_rtcore::once_excluding_fork(&S, || match robigo_inputs::var_os("R_PCRE_JIT_STACK_MAXSIZE") {
-        None => (64 * 1024 * 1024, false),
-        Some(p) => {
-            let p = p.to_string_lossy();
-            let (x, _) = robigo_text::strtod::r_strtod(p.as_bytes());
-            if (0.0..=1000.0).contains(&x) {
-                ((x * 1024.0 * 1024.0) as i32 as usize, false)
-            } else {
-                (64 * 1024 * 1024, true)
-            }
-        }
-    })
-}
-
-fn pcre_message(e: &pcre2::Error) -> String {
-    let s = e.to_string();
-    // the crate's Display: "PCRE2: error <what>: <message>", with
-    // " at offset N" in a compile error's <what>
-    match s.split_once(": ").and_then(|(_, rest)| rest.split_once(": ")) {
-        Some((_, m)) => m.to_string(),
-        None => s,
-    }
-}
+/// A compiled pattern, as the builtins with `perl = TRUE` use it.
+pub(crate) struct Pcre(pcre2::Regex);
 
 #[derive(Default)]
 struct PcreCache {
     entries: std::cell::RefCell<Vec<(Vec<u8>, bool, bool, std::rc::Rc<Pcre>)>>,
-    jit_stack_warned: std::cell::Cell<bool>,
+    stack_size: OnceCell<usize>,
+    context: OnceCell<pcre2::MatchContext>,
 }
 robigo_rtcore::impl_rebuilt_ext!(PcreCache);
 
 const PCRE_CACHE_CAP: usize = 32;
 
-#[cold]
-#[inline(never)]
-fn encode_pcre_byte_pattern(pattern: &[u8]) -> (String, Vec<usize>) {
-    use std::fmt::Write as _;
-
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum ClassPos {
-        Start,
-        AfterCaret,
-        Body,
+impl PcreCache {
+    fn get(cx: &Cx) -> &Self {
+        cx.ext::<Self>().expect("robigo: perl builtins install the PCRE cache before matching")
     }
 
-    let non_ascii = pattern.iter().filter(|&&b| b >= 0x80).count();
-    let per_byte = if pattern.windows(2).any(|w| w == b"\\Q") { 7 } else { 3 };
-    let cap = pattern.len().saturating_add(non_ascii.saturating_mul(per_byte));
-    let mut out = String::with_capacity(cap);
-    let mut map = Vec::with_capacity(cap);
-    fn emit(out: &mut String, map: &mut Vec<usize>, b: u8, idx: usize) {
-        if b < 0x80 {
-            out.push(b as char);
-            map.push(idx);
-        } else {
-            let start = out.len();
-            let _ = write!(out, "\\x{b:02x}");
-            map.resize(map.len() + (out.len() - start), idx);
-        }
+    /// Read and diagnose the stack limit once per isolate. Literal shortcuts
+    /// need the warning but have no need for the JIT stack itself.
+    // R: grep.c:jit_stack_size
+    fn stack_size(&self, rep: &mut Report) -> usize {
+        *self.stack_size.get_or_init(|| {
+            if let Some(p) = robigo_inputs::var_os("R_PCRE_JIT_STACK_MAXSIZE") {
+                let (x, _) = robigo_text::strtod::r_strtod(p.to_string_lossy().as_bytes());
+                if (0.0..=1000.0).contains(&x) {
+                    return (x * 1024.0 * 1024.0) as usize;
+                }
+                rep.warn("R_PCRE_JIT_STACK_MAXSIZE invalid and ignored");
+            }
+            64 * 1024 * 1024
+        })
     }
-    let mut i = 0;
-    let mut in_quote = false;
-    let mut in_class = false;
-    let mut class_pos = ClassPos::Body;
-    let mut in_line_comment = false;
-    let mut in_paren_comment = false;
-    let mut extended = false;
-    let mut paren_ext: Vec<bool> = Vec::new();
-    while i < pattern.len() {
-        let b = pattern[i];
-        if in_line_comment {
-            if b == b'\n' {
-                in_line_comment = false;
-            }
-            emit(&mut out, &mut map, b, i);
-            i += 1;
-            continue;
-        }
-        if in_paren_comment {
-            if b == b')' {
-                in_paren_comment = false;
-            }
-            emit(&mut out, &mut map, b, i);
-            i += 1;
-            continue;
-        }
-        if in_quote {
-            if b == b'\\' && i + 1 < pattern.len() && pattern[i + 1] == b'E' {
-                out.push_str("\\E");
-                map.push(i);
-                map.push(i + 1);
-                in_quote = false;
-                i += 2;
-                continue;
-            }
-            if in_class {
-                class_pos = ClassPos::Body;
-            }
-            if b < 0x80 {
-                out.push(b as char);
-                map.push(i);
-            } else {
-                let start = out.len();
-                let _ = write!(out, "\\E\\x{b:02x}\\Q");
-                map.resize(map.len() + (out.len() - start), i);
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'\\' && i + 1 < pattern.len() {
-            let next = pattern[i + 1];
-            if next == b'Q' {
-                out.push_str("\\Q");
-                map.push(i);
-                map.push(i + 1);
-                in_quote = true;
-                i += 2;
-                continue;
-            }
-            if in_class {
-                class_pos = ClassPos::Body;
-            }
-            if next == b'c' && i + 2 < pattern.len() {
-                let op = pattern[i + 2];
-                out.push_str("\\c");
-                // PCRE2 requires a printable ASCII byte (0x20..=0x7e) after `\c`.
-                // For non-ASCII bytes (>= 0x80), emit DEL (0x7f) so PCRE2 raises
-                // the same compile error at the mapped offset.
-                out.push(if op < 0x80 { op as char } else { '\x7f' });
-                map.extend_from_slice(&[i, i + 1, i + 2]);
-                i += 3;
-                continue;
-            }
-            if next >= 0x80 {
-                let start = out.len();
-                let _ = write!(out, "\\x{next:02x}");
-                map.resize(map.len() + (out.len() - start), i);
-                i += 2;
-                continue;
-            }
-            out.push('\\');
-            out.push(next as char);
-            map.push(i);
-            map.push(i + 1);
-            i += 2;
-            continue;
-        }
-        if in_class {
-            // POSIX bracket class `[:name:]`: consume verbatim so its closing
-            // `]` is not mistaken for the end of the outer class.
-            if b == b'[' && pattern.get(i + 1) == Some(&b':') {
-                let mut j = i + 2;
-                while j + 1 < pattern.len() && !(pattern[j] == b':' && pattern[j + 1] == b']') {
-                    j += 1;
-                }
-                if j + 1 < pattern.len() {
-                    for (k, &bk) in pattern.iter().enumerate().take(j + 2).skip(i) {
-                        emit(&mut out, &mut map, bk, k);
-                    }
-                    class_pos = ClassPos::Body;
-                    i = j + 2;
-                    continue;
-                }
-            }
-            if b == b']' && class_pos == ClassPos::Body {
-                in_class = false;
-            } else if b == b'^' && class_pos == ClassPos::Start {
-                class_pos = ClassPos::AfterCaret;
-            } else {
-                class_pos = ClassPos::Body;
-            }
-        } else {
-            match b {
-                b'#' if extended => {
-                    in_line_comment = true;
-                }
-                b'[' => {
-                    in_class = true;
-                    class_pos = ClassPos::Start;
-                }
-                b'(' => {
-                    if i + 2 < pattern.len() && pattern[i + 1] == b'?' && pattern[i + 2] == b'#' {
-                        out.push_str("(?#");
-                        map.extend_from_slice(&[i, i + 1, i + 2]);
-                        in_paren_comment = true;
-                        i += 3;
-                        continue;
-                    }
-                    paren_ext.push(extended);
-                    if i + 2 < pattern.len() && pattern[i + 1] == b'?' {
-                        let mut j = i + 2;
-                        let mut neg = false;
-                        let mut next_ext = extended;
-                        while j < pattern.len()
-                            && matches!(
-                                pattern[j],
-                                b'i' | b'm' | b's' | b'x' | b'J' | b'U' | b'n' | b'a' | b'd' | b'u' | b'-' | b'^'
-                            )
-                        {
-                            match pattern[j] {
-                                b'-' => neg = true,
-                                b'^' => {
-                                    neg = false;
-                                    next_ext = false;
-                                }
-                                b'x' => next_ext = !neg,
-                                _ => {}
-                            }
-                            j += 1;
-                        }
-                        if j < pattern.len() && (pattern[j] == b')' || pattern[j] == b':') {
-                            extended = next_ext;
-                            if pattern[j] == b')' {
-                                // Standalone option setting `(?x)`: consume through `)` immediately
-                                // so its closing `)` does not pop an enclosing group's saved state.
-                                paren_ext.pop();
-                                for (k, &pk) in pattern.iter().enumerate().take(j + 1).skip(i) {
-                                    out.push(pk as char);
-                                    map.push(k);
-                                }
-                                i = j + 1;
-                                continue;
-                            }
-                        }
-                    }
-                }
-                b')' => {
-                    if let Some(prev) = paren_ext.pop() {
-                        extended = prev;
-                    }
-                }
-                _ => {}
-            }
-        }
-        emit(&mut out, &mut map, b, i);
-        i += 1;
-    }
-    (out, map)
 }
 
 impl Pcre {
@@ -1095,7 +889,8 @@ impl Pcre {
         loc: Locale,
         rep: &mut Report,
     ) -> Result<std::rc::Rc<Pcre>, Fail> {
-        if let Some(cache) = cx.ext::<PcreCache>() {
+        let cache = PcreCache::get(cx);
+        {
             let mut entries = cache.entries.borrow_mut();
             if let Some(pos) =
                 entries.iter().position(|(p, u, c, _)| *u == use_utf8 && *c == caseless && p.as_slice() == pattern)
@@ -1107,11 +902,9 @@ impl Pcre {
             }
         }
         let warn_before = rep.warnings.len();
-        let compiled = std::rc::Rc::new(Self::prepare_inner(pattern, use_utf8, caseless, loc, rep, Some(cx))?);
-        // Only cache clean compilations (no warnings) when the cache is installed.
-        if rep.warnings.len() == warn_before
-            && let Some(cache) = cx.ext::<PcreCache>()
-        {
+        let compiled = std::rc::Rc::new(Self::prepare(cache, pattern, use_utf8, caseless, loc, rep)?);
+        // Only cache clean compilations (no warnings).
+        if rep.warnings.len() == warn_before {
             let mut entries = cache.entries.borrow_mut();
             if entries.len() >= PCRE_CACHE_CAP {
                 entries.remove(0);
@@ -1127,144 +920,51 @@ impl Pcre {
         }
     }
 
-    /// Emit GNU R's `R_PCRE_JIT_STACK_MAXSIZE` warning once per isolate if the
-    /// env var is invalid, shared by [`Pcre::prepare_cached`] and `perl = TRUE`
-    /// shortcuts that bypass [`Pcre::prepare`].
-    #[inline]
     pub(crate) fn check_jit_stack_warning(cx: &Cx, rep: &mut Report) {
-        if jit_stack_size().1 {
-            let should_warn = match cx.ext::<PcreCache>() {
-                Some(cache) => !cache.jit_stack_warned.replace(true),
-                None => true,
-            };
-            if should_warn {
-                rep.warn("R_PCRE_JIT_STACK_MAXSIZE invalid and ignored");
-            }
-        }
+        PcreCache::get(cx).stack_size(rep);
     }
 
     // R: grep.c:R_pcre2_prepare
-    pub(crate) fn prepare(
+    fn prepare(
+        cache: &PcreCache,
         pattern: &[u8],
         use_utf8: bool,
         caseless: bool,
         loc: Locale,
         rep: &mut Report,
     ) -> Result<Pcre, Fail> {
-        Self::prepare_inner(pattern, use_utf8, caseless, loc, rep, None)
-    }
-
-    fn prepare_inner(
-        pattern: &[u8],
-        use_utf8: bool,
-        caseless: bool,
-        loc: Locale,
-        rep: &mut Report,
-        cx: Option<&Cx>,
-    ) -> Result<Pcre, Fail> {
-        let encoded;
-        let (pat, off_map): (&str, Option<&[usize]>) = match std::str::from_utf8(pattern) {
-            Ok(s) => (s, None),
-            Err(_) if !use_utf8 => {
-                encoded = encode_pcre_byte_pattern(pattern);
-                (&encoded.0, Some(&encoded.1))
+        let mut re = pcre2::Regex::new(pattern, use_utf8, caseless).map_err(|(e, off)| {
+            rep.warn(format!(
+                "PCRE pattern compilation error\n\t'{}'\n\tat '{}'\n",
+                e.message(),
+                pcre_native(&pattern[off..], use_utf8, loc)
+            ));
+            Fail::Error(format!("invalid regular expression '{}'", pcre_native(pattern, use_utf8, loc)))
+        })?;
+        match re.jit_compile() {
+            Ok(()) => {
+                cache.context.get_or_init(|| pcre2::MatchContext::new(cache.stack_size(rep)));
             }
-            Err(_) => {
-                return Err(Fail::NotYet("a PCRE pattern that is not valid UTF-8".into()));
-            }
-        };
-        let (stack, invalid) = jit_stack_size();
-        let build = |jit: bool| {
-            let mut b = pcre2::bytes::RegexBuilder::new();
-            b.utf(use_utf8).caseless(caseless);
-            if jit {
-                b.jit(true).max_jit_stack_size(Some(stack));
-            }
-            b.build(pat)
-        };
-        let re = match build(true) {
-            Ok(re) => {
-                if invalid {
-                    match cx {
-                        Some(cx) => Self::check_jit_stack_warning(cx, rep),
-                        None => rep.warn("R_PCRE_JIT_STACK_MAXSIZE invalid and ignored"),
-                    }
-                }
-                re
-            }
-            Err(e) if matches!(e.kind(), pcre2::ErrorKind::JIT) => {
-                // PCRE2_ERROR_JIT_BADOPTION: no JIT in this PCRE2
-                if e.code() != -45 {
-                    rep.warn(format!("PCRE JIT compilation error\n\t'{}'", pcre_message(&e)));
-                }
-                build(false).expect("robigo: compiled once")
-            }
-            Err(e) => {
-                let raw_off = e.offset().unwrap_or(0);
-                let off = match off_map {
-                    Some(map) => map.get(raw_off).copied().unwrap_or(pattern.len()),
-                    None => raw_off,
-                }
-                .min(pattern.len());
-                rep.warn(format!(
-                    "PCRE pattern compilation error\n\t'{}'\n\tat '{}'\n",
-                    pcre_message(&e),
-                    pcre_native(&pattern[off..], use_utf8, loc)
-                ));
-                return Err(Fail::Error(format!(
-                    "invalid regular expression '{}'",
-                    pcre_native(pattern, use_utf8, loc)
-                )));
-            }
-        };
-        Ok(Pcre { re, notbol_matters: notbol_matters(pattern) })
+            Err(e) if e.is_jit_unsupported() => {}
+            Err(e) => rep.warn(format!("PCRE JIT compilation error\n\t'{}'", e.message())),
+        }
+        Ok(Pcre(re))
     }
 
     pub(crate) fn capture_names(&self) -> Vec<String> {
-        self.re.capture_names().iter().skip(1).map(|n| n.clone().unwrap_or_default()).collect()
+        self.0.capture_names()
     }
 
-    pub(crate) fn locations(&self) -> pcre2::bytes::CaptureLocations {
-        self.re.capture_locations()
-    }
-
-    /// `pcre2_match(re, subject, len, start, notbol ? PCRE2_NOTBOL : 0,
-    /// ...)`: whether it matched (the offsets in `locs`), `Err` a matching
-    /// error's message. The `pcre2` crate passes no options, so a pattern
-    /// that `PCRE2_NOTBOL` could change is not matched with it.
-    pub(crate) fn match_at(
-        &self,
-        locs: &mut pcre2::bytes::CaptureLocations,
-        subject: &[u8],
-        start: usize,
-        notbol: bool,
-    ) -> Result<Result<bool, String>, Fail> {
-        if notbol && self.notbol_matters {
-            return Err(Fail::NotYet("PCRE2_NOTBOL with a lookbehind and '^'".into()));
-        }
-        Ok(self.re.captures_read_at(locs, subject, start).map(|m| m.is_some()).map_err(|e| pcre_message(&e)))
-    }
-
-    pub(crate) fn is_match(&self, subject: &[u8]) -> Result<bool, String> {
-        self.re.is_match(subject).map_err(|e| pcre_message(&e))
-    }
-
-    #[inline]
-    pub(crate) fn notbol_matters(&self) -> bool {
-        self.notbol_matters
-    }
-
-    pub(crate) fn find_at(&self, subject: &[u8], start: usize) -> Result<Option<(usize, usize)>, String> {
-        match self.re.find_at(subject, start) {
-            Ok(m) => Ok(m.map(|m| (m.start(), m.end()))),
-            Err(e) => Err(pcre_message(&e)),
-        }
+    /// The matcher for one builtin call's strings: make it once, outside the
+    /// loop over them.
+    pub(crate) fn matcher<'a>(&'a self, cx: &'a Cx) -> pcre2::Matcher<'a> {
+        self.0.matcher(PcreCache::get(cx).context.get())
     }
 }
 
 // R: grep.c:R_pcre_exec_error
-pub(crate) fn pcre_exec_error(msg: &str, i: usize) -> String {
-    let mut buf = msg.to_string();
+pub(crate) fn pcre_exec_error(e: pcre2::Error, i: usize) -> String {
+    let mut buf = e.message();
     if buf == "recursion limit exceeded" {
         buf.push_str(": consider increasing the C stack size for the R process");
     }
@@ -1292,58 +992,42 @@ fn pcre_native(s: &[u8], use_utf8: bool, loc: Locale) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{FixedLenAlt, encode_pcre_byte_pattern, is_posix_ere_literal, notbol_matters};
+    use super::{FixedLenAlt, is_posix_ere_literal};
 
     #[test]
-    fn notbol_needs_a_lookbehind_and_an_anchor() {
-        // a named group or a negated class is not a lookbehind
-        for p in [&b"(?<x>[^a])"[..], b"(?<=a)b", b"^a|(*atomic:b)"] {
-            assert!(!notbol_matters(p), "{}", String::from_utf8_lossy(p));
+    fn pcre_context_is_lazy_and_scoped_to_one_isolate() {
+        use super::{Pcre, PcreCache, Report};
+        use robigo_rtcore::{OwnedIsolate, pcre2};
+
+        let mut a = OwnedIsolate::new();
+        let mut b = OwnedIsolate::new();
+        let (a, b) = (a.cx(), b.cx());
+        for cx in [&mut *a, &mut *b] {
+            assert!(cx.ext::<PcreCache>().is_none());
+            Pcre::ensure_cache(cx);
+            Pcre::check_jit_stack_warning(cx, &mut Report::default());
+            assert!(PcreCache::get(cx).context.get().is_none());
         }
-        // escapes that a lexer could misread hide nothing from a byte search
-        for p in [
-            &b"(?<=^)a"[..],
-            b"(?<!^a)b",
-            b"(?m)a|(?<*^a)b",
-            b"^|(*plb:x)",
-            b"(*negative_lookbehind:^)b",
-            b"\\c[|a|(?<=^a)b",
-            b"\\cA{|a|(?<=^a)b",
-            b"[\\c[:]|(?<=^a)b",
-        ] {
-            assert!(notbol_matters(p), "{}", String::from_utf8_lossy(p));
+        let mut rep = Report::default();
+        let re = Pcre::prepare_cached(a, b"(a+)", false, false, a.locale(), &mut rep).unwrap();
+        assert!(PcreCache::get(b).context.get().is_none());
+        let mut outer = re.matcher(a);
+        assert_eq!(outer.match_at(pcre2::Subject::Bytes(b"aaa"), 0, false), Ok(true));
+        {
+            let nested = Pcre::prepare_cached(a, b"(a+)", false, false, a.locale(), &mut rep).unwrap();
+            assert!(std::rc::Rc::ptr_eq(&re, &nested));
+            let mut inner = nested.matcher(a);
+            assert_eq!(inner.match_at(pcre2::Subject::Bytes(b"a"), 0, false), Ok(true));
+            assert_eq!(inner.get(1), Some((0, 1)));
         }
-    }
-
-    #[test]
-    fn encode_pcre_byte_pattern_handles_q_in_class_and_ctrl_c() {
-        // \Q...\E inside a character class quotes non-ASCII bytes and `]`
-        let (out, _) = encode_pcre_byte_pattern(b"[\\Q]\xff\\E]");
-        assert_eq!(out, "[\\Q]\\E\\xff\\Q\\E]");
-        let re = pcre2::bytes::RegexBuilder::new().utf(false).build(&out).unwrap();
-        assert!(re.is_match(b"]").unwrap());
-        assert!(re.is_match(b"\xff").unwrap());
-        assert!(!re.is_match(b"a").unwrap());
-
-        // \c[ consumes `[` as operand instead of opening a character class,
-        // so `(?x)` after it is still recognized outside a class.
-        let (out, _) = encode_pcre_byte_pattern(b"\\c[\xff");
-        assert_eq!(out, "\\c[\\xff");
-        let re = pcre2::bytes::RegexBuilder::new().utf(false).build(&out).unwrap();
-        assert!(re.is_match(b"\x1b\xff").unwrap());
-
-        // \c followed by non-ASCII byte maps to DEL so PCRE2 still errors
-        let (out, map) = encode_pcre_byte_pattern(b"\\c\xff");
-        assert_eq!(out, "\\c\x7f");
-        assert_eq!(map, vec![0, 1, 2]);
-        assert!(pcre2::bytes::RegexBuilder::new().utf(false).build(&out).is_err());
-
-        // [^^] closes the class at `]` (second `^` is a class body item)
-        let (out, _) = encode_pcre_byte_pattern(b"[^^]\xff");
-        assert_eq!(out, "[^^]\\xff");
-        let re = pcre2::bytes::RegexBuilder::new().utf(false).build(&out).unwrap();
-        assert!(re.is_match(b"a\xff").unwrap());
-        assert!(!re.is_match(b"^\xff").unwrap());
+        let other = Pcre::prepare_cached(b, b"(a+)", false, false, b.locale(), &mut rep).unwrap();
+        assert!(!std::rc::Rc::ptr_eq(&re, &other));
+        if pcre2::is_jit_available() {
+            let first = PcreCache::get(a).context.get().unwrap();
+            let second = PcreCache::get(b).context.get().unwrap();
+            assert!(!std::ptr::eq(first, second));
+        }
+        assert_eq!(outer.get(1), Some((0, 3)));
     }
 
     #[test]
