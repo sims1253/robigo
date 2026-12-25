@@ -14,7 +14,7 @@ spec = importlib.util.spec_from_file_location("ci_check", HERE / "ci-check.py")
 chk = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(chk)
 
-JOBS = ["select", "lint", "miri", "rdb-data", "builtin-diff-data", "rt", "rt-crate-modes", "rt-jit", "rt-crate-torture", "rt-gctorture", "rt-feature-builds", "rt-builtin-diff", "rt-debug-assertions", "rt-release-crate-tests", "rt-arm", "rt-wasm-build", "rt-wasm", "build", "perf-base", "release-tests", "test",
+JOBS = ["select", "lint", "miri", "rdb-data", "builtin-diff-data", "rt", "rt-crate-modes", "rt-jit", "rt-crate-torture", "rt-start-torture", "rt-gctorture", "rt-feature-builds", "rt-no-jit", "rt-builtin-diff", "rt-debug-assertions", "rt-release-crate-tests", "rt-arm", "rt-wasm-build", "rt-wasm", "build", "perf-base", "release-tests", "test",
         "corpora", "fuzz", "cran", "package-gate", "perf", "perf-rt", "perf-rt-starts"]
 
 
@@ -130,8 +130,9 @@ class Rule(unittest.TestCase):
             self.assertFalse(passes(needs("false", "false", "true", **{job: "skipped"}, **SKIP_HEAVY)), job)
             self.assertFalse(passes(needs(**{job: "failure"})), job)
             self.assertFalse(passes(needs(**{job: "cancelled"})), job)
-        self.assertTrue(passes(needs("false", "false", "false", rt="skipped", rt_crate_modes="skipped", rt_jit="skipped", rt_gctorture="skipped",
-                                    rt_feature_builds="skipped", rt_builtin_diff="skipped", rt_debug_assertions="skipped",
+        self.assertTrue(passes(needs("false", "false", "false", rt="skipped", rt_crate_modes="skipped", rt_jit="skipped", rt_crate_torture="skipped",
+                                    rt_start_torture="skipped", rt_gctorture="skipped",
+                                    rt_feature_builds="skipped", rt_no_jit="skipped", rt_builtin_diff="skipped", rt_debug_assertions="skipped",
                                     rt_arm="skipped", rt_wasm_build="skipped", rt_wasm="skipped",
                                     rdb_data="skipped", builtin_diff_data="skipped", **SKIP_HEAVY)))
 

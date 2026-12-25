@@ -123,8 +123,8 @@ def stale(have, want, digests, code, known=frozenset()):
     return out
 
 
-def selected(rx=None):
-    return [p[0] for p in perf.programs(perf.conf(), None, rx or None)]
+def selected(rx=None, shard=None):
+    return perf.shard_items([p[0] for p in perf.programs(perf.conf(), None, rx or None)], shard)
 
 
 def measure(names):
@@ -141,12 +141,12 @@ def measure(names):
         return {n: {"gnur": r["gnur"]} for n, r in load(out).items() if isinstance(r.get("gnur"), dict)}
 
 
-def fill(path, rx=None, measure=measure, known=None, digests=None, code=None):
+def fill(path, rx=None, measure=measure, known=None, digests=None, code=None, shard=None):
     known = known_failures() if known is None else known
     digests = perf.program_digests() if digests is None else digests
     code = perf.gnur_code_digest() if code is None else code
     have = load(path)
-    want = selected(rx)
+    want = selected(rx, shard) if shard else selected(rx)
     why = stale(have, want, digests, code, known)
     for n in why:
         have.pop(n, None)
@@ -188,8 +188,18 @@ def fill(path, rx=None, measure=measure, known=None, digests=None, code=None):
 def main(argv):
     if len(argv) == 3 and argv[0] == "extract":
         return extract(argv[1], argv[2])
-    if len(argv) in (2, 3) and argv[0] == "fill":
-        return fill(argv[1], argv[2] if len(argv) == 3 else None)
+    if argv and argv[0] == "fill":
+        args = argv[1:]
+        shard = None
+        if "--shard" in args:
+            i = args.index("--shard")
+            if i + 1 >= len(args):
+                print(__doc__, file=sys.stderr)
+                return 2
+            shard = args[i + 1]
+            args = args[:i] + args[i + 2:]
+        if len(args) in (1, 2):
+            return fill(args[0], args[1] if len(args) == 2 else None, shard=shard)
     print(__doc__, file=sys.stderr)
     return 2
 
