@@ -209,6 +209,15 @@ pub fn mk_char_checked<'g>(cx: &'g Cx, bytes: &[u8], enc: Encoding) -> Result<Ch
     cx.mk_char(bytes, enc)
 }
 
+/// [`Cx::mk_char_joined`] upholding H's Rule 1 for `fill_strings`.
+#[inline]
+pub fn mk_char_joined_checked<'g>(cx: &'g Cx, bytes: &[u8], ascii: bool, enc: Encoding) -> Result<Char<'g>, NeedGc> {
+    if bytes.len() >= LARGE && cx.gc_due() {
+        return Err(NeedGc::new(CHARSXP, bytes.len()));
+    }
+    cx.mk_char_joined(bytes, ascii, enc)
+}
+
 /// GNU R's `asLogical2(x, checking = 1, call)`: [`as_logical`], and an
 /// atomic vector of more than one element an error ("'length = %lld' in
 /// coercion to 'logical(1)'") against `call` (None: R_NilValue). The length

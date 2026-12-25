@@ -278,6 +278,27 @@ impl<'g> Strings<'g> {
         }
     }
 
+    /// Like [`Strings::get`], also returning whether the element is known ASCII
+    /// in O(1) for `CHARSXP`-backed vectors.
+    #[inline]
+    pub fn get_ascii(&self, i: usize) -> Option<(Str<'_>, bool)> {
+        match &self.kind {
+            Kind::Chars(v, na) => {
+                let c = v[i];
+                (c != *na).then(|| (text(c), c.is_ascii()))
+            }
+            Kind::Owned { buf, ends, na } => {
+                let start = if i == 0 { 0 } else { ends[i - 1] };
+                (!na[i]).then(|| (Str::new(&buf[start..ends[i]], Enc::Native), true))
+            }
+            Kind::One(c) => Some((text(*c), c.is_ascii())),
+            Kind::List(e, na) => match &e[i] {
+                Elt::Char(c) => (*c != *na).then(|| (text(*c), c.is_ascii())),
+                Elt::Deparsed(b) => Some((Str::new(b, Enc::Native), b.is_ascii())),
+            },
+        }
+    }
+
     /// Element `i` as the CHARSXP holds it: NA is `NA_STRING`'s text, "NA"
     /// (what `paste` uses).
     #[inline]

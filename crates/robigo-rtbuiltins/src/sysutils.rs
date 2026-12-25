@@ -2,7 +2,7 @@ use crate::attrib::{Attr, Attrs};
 use robigo_rtcore::RSym;
 use robigo_rtcore::clib::category as lc;
 use robigo_rtcore::types::*;
-use robigo_rtcore::{Args, Char, Cx, Encoding, Lgl, Out, RResult, Ref, Root};
+use robigo_rtcore::{Args, Char, Cx, Diag, Encoding, LARGE, Lgl, ListKind, NeedGc, Out, RResult, Ref, Root};
 
 /// The session's `R_Interactive`, which the front end sets
 /// ([`set_interactive`]) as `Rf_initialize_R` computes it; FALSE until then.
@@ -281,6 +281,27 @@ pub fn do_l10n_info(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
 struct Conv {
     cd: robigo_rtcore::clib::Iconv,
     from_utf8: bool,
+    /// True when both source and target encodings are strictly ASCII-preserving
+    /// stateless encodings (no BOM, no shift sequences, no transliteration):
+    /// any pure ASCII byte sequence (`0x00..=0x7F`) maps 1:1 to itself.
+    ascii_identity: bool,
+}
+
+/// Encodings where every byte `0x00..=0x7F` encodes the exact ASCII character
+/// identically with no BOM, shift state, or transliteration. `""` is the
+/// isolate's native encoding (`UTF-8` or `ANSI_X3.4-1968`).
+fn is_ascii_compat_encoding(enc: &[u8]) -> bool {
+    enc.is_empty()
+        || enc.eq_ignore_ascii_case(b"UTF-8")
+        || enc.eq_ignore_ascii_case(b"ASCII")
+        || enc.eq_ignore_ascii_case(b"US-ASCII")
+        || enc.eq_ignore_ascii_case(b"ANSI_X3.4-1968")
+        || enc.eq_ignore_ascii_case(b"latin1")
+        || enc.eq_ignore_ascii_case(b"ISO-8859-1")
+        || enc.eq_ignore_ascii_case(b"ISO_8859-1")
+        || enc.eq_ignore_ascii_case(b"ISO8859-1")
+        || enc.eq_ignore_ascii_case(b"CP1252")
+        || enc.eq_ignore_ascii_case(b"WINDOWS-1252")
 }
 
 /// `Riconv_open(to, from)` for `do_iconv` (Linux: `iconv_open`, "utf8"
@@ -288,8 +309,8 @@ struct Conv {
 /// process stays in "C" and the locale is the isolate's, so "" is the
 /// isolate's charset here, as GNU R's is its process's.
 // R: sysutils.c:Riconv_open
-fn riconv_open(cx: &mut Cx, to: &[u8], from: &[u8]) -> RResult<Option<robigo_rtcore::clib::Iconv>> {
-    let native: &[u8] = if cx.locale().utf8 { b"UTF-8" } else { b"ANSI_X3.4-1968" };
+fn riconv_open(utf8_locale: bool, to: &[u8], from: &[u8]) -> Result<Option<robigo_rtcore::clib::Iconv>, Diag<'static>> {
+    let native: &[u8] = if utf8_locale { b"UTF-8" } else { b"ANSI_X3.4-1968" };
     let fix = |e: &[u8]| -> Vec<u8> {
         if e.is_empty() {
             native.to_vec()
@@ -300,11 +321,104 @@ fn riconv_open(cx: &mut Cx, to: &[u8], from: &[u8]) -> RResult<Option<robigo_rtc
         }
     };
     use robigo_rtcore::clib::{Iconv, IconvOpenError};
-    match Iconv::open(&fix(to), &fix(from), cx.locale().utf8) {
+    match Iconv::open(&fix(to), &fix(from), utf8_locale) {
         Ok(cd) => Ok(Some(cd)),
         Err(IconvOpenError::Unsupported) => Ok(None),
         Err(IconvOpenError::NoLocale) => {
-            Err(cx.error("robigo: the C library has no locale object for iconv()'s LC_CTYPE"))
+            Err(Diag::error("robigo: the C library has no locale object for iconv()'s LC_CTYPE"))
+        }
+    }
+}
+
+struct IconvCache {
+    utf8_locale: bool,
+    from: Vec<u8>,
+    to: Vec<u8>,
+    sub: Option<Vec<u8>>,
+    arg_obj: Option<Conv>,
+    latin1_obj: Option<Conv>,
+    utf8_obj: Option<Conv>,
+}
+
+enum IconvOut<'a> {
+    Failed,
+    Identity,
+    Converted(&'a [u8]),
+}
+
+impl IconvCache {
+    fn unsupported(f: &[u8], t: &[u8]) -> Diag<'static> {
+        Diag::error(format!(
+            "unsupported conversion from '{}' to '{}'",
+            String::from_utf8_lossy(f),
+            String::from_utf8_lossy(t)
+        ))
+    }
+
+    fn convert<'a, 'r>(
+        &mut self,
+        raw_list: bool,
+        enc: Encoding,
+        inp: &[u8],
+        is_ascii: bool,
+        buf: &'a mut Vec<u8>,
+        call: Root<'r>,
+    ) -> Result<IconvOut<'a>, Diag<'r>> {
+        // With 'from = ""', encoding flags are used in preference of native
+        // encoding
+        let obj: &mut Conv = if !raw_list && enc == Encoding::Utf8 && self.from.is_empty() {
+            if self.utf8_obj.is_none() {
+                let mut cd = riconv_open(self.utf8_locale, &self.to, b"UTF-8")?;
+                if cd.is_none() && self.to == b"ASCII//TRANSLIT" {
+                    self.to = b"ASCII".to_vec();
+                    cd = riconv_open(self.utf8_locale, &self.to, b"UTF-8")?;
+                    if self.sub.is_none() {
+                        self.sub = Some(b"c99".to_vec());
+                    }
+                }
+                let Some(cd) = cd else { return Err(Self::unsupported(b"UTF-8", &self.to)) };
+                self.utf8_obj = Some(Conv { cd, from_utf8: true, ascii_identity: is_ascii_compat_encoding(&self.to) });
+            }
+            self.utf8_obj.as_mut().unwrap()
+        } else if !raw_list && enc == Encoding::Latin1 && self.from.is_empty() {
+            if self.latin1_obj.is_none() {
+                let mut cd = riconv_open(self.utf8_locale, &self.to, b"latin1")?;
+                if cd.is_none() && self.to == b"ASCII//TRANSLIT" {
+                    self.to = b"ASCII".to_vec();
+                    cd = riconv_open(self.utf8_locale, &self.to, b"latin1")?;
+                    if self.sub.is_none() {
+                        self.sub = Some(b"?".to_vec());
+                    }
+                }
+                let Some(cd) = cd else { return Err(Self::unsupported(b"latin1", &self.to)) };
+                self.latin1_obj =
+                    Some(Conv { cd, from_utf8: false, ascii_identity: is_ascii_compat_encoding(&self.to) });
+            }
+            self.latin1_obj.as_mut().unwrap()
+        } else {
+            if self.arg_obj.is_none() {
+                let mut cd = riconv_open(self.utf8_locale, &self.to, &self.from)?;
+                if cd.is_none() && self.to == b"ASCII//TRANSLIT" {
+                    self.to = b"ASCII".to_vec();
+                    cd = riconv_open(self.utf8_locale, &self.to, &self.from)?;
+                    if self.sub.is_none() {
+                        self.sub = Some(b"?".to_vec());
+                    }
+                }
+                let Some(cd) = cd else { return Err(Self::unsupported(&self.from, &self.to)) };
+                let from_utf8 = self.from == b"UTF-8" || (self.from.is_empty() && self.utf8_locale);
+                let ascii_identity = is_ascii_compat_encoding(&self.from) && is_ascii_compat_encoding(&self.to);
+                self.arg_obj = Some(Conv { cd, from_utf8, ascii_identity });
+            }
+            self.arg_obj.as_mut().unwrap()
+        };
+        if obj.ascii_identity && is_ascii {
+            return Ok(IconvOut::Identity);
+        }
+        match convert_one(obj, inp, self.sub.as_deref(), &self.from, buf) {
+            Ok(Some(len)) => Ok(IconvOut::Converted(&buf[..len])),
+            Ok(None) => Ok(IconvOut::Failed),
+            Err(what) => Err(crate::util::not_yet_diag(Some(call), what)),
         }
     }
 }
@@ -343,7 +457,7 @@ pub fn do_iconv(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     // (ASCII: CHAR as is; NA reads as "NA")
     let from = one_string(cx, 1).unwrap().unwrap_or_else(|| b"NA".to_vec());
     let to = one_string(cx, 2).unwrap().unwrap_or_else(|| b"NA".to_vec());
-    let mut sub: Option<Vec<u8>> = match one_string(cx, 3).unwrap() {
+    let sub: Option<Vec<u8>> = match one_string(cx, 3).unwrap() {
         None => None,
         Some(_) => Some(crate::text::native_elt(cx, args.root(3), 0)?),
     };
@@ -358,7 +472,7 @@ pub fn do_iconv(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     let (mark, to_raw) = (mark != 0, to_raw != 0);
     // some iconv's allow "UTF8", but GNU libiconv does not
     let from = if from.eq_ignore_ascii_case(b"UTF8") { b"UTF-8".to_vec() } else { from };
-    let mut to = if to.eq_ignore_ascii_case(b"UTF8") { b"UTF-8".to_vec() } else { to };
+    let to = if to.eq_ignore_ascii_case(b"UTF8") { b"UTF-8".to_vec() } else { to };
     let utf8_locale = cx.locale().utf8;
     let is_utf8 = to == b"UTF-8" || (to.is_empty() && utf8_locale);
     let is_latin1 = [&b"latin1"[..], b"ISO_8859-1", b"CP1252"].iter().any(|e| to.eq_ignore_ascii_case(e));
@@ -371,8 +485,6 @@ pub fn do_iconv(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
         return Err(crate::util::not_yet(cx, Some(call), "iconv() of a package ALTREP vector"));
     }
     let n = xv.len().unwrap();
-    // each element's result: Some(bytes) converted, None failed or NA/NULL
-    // (the input's own value kept: see below)
     let ienc = if !mark {
         Encoding::Native
     } else if is_latin1 {
@@ -382,133 +494,155 @@ pub fn do_iconv(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     } else {
         Encoding::Native
     };
-    // cbuff's size (R_AllocStringBuffer(0, &cbuff))
-    let mut bufsize = string_buffer_size(0, 0);
-    let mut results: Vec<Option<Vec<u8>>> = Vec::with_capacity(n);
-    let (mut arg_obj, mut latin1_obj, mut utf8_obj): (Option<Conv>, Option<Conv>, Option<Conv>) = (None, None, None);
-    for i in 0..n {
-        // the input bytes and its mark, or None for NA / NULL
-        let elt: Option<(Vec<u8>, Encoding)> = {
+    let mut cache = IconvCache { utf8_locale, from, to, sub, arg_obj: None, latin1_obj: None, utf8_obj: None };
+    let mut buf: Vec<u8> = Vec::new();
+    let res = out.root();
+    if to_raw {
+        cx.fill_list(out, ListKind::List, n, |cx, fill| {
             let xv = x.bind(cx);
-            if raw_list {
-                let si = xv.as_vector::<Ref<'_>>().unwrap().get(i);
-                match si.sexptype() {
-                    NILSXP => None,
-                    RAWSXP if si.needs_rooted_altrep() => {
-                        return Err(crate::util::not_yet(cx, Some(call), "iconv() of a package ALTREP vector"));
+            let na = cx.na_string();
+            for i in fill.start()..n {
+                let (inp, enc, is_ascii) = if raw_list {
+                    let si = xv.as_vector::<Ref<'_>>().unwrap().get(i);
+                    match si.sexptype() {
+                        NILSXP => {
+                            if fill.put(i, Ok(cx.nil()))? {
+                                return Ok(Ok(()));
+                            }
+                            continue;
+                        }
+                        RAWSXP if si.needs_rooted_altrep() => {
+                            return Ok(Err(crate::util::not_yet_diag(
+                                Some(call),
+                                "iconv() of a package ALTREP vector",
+                            )));
+                        }
+                        RAWSXP => {
+                            let s = si.as_vector::<u8>().unwrap().as_slice().unwrap();
+                            (s, Encoding::Native, s.is_ascii())
+                        }
+                        _ => {
+                            return Ok(Err(Diag::error(
+                                "'x' must be a character vector or a list of NULL or raw vectors",
+                            )));
+                        }
                     }
-                    RAWSXP => Some((si.as_vector::<u8>().unwrap().as_slice().unwrap().to_vec(), Encoding::Native)),
-                    _ => {
-                        return Err(cx.error("'x' must be a character vector or a list of NULL or raw vectors"));
+                } else {
+                    let c = xv.as_vector::<Char<'_>>().unwrap().get(i);
+                    if c == na {
+                        if fill.put(i, Ok(cx.nil()))? {
+                            return Ok(Ok(()));
+                        }
+                        continue;
                     }
-                }
-            } else {
-                let c = xv.as_vector::<Char<'_>>().unwrap().get(i);
-                (c != cx.na_string()).then(|| (c.bytes().to_vec(), c.enc()))
-            }
-        };
-        let Some((inp, enc)) = elt else {
-            results.push(None);
-            continue;
-        };
-        // With 'from = ""', encoding flags are used in preference of native
-        // encoding
-        let unsupported = |cx: &mut Cx, f: &[u8], t: &[u8]| {
-            let m = format!(
-                "unsupported conversion from '{}' to '{}'",
-                String::from_utf8_lossy(f),
-                String::from_utf8_lossy(t)
-            );
-            cx.error(&m)
-        };
-        let obj: &mut Conv = if !raw_list && enc == Encoding::Utf8 && from.is_empty() {
-            if utf8_obj.is_none() {
-                let mut cd = riconv_open(cx, &to, b"UTF-8")?;
-                if cd.is_none() && to == b"ASCII//TRANSLIT" {
-                    to = b"ASCII".to_vec();
-                    cd = riconv_open(cx, &to, b"UTF-8")?;
-                    if sub.is_none() {
-                        sub = Some(b"c99".to_vec());
+                    (c.bytes(), c.enc(), c.is_ascii())
+                };
+                let conv = match cache.convert(raw_list, enc, inp, is_ascii, &mut buf, call) {
+                    Ok(c) => c,
+                    Err(d) => return Ok(Err(d)),
+                };
+                let v = match conv {
+                    IconvOut::Identity => {
+                        if inp.len() >= LARGE && cx.gc_due() {
+                            Err(NeedGc::new(RAWSXP, inp.len()))
+                        } else {
+                            cx.alloc_copy(inp).map(|v| v.finish().into())
+                        }
                     }
-                }
-                let Some(cd) = cd else { return Err(unsupported(cx, b"UTF-8", &to)) };
-                utf8_obj = Some(Conv { cd, from_utf8: true });
-            }
-            utf8_obj.as_mut().unwrap()
-        } else if !raw_list && enc == Encoding::Latin1 && from.is_empty() {
-            if latin1_obj.is_none() {
-                let mut cd = riconv_open(cx, &to, b"latin1")?;
-                if cd.is_none() && to == b"ASCII//TRANSLIT" {
-                    to = b"ASCII".to_vec();
-                    cd = riconv_open(cx, &to, b"latin1")?;
-                    if sub.is_none() {
-                        sub = Some(b"?".to_vec());
+                    IconvOut::Converted(b) => {
+                        if b.len() >= LARGE && cx.gc_due() {
+                            Err(NeedGc::new(RAWSXP, b.len()))
+                        } else {
+                            cx.alloc_copy(b).map(|v| v.finish().into())
+                        }
                     }
-                }
-                let Some(cd) = cd else { return Err(unsupported(cx, b"latin1", &to)) };
-                latin1_obj = Some(Conv { cd, from_utf8: false });
-            }
-            latin1_obj.as_mut().unwrap()
-        } else {
-            if arg_obj.is_none() {
-                let mut cd = riconv_open(cx, &to, &from)?;
-                if cd.is_none() && to == b"ASCII//TRANSLIT" {
-                    to = b"ASCII".to_vec();
-                    cd = riconv_open(cx, &to, &from)?;
-                    if sub.is_none() {
-                        sub = Some(b"?".to_vec());
-                    }
-                }
-                let Some(cd) = cd else { return Err(unsupported(cx, &from, &to)) };
-                arg_obj = Some(Conv { cd, from_utf8: from == b"UTF-8" || (from.is_empty() && utf8_locale) });
-            }
-            arg_obj.as_mut().unwrap()
-        };
-        let r = match convert_one(obj, &inp, sub.as_deref(), &from, &mut bufsize) {
-            Ok(r) => r,
-            Err(what) => return Err(crate::util::not_yet(cx, Some(call), what)),
-        };
-        // mkCharLenCE as each element is done: its error for an embedded
-        // NUL comes before the next element is looked at
-        if !to_raw && let Some(b) = &r {
-            cx.scope(|cx, s| s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.mk_char(b, ienc)?.into()))).map(|_| ()))?;
-        }
-        results.push(r);
-    }
-    cx.build(out, |cx| {
-        let xv = x.bind(cx);
-        // SHALLOW_DUPLICATE_ATTRIB(ans, x) (or duplicate(x)): the attributes
-        let mut a = Attrs::new();
-        a.copy_all(xv);
-        if to_raw {
-            let mut ans = cx.alloc_vector::<Ref<'_>>(n)?;
-            for (i, r) in results.iter().enumerate() {
-                let v = match r {
-                    Some(b) => cx.alloc_copy(b)?.finish().into(),
                     // (a raw list's duplicate keeps the input; a character
                     // vector's new list has NULL)
-                    None if raw_list => xv.as_vector::<Ref<'_>>().unwrap().get(i),
-                    None => cx.nil(),
+                    IconvOut::Failed if raw_list => Ok(xv.as_vector::<Ref<'_>>().unwrap().get(i)),
+                    IconvOut::Failed => Ok(cx.nil()),
                 };
-                ans.set(i, v);
+                if fill.put(i, v)? {
+                    return Ok(Ok(()));
+                }
             }
-            a.apply(cx, &mut ans)?;
-            Ok(ans.finish().into())
-        } else {
-            let mut ans = cx.alloc_vector::<Char<'_>>(n)?;
-            for (i, r) in results.iter().enumerate() {
-                ans.set(
-                    i,
-                    match r {
-                        Some(b) => cx.mk_char(b, ienc)?,
-                        None => cx.na_string(),
-                    },
-                );
+            Ok(Ok(()))
+        })?;
+    } else {
+        cx.fill_strings(out, n, |cx, fill| {
+            let xv = x.bind(cx);
+            let na = cx.na_string();
+            for i in fill.start()..n {
+                let (c_opt, inp, enc, is_ascii) = if raw_list {
+                    let si = xv.as_vector::<Ref<'_>>().unwrap().get(i);
+                    match si.sexptype() {
+                        NILSXP => {
+                            if fill.put(i, Ok(na))? {
+                                return Ok(Ok(()));
+                            }
+                            continue;
+                        }
+                        RAWSXP if si.needs_rooted_altrep() => {
+                            return Ok(Err(crate::util::not_yet_diag(
+                                Some(call),
+                                "iconv() of a package ALTREP vector",
+                            )));
+                        }
+                        RAWSXP => {
+                            let s = si.as_vector::<u8>().unwrap().as_slice().unwrap();
+                            (None, s, Encoding::Native, s.is_ascii())
+                        }
+                        _ => {
+                            return Ok(Err(Diag::error(
+                                "'x' must be a character vector or a list of NULL or raw vectors",
+                            )));
+                        }
+                    }
+                } else {
+                    let c = xv.as_vector::<Char<'_>>().unwrap().get(i);
+                    if c == na {
+                        if fill.put(i, Ok(na))? {
+                            return Ok(Ok(()));
+                        }
+                        continue;
+                    }
+                    (Some(c), c.bytes(), c.enc(), c.is_ascii())
+                };
+                let conv = match cache.convert(raw_list, enc, inp, is_ascii, &mut buf, call) {
+                    Ok(c) => c,
+                    Err(d) => return Ok(Err(d)),
+                };
+                let ch = match conv {
+                    IconvOut::Identity => {
+                        if let Some(c) = c_opt {
+                            // An ASCII CHARSXP always carries the ASCII bit and
+                            // no encoding mark regardless of `ienc` / `mark`.
+                            Ok(c)
+                        } else if memchr::memchr(0, inp).is_some() {
+                            // Triggers GNU R's verbatim embedded-NUL error
+                            // immediately before element i + 1 is inspected.
+                            cx.mk_char(inp, ienc)
+                        } else {
+                            crate::util::mk_char_joined_checked(cx, inp, true, ienc)
+                        }
+                    }
+                    IconvOut::Converted(b) => {
+                        if memchr::memchr(0, b).is_some() {
+                            cx.mk_char(b, ienc)
+                        } else {
+                            crate::util::mk_char_checked(cx, b, ienc)
+                        }
+                    }
+                    IconvOut::Failed => Ok(na),
+                };
+                if fill.put(i, ch)? {
+                    return Ok(Ok(()));
+                }
             }
-            a.apply(cx, &mut ans)?;
-            Ok(ans.finish().into())
-        }
-    })
+            Ok(Ok(()))
+        })?;
+    }
+    crate::attrib::shallow_duplicate_attrib(cx, res, x)?;
+    Ok(())
 }
 
 // R: memory.c:R_AllocStringBuffer
@@ -522,11 +656,11 @@ fn string_buffer_size(cur: usize, blen: usize) -> usize {
     if b < blen1 { b + BSIZE } else { b }
 }
 
-/// One element through `obj`, do_iconv's loop from `top_of_loop` with its
-/// string buffer of `*bufsize` bytes (kept from element to element, as
-/// `cbuff` is): a full buffer is doubled and the element converted again
-/// from the start, after the reset of the descriptor's state (whose shift
-/// sequence then starts the output, as in GNU R). The converted bytes, None
+/// One element through `obj`, do_iconv's loop from `top_of_loop` reusing
+/// `buf` across elements (as GNU R's `cbuff` does): a full buffer is doubled
+/// and the element converted again from the start, after the reset of the
+/// descriptor's state (whose shift sequence then starts the output, as in
+/// GNU R). Returns the number of output bytes written to `buf[..o]`, `None`
 /// when the conversion stopped with no `sub`, or the not-implemented case
 /// GNU R loops on for ever.
 // R: sysutils.c:do_iconv
@@ -535,13 +669,17 @@ fn convert_one(
     inp: &[u8],
     sub: Option<&[u8]>,
     from: &[u8],
-    bufsize: &mut usize,
-) -> Result<Option<Vec<u8>>, &'static str> {
+    buf: &mut Vec<u8>,
+) -> Result<Option<usize>, &'static str> {
     use robigo_rtcore::clib::IconvStop;
+    use std::io::Write;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    if buf.is_empty() {
+        buf.resize(string_buffer_size(0, 0), 0);
+    }
     'top_of_loop: loop {
-        let mut buf = vec![0u8; *bufsize];
         let mut pos = 0;
-        let (mut o, mut outb) = (0usize, *bufsize - 1);
+        let (mut o, mut outb) = (0usize, buf.len() - 1);
         // First initialize output
         let (_, w, _) = obj.cd.iconv(None, &mut buf[o..o + outb]);
         o += w;
@@ -553,15 +691,17 @@ fn convert_one(
             pos += k;
             o += w;
             outb -= w;
-            let grow = |bufsize: &mut usize| *bufsize = string_buffer_size(*bufsize, 2 * *bufsize);
+            let grow = |buf: &mut Vec<u8>| {
+                let next = string_buffer_size(buf.len(), 2 * buf.len());
+                buf.resize(next, 0);
+            };
             match (stop, sub) {
                 (None, _) => {
-                    buf.truncate(o);
                     // (res != -1 && inb == 0)
-                    return Ok((pos == inp.len()).then_some(buf));
+                    return Ok((pos == inp.len()).then_some(o));
                 }
                 (Some(IconvStop::TooBig), _) => {
-                    grow(bufsize);
+                    grow(buf);
                     continue 'top_of_loop;
                 }
                 (Some(_), None) => return Ok(None),
@@ -571,7 +711,7 @@ fn convert_one(
                     let left = inp.len() - pos;
                     if obj.from_utf8 && (sub == b"Unicode" || sub == b"c99") {
                         if outb < if sub == b"Unicode" { 13 } else { 11 } {
-                            grow(bufsize);
+                            grow(buf);
                             continue 'top_of_loop;
                         }
                         let (clen, wc) = robigo_text::utf8toucs(inp, pos);
@@ -586,14 +726,23 @@ fn convert_one(
                             wc as u32
                         };
                         pos += clen as usize;
-                        let t = match (sub == b"Unicode", ucs < 65536) {
-                            (true, _) => format!("<U+{ucs:04X}>"),
-                            (false, true) => format!("\\u{ucs:04x}"),
-                            (false, false) => format!("\\U{ucs:08x}"),
-                        };
-                        buf[o..o + t.len()].copy_from_slice(t.as_bytes());
-                        o += t.len();
-                        outb -= t.len();
+                        let mut tmp = [0u8; 16];
+                        let mut cur = std::io::Cursor::new(&mut tmp[..]);
+                        match (sub == b"Unicode", ucs < 65536) {
+                            (true, _) => {
+                                let _ = write!(cur, "<U+{ucs:04X}>");
+                            }
+                            (false, true) => {
+                                let _ = write!(cur, "\\u{ucs:04x}");
+                            }
+                            (false, false) => {
+                                let _ = write!(cur, "\\U{ucs:08x}");
+                            }
+                        }
+                        let n = cur.position() as usize;
+                        buf[o..o + n].copy_from_slice(&tmp[..n]);
+                        o += n;
+                        outb -= n;
                         continue;
                     }
                     let pick = |p: &[u8], n: usize| from.len() >= n && from[..n].eq_ignore_ascii_case(p);
@@ -606,22 +755,29 @@ fn convert_one(
                     };
                     let mut u = 0;
                     while u < unit && pos < inp.len() {
-                        let t: Vec<u8> = if sub == b"byte" {
+                        if sub == b"byte" {
                             if outb < 5 {
-                                grow(bufsize);
+                                grow(buf);
                                 continue 'top_of_loop;
                             }
-                            format!("<{:02x}>", inp[pos]).into_bytes()
+                            let b = inp[pos];
+                            buf[o..o + 4].copy_from_slice(&[
+                                b'<',
+                                HEX[(b >> 4) as usize],
+                                HEX[(b & 0x0f) as usize],
+                                b'>',
+                            ]);
+                            o += 4;
+                            outb -= 4;
                         } else {
                             if outb < sub.len() {
-                                grow(bufsize);
+                                grow(buf);
                                 continue 'top_of_loop;
                             }
-                            sub.to_vec()
-                        };
-                        buf[o..o + t.len()].copy_from_slice(&t);
-                        o += t.len();
-                        outb -= t.len();
+                            buf[o..o + sub.len()].copy_from_slice(sub);
+                            o += sub.len();
+                            outb -= sub.len();
+                        }
                         pos += 1;
                         u += 1;
                     }
