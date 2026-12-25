@@ -434,7 +434,8 @@ pub fn do_isna(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: 
                     let xv = x.bind(cx);
                     let (arg, _) = cx.deferred_string_arg_and_info(xv).unwrap();
                     if arg.known_no_na() {
-                        return lgl_like(cx, xv, arg.len().unwrap_or(0), |_| false);
+                        let n = arg.len().expect("robigo: non-rooted deferred_string source has a length");
+                        return lgl_like(cx, xv, n, |_| false);
                     }
                     match arg.view() {
                         View::Int(v) => lgl_like(cx, xv, v.len(), |i| v.get(i) == i32::MIN),
@@ -791,4 +792,77 @@ pub fn do_docall(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
         }
         cx.with_pp_excess(2, |cx| cx.eval_call(c, envir, out))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use robigo_rtcore::{Options, OwnedIsolate};
+
+    fn any_na_err(cx: &mut Cx, val: Root<'_>) -> String {
+        cx.scope(|cx, s| {
+            let call = s.root(cx, cx.nil());
+            let env = s.root(cx, cx.global_env());
+            let args = s.args(cx, &[val.bind(cx)], None);
+            let out = s.out(cx);
+            let err = do_any_na(cx, call, args, env, out).expect_err("expected anyNA error on non-vector");
+            let msg_out = s.out(cx);
+            let msg_root = msg_out.root();
+            cx.resolve_exit(err, Some(msg_out));
+            msg_root
+                .bind(cx)
+                .as_vector::<Char<'_>>()
+                .map(|v| String::from_utf8_lossy(v.get(0).bytes()).into_owned())
+                .unwrap_or_default()
+        })
+    }
+
+    #[test]
+    fn any_na_rejects_env_and_special_symbol_without_reading_aliased_extra_bits() {
+        let mut iso = OwnedIsolate::with_options(Options::default());
+        let cx = iso.cx();
+        cx.scope(|cx, s| {
+            // `globalenv()` and a fresh closure-like environment frame:
+            // `known_no_na()` / `known_sorted()` must ignore `extra::vector` bits
+            // on ENVSXP (which alias non-vector header bits).
+            let genv = s.root(cx, cx.global_env());
+            assert!(!genv.bind(cx).known_no_na());
+            assert_eq!(genv.bind(cx).known_sorted(), None);
+            assert_eq!(any_na_err(cx, genv), "anyNA() applied to non-(list or vector) of type 'environment'");
+
+            let frame = s.capture(cx, |cx, o| cx.build(o, |cx| cx.new_env(genv.bind(cx), false, 0))).unwrap();
+            assert!(!frame.bind(cx).known_no_na());
+            assert_eq!(frame.bind(cx).known_sorted(), None);
+            assert_eq!(any_na_err(cx, frame), "anyNA() applied to non-(list or vector) of type 'environment'");
+
+            // `quote(..1)` is a special symbol (`DDVAL`/special flags):
+            // `known_no_na()` / `known_sorted()` must ignore `extra::vector` bits on SYMSXP.
+            let dd1 = cx.install_rooted(s, b"..1").unwrap();
+            assert!(!dd1.bind(cx).known_no_na());
+            assert_eq!(dd1.bind(cx).known_sorted(), None);
+            assert_eq!(any_na_err(cx, dd1), "anyNA() applied to non-(list or vector) of type 'symbol'");
+        });
+    }
+
+    #[test]
+    fn is_na_on_deferred_string_real_treats_nan_as_false_and_na_as_true() {
+        let mut iso = OwnedIsolate::with_options(Options::default());
+        let cx = iso.cx();
+        cx.scope(|cx, s| {
+            let src = s
+                .capture(cx, |cx, o| {
+                    cx.build(o, |cx| Ok(cx.alloc_copy(&[1.0, f64::NAN, robigo_text::NA_REAL])?.finish().into()))
+                })
+                .unwrap();
+            let ds = s.capture(cx, |cx, o| cx.new_deferred_string(src, o)).unwrap();
+            let call = s.root(cx, cx.nil());
+            let env = s.root(cx, cx.global_env());
+            let args = s.args(cx, &[ds.bind(cx)], None);
+            let out = s.out(cx);
+            let res = out.root();
+            do_isna(cx, call, args, env, out).unwrap();
+            let lv = res.bind(cx).as_vector::<Lgl>().unwrap();
+            assert_eq!((0..lv.len()).map(|i| lv.get(i).0).collect::<Vec<_>>(), vec![0, 0, 1]);
+        });
+    }
 }

@@ -1178,20 +1178,25 @@ static inline int std_is_sorted(SEXP x)
     default: return INT_MIN; /* UNKNOWN_SORTEDNESS */
     }
 }
-#define IS_SORTED(TYPE)                                                   \
-    int(TYPE##_IS_SORTED)(SEXP x)                                         \
-    {                                                                     \
-        return RB_IS_ALTREP(x) ? robigo_rtapi_alt_is_sorted(x) : std_is_sorted(x); \
+#define IS_SORTED(TYPE, SEXP_T)                                                    \
+    int(TYPE##_IS_SORTED)(SEXP x)                                                  \
+    {                                                                              \
+        if (RB_IS_ALTREP(x)) return robigo_rtapi_alt_is_sorted(x);                 \
+        return RB_TYPE(x) == (SEXP_T) ? std_is_sorted(x) : INT_MIN;                \
     }
-#define NO_NA(TYPE) \
-    int(TYPE##_NO_NA)(SEXP x) { return RB_IS_ALTREP(x) ? robigo_rtapi_alt_no_na(x) : ((RB_EXTRA(x) & 0x1000u) != 0); }
-IS_SORTED(INTEGER) /* (LOGICAL_IS_SORTED is libR's own: attribute_hidden) */
-IS_SORTED(REAL)
-IS_SORTED(STRING)
-NO_NA(INTEGER)
-NO_NA(REAL)
-NO_NA(LOGICAL)
-NO_NA(STRING)
+#define NO_NA(TYPE, SEXP_T)                                                        \
+    int(TYPE##_NO_NA)(SEXP x)                                                      \
+    {                                                                              \
+        if (RB_IS_ALTREP(x)) return robigo_rtapi_alt_no_na(x);                     \
+        return RB_TYPE(x) == (SEXP_T) && ((RB_EXTRA(x) & 0x1000u) != 0);           \
+    }
+IS_SORTED(INTEGER, INTSXP) /* (LOGICAL_IS_SORTED is libR's own: attribute_hidden) */
+IS_SORTED(REAL, REALSXP)
+IS_SORTED(STRING, STRSXP)
+NO_NA(INTEGER, INTSXP)
+NO_NA(REAL, REALSXP)
+NO_NA(LOGICAL, LGLSXP)
+NO_NA(STRING, STRSXP)
 #undef IS_SORTED
 #undef NO_NA
 

@@ -626,30 +626,37 @@ impl Sexp {
         unsafe { self.set_extra(self.extra() | extra::vector::ALTREP_EXPANDED) }
     }
 
-    /// Encoded sortedness metadata from `wrap_meta` on a standard vector
-    /// (`None` if unknown or if `self` is ALTREP).
+    /// Encoded sortedness metadata from `wrap_meta` on a standard atomic vector
+    /// (`None` if unknown, ALTREP, or a non-atomic-vector type whose `extra`
+    /// bits have type-specific meanings).
     ///
     /// # Safety
-    /// `self` must be a live vector.
+    /// `self` must be a live object.
     #[inline(always)]
     pub unsafe fn sorted_meta(self) -> Option<Sortedness> {
-        // SAFETY: `self` is a live vector; `flags` and `extra` are header fields.
+        // SAFETY: `self` is a live object; `typ`, `flags`, and `extra` are header fields.
         unsafe {
-            if self.is_altrep() {
+            if self.is_altrep() || !matches!(self.typ(), LGLSXP | INTSXP | REALSXP | STRSXP) {
                 return None;
             }
             Sortedness::from_code((self.extra() & extra::vector::SORTED_MASK) >> extra::vector::SORTED_SHIFT)
         }
     }
 
-    /// Whether `self` is a standard vector marked `NO_NA` by `wrap_meta`.
+    /// Whether `self` is a standard atomic vector marked `NO_NA` by `wrap_meta`
+    /// (`false` for ALTREP or any non-atomic-vector type whose `extra` bit 12
+    /// aliases type-specific flags such as `ENVSXP`/`SYMSXP`/`PROMSXP`).
     ///
     /// # Safety
-    /// `self` must be a live vector.
+    /// `self` must be a live object.
     #[inline(always)]
     pub unsafe fn no_na_meta(self) -> bool {
-        // SAFETY: `self` is a live vector; `flags` and `extra` are header fields.
-        unsafe { !self.is_altrep() && (self.extra() & extra::vector::NO_NA) != 0 }
+        // SAFETY: `self` is a live object; `typ`, `flags`, and `extra` are header fields.
+        unsafe {
+            !self.is_altrep()
+                && matches!(self.typ(), LGLSXP | INTSXP | REALSXP | STRSXP)
+                && (self.extra() & extra::vector::NO_NA) != 0
+        }
     }
 
     /// Record `wrap_meta` sortedness and `no_na` metadata on a non-ALTREP,
@@ -696,9 +703,9 @@ impl Sexp {
     #[cold]
     #[inline(never)]
     unsafe fn clear_sorted_meta_slow(self) {
-        // SAFETY: caller upholds `self` is a live vector.
+        // SAFETY: caller upholds `self` is a live object.
         unsafe {
-            if !self.is_altrep() {
+            if !self.is_altrep() && matches!(self.typ(), LGLSXP | INTSXP | REALSXP | STRSXP) {
                 self.set_extra(self.extra() & !extra::vector::SORT_META_MASK);
             }
         }
