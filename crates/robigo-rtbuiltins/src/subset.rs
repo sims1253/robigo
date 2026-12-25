@@ -97,7 +97,13 @@ fn scalar_of<'g>(cx: &'g Cx, x: Ref<'g>, i: usize) -> Option<Result<Ref<'g>, Nee
 
 #[cold]
 #[inline(never)]
-fn extract_subset_compact_int<'g>(cx: &'g Cx, x: Ref<'g>, idx: &Subscript, n: usize, nx: i64) -> Result<Ref<'g>, NeedGc> {
+fn extract_subset_compact_int<'g>(
+    cx: &'g Cx,
+    x: Ref<'g>,
+    idx: &Subscript,
+    n: usize,
+    nx: i64,
+) -> Result<Ref<'g>, NeedGc> {
     let (_, n1, inc) = x.compact_info();
     let (n1, inc) = (n1 as i64, inc as i64);
     cx.alloc_with(n, |i| {
@@ -219,6 +225,7 @@ fn vector_subset_by(cx: &mut Cx, x: Root<'_>, s: Root<'_>, call: Root<'_>, out: 
         return vector_subset_package_altrep(cx, x, &idx, call, out);
     }
     let mut need_rooted_names = false;
+    let res = out.root();
     cx.build(out, |cx| {
         let xv = x.bind(cx);
         let r = extract_subset(cx, xv, &idx)?;
@@ -248,6 +255,7 @@ fn vector_subset_by(cx: &mut Cx, x: Root<'_>, s: Root<'_>, call: Root<'_>, out: 
         set_attrs(cx, r, &a)
     })?;
     if need_rooted_names {
+        let out = res.reset(cx);
         return vector_subset_package_altrep(cx, x, &idx, call, out);
     }
     Ok(())

@@ -626,6 +626,18 @@ impl Sexp {
         unsafe { self.set_extra(self.extra() | extra::vector::ALTREP_EXPANDED) }
     }
 
+    /// Whether `self` is a non-ALTREP atomic vector whose `extra` bits 9..=12
+    /// store `wrap_meta` sortedness/`NO_NA` metadata (disjoint from the
+    /// type-specific meanings of those bits on `ENVSXP`/`SYMSXP`/`PROMSXP`).
+    ///
+    /// # Safety
+    /// `self` must be a live object.
+    #[inline(always)]
+    unsafe fn may_carry_wrap_meta(self) -> bool {
+        // SAFETY: `self` is a live object; `flags` and `typ` are header fields.
+        unsafe { !self.is_altrep() && matches!(self.typ(), LGLSXP | INTSXP | REALSXP | STRSXP) }
+    }
+
     /// Encoded sortedness metadata from `wrap_meta` on a standard atomic vector
     /// (`None` if unknown, ALTREP, or a non-atomic-vector type whose `extra`
     /// bits have type-specific meanings).
@@ -636,7 +648,7 @@ impl Sexp {
     pub unsafe fn sorted_meta(self) -> Option<Sortedness> {
         // SAFETY: `self` is a live object; `typ`, `flags`, and `extra` are header fields.
         unsafe {
-            if self.is_altrep() || !matches!(self.typ(), LGLSXP | INTSXP | REALSXP | STRSXP) {
+            if !self.may_carry_wrap_meta() {
                 return None;
             }
             Sortedness::from_code((self.extra() & extra::vector::SORTED_MASK) >> extra::vector::SORTED_SHIFT)
@@ -652,11 +664,7 @@ impl Sexp {
     #[inline(always)]
     pub unsafe fn no_na_meta(self) -> bool {
         // SAFETY: `self` is a live object; `typ`, `flags`, and `extra` are header fields.
-        unsafe {
-            !self.is_altrep()
-                && matches!(self.typ(), LGLSXP | INTSXP | REALSXP | STRSXP)
-                && (self.extra() & extra::vector::NO_NA) != 0
-        }
+        unsafe { self.may_carry_wrap_meta() && (self.extra() & extra::vector::NO_NA) != 0 }
     }
 
     /// Record `wrap_meta` sortedness and `no_na` metadata on a non-ALTREP,
@@ -671,10 +679,7 @@ impl Sexp {
         // SAFETY: `self` is a live standard vector; `SORT_META_MASK` is disjoint
         // from all other `extra::vector` and `TYPE_BLIND` bits.
         unsafe {
-            if self.is_altrep()
-                || (self.flags() & (flags::IMMORTAL | flags::FROZEN)) != 0
-                || !matches!(self.typ(), LGLSXP | INTSXP | REALSXP | STRSXP)
-            {
+            if !self.may_carry_wrap_meta() || (self.flags() & (flags::IMMORTAL | flags::FROZEN)) != 0 {
                 return;
             }
             let code = srt.map_or(0, Sortedness::code);
@@ -694,6 +699,7 @@ impl Sexp {
         // SAFETY: `self` is a live vector; clearing `SORT_META_MASK` leaves all
         // other header bits intact.
         unsafe {
+            debug_assert!(crate::is_vector_type(self.typ()), "clear_sorted_meta called on non-vector");
             if (self.extra() & extra::vector::SORT_META_MASK) != 0 {
                 self.clear_sorted_meta_slow();
             }
@@ -705,7 +711,7 @@ impl Sexp {
     unsafe fn clear_sorted_meta_slow(self) {
         // SAFETY: caller upholds `self` is a live object.
         unsafe {
-            if !self.is_altrep() && matches!(self.typ(), LGLSXP | INTSXP | REALSXP | STRSXP) {
+            if self.may_carry_wrap_meta() {
                 self.set_extra(self.extra() & !extra::vector::SORT_META_MASK);
             }
         }

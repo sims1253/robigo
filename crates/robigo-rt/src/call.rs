@@ -1310,7 +1310,7 @@ fn reads_by_element(name: &str) -> bool {
 /// `as.integer`, `writeBin`) materialize `DeferredString` arguments while
 /// still leaving `CompactSeq` arguments unexpanded.
 fn reads_deferred_lazily(name: &str) -> bool {
-    matches!(
+    let lazy = matches!(
         name,
         "length"
             | "seq_along"
@@ -1366,7 +1366,9 @@ fn reads_deferred_lazily(name: &str) -> bool {
             | "as.character"
             | "as.vector"
             | "unclass"
-    )
+    );
+    debug_assert!(!lazy || reads_by_element(name), "{name} in reads_deferred_lazily must also be in reads_by_element");
+    lazy
 }
 
 /// One run of a loop's region in its `CTXT_LOOP` record. Out of line: the
