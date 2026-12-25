@@ -4,7 +4,7 @@ use crate::attrib::is_vector;
 use crate::builtin::as_vec_size_signed;
 use crate::coerce::vector::{as_integer_warn, as_logical, as_real_warn, coerce_vector};
 use crate::dist::{clear_nmath, read_reals};
-use crate::rng::{get_rng_state, put_rng_state, with_rng};
+use crate::rng::{get_rng_state, put_rng_state, with_rng_output};
 use crate::util::{is_numeric, not_yet};
 use robigo_numerics::hyper::rhyper;
 use robigo_numerics::rand as nr;
@@ -123,29 +123,22 @@ pub fn do_random1<const CODE: i32>(
     let a = read_reals(cx, sa)?;
     get_rng_state(cx)?;
     clear_nmath();
-    let mut vals = Vec::new();
-    if vals.try_reserve_exact(n).is_err() {
-        return Err(cx.error("cannot allocate memory for random variates"));
-    }
-    let mut naflag = false;
-    with_rng(cx, |rng| {
-        let mut ia = 0;
-        for _ in 0..n {
-            let v = f(rng, a[ia]);
-            if v.is_nan() {
-                naflag = true;
+    let naflag = with_rng_output(cx, ans, |rng, dst: &mut [f64]| {
+        let mut naflag = false;
+        if na == 1 {
+            for slot in dst {
+                *slot = f(rng, a[0]);
+                naflag |= slot.is_nan();
             }
-            vals.push(v);
-            ia += 1;
-            if ia == na {
-                ia = 0;
+        } else {
+            let mut ia = a.iter().copied().cycle();
+            for slot in dst {
+                *slot = f(rng, ia.next().unwrap());
+                naflag |= slot.is_nan();
             }
         }
-    });
-    {
-        let mut u = cx.owned_mut::<f64>(ans)?;
-        u.as_mut_slice().copy_from_slice(&vals);
-    }
+        naflag
+    })?;
     flush_random(cx, naflag)?;
     put_rng_state(cx)?;
     Ok(())
@@ -226,47 +219,28 @@ pub fn do_random2<const CODE: i32>(
     let b = read_reals(cx, sb)?;
     get_rng_state(cx)?;
     clear_nmath();
-    let mut vals = Vec::new();
-    if vals.try_reserve_exact(n).is_err() {
-        return Err(cx.error("cannot allocate memory for random variates"));
-    }
-    let mut naflag = false;
-    let mut err: Option<String> = None;
-    with_rng(cx, |rng| {
-        let (mut ia, mut ib) = (0, 0);
-        for _ in 0..n {
-            let v = if CODE == 11 {
-                match rwilcox_462(rng, a[ia], b[ib]) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        err = Some(e);
-                        break;
-                    }
-                }
-            } else {
-                f(rng, a[ia], b[ib])
-            };
-            if v.is_nan() {
-                naflag = true;
+    let naflag = with_rng_output(cx, ans, |rng, dst: &mut [f64]| {
+        let mut naflag = false;
+        if CODE == 9 && na == 1 && nb == 1 {
+            return Ok(nr::runif_fill(rng, [a[0], b[0]], dst));
+        }
+        let draw = |rng: &mut Rng, a, b| if CODE == 11 { rwilcox_462(rng, a, b) } else { Ok(f(rng, a, b)) };
+        if na == 1 && nb == 1 {
+            for slot in dst {
+                *slot = draw(rng, a[0], b[0])?;
+                naflag |= slot.is_nan();
             }
-            vals.push(v);
-            ia += 1;
-            if ia == na {
-                ia = 0;
-            }
-            ib += 1;
-            if ib == nb {
-                ib = 0;
+        } else {
+            let mut ia = a.iter().copied().cycle();
+            let mut ib = b.iter().copied().cycle();
+            for slot in dst {
+                *slot = draw(rng, ia.next().unwrap(), ib.next().unwrap())?;
+                naflag |= slot.is_nan();
             }
         }
-    });
-    if let Some(e) = err {
-        return Err(cx.error(&e));
-    }
-    {
-        let mut u = cx.owned_mut::<f64>(ans)?;
-        u.as_mut_slice().copy_from_slice(&vals);
-    }
+        Ok::<_, String>(naflag)
+    })?
+    .map_err(|e| cx.error(&e))?;
     flush_random(cx, naflag)?;
     put_rng_state(cx)?;
     Ok(())
@@ -311,37 +285,24 @@ pub fn do_random3(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
     let c = read_reals(cx, sc)?;
     get_rng_state(cx)?;
     clear_nmath();
-    let mut vals = Vec::new();
-    if vals.try_reserve_exact(n).is_err() {
-        return Err(cx.error("cannot allocate memory for random variates"));
-    }
-    let mut naflag = false;
-    with_rng(cx, |rng| {
-        let (mut ia, mut ib, mut ic) = (0, 0, 0);
-        for _ in 0..n {
-            let v = rhyper_462(rng, a[ia], b[ib], c[ic]);
-            if v.is_nan() {
-                naflag = true;
+    let naflag = with_rng_output(cx, ans, |rng, dst: &mut [f64]| {
+        let mut naflag = false;
+        if na == 1 && nb == 1 && nc == 1 {
+            for slot in dst {
+                *slot = rhyper_462(rng, a[0], b[0], c[0]);
+                naflag |= slot.is_nan();
             }
-            vals.push(v);
-            ia += 1;
-            if ia == na {
-                ia = 0;
-            }
-            ib += 1;
-            if ib == nb {
-                ib = 0;
-            }
-            ic += 1;
-            if ic == nc {
-                ic = 0;
+        } else {
+            let mut ia = a.iter().copied().cycle();
+            let mut ib = b.iter().copied().cycle();
+            let mut ic = c.iter().copied().cycle();
+            for slot in dst {
+                *slot = rhyper_462(rng, ia.next().unwrap(), ib.next().unwrap(), ic.next().unwrap());
+                naflag |= slot.is_nan();
             }
         }
-    });
-    {
-        let mut u = cx.owned_mut::<f64>(ans)?;
-        u.as_mut_slice().copy_from_slice(&vals);
-    }
+        naflag
+    })?;
     flush_random(cx, naflag)?;
     put_rng_state(cx)?;
     Ok(())
@@ -394,7 +355,7 @@ fn revsort(a: &mut [f64], ib: &mut [i32]) {
 }
 
 // R: random.c:ProbSampleReplace
-fn prob_sample_replace(rng: &mut Rng, p: &mut [f64], nans: usize) -> Vec<i32> {
+fn prob_sample_replace(rng: &mut Rng, p: &mut [f64], ans: &mut [i32]) {
     let n = p.len();
     let mut perm: Vec<i32> = (1..=n as i32).collect();
     revsort(p, &mut perm);
@@ -402,8 +363,7 @@ fn prob_sample_replace(rng: &mut Rng, p: &mut [f64], nans: usize) -> Vec<i32> {
         p[i] += p[i - 1];
     }
     let nm1 = n - 1;
-    let mut ans = Vec::with_capacity(nans);
-    for _ in 0..nans {
+    for slot in ans {
         let ru = rng.unif_rand();
         let mut j = 0;
         while j < nm1 {
@@ -412,13 +372,12 @@ fn prob_sample_replace(rng: &mut Rng, p: &mut [f64], nans: usize) -> Vec<i32> {
             }
             j += 1;
         }
-        ans.push(perm[j]);
+        *slot = perm[j];
     }
-    ans
 }
 
 // R: random.c:walker_ProbSampleReplace
-fn walker_prob_sample_replace(rng: &mut Rng, p: &[f64], nans: usize) -> Vec<i32> {
+fn walker_prob_sample_replace(rng: &mut Rng, p: &[f64], ans: &mut [i32]) {
     let n = p.len();
     let mut a = vec![0i32; n];
     let mut hl = vec![0usize; n];
@@ -451,31 +410,29 @@ fn walker_prob_sample_replace(rng: &mut Rng, p: &[f64], nans: usize) -> Vec<i32>
     for (i, qi) in q.iter_mut().enumerate() {
         *qi += i as f64;
     }
-    let mut ans = Vec::with_capacity(nans);
-    for _ in 0..nans {
+    let index = Rng::index_sampler(n as f64);
+    for slot in ans {
         let (k, ru);
         if rng.sample_kind == SampleKind::Rounding {
             let r = rng.unif_rand() * n as f64;
             k = r as i32 as usize;
             ru = r;
         } else {
-            k = rng.unif_index(n as f64) as i32 as usize;
+            k = index(rng) as i32 as usize;
             ru = k as f64 + rng.unif_rand();
         }
-        ans.push(if ru < q[k] { k as i32 + 1 } else { a[k] + 1 });
+        *slot = if ru < q[k] { k as i32 + 1 } else { a[k] + 1 };
     }
-    ans
 }
 
 // R: random.c:ProbSampleNoReplace
-fn prob_sample_no_replace(rng: &mut Rng, p: &mut [f64], nans: usize) -> Vec<i32> {
+fn prob_sample_no_replace(rng: &mut Rng, p: &mut [f64], ans: &mut [i32]) {
     let n = p.len();
     let mut perm: Vec<i32> = (1..=n as i32).collect();
     revsort(p, &mut perm);
     let mut totalmass = 1.0;
-    let mut ans = Vec::with_capacity(nans);
     let mut n1 = n as i64 - 1;
-    for _ in 0..nans {
+    for slot in ans {
         let rt = totalmass * rng.unif_rand();
         let mut mass = 0.0;
         let mut j = 0usize;
@@ -486,7 +443,7 @@ fn prob_sample_no_replace(rng: &mut Rng, p: &mut [f64], nans: usize) -> Vec<i32>
             }
             j += 1;
         }
-        ans.push(perm[j]);
+        *slot = perm[j];
         totalmass -= p[j];
         let mut k = j;
         while (k as i64) < n1 {
@@ -496,7 +453,6 @@ fn prob_sample_no_replace(rng: &mut Rng, p: &mut [f64], nans: usize) -> Vec<i32>
         }
         n1 -= 1;
     }
-    ans
 }
 
 // R: random.c:FixupProb
@@ -567,23 +523,14 @@ pub fn do_sample(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
             return Err(cx.error("incorrect number of probabilities"));
         }
         fixup_prob(cx, &mut p, k, replace)?;
-        let k_usize = k as usize;
-        let sampled = with_rng(cx, |rng| {
+        with_rng_output(cx, ans, |rng, dst| {
             if replace {
                 let nc = p.iter().filter(|&&v| n as f64 * v > 0.1).count();
-                if nc > 200 {
-                    walker_prob_sample_replace(rng, &p, k_usize)
-                } else {
-                    prob_sample_replace(rng, &mut p, k_usize)
-                }
+                if nc > 200 { walker_prob_sample_replace(rng, &p, dst) } else { prob_sample_replace(rng, &mut p, dst) }
             } else {
-                prob_sample_no_replace(rng, &mut p, k_usize)
+                prob_sample_no_replace(rng, &mut p, dst)
             }
-        });
-        {
-            let mut u = cx.owned_mut::<i32>(ans)?;
-            u.as_mut_slice().copy_from_slice(&sampled);
-        }
+        })?;
     } else {
         // uniform sampling
         let dn = as_real_warn(cx, sn)?;
@@ -608,16 +555,13 @@ pub fn do_sample(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
                 let c = r.cx();
                 out.set(c, r.finish());
             }
-            let mut vals = Vec::new();
-            if vals.try_reserve_exact(k_usize).is_err() {
-                return Err(cx.error("cannot allocate memory for sample"));
-            }
             if replace {
-                with_rng(cx, |rng| {
-                    for _ in 0..k_usize {
-                        vals.push(rng.unif_index(dn) + 1.0);
+                with_rng_output(cx, ans, |rng, dst: &mut [f64]| {
+                    let index = Rng::index_sampler(dn);
+                    for slot in dst {
+                        *slot = index(rng) + 1.0;
                     }
-                });
+                })?;
             } else {
                 let mut n = dn as usize;
                 let mut x = Vec::new();
@@ -627,18 +571,14 @@ pub fn do_sample(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
                 for i in 0..n {
                     x.push(i as f64);
                 }
-                with_rng(cx, |rng| {
-                    for _ in 0..k_usize {
+                with_rng_output(cx, ans, |rng, dst: &mut [f64]| {
+                    for slot in dst {
                         let j = rng.unif_index(n as f64) as usize;
-                        vals.push(x[j] + 1.0);
+                        *slot = x[j] + 1.0;
                         n -= 1;
                         x[j] = x[n];
                     }
-                });
-            }
-            {
-                let mut u = cx.owned_mut::<f64>(ans)?;
-                u.as_mut_slice().copy_from_slice(&vals);
+                })?;
             }
         } else {
             let mut n = dn as usize;
@@ -649,16 +589,13 @@ pub fn do_sample(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
                 let c = r.cx();
                 out.set(c, r.finish());
             }
-            let mut vals = Vec::new();
-            if vals.try_reserve_exact(k_usize).is_err() {
-                return Err(cx.error("cannot allocate memory for sample"));
-            }
             if replace || k_usize < 2 {
-                with_rng(cx, |rng| {
-                    for _ in 0..k_usize {
-                        vals.push((rng.unif_index(n as f64) + 1.0) as i32);
+                with_rng_output(cx, ans, |rng, dst: &mut [i32]| {
+                    let index = Rng::index_sampler(n as f64);
+                    for slot in dst {
+                        *slot = (index(rng) + 1.0) as i32;
                     }
-                });
+                })?;
             } else {
                 let mut x = Vec::new();
                 if x.try_reserve_exact(n).is_err() {
@@ -667,18 +604,14 @@ pub fn do_sample(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
                 for i in 0..n {
                     x.push(i as i32);
                 }
-                with_rng(cx, |rng| {
-                    for _ in 0..k_usize {
+                with_rng_output(cx, ans, |rng, dst: &mut [i32]| {
+                    for slot in dst {
                         let j = rng.unif_index(n as f64) as usize;
-                        vals.push(x[j] + 1);
+                        *slot = x[j] + 1;
                         n -= 1;
                         x[j] = x[n];
                     }
-                });
-            }
-            {
-                let mut u = cx.owned_mut::<i32>(ans)?;
-                u.as_mut_slice().copy_from_slice(&vals);
+                })?;
             }
         }
     }
@@ -718,27 +651,20 @@ pub fn do_sample2(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
             let c = r.cx();
             out.set(c, r.finish());
         }
-        let mut vals = Vec::new();
-        if vals.try_reserve_exact(k_usize).is_err() {
-            return Err(cx.error("cannot allocate memory for sample2"));
-        }
         let mut seen = HashSet::with_capacity(k_usize);
-        with_rng(cx, |rng| {
-            for _ in 0..k_usize {
+        with_rng_output(cx, ans, |rng, dst: &mut [f64]| {
+            let index = Rng::index_sampler(dn);
+            for slot in dst {
                 let mut v = 0.0;
                 for _ in 0..100 {
-                    v = rng.unif_index(dn) + 1.0;
+                    v = index(rng) + 1.0;
                     if seen.insert(v.to_bits()) {
                         break;
                     }
                 }
-                vals.push(v);
+                *slot = v;
             }
-        });
-        {
-            let mut u = cx.owned_mut::<f64>(ans)?;
-            u.as_mut_slice().copy_from_slice(&vals);
-        }
+        })?;
     } else {
         let ans = out.root();
         {
@@ -746,27 +672,20 @@ pub fn do_sample2(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
             let c = r.cx();
             out.set(c, r.finish());
         }
-        let mut vals = Vec::new();
-        if vals.try_reserve_exact(k_usize).is_err() {
-            return Err(cx.error("cannot allocate memory for sample2"));
-        }
         let mut seen = HashSet::with_capacity(k_usize);
-        with_rng(cx, |rng| {
-            for _ in 0..k_usize {
+        with_rng_output(cx, ans, |rng, dst: &mut [i32]| {
+            let index = Rng::index_sampler(dn);
+            for slot in dst {
                 let mut v = 0i32;
                 for _ in 0..100 {
-                    v = (rng.unif_index(dn) + 1.0) as i32;
+                    v = (index(rng) + 1.0) as i32;
                     if seen.insert(v) {
                         break;
                     }
                 }
-                vals.push(v);
+                *slot = v;
             }
-        });
-        {
-            let mut u = cx.owned_mut::<i32>(ans)?;
-            u.as_mut_slice().copy_from_slice(&vals);
-        }
+        })?;
     }
     put_rng_state(cx)?;
     Ok(())

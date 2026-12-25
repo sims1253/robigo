@@ -3,21 +3,37 @@ use robigo_numerics::rng::{N01Kind, NeedTaocp1997Init, Rng, RngKind, SampleKind}
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Cx, Out, RResult, RSym, Root, Scope};
 use std::cell::RefCell;
+use std::rc::Rc;
 
-pub struct RngState(RefCell<Rng>);
+pub struct RngState(Rc<RefCell<Rng>>);
 robigo_rtcore::impl_blocking_ext!(RngState);
 
 const RNG_DEFAULT: RngKind = RngKind::MersenneTwister;
 const N01_DEFAULT: N01Kind = N01Kind::Inversion;
 const SAMPLE_DEFAULT: SampleKind = SampleKind::Rejection;
 
-pub fn with_rng<R>(cx: &mut Cx, f: impl FnOnce(&mut Rng) -> R) -> R {
+fn state(cx: &mut Cx) -> &Rc<RefCell<Rng>> {
     if cx.ext::<RngState>().is_none() {
-        cx.set_ext(RngState(RefCell::new(Rng::default())));
+        cx.set_ext(RngState(Rc::default()));
     }
-    let st = cx.ext::<RngState>().unwrap();
-    let mut r = st.0.borrow_mut();
-    f(&mut r)
+    &cx.ext::<RngState>().unwrap().0
+}
+
+pub fn with_rng<R>(cx: &mut Cx, f: impl FnOnce(&mut Rng) -> R) -> R {
+    f(&mut state(cx).borrow_mut())
+}
+
+/// Fill a newly allocated vector with built-in draws. Keep the RNG alive
+/// independently of the exclusive heap borrow. Neither borrow reaches a
+/// callback, allocation, warning or interrupt handler (all need &mut Cx).
+pub fn with_rng_output<T: robigo_rtcore::Plain, R>(
+    cx: &mut Cx,
+    out: Root<'_>,
+    f: impl FnOnce(&mut Rng, &mut [T]) -> R,
+) -> RResult<R> {
+    let state = Rc::clone(state(cx));
+    let mut dst = cx.owned_mut::<T>(out)?;
+    Ok(f(&mut state.borrow_mut(), dst.as_mut_slice()))
 }
 
 fn seeds_sym<'s>(cx: &mut Cx, s: Scope<'s>) -> Root<'s> {

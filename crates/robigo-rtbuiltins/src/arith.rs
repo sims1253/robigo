@@ -585,6 +585,20 @@ fn alloc_real_binary<'g>(
     int_operand: bool,
     n: usize,
 ) -> Result<(FreshVec<'g, f64>, usize), NeedGc> {
+    // Keep the scalar divisor visible to the integer-valued fast path.
+    // As in real_binary, only the successful allocation emits warnings.
+    if op == ArithOp::Mod
+        && let (RealArg::Real(xs), RealArg::Real(&[divisor])) = (x, y)
+    {
+        use robigo_numerics::arith::{fmod_warns, myfmod};
+        let mut lost = 0;
+        let v = cx.alloc_with(n, |i| {
+            let x = xs[i];
+            lost += fmod_warns(x, divisor) as usize;
+            myfmod(x, divisor)
+        })?;
+        return Ok((v, lost));
+    }
     if n > 0
         && matches!(op, ArithOp::Plus | ArithOp::Minus | ArithOp::Times | ArithOp::Div)
         && let (RealArg::Real(xs), RealArg::Real(ys)) = (x, y)
