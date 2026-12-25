@@ -988,6 +988,319 @@ pub fn do_logic3<const CODE: i32>(
     cx.build_scalar(out, Lgl(ans))
 }
 
+#[inline(always)]
+fn pminmax_f64<const IS_MAX: bool, const NARM: bool>(a: f64, b: f64) -> f64 {
+    let m = if IS_MAX {
+        if b > a { b } else { a }
+    } else if b < a {
+        b
+    } else {
+        a
+    };
+    if NARM {
+        if a.is_nan() { b } else { m }
+    } else if b.is_nan() {
+        b
+    } else {
+        m
+    }
+}
+
+#[inline(always)]
+fn pminmax_f64_non_nan_r<const IS_MAX: bool, const NARM: bool>(a: f64, s: f64) -> f64 {
+    let m = if IS_MAX {
+        if s > a { s } else { a }
+    } else if s < a {
+        s
+    } else {
+        a
+    };
+    if NARM { if a.is_nan() { s } else { m } } else { m }
+}
+
+#[inline(always)]
+fn pminmax_f64_non_nan_l<const IS_MAX: bool, const NARM: bool>(s: f64, b: f64) -> f64 {
+    let m = if IS_MAX {
+        if b > s { b } else { s }
+    } else if b < s {
+        b
+    } else {
+        s
+    };
+    if NARM {
+        m
+    } else if b.is_nan() {
+        b
+    } else {
+        m
+    }
+}
+
+#[inline(always)]
+fn pminmax_i32<const IS_MAX: bool, const NARM: bool>(a: i32, b: i32) -> i32 {
+    match (IS_MAX, NARM) {
+        (true, true) => a.max(b),
+        (false, false) => a.min(b),
+        (true, false) => {
+            if a == NA_INTEGER || b == NA_INTEGER {
+                NA_INTEGER
+            } else {
+                a.max(b)
+            }
+        }
+        (false, true) => {
+            if a == NA_INTEGER {
+                b
+            } else if b == NA_INTEGER {
+                a
+            } else {
+                a.min(b)
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn pminmax_i32_non_na_s<const IS_MAX: bool, const NARM: bool>(a: i32, s: i32) -> i32 {
+    match (IS_MAX, NARM) {
+        (true, true) => a.max(s),
+        (false, false) => a.min(s),
+        (true, false) => {
+            if a == NA_INTEGER {
+                NA_INTEGER
+            } else {
+                a.max(s)
+            }
+        }
+        (false, true) => {
+            if a == NA_INTEGER {
+                s
+            } else {
+                a.min(s)
+            }
+        }
+    }
+}
+
+fn fill_recycled_nonempty<T: Copy>(dst: &mut [T], src: &[T]) {
+    let n = dst.len();
+    let slen = src.len();
+    if slen == 1 {
+        dst.fill(src[0]);
+    } else if slen >= n {
+        dst.copy_from_slice(&src[..n]);
+    } else {
+        dst[..slen].copy_from_slice(src);
+        let mut filled = slen;
+        while filled < n {
+            let take = (n - filled).min(filled);
+            dst.copy_within(..take, filled);
+            filled += take;
+        }
+    }
+}
+
+fn pmin_real_fold<const IS_MAX: bool, const NARM: bool>(dst: &mut [f64], rhs: &[f64]) {
+    let rlen = rhs.len();
+    if rlen == dst.len() {
+        for (d, &b) in dst.iter_mut().zip(rhs) {
+            *d = pminmax_f64::<IS_MAX, NARM>(*d, b);
+        }
+    } else if rlen == 1 {
+        let s = rhs[0];
+        if s.is_nan() {
+            if NARM {
+                for d in dst.iter_mut() {
+                    if d.is_nan() {
+                        *d = s;
+                    }
+                }
+            } else {
+                dst.fill(s);
+            }
+        } else {
+            for d in dst.iter_mut() {
+                *d = pminmax_f64_non_nan_r::<IS_MAX, NARM>(*d, s);
+            }
+        }
+    } else {
+        for chunk in dst.chunks_mut(rlen) {
+            for (d, &b) in chunk.iter_mut().zip(rhs) {
+                *d = pminmax_f64::<IS_MAX, NARM>(*d, b);
+            }
+        }
+    }
+}
+
+fn pmin_real_exec<'g, const IS_MAX: bool, const NARM: bool>(
+    cx: &'g Cx,
+    parts: &[Ref<'g>],
+    len: usize,
+) -> Result<robigo_rtcore::FreshVec<'g, f64>, robigo_rtcore::NeedGc> {
+    if parts.len() == 2 {
+        let (p0, p1) = (parts[0], parts[1]);
+        if p0.is_compact_seq() && !p0.own_is_expanded() && p1.len() == Some(1) {
+            let (clen, first, inc) = p0.compact_info();
+            if clen == len {
+                let s = p1.as_vector::<f64>().unwrap().as_slice().unwrap()[0];
+                return if s.is_nan() {
+                    if NARM {
+                        cx.alloc_with::<f64>(len, |i| first + inc * (i as f64))
+                    } else {
+                        cx.alloc_with::<f64>(len, |_| s)
+                    }
+                } else {
+                    cx.alloc_with::<f64>(len, |i| pminmax_f64_non_nan_r::<IS_MAX, NARM>(first + inc * (i as f64), s))
+                };
+            }
+        } else if p1.is_compact_seq() && !p1.own_is_expanded() && p0.len() == Some(1) {
+            let (clen, first, inc) = p1.compact_info();
+            if clen == len {
+                let s = p0.as_vector::<f64>().unwrap().as_slice().unwrap()[0];
+                return if s.is_nan() {
+                    if NARM {
+                        cx.alloc_with::<f64>(len, |i| first + inc * (i as f64))
+                    } else {
+                        cx.alloc_with::<f64>(len, |_| s)
+                    }
+                } else {
+                    cx.alloc_with::<f64>(len, |i| pminmax_f64_non_nan_l::<IS_MAX, NARM>(s, first + inc * (i as f64)))
+                };
+            }
+        }
+    }
+    let s0 = parts[0].as_vector::<f64>().unwrap().as_slice().unwrap();
+    let s1 = parts[1].as_vector::<f64>().unwrap().as_slice().unwrap();
+    let mut out = if s0.len() == len && s1.len() == len {
+        let (xs, ys) = (&s0[..len], &s1[..len]);
+        cx.alloc_with::<f64>(len, |i| pminmax_f64::<IS_MAX, NARM>(xs[i], ys[i]))?
+    } else if s0.len() == len && s1.len() == 1 {
+        let xs = &s0[..len];
+        let s = s1[0];
+        if s.is_nan() {
+            if NARM {
+                cx.alloc_with::<f64>(len, |i| {
+                    let a = xs[i];
+                    if a.is_nan() { s } else { a }
+                })?
+            } else {
+                cx.alloc_with::<f64>(len, |_| s)?
+            }
+        } else {
+            cx.alloc_with::<f64>(len, |i| pminmax_f64_non_nan_r::<IS_MAX, NARM>(xs[i], s))?
+        }
+    } else if s0.len() == 1 && s1.len() == len {
+        let ys = &s1[..len];
+        let s = s0[0];
+        if s.is_nan() {
+            if NARM {
+                cx.alloc_copy(ys)?
+            } else {
+                cx.alloc_with::<f64>(len, |i| {
+                    let b = ys[i];
+                    if b.is_nan() { b } else { s }
+                })?
+            }
+        } else {
+            cx.alloc_with::<f64>(len, |i| pminmax_f64_non_nan_l::<IS_MAX, NARM>(s, ys[i]))?
+        }
+    } else {
+        let mut v = cx.alloc_vector::<f64>(len)?;
+        fill_recycled_nonempty(v.as_mut_slice(), s0);
+        pmin_real_fold::<IS_MAX, NARM>(v.as_mut_slice(), s1);
+        v
+    };
+    for p in &parts[2..] {
+        let r = p.as_vector::<f64>().unwrap().as_slice().unwrap();
+        pmin_real_fold::<IS_MAX, NARM>(out.as_mut_slice(), r);
+    }
+    Ok(out)
+}
+
+fn pmin_int_fold<const IS_MAX: bool, const NARM: bool>(dst: &mut [i32], rhs: &[i32]) {
+    let rlen = rhs.len();
+    if rlen == dst.len() {
+        for (d, &b) in dst.iter_mut().zip(rhs) {
+            *d = pminmax_i32::<IS_MAX, NARM>(*d, b);
+        }
+    } else if rlen == 1 {
+        let s = rhs[0];
+        if s == NA_INTEGER {
+            if !NARM {
+                dst.fill(NA_INTEGER);
+            }
+        } else {
+            for d in dst.iter_mut() {
+                *d = pminmax_i32_non_na_s::<IS_MAX, NARM>(*d, s);
+            }
+        }
+    } else {
+        for chunk in dst.chunks_mut(rlen) {
+            for (d, &b) in chunk.iter_mut().zip(rhs) {
+                *d = pminmax_i32::<IS_MAX, NARM>(*d, b);
+            }
+        }
+    }
+}
+
+fn pmin_int_exec<'g, const IS_MAX: bool, const NARM: bool>(
+    cx: &'g Cx,
+    parts: &[Ref<'g>],
+    len: usize,
+) -> Result<robigo_rtcore::FreshVec<'g, i32>, robigo_rtcore::NeedGc> {
+    if parts.len() == 2 {
+        let (p0, p1) = (parts[0], parts[1]);
+        let compact_scalar = if p0.is_compact_seq() && !p0.own_is_expanded() && p1.len() == Some(1) {
+            Some((p0.compact_info(), p1.as_ints().unwrap()[0]))
+        } else if p1.is_compact_seq() && !p1.own_is_expanded() && p0.len() == Some(1) {
+            Some((p1.compact_info(), p0.as_ints().unwrap()[0]))
+        } else {
+            None
+        };
+        if let Some(((clen, first, inc), s)) = compact_scalar
+            && clen == len
+        {
+            let n1 = first as i32;
+            let step = inc as i32;
+            return if s == NA_INTEGER {
+                if NARM {
+                    cx.alloc_with::<i32>(len, |i| n1.wrapping_add(step.wrapping_mul(i as i32)))
+                } else {
+                    cx.alloc_with::<i32>(len, |_| NA_INTEGER)
+                }
+            } else {
+                cx.alloc_with::<i32>(len, |i| {
+                    let a = n1.wrapping_add(step.wrapping_mul(i as i32));
+                    if IS_MAX { a.max(s) } else { a.min(s) }
+                })
+            };
+        }
+    }
+    let s0 = parts[0].as_ints().unwrap();
+    let s1 = parts[1].as_ints().unwrap();
+    let mut out = if s0.len() == len && s1.len() == len {
+        let (xs, ys) = (&s0[..len], &s1[..len]);
+        cx.alloc_with::<i32>(len, |i| pminmax_i32::<IS_MAX, NARM>(xs[i], ys[i]))?
+    } else if (s0.len() == len && s1.len() == 1) || (s0.len() == 1 && s1.len() == len) {
+        let (xs, s) = if s0.len() == len { (&s0[..len], s1[0]) } else { (&s1[..len], s0[0]) };
+        if s == NA_INTEGER {
+            if NARM { cx.alloc_copy(xs)? } else { cx.alloc_with::<i32>(len, |_| NA_INTEGER)? }
+        } else {
+            cx.alloc_with::<i32>(len, |i| pminmax_i32_non_na_s::<IS_MAX, NARM>(xs[i], s))?
+        }
+    } else {
+        let mut v = cx.alloc_vector::<i32>(len)?;
+        fill_recycled_nonempty(v.as_mut_slice(), s0);
+        pmin_int_fold::<IS_MAX, NARM>(v.as_mut_slice(), s1);
+        v
+    };
+    for p in &parts[2..] {
+        let r = p.as_ints().unwrap();
+        pmin_int_fold::<IS_MAX, NARM>(out.as_mut_slice(), r);
+    }
+    Ok(out)
+}
+
 /// `.Internal(pmin(na.rm, ...))` (`CODE` 0), `pmax` (1).
 // R: summary.c:do_pmin
 pub fn do_pmin<const CODE: i32>(
@@ -1053,11 +1366,31 @@ pub fn do_pmin<const CODE: i32>(
         let mut parts: Vec<Root<'_>> = Vec::with_capacity(args.len() - 1);
         for i in 1..args.len() {
             let arg = args.root(i);
+            if arg.bind(cx).needs_rooted_altrep() {
+                return Err(not_yet(cx, Some(call), "pmin/pmax of a package ALTREP vector"));
+            }
             if arg.bind(cx).sexptype() == anstype {
                 parts.push(arg);
             } else {
                 let c = s.capture(cx, |cx, o| coerce_vector_with(cx, arg, anstype, false, o))?;
                 parts.push(c);
+            }
+        }
+        let skip_mat_idx = if parts.len() == 2 && matches!(anstype, INTSXP | REALSXP) {
+            let (p0, p1) = (parts[0].bind(cx), parts[1].bind(cx));
+            if p0.is_compact_seq() && !p0.own_is_expanded() && p0.len() == Some(len) && p1.len() == Some(1) {
+                Some(0usize)
+            } else if p1.is_compact_seq() && !p1.own_is_expanded() && p1.len() == Some(len) && p0.len() == Some(1) {
+                Some(1usize)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        for (idx, &p) in parts.iter().enumerate() {
+            if skip_mat_idx != Some(idx) {
+                cx.materialize(p)?;
             }
         }
         cx.build_with(out, |cx| {
@@ -1066,62 +1399,63 @@ pub fn do_pmin<const CODE: i32>(
                 let coll = crate::text::Scollator::new(cx);
                 let na = cx.na_string();
                 let first = parts[0].as_vector::<Char<'_>>().unwrap();
-                let mut ra: Vec<Char<'_>> = (0..len).map(|i| first.get(i % first.len())).collect();
+                let flen = first.len();
+                let mut v = cx.alloc_vector::<Char<'_>>(len)?;
+                if flen == 1 {
+                    let c = first.get(0);
+                    for i in 0..len {
+                        v.set(i, c);
+                    }
+                } else {
+                    let mut sidx = 0usize;
+                    for i in 0..len {
+                        v.set(i, first.get(sidx));
+                        sidx += 1;
+                        if sidx == flen {
+                            sidx = 0;
+                        }
+                    }
+                }
+                let want = if is_max { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less };
                 for p in &parts[1..] {
                     let r = p.as_vector::<Char<'_>>().unwrap();
-                    for (i, slot) in ra.iter_mut().enumerate() {
-                        let (tmp, t2) = (r.get(i % r.len()), *slot);
+                    let rlen = r.len();
+                    let mut sidx = 0usize;
+                    for i in 0..len {
+                        let tmp = r.get(sidx);
+                        sidx += 1;
+                        if sidx == rlen {
+                            sidx = 0;
+                        }
+                        let t2 = v.get(i);
                         let better = t2 != na && tmp != na && tmp != t2 && {
                             match coll.cmp(crate::coerce::text(tmp), crate::coerce::text(t2)) {
-                                Ok(o) => {
-                                    o == if is_max { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less }
-                                }
+                                Ok(o) => o == want,
                                 Err(e) => return Ok(Built::fail(e.diag(Some(call)))),
                             }
                         };
                         if (narm && t2 == na) || better || (!narm && tmp == na) {
-                            *slot = tmp;
+                            v.set(i, tmp);
                         }
                     }
-                }
-                let mut v = cx.alloc_vector::<Char<'_>>(len)?;
-                for (i, &c) in ra.iter().enumerate() {
-                    v.set(i, c);
                 }
                 Ok(Built::done(v.finish()))
             } else if anstype == INTSXP {
-                let first = parts[0].as_ints().unwrap();
-                let mut ra: Vec<i32> = (0..len).map(|i| first[i % first.len()]).collect();
-                for p in &parts[1..] {
-                    let r = p.as_ints().unwrap();
-                    for (i, slot) in ra.iter_mut().enumerate() {
-                        let tmp = r[i % r.len()];
-                        let a = *slot;
-                        let better = if is_max { tmp > a } else { tmp < a };
-                        if (narm && a == NA_INTEGER)
-                            || (a != NA_INTEGER && tmp != NA_INTEGER && better)
-                            || (!narm && tmp == NA_INTEGER)
-                        {
-                            *slot = tmp;
-                        }
-                    }
-                }
-                Ok(Built::done(cx.alloc_copy(&ra)?.finish()))
+                let v = match (is_max, narm) {
+                    (true, true) => pmin_int_exec::<true, true>(cx, &parts, len)?,
+                    (true, false) => pmin_int_exec::<true, false>(cx, &parts, len)?,
+                    (false, true) => pmin_int_exec::<false, true>(cx, &parts, len)?,
+                    (false, false) => pmin_int_exec::<false, false>(cx, &parts, len)?,
+                };
+                Ok(Built::done(v.finish()))
             } else {
-                let first = parts[0].as_vector::<f64>().unwrap().as_slice().unwrap();
-                let mut ra: Vec<f64> = (0..len).map(|i| first[i % first.len()]).collect();
-                for p in &parts[1..] {
-                    let r = p.as_vector::<f64>().unwrap().as_slice().unwrap();
-                    for (i, slot) in ra.iter_mut().enumerate() {
-                        let tmp = r[i % r.len()];
-                        let a = *slot;
-                        let better = if is_max { tmp > a } else { tmp < a };
-                        if (narm && a.is_nan()) || (!a.is_nan() && !tmp.is_nan() && better) || (!narm && tmp.is_nan()) {
-                            *slot = tmp;
-                        }
-                    }
-                }
-                Ok(Built::done(cx.alloc_copy(&ra)?.finish()))
+                let v = match (is_max, narm) {
+                    (true, true) => pmin_real_exec::<true, true>(cx, &parts, len)?,
+                    (true, false) => pmin_real_exec::<true, false>(cx, &parts, len)?,
+                    (false, true) => pmin_real_exec::<false, true>(cx, &parts, len)?,
+                    (false, false) => pmin_real_exec::<false, false>(cx, &parts, len)?,
+                };
+                Ok(Built::done(v.finish()))
             }
         })
     })

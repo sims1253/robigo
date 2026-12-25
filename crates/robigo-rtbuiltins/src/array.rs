@@ -653,6 +653,40 @@ pub fn dim2total(cx: &mut Cx, dims: &[i32]) -> RResult<Option<usize>> {
     Ok((dn <= R_XLEN_T_MAX).then_some(dn as usize))
 }
 
+#[inline]
+fn fill_recycled_slice<T: Copy>(dst: &mut [T], src: &[T], na: T) {
+    let n = dst.len();
+    if n == 0 {
+        return;
+    }
+    let lendat = src.len();
+    if lendat == 0 {
+        dst.fill(na);
+    } else if lendat == 1 {
+        dst.fill(src[0]);
+    } else {
+        let first = lendat.min(n);
+        dst[..first].copy_from_slice(&src[..first]);
+        let mut filled = first;
+        while filled < n {
+            let take = (n - filled).min(filled);
+            dst.copy_within(..take, filled);
+            filled += take;
+        }
+    }
+}
+
+#[inline]
+fn double_fill_within<T: Copy>(dst: &mut [T], first: usize) {
+    let n = dst.len();
+    let mut filled = first;
+    while filled < n {
+        let take = (n - filled).min(filled);
+        dst.copy_within(..take, filled);
+        filled += take;
+    }
+}
+
 // R: array.c:do_array
 pub fn do_array(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("array", true).check_arity(cx, call, args)?;
@@ -668,7 +702,13 @@ pub fn do_array(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     cx.scope(|cx, s| {
         let dims = s.capture(cx, |cx, o| crate::coerce::coerce_vector(cx, args.root(1), INTSXP, o))?;
         cx.materialize(dims)?;
-        cx.materialize(vals)?;
+        let compact_vals = {
+            let v = vals.bind(cx);
+            v.is_compact_seq() && !v.own_is_expanded() && matches!(t, INTSXP | REALSXP)
+        };
+        if !compact_vals {
+            cx.materialize(vals)?;
+        }
         let d: Vec<i32> = match dims.bind(cx).as_ints() {
             Some(d) => d.to_vec(),
             None => return Err(not_yet(cx, Some(call), "array() with a package ALTREP 'dim'")),
@@ -680,13 +720,67 @@ pub fn do_array(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
             cx.build(o, |cx| {
                 let v = vals.bind(cx);
                 let lendat = v.len().unwrap_or(0);
+                if compact_vals {
+                    let (clen, first, inc) = v.compact_info();
+                    if t == INTSXP {
+                        let n1 = first as i32;
+                        let step = inc as i32;
+                        if nans == 0 {
+                            return Ok(cx.alloc_vector::<i32>(0)?.finish().into());
+                        } else if clen == 0 {
+                            return Ok(cx.alloc_with::<i32>(nans, |_| NA_INTEGER)?.finish().into());
+                        } else if clen == 1 {
+                            return Ok(cx.alloc_with::<i32>(nans, |_| n1)?.finish().into());
+                        } else if clen >= nans {
+                            return Ok(cx
+                                .alloc_with::<i32>(nans, |i| n1.wrapping_add(step.wrapping_mul(i as i32)))?
+                                .finish()
+                                .into());
+                        } else {
+                            let mut r = cx.alloc_vector::<i32>(nans)?;
+                            let dst = r.as_mut_slice();
+                            for (i, slot) in dst[..clen].iter_mut().enumerate() {
+                                *slot = n1.wrapping_add(step.wrapping_mul(i as i32));
+                            }
+                            double_fill_within(dst, clen);
+                            return Ok(r.finish().into());
+                        }
+                    } else {
+                        if nans == 0 {
+                            return Ok(cx.alloc_vector::<f64>(0)?.finish().into());
+                        } else if clen == 0 {
+                            return Ok(cx.alloc_with::<f64>(nans, |_| NA_REAL)?.finish().into());
+                        } else if clen == 1 {
+                            return Ok(cx.alloc_with::<f64>(nans, |_| first)?.finish().into());
+                        } else if clen >= nans {
+                            return Ok(cx.alloc_with::<f64>(nans, |i| first + inc * (i as f64))?.finish().into());
+                        } else {
+                            let mut r = cx.alloc_vector::<f64>(nans)?;
+                            let dst = r.as_mut_slice();
+                            for (i, slot) in dst[..clen].iter_mut().enumerate() {
+                                *slot = first + inc * (i as f64);
+                            }
+                            double_fill_within(dst, clen);
+                            return Ok(r.finish().into());
+                        }
+                    }
+                }
                 macro_rules! fill {
                     ($ty:ty, $na:expr) => {{
-                        let xs = v.as_vector::<$ty>().unwrap();
-                        let r = if lendat > 0 {
-                            cx.alloc_with::<$ty>(nans, |i| xs.get(i % lendat))?
-                        } else {
+                        let xs = v.as_vector::<$ty>().unwrap().as_slice().unwrap();
+                        let r = if nans == 0 {
+                            cx.alloc_vector::<$ty>(0)?
+                        } else if lendat == 0 {
                             cx.alloc_with::<$ty>(nans, |_| $na)?
+                        } else if lendat == 1 {
+                            let val = xs[0];
+                            cx.alloc_with::<$ty>(nans, |_| val)?
+                        } else if lendat >= nans {
+                            cx.alloc_copy(&xs[..nans])?
+                        } else {
+                            let mut r = cx.alloc_vector::<$ty>(nans)?;
+                            fill_recycled_slice(r.as_mut_slice(), xs, $na);
+                            r
                         };
                         Ok(r.finish().into())
                     }};
@@ -701,8 +795,25 @@ pub fn do_array(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
                     STRSXP => {
                         let xs = v.as_vector::<Char<'_>>().unwrap();
                         let mut r = cx.alloc_vector::<Char<'_>>(nans)?;
-                        for i in 0..nans {
-                            r.set(i, if lendat > 0 { xs.get(i % lendat) } else { cx.na_string() });
+                        if lendat == 0 {
+                            let na = cx.na_string();
+                            for i in 0..nans {
+                                r.set(i, na);
+                            }
+                        } else if lendat == 1 {
+                            let elt = xs.get(0);
+                            for i in 0..nans {
+                                r.set(i, elt);
+                            }
+                        } else {
+                            let mut sidx = 0usize;
+                            for i in 0..nans {
+                                r.set(i, xs.get(sidx));
+                                sidx += 1;
+                                if sidx == lendat {
+                                    sidx = 0;
+                                }
+                            }
                         }
                         Ok(r.finish().into())
                     }
@@ -710,9 +821,19 @@ pub fn do_array(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
                         let xs = v.as_vector::<Ref<'_>>().unwrap();
                         let mut r =
                             if t == EXPRSXP { cx.alloc_expression(nans)? } else { cx.alloc_vector::<Ref<'_>>(nans)? };
-                        if lendat > 0 {
+                        if lendat == 1 {
+                            let elt = xs.get(0);
                             for i in 0..nans {
-                                r.set(i, xs.get(i % lendat));
+                                r.set(i, elt);
+                            }
+                        } else if lendat > 1 {
+                            let mut sidx = 0usize;
+                            for i in 0..nans {
+                                r.set(i, xs.get(sidx));
+                                sidx += 1;
+                                if sidx == lendat {
+                                    sidx = 0;
+                                }
                             }
                         }
                         Ok(r.finish().into())
@@ -771,6 +892,257 @@ fn gather<'g>(
             let mut r = cx.alloc_vector::<Ref<'_>>(n)?;
             for i in 0..n {
                 r.set(i, xs.get(src(i)));
+            }
+            Some(r.finish().into())
+        }
+        _ => None,
+    })
+}
+
+/// Coalesced permutation plan for `do_aperm`: drops size-1 extents and merges
+/// adjacent dimensions that stay adjacent in the permutation so identity
+/// permutations become a single copy and e.g. `(200, 200, 100)` with `(3, 1, 2)`
+/// becomes a cache-tiled 2D transpose of `(40000, 100)`.
+struct ApermPlan {
+    out_dims: Vec<usize>,
+    perm: Vec<usize>,
+    src_strides: Vec<usize>,
+    out_strides: Vec<usize>,
+}
+
+fn build_aperm_plan(isa: &[i32], pp: &[usize]) -> ApermPlan {
+    let mut old_to_compact = vec![None; isa.len()];
+    let mut compact_dims = Vec::with_capacity(isa.len());
+    for (d, &ext) in isa.iter().enumerate() {
+        if ext > 1 {
+            old_to_compact[d] = Some(compact_dims.len());
+            compact_dims.push(ext as usize);
+        }
+    }
+    if compact_dims.len() <= 1 {
+        return ApermPlan { out_dims: Vec::new(), perm: Vec::new(), src_strides: Vec::new(), out_strides: Vec::new() };
+    }
+    let compact_perm: Vec<usize> = pp.iter().filter_map(|&p| old_to_compact[p]).collect();
+    let mut runs: Vec<(usize, usize)> = Vec::with_capacity(compact_perm.len());
+    let mut i = 0;
+    while i < compact_perm.len() {
+        let start = compact_perm[i];
+        let mut ext = compact_dims[start];
+        let mut prev = start;
+        i += 1;
+        while i < compact_perm.len() && compact_perm[i] == prev + 1 {
+            prev = compact_perm[i];
+            ext *= compact_dims[prev];
+            i += 1;
+        }
+        runs.push((start, ext));
+    }
+    let k = runs.len();
+    if k <= 1 {
+        return ApermPlan { out_dims: Vec::new(), perm: Vec::new(), src_strides: Vec::new(), out_strides: Vec::new() };
+    }
+    let mut order: Vec<usize> = (0..k).collect();
+    order.sort_unstable_by_key(|&r| runs[r].0);
+    let mut in_dims = vec![0usize; k];
+    let mut perm = vec![0usize; k];
+    for (in_axis, &run_idx) in order.iter().enumerate() {
+        in_dims[in_axis] = runs[run_idx].1;
+        perm[run_idx] = in_axis;
+    }
+    let mut in_strides = vec![1usize; k];
+    for d in 1..k {
+        in_strides[d] = in_strides[d - 1] * in_dims[d - 1];
+    }
+    let out_dims: Vec<usize> = perm.iter().map(|&p| in_dims[p]).collect();
+    let src_strides: Vec<usize> = perm.iter().map(|&p| in_strides[p]).collect();
+    let mut out_strides = vec![1usize; k];
+    for d in 1..k {
+        out_strides[d] = out_strides[d - 1] * out_dims[d - 1];
+    }
+    ApermPlan { out_dims, perm, src_strides, out_strides }
+}
+
+#[inline]
+fn transpose_2d_slice<T: Copy>(src: &[T], dst: &mut [T], nrow: usize, ncol: usize) {
+    const TILE: usize = 32;
+    if nrow >= 16 && ncol >= 16 {
+        let mut ii = 0;
+        while ii < nrow {
+            let i_end = (ii + TILE).min(nrow);
+            let mut jj = 0;
+            while jj < ncol {
+                let j_end = (jj + TILE).min(ncol);
+                for j in jj..j_end {
+                    let s_col = j * nrow;
+                    for i in ii..i_end {
+                        dst[i * ncol + j] = src[s_col + i];
+                    }
+                }
+                jj += TILE;
+            }
+            ii += TILE;
+        }
+    } else {
+        for j in 0..ncol {
+            let s_col = j * nrow;
+            for i in 0..nrow {
+                dst[i * ncol + j] = src[s_col + i];
+            }
+        }
+    }
+}
+
+fn permute_plain_slice<T: Copy>(src: &[T], dst: &mut [T], plan: &ApermPlan) {
+    let k = plan.out_dims.len();
+    debug_assert!(k >= 2);
+    if k == 2 {
+        // Input is (nrow, ncol) where nrow = out_dims[1], ncol = out_dims[0].
+        transpose_2d_slice(src, dst, plan.out_dims[1], plan.out_dims[0]);
+        return;
+    }
+    if plan.perm[0] == 0 {
+        // Innermost output axis has input stride 1: copy contiguous chunks.
+        let chunk = plan.out_dims[0];
+        let mut idx = vec![0usize; k];
+        let mut in_pos = 0usize;
+        let mut out_pos = 0usize;
+        let total = dst.len();
+        while out_pos < total {
+            dst[out_pos..out_pos + chunk].copy_from_slice(&src[in_pos..in_pos + chunk]);
+            out_pos += chunk;
+            for d in 1..k {
+                if idx[d] + 1 < plan.out_dims[d] {
+                    idx[d] += 1;
+                    in_pos += plan.src_strides[d];
+                    break;
+                }
+                in_pos -= idx[d] * plan.src_strides[d];
+                idx[d] = 0;
+            }
+        }
+        return;
+    }
+    // General N-D transpose: tile the 2D plane formed by output axis 0
+    // (output stride 1, input stride s0) and output axis m where perm[m] == 0
+    // (input stride 1, output stride om), driving all remaining axes with an
+    // incremental odometer.
+    let m = plan.perm.iter().position(|&p| p == 0).unwrap();
+    let e0 = plan.out_dims[0];
+    let s0 = plan.src_strides[0];
+    let em = plan.out_dims[m];
+    let om = plan.out_strides[m];
+    let outer_axes: Vec<usize> = (1..k).filter(|&d| d != m).collect();
+    let outer_dims: Vec<usize> = outer_axes.iter().map(|&d| plan.out_dims[d]).collect();
+    let outer_ss: Vec<usize> = outer_axes.iter().map(|&d| plan.src_strides[d]).collect();
+    let outer_os: Vec<usize> = outer_axes.iter().map(|&d| plan.out_strides[d]).collect();
+    let outer_count: usize = outer_dims.iter().product();
+    let mut oidx = vec![0usize; outer_axes.len()];
+    let mut in_base = 0usize;
+    let mut out_base = 0usize;
+    const TILE: usize = 16;
+    for _ in 0..outer_count {
+        let mut ii0 = 0;
+        while ii0 < e0 {
+            let i0_end = (ii0 + TILE).min(e0);
+            let mut iim = 0;
+            while iim < em {
+                let im_end = (iim + TILE).min(em);
+                for i0 in ii0..i0_end {
+                    let s_row = in_base + i0 * s0;
+                    for im in iim..im_end {
+                        dst[out_base + im * om + i0] = src[s_row + im];
+                    }
+                }
+                iim += TILE;
+            }
+            ii0 += TILE;
+        }
+        for d in 0..outer_axes.len() {
+            if oidx[d] + 1 < outer_dims[d] {
+                oidx[d] += 1;
+                in_base += outer_ss[d];
+                out_base += outer_os[d];
+                break;
+            }
+            in_base -= oidx[d] * outer_ss[d];
+            out_base -= oidx[d] * outer_os[d];
+            oidx[d] = 0;
+        }
+    }
+}
+
+fn permute_object_indices(plan: &ApermPlan, len: usize, mut write: impl FnMut(usize, usize)) {
+    if plan.out_dims.is_empty() {
+        for i in 0..len {
+            write(i, i);
+        }
+        return;
+    }
+    let k = plan.out_dims.len();
+    let e0 = plan.out_dims[0];
+    let s0 = plan.src_strides[0];
+    let mut idx = vec![0usize; k];
+    let mut in_base = 0usize;
+    let mut out_pos = 0usize;
+    while out_pos < len {
+        let mut in_pos = in_base;
+        for _ in 0..e0 {
+            write(out_pos, in_pos);
+            out_pos += 1;
+            in_pos += s0;
+        }
+        for d in 1..k {
+            if idx[d] + 1 < plan.out_dims[d] {
+                idx[d] += 1;
+                in_base += plan.src_strides[d];
+                break;
+            }
+            in_base -= idx[d] * plan.src_strides[d];
+            idx[d] = 0;
+        }
+    }
+}
+
+fn aperm_alloc<'g>(
+    cx: &'g Cx,
+    x: Ref<'g>,
+    len: usize,
+    plan: &ApermPlan,
+) -> Result<Option<Ref<'g>>, robigo_rtcore::NeedGc> {
+    macro_rules! plain {
+        ($ty:ty) => {{
+            let xs = x.as_vector::<$ty>().unwrap().as_slice().unwrap();
+            let r = if len == 0 {
+                cx.alloc_vector::<$ty>(0)?
+            } else if plan.out_dims.is_empty() {
+                cx.alloc_copy(xs)?
+            } else {
+                let mut r = cx.alloc_vector::<$ty>(len)?;
+                permute_plain_slice(xs, r.as_mut_slice(), plan);
+                r
+            };
+            Some(r.finish().into())
+        }};
+    }
+    Ok(match x.sexptype() {
+        LGLSXP => plain!(Lgl),
+        INTSXP => plain!(i32),
+        REALSXP => plain!(f64),
+        CPLXSXP => plain!(Rcomplex),
+        RAWSXP => plain!(u8),
+        STRSXP => {
+            let xs = x.as_vector::<Char<'_>>().unwrap();
+            let mut r = cx.alloc_vector::<Char<'_>>(len)?;
+            if len > 0 {
+                permute_object_indices(plan, len, |out_i, in_i| r.set(out_i, xs.get(in_i)));
+            }
+            Some(r.finish().into())
+        }
+        VECSXP => {
+            let xs = x.as_vector::<Ref<'_>>().unwrap();
+            let mut r = cx.alloc_vector::<Ref<'_>>(len)?;
+            if len > 0 {
+                permute_object_indices(plan, len, |out_i, in_i| r.set(out_i, xs.get(in_i)));
             }
             Some(r.finish().into())
         }
@@ -861,36 +1233,17 @@ pub fn do_aperm(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
             return Err(cx.error("invalid 'perm' argument"));
         }
         let pp: Vec<usize> = pp.iter().map(|&p| p as usize).collect();
-        // the strides, and the dimensions of the result
-        if n > 0 {
-            iip[0] = 1;
-        }
-        for i in 1..n {
-            iip[i] = iip[i - 1] * isa[i - 1].max(0) as usize;
-        }
-        let stride: Vec<usize> = pp.iter().map(|&p| iip[p]).collect();
         let isr: Vec<i32> = pp.iter().map(|&p| isa[p]).collect();
         let len = crate::coerce::xlength(a.bind(cx));
-        // the source index of each element (CLICKJ)
-        let mut src = Vec::with_capacity(len);
-        let mut idx = vec![0usize; n];
-        let mut lj = 0usize;
-        for _ in 0..len {
-            src.push(lj);
-            for i in 0..n {
-                if idx[i] as i64 == isr[i] as i64 - 1 {
-                    idx[i] = 0;
-                } else {
-                    idx[i] += 1;
-                    break;
-                }
-            }
-            lj = (0..n).map(|i| idx[i] * stride[i]).sum();
-        }
+        let plan = if len > 0 {
+            build_aperm_plan(&isa, &pp)
+        } else {
+            ApermPlan { out_dims: Vec::new(), perm: Vec::new(), src_strides: Vec::new(), out_strides: Vec::new() }
+        };
         let o = s.out(cx);
         let r = o.root();
         let mut ok = true;
-        cx.build(o, |cx| match gather(cx, a.bind(cx), len, |i| src[i])? {
+        cx.build(o, |cx| match aperm_alloc(cx, a.bind(cx), len, &plan)? {
             Some(v) => Ok(v),
             None => {
                 ok = false;
@@ -2075,49 +2428,229 @@ pub fn do_diag(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
     })
 }
 
-// reference BLAS: dtrsm.f
+// reference BLAS: dtrsm.f (unblocked panel / fallback solver)
 #[allow(clippy::too_many_arguments)]
-fn dtrsm_left(upper: bool, trans: bool, k: usize, ncb: usize, a: &[f64], lda: usize, b: &mut [f64], ldb: usize) {
+fn dtrsm_left_scalar(upper: bool, trans: bool, k: usize, ncb: usize, a: &[f64], lda: usize, b: &mut [f64], ldb: usize) {
     for j in 0..ncb {
         let col = &mut b[j * ldb..j * ldb + k];
         if !trans {
             if upper {
                 for kk in (0..k).rev() {
                     if col[kk] != 0.0 {
-                        col[kk] /= a[kk + kk * lda];
+                        let a_col = &a[kk * lda..kk * lda + kk + 1];
+                        col[kk] /= a_col[kk];
                         let t = col[kk];
-                        for ii in 0..kk {
-                            col[ii] -= t * a[ii + kk * lda];
+                        for (ci, &ai) in col[..kk].iter_mut().zip(&a_col[..kk]) {
+                            *ci -= t * ai;
                         }
                     }
                 }
             } else {
                 for kk in 0..k {
                     if col[kk] != 0.0 {
-                        col[kk] /= a[kk + kk * lda];
+                        let a_col = &a[kk * lda..kk * lda + k];
+                        col[kk] /= a_col[kk];
                         let t = col[kk];
-                        for ii in (kk + 1)..k {
-                            col[ii] -= t * a[ii + kk * lda];
+                        for (ci, &ai) in col[kk + 1..k].iter_mut().zip(&a_col[kk + 1..k]) {
+                            *ci -= t * ai;
                         }
                     }
                 }
             }
         } else if upper {
             for ii in 0..k {
+                let a_col = &a[ii * lda..ii * lda + ii + 1];
                 let mut temp = col[ii];
-                for kk in 0..ii {
-                    temp -= a[kk + ii * lda] * col[kk];
+                for (&ak, &ck) in a_col[..ii].iter().zip(&col[..ii]) {
+                    temp -= ak * ck;
                 }
-                col[ii] = temp / a[ii + ii * lda];
+                col[ii] = temp / a_col[ii];
             }
         } else {
             for ii in (0..k).rev() {
+                let a_col = &a[ii * lda..ii * lda + k];
                 let mut temp = col[ii];
-                for kk in (ii + 1)..k {
-                    temp -= a[kk + ii * lda] * col[kk];
+                for (&ak, &ck) in a_col[ii + 1..k].iter().zip(&col[ii + 1..k]) {
+                    temp -= ak * ck;
                 }
-                col[ii] = temp / a[ii + ii * lda];
+                col[ii] = temp / a_col[ii];
             }
+        }
+    }
+}
+
+/// Whether all entries in the active `k x k` triangle of `a` (leading
+/// dimension `lda`) are finite. Never reads the unused triangle.
+fn dtrsm_tri_is_finite(upper: bool, k: usize, a: &[f64], lda: usize) -> bool {
+    let mut ok = true;
+    if upper {
+        for j in 0..k {
+            let col = &a[j * lda..j * lda + j + 1];
+            ok &= col.iter().fold(true, |acc, &v| acc & v.is_finite());
+        }
+    } else {
+        for j in 0..k {
+            let col = &a[j * lda + j..j * lda + k];
+            ok &= col.iter().fold(true, |acc, &v| acc & v.is_finite());
+        }
+    }
+    ok
+}
+
+/// Blocked Level-3 `dtrsm_left` backed by `robigo_kernels::blas::dgemm`.
+/// Only called when the active triangle of `a` and all entries of `b` are
+/// finite; never reads the unused triangle of `a`. Returns `true` if cancelled.
+#[allow(clippy::too_many_arguments)]
+fn dtrsm_left_blocked(
+    upper: bool,
+    trans: bool,
+    k: usize,
+    ncb: usize,
+    a: &[f64],
+    lda: usize,
+    b: &mut [f64],
+    ldb: usize,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> bool {
+    const NB: usize = 64;
+    let mut tmp = vec![0.0f64; k.saturating_sub(NB) * ncb];
+    let sub_rows = |b: &mut [f64], row_off: usize, nrows: usize, tmp_slice: &[f64]| {
+        for j in 0..ncb {
+            let bj = &mut b[j * ldb + row_off..j * ldb + row_off + nrows];
+            let tj = &tmp_slice[j * nrows..j * nrows + nrows];
+            for (bv, &tv) in bj.iter_mut().zip(tj) {
+                *bv -= tv;
+            }
+        }
+    };
+    if !trans && upper {
+        let mut end = k;
+        while end > 0 {
+            let bi = end.saturating_sub(NB);
+            let bs = end - bi;
+            dtrsm_left_scalar(true, false, bs, ncb, &a[bi + bi * lda..], lda, &mut b[bi..], ldb);
+            if bi > 0 {
+                let tmp_slice = &mut tmp[..bi * ncb];
+                if robigo_kernels::blas::dgemm(
+                    blas::BlasMode::Finite,
+                    Trans::NN,
+                    bi,
+                    ncb,
+                    bs,
+                    &a[bi * lda..],
+                    lda,
+                    &b[bi..],
+                    ldb,
+                    tmp_slice,
+                    bi,
+                    cancel,
+                ) {
+                    return true;
+                }
+                sub_rows(b, 0, bi, tmp_slice);
+            }
+            end = bi;
+        }
+    } else if !trans {
+        // !trans && !upper: forward block substitution
+        let mut bi = 0;
+        while bi < k {
+            let bs = (k - bi).min(NB);
+            let next = bi + bs;
+            dtrsm_left_scalar(false, false, bs, ncb, &a[bi + bi * lda..], lda, &mut b[bi..], ldb);
+            let rem = k - next;
+            if rem > 0 {
+                let tmp_slice = &mut tmp[..rem * ncb];
+                if robigo_kernels::blas::dgemm(
+                    blas::BlasMode::Finite,
+                    Trans::NN,
+                    rem,
+                    ncb,
+                    bs,
+                    &a[next + bi * lda..],
+                    lda,
+                    &b[bi..],
+                    ldb,
+                    tmp_slice,
+                    rem,
+                    cancel,
+                ) {
+                    return true;
+                }
+                sub_rows(b, next, rem, tmp_slice);
+            }
+            bi = next;
+        }
+    } else if upper {
+        // trans && upper: U^T * X = B, forward block substitution
+        let mut bi = 0;
+        while bi < k {
+            let bs = (k - bi).min(NB);
+            let next = bi + bs;
+            dtrsm_left_scalar(true, true, bs, ncb, &a[bi + bi * lda..], lda, &mut b[bi..], ldb);
+            let rem = k - next;
+            if rem > 0 {
+                let tmp_slice = &mut tmp[..rem * ncb];
+                if robigo_kernels::blas::dgemm(
+                    blas::BlasMode::Finite,
+                    Trans::TN,
+                    rem,
+                    ncb,
+                    bs,
+                    &a[bi + next * lda..],
+                    lda,
+                    &b[bi..],
+                    ldb,
+                    tmp_slice,
+                    rem,
+                    cancel,
+                ) {
+                    return true;
+                }
+                sub_rows(b, next, rem, tmp_slice);
+            }
+            bi = next;
+        }
+    } else {
+        // trans && !upper: L^T * X = B, backward block substitution
+        let mut end = k;
+        while end > 0 {
+            let bi = end.saturating_sub(NB);
+            let bs = end - bi;
+            dtrsm_left_scalar(false, true, bs, ncb, &a[bi + bi * lda..], lda, &mut b[bi..], ldb);
+            if bi > 0 {
+                let tmp_slice = &mut tmp[..bi * ncb];
+                if robigo_kernels::blas::dgemm(
+                    blas::BlasMode::Finite,
+                    Trans::TN,
+                    bi,
+                    ncb,
+                    bs,
+                    &a[bi..],
+                    lda,
+                    &b[bi..],
+                    ldb,
+                    tmp_slice,
+                    bi,
+                    cancel,
+                ) {
+                    return true;
+                }
+                sub_rows(b, 0, bi, tmp_slice);
+            }
+            end = bi;
+        }
+    }
+    false
+}
+
+#[inline]
+fn copy_b_prefix(dst: &mut [f64], bb: &[f64], k: usize, nrb: usize, ncb: usize) {
+    if k == nrb {
+        dst.copy_from_slice(&bb[..k * ncb]);
+    } else {
+        for j in 0..ncb {
+            dst[j * k..(j + 1) * k].copy_from_slice(&bb[j * nrb..j * nrb + k]);
         }
     }
 }
@@ -2147,7 +2680,7 @@ pub fn do_backsolve(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
         return Err(not_yet(cx, Some(call), "backsolve() of an ALTREP vector"));
     }
     let (nrr_u, nrb_u, ncb_u, k_u) = (nrr as usize, nrb as usize, ncb.max(0) as usize, k as usize);
-    let ans_root = out.root();
+    let (upper_b, trans_b) = (upper != 0, trans != 0);
     cx.scope(|cx, s| {
         cx.materialize(r)?;
         cx.materialize(b)?;
@@ -2161,27 +2694,65 @@ pub fn do_backsolve(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
         } else {
             s.capture(cx, |cx, o| crate::coerce::vector::coerce_vector(cx, b, REALSXP, o))?
         };
-        let rr = r_real.bind(cx).as_vector::<f64>().unwrap().as_slice().unwrap().to_vec();
-        let incr = nrr_u + 1;
-        for i in 0..k_u {
-            if rr[i * incr] == 0.0 {
-                return Err(cx.error(&format!("singular matrix in 'backsolve'. First zero in diagonal [{}]", i + 1)));
-            }
-        }
-        let mut ans = cx.alloc_rooted::<f64>(k_u * ncb_u)?;
-        if k_u > 0 && ncb_u > 0 {
-            for j in 0..ncb_u {
-                for i in 0..k_u {
-                    let v = b_real.bind(ans.cx()).as_vector::<f64>().unwrap().get(j * nrb_u + i);
-                    ans.as_mut_slice()[j * k_u + i] = v;
+        {
+            let rr = r_real.bind(cx).as_vector::<f64>().unwrap().as_slice().unwrap();
+            let incr = nrr_u + 1;
+            for i in 0..k_u {
+                if rr[i * incr] == 0.0 {
+                    return Err(
+                        cx.error(&format!("singular matrix in 'backsolve'. First zero in diagonal [{}]", i + 1))
+                    );
                 }
             }
-            dtrsm_left(upper != 0, trans != 0, k_u, ncb_u, &rr, nrr_u, ans.as_mut_slice(), k_u);
         }
-        let c = ans.cx();
-        out.set(c, ans.finish());
-        let dim = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&[k, ncb])?.finish().into())))?;
-        crate::attrib::set::set_attrib(cx, ans_root, b"dim", dim)
+        let slot = out.root();
+        let mut out = out;
+        let mut cancel = cx.interrupt_cancel_flag();
+        loop {
+            let cancelled = cx.build_with(out, |cx| {
+                let rr = r_real.bind(cx).as_vector::<f64>().unwrap().as_slice().unwrap();
+                let bb = b_real.bind(cx).as_vector::<f64>().unwrap().as_slice().unwrap();
+                let mut a = Attrs::new();
+                let dim = cx.alloc_copy(&[k, ncb])?.finish().into();
+                a.install(Attr { tag: cx.sym(RSym::Dim), value: dim });
+                let mut ans = if k_u > 0 && ncb_u > 0 && k_u == nrb_u {
+                    cx.alloc_copy(&bb[..k_u * ncb_u])?
+                } else {
+                    let mut v = cx.alloc_vector::<f64>(k_u * ncb_u)?;
+                    if k_u > 0 && ncb_u > 0 {
+                        copy_b_prefix(v.as_mut_slice(), bb, k_u, nrb_u, ncb_u);
+                    }
+                    v
+                };
+                let mut c = false;
+                if k_u > 0 && ncb_u > 0 {
+                    let ans_s = ans.as_mut_slice();
+                    let use_blocked = k_u >= 64
+                        && ncb_u >= 4
+                        && ans_s.iter().fold(true, |acc, &v| acc & v.is_finite())
+                        && dtrsm_tri_is_finite(upper_b, k_u, rr, nrr_u);
+                    if use_blocked {
+                        c = dtrsm_left_blocked(upper_b, trans_b, k_u, ncb_u, rr, nrr_u, ans_s, k_u, cancel);
+                        // Guard against intermediate overflow to Inf/NaN where
+                        // reference dtrsm's `col[kk] != 0.0` guard matters.
+                        if !c && !ans_s.iter().fold(true, |acc, &v| acc & v.is_finite()) {
+                            copy_b_prefix(ans_s, bb, k_u, nrb_u, ncb_u);
+                            dtrsm_left_scalar(upper_b, trans_b, k_u, ncb_u, rr, nrr_u, ans_s, k_u);
+                        }
+                    } else {
+                        dtrsm_left_scalar(upper_b, trans_b, k_u, ncb_u, rr, nrr_u, ans_s, k_u);
+                    }
+                }
+                a.apply(cx, &mut ans)?;
+                Ok(Built::done(ans.finish()).with(c))
+            })?;
+            if !cancelled {
+                return Ok(());
+            }
+            cx.check_user_interrupt()?;
+            out = slot.reset(cx);
+            cancel = None;
+        }
     })
 }
 
