@@ -1178,7 +1178,7 @@ pub fn do_grepraw(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
 // R: grep.c:do_pcre_config
 pub fn do_pcre_config(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("pcre_config", true).check_arity(cx, call, args)?;
-    let jit = i32::from(pcre2::is_jit_available());
+    let jit = i32::from(robigo_rtcore::pcre2::is_jit_available());
     let vals = [Lgl(1), Lgl(1), Lgl(jit), Lgl(0)];
     const NAMES: [&[u8]; 4] = [b"UTF-8", b"Unicode properties", b"JIT", b"stack"];
     cx.build(out, |cx| {

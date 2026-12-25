@@ -1,11 +1,12 @@
 use super::{
-    Elt, Fail, Pcre, Report, Subj, bytes_new, fgrep_one_bytes, have, is_posix_ere_literal, mark_bytes_old, mark_known,
-    mbcs_valid, only_ascii, pattern, pcre_exec_error, strings, tr_char, tr_native, tr_utf8, tre_exec_with, tre_fail,
-    utf8_valid, utf8clen, wide_utf8, wtrans,
+    Elt, Fail, Input, Pcre, Report, Subj, bytes_new, fgrep_one_bytes, have, is_posix_ere_literal, mark_bytes_old,
+    mark_known, mbcs_valid, only_ascii, pattern, pcre_exec_error, strings, tr_char, tr_native, tr_utf8, tre_exec_with,
+    tre_fail, utf8_valid, utf8clen, wide_utf8, wtrans,
 };
 use crate::attrib::{self, Attrs};
 use crate::text::ctype;
 use crate::util::as_bool2;
+use robigo_rtcore::pcre2::{self, Subject};
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Built, Char, Cx, Encoding, Locale, Out, RResult, Root};
 use robigo_text::tre::{self, Match, Regex};
@@ -142,11 +143,11 @@ struct Opts {
     loc: Locale,
 }
 
-enum Matcher {
+enum Matcher<'r> {
     /// Fixed-string matcher (`check_buf_init` preserves `buffer_init` overflow
     /// errors when a regex call is routed through the fixed fast path).
     Fixed(Vec<u8>, Vec<u8>, bool),
-    Perl(std::rc::Rc<Pcre>, Vec<u8>),
+    Perl(pcre2::Matcher<'r>, Vec<u8>),
     TreBytes(Regex, Vec<u8>),
     TreWide(Regex, Vec<i32>, bool),
 }
@@ -192,7 +193,8 @@ fn substitute(
     let na = cx.na_string();
     let rep_na = r0 == na;
     let cflags = tre::REG_EXTENDED | if igcase { tre::REG_ICASE } else { 0 };
-    let m = if use_wc {
+    let re; // (what `m` borrows)
+    let mut m = if use_wc {
         let Some(wpat) = wtrans(p0, loc, rep) else {
             return Err(Fail::Error("'pattern' is invalid".into()));
         };
@@ -231,7 +233,8 @@ fn substitute(
             }
             Matcher::Fixed(spat.into_owned(), srep.into_owned(), true)
         } else if perl {
-            Matcher::Perl(Pcre::prepare_cached(cx, &spat, use_utf8, igcase, loc, rep)?, srep.into_owned())
+            re = Pcre::prepare_cached(cx, &spat, use_utf8, igcase, loc, rep)?;
+            Matcher::Perl(re.matcher(), srep.into_owned())
         } else {
             let re = Regex::new_bytes(&spat, cflags, ctype(loc))
                 .map_err(|e| tre_fail(e, Some(&String::from_utf8_lossy(&spat)), rep))?;
@@ -267,25 +270,26 @@ fn substitute(
                 Elt::Str(wide_utf8(&buf, len, *ascii_patrep && ascii_texti), Encoding::Utf8)
             })
         } else {
-            let s: Cow<'_, [u8]> = if use_bytes {
-                Cow::Borrowed(xi.bytes())
+            let s = if use_bytes {
+                Input::Bytes(Cow::Borrowed(xi.bytes()))
             } else if use_utf8 {
                 tr_utf8(xi, loc, rep)
-                    .filter(|b| utf8_valid(b))
+                    .and_then(Input::utf8)
                     .ok_or_else(|| Fail::Error(format!("input string {} is invalid UTF-8", i + 1)))?
             } else {
                 tr_native(xi, loc, rep)
                     .filter(|b| !loc.utf8 || mbcs_valid(b))
+                    .map(Input::Bytes)
                     .ok_or_else(|| Fail::Error(format!("input string {} is invalid in this locale", i + 1)))?
             };
-            let done = match &m {
+            let done = match &mut m {
                 Matcher::Fixed(spat, srep, check_buf_init) => {
                     if *check_buf_init {
                         buffer_init(srep.len(), s.len(), 0, global)?;
                     }
                     fixed_sub(spat, srep, &s, global, use_bytes, use_utf8, loc)?
                 }
-                Matcher::Perl(re, srep) => perl_sub(re, srep, &s, global, use_utf8, i, loc, rep)?,
+                Matcher::Perl(pm, srep) => perl_sub(pm, srep, s.subject(), global, i, loc, rep)?,
                 Matcher::TreBytes(re, srep) => tre_sub(re, &s, srep, global, i, true, rep, &mut tre_scratch)?,
                 Matcher::TreWide(..) => unreachable!(),
             };
@@ -546,45 +550,34 @@ fn tail<T>(u: Vec<T>, offset: usize, ns: usize, nmatch: usize) -> Result<Option<
 }
 
 // R: grep.c:do_gsub (perl_opt)
-#[allow(clippy::too_many_arguments)]
 fn perl_sub(
-    re: &Pcre,
+    pm: &mut pcre2::Matcher<'_>,
     srep: &[u8],
-    s: &[u8],
+    subject: Subject<'_>,
     global: bool,
-    use_utf8: bool,
     i: usize,
     loc: Locale,
     rep: &mut Report,
 ) -> Result<Option<(Vec<u8>, usize)>, Fail> {
+    let s = subject.as_bytes();
+    let use_utf8 = matches!(subject, Subject::Utf8(_));
     let ns = s.len();
     let literal_rep = !srep.contains(&b'\\');
     let maxrep = buffer_init(srep.len(), ns, if literal_rep { 0 } else { count_subs(srep) }, global)?;
     let mut u = Vec::new();
     let (mut offset, mut nmatch, mut notbol, mut last_end) = (0usize, 0usize, false, None::<usize>);
-    let mut locs = if literal_rep { None } else { Some(re.locations()) };
     let rc = loop {
         if use_utf8 && offset < ns && s[offset] & 0xc0 == 0x80 {
             // after a match ending inside a character (`\C`): GNU R goes on
-            // with PCRE2_NO_UTF_CHECK, which the `pcre2` crate does not pass
+            // with PCRE2_NO_UTF_CHECK, which PCRE2 leaves undefined
             return Err(Fail::NotYet("a PCRE match from inside a UTF-8 character (gsub after '\\C')".into()));
         }
-        let (so, eo) = if let Some(locs) = locs.as_mut() {
-            match re.match_at(locs, s, offset, notbol)? {
-                Ok(true) => locs.get(0).expect("robigo: a match"),
-                Ok(false) => break Ok(()),
-                Err(msg) => break Err(msg),
-            }
-        } else {
-            if notbol && re.notbol_matters() {
-                return Err(Fail::NotYet("PCRE2_NOTBOL with a lookbehind and '^'".into()));
-            }
-            match re.find_at(s, offset) {
-                Ok(Some(m)) => m,
-                Ok(None) => break Ok(()),
-                Err(msg) => break Err(msg),
-            }
-        };
+        match pm.match_at(subject, offset, notbol) {
+            Ok(true) => {}
+            Ok(false) => break Ok(()),
+            Err(e) => break Err(e),
+        }
+        let (so, eo) = pm.get(0).expect("robigo: a match has offsets");
         nmatch += 1;
         if nmatch == 1 {
             u.reserve(ns + srep.len());
@@ -593,10 +586,10 @@ fn perl_sub(
             u.extend_from_slice(&s[offset..so]);
         }
         if last_end.is_none_or(|l| eo > l) {
-            if let Some(locs) = locs.as_ref() {
-                pcre_string_adj(&mut u, s, srep, locs, use_utf8, loc);
-            } else if !srep.is_empty() {
+            if literal_rep {
                 u.extend_from_slice(srep);
+            } else {
+                pcre_string_adj(&mut u, s, srep, pm, use_utf8, loc);
             }
             last_end = Some(eo);
         }
@@ -615,21 +608,14 @@ fn perl_sub(
         // probably not needed
         notbol = true;
     };
-    if let Err(msg) = rc {
-        rep.warn(pcre_exec_error(&msg, i));
+    if let Err(e) = rc {
+        rep.warn(pcre_exec_error(e, i));
     }
     tail(u, offset, ns, nmatch)
 }
 
 // R: grep.c:R_pcre_string_adj
-fn pcre_string_adj(
-    t: &mut Vec<u8>,
-    orig: &[u8],
-    repl: &[u8],
-    locs: &pcre2::bytes::CaptureLocations,
-    use_utf8: bool,
-    loc: Locale,
-) {
+fn pcre_string_adj(t: &mut Vec<u8>, orig: &[u8], repl: &[u8], pm: &pcre2::Matcher<'_>, use_utf8: bool, loc: Locale) {
     let (mut upper, mut lower) = (false, false);
     let mut p = 0;
     while p < repl.len() {
@@ -642,7 +628,7 @@ fn pcre_string_adj(
             Some(&c @ b'1'..=b'9') => {
                 // a back-reference to a group that has not been captured is
                 // an empty string
-                if let Some((so, eo)) = locs.get((c - b'0') as usize) {
+                if let Some((so, eo)) = pm.get((c - b'0') as usize) {
                     let g = &orig[so..eo.max(so)];
                     if !g.is_empty() && use_utf8 && (upper || lower) {
                         // Here we need to work in chars

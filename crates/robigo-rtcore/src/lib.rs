@@ -254,6 +254,7 @@ pub mod loader;
 mod namebuf;
 mod native;
 mod outcome;
+pub mod pcre2;
 mod persist;
 mod ppacct;
 mod raw;

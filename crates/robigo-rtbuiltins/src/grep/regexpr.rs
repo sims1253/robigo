@@ -4,6 +4,7 @@ use super::{
 };
 use crate::attrib::{Attr, Attrs};
 use crate::util::{as_bool2, as_logical};
+use robigo_rtcore::pcre2::{self, Subject};
 use robigo_rtcore::types::*;
 use robigo_rtcore::{
     Args, Built, Char, Cx, Encoding, LARGE, Lgl, ListKind, Locale, NeedGc, Out, RResult, Ref, Root, Safepoint, Scope,
@@ -12,10 +13,10 @@ use robigo_text::tre::{self, Match, Regex};
 
 const NA_INTEGER: i32 = i32::MIN;
 
-enum Matcher {
+enum Matcher<'r> {
     Fixed(Vec<u8>),
     FixedAlt(FixedLenAlt),
-    Perl(std::rc::Rc<Pcre>),
+    Perl(pcre2::Matcher<'r>),
     Tre(Regex),
 }
 
@@ -402,7 +403,10 @@ fn regexpr(cx: &Cx, p0: Char<'_>, xs: &[Char<'_>], o: Opts, rep: &mut Report) ->
         use_utf8 = false;
     }
     let mut spat: Vec<u8> = Vec::new();
-    let m = if use_wc {
+    // (`if (perl_opt && capture_count)`: no groups, no capture attributes)
+    let mut names = None;
+    let re; // (what `m` borrows)
+    let mut m = if use_wc {
         let Some(wpat) = wtrans(p0, loc, rep) else {
             return Err(Fail::Error("regular expression is invalid".into()));
         };
@@ -424,7 +428,9 @@ fn regexpr(cx: &Cx, p0: Char<'_>, xs: &[Char<'_>], o: Opts, rep: &mut Report) ->
             }
             Matcher::FixedAlt(alt)
         } else if perl {
-            Matcher::Perl(Pcre::prepare_cached(cx, &spat, use_utf8, igcase, loc, rep)?)
+            re = Pcre::prepare_cached(cx, &spat, use_utf8, igcase, loc, rep)?;
+            names = Some(re.capture_names()).filter(|v| !v.is_empty());
+            Matcher::Perl(re.matcher())
         } else {
             let cflags = tre::REG_EXTENDED | if igcase { tre::REG_ICASE } else { 0 };
             Matcher::Tre(
@@ -432,11 +438,6 @@ fn regexpr(cx: &Cx, p0: Char<'_>, xs: &[Char<'_>], o: Opts, rep: &mut Report) ->
                     .map_err(|e| tre_fail(e, Some(&String::from_utf8_lossy(&spat)), rep))?,
             )
         }
-    };
-    let names = match &m {
-        // (`if (perl_opt && capture_count)`: no groups, no capture attributes)
-        Matcher::Perl(re) => Some(re.capture_names()).filter(|v| !v.is_empty()),
-        _ => None,
     };
     let cc = names.as_ref().map_or(0, |v| v.len());
     // the pattern's length in characters, for `fixed = TRUE`
@@ -469,44 +470,41 @@ fn regexpr(cx: &Cx, p0: Char<'_>, xs: &[Char<'_>], o: Opts, rep: &mut Report) ->
                     }
                 }
             };
-            match (&m, s.subj()) {
-                (Matcher::Fixed(p), Subj::Bytes(b)) => {
+            match (&mut m, &s) {
+                (Matcher::Fixed(p), Text::Bytes(b)) => {
                     let st = fgrep_one(p, b, use_bytes, use_utf8, loc).map(|(st, _)| st);
                     (h.st[i], h.ml[i]) = match st {
                         Some(st) => (st as i32 + 1, patlen),
                         None => (-1, -1),
                     };
                 }
-                (Matcher::FixedAlt(alt), Subj::Bytes(b)) => {
+                (Matcher::FixedAlt(alt), Text::Bytes(b)) => {
                     (h.st[i], h.ml[i]) = match alt.find_first(b) {
                         Some(st) => (st as i32 + 1, alt.match_len() as i32),
                         None => (-1, -1),
                     };
                 }
-                (Matcher::Perl(re), Subj::Bytes(b)) => {
-                    let mut locs = re.locations();
-                    match re.match_at(&mut locs, b, 0, false)? {
-                        Ok(true) => {
-                            let (st, ml) = extract(use_utf8, b, locs.get(0));
-                            (h.st[i], h.ml[i]) = (st, ml);
-                            for g in 0..cc {
-                                (h.cs[i + g * n], h.cl[i + g * n]) = extract(use_utf8, b, locs.get(g + 1));
-                            }
-                        }
-                        r => {
-                            if let Err(msg) = r {
-                                rep.warn(pcre_exec_error(&msg, i));
-                            }
-                            (h.st[i], h.ml[i]) = (-1, -1);
-                            for g in 0..cc {
-                                (h.cs[i + g * n], h.cl[i + g * n]) = (-1, -1);
-                            }
+                (Matcher::Perl(pm), Text::Bytes(b)) => match pm.match_at(b.subject(), 0, false) {
+                    Ok(true) => {
+                        let mut pos = Positions::new(b, use_utf8);
+                        (h.st[i], h.ml[i]) = pos.extract(pm.get(0));
+                        for g in 0..cc {
+                            (h.cs[i + g * n], h.cl[i + g * n]) = pos.extract(pm.get(g + 1));
                         }
                     }
-                }
+                    r => {
+                        if let Err(e) = r {
+                            rep.warn(pcre_exec_error(e, i));
+                        }
+                        (h.st[i], h.ml[i]) = (-1, -1);
+                        for g in 0..cc {
+                            (h.cs[i + g * n], h.cl[i + g * n]) = (-1, -1);
+                        }
+                    }
+                },
                 (Matcher::Tre(re), s) => {
                     let mut pm = [Match::UNSET];
-                    let rc = tre_exec(re, s, &mut pm, 0)?;
+                    let rc = tre_exec(re, s.subj(), &mut pm, 0)?;
                     (h.st[i], h.ml[i]) = match rc {
                         Ok(true) => (pm[0].so + 1, pm[0].eo - pm[0].so),
                         _ => (-1, -1),
@@ -527,11 +525,11 @@ fn regexpr(cx: &Cx, p0: Char<'_>, xs: &[Char<'_>], o: Opts, rep: &mut Report) ->
                 elts.push(GElt::Na);
                 continue;
             }
-            let e = match &m {
+            let e = match &mut m {
                 Matcher::Fixed(_) | Matcher::FixedAlt(_) | Matcher::Perl(_) => {
                     match input(xi, i, use_bytes, use_utf8, loc, rep) {
                         None => GElt::Bad,
-                        Some(s) => match &m {
+                        Some(s) => match &mut m {
                             Matcher::Fixed(p) => GElt::Hits(gregexpr_fixed(p, &s, use_bytes, use_utf8, patlen, loc)),
                             Matcher::FixedAlt(alt) => {
                                 let st = alt.find_all(&s);
@@ -543,7 +541,7 @@ fn regexpr(cx: &Cx, p0: Char<'_>, xs: &[Char<'_>], o: Opts, rep: &mut Report) ->
                                 };
                                 GElt::Hits(h)
                             }
-                            Matcher::Perl(re) => GElt::Hits(pcre_gregexpr(re, &s, use_utf8, cc, i, rep)?),
+                            Matcher::Perl(pm) => GElt::Hits(pcre_gregexpr(pm, s.subject(), cc, i, rep)?),
                             Matcher::Tre(_) => unreachable!(),
                         },
                     }
@@ -567,23 +565,51 @@ fn get_nc(s: &[u8], st: usize) -> i32 {
     nc
 }
 
-/// `ovector_extract_start_length`: a group's start from one and length,
-/// in characters with `use_UTF8`. An unset group (`PCRE2_UNSET`, -1 as an
-/// `int`) is 0 and 0.
-// R: grep.c:ovector_extract_start_length
-fn extract(use_utf8: bool, s: &[u8], g: Option<(usize, usize)>) -> (i32, i32) {
-    let Some((so, eo)) = g else { return (0, 0) };
-    let st = so as i32;
-    let mut m = st + 1;
-    let mut len = eo as i32 - st;
-    if use_utf8 {
-        // Unfortunately these are in bytes
-        if st > 0 {
-            m = 1 + get_nc(s, so);
-        }
-        len = get_nc(&s[so..], len as usize);
+/// Byte offsets in a string as GNU R's positions: characters with `use_UTF8`,
+/// else bytes. It counts from the last start asked for, forwards or back (a
+/// group may start before its match or an earlier group), so a string's
+/// matches in order cost its length once and not once each.
+struct Positions<'a> {
+    s: &'a [u8],
+    use_utf8: bool,
+    /// `chars` characters start before byte `byte`.
+    byte: usize,
+    chars: usize,
+}
+
+impl<'a> Positions<'a> {
+    fn new(s: &'a [u8], use_utf8: bool) -> Self {
+        Positions { s, use_utf8, byte: 0, chars: 0 }
     }
-    (m, len)
+
+    /// `getNc(s, st)`, for a string that is valid UTF-8.
+    fn chars_before(&mut self, st: usize) -> usize {
+        if st >= self.byte {
+            self.chars += utf8_chars(&self.s[self.byte..st]);
+        } else {
+            self.chars -= utf8_chars(&self.s[st..self.byte]);
+        }
+        self.byte = st;
+        self.chars
+    }
+
+    /// `ovector_extract_start_length`: a group's start from one and length.
+    /// An unset group (`PCRE2_UNSET`, -1 as an `int`) is 0 and 0.
+    // R: grep.c:ovector_extract_start_length
+    fn extract(&mut self, g: Option<(usize, usize)>) -> (i32, i32) {
+        let Some((so, eo)) = g else { return (0, 0) };
+        if !self.use_utf8 {
+            return (so as i32 + 1, eo as i32 - so as i32);
+        }
+        // Unfortunately these are in bytes
+        let len = if self.s.get(so).is_some_and(|b| b & 0xc0 == 0x80) {
+            // from inside a character (after `\C`)
+            get_nc(&self.s[so..], eo.saturating_sub(so))
+        } else {
+            utf8_chars(&self.s[so..eo.max(so)]) as i32
+        };
+        (self.chars_before(so) as i32 + 1, len)
+    }
 }
 
 // R: grep.c:gregexpr_fixed
@@ -623,55 +649,39 @@ fn gregexpr_fixed(pat: &[u8], s: &[u8], use_bytes: bool, use_utf8: bool, patlen:
 /// `R_pcre2_gregexpr(...)`: every match from the subject's start, with no
 /// `PCRE2_NOTBOL`.
 // R: grep.c:R_pcre2_gregexpr
-fn pcre_gregexpr(re: &Pcre, s: &[u8], use_utf8: bool, cc: usize, i: usize, rep: &mut Report) -> Result<Hits, Fail> {
+fn pcre_gregexpr(
+    pm: &mut pcre2::Matcher<'_>,
+    subject: Subject<'_>,
+    cc: usize,
+    i: usize,
+    rep: &mut Report,
+) -> Result<Hits, Fail> {
+    let s = subject.as_bytes();
+    let use_utf8 = matches!(subject, Subject::Utf8(_));
     let slen = s.len();
+    let mut pos = Positions::new(s, use_utf8);
     let mut start = 0;
     let (mut st, mut ml) = (Vec::new(), Vec::new());
-    if cc == 0 && !use_utf8 {
-        loop {
-            match re.find_at(s, start) {
-                Ok(Some((so, eo))) => {
-                    st.push(so as i32 + 1);
-                    ml.push((eo - so) as i32);
-                    start = if eo == so { so + 1 } else { eo };
-                    if start >= slen {
-                        break;
-                    }
-                }
-                Ok(None) => break,
-                Err(msg) => {
-                    rep.warn(pcre_exec_error(&msg, i));
-                    break;
-                }
-            }
-        }
-        if st.is_empty() {
-            st.push(-1);
-            ml.push(-1);
-        }
-        return Ok(Hits { st, ml, cs: Vec::new(), cl: Vec::new() });
-    }
-    let mut locs = re.locations();
     let mut caps: Vec<(Vec<i32>, Vec<i32>)> = vec![(Vec::new(), Vec::new()); cc];
     loop {
         if use_utf8 && start < slen && s[start] & 0xc0 == 0x80 {
             // GNU R matches from inside a character with PCRE2_NO_UTF_CHECK,
-            // which the `pcre2` crate does not pass
+            // which PCRE2 leaves undefined
             return Err(Fail::NotYet(
                 "a PCRE match from inside a UTF-8 character (gregexpr after an empty match)".into(),
             ));
         }
-        match re.match_at(&mut locs, s, start, false)? {
+        match pm.match_at(subject, start, false) {
             Ok(true) => {
-                let (m, l) = extract(use_utf8, s, locs.get(0));
+                let (m, l) = pos.extract(pm.get(0));
                 st.push(m);
                 ml.push(l);
                 for (g, (cs, cl)) in caps.iter_mut().enumerate() {
-                    let (a, b) = extract(use_utf8, s, locs.get(g + 1));
+                    let (a, b) = pos.extract(pm.get(g + 1));
                     cs.push(a);
                     cl.push(b);
                 }
-                let (so, eo) = locs.get(0).expect("robigo: a match has offsets");
+                let (so, eo) = pm.get(0).expect("robigo: a match has offsets");
                 // we need to advance 'start' in bytes
                 start = if eo == so { so + 1 } else { eo };
                 if start >= slen {
@@ -679,8 +689,8 @@ fn pcre_gregexpr(re: &Pcre, s: &[u8], use_utf8: bool, cc: usize, i: usize, rep: 
                 }
             }
             r => {
-                if let Err(msg) = r {
-                    rep.warn(pcre_exec_error(&msg, i));
+                if let Err(e) = r {
+                    rep.warn(pcre_exec_error(e, i));
                 }
                 break;
             }
@@ -901,4 +911,21 @@ fn regexec(
         elts.push(GElt::Hits(h));
     }
     Ok((elts, use_bytes, itype_bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Positions, get_nc};
+
+    #[test]
+    fn capture_positions_match_get_nc_in_both_directions() {
+        let s = "aé日😀b".as_bytes();
+        let mut pos = Positions::new(s, true);
+        for so in (0..=s.len()).rev().chain(0..=s.len()) {
+            for eo in so..=s.len() {
+                assert_eq!(pos.extract(Some((so, eo))), (1 + get_nc(s, so), get_nc(&s[so..], eo - so)));
+                assert_eq!(pos.extract(None), (0, 0));
+            }
+        }
+    }
 }

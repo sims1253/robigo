@@ -228,10 +228,10 @@ standard of trust.
     (`context.rs`, `native.rs`, chunked arena in `records.rs`), per-isolate C
     API state (`capi.rs`, `src/capi.c`, `include/robigo_capi.h`), slot-frame
     layout and value-stack rooting (`env/`, `vstack.rs`, `root.rs`,
-    `handle.rs`), POSIX/C-library wrappers (`sys.rs`, `clib.rs`), and
-    dynamically loaded LAPACK/ICU (`lapack.rs`, `icu.rs`). Conservative stack
-    loads happen in the C shim (`robigo_heap_scan_words`), never directly in
-    Rust.
+    `handle.rs`), POSIX/C-library wrappers (`sys.rs`, `clib.rs`), PCRE2
+    (`pcre2.rs`), and dynamically loaded LAPACK/ICU (`lapack.rs`, `icu.rs`).
+    Conservative stack loads happen in the C shim (`robigo_heap_scan_words`),
+    never directly in Rust.
   - `robigo-rt`: the evaluator/VM hot loop (`vm.rs`, `eval.rs`, `call.rs`,
     `apply.rs`, `compile/`), Cranelift native-code emission and entry
     (`native_jit/`), raw-socket/compression/libcurl I/O (`connections/`), and
