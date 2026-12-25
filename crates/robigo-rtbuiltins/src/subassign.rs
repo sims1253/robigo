@@ -406,6 +406,9 @@ fn coerce_root(cx: &mut Cx, r: Root<'_>, ty: u8) -> RResult<()> {
         let o = s.out(cx);
         let c = o.root();
         coerce_vector(cx, r, ty, o)?;
+        if c.bind(cx).own_class().is_some() {
+            cx.materialize(c)?;
+        }
         r.replace_from(cx, c);
         Ok(())
     })

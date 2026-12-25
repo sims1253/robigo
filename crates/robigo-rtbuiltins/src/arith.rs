@@ -1003,7 +1003,7 @@ pub(crate) fn binary_shape<'g>(
                 }
             } else {
                 // dims is R_NilValue: names from the dimnames read above
-                let pick = pick_names(present_first, n, dn(Side::X).map(|a| a.value), dn(Side::Y).map(|a| a.value));
+                let pick = pick_names(cx, present_first, n, dn(Side::X).map(|a| a.value), dn(Side::Y).map(|a| a.value));
                 if let Some(nm) = pick {
                     a.install(Attr { tag: cx.sym(RSym::Names), value: nm });
                 }
@@ -1011,7 +1011,7 @@ pub(crate) fn binary_shape<'g>(
         }
         Shape::Vector => {
             let names = |s: Side| present(s).then(|| attrib::names(of(s))).flatten();
-            if let Some(nm) = pick_names(present_first, n, names(Side::X), names(Side::Y)) {
+            if let Some(nm) = pick_names(cx, present_first, n, names(Side::X), names(Side::Y)) {
                 a.install(Attr { tag: cx.sym(RSym::Names), value: nm });
             }
         }
@@ -1019,12 +1019,26 @@ pub(crate) fn binary_shape<'g>(
     Ok(())
 }
 
-fn pick_names<'g>(present_first: bool, n: usize, x: Option<Ref<'g>>, y: Option<Ref<'g>>) -> Option<Ref<'g>> {
+fn names_len(cx: &Cx, x: Option<Ref<'_>>) -> usize {
+    let Some(v) = x else { return 0 };
+    if let Some(n) = v.len() {
+        return n;
+    }
+    cx.deferred_string_arg_and_info(v).and_then(|(arg, _)| arg.len()).unwrap_or(0)
+}
+
+fn pick_names<'g>(
+    cx: &'g Cx,
+    present_first: bool,
+    n: usize,
+    x: Option<Ref<'g>>,
+    y: Option<Ref<'g>>,
+) -> Option<Ref<'g>> {
     if present_first {
-        x.filter(|v| attrib::len(Some(*v)) == n).or_else(|| y.filter(|v| attrib::len(Some(*v)) == n))
-    } else if n == attrib::len(x) {
+        x.filter(|v| names_len(cx, Some(*v)) == n).or_else(|| y.filter(|v| names_len(cx, Some(*v)) == n))
+    } else if n == names_len(cx, x) {
         x
-    } else if n == attrib::len(y) {
+    } else if n == names_len(cx, y) {
         y
     } else {
         None

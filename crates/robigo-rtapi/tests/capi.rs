@@ -684,7 +684,7 @@ fn paths_gnu_r_serves_without_allocating_never_collect() {
         s.val(
             "bound <- 1; v <- c(a = 1); plain <- c(1L, 2L); d <- structure(list(), row.names = c(\"a\", \"b\")); \
              cls <- structure(1, class = \"mycls\"); cls2 <- structure(1, class = \"mycls\"); \
-             kn <- \"names\"; r_cached <- 1.5; .tmp <- as.character(r_cached); \
+             kn <- \"names\"; r_cached <- 1.5; .tmp <- paste0(r_cached); \
              act_fn <- function(v) 1L; makeActiveBinding(\"act_bound\", act_fn, globalenv()); \
              .Call(\"rt_register_dummy_callable\"); n <- \"no.one.has.this.name\"",
         );
@@ -1460,7 +1460,7 @@ fn openmp_worker_threads_read_constants_and_accessors_safely() {
             u <- "caf\u00e9"; Encoding(u) <- "UTF-8"
             strs <- rep(c("abc", "", NA_character_, u), 32L)
             ints <- 1:64 + 0L
-            reals <- as.double(1:32)
+            reals <- 1:32 + 0.0
             lgls <- rep(c(TRUE, FALSE, NA), 16L)
             fac <- factor(c("a", "b", "a"))
             unexp_seq <- 1:40
@@ -1512,7 +1512,7 @@ fn openmp_worker_threads_read_safely_under_moving_gc() {
             u <- "caf\u00e9"; Encoding(u) <- "UTF-8"
             strs <- rep(c("abc", "", NA_character_, u), 16L)
             ints <- 1:32 + 0L
-            reals <- as.double(1:16)
+            reals <- 1:16 + 0.0
             lgls <- rep(c(TRUE, FALSE), 8L)
             fac <- factor(c("a", "b"))
             unexp_seq <- 1:24

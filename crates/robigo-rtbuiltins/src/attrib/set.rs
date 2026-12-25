@@ -180,7 +180,29 @@ pub fn namesgets(cx: &mut Cx, x: Root<'_>, val: Root<'_>) -> RResult<()> {
         // Length method, and for the objects xlength counts as 1)
         let (lx, lv) = (x.bind(cx).len(), v.bind(cx).len());
         if (lx.is_none() && x.bind(cx).needs_rooted_altrep()) || (lv.is_none() && v.bind(cx).needs_rooted_altrep()) {
-            names_lengths_altrep(cx, x, v, checked)?;
+            if lv.is_none() && v.bind(cx).own_class() == Some(robigo_rtcore::altrep::own::OwnClass::DeferredString) {
+                cx.materialize(v)?;
+            }
+            let (lx, lv) = (x.bind(cx).len(), v.bind(cx).len());
+            if (lx.is_none() && x.bind(cx).needs_rooted_altrep()) || (lv.is_none() && v.bind(cx).needs_rooted_altrep())
+            {
+                names_lengths_altrep(cx, x, v, checked)?;
+            } else {
+                let nx = lx.unwrap_or(1);
+                if lv.unwrap_or(1) < nx {
+                    let o = s.out(cx);
+                    let r = o.root();
+                    cx.build(o, |cx| crate::seq::xlengthgets(cx, v.bind(cx), nx))?;
+                    v.replace_from(cx, r);
+                }
+                if checked {
+                    let nv = v.bind(cx).len().unwrap_or(1);
+                    if nx != nv {
+                        let msg = format!("'names' attribute [{nv}] must be the same length as the vector [{nx}]");
+                        return Err(cx.error(&msg));
+                    }
+                }
+            }
         } else {
             let nx = lx.unwrap_or(1);
             if lv.unwrap_or(1) < nx {
@@ -341,6 +363,11 @@ fn as_char_simpl<'s>(cx: &mut Cx, s: Scope<'s>, v: Root<'_>) -> RResult<Root<'s>
     let o = s.out(cx);
     let r = o.root();
     coerce_vector_with(cx, v, STRSXP, false, o)?;
+    if r.bind(cx).needs_rooted_altrep()
+        && r.bind(cx).own_class() == Some(robigo_rtcore::altrep::own::OwnClass::DeferredString)
+    {
+        cx.materialize(r)?;
+    }
     // SET_ATTRIB(this2, R_NilValue); SET_OBJECT(this2, 0): a fresh result
     if has_attrib(r.bind(cx)) || r.bind(cx).is_object() {
         let nil = s.root(cx, cx.nil());
@@ -605,7 +632,12 @@ fn row_names_gets(cx: &mut Cx, x: Root<'_>, val: Root<'_>) -> RResult<()> {
         let compact = if n == 2 && iv.get(0) == NA_INTEGER {
             Some(iv.get(1))
         } else if n > 2 {
-            (0..n).all(|i| iv.get(i) as i64 == i as i64 + 1).then_some(n as i32)
+            if vv.own_class() == Some(robigo_rtcore::altrep::own::OwnClass::CompactIntseq) {
+                let (len, n1, inc) = vv.compact_info();
+                (n1 == 1.0 && inc == 1.0 && len <= i32::MAX as usize).then_some(len as i32)
+            } else {
+                (0..n).all(|i| iv.get(i) as i64 == i as i64 + 1).then_some(n as i32)
+            }
         } else {
             None
         };

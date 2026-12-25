@@ -598,6 +598,26 @@ pub fn coerce_vector(cx: &mut Cx, v: Root<'_>, ty: u8, out: Out<'_>) -> RResult<
     coerce_vector_with(cx, v, ty, true, out)
 }
 
+/// GNU R's `coerceVector(v, ty)` with lazy `DeferredString` creation for bare
+/// `INTSXP`/`REALSXP` -> `STRSXP` coercions (`coerce.c:1295-1301`).
+/// Used by user-facing coercion entry points (`as.character`, `as.vector`,
+/// `storage.mode<-`, `Rf_coerceVector`).
+/// Internal Rust callers that immediately read `View::Str` / `as_vector::<Char>`
+/// use [`coerce_vector`] / [`coerce_vector_with`] instead.
+///
+/// `keep_attrs` only applies to the eager fallback: the lazy branch is taken
+/// only for attribute-free inputs, so it always produces an attribute-free
+/// `STRSXP` regardless of `keep_attrs`.
+// R: coerce.c:coerceVector
+pub fn coerce_vector_lazy(cx: &mut Cx, v: Root<'_>, ty: u8, keep_attrs: bool, out: Out<'_>) -> RResult<()> {
+    let r = v.bind(cx);
+    let t = r.sexptype();
+    if ty == STRSXP && matches!(t, INTSXP | REALSXP) && !attrib::has_attrib(r) && !r.needs_rooted_altrep() {
+        return cx.new_deferred_string(v, out);
+    }
+    coerce_vector_with(cx, v, ty, keep_attrs, out)
+}
+
 pub fn coerce_vector_with(cx: &mut Cx, v: Root<'_>, ty: u8, keep_attrs: bool, out: Out<'_>) -> RResult<()> {
     let r = v.bind(cx);
     let t = r.sexptype();

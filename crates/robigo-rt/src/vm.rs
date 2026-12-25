@@ -2433,6 +2433,9 @@ fn switch_entry(cx: &mut Cx, act: &Act, r: Reg, call: Sexp, names: Sexp, ni: usi
         let (call, names) = unsafe { (s.root(cx, Ref::from_sexp(call, cx)), s.root(cx, Ref::from_sexp(names, cx))) };
         boxed(cx, act, r)?;
         let value = act.root(r);
+        if value.bind(cx).own_class() == Some(robigo_rtcore::altrep::own::OwnClass::DeferredString) {
+            cx.materialize(value)?;
+        }
         let x = value.bind(cx);
         if !robigo_rtbuiltins::attrib::is_vector(x) || x.len() != Some(1) {
             return Err(cx.error_call(Some(call), "EXPR must be a length 1 vector"));

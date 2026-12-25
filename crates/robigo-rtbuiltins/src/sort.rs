@@ -272,11 +272,51 @@ fn isunsorted3(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: 
         if xv.needs_rooted_altrep() {
             return is_unsorted_package_altrep(cx, call, x, strictly != 0, out);
         }
-        let r = if crate::coerce::xlength(xv) < 2 {
-            Ok(false)
-        } else {
-            is_unsorted(xv, strictly != 0, cx.na_string(), &crate::text::Scollator::new(cx))
-        };
+        let n = crate::coerce::xlength(xv);
+        if n < 2 {
+            return cx.build_scalar(out, Lgl(0));
+        }
+        // R: sort.c:do_isunsorted — O(1) metadata check for compact sequences
+        // and wrap_meta sorted vectors (INTSXP / REALSXP).
+        if matches!(xv.sexptype(), INTSXP | REALSXP)
+            && let Some(sorted) = xv.known_sorted()
+        {
+            if xv.is_compact_seq() {
+                let (_, n1, inc) = xv.compact_info();
+                if inc > 0.0 {
+                    // CompactIntseq with inc == 1 is always strictly increasing;
+                    // CompactRealseq is strictly increasing while values < 2^53.
+                    let last = n1 + inc * (n - 1) as f64;
+                    if strictly == 0
+                        || xv.sexptype() == INTSXP
+                        || (n1.abs() < 9_007_199_254_740_992.0 && last.abs() < 9_007_199_254_740_992.0)
+                    {
+                        return cx.build_scalar(out, Lgl(0));
+                    }
+                } else if inc < 0.0 {
+                    let last = n1 + inc * (n - 1) as f64;
+                    let all_eq = n1 == last;
+                    return cx.build_scalar(out, Lgl((!all_eq || strictly != 0) as i32));
+                }
+            } else if strictly == 0 {
+                match sorted {
+                    robigo_rtcore::altrep::KNOWN_UNSORTED => return cx.build_scalar(out, Lgl(1)),
+                    robigo_rtcore::altrep::SORTED_INCR | robigo_rtcore::altrep::SORTED_INCR_NA_1ST => {
+                        return cx.build_scalar(out, Lgl(0));
+                    }
+                    robigo_rtcore::altrep::SORTED_DECR | robigo_rtcore::altrep::SORTED_DECR_NA_1ST => {
+                        let all_eq = match xv.view() {
+                            View::Int(v) => v.get(0) == v.get(n - 1),
+                            View::Real(v) => v.get(0) == v.get(n - 1),
+                            _ => false,
+                        };
+                        return cx.build_scalar(out, Lgl((!all_eq) as i32));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let r = is_unsorted(xv, strictly != 0, cx.na_string(), &crate::text::Scollator::new(cx));
         return match r {
             Ok(b) => cx.build_scalar(out, Lgl(b as i32)),
             Err(e) => Err(e.raise(cx, call)),
@@ -1642,28 +1682,72 @@ pub fn do_qsort(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     })
 }
 
+fn make_sort_enum(decr: i32, nalast: i32) -> i32 {
+    if decr == NA_INTEGER {
+        return robigo_rtcore::altrep::UNKNOWN_SORTEDNESS;
+    }
+    let nalast = if nalast == NA_INTEGER { 1 } else { nalast };
+    if decr != 0 {
+        if nalast != 0 { robigo_rtcore::altrep::SORTED_DECR } else { robigo_rtcore::altrep::SORTED_DECR_NA_1ST }
+    } else if nalast != 0 {
+        robigo_rtcore::altrep::SORTED_INCR
+    } else {
+        robigo_rtcore::altrep::SORTED_INCR_NA_1ST
+    }
+}
+
+#[inline(always)]
+fn is_known_sorted(srt: i32) -> bool {
+    matches!(srt, -2 | -1 | 1 | 2)
+}
+
 /// `.Internal(sorted_fpass(x, decr, nalast))`: whether `x` is known to be
-/// sorted so (ALTREP metadata, which robigo's vectors do not carry), or is
-/// an increasing integer vector without NAs.
+/// sorted in the requested direction and NA placement (from compact sequences,
+/// `wrap_meta` metadata, or package ALTREP `Is_sorted`/`No_NA`), or is a
+/// non-ALTREP increasing integer vector without NAs.
 // R: sort.c:do_sorted_fpass, fastpass_sortcheck, makeSortEnum
 pub fn do_sorted_fpass(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("sorted_fpass", true).check_arity(cx, call, args)?;
     let (decr, _) = crate::coerce::vector::as_integer(cx, args.get(cx, 1)).map_err(|m| cx.error_bytes(&m))?;
-    let x = args.get(cx, 0);
-    if x.needs_rooted_altrep() {
-        return Err(not_yet(cx, Some(call), "sorted_fpass() of a package ALTREP vector (its Is_sorted method)"));
+    let (nalast, _) = crate::coerce::vector::as_integer(cx, args.get(cx, 2)).map_err(|m| cx.error_bytes(&m))?;
+    let wanted = make_sort_enum(decr, nalast);
+    if !is_known_sorted(wanted) {
+        return cx.build_scalar(out, Lgl(0));
     }
-    // makeSortEnum: NA `decr` is UNKNOWN_SORTEDNESS, which is never a
-    // wanted sort; otherwise increasing is positive
-    let done = decr != NA_INTEGER
-        && decr == 0
-        && match x.view() {
-            View::Int(v) => {
-                let v = v.as_slice().unwrap_or(&[]);
-                !v.is_empty() && v[0] != NA_INTEGER && v.windows(2).all(|w| w[1] >= w[0] && w[1] != NA_INTEGER)
-            }
-            _ => false,
-        };
+    let x_root = args.root(0);
+    let (t, is_rooted_alt, is_alt, sorted, no_na) = {
+        let x = x_root.bind(cx);
+        let t = x.sexptype();
+        if matches!(t, INTSXP | REALSXP) && x.needs_rooted_altrep() {
+            (t, true, true, robigo_rtcore::altrep::UNKNOWN_SORTEDNESS, false)
+        } else if matches!(t, INTSXP | REALSXP) {
+            (
+                t,
+                false,
+                x.is_altrep(),
+                x.known_sorted().unwrap_or(robigo_rtcore::altrep::UNKNOWN_SORTEDNESS),
+                x.known_no_na(),
+            )
+        } else {
+            (t, false, x.is_altrep(), robigo_rtcore::altrep::UNKNOWN_SORTEDNESS, false)
+        }
+    };
+    let (sorted, no_na) =
+        if is_rooted_alt { (cx.altrep_is_sorted(x_root)?, cx.altrep_no_na(x_root)?) } else { (sorted, no_na) };
+    let mut done = false;
+    if is_known_sorted(sorted) {
+        if sorted == wanted || (no_na && (sorted as i64 * wanted as i64) > 0) {
+            done = true;
+        }
+    }
+    // R: sort.c:471 — quick check for non-ALTREP increasing integer vectors without NAs.
+    if !done && t == INTSXP && wanted > 0 && !is_alt {
+        let x = x_root.bind(cx);
+        if let View::Int(v) = x.view() {
+            let v = v.as_slice().unwrap_or(&[]);
+            done = !v.is_empty() && v[0] != NA_INTEGER && v.windows(2).all(|w| w[1] >= w[0] && w[1] != NA_INTEGER);
+        }
+    }
     cx.build_scalar(out, Lgl(done as i32))
 }
 
@@ -1684,16 +1768,17 @@ pub fn do_xtfrm(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out:
     })
 }
 
-/// `.Internal(wrap_meta(x, srt, no_na))`: `x` itself (GNU R wraps it in an
-/// ALTREP wrapper that records its sortedness; robigo has no wrappers, and
-/// the values are the same), after GNU R's checks.
+/// `.Internal(wrap_meta(x, srt, no_na))`: validates `srt` and `no_na` and
+/// records sortedness and `no_na` metadata in standard vector header bits
+/// (cleared on any in-place write), giving `sorted_fpass`, `is.unsorted`,
+/// `anyNA`, and `anyDuplicated` O(1)/linear fast paths without wrapper overhead.
 // R: altclasses.c:do_wrap_meta, wrap_meta
 pub fn do_wrap_meta(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("wrap_meta", true).check_arity(cx, call, args)?;
-    let x = args.get(cx, 0);
+    let x_root = args.root(0);
+    let x = x_root.bind(cx);
     let wrappable = matches!(x.sexptype(), INTSXP | REALSXP | LGLSXP | CPLXSXP | RAWSXP | STRSXP | VECSXP);
-    // an object with attributes is returned as it is, unchecked
-    if wrappable && !crate::attrib::has_attrib(x) {
+    if wrappable {
         let (srt, _) = crate::coerce::vector::as_integer(cx, args.get(cx, 1)).map_err(|m| cx.error_bytes(&m))?;
         let (no_na, _) = crate::coerce::vector::as_integer(cx, args.get(cx, 2)).map_err(|m| cx.error_bytes(&m))?;
         if !matches!(srt, -2 | -1 | 0 | 1 | 2 | NA_INTEGER) {
@@ -1702,8 +1787,11 @@ pub fn do_wrap_meta(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
         if !(0..=1).contains(&no_na) {
             return Err(cx.error("no_na must be 0 or +1"));
         }
+        if matches!(x_root.bind(cx).sexptype(), INTSXP | REALSXP | LGLSXP | STRSXP) {
+            cx.set_sorted_meta(x_root, srt, no_na != 0);
+        }
     }
-    out.set(cx, args.get(cx, 0));
+    out.set(cx, x_root.bind(cx));
     Ok(())
 }
 

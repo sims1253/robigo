@@ -230,6 +230,8 @@ pub struct Isolate {
     pub(crate) env_writes: std::cell::OnceCell<crate::clib::EnvWrites>,
     #[persist(rebuild = "Cell::new(0)")]
     pub(crate) loader_depth: Cell<u32>,
+    #[persist(rebuild = "Cell::new(false)")]
+    pub(crate) own_classes_ready: Cell<bool>,
     #[persist(rebuild = "Cell::new(None)")]
     pub(crate) transition_mode: Cell<Option<crate::native::NativeTransition>>,
     /// Whether this isolate owns the process-global interrupt symbols and
@@ -2192,6 +2194,7 @@ impl OwnedIsolate {
             temp_dir: Default::default(),
             env_writes: std::cell::OnceCell::new(),
             loader_depth: Cell::new(0),
+            own_classes_ready: Cell::new(false),
             transition_mode: Cell::new(None),
             process_interrupts: Cell::new(false),
             frame_event_hook: Cell::new(None),

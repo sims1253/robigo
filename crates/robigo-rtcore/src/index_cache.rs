@@ -581,6 +581,7 @@ impl Cx {
                     d.offset(i).write(blank);
                 }
             }
+            v.clear_sorted_meta();
             v.set_std_len(newlen_i);
         }
         let iso = self.iso();

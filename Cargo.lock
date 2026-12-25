@@ -823,6 +823,7 @@ dependencies = [
  "robigo-kernels",
  "robigo-numerics",
  "robigo-rtcore",
+ "robigo-text",
  "trybuild",
 ]
 

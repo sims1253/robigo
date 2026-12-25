@@ -1732,15 +1732,22 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
             }
             // R: altclasses.c:deferred_string_Unserialize (base::deferred_string)
             if pkg == b"base" && cls.as_slice() == b"deferred_string" && t == STRSXP {
-                let arg = match state.bind(cx).as_cons() {
-                    Some(c) => s.root(cx, c.car()),
+                let (arg, ds_info) = match state.bind(cx).as_cons() {
+                    Some(c) => (s.root(cx, c.car()), Some(s.root(cx, c.cdr()))),
                     // R <= 4.4 serialized the data vector itself as the state.
-                    None => s.root(cx, state.bind(cx)),
+                    None => (s.root(cx, state.bind(cx)), None),
                 };
                 if !matches!(arg.bind(cx).sexptype(), INTSXP | REALSXP) {
                     return Err(self.inp.error(cx, "cannot unserialize this ALTREP object"));
                 }
-                let res = s.capture(cx, |cx, o| robigo_rtbuiltins::coerce::vector::coerce_vector(cx, arg, STRSXP, o))?;
+                // Normalize stream-supplied info to the documented shape:
+                // NIL cdr (or a non-INTSXP payload) rebuilds scipen/OutDec
+                // from current options, like the legacy (`None`) branch.
+                let ds_info = match ds_info {
+                    Some(i) if i.bind(cx).sexptype() == INTSXP => Some(i),
+                    _ => None,
+                };
+                let res = s.capture(cx, |cx, o| cx.new_deferred_string_with_info(arg, ds_info, o))?;
                 if attr.bind(cx).sexptype() != NILSXP {
                     let pairs: Vec<_> = {
                         let mut v = Vec::new();

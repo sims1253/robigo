@@ -95,6 +95,41 @@ fn scalar_of<'g>(cx: &'g Cx, x: Ref<'g>, i: usize) -> Option<Result<Ref<'g>, Nee
     })
 }
 
+#[cold]
+#[inline(never)]
+fn extract_subset_compact_int<'g>(
+    cx: &'g Cx,
+    x: Ref<'g>,
+    idx: &Subscript,
+    n: usize,
+    nx: i64,
+) -> Result<Ref<'g>, NeedGc> {
+    let (_, n1, inc) = x.compact_info();
+    let (n1, inc) = (n1 as i64, inc as i64);
+    cx.alloc_with(n, |i| {
+        let ii = idx.get(i);
+        if ii > 0 && ii <= nx { (n1 + (ii - 1) * inc) as i32 } else { NA_INTEGER }
+    })
+    .map(|v| v.finish().into())
+}
+
+#[cold]
+#[inline(never)]
+fn extract_subset_compact_real<'g>(
+    cx: &'g Cx,
+    x: Ref<'g>,
+    idx: &Subscript,
+    n: usize,
+    nx: i64,
+) -> Result<Ref<'g>, NeedGc> {
+    let (_, n1, inc) = x.compact_info();
+    cx.alloc_with(n, |i| {
+        let ii = idx.get(i);
+        if ii > 0 && ii <= nx { n1 + ((ii - 1) as f64) * inc } else { NA_REAL }
+    })
+    .map(|v| v.finish().into())
+}
+
 // R: subset.c:ExtractSubset
 pub fn extract_subset<'g>(cx: &'g Cx, x: Ref<'g>, idx: &Subscript) -> Result<Ref<'g>, NeedGc> {
     let n = idx.len();
@@ -102,13 +137,26 @@ pub fn extract_subset<'g>(cx: &'g Cx, x: Ref<'g>, idx: &Subscript) -> Result<Ref
     // the 0-based position of index i, or None
     let at = |i: usize| {
         let ii = idx.get(i);
-        (ii != subscript::NA_IDX && 0 < ii && ii <= nx).then(|| (ii - 1) as usize)
+        (ii > 0 && ii <= nx).then(|| (ii - 1) as usize)
     };
+    macro_rules! slice_at {
+        ($xs:expr, $i:expr, $na:expr) => {{
+            let ii = idx.get($i);
+            if ii > 0 {
+                match usize::try_from(ii - 1) {
+                    Ok(j) => $xs.get(j).copied().unwrap_or($na),
+                    Err(_) => $na,
+                }
+            } else {
+                $na
+            }
+        }};
+    }
     macro_rules! plain {
         ($v:expr, $na:expr) => {{
             let v = $v;
             match v.dataptr_or_null() {
-                Some(xs) => cx.alloc_with(n, |i| at(i).map_or($na, |j| xs[j])),
+                Some(xs) => cx.alloc_with(n, |i| slice_at!(xs, i, $na)),
                 None => cx.alloc_with(n, |i| at(i).map_or($na, |j| v.get(j))),
             }
             .map(|v| v.finish().into())
@@ -117,8 +165,16 @@ pub fn extract_subset<'g>(cx: &'g Cx, x: Ref<'g>, idx: &Subscript) -> Result<Ref
     match x.view() {
         View::Null => Ok(x),
         View::Lgl(v) => plain!(v, Lgl::NA),
-        View::Int(v) => plain!(v, NA_INTEGER),
-        View::Real(v) => plain!(v, NA_REAL),
+        View::Int(v) => match v.dataptr_or_null() {
+            Some(xs) => cx.alloc_with(n, |i| slice_at!(xs, i, NA_INTEGER)).map(|v| v.finish().into()),
+            None if x.is_compact_seq() => extract_subset_compact_int(cx, x, idx, n, nx),
+            None => cx.alloc_with(n, |i| at(i).map_or(NA_INTEGER, |j| v.get(j))).map(|v| v.finish().into()),
+        },
+        View::Real(v) => match v.dataptr_or_null() {
+            Some(xs) => cx.alloc_with(n, |i| slice_at!(xs, i, NA_REAL)).map(|v| v.finish().into()),
+            None if x.is_compact_seq() => extract_subset_compact_real(cx, x, idx, n, nx),
+            None => cx.alloc_with(n, |i| at(i).map_or(NA_REAL, |j| v.get(j))).map(|v| v.finish().into()),
+        },
         View::Cplx(v) => plain!(v, Rcomplex { r: NA_REAL, i: NA_REAL }),
         View::Raw(v) => plain!(v, 0u8),
         View::Str(v) => {
@@ -126,7 +182,7 @@ pub fn extract_subset<'g>(cx: &'g Cx, x: Ref<'g>, idx: &Subscript) -> Result<Ref
             let mut r = cx.alloc_vector::<Char<'g>>(n)?;
             let na = cx.na_string();
             for i in 0..n {
-                r.set(i, at(i).map_or(na, |j| xs[j]));
+                r.set(i, slice_at!(xs, i, na));
             }
             Ok(r.finish().into())
         }
@@ -134,8 +190,12 @@ pub fn extract_subset<'g>(cx: &'g Cx, x: Ref<'g>, idx: &Subscript) -> Result<Ref
             let xs = v.as_slice().unwrap();
             let mut r = if x.sexptype() == EXPRSXP { cx.alloc_expression(n)? } else { cx.alloc_vector::<Ref<'g>>(n)? };
             for i in 0..n {
-                if let Some(j) = at(i) {
-                    r.set(i, xs[j]);
+                let ii = idx.get(i);
+                if ii > 0
+                    && let Ok(j) = usize::try_from(ii - 1)
+                    && let Some(&elt) = xs.get(j)
+                {
+                    r.set(i, elt);
                 }
             }
             Ok(r.finish().into())
@@ -164,6 +224,8 @@ fn vector_subset_by(cx: &mut Cx, x: Root<'_>, s: Root<'_>, call: Root<'_>, out: 
     if x.bind(cx).needs_rooted_altrep() {
         return vector_subset_package_altrep(cx, x, &idx, call, out);
     }
+    let mut need_rooted_names = false;
+    let res = out.root();
     cx.build(out, |cx| {
         let xv = x.bind(cx);
         let r = extract_subset(cx, xv, &idx)?;
@@ -180,6 +242,10 @@ fn vector_subset_by(cx: &mut Cx, x: Root<'_>, s: Root<'_>, call: Root<'_>, out: 
                 .filter(|n| n.sexptype() != NILSXP)
         });
         if let Some(nm) = names {
+            if nm.needs_rooted_altrep() {
+                need_rooted_names = true;
+                return Ok(r);
+            }
             let tag = cx.sym(RSym::Names);
             a.install(Attr { tag, value: extract_subset(cx, nm, &idx)? });
         }
@@ -187,7 +253,12 @@ fn vector_subset_by(cx: &mut Cx, x: Root<'_>, s: Root<'_>, call: Root<'_>, out: 
             a.install(Attr { tag: sr.tag, value: extract_subset(cx, sr.value, &idx)? });
         }
         set_attrs(cx, r, &a)
-    })
+    })?;
+    if need_rooted_names {
+        let out = res.reset(cx);
+        return vector_subset_package_altrep(cx, x, &idx, call, out);
+    }
+    Ok(())
 }
 
 // R: subset.c:ExtractSubset (ALTVEC_EXTRACT_SUBSET)
@@ -200,6 +271,26 @@ fn extract_subset_package_altrep(
     call: Option<Root<'_>>,
     out: Out<'_>,
 ) -> RResult<()> {
+    // R: altclasses.c:deferred_string_Extract_subset — subset the underlying
+    // INTSXP/REALSXP source and wrap in a new deferred_string with the same info.
+    if !x.bind(cx).is_object()
+        && !attrib::has_attrib(x.bind(cx))
+        && cx.deferred_string_arg_and_info(x.bind(cx)).is_some()
+    {
+        return cx.scope(|cx, s| {
+            let (arg, info) = cx.deferred_string_arg_and_info(x.bind(cx)).unwrap();
+            let arg_r = s.root(cx, arg);
+            let info_r = s.root(cx, info);
+            let sub = s.capture(cx, |cx, o| {
+                if arg_r.bind(cx).needs_rooted_altrep() {
+                    extract_subset_package_altrep(cx, arg_r, idx, call, o)
+                } else {
+                    cx.build(o, |cx| extract_subset(cx, arg_r.bind(cx), idx))
+                }
+            })?;
+            cx.new_deferred_string_with_info(sub, Some(info_r), out)
+        });
+    }
     let nx = cx.altrep_length(x)?;
     let n = idx.len();
     cx.scope(|cx, s| {
@@ -351,7 +442,13 @@ fn vector_subset_package_altrep(
     out: Out<'_>,
 ) -> RResult<()> {
     cx.scope(|cx, s| {
-        let ansr = s.capture(cx, |cx, o| extract_subset_package_altrep(cx, x, idx, Some(call), o))?;
+        let ansr = s.capture(cx, |cx, o| {
+            if x.bind(cx).needs_rooted_altrep() {
+                extract_subset_package_altrep(cx, x, idx, Some(call), o)
+            } else {
+                cx.build(o, |cx| extract_subset(cx, x.bind(cx), idx))
+            }
+        })?;
         // Attach subsetted names (or 1-d array row names) and srcref if present on `x`
         // (matching GNU R's `VectorSubset`, which applies them unconditionally after `ExtractSubset`).
         if ansr.bind(cx).sexptype() != NILSXP {
@@ -980,11 +1077,35 @@ pub fn do_subset2_dflt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
             } else {
                 crate::builtin::length(cx, xr.bind(cx)).unwrap_or(0)
             };
-            let (off, warnings) = {
+            // Avoid a second `attrib::names` scan on the hot path: `Names::of`
+            // returns `Names::None` for an unexpanded `DeferredString` names
+            // attribute, so materialize and retry only when `names` came back
+            // empty on an attributed object with a character subscript.
+            let first_try = {
                 let cx = &*cx;
                 let xv = xr.bind(cx);
                 let names = Names::of(cx, xv);
-                get1index(cx, thesub.bind(cx), &names, nx, pok, (len > 1).then(|| len - 1))
+                if matches!(names, Names::None)
+                    && thesub.bind(cx).sexptype() == STRSXP
+                    && attrib::has_attrib(xv)
+                    && attrib::names(xv)
+                        .is_some_and(|nm| nm.is_altrep() && nm.own_class().is_some() && !nm.own_is_expanded())
+                {
+                    None
+                } else {
+                    Some(get1index(cx, thesub.bind(cx), &names, nx, pok, (len > 1).then(|| len - 1)))
+                }
+            };
+            let (off, warnings) = match first_try {
+                Some(res) => res,
+                None => {
+                    let nm_r = s.root(cx, attrib::names(xr.bind(cx)).expect("deferred names"));
+                    cx.materialize(nm_r)?;
+                    let cx = &*cx;
+                    let xv = xr.bind(cx);
+                    let names = Names::of(cx, xv);
+                    get1index(cx, thesub.bind(cx), &names, nx, pok, (len > 1).then(|| len - 1))
+                }
             }
             .map_err(|m| subscript::raise_get1(cx, Some(call), m))?;
             for (m, with_call) in warnings {

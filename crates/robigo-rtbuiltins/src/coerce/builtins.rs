@@ -1,4 +1,4 @@
-use super::vector::{coerce_vector, coerce_vector_with};
+use super::vector::{coerce_vector, coerce_vector_lazy};
 use crate::attrib::{self, Attrs};
 use crate::registry;
 use crate::util::check1arg;
@@ -139,7 +139,7 @@ pub(crate) fn ascommon(cx: &mut Cx, call: Root<'_>, u: Root<'_>, ty: u8, clear: 
     if is_vector || is_list || is_language || (t == SYMSXP && ty == EXPRSXP) {
         let res = out.root();
         if ty != ANYSXP && t != ty {
-            coerce_vector_with(cx, u, ty, !clear, out)?;
+            coerce_vector_lazy(cx, u, ty, !clear, out)?;
         } else {
             out.set(cx, uv);
         }
@@ -218,6 +218,12 @@ pub fn do_asatomic<const CODE: i32>(
             return without_attrib_altrep(cx, x, out);
         }
         return cx.build(out, |cx| without_attrib(cx, x.bind(cx)));
+    }
+    if ty == REALSXP
+        && x.bind(cx).own_class() == Some(robigo_rtcore::altrep::own::OwnClass::CompactIntseq)
+        && !attrib::has_attrib(x.bind(cx))
+    {
+        return cx.coerce_compact_to_real_lazy(x, out);
     }
     ascommon(cx, call, x, ty, true, out)
 }
@@ -416,8 +422,33 @@ fn is_family<'o>(
 
 // R: coerce.c:do_isna
 pub fn do_isna(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
-    let Some(out) = is_family(cx, crate::row!("is.na"), &IS_NA, call, args, env, out)? else { return Ok(()) };
+    let row = crate::row!("is.na");
+    row.check_arity(cx, call, args)?;
+    check1arg(cx, args, call, "x")?;
+    let Dispatched::Default(out) = dispatch_or_eval(cx, &IS_NA, call, args, env, out)? else { return Ok(()) };
     let x = args.root(0);
+    if x.bind(cx).needs_rooted_altrep() {
+        if let Some((arg, _)) = cx.deferred_string_arg_and_info(x.bind(cx)) {
+            if !arg.needs_rooted_altrep() {
+                return cx.build(out, |cx| {
+                    let xv = x.bind(cx);
+                    let (arg, _) = cx.deferred_string_arg_and_info(xv).unwrap();
+                    if arg.known_no_na() {
+                        let n = arg.len().expect("robigo: non-rooted deferred_string source has a length");
+                        return lgl_like(cx, xv, n, |_| false);
+                    }
+                    match arg.view() {
+                        View::Int(v) => lgl_like(cx, xv, v.len(), |i| v.get(i) == i32::MIN),
+                        View::Real(v) => lgl_like(cx, xv, v.len(), |i| robigo_text::is_na(v.get(i))),
+                        _ => unreachable!("robigo: deferred_string source is INTSXP or REALSXP"),
+                    }
+                });
+            }
+            cx.materialize(x)?;
+        } else {
+            return Err(not_yet(cx, Some(call), "is.na() of a package ALTREP vector"));
+        }
+    }
     let t = x.bind(cx).sexptype();
     let other = !matches!(t, LGLSXP | INTSXP | REALSXP | CPLXSXP | STRSXP | LISTSXP | VECSXP | RAWSXP | NILSXP);
     if other {
@@ -585,13 +616,25 @@ fn any_na(cx: &mut Cx, call: Root<'_>, x: Root<'_>, recursive: bool, env: Root<'
         });
     }
     let xv = x.bind(cx);
+    if xv.known_no_na() {
+        return Ok(false);
+    }
     let na = cx.na_string();
     Ok(match xv.view() {
         // (INTEGER_NO_NA, then ITERATE_BY_REGION: one of robigo's compact
         // sequences, reached in a list, is read by element)
-        View::Real(v) => v.elements().iter().any(|x| x.is_nan()),
-        View::Int(v) => v.elements().contains(&i32::MIN),
-        View::Lgl(v) => v.elements().iter().any(|x| x.0 == i32::MIN),
+        View::Real(v) => match v.dataptr_or_null() {
+            Some(s) => s.iter().any(|x| x.is_nan()),
+            None => (0..v.len()).any(|i| v.get(i).is_nan()),
+        },
+        View::Int(v) => match v.dataptr_or_null() {
+            Some(s) => s.contains(&i32::MIN),
+            None => (0..v.len()).any(|i| v.get(i) == i32::MIN),
+        },
+        View::Lgl(v) => match v.dataptr_or_null() {
+            Some(s) => s.iter().any(|x| x.0 == i32::MIN),
+            None => (0..v.len()).any(|i| v.get(i).0 == i32::MIN),
+        },
         View::Cplx(v) => v.as_slice().unwrap().iter().any(|z| z.r.is_nan() || z.i.is_nan()),
         View::Str(v) => v.as_slice().unwrap().contains(&na),
         View::Raw(_) | View::Null => false,
@@ -673,7 +716,7 @@ pub fn do_storage_mode(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
     }
     // coerceVector then SHALLOW_DUPLICATE_ATTRIB(ans, obj): an atomic
     // coercion keeps every attribute already
-    coerce_vector(cx, obj, ty, out)
+    coerce_vector_lazy(cx, obj, ty, true, out)
 }
 
 // R: coerce.c:do_docall
@@ -749,4 +792,77 @@ pub fn do_docall(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
         }
         cx.with_pp_excess(2, |cx| cx.eval_call(c, envir, out))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use robigo_rtcore::{Options, OwnedIsolate};
+
+    fn any_na_err(cx: &mut Cx, val: Root<'_>) -> String {
+        cx.scope(|cx, s| {
+            let call = s.root(cx, cx.nil());
+            let env = s.root(cx, cx.global_env());
+            let args = s.args(cx, &[val.bind(cx)], None);
+            let out = s.out(cx);
+            let err = do_any_na(cx, call, args, env, out).expect_err("expected anyNA error on non-vector");
+            let msg_out = s.out(cx);
+            let msg_root = msg_out.root();
+            cx.resolve_exit(err, Some(msg_out));
+            msg_root
+                .bind(cx)
+                .as_vector::<Char<'_>>()
+                .map(|v| String::from_utf8_lossy(v.get(0).bytes()).into_owned())
+                .unwrap_or_default()
+        })
+    }
+
+    #[test]
+    fn any_na_rejects_env_and_special_symbol_without_reading_aliased_extra_bits() {
+        let mut iso = OwnedIsolate::with_options(Options::default());
+        let cx = iso.cx();
+        cx.scope(|cx, s| {
+            // `globalenv()` and a fresh closure-like environment frame:
+            // `known_no_na()` / `known_sorted()` must ignore `extra::vector` bits
+            // on ENVSXP (which alias non-vector header bits).
+            let genv = s.root(cx, cx.global_env());
+            assert!(!genv.bind(cx).known_no_na());
+            assert_eq!(genv.bind(cx).known_sorted(), None);
+            assert_eq!(any_na_err(cx, genv), "anyNA() applied to non-(list or vector) of type 'environment'");
+
+            let frame = s.capture(cx, |cx, o| cx.build(o, |cx| cx.new_env(genv.bind(cx), false, 0))).unwrap();
+            assert!(!frame.bind(cx).known_no_na());
+            assert_eq!(frame.bind(cx).known_sorted(), None);
+            assert_eq!(any_na_err(cx, frame), "anyNA() applied to non-(list or vector) of type 'environment'");
+
+            // `quote(..1)` is a special symbol (`DDVAL`/special flags):
+            // `known_no_na()` / `known_sorted()` must ignore `extra::vector` bits on SYMSXP.
+            let dd1 = cx.install_rooted(s, b"..1").unwrap();
+            assert!(!dd1.bind(cx).known_no_na());
+            assert_eq!(dd1.bind(cx).known_sorted(), None);
+            assert_eq!(any_na_err(cx, dd1), "anyNA() applied to non-(list or vector) of type 'symbol'");
+        });
+    }
+
+    #[test]
+    fn is_na_on_deferred_string_real_treats_nan_as_false_and_na_as_true() {
+        let mut iso = OwnedIsolate::with_options(Options::default());
+        let cx = iso.cx();
+        cx.scope(|cx, s| {
+            let src = s
+                .capture(cx, |cx, o| {
+                    cx.build(o, |cx| Ok(cx.alloc_copy(&[1.0, f64::NAN, robigo_text::NA_REAL])?.finish().into()))
+                })
+                .unwrap();
+            let ds = s.capture(cx, |cx, o| cx.new_deferred_string(src, o)).unwrap();
+            let call = s.root(cx, cx.nil());
+            let env = s.root(cx, cx.global_env());
+            let args = s.args(cx, &[ds.bind(cx)], None);
+            let out = s.out(cx);
+            let res = out.root();
+            do_isna(cx, call, args, env, out).unwrap();
+            let lv = res.bind(cx).as_vector::<Lgl>().unwrap();
+            assert_eq!((0..lv.len()).map(|i| lv.get(i).0).collect::<Vec<_>>(), vec![0, 0, 1]);
+        });
+    }
 }

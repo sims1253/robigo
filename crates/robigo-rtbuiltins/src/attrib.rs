@@ -298,8 +298,7 @@ pub fn get_attrib<'g>(cx: &'g Cx, x: Ref<'g>, name: &[u8]) -> Result<Option<Ref<
         return Ok(names(x));
     }
     let v = get_value(x, name);
-    // (GNU R makes `1:n` a compact sequence, R_compact_intrange: here, in a
-    // `&Cx` build, a standard vector of the same elements)
+    // R: attrib.c:getAttrib — compact c(NA, n) row names return R_compact_intrange(1, n)
     if name == b"row.names"
         && let Some(s) = v
         && !s.is_altrep()
@@ -307,8 +306,11 @@ pub fn get_attrib<'g>(cx: &'g Cx, x: Ref<'g>, name: &[u8]) -> Result<Option<Ref<
         && xs.len() == 2
         && xs[0] == i32::MIN
     {
-        let n = xs[1].unsigned_abs() as usize;
-        return Ok(Some(cx.alloc_with(n, |i| (i + 1) as i32)?.finish().into()));
+        let n = xs[1].unsigned_abs() as i64;
+        if n == 0 {
+            return Ok(Some(cx.alloc_vector::<i32>(0)?.finish().into()));
+        }
+        return Ok(Some(cx.compact_intrange_ref(1, n)?));
     }
     Ok(v)
 }
@@ -329,6 +331,7 @@ pub fn do_attributes(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
 // R: attrib.c:R_getAttributes
 #[inline(always)]
 pub fn get_attributes(cx: &mut Cx, x: Root<'_>, out: Out<'_>) -> RResult<()> {
+    cx.ensure_own_classes()?;
     cx.build(out, |cx| {
         let xv = x.bind(cx);
         let list_names = if matches!(xv.sexptype(), LISTSXP | NILSXP) { get_attrib(cx, xv, b"names")? } else { None };
@@ -472,6 +475,9 @@ pub fn do_attr(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
     if mt == M::Partial && cx.warn_partial_match_attr() {
         partial_attr_warning(cx, call, &str, &tag)?;
     }
+    if tag == b"row.names" {
+        cx.ensure_own_classes()?;
+    }
     cx.build(out, |cx| Ok(get_attrib(cx, x.bind(cx), &tag)?.unwrap_or(cx.nil())))
 }
 
@@ -607,7 +613,7 @@ pub fn do_short_row_names(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Roo
                 let v = r.bind(cx).as_ints().expect("robigo: an expanded integer vector");
                 if v[0] == i32::MIN { v[1] } else { 2 }
             }
-            Some(r) => crate::coerce::xlength(r.bind(cx)) as i32,
+            Some(r) => crate::coerce::xlength_mut(cx, r)? as i32,
         };
         let n = if ty == 1 { n } else { n.wrapping_abs() };
         cx.build_scalar(out, n)
