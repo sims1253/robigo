@@ -1172,6 +1172,8 @@ unsafe fn parse_scalar_expr(
                     "-" => MINUSOP,
                     "*" => TIMESOP,
                     "/" => DIVOP,
+                    "%%" => MODOP,
+                    "%/%" => IDIVOP,
                     _ => return None,
                 };
                 let e1 = parse_scalar_expr(cx, a1.car(), shape, is_slot_frame, get_or_add_var, base_guards)?;

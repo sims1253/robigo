@@ -168,6 +168,110 @@ fn vector_subset_and_subassign_and_length() {
 }
 
 #[test]
+fn subassign_floor_arithmetic() {
+    let mut jit = jit_session(eager_verify_cfg());
+    let mut vm = jit_session(Config::disabled());
+    // GNU R 4.6.2: negatives require floor division, zero and NA indices
+    // leave y unchanged. NA_INTEGER (i32::MIN) with -1 must never reach sdiv.
+    let setup = r#"
+        a <- c(5L, 5L, -5L, 5L, -5L, 5L, NA_integer_, 5L)
+        b <- c(3L, 3L, 3L, -3L, -3L, 0L, -1L, NA_integer_)
+    "#;
+    jit.val(setup);
+    vm.val(setup);
+    for (op, expected) in [("%%", vec![0, 5, 4, 0, 3, 2]), ("%/%", vec![0, 4, 0, 0, 5, 0])] {
+        let code = format!(
+            r#"
+            y <- .Internal(vector("integer", 6L))
+            for (i in 1:8) y[(a[i] {op} b[i]) + 4L] <- i
+            y
+        "#
+        );
+        let before = native_jit::stats(jit.cx());
+        assert_eq!(jit.val(&code), Val::Int(expected));
+        assert_eq!(jit.val("y"), vm.val(&code));
+        let after = native_jit::stats(jit.cx());
+        assert!(after.loop_entries > before.loop_entries, "{op}: {after:?}");
+        assert!(after.loop_deopts > before.loop_deopts, "{op}: {after:?}");
+    }
+}
+
+#[test]
+fn subassign_floor_arithmetic_guards() {
+    let mut jit = jit_session(eager_verify_cfg());
+    let mut vm = jit_session(Config::disabled());
+    for op in ["%%", "%/%"] {
+        let code = format!(
+            r#"
+            f <- function() {{
+                y <- .Internal(vector("integer", 8L))
+                for (i in 1:16) y[((i - 1L) {op} 4L) + 1L] <- i
+                y
+            }}
+            f()
+        "#
+        );
+        let before = native_jit::stats(jit.cx());
+        assert_eq!(jit.val(&code), vm.val(&code));
+        let after = native_jit::stats(jit.cx());
+        assert!(after.loop_entries > before.loop_entries, "{op}: {after:?}");
+        if std::env::var("ROBIGO_NO_INPLACE").as_deref() != Ok("1") {
+            assert_eq!(after.loop_deopts, before.loop_deopts);
+        }
+        let doubles = code.replace("4L", "4.0");
+        assert_eq!(jit.val(&doubles), vm.val(&doubles));
+        // GNU R freezes these operators in existing bytecode. A fresh body
+        // compiled under the shadow must use the replacement instead.
+        let shadow = format!("`{op}` <- function(a, b) 6L; f()");
+        assert_eq!(jit.val(&shadow), vm.val(&shadow));
+        let fresh = code.replace("1:16", "1:15");
+        let expected = Val::Int(vec![0, 0, 0, 0, 0, 0, 15, 0]);
+        assert_eq!(jit.val(&fresh), expected);
+        assert_eq!(vm.val(&fresh), expected);
+    }
+}
+
+#[test]
+fn guarded_math_closures() {
+    let mut jit = jit_session(eager_verify_cfg());
+    let mut vm = jit_session(Config::disabled());
+    let code = r#"
+        f <- function(n, x) if (n <= 1) sqrt(x) else f(n - 1, x)
+        g <- function(n, x) if (n <= 1) log(x) else g(n - 1, x)
+        f(5, 4) + g(5, 1)
+    "#;
+    assert_eq!(jit.val(code), real(2.0));
+    assert_eq!(jit.val("f(5, 4) + g(5, 1)"), vm.val(code));
+    if !materialize_env() {
+        let st = native_jit::stats(jit.cx());
+        assert!(st.closures_compiled >= 2 && st.closure_entries >= 2, "{st:?}");
+    }
+    for call in ["f(5, NA_real_)", "f(5, NaN)", "f(5, Inf)", "g(5, 0)"] {
+        let bits = |v| match v {
+            Val::Real(xs) => xs[0].to_bits(),
+            _ => panic!("expected real result from {call}"),
+        };
+        assert_eq!(bits(jit.val(call)), bits(vm.val(call)), "{call}");
+    }
+    let warn = ".Internal(options(list(warn = 2L)))";
+    jit.val(warn);
+    vm.val(warn);
+    for call in ["bad <- -1; f(5, bad)", "g(5, bad)", r#"f(5, "a")"#] {
+        assert_eq!(jit.err(call), vm.err(call));
+    }
+    if !materialize_env() {
+        assert!(native_jit::stats(jit.cx()).closure_bails >= 2);
+    }
+    let shadow = r#"
+        sqrt <- function(x) -x
+        h <- function(n, x) if (n <= 1) sqrt(x) else h(n - 1, x)
+        c(f(5, 4), h(5, 9))
+    "#;
+    assert_eq!(jit.val(shadow), Val::Real(vec![-4.0, -9.0]));
+    assert_eq!(jit.val("c(f(5, 4), h(5, 9))"), vm.val(shadow));
+}
+
+#[test]
 fn subassign_shared_vector_deopts_and_copies() {
     let mut jit = jit_session(eager_verify_cfg());
     let mut vm = jit_session(Config::disabled());
