@@ -1052,6 +1052,12 @@ scripts/perf.py compare before.json after.json          # the gate
   not make any benchmark more than 0.5% slower.
 - **Wall time** against GNU R is the headline number, measured on an idle
   machine.
+- **`scripts/wall-check.py`** times the small programs of
+  `benchmarks/wall.toml` in both and fails when robigo's time is more than
+  a case's `ceiling` of GNU R's. It is for what a count cannot show: stalled
+  x87 stores and memory mappings once made `cor()` 50 and
+  `gsub(perl = TRUE)` 8 times slower than GNU R with ordinary counts. The
+  perf job runs it; add a case with each fix of that kind.
 - **A wrong answer is not fast.** A program whose output differs from GNU
   R's is reported as wrong and not counted.
 - **Pull requests run only the benchmarks their changed paths can

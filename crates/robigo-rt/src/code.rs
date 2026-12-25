@@ -2727,7 +2727,7 @@ pub unsafe fn decode(code: Sexp) -> Built {
     }
 }
 
-/// Write each `GetVar` and `SetVar` instruction's slot index (plus one)
+/// Write each `GetVar`, `GetVarMissOk` and `SetVar` instruction's slot index (plus one)
 /// into its `f`: the position of its symbol (`sym_of(e)`) in `shape`, or 0
 /// when the symbol has no slot there (or `shape` is R_NilValue). The VM
 /// reads and stores the slot directly when the frame is of this shape. A
@@ -2746,7 +2746,7 @@ unsafe fn index_slots(cx: &Cx, ins: *mut Ins, n: usize, shape: Sexp, sym_of: imp
         };
         for k in 0..n {
             let i = &mut *ins.add(k);
-            if matches!(i.op, crate::ir::Op::GetVar | crate::ir::Op::SetVar) {
+            if matches!(i.op, crate::ir::Op::GetVar | crate::ir::Op::GetVarMissOk | crate::ir::Op::SetVar) {
                 let sym = sym_of(i.e as usize);
                 i.f = match syms.iter().position(|&s| s == sym) {
                     Some(at) if at < u16::MAX as usize => at as u16 + 1,
@@ -3163,18 +3163,19 @@ pub(crate) unsafe fn make_shape(cx: &Cx, formals: Sexp, locals: &[Sexp]) -> Resu
     let nil = cx.nil().sexp();
     let mut syms: Vec<robigo_rtcore::Sym<'_>> = Vec::new();
     let mut f = formals;
+    let mut seen = robigo_rtcore::Seen::new();
     // SAFETY: the caller's contract; symbols are immortal.
     unsafe {
         while f != nil {
             let s = robigo_rtcore::Ref::from_sexp(f.tag(), cx).as_sym().expect("robigo: a formal that is not a symbol");
-            if !syms.contains(&s) {
+            if seen.is_first(&syms, s) {
                 syms.push(s);
             }
             f = f.cdr();
         }
         for &l in locals {
             let s = robigo_rtcore::Ref::from_sexp(l, cx).as_sym().expect("robigo: a local that is not a symbol");
-            if !syms.contains(&s) {
+            if seen.is_first(&syms, s) {
                 syms.push(s);
             }
         }

@@ -1,0 +1,18 @@
+Warning message:
+In rpois(600, c(rep(4, 299), 1e+10, NA)) : NAs produced
+Warning message:
+In rpois(3, c(1, NA, -1)) : NAs produced
+Warning message:
+In runif(4, 0, c(1, NA, -1, Inf)) : NAs produced
+Warning message:
+In runif(3, numeric()) : NAs produced
+Warning message:
+In rpois(2, integer()) : NAs produced
+Warning message:
+In rnorm("a") : NAs introduced by coercion
+Warning message:
+In RNGkind(k) :
+  RNGkind: Marsaglia-Multicarry has poor statistical properties
+Warning message:
+In set.seed(1, sample.kind = "Rounding") :
+  non-uniform 'Rounding' sampler used

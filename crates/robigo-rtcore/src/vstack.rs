@@ -128,6 +128,12 @@ impl Slot {
         // object's word ([`Slot::object`]'s contract).
         (self.tag == Tag::Object as u64).then(|| unsafe { Sexp::from_ptr(self.word) })
     }
+    /// Whether the slot's word is `addr`: true of every slot that holds the object there,
+    /// and of a scalar whose bits happen to be that address.
+    #[inline(always)]
+    pub fn has_word(&self, addr: usize) -> bool {
+        self.word.addr() == addr
+    }
     /// A mark the evaluator leaves on its own slots: a word that is neither
     /// an object (nothing traces it) nor a value ([`Slot::tag`] names no
     /// such slot, and no register or root holds one). robigo-rt's VM heads

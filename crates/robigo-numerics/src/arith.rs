@@ -19,12 +19,6 @@ pub fn fmod_warns(x1: f64, x2: f64) -> bool {
     q.is_finite() && q.abs() * C_EPS > 1.0
 }
 
-/// `floorl`.
-fn floorl(x: LDouble) -> LDouble {
-    let r = x.rint();
-    if r > x { r - 1.0 } else { r }
-}
-
 /// `x1 %% x2` (without its warning: see [`fmod_warns`]).
 // R: arithmetic.c:myfmod
 #[inline]
@@ -53,9 +47,7 @@ pub fn myfmod(x1: f64, x2: f64) -> f64 {
 
 fn myfmod_ld(x1: f64, x2: f64) -> f64 {
     let q = crate::sse::hw_div(x1, x2);
-    let x2l = LDouble::from_f64(x2);
-    let tmp = LDouble::from_f64(x1) - LDouble::from_f64(q.floor()) * x2l;
-    (tmp - floorl(tmp / x2l) * x2l).to_f64()
+    LDouble::fmod_rest(x1, x2, q.floor())
 }
 
 /// `x1 %/% x2`.
@@ -83,9 +75,7 @@ const TWO_53: f64 = 9007199254740992.0;
 
 /// [`myfloor`]'s general case, in long double.
 fn myfloor_ld(x1: f64, x2: f64, q: f64) -> f64 {
-    let fq = LDouble::from_f64(q.floor());
-    let tmp = LDouble::from_f64(x1) - fq * LDouble::from_f64(x2);
-    (fq + floorl(tmp / LDouble::from_f64(x2))).to_f64()
+    LDouble::floor_div_rest(x1, x2, q.floor())
 }
 
 #[cfg(test)]

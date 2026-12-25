@@ -1340,6 +1340,12 @@ fn growable_locked_binding_saturates_refcnt_on_every_read_path() {
                 assert!(matches!(b, robigo_rtcore::RawBinding::Value(_)));
                 assert!(cx.shared(v.bind(cx)), "var_lookup_raw must saturate refcnt");
             }
+            // 3b. frame_lookup_raw (hands the binding to the general read)
+            {
+                let (f, x, _v) = bind_growable(cx, s, g, sh, is_hashed);
+                let b = unsafe { cx.frame_lookup_raw(x.bind(cx).sexp(), f.bind(cx).sexp()) };
+                assert!(matches!(b, robigo_rtcore::RawBinding::Special));
+            }
             // 4. frame_slot_raw (slot frames only: growably-locked slots are
             //    cell-backed, so `frame_slot_raw` returns `None` and the VM
             //    falls through to `slot_lookup_raw` / `var_lookup_raw` which

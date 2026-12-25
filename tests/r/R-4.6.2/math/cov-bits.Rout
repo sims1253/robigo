@@ -1,0 +1,246 @@
+[1] "0x1.634b4de227854p-1"   "-0x1.ffa776a294f86p+23" "-0x1.ee2cd85634279p-8" 
+[4] "-0x1.ffa776a294f86p+23" "0x1.e7683f73c821bp+52"  "-0x1.3a7de43250608p+19"
+[7] "-0x1.ee2cd85634279p-8"  "-0x1.3a7de43250608p+19" "0x1.3b1c7151a5042p-4"  
+[1] "0x1p+0"                "-0x1.bd227c1917317p-3" "-0x1.0b5992440ff76p-5"
+[4] "-0x1.bd227c1917317p-3" "0x1p+0"                "-0x1.9addfc9b320fcp-6"
+[7] "-0x1.0b5992440ff76p-5" "-0x1.9addfc9b320fcp-6" "0x1p+0"               
+[1] "-0x1.32c4a915cbfefp-5" "0x1.982defb65486dp+23" "0x1.8f1b5a610854fp-5" 
+[4] "0x1.40f9592765ec2p+1"  "0x1.aa8ea2f8ae102p+25" "-0x1.1f0cec7d89d8ap-5"
+[1] "-0x1.ca1eb9503be93p-5" "0x1.70012569b145fp-3"  "0x1.bf833ab6878d2p-3" 
+[4] "0x1.07ace2ec56ecfp-2"  "0x1.a718d4681d30fp-5"  "-0x1.621b836b8d8cep-7"
+[1] "0x1.aa82822c6c16bp-1"
+[1] "0x1.e7683f73c821bp+52"
+everything pearson 
+[1] "NA"                   "NA"                   "NA"                  
+[4] "NA"                   "NA"                   "NA"                  
+[7] "NA"                   "NA"                   "0x1.3b1c7151a5042p-4"
+[1] "NA" "NA" "NA" "NA" "NA" "NA"
+[1] "0x1p+0" "NA"     "NA"     "NA"     "0x1p+0" "NA"     "NA"     "NA"    
+[9] "0x1p+0"
+everything kendall 
+[1] "NA"         "NA"         "NA"         "NA"         "NA"        
+[6] "NA"         "NA"         "NA"         "0x1.86p+10"
+[1] "NA" "NA" "NA" "NA" "NA" "NA"
+everything spearman 
+[1] "NA"                   "NA"                   "NA"                  
+[4] "NA"                   "NA"                   "NA"                  
+[7] "NA"                   "NA"                   "0x1.1155555555555p+7"
+[1] "NA" "NA" "NA" "NA" "NA" "NA"
+[1] "0x1p+0" "NA"     "NA"     "NA"     "0x1p+0" "NA"     "NA"     "NA"    
+[9] "0x1p+0"
+complete.obs pearson 
+[1] "0x1.5f77923e6fbf1p-1"   "-0x1.1332f461e48b5p+24" "0x1.d84ef49c690d8p-8"  
+[4] "-0x1.1332f461e48b5p+24" "0x1.0751f509765b5p+53"  "-0x1.58b89ad3357ddp+19"
+[7] "0x1.d84ef49c690d8p-8"   "-0x1.58b89ad3357ddp+19" "0x1.3f94ca059107p-4"   
+[1] "-0x1.4c708efa480c2p-6" "0x1.6f0e5410e6c56p-3"  "0x1.de6ff0cad519ap-3" 
+[4] "0x1.65bd1bf698b16p-2"  "0x1.a0647e888d2aap-9"  "0x1.a984925c1b7fdp-5" 
+[1] "0x1p+0"                "-0x1.cba3fdc5359cep-3" "0x1.e3cde9da26463p-6" 
+[4] "-0x1.cba3fdc5359cep-3" "0x1p+0"                "-0x1.77c03fbe6cdfbp-6"
+[7] "0x1.e3cde9da26463p-6"  "-0x1.77c03fbe6cdfbp-6" "0x1p+0"               
+complete.obs kendall 
+[1] "0x1.4dp+10" "-0x1.78p+7" "0x1.2p+5"   "-0x1.78p+7" "0x1.4dp+10"
+[6] "-0x1.6p+5"  "0x1.2p+5"   "-0x1.6p+5"  "0x1.4dp+10"
+[1] "-0x1.1e11e11e11e11p-5" "0x1.4b94b94b94b94p-3"  "0x1.041041041040fp-3" 
+[4] "0x1.c09c09c09c09bp-3"  "0x1.6c16c16c16c16p-6"  "0x1.6c16c16c16c16p-5" 
+[1] "0x1p+0"                "-0x1.2492492492491p-3" "0x1.a01a01a01a019p-6" 
+[4] "-0x1.2492492492491p-3" "0x1p+0"                "-0x1.3813813813813p-5"
+[7] "0x1.a01a01a01a019p-6"  "-0x1.3813813813813p-5" "0x1p+0"               
+complete.obs spearman 
+[1] "0x1.d4aaaaaaaaaabp+6"  "-0x1.66aaaaaaaaaabp+4" "0x1.7555555555555p+1" 
+[4] "-0x1.66aaaaaaaaaabp+4" "0x1.d4aaaaaaaaaabp+6"  "-0x1.faaaaaaaaaaabp+2"
+[7] "0x1.7555555555555p+1"  "-0x1.faaaaaaaaaaabp+2" "0x1.d4aaaaaaaaaabp+6" 
+[1] "-0x1.bacf914c1bad1p-6" "0x1.ed6af25c1ed6cp-3"  "0x1.5ade53f315adfp-3" 
+[4] "0x1.5339869f5533ap-2"  "0x1.3813813813814p-5"  "0x1.17647d3311765p-4" 
+[1] "0x1p+0"                "-0x1.9238461c99239p-3" "0x1.4082bc1014083p-6" 
+[4] "-0x1.9238461c99239p-3" "0x1p+0"                "-0x1.21ef86c1121fp-4" 
+[7] "0x1.4082bc1014083p-6"  "-0x1.21ef86c1121fp-4"  "0x1p+0"               
+na.or.complete pearson 
+[1] "0x1.5f77923e6fbf1p-1"   "-0x1.1332f461e48b5p+24" "0x1.d84ef49c690d8p-8"  
+[4] "-0x1.1332f461e48b5p+24" "0x1.0751f509765b5p+53"  "-0x1.58b89ad3357ddp+19"
+[7] "0x1.d84ef49c690d8p-8"   "-0x1.58b89ad3357ddp+19" "0x1.3f94ca059107p-4"   
+[1] "-0x1.4c708efa480c2p-6" "0x1.6f0e5410e6c56p-3"  "0x1.de6ff0cad519ap-3" 
+[4] "0x1.65bd1bf698b16p-2"  "0x1.a0647e888d2aap-9"  "0x1.a984925c1b7fdp-5" 
+[1] "0x1p+0"                "-0x1.cba3fdc5359cep-3" "0x1.e3cde9da26463p-6" 
+[4] "-0x1.cba3fdc5359cep-3" "0x1p+0"                "-0x1.77c03fbe6cdfbp-6"
+[7] "0x1.e3cde9da26463p-6"  "-0x1.77c03fbe6cdfbp-6" "0x1p+0"               
+na.or.complete kendall 
+[1] "0x1.4dp+10" "-0x1.78p+7" "0x1.2p+5"   "-0x1.78p+7" "0x1.4dp+10"
+[6] "-0x1.6p+5"  "0x1.2p+5"   "-0x1.6p+5"  "0x1.4dp+10"
+[1] "-0x1.1e11e11e11e11p-5" "0x1.4b94b94b94b94p-3"  "0x1.041041041040fp-3" 
+[4] "0x1.c09c09c09c09bp-3"  "0x1.6c16c16c16c16p-6"  "0x1.6c16c16c16c16p-5" 
+[1] "0x1p+0"                "-0x1.2492492492491p-3" "0x1.a01a01a01a019p-6" 
+[4] "-0x1.2492492492491p-3" "0x1p+0"                "-0x1.3813813813813p-5"
+[7] "0x1.a01a01a01a019p-6"  "-0x1.3813813813813p-5" "0x1p+0"               
+na.or.complete spearman 
+[1] "0x1.d4aaaaaaaaaabp+6"  "-0x1.66aaaaaaaaaabp+4" "0x1.7555555555555p+1" 
+[4] "-0x1.66aaaaaaaaaabp+4" "0x1.d4aaaaaaaaaabp+6"  "-0x1.faaaaaaaaaaabp+2"
+[7] "0x1.7555555555555p+1"  "-0x1.faaaaaaaaaaabp+2" "0x1.d4aaaaaaaaaabp+6" 
+[1] "-0x1.bacf914c1bad1p-6" "0x1.ed6af25c1ed6cp-3"  "0x1.5ade53f315adfp-3" 
+[4] "0x1.5339869f5533ap-2"  "0x1.3813813813814p-5"  "0x1.17647d3311765p-4" 
+[1] "0x1p+0"                "-0x1.9238461c99239p-3" "0x1.4082bc1014083p-6" 
+[4] "-0x1.9238461c99239p-3" "0x1p+0"                "-0x1.21ef86c1121fp-4" 
+[7] "0x1.4082bc1014083p-6"  "-0x1.21ef86c1121fp-4"  "0x1p+0"               
+pairwise.complete.obs pearson 
+[1] "0x1.6b4471db244b8p-1"   "-0x1.1332f461e48b5p+24" "-0x1.283c3ff893597p-7" 
+[4] "-0x1.1332f461e48b5p+24" "0x1.00379dd857a5cp+53"  "-0x1.46d8b853c868ap+19"
+[7] "-0x1.283c3ff893597p-7"  "-0x1.46d8b853c868ap+19" "0x1.3b1c7151a5042p-4"  
+[1] "-0x1.90838521082aap-5" "0x1.8240d586581fbp-3"  "0x1.db3bf068b0858p-3" 
+[4] "0x1.348086c9415e6p-2"  "0x1.3630d1151000ap-9"  "0x1.f6b6e8fa30a94p-6" 
+[1] "0x1p+0"                "-0x1.cba3fdc5359cep-3" "-0x1.464aba4cc94eep-5"
+[4] "-0x1.cba3fdc5359cep-3" "0x1p+0"                "-0x1.a180f429af9f4p-6"
+[7] "-0x1.464aba4cc94eep-5" "-0x1.a180f429af9f4p-6" "0x1p+0"               
+pairwise.complete.obs kendall 
+[1] "-0x1.990c177e1990dp-5" "0x1.52421d3695242p-3"  "0x1.010953f39010ap-3" 
+[4] "0x1.83759f2298375p-3"  "0x1.ec0313381ec03p-7"  "0x1.1f7047dc11f71p-6" 
+[1] "0x1.fffffffffffffp-1"  "-0x1.2492492492491p-3" "-0x1.a38146481a38p-7" 
+[4] "-0x1.2492492492491p-3" "0x1.fffffffffffffp-1"  "-0x1.2ef9cf3412ef9p-6"
+[7] "-0x1.a38146481a38p-7"  "-0x1.2ef9cf3412ef9p-6" "0x1p+0"               
+pairwise.complete.obs spearman 
+[1] "-0x1.d052ea3c1d053p-5" "0x1.f68831865f688p-3"  "0x1.641eadb4f641fp-3" 
+[4] "0x1.1fd974ab51fd9p-2"  "0x1.c29454f81c294p-6"  "0x1.a53545db1a535p-6" 
+[1] "0x1.fffffffffffffp-1"  "-0x1.9238461c99239p-3" "-0x1.0f9a42d610f9ap-5"
+[4] "-0x1.9238461c99239p-3" "0x1.fffffffffffffp-1"  "-0x1.bbb50a561bbb4p-5"
+[7] "-0x1.0f9a42d610f9ap-5" "-0x1.bbb50a561bbb4p-5" "0x1.ffffffffffffep-1" 
+W: the standard deviation is zero 
+     [,1] [,2]
+[1,]    1   NA
+[2,]   NA    1
+[1] NA
+[1] NA
+[1] NA
+[1] "no complete element pairs"
+[1] NA
+[1] NA
+[1] "missing observations in cov/cor"
+[1] NaN
+[1] 0.8944272
+W: the standard deviation is zero 
+[1] NA
+W: probable complete loss of accuracy in modulus 
+ [1]  1.000000e-01  3.053113e-16  4.449463e-02  0.000000e+00  1.000000e-01
+ [6]  0.000000e+00  0.000000e+00           NaN            NA  1.000000e-01
+[11] 1.000000e-310  8.900000e-02
+ [1] "0x1.9999999999984p-4"    "0x1.6p-52"              
+ [3] "0x1.6c8p-5"              "0x0p+0"                 
+ [5] "0x1.9999999999998p-4"    "0x0p+0"                 
+ [7] "0x0p+0"                  "NaN"                    
+ [9] "NA"                      "0x1.999999999997ep-4"   
+[11] "0x0.012688b70e62bp-1022" "0x1.6c8b4395544p-4"     
+ [1] "0x1.bp+5"               "-0x1.b8p+5"             "0x1.1c37937e08002p+53" 
+ [4] "0x1.ddd4baa009303p+999" "0x1p+1"                 "0x0p+0"                
+ [7] "0x0p+0"                 "Inf"                    "NA"                    
+[10] "0x1.14p+6"              "0x0p+0"                 "0x1.2d687p+20"         
+W: probable complete loss of accuracy in modulus 
+ [1] -3.053113e-16 -1.000000e-01 -5.550537e-02  0.000000e+00 -2.775558e-17
+ [6]  0.000000e+00  0.000000e+00           NaN            NA -3.885781e-16
+[11]  0.000000e+00 -1.100000e-02
+ [1] "-0x1.6p-52"            "-0x1.9999999999984p-4" "-0x1.c6b3333333334p-5"
+ [4] "0x0p+0"                "-0x1p-55"              "0x0p+0"               
+ [7] "0x0p+0"                "NaN"                   "NA"                   
+[10] "-0x1.cp-52"            "0x0p+0"                "-0x1.6872b0222bp-7"   
+ [1] "-0x1.b8p+5"              "0x1.bp+5"               
+ [3] "-0x1.1c37937e08002p+53"  "-0x1.ddd4baa009303p+999"
+ [5] "-0x1.8p+1"               "0x0p+0"                 
+ [7] "0x0p+0"                  "-Inf"                   
+ [9] "NA"                      "-0x1.18p+6"             
+[11] "-0x1p+0"                 "-0x1.2d688p+20"         
+W: probable complete loss of accuracy in modulus 
+ [1]  1.50e+00  5.00e-01  5.00e-01  0.00e+00  3.00e-01  0.00e+00  0.00e+00
+ [8]       NaN        NA  1.00e+00 1.00e-310  7.89e-01
+ [1] "0x1.8p+0"                "0x1p-1"                 
+ [3] "0x1p-1"                  "0x0p+0"                 
+ [5] "0x1.3333333333333p-2"    "0x0p+0"                 
+ [7] "0x0p+0"                  "NaN"                    
+ [9] "NA"                      "0x1p+0"                 
+[11] "0x0.012688b70e62bp-1022" "0x1.93f7ced92p-1"       
+ [1] "0x1p+1"                 "-0x1.8p+1"              "0x1.c6bf52634p+48"     
+ [4] "0x1.7e43c8800759cp+995" "0x0p+0"                 "0x0p+0"                
+ [7] "0x0p+0"                 "Inf"                    "NA"                    
+[10] "0x1.8p+1"               "0x0p+0"                 "0x1.e24p+15"           
+W: probable complete loss of accuracy in modulus 
+ [1] -1.900000 -1.800000 -2.247986  0.000000 -3.400000  0.000000  0.000000
+ [8]       NaN        NA -0.400000  0.000000 -1.111000
+ [1] "-0x1.e666666666668p+0" "-0x1.cccccccccccccp+0" "-0x1.1fbep+1"         
+ [4] "0x0p+0"                "-0x1.b333333333334p+1" "0x0p+0"               
+ [7] "0x0p+0"                "NaN"                   "NA"                   
+[10] "-0x1.99999999999ap-2"  "0x0p+0"                "-0x1.1c6a7ef9dceap+0" 
+ [1] "-0x1p+1"                 "0x1p+0"                 
+ [3] "-0x1.eb9e66e7d67ep+47"   "-0x1.9d425c3761e47p+994"
+ [5] "-0x1p+0"                 "0x0p+0"                 
+ [7] "0x0p+0"                  "-Inf"                   
+ [9] "NA"                      "-0x1p+1"                
+[11] "-0x1p+0"                 "-0x1.04aep+15"          
+ [1]  5.500000e+00           Inf  1.000000e+15 1.000000e+300  3.000000e-01
+ [6]  0.000000e+00  0.000000e+00           NaN            NA  7.000000e+00
+[11] 1.000000e-310  1.234568e+05
+ [1] "0x1.6p+2"                "Inf"                    
+ [3] "0x1.c6bf526340004p+49"   "0x1.7e43c8800759cp+996" 
+ [5] "0x1.3333333333333p-2"    "-0x0p+0"                
+ [7] "0x0p+0"                  "NaN"                    
+ [9] "NA"                      "0x1.cp+2"               
+[11] "0x0.012688b70e62bp-1022" "0x1.e240c9fbe76c9p+16"  
+ [1] "0x0p+0"  "-0x1p+0" "0x0p+0"  "0x0p+0"  "0x0p+0"  "0x0p+0"  "0x0p+0" 
+ [8] "NaN"     "NA"      "0x0p+0"  "0x0p+0"  "0x0p+0" 
+ [1] -Inf -5.5 -Inf -Inf -Inf  0.0  0.0  NaN   NA -Inf -Inf -Inf
+ [1] "-Inf"      "-0x1.6p+2" "-Inf"      "-Inf"      "-Inf"      "-0x0p+0"  
+ [7] "0x0p+0"    "NaN"       "NA"        "-Inf"      "-Inf"      "-Inf"     
+ [1] "-0x1p+0" "0x0p+0"  "-0x1p+0" "-0x1p+0" "-0x1p+0" "0x0p+0"  "0x0p+0" 
+ [8] "NaN"     "NA"      "-0x1p+0" "-0x1p+0" "-0x1p+0"
+ [1] NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN
+ [1] "NaN" "NaN" "NaN" "NaN" "NaN" "NaN" "NaN" "NaN" "NaN" "NaN" "NaN" "NaN"
+ [1] "Inf"  "-Inf" "Inf"  "Inf"  "Inf"  "NaN"  "NaN"  "Inf"  "NA"   "Inf" 
+[11] "Inf"  "Inf" 
+W: probable complete loss of accuracy in modulus 
+W: probable complete loss of accuracy in modulus 
+ [1]  1.000000e-05  4.497271e-16  6.777344e-06  0.000000e+00  1.000000e-05
+ [6]  0.000000e+00  0.000000e+00           NaN            NA  1.000000e-05
+[11] 1.000000e-310  9.999994e-06
+ [1] "0x1.4f8b588df5bf1p-17"   "0x1.034p-51"            
+ [3] "0x1.c6d1e108c5ae8p-18"   "0x0p+0"                 
+ [5] "0x1.4f8b588e316cp-17"    "0x0p+0"                 
+ [7] "0x0p+0"                  "NaN"                    
+ [9] "NA"                      "0x1.4f8b588de40f1p-17"  
+[11] "0x0.012688b70e62bp-1022" "0x1.4f8b4bd2368f1p-17"  
+ [1] "0x1.0c8dep+19"           "-0x1.0c8ep+19"          
+ [3] "0x1.5af1d78b58c43p+66"   "0x1.23a516e82d9bap+1013"
+ [5] "0x1.d4bcp+14"            "0x0p+0"                 
+ [7] "0x0p+0"                  "Inf"                    
+ [9] "NA"                      "0x1.55cbep+19"          
+[11] "0x0p+0"                  "0x1.6fee0e198p+33"      
+W: probable complete loss of accuracy in modulus 
+ [1]  5.500000e+00  1.000000e+17  1.000000e+15  0.000000e+00  3.000000e-01
+ [6]  0.000000e+00  0.000000e+00           NaN            NA  7.000000e+00
+[11] 1.000000e-310  1.234568e+05
+ [1] "0x1.6p+2"                "0x1.6345785d8ap+56"     
+ [3] "0x1.c6bf526340004p+49"   "0x0p+0"                 
+ [5] "0x1.3333333333333p-2"    "0x0p+0"                 
+ [7] "0x0p+0"                  "NaN"                    
+ [9] "NA"                      "0x1.cp+2"               
+[11] "0x0.012688b70e62bp-1022" "0x1.e240c9fbe76c9p+16"  
+ [1] "0x0p+0"                 "-0x1p+0"                "0x0p+0"                
+ [4] "0x1.137367c236c65p+940" "0x0p+0"                 "0x0p+0"                
+ [7] "0x0p+0"                 "Inf"                    "NA"                    
+[10] "0x0p+0"                 "0x0p+0"                 "0x0p+0"                
+W: probable complete loss of accuracy in modulus 
+W: probable complete loss of accuracy in modulus 
+W: probable complete loss of accuracy in modulus 
+W: probable complete loss of accuracy in modulus 
+W: probable complete loss of accuracy in modulus 
+ [1]   0.000000e+00   0.000000e+00            NaN            NaN   1.880791e-37
+ [6]   0.000000e+00   0.000000e+00            NaN             NA  -3.009266e-36
+[11]  1.000000e-310   0.000000e+00
+ [1] "0x0p+0"                  "0x0p+0"                 
+ [3] "NaN"                     "NaN"                    
+ [5] "0x1p-122"                "0x0p+0"                 
+ [7] "0x0p+0"                  "NaN"                    
+ [9] "NA"                      "-0x1p-118"              
+[11] "0x0.012688b70e62bp-1022" "0x0p+0"                 
+ [1] "0x1.06ce99d8050dbp+999"  "-0x1.06ce99d8050dbp+999"
+ [3] "Inf"                     "Inf"                    
+ [5] "0x1.cab7bd666f387p+994"  "0x0p+0"                 
+ [7] "0x0p+0"                  "Inf"                    
+ [9] "NA"                      "0x1.4e7b4f70066e8p+999" 
+[11] "0x0p+0"                  "0x1.680e2f0746261p+1013"
+[1] "-0x1.ff4352dep+1"
+[1] "-0x1.2c6c47ap+30"
+[1] "0x1.8a3d1cf0cc872p+6"

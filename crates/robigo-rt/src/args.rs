@@ -2035,12 +2035,13 @@ fn prepare_inner<'s: 'r, 'r, 'a, const GENERIC: bool, const DEFERRED: bool>(
             // (read after the list's allocation: nothing below collects)
             let codes = codes_now();
             let ftags_s = ftags.as_slice();
+            let mut seen = robigo_rtcore::Seen::new();
             for i in 0..ftags_s.len() {
                 // R: duplicate formal names are shadowed by the first formal
                 // of that name (`code::make_shape` deduplicates them in order
                 // into the prefix of `shape`). Avoid touching `code::shape` on
                 // the hot path so common 0..2-formal calls pay almost nothing.
-                if i > 0 && ftags_s[..i].contains(&ftags_s[i]) {
+                if i > 0 && !seen.is_first(&ftags_s[..i], ftags_s[i]) {
                     std::hint::cold_path();
                     continue;
                 }
