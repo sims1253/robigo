@@ -20,7 +20,9 @@ use crate::isolate::Cx;
 use robigo_heap::Sexp;
 
 pub(crate) const NAME_MIN_LEN: usize = 16;
-const NAME_SLOTS: usize = 4;
+// Enough for a rotation of columns without evicting each on its first
+// sight. Tables are still lazy and hold only u32 positions.
+const NAME_SLOTS: usize = 16;
 
 pub(crate) const ATTR_MIN_LEN: usize = 32;
 const ATTR_SLOTS: usize = 2;
@@ -59,6 +61,7 @@ struct NameSlot {
     /// Raw identity of the `STRSXP` vector (compared against a live `Ref`, never dereferenced).
     sexp: usize,
     len: usize,
+    last_used: u64,
     /// Power-of-two open-addressed table of 0-based indices (`u32::MAX` = empty).
     /// Empty (`Vec::new()`) on first sight unless `hash_now` was requested.
     table: Vec<u32>,
@@ -284,14 +287,14 @@ pub(crate) struct IndexCache {
     gc_gen: u64,
     utf8_locale: bool,
     names: Vec<NameSlot>,
-    names_next: usize,
+    name_clock: u64,
     attrs: Vec<AttrSlot>,
     attrs_next: usize,
 }
 
 impl IndexCache {
     pub(crate) const fn new() -> Self {
-        IndexCache { gc_gen: 0, utf8_locale: false, names: Vec::new(), names_next: 0, attrs: Vec::new(), attrs_next: 0 }
+        IndexCache { gc_gen: 0, utf8_locale: false, names: Vec::new(), name_clock: 0, attrs: Vec::new(), attrs_next: 0 }
     }
 
     #[inline]
@@ -307,7 +310,7 @@ impl IndexCache {
             self.utf8_locale = utf8_locale;
             if !self.names.is_empty() {
                 self.names.clear();
-                self.names_next = 0;
+                self.name_clock = 0;
                 has_names.set(false);
             }
             if !self.attrs.is_empty() {
@@ -319,7 +322,7 @@ impl IndexCache {
             self.utf8_locale = utf8_locale;
             if !self.names.is_empty() {
                 self.names.clear();
-                self.names_next = 0;
+                self.name_clock = 0;
                 has_names.set(false);
             }
         }
@@ -327,7 +330,7 @@ impl IndexCache {
 
     pub(crate) fn clear(&mut self, has_names: &std::cell::Cell<bool>, has_attrs: &std::cell::Cell<bool>) {
         self.names.clear();
-        self.names_next = 0;
+        self.name_clock = 0;
         self.attrs.clear();
         self.attrs_next = 0;
         has_names.set(false);
@@ -336,6 +339,64 @@ impl IndexCache {
 
     fn name_slot_idx(&self, sexp: usize) -> Option<usize> {
         self.names.iter().position(|s| s.sexp == sexp)
+    }
+
+    /// One scalar probe records the identity only. A second probe or a
+    /// batch pays for the index. Touch both kinds of entry on every hit.
+    fn name_slot(
+        &mut self,
+        key: usize,
+        names: &[Char<'_>],
+        na: Char<'_>,
+        hash_now: bool,
+        has_names: &std::cell::Cell<bool>,
+    ) -> Option<&NameSlot> {
+        self.name_clock = self.name_clock.wrapping_add(1);
+        let i = match self.name_slot_idx(key) {
+            Some(i) if self.names[i].len == names.len() => i,
+            existing => {
+                let fresh = NameSlot {
+                    sexp: key,
+                    len: names.len(),
+                    last_used: self.name_clock,
+                    table: Vec::new(),
+                    count: 0,
+                    first_na: None,
+                    unindexable: false,
+                };
+                let i = if let Some(i) = existing {
+                    self.names[i] = fresh;
+                    i
+                } else if self.names.len() < NAME_SLOTS {
+                    self.names.push(fresh);
+                    has_names.set(true);
+                    self.names.len() - 1
+                } else {
+                    let (i, victim) = self.names.iter_mut().enumerate().min_by_key(|(_, s)| s.last_used).unwrap();
+                    *victim = fresh;
+                    i
+                };
+                if !hash_now {
+                    return None;
+                }
+                i
+            }
+        };
+        let slot = &mut self.names[i];
+        slot.last_used = self.name_clock;
+        if slot.unindexable {
+            return None;
+        }
+        if slot.table.is_empty() {
+            let Some((table, count, first_na)) = NameSlot::build(names, na, self.utf8_locale) else {
+                slot.unindexable = true;
+                return None;
+            };
+            slot.table = table;
+            slot.count = count;
+            slot.first_na = first_na;
+        }
+        Some(slot)
     }
 
     fn attr_slot_idx(&self, owner: Sexp) -> Option<usize> {
@@ -366,7 +427,6 @@ impl Cx {
         let key = x.as_ptr() as usize;
         if let Some(k) = cache.name_slot_idx(key) {
             cache.names.swap_remove(k);
-            cache.names_next = 0;
             if cache.names.is_empty() {
                 iso.has_name_cache.set(false);
             }
@@ -422,77 +482,7 @@ impl Cx {
         let mut cache = iso.index_cache.borrow_mut();
         cache.sync_gc(gc_gen, self.locale().utf8, &iso.has_name_cache, &iso.has_attr_cache);
         let key = names_obj.sexp().as_ptr() as usize;
-        let slot_idx = if let Some(k) = cache.name_slot_idx(key) {
-            if cache.names[k].len != names.len() {
-                cache.names.swap_remove(k);
-                cache.names_next = 0;
-                None
-            } else {
-                Some(k)
-            }
-        } else {
-            None
-        };
-        let slot = if let Some(k) = slot_idx {
-            let s = &mut cache.names[k];
-            if s.unindexable {
-                return None;
-            }
-            if s.table.is_empty() {
-                match NameSlot::build(names, na, utf8_loc) {
-                    Some((table, count, first_na)) => {
-                        s.table = table;
-                        s.count = count;
-                        s.first_na = first_na;
-                    }
-                    None => {
-                        s.unindexable = true;
-                        return None;
-                    }
-                }
-            }
-            s
-        } else {
-            let slot = if hash_now {
-                match NameSlot::build(names, na, utf8_loc) {
-                    Some((table, count, first_na)) => {
-                        NameSlot { sexp: key, len: names.len(), table, count, first_na, unindexable: false }
-                    }
-                    None => NameSlot {
-                        sexp: key,
-                        len: names.len(),
-                        table: Vec::new(),
-                        count: 0,
-                        first_na: None,
-                        unindexable: true,
-                    },
-                }
-            } else {
-                NameSlot {
-                    sexp: key,
-                    len: names.len(),
-                    table: Vec::new(),
-                    count: 0,
-                    first_na: None,
-                    unindexable: false,
-                }
-            };
-            let pos = if cache.names.len() < NAME_SLOTS {
-                cache.names.push(slot);
-                cache.names.len() - 1
-            } else {
-                let p = cache.names_next;
-                cache.names[p] = slot;
-                cache.names_next = (p + 1) % NAME_SLOTS;
-                p
-            };
-            iso.has_name_cache.set(true);
-            let s = &cache.names[pos];
-            if s.table.is_empty() {
-                return None;
-            }
-            s
-        };
+        let slot = cache.name_slot(key, names, na, hash_now, &iso.has_name_cache)?;
         let hit = slot.find(names, want);
         if match_na_text
             && want.bytes() == b"NA"
@@ -530,77 +520,8 @@ impl Cx {
         let mut cache = iso.index_cache.borrow_mut();
         cache.sync_gc(gc_gen, self.locale().utf8, &iso.has_name_cache, &iso.has_attr_cache);
         let key = names_obj.sexp().as_ptr() as usize;
-        let hash_now = queries.len() >= 4;
-        let slot_idx = if let Some(k) = cache.name_slot_idx(key) {
-            if cache.names[k].len != names.len() {
-                cache.names.swap_remove(k);
-                cache.names_next = 0;
-                None
-            } else {
-                Some(k)
-            }
-        } else {
-            None
-        };
-        let slot = if let Some(k) = slot_idx {
-            let s = &mut cache.names[k];
-            if s.unindexable {
-                return false;
-            }
-            if s.table.is_empty() {
-                match NameSlot::build(names, na, utf8_loc) {
-                    Some((table, count, first_na)) => {
-                        s.table = table;
-                        s.count = count;
-                        s.first_na = first_na;
-                    }
-                    None => {
-                        s.unindexable = true;
-                        return false;
-                    }
-                }
-            }
-            s
-        } else {
-            let slot = if hash_now {
-                match NameSlot::build(names, na, utf8_loc) {
-                    Some((table, count, first_na)) => {
-                        NameSlot { sexp: key, len: names.len(), table, count, first_na, unindexable: false }
-                    }
-                    None => NameSlot {
-                        sexp: key,
-                        len: names.len(),
-                        table: Vec::new(),
-                        count: 0,
-                        first_na: None,
-                        unindexable: true,
-                    },
-                }
-            } else {
-                NameSlot {
-                    sexp: key,
-                    len: names.len(),
-                    table: Vec::new(),
-                    count: 0,
-                    first_na: None,
-                    unindexable: false,
-                }
-            };
-            let pos = if cache.names.len() < NAME_SLOTS {
-                cache.names.push(slot);
-                cache.names.len() - 1
-            } else {
-                let p = cache.names_next;
-                cache.names[p] = slot;
-                cache.names_next = (p + 1) % NAME_SLOTS;
-                p
-            };
-            iso.has_name_cache.set(true);
-            let s = &cache.names[pos];
-            if s.table.is_empty() {
-                return false;
-            }
-            s
+        let Some(slot) = cache.name_slot(key, names, na, queries.len() >= 4, &iso.has_name_cache) else {
+            return false;
         };
         for (i, &q) in queries.iter().enumerate() {
             if q == na || q.bytes().is_empty() {
@@ -654,6 +575,31 @@ impl Cx {
         true
     }
 
+    /// Copy the names for `$<-`, leaving a blank final slot for
+    /// [`Self::set_name_elt`]. The prefix is identical, so its index can
+    /// follow the copy. A retained alias of the old names rebuilds on demand.
+    pub fn copy_names_for_append<'g>(
+        &'g self,
+        src: crate::Vector<'g, Char<'g>>,
+    ) -> Result<Ref<'g>, robigo_heap::NeedGc> {
+        let len = src.len();
+        let mut dst = self.alloc_vector::<Char<'_>>(len + 1)?;
+        dst.copy_from(0, src);
+        let dst = dst.finish().as_ref();
+        let iso = self.iso();
+        if iso.has_name_cache.get() {
+            let mut cache = iso.index_cache.borrow_mut();
+            cache.sync_gc(self.gc_collections(), self.locale().utf8, &iso.has_name_cache, &iso.has_attr_cache);
+            if let Some(k) = cache.name_slot_idx(src.as_ref().sexp().as_ptr() as usize)
+                && cache.names[k].len == len
+            {
+                cache.names[k].sexp = dst.sexp().as_ptr() as usize;
+                cache.names[k].len = len + 1;
+            }
+        }
+        Ok(dst)
+    }
+
     /// Set element `idx` of a `STRSXP` names vector to `ch` (a `CHARSXP`),
     /// copying `names` if shared, and incrementally updating any cached
     /// `NameSlot` when overwriting `""` (`R_BlankString`).
@@ -671,6 +617,9 @@ impl Cx {
             let sx = nr.sexp();
             // SAFETY: live standard STRSXP, idx < n.
             let old = unsafe { *(sx.std_data() as *const Sexp).add(idx) };
+            if old == ch_sexp {
+                return Ok(());
+            }
             let old_blank = old == cx.blank_string().as_ref().sexp();
             (sx, n, old_blank, ch_sexp)
         };
@@ -702,7 +651,6 @@ impl Cx {
                     }
                 } else {
                     cache.names.swap_remove(k);
-                    cache.names_next = 0;
                     if cache.names.is_empty() {
                         iso.has_name_cache.set(false);
                     }
@@ -847,5 +795,49 @@ impl Cx {
             cache.attrs_next = (p + 1) % ATTR_SLOTS;
         }
         iso.has_attr_cache.set(true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::OwnedIsolate;
+
+    #[test]
+    fn scalar_and_batch_probes_share_lru_and_forget_old_generations() {
+        let mut iso = OwnedIsolate::new();
+        let cx = iso.cx();
+        let key = cx.mk_char(b"last", Encoding::Native).unwrap();
+        let vectors = (0..=NAME_SLOTS)
+            .map(|_| {
+                let mut nm = cx.alloc_vector::<Char<'_>>(NAME_MIN_LEN).unwrap();
+                nm.set(NAME_MIN_LEN - 1, key);
+                nm.finish()
+            })
+            .collect::<Vec<_>>();
+        let lookup = |i: usize| {
+            let v = vectors[i];
+            cx.name_cache_lookup(v.as_ref(), v.as_slice().unwrap(), key, false, false)
+        };
+        for i in 0..NAME_SLOTS {
+            assert_eq!(lookup(i), None);
+        }
+        for i in 0..NAME_SLOTS {
+            assert_eq!(lookup(i), Some(Some(NAME_MIN_LEN - 1)));
+        }
+        let v = vectors[0];
+        let mut result = [0];
+        assert!(cx.name_cache_lookup_batch(v.as_ref(), v.as_slice().unwrap(), &[key], v.len(), &mut result));
+        assert_eq!(result, [NAME_MIN_LEN]);
+        assert_eq!(lookup(NAME_SLOTS), None);
+        assert_eq!(lookup(0), Some(Some(NAME_MIN_LEN - 1)));
+        assert_eq!(lookup(1), None);
+
+        let iso = cx.iso();
+        let mut cache = iso.index_cache.borrow_mut();
+        let utf8 = cx.locale().utf8;
+        cache.sync_gc(cx.gc_collections() + 1, utf8, &iso.has_name_cache, &iso.has_attr_cache);
+        assert!(cache.names.is_empty());
+        assert!(!iso.has_name_cache.get());
     }
 }

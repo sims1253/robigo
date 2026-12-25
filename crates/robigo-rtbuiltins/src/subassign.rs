@@ -773,15 +773,15 @@ fn assign_use_names(cx: &mut Cx, x: Root<'_>, s: Root<'_>, idx: &Subscript, newn
             cx.build(o, |cx| Ok(cx.alloc_vector::<Char<'_>>(nx)?.finish().into()))?;
             r
         };
-        {
-            let mut u = cx.unique_list(names)?;
-            for (i, nn) in newnames.iter().enumerate() {
-                let Some(j) = *nn else { continue };
-                let ii = idx.get(i);
-                if ii == NA_IDX {
-                    continue;
-                }
-                u.copy_from(ii as usize - 1, s, j);
+        // A stretch fills the new slots with "". Keep the index across
+        // these writes, reusing one root even for a long subscript.
+        let ch = sc.root(cx, cx.nil());
+        for (i, nn) in newnames.iter().enumerate() {
+            let Some(j) = *nn else { continue };
+            let ii = idx.get(i);
+            if ii != NA_IDX {
+                ch.reset(cx).set(cx, s.bind(cx).as_vector::<Char<'_>>().unwrap().get(j).as_ref());
+                cx.set_name_elt(names, ii as usize - 1, ch)?;
             }
         }
         if !has || attrib::names(x.bind(cx)) != Some(names.bind(cx)) {
@@ -1854,7 +1854,6 @@ pub fn subassign3_dflt(
             x.replace_from(cx, slot_r);
         }
         let t = x.bind(cx).sexptype();
-        let name = nlist.bind(cx).as_sym().expect("robigo: '$<-' takes a symbol").name_bytes().to_vec();
         if matches!(t, LISTSXP | LANGSXP) {
             pairlist_assign(cx, s, x, nlist, val)?;
         } else if t == ENVSXP {
@@ -1864,29 +1863,19 @@ pub fn subassign3_dflt(
             return Err(subscript::not_subsettable(cx, None, x));
         } else {
             // (NULL is a list here: isNewList)
-            let mut ty = VECSXP;
-            if t == EXPRSXP {
-                ty = EXPRSXP;
-            } else if t != VECSXP && t != NILSXP {
+            if !matches!(t, VECSXP | EXPRSXP | NILSXP) {
                 cx.warning("Coercing LHS to a list")?;
                 coerce_root(cx, x, VECSXP)?;
             }
-            let (imatch, nx) = {
-                let cx = &*cx;
-                let xv = x.bind(cx);
-                let names = attrib::names(xv).and_then(|n| n.as_vector::<Char<'_>>());
-                let nx = xv.len().unwrap_or(0);
-                let im = names.and_then(|nm| {
-                    (0..nx).find(|&i| {
-                        let c = nm.get(i);
-                        c != cx.na_string() && !c.bytes().is_empty() && {
-                            let a = crate::coerce::text(c);
-                            crate::text::seql(a, robigo_text::Str::new(&name, robigo_text::Enc::Native), cx.locale())
-                        }
-                    })
-                });
-                (im, nx)
-            };
+            let name = nlist.bind(cx).as_sym().expect("robigo: '$<-' takes a symbol").name(cx);
+            let xv = x.bind(cx);
+            let nx = xv.len().unwrap_or(0);
+            let names = attrib::names(xv).and_then(|n| n.as_vector::<Char<'_>>());
+            let imatch = names.and_then(|nm| {
+                let slice = nm.as_slice().unwrap();
+                cx.name_cache_lookup(nm.as_ref(), slice, name, false, false)
+                    .unwrap_or_else(|| slice.iter().position(|&c| subscript::non_null_string_match(cx, c, name)))
+            });
             if val.bind(cx).sexptype() == NILSXP {
                 // an element deletion if the name matches
                 if let Some(im) = imatch {
@@ -1903,28 +1892,32 @@ pub fn subassign3_dflt(
                 }
                 cx.unique_list(x)?.set(im, val);
             } else {
-                // a new element: a new list, one longer
+                // R: subassign.c:R_subassign3_dflt always allocates a fresh
+                // VECSXP and STRSXP here, even for growable lists and expressions.
+                let ch = s.root(cx, name.as_ref());
+                let nm = s.capture(cx, |cx, o| {
+                    cx.build(o, |cx| {
+                        if let Some(old) = attrib::names(x.bind(cx)).and_then(|n| n.as_vector::<Char<'_>>()) {
+                            cx.copy_names_for_append(old)
+                        } else {
+                            Ok(cx.alloc_vector::<Char<'_>>(nx + 1)?.finish().into())
+                        }
+                    })
+                })?;
+                cx.set_name_elt(nm, nx, ch)?;
                 let o = s.out(cx);
                 let r = o.root();
                 cx.build(o, |cx| {
                     let xv = x.bind(cx);
-                    let mut v =
-                        if ty == EXPRSXP { cx.alloc_expression(nx + 1)? } else { cx.alloc_vector::<Ref<'_>>(nx + 1)? };
+                    let mut v = cx.alloc_vector::<Ref<'_>>(nx + 1)?;
                     if let Some(l) = xv.as_vector::<Ref<'_>>() {
-                        for i in 0..nx {
-                            v.set(i, l.get(i));
+                        for (i, &elt) in l.as_slice().unwrap().iter().enumerate() {
+                            v.set(i, elt);
                         }
                     }
                     v.set(nx, val.bind(cx));
-                    let mut nm = cx.alloc_vector::<Char<'_>>(nx + 1)?;
-                    if let Some(old) = attrib::names(xv).and_then(|n| n.as_vector::<Char<'_>>()) {
-                        for i in 0..nx {
-                            nm.set(i, old.get(i));
-                        }
-                    }
-                    nm.set(nx, nlist.bind(cx).as_sym().unwrap().name(cx));
                     let mut a = Attrs::new();
-                    a.install(Attr { tag: cx.sym(RSym::Names), value: nm.finish().into() });
+                    a.install(Attr { tag: cx.sym(RSym::Names), value: nm.bind(cx) });
                     a.copy_most(xv);
                     a.apply(cx, &mut v)?;
                     Ok(v.finish().into())

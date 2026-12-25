@@ -1248,7 +1248,7 @@ pub fn subset3_dflt(cx: &mut Cx, x: Root<'_>, input: Root<'_>, call: Root<'_>, o
         // `&mut Cx` uses below; GNU R reads translateChar(input) in place)
         match crate::text::to_native(crate::coerce::text(c), cx.locale()) {
             Ok(b) => robigo_rtcore::NameBuf::new(&b),
-            Err(_) => robigo_rtcore::NameBuf::new(c.bytes()),
+            Err(e) => return Err(cx.error(&e.to_string())),
         }
     };
     match xt {
@@ -1323,8 +1323,21 @@ pub fn subset3_dflt(cx: &mut Cx, x: Root<'_>, input: Root<'_>, call: Root<'_>, o
             let getter = is_getter_call(cx, call);
             let warn_dollar = cx.warn_partial_match_dollar();
             let (exact, first, nmatch, matched_st) = {
-                let cx = &*cx;
                 let names = attrib::names(x.bind(cx)).and_then(|n| n.as_vector::<Char<'_>>());
+                // pstrmatch translates NA_STRING to "NA". An exact hit
+                // takes precedence over every prefix, even an earlier one.
+                if let Some(nm) = names
+                    && let Some(Some(i)) = cx.name_cache_lookup(
+                        nm.as_ref(),
+                        nm.as_slice().unwrap(),
+                        input.bind(cx).as_char().unwrap(),
+                        false,
+                        true,
+                    )
+                {
+                    out.set(cx, list_elt(cx, x, i));
+                    return Ok(());
+                }
                 let n = names.map_or(0, |v| v.len());
                 let (mut exact, mut first, mut nmatch) = (None, None, 0);
                 let mut matched_st = None;
@@ -1332,7 +1345,7 @@ pub fn subset3_dflt(cx: &mut Cx, x: Root<'_>, input: Root<'_>, call: Root<'_>, o
                     let nm = names.unwrap().get(i);
                     let b = match crate::text::to_native(crate::coerce::text(nm), cx.locale()) {
                         Ok(b) => b,
-                        Err(_) => std::borrow::Cow::Borrowed(nm.bytes()),
+                        Err(e) => return Err(cx.error(&e.to_string())),
                     };
                     match pstrmatch(Some(&b), &inp) {
                         2 => {
