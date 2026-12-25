@@ -8,7 +8,8 @@
 //! `STARTASSIGN`), the stack's values get one link each
 //! (`INCREMENT_BCSTACK_LINKS` and `INCLNK_stack_commit`), so that an object
 //! a pending computation holds looks shared and is copied rather than
-//! written. The links are dropped when the operation ends
+//! written. Suspended callers stay linked until the activation returns.
+//! The running frame drops its links when the operation ends
 //! (`DECREMENT_BCSTACK_LINKS`). The marks are value-stack slot indices.
 //!
 //! # What the stack is
@@ -161,16 +162,16 @@ unsafe fn links_less<const INC: bool>(st: &[Slot], (lo, hi): (usize, usize), (s0
 }
 
 /// `INCLNK_stack`/`DECLNK_stack` over the node stack's slots `from..to`:
-/// the registers of each activation headed in that range, or whose head is
-/// below it and registers reach into it (less those a running builtin's
-/// arguments occupy), gain or lose a link per object. The frames do not
+/// the registers of each activation in that range (less those a running
+/// builtin's arguments occupy) gain or lose a link per object. Frames do not
 /// nest: an inner activation's lies above its caller's registers, past the
 /// roots of what the caller runs. The slots are read in place, as GNU R's
 /// loop reads its node stack.
 ///
 /// # Safety
-/// `from..to` is below the stack's depth, and its slots hold what they held
-/// when the range was linked (for a decrement). (`cx` is the calling
+/// `from..to` contains only complete frames below the stack's depth. Its
+/// registers hold what they held when linked (for a decrement).
+/// (`cx` is the calling
 /// thread's, so are its stack and, as [`links`] requires, the objects.)
 // R: eval.c:INCLNK_stack_commit, eval.c:DECLNK_stack
 #[inline(never)]
@@ -179,23 +180,11 @@ unsafe fn walk<const INC: bool>(cx: &Cx, from: usize, to: usize) {
     // while the walk runs: it changes link counts (header fields) only.
     let st = unsafe { cx.stack_slots(0, cx.stack_depth()) };
     debug_assert!(from <= to && to <= st.len());
-    // the frame `from` lies in, if any: the nearest head below it
+    // Marks are taken at a frame head or the stack top. Registers are
+    // reserved as a unit before the activation runs, so a mark never
+    // splits a frame. In particular, do not search backward into callers.
     let mut i = from;
-    // (`position`, then one read of the slot found: `find_map` yielding the
-    // word compiles to a slower scan, +1% per cmp.R compile)
-    if let Some(j) = st[..from].iter().rposition(|&s| head(s).is_some()) {
-        let Some(w) = head(st[j]) else { unreachable!("robigo: a head scan found no head") };
-        let (regs, skip) = frame_at(st, j, w);
-        if regs.1 > from {
-            let r = (regs.0.max(from), regs.1.min(to));
-            if r.0 < r.1 {
-                // SAFETY: the caller's contract.
-                unsafe { links_less::<INC>(st, r, skip) };
-            }
-            i = regs.1;
-        }
-    }
-    // then each head in the range, its registers, and the roots between
+    // Each head in the range, its registers, and the roots between
     // (`find`, its index from the slot's address: `position`'s counter is
     // one more induction variable in the scan, which LLVM can also tie to
     // the registers' bound, +0.6% on the assignment rows; the frozen-counts
@@ -207,10 +196,10 @@ unsafe fn walk<const INC: bool>(cx: &Cx, from: usize, to: usize) {
                 let h = (found as *const Slot as usize - st.as_ptr() as usize) / size_of::<Slot>();
                 let Some(w) = head(*found) else { unreachable!("robigo: a head scan found no head") };
                 let (regs, skip) = frame_at(st, h, w);
-                let r = (regs.0, regs.1.min(to));
-                if r.0 < r.1 {
+                debug_assert!(regs.1 <= to);
+                if regs.0 < regs.1 {
                     // SAFETY: the caller's contract.
-                    unsafe { links_less::<INC>(st, r, skip) };
+                    unsafe { links_less::<INC>(st, regs, skip) };
                 }
                 i = regs.1.max(h + 1);
             }
@@ -264,9 +253,23 @@ pub unsafe fn has_uncommitted_ref(cx: &Cx, target: Sexp) -> bool {
 /// [`release`].
 // R: eval.c:INCREMENT_BCSTACK_LINKS, eval.c:INCLNK_stack_commit
 pub fn commit(cx: &Cx) -> usize {
+    commit_to(cx, cx.stack_depth())
+}
+
+/// R: eval.c:save_bcEval_globals, INCLNK_stack_commit. A bytecode
+/// activation defers protecting its callers until its first assignment.
+/// Its own registers still change between instructions, so only a nested
+/// commit for the duration of a setter may include them.
+pub(crate) fn commit_callers(cx: &Cx, act: &crate::vm::Act) -> usize {
+    let head = (act.base().as_ptr() as usize - cx.stack_bounds().0) / size_of::<Slot>() - FRAME_HEAD;
+    debug_assert!(head <= cx.stack_depth());
+    commit_to(cx, head)
+}
+
+#[inline]
+fn commit_to(cx: &Cx, depth: usize) -> usize {
     let m = &crate::prims::state(cx).links;
     let old = m.top.get();
-    let depth = cx.stack_depth();
     if depth > m.top.get() {
         m.top.set(depth);
     }

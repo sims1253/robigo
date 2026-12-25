@@ -434,6 +434,8 @@ fn a_varloc_makes_a_binding_cell_backed() {
         let cell = out.root();
         assert!(cx.find_var_loc_in_frame(f, v, out).unwrap());
         assert_eq!(cell.bind(cx).sexptype(), LISTSXP);
+        let read_v = |cx: &Cx| unsafe { cx.frame_slot_raw(f.bind(cx).sexp(), sh.bind(cx).sexp(), 1) };
+        assert_eq!(read_v(cx), Some(robigo_rtcore::RawBinding::Value(cell.bind(cx).as_cons().unwrap().car().sexp())));
         let c = cell.bind(cx).as_cons().unwrap();
         assert_eq!(real(c.car()), 2.0);
         assert_eq!(c.tag(), v.bind(cx));
@@ -459,6 +461,7 @@ fn a_varloc_makes_a_binding_cell_backed() {
         // a lock reaches the cell
         cx.lock_binding(v, f).unwrap();
         assert!(cx.binding_is_locked(v, f).unwrap());
+        assert_eq!(read_v(cx), Some(robigo_rtcore::RawBinding::Value(four.bind(cx).sexp())));
         let r = cx.set_var_loc_value(cell, four);
         assert_eq!(msg(cx, r), "cannot change value of locked binding for 'v'");
         cx.unlock_binding(v, f).unwrap();
@@ -467,6 +470,7 @@ fn a_varloc_makes_a_binding_cell_backed() {
         let c = cell.bind(cx).as_cons().unwrap();
         assert_eq!(c.car(), cx.unbound());
         assert!(!cx.exists_var_in_frame(f, v).unwrap());
+        assert_eq!(read_v(cx), None);
         assign(cx, "v", 5.0, f).unwrap();
         assert_eq!(cell.bind(cx).as_cons().unwrap().car(), cx.unbound(), "a new binding, not the old cell");
         assert_eq!(ls(cx, f, false), "v a");
@@ -607,6 +611,10 @@ fn locks_active_bindings_and_versions_on_slot_frames() {
             assert!(cx.binding_is_active(k, f).unwrap());
             assert_eq!(real(get_in(cx, s, name, f).bind(cx)), 5.0);
         }
+        let act = sym(cx, s, "act");
+        assert!(cx.find_var_loc_in_frame(f, act, s.out(cx)).unwrap());
+        assert_eq!(unsafe { cx.frame_slot_raw(f.bind(cx).sexp(), sh.bind(cx).sexp(), 0) }, None);
+        assert_eq!(real(get_in(cx, s, "act", f).bind(cx)), 5.0);
         // versions: a function binding moves the box
         let out = s.out(cx);
         let bx = out.root();

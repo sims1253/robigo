@@ -3642,6 +3642,15 @@ impl Cx {
                 REAL | INT | LGL => Some(RawBinding::Scalar(slot_scalar(s))),
                 FORCED => Some(RawBinding::Forced(s.val())),
                 DELAYED => Some(RawBinding::Thunk(ArgLoc::of(s))),
+                // As in var_lookup_raw, locks affect writes only. Leave active
+                // bindings, growably-locked cells (which need expose_growable_cell),
+                // and unbound lookup to the full path.
+                CELL => {
+                    let cell = s.val();
+                    let value = cell.car();
+                    (cell.gp() & (ACTIVE_BINDING | GROWABLE_LOCK) == 0 && value != self.iso().unbound)
+                        .then_some(RawBinding::Value(value))
+                }
                 // (a method's argument, an alias, and a growably-locked `CELL`
                 // slot too: [`Cx::slot_lookup_raw`] / `var_lookup_raw` handle
                 // them off the hot path)

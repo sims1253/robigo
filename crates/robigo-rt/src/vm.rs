@@ -54,6 +54,8 @@ pub struct Act {
     /// `Bc` code: one-hot bitset of compiled hot loops (matching `Op::BackJmp`'s
     /// immutable pre-shifted `Ins::c` bit mask).
     backjmp_hot: u16,
+    /// Previous protection mark, once this activation has linked its callers.
+    caller_links: std::cell::Cell<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,6 +96,44 @@ impl Act {
             e0,
             backjmp_mask: 0,
             backjmp_hot: 0,
+            caller_links: std::cell::Cell::new(usize::MAX),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn protect_callers(&self, cx: &Cx) {
+        if self.caller_links.get() == usize::MAX {
+            self.caller_links.set(crate::links::commit_callers(cx, self));
+        }
+    }
+
+    /// R: eval.c:restore_bcEval_globals. Run on both normal and nonlocal
+    /// exits, while the frame and every suspended caller are still live.
+    #[inline]
+    fn execute(&mut self, cx: &mut Cx, pc: usize) -> RResult<Flow> {
+        let flow = run(cx, self, pc);
+        let old = self.caller_links.get();
+        if old != usize::MAX {
+            // SAFETY: `old` was returned by `commit_callers` for this activation
+            // and `self.out` is still the caller's live result slot.
+            unsafe { self.release_caller_links(cx, old) };
+        }
+        flow
+    }
+
+    /// # Safety
+    /// `old` was returned by [`crate::links::commit_callers`] for this
+    /// activation, and `self.out` is still the caller's live result slot.
+    #[cold]
+    #[inline(never)]
+    unsafe fn release_caller_links(&self, cx: &Cx, old: usize) {
+        // SAFETY: the only caller register the activation can write
+        // is its initially empty result slot. Hide the newly returned
+        // value during the non-allocating walk: it never gained a link.
+        unsafe {
+            let result = std::ptr::replace(self.out.as_ptr(), Slot::EMPTY);
+            crate::links::release(cx, old);
+            self.out.write(result);
         }
     }
 
@@ -278,7 +318,7 @@ pub unsafe fn exec(cx: &mut Cx, code: Sexp, rho: Sexp, out: NonNull<Slot>, body:
         }
         cx.safepoint(Safepoint::Entry)?;
         // R_BCIntActive: set by bcEval, cleared by eval
-        let flow = cx.bc_activation(v.profile == Profile::Bc, |cx| run(cx, &mut act, 0))?;
+        let flow = cx.bc_activation(v.profile == Profile::Bc, |cx| act.execute(cx, 0))?;
         if flow == Flow::Return && v.profile == Profile::Eval {
             // R: eval.c:do_return, findcontext's longjmp to the function's
             // record (the innermost now) restores R_PPStackTop
@@ -356,7 +396,7 @@ pub unsafe fn exec_from_pc(
             2 => cx.set_visible(false),
             _ => {}
         }
-        let flow = cx.bc_activation(v.profile == Profile::Bc, |cx| run(cx, &mut act, start_pc))?;
+        let flow = cx.bc_activation(v.profile == Profile::Bc, |cx| act.execute(cx, start_pc))?;
         if flow == Flow::Return && v.profile == Profile::Eval {
             cx.pp_restore_innermost();
         }
