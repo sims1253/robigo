@@ -117,8 +117,24 @@ pub fn extract_subset<'g>(cx: &'g Cx, x: Ref<'g>, idx: &Subscript) -> Result<Ref
     match x.view() {
         View::Null => Ok(x),
         View::Lgl(v) => plain!(v, Lgl::NA),
-        View::Int(v) => plain!(v, NA_INTEGER),
-        View::Real(v) => plain!(v, NA_REAL),
+        View::Int(v) => match v.dataptr_or_null() {
+            Some(xs) => cx.alloc_with(n, |i| at(i).map_or(NA_INTEGER, |j| xs[j])).map(|v| v.finish().into()),
+            None if x.is_compact_seq() => {
+                let (_, n1, inc) = x.compact_info();
+                let (n1, inc) = (n1 as i64, inc as i64);
+                cx.alloc_with(n, |i| at(i).map_or(NA_INTEGER, |j| (n1 + (j as i64) * inc) as i32))
+                    .map(|v| v.finish().into())
+            }
+            None => cx.alloc_with(n, |i| at(i).map_or(NA_INTEGER, |j| v.get(j))).map(|v| v.finish().into()),
+        },
+        View::Real(v) => match v.dataptr_or_null() {
+            Some(xs) => cx.alloc_with(n, |i| at(i).map_or(NA_REAL, |j| xs[j])).map(|v| v.finish().into()),
+            None if x.is_compact_seq() => {
+                let (_, n1, inc) = x.compact_info();
+                cx.alloc_with(n, |i| at(i).map_or(NA_REAL, |j| n1 + (j as f64) * inc)).map(|v| v.finish().into())
+            }
+            None => cx.alloc_with(n, |i| at(i).map_or(NA_REAL, |j| v.get(j))).map(|v| v.finish().into()),
+        },
         View::Cplx(v) => plain!(v, Rcomplex { r: NA_REAL, i: NA_REAL }),
         View::Raw(v) => plain!(v, 0u8),
         View::Str(v) => {
@@ -164,12 +180,12 @@ fn vector_subset_by(cx: &mut Cx, x: Root<'_>, s: Root<'_>, call: Root<'_>, out: 
     let need_rooted = {
         let xv = x.bind(cx);
         xv.needs_rooted_altrep()
-            || attrib::names(xv).is_some_and(|n| n.needs_rooted_altrep())
-            || (attrib::is_array(xv)
-                && attrib::len(attrib::get_value(xv, b"dimnames")) == 1
-                && attrib::get_value(xv, b"dimnames")
-                    .and_then(|dn| dn.as_vector::<Ref<'_>>().map(|l| l.get(0)))
-                    .is_some_and(|n| n.needs_rooted_altrep()))
+            || (attrib::has_attrib(xv)
+                && (attrib::names(xv).is_some_and(|n| n.needs_rooted_altrep())
+                    || (attrib::is_array(xv)
+                        && attrib::get_value(xv, b"dimnames")
+                            .and_then(|dn| dn.as_vector::<Ref<'_>>())
+                            .is_some_and(|l| l.len() == 1 && l.get(0).needs_rooted_altrep()))))
     };
     if need_rooted {
         return vector_subset_package_altrep(cx, x, &idx, call, out);
@@ -1016,19 +1032,35 @@ pub fn do_subset2_dflt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
             } else {
                 crate::builtin::length(cx, xr.bind(cx)).unwrap_or(0)
             };
-            if thesub.bind(cx).sexptype() == STRSXP
-                && let Some(nm) = attrib::names(xr.bind(cx))
-                && nm.own_class().is_some()
-                && !nm.own_is_expanded()
-            {
-                let nm_r = s.root(cx, nm);
-                cx.materialize(nm_r)?;
-            }
-            let (off, warnings) = {
+            // Avoid a second `attrib::names` scan on the hot path: `Names::of`
+            // returns `Names::None` for an unexpanded `DeferredString` names
+            // attribute, so materialize and retry only when `names` came back
+            // empty on an attributed object with a character subscript.
+            let first_try = {
                 let cx = &*cx;
                 let xv = xr.bind(cx);
                 let names = Names::of(cx, xv);
-                get1index(cx, thesub.bind(cx), &names, nx, pok, (len > 1).then(|| len - 1))
+                if matches!(names, Names::None)
+                    && thesub.bind(cx).sexptype() == STRSXP
+                    && attrib::has_attrib(xv)
+                    && attrib::names(xv)
+                        .is_some_and(|nm| nm.is_altrep() && nm.own_class().is_some() && !nm.own_is_expanded())
+                {
+                    None
+                } else {
+                    Some(get1index(cx, thesub.bind(cx), &names, nx, pok, (len > 1).then(|| len - 1)))
+                }
+            };
+            let (off, warnings) = match first_try {
+                Some(res) => res,
+                None => {
+                    let nm_r = s.root(cx, attrib::names(xr.bind(cx)).expect("deferred names"));
+                    cx.materialize(nm_r)?;
+                    let cx = &*cx;
+                    let xv = xr.bind(cx);
+                    let names = Names::of(cx, xv);
+                    get1index(cx, thesub.bind(cx), &names, nx, pok, (len > 1).then(|| len - 1))
+                }
             }
             .map_err(|m| subscript::raise_get1(cx, Some(call), m))?;
             for (m, with_call) in warnings {
