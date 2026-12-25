@@ -395,6 +395,12 @@ pub mod gp {
 
     pub mod cell {
         pub const MISSING: u16 = 15;
+        /// robigo's: a `BINDING_LOCK` cell whose value was locked without
+        /// `mark_not_mutable` (for an output `textConnection`'s growable
+        /// `STRSXP`). Cleared — and `mark_not_mutable` applied — on the first
+        /// read or unlock, so ordinary locked namespace bindings pay zero
+        /// read-barrier cost.
+        pub const GROWABLE_LOCK: u16 = 1 << 10;
         /// `ASSIGNMENT_PENDING_MASK` (Defn.h:320): a complex assignment to
         /// this binding is in progress, and the next store keeps the old
         /// value's count.
@@ -411,6 +417,7 @@ pub mod gp {
         const _: () = assert!(super::super::disjoint(&[
             super::S4 as u64,
             MISSING as u64,
+            GROWABLE_LOCK as u64,
             ASSIGNMENT_PENDING as u64,
             WATCHED as u64,
             BINDING_LOCK as u64,

@@ -163,7 +163,7 @@ impl ScanData {
         Ok(true)
     }
 
-    #[inline(always)]
+    #[inline]
     fn scanchar_raw(&mut self, cx: &mut Cx) -> RResult<i32> {
         if self.buffered {
             loop {
@@ -365,7 +365,7 @@ pub fn countfields(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], _env: Root<'
     let mut inquote: i32 = 0;
     let mut quote: i32 = 0;
 
-    if !ttyflag && data.sepchar != 0 && data.comchar != b'\n' as i32 && data.save == 0 {
+    if data.buffered && data.sepchar != 0 && data.comchar != b'\n' as i32 {
         let mut state = SepFastState::new(data.sepchar as u8, &data.quoteset, data.comchar, blskip);
         loop {
             if data.pos >= data.len && !data.fill_buf(cx)? {

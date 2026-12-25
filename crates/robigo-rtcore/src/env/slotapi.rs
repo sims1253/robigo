@@ -453,7 +453,7 @@ impl Cx {
         };
         // SAFETY: found in this interval. Exposing the binding cell to callers
         // (e.g. `R_findVarLocInFrame` / `STARTASSIGN`) must flush any deferred
-        // `lock_binding_growable` mutability barrier first.
+        // `GROWABLE_LOCK` mutability barrier first.
         let cell = match unsafe { l.at() } {
             At::FrameSlot(sl) => self.cell_back(sl)?,
             // SAFETY: not a slot: the location's object (a cell or a base
@@ -468,7 +468,10 @@ impl Cx {
         Ok(true)
     }
 
-    fn cell_back(&mut self, s: SlotRef) -> RResult<Sexp> {
+    /// Promote a slot to cell-backed (`CELL`), preserving its current value's
+    /// refcount (without flushing `GROWABLE_LOCK`). Used internally by
+    /// `lock_binding_growable` so growably-locked slots bypass `frame_slot_raw`.
+    pub(super) fn cell_back_raw(&mut self, s: SlotRef) -> RResult<Sexp> {
         // SAFETY: a bound slot found in this interval.
         if unsafe { s.kind() } == CELL {
             // SAFETY: as above: a cell slot's `val` is its cell.
@@ -484,7 +487,7 @@ impl Cx {
                 let s = SlotRef { owner: owner.bind(cx).sexp(), index };
                 // SAFETY: a value or active slot of a rooted frame: `val` is
                 // an object; nothing collects.
-                unsafe { iso.core().alloc_node(LISTSXP, Loc::slot(s).raw_exposed(iso), iso.nil, s.sym()) }
+                unsafe { iso.core().alloc_node(LISTSXP, s.val(), iso.nil, s.sym()) }
             })?;
             let iso = cx.iso();
             let s = SlotRef { owner: owner.bind(cx).sexp(), index };
@@ -500,6 +503,15 @@ impl Cx {
             }
             Ok(cell)
         })
+    }
+
+    fn cell_back(&mut self, s: SlotRef) -> RResult<Sexp> {
+        let cell = self.cell_back_raw(s)?;
+        // SAFETY: `cell` is a live binding cell just obtained from `s`.
+        unsafe {
+            let _ = Loc::cell(cell).held_exposed(self.iso());
+        }
+        Ok(cell)
     }
 
     /// Like [`Cx::var_loc_value`], but writes `R_UnboundValue` for an active

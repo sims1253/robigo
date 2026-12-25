@@ -1326,12 +1326,17 @@ fn growable_locked_binding_saturates_refcnt_on_every_read_path() {
                 assert!(matches!(b, robigo_rtcore::RawBinding::Value(_)));
                 assert!(cx.shared(v.bind(cx)), "var_lookup_raw must saturate refcnt");
             }
-            // 4. frame_slot_raw (slot frames only)
+            // 4. frame_slot_raw (slot frames only: growably-locked slots are
+            //    cell-backed, so `frame_slot_raw` returns `None` and the VM
+            //    falls through to `slot_lookup_raw` / `var_lookup_raw` which
+            //    saturates refcnt).
             if !is_hashed {
-                let (f, _x, v) = bind_growable(cx, s, g, sh, is_hashed);
-                let b = unsafe { cx.frame_slot_raw(f.bind(cx).sexp(), sh.bind(cx).sexp(), 0) };
-                assert!(matches!(b, Some(robigo_rtcore::RawBinding::Value(_))));
-                assert!(cx.shared(v.bind(cx)), "frame_slot_raw must saturate refcnt");
+                let (f, x, v) = bind_growable(cx, s, g, sh, is_hashed);
+                let fast = unsafe { cx.frame_slot_raw(f.bind(cx).sexp(), sh.bind(cx).sexp(), 0) };
+                assert!(fast.is_none(), "growably-locked slot must bypass frame_slot_raw");
+                let slow = unsafe { cx.slot_lookup_raw(x.bind(cx).sexp(), f.bind(cx).sexp(), sh.bind(cx).sexp(), 0) };
+                assert!(matches!(slow, robigo_rtcore::RawBinding::Value(_)));
+                assert!(cx.shared(v.bind(cx)), "slot_lookup_raw must saturate refcnt");
             }
             // 5. find_var_loc_in_frame + var_loc_value_non_active
             {

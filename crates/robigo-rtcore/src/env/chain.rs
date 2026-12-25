@@ -69,7 +69,7 @@ pub(crate) unsafe fn lock_cell(cell: Sexp) {
         if gp & ACTIVE_BINDING == 0 {
             mark_not_mutable(cell.car());
         }
-        cell.set_gp(gp | BINDING_LOCK);
+        cell.set_gp((gp & !robigo_heap::gp::cell::GROWABLE_LOCK) | BINDING_LOCK);
     }
 }
 
