@@ -1195,6 +1195,28 @@ pub fn do_match(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out:
     match5(cx, table, x, nomatch, use_incomp.then_some(incomp), env, out)
 }
 
+// R: unique.c:do_pmatch, do_charmatch. A single bytes string switches
+// both vectors to byte comparison. Otherwise translate only when some
+// string has a known encoding. Native and already UTF-8 bytes stay borrowed.
+fn match_strings<'g>(
+    cx: &'g Cx,
+    input: &[Char<'g>],
+    target: &[Char<'g>],
+) -> (bool, impl Fn(Char<'g>) -> Cow<'g, [u8]>) {
+    let mut utf8 = false;
+    for c in input.iter().chain(target) {
+        match c.enc() {
+            Encoding::Bytes => {
+                utf8 = false;
+                break;
+            }
+            Encoding::Latin1 | Encoding::Utf8 => utf8 = true,
+            Encoding::Native => {}
+        }
+    }
+    (utf8, move |c| if utf8 { utf8_bytes(cx, c) } else { Cow::Borrowed(c.bytes()) })
+}
+
 // R: unique.c:do_pmatch
 pub fn do_pmatch(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("pmatch", true).check_arity(cx, call, args)?;
@@ -1217,36 +1239,9 @@ pub fn do_pmatch(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
         let iv = input.bind(cx).as_vector::<Char<'_>>().unwrap().as_slice().unwrap();
         let tv = target.bind(cx).as_vector::<Char<'_>>().unwrap().as_slice().unwrap();
         let (n_input, n_target) = (iv.len(), tv.len());
-        let mut use_bytes = false;
-        let mut use_utf8 = false;
-        for v in [iv, tv] {
-            if use_bytes {
-                break;
-            }
-            for &c in v {
-                match c.enc() {
-                    Encoding::Bytes => {
-                        use_bytes = true;
-                        use_utf8 = false;
-                        break;
-                    }
-                    Encoding::Latin1 | Encoding::Utf8 => use_utf8 = true,
-                    Encoding::Native => {}
-                }
-            }
-        }
-        let loc = cx.locale();
-        let tr = |c: Char<'_>| -> Vec<u8> {
-            if use_bytes {
-                c.bytes().to_vec()
-            } else if use_utf8 {
-                utf8_bytes(cx, c).into_owned()
-            } else {
-                crate::text::to_native(crate::coerce::text(c), loc).map(|b| b.into_owned()).unwrap_or_default()
-            }
-        };
-        let inp: Vec<Vec<u8>> = iv.iter().map(|&c| tr(c)).collect();
-        let tar: Vec<Vec<u8>> = tv.iter().map(|&c| tr(c)).collect();
+        let (use_utf8, tr) = match_strings(cx, iv, tv);
+        let inp: Vec<_> = iv.iter().copied().map(&tr).collect();
+        let tar: Vec<_> = tv.iter().copied().map(&tr).collect();
         let mut used = vec![false; n_target];
         let mut ians = vec![0i32; n_input];
         let mut nexact = 0;
@@ -1304,6 +1299,9 @@ pub fn do_pmatch(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
                     if tar[j].starts_with(&inp[i]) {
                         mtch = j + 1;
                         count += 1;
+                        if count == 2 {
+                            break;
+                        }
                     }
                 }
                 if mtch > 0 && count == 1 {
@@ -1655,89 +1653,65 @@ pub fn do_charmatch(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     let (no_match, w) = as_integer(cx, args.get(cx, 2)).map_err(|m| cx.error_bytes(&m))?;
     crate::coerce::vector::coercion_warning(cx, w)?;
 
-    let n_input = input.bind(cx).as_vector::<Char<'_>>().unwrap().len();
-    let n_target = target.bind(cx).as_vector::<Char<'_>>().unwrap().len();
-    let mut use_bytes = false;
-    let mut use_utf8 = false;
-    {
-        let iv = input.bind(cx).as_vector::<Char<'_>>().unwrap();
-        for i in 0..n_input {
-            let e = iv.get(i).enc();
-            if e == Encoding::Bytes {
-                use_bytes = true;
-                use_utf8 = false;
-                break;
-            } else if matches!(e, Encoding::Utf8 | Encoding::Latin1) {
-                use_utf8 = true;
-            }
-        }
+    if input.bind(cx).needs_rooted_altrep() || target.bind(cx).needs_rooted_altrep() {
+        return Err(not_yet(cx, Some(call), "charmatch() of a package ALTREP vector"));
     }
-    if !use_bytes {
-        let tv = target.bind(cx).as_vector::<Char<'_>>().unwrap();
-        for i in 0..n_target {
-            let e = tv.get(i).enc();
-            if e == Encoding::Bytes {
-                use_bytes = true;
-                use_utf8 = false;
-                break;
-            } else if matches!(e, Encoding::Utf8 | Encoding::Latin1) {
-                use_utf8 = true;
-            }
-        }
-    }
-
-    let loc = cx.locale();
-    let mut conv = |v_root: Root<'_>, n: usize| -> RResult<Vec<Vec<u8>>> {
-        let mut res = Vec::with_capacity(n);
-        for i in 0..n {
-            let opt = {
-                let c = v_root.bind(cx).as_vector::<Char<'_>>().unwrap().get(i);
-                if use_bytes {
-                    Some(c.bytes().to_vec())
-                } else if use_utf8 {
-                    crate::text::to_utf8(crate::coerce::text(c), loc).ok().map(Cow::into_owned)
-                } else {
-                    crate::text::to_native(crate::coerce::text(c), loc).ok().map(Cow::into_owned)
-                }
-            };
-            let Some(b) = opt else {
-                return Err(cx.error("translating strings with \"bytes\" encoding is not allowed"));
-            };
-            res.push(b);
-        }
-        Ok(res)
-    };
-    let in_strs = conv(input, n_input)?;
-    let tgt_strs = conv(target, n_target)?;
-
-    let mut dst = cx.alloc_rooted::<i32>(n_input)?;
-    let buf = dst.as_mut_slice();
-    for (i, ss) in in_strs.iter().enumerate() {
-        let mut imatch = i32::MIN;
-        let mut perfect = false;
-        for (j, st) in tgt_strs.iter().enumerate() {
-            if st.starts_with(ss.as_slice()) {
-                if st.len() == ss.len() {
-                    if perfect {
-                        imatch = 0;
-                    } else {
-                        perfect = true;
-                        imatch = (j + 1) as i32;
+    cx.build(out, |cx| {
+        let iv = input.bind(cx).as_vector::<Char<'_>>().unwrap().as_slice().unwrap();
+        let tv = target.bind(cx).as_vector::<Char<'_>>().unwrap().as_slice().unwrap();
+        let (_, tr) = match_strings(cx, iv, tv);
+        let targets: Vec<_> = tv.iter().copied().map(&tr).collect();
+        if tv.len() <= 100 || iv.len() <= 8 {
+            return Ok(cx
+                .alloc_with(iv.len(), |i| {
+                    let key = tr(iv[i]);
+                    let mut exact = None;
+                    let mut partial = None;
+                    for (j, t) in targets.iter().enumerate() {
+                        if *t == key {
+                            if exact.is_some() {
+                                return 0;
+                            }
+                            exact = Some((j + 1) as i32);
+                        } else if t.starts_with(&key) {
+                            partial = Some(if partial.is_some() { 0 } else { (j + 1) as i32 });
+                        }
                     }
-                } else if !perfect {
-                    if imatch == i32::MIN {
-                        imatch = (j + 1) as i32;
-                    } else {
-                        imatch = 0;
-                    }
-                }
-            }
+                    exact.or(partial).unwrap_or(no_match)
+                })?
+                .finish()
+                .into());
         }
-        buf[i] = if imatch == i32::MIN { no_match } else { imatch };
-    }
-    let c = dst.cx();
-    out.set(c, dst.finish());
-    Ok(())
+
+        // Exact matches outrank every prefix. Build the sorted index only
+        // on the first miss. Equal prefixes are contiguous, so two hits
+        // at the lower bound suffice to establish ambiguity.
+        let mut exact = std::collections::HashMap::with_capacity(tv.len());
+        for (j, t) in targets.iter().enumerate() {
+            exact.entry(t.as_ref()).and_modify(|v| *v = 0).or_insert((j + 1) as i32);
+        }
+        let mut sorted = None;
+        Ok(cx
+            .alloc_with(iv.len(), |i| {
+                let key = tr(iv[i]);
+                if let Some(&j) = exact.get(key.as_ref()) {
+                    return j;
+                }
+                let order = sorted.get_or_insert_with(|| {
+                    let mut order: Vec<_> = (0..targets.len()).collect();
+                    order.sort_unstable_by(|&a, &b| targets[a].cmp(&targets[b]));
+                    order
+                });
+                let pos = order.partition_point(|&j| targets[j] < key);
+                match &order[pos..] {
+                    [_, k, ..] if targets[*k].starts_with(&key) => 0,
+                    [j, ..] if targets[*j].starts_with(&key) => (*j + 1) as i32,
+                    _ => no_match,
+                }
+            })?
+            .finish()
+            .into())
+    })
 }
 
 // R: sort.c:isort_with_index

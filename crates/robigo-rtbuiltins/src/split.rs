@@ -11,8 +11,8 @@ const NA_INTEGER: i32 = i32::MIN;
 fn pick<'g>(cx: &'g Cx, x: Ref<'g>, idx: &[usize]) -> Result<Option<Ref<'g>>, robigo_rtcore::NeedGc> {
     macro_rules! plain {
         ($ty:ty) => {{
-            let xs = x.as_vector::<$ty>().unwrap();
-            Some(cx.alloc_with::<$ty>(idx.len(), |k| xs.get(idx[k]))?.finish().into())
+            let xs = x.as_vector::<$ty>().unwrap().as_slice().unwrap();
+            Some(cx.alloc_with::<$ty>(idx.len(), |k| xs[idx[k]])?.finish().into())
         }};
     }
     Ok(match x.sexptype() {
@@ -74,19 +74,58 @@ fn split<'s>(cx: &mut Cx, s: Scope<'s>, x: Root<'_>, f: Root<'_>, out: Out<'_>) 
     if nfac > 0 && !nobs.is_multiple_of(nfac) {
         cx.warning("data length is not a multiple of split variable")?;
     }
-    // the first pass: each level's elements (MOD_ITERATE1: f recycled)
-    let mut idx: Vec<Vec<usize>> = vec![Vec::new(); nlevs];
-    {
-        let fs = f.bind(cx);
-        let fs = fs.as_vector::<i32>().unwrap();
-        for i in 0..if nfac > 0 { nobs } else { 0 } {
-            let j = fs.get(i % nfac);
+    // R: split-incl.c. Count into a flat index, then scatter backwards
+    // so the end offsets become starts while preserving input order.
+    let mut offsets = vec![0usize; nlevs + 1];
+    let fs = f.bind(cx).as_vector::<i32>().unwrap().as_slice().unwrap();
+    if nfac == nobs {
+        for &j in fs {
             if j != NA_INTEGER {
-                // protect against malformed factors
                 if j < 1 || j as usize > nlevs {
                     return Err(cx.error("factor has bad level"));
                 }
-                idx[j as usize - 1].push(i);
+                offsets[j as usize - 1] += 1;
+            }
+        }
+    } else if nobs > 0 {
+        let mut k = 0;
+        for _ in 0..nobs {
+            let j = fs[k];
+            k += 1;
+            if k == nfac {
+                k = 0;
+            }
+            if j != NA_INTEGER {
+                if j < 1 || j as usize > nlevs {
+                    return Err(cx.error("factor has bad level"));
+                }
+                offsets[j as usize - 1] += 1;
+            }
+        }
+    }
+    let mut total = 0;
+    for end in &mut offsets {
+        total += *end;
+        *end = total;
+    }
+    let mut idx = vec![0usize; total];
+    if nfac == nobs {
+        for (i, &j) in fs.iter().enumerate().rev() {
+            if j != NA_INTEGER {
+                let start = &mut offsets[j as usize - 1];
+                *start -= 1;
+                idx[*start] = i;
+            }
+        }
+    } else if nobs > 0 {
+        let mut k = nobs % nfac;
+        for i in (0..nobs).rev() {
+            k = if k == 0 { nfac - 1 } else { k - 1 };
+            let j = fs[k];
+            if j != NA_INTEGER {
+                let start = &mut offsets[j as usize - 1];
+                *start -= 1;
+                idx[*start] = i;
             }
         }
     }
@@ -94,7 +133,7 @@ fn split<'s>(cx: &mut Cx, s: Scope<'s>, x: Root<'_>, f: Root<'_>, out: Out<'_>) 
     // an error once an element would be copied
     let t = x.bind(cx).sexptype();
     let takes = matches!(t, LGLSXP | INTSXP | REALSXP | CPLXSXP | STRSXP | VECSXP | RAWSXP);
-    if !takes && idx.iter().any(|v| !v.is_empty()) {
+    if !takes && !idx.is_empty() {
         let msg = format!("unimplemented type '{}' in 'split'\n", crate::util::type2char(t));
         return Err(cx.error(&msg));
     }
@@ -106,7 +145,7 @@ fn split<'s>(cx: &mut Cx, s: Scope<'s>, x: Root<'_>, f: Root<'_>, out: Out<'_>) 
     // x's length; a raw attribute write need not)
     // R: memory.c:STRING_ELT
     if let Some(nm) = names
-        && idx.iter().any(|v| !v.is_empty())
+        && !idx.is_empty()
     {
         let nmv = nm.bind(cx);
         if nmv.sexptype() != STRSXP {
@@ -117,42 +156,53 @@ fn split<'s>(cx: &mut Cx, s: Scope<'s>, x: Root<'_>, f: Root<'_>, out: Out<'_>) 
             return Err(cx.error(&msg));
         }
         let len = crate::coerce::xlength(nmv);
-        if let Some(i) = idx.iter().flatten().copied().filter(|&i| i >= len).min() {
+        if let Some(i) = idx.iter().copied().filter(|&i| i >= len).min() {
             return Err(cx.error(&format!("attempt access index {i}/{len} in STRING_ELT")));
         }
     }
-    let vec = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_vector::<Ref<'_>>(nlevs)?.finish().into())))?;
-    for (j, ix) in idx.iter().enumerate() {
-        let piece = s.capture(cx, |cx, o| {
-            cx.build(o, |cx| {
-                let xv = x.bind(cx);
-                match pick(cx, xv, ix)? {
+    // Fill each fresh piece in one pass. fill_list roots the result
+    // across collections and retries only the unfinished group.
+    let vec = s.capture(cx, |cx, o| {
+        cx.fill_list(o, robigo_rtcore::ListKind::List, nlevs, |cx, fill| {
+            let xv = x.bind(cx);
+            for j in fill.start()..nlevs {
+                let ix = &idx[offsets[j]..offsets[j + 1]];
+                let piece = pick(cx, xv, ix).and_then(|v| match v {
                     Some(v) => Ok(v),
-                    // (no element: allocVector(TYPEOF(x), 0))
                     None if t == EXPRSXP => Ok(cx.alloc_expression(0)?.finish().into()),
                     None => Ok(cx.alloc_vector::<Ref<'_>>(0)?.finish().into()),
+                });
+                if fill.put(j, piece)? {
+                    break;
                 }
-            })
-        })?;
-        if let Some(l) = x_levels {
-            crate::attrib::set::set_attrib(cx, piece, b"levels", l)?;
-        }
-        if let Some(nm) = names {
-            let nmj = s.capture(cx, |cx, o| {
-                cx.build(o, |cx| {
-                    // (a character vector reaching every copied element: checked above)
-                    let src = nm.bind(cx).as_vector::<Char<'_>>().expect("robigo: checked: character names");
-                    let mut r = cx.alloc_vector::<Char<'_>>(ix.len())?;
-                    for (k, &i) in ix.iter().enumerate() {
-                        r.set(k, src.get(i));
-                    }
-                    Ok(r.finish().into())
-                })
+            }
+            Ok(Ok(()))
+        })
+    })?;
+    if x_levels.is_some() || names.is_some() {
+        for j in 0..nlevs {
+            cx.scope(|cx, group| {
+                let piece = group.root(cx, vec.bind(cx).as_vector::<Ref<'_>>().unwrap().get(j));
+                if let Some(l) = x_levels {
+                    crate::attrib::set::set_attrib(cx, piece, b"levels", l)?;
+                }
+                if let Some(nm) = names {
+                    let ix = &idx[offsets[j]..offsets[j + 1]];
+                    let nmj = group.capture(cx, |cx, o| {
+                        cx.build(o, |cx| {
+                            let src = nm.bind(cx).as_vector::<Char<'_>>().expect("robigo: checked: character names");
+                            let mut r = cx.alloc_vector::<Char<'_>>(ix.len())?;
+                            for (k, &i) in ix.iter().enumerate() {
+                                r.set(k, src.get(i));
+                            }
+                            Ok(r.finish().into())
+                        })
+                    })?;
+                    crate::attrib::set::set_attrib(cx, piece, b"names", nmj)?;
+                }
+                Ok(())
             })?;
-            crate::attrib::set::set_attrib(cx, piece, b"names", nmj)?;
         }
-        // (vec is fresh: no other reference sees the write)
-        cx.set_vector_elt_shared(vec, j, piece)?;
     }
     // setAttrib(vec, R_NamesSymbol, getAttrib(f, R_LevelsSymbol))
     if let Some(l) = crate::attrib::get_value(f.bind(cx), b"levels") {

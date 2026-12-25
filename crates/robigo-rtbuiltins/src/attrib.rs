@@ -172,21 +172,37 @@ impl<'g> Attrs<'g> {
         self.list.iter().find(|a| a.tag.name_bytes() == name).map(|a| a.value)
     }
 
+    // Index only bulk copies that outgrow a short linear scan. Keep
+    // Attrs itself small and preserve installAttrib's first position,
+    // last value rule even for overlapping input and output tags.
+    fn install_many(&mut self, mut incoming: impl Iterator<Item = Attr<'g>>) {
+        while let Some(a) = incoming.next() {
+            if self.list.len() >= 16 {
+                let mut positions: std::collections::HashMap<_, _> =
+                    self.list.iter().enumerate().map(|(i, a)| (a.tag, i)).collect();
+                for a in std::iter::once(a).chain(incoming) {
+                    let i = *positions.entry(a.tag).or_insert(self.list.len());
+                    if i == self.list.len() {
+                        self.list.push(a);
+                    } else {
+                        self.list[i].value = a.value;
+                    }
+                }
+                return;
+            }
+            self.install(a);
+        }
+    }
+
     // R: attrib.c:copyMostAttrib
     pub fn copy_most(&mut self, inp: Ref<'g>) {
-        for a in attrs(inp) {
-            if !matches!(a.tag.name_bytes(), b"names" | b"dim" | b"dimnames") {
-                self.install(a);
-            }
-        }
+        self.install_many(attrs(inp).filter(|a| !matches!(a.tag.name_bytes(), b"names" | b"dim" | b"dimnames")));
         self.object |= inp.is_object();
         self.s4 = Some(inp.is_s4());
     }
 
     pub fn copy_all(&mut self, from: Ref<'g>) {
-        for a in attrs(from) {
-            self.install(a);
-        }
+        self.install_many(attrs(from));
         if has_attrib(from) {
             self.object = from.is_object();
             self.s4 = Some(from.is_s4());
@@ -316,8 +332,7 @@ pub fn get_attributes(cx: &mut Cx, x: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.build(out, |cx| {
         let xv = x.bind(cx);
         let list_names = if matches!(xv.sexptype(), LISTSXP | NILSXP) { get_attrib(cx, xv, b"names")? } else { None };
-        let at: Vec<Attr<'_>> = attrs(xv).collect();
-        let n = at.len() + list_names.is_some() as usize;
+        let n = attrs(xv).count() + list_names.is_some() as usize;
         if n == 0 {
             return Ok(cx.nil());
         }
@@ -329,15 +344,18 @@ pub fn get_attributes(cx: &mut Cx, x: Root<'_>, out: Out<'_>) -> RResult<()> {
             nm.set(0, cx.mk_char(b"names", Encoding::Native)?);
             k = 1;
         }
-        for a in &at {
-            let v = get_attrib(cx, xv, a.tag.name_bytes())?.unwrap_or(a.value);
+        for a in attrs(xv) {
+            // Only these two tags have computed values. SET_VECTOR_ELT
+            // counts the new reference, as for the other readers here.
+            let v = match a.tag.name_bytes() {
+                name @ (b"names" | b"row.names") => get_attrib(cx, xv, name)?.unwrap_or(a.value),
+                _ => a.value,
+            };
             value.set(k, v);
             nm.set(k, a.tag.name(cx));
             k += 1;
         }
-        let mut al = Attrs::new();
-        al.install(Attr { tag: cx.sym(RSym::Names), value: nm.finish().into() });
-        al.apply(cx, &mut value)?;
+        value.set_attrib(cx.cons_tagged(nm.finish().into(), cx.nil(), cx.sym(RSym::Names))?);
         Ok(value.finish().into())
     })
 }

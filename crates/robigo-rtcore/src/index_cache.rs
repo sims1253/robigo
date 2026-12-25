@@ -205,8 +205,8 @@ impl AttrSlot {
             let (tag, next) = unsafe { (cur.tag(), cur.cdr()) };
             // SAFETY: `tag` is a live object (nil or SYMSXP) of this isolate.
             if tag != nil && unsafe { tag.typ() == robigo_heap::types::SYMSXP } {
-                // SAFETY: `tag` is a live SYMSXP whose printname is `car()` (a CHARSXP).
-                let tlen = unsafe { tag.car().char_bytes().len() };
+                // SAFETY: `tag` is a live SYMSXP whose name bytes are stored on the symbol.
+                let tlen = unsafe { tag.sym_name_bytes().len() };
                 if tlen > max_tag_len {
                     max_tag_len = tlen;
                 }

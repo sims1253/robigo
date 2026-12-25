@@ -957,7 +957,7 @@ impl Cx {
             }
             if cached && !gc_ran {
                 let n = name.bind(cx).sexp();
-                let tlen = n.car().char_bytes().len();
+                let tlen = n.sym_name_bytes().len();
                 cx.attr_cache_note_append(xs, n, cell, tlen);
             } else if populate {
                 cx.attr_cache_populate(xs);

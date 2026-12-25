@@ -1,5 +1,7 @@
 #![allow(unsafe_code)]
 
+mod batch;
+
 use crate::call::{builtin_evallist, call_special};
 use crate::compile;
 use crate::ir::Reg;
@@ -127,10 +129,8 @@ pub fn force_and_call_indexed(
     ind: Root<'_>,
     out: Out<'_>,
 ) -> RResult<()> {
-    if cx.ext::<robigo_rtbuiltins::apply::ApplyBatch>().is_none()
-        && let Some(batch) = <Active as Tier>::apply_batch()
-    {
-        cx.set_ext(batch);
+    if cx.ext::<robigo_rtbuiltins::apply::ApplyBatch>().is_none() {
+        cx.set_ext(batch::hooks());
     }
     force_and_call_with(cx, call, 1, rho, Some((x, ind)), out)
 }

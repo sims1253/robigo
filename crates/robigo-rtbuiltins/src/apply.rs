@@ -886,7 +886,8 @@ pub fn do_mapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out
 fn rapply_leaf(
     cx: &mut Cx,
     x: Root<'_>,
-    fun: Root<'_>,
+    xsym: Root<'_>,
+    fcall: Root<'_>,
     classes: Root<'_>,
     deflt: Root<'_>,
     replace: bool,
@@ -919,17 +920,8 @@ fn rapply_leaf(
     };
 
     if matched {
-        cx.scope(|cx, s| {
-            let xsym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"X")?.into())))?;
-            cx.define_var(xsym, x, rho)?;
-            let fcall = s.capture(cx, |cx, o| {
-                cx.build(o, |cx| {
-                    let dots = cx.sym(RSym::Dots);
-                    cx.lang3(fun.bind(cx), xsym.bind(cx), dots.into())
-                })
-            })?;
-            cx.force_and_call(fcall, 1, rho, out)
-        })
+        cx.define_var(xsym, x, rho)?;
+        cx.force_and_call(fcall, 1, rho, out)
     } else if replace {
         out.set(cx, x.bind(cx));
         Ok(())
@@ -984,6 +976,11 @@ pub fn do_rapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out
     let replace = how.bind(cx).as_vector::<Char<'_>>().is_some_and(|v| !v.is_empty() && v.get(0).bytes() == b"replace");
 
     cx.scope(|cx, s| {
+        // R: apply.c:do_one. Only X's binding changes between leaves.
+        let xsym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"X")?.into())))?;
+        let fcall =
+            s.capture(cx, |cx, o| cx.build(o, |cx| cx.lang3(fun.bind(cx), xsym.bind(cx), cx.sym(RSym::Dots).into())))?;
+        cx.mark_not_mutable(fcall);
         let root_ans = s.capture(cx, |cx, o| rapply_container(cx, x, replace, o))?;
         let root_len = crate::coerce::xlength(x.bind(cx));
         // Keep active `(src, dst)` containers on two R pairlists rooted in two
@@ -1033,7 +1030,8 @@ pub fn do_rapply(cx: &mut Cx, call: Root<'_>, args: Args<'_>, rho: Root<'_>, out
                     dst_stack.replace_from(cx, new_dst);
                     Ok(Some(child_len))
                 } else {
-                    let res = t.capture(cx, |cx, o| rapply_leaf(cx, elt, fun, classes, deflt, replace, rho, o))?;
+                    let res =
+                        t.capture(cx, |cx, o| rapply_leaf(cx, elt, xsym, fcall, classes, deflt, replace, rho, o))?;
                     cx.owned_list(dst)?.set(i, res);
                     Ok(None)
                 }
