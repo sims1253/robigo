@@ -1596,6 +1596,41 @@ pub(crate) unsafe fn try_call_apply_scalars(
     Some((resolved.ret_ty, raw_res, resolved.eval_ticks))
 }
 
+/// PCs reachable after checking base bindings on entry. A BaseGuard can
+/// only fall through, so its EvalConst fallback is normally dead. Other
+/// branches to the same PC still count.
+///
+/// # Safety
+/// The code object behind `v` must be live and unmoved.
+unsafe fn native_reachable(v: &View) -> Vec<bool> {
+    let mut reachable = vec![false; v.nins];
+    if v.nins > 0 {
+        let mut stack = vec![0usize];
+        reachable[0] = true;
+        while let Some(pc) = stack.pop() {
+            // SAFETY: `pc < v.nins`.
+            let ins = unsafe { v.at(pc) };
+            let mut add = |tgt: usize| {
+                if tgt < v.nins && !reachable[tgt] {
+                    reachable[tgt] = true;
+                    stack.push(tgt);
+                }
+            };
+            match ins.op {
+                Op::Jmp | Op::BackJmp => add(ins.target()),
+                Op::BrFalse | Op::AndOr1 => {
+                    add(pc + 1);
+                    add(ins.target());
+                }
+                Op::BaseGuard => add(pc + 1),
+                Op::Ret | Op::Return => {}
+                _ => add(pc + 1),
+            }
+        }
+    }
+    reachable
+}
+
 /// Quick static structural scan: true iff `fun`/`code` has 1..=MAX_ARGS
 /// non-dots formals, only ops Tier 1 closures support, and at least one
 /// `Op::Call` or `Op::BackJmp`. Runs BEFORE `ensure_engine` so ineligible
@@ -1628,11 +1663,20 @@ unsafe fn code_can_ever_be_native(cx: &Cx, fun: Sexp, code: Sexp) -> bool {
         return false;
     }
     let mut has_call_or_loop = false;
+    // Keep the common unguarded scan allocation-free.
+    let mut reachable: Option<Vec<bool>> = None;
     for pc in 0..v.nins {
+        if reachable.as_ref().is_some_and(|live| !live[pc]) {
+            continue;
+        }
         // SAFETY: `pc < v.nins`.
         let ins = unsafe { v.at(pc) };
         match ins.op {
             Op::Call | Op::BackJmp => has_call_or_loop = true,
+            Op::BaseGuard => {
+                // SAFETY: the code object is live and unmoved during the scan.
+                reachable.get_or_insert_with(|| unsafe { native_reachable(&v) });
+            }
             Op::LdScalar
             | Op::LdConst
             | Op::GetVar
@@ -1641,7 +1685,6 @@ unsafe fn code_can_ever_be_native(cx: &Cx, fun: Sexp, code: Sexp) -> bool {
             | Op::Arith
             | Op::Arith1
             | Op::CallBuiltin
-            | Op::BaseGuard
             | Op::Math1
             | Op::Relop
             | Op::Not
@@ -2104,33 +2147,8 @@ unsafe fn analyze_closure(
     let mut sub_calls: HashMap<usize, SubCallPlan> = HashMap::new();
     let mut sub_callee_guards: Vec<SubCalleeGuard> = Vec::new();
 
-    // Pass 0: compute reachable PCs assuming `Op::BaseGuard` takes its fast
-    // fallthrough path (skipping dead `Op::EvalConst` fallback blocks).
-    let mut reachable = vec![false; v.nins];
-    if v.nins > 0 {
-        let mut stack = vec![0usize];
-        reachable[0] = true;
-        while let Some(pc) = stack.pop() {
-            // SAFETY: `pc < v.nins`.
-            let ins = unsafe { v.at(pc) };
-            let mut add = |tgt: usize| {
-                if tgt < v.nins && !reachable[tgt] {
-                    reachable[tgt] = true;
-                    stack.push(tgt);
-                }
-            };
-            match ins.op {
-                Op::Jmp | Op::BackJmp => add(ins.target()),
-                Op::BrFalse | Op::AndOr1 => {
-                    add(pc + 1);
-                    add(ins.target());
-                }
-                Op::BaseGuard => add(pc + 1),
-                Op::Ret | Op::Return => {}
-                _ => add(pc + 1),
-            }
-        }
-    }
+    // SAFETY: the code object is live and unmoved during analysis.
+    let reachable = unsafe { native_reachable(&v) };
 
     // First pass: check ops, discover self-recursion, sub-callees, and free scalars.
     for pc in 0..v.nins {

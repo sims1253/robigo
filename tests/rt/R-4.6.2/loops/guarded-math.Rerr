@@ -1,0 +1,4 @@
+Warning message:
+In sqrt(x) : NaNs produced
+Warning message:
+In log(x) : NaNs produced
