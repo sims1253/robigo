@@ -18,6 +18,7 @@
 #![allow(unsafe_code)]
 
 use crate::apply::eval_call;
+use crate::bcassign::Store;
 use crate::eval::eval;
 use crate::ir::{R_ENV, Reg};
 use crate::links;
@@ -332,14 +333,14 @@ fn set_tempvarloc(cx: &mut Cx, s: Scope<'_>, tmploc: Root<'_>, v: Root<'_>) -> R
 
 /// The assignment `call` when it is `x[i] <- v`, `x[[i]] <- v` or either
 /// with two indices, stored in place ([`crate::bcassign::store_element`]):
-/// false, and nothing done, otherwise, and when what applydefine does on the
+/// nothing done otherwise, and when what applydefine does on the
 /// way could be seen: a `[<-` that is not base's, a poll, `*tmp*` already
 /// there or in a locked frame, a trace.
 ///
 /// # Safety
 /// As for [`applydefine`].
 // R: eval.c:applydefine
-unsafe fn applydefine_element(cx: &mut Cx, act: &Act, dst: Reg, rhs: Reg, call: Sexp) -> RResult<bool> {
+unsafe fn applydefine_element(cx: &mut Cx, act: &Act, dst: Reg, rhs: Reg, call: Sexp) -> Store {
     // the evaluations of the replacement call, `*tmp*`, the indices and the
     // value's promise
     const TICKS: i32 = 5;
@@ -349,22 +350,22 @@ unsafe fn applydefine_element(cx: &mut Cx, act: &Act, dst: Reg, rhs: Reg, call: 
     unsafe {
         let target = call.cdr().car();
         if target.typ() != LANGSXP {
-            return Ok(false);
+            return Store::No;
         }
         let syms = &prims::state(cx).syms;
         let (sub2, setter, tmpval) = match target.car() {
             f if f == syms.subset => (false, syms.subassign, syms.tmpval),
             f if f == syms.subset2 => (true, syms.subassign2, syms.tmpval),
-            _ => return Ok(false),
+            _ => return Store::No,
         };
         let a1 = target.cdr();
         if a1 == nil || a1.car().typ() != SYMSXP || a1.cdr() == nil {
-            return Ok(false);
+            return Store::No;
         }
         let a2 = a1.cdr();
         let a3 = a2.cdr();
         if a2.tag() != nil || (a3 != nil && (a3.tag() != nil || a3.cdr() != nil)) {
-            return Ok(false);
+            return Store::No;
         }
         let rho = act.obj(R_ENV);
         if cx.any_fun_trace()
@@ -375,21 +376,21 @@ unsafe fn applydefine_element(cx: &mut Cx, act: &Act, dst: Reg, rhs: Reg, call: 
             || rho.gp() & robigo_heap::gp::env::FRAME_LOCK != 0
             || !crate::native_jit::base_guard_ok(cx, setter, rho)
         {
-            return Ok(false);
+            return Store::No;
         }
         let (t, robigo_rtcore::View::Env(e)) = (Ref::from_sexp(tmpval, cx).as_sym(), Ref::from_sexp(rho, cx).view())
         else {
-            return Ok(false);
+            return Store::No;
         };
         if !matches!(cx.frame_binding(e, t.unwrap()), robigo_rtcore::Lookup::Unbound) {
-            return Ok(false);
+            return Store::No;
         }
         let idx = (a2.car(), (a3 != nil).then(|| a3.car()));
-        if !crate::bcassign::store_element(cx, act, dst, rhs, a1.car(), idx, sub2)? {
-            return Ok(false);
+        let store = crate::bcassign::store_element(cx, act, dst, rhs, a1.car(), idx, sub2);
+        if store == Store::Done {
+            cx.evalcount().set(cx.evalcount().get() + TICKS);
         }
-        cx.evalcount().set(cx.evalcount().get() + TICKS);
-        Ok(true)
+        store
     }
 }
 
@@ -400,14 +401,23 @@ unsafe fn applydefine_element(cx: &mut Cx, act: &Act, dst: Reg, rhs: Reg, call: 
 // (never inlined into the VM loop: its body would shape the loop's code)
 #[inline(never)]
 pub unsafe fn applydefine(cx: &mut Cx, act: &Act, dst: Reg, rhs: Reg, call: Sexp, code: u16) -> RResult<()> {
+    // SAFETY: the caller's contract.
+    let store = if code == 2 { Store::No } else { unsafe { applydefine_element(cx, act, dst, rhs, call) } };
+    if store == Store::Done {
+        cx.set_visible(false);
+        return Ok(());
+    }
     cx.scope(|cx, s| {
-        // SAFETY: a constant of the rooted code. (Rooted first: the attempt
-        // below may collect before it gives up.)
+        // SAFETY: a constant of the rooted code.
         let callr = s.root(cx, unsafe { Ref::from_sexp(call, cx) });
-        // SAFETY: the caller's contract.
-        if code != 2 && unsafe { applydefine_element(cx, act, dst, rhs, call) }? {
-            cx.set_visible(false);
-            return Ok(());
+        if store == Store::Box {
+            crate::vm::boxed(cx, act, rhs)?;
+            let call = callr.bind(cx).sexp();
+            // SAFETY: the rooted call.
+            if unsafe { applydefine_element(cx, act, dst, rhs, call) } == Store::Done {
+                cx.set_visible(false);
+                return Ok(());
+            }
         }
         let rho = act.root(R_ENV);
         let saverhs = {

@@ -507,42 +507,53 @@ pub(crate) unsafe fn fast_idx_expr(cx: &Cx, expr: Sexp, rho: Sexp) -> Option<i64
 /// `plan` is a live `Op::BcAssign` plan constant of this isolate.
 #[cold]
 #[inline(never)]
-unsafe fn try_simple_subassign_fast(cx: &mut Cx, act: &Act, dst: Reg, rhs: Reg, plan: Sexp) -> RResult<bool> {
+unsafe fn try_simple_subassign_fast(cx: &mut Cx, act: &Act, dst: Reg, rhs: Reg, plan: Sexp) -> Store {
     let nil = cx.nil().sexp();
     // SAFETY: caller's contract.
     unsafe {
         let Some((sym, a2, sub2)) = simple_subassign_head(cx, plan) else {
-            return Ok(false);
+            return Store::No;
         };
         // the cell after the first index: the second's, or the value's
         let a3 = a2.cdr();
         if a3 == nil || a3.typ() != LISTSXP {
-            return Ok(false);
+            return Store::No;
         }
         let j = if a3.cdr() == nil {
             None
         } else {
             let a4 = a3.cdr();
             if a3.tag() != nil || a4.typ() != LISTSXP || a4.cdr() != nil {
-                return Ok(false);
+                return Store::No;
             }
             Some(a3.car())
         };
-        let done = store_element(cx, act, dst, rhs, sym, (a2.car(), j), sub2)?;
-        if done {
+        let store = store_element(cx, act, dst, rhs, sym, (a2.car(), j), sub2);
+        if store == Store::Done {
             // the indices' GETVAR or LDCONST (cmpIndices)
             cx.set_visible(true);
         }
-        Ok(done)
+        store
     }
+}
+
+/// What [`store_element`] did.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Store {
+    Done,
+    /// Nothing: the general way must do it.
+    No,
+    /// Nothing: a scalar for a list must be boxed first ([`crate::vm::boxed`],
+    /// which may collect), then it can be tried again.
+    Box,
 }
 
 /// `sym[i] <- v`, `sym[i, j] <- v` (`sub2`: `[[`) for the value in register
 /// `rhs` (then in `dst`), done in place when the variable holds an unshared
 /// unclassed vector that takes the value as it is and `i` and `j` are
-/// variables or numbers in range; false, and nothing done, otherwise.
+/// variables or numbers in range. Allocates nothing.
 /// `x[n + 1] <- v` grows a vector with room to spare, and `x[[i]] <- v`
-/// stores any vector, function or environment in a list (boxing a scalar):
+/// stores any vector, function or environment in a list:
 /// neither can make a cycle, since `x`, unshared, is not part of `v`.
 ///
 /// # Safety
@@ -556,71 +567,64 @@ pub(crate) unsafe fn store_element(
     sym: Sexp,
     idx: (Sexp, Option<Sexp>),
     sub2: bool,
-) -> RResult<bool> {
+) -> Store {
     let is_index = |e: Sexp| {
         // SAFETY: the caller's contract.
         matches!(unsafe { e.typ() }, SYMSXP | INTSXP | REALSXP)
     };
     if cx.no_inplace() || !is_index(idx.0) || idx.1.is_some_and(|j| !is_index(j)) {
-        return Ok(false);
+        return Store::No;
     }
     let is_1d = idx.1.is_none();
     // SAFETY: caller's contract and live registers/environment.
     unsafe {
         let rho = act.obj(R_ENV);
-        let Some(mut x) = cx.local_writable_vector_raw(rho, sym) else {
-            return Ok(false);
+        let Some(x) = cx.local_writable_vector_raw(rho, sym) else {
+            return Store::No;
         };
-        // (read before anything is allocated: a number is a constant of the
-        // code, which a collection may move)
         let Some(i) = fast_idx_expr(cx, idx.0, rho) else {
-            return Ok(false);
+            return Store::No;
         };
         let j = match idx.1 {
             Some(j) => match fast_idx_expr(cx, j, rho) {
                 Some(j) => Some(j),
-                None => return Ok(false),
+                None => return Store::No,
             },
             None => None,
         };
         if x.typ() == VECSXP && act.get(rhs).as_object().is_none() {
             if !(is_1d && sub2) {
-                return Ok(false);
+                return Store::No;
             }
-            crate::vm::boxed(cx, act, rhs)?;
-            // (read again: the allocation may have collected)
-            let Some(again) = cx.local_writable_vector_raw(act.obj(R_ENV), sym) else {
-                return Ok(false);
-            };
-            x = again;
+            return Store::Box;
         }
         if links::has_uncommitted_ref(cx, x) {
-            return Ok(false);
+            return Store::No;
         }
         let k = if let Some(j) = j {
             let xr = Ref::from_sexp(x, cx);
             let Some(dim_ref) = robigo_rtbuiltins::attrib::get_sym(cx, xr, robigo_rtcore::RSym::Dim) else {
-                return Ok(false);
+                return Store::No;
             };
             let Some(d) = dim_ref.as_ints() else {
-                return Ok(false);
+                return Store::No;
             };
             if d.len() != 2 {
-                return Ok(false);
+                return Store::No;
             }
             let (nrow, ncol) = (d[0] as i64, d[1] as i64);
             if i > nrow || j > ncol {
-                return Ok(false);
+                return Store::No;
             }
             let k = (i - 1 + nrow * (j - 1)) as usize;
             if k >= x.std_len() as usize {
-                return Ok(false);
+                return Store::No;
             }
             k
         } else {
             let n = x.std_len() as i64;
             if i > n + 1 || (i > n && Ref::from_sexp(x, cx).attrib().is_some_and(|a| a != cx.nil())) {
-                return Ok(false);
+                return Store::No;
             }
             (i - 1) as usize
         };
@@ -656,20 +660,19 @@ pub(crate) unsafe fn store_element(
                         LGLSXP | INTSXP | REALSXP | CPLXSXP | STRSXP | RAWSXP | VECSXP | CLOSXP | ENVSXP
                     );
                 if !plain {
-                    return Ok(false);
+                    return Store::No;
                 }
                 Elt::Obj(v)
             }
-            _ => return Ok(false),
+            _ => return Store::No,
         };
         if k >= x.std_len() as usize {
-            // (allocates nothing, so `x` and `elt` stay as they are)
             let grown = cx.scope(|cx, s| {
                 let xr = s.root(cx, Ref::from_sexp(x, cx));
                 cx.grow_in_place(xr, k + 1)
             });
             if !grown {
-                return Ok(false);
+                return Store::No;
             }
         }
         match elt {
@@ -682,7 +685,7 @@ pub(crate) unsafe fn store_element(
             act.set(dst, slot);
             act.kill(rhs, u32::MAX);
         }
-        Ok(true)
+        Store::Done
     }
 }
 
@@ -733,15 +736,28 @@ unsafe fn can_fast_subassign(cx: &Cx, plan: Sexp) -> bool {
 // (never inlined into the VM loop: its body would shape the loop's code)
 #[inline(never)]
 pub unsafe fn run(cx: &mut Cx, act: &Act, dst: Reg, rhs: Reg, plan: Sexp, super_: bool) -> RResult<()> {
-    cx.scope(|cx, s| {
-        // SAFETY: a constant of the rooted code. (Rooted first: the attempt
-        // below may collect before it gives up.)
-        let planr = s.root(cx, unsafe { Ref::from_sexp(plan, cx) });
-        // SAFETY: `plan` is a live assignment plan constant of this isolate (caller's contract).
-        if !super_ && unsafe { can_fast_subassign(cx, plan) && try_simple_subassign_fast(cx, act, dst, rhs, plan)? } {
-            return Ok(());
+    // SAFETY: `plan` is a live assignment plan constant of this isolate (caller's contract).
+    let store = unsafe {
+        if !super_ && can_fast_subassign(cx, plan) {
+            try_simple_subassign_fast(cx, act, dst, rhs, plan)
+        } else {
+            Store::No
         }
-        let plan = planr;
+    };
+    if store == Store::Done {
+        return Ok(());
+    }
+    cx.scope(|cx, s| {
+        // SAFETY: a constant of the rooted code.
+        let plan = s.root(cx, unsafe { Ref::from_sexp(plan, cx) });
+        if store == Store::Box {
+            crate::vm::boxed(cx, act, rhs)?;
+            let p = plan.bind(cx).sexp();
+            // SAFETY: the rooted plan.
+            if unsafe { try_simple_subassign_fast(cx, act, dst, rhs, p) } == Store::Done {
+                return Ok(());
+            }
+        }
         let saverhs = {
             let v = crate::vm::boxed(cx, act, rhs)?;
             // SAFETY: a register's live object.
