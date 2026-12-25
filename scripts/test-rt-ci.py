@@ -148,9 +148,11 @@ class RtCi(unittest.TestCase):
         for shard in [s for s in rt.SHARDS if s not in rt.OWN_STEPS]:
             plan = rt.shard_steps(crates, shard)
             # (crate-torture builds the crates' tests under its own first
-            # run's name: the plain run built them already, for modes' steps)
+            # run's name; crate-modes warms its quick test database tree after
+            # its quick --no-run build)
             own = [c for t, _, c in plan if t not in everything]
-            self.assertTrue(all("--no-run" in c and c in [x[2] for x in rt.builds_first(rt.steps(crates))] for c in own), own)
+            self.assertTrue(all(("--no-run" in c and c in [x[2] for x in rt.builds_first(rt.steps(crates))])
+                                or c == ["scripts/rt-test-tree.sh", "--profile", "quick"] for c in own), own)
             titles = [t for t, _, _ in plan if t in everything]
             self.assertEqual(titles, [t for t in everything if t in titles], f"{shard}: steps' order")
             self.assertTrue(any(rt.shard_of(t) == shard for t in titles), f"{shard} runs nothing of its own")
@@ -175,13 +177,13 @@ class RtCi(unittest.TestCase):
             if t.endswith(": its tests built (--no-run)"):
                 self.assertEqual(rt.shard_of(t), rt.shard_of(t.removesuffix(": its tests built (--no-run)")), t)
         where = {t: rt.shard_of(t) for t in everything if not t.endswith(": its tests built (--no-run)")}
-        self.assertEqual(where["the crates' tests (quick profile)"], "modes")
+        self.assertEqual(where["the crates' tests (quick profile)"], "crate-modes")
         # (gctorture's steps and the tortured start, the longest, apart: main's only)
         self.assertEqual([t for t, s in where.items() if s == "crate-torture"],
                          [rt.start_torture_step()[0],
                           "gctorture (collect at every allocation) and the GC stats check",
                           "ROBIGO_GC_MOVE (move every movable object at every collection), with gctorture"])
-        self.assertEqual(where["ROBIGO_MATERIALIZE=1 (every argument slot materialized)"], "modes")
+        self.assertEqual(where["ROBIGO_MATERIALIZE=1 (every argument slot materialized)"], "crate-modes")
         self.assertEqual([t for t, s in where.items() if s == "jit"],
                          ["hostile byte code through the translator (scripts/rt-bc-mutate.py, #976)",
                           "conformance under the rdb boot with ROBIGO_BC_CROSSCHECK=1 (base.rdb's closures against the "
@@ -244,8 +246,8 @@ class RtCi(unittest.TestCase):
         mine = [i for i, t in enumerate(titles) if t.endswith("at an 8 MiB C stack (#1035)")]
         self.assertEqual(len(mine), 1)
         title, env, cmd = plan[mine[0]]
-        self.assertEqual(rt.shard_of(title), "modes")
-        self.assertIn(title, [t for t, _, _ in rt.shard_steps(crates, "modes")])
+        self.assertEqual(rt.shard_of(title), "crate-modes")
+        self.assertIn(title, [t for t, _, _ in rt.shard_steps(crates, "crate-modes")])
         self.assertLess(titles.index("the crates' tests (quick profile)"), mine[0])
         self.assertFalse(any(t.startswith(title) and t != title for t in titles), "a build step of its own")
         # (and the jobs and allowances every conformance step gets)
@@ -288,8 +290,10 @@ class RtCi(unittest.TestCase):
                 self.assertLess(tree[0], runs[0], shard)
                 for i in runs:
                     self.assertEqual(steps[i][1].get("ROBIGO_RT_HOME_DB"), "1", f"{shard}: {steps[i][0]}")
-                # the release binary that writes the tree is built before it
-                built = [i for i, (_, _, c) in enumerate(steps) if "--no-run" in c and "--release" in c]
+                # the binary that writes the tree is built before it (quick in
+                # crate-modes, release elsewhere)
+                profile_flag = "--profile" if shard == "crate-modes" else "--release"
+                built = [i for i, (_, _, c) in enumerate(steps) if "--no-run" in c and profile_flag in c]
                 self.assertTrue(built and built[0] < tree[0], shard)
 
     def test_the_rdb_boot_runs_the_conformance_plain_and_crosschecked_after_its_tree(self):

@@ -1168,11 +1168,13 @@ def steps(crates):
 # The gctorture shards (crate-torture, gctorture, feature-builds) and
 # release-crate-tests are main's only: ci.yml does not run them on a pull
 # request (its header says why, and how to run them before a merge).
-#   modes         the crates' tests and every mode they run under but
-#                 gctorture's (no-inplace, materialize, quarantine, the pin
-#                 report), boot_db, the
-#                 conformance and its short modes, tcache mutation, stress,
-#                 overshoot, E9's small limit and failures
+#   modes         the release binary and its tree, boot_db, the
+#                 conformance and its short modes, tcache/heap-image mutation,
+#                 stress, overshoot, E9's small limit and failures
+#   crate-modes   the crates' tests (quick profile), their quick database
+#                 tree, every quick mode they run under but gctorture's
+#                 (no-inplace, materialize, quarantine, the pin report), and
+#                 eval-depth-limit (#1035)
 #   jit           hostile byte code, the
 #                 byte-code crosscheck, and the JIT compiler/routing checks
 #                 (ROBIGO_RT_COMPILER=always, cmp.R dispatches, jit sweep,
@@ -1200,7 +1202,7 @@ def steps(crates):
 #                 merge); a plain local run does not build it either
 # The R_HOME tree (seconds) is made in every shard; every other step is in
 # exactly one (scripts/test-rt-ci.py checks both).
-SHARDS = ("modes", "jit", "crate-torture", "gctorture", "feature-builds", "builtin-diff", "debug-assertions", "release-crate-tests")
+SHARDS = ("modes", "crate-modes", "jit", "crate-torture", "gctorture", "feature-builds", "builtin-diff", "debug-assertions", "release-crate-tests")
 # the shards whose steps are their own, not a part of a plain run's
 OWN_STEPS = ("debug-assertions", "release-crate-tests")
 
@@ -1232,8 +1234,10 @@ BUDGETS = {  # shard: (budget, measured minutes, where measured)
     # re-set 2026-12-09 from the slowest completed job of 30 runs (2026-12-08/09,
     # job wall time: about a minute over the shard's own total; the 30-run
     # mean was above 83% of the old budget, so the rule's 1.2 no longer held)
-    # (2026-12-23: the crates' gctorture steps left for crate-torture)
-    "modes": (43, 35.37, "2026-12-22, run 51082171074 (job 157754864486): its 74.78 less the two crates' gctorture steps, 22.16 + 17.25, now crate-torture's; the largest such rest of the five slowest of 88 rt jobs"),
+    # (2026-12-24: quick crate-test modes split into crate-modes so rt builds
+    # only release and rt-crate-modes builds only quick)
+    "modes": (23, 18.5, "2026-12-24, split from run 51082171074 / main run 51633346244: release build, db tree, boot_db, conformance modes, mutation, stress, overshoot and E9 without the quick crate-test build/modes"),
+    "crate-modes": (21, 17.0, "2026-12-24, split from run 51082171074 / main run 51633346244: quick crate-test build, quick test db tree, 5 quick crate-test observation modes and eval-depth-limit (#1035)"),
     # ceil(26.69 * 1.2) = 33, from a slow-class run (home-db tree 1.68; the
     # fast kind takes ~0.92 and start_torture ~12.5 there, 15.8-17.6 on the
     # slow kind). The 2026-12-06 measurement was a fast run. The crosscheck
@@ -1358,6 +1362,13 @@ def shard_of(title):
             or "scripts/rt-jit-sweep.py" in title
             or "ROBIGO_JIT_WITNESS" in title):
         return "jit"
+    if (title.startswith("the crates' tests (quick profile)")
+            or title.endswith("at an 8 MiB C stack (#1035)")
+            or title.startswith("ROBIGO_NO_INPLACE=1 ")
+            or title.startswith("ROBIGO_MATERIALIZE=1 ")
+            or title.startswith("ROBIGO_FRAME_QUARANTINE=1 (")
+            or title.startswith("ROBIGO_GC_PIN_REPORT ")):
+        return "crate-modes"
     return "modes"
 
 
@@ -1369,8 +1380,17 @@ def shard_steps(crates, shard):
     if shard == "release-crate-tests":
         return builds_first(release_crate_tests_steps(crates))
     shared = (RELEASE_BUILD_TITLE, db_tree("")[0])
-    return builds_first([s for s in steps(crates)
+    plan = builds_first([s for s in steps(crates)
                          if shard_of(s[0]) in (None, shard) or (s[0] in shared and shard in TREE_SHARDS)])
+    if shard == "crate-modes":
+        # crate-modes builds only the quick profile (no release build); warm
+        # the quick binary's test database tree right after its --no-run build
+        # so ensure_db_tree finds it fresh and its time is reported on its own line.
+        build_idx = next(i for i, (_, _, c) in enumerate(plan) if c[:2] == ["cargo", "test"] and "--no-run" in c)
+        plan.insert(build_idx + 1,
+                    ("base's database tree for the crates' tests (scripts/rt-test-tree.sh --profile quick)", {},
+                     ["scripts/rt-test-tree.sh", "--profile", "quick"]))
+    return plan
 
 
 # The shards of `steps` besides modes (where they are) that run the release

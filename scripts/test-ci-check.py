@@ -14,7 +14,7 @@ spec = importlib.util.spec_from_file_location("ci_check", HERE / "ci-check.py")
 chk = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(chk)
 
-JOBS = ["select", "lint", "miri", "rdb-data", "builtin-diff-data", "rt", "rt-jit", "rt-crate-torture", "rt-gctorture", "rt-feature-builds", "rt-builtin-diff", "rt-debug-assertions", "rt-release-crate-tests", "rt-arm", "rt-wasm", "build", "perf-base", "release-tests", "test",
+JOBS = ["select", "lint", "miri", "rdb-data", "builtin-diff-data", "rt", "rt-crate-modes", "rt-jit", "rt-crate-torture", "rt-gctorture", "rt-feature-builds", "rt-builtin-diff", "rt-debug-assertions", "rt-release-crate-tests", "rt-arm", "rt-wasm", "build", "perf-base", "release-tests", "test",
         "corpora", "fuzz", "cran", "package-gate", "perf", "perf-rt", "perf-rt-starts"]
 
 
@@ -126,11 +126,11 @@ class Rule(unittest.TestCase):
         # the rt job's parallel shards (scripts/rt-ci.py --shard): each is
         # required where rt is, may be skipped only where rt may (rt mode
         # false), and fails the check when it fails
-        for job in ("rt_jit", "rt_builtin_diff", "rt_debug_assertions", "rt_arm", "rt_wasm"):
+        for job in ("rt_crate_modes", "rt_jit", "rt_builtin_diff", "rt_debug_assertions", "rt_arm", "rt_wasm"):
             self.assertFalse(passes(needs("false", "false", "true", **{job: "skipped"}, **SKIP_HEAVY)), job)
             self.assertFalse(passes(needs(**{job: "failure"})), job)
             self.assertFalse(passes(needs(**{job: "cancelled"})), job)
-        self.assertTrue(passes(needs("false", "false", "false", rt="skipped", rt_jit="skipped", rt_gctorture="skipped",
+        self.assertTrue(passes(needs("false", "false", "false", rt="skipped", rt_crate_modes="skipped", rt_jit="skipped", rt_gctorture="skipped",
                                     rt_feature_builds="skipped", rt_builtin_diff="skipped", rt_debug_assertions="skipped",
                                     rt_arm="skipped", rt_wasm="skipped",
                                     rdb_data="skipped", builtin_diff_data="skipped", **SKIP_HEAVY)))
@@ -150,7 +150,7 @@ class Rule(unittest.TestCase):
         n = needs("false", "false", "true", **skip)
         n["select"]["outputs"]["stacked"] = "true"
         self.assertTrue(passes(n))                  # every skip is explained...
-        for job in ("rt", "rt-jit", "rt-builtin-diff", "rt-debug-assertions", "rt-arm", "rt-wasm", "lint", "rdb-data"):      # ...but not these
+        for job in ("rt", "rt-crate-modes", "rt-jit", "rt-builtin-diff", "rt-debug-assertions", "rt-arm", "rt-wasm", "lint", "rdb-data"):      # ...but not these
             m = needs("false", "false", "true", **{**skip, job.replace("-", "_"): "skipped"})
             m["select"]["outputs"]["stacked"] = "true"
             self.assertFalse(passes(m), job)
