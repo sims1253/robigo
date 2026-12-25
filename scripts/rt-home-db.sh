@@ -263,57 +263,148 @@ echo 'tools:::makeLazyLoading("utils")' |
 for f in utils.rdb utils.rdx; do
   [ -s "$lib/utils/R/$f" ] || { echo "rt-home-db.sh: makeLazyLoading wrote no $f" >&2; exit 1; }
 done
-# R: share/make/vars.mk R_PKGS_BASE1 order: utils, grDevices, graphics, grid, stats, datasets, methods
-for pkg in grDevices graphics grid stats; do
+if [ -n "${RT_HOME_DB_JOBS:-}" ]; then
+  db_jobs=$RT_HOME_DB_JOBS
+  if ! [ "$db_jobs" -ge 1 ] 2>/dev/null; then
+    echo "rt-home-db.sh: ignoring invalid RT_HOME_DB_JOBS=$RT_HOME_DB_JOBS, using 1" >&2
+    db_jobs=1
+  fi
+else
+  if command -v nproc >/dev/null 2>&1; then
+    db_jobs=$(nproc)
+  elif command -v sysctl >/dev/null 2>&1; then
+    db_jobs=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
+  else
+    db_jobs=4
+  fi
+  [ "$db_jobs" -ge 1 ] 2>/dev/null || db_jobs=1
+  # Each worker is a full robigo-rt runtime process: cap the auto-detected
+  # default so many-core machines do not multiply peak memory; RT_HOME_DB_JOBS overrides.
+  if [ "$db_jobs" -gt 8 ]; then db_jobs=8; fi
+fi
+
+# Run a list of items in parallel with up to $db_jobs concurrent workers,
+# invoking `fn item` for each. Compatible with macOS bash 3.2 (no `wait -n`).
+run_pool() {
+  local fn=$1
+  shift
+  [ "$#" -gt 0 ] || return 0
+  local pids=() items=() running=() item p i rc=0
+  for item in "$@"; do
+    while [ "${#running[@]}" -ge "$db_jobs" ]; do
+      local next=()
+      for p in "${running[@]}"; do
+        if kill -0 "$p" 2>/dev/null; then
+          next+=("$p")
+        fi
+      done
+      running=("${next[@]+"${next[@]}"}")
+      if [ "${#running[@]}" -ge "$db_jobs" ]; then
+        sleep 0.05
+      fi
+    done
+    "$fn" "$item" &
+    pids+=($!)
+    items+=("$item")
+    running+=($!)
+  done
+  local failed=()
+  for i in "${!pids[@]}"; do
+    if ! wait "${pids[i]}"; then
+      failed+=("${items[i]}")
+    fi
+  done
+  if [ "${#failed[@]}" -gt 0 ]; then
+    printf 'rt-home-db.sh: %s failed: %s\n' "$fn" "${failed[*]}" >&2
+    rc=1
+  fi
+  return "$rc"
+}
+
+build_pkg_lazy() {
+  local pkg=$1 f
   (cd "$tmp/src/$pkg" && echo "tools:::.install_package_description('.', Sys.getenv('RT_OUT'))" |
     rexe rdb RT_OUT="$lib/$pkg" R_DEFAULT_PACKAGES=NULL TZ=UTC)
   echo "tools:::makeLazyLoading(\"$pkg\")" |
     rexe rdb _R_COMPILE_PKGS_=1 R_COMPILER_SUPPRESS_ALL=1 R_DEFAULT_PACKAGES=NULL LC_ALL=C TZ=UTC
   for f in "$pkg.rdb" "$pkg.rdx"; do
-    [ -s "$lib/$pkg/R/$f" ] || { echo "rt-home-db.sh: makeLazyLoading wrote no $f" >&2; exit 1; }
+    [ -s "$lib/$pkg/R/$f" ] || { echo "rt-home-db.sh: makeLazyLoading wrote no $f" >&2; return 1; }
   done
-done
-# R: src/library/datasets/Makefile.in all (mkdesc, data2LazyLoadDB, morley.tab)
-(cd "$tmp/src/datasets" && echo "tools:::.install_package_description('.', Sys.getenv('RT_OUT'))" |
-  rexe rdb RT_OUT="$lib/datasets" R_DEFAULT_PACKAGES=NULL TZ=UTC)
-rm -f "$lib/datasets/data/Rdata."*
-echo 'tools:::data2LazyLoadDB("datasets", compress=3)' |
-  rexe rdb R_DEFAULT_PACKAGES=NULL LC_ALL=C
-install -m 644 "$rsrc/src/library/datasets/data/morley.tab" "$lib/datasets/data/morley.tab"
-for f in Rdata.rdb Rdata.rdx; do
-  [ -s "$lib/datasets/data/$f" ] || { echo "rt-home-db.sh: data2LazyLoadDB wrote no $f" >&2; exit 1; }
-done
-# R: src/library/Makefile.in bibliographies + dictionaries + doc/NEWS.rds
-echo 'tools:::.install_R_bibliographies_as_RDS(Sys.getenv("RT_BIB"))' |
-  rexe rdb RT_BIB="$tmp/lib/robigo/share/bibliographies" R_DEFAULT_PACKAGES=tools,utils LC_ALL=C
-echo 'tools:::.install_R_dictionaries_as_RDS(Sys.getenv("RT_DICT"))' |
-  rexe rdb RT_DICT="$tmp/lib/robigo/share/dictionaries" R_DEFAULT_PACKAGES=tools LC_ALL=C
-for news in NEWS NEWS.2 NEWS.3; do
-  echo 'options(warn=1); saveRDS(tools:::prepare_Rd(tools::parse_Rd(Sys.getenv("RT_NEWS_RD"), macros = Sys.getenv("RT_MACROS")), stages = "install", warningCalls = FALSE), Sys.getenv("RT_OUT"))' |
-    rexe rdb RT_NEWS_RD="$rsrc/doc/$news.Rd" RT_MACROS="$tmp/lib/robigo/share/Rd/macros/system.Rd" RT_OUT="$tmp/lib/robigo/doc/$news.rds" R_DEFAULT_PACKAGES=NULL LC_ALL=C
-  [ -s "$tmp/lib/robigo/doc/$news.rds" ] || { echo "rt-home-db.sh: $news.rds build failed" >&2; exit 1; }
-done
-# R: src/library/methods/Makefile.in (mkdesc, RfilesLazy: loadNamespace writes
-# methods.rdb/.rdx via ...onLoad, then install share/R/nspackloader.R)
-(cd "$tmp/src/methods" && echo "tools:::.install_package_description('.', Sys.getenv('RT_OUT'))" |
-  rexe rdb RT_OUT="$lib/methods" R_DEFAULT_PACKAGES=NULL TZ=UTC)
-rm -f "$lib/methods/Meta/nsInfo.rds" "$lib/methods/R/methods.rdb"
-echo 'invisible(loadNamespace("methods"))' |
-  rexe rdb _R_COMPILE_PKGS_=1 R_COMPILER_SUPPRESS_ALL=1 R_DEFAULT_PACKAGES=NULL LC_ALL=C TZ=UTC
-install -m 644 "$rsrc/share/R/nspackloader.R" "$lib/methods/R/methods"
-for f in methods.rdb methods.rdx; do
-  [ -s "$lib/methods/R/$f" ] || { echo "rt-home-db.sh: loadNamespace(\"methods\") wrote no $f" >&2; exit 1; }
-done
-# R: src/library/splines/Makefile.in, src/library/parallel/Makefile.in (DEFPKGS = NULL)
-for pkg in splines parallel; do
-  (cd "$tmp/src/$pkg" && echo "tools:::.install_package_description('.', Sys.getenv('RT_OUT'))" |
-    rexe rdb RT_OUT="$lib/$pkg" R_DEFAULT_PACKAGES=NULL TZ=UTC)
-  echo "tools:::makeLazyLoading(\"$pkg\")" |
+}
+
+build_datasets() {
+  local f
+  (cd "$tmp/src/datasets" && echo "tools:::.install_package_description('.', Sys.getenv('RT_OUT'))" |
+    rexe rdb RT_OUT="$lib/datasets" R_DEFAULT_PACKAGES=NULL TZ=UTC)
+  rm -f "$lib/datasets/data/Rdata."*
+  echo 'tools:::data2LazyLoadDB("datasets", compress=3)' |
+    rexe rdb R_DEFAULT_PACKAGES=NULL LC_ALL=C
+  install -m 644 "$rsrc/src/library/datasets/data/morley.tab" "$lib/datasets/data/morley.tab"
+  for f in Rdata.rdb Rdata.rdx; do
+    [ -s "$lib/datasets/data/$f" ] || { echo "rt-home-db.sh: data2LazyLoadDB wrote no $f" >&2; return 1; }
+  done
+}
+
+build_methods() {
+  local f
+  (cd "$tmp/src/methods" && echo "tools:::.install_package_description('.', Sys.getenv('RT_OUT'))" |
+    rexe rdb RT_OUT="$lib/methods" R_DEFAULT_PACKAGES=NULL TZ=UTC)
+  rm -f "$lib/methods/Meta/nsInfo.rds" "$lib/methods/R/methods.rdb"
+  echo 'invisible(loadNamespace("methods"))' |
     rexe rdb _R_COMPILE_PKGS_=1 R_COMPILER_SUPPRESS_ALL=1 R_DEFAULT_PACKAGES=NULL LC_ALL=C TZ=UTC
-  for f in "$pkg.rdb" "$pkg.rdx"; do
-    [ -s "$lib/$pkg/R/$f" ] || { echo "rt-home-db.sh: makeLazyLoading wrote no $f" >&2; exit 1; }
+  install -m 644 "$rsrc/share/R/nspackloader.R" "$lib/methods/R/methods"
+  for f in methods.rdb methods.rdx; do
+    [ -s "$lib/methods/R/$f" ] || { echo "rt-home-db.sh: loadNamespace(\"methods\") wrote no $f" >&2; return 1; }
   done
-done
+}
+
+build_wave1_item() {
+  case "$1" in
+    grDevices) build_pkg_lazy grDevices ;;
+    datasets) build_datasets ;;
+    bib)
+      echo 'tools:::.install_R_bibliographies_as_RDS(Sys.getenv("RT_BIB"))' |
+        rexe rdb RT_BIB="$tmp/lib/robigo/share/bibliographies" R_DEFAULT_PACKAGES=tools,utils LC_ALL=C ;;
+    dict)
+      echo 'tools:::.install_R_dictionaries_as_RDS(Sys.getenv("RT_DICT"))' |
+        rexe rdb RT_DICT="$tmp/lib/robigo/share/dictionaries" R_DEFAULT_PACKAGES=tools LC_ALL=C ;;
+    NEWS | NEWS.2 | NEWS.3)
+      echo 'options(warn=1); saveRDS(tools:::prepare_Rd(tools::parse_Rd(Sys.getenv("RT_NEWS_RD"), macros = Sys.getenv("RT_MACROS")), stages = "install", warningCalls = FALSE), Sys.getenv("RT_OUT"))' |
+        rexe rdb RT_NEWS_RD="$rsrc/doc/$1.Rd" RT_MACROS="$tmp/lib/robigo/share/Rd/macros/system.Rd" RT_OUT="$tmp/lib/robigo/doc/$1.rds" R_DEFAULT_PACKAGES=NULL LC_ALL=C
+      [ -s "$tmp/lib/robigo/doc/$1.rds" ] || { echo "rt-home-db.sh: $1.rds build failed" >&2; return 1; } ;;
+    *) echo "rt-home-db.sh: build_wave1_item: unknown item '$1'" >&2; return 1 ;;
+  esac
+}
+
+build_wave4_item() {
+  case "$1" in
+    methods) build_methods ;;
+    splines | parallel) build_pkg_lazy "$1" ;;
+    *) echo "rt-home-db.sh: build_wave4_item: unknown item '$1'" >&2; return 1 ;;
+  esac
+}
+
+build_rd_pkg() {
+  echo 'tools:::.install_package_Rd_objects(file.path(Sys.getenv("RT_SRC"), Sys.getenv("RT_PKG")), file.path(Sys.getenv("RT_OUT"), Sys.getenv("RT_PKG")))' |
+    rexe rdb RT_SRC="$rsrc/src/library" RT_OUT="$lib" RT_PKG="$1" R_DEFAULT_PACKAGES=NULL LC_ALL=C
+}
+
+build_idx_pkg() {
+  echo 'tools:::.writePkgIndices(file.path(Sys.getenv("RT_SRC"), Sys.getenv("RT_PKG")), file.path(Sys.getenv("RT_OUT"), Sys.getenv("RT_PKG")))' |
+    rexe rdb RT_SRC="$rsrc/src/library" RT_OUT="$lib" RT_PKG="$1" R_DEFAULT_PACKAGES=utils LC_ALL=C
+}
+
+# R: share/make/vars.mk R_PKGS_BASE1 dependency DAG parallelized by wave:
+#   Wave 1 (depend only on base, tools, utils): grDevices, datasets,
+#          bibliographies, dictionaries, NEWS, NEWS.2, NEWS.3
+#   Wave 2 (depend on grDevices, utils): graphics, grid
+#   Wave 3 (depends on grDevices, graphics, utils): stats
+#   Wave 4 (depend on stats/graphics/utils/tools/compiler): methods, splines, parallel
+#   Wave 5 (depends on methods, graphics, stats): stats4
+run_pool build_wave1_item grDevices datasets NEWS NEWS.2 NEWS.3 bib dict
+run_pool build_pkg_lazy graphics grid
+build_pkg_lazy stats
+run_pool build_wave4_item methods splines parallel
 # R: src/library/stats4/Makefile.in (DEFPKGS = "methods,graphics,stats")
 (cd "$tmp/src/stats4" && echo "tools:::.install_package_description('.', Sys.getenv('RT_OUT'))" |
   rexe rdb RT_OUT="$lib/stats4" R_DEFAULT_PACKAGES=NULL TZ=UTC)
@@ -333,12 +424,24 @@ rm -f "$lib/tools/Meta/nsInfo.rds"
 echo 'tools:::.vinstall_package_namespaces_as_RDS(Sys.getenv("RT_OUT"), Sys.getenv("RT_PKGS"))' |
   rexe rdb RT_OUT="$lib" RT_PKGS="$base_pkgs" R_DEFAULT_PACKAGES=tools LC_ALL=C
 # R: src/library/Makefile.in docs (Rdobjects, metadata, help-indices) for all base packages
-echo 'pkgs <- strsplit(Sys.getenv("RT_PKGS"), " ", fixed = TRUE)[[1L]]; for (p in pkgs) tools:::.install_package_Rd_objects(file.path(Sys.getenv("RT_SRC"), p), file.path(Sys.getenv("RT_OUT"), p))' |
-  rexe rdb RT_SRC="$rsrc/src/library" RT_OUT="$lib" RT_PKGS="$base_pkgs" R_DEFAULT_PACKAGES=NULL LC_ALL=C
+# Largest packages first so workers finish with minimal tail straggler.
+rd_pkgs=(base stats utils methods tools graphics grDevices grid parallel datasets splines stats4 compiler)
+for p in $base_pkgs; do
+  case " ${rd_pkgs[*]} " in
+    *" $p "*) ;;
+    *) echo "rt-home-db.sh: $p is in base_pkgs but missing from rd_pkgs (no Rd objects/indices built)" >&2; exit 1 ;;
+  esac
+done
+for p in "${rd_pkgs[@]}"; do
+  case " $base_pkgs " in
+    *" $p "*) ;;
+    *) echo "rt-home-db.sh: $p is in rd_pkgs but missing from base_pkgs" >&2; exit 1 ;;
+  esac
+done
+run_pool build_rd_pkg "${rd_pkgs[@]}"
 echo 'tools:::.vinstall_package_indices(Sys.getenv("RT_SRC"), Sys.getenv("RT_OUT"), Sys.getenv("RT_PKGS"))' |
   rexe rdb RT_SRC="$rsrc/src/library" RT_OUT="$lib" RT_PKGS="$base_pkgs" R_DEFAULT_PACKAGES=tools LC_ALL=C
-echo 'pkgs <- strsplit(Sys.getenv("RT_PKGS"), " ", fixed = TRUE)[[1L]]; for (p in pkgs) tools:::.writePkgIndices(file.path(Sys.getenv("RT_SRC"), p), file.path(Sys.getenv("RT_OUT"), p))' |
-  rexe rdb RT_SRC="$rsrc/src/library" RT_OUT="$lib" RT_PKGS="$base_pkgs" R_DEFAULT_PACKAGES=utils LC_ALL=C
+run_pool build_idx_pkg "${rd_pkgs[@]}"
 [ -s "$lib/datasets/Meta/data.rds" ] || { echo "rt-home-db.sh: .vinstall_package_indices wrote no Meta/data.rds" >&2; exit 1; }
 [ -s "$lib/base/help/base.rdb" ] || { echo "rt-home-db.sh: .install_package_Rd_objects wrote no base/help/base.rdb" >&2; exit 1; }
 # Keep demo/ mtime >= R/ mtime (as GNU R's install does; utils/filetest checks `-nt R demo`)
@@ -425,12 +528,25 @@ if [ "$(uname -s)" = Linux ] && [ "${ROBIGO_BUILD_TREE_START_IMAGES:-1}" != 0 ];
       LC_ALL=C.UTF-8 LANG=C.UTF-8
       ROBIGO_START_IMAGE=1 ROBIGO_START_IMAGE_WRITE_TREE=1
     )
-    "${tree_img_cmd[@]}" "$bin" --vanilla -e 1 > /dev/null ||
-      { echo "rt-home-db.sh: writing default-6 tree start image failed" >&2; exit 1; }
-    "${tree_img_cmd[@]}" R_DEFAULT_PACKAGES=utils,stats "$bin" --vanilla -e 1 > /dev/null ||
-      { echo "rt-home-db.sh: writing utils,stats tree start image failed" >&2; exit 1; }
-    "${tree_img_cmd[@]}" R_DEFAULT_PACKAGES=NULL "$bin" --vanilla -e 1 > /dev/null ||
-      { echo "rt-home-db.sh: writing NULL tree start image failed" >&2; exit 1; }
+    build_tree_start_image() {
+      case "$1" in
+        default-6)
+          "${tree_img_cmd[@]}" "$bin" --vanilla -e 1 > /dev/null ||
+            { echo "rt-home-db.sh: writing default-6 tree start image failed" >&2; return 1; } ;;
+        utils,stats)
+          "${tree_img_cmd[@]}" R_DEFAULT_PACKAGES=utils,stats "$bin" --vanilla -e 1 > /dev/null ||
+            { echo "rt-home-db.sh: writing utils,stats tree start image failed" >&2; return 1; } ;;
+        NULL)
+          "${tree_img_cmd[@]}" R_DEFAULT_PACKAGES=NULL "$bin" --vanilla -e 1 > /dev/null ||
+            { echo "rt-home-db.sh: writing NULL tree start image failed" >&2; return 1; } ;;
+        *)
+          echo "rt-home-db.sh: build_tree_start_image: unknown image '$1'" >&2; return 1 ;;
+      esac
+    }
+    # Build the 3 canonical start images in parallel, bounded by $db_jobs
+    # (each writes to its own content-hashed .rsi path via atomic temp-file
+    # rename; run_pool waits for every worker before returning on failure).
+    run_pool build_tree_start_image default-6 utils,stats NULL
   fi
 fi
 echo "$out"

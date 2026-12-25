@@ -338,6 +338,7 @@ jobs:
         with:
           path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
           key: r-4.6.2-tarball
+      - uses: ./.github/actions/rlapack-cache
       - name: rt-ci.py, shard modes
         env:
           RT_CI_TIMES_DIR: ${{ runner.temp }}/rt-case-times
@@ -428,6 +429,7 @@ jobs:
           key: r-4.6.2-tarball
       - name: GNU R 4.6.2 sources
         run: scripts/r-src.sh
+      - uses: ./.github/actions/rlapack-cache
       - name: rt-ci.py, shard jit
         env:
           RT_CI_TIMES_DIR: ${{ runner.temp }}/rt-case-times
@@ -474,6 +476,7 @@ jobs:
           key: r-4.6.2-tarball
       - name: GNU R 4.6.2 sources
         run: scripts/r-src.sh
+      - uses: ./.github/actions/rlapack-cache
       - name: rt-ci.py, shard crate-torture
         run: python3 scripts/rt-ci.py --shard crate-torture
 
@@ -508,6 +511,7 @@ jobs:
           key: r-4.6.2-tarball
       - name: GNU R 4.6.2 sources
         run: scripts/r-src.sh
+      - uses: ./.github/actions/rlapack-cache
       - name: rt-ci.py, shard gctorture
         env:
           RT_CI_TIMES_DIR: ${{ runner.temp }}/rt-case-times
@@ -555,6 +559,7 @@ jobs:
           key: r-4.6.2-tarball
       - name: GNU R 4.6.2 sources
         run: scripts/r-src.sh
+      - uses: ./.github/actions/rlapack-cache
       - name: rt-ci.py, shard debug-assertions
         env:
           RT_CI_TIMES_DIR: ${{ runner.temp }}/rt-case-times
@@ -602,6 +607,7 @@ jobs:
           key: r-4.6.2-tarball
       - name: GNU R 4.6.2 sources
         run: scripts/r-src.sh
+      - uses: ./.github/actions/rlapack-cache
       - name: rt-ci.py, shard release-crate-tests
         run: python3 scripts/rt-ci.py --shard release-crate-tests
 
@@ -637,6 +643,7 @@ jobs:
           key: r-4.6.2-tarball
       - name: GNU R 4.6.2 sources
         run: scripts/r-src.sh
+      - uses: ./.github/actions/rlapack-cache
       - name: rt-ci.py, shard feature-builds
         env:
           RT_CI_TIMES_DIR: ${{ runner.temp }}/rt-case-times
@@ -681,6 +688,7 @@ jobs:
           key: r-4.6.2-tarball
       - name: GNU R 4.6.2 sources
         run: scripts/r-src.sh
+      - uses: ./.github/actions/rlapack-cache
       # A4's GNU R records (builtin-diff-data): rt-ci.py's builtin
       # differential step compares robigo-rt's with them
       - uses: actions/cache/restore@v6
@@ -731,6 +739,9 @@ jobs:
           key: r-4.6.2-tarball
       - name: GNU R 4.6.2 sources
         run: scripts/r-src.sh
+      - uses: ./.github/actions/rlapack-cache
+        with:
+          save: "true"
       - name: Reference LAPACK 3.12.1 cache key
         id: lapack
         run: |
@@ -952,6 +963,9 @@ jobs:
         with:
           path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
           key: r-4.6.2-tarball
+      - uses: ./.github/actions/rlapack-cache
+        with:
+          save: "true"
       - name: R_HOME trees for robigo
         run: |
           mkdir -p .robigo/bin dist
@@ -997,6 +1011,9 @@ jobs:
         with:
           # the merge commit and its parents: the base is HEAD^1
           fetch-depth: 2
+      # Restore rlapack before checking out HEAD^1 so the action exists even on
+      # branches whose base predates .github/actions/rlapack-cache.
+      - uses: ./.github/actions/rlapack-cache
       - name: The merge's base
         run: |
           git config --global --add safe.directory '*'
@@ -1107,6 +1124,7 @@ jobs:
         with:
           path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
           key: r-4.6.2-tarball
+      - uses: ./.github/actions/rlapack-cache
       # robigo-rt boots rdb by default, from a database tree written for one
       # binary: the binary `cargo test --workspace` spawns (built by the same
       # command, so with the workspace's features), then its test tree
