@@ -33,7 +33,7 @@ pub fn wilcox_free() {
 // R: nmath/wilcox.c:cwilcox_sigma
 fn cwilcox_sigma(k: i32, m: i32, n: i32) -> i32 {
     let divisors = |r: std::ops::RangeInclusive<i32>| r.filter(|d| k % d == 0).sum::<i32>();
-    divisors(1..=m.min(k)) - divisors(n + 1..=(m + n).min(k))
+    divisors(1..=m.min(k)) - divisors(n.saturating_add(1)..=m.wrapping_add(n).min(k))
 }
 
 impl Table {
