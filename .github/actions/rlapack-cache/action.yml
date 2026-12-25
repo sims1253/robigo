@@ -1,0 +1,45 @@
+# Restore (and on main when save=true, build and save) the bundled BLAS/LAPACK
+# libraries (~/.cache/robigo-research/rlapack) built by scripts/rlapack-build.sh.
+#
+# Without this cache, every CI job that calls scripts/rt-home.sh compiles
+# GNU R's Fortran BLAS and LAPACK from scratch (~38-45s per job, 10-15x per run).
+# The cache entry is ~3 MB and keyed by OS, CPU architecture, compiler versions,
+# scripts/rlapack-build.sh, scripts/r-src.sh, and lapack.rs's dlsym list — the
+# exact same inputs as rlapack-build.sh's own stamp.
+name: rlapack-cache
+description: Restore, or on main build and save, bundled libRblas/libRlapack
+inputs:
+  save:
+    description: build and save on main when missed (set on one job per arch to avoid cache races)
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - id: key
+      shell: bash
+      run: |
+        host_os=$(uname -s)
+        host_cpu=$(uname -m)
+        case "$host_cpu" in arm64) host_cpu=aarch64 ;; esac
+        fc=${FC:-gfortran}
+        cc=${CC:-cc}
+        fc_bin=${fc%% *}
+        cc_bin=${cc%% *}
+        fc_ver=$( { "$fc_bin" --version || :; } 2>/dev/null | head -1 )
+        cc_ver=$( { "$cc_bin" --version || :; } 2>/dev/null | head -1 )
+        h=$( { cat scripts/rlapack-build.sh scripts/r-src.sh crates/robigo-rtcore/src/lapack.rs
+               printf '%s\n' "$host_os" "$host_cpu" "$fc" "$cc" "$fc_ver" "$cc_ver"; } | sha256sum | cut -c1-16 )
+        echo "key=rlapack-1-$host_os-$host_cpu-$h" >> "$GITHUB_OUTPUT"
+    - id: restore
+      uses: actions/cache/restore@v6
+      with:
+        path: ~/.cache/robigo-research/rlapack
+        key: ${{ steps.key.outputs.key }}
+    - if: inputs.save == 'true' && steps.restore.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+      shell: bash
+      run: scripts/rlapack-build.sh > /dev/null
+    - if: inputs.save == 'true' && steps.restore.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+      uses: actions/cache/save@v6
+      with:
+        path: ~/.cache/robigo-research/rlapack
+        key: ${{ steps.key.outputs.key }}

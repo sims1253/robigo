@@ -116,6 +116,7 @@ jobs:
           key: r-4.6.2-tarball
       - name: GNU R 4.6.2 sources
         run: scripts/r-src.sh
+      - uses: ./.github/actions/rlapack-cache
       - name: rt conformance, every collection moving everything (gctorture), the boot heap frozen
         env:
           RT_CI_TIMES_DIR: ${{ runner.temp }}/rt-case-times
@@ -168,6 +169,7 @@ jobs:
           key: r-4.6.2-tarball
       - name: GNU R 4.6.2 sources
         run: scripts/r-src.sh
+      - uses: ./.github/actions/rlapack-cache
       - name: rt-ci.py, shard ${{ matrix.shard }}, torture at every event
         env:
           RT_CI_TIMES_DIR: ${{ runner.temp }}/rt-case-times
@@ -213,6 +215,7 @@ jobs:
           key: r-4.6.2-tarball
       - name: GNU R 4.6.2 sources
         run: scripts/r-src.sh
+      - uses: ./.github/actions/rlapack-cache
       - name: rt conformance, every collection moving everything (gctorture), the boot heap's freeze off
         env:
           RT_CI_TIMES_DIR: ${{ runner.temp }}/rt-case-times
@@ -260,6 +263,7 @@ jobs:
           key: r-4.6.2-tarball
       - name: GNU R 4.6.2 sources
         run: scripts/r-src.sh
+      - uses: ./.github/actions/rlapack-cache
       - name: rt conformance under gctorture, the freeze checked at every collection (in full at every 16th)
         env:
           RT_CI_TIMES_DIR: ${{ runner.temp }}/rt-case-times
@@ -300,6 +304,7 @@ jobs:
           key: r-4.6.2-tarball
       - name: GNU R 4.6.2 sources
         run: scripts/r-src.sh
+      - uses: ./.github/actions/rlapack-cache
       - name: Reference LAPACK 3.12.1 cache key
         id: lapack
         run: |
@@ -369,6 +374,7 @@ jobs:
       - run: rustup component add llvm-tools
       - name: GNU R 4.6.2 sources
         run: scripts/r-src.sh
+      - uses: ./.github/actions/rlapack-cache
       - env:
           ROBIGO_RELEASE: nightly-${{ needs.check.outputs.date }}-${{ needs.check.outputs.sha }}
         run: scripts/pgo-build.sh profile ${{ matrix.target }}
@@ -422,6 +428,9 @@ jobs:
           python3 scripts/check-exports.py --binary "target/${{ matrix.target }}/release/librobigo_libr.so" --target libr --stats
       - name: GNU R 4.6.2 sources
         run: scripts/r-src.sh
+      - uses: ./.github/actions/rlapack-cache
+        with:
+          save: "true"
       - name: The tarball (bin/robigo, bin/R, bin/Rscript, lib/robigo, lib/robigo-cache)
         run: |
           tb="dist/robigo-${{ matrix.target }}.tar.gz"
