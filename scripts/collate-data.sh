@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Regenerates robigo-collate-data's baked ICU4X data (crates/robigo-collate-data/data):
-# ICU's root collator as GNU R 4.6.2 opens it in the oracle image, whose libicu
+# ICU's collators as GNU R 4.6.2 opens them in the oracle image, whose libicu
 # is Debian trixie's 76.1 (CLDR 46, Unicode 16.0).
 #
 #   scripts/collate-data.sh
@@ -13,7 +13,8 @@
 #   77.1's export, also Unicode 16.0: 76.1's lacks a field this datagen needs
 #   (`cap`). Their decompositions and combining classes are checked against
 #   Python's unicodedata 16.0.0 by robigo-collate-data's `nfd_is_unicode_16`.
-# Only the root collation's markers are generated: no tailoring, no reordering.
+# The tailoring and reordering markers hold every language's: datagen filters
+# no collation marker by --locales.
 # CARGO_TARGET_DIR and ROBIGO_COLLATE_WORK move the datagen build and the downloads.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -54,7 +55,7 @@ gen() { # icuexport dir markers...
     --overwrite -o "$work/$dir" --markers "$@"
 }
 gen icuexport-76-1 collation CollationRootV1 CollationJamoV1 CollationSpecialPrimariesV1 \
-  CollationMetadataV1 CollationDiacriticsV1
+  CollationMetadataV1 CollationDiacriticsV1 CollationTailoringV1 CollationReorderingV1
 gen icuexport-77-1 nfd NormalizerNfdDataV1 NormalizerNfdTablesV1 NormalizerNfdSupplementV1
 
 rm -rf "$out"

@@ -601,10 +601,14 @@ two C-boundary hotspots), followed by G5–G8.
   is GPL-2.0-or-later like R. A permissively licensed runtime would have to
   be a clean-room design and could not reuse base R's R code.
 - **Locale.** robigo implements the C.UTF-8 locale (English messages;
-  strings collate with ICU4X over baked ICU 76.1 root collator data in
-  `robigo-collate-data`, matching GNU R in `C.UTF-8`); the oracle runs with
-  `LC_ALL=C.UTF-8`. Non-UTF-8 / locale-specific collation beyond `C.UTF-8`
-  and `C` remains a future decision.
+  strings collate with ICU4X over baked ICU 76.1 collator data in
+  `robigo-collate-data`, matching GNU R) and, in any other UTF-8 locale,
+  that language's default collation; the oracle runs with
+  `LC_ALL=C.UTF-8`. Non-UTF-8 locales and collations chosen by a keyword
+  (`de@collation=phonebook`) remain a future decision. ICU4X misreads a few
+  letter sequences of eight languages
+  (`robigo_text::collate::misread`): comparing a string that has one is an
+  error that says so.
 - **Strings (resolved in G3).** Interned `CHARSXP`s with UTF-8, Latin-1,
   bytes, and ASCII encoding bits landed in G3 (`robigo-heap`), replacing the
   pre-G3 UTF-8-only `Rc<str>` representation; arbitrary byte strings

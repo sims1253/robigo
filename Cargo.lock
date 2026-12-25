@@ -875,6 +875,7 @@ name = "robigo-text"
 version = "0.0.1"
 dependencies = [
  "icu_collator",
+ "icu_locale_core",
  "icu_normalizer",
  "robigo-collate-data",
  "robigo-numerics",

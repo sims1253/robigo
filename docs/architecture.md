@@ -61,7 +61,7 @@ conformance test runner.
 | `robigo-syntax` | `#![forbid(unsafe_code)]` | lexer and parser reproducing `gram.y`; checked against GNU R 4.6.2's `parse()` |
 | `robigo-numerics` | `#![deny(unsafe_code)]` | nmath (d/p/q/r, special functions, RNG), x87 long double, `NumericPolicy`, `%%`/`%/%` |
 | `robigo-text` | `#![forbid(unsafe_code)]` | number formatting (`formatReal`/`formatInteger`/`formatLogical`), `printutils`, encodings, regex, ICU4X collation |
-| `robigo-collate-data` | `#![deny(unsafe_code)]` | baked ICU4X 76.1 root collator data for `robigo-text` |
+| `robigo-collate-data` | `#![deny(unsafe_code)]` | baked ICU 76.1 collator data (every language's) for `robigo-text` |
 | `robigo-heap` | unsafe heap | G3 header'd SEXP heap, sticky-mark generational mark-sweep GC + debug moving collector, symbol arena, boot-heap freeze |
 | `robigo-heap-derive` | `#![forbid(unsafe_code)]` | `#[derive(Trace)]` proc-macro for `robigo_heap::Trace` |
 | `robigo-rtcore` | `#![deny(unsafe_code)]` | audited safe facade over `robigo-heap`: `OwnedIsolate`, `Cx`, `Ref<'g>`/`Root<'s>`, slot frames, contexts (`RCNTXT`), C API state |
@@ -346,9 +346,9 @@ Number formatting (`formatReal`, `scientific`, `encodeReal`), `sprintf`,
 engine for `perl = TRUE`), encodings (UTF-8, Latin-1, bytes) and
 collation. Pure functions over bytes and numbers in `robigo-text`
 (`#![forbid(unsafe_code)]`), verified against GNU R 4.6.2 on generated
-inputs (`crates/robigo-text/oracle/record.sh`). Collation is ICU's root
-collator, the one GNU R opens in `C.UTF-8`, through ICU4X over the oracle's
-ICU 76.1 data (`robigo_text::collate`, baked data in `robigo-collate-data`):
+inputs (`crates/robigo-text/oracle/record.sh`). Collation is ICU's, of
+the locale GNU R opens (the root one in `C.UTF-8`), through ICU4X over the
+oracle's ICU 76.1 data (`robigo_text::collate`, baked data in `robigo-collate-data`):
 no `libicu`, no port of ICU. `robigo-text` takes the locale as a value
 (`Locale`: UTF-8 or C) and the `CHARSXP`'s bytes and mark as a `Str`.
 

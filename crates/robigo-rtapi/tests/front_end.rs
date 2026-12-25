@@ -748,14 +748,14 @@ fn sort_vector_raises_a_collation_refusal() {
         .args([
             "--vanilla",
             "-e",
-            r#"invisible(loadNamespace("utils")); Sys.setenv(R_ICU_LOCALE = "de")
+            r#"invisible(loadNamespace("utils")); Sys.setenv(R_ICU_LOCALE = "de@collation=phonebook")
                invisible(Sys.setlocale("LC_COLLATE", "C.UTF-8"))
                for (f in list(function(x) levels(utils::type.convert(x, as.is = FALSE)), sort))
                    print(tryCatch(f(c("b", "a")), error = conditionMessage))"#,
         ])
         .output()
         .expect("running robigo-rt");
-    let m = "[1] \"robigo: ICU collation in the locale R_ICU_LOCALE names is not implemented yet\"\n";
+    let m = "[1] \"robigo: ICU collation in the locale R_ICU_LOCALE names (with keywords) is not implemented yet\"\n";
     assert_eq!(
         (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned()),
         (format!("{m}{m}"), String::new())
@@ -821,4 +821,49 @@ fn icu_none_collates_with_strcoll() {
             String::new()
         )
     );
+}
+
+/// Starting with `LANG` another language's (default packages, with and
+/// without a start image) succeeds and collates with ICU by the name:
+/// German with the root collation, Swedish with its own. The locales are
+/// `scripts/locale-path.sh`'s, which need not be installed.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn starts_and_collates_in_other_languages() {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/locale-path.sh");
+    let out = Command::new(&script).output().expect("running scripts/locale-path.sh");
+    if !out.status.success() {
+        eprintln!("SKIPPED starts_and_collates_in_other_languages: no C.utf8 for LOCPATH");
+        return;
+    }
+    let locpath = String::from_utf8(out.stdout).unwrap();
+    let expr =
+        r#"cat(sort(c("z", "ö", "a", "ä", "å", "A", "ß", "ss", "_x")), icuGetCollate(), icuGetCollate("valid"))"#;
+    for (lang, want) in [("de_DE.UTF-8", "_x a A å ä ö ss ß z root de"), ("sv_SE.UTF-8", "_x a A ss ß z å ä ö sv sv")]
+    {
+        for img in ["0", "1"] {
+            let mut cmd = front_end(&[("LANG", lang), ("ROBIGO_START_IMAGE", img), ("LOCPATH", locpath.trim_end())]);
+            db_tree::without_modes(&mut cmd);
+            for v in [
+                "LC_ALL",
+                "LANGUAGE",
+                "LC_COLLATE",
+                "LC_CTYPE",
+                "LC_TIME",
+                "LC_MONETARY",
+                "LC_MESSAGES",
+                "R_ICU_LOCALE",
+                "R_DEFAULT_PACKAGES",
+            ] {
+                cmd.env_remove(v);
+            }
+            let out = cmd.args(["--vanilla", "-e", expr]).output().expect("running robigo-rt");
+            let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+            assert_eq!(
+                (out.status.code(), text(&out.stdout), text(&out.stderr)),
+                (Some(0), want.to_owned(), String::new()),
+                "LANG={lang} ROBIGO_START_IMAGE={img}"
+            );
+        }
+    }
 }

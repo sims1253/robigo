@@ -19,6 +19,8 @@ root=$here/../../..
 (cd "$root" && ROBIGO_COLLATE_STRINGS=$strings cargo test -q -p robigo-text --test collate >/dev/null)
 (cd "$root" && scripts/oracle-run.sh 4.6.2 env LANGUAGE=en LC_ALL=C.UTF-8 TZ=UTC R_DEFAULT_PACKAGES=NULL \
   Rscript crates/robigo-text/oracle/collate.R <"$strings") >"$data/collate.tsv"
+# The other languages' collations, from ICU 76.1 itself.
+LC_ALL=C.UTF-8 python3 "$here/collate-locales.py"
 LC_ALL=C.UTF-8 "$rscript" "$here/iswprint.R" >"$isw"
 rsrc=${R_SRC:-$HOME/.cache/robigo-research/rsrc/R-4.6.2}
 python3 "$here/gen-tables.py" "$isw" "$rsrc/src/main/rlocale_widths.h" >"$here/../src/tables.rs"
