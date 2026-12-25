@@ -351,7 +351,9 @@ pub fn print_matrix(
     out: &mut Vec<u8>,
     warnings: &mut Vec<(usize, &'static str)>,
 ) -> Result<(), String> {
-    let elts = Elts::of(cx, x, x.len().unwrap_or(0));
+    let c_pr = c.min(data.max);
+    let needed = c_pr.saturating_mul(r).min(x.len().unwrap_or(0));
+    let elts = Elts::of(cx, x, needed);
     print_matrix_of(cx, &elts, (r, c), quote, right, labels, data, out, warnings)
 }
 
@@ -422,6 +424,30 @@ fn type_name(t: u8) -> &'static str {
     }
 }
 
+fn array_slice_bounds(nr: usize, nc: usize, nb: usize, max: usize) -> (bool, usize, usize, usize) {
+    let b = nr.saturating_mul(nc);
+    let max_reached = b > 0 && max / b < nb;
+    let (nb_pr, nc_last, nr_last) = if max_reached {
+        // (GNU R's int arithmetic: with max 0 no slice is printed)
+        let (m, bi, nci) = (max as i64, b as i64, nc as i64);
+        let mut nb_pr = (m + bi - 1) / bi;
+        // the last slice uses only nr_last rows (floor: nc could be huge)
+        let ne_last = m - bi * (nb_pr - 1);
+        let mut nc_last = if ne_last < nci { ne_last } else { nci };
+        let mut nr_last = if ne_last < nci { 1 } else { ne_last / nci };
+        if nr_last == 0 {
+            nb_pr -= 1;
+            nc_last = nci;
+            nr_last = nr as i64;
+        }
+        (nb_pr.max(0) as usize, nc_last.max(0) as usize, nr_last.max(0) as usize)
+    } else {
+        // print something when dim = c(a, b, 0)
+        (if nb > 0 { nb } else { 1 }, nc, nr)
+    };
+    (max_reached, nb_pr, nc_last, nr_last)
+}
+
 /// `printArray(x, dim, quote, right, dimnames)`: a 1-d array as a vector,
 /// a matrix (its dimnames' labels, `right` ignored as GNU R ignores it),
 /// or each `, , k` slice of the first two extents as a matrix, headed by
@@ -444,7 +470,24 @@ pub fn print_array(
         crate::print::print_vector(cx, x, true, quote, data, out, warnings);
         return Ok(());
     }
-    let elts = Elts::of(cx, x, x.len().unwrap_or(0));
+    let total = x.len().unwrap_or(0);
+    let needed = if ndim == 2 {
+        let r = dims[0].max(0) as usize;
+        let c = dims[1].max(0) as usize;
+        c.min(data.max).saturating_mul(r).min(total)
+    } else {
+        let nr = dims[0].max(0) as usize;
+        let nc = dims[1].max(0) as usize;
+        let b = nr.saturating_mul(nc);
+        let nb: usize = dims[2..].iter().map(|&d| d.max(0) as usize).product();
+        let (_, nb_pr, nc_last, _) = array_slice_bounds(nr, nc, nb, data.max);
+        if nb == 0 || nb_pr == 0 {
+            0
+        } else {
+            (nb_pr - 1).saturating_mul(b).saturating_add(nc_last.saturating_mul(nr)).min(total)
+        }
+    };
+    let elts = Elts::of(cx, x, needed);
     print_array_of(cx, &elts, x.sexptype(), dims, quote, right, dimnames, data, out, warnings)
 }
 
@@ -482,26 +525,7 @@ pub(crate) fn print_array_of(
     let labels = Labels { rl: dn0, cl: dn1, rn, cn };
     // nb: the number of matrix slices x[, , *, ...]
     let nb: usize = dims[2..].iter().map(|&d| d.max(0) as usize).product();
-    let max = data.max;
-    let max_reached = b > 0 && max / b < nb;
-    let (nb_pr, nc_last, nr_last) = if max_reached {
-        // (GNU R's int arithmetic: with max 0 no slice is printed)
-        let (m, bi, nci) = (max as i64, b as i64, nc as i64);
-        let mut nb_pr = (m + bi - 1) / bi;
-        // the last slice uses only nr_last rows (floor: nc could be huge)
-        let ne_last = m - bi * (nb_pr - 1);
-        let mut nc_last = if ne_last < nci { ne_last } else { nci };
-        let mut nr_last = if ne_last < nci { 1 } else { ne_last / nci };
-        if nr_last == 0 {
-            nb_pr -= 1;
-            nc_last = nci;
-            nr_last = nr as i64;
-        }
-        (nb_pr.max(0) as usize, nc_last.max(0) as usize, nr_last.max(0) as usize)
-    } else {
-        // print something when dim = c(a, b, 0)
-        (if nb > 0 { nb } else { 1 }, nc, nr)
-    };
+    let (max_reached, nb_pr, nc_last, nr_last) = array_slice_bounds(nr, nc, nb, data.max);
     let q = if quote { b'"' } else { 0 };
     for i in 0..nb_pr {
         let do_ij = nb > 0;

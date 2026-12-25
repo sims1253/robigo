@@ -869,10 +869,17 @@ unsafe fn each_actual_dots(
         }
     }
     let dots = &p.dots[..p.ndots as usize];
+    debug_assert!(dots.windows(2).all(|w| w[0] < w[1]), "robigo: Plan::dots must be strictly ascending");
+    let mut dots_pos = 0usize;
     for (j, (&formal, tag)) in dest.iter().zip(tags).take(p.nactuals as usize).enumerate() {
+        let in_dots = dots_pos < dots.len() && dots[dots_pos] as usize == j;
+        let k = dots_pos;
+        if in_dots {
+            dots_pos += 1;
+        }
         let went = if missing & (1 << j) != 0 {
             Went::Missing
-        } else if let Some(k) = dots.iter().position(|&d| d as usize == j) {
+        } else if in_dots {
             Went::Dots(k as u16)
         } else {
             Went::Formal { formal, pos: j as u16 }
@@ -900,10 +907,20 @@ impl FillData {
                         dest[a as usize] = fi as u16;
                     }
                 }
+                debug_assert!(
+                    m.dots.as_slice().windows(2).all(|w| w[0] < w[1]),
+                    "robigo: Matched::dots must be strictly ascending"
+                );
+                let mut dots_pos = 0usize;
                 for (j, a) in acts.iter().enumerate() {
+                    let in_dots = dots_pos < m.dots.len() && m.dots[dots_pos] as usize == j;
+                    let k = dots_pos;
+                    if in_dots {
+                        dots_pos += 1;
+                    }
                     let went = if a.missing {
                         Went::Missing
-                    } else if let Some(k) = m.dots.iter().position(|&b| b as usize == j) {
+                    } else if in_dots {
                         Went::Dots(k as u16)
                     } else {
                         Went::Formal { formal: dest[j], pos: a.pos }
@@ -2515,29 +2532,55 @@ fn fill_promargs(cx: &mut Cx, id: ContextId, data: usize, out: Out<'_>) -> RResu
         let vals = s.frame(cx, n);
         let missing = cx.missing_arg().sexp();
         let dots_sym = prims::state(cx).syms.dots;
+        // Advancing GC-rooted cursors for `...` and `call.cdr()` to avoid O(N^2) walks.
+        let mut dots_cur: Option<(usize, Root<'_>)> = None;
+        let mut call_cur: Option<(usize, Root<'_>)> = None;
         for j in 0..n {
             // SAFETY: slot `j` of this scope's frame.
             let slot = unsafe { vals.add(j) };
             let v = match acts[j].1 {
                 Went::Missing => missing,
                 Went::Dots(k) => {
+                    let k = k as usize;
                     // the k-th element of the frame's `...` list
-                    // SAFETY: the rooted frame, read without running code.
-                    unsafe {
-                        match cx.var_lookup_raw(dots_sym, frame.bind(cx).sexp()) {
-                            RawBinding::Value(mut h) if h.typ() == DOTSXP => {
-                                for _ in 0..k {
-                                    h = h.cdr();
-                                }
-                                h.car()
+                    // SAFETY: the rooted frame and cursor, read without running code.
+                    let (cell, car) = unsafe {
+                        if let Some((cur_k, cur_r)) = dots_cur
+                            && cur_k <= k
+                        {
+                            let mut h = cur_r.bind(cx).sexp();
+                            for _ in cur_k..k {
+                                h = h.cdr();
                             }
-                            _ => {
-                                return Err(
-                                    cx.error("robigo: 'promargs' after '...' was rebound is not implemented yet")
-                                );
+                            (h, h.car())
+                        } else {
+                            match cx.var_lookup_raw(dots_sym, frame.bind(cx).sexp()) {
+                                RawBinding::Value(mut h) if h.typ() == DOTSXP => {
+                                    for _ in 0..k {
+                                        h = h.cdr();
+                                    }
+                                    (h, h.car())
+                                }
+                                _ => {
+                                    return Err(
+                                        cx.error("robigo: 'promargs' after '...' was rebound is not implemented yet")
+                                    );
+                                }
                             }
                         }
+                    };
+                    match &mut dots_cur {
+                        Some((cur_k, cur_r)) => {
+                            *cur_k = k;
+                            // SAFETY: `cell` is a live DOTSXP cell reachable from `frame`.
+                            cur_r.reset(cx).set(cx, unsafe { Ref::from_sexp(cell, cx) });
+                        }
+                        None => {
+                            // SAFETY: `cell` is a live DOTSXP cell reachable from `frame`.
+                            dots_cur = Some((k, s.root(cx, unsafe { Ref::from_sexp(cell, cx) })));
+                        }
                     }
+                    car
                 }
                 Went::Formal { formal, pos } => {
                     debug_assert!(formal != NO, "robigo: an actual neither matched nor in '...'");
@@ -2548,14 +2591,30 @@ fn fill_promargs(cx: &mut Cx, id: ContextId, data: usize, out: Out<'_>) -> RResu
                     }
                     // a value bound directly: a `Bc` constant, the call's own
                     // argument expression
-                    // SAFETY: the rooted call's arguments.
-                    unsafe {
-                        let mut el = call.bind(cx).sexp().cdr();
-                        for _ in 0..pos {
+                    let pos = pos as usize;
+                    // SAFETY: the rooted call's arguments and cursor.
+                    let (cell, car) = unsafe {
+                        let (mut el, start) = match call_cur {
+                            Some((cur_p, cur_r)) if cur_p <= pos => (cur_r.bind(cx).sexp(), cur_p),
+                            _ => (call.bind(cx).sexp().cdr(), 0),
+                        };
+                        for _ in start..pos {
                             el = el.cdr();
                         }
-                        el.car()
+                        (el, el.car())
+                    };
+                    match &mut call_cur {
+                        Some((cur_p, cur_r)) => {
+                            *cur_p = pos;
+                            // SAFETY: `cell` is a live cons cell of `call`.
+                            cur_r.reset(cx).set(cx, unsafe { Ref::from_sexp(cell, cx) });
+                        }
+                        None => {
+                            // SAFETY: `cell` is a live cons cell of `call`.
+                            call_cur = Some((pos, s.root(cx, unsafe { Ref::from_sexp(cell, cx) })));
+                        }
                     }
+                    car
                 }
             };
             // SAFETY: a live object reachable from the frame or call.
@@ -2616,12 +2675,15 @@ pub(crate) unsafe fn generic_args(cx: &Cx, g: ContextId, out: &mut Buf<(Sexp, Ge
     let d = unsafe { &*(data as *const FillData) };
     let frame = rec.cloenv().sexp();
     let missing = cx.missing_arg().sexp();
-    // the generic's `...` list, read when an actual went there
+    // the generic's `...` list, read when an actual went there, with an
+    // advancing `(index, cell)` cursor so reading all `...` elements is O(N).
     let mut dots = None;
+    let mut dots_cur: Option<(usize, Sexp)> = None;
     let visit = |tag, went| {
         let arg = match went {
             Went::Missing => GenericArg::Obj(missing),
             Went::Dots(k) => {
+                let k = k as usize;
                 let h = *dots.get_or_insert_with(|| {
                     // SAFETY: the record's frame, read without running code.
                     match unsafe { cx.var_lookup_raw(prims::state(cx).syms.dots, frame) } {
@@ -2630,14 +2692,19 @@ pub(crate) unsafe fn generic_args(cx: &Cx, g: ContextId, out: &mut Buf<(Sexp, Ge
                         _ => None,
                     }
                 });
-                let Some(mut h) = h else { return false };
+                let Some(head) = h else { return false };
                 // SAFETY: the k-th cell of the frame's `...` list
-                // (`fill_promargs`' walk).
+                // (`fill_promargs`' walk); nothing collects during `generic_args`.
                 unsafe {
-                    for _ in 0..k {
-                        h = h.cdr();
+                    let (mut cur, start) = match dots_cur {
+                        Some((ck, ch)) if ck <= k => (ch, ck),
+                        _ => (head, 0),
+                    };
+                    for _ in start..k {
+                        cur = cur.cdr();
                     }
-                    GenericArg::Obj(h.car())
+                    dots_cur = Some((k, cur));
+                    GenericArg::Obj(cur.car())
                 }
             }
             Went::Formal { formal, .. } => {

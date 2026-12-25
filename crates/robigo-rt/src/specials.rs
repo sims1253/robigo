@@ -1258,13 +1258,20 @@ pub(crate) fn slot_gets(
 fn expand_dots<'s>(cx: &mut Cx, s: Scope<'s>, call: Root<'_>, rho: Root<'_>) -> RResult<Vec<(Root<'s>, Sexp)>> {
     let dots = prims::state(cx).syms.dots;
     let missing = cx.missing_arg().sexp();
-    let n = nargs(cx, call);
-    let mut w = Vec::with_capacity(n);
-    for i in 1..n {
-        let (e, tag) = {
-            let (e, t) = arg(cx, call, i).unwrap();
-            (s.root(cx, e), t.map_or(cx.nil().sexp(), |t| t.as_ref().sexp()))
-        };
+    let nil = cx.nil().sexp();
+    // Walk the call's alternative list once in O(N) instead of O(N^2) arg(call, i).
+    let raw: Vec<(Root<'s>, Sexp)> = {
+        let mut v = Vec::new();
+        let mut c = call.bind(cx).as_cons().and_then(|c| c.cdr().as_cons()).and_then(|c| c.cdr().as_cons());
+        while let Some(cell) = c {
+            let tag = cell.tag().as_sym().map_or(nil, |t| t.as_ref().sexp());
+            v.push((cell.car(), tag));
+            c = cell.cdr().as_cons();
+        }
+        v.into_iter().map(|(e, tag)| (s.root(cx, e), tag)).collect()
+    };
+    let mut w = Vec::with_capacity(raw.len());
+    for (e, tag) in raw {
         if e.bind(cx).sexp() != dots {
             w.push((e, tag));
             continue;
@@ -1511,8 +1518,7 @@ fn substitute<'g>(cx: &'g Cx, lang: Ref<'g>, found: &Found<'g>) -> Result<Ref<'g
         PROMSXP => substitute(cx, prexpr(cx, lang), found),
         SYMSXP => {
             if let Some(f) = found
-                && let Some(&(_, t)) = f.iter().find(|(s, _)| *s == lang.sexp())
-                && let Some(t) = t
+                && let Some(&Some(t)) = f.get(&lang)
             {
                 if t.sexptype() == PROMSXP {
                     let mut t = t;
@@ -1545,16 +1551,18 @@ fn prexpr<'g>(cx: &'g Cx, p: Ref<'g>) -> Ref<'g> {
     }
 }
 
-type Found<'g> = Option<Vec<(Sexp, Option<Ref<'g>>)>>;
+type Found<'g> = Option<std::collections::HashMap<Ref<'g>, Option<Ref<'g>>>>;
 
 // R: coerce.c:substituteList
 fn substitute_list<'g>(cx: &'g Cx, el: Ref<'g>, found: &Found<'g>) -> Result<Ref<'g>, robigo_rtcore::NeedGc> {
     let dots = prims::state(cx).syms.dots;
+    // SAFETY: `dots` is an immortal symbol of this isolate.
+    let dots_ref = unsafe { Ref::from_sexp(dots, cx) };
     let mut items: Vec<(Ref<'g>, Ref<'g>, bool)> = Vec::new(); // (value, tag, lang cell)
     let mut c = el.as_cons();
     while let Some(cell) = c {
         if cell.car().sexp() == dots {
-            let h = found.as_ref().and_then(|f| f.iter().find(|(s, _)| *s == dots).map(|&(_, v)| v));
+            let h = found.as_ref().and_then(|f| f.get(&dots_ref).copied());
             match h {
                 // R: coerce.c:substituteList: unbound `...` becomes LCONS(R_DotsSymbol, R_NilValue)
                 None | Some(None) => items.push((cell.car(), cx.nil(), true)),
@@ -1589,18 +1597,18 @@ fn substitute_list<'g>(cx: &'g Cx, el: Ref<'g>, found: &Found<'g>) -> Result<Ref
     Ok(tail)
 }
 
-fn symbols_of<'g>(cx: &'g Cx, e: Ref<'g>, acc: &mut Vec<Sexp>) {
+fn symbols_of<'g>(cx: &'g Cx, e: Ref<'g>, seen: &mut std::collections::HashSet<Ref<'g>>, acc: &mut Vec<Sexp>) {
     match e.sexptype() {
         SYMSXP => {
-            if !acc.contains(&e.sexp()) {
+            if seen.insert(e) {
                 acc.push(e.sexp());
             }
         }
-        PROMSXP => symbols_of(cx, prexpr(cx, e), acc),
+        PROMSXP => symbols_of(cx, prexpr(cx, e), seen, acc),
         LANGSXP | LISTSXP => {
             let mut c = e.as_cons();
             while let Some(cell) = c {
-                symbols_of(cx, cell.car(), acc);
+                symbols_of(cx, cell.car(), seen, acc);
                 c = cell.cdr().as_cons();
             }
         }
@@ -1611,86 +1619,106 @@ fn symbols_of<'g>(cx: &'g Cx, e: Ref<'g>, acc: &mut Vec<Sexp>) {
 // R: coerce.c:do_substitute, VectorToPairList
 fn list_env<'s>(cx: &mut Cx, s: Scope<'s>, env: Root<'_>) -> RResult<Root<'s>> {
     let base = s.root(cx, cx.base_env());
-    let e = s.capture(cx, |cx, o| cx.build(o, |cx| cx.new_env(base.bind(cx), false, 0)))?;
-    let loc = cx.locale();
-    let mut bad = None;
-    let pairs: Vec<(Option<Vec<u8>>, usize)> = {
+    let (is_list, n) = {
         let v = env.bind(cx);
         match v.view() {
-            View::List(l) => {
-                let names = robigo_rtbuiltins::attrib::names(v).and_then(|n| n.as_vector::<Char<'_>>());
-                let mut out = Vec::with_capacity(l.len());
-                for i in 0..l.len() {
-                    // installTrChar: the name in the native encoding
-                    let name = match names.map(|n| n.get(i)).filter(|c| !c.bytes().is_empty()) {
-                        Some(c) => match robigo_rtbuiltins::text::to_native(robigo_rtbuiltins::coerce::text(c), loc) {
-                            Ok(b) => Some(b.into_owned()),
-                            Err(e) => {
-                                bad = Some(e.to_string());
-                                break;
-                            }
-                        },
-                        None => None,
-                    };
-                    out.push((name, i));
-                }
-                out
-            }
+            View::List(l) => (true, l.len()),
             _ => {
-                let mut out = Vec::new();
+                let mut count = 0usize;
                 let mut c = v.as_cons();
-                let mut i = 0;
                 while let Some(cell) = c {
-                    out.push((cell.tag().as_sym().map(|t| t.name_bytes().to_vec()), i));
+                    count += 1;
                     c = cell.cdr().as_cons();
-                    i += 1;
                 }
-                out
+                (false, count)
             }
         }
     };
-    if let Some(msg) = bad {
-        return Err(cx.error(&msg));
-    }
-    // a frame lookup finds a name's first cell: defined in reverse, the
-    // first element of a repeated name is the binding that stays
-    for (name, i) in pairs.into_iter().rev() {
-        let Some(name) = name.filter(|n| !n.is_empty()) else { continue };
-        cx.scope(|cx, t| {
-            let val = {
-                let v = env.bind(cx);
-                let x = match v.view() {
-                    View::List(l) => l.get(i),
-                    _ => {
-                        let mut c = v.as_cons().unwrap();
-                        for _ in 0..i {
-                            c = c.cdr().as_cons().unwrap();
-                        }
-                        c.car()
+    let use_hash = n >= 29;
+    let hash_size = if use_hash { n.min(i32::MAX as usize) as i32 } else { 0 };
+    let e = s.capture(cx, |cx, o| cx.build(o, |cx| cx.new_env(base.bind(cx), use_hash, hash_size)))?;
+    let loc = cx.locale();
+    if is_list {
+        for i in 0..n {
+            cx.scope(|cx, t| {
+                let name_bytes: Option<Vec<u8>> = {
+                    let v = env.bind(cx);
+                    let names = robigo_rtbuiltins::attrib::names(v).and_then(|n| n.as_vector::<Char<'_>>());
+                    match names.filter(|ns| i < ns.len()).map(|ns| ns.get(i)).filter(|c| !c.bytes().is_empty()) {
+                        Some(c) if c.is_ascii() => Some(c.bytes().to_vec()),
+                        Some(c) => match robigo_rtbuiltins::text::to_native(robigo_rtbuiltins::coerce::text(c), loc) {
+                            Ok(b) => Some(b.into_owned()),
+                            Err(err) => return Err(cx.error(&err.to_string())),
+                        },
+                        None => None,
                     }
                 };
-                t.root(cx, x)
-            };
-            // installTrChar: a new symbol's PRINTNAME is the name's
-            // CHARSXP when no translation was needed (Cx::install_tr); a
-            // pairlist's tag is a symbol already
-            let y = cx.retry_alloc(|cx| {
-                let v = env.bind(cx);
-                let ch = match v.view() {
-                    View::List(_) => {
-                        robigo_rtbuiltins::attrib::names(v).and_then(|n| n.as_vector::<Char<'_>>()).map(|n| n.get(i))
+                let Some(name) = name_bytes.filter(|n| !n.is_empty()) else { return Ok(()) };
+                // installTrChar: a new symbol's PRINTNAME is the name's
+                // CHARSXP when no translation was needed (Cx::install_tr).
+                let y = cx.retry_alloc(|cx| {
+                    let v = env.bind(cx);
+                    let ch = robigo_rtbuiltins::attrib::names(v)
+                        .and_then(|n| n.as_vector::<Char<'_>>())
+                        .filter(|ns| i < ns.len())
+                        .map(|ns| ns.get(i));
+                    match ch {
+                        Some(ch) => cx.install_tr(ch, &name).map(|sym| sym.as_ref().sexp()),
+                        None => cx.install(&name).map(|sym| sym.as_ref().sexp()),
                     }
-                    _ => None,
+                })?;
+                // First occurrence of a duplicate name wins (matches GNU R's
+                // NewEnvironment(NULL, VectorToPairList(env), R_BaseEnv)).
+                let already_bound = {
+                    let View::Env(er) = e.bind(cx).view() else { unreachable!() };
+                    // SAFETY: `y` is an immortal symbol of this isolate.
+                    let sr = unsafe { Ref::from_sexp(y, cx) }.as_sym().unwrap();
+                    !matches!(cx.frame_binding(er, sr), robigo_rtcore::Lookup::Unbound)
                 };
-                match ch {
-                    Some(ch) => cx.install_tr(ch, &name).map(|s| s.as_ref().sexp()),
-                    None => cx.install(&name).map(|s| s.as_ref().sexp()),
+                if already_bound {
+                    return Ok(());
                 }
+                let val = {
+                    let View::List(l) = env.bind(cx).view() else { unreachable!() };
+                    t.root(cx, l.get(i))
+                };
+                // SAFETY: a symbol: immortal in its heap.
+                let sym = t.root(cx, unsafe { Ref::from_sexp(y, cx) });
+                cx.define_var(sym, val, e)
             })?;
-            // SAFETY: a symbol: immortal in its heap.
-            let sym = t.root(cx, unsafe { Ref::from_sexp(y, cx) });
-            cx.define_var(sym, val, e)
-        })?;
+        }
+    } else {
+        // Walk the pairlist once with an advancing cursor in O(N); first
+        // occurrence of a duplicate tag wins.
+        let mut cur = Some(env);
+        while let Some(cell) = cur {
+            let (tag_sexp, val_opt, next_opt) = {
+                let Some(c) = cell.bind(cx).as_cons() else { break };
+                let tag = c.tag().as_sym().filter(|sym| !sym.name_bytes().is_empty()).map(|sym| sym.as_ref().sexp());
+                let next = c.cdr().as_cons().map(|nc| s.root(cx, nc.as_ref()));
+                let val = tag.map(|_| c.car());
+                (tag, val, next)
+            };
+            if let (Some(y), Some(val_ref)) = (tag_sexp, val_opt) {
+                let already_bound = {
+                    let View::Env(er) = e.bind(cx).view() else { unreachable!() };
+                    // SAFETY: `y` is an immortal symbol of this isolate.
+                    let sr = unsafe { Ref::from_sexp(y, cx) }.as_sym().unwrap();
+                    !matches!(cx.frame_binding(er, sr), robigo_rtcore::Lookup::Unbound)
+                };
+                if !already_bound {
+                    let val_sexp = val_ref.sexp();
+                    cx.scope(|cx, t| {
+                        // SAFETY: `val_sexp` was just read from the rooted pairlist cell; nothing ran since.
+                        let val = t.root(cx, unsafe { Ref::from_sexp(val_sexp, cx) });
+                        // SAFETY: a symbol: immortal in its heap.
+                        let sym = t.root(cx, unsafe { Ref::from_sexp(y, cx) });
+                        cx.define_var(sym, val, e)
+                    })?;
+                }
+            }
+            cur = next_opt;
+        }
     }
     Ok(e)
 }
@@ -1866,63 +1894,205 @@ pub fn substitute_sexp(cx: &mut Cx, lang: Root<'_>, rho: Root<'_>, out: Out<'_>)
 fn substitute_in(cx: &mut Cx, call: Root<'_>, ac: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
         let a = match_formals(cx, s, call, ac, &[b"expr", b"env"])?;
-        let env = if a[1].bind(cx) == cx.missing_arg() { rho } else { eval_root(cx, s, a[1], rho)? };
-        let ev = env.bind(cx);
-        let env = if ev == cx.global_env() {
-            None
-        } else {
-            match ev.sexptype() {
-                ENVSXP => Some(env),
-                NILSXP => None,
-                VECSXP | LISTSXP => Some(list_env(cx, s, env)?),
-                _ => return Err(cx.error_call(Some(call), "invalid environment specified")),
+        let raw_env = if a[1].bind(cx) == cx.missing_arg() { rho } else { eval_root(cx, s, a[1], rho)? };
+        enum SubEnv<'s> {
+            None,
+            Env(Root<'s>),
+            List(Root<'s>),
+            Pairlist(Root<'s>),
+        }
+        let profiling = cx.has_frame_event_hook();
+        let sub_env = {
+            let ev = raw_env.bind(cx);
+            if ev == cx.global_env() {
+                SubEnv::None
+            } else {
+                match ev.sexptype() {
+                    ENVSXP => SubEnv::Env(raw_env),
+                    NILSXP => SubEnv::None,
+                    VECSXP if !profiling => SubEnv::List(raw_env),
+                    LISTSXP if !profiling => SubEnv::Pairlist(raw_env),
+                    VECSXP | LISTSXP => SubEnv::Env(list_env(cx, s, raw_env)?),
+                    _ => return Err(cx.error_call(Some(call), "invalid environment specified")),
+                }
             }
         };
         // t = CONS(duplicate(CAR(argList)), R_NilValue)
         let o = s.out(cx);
         let expr = o.root();
         cx.duplicate(a[0], o)?;
-        // the lookups, materializing a frame's arguments as GNU R's
-        // bindings (promises)
+        // Collect unique symbols referenced in `expr` in O(E).
         let syms = {
+            let mut seen = std::collections::HashSet::new();
             let mut v = Vec::new();
-            symbols_of(cx, expr.bind(cx), &mut v);
+            symbols_of(cx, expr.bind(cx), &mut seen, &mut v);
             v
         };
         let dots = prims::state(cx).syms.dots;
-        let mut found: Vec<(Sexp, Option<Root<'_>>)> = Vec::new();
-        if let Some(env) = env {
-            let profiling = cx.has_frame_event_hook();
-            for sym in syms {
-                // SAFETY: an immortal symbol.
-                let sr = s.root(cx, unsafe { Ref::from_sexp(sym, cx) });
-                if profiling {
-                    cx.emit_frame_event(robigo_rtcore::FrameEvent::ExprInspect {
-                        env: env.bind(cx),
-                        sym: Some(sr.bind(cx)),
-                        op: robigo_rtcore::ExprInspectOp::Substitute,
-                    });
+        let mut found: Vec<(Sexp, Option<Root<'_>>)> = Vec::with_capacity(syms.len());
+        let has_env = !matches!(sub_env, SubEnv::None);
+        match sub_env {
+            SubEnv::None => {}
+            SubEnv::Env(env) => {
+                for sym in syms {
+                    // SAFETY: an immortal symbol.
+                    let sr = s.root(cx, unsafe { Ref::from_sexp(sym, cx) });
+                    if profiling {
+                        cx.emit_frame_event(robigo_rtcore::FrameEvent::ExprInspect {
+                            env: env.bind(cx),
+                            sym: Some(sr.bind(cx)),
+                            op: robigo_rtcore::ExprInspectOp::Substitute,
+                        });
+                    }
+                    let o = s.out(cx);
+                    let r = o.root();
+                    cx.find_var_in_frame3(env, sr, true, o)?;
+                    let v = r.bind(cx);
+                    if v == cx.unbound() {
+                        found.push((sym, None));
+                        continue;
+                    }
+                    if v.sexptype() == DOTSXP && sym != dots {
+                        return Err(cx.error("'...' used in an incorrect context"));
+                    }
+                    if sym == dots && !matches!(v.sexptype(), DOTSXP | NILSXP) && v != cx.missing_arg() {
+                        return Err(cx.error("'...' used in an incorrect context"));
+                    }
+                    found.push((sym, Some(r)));
                 }
-                let o = s.out(cx);
-                let r = o.root();
-                cx.find_var_in_frame3(env, sr, true, o)?;
-                let v = r.bind(cx);
-                if v == cx.unbound() {
-                    found.push((sym, None));
-                    continue;
+            }
+            SubEnv::Pairlist(pl) => {
+                // Direct O(N + U) scan: walk the pairlist once without allocating
+                // an environment or copying the list; first match for a duplicate tag wins.
+                let matched: Vec<Option<Root<'_>>> = {
+                    let mut vals: Vec<Option<Ref<'_>>> = vec![None; syms.len()];
+                    if !syms.is_empty() {
+                        let mut sym_idx: std::collections::HashMap<Ref<'_>, usize> =
+                            std::collections::HashMap::with_capacity(syms.len());
+                        for (idx, &sym) in syms.iter().enumerate() {
+                            // SAFETY: immortal symbol of this isolate.
+                            sym_idx.insert(unsafe { Ref::from_sexp(sym, cx) }, idx);
+                        }
+                        let mut remaining = syms.len();
+                        let mut c = pl.bind(cx).as_cons();
+                        while let Some(cell) = c {
+                            let tag = cell.tag();
+                            if tag.sexptype() == SYMSXP
+                                && let Some(&idx) = sym_idx.get(&tag)
+                                && vals[idx].is_none()
+                            {
+                                vals[idx] = Some(cell.car());
+                                remaining -= 1;
+                                if remaining == 0 {
+                                    break;
+                                }
+                            }
+                            c = cell.cdr().as_cons();
+                        }
+                    }
+                    vals.into_iter().map(|opt| opt.map(|r| s.root(cx, r))).collect()
+                };
+                for (sym, r_opt) in syms.into_iter().zip(matched) {
+                    if let Some(r) = r_opt {
+                        let v = r.bind(cx);
+                        if v == cx.unbound() {
+                            return Err(cx.error("attempt to bind a variable to R_UnboundValue"));
+                        }
+                        if v.sexptype() == DOTSXP && sym != dots {
+                            return Err(cx.error("'...' used in an incorrect context"));
+                        }
+                        if sym == dots && !matches!(v.sexptype(), DOTSXP | NILSXP) && v != cx.missing_arg() {
+                            return Err(cx.error("'...' used in an incorrect context"));
+                        }
+                        found.push((sym, Some(r)));
+                    } else {
+                        found.push((sym, None));
+                    }
                 }
-                if v.sexptype() == DOTSXP && sym != dots {
-                    return Err(cx.error("'...' used in an incorrect context"));
+            }
+            SubEnv::List(list_r) => {
+                // Direct O(N + U) scan over VECSXP + names without allocating an
+                // environment; validates non-ASCII names left-to-right like VectorToPairList
+                // and keeps the first match for duplicate names.
+                let loc = cx.locale();
+                let mut bad_enc: Option<String> = None;
+                let matched: Vec<Option<Root<'_>>> = {
+                    let v = list_r.bind(cx);
+                    let mut vals: Vec<Option<Ref<'_>>> = vec![None; syms.len()];
+                    if let View::List(l) = v.view()
+                        && let Some(nms) = robigo_rtbuiltins::attrib::names(v).and_then(|n| n.as_vector::<Char<'_>>())
+                    {
+                        let mut name_idx: std::collections::HashMap<&[u8], usize> =
+                            std::collections::HashMap::with_capacity(syms.len());
+                        for (idx, &sym) in syms.iter().enumerate() {
+                            // SAFETY: immortal symbol of this isolate.
+                            let sr = unsafe { Ref::from_sexp(sym, cx) }.as_sym().unwrap();
+                            name_idx.insert(sr.name_bytes(), idx);
+                        }
+                        let len = l.len().min(nms.len());
+                        for i in 0..len {
+                            let c = nms.get(i);
+                            let b = c.bytes();
+                            if b.is_empty() {
+                                continue;
+                            }
+                            if c.is_ascii() {
+                                if let Some(&idx) = name_idx.get(b)
+                                    && vals[idx].is_none()
+                                {
+                                    vals[idx] = Some(l.get(i));
+                                }
+                            } else {
+                                match robigo_rtbuiltins::text::to_native(robigo_rtbuiltins::coerce::text(c), loc) {
+                                    Ok(nb) => {
+                                        if let Some(&idx) = name_idx.get(nb.as_ref())
+                                            && vals[idx].is_none()
+                                        {
+                                            vals[idx] = Some(l.get(i));
+                                        }
+                                    }
+                                    Err(err) => {
+                                        bad_enc = Some(err.to_string());
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    vals.into_iter().map(|opt| opt.map(|r| s.root(cx, r))).collect()
+                };
+                if let Some(msg) = bad_enc {
+                    return Err(cx.error(&msg));
                 }
-                if sym == dots && !matches!(v.sexptype(), DOTSXP | NILSXP) && v != cx.missing_arg() {
-                    return Err(cx.error("'...' used in an incorrect context"));
+                for (sym, r_opt) in syms.into_iter().zip(matched) {
+                    if let Some(r) = r_opt {
+                        let v = r.bind(cx);
+                        if v == cx.unbound() {
+                            return Err(cx.error("attempt to bind a variable to R_UnboundValue"));
+                        }
+                        if v.sexptype() == DOTSXP && sym != dots {
+                            return Err(cx.error("'...' used in an incorrect context"));
+                        }
+                        if sym == dots && !matches!(v.sexptype(), DOTSXP | NILSXP) && v != cx.missing_arg() {
+                            return Err(cx.error("'...' used in an incorrect context"));
+                        }
+                        found.push((sym, Some(r)));
+                    } else {
+                        found.push((sym, None));
+                    }
                 }
-                found.push((sym, Some(r)));
             }
         }
-        let has_env = env.is_some();
         cx.build(out, |cx| {
-            let f: Found<'_> = has_env.then(|| found.iter().map(|&(s, r)| (s, r.map(|r| r.bind(cx)))).collect());
+            let f: Found<'_> = has_env.then(|| {
+                let mut map = std::collections::HashMap::with_capacity(found.len());
+                for &(sym, r) in &found {
+                    // SAFETY: immortal symbol of this isolate.
+                    let key = unsafe { Ref::from_sexp(sym, cx) };
+                    map.insert(key, r.map(|r| r.bind(cx)));
+                }
+                map
+            });
             let lst = cx.cons(expr.bind(cx), cx.nil())?;
             let r = substitute_list(cx, lst, &f)?;
             Ok(r.as_cons().map_or(cx.nil(), |c| c.car()))

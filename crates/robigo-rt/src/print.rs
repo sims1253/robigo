@@ -1476,22 +1476,31 @@ fn spaces(out: &mut Vec<u8>, n: i32) {
 
 pub(crate) enum Elts<'g> {
     Lgl(Vec<i32>),
-    Int(Vec<i32>),
-    Real(Vec<f64>),
+    Int(std::borrow::Cow<'g, [i32]>),
+    Real(std::borrow::Cow<'g, [f64]>),
     Cplx(Vec<(f64, f64)>),
     Str(Vec<Option<Str<'g>>>),
-    Raw(Vec<u8>),
+    Raw(std::borrow::Cow<'g, [u8]>),
 }
 
 impl<'g> Elts<'g> {
     pub(crate) fn of(cx: &'g Cx, v: Ref<'g>, n: usize) -> Elts<'g> {
         match v.view() {
             View::Lgl(a) => Elts::Lgl((0..n).map(|i| a.get(i).0).collect()),
-            View::Int(a) => Elts::Int((0..n).map(|i| a.get(i)).collect()),
-            View::Real(a) => Elts::Real((0..n).map(|i| a.get(i)).collect()),
+            View::Int(a) => Elts::Int(match a.dataptr_or_null() {
+                Some(s) => std::borrow::Cow::Borrowed(&s[..n]),
+                None => std::borrow::Cow::Owned((0..n).map(|i| a.get(i)).collect()),
+            }),
+            View::Real(a) => Elts::Real(match a.dataptr_or_null() {
+                Some(s) => std::borrow::Cow::Borrowed(&s[..n]),
+                None => std::borrow::Cow::Owned((0..n).map(|i| a.get(i)).collect()),
+            }),
             View::Cplx(a) => Elts::Cplx((0..n).map(|i| a.get(i)).map(|z: Rcomplex| (z.r, z.i)).collect()),
             View::Str(a) => Elts::Str(strs(cx, a, n)),
-            View::Raw(a) => Elts::Raw((0..n).map(|i| a.get(i)).collect()),
+            View::Raw(a) => Elts::Raw(match a.dataptr_or_null() {
+                Some(s) => std::borrow::Cow::Borrowed(&s[..n]),
+                None => std::borrow::Cow::Owned((0..n).map(|i| a.get(i)).collect()),
+            }),
             _ => panic!("robigo: printVector of a non-atomic vector"),
         }
     }
@@ -1527,8 +1536,17 @@ fn print_vector_streaming(cx: &mut Cx, s: Root<'_>, indx: bool, data: &PrintData
     } else {
         0
     };
-    match Elts::of(cx, v, n_pr) {
-        Elts::Real(vals) => {
+    enum StreamElts {
+        Real(Vec<f64>),
+        Cplx(Vec<(f64, f64)>),
+    }
+    let stream_elts = match Elts::of(cx, v, n_pr) {
+        Elts::Real(vals) => StreamElts::Real(vals.into_owned()),
+        Elts::Cplx(vals) => StreamElts::Cplx(vals),
+        _ => unreachable!(),
+    };
+    match stream_elts {
+        StreamElts::Real(vals) => {
             let mut f = format_real(&vals, 0, &pp);
             f.w += gap;
             for (i, &val) in vals.iter().enumerate() {
@@ -1554,7 +1572,7 @@ fn print_vector_streaming(cx: &mut Cx, s: Root<'_>, indx: bool, data: &PrintData
                 width += f.w;
             }
         }
-        Elts::Cplx(vals) => {
+        StreamElts::Cplx(vals) => {
             let (fr, fi) = format_complex(&vals, 0, &pp);
             let w = fr.w + fi.w + 2 + gap;
             let frg = RealFormat { w: fr.w + gap, ..fr };
@@ -1576,7 +1594,6 @@ fn print_vector_streaming(cx: &mut Cx, s: Root<'_>, indx: bool, data: &PrintData
                 width += w;
             }
         }
-        _ => unreachable!(),
     }
     cx.rprintf(b"\n");
     if n_pr < n {
@@ -1760,7 +1777,7 @@ fn print_named_vector_streaming(
         Cplx(Vec<(f64, f64)>),
     }
     let elts = match Elts::of(cx, v, n_pr) {
-        Elts::Real(vals) => NumElts::Real(vals),
+        Elts::Real(vals) => NumElts::Real(vals.into_owned()),
         Elts::Cplx(vals) => NumElts::Cplx(vals),
         _ => unreachable!(),
     };
