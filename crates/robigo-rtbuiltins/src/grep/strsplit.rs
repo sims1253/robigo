@@ -68,21 +68,55 @@ pub fn do_strsplit(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
         return Err(cx.error("non-character argument"));
     }
     // A single ASCII string split into characters needs no range table.
-    // Rebuild the character cache on every pass across a collection.
+    // Short strings (< 4096) build directly in one `cx.build` pass to avoid
+    // per-byte `fill_strings` poll/scope overhead; longer strings use
+    // `fill_strings` so collections can run between pieces.
     let xv = strings(x.bind(cx));
     let tv = strings(tok.bind(cx));
-    if xv.len() == 1 && (tv.is_empty() || (tv.len() == 1 && tv.get(0).bytes().is_empty())) {
+    if xv.len() == 1
+        && (tv.is_empty() || (tv.len() == 1 && tv.get(0) != cx.na_string() && tv.get(0).bytes().is_empty()))
+    {
         let xi = xv.get(0);
         if xi != cx.na_string() && xi.is_ascii() {
             let enc = bytes_new(xi.enc() == Encoding::Bytes || (!tv.is_empty() && tv.get(0).enc() == Encoding::Bytes));
             let n = xi.bytes().len();
+            if n < 4096 {
+                let has_names = attrib::names(x.bind(cx)).is_some();
+                return cx.build(out, |cx| {
+                    let b = strings(x.bind(cx)).get(0).bytes();
+                    let mut t = cx.alloc_vector::<Char<'_>>(b.len())?;
+                    let mut ascii_cache: [Option<Char<'_>>; 128] = [None; 128];
+                    for (j, &byte) in b.iter().enumerate() {
+                        let slot = &mut ascii_cache[(byte & 0x7f) as usize];
+                        let ch = match *slot {
+                            Some(c) => c,
+                            None => {
+                                let c = cx.mk_char(&[byte], enc)?;
+                                *slot = Some(c);
+                                c
+                            }
+                        };
+                        t.set(j, ch);
+                    }
+                    let mut list = cx.alloc_vector::<Ref<'_>>(1)?;
+                    list.set(0, t.finish().into());
+                    if has_names {
+                        let mut a = Attrs::new();
+                        if let Some(nm) = attrib::names(x.bind(cx)) {
+                            a.install(Attr { tag: cx.sym(RSym::Names), value: nm });
+                        }
+                        a.apply(cx, &mut list)?;
+                    }
+                    Ok(list.finish().into())
+                });
+            }
             return cx.scope(|cx, s| {
                 let t = s.capture(cx, |cx, slot| {
                     cx.fill_strings(slot, n, |cx, fill| {
                         let b = strings(x.bind(cx)).get(0).bytes();
                         let mut cache = [None; 128];
                         for j in fill.start()..n {
-                            let entry = &mut cache[b[j] as usize];
+                            let entry = &mut cache[(b[j] & 0x7f) as usize];
                             let ch = match *entry {
                                 Some(ch) => Ok(ch),
                                 None => cx.mk_char(&b[j..=j], enc).inspect(|&ch| *entry = Some(ch)),
