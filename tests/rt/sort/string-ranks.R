@@ -17,3 +17,14 @@ print(match(sort(y, decreasing = TRUE), y))
 b <- "\xff"
 Encoding(b) <- "bytes"
 print(tryCatch(order(rep(b, 40L)), error = conditionMessage))
+# Equal text with different marks must share a rank, including across NAs.
+latin <- "\xe9"
+Encoding(latin) <- "latin1"
+utf <- "\xc3\xa9"
+Encoding(utf) <- "UTF-8"
+z <- rep(c(utf, "", NA, latin, "e\u0301", "e", "z", "E"), 5L)
+print(order(z, na.last = NA, method = "shell"))
+print(order(z, na.last = NA, method = "radix"))
+for (ties in c("min", "max", "first", "last", "average"))
+    print(rank(z, ties.method = ties, na.last = "keep")[1:8])
+print(as.integer(factor(z)))

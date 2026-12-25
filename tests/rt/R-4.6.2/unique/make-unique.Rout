@@ -5,3 +5,6 @@
 [1] "a"    "aNA2" "aNA1"
 [1] "é"   "a"   "é-1"
 [1] "translating strings with \"bytes\" encoding is not allowed"
+[1] 0
+[1] TRUE
+[1] "a.43,a.1.42,a.3.41,a.1.1.41,NA.82,NA.83,NA.1.41,.41"

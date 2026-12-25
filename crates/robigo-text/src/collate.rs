@@ -184,7 +184,7 @@ impl Root {
 
 #[cfg(test)]
 mod tests {
-    use super::{NotFcd, ROOT, root_strcoll};
+    use super::{NotFcd, ROOT, root_ascii_cmp, root_ascii_prefix, root_strcoll};
     use std::cmp::Ordering::{Equal, Greater, Less};
 
     #[test]
@@ -202,25 +202,81 @@ mod tests {
     }
 
     #[test]
-    fn ascii_matches_icu() {
-        let check = |a: &[u8], b: &[u8]| {
-            let expected = ROOT.collator.compare_utf8(a, b);
-            assert_eq!(root_strcoll(a, b), Ok(expected), "{a:?} vs {b:?}");
-            let prefix = super::root_ascii_prefix(a).cmp(&super::root_ascii_prefix(b));
-            assert_eq!(prefix.then(expected), expected, "{a:?} vs {b:?}");
-        };
+    fn ascii_primary_weights_match_icu() {
+        // A tertiary-only test would miss assigning distinct primaries
+        // to 'a' and 'A' in the correct case order. Such keys would
+        // incorrectly decide "aZ" vs "Aa" before reaching the suffix.
+        let mut options = super::CollatorOptions::default();
+        options.strength = Some(icu_collator::options::Strength::Primary);
+        let collator =
+            super::Collator::try_new_unstable(&robigo_collate_data::Root, Default::default(), options).unwrap();
+        let primary = collator.as_borrowed();
         for x in 0..128 {
-            check(&[x], b"");
+            let key = root_ascii_prefix(&[x]);
+            assert_eq!(key.cmp(&0), primary.compare_utf8(&[x], b""), "{x}");
             for y in 0..128 {
-                check(&[x], &[y]);
-                check(&[x, y], &[x.to_ascii_uppercase(), y.to_ascii_lowercase()]);
-                check(&[x, 0, y], &[x, y]);
+                assert_eq!(key.cmp(&root_ascii_prefix(&[y])), primary.compare_utf8(&[x], &[y]), "{x} vs {y}");
             }
         }
-        let cases: &[&[u8]] = &[b"", b"aA", b"Aa", b"ab", b"aB", b"a", b"A", b"a ", b"\t", b"\n", b"\x7f", b"\x01"];
+    }
+
+    fn check_ascii(a: &[u8], b: &[u8]) {
+        let expected = ROOT.collator.compare_utf8(a, b);
+        assert_eq!(root_ascii_cmp(a, b), expected, "{a:?} vs {b:?}");
+        assert_eq!(root_strcoll(a, b), Ok(expected), "{a:?} vs {b:?}");
+        let prefix = root_ascii_prefix(a).cmp(&root_ascii_prefix(b));
+        assert_eq!(prefix.then_with(|| root_ascii_cmp(a, b)), expected, "{a:?} vs {b:?}");
+    }
+
+    #[test]
+    fn ascii_matches_icu() {
+        for x in 0..128 {
+            check_ascii(&[x], b"");
+            for y in 0..128 {
+                check_ascii(&[x], &[y]);
+                check_ascii(&[x, y], &[x.to_ascii_uppercase(), y.to_ascii_lowercase()]);
+                check_ascii(&[x, 0, y], &[x, y]);
+            }
+        }
+        // Verify the ordering and equivalence classes of *all* two-byte
+        // strings. Adjacent comparisons suffice since ICU is transitive.
+        let mut pairs: Vec<_> = (0..128).flat_map(|x| (0..128).map(move |y| [x, y])).collect();
+        pairs.sort_unstable_by(|a, b| root_ascii_cmp(a, b));
+        for w in pairs.windows(2) {
+            check_ascii(&w[0], &w[1]);
+        }
+        let cases: &[&[u8]] = &[
+            b"",
+            b"aA",
+            b"Aa",
+            b"ab",
+            b"aB",
+            b"a",
+            b"A",
+            b"a ",
+            b" a",
+            b" a ",
+            b"\t",
+            b"\n",
+            b"\x7f",
+            b"\x01",
+            b"_",
+            b"-",
+            b"!",
+            b"9",
+            b"10",
+            b"12345678",
+            b"123456789",
+            b"1234567890",
+            b"123456789A",
+            b"123456789a",
+            b"12345678\0\x7f9a",
+            b"a12345678z",
+            b"A12345678a",
+        ];
         for a in cases {
             for b in cases {
-                check(a, b);
+                check_ascii(a, b);
             }
         }
         let mut seed = 42u32;
@@ -231,10 +287,31 @@ mod tests {
         for _ in 0..10_000 {
             let a: Vec<_> = (0..random() % 32).map(|_| random()).collect();
             let mut b = a.to_ascii_uppercase();
-            check(&a, &b);
+            check_ascii(&a, &b);
             b.truncate(random() as usize % 32);
             b.extend((0..random() % 16).map(|_| random()));
-            check(&a, &b);
+            check_ascii(&a, &b);
+        }
+    }
+
+    #[test]
+    fn non_ascii_boundaries_match_icu() {
+        let check = |a: &[u8], b: &[u8]| {
+            assert_eq!(root_strcoll(a, b), Ok(ROOT.collator.compare_utf8(a, b)), "{a:?} vs {b:?}");
+        };
+        // Include invalid UTF-8 at either edge and beyond the packed
+        // prefix. ICU reads each isolated high byte as U+FFFD.
+        for x in 128..=255 {
+            check(&[x, b'a'], b"A");
+            check(b"a", &[b'A', x]);
+            let mut s = *b"123456789!";
+            s[9] = x;
+            check(&s, "123456789\u{fffd}".as_bytes());
+        }
+        for a in ["A", "a", "e", "é", "e\u{301}", "ß", "ss", "中", "🦀"] {
+            for b in ["a ", "e", "é", "SS", "z", "中", "🦀"] {
+                check(a.as_bytes(), b.as_bytes());
+            }
         }
     }
 
