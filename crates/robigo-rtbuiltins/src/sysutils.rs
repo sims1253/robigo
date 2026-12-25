@@ -690,10 +690,10 @@ fn ctype_utf8(name: &[u8]) -> Option<bool> {
 
 /// `.Internal(Sys.setlocale(category, locale))`: set the category's
 /// locale; the new name ("" with a warning when the C library has no such
-/// locale). robigo-rt models a change to a C-like locale and back to the
-/// name the session started with (for `LC_CTYPE`, its codeset; for
-/// `LC_COLLATE`, `Scollate`'s choice by name); any other change is
-/// refused.
+/// locale). robigo-rt models any change of `LC_COLLATE` (`Scollate`'s choice
+/// by name), and of the others one to a C-like locale and back to the name
+/// the session started with (for `LC_CTYPE`, its codeset); any other change
+/// is refused.
 // R: platform.c:do_setlocale
 pub fn do_setlocale(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("Sys.setlocale", true).check_arity(cx, call, args)?;
@@ -740,6 +740,7 @@ pub fn do_setlocale(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
         let (a, b) = (old.get(c), new.get(c));
         let modelled = a == b
             || c == lc::LC_MESSAGES
+            || c == lc::LC_COLLATE
             || ((c_like(&b) || b == cx.startup_locale_name(c)) && (c != lc::LC_CTYPE || ctype_utf8(&b).is_some()));
         if !modelled {
             let (a, b) = (String::from_utf8_lossy(&a), String::from_utf8_lossy(&b));

@@ -488,7 +488,7 @@ new workspace crate is in the set until its manifest says otherwise.
 |---|---|---|
 | `robigo-syntax` | in the set | |
 | `robigo-numerics` | in the set | |
-| `robigo-collate-data` | in the set | ICU 76.1's root collation as ICU4X baked data (`scripts/collate-data.sh`): 1.6 MB of source, a 420 KiB `.crate` (crates.io takes up to 10 MB) |
+| `robigo-collate-data` | in the set | ICU 76.1's collations as ICU4X baked data (`scripts/collate-data.sh`): 5 MB of source, a 760 KiB `.crate` (crates.io takes up to 10 MB) |
 | `robigo-text` | in the set | after `robigo-numerics` and `robigo-collate-data` |
 | `robigo-heap`, `robigo-heap-derive` | no (`publish = false`) | the G3 heap; no API promised outside the workspace |
 | `robigo-rtcore` | no (`publish = false`) | depends on `robigo-heap` |

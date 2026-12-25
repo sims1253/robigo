@@ -1,4 +1,4 @@
-//! `robigo_text::collate::root_strcoll` against GNU R 4.6.2's `Scollate`
+//! `robigo_text::collate::strcoll` against GNU R 4.6.2's `Scollate`
 //! in the oracle image (ICU 76.1's root collator, `C.UTF-8`), on strings
 //! this file generates (`strings`, from a fixed seed): GNU R's
 //! `order(x, method = "shell")` of the first `ORDER`, and the sign of
@@ -18,7 +18,7 @@
 //! order is mostly decided past the primary level.
 
 #![allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
-use robigo_text::collate::root_strcoll;
+use robigo_text::collate::{CollationId, strcoll};
 use std::cmp::Ordering;
 
 const ORDER: usize = 10_000;
@@ -299,7 +299,7 @@ fn strings() -> Vec<String> {
 }
 
 #[test]
-fn root_strcoll_matches_gnu_r() {
+fn root_collation_matches_gnu_r() {
     let xs = strings();
     if let Some(p) = std::env::var_os("ROBIGO_COLLATE_STRINGS") {
         let mut f = format!("{ORDER} {PAIRS}\n");
@@ -319,7 +319,7 @@ fn root_strcoll_matches_gnu_r() {
     let bytes: usize = xs.iter().map(|x| x.len()).sum();
     assert_eq!(field("N\t"), format!("{ORDER}\t{PAIRS}\t{}\t{bytes}", xs.len()), "collate.tsv is of other strings");
     let cmp = |a: &str, b: &str| {
-        root_strcoll(a.as_bytes(), b.as_bytes()).unwrap_or_else(|_| panic!("{a:?} or {b:?} is not FCD"))
+        strcoll(CollationId::ROOT, a.as_bytes(), b.as_bytes()).unwrap_or_else(|_| panic!("{a:?} or {b:?} is not FCD"))
     };
     // order(x, method = "shell"): Scollate, ties in index order
     let want: Vec<usize> = field("O\t").split(',').map(|i| i.parse::<usize>().unwrap() - 1).collect();

@@ -733,6 +733,7 @@ fn locale_path() -> &'static Path {
         assert!(out.status.success(), "{}: {}", script.display(), out.status);
         let dir = PathBuf::from(String::from_utf8(out.stdout).expect("a UTF-8 path").trim_end());
         assert!(dir.join("en_US.UTF-8").is_dir(), "{}: no en_US.UTF-8 in {}", script.display(), dir.display());
+        assert!(dir.join("de_DE.UTF-8").is_dir(), "{}: no de_DE.UTF-8 in {}", script.display(), dir.display());
         dir
     })
 }

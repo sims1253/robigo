@@ -61,11 +61,13 @@ pub enum Collation {
     Unset,
     C,
     Strcoll,
-    IcuRoot,
-    /// ICU's collator of the locale `R_ICU_LOCALE` names (not implemented).
+    /// ICU's collator, of the collation robigo-text numbers so
+    /// (`robigo_text::collate::CollationId::index`; 0 is the root one).
+    Icu(u8),
+    /// ICU's collator of the locale `R_ICU_LOCALE` names, one robigo does
+    /// not have (a collation keyword).
     IcuLocale,
-    /// ICU's collator of the session's `LC_COLLATE`, a locale that may
-    /// tailor the root collation (not implemented).
+    /// The same of the session's `LC_COLLATE`.
     EnvLocale,
 }
 

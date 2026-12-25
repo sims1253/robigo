@@ -57,7 +57,7 @@ swept by process id.
 |---|---|---|
 | unit tests | `cargo test --release -p <crate>` | crate-level tests |
 | parser oracle | `cargo test --release -p robigo-syntax` | parse trees against GNU R's `parse()` |
-| text oracle | `cargo test -p robigo-text` | number and string formatting against GNU R 4.6.2's `format.info()`, `format()`, `encodeString()`, `print()` and `as.character()` in C.UTF-8 and C, and collation against its ICU root collator (`order()` of 10,000 generated strings and the signs of 20,000 pairs, recorded in the oracle image) (`crates/robigo-text/oracle/record.sh` records them) |
+| text oracle | `cargo test -p robigo-text` | number and string formatting against GNU R 4.6.2's `format.info()`, `format()`, `encodeString()`, `print()` and `as.character()` in C.UTF-8 and C, and collation against its ICU root collator (`order()` of 10,000 generated strings and the signs of 20,000 pairs, recorded in the oracle image) (`crates/robigo-text/oracle/record.sh` records them); the collation each of 1,300 locale names opens and the order of 200 random strings in each of ICU 76.1's 102 collations, against ICU itself (`oracle/collate-locales.py N` records N) |
 | parse corpus | `scripts/parse-corpus.py check` | parse trees and parse errors of the fastr/gnur-tests/gnur-examples corpora and GNU R's own sources against GNU R's dumps (`tests/parse/passing/` ratchets) |
 | conformance | `cargo test --release -p robigo-cli --test conformance` | the `robigo` binary on `tests/rt/**/*.R` and the ratcheted `tests/r` cases against GNU R 4.6.2's recordings (`<suite>/R-4.6.2/`), stdout, stderr and exit status as bytes (§ Oracles). The same file's `compiled_matches_interpreted` runs `tests/r/jit`, `tests/r/basics` and `benchmarks/suite/nbody.R` with the native JIT on and off (`ROBIGO_JIT=1` and `0`) and requires the same output. The tests make the binary's database tree themselves (`crates/robigo-rtapi/tests/common/db_tree.rs`) |
 | rt conformance | `scripts/rt-home-db.sh --robigo-rt BIN && cargo test --release -p robigo-rtapi --test conformance` | the same cases with the `robigo-rt` binary (`ROBIGO_RT_BIN`), the one `scripts/rt-ci.py`'s conformance steps and modes run, under the default boot (base from `.robigo/rt-home-db`). All 9 base packages with native code (`tools`, `utils`, `methods`, `graphics`, `grDevices`, `grid`, `splines`, `parallel`, `stats`) are compiled into the binary (`BUILTIN_PKGS`, `crates/robigo-rtapi/src/pkgs/mod.rs`); the tree's `library/*/libs/` hold no base-package `.so` (`scripts/rt-home.sh`; an optional `grDevices/libs/cairo.so` is built only where cairo is installed) |
@@ -260,12 +260,12 @@ A conformance script can have a `.locale` sidecar, for example
 under instead of `C.UTF-8`; `scripts/regen-expected.sh` and the runner
 (`robigo_conformance::command`) both set it.
 
-A locale the machine need not have (en_US.UTF-8) needs the case's
-`.requires` to name `glibc-locpath` too. Both then set `LOCPATH` to the
-directory `scripts/locale-path.sh` makes, whose en_US.UTF-8 is glibc's
-C.UTF-8 (`/usr/lib/locale/C.utf8`; the script fails where that is missing,
-and never falls back to C). Both clear an inherited `LOCPATH` for every
-other case. What such a case may record:
+A locale the machine need not have (en_US.UTF-8, sv_SE.UTF-8) needs the
+case's `.requires` to name `glibc-locpath` too. Both then set `LOCPATH` to
+the directory `scripts/locale-path.sh` makes, whose locales (it lists
+them) are glibc's C.UTF-8 (`/usr/lib/locale/C.utf8`; the script fails
+where that is missing, and never falls back to C). Both clear an inherited
+`LOCPATH` for every other case. What such a case may record:
 
 - Real: the locale names (`Sys.getlocale`), the codeset, R's UTF-8 switch
   (``l10n_info()$`UTF-8` ``), and ICU's choice of collator by the
@@ -1309,6 +1309,8 @@ tag (`ROBIGO_CONF_WITHHOLD`).
 | case | why it needs the locale |
 |---|---|
 | tests/rt/platform/setlocale-en-us.R | a session started in en_US.UTF-8: `Sys.setlocale` to C and back to the startup names, ICU's collator chosen by the English name |
+| tests/rt/platform/setlocale-de-de.R | the same started in de_DE.UTF-8, whose ICU collation is the root one |
+| tests/rt/platform/setlocale-languages.R | a session started in sv_SE.UTF-8, and the order of twenty languages' collations |
 
 ## Unsafe code
 

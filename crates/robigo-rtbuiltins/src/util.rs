@@ -912,7 +912,21 @@ pub fn do_icuget(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
             if !(1..=2).contains(&ty) {
                 return Err(cx.error("invalid 'type' value"));
             }
-            b"root"
+            let id = match cx.locale().collation {
+                robigo_rtcore::Collation::Icu(i) => robigo_text::collate::CollationId::from_index(i),
+                _ => robigo_text::collate::CollationId::ROOT,
+            };
+            owned = if ty == 2 {
+                // getLocale()
+                let loc = robigo_inputs::var_os("R_ICU_LOCALE").filter(|v| !v.is_empty()).map_or_else(
+                    || cx.locale_name(robigo_rtcore::clib::category::LC_COLLATE),
+                    |v| v.into_encoded_bytes(),
+                );
+                robigo_text::collate::valid_locale(&loc, id)
+            } else {
+                id.actual().to_string()
+            };
+            owned.as_bytes()
         }
         robigo_rtcore::IcuCollate::Custom => {
             let (ty, w) = crate::coerce::vector::as_integer(cx, args.get(cx, 0)).map_err(|m| cx.error_bytes(&m))?;
