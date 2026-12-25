@@ -1516,6 +1516,23 @@ fn strs<'g>(cx: &'g Cx, a: robigo_rtcore::Vector<'g, Char<'g>>, n: usize) -> Vec
         .collect()
 }
 
+/// Owned numeric elements for streaming print paths that invoke `cx.warning`
+/// (taking `&mut Cx`) while iterating.
+enum NumElts {
+    Real(Vec<f64>),
+    Cplx(Vec<(f64, f64)>),
+}
+
+impl NumElts {
+    fn of(cx: &Cx, v: Ref<'_>, n: usize) -> NumElts {
+        match Elts::of(cx, v, n) {
+            Elts::Real(vals) => NumElts::Real(vals.into_owned()),
+            Elts::Cplx(vals) => NumElts::Cplx(vals),
+            _ => unreachable!(),
+        }
+    }
+}
+
 /// Streaming variant of [`print_vector`] used only when `OutDec` triggers
 /// `decimal_mark_warning`, so calling handlers that mutate `options(OutDec = ...)`
 /// take effect immediately on the current and subsequent elements.
@@ -1536,17 +1553,8 @@ fn print_vector_streaming(cx: &mut Cx, s: Root<'_>, indx: bool, data: &PrintData
     } else {
         0
     };
-    enum StreamElts {
-        Real(Vec<f64>),
-        Cplx(Vec<(f64, f64)>),
-    }
-    let stream_elts = match Elts::of(cx, v, n_pr) {
-        Elts::Real(vals) => StreamElts::Real(vals.into_owned()),
-        Elts::Cplx(vals) => StreamElts::Cplx(vals),
-        _ => unreachable!(),
-    };
-    match stream_elts {
-        StreamElts::Real(vals) => {
+    match NumElts::of(cx, v, n_pr) {
+        NumElts::Real(vals) => {
             let mut f = format_real(&vals, 0, &pp);
             f.w += gap;
             for (i, &val) in vals.iter().enumerate() {
@@ -1572,7 +1580,7 @@ fn print_vector_streaming(cx: &mut Cx, s: Root<'_>, indx: bool, data: &PrintData
                 width += f.w;
             }
         }
-        StreamElts::Cplx(vals) => {
+        NumElts::Cplx(vals) => {
             let (fr, fi) = format_complex(&vals, 0, &pp);
             let w = fr.w + fi.w + 2 + gap;
             let frg = RealFormat { w: fr.w + gap, ..fr };
@@ -1772,15 +1780,7 @@ fn print_named_vector_streaming(
             .into_iter()
             .map(|o| o.map(|st| (st.bytes().to_vec(), st.enc())))
             .collect();
-    enum NumElts {
-        Real(Vec<f64>),
-        Cplx(Vec<(f64, f64)>),
-    }
-    let elts = match Elts::of(cx, v, n_pr) {
-        Elts::Real(vals) => NumElts::Real(vals.into_owned()),
-        Elts::Cplx(vals) => NumElts::Cplx(vals),
-        _ => unreachable!(),
-    };
+    let elts = NumElts::of(cx, v, n_pr);
     let (mut w, real, cplx) = match &elts {
         NumElts::Real(vals) => {
             let f = format_real(vals, 0, &pp);

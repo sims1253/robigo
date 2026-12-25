@@ -338,6 +338,13 @@ fn count(n: usize, one: &str, many: &str) -> String {
     format!(" {n} {}", if n == 1 { one } else { many })
 }
 
+/// Maximum number of elements read when printing an `r x c` matrix under `max`:
+/// `print_typed_matrix` formats column widths over all `r` rows of each displayed
+/// column `0..c.min(max)` (matching GNU R's `printarray.c:_COMPUTE_W_`).
+fn needed_matrix_elements(r: usize, c: usize, max: usize, total: usize) -> usize {
+    c.min(max).saturating_mul(r).min(total)
+}
+
 // R: printarray.c:printMatrix
 #[allow(clippy::too_many_arguments)]
 pub fn print_matrix(
@@ -351,8 +358,7 @@ pub fn print_matrix(
     out: &mut Vec<u8>,
     warnings: &mut Vec<(usize, &'static str)>,
 ) -> Result<(), String> {
-    let c_pr = c.min(data.max);
-    let needed = c_pr.saturating_mul(r).min(x.len().unwrap_or(0));
+    let needed = needed_matrix_elements(r, c, data.max, x.len().unwrap_or(0));
     let elts = Elts::of(cx, x, needed);
     print_matrix_of(cx, &elts, (r, c), quote, right, labels, data, out, warnings)
 }
@@ -424,7 +430,14 @@ fn type_name(t: u8) -> &'static str {
     }
 }
 
-fn array_slice_bounds(nr: usize, nc: usize, nb: usize, max: usize) -> (bool, usize, usize, usize) {
+struct SliceBounds {
+    max_reached: bool,
+    nb_pr: usize,
+    nc_last: usize,
+    nr_last: usize,
+}
+
+fn array_slice_bounds(nr: usize, nc: usize, nb: usize, max: usize) -> SliceBounds {
     let b = nr.saturating_mul(nc);
     let max_reached = b > 0 && max / b < nb;
     let (nb_pr, nc_last, nr_last) = if max_reached {
@@ -445,7 +458,7 @@ fn array_slice_bounds(nr: usize, nc: usize, nb: usize, max: usize) -> (bool, usi
         // print something when dim = c(a, b, 0)
         (if nb > 0 { nb } else { 1 }, nc, nr)
     };
-    (max_reached, nb_pr, nc_last, nr_last)
+    SliceBounds { max_reached, nb_pr, nc_last, nr_last }
 }
 
 /// `printArray(x, dim, quote, right, dimnames)`: a 1-d array as a vector,
@@ -474,17 +487,21 @@ pub fn print_array(
     let needed = if ndim == 2 {
         let r = dims[0].max(0) as usize;
         let c = dims[1].max(0) as usize;
-        c.min(data.max).saturating_mul(r).min(total)
+        needed_matrix_elements(r, c, data.max, total)
     } else {
         let nr = dims[0].max(0) as usize;
         let nc = dims[1].max(0) as usize;
         let b = nr.saturating_mul(nc);
         let nb: usize = dims[2..].iter().map(|&d| d.max(0) as usize).product();
-        let (_, nb_pr, nc_last, _) = array_slice_bounds(nr, nc, nb, data.max);
-        if nb == 0 || nb_pr == 0 {
+        let sb = array_slice_bounds(nr, nc, nb, data.max);
+        if nb == 0 || sb.nb_pr == 0 {
             0
         } else {
-            (nb_pr - 1).saturating_mul(b).saturating_add(nc_last.saturating_mul(nr)).min(total)
+            // Prior slices read all `b = nr * nc` elements; the final slice
+            // formats column widths across all `nr` rows of each displayed
+            // column `0..sb.nc_last` (matching `print_typed_matrix`), hence
+            // `sb.nc_last * nr` rather than `sb.nc_last * sb.nr_last`.
+            (sb.nb_pr - 1).saturating_mul(b).saturating_add(sb.nc_last.saturating_mul(nr)).min(total)
         }
     };
     let elts = Elts::of(cx, x, needed);
@@ -525,7 +542,7 @@ pub(crate) fn print_array_of(
     let labels = Labels { rl: dn0, cl: dn1, rn, cn };
     // nb: the number of matrix slices x[, , *, ...]
     let nb: usize = dims[2..].iter().map(|&d| d.max(0) as usize).product();
-    let (max_reached, nb_pr, nc_last, nr_last) = array_slice_bounds(nr, nc, nb, data.max);
+    let SliceBounds { max_reached, nb_pr, nc_last, nr_last } = array_slice_bounds(nr, nc, nb, data.max);
     let q = if quote { b'"' } else { 0 };
     for i in 0..nb_pr {
         let do_ij = nb > 0;

@@ -1616,6 +1616,10 @@ fn symbols_of<'g>(cx: &'g Cx, e: Ref<'g>, seen: &mut std::collections::HashSet<R
     }
 }
 
+/// Minimum number of bindings for `list_env` to allocate a hashed environment
+/// (matching GNU R's default `new.env` hash table size of 29).
+const LIST_ENV_HASH_MIN: usize = 29;
+
 // R: coerce.c:do_substitute, VectorToPairList
 fn list_env<'s>(cx: &mut Cx, s: Scope<'s>, env: Root<'_>) -> RResult<Root<'s>> {
     let base = s.root(cx, cx.base_env());
@@ -1634,7 +1638,7 @@ fn list_env<'s>(cx: &mut Cx, s: Scope<'s>, env: Root<'_>) -> RResult<Root<'s>> {
             }
         }
     };
-    let use_hash = n >= 29;
+    let use_hash = n >= LIST_ENV_HASH_MIN;
     let hash_size = if use_hash { n.min(i32::MAX as usize) as i32 } else { 0 };
     let e = s.capture(cx, |cx, o| cx.build(o, |cx| cx.new_env(base.bind(cx), use_hash, hash_size)))?;
     let loc = cx.locale();
@@ -1891,6 +1895,23 @@ pub fn substitute_sexp(cx: &mut Cx, lang: Root<'_>, rho: Root<'_>, out: Out<'_>)
     })
 }
 
+/// Validate a looked-up substitution binding for `sym`: `R_UnboundValue` leaves
+/// `sym` unsubstituted (matching GNU R's `substituteList`), while misplaced
+/// `...` bindings raise GNU R's context error.
+fn check_found<'s>(cx: &mut Cx, dots: Sexp, sym: Sexp, r: Root<'s>) -> RResult<Option<Root<'s>>> {
+    let v = r.bind(cx);
+    if v == cx.unbound() {
+        return Ok(None);
+    }
+    if v.sexptype() == DOTSXP && sym != dots {
+        return Err(cx.error("'...' used in an incorrect context"));
+    }
+    if sym == dots && !matches!(v.sexptype(), DOTSXP | NILSXP) && v != cx.missing_arg() {
+        return Err(cx.error("'...' used in an incorrect context"));
+    }
+    Ok(Some(r))
+}
+
 fn substitute_in(cx: &mut Cx, call: Root<'_>, ac: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
         let a = match_formals(cx, s, call, ac, &[b"expr", b"env"])?;
@@ -1947,18 +1968,7 @@ fn substitute_in(cx: &mut Cx, call: Root<'_>, ac: Root<'_>, rho: Root<'_>, out: 
                     let o = s.out(cx);
                     let r = o.root();
                     cx.find_var_in_frame3(env, sr, true, o)?;
-                    let v = r.bind(cx);
-                    if v == cx.unbound() {
-                        found.push((sym, None));
-                        continue;
-                    }
-                    if v.sexptype() == DOTSXP && sym != dots {
-                        return Err(cx.error("'...' used in an incorrect context"));
-                    }
-                    if sym == dots && !matches!(v.sexptype(), DOTSXP | NILSXP) && v != cx.missing_arg() {
-                        return Err(cx.error("'...' used in an incorrect context"));
-                    }
-                    found.push((sym, Some(r)));
+                    found.push((sym, check_found(cx, dots, sym, r)?));
                 }
             }
             SubEnv::Pairlist(pl) => {
@@ -1993,21 +2003,11 @@ fn substitute_in(cx: &mut Cx, call: Root<'_>, ac: Root<'_>, rho: Root<'_>, out: 
                     vals.into_iter().map(|opt| opt.map(|r| s.root(cx, r))).collect()
                 };
                 for (sym, r_opt) in syms.into_iter().zip(matched) {
-                    if let Some(r) = r_opt {
-                        let v = r.bind(cx);
-                        if v == cx.unbound() {
-                            return Err(cx.error("attempt to bind a variable to R_UnboundValue"));
-                        }
-                        if v.sexptype() == DOTSXP && sym != dots {
-                            return Err(cx.error("'...' used in an incorrect context"));
-                        }
-                        if sym == dots && !matches!(v.sexptype(), DOTSXP | NILSXP) && v != cx.missing_arg() {
-                            return Err(cx.error("'...' used in an incorrect context"));
-                        }
-                        found.push((sym, Some(r)));
-                    } else {
-                        found.push((sym, None));
-                    }
+                    let entry = match r_opt {
+                        Some(r) => check_found(cx, dots, sym, r)?,
+                        None => None,
+                    };
+                    found.push((sym, entry));
                 }
             }
             SubEnv::List(list_r) => {
@@ -2065,21 +2065,11 @@ fn substitute_in(cx: &mut Cx, call: Root<'_>, ac: Root<'_>, rho: Root<'_>, out: 
                     return Err(cx.error(&msg));
                 }
                 for (sym, r_opt) in syms.into_iter().zip(matched) {
-                    if let Some(r) = r_opt {
-                        let v = r.bind(cx);
-                        if v == cx.unbound() {
-                            return Err(cx.error("attempt to bind a variable to R_UnboundValue"));
-                        }
-                        if v.sexptype() == DOTSXP && sym != dots {
-                            return Err(cx.error("'...' used in an incorrect context"));
-                        }
-                        if sym == dots && !matches!(v.sexptype(), DOTSXP | NILSXP) && v != cx.missing_arg() {
-                            return Err(cx.error("'...' used in an incorrect context"));
-                        }
-                        found.push((sym, Some(r)));
-                    } else {
-                        found.push((sym, None));
-                    }
+                    let entry = match r_opt {
+                        Some(r) => check_found(cx, dots, sym, r)?,
+                        None => None,
+                    };
+                    found.push((sym, entry));
                 }
             }
         }

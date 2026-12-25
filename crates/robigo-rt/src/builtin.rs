@@ -625,7 +625,7 @@ pub fn do_deparse(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
     check_arity(cx, call, args, "deparse", 5, true)?;
     // Leave args[0] (the object to deparse) unexpanded so compact integer
     // sequences deparse in O(1); materialize scalar control arguments if ALTREP.
-    for i in 1..5 {
+    for i in 1..args.len() {
         if args.get(cx, i).is_altrep() {
             cx.materialize(args.root(i))?;
         }
