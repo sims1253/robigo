@@ -1,0 +1,10 @@
+[1] "a"     "a.2"   "a.1"   "a.3"   "a.4"   "a.1.2" "a.1.1"
+[1] "a"   "a.1" "a.2" "a.3"
+[1] ""   "1"  ".1" "a"  "a3" "a2" "a1"
+[1] NA      "NA__2" "NA"    "NA__3" "NA__1" "NA__4"
+[1] "a"    "aNA2" "aNA1"
+[1] "é"   "a"   "é-1"
+[1] "translating strings with \"bytes\" encoding is not allowed"
+[1] 0
+[1] TRUE
+[1] "a.43,a.1.42,a.3.41,a.1.1.41,NA.82,NA.83,NA.1.41,.41"

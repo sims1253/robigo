@@ -367,6 +367,12 @@ impl<'c> Scollator<'c> {
         self.loc
     }
 
+    /// Decides the locale, just like the first Scollate call. A configured
+    /// ICU collator can customize even the ordering of ASCII characters.
+    pub(crate) fn uses_root(&self) -> bool {
+        self.custom.is_none() && self.collation() == Collation::Root
+    }
+
     fn collation(&self) -> Collation {
         if let Some(c) = self.decided.get() {
             return c;
@@ -423,6 +429,9 @@ impl<'c> Scollator<'c> {
                 Ok(p.as_ref().cmp(q.as_ref()))
             }
             Collation::Root => {
+                if a.is_ascii() && b.is_ascii() {
+                    return Ok(robigo_text::collate::root_ascii_cmp(a.bytes(), b.bytes()));
+                }
                 let p = to_utf8(a, loc).map_err(|_| CollateError::Bytes)?;
                 let q = to_utf8(b, loc).map_err(|_| CollateError::Bytes)?;
                 static ROOT_COLLATE_PRIMED: std::sync::OnceLock<()> = std::sync::OnceLock::new();

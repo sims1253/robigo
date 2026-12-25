@@ -399,6 +399,24 @@ fn sort_by_keys(
     }
 }
 
+/// Stable order for a single numeric key. The extreme keys put NAs at
+/// the requested end without a separate permutation. Unlike grouping
+/// for `radixsort`, compare every bit of nonzero finite doubles.
+pub(super) fn order_numeric(out: &mut [usize], key: &super::Key<'_>, nalast: bool, decreasing: bool) {
+    let order = if decreasing { -1 } else { 1 };
+    let nl = if nalast { 1 } else { -1 };
+    let mut perm: Vec<u32> = (0..out.len() as u32).collect();
+    let mut sc = RadixScratch::default();
+    match key {
+        super::Key::Int(x) => sort_by_keys(&mut perm, true, nl, None, &mut sc, |i| ikey(x[i], order, nl)),
+        super::Key::Real(x) => sort_by_keys(&mut perm, true, nl, None, &mut sc, |i| dtwiddle(x[i], order, nl, 0)),
+        _ => unreachable!(),
+    }
+    for (d, p) in out.iter_mut().zip(perm) {
+        *d = p as usize;
+    }
+}
+
 /// R: radixsort.c:csorted + cgroup (`sortStr = FALSE`): sorted input is
 /// kept, strictly reversed input reversed, anything else grouped by first
 /// appearance. Returns `true` when `cgroup` ran (which keeps NAs under
