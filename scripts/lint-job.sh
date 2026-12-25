@@ -44,7 +44,11 @@ CHECKS=(
 )
 
 failed=()
-for c in "${CHECKS[@]}"; do
+# Run the first two checks (cargo fmt and scripts/lint.sh, which runs clippy
+# across all cores) sequentially, then run the independent script suites in
+# parallel bounded by nproc while replaying each check's output in CHECKS order.
+for i in 0 1; do
+  c=${CHECKS[$i]}
   echo "::group::$c"
   # (word-split on purpose: each entry is a command and its arguments)
   # shellcheck disable=SC2086
@@ -53,6 +57,57 @@ for c in "${CHECKS[@]}"; do
   fi
   echo "::endgroup::"
 done
+
+log_dir=$(mktemp -d)
+trap 'rm -rf "$log_dir"' EXIT
+if [ -n "${LINT_JOB_JOBS:-}" ]; then
+  jobs=$LINT_JOB_JOBS
+elif command -v nproc >/dev/null 2>&1; then
+  jobs=$(nproc)
+else
+  jobs=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
+fi
+[ "$jobs" -ge 1 ] 2>/dev/null || jobs=1
+
+pids=()
+running=()
+for ((i = 2; i < ${#CHECKS[@]}; i++)); do
+  while [ "${#running[@]}" -ge "$jobs" ]; do
+    next=()
+    for p in "${running[@]}"; do
+      if kill -0 "$p" 2>/dev/null; then
+        next+=("$p")
+      fi
+    done
+    running=("${next[@]+"${next[@]}"}")
+    if [ "${#running[@]}" -ge "$jobs" ]; then
+      sleep 0.05
+    fi
+  done
+  c=${CHECKS[$i]}
+  (
+    # shellcheck disable=SC2086
+    $c >"$log_dir/$i.log" 2>&1
+    echo $? >"$log_dir/$i.rc"
+  ) &
+  pids+=($!)
+  running+=($!)
+done
+for p in "${pids[@]}"; do
+  wait "$p" || true
+done
+
+for ((i = 2; i < ${#CHECKS[@]}; i++)); do
+  c=${CHECKS[$i]}
+  echo "::group::$c"
+  cat "$log_dir/$i.log"
+  rc=$(cat "$log_dir/$i.rc" 2>/dev/null || echo 1)
+  if [ "$rc" -ne 0 ]; then
+    failed+=("$c")
+  fi
+  echo "::endgroup::"
+done
+
 if [ ${#failed[@]} -gt 0 ]; then
   for c in "${failed[@]}"; do
     echo "::error::lint-job: $c failed"

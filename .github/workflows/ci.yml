@@ -815,21 +815,22 @@ jobs:
             python3 scripts/corpus.py run fastr --runtime rt --jobs "$(nproc)" \
               --filter 'TestBuiltin_(paste|substr|nchar|toupper|strsplit|lapply|sapply|vapply|mapply|ifelse|sum|prod|mean|matprod|crossprod|solve|svd|eigen|chol|qr)'
 
-  # G5 track W (#1328): wasm32-wasip1 clippy across all 9 runtime crates,
-  # Wasmtime crate unit tests, VM-only `robigo.wasm` build (no `robigo-libr` /
-  # Cranelift), and Wasmtime byte-for-byte conformance & corpora ratchets with
-  # explicit accounting for WASI-unsupported OS capabilities.
-  rt-wasm:
-    name: rt-wasm32
-    needs: [select, build]
-    if: ${{ !cancelled() && needs.select.outputs.rt == 'true' && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+  # G5 track W (#1328): split into `rt-wasm-build` (runs at T=0 without waiting
+  # on `build`: wasm32-wasip1 clippy across all 9 runtime crates, WASI closure
+  # check, Wasmtime crate unit tests, and precompiled VM-only `robigo.cwasm`)
+  # and `rt-wasm` (downloads `robigo.cwasm` and `build`'s prebuilt R_HOME trees
+  # to run Wasmtime byte-for-byte conformance and corpora ratchets).
+  rt-wasm-build:
+    name: rt-wasm32-build
+    needs: select
+    if: ${{ needs.select.outputs.rt == 'true' }}
     runs-on: ubuntu-24.04
     container:
       image: ${{ needs.select.outputs.image_rust }}
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
@@ -924,6 +925,53 @@ jobs:
           target=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
           mkdir -p .robigo/bin
           .robigo/wasmtime/wasmtime compile -o .robigo/bin/robigo.cwasm "$target/wasm32-wasip1/quick/robigo.wasm"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: robigo-wasm
+          path: .robigo/bin/robigo.cwasm
+          retention-days: 1
+
+  rt-wasm:
+    name: rt-wasm32
+    needs: [select, build, rt-wasm-build]
+    if: ${{ !cancelled() && needs.select.outputs.rt == 'true' && (needs.build.result == 'success' || needs.build.result == 'skipped') && needs.rt-wasm-build.result == 'success' }}
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ needs.select.outputs.image_base }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+        with:
+          rust: "false"
+      - uses: actions/cache/restore@v6
+        if: needs.build.result == 'success'
+        id: wasmtime-cache
+        with:
+          path: .robigo/wasmtime
+          key: wasmtime-v51.0.2-x86_64-linux
+      - name: Install Wasmtime v51.0.2
+        if: needs.build.result == 'success' && steps.wasmtime-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          ver=v51.0.2
+          sha=e612cc8230a5c48671944e35d5f49ebe485c4280ab5caed201ec52b6e5f6ebfe
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "https://github.com/bytecodealliance/wasmtime/releases/download/${ver}/wasmtime-${ver}-x86_64-linux.tar.xz" -o "$tmp/wasmtime.tar.xz"
+          printf '%s  %s\n' "$sha" "$tmp/wasmtime.tar.xz" | sha256sum -c -
+          tar -xJf "$tmp/wasmtime.tar.xz" -C "$tmp"
+          mkdir -p .robigo/wasmtime
+          install -m 755 "$tmp/wasmtime-${ver}-x86_64-linux/wasmtime" .robigo/wasmtime/wasmtime
+      - name: Download precompiled robigo.cwasm
+        if: needs.build.result == 'success'
+        uses: actions/download-artifact@v8
+        with:
+          name: robigo-wasm
+          path: .robigo/bin
       - name: Download prebuilt R_HOME database trees
         if: needs.build.result == 'success'
         uses: actions/download-artifact@v8
@@ -1172,7 +1220,7 @@ jobs:
       # build it itself.
       - name: base's database tree for the tests' robigo-rt (scripts/rt-test-tree.sh)
         run: |
-          cargo test --locked --profile quick --workspace --no-run
+          cargo test --locked --profile quick --workspace --no-run --message-format=json > "$RUNNER_TEMP/quick-tests.jsonl"
           scripts/rt-test-tree.sh --profile quick
       - name: Unit tests, parser oracle, conformance (all tiers)
         # The conformance results go to the progress page with the corpora
@@ -1187,10 +1235,42 @@ jobs:
           path: .robigo/conformance-results/
           if-no-files-found: ignore
           retention-days: 14
+      # Run the already-compiled test binaries directly instead of re-invoking
+      # `cargo test -p <crate>`: single-package cargo invocations drop workspace
+      # feature unification and recompile the crate graph (~2 min) just to run a
+      # <1 s test binary.
       - name: Heap under gctorture (collect on every allocation)
-        run: ROBIGO_GCTORTURE=1 cargo test --locked --profile quick -p robigo-heap
+        run: |
+          mapfile -t bins < <(python3 -c '
+          import json, sys
+          seen = []
+          for line in open(sys.argv[1]):
+              m = json.loads(line)
+              if m.get("reason") == "compiler-artifact" and m.get("executable") \
+                 and m.get("profile", {}).get("test") \
+                 and m.get("manifest_path", "").endswith("/crates/robigo-heap/Cargo.toml"):
+                  if m["executable"] not in seen:
+                      seen.append(m["executable"])
+          assert seen, "no robigo-heap test binaries found"
+          print("\n".join(seen))
+          ' "$RUNNER_TEMP/quick-tests.jsonl")
+          for b in "${bins[@]}"; do
+            ROBIGO_GCTORTURE=1 "$b"
+          done
       - name: Bytecode fixtures under VM (ROBIGO_JIT=0)
-        run: ROBIGO_CONF_FILTER=tests/r/serialize/bytecode_ ROBIGO_JIT=0 cargo test --locked --profile quick -p robigo-cli --test conformance -- --exact conformance --nocapture
+        run: |
+          conf_bin=$(python3 -c '
+          import json, sys
+          bins = [m["executable"] for line in open(sys.argv[1])
+                  for m in [json.loads(line)]
+                  if m.get("reason") == "compiler-artifact" and m.get("executable")
+                  and m.get("profile", {}).get("test")
+                  and m.get("manifest_path", "").endswith("/crates/robigo-cli/Cargo.toml")
+                  and m.get("target", {}).get("name") == "conformance"]
+          assert len(bins) == 1, f"expected 1 robigo-cli conformance binary, got {bins}"
+          print(bins[0])
+          ' "$RUNNER_TEMP/quick-tests.jsonl")
+          ROBIGO_CONF_FILTER=tests/r/serialize/bytecode_ ROBIGO_JIT=0 "$conf_bin" --exact conformance --nocapture
 
   corpora:
     name: corpora (${{ matrix.part.group }}, ${{ matrix.part.shard }}${{ matrix.tier && format(', {0}', matrix.tier) || '' }})
@@ -1832,7 +1912,7 @@ jobs:
   check:
     name: Check
     if: ${{ always() }}
-    needs: [select, lint, miri, rdb-data, builtin-diff-data, rt, rt-crate-modes, rt-jit, rt-crate-torture, rt-gctorture, rt-feature-builds, rt-builtin-diff, rt-debug-assertions, rt-release-crate-tests, rt-arm, rt-wasm, build, perf-base, release-tests, test, corpora, fuzz, cran, package-gate, perf, perf-rt, perf-rt-starts]
+    needs: [select, lint, miri, rdb-data, builtin-diff-data, rt, rt-crate-modes, rt-jit, rt-crate-torture, rt-gctorture, rt-feature-builds, rt-builtin-diff, rt-debug-assertions, rt-release-crate-tests, rt-arm, rt-wasm-build, rt-wasm, build, perf-base, release-tests, test, corpora, fuzz, cran, package-gate, perf, perf-rt, perf-rt-starts]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
