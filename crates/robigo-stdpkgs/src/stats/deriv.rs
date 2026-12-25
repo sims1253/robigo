@@ -684,6 +684,7 @@ fn add_parens<'s>(cx: &mut Cx, s: Scope<'s>, syms: &DerivSyms<'s>, expr: Root<'s
     Ok(expr)
 }
 
+#[cold]
 fn type_name_for_deriv(ty: u8) -> &'static str {
     match ty {
         NILSXP => "NULL",
