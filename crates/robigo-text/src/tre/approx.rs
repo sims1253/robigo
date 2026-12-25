@@ -75,6 +75,7 @@ struct AReach {
 }
 
 /// A reach table: one entry and one tag array per state.
+#[derive(Default)]
 struct Table {
     e: Vec<AReach>,
     tags: Vec<i32>,
@@ -121,6 +122,10 @@ fn set_params(r: &mut AReach, pa: &[i32], default_params: &AParams) -> Result<()
 /// The ring buffer of the delete pass: C's array of `reach_next` entries,
 /// 256 long and grown by 512 only while it is first filled, so that a
 /// pass that queues more states than it holds fails C's assertion.
+///
+/// `Default` leaves `buf` empty: [`Deque::reset`] must run before any
+/// `fill`/`push` (as `run_approx` does at the top of every delete pass).
+#[derive(Default)]
 struct Deque {
     buf: Vec<usize>,
     start: usize,
@@ -128,8 +133,12 @@ struct Deque {
 }
 
 impl Deque {
-    fn new() -> Deque {
-        Deque { buf: vec![0; 256], start: 0, end: 0 }
+    fn reset(&mut self) {
+        // Keep the allocation, but restore C's initial ring size every
+        // pass, even after a previous fill grew it.
+        self.buf.resize(256, 0);
+        self.start = 0;
+        self.end = 0;
     }
 
     /// Appends during the first fill, growing the buffer.
@@ -162,6 +171,14 @@ impl Deque {
     }
 }
 
+#[derive(Default)]
+pub(super) struct ApproxScratch {
+    reach: Table,
+    reach_next: Table,
+    tmp_tags: Vec<i32>,
+    dq: Deque,
+}
+
 /// Runs the TNFA over `s` allowing edits; the best match's end (or -1)
 /// and its costs. `match_tags` is None when the caller wants no
 /// submatches.
@@ -172,6 +189,7 @@ pub(super) fn run_approx<T: Text + ?Sized>(
     len: i32,
     match_tags: Option<&mut [i32]>,
     default_params: &AParams,
+    scratch: &mut ApproxScratch,
 ) -> Result<(i32, AMatch), Error> {
     let tnfa = ctx.tnfa;
     let mut no_tags: [i32; 0] = [];
@@ -199,9 +217,14 @@ pub(super) fn run_approx<T: Text + ?Sized>(
         depth: 0,
         costs: [[0; M_LAST]; M_MAX_DEPTH + 1],
     };
-    let mut reach = Table { e: vec![blank; n], tags: vec![0; n * nt] };
-    let mut reach_next = Table { e: vec![blank; n], tags: vec![0; n * nt] };
-    let mut tmp_tags = vec![0i32; nt];
+    let ApproxScratch { reach, reach_next, tmp_tags, dq } = scratch;
+    for table in [&mut *reach, &mut *reach_next] {
+        table.e.clear();
+        table.e.resize(n, blank);
+        table.tags.resize(n * nt, 0);
+    }
+    tmp_tags.resize(nt, 0);
+    let (mut reach, mut reach_next) = (reach, reach_next);
 
     let mut match_eo = -1;
     let mut match_costs = [i32::MAX; M_LAST];
@@ -298,7 +321,7 @@ pub(super) fn run_approx<T: Text + ?Sized>(
 
         // Deletes: follow every transition of the TNFA as if it were an
         // epsilon transition until no state can be reached more cheaply.
-        let mut dq = Deque::new();
+        dq.reset();
         for id in 0..n {
             if reach_next.e[id].pos == pos {
                 dq.fill(id);
@@ -348,14 +371,14 @@ pub(super) fn run_approx<T: Text + ?Sized>(
                 if dest.pos == pos
                     && (cost0 > dest.costs[0][M_COST]
                         || (cost0 == dest.costs[0][M_COST]
-                            && (!have_tags || !tag_order(nt, dirs, &tmp_tags, &reach_next.tags[d * nt..(d + 1) * nt]))))
+                            && (!have_tags || !tag_order(nt, dirs, tmp_tags, &reach_next.tags[d * nt..(d + 1) * nt]))))
                 {
                     continue;
                 }
                 let dstate = t.state.unwrap();
                 reach_next.e[d].state = dstate;
                 reach_next.e[d].pos = pos;
-                reach_next.tags[d * nt..(d + 1) * nt].copy_from_slice(&tmp_tags);
+                reach_next.tags[d * nt..(d + 1) * nt].copy_from_slice(tmp_tags);
                 reach_next.e[d].params = reach_next.e[id].params;
                 if let Some(p) = &t.params {
                     set_params(&mut reach_next.e[d], &p[..], default_params)?;
@@ -379,7 +402,7 @@ pub(super) fn run_approx<T: Text + ?Sized>(
                 {
                     match_eo = pos;
                     match_costs = rd.costs[0];
-                    mt.copy_from_slice(&tmp_tags);
+                    mt.copy_from_slice(tmp_tags);
                 }
                 dq.push(d)?;
             }
@@ -448,7 +471,7 @@ pub(super) fn run_approx<T: Text + ?Sized>(
                 if dest.pos == pos
                     && (cost0 > dest.costs[0][M_COST]
                         || (cost0 == dest.costs[0][M_COST]
-                            && !tag_order(nt, dirs, &tmp_tags, &reach_next.tags[d * nt..(d + 1) * nt])))
+                            && !tag_order(nt, dirs, tmp_tags, &reach_next.tags[d * nt..(d + 1) * nt])))
                 {
                     continue;
                 }
@@ -456,7 +479,7 @@ pub(super) fn run_approx<T: Text + ?Sized>(
                 let rd = &mut reach_next.e[d];
                 rd.state = dstate;
                 rd.pos = pos;
-                reach_next.tags[d * nt..(d + 1) * nt].copy_from_slice(&tmp_tags);
+                reach_next.tags[d * nt..(d + 1) * nt].copy_from_slice(tmp_tags);
                 rd.depth = r.depth;
                 rd.params = r.params;
                 if let Some(p) = &t.params {
@@ -478,7 +501,7 @@ pub(super) fn run_approx<T: Text + ?Sized>(
                 {
                     match_eo = pos;
                     match_costs = rd.costs[0];
-                    mt.copy_from_slice(&tmp_tags);
+                    mt.copy_from_slice(tmp_tags);
                 }
             }
         }

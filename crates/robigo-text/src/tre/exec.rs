@@ -8,7 +8,7 @@
 //! the reference's first character, and the backtracking matcher stops
 //! trying later start positions once a failed path has reached the end.
 
-use super::approx::{AMatch, AParams, run_approx};
+use super::approx::{AMatch, AParams, ApproxScratch, run_approx};
 use super::compile::{TAG_MINIMIZE, Tnfa, Transition};
 use super::ctype::{Class, tolower, toupper};
 use super::parse::{
@@ -77,11 +77,11 @@ impl Text for [u8] {
         let b = c as u8;
         if len >= 0 {
             let n = (len as usize).min(<[u8]>::len(self));
-            return self[..n].iter().position(|&x| x == b);
+            return memchr::memchr(b, &self[..n]);
         }
         // strchr: the byte or the string's NUL, whichever comes first (the
         // end of the slice stands for the NUL)
-        match self.iter().position(|&x| x == b || x == 0) {
+        match memchr::memchr2(b, 0, self) {
             Some(p) if self[p] == b => Some(p),
             Some(_) => None,
             None if b == 0 => Some(<[u8]>::len(self)),
@@ -354,6 +354,7 @@ pub struct ExecScratch {
     reach: Vec<Reach>,
     reach_next: Vec<Reach>,
     reach_pos: Vec<(i32, usize)>,
+    approx: ApproxScratch,
 }
 
 /// Runs the TNFA over `s` with all paths in parallel; the leftmost
@@ -368,6 +369,25 @@ fn run_parallel<T: Text + ?Sized>(
     scratch: &mut ExecScratch,
 ) -> Result<i32, Error> {
     let tnfa = ctx.tnfa;
+    let mut cur = Cursor::new(-1);
+    // If only one character can start a match, find it first.
+    if tnfa.first_char >= 0 && T::BYTES {
+        let Some(p) = s.find(tnfa.first_char, len) else {
+            return Ok(-1);
+        };
+        if p >= 1 {
+            cur.prev_c = s.get(p as isize - 1);
+        }
+        cur.next_c = s.get(p as isize);
+        cur.pos = p as i32;
+        cur.idx = if len < 0 || cur.pos < len { p as isize + 1 } else { p as isize };
+    } else {
+        if !cur.next(s, len) {
+            return Ok(-1);
+        }
+        cur.pos = 0;
+    }
+
     let mut no_tags: [i32; 0] = [];
     let (mt, nt) = match match_tags {
         Some(m) => (m, tnfa.num_tags as usize),
@@ -394,25 +414,6 @@ fn run_parallel<T: Text + ?Sized>(
     let mut new_match = false;
     let dirs = &tnfa.tag_directions[..];
     let trans = &tnfa.transitions[..];
-
-    let mut cur = Cursor::new(-1);
-    // If only one character can start a match, find it first.
-    if tnfa.first_char >= 0 && T::BYTES {
-        let Some(p) = s.find(tnfa.first_char, len) else {
-            return Ok(-1);
-        };
-        if p >= 1 {
-            cur.prev_c = s.get(p as isize - 1);
-        }
-        cur.next_c = s.get(p as isize);
-        cur.pos = p as i32;
-        cur.idx = if len < 0 || cur.pos < len { p as isize + 1 } else { p as isize };
-    } else {
-        if !cur.next(s, len) {
-            return Ok(-1);
-        }
-        cur.pos = 0;
-    }
 
     let mut rn = 0; // reach_next_i
     loop {
@@ -774,7 +775,7 @@ pub(super) fn tre_match_with<T: Text + ?Sized>(
         } else if tnfa.have_approx || eflags & super::REG_APPROX_MATCHER != 0 {
             // Edits only where the regex's parameters allow them.
             let params = AParams { max_err: 0, max_cost: 0, ..AParams::default() };
-            run_approx(&ctx, s, len, tags.as_deref_mut(), &params)?.0
+            run_approx(&ctx, s, len, tags.as_deref_mut(), &params, &mut scratch.approx)?.0
         } else {
             run_parallel(&ctx, s, len, tags.as_deref_mut(), scratch)?
         };
@@ -795,6 +796,7 @@ pub(super) fn tre_match_with<T: Text + ?Sized>(
 /// Matches `s` approximately within `params` and fills `pmatch`; the
 /// match's costs, or `None` for REG_NOMATCH.
 // R: regexec.c:tre_match_approx
+#[allow(clippy::too_many_arguments)]
 pub(super) fn tre_match_approx<T: Text + ?Sized>(
     tnfa: &Tnfa,
     locale: Locale,
@@ -803,20 +805,26 @@ pub(super) fn tre_match_approx<T: Text + ?Sized>(
     pmatch: &mut [Match],
     params: &AParams,
     eflags: i32,
+    scratch: &mut ExecScratch,
 ) -> Result<Option<AMatch>, Error> {
     // Without approximate features, a maximum cost of zero or a forced
     // approximate matcher, the exact matcher does.
     if params.max_cost == 0 && !tnfa.have_approx && eflags & super::REG_APPROX_MATCHER == 0 {
-        return Ok(tre_match(tnfa, locale, s, len, pmatch, eflags)?.then(AMatch::default));
+        return Ok(tre_match_with(tnfa, locale, s, len, pmatch, eflags, scratch)?.then(AMatch::default));
     }
     // The approximate matcher does not support back references.
     if tnfa.have_backrefs {
         return Err(Error::Status(super::Status::Badpat));
     }
     let ctx = Ctx::new(tnfa, eflags, locale);
-    let mut tags =
-        if tnfa.num_tags > 0 && !pmatch.is_empty() { Some(vec![0i32; tnfa.num_tags as usize]) } else { None };
-    let (eo, m) = run_approx(&ctx, s, len, tags.as_deref_mut(), params)?;
+    let mut tags = if tnfa.num_tags > 0 && !pmatch.is_empty() {
+        scratch.tags.clear();
+        scratch.tags.resize(tnfa.num_tags as usize, 0);
+        Some(scratch.tags.as_mut_slice())
+    } else {
+        None
+    };
+    let (eo, m) = run_approx(&ctx, s, len, tags.as_deref_mut(), params, &mut scratch.approx)?;
     if eo < 0 {
         return Ok(None);
     }

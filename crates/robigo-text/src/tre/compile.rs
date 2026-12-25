@@ -67,8 +67,7 @@ pub(super) struct Tnfa {
     pub initial: Vec<Transition>,
     pub final_state: usize,
     pub submatch_data: Vec<SubmatchData>,
-    /// Bytes that can start a match (8-bit locales only).
-    pub firstpos_chars: Option<Box<[bool; 256]>>,
+    /// Single byte that must start any match in byte mode, or `-1`.
     pub first_char: i32,
     pub num_submatches: usize,
     pub tag_directions: Vec<i32>,
@@ -1140,27 +1139,29 @@ pub(super) fn compile(pat: &[i32], cflags: i32, locale: Locale) -> Result<Compil
     let mut transitions = vec![Transition::default(); add + 1];
     ast_to_tnfa(&ast, root, Some((&mut transitions, &offs)), &mut counts)?;
 
-    // In 8-bit locales, the characters that can start a match.
+    // A byte subject also has this alphabet under REG_USEBYTES in a
+    // multibyte locale. Only STR_BYTE execution uses the hint.
     tnfa.first_char = -1;
-    if mb_cur_max_one && ast.nodes[tree].nullable == 0 {
-        let mut chars = Box::new([false; 256]);
-        let mut count = 0;
-        for p in ast.nodes[root].firstpos.iter() {
+    if cur_max_one && ast.nodes[tree].nullable == 0 {
+        let mut first = -1;
+        let mut count = 0u32;
+        'first_char: for p in ast.nodes[root].firstpos.iter() {
             let mut j = offs[p.position as usize];
             while transitions[j].state.is_some() {
                 let mut k = transitions[j].code_min;
                 while k <= transitions[j].code_max && k < 256 {
-                    chars[k as usize] = true;
+                    first = k;
                     count += 1;
+                    if count > 1 {
+                        break 'first_char;
+                    }
                     k += 1;
                 }
                 j += 1;
             }
         }
         if count == 1 {
-            tnfa.first_char = chars.iter().position(|&c| c).map_or(-1, |k| k as i32);
-        } else {
-            tnfa.firstpos_chars = Some(chars);
+            tnfa.first_char = first;
         }
     }
 

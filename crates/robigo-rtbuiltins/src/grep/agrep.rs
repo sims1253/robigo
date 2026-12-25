@@ -94,7 +94,7 @@ fn amatch_mode(cx: &Cx, use_bytes: bool, vecs: &[Root<'_>], first_pat_only: bool
                 }
                 if c.enc() == Encoding::Bytes {
                     bytes = true;
-                } else if !c.bytes().is_ascii() {
+                } else if !c.is_ascii() {
                     non_ascii = true;
                 }
             }
@@ -292,6 +292,14 @@ pub fn do_agrep<const GREPL: bool>(
     let costs = amatch_costs(cx, args.root(4), "agrep")?;
     let params = amatch_regaparams(cx, patlen, &bounds, &costs)?;
 
+    // Keep the compiled expression's locale and character classes even
+    // for ASCII subjects. Their bytes already are their wide code points.
+    let p0 = pat.bind(cx).as_vector::<Char<'_>>().unwrap().get(0);
+    let ascii_pattern = p0.is_ascii();
+    // An exact literal hit needs no edits. A miss still needs TRE, including
+    // for custom costs and bounds.
+    let literal = (fixed && !icase && (use_bytes || ascii_pattern)).then(|| memchr::memmem::Finder::new(p0.bytes()));
+    let mut scratch = tre::ExecScratch::default();
     let mut ind = Vec::with_capacity(n);
     {
         let na = cx.na_string();
@@ -302,11 +310,15 @@ pub fn do_agrep<const GREPL: bool>(
                 ind.push(false);
                 continue;
             }
-            let res = if use_wide {
-                let w = char_to_wide(c, loc);
-                re.aexec_wide(&w, &mut [], &params, 0)
+            let res = if !use_wide || (ascii_pattern && c.is_ascii()) {
+                if literal.as_ref().is_some_and(|finder| finder.find(c.bytes()).is_some()) {
+                    ind.push(true);
+                    continue;
+                }
+                re.aexec_bytes_with(c.bytes(), &mut [], &params, 0, &mut scratch)
             } else {
-                re.aexec_bytes(c.bytes(), &mut [], &params, 0)
+                let w = char_to_wide(c, loc);
+                re.aexec_wide_with(&w, &mut [], &params, 0, &mut scratch)
             };
             match res {
                 Ok(m) => ind.push(m.is_some()),
