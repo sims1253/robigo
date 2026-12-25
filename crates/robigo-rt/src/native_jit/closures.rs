@@ -25,9 +25,10 @@ use super::abi::{
     OFF_CTX_VISIBLE, STATUS_BAIL, STATUS_OK, VIS_FALSE, VIS_KEEP, VIS_TRUE,
 };
 use super::loops::{emit_arith, emit_int_to_real, emit_logic, emit_math1, emit_relop, emit_to_lgl, math1_supported};
+use super::scalar_builtin::ScalarBuiltin;
 use super::{CLOSURE_THRESHOLD, ensure_engine};
 use crate::code::View;
-use crate::ir::{F_CLR_B, F_CLR_C, F_VIS, Op, Profile, Reg};
+use crate::ir::{F_CLR_B, F_CLR_C, F_NAMES, F_VIS, Op, Profile, Reg};
 use crate::vm::Act;
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
@@ -464,6 +465,20 @@ pub(crate) unsafe fn emit_inline_leaf_into_loop(
                     let vt = fb.ins().iconst(types::I8, VIS_TRUE as i64);
                     fb.def_var(callee_vis_var, vt);
                 }
+                fb.ins().jump(ins_blks[pc + 1], &[]);
+            }
+            Op::CallBuiltin => {
+                let kind = plan.builtins[pc].expect("analyzed builtin");
+                let mut arg = |r: Reg| {
+                    let t = rtypes[r as usize].unwrap();
+                    (read_reg(fb, r, t), t)
+                };
+                let a = arg(ins.b);
+                let b = (ins.c == 2).then(|| arg(ins.b + 1));
+                let res = kind.emit(fb, a, b, &mut |_| deopt_blk);
+                write_reg(fb, ins.a, kind.result(a.1, b.map(|x| x.1)), res);
+                let vt = fb.ins().iconst(types::I8, VIS_TRUE as i64);
+                fb.def_var(callee_vis_var, vt);
                 fb.ins().jump(ins_blks[pc + 1], &[]);
             }
             Op::Math1 => {
@@ -1164,6 +1179,7 @@ unsafe fn try_call_hot(
     let initial_depth = depth_avail.min(MAX_NATIVE_DEPTH);
     let cx_ref: &Cx = cx;
     let mut jctx = JitCtx {
+        evalcount: 0,
         cx: std::ptr::from_ref(&cx_ref).cast(),
         poll_ptr: cx.poll_word_ptr(),
         bc_evalcount: cx.bc_evalcount().get(),
@@ -1531,6 +1547,7 @@ pub(crate) unsafe fn try_call_apply_scalars(
     let initial_depth = depth_avail.min(MAX_NATIVE_DEPTH);
     let cx_ref: &Cx = cx;
     let mut jctx = JitCtx {
+        evalcount: 0,
         cx: std::ptr::from_ref(&cx_ref).cast(),
         poll_ptr: cx.poll_word_ptr(),
         bc_evalcount: cx.bc_evalcount().get(),
@@ -1623,6 +1640,8 @@ unsafe fn code_can_ever_be_native(cx: &Cx, fun: Sexp, code: Sexp) -> bool {
             | Op::GetFun
             | Op::Arith
             | Op::Arith1
+            | Op::CallBuiltin
+            | Op::BaseGuard
             | Op::Math1
             | Op::Relop
             | Op::Not
@@ -1699,6 +1718,7 @@ enum SelfArgExpr {
     ConstInt(i32),
     ConstLgl(i32),
     Slot(usize, JType),
+    Builtin(ScalarBuiltin, Box<SelfArgExpr>, Option<Box<SelfArgExpr>>),
     Unary(u8, Box<SelfArgExpr>),
     Binary(u8, Box<SelfArgExpr>, Box<SelfArgExpr>),
 }
@@ -1710,6 +1730,7 @@ impl SelfArgExpr {
             SelfArgExpr::ConstInt(_) => JType::Int,
             SelfArgExpr::ConstLgl(_) => JType::Lgl,
             SelfArgExpr::Slot(_, t) => *t,
+            SelfArgExpr::Builtin(kind, a, b) => kind.result(a.ty(), b.as_ref().map(|x| x.ty())),
             SelfArgExpr::Unary(_, e) => {
                 if e.ty() == JType::Real {
                     JType::Real
@@ -1740,6 +1761,7 @@ struct SubCallPlan {
 }
 
 struct ClosurePlan {
+    builtins: Vec<Option<ScalarBuiltin>>,
     nargs: usize,
     nslots: usize,
     slot_types: Vec<Option<JType>>,
@@ -1819,6 +1841,39 @@ unsafe fn analyze_ast_apply_closure(
     .ok_or(RejectReason::UnsupportedOp)?;
     // Reserve `+ 2` margin for closure entry (`applyClosure`) + `evalList` frames.
     Ok((expr, guard_syms, ticks.saturating_add(brace_extra), depth.saturating_add(brace_extra).saturating_add(2)))
+}
+
+/// A short function like `function(x) abs(x)` normally stays in Eval
+/// under R_CheckJIT. Only inline a direct primitive of the formals, in
+/// order, so every argument is forced exactly once and all ticks are known.
+#[derive(Clone, Debug)]
+pub(super) struct EvalLeaf {
+    pub kind: ScalarBuiltin,
+    pub ticks: i32,
+    pub depth: i32,
+}
+
+/// # Safety
+/// `fun` is a live Eval closure with the given arity and argument types.
+pub(super) unsafe fn probe_eval_leaf(
+    cx: &Cx,
+    fun: Sexp,
+    nargs: usize,
+    arg_types: &[JType; MAX_ARGS],
+) -> Option<(EvalLeaf, PureCalleeProbe)> {
+    // SAFETY: caller's contract.
+    let (expr, guard_syms, ticks, depth) = unsafe { analyze_ast_apply_closure(cx, fun, nargs, arg_types) }.ok()?;
+    let SelfArgExpr::Builtin(kind, a, b) = expr else { return None };
+    if !matches!(*a, SelfArgExpr::Slot(0, _))
+        || !matches!((nargs, b.as_deref()), (1, None) | (2, Some(SelfArgExpr::Slot(1, _))))
+    {
+        return None;
+    }
+    let ret_ty = kind.result(arg_types[0], b.map(|_| arg_types[1]));
+    Some((
+        EvalLeaf { kind, ticks, depth },
+        PureCalleeProbe { ret_ty, guard_syms, self_sym: None, free_scalars: Vec::new(), sub_callees: Vec::new() },
+    ))
 }
 
 /// Compile a single-expression pure scalar AST closure (`Profile::Eval`) to
@@ -1971,7 +2026,8 @@ fn compile_ast_apply_closure(
         guard_syms,
         free_scalars: Vec::new(),
         sub_callees: Vec::new(),
-        fresh_result: matches!(expr, SelfArgExpr::Binary(_, _, _) | SelfArgExpr::Unary(MINUSOP, _)),
+        fresh_result: matches!(expr, SelfArgExpr::Binary(_, _, _) | SelfArgExpr::Unary(MINUSOP, _))
+            || matches!(expr, SelfArgExpr::Builtin(kind, _, _) if kind.fresh()),
         eval_ticks,
         eval_depth_req,
         watched: cx.watched_changes(),
@@ -2038,6 +2094,8 @@ unsafe fn analyze_closure(
     let mut self_sym: Option<Sexp> = None;
     let mut guard_syms: Vec<Sexp> = Vec::new();
     let mut free_scalars: Vec<FreeScalarGuard> = Vec::new();
+    // At most 128 instructions. Index by pc like the reachability map.
+    let mut builtins = vec![None; v.nins];
     let mut free_var_reads: HashMap<usize, (JType, u64)> = HashMap::new();
     let mut has_loop = false;
     let mut fun_reg_is_self: Vec<bool> = vec![false; v.nregs];
@@ -2245,6 +2303,30 @@ unsafe fn analyze_closure(
                     return Err(RejectReason::UnsupportedOp);
                 }
             }
+            Op::CallBuiltin => {
+                if ins.fl & F_NAMES != 0 {
+                    return Err(RejectReason::UnsupportedBuiltin);
+                }
+                // SAFETY: verified primitive and constant pool indices. Translated
+                // bytecode can lack the source call, so check before reading CAR.
+                let (name, sym) = unsafe {
+                    let call = v.k(ins.e);
+                    if call.typ() != LANGSXP {
+                        return Err(RejectReason::UnsupportedBuiltin);
+                    }
+                    (crate::prims::def(cx, v.k(ins.f)).name, call.car())
+                };
+                let kind = ScalarBuiltin::parse(name, ins.c).ok_or(RejectReason::UnsupportedBuiltin)?;
+                // Guard even when the bytecode compiler elided BaseGuard.
+                // SAFETY: sym is the live head of this call.
+                if unsafe { sym.typ() } != SYMSXP || shape_syms.contains(&sym) {
+                    return Err(RejectReason::GuardFailed);
+                }
+                if !guard_syms.contains(&sym) {
+                    guard_syms.push(sym);
+                }
+                builtins[pc] = Some(kind);
+            }
             Op::Math1 => {
                 if !math1_supported(ins.g, ins.c) {
                     return Err(RejectReason::UnsupportedBuiltin);
@@ -2417,6 +2499,13 @@ unsafe fn analyze_closure(
                         clear_bc(&mut state);
                         push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                     }
+                    Op::CallBuiltin => {
+                        let a = state[ins.b as usize]?;
+                        let b = if ins.c == 2 { Some(state[ins.b as usize + 1]?) } else { None };
+                        state[ins.b as usize..(ins.b + ins.c) as usize].fill(None);
+                        state[ins.a as usize] = Some(builtins[pc].expect("analyzed builtin").result(a, b));
+                        push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
+                    }
                     Op::Math1 => {
                         let _ = state[ins.b as usize]?;
                         if ins.c == 2 {
@@ -2518,6 +2607,9 @@ unsafe fn analyze_closure(
                         Op::GetVar | Op::Move | Op::Call | Op::LdScalar | Op::LdConst => {
                             reg_may_be_input[ins.a as usize] = true;
                         }
+                        Op::CallBuiltin if !builtins[pc].expect("analyzed builtin").fresh() => {
+                            reg_may_be_input[ins.a as usize] = true
+                        }
                         Op::Arith1 if ins.g as u8 == PLUSOP => {
                             reg_may_be_input[ins.a as usize] = true;
                         }
@@ -2529,6 +2621,7 @@ unsafe fn analyze_closure(
                 let reg_types_before: Vec<Vec<Option<JType>>> =
                     reg_in.into_iter().map(|opt| opt.unwrap_or_else(|| vec![None; v.nregs])).collect();
                 return Some(ClosurePlan {
+                    builtins,
                     nargs,
                     nslots,
                     slot_types,
@@ -2634,12 +2727,16 @@ unsafe fn parse_self_arg_expr_bounded(
                     return Some((e, t.saturating_add(1), d.saturating_add(1)));
                 }
                 let op = match def.name {
-                    "+" => PLUSOP,
-                    "-" => MINUSOP,
-                    "*" => TIMESOP,
-                    "/" => DIVOP,
-                    _ => return None,
+                    "+" => Some(PLUSOP),
+                    "-" => Some(MINUSOP),
+                    "*" => Some(TIMESOP),
+                    "/" => Some(DIVOP),
+                    _ => None,
                 };
+                let builtin = ScalarBuiltin::parse(def.name, if a1.cdr() == nil { 1 } else { 2 });
+                if op.is_none() && builtin.is_none() {
+                    return None;
+                }
                 let (e1, t1, d1) = parse_self_arg_expr_bounded(
                     cx,
                     a1.car(),
@@ -2651,6 +2748,10 @@ unsafe fn parse_self_arg_expr_bounded(
                 )?;
                 let a2 = a1.cdr();
                 if a2 == nil {
+                    if let Some(kind) = builtin {
+                        return Some((SelfArgExpr::Builtin(kind, Box::new(e1), None), t1 + 1, d1 + 1));
+                    }
+                    let op = op?;
                     if op == PLUSOP || op == MINUSOP {
                         return Some((
                             SelfArgExpr::Unary(op, Box::new(e1)),
@@ -2673,7 +2774,11 @@ unsafe fn parse_self_arg_expr_bounded(
                     budget,
                 )?;
                 Some((
-                    SelfArgExpr::Binary(op, Box::new(e1), Box::new(e2)),
+                    if let Some(kind) = builtin {
+                        SelfArgExpr::Builtin(kind, Box::new(e1), Some(Box::new(e2)))
+                    } else {
+                        SelfArgExpr::Binary(op?, Box::new(e1), Box::new(e2))
+                    },
                     t1.saturating_add(t2).saturating_add(1),
                     d1.max(d2).saturating_add(1),
                 ))
@@ -3037,6 +3142,20 @@ unsafe fn compile_closure_in_active_gen(
                     }
                     fb.ins().jump(ins_blks[pc + 1], &[]);
                 }
+                Op::CallBuiltin => {
+                    let kind = plan.builtins[pc].expect("analyzed builtin");
+                    let mut arg = |r: Reg| {
+                        let t = rtypes[r as usize].unwrap();
+                        (read_reg(&mut fb, r, t), t)
+                    };
+                    let a = arg(ins.b);
+                    let b = (ins.c == 2).then(|| arg(ins.b + 1));
+                    let res = kind.emit(&mut fb, a, b, &mut |_| bail_blk);
+                    write_reg(&mut fb, ins.a, kind.result(a.1, b.map(|x| x.1)), res);
+                    let vt = fb.ins().iconst(types::I8, VIS_TRUE as i64);
+                    fb.def_var(vis_var, vt);
+                    fb.ins().jump(ins_blks[pc + 1], &[]);
+                }
                 Op::Math1 => {
                     let tb = rtypes[ins.b as usize].unwrap();
                     let vb = read_reg(&mut fb, ins.b, tb);
@@ -3324,6 +3443,14 @@ fn emit_self_arg(
         SelfArgExpr::ConstInt(i) => fb.ins().iconst(types::I32, *i as i64),
         SelfArgExpr::ConstLgl(l) => fb.ins().iconst(types::I32, *l as i64),
         SelfArgExpr::Slot(idx, _) => fb.use_var(slot_vars[*idx].unwrap()),
+        SelfArgExpr::Builtin(kind, a, b) => {
+            let mut arg = |e: &SelfArgExpr| {
+                (emit_self_arg(fb, ctx_ptr, e, slot_vars, bail, pow_ref, fmod_ref, floor_ref), e.ty())
+            };
+            let left = arg(a);
+            let right = b.as_deref().map(arg);
+            kind.emit(fb, left, right, &mut |_| bail)
+        }
         SelfArgExpr::Unary(op, inner) => {
             let v = emit_self_arg(fb, ctx_ptr, inner, slot_vars, bail, pow_ref, fmod_ref, floor_ref);
             let t = inner.ty();

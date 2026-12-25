@@ -274,6 +274,7 @@ where
         let mut buf = [0u64; APPLY_BATCH_CHUNK];
         let depth_avail = (cx.expressions() - cx.eval_depth()).min(MAX_NATIVE_DEPTH);
         let mut jctx = JitCtx {
+            evalcount: 0,
             cx: std::ptr::null(),
             poll_ptr: cx.poll_word_ptr(),
             bc_evalcount: cx.bc_evalcount().get(),

@@ -1777,3 +1777,130 @@ fn single_expression_guarded_vector_fusion_matches_vm_and_preserves_warnings() {
     "#;
     assert_eq!(jit.val(recycle_script), vm.val(recycle_script));
 }
+
+#[test]
+fn scalar_builtins_in_local_callees_use_the_current_function() {
+    let mut jit = jit_session(eager_verify_cfg());
+    let mut vm = jit_session(Config::disabled());
+    let setup = r#"
+        run <- function(f, x) {
+            s <- 0
+            for (i in 1:length(x)) s <- s + f(x[i])
+            s
+        }
+        f <- function(x) abs(x)
+        g <- function(x) trunc(x)
+        x <- c(-2.5, 1.5, -4.5, 0)
+        f(1); g(1)
+        run(f, x)
+    "#;
+    assert_eq!(jit.val(setup), real(8.5));
+    assert_eq!(vm.val(setup), real(8.5));
+    if !materialize_env() {
+        assert!(native_jit::stats(jit.cx()).loop_entries > 0);
+    }
+    for src in [
+        "run(g, x)",
+        "run(f, x)",
+        "h <- function(x) max(min(abs(x), 2), 1); h(1); run(h, x)",
+        "abs <- function(x) -99; run(f, x)",
+    ] {
+        assert_eq!(jit.val(src), vm.val(src), "{src}");
+    }
+}
+
+#[test]
+fn named_double_brackets_and_scalar_builtins_enter_native_loops() {
+    let mut jit = jit_session(eager_verify_cfg());
+    let mut vm = jit_session(Config::disabled());
+    for src in [
+        "f <- function(x) { s <- 0; for (i in 1:4) s <- s + x[[i]]; s }; f(c(a=1,b=2,c=3,d=4))",
+        "f <- function(x) { s <- 0; for (i in 1:20) s <- s + as.integer(x+i); s }; f(-3.9)",
+        "f <- function(x) { s <- 0; for (i in 1:20) s <- s + as.double(is.finite(x+i)); s }; f(1)",
+    ] {
+        let before = native_jit::stats(jit.cx()).loop_entries;
+        assert_eq!(jit.val(src), vm.val(src), "{src}");
+        assert!(native_jit::stats(jit.cx()).loop_entries > before, "{src}");
+    }
+}
+
+#[test]
+fn named_sum_preserves_the_left_name_on_native_writeback() {
+    let mut jit = jit_session(eager_verify_cfg());
+    let mut vm = jit_session(Config::disabled());
+    // The test harness's ':' materializes its result. seq_len supplies
+    // the compact induction sequence needed for the loop's bounds proof.
+    let setup = r#"
+        x <- c(a=1, b=2, c=3, d=4)
+        accumulate <- function(x, s, n) {
+            for (i in seq_len(n)) s <- s + x[i]
+            list(s, names(s))
+        }
+        reverse <- function(x) {
+            s <- 0
+            for (i in seq_along(x)) s <- x[i] + s
+            list(s, names(s))
+        }
+    "#;
+    jit.val(setup);
+    vm.val(setup);
+
+    // Reuse the same loop with a different name at each entry. The VM's
+    // first addition gives an initially unnamed accumulator its name.
+    for (src, name) in [
+        ("accumulate(x, c(total=0), 4L)", "total"),
+        ("accumulate(x, 0, 4L)", "a"),
+        ("accumulate(x, c(other=0), 4L)", "other"),
+    ] {
+        let before = native_jit::stats(jit.cx());
+        let expected = vm.val(src);
+        assert_eq!(expected, Val::List(vec![real(10.0), str1(name)]));
+        assert_eq!(jit.val(src), expected, "{src}");
+        let after = native_jit::stats(jit.cx());
+        assert!(after.loop_entries > before.loop_entries, "{src}: {after:?}");
+        assert_eq!(after.loop_deopts, before.loop_deopts, "{src}");
+    }
+
+    // R: arithmetic.c:R_binary. Reversing the operands changes the
+    // winning name on every iteration, so the fixed-name path must decline.
+    let before = native_jit::stats(jit.cx());
+    let expected = vm.val("reverse(x)");
+    assert_eq!(expected, Val::List(vec![real(10.0), str1("d")]));
+    assert_eq!(jit.val("reverse(x)"), expected);
+    assert_eq!(native_jit::stats(jit.cx()).loop_entries, before.loop_entries);
+
+    // The cached specialization must refuse a longer iteration range.
+    // The VM handles the missing element and keeps the accumulator name.
+    let src = "z <- accumulate(x, 0, 5L); list(is.na(z[[1]]), z[[2]])";
+    let before = native_jit::stats(jit.cx());
+    let expected = vm.val(src);
+    assert_eq!(expected, Val::List(vec![lgl(true), str1("a")]));
+    assert_eq!(jit.val(src), expected);
+    let after = native_jit::stats(jit.cx());
+    assert_eq!(after.loop_entries, before.loop_entries);
+    let bucket = native_jit::RejectReason::UnsupportedType as usize;
+    assert_eq!(after.loop_rejections[bucket], before.loop_rejections[bucket] + 1);
+}
+
+#[test]
+fn native_matrix_scalar_reads_drop_dimnames() {
+    let mut jit = jit_session(eager_verify_cfg());
+    let mut vm = jit_session(Config::disabled());
+    let src = r#"
+        m <- c(1, 2, 3, 4)
+        dim(m) <- c(2L, 2L)
+        dimnames(m) <- list(c("a", "b"), c("x", "y"))
+        f <- function(m) {
+            s <- 0
+            for (i in seq_len(2L)) s <- s + m[i, 1L] + m[i, 2L]
+            list(s, attributes(s))
+        }
+        f(m)
+    "#;
+    let expected = vm.val(src);
+    assert_eq!(expected, Val::List(vec![real(10.0), Val::Null]));
+    assert_eq!(jit.val(src), expected);
+    let stats = native_jit::stats(jit.cx());
+    assert!(stats.loop_entries > 0, "{stats:?}");
+    assert_eq!(stats.loop_deopts, 0);
+}

@@ -1,0 +1,13 @@
+[1]  3000 -2400  3000
+[1] 3000
+[1] 2.5
+[1]  1 NA NA
+[1]  TRUE  TRUE FALSE FALSE FALSE FALSE
+[1] FALSE  TRUE FALSE FALSE FALSE FALSE
+[1] FALSE FALSE FALSE FALSE  TRUE  TRUE
+[1]   NA  NaN -Inf    0  Inf -Inf
+[1]   NA  NaN    0  Inf  Inf -Inf
+[1] 1200
+[1]  2147483647 -2147483647          NA          NA          NA
+[1] NA
+[1]     -99 -118800     -99     -99

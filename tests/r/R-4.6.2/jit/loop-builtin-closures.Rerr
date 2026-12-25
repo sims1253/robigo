@@ -1,0 +1,7 @@
+Warning message:
+In -2147483647L - 1L : NAs produced by integer overflow
+Warning message:
+In coerce(c(rep(3.75, 140), 2147483647.9, -2147483647.9, NA, NaN,  :
+  NAs introduced by coercion to integer range
+Warning message:
+In FUN(X[[i]], ...) : NAs introduced by coercion to integer range

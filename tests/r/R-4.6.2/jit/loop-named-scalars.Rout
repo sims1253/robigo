@@ -1,0 +1,14 @@
+200
+c(v1 = 200)
+200
+c(v200 = 200)
+200
+c(1, 1, 2, 201)
+structure(NA_real_, names = NA_character_)
+structure(NA_real_, names = NA_character_)
+c(v1 = NA_real_)
+200
+1400
+FALSE
+structure(c(NA_real_, NA_real_), names = c(NA_character_, NA_character_
+))
