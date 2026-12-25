@@ -147,6 +147,7 @@ pub(crate) struct CompiledLoop {
     entries: std::cell::Cell<u32>,
 }
 
+#[derive(Clone)]
 pub(crate) enum LoopEntry {
     Compiled(std::rc::Rc<CompiledLoop>),
     Rejected,
@@ -326,7 +327,9 @@ fn enter_loop(
     // WITHOUT re-running `analyze_loop` (which allocates HashMaps/Vecs).
     // `run_compiled_loop` validates every runtime variable type and guard,
     // returning `Ok(None)` if types changed so we fall through to `analyze_loop`.
-    let fast_key = cx.ext::<super::Engine>().and_then(|eng| {
+    // Keep the compiled handle across the end of the engine borrow. Cloning
+    // and hashing the full variable signature again is costly for short loops.
+    let cached = cx.ext::<super::Engine>().and_then(|eng| {
         let inner = eng.inner.borrow();
         let key = inner.loop_sites.get(&(stamp, head, end, cx.numeric_policy()))?;
         match inner.loops.get(key) {
@@ -334,13 +337,13 @@ fn enter_loop(
                 if cl.watched == cx.watched_changes()
                     && !(cl.deopts.get() > 16 && cl.deopts.get() > cl.entries.get() / 2) =>
             {
-                Some(key.clone())
+                Some(std::rc::Rc::clone(cl))
             }
             _ => None,
         }
     });
-    if let Some(ref key) = fast_key
-        && let Some(next_pc) = run_compiled_loop(cx, act, v, key, end, false, cfg)?
+    if let Some(cl) = cached
+        && let Some(next_pc) = run_compiled_loop(cx, act, v, &cl, stamp, end, false, cfg)?
     {
         return Ok(Some(next_pc));
     }
@@ -443,7 +446,7 @@ fn enter_loop(
         // unsupported non-unit or out-of-bounds loop.
         crate::prims::state(cx).native_hot.reject(hot_key);
         mark_loop_rejected(cx, v, stamp, end);
-        super::record_loop_reject(cx, super::RejectReason::SubassignOrSubset, analyze_ns);
+        super::record_loop_reject(cx, super::RejectReason::UnsupportedType, analyze_ns);
         return Ok(None);
     }
     let key = LoopKey {
@@ -458,78 +461,64 @@ fn enter_loop(
 
     // Lazily initialize the Cranelift Engine in `Cx::ext` ONLY now!
     ensure_engine(cx);
-    let (need_compile, excessive_deopt, already_rejected) = {
+    let cached = {
         let eng = cx.ext::<super::Engine>().expect("robigo: native JIT engine");
         let mut inner = eng.inner.borrow_mut();
         inner.stats.analyze_ns += analyze_ns;
-        match inner.loops.get(&key) {
-            Some(LoopEntry::Rejected) => (false, false, true),
-            Some(LoopEntry::Compiled(cl)) => {
-                // Stop entering if this loop constantly deopts (e.g. growing vector OOB).
-                if cl.deopts.get() > 16 && cl.deopts.get() > cl.entries.get() / 2 {
-                    (false, true, false)
-                } else {
-                    (cl.watched != cx.watched_changes(), false, false)
-                }
-            }
-            None => (true, false, false),
-        }
+        inner.loops.get(&key).cloned()
     };
-    if already_rejected {
-        crate::prims::state(cx).native_hot.reject(hot_key);
-        mark_loop_rejected(cx, v, stamp, end);
-        return Ok(None);
-    }
-    if excessive_deopt {
-        crate::prims::state(cx).native_hot.reject(hot_key);
-        mark_loop_rejected(cx, v, stamp, end);
-        super::record_loop_reject(cx, super::RejectReason::ExcessiveDeopt, 0);
-        return Ok(None);
-    }
-
-    if need_compile {
-        let outcome = {
-            let eng = cx.ext::<super::Engine>().expect("robigo: native JIT engine");
-            let mut inner = eng.inner.borrow_mut();
-            if inner.prepare_for_compile(cx) == super::engine::PrepareOutcome::Deferred {
-                None
-            } else {
-                let res = compile_loop(&mut inner, cx, v, &plan, fast_flags, cfg);
-                match res {
-                    Some(c) => {
-                        inner.stats.loops_compiled += 1;
-                        if cfg.trace {
-                            eprintln!(
-                                "robigo-jit: compiled loop stamp={stamp} {head}..={end} vars={:?} fast={:#x}",
-                                key.var_types, fast_flags
-                            );
-                        }
-                        inner.loops.insert(key.clone(), LoopEntry::Compiled(std::rc::Rc::new(c)));
-                        inner.loop_sites.insert((stamp, head, end, key.policy), key.clone());
-                        Some(true)
-                    }
-                    None => {
-                        inner.loops.insert(key.clone(), LoopEntry::Rejected);
-                        if cfg.trace {
-                            eprintln!("robigo-jit: codegen rejected loop stamp={stamp} {head}..={end}");
-                        }
-                        Some(false)
-                    }
-                }
-            }
-        };
-        match outcome {
-            Some(true) => {}
-            Some(false) => {
-                super::record_loop_reject(cx, super::RejectReason::CodegenFailed, 0);
+    match cached {
+        Some(LoopEntry::Rejected) => {
+            crate::prims::state(cx).native_hot.reject(hot_key);
+            mark_loop_rejected(cx, v, stamp, end);
+            return Ok(None);
+        }
+        Some(LoopEntry::Compiled(cl)) => {
+            // Stop entering if this loop constantly deopts (e.g. growing vector OOB).
+            if cl.deopts.get() > 16 && cl.deopts.get() > cl.entries.get() / 2 {
+                crate::prims::state(cx).native_hot.reject(hot_key);
+                mark_loop_rejected(cx, v, stamp, end);
+                super::record_loop_reject(cx, super::RejectReason::ExcessiveDeopt, 0);
                 return Ok(None);
             }
-            None => return Ok(None),
+            if cl.watched == cx.watched_changes() {
+                return run_compiled_loop(cx, act, v, &cl, stamp, end, false, cfg);
+            }
         }
+        None => {}
     }
 
-    // Execute the compiled native loop!
-    run_compiled_loop(cx, act, v, &key, end, need_compile, cfg)
+    let compiled = {
+        let eng = cx.ext::<super::Engine>().expect("robigo: native JIT engine");
+        let mut inner = eng.inner.borrow_mut();
+        if inner.prepare_for_compile(cx) == super::engine::PrepareOutcome::Deferred {
+            return Ok(None);
+        }
+        if let Some(c) = compile_loop(&mut inner, cx, v, &plan, fast_flags, cfg) {
+            inner.stats.loops_compiled += 1;
+            if cfg.trace {
+                eprintln!(
+                    "robigo-jit: compiled loop stamp={stamp} {head}..={end} vars={:?} fast={:#x}",
+                    key.var_types, fast_flags
+                );
+            }
+            let cl = std::rc::Rc::new(c);
+            inner.loops.insert(key.clone(), LoopEntry::Compiled(std::rc::Rc::clone(&cl)));
+            inner.loop_sites.insert((stamp, head, end, key.policy), key);
+            Some(cl)
+        } else {
+            inner.loops.insert(key, LoopEntry::Rejected);
+            if cfg.trace {
+                eprintln!("robigo-jit: codegen rejected loop stamp={stamp} {head}..={end}");
+            }
+            None
+        }
+    };
+    let Some(cl) = compiled else {
+        super::record_loop_reject(cx, super::RejectReason::CodegenFailed, 0);
+        return Ok(None);
+    };
+    run_compiled_loop(cx, act, v, &cl, stamp, end, true, cfg)
 }
 
 #[derive(Clone, Debug)]
@@ -5071,7 +5060,7 @@ fn compile_loop(
                             };
                             let a = arg(ins.b);
                             let b = (ins.c == 2).then(|| arg(ins.b + 1));
-                            let res = kind.emit(&mut fb, a, b, |fb| make_deopt(pc, fb));
+                            let res = kind.emit(&mut fb, a, b, &mut |fb| make_deopt(pc, fb));
                             write_reg(&mut fb, ins.a, kind.result(a.1, b.map(|x| x.1)), res);
                         }
                         LoopBuiltin::Colon => {
@@ -5296,7 +5285,7 @@ fn compile_loop(
                             fb.ins().brif(poll, deopt, &[], ok, &[]);
                             fb.switch_to_block(ok);
                             let arg = |i: usize| (arg_vals[i], c.arg_types[i]);
-                            let val = leaf.kind.emit(&mut fb, arg(0), (c.nargs == 2).then(|| arg(1)), |_| deopt);
+                            let val = leaf.kind.emit(&mut fb, arg(0), (c.nargs == 2).then(|| arg(1)), &mut |_| deopt);
                             fb.ins().store(MemFlagsData::trusted(), next, ctx_ptr, offset);
                             write_reg(&mut fb, ins.a, c.ret_ty, val);
                             let vis = fb.ins().iconst(types::I8, VIS_TRUE as i64);
@@ -6267,21 +6256,12 @@ fn run_compiled_loop(
     cx: &mut Cx,
     act: &mut Act,
     v: &View,
-    key: &LoopKey,
+    cl: &CompiledLoop,
+    stamp: u64,
     end: usize,
     fresh_compile: bool,
     cfg: super::Config,
 ) -> RResult<Option<usize>> {
-    let Some(eng) = cx.ext::<super::Engine>() else {
-        return Ok(None);
-    };
-    let cl = {
-        let inner = eng.inner.borrow();
-        let Some(LoopEntry::Compiled(cl)) = inner.loops.get(key) else {
-            return Ok(None);
-        };
-        std::rc::Rc::clone(cl)
-    };
     let code_ptr = cl.code_ptr;
     let meta_idx = cl.meta_idx;
     let n_scalars = cl.n_scalars;
@@ -6741,7 +6721,7 @@ fn run_compiled_loop(
             prev: head.get(),
             meta_idx,
             kind: crate::framestate::NativeCodeKind::Loop,
-            code_stamp: key.stamp,
+            code_stamp: stamp,
             entry_pc: code_ptr as usize,
             initial_depth: depth_budget,
             depth_budget_ptr: std::ptr::null(),
@@ -6815,7 +6795,7 @@ fn run_compiled_loop(
         if jctx.status == STATUS_DEOPT {
             inner.stats.loop_deopts += 1;
             if cfg.trace {
-                eprintln!("robigo-jit: deopt loop stamp={stamp} at pc={next_pc}", stamp = key.stamp);
+                eprintln!("robigo-jit: deopt loop stamp={stamp} at pc={next_pc}");
             }
         }
         let touched_gen = cl.gen_id;

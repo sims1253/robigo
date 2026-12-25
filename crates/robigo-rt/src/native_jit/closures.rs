@@ -468,14 +468,14 @@ pub(crate) unsafe fn emit_inline_leaf_into_loop(
                 fb.ins().jump(ins_blks[pc + 1], &[]);
             }
             Op::CallBuiltin => {
-                let kind = plan.builtins[&pc];
+                let kind = plan.builtins[pc].expect("analyzed builtin");
                 let mut arg = |r: Reg| {
                     let t = rtypes[r as usize].unwrap();
                     (read_reg(fb, r, t), t)
                 };
                 let a = arg(ins.b);
                 let b = (ins.c == 2).then(|| arg(ins.b + 1));
-                let res = kind.emit(fb, a, b, |_| deopt_blk);
+                let res = kind.emit(fb, a, b, &mut |_| deopt_blk);
                 write_reg(fb, ins.a, kind.result(a.1, b.map(|x| x.1)), res);
                 let vt = fb.ins().iconst(types::I8, VIS_TRUE as i64);
                 fb.def_var(callee_vis_var, vt);
@@ -1761,7 +1761,7 @@ struct SubCallPlan {
 }
 
 struct ClosurePlan {
-    builtins: HashMap<usize, ScalarBuiltin>,
+    builtins: Vec<Option<ScalarBuiltin>>,
     nargs: usize,
     nslots: usize,
     slot_types: Vec<Option<JType>>,
@@ -2094,7 +2094,8 @@ unsafe fn analyze_closure(
     let mut self_sym: Option<Sexp> = None;
     let mut guard_syms: Vec<Sexp> = Vec::new();
     let mut free_scalars: Vec<FreeScalarGuard> = Vec::new();
-    let mut builtins = HashMap::new();
+    // At most 128 instructions. Index by pc like the reachability map.
+    let mut builtins = vec![None; v.nins];
     let mut free_var_reads: HashMap<usize, (JType, u64)> = HashMap::new();
     let mut has_loop = false;
     let mut fun_reg_is_self: Vec<bool> = vec![false; v.nregs];
@@ -2324,7 +2325,7 @@ unsafe fn analyze_closure(
                 if !guard_syms.contains(&sym) {
                     guard_syms.push(sym);
                 }
-                builtins.insert(pc, kind);
+                builtins[pc] = Some(kind);
             }
             Op::Math1 => {
                 if !math1_supported(ins.g, ins.c) {
@@ -2502,7 +2503,7 @@ unsafe fn analyze_closure(
                         let a = state[ins.b as usize]?;
                         let b = if ins.c == 2 { Some(state[ins.b as usize + 1]?) } else { None };
                         state[ins.b as usize..(ins.b + ins.c) as usize].fill(None);
-                        state[ins.a as usize] = Some(builtins[&pc].result(a, b));
+                        state[ins.a as usize] = Some(builtins[pc].expect("analyzed builtin").result(a, b));
                         push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                     }
                     Op::Math1 => {
@@ -2606,7 +2607,9 @@ unsafe fn analyze_closure(
                         Op::GetVar | Op::Move | Op::Call | Op::LdScalar | Op::LdConst => {
                             reg_may_be_input[ins.a as usize] = true;
                         }
-                        Op::CallBuiltin if !builtins[&pc].fresh() => reg_may_be_input[ins.a as usize] = true,
+                        Op::CallBuiltin if !builtins[pc].expect("analyzed builtin").fresh() => {
+                            reg_may_be_input[ins.a as usize] = true
+                        }
                         Op::Arith1 if ins.g as u8 == PLUSOP => {
                             reg_may_be_input[ins.a as usize] = true;
                         }
@@ -3140,14 +3143,14 @@ unsafe fn compile_closure_in_active_gen(
                     fb.ins().jump(ins_blks[pc + 1], &[]);
                 }
                 Op::CallBuiltin => {
-                    let kind = plan.builtins[&pc];
+                    let kind = plan.builtins[pc].expect("analyzed builtin");
                     let mut arg = |r: Reg| {
                         let t = rtypes[r as usize].unwrap();
                         (read_reg(&mut fb, r, t), t)
                     };
                     let a = arg(ins.b);
                     let b = (ins.c == 2).then(|| arg(ins.b + 1));
-                    let res = kind.emit(&mut fb, a, b, |_| bail_blk);
+                    let res = kind.emit(&mut fb, a, b, &mut |_| bail_blk);
                     write_reg(&mut fb, ins.a, kind.result(a.1, b.map(|x| x.1)), res);
                     let vt = fb.ins().iconst(types::I8, VIS_TRUE as i64);
                     fb.def_var(vis_var, vt);
@@ -3446,7 +3449,7 @@ fn emit_self_arg(
             };
             let left = arg(a);
             let right = b.as_deref().map(arg);
-            kind.emit(fb, left, right, |_| bail)
+            kind.emit(fb, left, right, &mut |_| bail)
         }
         SelfArgExpr::Unary(op, inner) => {
             let v = emit_self_arg(fb, ctx_ptr, inner, slot_vars, bail, pow_ref, fmod_ref, floor_ref);

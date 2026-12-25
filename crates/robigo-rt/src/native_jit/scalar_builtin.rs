@@ -55,12 +55,15 @@ impl ScalarBuiltin {
         !matches!(self, Self::AsInteger | Self::AsDouble)
     }
 
+    // Keep a single copy of this lowering for loops, closures and apply.
+    // The loop builder creates a deopt block only if the operation needs it.
+    #[inline(never)]
     pub(super) fn emit(
         self,
         fb: &mut FunctionBuilder,
         (a, ta): (Value, JType),
         b: Option<(Value, JType)>,
-        bail: impl FnOnce(&mut FunctionBuilder) -> Block,
+        bail: &mut dyn FnMut(&mut FunctionBuilder) -> Block,
     ) -> Value {
         let real = |fb: &mut FunctionBuilder, x, t| if t == JType::Real { x } else { emit_int_to_real(fb, x) };
         match self {
