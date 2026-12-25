@@ -50,6 +50,7 @@ robigo-collate-data = { path = "crates/robigo-collate-data", version = "0.0.1" }
 # (robigo-collate-data) is baked for this minor version.
 icu_collator = { version = "~2.4.1", default-features = false }
 icu_normalizer = { version = "~2.4.0", default-features = false }
+icu_locale_core = { version = "~2.4.0", default-features = false }
 # zlib (connections.c's gzip, the lazy-load databases) on zlib-rs, one
 # configuration for every crate that reads them
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }

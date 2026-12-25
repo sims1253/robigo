@@ -169,7 +169,11 @@ impl CollationId {
         COLLATIONS[self.0 as usize].actual
     }
 
+    // (an index fits the id's u8)
+    const FITS: () = assert!(COLLATIONS.len() <= u8::MAX as usize);
+
     fn of_tag(tag: &str) -> CollationId {
+        const { Self::FITS };
         let i = COLLATIONS.iter().position(|c| c.tag == tag).expect("robigo: a tag of COLLATIONS");
         CollationId(i as u8)
     }

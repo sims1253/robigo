@@ -81,6 +81,7 @@ static char *string(const UChar32 *al, int n, int normalizes) {
 int main(int argc, char **argv) {
   if (strcmp(U_ICU_VERSION, "76.1")) return fprintf(stderr, "ICU %s is not 76.1\n", U_ICU_VERSION), 1;
   int order = argc > 2 && !strcmp(argv[1], "order"), count = order ? atoi(argv[2]) : 0;
+  if (order && count <= 0) return fprintf(stderr, "N must be positive\n"), 1;
   if (argc > 1 && !strcmp(argv[1], "available")) {
     for (int i = 0; i < uloc_countAvailable(); i++) puts(uloc_getAvailable(i));
     return 0;
@@ -101,11 +102,14 @@ int main(int argc, char **argv) {
       int normalizes = ucol_getAttribute(coll, UCOL_NORMALIZATION_MODE, &e) == UCOL_ON;
       seed = 76;
       char **x = malloc(count * sizeof *x);
+      if (!x) abort();
       for (int i = 0; i < count; i++) x[i] = string(al, n, normalizes);
       qsort(x, count, sizeof *x, cmp);
       printf("# %s\n", name);
       for (int i = 0; i < count; i++)
         if (i == 0 || strcmp(x[i], x[i - 1])) printf("%c %s\n", i && cmp(&x[i - 1], &x[i]) == 0 ? '=' : '<', x[i]);
+      for (int i = 0; i < count; i++) free(x[i]);
+      free(x);
     }
     ucol_close(coll);
   }

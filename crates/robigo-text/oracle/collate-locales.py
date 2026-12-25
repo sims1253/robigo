@@ -15,6 +15,8 @@ import tempfile
 here = pathlib.Path(__file__).parent
 data = here.parent / "tests" / "data"
 count = sys.argv[1] if len(sys.argv) > 1 else "200"
+if not count.isdecimal() or int(count) == 0:
+    sys.exit(f"collate-locales.py: N must be a positive number, not {count!r}")
 # names no list has: a codeset where ICU then finds no region, scripts, modifiers
 EXTRA = """en_US_POSIX.UTF-8 fr_CA.UTF-8 fr_CA.utf8 fr_CA@euro fr_CA fa_AF fa_AF.UTF-8 sv.UTF-8 sr_RS@latin
 sr_Latn_RS.UTF-8 bs_Cyrl_BA.UTF-8 ff_Adlm_GN.UTF-8 zh_MO.UTF-8 zh_Hans_HK.UTF-8 zh_Hant_CN.UTF-8 zh_Hant.UTF-8
@@ -26,7 +28,7 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(["cc", "-Wno-deprecated-declarations", here / "icu-collate.c", "-o", tool, "-licui18n", "-licuuc"], check=True)
 
     def icu(names, *mode):
-        r = subprocess.run([tool, *mode], input="".join(f"{n}\n" for n in names), capture_output=True, text=True, check=True)
+        r = subprocess.run([tool, *mode], input="".join(f"{n}\n" for n in names), stdout=subprocess.PIPE, text=True, check=True)
         return r.stdout
 
     codes = ["".join(p) for n in (2, 3) for p in itertools.product(string.ascii_lowercase, repeat=n)]

@@ -60,9 +60,9 @@ fn strings_sort_as_icu_sorts_them() {
         if mark == "# " {
             (name, last) = (x, "\0");
             actual = collation_of(name.as_bytes()).unwrap().actual();
-            seen.insert(actual);
             continue;
         }
+        seen.insert(actual);
         let want = if mark == "= " { Ordering::Equal } else { Ordering::Less };
         let got = strcoll(collation_of(name.as_bytes()).unwrap(), last.as_bytes(), x.as_bytes());
         // (the first string: nothing before it)
