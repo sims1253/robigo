@@ -100,13 +100,7 @@ impl Column<'_> {
         let x = self.values;
         let y = other.values;
         if kendall {
-            let mut sum = A::ZERO;
-            for k in 0..x.len() {
-                for j in 0..x.len() {
-                    sum += A::from_f64(r_sign(x[k] - x[j]) * r_sign(y[k] - y[j]));
-                }
-            }
-            return sum.to_f64();
+            return kendall_sum(x, y);
         }
         let xm = A::from_f64(self.mean);
         let sum = if diagonal { xm.sum_sq_dev(x) } else { xm.sum_cross_dev(x, A::from_f64(other.mean), y) };
@@ -120,20 +114,63 @@ impl Column<'_> {
             return NA_REAL;
         }
         let sum = if kendall {
-            let mut sum = A::ZERO;
-            for &x in self.values {
-                for &y in self.values {
-                    if x != y {
-                        sum += A::ONE;
-                    }
-                }
-            }
-            sum
+            let xs = self.values;
+            let untied: usize = xs.iter().map(|a| xs.iter().filter(|&b| a != b).count()).sum();
+            A::from_f64(untied as f64)
         } else {
             A::from_f64(self.mean).sum_sq_dev(self.values) / divisor
         };
         sum.sqrt().to_f64()
     }
+}
+
+/// `out[j]`: the [`Column::covariance`] of `x` with `ys[j]`, four columns to
+/// a pass (the same bits as one by one).
+fn covariances<A: Accumulator>(x: Column<'_>, ys: &[Column<'_>], out: &mut [f64], kendall: bool, divisor: A) {
+    let (fours, rest) = ys.as_chunks::<4>();
+    let (out4, out_rest) = out[..ys.len()].as_chunks_mut::<4>();
+    for (four, out) in fours.iter().zip(out4) {
+        if kendall || x.missing || four.iter().any(|y| y.missing) {
+            *out = four.map(|y| x.covariance(y, false, kendall, divisor));
+        } else {
+            let sums = A::sum_cross_dev4(x.mean, x.values, &four.map(|y| y.mean), four.map(|y| y.values));
+            *out = sums.map(|sum| (sum / divisor).to_f64());
+        }
+    }
+    for (&y, out) in rest.iter().zip(out_rest) {
+        *out = x.covariance(y, false, kendall, divisor);
+    }
+}
+
+/// `sign(a - b) * sign(c - d)` summed over the pairs of rows of `xx` and
+/// `yy`, each once: whole numbers (or NaN, of equal infinities), so
+/// binary64 adds them exactly, in any order.
+fn kendall_pairs(xx: &[f64], yy: &[f64]) -> f64 {
+    let finite = xx.iter().chain(yy).all(|v| v.is_finite());
+    let mut sum = 0.0;
+    for (k, (&xk, &yk)) in xx.iter().zip(yy).enumerate() {
+        let before = xx[..k].iter().zip(&yy[..k]);
+        if finite {
+            // concordant less discordant
+            let mut row = 0i32;
+            for (&x1, &y1) in before {
+                let (xg, xl, yg, yl) = (xk > x1, xk < x1, yk > y1, yk < y1);
+                row += i32::from((xg & yg) | (xl & yl)) - i32::from((xg & yl) | (xl & yg));
+            }
+            sum += f64::from(row);
+        } else {
+            for (&x1, &y1) in before {
+                sum += r_sign(xk - x1) * r_sign(yk - y1);
+            }
+        }
+    }
+    sum
+}
+
+/// Kendall's sum over all ordered pairs of rows, each with itself too (NaN
+/// for an infinite value).
+fn kendall_sum(xx: &[f64], yy: &[f64]) -> f64 {
+    if xx.iter().chain(yy).all(|v| v.is_finite()) { 2.0 * kendall_pairs(xx, yy) } else { f64::NAN }
 }
 
 // R: stats/src/cov.c:COV_PAIRWISE_BODY. The pair-specific means are
@@ -144,18 +181,12 @@ fn pairwise<A: Accumulator>(x: &[f64], y: &[f64], cor: bool, kendall: bool, sd_0
     }
     let mut xsd = A::ZERO;
     let mut ysd = A::ZERO;
-    let mut sum = A::ZERO;
+    let mut sum;
     if kendall {
-        for k in 0..x.len() {
-            for j in 0..k {
-                let xm = A::from_f64(r_sign(x[k] - x[j]));
-                let ym = A::from_f64(r_sign(y[k] - y[j]));
-                sum += xm * ym;
-                if cor {
-                    xsd += xm * xm;
-                    ysd += ym * ym;
-                }
-            }
+        sum = A::from_f64(kendall_pairs(x, y));
+        if cor {
+            xsd = A::from_f64(kendall_pairs(x, x));
+            ysd = A::from_f64(kendall_pairs(y, y));
         }
     } else {
         let n = A::from_f64(x.len() as f64);
@@ -277,9 +308,7 @@ fn cov_matrix<'a, A: Accumulator + Sync>(
         }
     } else if let Some(ys) = ys {
         fill_columns(ans, rows, n, |j, col| {
-            for (v, &a) in col.iter_mut().zip(&xs) {
-                *v = a.covariance(ys[j], false, kendall, divisor);
-            }
+            covariances(ys[j], &xs, col, kendall, divisor);
         });
         if cor {
             let xsd: Vec<_> = xs.iter().map(|a| a.sd(kendall, divisor)).collect();
@@ -296,9 +325,8 @@ fn cov_matrix<'a, A: Accumulator + Sync>(
         }
     } else {
         fill_columns(ans, rows, n, |i, col| {
-            for j in 0..=i {
-                col[j] = xs[i].covariance(xs[j], i == j, kendall, divisor);
-            }
+            covariances(xs[i], &xs[..i], col, kendall, divisor);
+            col[i] = xs[i].covariance(xs[i], true, kendall, divisor);
         });
         let mut sd = Vec::new();
         if cor {
