@@ -1282,8 +1282,20 @@ pub fn run(root: &Path, column: &Column, o: &Options) -> Result<Report, String> 
     let shard_ids: Option<BTreeSet<String>> = if let Some((k, n)) = o.shard
         && n > 1
     {
+        if !o.require.is_empty() {
+            return Err(format!(
+                "ROBIGO_CONF_REQUIRE cannot be combined with ROBIGO_CONF_SHARD={k}/{n} \
+                 (each shard runs only its slice, so required cases in other shards would not be judged here)"
+            ));
+        }
         let total = jobs.len();
         jobs = jobs.into_iter().enumerate().filter(|(i, _)| i % n == k - 1).map(|(_, j)| j).collect();
+        if jobs.is_empty() {
+            return Err(format!(
+                "ROBIGO_CONF_SHARD={k}/{n}: 0 of {total} case(s) selected \
+                 (a shard may not starve: check the spec and any filter/skips)"
+            ));
+        }
         eprintln!("shard (ROBIGO_CONF_SHARD={k}/{n}): {} of {total} case(s)", jobs.len());
         Some(jobs.iter().map(|(_, p)| case_id(root, p)).collect())
     } else {
@@ -1345,8 +1357,9 @@ pub fn run(root: &Path, column: &Column, o: &Options) -> Result<Report, String> 
         ));
     }
     // A ratchet that lists nothing requires nothing, which is a mistake
-    // once a column has passed anything (every column has).
-    if gated && o.filter.is_none() && shard_ids.is_none() && expected.is_empty() {
+    // once a column has passed anything (every column has). Check `all_listed`
+    // even under sharding so an empty ratchet file cannot pass silently.
+    if gated && o.filter.is_none() && (all_listed.is_empty() || (shard_ids.is_none() && expected.is_empty())) {
         return Err("positive control: the ratchet lists no scripts, so it requires nothing".into());
     }
     // A gated case must be judged: without a recording it would pass
@@ -1427,7 +1440,7 @@ pub fn run(root: &Path, column: &Column, o: &Options) -> Result<Report, String> 
             o.version
         ));
     }
-    if let (Some(path), None, None) = (&o.results, &o.filter, o.shard) {
+    if let (Some(path), None, None) = (&o.results, &o.filter, &shard_ids) {
         write_results(path, column, &outcomes, &report.pass, &o.version);
     }
     if !report.new_passes.is_empty() {
