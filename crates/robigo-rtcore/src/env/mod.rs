@@ -1645,7 +1645,7 @@ impl Cx {
             // SAFETY: fresh, nothing collected since.
             let expr = s.root(cx, unsafe { Ref::from_sexp(expr, cx) });
             let global = s.root(cx, cx.global_env());
-            cx.eval(expr, global, out)
+            cx.eval_call(expr, global, out)
         })?;
         // SAFETY: the result is a live object rooted in `out`'s slot.
         unsafe { chain::mark_not_mutable(res.bind(self).sexp()) };
@@ -1679,7 +1679,7 @@ impl Cx {
             let expr = s.root(cx, unsafe { Ref::from_sexp(expr, cx) });
             let base = s.root(cx, cx.base_env());
             let ignored = s.out(cx);
-            cx.eval(expr, base, ignored)
+            cx.eval_call(expr, base, ignored)
         })
     }
 
