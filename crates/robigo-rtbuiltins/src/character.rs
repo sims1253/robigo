@@ -25,6 +25,42 @@ pub enum Nchar {
     Bytes,
 }
 
+/// `SHALLOW_DUPLICATE_ATTRIB(dst, src)` onto a rooted result (e.g. after
+/// [`Cx::fill_strings`] or [`Cx::fill_list`]). Lives in `character` (which
+/// `rtapi-cold-text.ld` places in `.text.cold`) so hot `.text` stays slim.
+// R: attrib.c:shallow_duplicate
+#[cold]
+#[inline(never)]
+pub(crate) fn shallow_duplicate_attrib(cx: &mut Cx, dst: Root<'_>, src: Root<'_>) -> RResult<()> {
+    if !attrib::has_attrib(src.bind(cx)) {
+        return Ok(());
+    }
+    cx.scope(|cx, s| {
+        let (object, s4) = {
+            let mut a = Attrs::new();
+            a.copy_all(src.bind(cx));
+            (a.object(), a.s4())
+        };
+        let al = s.capture(cx, |cx, o| {
+            cx.build(o, |cx| {
+                let mut a = Attrs::new();
+                a.copy_all(src.bind(cx));
+                a.pairlist(cx)
+            })
+        })?;
+        if al.bind(cx).sexptype() != NILSXP {
+            cx.set_attrib_list(dst, al);
+        }
+        if object {
+            cx.set_object_bit(dst, true);
+        }
+        if let Some(b) = s4 {
+            cx.set_s4_bit(dst, b);
+        }
+        Ok(())
+    })
+}
+
 // R: character.c:R_nchar
 #[inline]
 fn ascii_width(p: &[u8]) -> i32 {
@@ -35,6 +71,8 @@ fn ascii_width(p: &[u8]) -> i32 {
     w as i32
 }
 
+#[cold]
+#[inline(never)]
 fn mbstowcs_len(s: &[u8]) -> Option<usize> {
     let mut n = 0;
     let mut i = 0;
@@ -49,6 +87,8 @@ fn mbstowcs_len(s: &[u8]) -> Option<usize> {
     Some(n)
 }
 
+#[cold]
+#[inline(never)]
 fn mbstowcs_width(s: &[u8]) -> Option<i32> {
     // Ri18n_wcswidth, which is -1 for a character of width -1 (then the count
     // of characters). Still validates the entire string before returning.
@@ -75,6 +115,33 @@ fn mbstowcs_width(s: &[u8]) -> Option<i32> {
     Some(if bad { count } else { w })
 }
 
+#[cold]
+#[inline(never)]
+fn r_nchar_non_ascii(s: Str<'_>, ty: NcharType, allow_na: bool, loc: robigo_rtcore::Locale) -> Nchar {
+    const NA: i32 = i32::MIN;
+    let p = s.bytes();
+    let invalid = || if allow_na { Nchar::Count(NA) } else { Nchar::Invalid };
+    match (ty, s.enc()) {
+        (NcharType::Chars, Enc::Utf8) => match std::str::from_utf8(p) {
+            Ok(t) => Nchar::Count(t.chars().count() as i32),
+            Err(_) => invalid(),
+        },
+        (NcharType::Chars, Enc::Native) if loc.utf8 => match mbstowcs_len(p) {
+            Some(n) => Nchar::Count(n as i32),
+            None => invalid(),
+        },
+        (NcharType::Width, Enc::Utf8) => match std::str::from_utf8(p) {
+            Ok(t) => Nchar::Count(t.chars().map(|ch| robigo_text::ri18n_wcwidth(ch as u32)).sum()),
+            Err(_) => invalid(),
+        },
+        (NcharType::Width, Enc::Native) if loc.utf8 => match mbstowcs_width(p) {
+            Some(w) => Nchar::Count(w),
+            None => invalid(),
+        },
+        _ => Nchar::Count(p.len() as i32),
+    }
+}
+
 #[inline]
 fn r_nchar_with_ascii(
     s: Option<Str<'_>>,
@@ -89,48 +156,26 @@ fn r_nchar_with_ascii(
         return Nchar::Count(if keep_na { NA } else { 2 });
     };
     let p = s.bytes();
-    let invalid = |allow: bool| if allow { Nchar::Count(NA) } else { Nchar::Invalid };
-    let bytes = |allow: bool| if allow { Nchar::Count(NA) } else { Nchar::Bytes };
-    // ASCII strings carry no mark: they are native
-    match ty {
-        NcharType::Bytes => Nchar::Count(p.len() as i32),
-        NcharType::Chars => match s.enc() {
-            Enc::Bytes => bytes(allow_na),
-            Enc::Latin1 => Nchar::Count(p.len() as i32),
-            enc if known_ascii.unwrap_or_else(|| p.is_ascii()) => {
-                let _ = enc;
-                Nchar::Count(p.len() as i32)
+    if ty == NcharType::Bytes {
+        return Nchar::Count(p.len() as i32);
+    }
+    match s.enc() {
+        Enc::Bytes => {
+            if allow_na {
+                Nchar::Count(NA)
+            } else {
+                Nchar::Bytes
             }
-            Enc::Utf8 => match std::str::from_utf8(p) {
-                Ok(t) => Nchar::Count(t.chars().count() as i32),
-                Err(_) => invalid(allow_na),
-            },
-            Enc::Native if loc.utf8 => match mbstowcs_len(p) {
-                Some(n) => Nchar::Count(n as i32),
-                None => invalid(allow_na),
-            },
-            Enc::Native => Nchar::Count(p.len() as i32),
-        },
-        NcharType::Width => match s.enc() {
-            Enc::Bytes => bytes(allow_na),
-            Enc::Latin1 => Nchar::Count(p.len() as i32),
-            enc if known_ascii.unwrap_or_else(|| p.is_ascii()) => {
-                if enc == Enc::Utf8 || loc.utf8 {
-                    Nchar::Count(ascii_width(p))
-                } else {
-                    Nchar::Count(p.len() as i32)
-                }
-            }
-            Enc::Utf8 => match std::str::from_utf8(p) {
-                Ok(t) => Nchar::Count(t.chars().map(|ch| robigo_text::ri18n_wcwidth(ch as u32)).sum()),
-                Err(_) => invalid(allow_na),
-            },
-            Enc::Native if loc.utf8 => match mbstowcs_width(p) {
-                Some(w) => Nchar::Count(w),
-                None => invalid(allow_na),
-            },
-            Enc::Native => Nchar::Count(p.len() as i32),
-        },
+        }
+        Enc::Latin1 => Nchar::Count(p.len() as i32),
+        enc if known_ascii.unwrap_or_else(|| p.is_ascii()) => {
+            Nchar::Count(if ty == NcharType::Width && (enc == Enc::Utf8 || loc.utf8) {
+                ascii_width(p)
+            } else {
+                p.len() as i32
+            })
+        }
+        _ => r_nchar_non_ascii(s, ty, allow_na, loc),
     }
 }
 
@@ -385,6 +430,59 @@ pub fn do_strrep(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
 
 // ---- substr, startsWith (B2b) ------------------------------------------------
 
+#[cold]
+#[inline(never)]
+fn substr_non_ascii<'g>(
+    cx: &'g Cx,
+    el: Char<'g>,
+    start: i32,
+    stop: i32,
+    i: usize,
+    mbcs: bool,
+    last_valid: &mut Option<Char<'g>>,
+) -> Result<Result<Char<'g>, robigo_rtcore::NeedGc>, Diag<'static>> {
+    let b = el.bytes();
+    let enc = el.enc();
+    let by_char = enc == Encoding::Utf8 || (enc == Encoding::Native && mbcs);
+    let (from, to) = if by_char {
+        // R: character.c:substr — UTF-8-marked strings use strict
+        // RFC 3629 validation (utf8ValidStr); native-encoded strings
+        // in a UTF-8 locale use mbrtowc (which accepts 5/6-byte forms).
+        if *last_valid != Some(el) {
+            if enc == Encoding::Utf8 {
+                if std::str::from_utf8(b).is_err() {
+                    return Err(Diag::error(format!("invalid multibyte string, element {}", i + 1)));
+                }
+            } else if mbstowcs_len(b).is_none() {
+                return Err(Diag::error(format!("invalid multibyte string, element {}", i + 1)));
+            }
+            *last_valid = Some(el);
+        }
+        let mut p = 0;
+        let mut ci = 0;
+        while ci < start - 1 && p < b.len() {
+            p += utf8clen(b[p]);
+            ci += 1;
+        }
+        let from = p.min(b.len());
+        while ci < stop && p < b.len() {
+            p += utf8clen(b[p]);
+            ci += 1;
+        }
+        (from, p.min(b.len()))
+    } else {
+        let (sa_u, so_u) = (start as usize, stop as usize);
+        if sa_u - 1 < b.len() { (sa_u - 1, so_u.min(b.len())) } else { (0, 0) }
+    };
+    Ok(if from == to {
+        Ok(cx.blank_string())
+    } else if from == 0 && to == b.len() {
+        Ok(el)
+    } else {
+        crate::util::mk_char_checked(cx, &b[from..to], enc)
+    })
+}
+
 // R: character.c:do_substr, substr
 pub fn do_substr(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("substr", true).check_arity(cx, call, args)?;
@@ -411,38 +509,30 @@ pub fn do_substr(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
         if len == 0 {
             return Ok(Ok(()));
         }
-        let xv = x.bind(cx);
-        let v = xv.as_vector::<Char<'_>>().unwrap();
-        let sa = sa_root.bind(cx);
-        let so = so_root.bind(cx);
-        let sa_view = match sa.view() {
+        let v = x.bind(cx).as_vector::<Char<'_>>().unwrap();
+        let sa_view = match sa_root.bind(cx).view() {
             robigo_rtcore::View::Int(v) => v,
             _ => unreachable!("checked INTSXP"),
         };
-        let so_view = if so.sexptype() == NILSXP {
+        let so_ref = so_root.bind(cx);
+        let so_view = if so_ref.sexptype() == NILSXP {
             None
         } else {
-            match so.view() {
+            match so_ref.view() {
                 robigo_rtcore::View::Int(v) => Some(v),
                 _ => unreachable!("checked INTSXP"),
             }
         };
         let k = sa_view.len();
         let l = so_view.as_ref().map_or(1, |v| v.len());
-        let sa_slice = sa_view.dataptr_or_null();
-        let so_slice = so_view.as_ref().and_then(|v| v.dataptr_or_null());
         let na = cx.na_string();
         let blank = cx.blank_string();
         let mut last_valid: Option<Char<'_>> = None;
         for i in fill.start()..len {
-            let mut start = match sa_slice {
-                Some(s) => s[if k == 1 { 0 } else { i % k }],
-                None => sa_view.get(if k == 1 { 0 } else { i % k }),
-            };
-            let stop = match (&so_view, so_slice) {
-                (None, _) => i32::MAX,
-                (Some(_), Some(s)) => s[if l == 1 { 0 } else { i % l }],
-                (Some(v), None) => v.get(if l == 1 { 0 } else { i % l }),
+            let mut start = sa_view.get(if k == 1 { 0 } else { i % k });
+            let stop = match &so_view {
+                None => i32::MAX,
+                Some(sv) => sv.get(if l == 1 { 0 } else { i % l }),
             };
             let el = v.get(i);
             let ch = if el == na || start == NA_INTEGER || stop == NA_INTEGER {
@@ -464,48 +554,9 @@ pub fn do_substr(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
                         crate::util::mk_char_joined_checked(cx, &b[sa_u - 1..so_u.min(b.len())], true, Encoding::Native)
                     }
                 } else {
-                    let b = el.bytes();
-                    let enc = el.enc();
-                    let by_char = enc == Encoding::Utf8 || (enc == Encoding::Native && mbcs);
-                    let (from, to) = if by_char {
-                        // R: character.c:substr — UTF-8-marked strings use strict
-                        // RFC 3629 validation (utf8ValidStr); native-encoded strings
-                        // in a UTF-8 locale use mbrtowc (which accepts 5/6-byte forms).
-                        if last_valid != Some(el) {
-                            if enc == Encoding::Utf8 {
-                                if std::str::from_utf8(b).is_err() {
-                                    return Ok(Err(Diag::error(format!(
-                                        "invalid multibyte string, element {}",
-                                        i + 1
-                                    ))));
-                                }
-                            } else if mbstowcs_len(b).is_none() {
-                                return Ok(Err(Diag::error(format!("invalid multibyte string, element {}", i + 1))));
-                            }
-                            last_valid = Some(el);
-                        }
-                        let mut p = 0;
-                        let mut ci = 0;
-                        while ci < start - 1 && p < b.len() {
-                            p += utf8clen(b[p]);
-                            ci += 1;
-                        }
-                        let from = p.min(b.len());
-                        while ci < stop && p < b.len() {
-                            p += utf8clen(b[p]);
-                            ci += 1;
-                        }
-                        (from, p.min(b.len()))
-                    } else {
-                        let (sa_u, so_u) = (start as usize, stop as usize);
-                        if sa_u - 1 < b.len() { (sa_u - 1, so_u.min(b.len())) } else { (0, 0) }
-                    };
-                    if from == to {
-                        Ok(blank)
-                    } else if from == 0 && to == b.len() {
-                        Ok(el)
-                    } else {
-                        crate::util::mk_char_checked(cx, &b[from..to], enc)
+                    match substr_non_ascii(cx, el, start, stop, i, mbcs, &mut last_valid) {
+                        Ok(ch) => ch,
+                        Err(d) => return Ok(Err(d)),
                     }
                 }
             };
@@ -515,38 +566,84 @@ pub fn do_substr(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
         }
         Ok(Ok(()))
     })?;
-    attrib::shallow_duplicate_attrib(cx, res, x)?;
+    shallow_duplicate_attrib(cx, res, x)?;
     Ok(())
 }
 
-/// `.Internal(startsWith(x, prefix))` (`CODE` 0), `endsWith` (1).
-// R: character.c:do_startsWith
-pub fn do_starts_with<const CODE: i32>(
-    cx: &mut Cx,
-    call: Root<'_>,
-    args: Args<'_>,
-    _env: Root<'_>,
-    out: Out<'_>,
-) -> RResult<()> {
+#[inline]
+fn fix_matches(a: &[u8], b: &[u8], ends: bool) -> i32 {
+    (if ends { a.ends_with(b) } else { a.starts_with(b) }) as i32
+}
+
+#[cold]
+#[inline(never)]
+fn starts_with_general<'g>(
+    cx: &'g Cx,
+    xv: robigo_rtcore::Vector<'g, Char<'g>>,
+    fv: robigo_rtcore::Vector<'g, Char<'g>>,
+    n: usize,
+    ends: bool,
+    loc: robigo_rtcore::Locale,
+) -> Result<Built<'g, 'static, ()>, robigo_rtcore::NeedGc> {
     use std::borrow::Cow;
-    let row = if CODE == 0 { crate::row!("startsWith", true) } else { crate::row!("endsWith", true) };
+    let na = cx.na_string();
+    let (n1, n2) = (xv.len(), fv.len());
+    let to_utf8_cow = |c: Char<'g>| -> Result<Option<Cow<'g, [u8]>>, Diag<'static>> {
+        if c == na {
+            return Ok(None);
+        }
+        if c.is_ascii() {
+            return Ok(Some(Cow::Borrowed(c.bytes())));
+        }
+        crate::text::to_utf8(crate::coerce::text(c), loc).map(Some).map_err(|e| Diag::error(e.to_string()))
+    };
+    let mut r = cx.alloc_vector::<Lgl>(n)?;
+    let dst = r.as_mut_slice();
+    if n2 <= 64 && n2 <= n1 {
+        let mut ys: Vec<Option<Cow<'g, [u8]>>> = Vec::with_capacity(n2);
+        for j in 0..n2 {
+            match to_utf8_cow(fv.get(j)) {
+                Ok(b) => ys.push(b),
+                Err(d) => return Ok(Built::fail(d)),
+            }
+        }
+        for (i, slot) in dst.iter_mut().enumerate() {
+            let a = match to_utf8_cow(xv.get(i)) {
+                Ok(b) => b,
+                Err(d) => return Ok(Built::fail(d)),
+            };
+            *slot = match (a, &ys[if n2 == 1 { 0 } else { i % n2 }]) {
+                (Some(a), Some(b)) => Lgl(fix_matches(&a, b, ends)),
+                _ => Lgl::NA,
+            };
+        }
+    } else {
+        for (i, slot) in dst.iter_mut().enumerate() {
+            let a = match to_utf8_cow(xv.get(if n1 == 1 { 0 } else { i % n1 })) {
+                Ok(b) => b,
+                Err(d) => return Ok(Built::fail(d)),
+            };
+            let b = match to_utf8_cow(fv.get(if n2 == 1 { 0 } else { i % n2 })) {
+                Ok(b) => b,
+                Err(d) => return Ok(Built::fail(d)),
+            };
+            *slot = match (a, b) {
+                (Some(a), Some(b)) => Lgl(fix_matches(&a, &b, ends)),
+                _ => Lgl::NA,
+            };
+        }
+    }
+    Ok(Built::done(r.finish()))
+}
+
+fn do_starts_with_impl(cx: &mut Cx, call: Root<'_>, args: Args<'_>, out: Out<'_>, ends: bool) -> RResult<()> {
+    let row = if ends { crate::row!("endsWith", true) } else { crate::row!("startsWith", true) };
     row.check_arity(cx, call, args)?;
     let (x, fix) = (args.root(0), args.root(1));
     if x.bind(cx).sexptype() != STRSXP || fix.bind(cx).sexptype() != STRSXP {
         return Err(cx.error("non-character object(s)"));
     }
     let loc = cx.locale();
-    #[inline]
-    fn match_fix<const CODE: i32>(a: &[u8], b: &[u8]) -> i32 {
-        (if CODE == 0 { a.starts_with(b) } else { a.ends_with(b) }) as i32
-    }
-    #[inline]
-    fn to_utf8_cow<'a>(c: Char<'a>, loc: robigo_rtcore::Locale) -> Result<Cow<'a, [u8]>, robigo_text::TranslateError> {
-        if c.is_ascii() {
-            return Ok(Cow::Borrowed(c.bytes()));
-        }
-        crate::text::to_utf8(crate::coerce::text(c), loc)
-    }
     cx.build_with(out, |cx| {
         let xv = x.bind(cx).as_vector::<Char<'_>>().unwrap();
         let fv = fix.bind(cx).as_vector::<Char<'_>>().unwrap();
@@ -559,132 +656,33 @@ pub fn do_starts_with<const CODE: i32>(
         if n2 == 1 {
             let f0 = fv.get(0);
             if f0 == na {
-                let r = cx.alloc_with(n, |_| Lgl::NA)?;
-                return Ok(Built::done(r.finish()));
+                return Ok(Built::done(cx.alloc_with(n, |_| Lgl::NA)?.finish()));
             }
             if f0.is_ascii() {
                 // R: character.c:do_startsWith — ASCII matching does not
                 // translate `x` in UTF-8 or single-byte locales.
                 let y = f0.bytes();
-                let r = if let Some(xs) = xv.as_slice() {
-                    cx.alloc_with(n, |i| {
-                        let c = xs[i];
-                        if c == na { Lgl::NA } else { Lgl(match_fix::<CODE>(c.bytes(), y)) }
-                    })?
-                } else {
-                    cx.alloc_with(n, |i| {
-                        let c = xv.get(i);
-                        if c == na { Lgl::NA } else { Lgl(match_fix::<CODE>(c.bytes(), y)) }
-                    })?
-                };
+                let r = cx.alloc_with(n, |i| {
+                    let c = xv.get(i);
+                    if c == na { Lgl::NA } else { Lgl(fix_matches(c.bytes(), y, ends)) }
+                })?;
                 return Ok(Built::done(r.finish()));
             }
-            let y = match to_utf8_cow(f0, loc) {
-                Ok(b) => b,
-                Err(e) => return Ok(Built::fail(Diag::error(e.to_string()))),
-            };
-            let mut r = cx.alloc_vector::<Lgl>(n)?;
-            for (i, slot) in r.as_mut_slice().iter_mut().enumerate() {
-                let c = xv.get(i);
-                if c == na {
-                    *slot = Lgl::NA;
-                } else {
-                    match to_utf8_cow(c, loc) {
-                        Ok(a) => *slot = Lgl(match_fix::<CODE>(&a, &y)),
-                        Err(e) => return Ok(Built::fail(Diag::error(e.to_string()))),
-                    }
-                }
-            }
-            return Ok(Built::done(r.finish()));
         }
-        // n2 > 1: translate both inputs to UTF-8 (borrowing via Cow for
-        // ASCII / UTF-8 / native-in-UTF-8 strings: zero heap allocations).
-        let mut r = cx.alloc_vector::<Lgl>(n)?;
-        let dst = r.as_mut_slice();
-        if n2 <= n1 && n2 <= 256 {
-            let mut ys: Vec<Option<Cow<'_, [u8]>>> = Vec::with_capacity(n2);
-            for j in 0..n2 {
-                let c = fv.get(j);
-                if c == na {
-                    ys.push(None);
-                } else {
-                    match to_utf8_cow(c, loc) {
-                        Ok(b) => ys.push(Some(b)),
-                        Err(e) => return Ok(Built::fail(Diag::error(e.to_string()))),
-                    }
-                }
-            }
-            for (i, slot) in dst.iter_mut().enumerate() {
-                let cx_el = xv.get(i);
-                let a = if cx_el == na {
-                    None
-                } else {
-                    match to_utf8_cow(cx_el, loc) {
-                        Ok(b) => Some(b),
-                        Err(e) => return Ok(Built::fail(Diag::error(e.to_string()))),
-                    }
-                };
-                *slot = match (a, &ys[i % n2]) {
-                    (Some(a), Some(b)) => Lgl(match_fix::<CODE>(&a, b)),
-                    _ => Lgl::NA,
-                };
-            }
-        } else if n1 < n2 && n1 <= 256 {
-            let mut xs: Vec<Option<Cow<'_, [u8]>>> = Vec::with_capacity(n1);
-            for j in 0..n1 {
-                let c = xv.get(j);
-                if c == na {
-                    xs.push(None);
-                } else {
-                    match to_utf8_cow(c, loc) {
-                        Ok(b) => xs.push(Some(b)),
-                        Err(e) => return Ok(Built::fail(Diag::error(e.to_string()))),
-                    }
-                }
-            }
-            for (i, slot) in dst.iter_mut().enumerate() {
-                let fy_el = fv.get(i);
-                let b = if fy_el == na {
-                    None
-                } else {
-                    match to_utf8_cow(fy_el, loc) {
-                        Ok(b) => Some(b),
-                        Err(e) => return Ok(Built::fail(Diag::error(e.to_string()))),
-                    }
-                };
-                *slot = match (&xs[i % n1], b) {
-                    (Some(a), Some(b)) => Lgl(match_fix::<CODE>(a, &b)),
-                    _ => Lgl::NA,
-                };
-            }
-        } else {
-            for (i, slot) in dst.iter_mut().enumerate() {
-                let cx_el = xv.get(i % n1);
-                let fy_el = fv.get(i % n2);
-                let a = if cx_el == na {
-                    None
-                } else {
-                    match to_utf8_cow(cx_el, loc) {
-                        Ok(b) => Some(b),
-                        Err(e) => return Ok(Built::fail(Diag::error(e.to_string()))),
-                    }
-                };
-                let b = if fy_el == na {
-                    None
-                } else {
-                    match to_utf8_cow(fy_el, loc) {
-                        Ok(b) => Some(b),
-                        Err(e) => return Ok(Built::fail(Diag::error(e.to_string()))),
-                    }
-                };
-                *slot = match (a, b) {
-                    (Some(a), Some(b)) => Lgl(match_fix::<CODE>(&a, &b)),
-                    _ => Lgl::NA,
-                };
-            }
-        }
-        Ok(Built::done(r.finish()))
+        starts_with_general(cx, xv, fv, n, ends, loc)
     })
+}
+
+/// `.Internal(startsWith(x, prefix))` (`CODE` 0), `endsWith` (1).
+// R: character.c:do_startsWith
+pub fn do_starts_with<const CODE: i32>(
+    cx: &mut Cx,
+    call: Root<'_>,
+    args: Args<'_>,
+    _env: Root<'_>,
+    out: Out<'_>,
+) -> RResult<()> {
+    do_starts_with_impl(cx, call, args, out, CODE != 0)
 }
 
 /// `nzchar(x, keepNA = FALSE)`: whether each string of `x` (coerced to
@@ -945,9 +943,66 @@ pub fn is_valid_name(cx: &mut Cx, name: &[u8]) -> RResult<bool> {
     check_valid_name(cx.locale(), name).map_err(|msg| cx.error_bytes(&msg))
 }
 
+#[cold]
+#[inline(never)]
+fn make_name_non_ascii(
+    el: Char<'_>,
+    i: usize,
+    allow: bool,
+    rloc: robigo_rtcore::Locale,
+    loc: robigo_text::Locale,
+    tmp: &mut Vec<u8>,
+) -> Result<(), Diag<'static>> {
+    use robigo_text::tre::Class;
+    let this = to_native(crate::coerce::text(el), rloc)
+        .map_err(|_| Diag::error("translating strings with \"bytes\" encoding is not allowed"))?;
+    let need_prefix = if loc.mbcs() && !this.is_empty() {
+        let (used, wc) = robigo_text::mbrtowc_checked(&this, 0, 6).map_err(Diag::error_bytes)?;
+        if wc == b'.' as i32 {
+            this.len() > used && {
+                let (_, wc) = robigo_text::mbrtowc_checked(&this, used, 6).map_err(Diag::error_bytes)?;
+                isw(Class::Digit, wc as u32, loc)
+            }
+        } else {
+            !isw(Class::Alpha, wc as u32, loc)
+        }
+    } else if this.first() == Some(&b'.') {
+        this.get(1).is_some_and(u8::is_ascii_digit)
+    } else {
+        !isw(Class::Alpha, this.first().copied().unwrap_or(0) as u32, loc)
+    };
+    tmp.clear();
+    tmp.reserve(this.len() + 2);
+    if need_prefix {
+        tmp.push(b'X');
+    }
+    tmp.extend_from_slice(&this);
+    let keep = |wc: u32| wc == b'.' as u32 || (allow && wc == b'_' as u32) || isw(Class::Alnum, wc, loc);
+    if loc.mbcs() {
+        // this cannot lengthen the string
+        let Some(wstr) = mbstowcs(tmp) else {
+            return Err(Diag::error(format!("invalid multibyte string {}", i + 1)));
+        };
+        tmp.clear();
+        for wc in wstr {
+            crate::raw::inttomb(if keep(wc) { wc } else { b'.' as u32 } as i32, tmp);
+        }
+    } else {
+        for b in tmp.iter_mut() {
+            if !keep(*b as u32) {
+                *b = b'.';
+            }
+        }
+    }
+    // do we have a reserved word? If so the name is invalid
+    if !check_valid_name(rloc, tmp).map_err(Diag::error_bytes)? {
+        tmp.push(b'.');
+    }
+    Ok(())
+}
+
 // R: character.c:do_makenames
 pub fn do_make_names(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
-    use robigo_text::tre::Class;
     crate::row!("make.names", true).check_arity(cx, call, args)?;
     let names_root = args.root(0);
     if names_root.bind(cx).sexptype() != STRSXP {
@@ -1000,63 +1055,8 @@ pub fn do_make_names(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
                     crate::util::mk_char_joined_checked(cx, &tmp, true, Encoding::Native)
                 }
             } else {
-                let this = match to_native(crate::coerce::text(el), rloc) {
-                    Ok(b) => b,
-                    Err(_) => {
-                        return Ok(Err(Diag::error("translating strings with \"bytes\" encoding is not allowed")));
-                    }
-                };
-                let need_prefix = if loc.mbcs() && !this.is_empty() {
-                    let (used, wc) = match robigo_text::mbrtowc_checked(&this, 0, 6) {
-                        Ok(r) => r,
-                        Err(msg) => return Ok(Err(Diag::error_bytes(msg))),
-                    };
-                    if wc == b'.' as i32 {
-                        this.len() > used && {
-                            let (_, wc) = match robigo_text::mbrtowc_checked(&this, used, 6) {
-                                Ok(r) => r,
-                                Err(msg) => return Ok(Err(Diag::error_bytes(msg))),
-                            };
-                            isw(Class::Digit, wc as u32, loc)
-                        }
-                    } else {
-                        !isw(Class::Alpha, wc as u32, loc)
-                    }
-                } else if this.first() == Some(&b'.') {
-                    this.get(1).is_some_and(u8::is_ascii_digit)
-                } else {
-                    !isw(Class::Alpha, this.first().copied().unwrap_or(0) as u32, loc)
-                };
-                tmp.clear();
-                tmp.reserve(this.len() + 2);
-                if need_prefix {
-                    tmp.push(b'X');
-                }
-                tmp.extend_from_slice(&this);
-                let keep = |wc: u32| wc == b'.' as u32 || (allow && wc == b'_' as u32) || isw(Class::Alnum, wc, loc);
-                if loc.mbcs() {
-                    // this cannot lengthen the string
-                    let Some(wstr) = mbstowcs(&tmp) else {
-                        return Ok(Err(Diag::error(format!("invalid multibyte string {}", i + 1))));
-                    };
-                    tmp.clear();
-                    for wc in wstr {
-                        crate::raw::inttomb(if keep(wc) { wc } else { b'.' as u32 } as i32, &mut tmp);
-                    }
-                } else {
-                    for b in tmp.iter_mut() {
-                        if !keep(*b as u32) {
-                            *b = b'.';
-                        }
-                    }
-                }
-                // do we have a reserved word? If so the name is invalid
-                let valid = match check_valid_name(rloc, &tmp) {
-                    Ok(v) => v,
-                    Err(msg) => return Ok(Err(Diag::error_bytes(msg))),
-                };
-                if !valid {
-                    tmp.push(b'.');
+                if let Err(d) = make_name_non_ascii(el, i, allow, rloc, loc, &mut tmp) {
+                    return Ok(Err(d));
                 }
                 crate::util::mk_char_checked(cx, &tmp, Encoding::Native)
             };
@@ -1133,7 +1133,7 @@ pub fn do_tolower<const CODE: i32>(
             Ok(Ok(()))
         })?;
         // SHALLOW_DUPLICATE_ATTRIB(y, x): this copies the class, if any
-        attrib::shallow_duplicate_attrib(cx, res, x)?;
+        shallow_duplicate_attrib(cx, res, x)?;
         return Ok(());
     }
     let rloc = cx.locale();
@@ -1218,7 +1218,7 @@ struct TrRange {
 /// `bytes` (tr_build_spec's `const char *`) the range ends compare as
 /// x86's signed `char`.
 // R: character.c:wtr_build_spec, character.c:tr_build_spec
-fn tr_build_spec(cx: &mut Cx, s: &[u32], bytes: bool, fmt: impl Fn(u32, &mut Vec<u8>)) -> RResult<Vec<TrRange>> {
+fn tr_build_spec(cx: &mut Cx, s: &[u32], bytes: bool, fmt: fn(u32, &mut Vec<u8>)) -> RResult<Vec<TrRange>> {
     let key = |c: u32| if bytes { c as u8 as i8 as i64 } else { c as i64 };
     let len = s.len();
     let mut out = Vec::with_capacity(len);
@@ -1313,6 +1313,228 @@ fn chartr_wide_arg(cx: &mut Cx, c: Root<'_>, use_wc: bool, what: &str) -> RResul
     mbstowcs(&s).ok_or_else(|| cx.error(&format!("invalid multibyte string '{what}'")))
 }
 
+fn tr_byte_fmt(c: u32, m: &mut Vec<u8>) {
+    m.push(c as u8);
+}
+
+fn tr_wide_fmt(c: u32, m: &mut Vec<u8>) {
+    crate::raw::inttomb(c as i32, m);
+}
+
+fn build_byte_tr_table(cx: &mut Cx, old_b: &[u8], new_b: &[u8]) -> RResult<[u8; 256]> {
+    let mut xtable: [u8; 256] = std::array::from_fn(|i| i as u8);
+    let o: Vec<u32> = old_b.iter().map(|&b| b as u32).collect();
+    let trs_old = tr_build_spec(cx, &o, true, tr_byte_fmt)?;
+    let nw: Vec<u32> = new_b.iter().map(|&b| b as u32).collect();
+    let trs_new = tr_build_spec(cx, &nw, true, tr_byte_fmt)?;
+    let mut newc = tr_chars(&trs_new, 0xff);
+    for c_old in tr_chars(&trs_old, 0xff).take_while(|&c| c != 0) {
+        match newc.next() {
+            Some(0) | None => return Err(cx.error("'old' is longer than 'new'")),
+            Some(c_new) => xtable[c_old as usize] = c_new as u8,
+        }
+    }
+    Ok(xtable)
+}
+
+#[cold]
+#[inline(never)]
+fn chartr_ascii_non_ascii_elt(
+    el: Char<'_>,
+    i: usize,
+    xtable: &[u8; 256],
+    mbcs: bool,
+    use_wc: bool,
+    rloc: robigo_rtcore::Locale,
+    buf: &mut Vec<u8>,
+) -> Result<Encoding, Diag<'static>> {
+    let marked = |e: Encoding| matches!(e, Encoding::Utf8 | Encoding::Latin1);
+    if mbcs || use_wc {
+        let enc = el.enc();
+        let utf8 = use_wc && enc == Encoding::Utf8;
+        if utf8 {
+            let bytes = el.bytes();
+            if std::str::from_utf8(bytes).is_ok() {
+                buf.resize(bytes.len(), 0);
+                for (dst, &src) in buf.iter_mut().zip(bytes) {
+                    *dst = xtable[src as usize];
+                }
+            } else {
+                let wc = utf8towcs_raw(bytes).map_err(Diag::error_bytes)?;
+                buf.clear();
+                buf.reserve(bytes.len());
+                for c in wc {
+                    let mapped = if c < 128 { xtable[c as usize] as u32 } else { c };
+                    crate::raw::inttomb(mapped as i32, buf);
+                }
+            }
+            Ok(Encoding::Utf8)
+        } else {
+            let xi = to_native(crate::coerce::text(el), rloc)
+                .map_err(|_| Diag::error("translating strings with \"bytes\" encoding is not allowed"))?;
+            if !mbcs && !xi.is_ascii() {
+                return Err(crate::util::not_yet_diag(
+                    None,
+                    "chartr() of a native non-ASCII string in a single-byte locale",
+                ));
+            }
+            if mbstowcs_len(&xi).is_none() {
+                return Err(Diag::error(format!("invalid input multibyte string {}", i + 1)));
+            }
+            buf.resize(xi.len(), 0);
+            for (dst, &src) in buf.iter_mut().zip(xi.iter()) {
+                *dst = xtable[src as usize];
+            }
+            Ok(if marked(enc) && rloc.utf8 { Encoding::Utf8 } else { Encoding::Native })
+        }
+    } else {
+        let xi = to_native(crate::coerce::text(el), rloc)
+            .map_err(|_| Diag::error("translating strings with \"bytes\" encoding is not allowed"))?;
+        buf.resize(xi.len(), 0);
+        for (dst, &src) in buf.iter_mut().zip(xi.iter()) {
+            *dst = xtable[src as usize];
+        }
+        Ok(Encoding::Native)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn chartr_non_ascii_args(
+    cx: &mut Cx,
+    old: Root<'_>,
+    new: Root<'_>,
+    x: Root<'_>,
+    n: usize,
+    out: Out<'_>,
+) -> RResult<()> {
+    let rloc = cx.locale();
+    let mbcs = crate::text::ctype(rloc).mbcs();
+    let marked = |e: Encoding| matches!(e, Encoding::Utf8 | Encoding::Latin1);
+    let use_wc = {
+        let enc0 = |r: Root<'_>, cx: &Cx| r.bind(cx).as_vector::<Char<'_>>().unwrap().get(0).enc();
+        (0..n).any(|i| marked(x.bind(cx).as_vector::<Char<'_>>().unwrap().get(i).enc()))
+            || marked(enc0(old, cx))
+            || marked(enc0(new, cx))
+    };
+    let res = out.root();
+    enum Table {
+        Wide(Vec<(u32, u32)>),
+        Bytes([u8; 256]),
+    }
+    let table = if mbcs || use_wc {
+        let wc = chartr_wide_arg(cx, old, use_wc, "old")?;
+        let trs_old = tr_build_spec(cx, &wc, false, tr_wide_fmt)?;
+        let wc = chartr_wide_arg(cx, new, use_wc, "new")?;
+        let trs_new = tr_build_spec(cx, &wc, false, tr_wide_fmt)?;
+        let mut newc = tr_chars(&trs_new, u32::MAX);
+        let mut xtable: Vec<(u32, u32)> = Vec::new();
+        for c_old in tr_chars(&trs_old, u32::MAX).take_while(|&c| c != 0) {
+            match newc.next() {
+                Some(0) | None => return Err(cx.error("'old' is longer than 'new'")),
+                Some(c_new) => xtable.push((c_old, c_new)),
+            }
+        }
+        xtable.sort_by_key(|&(o, _)| o);
+        let mut tbl: Vec<(u32, u32)> = Vec::with_capacity(xtable.len());
+        for e in xtable {
+            match tbl.last_mut() {
+                Some(l) if l.0 == e.0 => *l = e,
+                _ => tbl.push(e),
+            }
+        }
+        Table::Wide(tbl)
+    } else {
+        let o = native_bytes(cx, old, 0)?;
+        let nw = native_bytes(cx, new, 0)?;
+        Table::Bytes(build_byte_tr_table(cx, &o, &nw)?)
+    };
+    cx.fill_strings(out, n, |cx, fill| {
+        let xv = x.bind(cx).as_vector::<Char<'_>>().unwrap();
+        let na = cx.na_string();
+        let mut cbuf = Vec::with_capacity(64);
+        for i in fill.start()..n {
+            let el = xv.get(i);
+            let ch = if el == na {
+                Ok(na)
+            } else {
+                match &table {
+                    Table::Wide(tbl) => {
+                        let enc = el.enc();
+                        let utf8 = use_wc && enc == Encoding::Utf8;
+                        let mut wc = if utf8 {
+                            match utf8towcs_raw(el.bytes()) {
+                                Ok(w) => w,
+                                Err(msg) => return Ok(Err(Diag::error_bytes(msg))),
+                            }
+                        } else {
+                            let xi = match to_native(crate::coerce::text(el), rloc) {
+                                Ok(b) => b,
+                                Err(_) => {
+                                    return Ok(Err(Diag::error(
+                                        "translating strings with \"bytes\" encoding is not allowed",
+                                    )));
+                                }
+                            };
+                            if !mbcs && !xi.is_ascii() {
+                                return Ok(Err(crate::util::not_yet_diag(
+                                    None,
+                                    "chartr() of a native non-ASCII string in a single-byte locale",
+                                )));
+                            }
+                            match mbstowcs(&xi) {
+                                Some(w) => w,
+                                None => {
+                                    return Ok(Err(Diag::error(format!("invalid input multibyte string {}", i + 1))));
+                                }
+                            }
+                        };
+                        for c in wc.iter_mut() {
+                            if let Ok(k) = tbl.binary_search_by_key(c, |&(o, _)| o) {
+                                *c = tbl[k].1;
+                            }
+                        }
+                        cbuf.clear();
+                        cbuf.reserve(el.bytes().len());
+                        for &c in &wc {
+                            crate::raw::inttomb(c as i32, &mut cbuf);
+                        }
+                        if !utf8 && !mbcs && !cbuf.is_ascii() {
+                            return Ok(Err(crate::util::not_yet_diag(
+                                None,
+                                "chartr() to a non-ASCII character in a single-byte locale",
+                            )));
+                        }
+                        let e = if utf8 || (marked(enc) && rloc.utf8) { Encoding::Utf8 } else { Encoding::Native };
+                        crate::util::mk_char_checked(cx, &cbuf, e)
+                    }
+                    Table::Bytes(xtable) => {
+                        let xi = match to_native(crate::coerce::text(el), rloc) {
+                            Ok(b) => b,
+                            Err(_) => {
+                                return Ok(Err(Diag::error(
+                                    "translating strings with \"bytes\" encoding is not allowed",
+                                )));
+                            }
+                        };
+                        cbuf.resize(xi.len(), 0);
+                        for (dst, &src) in cbuf.iter_mut().zip(xi.iter()) {
+                            *dst = xtable[src as usize];
+                        }
+                        crate::util::mk_char_checked(cx, &cbuf, Encoding::Native)
+                    }
+                }
+            };
+            if fill.put(i, ch)? {
+                return Ok(Ok(()));
+            }
+        }
+        Ok(Ok(()))
+    })?;
+    shallow_duplicate_attrib(cx, res, x)?;
+    Ok(())
+}
+
 /// `.Internal(chartr(old, new, x))`: each string of `x` with the
 /// characters of `old` (with ranges `a-z`) replaced by those of `new` at
 /// the same place; a character `old` names twice maps as its last place
@@ -1345,269 +1567,51 @@ pub fn do_chartr(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
         return Err(not_yet(cx, Some(call), "chartr() of a package ALTREP vector"));
     }
     let n = x.bind(cx).len().unwrap();
-    let rloc = cx.locale();
-    let mbcs = crate::text::ctype(rloc).mbcs();
-    // marked strings are done in Unicode (IS_UTF8, or IS_LATIN1 in a
-    // locale that is not latin1: none here is)
-    let marked = |e: Encoding| matches!(e, Encoding::Utf8 | Encoding::Latin1);
     let old_new_ascii = {
         let o0 = old.bind(cx).as_vector::<Char<'_>>().unwrap().get(0);
         let n0 = new.bind(cx).as_vector::<Char<'_>>().unwrap().get(0);
         o0.is_ascii() && n0.is_ascii()
     };
-    if old_new_ascii {
-        // Fast path: `old` and `new` are both ASCII, so every mapped code
-        // point is `< 0x80` and maps to `< 0x80` via a 256-byte lookup table.
-        // Stream output through `cx.fill_strings` with one reused buffer.
-        let bfmt = |c: u32, m: &mut Vec<u8>| m.push(c as u8);
-        let mut xtable: [u8; 256] = std::array::from_fn(|i| i as u8);
-        let o: Vec<u32> =
-            old.bind(cx).as_vector::<Char<'_>>().unwrap().get(0).bytes().iter().map(|&b| b as u32).collect();
-        let trs_old = tr_build_spec(cx, &o, true, bfmt)?;
-        let nw: Vec<u32> =
-            new.bind(cx).as_vector::<Char<'_>>().unwrap().get(0).bytes().iter().map(|&b| b as u32).collect();
-        let trs_new = tr_build_spec(cx, &nw, true, bfmt)?;
-        let mut newc = tr_chars(&trs_new, 0xff);
-        for c_old in tr_chars(&trs_old, 0xff).take_while(|&c| c != 0) {
-            match newc.next() {
-                Some(0) | None => return Err(cx.error("'old' is longer than 'new'")),
-                Some(c_new) => xtable[c_old as usize] = c_new as u8,
-            }
-        }
-        let use_wc = (0..n).any(|i| marked(x.bind(cx).as_vector::<Char<'_>>().unwrap().get(i).enc()));
-        let res = out.root();
-        cx.fill_strings(out, n, |cx, fill| {
-            let xv = x.bind(cx).as_vector::<Char<'_>>().unwrap();
-            let na = cx.na_string();
-            let mut buf = Vec::with_capacity(64);
-            for i in fill.start()..n {
-                let el = xv.get(i);
-                let ch = if el == na {
-                    Ok(na)
-                } else if el.is_ascii() {
-                    let b = el.bytes();
-                    buf.resize(b.len(), 0);
-                    for (dst, &src) in buf.iter_mut().zip(b) {
-                        *dst = xtable[src as usize];
-                    }
-                    crate::util::mk_char_joined_checked(cx, &buf, true, Encoding::Native)
-                } else if mbcs || use_wc {
-                    let enc = el.enc();
-                    let utf8 = use_wc && enc == Encoding::Utf8;
-                    if utf8 {
-                        let bytes = el.bytes();
-                        if std::str::from_utf8(bytes).is_ok() {
-                            // Valid RFC 3629 UTF-8: bytes < 0x80 are standalone
-                            // ASCII code points; multi-byte bytes >= 0x80 are
-                            // unchanged in `xtable`.
-                            buf.resize(bytes.len(), 0);
-                            for (dst, &src) in buf.iter_mut().zip(bytes) {
-                                *dst = xtable[src as usize];
-                            }
-                        } else {
-                            // Overlong or invalid UTF-8: follow exact utf8towcs.
-                            let wc = match utf8towcs_raw(bytes) {
-                                Ok(w) => w,
-                                Err(msg) => return Ok(Err(Diag::error_bytes(msg))),
-                            };
-                            buf.clear();
-                            buf.reserve(bytes.len());
-                            for c in wc {
-                                let mapped = if c < 128 { xtable[c as usize] as u32 } else { c };
-                                crate::raw::inttomb(mapped as i32, &mut buf);
-                            }
-                        }
-                        crate::util::mk_char_checked(cx, &buf, Encoding::Utf8)
-                    } else {
-                        let xi = match to_native(crate::coerce::text(el), rloc) {
-                            Ok(b) => b,
-                            Err(_) => {
-                                return Ok(Err(Diag::error(
-                                    "translating strings with \"bytes\" encoding is not allowed",
-                                )));
-                            }
-                        };
-                        if !mbcs && !xi.is_ascii() {
-                            return Ok(Err(crate::util::not_yet_diag(
-                                None,
-                                "chartr() of a native non-ASCII string in a single-byte locale",
-                            )));
-                        }
-                        if mbstowcs_len(&xi).is_none() {
-                            return Ok(Err(Diag::error(format!("invalid input multibyte string {}", i + 1))));
-                        }
-                        // `mbrtowc_utf8` rejects overlong forms, so every byte
-                        // `< 0x80` in `xi` is an exact ASCII code point.
-                        buf.resize(xi.len(), 0);
-                        for (dst, &src) in buf.iter_mut().zip(xi.iter()) {
-                            *dst = xtable[src as usize];
-                        }
-                        let e = if marked(enc) && rloc.utf8 { Encoding::Utf8 } else { Encoding::Native };
-                        crate::util::mk_char_checked(cx, &buf, e)
-                    }
-                } else {
-                    let xi = match to_native(crate::coerce::text(el), rloc) {
-                        Ok(b) => b,
-                        Err(_) => {
-                            return Ok(Err(Diag::error("translating strings with \"bytes\" encoding is not allowed")));
-                        }
-                    };
-                    buf.resize(xi.len(), 0);
-                    for (dst, &src) in buf.iter_mut().zip(xi.iter()) {
-                        *dst = xtable[src as usize];
-                    }
-                    crate::util::mk_char_checked(cx, &buf, Encoding::Native)
-                };
-                if fill.put(i, ch)? {
-                    return Ok(Ok(()));
-                }
-            }
-            Ok(Ok(()))
-        })?;
-        // SHALLOW_DUPLICATE_ATTRIB(y, x): this copies the class, if any
-        attrib::shallow_duplicate_attrib(cx, res, x)?;
-        return Ok(());
+    if !old_new_ascii {
+        return chartr_non_ascii_args(cx, old, new, x, n, out);
     }
-    let use_wc = {
-        let enc0 = |r: Root<'_>, cx: &Cx| r.bind(cx).as_vector::<Char<'_>>().unwrap().get(0).enc();
-        (0..n).any(|i| marked(x.bind(cx).as_vector::<Char<'_>>().unwrap().get(i).enc()))
-            || marked(enc0(old, cx))
-            || marked(enc0(new, cx))
-    };
+    let old_b = old.bind(cx).as_vector::<Char<'_>>().unwrap().get(0).bytes().to_vec();
+    let new_b = new.bind(cx).as_vector::<Char<'_>>().unwrap().get(0).bytes().to_vec();
+    let xtable = build_byte_tr_table(cx, &old_b, &new_b)?;
+    let rloc = cx.locale();
+    let mbcs = crate::text::ctype(rloc).mbcs();
+    let marked = |e: Encoding| matches!(e, Encoding::Utf8 | Encoding::Latin1);
+    let use_wc = (0..n).any(|i| marked(x.bind(cx).as_vector::<Char<'_>>().unwrap().get(i).enc()));
     let res = out.root();
-    if mbcs || use_wc {
-        let wfmt = |c: u32, m: &mut Vec<u8>| crate::raw::inttomb(c as i32, m);
-        let wc = chartr_wide_arg(cx, old, use_wc, "old")?;
-        let trs_old = tr_build_spec(cx, &wc, false, wfmt)?;
-        let wc = chartr_wide_arg(cx, new, use_wc, "new")?;
-        let trs_new = tr_build_spec(cx, &wc, false, wfmt)?;
-        let mut newc = tr_chars(&trs_new, u32::MAX);
-        let mut xtable: Vec<(u32, u32)> = Vec::new();
-        for c_old in tr_chars(&trs_old, u32::MAX).take_while(|&c| c != 0) {
-            match newc.next() {
-                Some(0) | None => return Err(cx.error("'old' is longer than 'new'")),
-                Some(c_new) => xtable.push((c_old, c_new)),
-            }
-        }
-        // ISORT (stable) then COMPRESS: of equal c_old the last one stays
-        xtable.sort_by_key(|&(o, _)| o);
-        let mut tbl: Vec<(u32, u32)> = Vec::with_capacity(xtable.len());
-        for e in xtable {
-            match tbl.last_mut() {
-                Some(l) if l.0 == e.0 => *l = e,
-                _ => tbl.push(e),
-            }
-        }
-        cx.fill_strings(out, n, |cx, fill| {
-            let xv = x.bind(cx).as_vector::<Char<'_>>().unwrap();
-            let na = cx.na_string();
-            let mut cbuf = Vec::with_capacity(64);
-            for i in fill.start()..n {
-                let el = xv.get(i);
-                let ch = if el == na {
-                    Ok(na)
-                } else {
-                    let enc = el.enc();
-                    let utf8 = use_wc && enc == Encoding::Utf8;
-                    let mut wc = if utf8 {
-                        match utf8towcs_raw(el.bytes()) {
-                            Ok(w) => w,
-                            Err(msg) => return Ok(Err(Diag::error_bytes(msg))),
-                        }
-                    } else {
-                        let xi = match to_native(crate::coerce::text(el), rloc) {
-                            Ok(b) => b,
-                            Err(_) => {
-                                return Ok(Err(Diag::error(
-                                    "translating strings with \"bytes\" encoding is not allowed",
-                                )));
-                            }
-                        };
-                        if !mbcs && !xi.is_ascii() {
-                            return Ok(Err(crate::util::not_yet_diag(
-                                None,
-                                "chartr() of a native non-ASCII string in a single-byte locale",
-                            )));
-                        }
-                        match mbstowcs(&xi) {
-                            Some(w) => w,
-                            None => return Ok(Err(Diag::error(format!("invalid input multibyte string {}", i + 1)))),
-                        }
-                    };
-                    for c in wc.iter_mut() {
-                        if let Ok(k) = tbl.binary_search_by_key(c, |&(o, _)| o) {
-                            *c = tbl[k].1;
-                        }
-                    }
-                    cbuf.clear();
-                    cbuf.reserve(el.bytes().len());
-                    for &c in &wc {
-                        crate::raw::inttomb(c as i32, &mut cbuf);
-                    }
-                    if !utf8 && !mbcs && !cbuf.is_ascii() {
-                        return Ok(Err(crate::util::not_yet_diag(
-                            None,
-                            "chartr() to a non-ASCII character in a single-byte locale",
-                        )));
-                    }
-                    // mkCharCE(cbuf, CE_UTF8), or markKnown(cbuf, el): a marked
-                    // string comes back UTF-8 in a UTF-8 locale
-                    let e = if utf8 || (marked(enc) && rloc.utf8) { Encoding::Utf8 } else { Encoding::Native };
-                    crate::util::mk_char_checked(cx, &cbuf, e)
-                };
-                if fill.put(i, ch)? {
-                    return Ok(Ok(()));
+    cx.fill_strings(out, n, |cx, fill| {
+        let xv = x.bind(cx).as_vector::<Char<'_>>().unwrap();
+        let na = cx.na_string();
+        let mut buf = Vec::with_capacity(64);
+        for i in fill.start()..n {
+            let el = xv.get(i);
+            let ch = if el == na {
+                Ok(na)
+            } else if el.is_ascii() {
+                let b = el.bytes();
+                buf.resize(b.len(), 0);
+                for (dst, &src) in buf.iter_mut().zip(b) {
+                    *dst = xtable[src as usize];
                 }
-            }
-            Ok(Ok(()))
-        })?;
-    } else {
-        let bfmt = |c: u32, m: &mut Vec<u8>| m.push(c as u8);
-        let mut xtable: [u8; 256] = std::array::from_fn(|i| i as u8);
-        let o = native_bytes(cx, old, 0)?;
-        let o: Vec<u32> = o.iter().map(|&b| b as u32).collect();
-        let trs_old = tr_build_spec(cx, &o, true, bfmt)?;
-        let nw = native_bytes(cx, new, 0)?;
-        let nw: Vec<u32> = nw.iter().map(|&b| b as u32).collect();
-        let trs_new = tr_build_spec(cx, &nw, true, bfmt)?;
-        let mut newc = tr_chars(&trs_new, 0xff);
-        for c_old in tr_chars(&trs_old, 0xff).take_while(|&c| c != 0) {
-            match newc.next() {
-                Some(0) | None => return Err(cx.error("'old' is longer than 'new'")),
-                Some(c_new) => xtable[c_old as usize] = c_new as u8,
+                crate::util::mk_char_joined_checked(cx, &buf, true, Encoding::Native)
+            } else {
+                let e = match chartr_ascii_non_ascii_elt(el, i, &xtable, mbcs, use_wc, rloc, &mut buf) {
+                    Ok(e) => e,
+                    Err(d) => return Ok(Err(d)),
+                };
+                crate::util::mk_char_checked(cx, &buf, e)
+            };
+            if fill.put(i, ch)? {
+                return Ok(Ok(()));
             }
         }
-        cx.fill_strings(out, n, |cx, fill| {
-            let xv = x.bind(cx).as_vector::<Char<'_>>().unwrap();
-            let na = cx.na_string();
-            let mut buf = Vec::with_capacity(64);
-            for i in fill.start()..n {
-                let el = xv.get(i);
-                let ch = if el == na {
-                    Ok(na)
-                } else {
-                    let xi = match to_native(crate::coerce::text(el), rloc) {
-                        Ok(b) => b,
-                        Err(_) => {
-                            return Ok(Err(Diag::error("translating strings with \"bytes\" encoding is not allowed")));
-                        }
-                    };
-                    buf.resize(xi.len(), 0);
-                    for (dst, &src) in buf.iter_mut().zip(xi.iter()) {
-                        *dst = xtable[src as usize];
-                    }
-                    // markKnown(cbuf, el): no string is marked on this path
-                    crate::util::mk_char_checked(cx, &buf, Encoding::Native)
-                };
-                if fill.put(i, ch)? {
-                    return Ok(Ok(()));
-                }
-            }
-            Ok(Ok(()))
-        })?;
-    }
-    // SHALLOW_DUPLICATE_ATTRIB(y, x): this copies the class, if any
-    attrib::shallow_duplicate_attrib(cx, res, x)?;
+        Ok(Ok(()))
+    })?;
+    shallow_duplicate_attrib(cx, res, x)?;
     Ok(())
 }
 
@@ -1777,6 +1781,36 @@ fn substrset_into(
     }
 }
 
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn substrgets_non_ascii(
+    el: Char<'_>,
+    vel: Char<'_>,
+    start: i32,
+    stop: i32,
+    i: usize,
+    vidx: usize,
+    rloc: robigo_rtcore::Locale,
+    buf: &mut Vec<u8>,
+) -> Result<Encoding, Diag<'static>> {
+    let el_enc = el.enc();
+    let v_enc = vel.enc();
+    let v_ascii = vel.is_ascii();
+    let ienc2 = if v_enc != el_enc && !v_ascii { Encoding::Native } else { el_enc };
+    let res = if v_enc != el_enc && !v_ascii {
+        let s1 = to_native(crate::coerce::text(el), rloc)
+            .map_err(|_| Diag::error("translating strings with \"bytes\" encoding is not allowed"))?;
+        let s2 = to_native(crate::coerce::text(vel), rloc)
+            .map_err(|_| Diag::error("translating strings with \"bytes\" encoding is not allowed"))?;
+        substrset_into(rloc, &s1, &s2, ienc2, start, stop, i, vidx, buf)
+    } else {
+        substrset_into(rloc, el.bytes(), vel.bytes(), ienc2, start, stop, i, vidx, buf)
+    };
+    res.map_err(Diag::error)?;
+    Ok(ienc2)
+}
+
 // R: character.c:do_substrgets
 pub fn do_substrgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("substr<-", true).check_arity(cx, call, args)?;
@@ -1833,19 +1867,13 @@ pub fn do_substrgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
         };
         let k = sa_view.len();
         let l = so_view.as_ref().map_or(1, |v| v.len());
-        let sa_slice = sa_view.dataptr_or_null();
-        let so_slice = so_view.as_ref().and_then(|v| v.dataptr_or_null());
         let na = cx.na_string();
         let mut buf = Vec::with_capacity(64);
         for i in fill.start()..len {
-            let mut start = match sa_slice {
-                Some(s) => s[if k == 1 { 0 } else { i % k }],
-                None => sa_view.get(if k == 1 { 0 } else { i % k }),
-            };
-            let mut stop = match (&so_view, so_slice) {
-                (None, _) => i32::MAX,
-                (Some(_), Some(s)) => s[if l == 1 { 0 } else { i % l }],
-                (Some(v), None) => v.get(if l == 1 { 0 } else { i % l }),
+            let mut start = sa_view.get(if k == 1 { 0 } else { i % k });
+            let mut stop = match &so_view {
+                None => i32::MAX,
+                Some(sv) => sv.get(if l == 1 { 0 } else { i % l }),
             };
             let vidx = if vlen == 1 { 0 } else { i % vlen };
             let el = xv.get(i);
@@ -1875,34 +1903,10 @@ pub fn do_substrgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
                     buf.extend_from_slice(&eb[sa_u + copy_len..]);
                     crate::util::mk_char_joined_checked(cx, &buf, true, Encoding::Native)
                 } else {
-                    let el_enc = el.enc();
-                    let v_enc = vel.enc();
-                    let v_ascii = vel.is_ascii();
-                    let ienc2 = if v_enc != el_enc && !v_ascii { Encoding::Native } else { el_enc };
-                    let err = if v_enc != el_enc && !v_ascii {
-                        let s1 = match to_native(crate::coerce::text(el), rloc) {
-                            Ok(b) => b,
-                            Err(_) => {
-                                return Ok(Err(Diag::error(
-                                    "translating strings with \"bytes\" encoding is not allowed",
-                                )));
-                            }
-                        };
-                        let s2 = match to_native(crate::coerce::text(vel), rloc) {
-                            Ok(b) => b,
-                            Err(_) => {
-                                return Ok(Err(Diag::error(
-                                    "translating strings with \"bytes\" encoding is not allowed",
-                                )));
-                            }
-                        };
-                        substrset_into(rloc, &s1, &s2, ienc2, start, stop, i, vidx, &mut buf)
-                    } else {
-                        substrset_into(rloc, eb, vel.bytes(), ienc2, start, stop, i, vidx, &mut buf)
+                    let ienc2 = match substrgets_non_ascii(el, vel, start, stop, i, vidx, rloc, &mut buf) {
+                        Ok(e) => e,
+                        Err(d) => return Ok(Err(d)),
                     };
-                    if let Err(msg) = err {
-                        return Ok(Err(Diag::error(msg)));
-                    }
                     crate::util::mk_char_checked(cx, &buf, ienc2)
                 }
             };
@@ -1912,7 +1916,7 @@ pub fn do_substrgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
         }
         Ok(Ok(()))
     })?;
-    attrib::shallow_duplicate_attrib(cx, res, x)?;
+    shallow_duplicate_attrib(cx, res, x)?;
     Ok(())
 }
 
@@ -2254,6 +2258,66 @@ pub fn do_abbrev(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     })
 }
 
+#[cold]
+#[inline(never)]
+fn strtrim_non_ascii(
+    el: Char<'_>,
+    w: i32,
+    rloc: robigo_rtcore::Locale,
+    buf: &mut Vec<u8>,
+) -> Result<Encoding, Diag<'static>> {
+    let el_enc = el.enc();
+    let native = to_native(crate::coerce::text(el), rloc)
+        .map_err(|_| Diag::error("translating strings with \"bytes\" encoding is not allowed"))?;
+    buf.clear();
+    buf.reserve(native.len());
+    let mut wsum = 0i32;
+    if rloc.utf8 {
+        let mut p = 0usize;
+        while p < native.len() {
+            let (nb, c) = robigo_text::mbrtowc_checked(&native, p, native.len() - p).map_err(Diag::error_bytes)?;
+            if nb == 0 {
+                break;
+            }
+            let w0 = robigo_text::ri18n_wcwidth(c as u32);
+            if w0 < 0 {
+                p += nb;
+                continue;
+            }
+            wsum += w0;
+            if wsum <= w {
+                buf.extend_from_slice(&native[p..p + nb]);
+                p += nb;
+            } else {
+                break;
+            }
+        }
+    } else {
+        for (p, &b) in native.iter().enumerate() {
+            if b >= 0x80 {
+                robigo_text::mbrtowc_checked(&native, p, 1).map_err(Diag::error_bytes)?;
+            }
+            let w0 = robigo_text::ri18n_wcwidth(b as u32);
+            if w0 < 0 {
+                continue;
+            }
+            wsum += w0;
+            if wsum <= w {
+                buf.push(b);
+            } else {
+                break;
+            }
+        }
+    }
+    Ok(if buf.is_ascii() {
+        Encoding::Native
+    } else if matches!(el_enc, Encoding::Utf8 | Encoding::Latin1) {
+        if rloc.utf8 { Encoding::Utf8 } else { Encoding::Latin1 }
+    } else {
+        Encoding::Native
+    })
+}
+
 // R: character.c:do_strtrim
 pub fn do_strtrim(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("strtrim", true).check_arity(cx, call, args)?;
@@ -2321,69 +2385,9 @@ pub fn do_strtrim(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
                         crate::util::mk_char_joined_checked(cx, &b[..end], true, Encoding::Native)
                     }
                 } else {
-                    let el_enc = el.enc();
-                    let native = match to_native(crate::coerce::text(el), rloc) {
-                        Ok(b) => b,
-                        Err(_) => {
-                            return Ok(Err(Diag::error("translating strings with \"bytes\" encoding is not allowed")));
-                        }
-                    };
-                    buf.clear();
-                    buf.reserve(native.len());
-                    let mut wsum = 0i32;
-                    if rloc.utf8 {
-                        let mut p = 0usize;
-                        while p < native.len() {
-                            let (nb, c) = match robigo_text::mbrtowc_checked(&native, p, native.len() - p) {
-                                Ok(r) => r,
-                                Err(msg) => return Ok(Err(Diag::error_bytes(msg))),
-                            };
-                            if nb == 0 {
-                                break;
-                            }
-                            let wc = c as u32;
-                            let w0 = robigo_text::ri18n_wcwidth(wc);
-                            if w0 < 0 {
-                                p += nb;
-                                continue;
-                            }
-                            wsum += w0;
-                            if wsum <= w {
-                                buf.extend_from_slice(&native[p..p + nb]);
-                                p += nb;
-                            } else {
-                                break;
-                            }
-                        }
-                    } else {
-                        for (p, &b) in native.iter().enumerate() {
-                            if b >= 0x80 {
-                                // C locale Mbrtowc(s + p, R_MB_CUR_MAX = 1) formats the rest.
-                                if let Err(msg) = robigo_text::mbrtowc_checked(&native, p, 1) {
-                                    return Ok(Err(Diag::error_bytes(msg)));
-                                }
-                            }
-                            let w0 = robigo_text::ri18n_wcwidth(b as u32);
-                            if w0 < 0 {
-                                continue;
-                            }
-                            wsum += w0;
-                            if wsum <= w {
-                                buf.push(b);
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                    // markKnown(buf, el): any known encoding (UTF-8 or Latin-1) is marked
-                    // with the native locale's encoding (UTF-8 in a UTF-8 locale, Latin-1
-                    // in a Latin-1 locale).
-                    let enc = if buf.is_ascii() {
-                        Encoding::Native
-                    } else if matches!(el_enc, Encoding::Utf8 | Encoding::Latin1) {
-                        if rloc.utf8 { Encoding::Utf8 } else { Encoding::Latin1 }
-                    } else {
-                        Encoding::Native
+                    let enc = match strtrim_non_ascii(el, w, rloc, &mut buf) {
+                        Ok(e) => e,
+                        Err(d) => return Ok(Err(d)),
                     };
                     crate::util::mk_char_checked(cx, &buf, enc)
                 }
@@ -2394,6 +2398,6 @@ pub fn do_strtrim(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
         }
         Ok(Ok(()))
     })?;
-    attrib::shallow_duplicate_attrib(cx, res, x)?;
+    shallow_duplicate_attrib(cx, res, x)?;
     Ok(())
 }

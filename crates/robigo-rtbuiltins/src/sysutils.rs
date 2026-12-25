@@ -278,151 +278,6 @@ pub fn do_l10n_info(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     })
 }
 
-struct Conv {
-    cd: robigo_rtcore::clib::Iconv,
-    from_utf8: bool,
-    /// True when both source and target encodings are strictly ASCII-preserving
-    /// stateless encodings (no BOM, no shift sequences, no transliteration):
-    /// any pure ASCII byte sequence (`0x00..=0x7F`) maps 1:1 to itself.
-    ascii_identity: bool,
-}
-
-/// Encodings where every byte `0x00..=0x7F` encodes the exact ASCII character
-/// identically with no BOM, shift state, or transliteration. `""` is the
-/// isolate's native encoding (`UTF-8` or `ANSI_X3.4-1968`).
-fn is_ascii_compat_encoding(enc: &[u8]) -> bool {
-    enc.is_empty()
-        || enc.eq_ignore_ascii_case(b"UTF-8")
-        || enc.eq_ignore_ascii_case(b"ASCII")
-        || enc.eq_ignore_ascii_case(b"US-ASCII")
-        || enc.eq_ignore_ascii_case(b"ANSI_X3.4-1968")
-        || enc.eq_ignore_ascii_case(b"latin1")
-        || enc.eq_ignore_ascii_case(b"ISO-8859-1")
-        || enc.eq_ignore_ascii_case(b"ISO_8859-1")
-        || enc.eq_ignore_ascii_case(b"ISO8859-1")
-        || enc.eq_ignore_ascii_case(b"CP1252")
-        || enc.eq_ignore_ascii_case(b"WINDOWS-1252")
-}
-
-/// `Riconv_open(to, from)` for `do_iconv` (Linux: `iconv_open`, "utf8"
-/// as UTF-8). The C library reads "" as the process's charset; robigo-rt's
-/// process stays in "C" and the locale is the isolate's, so "" is the
-/// isolate's charset here, as GNU R's is its process's.
-// R: sysutils.c:Riconv_open
-fn riconv_open(utf8_locale: bool, to: &[u8], from: &[u8]) -> Result<Option<robigo_rtcore::clib::Iconv>, Diag<'static>> {
-    let native: &[u8] = if utf8_locale { b"UTF-8" } else { b"ANSI_X3.4-1968" };
-    let fix = |e: &[u8]| -> Vec<u8> {
-        if e.is_empty() {
-            native.to_vec()
-        } else if e.eq_ignore_ascii_case(b"utf8") {
-            b"UTF-8".to_vec()
-        } else {
-            e.to_vec()
-        }
-    };
-    use robigo_rtcore::clib::{Iconv, IconvOpenError};
-    match Iconv::open(&fix(to), &fix(from), utf8_locale) {
-        Ok(cd) => Ok(Some(cd)),
-        Err(IconvOpenError::Unsupported) => Ok(None),
-        Err(IconvOpenError::NoLocale) => {
-            Err(Diag::error("robigo: the C library has no locale object for iconv()'s LC_CTYPE"))
-        }
-    }
-}
-
-struct IconvCache {
-    utf8_locale: bool,
-    from: Vec<u8>,
-    to: Vec<u8>,
-    sub: Option<Vec<u8>>,
-    arg_obj: Option<Conv>,
-    latin1_obj: Option<Conv>,
-    utf8_obj: Option<Conv>,
-}
-
-enum IconvOut<'a> {
-    Failed,
-    Identity,
-    Converted(&'a [u8]),
-}
-
-impl IconvCache {
-    fn unsupported(f: &[u8], t: &[u8]) -> Diag<'static> {
-        Diag::error(format!(
-            "unsupported conversion from '{}' to '{}'",
-            String::from_utf8_lossy(f),
-            String::from_utf8_lossy(t)
-        ))
-    }
-
-    fn convert<'a, 'r>(
-        &mut self,
-        raw_list: bool,
-        enc: Encoding,
-        inp: &[u8],
-        is_ascii: bool,
-        buf: &'a mut Vec<u8>,
-        call: Root<'r>,
-    ) -> Result<IconvOut<'a>, Diag<'r>> {
-        // With 'from = ""', encoding flags are used in preference of native
-        // encoding
-        let obj: &mut Conv = if !raw_list && enc == Encoding::Utf8 && self.from.is_empty() {
-            if self.utf8_obj.is_none() {
-                let mut cd = riconv_open(self.utf8_locale, &self.to, b"UTF-8")?;
-                if cd.is_none() && self.to == b"ASCII//TRANSLIT" {
-                    self.to = b"ASCII".to_vec();
-                    cd = riconv_open(self.utf8_locale, &self.to, b"UTF-8")?;
-                    if self.sub.is_none() {
-                        self.sub = Some(b"c99".to_vec());
-                    }
-                }
-                let Some(cd) = cd else { return Err(Self::unsupported(b"UTF-8", &self.to)) };
-                self.utf8_obj = Some(Conv { cd, from_utf8: true, ascii_identity: is_ascii_compat_encoding(&self.to) });
-            }
-            self.utf8_obj.as_mut().unwrap()
-        } else if !raw_list && enc == Encoding::Latin1 && self.from.is_empty() {
-            if self.latin1_obj.is_none() {
-                let mut cd = riconv_open(self.utf8_locale, &self.to, b"latin1")?;
-                if cd.is_none() && self.to == b"ASCII//TRANSLIT" {
-                    self.to = b"ASCII".to_vec();
-                    cd = riconv_open(self.utf8_locale, &self.to, b"latin1")?;
-                    if self.sub.is_none() {
-                        self.sub = Some(b"?".to_vec());
-                    }
-                }
-                let Some(cd) = cd else { return Err(Self::unsupported(b"latin1", &self.to)) };
-                self.latin1_obj =
-                    Some(Conv { cd, from_utf8: false, ascii_identity: is_ascii_compat_encoding(&self.to) });
-            }
-            self.latin1_obj.as_mut().unwrap()
-        } else {
-            if self.arg_obj.is_none() {
-                let mut cd = riconv_open(self.utf8_locale, &self.to, &self.from)?;
-                if cd.is_none() && self.to == b"ASCII//TRANSLIT" {
-                    self.to = b"ASCII".to_vec();
-                    cd = riconv_open(self.utf8_locale, &self.to, &self.from)?;
-                    if self.sub.is_none() {
-                        self.sub = Some(b"?".to_vec());
-                    }
-                }
-                let Some(cd) = cd else { return Err(Self::unsupported(&self.from, &self.to)) };
-                let from_utf8 = self.from == b"UTF-8" || (self.from.is_empty() && self.utf8_locale);
-                let ascii_identity = is_ascii_compat_encoding(&self.from) && is_ascii_compat_encoding(&self.to);
-                self.arg_obj = Some(Conv { cd, from_utf8, ascii_identity });
-            }
-            self.arg_obj.as_mut().unwrap()
-        };
-        if obj.ascii_identity && is_ascii {
-            return Ok(IconvOut::Identity);
-        }
-        match convert_one(obj, inp, self.sub.as_deref(), &self.from, buf) {
-            Ok(Some(len)) => Ok(IconvOut::Converted(&buf[..len])),
-            Ok(None) => Ok(IconvOut::Failed),
-            Err(what) => Err(crate::util::not_yet_diag(Some(call), what)),
-        }
-    }
-}
-
 /// `.Internal(iconv(x, from, to, sub, mark, toRaw))`: each string (or raw
 /// vector of a list) converted by the C library's `iconv`; what it cannot
 /// convert is NA (NULL with `toRaw`) unless `sub` says what to write
@@ -431,6 +286,307 @@ impl IconvCache {
 /// lists the conversions: NULL on Linux (glibc has no `iconvlist`).
 // R: sysutils.c:do_iconv
 pub fn do_iconv(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    // Helpers are nested inside `do_iconv` so their v0 mangled symbols share
+    // the `robigo_rtbuiltins::sysutils::do_iconv` prefix and stay in
+    // `.text.cold` (crates/robigo-rtapi/rtapi-cold-text.ld).
+    struct Conv {
+        cd: robigo_rtcore::clib::Iconv,
+        from_utf8: bool,
+        ascii_identity: bool,
+    }
+
+    fn is_ascii_compat_encoding(enc: &[u8]) -> bool {
+        const ENCS: &[&[u8]] = &[
+            b"",
+            b"UTF-8",
+            b"ASCII",
+            b"US-ASCII",
+            b"ANSI_X3.4-1968",
+            b"latin1",
+            b"ISO-8859-1",
+            b"ISO_8859-1",
+            b"ISO8859-1",
+            b"CP1252",
+            b"WINDOWS-1252",
+        ];
+        ENCS.iter().any(|e| enc.eq_ignore_ascii_case(e))
+    }
+
+    // R: sysutils.c:Riconv_open
+    fn riconv_open(
+        utf8_locale: bool,
+        to: &[u8],
+        from: &[u8],
+    ) -> Result<Option<robigo_rtcore::clib::Iconv>, Diag<'static>> {
+        let native: &'static [u8] = if utf8_locale { b"UTF-8" } else { b"ANSI_X3.4-1968" };
+        fn fix<'a>(e: &'a [u8], native: &'static [u8]) -> &'a [u8] {
+            if e.is_empty() {
+                native
+            } else if e.eq_ignore_ascii_case(b"utf8") {
+                b"UTF-8"
+            } else {
+                e
+            }
+        }
+        use robigo_rtcore::clib::{Iconv, IconvOpenError};
+        match Iconv::open(fix(to, native), fix(from, native), utf8_locale) {
+            Ok(cd) => Ok(Some(cd)),
+            Err(IconvOpenError::Unsupported) => Ok(None),
+            Err(IconvOpenError::NoLocale) => {
+                Err(Diag::error("robigo: the C library has no locale object for iconv()'s LC_CTYPE"))
+            }
+        }
+    }
+
+    struct IconvCache {
+        utf8_locale: bool,
+        from: Vec<u8>,
+        to: Vec<u8>,
+        sub: Option<Vec<u8>>,
+        arg_obj: Option<Conv>,
+        latin1_obj: Option<Conv>,
+        utf8_obj: Option<Conv>,
+    }
+
+    enum IconvOut<'a> {
+        Failed,
+        Identity,
+        Converted(&'a [u8]),
+    }
+
+    impl IconvCache {
+        #[cold]
+        #[inline(never)]
+        fn open_one(
+            utf8_locale: bool,
+            src: &[u8],
+            to: &mut Vec<u8>,
+            sub: &mut Option<Vec<u8>>,
+            fallback_sub: &[u8],
+            from_utf8: bool,
+        ) -> Result<Conv, Diag<'static>> {
+            let mut cd = riconv_open(utf8_locale, to, src)?;
+            if cd.is_none() && to.as_slice() == b"ASCII//TRANSLIT" {
+                *to = b"ASCII".to_vec();
+                cd = riconv_open(utf8_locale, to, src)?;
+                if sub.is_none() {
+                    *sub = Some(fallback_sub.to_vec());
+                }
+            }
+            let Some(cd) = cd else {
+                return Err(Diag::error(format!(
+                    "unsupported conversion from '{}' to '{}'",
+                    String::from_utf8_lossy(src),
+                    String::from_utf8_lossy(to),
+                )));
+            };
+            let ascii_identity = is_ascii_compat_encoding(src) && is_ascii_compat_encoding(to);
+            Ok(Conv { cd, from_utf8, ascii_identity })
+        }
+
+        fn convert<'a, 'r>(
+            &mut self,
+            raw_list: bool,
+            enc: Encoding,
+            inp: &[u8],
+            is_ascii: bool,
+            buf: &'a mut Vec<u8>,
+            call: Root<'r>,
+        ) -> Result<IconvOut<'a>, Diag<'r>> {
+            // With 'from = ""', encoding flags are used in preference of native encoding
+            let obj: &mut Conv = if !raw_list && enc == Encoding::Utf8 && self.from.is_empty() {
+                if self.utf8_obj.is_none() {
+                    self.utf8_obj =
+                        Some(Self::open_one(self.utf8_locale, b"UTF-8", &mut self.to, &mut self.sub, b"c99", true)?);
+                }
+                self.utf8_obj.as_mut().unwrap()
+            } else if !raw_list && enc == Encoding::Latin1 && self.from.is_empty() {
+                if self.latin1_obj.is_none() {
+                    self.latin1_obj =
+                        Some(Self::open_one(self.utf8_locale, b"latin1", &mut self.to, &mut self.sub, b"?", false)?);
+                }
+                self.latin1_obj.as_mut().unwrap()
+            } else {
+                if self.arg_obj.is_none() {
+                    let from_utf8 = self.from == b"UTF-8" || (self.from.is_empty() && self.utf8_locale);
+                    self.arg_obj = Some(Self::open_one(
+                        self.utf8_locale,
+                        &self.from,
+                        &mut self.to,
+                        &mut self.sub,
+                        b"?",
+                        from_utf8,
+                    )?);
+                }
+                self.arg_obj.as_mut().unwrap()
+            };
+            if obj.ascii_identity && is_ascii {
+                return Ok(IconvOut::Identity);
+            }
+            match convert_one(obj, inp, self.sub.as_deref(), &self.from, buf) {
+                Ok(Some(len)) => Ok(IconvOut::Converted(&buf[..len])),
+                Ok(None) => Ok(IconvOut::Failed),
+                Err(what) => Err(crate::util::not_yet_diag(Some(call), what)),
+            }
+        }
+    }
+
+    // R: memory.c:R_AllocStringBuffer
+    fn string_buffer_size(cur: usize, blen: usize) -> usize {
+        const BSIZE: usize = 8192;
+        if blen < cur {
+            return cur;
+        }
+        let blen1 = blen + 1;
+        let b = (blen1 / BSIZE) * BSIZE;
+        if b < blen1 { b + BSIZE } else { b }
+    }
+
+    fn write_unicode_sub(dst: &mut [u8], ucs: u32, unicode_style: bool) -> usize {
+        const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+        const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+        if unicode_style {
+            let mut digits = [0u8; 8];
+            let mut n = 0usize;
+            let mut v = ucs;
+            while v > 0 || n < 4 {
+                digits[n] = HEX_UPPER[(v & 0xf) as usize];
+                v >>= 4;
+                n += 1;
+            }
+            dst[0..3].copy_from_slice(b"<U+");
+            for k in 0..n {
+                dst[3 + k] = digits[n - 1 - k];
+            }
+            dst[3 + n] = b'>';
+            n + 4
+        } else if ucs < 65536 {
+            dst[0] = b'\\';
+            dst[1] = b'u';
+            for k in 0..4 {
+                dst[2 + k] = HEX_LOWER[((ucs >> (12 - 4 * k)) & 0xf) as usize];
+            }
+            6
+        } else {
+            dst[0] = b'\\';
+            dst[1] = b'U';
+            for k in 0..8 {
+                dst[2 + k] = HEX_LOWER[((ucs >> (28 - 4 * k)) & 0xf) as usize];
+            }
+            10
+        }
+    }
+
+    // R: sysutils.c:do_iconv
+    #[inline(never)]
+    fn convert_one(
+        obj: &mut Conv,
+        inp: &[u8],
+        sub: Option<&[u8]>,
+        from: &[u8],
+        buf: &mut Vec<u8>,
+    ) -> Result<Option<usize>, &'static str> {
+        use robigo_rtcore::clib::IconvStop;
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        if buf.is_empty() {
+            buf.resize(string_buffer_size(0, 0), 0);
+        }
+        'top_of_loop: loop {
+            let mut pos = 0;
+            let (mut o, mut outb) = (0usize, buf.len() - 1);
+            // First initialize output
+            let (_, w, _) = obj.cd.iconv(None, &mut buf[o..o + outb]);
+            o += w;
+            outb -= w;
+            // next_char:
+            loop {
+                // Then convert input
+                let (k, w, stop) = obj.cd.iconv(Some(&inp[pos..]), &mut buf[o..o + outb]);
+                pos += k;
+                o += w;
+                outb -= w;
+                let grow = |buf: &mut Vec<u8>| {
+                    let next = string_buffer_size(buf.len(), 2 * buf.len());
+                    buf.resize(next, 0);
+                };
+                match (stop, sub) {
+                    (None, _) => {
+                        // (res != -1 && inb == 0)
+                        return Ok((pos == inp.len()).then_some(o));
+                    }
+                    (Some(IconvStop::TooBig), _) => {
+                        grow(buf);
+                        continue 'top_of_loop;
+                    }
+                    (Some(_), None) => return Ok(None),
+                    (Some(_), Some(sub)) => {
+                        // (EILSEQ or EINVAL: it seems this gets thrown for
+                        // non-convertible input too)
+                        let left = inp.len() - pos;
+                        if obj.from_utf8 && (sub == b"Unicode" || sub == b"c99") {
+                            if outb < if sub == b"Unicode" { 13 } else { 11 } {
+                                grow(buf);
+                                continue 'top_of_loop;
+                            }
+                            let (clen, wc) = robigo_text::utf8toucs(inp, pos);
+                            if !(clen > 0 && left >= clen as usize) {
+                                // (GNU R goes to next_char without consuming:
+                                // it loops for ever on what is not UTF-8)
+                                return Err("iconv() with sub = \"Unicode\" or \"c99\" of input that is not UTF-8");
+                            }
+                            let ucs = if robigo_text::is_high_surrogate(wc) {
+                                robigo_text::utf8toucs32(wc, inp, pos)
+                            } else {
+                                wc as u32
+                            };
+                            pos += clen as usize;
+                            let n = write_unicode_sub(&mut buf[o..], ucs, sub == b"Unicode");
+                            o += n;
+                            outb -= n;
+                            continue;
+                        }
+                        let pick = |p: &[u8], n: usize| from.len() >= n && from[..n].eq_ignore_ascii_case(p);
+                        let unit = if pick(b"UTF-16", 6) || pick(b"UCS-2", 5) {
+                            2
+                        } else if pick(b"UTF-32", 6) || pick(b"UCS-4", 5) {
+                            4
+                        } else {
+                            1
+                        };
+                        let mut u = 0;
+                        while u < unit && pos < inp.len() {
+                            if sub == b"byte" {
+                                if outb < 5 {
+                                    grow(buf);
+                                    continue 'top_of_loop;
+                                }
+                                let b = inp[pos];
+                                buf[o..o + 4].copy_from_slice(&[
+                                    b'<',
+                                    HEX[(b >> 4) as usize],
+                                    HEX[(b & 0x0f) as usize],
+                                    b'>',
+                                ]);
+                                o += 4;
+                                outb -= 4;
+                            } else {
+                                if outb < sub.len() {
+                                    grow(buf);
+                                    continue 'top_of_loop;
+                                }
+                                buf[o..o + sub.len()].copy_from_slice(sub);
+                                o += sub.len();
+                                outb -= sub.len();
+                            }
+                            pos += 1;
+                            u += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     crate::row!("iconv", true).check_arity(cx, call, args)?;
     let x = args.root(0);
     if x.bind(cx).sexptype() == NILSXP {
@@ -542,14 +698,12 @@ pub fn do_iconv(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
                     Err(d) => return Ok(Err(d)),
                 };
                 let v = match conv {
-                    IconvOut::Identity => {
-                        if inp.len() >= LARGE && cx.gc_due() {
-                            Err(NeedGc::new(RAWSXP, inp.len()))
-                        } else {
-                            cx.alloc_copy(inp).map(|v| v.finish().into())
-                        }
-                    }
-                    IconvOut::Converted(b) => {
+                    IconvOut::Identity | IconvOut::Converted(_) => {
+                        let b = match conv {
+                            IconvOut::Identity => inp,
+                            IconvOut::Converted(b) => b,
+                            IconvOut::Failed => unreachable!(),
+                        };
                         if b.len() >= LARGE && cx.gc_due() {
                             Err(NeedGc::new(RAWSXP, b.len()))
                         } else {
@@ -641,150 +795,8 @@ pub fn do_iconv(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
             Ok(Ok(()))
         })?;
     }
-    crate::attrib::shallow_duplicate_attrib(cx, res, x)?;
+    crate::character::shallow_duplicate_attrib(cx, res, x)?;
     Ok(())
-}
-
-// R: memory.c:R_AllocStringBuffer
-fn string_buffer_size(cur: usize, blen: usize) -> usize {
-    const BSIZE: usize = 8192;
-    if blen < cur {
-        return cur;
-    }
-    let blen1 = blen + 1;
-    let b = (blen1 / BSIZE) * BSIZE;
-    if b < blen1 { b + BSIZE } else { b }
-}
-
-/// One element through `obj`, do_iconv's loop from `top_of_loop` reusing
-/// `buf` across elements (as GNU R's `cbuff` does): a full buffer is doubled
-/// and the element converted again from the start, after the reset of the
-/// descriptor's state (whose shift sequence then starts the output, as in
-/// GNU R). Returns the number of output bytes written to `buf[..o]`, `None`
-/// when the conversion stopped with no `sub`, or the not-implemented case
-/// GNU R loops on for ever.
-// R: sysutils.c:do_iconv
-fn convert_one(
-    obj: &mut Conv,
-    inp: &[u8],
-    sub: Option<&[u8]>,
-    from: &[u8],
-    buf: &mut Vec<u8>,
-) -> Result<Option<usize>, &'static str> {
-    use robigo_rtcore::clib::IconvStop;
-    use std::io::Write;
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    if buf.is_empty() {
-        buf.resize(string_buffer_size(0, 0), 0);
-    }
-    'top_of_loop: loop {
-        let mut pos = 0;
-        let (mut o, mut outb) = (0usize, buf.len() - 1);
-        // First initialize output
-        let (_, w, _) = obj.cd.iconv(None, &mut buf[o..o + outb]);
-        o += w;
-        outb -= w;
-        // next_char:
-        loop {
-            // Then convert input
-            let (k, w, stop) = obj.cd.iconv(Some(&inp[pos..]), &mut buf[o..o + outb]);
-            pos += k;
-            o += w;
-            outb -= w;
-            let grow = |buf: &mut Vec<u8>| {
-                let next = string_buffer_size(buf.len(), 2 * buf.len());
-                buf.resize(next, 0);
-            };
-            match (stop, sub) {
-                (None, _) => {
-                    // (res != -1 && inb == 0)
-                    return Ok((pos == inp.len()).then_some(o));
-                }
-                (Some(IconvStop::TooBig), _) => {
-                    grow(buf);
-                    continue 'top_of_loop;
-                }
-                (Some(_), None) => return Ok(None),
-                (Some(_), Some(sub)) => {
-                    // (EILSEQ or EINVAL: it seems this gets thrown for
-                    // non-convertible input too)
-                    let left = inp.len() - pos;
-                    if obj.from_utf8 && (sub == b"Unicode" || sub == b"c99") {
-                        if outb < if sub == b"Unicode" { 13 } else { 11 } {
-                            grow(buf);
-                            continue 'top_of_loop;
-                        }
-                        let (clen, wc) = robigo_text::utf8toucs(inp, pos);
-                        if !(clen > 0 && left >= clen as usize) {
-                            // (GNU R goes to next_char without consuming:
-                            // it loops for ever on what is not UTF-8)
-                            return Err("iconv() with sub = \"Unicode\" or \"c99\" of input that is not UTF-8");
-                        }
-                        let ucs = if robigo_text::is_high_surrogate(wc) {
-                            robigo_text::utf8toucs32(wc, inp, pos)
-                        } else {
-                            wc as u32
-                        };
-                        pos += clen as usize;
-                        let mut tmp = [0u8; 16];
-                        let mut cur = std::io::Cursor::new(&mut tmp[..]);
-                        match (sub == b"Unicode", ucs < 65536) {
-                            (true, _) => {
-                                let _ = write!(cur, "<U+{ucs:04X}>");
-                            }
-                            (false, true) => {
-                                let _ = write!(cur, "\\u{ucs:04x}");
-                            }
-                            (false, false) => {
-                                let _ = write!(cur, "\\U{ucs:08x}");
-                            }
-                        }
-                        let n = cur.position() as usize;
-                        buf[o..o + n].copy_from_slice(&tmp[..n]);
-                        o += n;
-                        outb -= n;
-                        continue;
-                    }
-                    let pick = |p: &[u8], n: usize| from.len() >= n && from[..n].eq_ignore_ascii_case(p);
-                    let unit = if pick(b"UTF-16", 6) || pick(b"UCS-2", 5) {
-                        2
-                    } else if pick(b"UTF-32", 6) || pick(b"UCS-4", 5) {
-                        4
-                    } else {
-                        1
-                    };
-                    let mut u = 0;
-                    while u < unit && pos < inp.len() {
-                        if sub == b"byte" {
-                            if outb < 5 {
-                                grow(buf);
-                                continue 'top_of_loop;
-                            }
-                            let b = inp[pos];
-                            buf[o..o + 4].copy_from_slice(&[
-                                b'<',
-                                HEX[(b >> 4) as usize],
-                                HEX[(b & 0x0f) as usize],
-                                b'>',
-                            ]);
-                            o += 4;
-                            outb -= 4;
-                        } else {
-                            if outb < sub.len() {
-                                grow(buf);
-                                continue 'top_of_loop;
-                            }
-                            buf[o..o + sub.len()].copy_from_slice(sub);
-                            o += sub.len();
-                            outb -= sub.len();
-                        }
-                        pos += 1;
-                        u += 1;
-                    }
-                }
-            }
-        }
-    }
 }
 
 /// R's locale category numbers (`Sys.getlocale`'s `category` index):

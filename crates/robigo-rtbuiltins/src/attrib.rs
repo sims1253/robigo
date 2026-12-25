@@ -249,40 +249,6 @@ impl<'g> Attrs<'g> {
     }
 }
 
-/// `SHALLOW_DUPLICATE_ATTRIB(dst, src)` onto a rooted result (e.g. after
-/// [`Cx::fill_strings`] or [`Cx::fill_list`]). Copies attributes, the S3
-/// `OBJECT` bit, and the S4 bit when `src` has attributes.
-// R: attrib.c:shallow_duplicate
-pub fn shallow_duplicate_attrib(cx: &mut Cx, dst: Root<'_>, src: Root<'_>) -> RResult<()> {
-    if !has_attrib(src.bind(cx)) {
-        return Ok(());
-    }
-    cx.scope(|cx, s| {
-        let (object, s4) = {
-            let mut a = Attrs::new();
-            a.copy_all(src.bind(cx));
-            (a.object(), a.s4())
-        };
-        let al = s.capture(cx, |cx, o| {
-            cx.build(o, |cx| {
-                let mut a = Attrs::new();
-                a.copy_all(src.bind(cx));
-                a.pairlist(cx)
-            })
-        })?;
-        if al.bind(cx).sexptype() != NILSXP {
-            cx.set_attrib_list(dst, al);
-        }
-        if object {
-            cx.set_object_bit(dst, true);
-        }
-        if let Some(b) = s4 {
-            cx.set_s4_bit(dst, b);
-        }
-        Ok(())
-    })
-}
-
 // ---- the attribute readers (attrib.c, objects.c), B2b ------------------------
 
 use crate::coerce::dispatch_or_eval;
