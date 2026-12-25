@@ -1,0 +1,24 @@
+[1] TRUE
+[1] TRUE
+[1] 99
+$names
+[1] "x"
+
+$class
+[1] "data.frame"
+
+$row.names
+[1] 1 2 3
+
+$dim
+[1] 2
+
+$dimnames
+$dimnames[[1]]
+[1] "x" "y"
+
+
+$names
+[1] "a" "" 
+
+NULL
