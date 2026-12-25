@@ -988,6 +988,18 @@ pub fn do_logic3<const CODE: i32>(
     cx.build_scalar(out, Lgl(ans))
 }
 
+// R: summary.c:do_pmin
+// Matches GNU R's:
+//   if ((narm && ISNAN(ra[i])) ||
+//       (!ISNAN(ra[i]) && !ISNAN(tmp) && (is_max ? tmp > ra[i] : tmp < ra[i])) ||
+//       (!narm && ISNAN(tmp)))
+//       ra[i] = tmp;
+// Note that when both `a` and `b` are NaN/NA_real_, GNU R overwrites `a` with
+// `b` for BOTH `na.rm = TRUE` and `na.rm = FALSE` (e.g.
+// `pmin(c(1, NA_real_), NaN, na.rm = TRUE)` yields `c(1, NaN)` while
+// `pmin(c(1, NaN), NA_real_, na.rm = TRUE)` yields `c(1, NA_real_)`).
+// For equal finite values such as `-0.0` and `+0.0`, strict `>` / `<` is false
+// so `a`'s sign bit is preserved verbatim.
 #[inline(always)]
 fn pminmax_f64<const IS_MAX: bool, const NARM: bool>(a: f64, b: f64) -> f64 {
     let m = if IS_MAX {
@@ -1085,6 +1097,10 @@ fn pminmax_i32_non_na_s<const IS_MAX: bool, const NARM: bool>(a: i32, s: i32) ->
 fn fill_recycled_nonempty<T: Copy>(dst: &mut [T], src: &[T]) {
     let n = dst.len();
     let slen = src.len();
+    debug_assert!(!src.is_empty(), "fill_recycled_nonempty called with empty source");
+    if n == 0 || slen == 0 {
+        return;
+    }
     if slen == 1 {
         dst.fill(src[0]);
     } else if slen >= n {
@@ -1098,6 +1114,27 @@ fn fill_recycled_nonempty<T: Copy>(dst: &mut [T], src: &[T]) {
             filled += take;
         }
     }
+}
+
+#[inline]
+fn compact_intseq_no_na(len: usize, first: f64, inc: f64) -> bool {
+    if len == 0 {
+        return true;
+    }
+    let min_valid = (NA_INTEGER as i64) + 1;
+    let max_valid = i32::MAX as i64;
+    if !first.is_finite() || !inc.is_finite() || first.fract() != 0.0 || inc.fract() != 0.0 {
+        return false;
+    }
+    let n1 = first as i64;
+    let step = inc as i64;
+    let Some(span) = step.checked_mul((len - 1) as i64) else {
+        return false;
+    };
+    let Some(n2) = n1.checked_add(span) else {
+        return false;
+    };
+    (min_valid..=max_valid).contains(&n1) && (min_valid..=max_valid).contains(&n2)
 }
 
 fn pmin_real_fold<const IS_MAX: bool, const NARM: bool>(dst: &mut [f64], rhs: &[f64]) {
@@ -1143,9 +1180,17 @@ fn pmin_real_exec<'g, const IS_MAX: bool, const NARM: bool>(
             let (clen, first, inc) = p0.compact_info();
             if clen == len {
                 let s = p1.as_vector::<f64>().unwrap().as_slice().unwrap()[0];
+                let seq_finite = first.is_finite() && inc.is_finite();
                 return if s.is_nan() {
                     if NARM {
-                        cx.alloc_with::<f64>(len, |i| first + inc * (i as f64))
+                        if seq_finite {
+                            cx.alloc_with::<f64>(len, |i| first + inc * (i as f64))
+                        } else {
+                            cx.alloc_with::<f64>(len, |i| {
+                                let a = first + inc * (i as f64);
+                                if a.is_nan() { s } else { a }
+                            })
+                        }
                     } else {
                         cx.alloc_with::<f64>(len, |_| s)
                     }
@@ -1157,11 +1202,17 @@ fn pmin_real_exec<'g, const IS_MAX: bool, const NARM: bool>(
             let (clen, first, inc) = p1.compact_info();
             if clen == len {
                 let s = p0.as_vector::<f64>().unwrap().as_slice().unwrap()[0];
+                let seq_finite = first.is_finite() && inc.is_finite();
                 return if s.is_nan() {
                     if NARM {
                         cx.alloc_with::<f64>(len, |i| first + inc * (i as f64))
-                    } else {
+                    } else if seq_finite {
                         cx.alloc_with::<f64>(len, |_| s)
+                    } else {
+                        cx.alloc_with::<f64>(len, |i| {
+                            let b = first + inc * (i as f64);
+                            if b.is_nan() { b } else { s }
+                        })
                     }
                 } else {
                     cx.alloc_with::<f64>(len, |i| pminmax_f64_non_nan_l::<IS_MAX, NARM>(s, first + inc * (i as f64)))
@@ -1268,10 +1319,15 @@ fn pmin_int_exec<'g, const IS_MAX: bool, const NARM: bool>(
                 } else {
                     cx.alloc_with::<i32>(len, |_| NA_INTEGER)
                 }
-            } else {
+            } else if compact_intseq_no_na(clen, first, inc) {
                 cx.alloc_with::<i32>(len, |i| {
                     let a = n1.wrapping_add(step.wrapping_mul(i as i32));
                     if IS_MAX { a.max(s) } else { a.min(s) }
+                })
+            } else {
+                cx.alloc_with::<i32>(len, |i| {
+                    let a = n1.wrapping_add(step.wrapping_mul(i as i32));
+                    pminmax_i32_non_na_s::<IS_MAX, NARM>(a, s)
                 })
             };
         }
@@ -1589,4 +1645,103 @@ pub fn do_first_min<const CODE: i32>(
             }
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gnur_pminmax_f64(is_max: bool, narm: bool, mut a: f64, b: f64) -> f64 {
+        // Direct transcription of GNU R 4.6.2 `src/main/summary.c:do_pmin`.
+        let better = if is_max { b > a } else { b < a };
+        if (narm && a.is_nan()) || (!a.is_nan() && !b.is_nan() && better) || (!narm && b.is_nan()) {
+            a = b;
+        }
+        a
+    }
+
+    #[test]
+    fn pminmax_f64_matches_gnur_for_na_nan_and_signed_zero() {
+        let vals = [NA_REAL, f64::NAN, -0.0, 0.0, -1.0, 1.0, f64::NEG_INFINITY, f64::INFINITY];
+        for &a in &vals {
+            for &b in &vals {
+                assert_eq!(pminmax_f64::<false, false>(a, b).to_bits(), gnur_pminmax_f64(false, false, a, b).to_bits());
+                assert_eq!(pminmax_f64::<false, true>(a, b).to_bits(), gnur_pminmax_f64(false, true, a, b).to_bits());
+                assert_eq!(pminmax_f64::<true, false>(a, b).to_bits(), gnur_pminmax_f64(true, false, a, b).to_bits());
+                assert_eq!(pminmax_f64::<true, true>(a, b).to_bits(), gnur_pminmax_f64(true, true, a, b).to_bits());
+                if !b.is_nan() {
+                    assert_eq!(
+                        pminmax_f64_non_nan_r::<false, false>(a, b).to_bits(),
+                        gnur_pminmax_f64(false, false, a, b).to_bits()
+                    );
+                    assert_eq!(
+                        pminmax_f64_non_nan_r::<false, true>(a, b).to_bits(),
+                        gnur_pminmax_f64(false, true, a, b).to_bits()
+                    );
+                    assert_eq!(
+                        pminmax_f64_non_nan_r::<true, false>(a, b).to_bits(),
+                        gnur_pminmax_f64(true, false, a, b).to_bits()
+                    );
+                    assert_eq!(
+                        pminmax_f64_non_nan_r::<true, true>(a, b).to_bits(),
+                        gnur_pminmax_f64(true, true, a, b).to_bits()
+                    );
+                }
+                if !a.is_nan() {
+                    assert_eq!(
+                        pminmax_f64_non_nan_l::<false, false>(a, b).to_bits(),
+                        gnur_pminmax_f64(false, false, a, b).to_bits()
+                    );
+                    assert_eq!(
+                        pminmax_f64_non_nan_l::<false, true>(a, b).to_bits(),
+                        gnur_pminmax_f64(false, true, a, b).to_bits()
+                    );
+                    assert_eq!(
+                        pminmax_f64_non_nan_l::<true, false>(a, b).to_bits(),
+                        gnur_pminmax_f64(true, false, a, b).to_bits()
+                    );
+                    assert_eq!(
+                        pminmax_f64_non_nan_l::<true, true>(a, b).to_bits(),
+                        gnur_pminmax_f64(true, true, a, b).to_bits()
+                    );
+                }
+            }
+        }
+        // Explicit check of GNU R's `NA_real_` vs `NaN` overwrite under `na.rm = TRUE`.
+        assert_eq!(pminmax_f64::<false, true>(NA_REAL, f64::NAN).to_bits(), f64::NAN.to_bits());
+        assert_eq!(pminmax_f64::<true, true>(NA_REAL, f64::NAN).to_bits(), f64::NAN.to_bits());
+        assert_eq!(pminmax_f64::<false, true>(f64::NAN, NA_REAL).to_bits(), NA_REAL.to_bits());
+        assert_eq!(pminmax_f64::<true, true>(f64::NAN, NA_REAL).to_bits(), NA_REAL.to_bits());
+    }
+
+    #[test]
+    fn compact_intseq_no_na_boundary_checks() {
+        assert!(compact_intseq_no_na(0, NA_INTEGER as f64, 1.0));
+        assert!(compact_intseq_no_na(10_000_000, 1.0, 1.0));
+        assert!(compact_intseq_no_na(3, (NA_INTEGER + 1) as f64, 1.0));
+        assert!(compact_intseq_no_na(3, i32::MAX as f64, -1.0));
+        // Hits NA_INTEGER at start or end, or wraps past i32::MAX.
+        assert!(!compact_intseq_no_na(2, NA_INTEGER as f64, 1.0));
+        assert!(!compact_intseq_no_na(2, (NA_INTEGER + 1) as f64, -1.0));
+        assert!(!compact_intseq_no_na(2, i32::MAX as f64, 1.0));
+        assert!(!compact_intseq_no_na(2, f64::NAN, 1.0));
+        // When NA_INTEGER is present, `pminmax_i32_non_na_s` preserves NA semantics.
+        assert_eq!(pminmax_i32_non_na_s::<true, false>(NA_INTEGER, 5), NA_INTEGER);
+        assert_eq!(pminmax_i32_non_na_s::<true, true>(NA_INTEGER, 5), 5);
+        assert_eq!(pminmax_i32_non_na_s::<false, false>(NA_INTEGER, 5), NA_INTEGER);
+        assert_eq!(pminmax_i32_non_na_s::<false, true>(NA_INTEGER, 5), 5);
+    }
+
+    #[test]
+    fn fill_recycled_nonempty_handles_all_ratios() {
+        let mut dst = [0i32; 7];
+        fill_recycled_nonempty(&mut dst, &[1, 2, 3]);
+        assert_eq!(dst, [1, 2, 3, 1, 2, 3, 1]);
+        fill_recycled_nonempty(&mut dst, &[9]);
+        assert_eq!(dst, [9; 7]);
+        fill_recycled_nonempty(&mut dst, &[10, 11, 12, 13, 14, 15, 16, 17]);
+        assert_eq!(dst, [10, 11, 12, 13, 14, 15, 16]);
+        let mut empty: [i32; 0] = [];
+        fill_recycled_nonempty(&mut empty, &[1, 2]);
+    }
 }
