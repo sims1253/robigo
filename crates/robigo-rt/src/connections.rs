@@ -400,11 +400,44 @@ struct XzReader {
     len: usize,
     eof: bool,
     done: bool,
+    /// Read-ahead decoded output buffer populated by `read_buffered`.
+    obuf: Vec<u8>,
+    opos: usize,
+    oend: usize,
+    ahead_warn: Option<&'static str>,
 }
 
 impl XzReader {
     // R: connections.c:xzfile_read
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<GzStep> {
+        if out.is_empty() {
+            return Ok(GzStep::Done(0));
+        }
+        let mut given = 0usize;
+        let avail = self.oend - self.opos;
+        if avail > 0 {
+            let take = avail.min(out.len());
+            out[..take].copy_from_slice(&self.obuf[self.opos..self.opos + take]);
+            self.opos += take;
+            given = take;
+            if given == out.len() {
+                return Ok(GzStep::Done(given));
+            }
+        }
+        if let Some(msg) = self.ahead_warn.take() {
+            return Ok(GzStep::Warn(msg, Cont::Ret(given)));
+        }
+        if self.done {
+            return Ok(GzStep::Done(given));
+        }
+        match self.read_raw_into(&mut out[given..])? {
+            GzStep::Done(k) => Ok(GzStep::Done(given + k)),
+            GzStep::Warn(msg, Cont::Ret(k)) => Ok(GzStep::Warn(msg, Cont::Ret(given + k))),
+            other => Ok(other),
+        }
+    }
+
+    fn read_raw_into(&mut self, out: &mut [u8]) -> std::io::Result<GzStep> {
         if out.is_empty() || self.done {
             return Ok(GzStep::Done(0));
         }
@@ -460,6 +493,105 @@ impl XzReader {
                     return Ok(GzStep::Warn(msg, Cont::Ret(given)));
                 }
             }
+        }
+    }
+
+    #[inline(never)]
+    fn read_buffered(&mut self, need: usize, dst: &mut Vec<u8>, held: &mut Vec<Held>) -> Result<usize, String> {
+        const CHUNK: usize = 32 * 1024;
+        let avail = self.oend - self.opos;
+        if avail >= need {
+            let take = if dst.try_reserve(avail).is_ok() {
+                avail
+            } else if dst.try_reserve(need).is_ok() {
+                need
+            } else {
+                return Err("cannot allocate memory to read from connection".into());
+            };
+            dst.extend_from_slice(&self.obuf[self.opos..self.opos + take]);
+            self.opos += take;
+            return Ok(take - need);
+        }
+        let start = dst.len();
+        if dst.try_reserve(need).is_err() {
+            return Err("cannot allocate memory to read from connection".into());
+        }
+        if avail > 0 {
+            dst.extend_from_slice(&self.obuf[self.opos..self.oend]);
+            self.opos = 0;
+            self.oend = 0;
+        }
+        if let Some(msg) = self.ahead_warn.take() {
+            held.push(Held::Warn { msg, z: Zerr::Ok, depth: 0, undo: Undo::None });
+            dst.truncate(start);
+            return Err("error reading from connection".into());
+        }
+        if self.done {
+            dst.truncate(start);
+            return Err("error reading from connection".into());
+        }
+        let rem = need - avail;
+        if rem >= CHUNK {
+            let fill_start = dst.len();
+            dst.resize(fill_start + rem, 0);
+            let res = self.read_raw_into(&mut dst[fill_start..]);
+            match res {
+                Ok(GzStep::Done(k)) if k == rem => return Ok(0),
+                Ok(GzStep::Warn(msg, Cont::Ret(k))) => {
+                    held.push(Held::Warn { msg, z: Zerr::Ok, depth: 0, undo: Undo::None });
+                    if k == rem {
+                        return Ok(0);
+                    }
+                    dst.truncate(start);
+                    return Err("error reading from connection".into());
+                }
+                _ => {
+                    dst.truncate(start);
+                    return Err("error reading from connection".into());
+                }
+            }
+        }
+        if self.obuf.len() < CHUNK {
+            self.obuf.resize(CHUNK, 0);
+        }
+        let mut obuf = std::mem::take(&mut self.obuf);
+        let res = self.read_raw_into(&mut obuf[..CHUNK]);
+        self.obuf = obuf;
+        match res {
+            Ok(GzStep::Done(got)) if got >= rem => {
+                let take = if dst.try_reserve(got).is_ok() { got } else { rem };
+                dst.extend_from_slice(&self.obuf[..take]);
+                self.opos = take;
+                self.oend = got;
+                Ok(take - rem)
+            }
+            Ok(GzStep::Warn(msg, Cont::Ret(got))) if got >= rem => {
+                self.ahead_warn = Some(msg);
+                let take = if dst.try_reserve(got).is_ok() { got } else { rem };
+                dst.extend_from_slice(&self.obuf[..take]);
+                self.opos = take;
+                self.oend = got;
+                Ok(take - rem)
+            }
+            Ok(GzStep::Warn(msg, _)) => {
+                held.push(Held::Warn { msg, z: Zerr::Ok, depth: 0, undo: Undo::None });
+                self.opos = 0;
+                self.oend = 0;
+                dst.truncate(start);
+                Err("error reading from connection".into())
+            }
+            _ => {
+                self.opos = 0;
+                self.oend = 0;
+                dst.truncate(start);
+                Err("error reading from connection".into())
+            }
+        }
+    }
+
+    fn unread(&mut self, count: usize) {
+        if self.opos >= count {
+            self.opos -= count;
         }
     }
 }
@@ -1187,6 +1319,10 @@ fn xzfile_open(c: &mut Conn) -> OpenResult {
                     len: 0,
                     eof: false,
                     done: false,
+                    obuf: Vec::new(),
+                    opos: 0,
+                    oend: 0,
+                    ahead_warn: None,
                 }))
             }
             Err(e) => return Err(format!("cannot open compressed file '{shown}', probable reason '{}'", strerror(&e))),
@@ -2438,10 +2574,8 @@ impl<'a> Shared<'a> {
         let _ = self.rewind();
     }
 
-    #[cold]
-    #[inline(never)]
-    fn getc_slow(&mut self) -> Result<c_int, IoErr> {
-        // Try to drain a chunk of non-CR bytes directly from `c.buff` in one borrow.
+    #[inline]
+    fn fill_chunk(&mut self) -> Result<bool, IoErr> {
         let ours = self.ours;
         let drained = with_conn(self.cx, self.n, |c| -> usize {
             if !c.pending_fgetc()
@@ -2457,7 +2591,7 @@ impl<'a> Shared<'a> {
                 let avail = &c.buff[c.c.buff_pos..c.c.buff_stored_len];
                 let limit = avail.len().min(self.buf.len());
                 let slice = &avail[..limit];
-                let count = slice.iter().position(|&b| b == b'\r').unwrap_or(limit);
+                let count = memchr::memchr(b'\r', slice).unwrap_or(limit);
                 if count > 0 {
                     self.buf[..count].copy_from_slice(&slice[..count]);
                     c.c.buff_pos += count;
@@ -2468,8 +2602,19 @@ impl<'a> Shared<'a> {
         })
         .map_err(IoErr::R)?;
         if drained > 0 {
-            self.pos = 1;
+            self.pos = 0;
             self.len = drained;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn getc_slow(&mut self) -> Result<c_int, IoErr> {
+        if self.fill_chunk()? {
+            self.pos = 1;
             return Ok(self.buf[0] as c_int);
         }
         fgetc_cx(self.cx, self.n, |c| conn_fgetc(c, self.ours))
@@ -2497,6 +2642,23 @@ impl Getc for Shared<'_> {
         self.rewind()?;
         self.cx.warning(msg).map_err(IoErr::R)?;
         Ok(true)
+    }
+
+    #[inline]
+    fn peek_avail(&mut self) -> Option<(&[u8], bool)> {
+        if self.pos < self.len {
+            return Some((&self.buf[self.pos..self.len], false));
+        }
+        match self.fill_chunk() {
+            Ok(true) => Some((&self.buf[self.pos..self.len], false)),
+            Ok(false) | Err(_) => None,
+        }
+    }
+
+    #[inline]
+    fn consume(&mut self, n: usize) {
+        debug_assert!(self.pos + n <= self.len);
+        self.pos += n;
     }
 }
 
@@ -4397,12 +4559,144 @@ pub(crate) fn read_raw(cx: &Cx, n: i32, buf: &mut [u8], held: &mut Vec<Held>) ->
     }
 }
 
-/// Like [`read_raw`], appending at least `need` bytes into `dst`, and for an
-/// unbuffered binary `gzfile` connection also appending any additional
-/// already-inflated bytes available in its `obuf` (short of the block boundary,
-/// so guaranteed error/warning-free). Returns the number of extra bytes
-/// appended beyond `need`; the caller must return any unconsumed suffix via
-/// [`unread_gz`] before leaving the connection.
+fn borrow_gz_before<R>(r: &mut GzReader<R>, need: usize, dst: &mut Vec<u8>) -> Option<Result<usize, String>> {
+    if r.transparent && r.z_err == Zerr::Ok {
+        let left = r.end - r.pos;
+        if left >= need {
+            let take = if dst.try_reserve(left).is_ok() {
+                left
+            } else if dst.try_reserve(need).is_ok() {
+                need
+            } else {
+                return Some(Err("cannot allocate memory to read from connection".into()));
+            };
+            dst.extend_from_slice(&r.buf[r.pos..r.pos + take]);
+            r.pos += take;
+            r.out_pos = r.out_pos.saturating_add(take as u64);
+            return Some(Ok(take - need));
+        }
+    } else {
+        let left = r.oend - r.opos;
+        if left > need {
+            let take = left - 1;
+            let take = if dst.try_reserve(take).is_ok() {
+                take
+            } else if dst.try_reserve(need).is_ok() {
+                need
+            } else {
+                return Some(Err("cannot allocate memory to read from connection".into()));
+            };
+            dst.extend_from_slice(&r.obuf[r.opos..r.opos + take]);
+            r.opos += take;
+            r.out_pos = r.out_pos.saturating_add(take as u64);
+            return Some(Ok(take - need));
+        }
+    }
+    None
+}
+
+fn borrow_gz_after<R>(r: &mut GzReader<R>, dst: &mut Vec<u8>) -> usize {
+    if r.transparent && r.z_err == Zerr::Ok {
+        let extra = r.end - r.pos;
+        if extra > 0 && dst.try_reserve(extra).is_ok() {
+            dst.extend_from_slice(&r.buf[r.pos..r.end]);
+            r.pos = r.end;
+            r.out_pos = r.out_pos.saturating_add(extra as u64);
+            return extra;
+        }
+    } else {
+        let left = r.oend - r.opos;
+        if left > 1 {
+            let extra = left - 1;
+            if dst.try_reserve(extra).is_ok() {
+                dst.extend_from_slice(&r.obuf[r.opos..r.opos + extra]);
+                r.opos += extra;
+                r.out_pos = r.out_pos.saturating_add(extra as u64);
+                return extra;
+            }
+        }
+    }
+    0
+}
+
+fn unread_gz_reader<R>(r: &mut GzReader<R>, count: usize) {
+    if r.transparent {
+        if r.pos >= count {
+            r.pos -= count;
+            r.out_pos = r.out_pos.saturating_sub(count as u64);
+        }
+    } else if r.opos >= count {
+        r.opos -= count;
+        r.out_pos = r.out_pos.saturating_sub(count as u64);
+    }
+}
+
+/// Drain up to `max_take` already-buffered non-CR bytes (and non-0xFF for
+/// `Imp::Text`) from a text connection without running `conn_fgetc` per byte.
+/// Never triggers syscalls or refills.
+#[inline(never)]
+fn text_drain_buffered(c: &mut Conn, ours: Option<usize>, dst: &mut Vec<u8>, max_take: usize) -> usize {
+    if max_take == 0
+        || c.pending_fgetc()
+        || c.ready.is_some()
+        || !c.c.inconv.is_null()
+        || c.inconv.is_some()
+        || c.is_custom()
+        || c.c.fgetc.map(|f| f as usize) != ours
+    {
+        return 0;
+    }
+    if let Imp::Text(t) = &mut c.imp {
+        let avail = &t.data[t.cur..];
+        let limit = avail.len().min(max_take);
+        let slice = &avail[..limit];
+        let count = memchr::memchr2(b'\r', 0xFF, slice).unwrap_or(limit);
+        if count > 0 && dst.try_reserve(count).is_ok() {
+            dst.extend_from_slice(&slice[..count]);
+            t.cur += count;
+            return count;
+        }
+        return 0;
+    }
+    if matches!(c.imp, Imp::Raw(_) | Imp::OutText(_)) {
+        return 0;
+    }
+    if !c.c.buff.is_null() {
+        let avail = &c.buff[c.c.buff_pos..c.c.buff_stored_len];
+        let limit = avail.len().min(max_take);
+        let slice = &avail[..limit];
+        let count = memchr::memchr(b'\r', slice).unwrap_or(limit);
+        if count > 0 && dst.try_reserve(count).is_ok() {
+            dst.extend_from_slice(&slice[..count]);
+            c.c.buff_pos += count;
+            return count;
+        }
+        return 0;
+    }
+    if let Imp::File(f) = &mut c.imp
+        && let Some(fp) = f.to_read()
+    {
+        let avail = fp.buffered_avail();
+        let limit = avail.len().min(max_take);
+        let slice = &avail[..limit];
+        let count = memchr::memchr(b'\r', slice).unwrap_or(limit);
+        if count > 0 && dst.try_reserve(count).is_ok() {
+            dst.extend_from_slice(&slice[..count]);
+            fp.consume(count);
+            return count;
+        }
+    }
+    0
+}
+
+/// Like [`read_raw`], appending at least `need` bytes into `dst`, and also
+/// borrowing already-buffered (or read-ahead) bytes for `gzfile`, `gzcon`,
+/// `bzfile`, `xzfile`, `file`, `rawConnection`, `c.buff`, and text connections
+/// (`textConnection`, `file("rt")`, `gzfile("rt")`, etc.) so streaming readers
+/// (`readRDS`/`load`/`unserialize`) do not invoke FFI/read 4 bytes or 1 byte at
+/// a time. Returns the number of extra bytes appended beyond `need`; the caller
+/// must return any unconsumed suffix via [`unread_gz`] before leaving the
+/// connection.
 pub(crate) fn read_raw_buffered(
     cx: &Cx,
     n: i32,
@@ -4410,7 +4704,9 @@ pub(crate) fn read_raw_buffered(
     dst: &mut Vec<u8>,
     held: &mut Vec<Held>,
 ) -> Result<usize, String> {
+    const READAHEAD_CAP: usize = 32 * 1024;
     let allow_intr = !cx.interrupts_suspended();
+    let ours = our_fgetc(cx);
     let mut t = table(cx).slots.borrow_mut();
     let Some(c) = usize::try_from(n).ok().filter(|&i| i < NCONNECTIONS).and_then(|i| t[i].as_deref_mut()) else {
         return Err("invalid connection".into());
@@ -4421,40 +4717,193 @@ pub(crate) fn read_raw_buffered(
     if !c.canread() {
         return Err("cannot read from this connection".into());
     }
-    if c.c.buff.is_null()
-        && let Imp::Gz(GzFile { io: Some(GzIo::Read(r)), .. }) = &mut c.imp
-    {
-        if r.transparent && r.z_err == Zerr::Ok {
-            let left = r.end - r.pos;
-            if left >= need {
-                let take = if dst.try_reserve(left).is_ok() {
-                    left
-                } else if dst.try_reserve(need).is_ok() {
-                    need
-                } else {
-                    return Err("cannot allocate memory to read from connection".into());
-                };
-                dst.extend_from_slice(&r.buf[r.pos..r.pos + take]);
-                r.pos += take;
-                r.out_pos = r.out_pos.saturating_add(take as u64);
-                return Ok(take - need);
+    if c.text() {
+        let start = dst.len();
+        let mut taken = text_drain_buffered(c, ours, dst, need.max(READAHEAD_CAP));
+        if taken >= need {
+            return Ok(taken - need);
+        }
+        // Refill `c.buff` or `File`'s stdio buffer once if empty, then try fast drain again.
+        if !c.pending_fgetc()
+            && c.ready.is_none()
+            && c.c.inconv.is_null()
+            && c.inconv.is_none()
+            && !c.is_custom()
+            && c.c.fgetc.map(|f| f as usize) == ours
+            && !matches!(c.imp, Imp::Text(_) | Imp::Raw(_) | Imp::OutText(_))
+        {
+            if !c.c.buff.is_null() && c.c.buff_pos == c.c.buff_stored_len {
+                match buff_fill_held(c, held, allow_intr) {
+                    Ok(0) => c.ready = Some(R_EOF),
+                    Ok(_) => {
+                        if held.is_empty() {
+                            taken += text_drain_buffered(c, ours, dst, (need - taken).max(READAHEAD_CAP));
+                            if taken >= need {
+                                return Ok(taken - need);
+                            }
+                        }
+                    }
+                    Err(e) if e.raw_os_error().is_none() => {
+                        dst.truncate(start);
+                        return Err(e.to_string());
+                    }
+                    Err(_) => {
+                        dst.truncate(start);
+                        return Err("error reading from the connection".into());
+                    }
+                }
+            } else if c.c.buff.is_null()
+                && let Imp::File(f) = &mut c.imp
+                && let Some(fp) = f.to_read()
+                && fp.buffered_avail().is_empty()
+            {
+                let avail = fp.read_avail();
+                if !avail.is_empty() {
+                    let limit = avail.len().min((need - taken).max(READAHEAD_CAP));
+                    let slice = &avail[..limit];
+                    let count = memchr::memchr(b'\r', slice).unwrap_or(limit);
+                    if count > 0 && dst.try_reserve(count).is_ok() {
+                        dst.extend_from_slice(&slice[..count]);
+                        fp.consume(count);
+                        taken += count;
+                        if taken >= need {
+                            return Ok(taken - need);
+                        }
+                    }
+                }
             }
-        } else {
-            let left = r.oend - r.opos;
-            if left > need {
-                let take = left - 1;
-                let take = if dst.try_reserve(take).is_ok() {
-                    take
-                } else if dst.try_reserve(need).is_ok() {
-                    need
-                } else {
-                    return Err("cannot allocate memory to read from connection".into());
-                };
-                dst.extend_from_slice(&r.obuf[r.opos..r.opos + take]);
-                r.opos += take;
-                r.out_pos = r.out_pos.saturating_add(take as u64);
-                return Ok(take - need);
+        }
+        let rem = need - taken;
+        if dst.try_reserve(rem).is_err() {
+            dst.truncate(start);
+            return Err("cannot allocate memory to read from connection".into());
+        }
+        for _ in 0..rem {
+            loop {
+                match conn_fgetc(c, ours) {
+                    Ok(v) => {
+                        dst.push(v as u8);
+                        break;
+                    }
+                    Err(FgetcErr::Warn(m)) => held.push(Held::WarnOwned(m)),
+                    Err(FgetcErr::Msg(m)) => {
+                        dst.truncate(start);
+                        return Err(m);
+                    }
+                    Err(FgetcErr::Need) => {
+                        if !c.c.buff.is_null() {
+                            match buff_fill_held(c, held, allow_intr) {
+                                Ok(0) => c.ready = Some(R_EOF),
+                                Ok(_) => {}
+                                Err(e) if e.raw_os_error().is_none() => {
+                                    dst.truncate(start);
+                                    return Err(e.to_string());
+                                }
+                                Err(_) => {
+                                    dst.truncate(start);
+                                    return Err("error reading from the connection".into());
+                                }
+                            }
+                        } else {
+                            let mut one = [0u8; 1];
+                            match conn_read_raw_held(c, &mut one, 0, held, allow_intr) {
+                                Ok(0) => c.ready = Some(R_EOF),
+                                Ok(_) => c.ready = Some(one[0] as c_int),
+                                Err(e) if e.raw_os_error().is_none() => {
+                                    dst.truncate(start);
+                                    return Err(e.to_string());
+                                }
+                                Err(_) => {
+                                    dst.truncate(start);
+                                    return Err("error reading from the connection".into());
+                                }
+                            }
+                        }
+                    }
+                }
             }
+        }
+        let extra = if held.is_empty() { text_drain_buffered(c, ours, dst, READAHEAD_CAP) } else { 0 };
+        return Ok(extra);
+    }
+    if c.c.buff.is_null() {
+        match &mut c.imp {
+            Imp::Gz(GzFile { io: Some(GzIo::Read(r)), .. }) => {
+                if let Some(res) = borrow_gz_before(r, need, dst) {
+                    return res;
+                }
+            }
+            Imp::Gzcon(g) => {
+                if let Some(GzconIo::Read(r)) = &mut g.io
+                    && let Some(res) = borrow_gz_before(r, need, dst)
+                {
+                    return res;
+                }
+            }
+            Imp::Bz(BzFile { io: Some(BzIo::Read(r)), .. }) => {
+                if need as u64 > i32::MAX as u64 {
+                    return Err("too large a block specified".into());
+                }
+                let start = dst.len();
+                match r.read_buffered(need, dst) {
+                    Ok((got, extra, false)) if got == need => return Ok(extra),
+                    Ok((got, extra, true)) => {
+                        let shown = String::from_utf8_lossy(&expand_file_name(&c.description).0).into_owned();
+                        held.push(Held::WarnOwned(format!("file '{shown}' appears not to be compressed by bzip2")));
+                        if got == need {
+                            return Ok(extra);
+                        }
+                        dst.truncate(start);
+                        return Err("error reading from connection".into());
+                    }
+                    Ok(_) => {
+                        dst.truncate(start);
+                        return Err("error reading from connection".into());
+                    }
+                    Err(()) => {
+                        dst.truncate(start);
+                        return Err("cannot allocate memory to read from connection".into());
+                    }
+                }
+            }
+            Imp::Xz(XzFile { io: Some(XzIo::Read(r)), .. }) => {
+                return r.read_buffered(need, dst, held);
+            }
+            Imp::Raw(r) => {
+                let avail = r.data.len().saturating_sub(r.pos);
+                if avail >= need {
+                    let take = avail.min(need.max(64 * 1024));
+                    let take = if dst.try_reserve(take).is_ok() {
+                        take
+                    } else if dst.try_reserve(need).is_ok() {
+                        need
+                    } else {
+                        return Err("cannot allocate memory to read from connection".into());
+                    };
+                    dst.extend_from_slice(&r.data[r.pos..r.pos + take]);
+                    r.pos += take;
+                    return Ok(take - need);
+                }
+            }
+            Imp::File(f) => {
+                if let Some(fp) = f.to_read() {
+                    let avail = fp.read_avail();
+                    if avail.len() >= need {
+                        let take = avail.len().min(need.max(64 * 1024));
+                        let take = if dst.try_reserve(take).is_ok() {
+                            take
+                        } else if dst.try_reserve(need).is_ok() {
+                            need
+                        } else {
+                            return Err("cannot allocate memory to read from connection".into());
+                        };
+                        dst.extend_from_slice(&avail[..take]);
+                        fp.consume(take);
+                        return Ok(take - need);
+                    }
+                }
+            }
+            _ => {}
         }
     }
     let start = dst.len();
@@ -4485,33 +4934,44 @@ pub(crate) fn read_raw_buffered(
                 }
             }
         }
+        if held.is_empty() && c.c.buff_pos < c.c.buff_stored_len {
+            let extra = c.c.buff_stored_len - c.c.buff_pos;
+            if dst.try_reserve(extra).is_ok() {
+                dst.extend_from_slice(&c.buff[c.c.buff_pos..c.c.buff_stored_len]);
+                c.c.buff_pos = c.c.buff_stored_len;
+                return Ok(extra);
+            }
+        }
         return Ok(0);
     }
     match conn_read_raw_held(c, &mut dst[start..], 0, held, allow_intr) {
         Ok(k) if k == need => {
-            if let Imp::Gz(GzFile { io: Some(GzIo::Read(r)), .. }) = &mut c.imp {
-                if r.transparent && r.z_err == Zerr::Ok {
-                    let extra = r.end - r.pos;
-                    if extra > 0 && dst.try_reserve(extra).is_ok() {
-                        dst.extend_from_slice(&r.buf[r.pos..r.end]);
-                        r.pos = r.end;
-                        r.out_pos = r.out_pos.saturating_add(extra as u64);
-                        return Ok(extra);
+            if !held.is_empty() {
+                return Ok(0);
+            }
+            match &mut c.imp {
+                Imp::Gz(GzFile { io: Some(GzIo::Read(r)), .. }) => Ok(borrow_gz_after(r, dst)),
+                Imp::Gzcon(g) => {
+                    if let Some(GzconIo::Read(r)) = &mut g.io {
+                        Ok(borrow_gz_after(r, dst))
+                    } else {
+                        Ok(0)
                     }
-                } else {
-                    let left = r.oend - r.opos;
-                    if left > 1 {
-                        let extra = left - 1;
-                        if dst.try_reserve(extra).is_ok() {
-                            dst.extend_from_slice(&r.obuf[r.opos..r.opos + extra]);
-                            r.opos += extra;
-                            r.out_pos = r.out_pos.saturating_add(extra as u64);
+                }
+                Imp::File(f) => {
+                    if let Some(fp) = f.to_read() {
+                        let avail = fp.buffered_avail();
+                        if !avail.is_empty() && dst.try_reserve(avail.len()).is_ok() {
+                            let extra = avail.len();
+                            dst.extend_from_slice(avail);
+                            fp.consume(extra);
                             return Ok(extra);
                         }
                     }
+                    Ok(0)
                 }
+                _ => Ok(0),
             }
-            Ok(0)
         }
         Err(e) if e.kind() == std::io::ErrorKind::Other => {
             dst.truncate(start);
@@ -4547,18 +5007,42 @@ pub(crate) fn unread_gz(cx: &Cx, n: i32, count: usize) {
         return;
     }
     let mut t = table(cx).slots.borrow_mut();
-    if let Some(c) = usize::try_from(n).ok().filter(|&i| i < NCONNECTIONS).and_then(|i| t[i].as_deref_mut())
-        && let Imp::Gz(GzFile { io: Some(GzIo::Read(r)), .. }) = &mut c.imp
-    {
-        if r.transparent {
-            if r.pos >= count {
-                r.pos -= count;
-                r.out_pos = r.out_pos.saturating_sub(count as u64);
-            }
-        } else if r.opos >= count {
-            r.opos -= count;
-            r.out_pos = r.out_pos.saturating_sub(count as u64);
+    let Some(c) = usize::try_from(n).ok().filter(|&i| i < NCONNECTIONS).and_then(|i| t[i].as_deref_mut()) else {
+        return;
+    };
+    if let Imp::Text(text) = &mut c.imp {
+        if text.cur >= count {
+            text.cur -= count;
         }
+        return;
+    }
+    if let Imp::Raw(raw) = &mut c.imp {
+        if raw.pos >= count {
+            raw.pos -= count;
+        }
+        return;
+    }
+    if !c.c.buff.is_null() {
+        if c.c.buff_pos >= count {
+            c.c.buff_pos -= count;
+        }
+        return;
+    }
+    match &mut c.imp {
+        Imp::File(f) => {
+            if let Some(fp) = f.to_read() {
+                fp.unconsume(count);
+            }
+        }
+        Imp::Gz(GzFile { io: Some(GzIo::Read(r)), .. }) => unread_gz_reader(r, count),
+        Imp::Gzcon(g) => {
+            if let Some(GzconIo::Read(r)) = &mut g.io {
+                unread_gz_reader(r, count);
+            }
+        }
+        Imp::Bz(BzFile { io: Some(BzIo::Read(r)), .. }) => r.unread(count),
+        Imp::Xz(XzFile { io: Some(XzIo::Read(r)), .. }) => r.unread(count),
+        _ => {}
     }
 }
 

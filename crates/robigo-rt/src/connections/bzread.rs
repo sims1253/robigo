@@ -45,6 +45,12 @@ pub(super) struct BzRead {
     next_in: usize,
     buf_n: usize,
     strm: Decompress,
+    /// Read-ahead decoded output buffer populated by `read_buffered`.
+    obuf: Vec<u8>,
+    opos: usize,
+    oend: usize,
+    /// Deferred `BZ_DATA_ERROR_MAGIC` warning at `oend`.
+    ahead_magic_warn: bool,
 }
 
 impl BzRead {
@@ -61,6 +67,10 @@ impl BzRead {
             next_in: 0,
             buf_n: 0,
             strm: Decompress::new(false),
+            obuf: Vec::new(),
+            opos: 0,
+            oend: 0,
+            ahead_magic_warn: false,
         }
     }
 
@@ -68,6 +78,26 @@ impl BzRead {
     /// the file appears not to be compressed by bzip2.
     // R: connections.c:bzfile_read (the caller checks INT_MAX)
     pub(super) fn read(&mut self, out: &mut [u8]) -> (usize, bool) {
+        let mut nread = 0;
+        let avail = self.oend - self.opos;
+        if avail > 0 {
+            let take = avail.min(out.len());
+            out[..take].copy_from_slice(&self.obuf[self.opos..self.opos + take]);
+            self.opos += take;
+            nread = take;
+            if nread == out.len() {
+                return (nread, false);
+            }
+        }
+        if self.ahead_magic_warn {
+            self.ahead_magic_warn = false;
+            return (nread, true);
+        }
+        let (more, warn) = self.read_raw_into(&mut out[nread..]);
+        (nread + more, warn)
+    }
+
+    fn read_raw_into(&mut self, out: &mut [u8]) -> (usize, bool) {
         let mut nread = 0;
         while nread < out.len() {
             let (n, err) = self.bz_read(&mut out[nread..]);
@@ -93,6 +123,74 @@ impl BzRead {
             nread += n;
         }
         (nread, false)
+    }
+
+    /// Read at least `need` bytes into `dst`, using a 32 KiB read-ahead buffer
+    /// for small reads so streaming readers (e.g. `readRDS`) don't invoke
+    /// bzip2 decompression 4 bytes at a time. Returns `(got_need, extra, magic_warn)`.
+    pub(super) fn read_buffered(&mut self, need: usize, dst: &mut Vec<u8>) -> Result<(usize, usize, bool), ()> {
+        const CHUNK: usize = 32 * 1024;
+        let avail = self.oend - self.opos;
+        if avail >= need {
+            let take = if dst.try_reserve(avail).is_ok() {
+                avail
+            } else if dst.try_reserve(need).is_ok() {
+                need
+            } else {
+                return Err(());
+            };
+            dst.extend_from_slice(&self.obuf[self.opos..self.opos + take]);
+            self.opos += take;
+            return Ok((need, take - need, false));
+        }
+        if dst.try_reserve(need).is_err() {
+            return Err(());
+        }
+        if avail > 0 {
+            dst.extend_from_slice(&self.obuf[self.opos..self.oend]);
+            self.opos = 0;
+            self.oend = 0;
+        }
+        if self.ahead_magic_warn {
+            self.ahead_magic_warn = false;
+            return Ok((avail, 0, true));
+        }
+        let rem = need - avail;
+        if rem >= CHUNK {
+            let start = dst.len();
+            dst.resize(start + rem, 0);
+            let (got, warn) = self.read_raw_into(&mut dst[start..]);
+            dst.truncate(start + got);
+            return Ok((avail + got, 0, warn));
+        }
+        if self.obuf.len() < CHUNK {
+            self.obuf.resize(CHUNK, 0);
+        }
+        // Temporarily take `obuf` out? No, split borrow by moving Vec locally.
+        let mut obuf = std::mem::take(&mut self.obuf);
+        let (got, warn) = self.read_raw_into(&mut obuf[..CHUNK]);
+        self.obuf = obuf;
+        if got >= rem {
+            if warn {
+                self.ahead_magic_warn = true;
+            }
+            let take = if dst.try_reserve(got).is_ok() { got } else { rem };
+            dst.extend_from_slice(&self.obuf[..take]);
+            self.opos = take;
+            self.oend = got;
+            Ok((need, take - rem, false))
+        } else {
+            dst.extend_from_slice(&self.obuf[..got]);
+            self.opos = 0;
+            self.oend = 0;
+            Ok((avail + got, 0, warn))
+        }
+    }
+
+    pub(super) fn unread(&mut self, count: usize) {
+        if self.opos >= count {
+            self.opos -= count;
+        }
     }
 
     // R: bzlib.c:BZ2_bzReadOpen

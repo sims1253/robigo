@@ -175,11 +175,11 @@ fn read_line(c: &mut Conn, buf: &mut Vec<u8>, skip_nul: bool, ours: Option<usize
     }
 }
 
-fn line_of(cx: &mut Cx, ncon: i32, skip_nul: bool, ours: Option<usize>) -> RResult<(Vec<u8>, c_int)> {
-    let mut buf = Vec::new();
+fn line_into(cx: &mut Cx, ncon: i32, skip_nul: bool, ours: Option<usize>, buf: &mut Vec<u8>) -> RResult<c_int> {
+    buf.clear();
     loop {
-        match with_conn(cx, ncon, |c| read_line(c, &mut buf, skip_nul, ours))? {
-            Ok(ch) => return Ok((buf, ch)),
+        match with_conn(cx, ncon, |c| read_line(c, buf, skip_nul, ours))? {
+            Ok(ch) => return Ok(ch),
             Err(FgetcErr::Msg(m)) => return Err(cx.error(&m)),
             Err(FgetcErr::Warn(m)) => cx.warning(&m)?,
             Err(FgetcErr::Need) => {
@@ -722,12 +722,12 @@ mod dcf {
         let n = l.iter().rev().take_while(|&&c| blank(c)).count();
         (n > 0).then_some(l.len() - n)
     }
-    pub fn regline(l: &[u8]) -> Option<usize> {
-        let colon = l.iter().position(|&c| c == b':')?;
+    pub fn regline(l: &[u8]) -> Option<(usize, usize)> {
+        let colon = memchr::memchr(b':', l)?;
         if colon == 0 {
             return None;
         }
-        Some(colon + 1 + l[colon + 1..].iter().take_while(|&&c| blank(c)).count())
+        Some((colon, colon + 1 + l[colon + 1..].iter().take_while(|&&c| blank(c)).count()))
     }
     pub fn eblankline(l: &[u8]) -> bool {
         let n = l.iter().take_while(|&&c| space(c)).count();
@@ -773,6 +773,15 @@ pub fn do_readdcf(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
         let fold_excludes = strings(cx, 2)?;
         let dynwhat = what.is_empty();
         let foldable = |f: &[u8]| !fold_excludes.iter().any(|e| e.as_slice() == f);
+        let what_has_colon = what.iter().any(|w| w.contains(&b':'));
+        let mut what_index: std::collections::HashMap<Vec<u8>, usize, robigo_heap::BuildFx> =
+            std::collections::HashMap::default();
+        if !what_has_colon && what.len() > 8 {
+            what_index.reserve(what.len());
+            for (m, w) in what.iter().enumerate() {
+                what_index.entry(w.clone()).or_insert(m);
+            }
+        }
         // a record per entry, a field per position (NA: None)
         let mut recs: Vec<Vec<Option<Vec<u8>>>> = vec![vec![None; what.len()]];
         let mut lastm: Option<usize> = None;
@@ -780,13 +789,14 @@ pub fn do_readdcf(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
         let mut field_skip = false;
         let mut field_fold = true;
         let mut n_eblanklines = 0usize;
+        let mut line_buf = Vec::with_capacity(256);
         loop {
-            let (buf, ch) = line_of(cx, ncon, false, ours)?;
+            let ch = line_into(cx, ncon, false, ours, &mut line_buf)?;
             // Rconn_getline2: no line at the end of input; a C string
-            if ch == R_EOF && buf.is_empty() {
+            if ch == R_EOF && line_buf.is_empty() {
                 break;
             }
-            let line = &buf[..strlen(&buf)];
+            let line = &line_buf[..strlen(&line_buf)];
             if line.is_empty() || dcf::blankline(line) {
                 if !blank_skip {
                     recs.push(vec![None; what.len()]);
@@ -822,45 +832,56 @@ pub fn do_readdcf(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
                         } else {
                             line
                         };
-                        let mut v = recs[k][m].clone().unwrap_or_else(|| b"NA".to_vec());
+                        let v = recs[k][m].get_or_insert_with(|| b"NA".to_vec());
                         if !v.is_empty() || !field_fold {
                             v.push(b'\n');
                         }
                         if !is_eblankline {
-                            v.extend(std::iter::repeat_n(b'\n', n_eblanklines));
-                            n_eblanklines = 0;
+                            if n_eblanklines > 0 {
+                                v.resize(v.len() + n_eblanklines, b'\n');
+                                n_eblanklines = 0;
+                            }
                             v.extend_from_slice(rest);
                         }
-                        recs[k][m] = Some(v);
                     }
-                } else if let Some(off) = dcf::regline(line) {
+                } else if let Some((colon, off)) = dcf::regline(line) {
                     let k = recs.len() - 1;
-                    for (m, w) in what.iter().enumerate() {
-                        if line.len() > w.len() && line[w.len()] == b':' && line.starts_with(w) {
-                            // a field being recorded
-                            lastm = Some(m);
-                            field_skip = false;
-                            if !fold_excludes.is_empty() {
-                                field_fold = foldable(w);
-                            }
-                            let end = if field_fold { dcf::trailblank(line).unwrap_or(line.len()) } else { line.len() };
-                            recs[k][m] = Some(line[off.min(end)..end].to_vec());
-                            break;
-                        } else {
-                            // a field, not one asked for
-                            lastm = None;
-                            field_skip = true;
+                    let matched = if what_has_colon || what.len() <= 8 {
+                        what.iter().position(|w| line.len() > w.len() && line[w.len()] == b':' && line.starts_with(w))
+                    } else {
+                        what_index.get(&line[..colon]).copied()
+                    };
+                    if let Some(m) = matched {
+                        // a field being recorded
+                        lastm = Some(m);
+                        field_skip = false;
+                        if !fold_excludes.is_empty() {
+                            field_fold = foldable(&what[m]);
                         }
+                        let end = if field_fold { dcf::trailblank(line).unwrap_or(line.len()) } else { line.len() };
+                        recs[k][m] = Some(line[off.min(end)..end].to_vec());
+                    } else {
+                        // a field, not one asked for
+                        lastm = None;
+                        field_skip = !what.is_empty();
                     }
                     if dynwhat && lastm.is_none() {
                         // a field not seen before, recording all of them
                         field_skip = false;
-                        let colon = line.iter().position(|&c| c == b':').expect("regline matched");
-                        what.push(line[..colon].to_vec());
+                        let tag = line[..colon].to_vec();
+                        let m = what.len();
+                        what.push(tag);
+                        if what.len() == 9 {
+                            what_index.reserve(16);
+                            for (idx, w) in what.iter().enumerate() {
+                                what_index.entry(w.clone()).or_insert(idx);
+                            }
+                        } else if what.len() > 9 {
+                            what_index.insert(what[m].clone(), m);
+                        }
                         for r in recs.iter_mut() {
                             r.push(None);
                         }
-                        let m = what.len() - 1;
                         lastm = Some(m);
                         if !fold_excludes.is_empty() {
                             field_fold = foldable(&what[m]);

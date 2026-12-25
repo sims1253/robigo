@@ -45,7 +45,115 @@ pub struct OutStream {
     pub chunks: Option<Vec<usize>>,
 }
 
+struct StackBuf<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackBuf<N> {
+    #[inline]
+    fn new() -> Self {
+        Self { buf: [0u8; N], len: 0 }
+    }
+
+    #[inline]
+    fn push(&mut self, b: u8) {
+        self.buf[self.len] = b;
+        self.len += 1;
+    }
+
+    #[inline]
+    fn push_bytes(&mut self, b: &[u8]) {
+        self.buf[self.len..self.len + b.len()].copy_from_slice(b);
+        self.len += b.len();
+    }
+
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        // SAFETY: only valid ASCII/UTF-8 bytes are pushed via `fmt::Write` and ASCII helpers.
+        std::str::from_utf8(self.as_bytes()).expect("ASCII")
+    }
+}
+
+impl<const N: usize> std::fmt::Write for StackBuf<N> {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let b = s.as_bytes();
+        if self.len + b.len() > N {
+            return Err(std::fmt::Error);
+        }
+        self.buf[self.len..self.len + b.len()].copy_from_slice(b);
+        self.len += b.len();
+        Ok(())
+    }
+}
+
+#[inline]
+fn fmt_i32_nl(i: i32, buf: &mut [u8; 16]) -> &[u8] {
+    buf[15] = b'\n';
+    if i == 0 {
+        buf[14] = b'0';
+        return &buf[14..16];
+    }
+    let neg = i < 0;
+    let mut v = i.unsigned_abs();
+    let mut p = 15usize;
+    while v > 0 {
+        p -= 1;
+        buf[p] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    if neg {
+        p -= 1;
+        buf[p] = b'-';
+    }
+    &buf[p..16]
+}
+
+#[inline(never)]
+fn fmt_g_into(d: f64, prec: usize, out: &mut StackBuf<96>, nl: bool) {
+    use std::fmt::Write as _;
+    if d == 0.0 {
+        out.push_bytes(if d.is_sign_negative() { b"-0" } else { b"0" });
+        if nl {
+            out.push(b'\n');
+        }
+        return;
+    }
+    let p = prec.max(1);
+    let mut tmp = StackBuf::<96>::new();
+    let _ = write!(&mut tmp, "{:.*e}", p - 1, d);
+    let e = tmp.as_str();
+    let (mant, exp) = e.split_once('e').unwrap();
+    let x: i32 = exp.parse().unwrap();
+    if x < -4 || x >= p as i32 {
+        let mant = strip_zeros(mant);
+        out.push_bytes(mant.as_bytes());
+        out.push(b'e');
+        out.push(if x < 0 { b'-' } else { b'+' });
+        let _ = write!(out, "{:02}", x.abs());
+    } else {
+        let decimals = (p as i32 - 1 - x).max(0) as usize;
+        let mut tmp2 = StackBuf::<96>::new();
+        let _ = write!(&mut tmp2, "{:.*}", decimals, d);
+        out.push_bytes(strip_zeros(tmp2.as_str()).as_bytes());
+    }
+    if nl {
+        out.push(b'\n');
+    }
+}
+
 pub fn fmt_g(d: f64, prec: usize) -> String {
+    if prec <= 40 {
+        let mut out = StackBuf::<96>::new();
+        fmt_g_into(d, prec, &mut out, false);
+        return out.as_str().to_owned();
+    }
     if d == 0.0 {
         return if d.is_sign_negative() { "-0".into() } else { "0".into() };
     }
@@ -67,21 +175,78 @@ fn strip_zeros(s: &str) -> &str {
     if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.') } else { s }
 }
 
-pub fn fmt_a(d: f64) -> String {
+#[inline(never)]
+fn fmt_a_into(d: f64, buf: &mut [u8; 32], nl: bool) -> &[u8] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let bits = d.to_bits();
-    let sign = if bits >> 63 != 0 { "-" } else { "" };
+    let mut n = 0usize;
+    if bits >> 63 != 0 {
+        buf[n] = b'-';
+        n += 1;
+    }
     let exp = ((bits >> 52) & 0x7ff) as i64;
     let frac = bits & ((1u64 << 52) - 1);
     if exp == 0 && frac == 0 {
-        return format!("{sign}0x0p+0");
+        buf[n..n + 6].copy_from_slice(b"0x0p+0");
+        n += 6;
+    } else {
+        let (lead, e) = if exp == 0 { (b'0', -1022i64) } else { (b'1', exp - 1023) };
+        buf[n] = b'0';
+        buf[n + 1] = b'x';
+        buf[n + 2] = lead;
+        n += 3;
+        if frac != 0 {
+            buf[n] = b'.';
+            n += 1;
+            let mut digits = [0u8; 13];
+            let mut f = frac;
+            for i in (0..13).rev() {
+                digits[i] = HEX[(f & 0xf) as usize];
+                f >>= 4;
+            }
+            let mut end = 13;
+            while end > 0 && digits[end - 1] == b'0' {
+                end -= 1;
+            }
+            buf[n..n + end].copy_from_slice(&digits[..end]);
+            n += end;
+        }
+        buf[n] = b'p';
+        n += 1;
+        let abs_e = if e < 0 {
+            buf[n] = b'-';
+            n += 1;
+            (-e) as u32
+        } else {
+            buf[n] = b'+';
+            n += 1;
+            e as u32
+        };
+        let mut edig = [0u8; 6];
+        let mut k = 6;
+        let mut v = abs_e;
+        loop {
+            k -= 1;
+            edig[k] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        let elen = 6 - k;
+        buf[n..n + elen].copy_from_slice(&edig[k..]);
+        n += elen;
     }
-    let (lead, e) = if exp == 0 { (0, -1022) } else { (1, exp - 1023) };
-    let mut hex = format!("{frac:013x}");
-    while hex.ends_with('0') {
-        hex.pop();
+    if nl {
+        buf[n] = b'\n';
+        n += 1;
     }
-    let es = if e < 0 { format!("-{}", -e) } else { format!("+{e}") };
-    if hex.is_empty() { format!("{sign}0x{lead}p{es}") } else { format!("{sign}0x{lead}.{hex}p{es}") }
+    &buf[..n]
+}
+
+pub fn fmt_a(d: f64) -> String {
+    let mut buf = [0u8; 32];
+    std::str::from_utf8(fmt_a_into(d, &mut buf, false)).expect("ASCII").to_owned()
 }
 
 impl OutStream {
@@ -111,7 +276,8 @@ impl OutStream {
                 if i == NA_INTEGER {
                     self.bytes(b"NA\n");
                 } else {
-                    self.bytes(format!("{i}\n").as_bytes());
+                    let mut buf = [0u8; 16];
+                    self.bytes(fmt_i32_nl(i, &mut buf));
                 }
             }
             Format::Binary => self.bytes(&i.to_ne_bytes()),
@@ -141,16 +307,15 @@ impl OutStream {
         match self.fmt {
             Format::Ascii => {
                 if !self.ascii_nonfinite(d) {
-                    let mut s = fmt_g(d, 16);
-                    s.push('\n');
-                    self.bytes(s.as_bytes());
+                    let mut out = StackBuf::<96>::new();
+                    fmt_g_into(d, 16, &mut out, true);
+                    self.bytes(out.as_bytes());
                 }
             }
             Format::AsciiHex => {
                 if !self.ascii_nonfinite(d) {
-                    let mut s = fmt_a(d);
-                    s.push('\n');
-                    self.bytes(s.as_bytes());
+                    let mut buf = [0u8; 32];
+                    self.bytes(fmt_a_into(d, &mut buf, true));
                 }
             }
             Format::Binary => self.bytes(&d.to_ne_bytes()),
@@ -161,8 +326,12 @@ impl OutStream {
     // R: serialize.c:OutByte
     #[inline]
     pub fn byte(&mut self, b: u8) {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
         match self.fmt {
-            Format::Ascii | Format::AsciiHex => self.bytes(format!("{b:02x}\n").as_bytes()),
+            Format::Ascii | Format::AsciiHex => {
+                let buf = [HEX[(b >> 4) as usize], HEX[(b & 0xf) as usize], b'\n'];
+                self.bytes(&buf);
+            }
             // (by `bytes`: a C stream's chunk is recorded with every write)
             _ => self.bytes(&[b]),
         }
@@ -171,6 +340,48 @@ impl OutStream {
     // R: serialize.c:OutString
     pub fn string(&mut self, s: &[u8]) {
         if matches!(self.fmt, Format::Ascii | Format::AsciiHex) {
+            if self.chunks.is_none() {
+                self.buf.reserve(s.len() + 1);
+                let mut i = 0;
+                while i < s.len() {
+                    let start = i;
+                    while i < s.len() {
+                        let c = s[i];
+                        if c <= 32 || c > 126 || matches!(c, b'\\' | b'?' | b'\'' | b'"') {
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if i > start {
+                        self.buf.extend_from_slice(&s[start..i]);
+                    }
+                    if i < s.len() {
+                        let c = s[i];
+                        i += 1;
+                        match c {
+                            b'\n' => self.buf.extend_from_slice(b"\\n"),
+                            b'\t' => self.buf.extend_from_slice(b"\\t"),
+                            0x0b => self.buf.extend_from_slice(b"\\v"),
+                            0x08 => self.buf.extend_from_slice(b"\\b"),
+                            b'\r' => self.buf.extend_from_slice(b"\\r"),
+                            0x0c => self.buf.extend_from_slice(b"\\f"),
+                            0x07 => self.buf.extend_from_slice(b"\\a"),
+                            b'\\' => self.buf.extend_from_slice(b"\\\\"),
+                            b'?' => self.buf.extend_from_slice(b"\\?"),
+                            b'\'' => self.buf.extend_from_slice(b"\\'"),
+                            b'"' => self.buf.extend_from_slice(b"\\\""),
+                            _ => self.buf.extend_from_slice(&[
+                                b'\\',
+                                b'0' + (c >> 6),
+                                b'0' + ((c >> 3) & 7),
+                                b'0' + (c & 7),
+                            ]),
+                        }
+                    }
+                }
+                self.buf.push(b'\n');
+                return;
+            }
             for &c in s {
                 match c {
                     b'\n' => self.bytes(b"\\n"),
@@ -185,7 +396,10 @@ impl OutStream {
                     b'\'' => self.bytes(b"\\'"),
                     b'"' => self.bytes(b"\\\""),
                     // (a signed char: bytes past 126 are negative, so <= 32)
-                    _ if c <= 32 || c > 126 => self.bytes(format!("\\{c:03o}").as_bytes()),
+                    _ if c <= 32 || c > 126 => {
+                        let oct = [b'\\', b'0' + (c >> 6), b'0' + ((c >> 3) & 7), b'0' + (c & 7)];
+                        self.bytes(&oct);
+                    }
                     _ => self.bytes(&[c]),
                 }
             }
@@ -314,6 +528,7 @@ struct NativeState {
     /// with it, and [`InStream::error`] gives it (GNU R's longjmp has left
     /// the reader at the failed read).
     error: Option<RError>,
+    offset_base: usize,
 }
 
 pub struct InStream {
@@ -349,10 +564,11 @@ struct ConnState {
     /// same amount; `sync`'s fast path and `raise`'s prefix count rely on it.
     pending: Vec<(usize, Held)>,
     scratch: Vec<Held>,
-    /// Extra bytes borrowed from a `gzfile` connection's already-inflated
-    /// block at the tail of `InStream::data` (to be rewound via
-    /// [`InStream::return_buffered`] when the stream finishes or before R hooks).
+    /// Extra bytes borrowed from a connection's buffer at the tail of
+    /// `InStream::data` (to be rewound via [`InStream::return_buffered`] when
+    /// the stream finishes or before R hooks).
     gz_borrowed: usize,
+    offset_base: usize,
 }
 
 #[inline]
@@ -389,8 +605,20 @@ impl InStream {
             src: Source::Native,
             marks: 0,
             conn: None,
-            native: Some(Box::new(NativeState { io, error: None })),
+            native: Some(Box::new(NativeState { io, error: None, offset_base: 0 })),
         }
+    }
+
+    #[inline]
+    pub fn abs_pos(&self) -> usize {
+        let base = if let Some(st) = &self.conn {
+            st.offset_base
+        } else if let Some(st) = &self.native {
+            st.offset_base
+        } else {
+            0
+        };
+        base + self.pos
     }
 
     pub fn is_native(&self) -> bool {
@@ -411,11 +639,12 @@ impl InStream {
                 cx.error("robigo: a stream's hook reading after the reader's look-ahead is not implemented yet")
             );
         }
+        let st = self.native.as_mut().expect("a C API stream");
         if self.marks == 0 {
+            st.offset_base += self.pos;
             self.data.clear();
             self.pos = 0;
         }
-        let st = self.native.as_mut().expect("a C API stream");
         st.io.restore(cx, x, out)
     }
 
@@ -436,6 +665,7 @@ impl InStream {
         }
         if self.marks == 0 && self.pos > 0 {
             self.data.drain(..self.pos);
+            st.offset_base += self.pos;
             self.pos = 0;
         }
         match st.io.read_char(cx) {
@@ -514,11 +744,12 @@ impl InStream {
                     for (at, _) in &mut st.pending {
                         *at = at.saturating_sub(self.pos);
                     }
+                    st.offset_base += self.pos;
                     self.pos = 0;
                 }
                 let need = self.pos + n - self.data.len();
                 let start = self.data.len();
-                if !text && self.marks == 0 && st.pending.is_empty() {
+                if st.pending.is_empty() {
                     let r = super::conn_read_raw_buffered(cx, c, need, &mut self.data, &mut st.scratch);
                     if !st.scratch.is_empty() {
                         let ConnState { pending, scratch, .. } = &mut **st;
@@ -536,6 +767,7 @@ impl InStream {
                         }
                     };
                 }
+                let _ = text;
                 if self.data.try_reserve(need).is_err() {
                     let m = "cannot allocate memory to read from connection".to_string();
                     st.error = Some(m.clone());
@@ -675,8 +907,65 @@ impl InStream {
         }
     }
 
-    // R: serialize.c:InWord
-    fn in_word(&mut self, cx: &mut Cx) -> InResult<Vec<u8>> {
+    // R: serialize.c:InWord — stack-buffered with direct slice fast path
+    #[inline(never)]
+    fn in_word_buf(&mut self, cx: &mut Cx, buf: &mut [u8; 128]) -> InResult<usize> {
+        let len = self.data.len();
+        let mut p = self.pos;
+        while p < len && is_space(self.data[p]) {
+            p += 1;
+        }
+        if p < len {
+            let start = p;
+            while p < len && !is_space(self.data[p]) {
+                p += 1;
+            }
+            if p < len {
+                let wlen = p - start;
+                if wlen >= 128 {
+                    self.pos = start + 128;
+                    return Err("read error".into());
+                }
+                buf[..wlen].copy_from_slice(&self.data[start..p]);
+                // Consume the single trailing whitespace byte, matching InWord.
+                self.pos = p + 1;
+                return Ok(wlen);
+            }
+            let wlen = p - start;
+            if wlen >= 128 {
+                self.pos = start + 128;
+                return Err("read error".into());
+            }
+            buf[..wlen].copy_from_slice(&self.data[start..p]);
+            self.pos = p;
+            return self.in_word_rest(cx, buf, wlen);
+        }
+        self.pos = p;
+        self.in_word_slow(cx, buf)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn in_word_rest(&mut self, cx: &mut Cx, buf: &mut [u8; 128], mut n: usize) -> InResult<usize> {
+        while let Some(c) = self.in_char(cx)? {
+            if is_space(c) {
+                break;
+            }
+            if n == 128 {
+                return Err("read error".into());
+            }
+            buf[n] = c;
+            n += 1;
+        }
+        if n == 128 {
+            return Err("read error".into());
+        }
+        Ok(n)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn in_word_slow(&mut self, cx: &mut Cx, buf: &mut [u8; 128]) -> InResult<usize> {
         let mut c;
         loop {
             c = self.in_char(cx)?.ok_or("read error")?;
@@ -684,28 +973,31 @@ impl InStream {
                 break;
             }
         }
-        let mut w = Vec::new();
-        while !is_space(c) && w.len() < 128 {
-            w.push(c);
+        let mut n = 0usize;
+        while !is_space(c) && n < 128 {
+            buf[n] = c;
+            n += 1;
             c = match self.in_char(cx)? {
                 Some(c) => c,
                 None => break,
             };
         }
-        if w.len() == 128 {
+        if n == 128 {
             return Err("read error".into());
         }
-        Ok(w)
+        Ok(n)
     }
 
     // R: serialize.c:InInteger
     #[inline(always)]
     pub fn integer(&mut self, cx: &mut Cx) -> InResult<i32> {
-        if self.fmt == Format::Xdr && self.pos + 4 <= self.data.len() {
+        let fmt = self.fmt;
+        if matches!(fmt, Format::Xdr | Format::Binary) && self.pos + 4 <= self.data.len() {
             let p = self.pos;
             self.pos = p + 4;
             let b = &self.data[p..p + 4];
-            return Ok(i32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+            let v = i32::from_ne_bytes([b[0], b[1], b[2], b[3]]);
+            return Ok(if fmt == Format::Xdr { i32::from_be(v) } else { v });
         }
         self.integer_slow(cx)
     }
@@ -715,11 +1007,13 @@ impl InStream {
     fn integer_slow(&mut self, cx: &mut Cx) -> InResult<i32> {
         match self.fmt {
             Format::Ascii | Format::AsciiHex => {
-                let w = self.in_word(cx)?;
+                let mut buf = [0u8; 128];
+                let n = self.in_word_buf(cx, &mut buf)?;
+                let w = &buf[..n];
                 if w == b"NA" {
                     return Ok(NA_INTEGER);
                 }
-                scan_int(&w).ok_or_else(|| "read error".into())
+                scan_int(w).ok_or_else(|| "read error".into())
             }
             Format::Binary => {
                 let b = self.in_bytes(cx, 4)?;
@@ -737,13 +1031,15 @@ impl InStream {
     pub fn real(&mut self, cx: &mut Cx) -> InResult<f64> {
         match self.fmt {
             Format::Ascii | Format::AsciiHex => {
-                let w = self.in_word(cx)?;
-                match &w[..] {
+                let mut buf = [0u8; 128];
+                let n = self.in_word_buf(cx, &mut buf)?;
+                let w = &buf[..n];
+                match w {
                     b"NA" => Ok(robigo_heap::NA_REAL),
                     b"NaN" => Ok(f64::NAN),
                     b"Inf" => Ok(f64::INFINITY),
                     b"-Inf" => Ok(f64::NEG_INFINITY),
-                    _ => scan_real(&w).ok_or_else(|| "read error".into()),
+                    _ => scan_real(w).ok_or_else(|| "read error".into()),
                 }
             }
             Format::Binary => {
@@ -764,6 +1060,16 @@ impl InStream {
             self.string_ascii(cx, length)
         } else {
             Ok(self.in_bytes(cx, length)?.to_vec())
+        }
+    }
+
+    /// Skip `length` serialized string bytes without heap-allocating.
+    pub fn skip_string(&mut self, cx: &mut Cx, length: usize) -> InResult<()> {
+        if self.fmt == Format::Ascii || self.fmt == Format::AsciiHex {
+            self.skip_string_ascii(cx, length)
+        } else {
+            self.in_bytes(cx, length)?;
+            Ok(())
         }
     }
 
@@ -847,13 +1153,60 @@ impl InStream {
         Ok(buf)
     }
 
-    pub fn hex_byte(&mut self, cx: &mut Cx) -> InResult<u8> {
-        let w = self.in_word(cx)?;
-        let digits: Vec<u8> = w.iter().copied().take(2).take_while(|c| c.is_ascii_hexdigit()).collect();
-        if digits.is_empty() {
-            return Err("read error".into());
+    #[cold]
+    #[inline(never)]
+    fn skip_string_ascii(&mut self, cx: &mut Cx, length: usize) -> InResult<()> {
+        if length > 0 {
+            let mut last: Option<u8> = None;
+            fn get(s: &mut InStream, cx: &mut Cx, last: &mut Option<u8>) -> InResult<u8> {
+                if let Some(c) = last.take() {
+                    return Ok(c);
+                }
+                Ok(s.in_char(cx)?.unwrap_or(0xff))
+            }
+            let mut c;
+            loop {
+                c = get(self, cx, &mut last)?;
+                if !is_space(c) {
+                    break;
+                }
+            }
+            last = Some(c);
+            for _ in 0..length {
+                c = get(self, cx, &mut last)?;
+                if c == b'\\' {
+                    c = get(self, cx, &mut last)?;
+                    if (b'0'..=b'7').contains(&c) {
+                        let mut j = 0;
+                        while (b'0'..b'8').contains(&c) && j < 3 {
+                            c = get(self, cx, &mut last)?;
+                            j += 1;
+                        }
+                        last = Some(c);
+                    }
+                }
+            }
         }
-        Ok(u8::from_str_radix(std::str::from_utf8(&digits).unwrap(), 16).unwrap())
+        Ok(())
+    }
+
+    pub fn hex_byte(&mut self, cx: &mut Cx) -> InResult<u8> {
+        #[inline]
+        fn hex_nibble(c: u8) -> Option<u8> {
+            match c {
+                b'0'..=b'9' => Some(c - b'0'),
+                b'a'..=b'f' => Some(c - b'a' + 10),
+                b'A'..=b'F' => Some(c - b'A' + 10),
+                _ => None,
+            }
+        }
+        let mut buf = [0u8; 128];
+        let n = self.in_word_buf(cx, &mut buf)?;
+        let w = &buf[..n];
+        let Some(hi) = w.first().copied().and_then(hex_nibble) else {
+            return Err("read error".into());
+        };
+        if let Some(lo) = w.get(1).copied().and_then(hex_nibble) { Ok((hi << 4) | lo) } else { Ok(hi) }
     }
 
     pub fn ints_into(&mut self, cx: &mut Cx, out: &mut [i32]) -> InResult<()> {
@@ -943,18 +1296,17 @@ pub fn scan_real(w: &[u8]) -> Option<f64> {
         Some(b'+') => (1.0, &s[1..]),
         _ => (1.0, s),
     };
-    let lower = body.to_ascii_lowercase();
-    if lower.starts_with("inf") {
+    let b = body.as_bytes();
+    if b.len() >= 3 && b[..3].eq_ignore_ascii_case(b"inf") {
         return Some(sign * f64::INFINITY);
     }
-    if lower.starts_with("nan") {
+    if b.len() >= 3 && b[..3].eq_ignore_ascii_case(b"nan") {
         return Some(f64::NAN);
     }
-    if let Some(h) = lower.strip_prefix("0x") {
-        return parse_hex(h).map(|v| sign * v);
+    if b.len() >= 2 && b[..2].eq_ignore_ascii_case(b"0x") {
+        return parse_hex(&body[2..]).map(|v| sign * v);
     }
     // the longest decimal prefix
-    let b = body.as_bytes();
     let mut i = 0;
     let mut digits = 0;
     while i < b.len() && b[i].is_ascii_digit() {
@@ -1023,7 +1375,7 @@ fn parse_hex(s: &str) -> Option<f64> {
     if !any {
         return None;
     }
-    if i < b.len() && b[i] == b'p' {
+    if i < b.len() && (b[i] == b'p' || b[i] == b'P') {
         let mut j = i + 1;
         let neg = j < b.len() && b[j] == b'-';
         if j < b.len() && (b[j] == b'+' || b[j] == b'-') {

@@ -24,6 +24,9 @@ use super::*;
 use robigo_heap::Sexp;
 use robigo_heap::types::*;
 use robigo_rtcore::{Cx, Out, RResult, Ref, Root, Scope};
+use std::collections::HashMap;
+
+type FxHashMap<K, V> = HashMap<K, V, robigo_heap::BuildFx>;
 
 pub(super) enum SkipErr {
     /// A native stream's hooked object: what follows is the hook's to
@@ -178,6 +181,12 @@ pub(super) struct Reader<'h, 'r, const V: bool, const C: bool> {
     /// unmarked string is code where the translation can warn or fail
     /// ([`Reader::scan_char_body`]).
     scan_foreign: Option<bool>,
+    /// Memoized `peek_env_hashed` results keyed by absolute stream offset
+    /// right after each `ENVSXP`'s `locked` int, populated while `skip_flags`
+    /// traverses nested `ENVSXP`s so nested env chains are O(N) instead of O(N²).
+    /// Lazily boxed so `Reader` stays small and pays zero init/drop cost when
+    /// no `ENVSXP` is read (e.g. `base.rdb` lazy-load startup).
+    env_hashed: Option<Box<FxHashMap<usize, bool>>>,
 }
 
 /// The C stack [`record_runs_code`] requires there to be for the read it
@@ -352,6 +361,7 @@ fn unserialize_with<const V: bool, const C: bool>(
             scan_code: Vec::new(),
             scan_materialized: 0.0,
             scan_foreign: None,
+            env_hashed: None,
         };
         let res = (|| -> RResult<bool> {
             rd.in_format(cx)?;
@@ -445,6 +455,7 @@ pub(super) fn record_runs_code(cx: &mut Cx, data: Vec<u8>) -> RResult<bool> {
             scan_code: Vec::new(),
             scan_materialized: 0.0,
             scan_foreign: None,
+            env_hashed: None,
         };
         Ok(rd.scan_record(cx).unwrap_or(true))
     })
@@ -1067,6 +1078,10 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
     /// into that shell all the same ([`Cx::restore_env`]): its kind is
     /// then not GNU R's.
     fn peek_env_hashed(&mut self, cx: &mut Cx) -> bool {
+        let key = self.inp.abs_pos();
+        if let Some(h) = self.env_hashed.as_mut().and_then(|m| m.remove(&key)) {
+            return h;
+        }
         let m = self.inp.mark();
         let r = (|| -> Result<bool, SkipErr> {
             self.skip_item(cx)?;
@@ -1246,9 +1261,27 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                 ENVSXP if self.scanning => return Err("an environment".into()),
                 ENVSXP => {
                     self.inp.integer(cx)?;
-                    for _ in 0..4 {
-                        self.skip_item(cx)?;
+                    let key = self.inp.abs_pos();
+                    match self.skip_item(cx) {
+                        Ok(()) => {}
+                        Err(SkipErr::Hooked) => {
+                            self.env_hashed.get_or_insert_with(Default::default).insert(key, true);
+                            return Err(SkipErr::Hooked);
+                        }
+                        Err(e) => return Err(e),
                     }
+                    let frame_flags = self.inp.integer(cx)?;
+                    let frame_nil = frame_flags & 255 == NILVALUE_SXP;
+                    if !frame_nil {
+                        self.skip_flags(cx, frame_flags)?;
+                    }
+                    let tab_flags = self.inp.integer(cx)?;
+                    let tab_nil = tab_flags & 255 == NILVALUE_SXP;
+                    if !tab_nil {
+                        self.skip_flags(cx, tab_flags)?;
+                    }
+                    self.env_hashed.get_or_insert_with(Default::default).insert(key, frame_nil && !tab_nil);
+                    self.skip_item(cx)?;
                     return Ok(());
                 }
                 LISTSXP | LANGSXP | CLOSXP | PROMSXP | DOTSXP => {
@@ -1282,13 +1315,17 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                 OBJSXP => {}
                 SPECIALSXP | BUILTINSXP => {
                     let n = self.inp.integer(cx)?;
-                    if self.scanning && n < 0 {
-                        return Err("invalid length".into());
-                    }
-                    let name = self.inp.string(cx, n.max(0) as usize)?;
-                    // (`read_other`'s error for a primitive robigo-rt has not)
-                    if self.scanning && !crate::prims::state(cx).defs.iter().any(|d| d.name.as_bytes() == &name[..]) {
-                        return Err("a primitive not implemented".into());
+                    if self.scanning {
+                        if n < 0 {
+                            return Err("invalid length".into());
+                        }
+                        let name = self.inp.string(cx, n as usize)?;
+                        // (`read_other`'s error for a primitive robigo-rt has not)
+                        if !crate::prims::state(cx).defs.iter().any(|d| d.name.as_bytes() == &name[..]) {
+                            return Err("a primitive not implemented".into());
+                        }
+                    } else if n > 0 {
+                        self.inp.skip_string(cx, n as usize)?;
                     }
                 }
                 CHARSXP if self.scanning => {
@@ -1298,7 +1335,7 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                 CHARSXP => {
                     let n = self.inp.integer(cx)?;
                     if n >= 0 {
-                        self.inp.string(cx, n as usize)?;
+                        self.inp.skip_string(cx, n as usize)?;
                     }
                 }
                 LGLSXP | INTSXP | REALSXP | CPLXSXP | RAWSXP | STRSXP | VECSXP | EXPRSXP => {
