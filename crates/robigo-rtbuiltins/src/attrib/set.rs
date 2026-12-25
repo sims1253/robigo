@@ -39,7 +39,7 @@ pub fn set_attrib(cx: &mut Cx, x: Root<'_>, name: &[u8], val: Root<'_>) -> RResu
 }
 
 // R: attrib.c:setAttrib
-fn set_attrib_sym(cx: &mut Cx, x: Root<'_>, name: Root<'_>, val: Root<'_>) -> RResult<()> {
+pub fn set_attrib_sym(cx: &mut Cx, x: Root<'_>, name: Root<'_>, val: Root<'_>) -> RResult<()> {
     if val.bind(cx).sexptype() == NILSXP {
         return cx.remove_attrib(x, name);
     }

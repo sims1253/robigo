@@ -161,7 +161,7 @@ static inline SEXP seen(SEXP x)
 /* ---- the Rust helpers this file calls (registered via robigo_rtapi_set_rust_hooks) ----
  *
  * Passed as a single function-pointer table from `robigo-rtapi::init_process_symbols()`
- * so none of these 49 internal helpers needs `#[no_mangle]` (preventing `rustc` from
+ * so none of these internal helpers needs `#[no_mangle]` (preventing `rustc` from
  * exporting internal `robigo_rtapi_*` symbols in `robigo-libr`'s `cdylib`). */
 struct robigo_rtapi_rust_hooks {
     void (*store)(SEXP x, SEXP *slot, SEXP v);
@@ -199,6 +199,18 @@ struct robigo_rtapi_rust_hooks {
     int (*alt_is_sorted)(SEXP x);
     int (*alt_no_na)(SEXP x);
     SEXP (*scalar_complex)(double r, double i);
+    void (*check_interrupt)(void);
+    SEXP (*get_attrib)(SEXP, SEXP);
+    int (*as_integer)(SEXP);
+    int (*as_logical)(SEXP);
+    double (*as_real)(SEXP);
+    bool (*as_bool)(SEXP);
+    SEXP (*install)(const char *);
+    SEXP (*mk_char_len_ce)(const char *, int, int);
+    bool (*can_read)(struct robigo_cglobals *, SEXP, SEXP);
+    bool (*interrupt_quiet)(struct robigo_cglobals *);
+    SEXP (*find_symbol)(struct robigo_cglobals *, const char *);
+    SEXP (*find_char)(struct robigo_cglobals *, const unsigned char *, size_t);
     SEXP (*alloc_vector_quiet)(struct robigo_cglobals *g, SEXPTYPE t, R_xlen_t n);
     SEXP (*alloc_vector)(SEXPTYPE t, R_xlen_t n);
     SEXP (*scalar_integer)(int x);
@@ -335,6 +347,8 @@ Rboolean Rf_isInteger(SEXP s);
 int Rf_nrows(SEXP s);
 int Rf_ncols(SEXP s);
 #define R_RowNamesSymbol (robigo_cg->R_RowNamesSymbol)
+#define R_DimSymbol (robigo_cg->R_DimSymbol)
+extern double R_NaReal;
 #define NA_INTEGER INT_MIN
 char *R_alloc(size_t nelem, int eltsize);
 void *vmaxget(void);
@@ -604,6 +618,121 @@ void (CLEAR_ATTRIB)(SEXP x)
         robigo_rtapi_store(x, &RB_WORD(x, RB_OFF_ATTRIB), R_NilValue);
     SET_OBJECT(x, 0);
     UNSET_S4_OBJECT(x);
+}
+
+/* Quiet leaves never collect, call out or exit. The Rust probes check the
+ * open native segment and isolate health. Every other path runs the full
+ * machine entry, including calls made without an attached isolate. */
+void R_CheckUserInterrupt(void)
+{
+    struct robigo_cglobals *g = robigo_cg;
+    if (g->isolate && rtapi_hooks.interrupt_quiet(g))
+        return;
+    RTAPI_HOOK(check_interrupt)();
+}
+
+/* R: names.c:install, envir.c:mkCharLenCE */
+SEXP Rf_install(const char *name)
+{
+    struct robigo_cglobals *g = robigo_cg;
+    if (g->isolate && name && *name) {
+        SEXP x = rtapi_hooks.find_symbol(g, name);
+        if (x)
+            return seen(x);
+    }
+    return RTAPI_HOOK(install)(name);
+}
+
+SEXP Rf_mkCharLenCE(const char *name, int len, cetype_t enc)
+{
+    struct robigo_cglobals *g = robigo_cg;
+    if (g->isolate && name && len >= 0 && (unsigned) enc <= CE_BYTES) {
+        SEXP x = rtapi_hooks.find_char(g, (const unsigned char *) name, (size_t) len);
+        if (x)
+            return seen(x);
+    }
+    return RTAPI_HOOK(mk_char_len_ce)(name, len, enc);
+}
+
+/* R: attrib.c:getAttrib, getAttrib0. Read the actual list even after C
+ * changed it. A dim may come AFTER names, so finish the scan for names. */
+SEXP Rf_getAttrib(SEXP x, SEXP name)
+{
+    struct robigo_cglobals *g = robigo_cg;
+    if (!g->isolate || !x || !name || name == R_RowNamesSymbol || !rtapi_hooks.can_read(g, x, name)
+        || RB_TYPE(name) != SYMSXP || RB_TYPE(x) == CHARSXP || RB_IS_ALTREP(x))
+        goto slow;
+    bool names = name == R_NamesSymbol;
+    if (names && (RB_TYPE(x) == LISTSXP || RB_TYPE(x) == LANGSXP || RB_TYPE(x) == DOTSXP))
+        goto slow;
+    seen(x);
+    seen(name);
+    SEXP result = NULL;
+    for (SEXP a = RB_WORD(x, RB_OFF_ATTRIB); a != R_NilValue; a = RB_WORD(a, RB_OFF_CDR)) {
+        if (RB_TYPE(a) != LISTSXP)
+            goto slow;
+        SEXP tag = RB_WORD(a, RB_OFF_TAG);
+        if (names && tag == R_DimSymbol)
+            goto slow;
+        if (tag == name && !result) {
+            result = RB_WORD(a, RB_OFF_CAR);
+            if (!names)
+                break;
+        }
+    }
+    return result ? seen(result) : R_NilValue;
+slow:
+    return RTAPI_HOOK(get_attrib)(x, name);
+}
+
+/* R: coerce.c:asInteger, asReal, asLogical2, asBool. Test the type
+ * before reading a vector length. ALTREP access can reenter R. */
+static inline bool plain_scalar_input(SEXP x, bool allow_real)
+{
+    struct robigo_cglobals *g = robigo_cg;
+    if (!g->isolate || !x || !rtapi_hooks.can_read(g, x, NULL))
+        return false;
+    seen(x);
+    int t = RB_TYPE(x);
+    return (t == INTSXP || t == LGLSXP || (allow_real && t == REALSXP))
+        && !RB_IS_ALTREP(x) && RB_LEN(x) > 0;
+}
+
+int Rf_asInteger(SEXP x)
+{
+    if (plain_scalar_input(x, false))
+        return *(const int *) RB_DATA(x);
+    return RTAPI_HOOK(as_integer)(x);
+}
+
+double Rf_asReal(SEXP x)
+{
+    if (plain_scalar_input(x, true)) {
+        if (RB_TYPE(x) == REALSXP)
+            return *(const double *) RB_DATA(x);
+        int i = *(const int *) RB_DATA(x);
+        return i == NA_INTEGER ? R_NaReal : (double) i;
+    }
+    return RTAPI_HOOK(as_real)(x);
+}
+
+int Rf_asLogical(SEXP x)
+{
+    if (plain_scalar_input(x, false)) {
+        int i = *(const int *) RB_DATA(x);
+        return RB_TYPE(x) == LGLSXP || i == NA_INTEGER ? i : i != 0;
+    }
+    return RTAPI_HOOK(as_logical)(x);
+}
+
+bool Rf_asBool(SEXP x)
+{
+    if (plain_scalar_input(x, false) && RB_LEN(x) == 1) {
+        int i = *(const int *) RB_DATA(x);
+        if (i != NA_INTEGER)
+            return i != 0;
+    }
+    return RTAPI_HOOK(as_bool)(x);
 }
 
 /* ---- allocation ----------------------------------------------------- */

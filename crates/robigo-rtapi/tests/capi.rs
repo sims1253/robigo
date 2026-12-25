@@ -626,6 +626,58 @@ fn pin_extbuf_is_finalized_as_gnu_r_finalizes_it() {
 }
 
 #[test]
+fn quiet_reads_and_their_fallbacks_under_torture() {
+    booted(|| {
+        let mut s = Session::new(Profile::Eval);
+        s.val("df <- data.frame(x=1:3); a <- array(1:2, 2L, list(c('x','y'))); p <- pairlist(x=1,y=2)");
+        s.cx().gc_torture(1, 0);
+        let yes = Val::Lgl(vec![1]);
+        for (src, expected) in [
+            ("df, quote(row.names)", Val::Int(vec![1, 2, 3])),
+            ("a, quote(names)", Val::Str(vec!["x".into(), "y".into()])),
+            ("p, quote(names)", Val::Str(vec!["x".into(), "y".into()])),
+            ("df, 'names'", str1("x")),
+            ("df, quote(missing)", Val::Null),
+            ("NULL, quote(names)", Val::Null),
+            ("1:10, quote(names)", Val::Null),
+        ] {
+            assert_eq!(s.val(&format!(".Call('rt_quiet_attr', {src})")), expected, "{src}");
+        }
+        s.val("row.names(df) <- c('a','b','c')");
+        assert_eq!(
+            s.val(".Call('rt_quiet_attr', df, quote(row.names))"),
+            Val::Str(vec!["a".into(), "b".into(), "c".into()])
+        );
+        assert_eq!(s.val(".Call('rt_quiet_mutate', 'probe', 42L)"), yes);
+        assert_eq!(s.val(".Call('rt_quiet_cache', 4L)"), yes);
+        for (i, msg) in [
+            "attempt to use zero-length variable name",
+            "variable names are limited to 10000 bytes",
+            "embedded nul in string: 'a\\0b'",
+            "negative length vectors are not allowed",
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert!(s.err(&format!(".Call('rt_quiet_cache', {i}L)")).contains(msg), "{i}");
+        }
+        assert_eq!(s.val(".Call('rt_quiet_coerce', TRUE, 0L)"), int(1));
+        assert_eq!(s.val(".Call('rt_quiet_coerce', 1:10, 0L)"), int(1));
+        assert_eq!(s.val(".Call('rt_quiet_coerce', -3L, 2L)"), yes);
+        assert_eq!(s.val(".Call('rt_quiet_coerce', -3L, 3L)"), yes);
+        assert_eq!(s.val("is.na(.Call('rt_quiet_coerce', NA_integer_, 1L))"), yes);
+        assert_eq!(s.val("is.nan(.Call('rt_quiet_coerce', NA_integer_, 1L))"), Val::Lgl(vec![0]));
+        assert_eq!(s.val("is.nan(.Call('rt_quiet_coerce', NaN, 1L))"), yes);
+        assert!(s.err(".Call('rt_quiet_coerce', c(1L,2L), 3L)").contains("length = 2"));
+        for x in ["NA_integer_", "NA_real_", "NaN", "logical(0)", "list(1)", "NULL"] {
+            assert_eq!(s.val(&format!(".Call('rt_quiet_coerce', {x}, 2L)")), Val::Lgl(vec![i32::MIN]));
+            assert!(s.err(&format!(".Call('rt_quiet_coerce', {x}, 3L)")).contains("NA in coercion to boolean"));
+        }
+        s.cx().gc_torture(0, 0);
+    });
+}
+
+#[test]
 fn paths_gnu_r_serves_without_allocating_never_collect() {
     booted(|| {
         let mut s = Session::new(Profile::Eval);
@@ -640,6 +692,7 @@ fn paths_gnu_r_serves_without_allocating_never_collect() {
         for (what, x) in [
             ("install known", "1"),
             ("mkChar cached", "1"),
+            ("mkCharLenCE cached", "1"),
             ("ScalarLogical", "1"),
             ("setAttrib existing", "v"),
             ("getAttrib row.names", "d"),
@@ -848,7 +901,9 @@ fn the_quiet_constructors_abort_outside_a_native_entry() {
     if in_child() {
         return;
     }
-    for f in ["rt_home_alloc_vector", "rt_home_scalar_logical"] {
+    for f in
+        ["rt_home_alloc_vector", "rt_home_scalar_logical", "rt_home_interrupt", "rt_home_install", "rt_home_get_attrib"]
+    {
         let (ok, err) = child_with("child_home_thread_outside_an_entry", &[("ROBIGO_RTAPI_CHILD_FN", f)]);
         assert!(!ok, "{f}: the call outside a native entry went unnoticed");
         assert!(err.contains("robigo: a C API function was called outside a native call"), "{f}: {err}");

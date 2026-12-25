@@ -290,8 +290,10 @@ pub use capi::{
     utf8locale,
 };
 
-// Package C's allocVector and ScalarLogical without a machine entry (api.c)
-pub use native::{alloc_vector_for_c, logical_for_c};
+// Package C's quiet leaves without a machine entry (api.c)
+pub use native::{
+    alloc_vector_for_c, can_read_for_c, find_char_for_c, find_symbol_for_c, interrupt_quiet_for_c, logical_for_c,
+};
 
 pub use checkpoint::{CheckpointHooks, EvalCheckpoint, TransactionalPanic, panic_payload_message};
 pub use console::{Console, SharedBuf, SinkHook};

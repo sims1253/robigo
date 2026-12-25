@@ -695,6 +695,25 @@ fn c_stack_usage(start: usize, dir: isize) -> isize {
     dir * (start as isize).wrapping_sub(here as isize)
 }
 
+/// The no-op case of `check_user_interrupt` from C. Read the actual
+/// limit word: a package can lower it since the last `enter_raw`. Near
+/// the limit defer to the full export's stack check in its deeper frame.
+/// Leave all flags (even suspended interrupts) for that entry to consume.
+#[inline(always)]
+pub(crate) fn interrupt_quiet(iso: &crate::isolate::Isolate) -> bool {
+    let st = iso.contexts();
+    if st.intr_flags.get() != 0
+        || st.intr_pending_c.get() != 0
+        || (iso.process_interrupts.get()
+            && (SIGINT.load(Ordering::Relaxed) || R_interrupts_pending.load(Ordering::Relaxed) != 0))
+    {
+        return false;
+    }
+    let limit = st.cstack_words.limit_word().load(Ordering::Relaxed);
+    limit == usize::MAX
+        || c_stack_usage(st.cstack_start.get(), st.cstack_dir).saturating_add(16 * 1024) <= limit as isize
+}
+
 /// GNU R's `R_CStackStart`, `R_CStackLimit` (`(uintptr_t) -1`: none) and
 /// `R_CStackDir` (Rinterface.h, Defn.h): process data that packages declare
 /// `extern` themselves, read, and set (rJava's `init.c` measures the stack

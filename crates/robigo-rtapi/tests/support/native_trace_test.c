@@ -42,8 +42,8 @@ __attribute__((noinline)) void nt_inner(int code)
         (void) INTEGER(R_NilValue); /* NT_ACCESSOR */
     if (code == 5)
         (void) nt_deep(0);
-    if (code == 6) /* a bad object handed to the API: the fault is in robigo */
-        (void) Rf_getAttrib((SEXP) (intptr_t) 16, R_NamesSymbol); /* NT_BAD_SEXP */
+    if (code == 6) /* a bad object handed to a machine-entry API export: the fault is in robigo */
+        (void) Rf_duplicate((SEXP) (intptr_t) 16); /* NT_BAD_SEXP */
     if (code == 7) { /* a call through a null function pointer */
         void (*volatile f)(void) = (void (*)(void)) (intptr_t) (code - 7);
         f(); /* NT_NULL_CALL */

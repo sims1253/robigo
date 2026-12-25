@@ -360,6 +360,8 @@ use pstream::*;
 #[cfg(not(robigo_no_c))]
 use rdynload::*;
 #[cfg(not(robigo_no_c))]
+use robigo_rtcore::{can_read_for_c, find_char_for_c, find_symbol_for_c, interrupt_quiet_for_c};
+#[cfg(not(robigo_no_c))]
 use s4::*;
 #[cfg(not(robigo_no_c))]
 use sort::*;
@@ -550,6 +552,14 @@ unsafe extern "C" {
     fn Rf_lang6();
     fn Rf_ScalarComplex();
     fn Rf_allocVector3();
+    fn R_CheckUserInterrupt();
+    fn Rf_getAttrib();
+    fn Rf_asInteger();
+    fn Rf_asLogical();
+    fn Rf_asReal();
+    fn Rf_asBool();
+    fn Rf_install();
+    fn Rf_mkCharLenCE();
     fn Rf_allocVector();
     fn Rf_ScalarInteger();
     fn Rf_ScalarReal();
@@ -618,6 +628,7 @@ exports! {
     (c), true => R_strtod R_atof DATAPTR DATAPTR_RO DATAPTR_RW INTEGER_GET_REGION REAL_GET_REGION LOGICAL_GET_REGION RAW_GET_REGION COMPLEX_GET_REGION
         INTEGER_IS_SORTED REAL_IS_SORTED STRING_IS_SORTED INTEGER_NO_NA REAL_NO_NA LOGICAL_NO_NA
         STRING_NO_NA Rf_list6 Rf_lang6 Rf_ScalarComplex Rf_mkFalse Rf_allocVector3 S_alloc S_realloc
+        R_CheckUserInterrupt Rf_getAttrib Rf_asInteger Rf_asReal Rf_asLogical Rf_asBool Rf_install Rf_mkCharLenCE
         Rf_allocVector Rf_ScalarInteger Rf_ScalarReal
         R_mapAttrib R_getAttribNames R_hasAttrib R_nrow R_ncol;
     (c), true => Rf_error Rf_errorcall Rf_warning Rf_warningcall Rf_warningcall_immediate
@@ -653,10 +664,10 @@ exports! {
     (entry 2), true => Rf_cons Rf_lcons Rf_list2 Rf_lang2 Rf_mkCharLen Rf_mkCharCE
         Rf_lengthgets Rf_xlengthgets R_RegisterCFinalizer R_RegisterFinalizer R_alloc Rf_allocArray Rf_mkNamed;
     (entry 1), true => Rf_allocList Rf_allocLang Rf_list1 Rf_lang1 Rf_mkChar Rf_mkString
-        Rf_ScalarString Rf_ScalarRaw Rf_install Rf_duplicate Rf_shallow_duplicate
+        Rf_ScalarString Rf_ScalarRaw Rf_duplicate Rf_shallow_duplicate
         Rf_PairToVectorList Rf_VectorToPairList R_PreserveObject;
     (entry 0), true => Rf_allocS4Object R_gc R_RunPendingFinalizers;
-    (entry 3), true => Rf_list3 Rf_lang3 Rf_mkCharLenCE R_MakeExternalPtr R_MakeExternalPtrFn
+    (entry 3), true => Rf_list3 Rf_lang3 R_MakeExternalPtr R_MakeExternalPtrFn
         R_RegisterCFinalizerEx R_RegisterFinalizerEx Rf_allocMatrix;
     (entry 4), true => Rf_list4 Rf_lang4 R_MakeWeakRef R_MakeWeakRefC Rf_alloc3DArray;
     (entry 1), true => R_RunWeakRefFinalizer;
@@ -690,24 +701,23 @@ exports! {
     (entry 3), true => R_MakeActiveBinding R_lsInternal3 R_mkClosure Rf_NewEnvironment;
     (entry 4), true => R_MakeDelayedBinding R_MakeForcedBinding;
     // eval.c, envir.c, attrib.c, coerce.c, util.c, source.c, options.c
-    (entry 2), true => Rf_eval Rf_nthcdr Rf_getAttrib Rf_coerceVector Rf_findVar R_NewHashedEnv
+    (entry 2), true => Rf_eval Rf_nthcdr Rf_coerceVector Rf_findVar R_NewHashedEnv
         Rf_substitute R_execMethod;
     (entry 4), true => R_subassign3_dflt;
-    (entry 1), true => Rf_asBool;
     (leaf), false => Rf_isInteger;
     (entry 3), true => R_tryEval R_tryEvalSilent R_NewEnv Rf_defineVar Rf_setAttrib R_getVar R_forceAndCall Rf_setVar;
     (entry 1), true => R_getAttributes;
     (entry 0), true => Rf_GetOptionWidth;
     (entry 4), true => R_getVarEx;
     (entry 4), true => R_ParseVector;
-    (entry 1), true => Rf_GetOption1 Rf_asInteger Rf_asLogical Rf_asReal;
+    (entry 1), true => Rf_GetOption1;
     // context.c
     (entry 2), true => R_ToplevelExec;
     (leaf), false => Rf_begincontext;
     (entry 1), true => Rf_endcontext;
     (entry 4), true => R_ExecWithCleanup;
     (entry 1), true => R_ContinueUnwind;
-    (entry 0), true => R_MakeUnwindCont R_CheckUserInterrupt;
+    (entry 0), true => R_MakeUnwindCont;
     (c), false => Rf_isNull Rf_isSymbol Rf_isLogical Rf_isReal Rf_isComplex Rf_isExpression Rf_isEnvironment
         Rf_isString Rf_isObject Rf_isS4 Rf_isFunction Rf_isPrimitive Rf_isList Rf_isNewList Rf_isPairList
         Rf_isLanguage Rf_isVectorAtomic Rf_isVectorList Rf_isVector Rf_isVectorizable Rf_isValidString
@@ -837,9 +847,15 @@ internal_entries! {
     (leaf), false =>
         robigo_rtapi_store robigo_rtapi_remember robigo_rtapi_print robigo_rtapi_warn_length
         robigo_rtapi_alloc_vector_quiet robigo_rtapi_scalar_logical robigo_rtapi_is_shared
+        can_read_for_c interrupt_quiet_for_c find_symbol_for_c find_char_for_c
         base_fortran_dtrco;
     (c), false => robigo_rtapi_conn_vfprintf_ptr;
     (c), true => robigo_rtapi_conn_vfprintf;
+    (entry 0), true => robigo_rtapi_check_interrupt;
+    (entry 2), true => robigo_rtapi_get_attrib;
+    (entry 1), true => robigo_rtapi_as_integer robigo_rtapi_as_logical robigo_rtapi_as_real
+        robigo_rtapi_as_bool robigo_rtapi_install;
+    (entry 3), true => robigo_rtapi_mk_char_len_ce;
     // api.c internal ALTREP entries
     (entry 4), true => robigo_rtapi_alt_get_region robigo_rtapi_inspect_subtree;
     (entry 1), true => robigo_rtapi_alt_is_sorted robigo_rtapi_alt_no_na robigo_rtapi_altvec_dataptr_or_null;
@@ -988,6 +1004,19 @@ struct ApiRustHooks {
     alt_is_sorted: unsafe extern "C" fn(robigo_rtcore::CSexp) -> std::ffi::c_int,
     alt_no_na: unsafe extern "C" fn(robigo_rtcore::CSexp) -> std::ffi::c_int,
     scalar_complex: unsafe extern "C" fn(f64, f64) -> robigo_rtcore::CSexp,
+    check_interrupt: unsafe extern "C" fn(),
+    get_attrib: unsafe extern "C" fn(robigo_rtcore::CSexp, robigo_rtcore::CSexp) -> robigo_rtcore::CSexp,
+    as_integer: unsafe extern "C" fn(robigo_rtcore::CSexp) -> std::ffi::c_int,
+    as_logical: unsafe extern "C" fn(robigo_rtcore::CSexp) -> std::ffi::c_int,
+    as_real: unsafe extern "C" fn(robigo_rtcore::CSexp) -> f64,
+    as_bool: unsafe extern "C" fn(robigo_rtcore::CSexp) -> bool,
+    install: unsafe extern "C" fn(*const std::ffi::c_char) -> robigo_rtcore::CSexp,
+    mk_char_len_ce:
+        unsafe extern "C" fn(*const std::ffi::c_char, std::ffi::c_int, std::ffi::c_int) -> robigo_rtcore::CSexp,
+    can_read: unsafe extern "C" fn(*mut robigo_rtcore::CGlobals, robigo_rtcore::Sexp, robigo_rtcore::Sexp) -> bool,
+    interrupt_quiet: unsafe extern "C" fn(*mut robigo_rtcore::CGlobals) -> bool,
+    find_symbol: unsafe extern "C" fn(*mut robigo_rtcore::CGlobals, *const std::ffi::c_char) -> robigo_rtcore::Sexp,
+    find_char: unsafe extern "C" fn(*mut robigo_rtcore::CGlobals, *const u8, usize) -> robigo_rtcore::Sexp,
     alloc_vector_quiet:
         unsafe extern "C" fn(*mut robigo_rtcore::CGlobals, std::ffi::c_uint, isize) -> robigo_rtcore::Sexp,
     alloc_vector: unsafe extern "C" fn(std::ffi::c_uint, isize) -> robigo_rtcore::CSexp,
@@ -1048,6 +1077,18 @@ fn init_api_hooks() {
         alt_is_sorted: altregion::robigo_rtapi_alt_is_sorted,
         alt_no_na: altregion::robigo_rtapi_alt_no_na,
         scalar_complex: memory::robigo_rtapi_scalar_complex,
+        check_interrupt: unwind::robigo_rtapi_check_interrupt,
+        get_attrib: eval::robigo_rtapi_get_attrib,
+        as_integer: eval::robigo_rtapi_as_integer,
+        as_logical: eval::robigo_rtapi_as_logical,
+        as_real: eval::robigo_rtapi_as_real,
+        as_bool: eval::robigo_rtapi_as_bool,
+        install: memory::robigo_rtapi_install,
+        mk_char_len_ce: memory::robigo_rtapi_mk_char_len_ce,
+        can_read: can_read_for_c,
+        interrupt_quiet: interrupt_quiet_for_c,
+        find_symbol: find_symbol_for_c,
+        find_char: find_char_for_c,
         alloc_vector_quiet: memory::robigo_rtapi_alloc_vector_quiet,
         alloc_vector: memory::robigo_rtapi_alloc_vector,
         scalar_integer: memory::robigo_rtapi_scalar_integer,

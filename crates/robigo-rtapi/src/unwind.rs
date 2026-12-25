@@ -47,11 +47,6 @@ entry! {
         Err(cx.continue_unwind(cont))
     }
 
-    // R: errors.c:R_CheckUserInterrupt
-    [0] fn R_CheckUserInterrupt() -> () => |cx, _s| {
-        cx.check_user_interrupt()
-    }
-
     // R: context.c:R_MakeUnwindCont
     [0] fn R_MakeUnwindCont() -> Sexp => |cx, s| {
         alloc(cx, s, |cx| cx.make_unwind_cont())
@@ -106,5 +101,12 @@ entry! {
         };
         // SAFETY: C's contract: a record it began and has not ended.
         unsafe { cx.end_foreign(rec) }
+    }
+}
+
+crate::entry_internal! {
+    // R: errors.c:R_CheckUserInterrupt
+    [0] fn robigo_rtapi_check_interrupt() -> () => |cx, _s| {
+        cx.check_user_interrupt()
     }
 }
