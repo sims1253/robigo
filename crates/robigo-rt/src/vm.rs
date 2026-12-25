@@ -352,7 +352,7 @@ unsafe fn exec_in<const AS_EVAL: bool>(
         }
         cx.safepoint(Safepoint::Entry)?;
         // R_BCIntActive: set by bcEval, cleared by eval
-        let flow = cx.bc_activation(!AS_EVAL && v.profile == Profile::Bc, |cx| run(cx, &mut act, 0))?;
+        let flow = cx.bc_activation(!AS_EVAL && v.profile == Profile::Bc, |cx| act.execute(cx, 0))?;
         if flow == Flow::Return && v.profile == Profile::Eval {
             // R: eval.c:do_return, findcontext's longjmp to the function's
             // record (the innermost now) restores R_PPStackTop
