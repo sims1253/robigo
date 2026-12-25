@@ -126,15 +126,14 @@ def changed_paths(base, head):
 def summary(mode, why, rows, stacked=None, pull_request=True):
     """The step summary. `stacked`: the pull request's base, when it is not
     main (only lint and rt run)."""
-    heavy = "build, test, corpora, fuzz, cran, perf"
+    heavy = "build, test, corpora, fuzz, cran, perf, perf-rt, perf-rt-starts"
     if stacked:
         rt = mode != "light"
         why = (f"Stacked on `{stacked}`: the heavy jobs run once the pull request targets main. Retargeting "
                "starts no run: push, or close and reopen the pull request, after it. `Check` fails until then. "
                f"(Not stacked, this diff would be `{mode}`: {why})")
         run = "lint and rt (with rdb-data)" if rt else "lint"
-        skip = (f"{heavy}, perf-rt-build, perf-rt"
-                + ("" if rt else ", rt and rdb-data"))
+        skip = heavy + ("" if rt else ", rt and rdb-data")
         mode = "stacked"
     elif mode == "full":
         run = f"{heavy}, rt and lint" + ("" if pull_request else f", and main's own: {MAIN_ONLY}")
