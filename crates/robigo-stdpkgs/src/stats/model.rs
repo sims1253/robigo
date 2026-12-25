@@ -1,7 +1,7 @@
 use super::common::*;
 use robigo_heap::{NA_INTEGER, NA_LOGICAL, NA_REAL};
 use robigo_rtcore::types::*;
-use robigo_rtcore::{Char, Cx, RResult, Ref, Root, Scope, Sexp};
+use robigo_rtcore::{Char, Cx, Lgl, RResult, Ref, Root, Scope, Sexp, View};
 use std::collections::HashSet;
 
 #[cold]
@@ -324,21 +324,36 @@ pub fn modelframe(
     Ok(sexp(cx, ans))
 }
 
-#[cold]
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn firstfactor(x: &mut [f64], x_off: usize, nrx: usize, c: &[f64], nrc: usize, ncc: usize, v: &[i32], adj: i32) {
+fn firstfactor_slice<T: Copy>(
+    x: &mut [f64],
+    x_off: usize,
+    nrx: usize,
+    c: &[f64],
+    nrc: usize,
+    ncc: usize,
+    v: &[T],
+    adj: i32,
+    as_i32: impl Fn(T) -> i32,
+) {
+    if nrx == 0 || ncc == 0 {
+        return;
+    }
+    let v = &v[..nrx];
     for j in 0..ncc {
-        let xj = x_off + j * nrx;
-        let cj = j * nrc;
-        for i in 0..nrx {
-            x[xj + i] = if v[i] == NA_INTEGER { NA_REAL } else { c[cj + (v[i] - 1 + adj) as usize] };
+        let xcol = &mut x[x_off + j * nrx..x_off + (j + 1) * nrx];
+        let ccol = &c[j * nrc..(j + 1) * nrc];
+        for (dst, &vt) in xcol.iter_mut().zip(v) {
+            let vi = as_i32(vt);
+            *dst = if vi == NA_INTEGER { NA_REAL } else { ccol[(vi - 1 + adj) as usize] };
         }
     }
 }
 
-#[cold]
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn addfactor(
+fn addfactor_slice<T: Copy>(
     x: &mut [f64],
     x_off: usize,
     nrx: usize,
@@ -346,23 +361,47 @@ fn addfactor(
     c: &[f64],
     nrc: usize,
     ncc: usize,
-    v: &[i32],
+    v: &[T],
     adj: i32,
+    as_i32: impl Fn(T) -> i32,
 ) {
-    for k in (0..ncc).rev() {
+    if nrx == 0 || ncx == 0 || ncc == 0 {
+        return;
+    }
+    let v = &v[..nrx];
+    let block = ncx * nrx;
+    let base = &mut x[x_off..x_off + ncc * block];
+    for k in (1..ncc).rev() {
+        let (src_block, rest) = base.split_at_mut(k * block);
+        let dst_block = &mut rest[..block];
+        let ccol = &c[k * nrc..(k + 1) * nrc];
         for j in 0..ncx {
-            let xj = x_off + j * nrx;
-            let yj = x_off + (k * ncx + j) * nrx;
-            let ck = k * nrc;
-            for i in 0..nrx {
-                x[yj + i] = if v[i] == NA_INTEGER { NA_REAL } else { c[ck + (v[i] - 1 + adj) as usize] * x[xj + i] };
+            let src = &src_block[j * nrx..(j + 1) * nrx];
+            let dst = &mut dst_block[j * nrx..(j + 1) * nrx];
+            for ((d, &s), &vt) in dst.iter_mut().zip(src).zip(v) {
+                let vi = as_i32(vt);
+                *d = if vi == NA_INTEGER { NA_REAL } else { ccol[(vi - 1 + adj) as usize] * s };
             }
+        }
+    }
+    let ccol = &c[..nrc];
+    for j in 0..ncx {
+        let dst = &mut base[j * nrx..(j + 1) * nrx];
+        for (d, &vt) in dst.iter_mut().zip(v) {
+            let vi = as_i32(vt);
+            *d = if vi == NA_INTEGER { NA_REAL } else { ccol[(vi - 1 + adj) as usize] * *d };
         }
     }
 }
 
-#[cold]
 fn firstvar(x: &mut [f64], x_off: usize, nrx: usize, c: &[f64], nrc: usize, ncc: usize) {
+    if nrx == 0 || ncc == 0 {
+        return;
+    }
+    if nrx == nrc {
+        x[x_off..x_off + ncc * nrx].copy_from_slice(&c[..ncc * nrx]);
+        return;
+    }
     for j in 0..ncc {
         let xj = x_off + j * nrx;
         let cj = j * nrc;
@@ -370,16 +409,29 @@ fn firstvar(x: &mut [f64], x_off: usize, nrx: usize, c: &[f64], nrc: usize, ncc:
     }
 }
 
-#[cold]
 fn addvar(x: &mut [f64], x_off: usize, nrx: usize, ncx: usize, c: &[f64], nrc: usize, ncc: usize) {
-    for k in (0..ncc).rev() {
+    if nrx == 0 || ncx == 0 || ncc == 0 {
+        return;
+    }
+    let block = ncx * nrx;
+    let base = &mut x[x_off..x_off + ncc * block];
+    for k in (1..ncc).rev() {
+        let (src_block, rest) = base.split_at_mut(k * block);
+        let dst_block = &mut rest[..block];
+        let ccol = &c[k * nrc..k * nrc + nrx];
         for j in 0..ncx {
-            let xj = x_off + j * nrx;
-            let yj = x_off + (k * ncx + j) * nrx;
-            let ck = k * nrc;
-            for i in 0..nrx {
-                x[yj + i] = c[ck + i] * x[xj + i];
+            let src = &src_block[j * nrx..(j + 1) * nrx];
+            let dst = &mut dst_block[j * nrx..(j + 1) * nrx];
+            for ((d, &s), &ci) in dst.iter_mut().zip(src).zip(ccol) {
+                *d = ci * s;
             }
+        }
+    }
+    let ccol = &c[..nrx];
+    for j in 0..ncx {
+        let dst = &mut base[j * nrx..(j + 1) * nrx];
+        for (d, &ci) in dst.iter_mut().zip(ccol) {
+            *d *= ci;
         }
     }
 }
@@ -410,7 +462,6 @@ fn append_trunc(cx: &mut Cx, buf: &mut Vec<u8>, s: &[u8]) -> RResult<()> {
 }
 
 // R: stats/src/model.c:modelmatrix
-#[cold]
 pub fn modelmatrix(
     cx: &mut Cx,
     s: Scope<'_>,
@@ -504,7 +555,9 @@ pub fn modelmatrix(
             nlevs[i] = 2;
             columns[i] = ncols(cx, var_i)?;
         } else if is_numeric(cx, var_i) {
-            var_i = coerce_vec(cx, s, var_i, REALSXP)?;
+            if var_i.bind(cx).sexptype() != REALSXP {
+                var_i = coerce_vec(cx, s, var_i, REALSXP)?;
+            }
             nlevs[i] = 0;
             columns[i] = ncols(cx, var_i)?;
         } else {
@@ -691,12 +744,18 @@ pub fn modelmatrix(
         }
     }
 
-    let mut rx = vec![0.0f64; n * nc];
-    let mut jstart = if intrcept != 0 { 1usize } else { 0usize };
-    let mut jnext = jstart;
-    if intrcept != 0 {
-        rx[..n].fill(1.0);
+    // Pre-coerce contrast matrices and prepare fallbacks only for non-contiguous (ALTREP) columns.
+    struct PreparedContr<'s> {
+        root: Root<'s>,
+        fb: Option<Vec<f64>>,
+        nrc: usize,
+        ncc: usize,
     }
+    let mut prep_c1: Vec<Option<PreparedContr<'_>>> = (0..n_var).map(|_| None).collect();
+    let mut prep_c2: Vec<Option<PreparedContr<'_>>> = (0..n_var).map(|_| None).collect();
+    let mut var_real_fb: Vec<Option<Vec<f64>>> = vec![None; n_var];
+    let mut var_int_fb: Vec<Option<Vec<i32>>> = vec![None; n_var];
+    let mut var_is_lgl = vec![false; n_var];
 
     for k in 0..nterms {
         if rhs_response == Some(k) {
@@ -706,47 +765,124 @@ pub fn modelmatrix(
             if columns[i] == 0 {
                 continue;
             }
-            let var_i = variable[i];
             let fik = factors_vec[i + k * n_var];
-            if fik != 0 {
-                if nlevs[i] > 0 {
-                    let raw_c = if fik == 1 { contr1[i].unwrap() } else { contr2[i].unwrap() };
-                    let contrast = coerce_vec(cx, s, raw_c, REALSXP)?;
-                    let c_vec = read_real_vec(cx, contrast)?;
+            if fik == 0 {
+                continue;
+            }
+            if nlevs[i] > 0 {
+                if fik == 1 && prep_c1[i].is_none() {
+                    let raw_c = contr1[i].unwrap();
+                    let contrast =
+                        if raw_c.bind(cx).sexptype() != REALSXP { coerce_vec(cx, s, raw_c, REALSXP)? } else { raw_c };
+                    let fb = fallback_real_vec(cx, contrast)?;
                     let nrc = nrows(cx, contrast)?;
                     let ncc = ncols(cx, contrast)?;
-                    let adj = i32::from(var_i.bind(cx).sexptype() == LGLSXP);
-                    let vi = if var_i.bind(cx).sexptype() == LGLSXP {
-                        read_lgl_vec(cx, var_i)?
-                    } else {
-                        read_int_vec(cx, var_i)?
-                    };
-                    if jnext == jstart {
-                        firstfactor(&mut rx, jstart * n, n, &c_vec, nrc, ncc, &vi, adj);
-                        jnext += ncc;
-                    } else {
-                        let cur_nc = jnext - jstart;
-                        addfactor(&mut rx, jstart * n, n, cur_nc, &c_vec, nrc, ncc, &vi, adj);
-                        jnext += cur_nc * (ncc - 1);
+                    prep_c1[i] = Some(PreparedContr { root: contrast, fb, nrc, ncc });
+                } else if fik != 1 && prep_c2[i].is_none() {
+                    let raw_c = contr2[i].unwrap();
+                    let contrast =
+                        if raw_c.bind(cx).sexptype() != REALSXP { coerce_vec(cx, s, raw_c, REALSXP)? } else { raw_c };
+                    let fb = fallback_real_vec(cx, contrast)?;
+                    let nrc = nrows(cx, contrast)?;
+                    let ncc = ncols(cx, contrast)?;
+                    prep_c2[i] = Some(PreparedContr { root: contrast, fb, nrc, ncc });
+                }
+                let var_i = variable[i];
+                let is_lgl = var_i.bind(cx).sexptype() == LGLSXP;
+                var_is_lgl[i] = is_lgl;
+                if var_int_fb[i].is_none() {
+                    if is_lgl {
+                        if !matches!(var_i.bind(cx).view(), View::Lgl(v) if v.dataptr_or_null().is_some()) {
+                            var_int_fb[i] = Some(read_lgl_vec(cx, var_i)?);
+                        }
+                    } else if !matches!(var_i.bind(cx).view(), View::Int(v) if v.dataptr_or_null().is_some()) {
+                        var_int_fb[i] = Some(read_int_vec(cx, var_i)?);
                     }
-                } else {
-                    let v_vec = read_real_vec(cx, var_i)?;
-                    let ncc = ncols(cx, var_i)?;
-                    if jnext == jstart {
-                        firstvar(&mut rx, jstart * n, n, &v_vec, n, ncc);
-                        jnext += ncc;
+                }
+            } else if var_real_fb[i].is_none() {
+                var_real_fb[i] = fallback_real_vec(cx, variable[i])?;
+            }
+        }
+    }
+
+    let total = n.checked_mul(nc).ok_or_else(|| cx.error("allocMatrix: too many elements specified"))?;
+    let x_out = s.out(cx);
+    let x = x_out.root();
+    {
+        let mut r = cx.alloc_rooted::<f64>(total)?;
+        let rcx = r.cx();
+        let rx = r.as_mut_slice();
+        let mut jstart = if intrcept != 0 { 1usize } else { 0usize };
+        let mut jnext = jstart;
+        if intrcept != 0 {
+            rx[..n].fill(1.0);
+        }
+
+        for k in 0..nterms {
+            if rhs_response == Some(k) {
+                continue;
+            }
+            for i in 0..n_var {
+                if columns[i] == 0 {
+                    continue;
+                }
+                let var_i = variable[i];
+                let fik = factors_vec[i + k * n_var];
+                if fik != 0 {
+                    if nlevs[i] > 0 {
+                        let pc = if fik == 1 { prep_c1[i].as_ref().unwrap() } else { prep_c2[i].as_ref().unwrap() };
+                        let c_slice = borrow_real_slice(rcx, pc.root, pc.fb.as_deref());
+                        let (nrc, ncc) = (pc.nrc, pc.ncc);
+                        let adj = i32::from(var_is_lgl[i]);
+                        if let Some(vi) = var_int_fb[i].as_deref() {
+                            if jnext == jstart {
+                                firstfactor_slice(rx, jstart * n, n, c_slice, nrc, ncc, vi, adj, |x| x);
+                                jnext += ncc;
+                            } else {
+                                let cur_nc = jnext - jstart;
+                                addfactor_slice(rx, jstart * n, n, cur_nc, c_slice, nrc, ncc, vi, adj, |x| x);
+                                jnext += cur_nc * (ncc - 1);
+                            }
+                        } else if var_is_lgl[i] {
+                            let vl = var_i.bind(rcx).as_vector::<Lgl>().unwrap().dataptr_or_null().unwrap();
+                            if jnext == jstart {
+                                firstfactor_slice(rx, jstart * n, n, c_slice, nrc, ncc, vl, adj, |x| x.0);
+                                jnext += ncc;
+                            } else {
+                                let cur_nc = jnext - jstart;
+                                addfactor_slice(rx, jstart * n, n, cur_nc, c_slice, nrc, ncc, vl, adj, |x| x.0);
+                                jnext += cur_nc * (ncc - 1);
+                            }
+                        } else {
+                            let vi = var_i.bind(rcx).as_vector::<i32>().unwrap().dataptr_or_null().unwrap();
+                            if jnext == jstart {
+                                firstfactor_slice(rx, jstart * n, n, c_slice, nrc, ncc, vi, adj, |x| x);
+                                jnext += ncc;
+                            } else {
+                                let cur_nc = jnext - jstart;
+                                addfactor_slice(rx, jstart * n, n, cur_nc, c_slice, nrc, ncc, vi, adj, |x| x);
+                                jnext += cur_nc * (ncc - 1);
+                            }
+                        }
                     } else {
-                        let cur_nc = jnext - jstart;
-                        addvar(&mut rx, jstart * n, n, cur_nc, &v_vec, n, ncc);
-                        jnext += cur_nc * (ncc - 1);
+                        let v_slice = borrow_real_slice(rcx, var_i, var_real_fb[i].as_deref());
+                        let ncc = columns[i];
+                        if jnext == jstart {
+                            firstvar(rx, jstart * n, n, v_slice, n, ncc);
+                            jnext += ncc;
+                        } else {
+                            let cur_nc = jnext - jstart;
+                            addvar(rx, jstart * n, n, cur_nc, v_slice, n, ncc);
+                            jnext += cur_nc * (ncc - 1);
+                        }
                     }
                 }
             }
+            jstart = jnext;
         }
-        jstart = jnext;
+        x_out.set(rcx, r.finish());
     }
 
-    let x = alloc_real_copy(cx, s, &rx)?;
     let dim = alloc_int_copy(cx, s, &[n as i32, nc as i32])?;
     set_attrib(cx, x, b"dim", dim)?;
     let tnames = alloc_list(cx, s, 2)?;

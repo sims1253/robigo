@@ -1,5 +1,5 @@
 use super::common::*;
-use robigo_heap::{NA_INTEGER, NA_REAL};
+use robigo_heap::{NA_INTEGER, NA_REAL, Rcomplex};
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Cx, RResult, Root, Scope, Sexp};
 
@@ -15,8 +15,27 @@ struct FftPlan {
     maxp: i32,
 }
 
+struct FftScratch {
+    at: Vec<f64>,
+    ck: Vec<f64>,
+    bt: Vec<f64>,
+    sk: Vec<f64>,
+    np: Vec<i32>,
+}
+
+impl FftScratch {
+    fn new(maxf: usize, maxp: usize) -> Self {
+        Self {
+            at: vec![0.0f64; maxf + 1],
+            ck: vec![0.0f64; maxf + 1],
+            bt: vec![0.0f64; maxf + 1],
+            sk: vec![0.0f64; maxf + 1],
+            np: vec![0i32; maxp + 1],
+        }
+    }
+}
+
 impl FftPlan {
-    #[cold]
     fn factor(n: i32) -> Option<Self> {
         if n <= 0 {
             return None;
@@ -112,48 +131,47 @@ impl FftPlan {
         Some(plan)
     }
 
-    #[cold]
-    fn work(&mut self, data: &mut [f64], offset: usize, nseg: i32, n: i32, nspn: i32, isn: i32) -> bool {
+    fn work_with_scratch(
+        &self,
+        data: &mut [Rcomplex],
+        nseg: i32,
+        n: i32,
+        nspn: i32,
+        isn: i32,
+        scratch: &mut FftScratch,
+    ) -> bool {
         if self.old_n == 0 || n != self.old_n || nseg <= 0 || nspn <= 0 || isn == 0 {
             return false;
         }
-        let mf = self.maxf as usize;
-        let mp = self.maxp.max(1) as usize;
-        let mut at = vec![0.0f64; mf + 1];
-        let mut ck = vec![0.0f64; mf + 1];
-        let mut bt = vec![0.0f64; mf + 1];
-        let mut sk = vec![0.0f64; mf + 1];
-        let mut np = vec![0i32; mp + 1];
         let nspan = n * nspn;
         let ntot = nspan * nseg;
         let mut nfac_copy = self.nfac;
         fftmx(
-            &mut data[offset..],
+            data,
             ntot,
             n,
             nspan,
             isn,
             self.m_fac,
             self.kt,
-            &mut at,
-            &mut ck,
-            &mut bt,
-            &mut sk,
-            &mut np,
+            &mut scratch.at,
+            &mut scratch.ck,
+            &mut scratch.bt,
+            &mut scratch.sk,
+            &mut scratch.np,
             &mut nfac_copy,
         );
         true
     }
 }
 
-/// Singleton's mixed-radix FFT (`stats/src/fft.c:fftmx`).
-/// `ab` stores interleaved `[re0, im0, re1, im1, ...]` so with `inc = |isn| = 2`,
-/// 1-based `a[k]` is `ab[(k - 1) as usize]` and `b[k]` is `ab[k as usize]`.
+/// Singleton's mixed-radix FFT (`stats/src/fft.c:fftmx`) operating directly on
+/// `&mut [Rcomplex]` with `inc = |isn| = 1`, where 1-based `a[k]` is `ab[k - 1].r`
+/// and `b[k]` is `ab[k - 1].i`.
 // R: stats/src/fft.c:fftmx
-#[cold]
 #[allow(clippy::too_many_arguments, clippy::many_single_char_names)]
 fn fftmx(
-    ab: &mut [f64],
+    ab: &mut [Rcomplex],
     ntot: i32,
     n: i32,
     nspan: i32,
@@ -167,15 +185,15 @@ fn fftmx(
     np: &mut [i32],
     nfac: &mut [i32; 20],
 ) {
-    // 1-based indexing helpers matching `a--; b--;` where `b = a + 1` (complex interleaved).
+    // 1-based indexing helpers matching Singleton's `a--; b--;` with `inc = 1`.
     macro_rules! a {
         ($idx:expr) => {
-            ab[($idx - 1) as usize]
+            ab[($idx - 1) as usize].r
         };
     }
     macro_rules! b {
         ($idx:expr) => {
-            ab[$idx as usize]
+            ab[($idx - 1) as usize].i
         };
     }
 
@@ -628,7 +646,6 @@ fn fftmx(
             'l370: loop {
                 loop {
                     ab.swap((kk - 1) as usize, (k2 - 1) as usize);
-                    ab.swap(kk as usize, k2 as usize);
                     kk += inc;
                     k2 += kspan;
                     if k2 >= ks {
@@ -667,7 +684,6 @@ fn fftmx(
                     let k = kk + jc;
                     while kk < k {
                         ab.swap((kk - 1) as usize, (k2 - 1) as usize);
-                        ab.swap(kk as usize, k2 as usize);
                         kk += inc;
                         k2 += inc;
                     }
@@ -846,7 +862,6 @@ fn fftmx(
     }
 }
 
-#[cold]
 fn prepare_complex<'s>(cx: &mut Cx, s: Scope<'s>, z: Root<'_>) -> RResult<Root<'s>> {
     match z.bind(cx).sexptype() {
         INTSXP | LGLSXP | REALSXP => coerce_vec(cx, s, z, CPLXSXP),
@@ -861,27 +876,20 @@ fn prepare_complex<'s>(cx: &mut Cx, s: Scope<'s>, z: Root<'_>) -> RResult<Root<'
 }
 
 // R: stats/src/fourier.c:fft
-#[cold]
 pub fn fft(cx: &mut Cx, s: Scope<'_>, z: Root<'_>, inverse: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let z = prepare_complex(cx, s, z)?;
     let inv_lgl = as_logical(cx, inverse)?;
-    let inv = if inv_lgl == NA_INTEGER || inv_lgl == 0 { -2 } else { 2 };
+    let inv = if inv_lgl == NA_INTEGER || inv_lgl == 0 { -1 } else { 1 };
 
     let len = xlength(cx, z)?;
     if len > 1 {
         let maxsize = usize::MAX / 4;
-        // Read interleaved real/imag into flat Vec<f64>
-        let cplx = read_cplx_vec(cx, z)?;
-        let mut data = Vec::with_capacity(len * 2);
-        for (r, im) in cplx {
-            data.push(r);
-            data.push(im);
-        }
-
         if let Some(d) = get_attrib(cx, s, z, b"dim")? {
             let dims = read_int_vec(cx, d)?;
             let mut maxmaxf = 1i32;
+            let mut maxmaxp = 1i32;
+            let mut plans: Vec<(i32, FftPlan)> = Vec::with_capacity(dims.len());
             for &di in &dims {
                 if di > 1 {
                     let Some(plan) = FftPlan::factor(di) else {
@@ -890,35 +898,36 @@ pub fn fft(cx: &mut Cx, s: Scope<'_>, z: Root<'_>, inverse: Root<'_>) -> RResult
                     if plan.maxf > maxmaxf {
                         maxmaxf = plan.maxf;
                     }
+                    if plan.maxp > maxmaxp {
+                        maxmaxp = plan.maxp;
+                    }
+                    plans.push((di, plan));
                 }
             }
             if (maxmaxf as usize) > maxsize {
                 return Err(cx.error("fft too large"));
             }
+            let mut scratch = FftScratch::new(maxmaxf as usize, maxmaxp.max(1) as usize);
+            let mut owned = cx.owned_mut::<Rcomplex>(z)?;
+            let data = owned.as_mut_slice();
             let mut nseg = len as i32;
             let mut n = 1i32;
             let mut nspn = 1i32;
-            for &di in &dims {
-                if di > 1 {
-                    nspn *= n;
-                    n = di;
-                    nseg /= n;
-                    let mut plan = FftPlan::factor(n).ok_or_else(|| cx.error("fft factorization error"))?;
-                    plan.work(&mut data, 0, nseg, n, nspn, inv);
-                }
+            for (di, plan) in plans {
+                nspn *= n;
+                n = di;
+                nseg /= n;
+                plan.work_with_scratch(data, nseg, n, nspn, inv, &mut scratch);
             }
         } else {
             let n = len as i32;
-            let mut plan = FftPlan::factor(n).ok_or_else(|| cx.error("fft factorization error"))?;
+            let plan = FftPlan::factor(n).ok_or_else(|| cx.error("fft factorization error"))?;
             if (plan.maxf as usize) > maxsize {
                 return Err(cx.error("fft too large"));
             }
-            plan.work(&mut data, 0, 1, n, 1, inv);
-        }
-
-        // Write back to `z` (which we freshly duplicated/coerced)
-        for i in 0..len {
-            let _ = cx.set_plain_shared(z, i, robigo_heap::Rcomplex { r: data[2 * i], i: data[2 * i + 1] });
+            let mut scratch = FftScratch::new(plan.maxf as usize, plan.maxp.max(1) as usize);
+            let mut owned = cx.owned_mut::<Rcomplex>(z)?;
+            plan.work_with_scratch(owned.as_mut_slice(), 1, n, 1, inv, &mut scratch);
         }
     }
 
@@ -926,7 +935,6 @@ pub fn fft(cx: &mut Cx, s: Scope<'_>, z: Root<'_>, inverse: Root<'_>) -> RResult
 }
 
 // R: stats/src/fourier.c:mvfft
-#[cold]
 pub fn mvfft(cx: &mut Cx, s: Scope<'_>, z: Root<'_>, inverse: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let Some(d) = get_attrib(cx, s, z, b"dim")? else {
@@ -941,27 +949,23 @@ pub fn mvfft(cx: &mut Cx, s: Scope<'_>, z: Root<'_>, inverse: Root<'_>) -> RResu
 
     let z = prepare_complex(cx, s, z)?;
     let inv_lgl = as_logical(cx, inverse)?;
-    let inv = if inv_lgl == NA_INTEGER || inv_lgl == 0 { -2 } else { 2 };
+    let inv = if inv_lgl == NA_INTEGER || inv_lgl == 0 { -1 } else { 1 };
 
     if n > 1 {
         let maxsize = usize::MAX / 4;
-        let plan_check = FftPlan::factor(n).ok_or_else(|| cx.error("fft factorization error"))?;
-        if (plan_check.maxf as usize) > maxsize {
+        let plan = FftPlan::factor(n).ok_or_else(|| cx.error("fft factorization error"))?;
+        if (plan.maxf as usize) > maxsize {
             return Err(cx.error("fft too large"));
         }
-        let cplx = read_cplx_vec(cx, z)?;
-        let len = cplx.len();
-        let mut data = Vec::with_capacity(len * 2);
-        for (r, im) in cplx {
-            data.push(r);
-            data.push(im);
-        }
-        for col in 0..(p as usize) {
-            let mut plan = FftPlan::factor(n).ok_or_else(|| cx.error("fft factorization error"))?;
-            plan.work(&mut data, col * (n as usize) * 2, 1, n, 1, inv);
-        }
-        for i in 0..len {
-            let _ = cx.set_plain_shared(z, i, robigo_heap::Rcomplex { r: data[2 * i], i: data[2 * i + 1] });
+        if p > 0 {
+            let mut scratch = FftScratch::new(plan.maxf as usize, plan.maxp.max(1) as usize);
+            let mut owned = cx.owned_mut::<Rcomplex>(z)?;
+            let data = owned.as_mut_slice();
+            let nu = n as usize;
+            for col in 0..(p as usize) {
+                let off = col * nu;
+                plan.work_with_scratch(&mut data[off..off + nu], 1, n, 1, inv, &mut scratch);
+            }
         }
     }
 
