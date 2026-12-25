@@ -5,3 +5,6 @@
 [1] "mine" "b"    "tail"
 [1] "a" "z"
 character(0)
+[1] "a" "b"
+[1] "a" "b" "c"
+[1] FALSE

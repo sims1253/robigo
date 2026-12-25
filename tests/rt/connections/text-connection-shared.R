@@ -24,3 +24,17 @@ x <- textConnectionValue(con)
 attr(x, "foo") <- "bar"
 dput(textConnectionValue(con))
 close(con)
+# the variable removed while the connection is open: made again, no error
+tc <- textConnection("gone", "w")
+writeLines("a", tc)
+rm(gone)
+writeLines("b", tc)
+gone
+rm(gone)
+cat("c", file = tc)
+close(tc)
+gone
+tc <- textConnection("gone", "a")
+rm(gone)
+close(tc)
+exists("gone")
