@@ -219,7 +219,7 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    # preamble (checkout, builds) + FULL_MOVE_SLOW cap (3000 s = 50 min) must fit
+    # preamble (checkout, builds) + FULL_MOVE_SLOW cap remaining after BOOT_MOVE_SKIP (1800 s = 30 min) + remaining cases must fit
     timeout-minutes: 85
     steps:
       - uses: actions/checkout@v7

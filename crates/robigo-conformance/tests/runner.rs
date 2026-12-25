@@ -997,4 +997,12 @@ fn shard_partitions_cases_disjointly_and_completely() {
     let mut want: Vec<String> = cases.iter().map(|s| (*s).to_string()).collect();
     want.sort();
     assert_eq!(seen, want);
+
+    // Hand-constructed Options with out-of-range shard tuples must fail loudly.
+    for bad in [(0, 2), (1, 0), (0, 0), (4, 3)] {
+        let mut o = opts(&RT, cat());
+        o.shard = Some(bad);
+        let err = run(f.root(), &RT, &o).expect_err("out-of-range shard should fail");
+        assert!(err.contains("out of range"), "{bad:?}: {err}");
+    }
 }

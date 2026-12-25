@@ -485,9 +485,10 @@ pub fn parse_case_timeouts(v: &str) -> Result<BTreeMap<String, Duration>, String
 }
 
 pub fn parse_shard(v: &str) -> Result<(usize, usize), String> {
-    let (k, n) = v.trim().split_once('/').ok_or_else(|| format!("ROBIGO_CONF_SHARD={v:?} must be K/N (e.g. 1/4)"))?;
-    let k: usize = k.trim().parse().map_err(|_| format!("ROBIGO_CONF_SHARD={v:?} must be K/N (e.g. 1/4)"))?;
-    let n: usize = n.trim().parse().map_err(|_| format!("ROBIGO_CONF_SHARD={v:?} must be K/N (e.g. 1/4)"))?;
+    const FORMAT: &str = "must be K/N (e.g. 1/4)";
+    let (k, n) = v.trim().split_once('/').ok_or_else(|| format!("ROBIGO_CONF_SHARD={v:?} {FORMAT}"))?;
+    let k: usize = k.trim().parse().map_err(|_| format!("ROBIGO_CONF_SHARD={v:?} {FORMAT}"))?;
+    let n: usize = n.trim().parse().map_err(|_| format!("ROBIGO_CONF_SHARD={v:?} {FORMAT}"))?;
     if n == 0 || k == 0 || k > n {
         return Err(format!("ROBIGO_CONF_SHARD={v:?} out of range (need 1 <= K <= N)"));
     }
@@ -1196,6 +1197,11 @@ pub fn run(root: &Path, column: &Column, o: &Options) -> Result<Report, String> 
             "ROBIGO_CONF_REQUIRE: a run against GNU R {} checks no case; {}'s cases are gated on {}",
             o.version, column.runtime, column.gated
         ));
+    }
+    if let Some((k, n)) = o.shard
+        && (n == 0 || k == 0 || k > n)
+    {
+        return Err(format!("ROBIGO_CONF_SHARD={k}/{n} out of range (need 1 <= K <= N)"));
     }
     let filtered = |p: &Path| o.filter.as_ref().is_none_or(|f| p.display().to_string().contains(f.as_str()));
     let withheld = match std::env::var_os("ROBIGO_CONF_WITHHOLD") {
