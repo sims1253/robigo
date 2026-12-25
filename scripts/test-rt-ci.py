@@ -1081,6 +1081,51 @@ class RtCi(unittest.TestCase):
         for c in checks:
             self.assertIn(f"`{c.removeprefix('python3 ')}`", doc)
 
+    def test_lint_job_parallel_pool_reports_failures_and_respects_job_cap(self):
+        # Exercise scripts/lint-job.sh's bounded parallel pool, completion-order
+        # group replay, and CHECKS-order failure summary via LINT_JOB_CHECKS.
+        import subprocess
+        stubs_ok = "\n".join([
+            "true",
+            "true",
+            "sleep 0.2",
+            "echo fast-second",
+            "echo third-ok",
+        ])
+        p = subprocess.run(
+            ["bash", str(HERE / "lint-job.sh")],
+            env={**os.environ, "LINT_JOB_CHECKS": stubs_ok, "LINT_JOB_JOBS": "2"},
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("lint-job: all 5 checks passed", p.stdout)
+        self.assertLess(
+            p.stdout.index("::group::echo fast-second"),
+            p.stdout.index("::group::sleep 0.2"),
+            f"expected completion-order group replay, got:\n{p.stdout}",
+        )
+
+        # Pool saturation (LINT_JOB_JOBS=1) + CHECKS-order failure reporting.
+        stubs_fail = "\n".join([
+            "true",
+            "true",
+            "false",
+            "echo middle-ok",
+            "python3 -c exit(2)",
+        ])
+        p = subprocess.run(
+            ["bash", str(HERE / "lint-job.sh")],
+            env={**os.environ, "LINT_JOB_CHECKS": stubs_fail, "LINT_JOB_JOBS": "1"},
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("middle-ok", p.stdout)
+        err1 = "::error::lint-job: false failed"
+        err2 = "::error::lint-job: python3 -c exit(2) failed"
+        self.assertIn(err1, p.stdout)
+        self.assertIn(err2, p.stdout)
+        self.assertLess(p.stdout.index(err1), p.stdout.index(err2))
+
     def test_a_crosscheck_that_compares_fewer_than_its_floor_fails(self):
         # the rdb boot's report: a boot that stopped loading the compiler's
         # namespace compares about half as many closures, without any error

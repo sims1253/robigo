@@ -925,9 +925,6 @@ jobs:
           target=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
           mkdir -p .robigo/bin
           .robigo/wasmtime/wasmtime compile -o .robigo/bin/robigo.cwasm "$target/wasm32-wasip1/quick/robigo.wasm"
-          # Warm the host conformance test harness in key: rt-wasm so rt-wasm
-          # (which runs scripts/wasi-conformance.py) gets an instant cache hit.
-          cargo test --profile quick --locked -p robigo-cli --test conformance --no-run
       - uses: actions/upload-artifact@v7
         with:
           name: robigo-wasm
@@ -955,8 +952,11 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         if: needs.build.result == 'success'
         with:
-          key: rt-wasm
-          save-if: false
+          # Separate host-only cache for `robigo-cli --test conformance` so
+          # rt-wasm-build does not compile the host harness twice on PRs or
+          # evict it from the wasm32 cache on main.
+          key: rt-wasm-conformance
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Download precompiled robigo.cwasm and Wasmtime
         if: needs.build.result == 'success'
         uses: actions/download-artifact@v8
@@ -1214,7 +1214,7 @@ jobs:
       # build it itself.
       - name: base's database tree for the tests' robigo-rt (scripts/rt-test-tree.sh)
         run: |
-          cargo test --locked --profile quick --workspace --no-run --message-format=json > "$RUNNER_TEMP/quick-tests.jsonl"
+          cargo test --locked --profile quick --workspace --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/quick-tests.jsonl"
           scripts/rt-test-tree.sh --profile quick
       - name: Unit tests, parser oracle, conformance (all tiers)
         # The conformance results go to the progress page with the corpora

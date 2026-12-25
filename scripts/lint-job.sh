@@ -43,11 +43,18 @@ CHECKS=(
   "python3 scripts/test-dist.py"
 )
 
+if [ -n "${LINT_JOB_CHECKS:-}" ]; then
+  # Test hook: newline-separated stub commands exercising the bounded pool.
+  mapfile -t CHECKS <<< "$LINT_JOB_CHECKS"
+fi
+
 failed=()
 # Run the first two checks (cargo fmt and scripts/lint.sh, which runs clippy
 # across all cores) sequentially, then run the independent script suites in
-# parallel bounded by nproc while replaying each check's output in CHECKS order.
-for i in 0 1; do
+# parallel bounded by nproc, printing each check's group as soon as it finishes
+# (completion order, not CHECKS order; only the failure summary at the end is
+# in CHECKS order, and each check's output stays buffered until it finishes).
+for ((i = 0; i < 2 && i < ${#CHECKS[@]}; i++)); do
   c=${CHECKS[$i]}
   echo "::group::$c"
   # (word-split on purpose: each entry is a command and its arguments)
