@@ -117,6 +117,12 @@ impl Cx {
         let _ = c.err.flush();
     }
 
+    /// Whether either console stream has a redirection hook installed.
+    #[inline]
+    pub fn has_console_sinks(&self) -> bool {
+        self.iso().out_sink.get().is_some() || self.iso().err_sink.get().is_some()
+    }
+
     pub fn set_out_sink(&self, f: Option<SinkHook>) {
         self.iso().out_sink.set(f);
     }

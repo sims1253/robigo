@@ -120,7 +120,10 @@ fn mk_char_len_ce(cx: &mut Cx, s: Scope<'_>, name: *const c_char, len: c_int, en
         3 => Encoding::Bytes,
         _ => return Err(cx.error(&format!("unknown encoding: {enc}"))),
     };
-    let bytes: &[u8] = if len <= 0 || name.is_null() {
+    if len < 0 {
+        return Err(cx.error("negative length vectors are not allowed"));
+    }
+    let bytes: &[u8] = if len == 0 || name.is_null() {
         &[]
     } else {
         // SAFETY: C's contract: `len` bytes at `name`.
@@ -433,11 +436,6 @@ entry! {
         mk_char_len_ce(cx, s, name, len, 0)
     }
 
-    // R: envir.c:mkCharLenCE
-    [3] fn Rf_mkCharLenCE(name: *const c_char, len: c_int, enc: c_int) -> Sexp => |cx, s| {
-        mk_char_len_ce(cx, s, name, len, enc)
-    }
-
     /// `mkString(s)`: the character vector first (which collects if due),
     /// then the string.
     // R: Rinlinedfuns.h:mkString
@@ -602,13 +600,6 @@ entry! {
                 Ok(r)
             }
         })
-    }
-
-    // R: names.c:install
-    [1] fn Rf_install(name: *const c_char) -> Sexp => |cx, s| {
-        // SAFETY: C's contract: a NUL-terminated string.
-        let bytes = unsafe { std::ffi::CStr::from_ptr(name) }.to_bytes();
-        install(cx, s, bytes)
     }
 
     // R: duplicate.c:duplicate
@@ -936,5 +927,19 @@ pub unsafe extern "C" fn vmaxset(v: *const c_void) {
             let x = if v.is_null() { cx.nil().sexp() } else { Sexp::from_ptr(v.cast_mut().cast()) };
             cx.set_vmax(x);
         })
+    }
+}
+
+crate::entry_internal! {
+    // R: names.c:install
+    [1] fn robigo_rtapi_install(name: *const c_char) -> Sexp => |cx, s| {
+        // SAFETY: C's contract: a NUL-terminated string.
+        let bytes = unsafe { std::ffi::CStr::from_ptr(name) }.to_bytes();
+        install(cx, s, bytes)
+    }
+
+    // R: envir.c:mkCharLenCE
+    [3] fn robigo_rtapi_mk_char_len_ce(name: *const c_char, len: c_int, enc: c_int) -> Sexp => |cx, s| {
+        mk_char_len_ce(cx, s, name, len, enc)
     }
 }

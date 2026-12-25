@@ -6,13 +6,17 @@ use robigo_rtcore::types::*;
 use robigo_rtcore::{Cx, RError, RResult, Root, Scope, Sexp};
 use std::ffi::{c_int, c_uint};
 
-fn name_bytes(cx: &Cx, x: Root<'_>) -> Option<Vec<u8>> {
-    let r = x.bind(cx);
-    if let Some(s) = r.as_sym() {
-        return Some(s.name_bytes().to_vec());
+// R: attrib.c:getAttrib, setAttrib. Keep the symbol rooted across the
+// safepoint and borrow its bytes only within a single build attempt.
+fn attrib_name<'s>(cx: &mut Cx, s: Scope<'s>, name: Root<'s>) -> RResult<Root<'s>> {
+    let n = name.bind(cx);
+    if n.sexptype() == SYMSXP {
+        return Ok(name);
     }
-    let v = r.as_vector::<robigo_rtcore::Char<'_>>()?;
-    (!v.is_empty()).then(|| v.get(0).bytes().to_vec())
+    if n.as_vector::<robigo_rtcore::Char<'_>>().is_some_and(|v| v.len() == 1) {
+        return robigo_rtbuiltins::text::install_tr_char(cx, s, name, 0);
+    }
+    Err(cx.error("'name' is not a symbol or a scalar string"))
 }
 
 // R: printutils.c:EncodeChar
@@ -219,59 +223,14 @@ entry! {
     /// for every name the cases use: `install` of a known name allocates
     /// nothing), so only then does this collect first.
     // R: attrib.c:setAttrib
-    [3] fn Rf_setAttrib(vec: Sexp, name: Sexp, val: Sexp) -> Sexp => |cx, _s| {
-        let Some(n) = name_bytes(cx, name) else {
-            return Err(not_yet(cx, "setAttrib with a name that is neither a symbol nor a string"));
-        };
-        let has = robigo_rtbuiltins::attrib::get(vec.bind(cx), &n).is_some();
+    [3] fn Rf_setAttrib(vec: Sexp, name: Sexp, val: Sexp) -> Sexp => |cx, s| {
+        let name = attrib_name(cx, s, name)?;
+        let has = robigo_rtbuiltins::attrib::attrs(vec.bind(cx)).any(|a| a.tag.as_ref() == name.bind(cx));
         if !has && val.bind(cx).sexptype() != NILSXP {
             safepoint(cx)?;
         }
-        robigo_rtbuiltins::attrib::set::set_attrib(cx, vec, &n, val)?;
+        robigo_rtbuiltins::attrib::set::set_attrib_sym(cx, vec, name, val)?;
         Ok(val.bind(cx).sexp())
-    }
-
-    /// `getAttrib(vec, name)`: GNU R builds the result only for a
-    /// pairlist's, call's or `...`'s names and for compact `c(NA, n)` row
-    /// names, so only then does this collect first.
-    // R: attrib.c:getAttrib
-    [2] fn Rf_getAttrib(vec: Sexp, name: Sexp) -> Sexp => |cx, s| {
-        let Some(n) = name_bytes(cx, name) else {
-            return Err(not_yet(cx, "getAttrib with a name that is neither a symbol nor a string"));
-        };
-        let v = vec.bind(cx);
-        let builds = if n == b"row.names" {
-            robigo_rtbuiltins::attrib::get(v, b"row.names").is_some_and(|a| {
-                a.value.as_vector::<i32>().is_some_and(|r| r.len() == 2 && r.get(0) == robigo_heap::NA_INTEGER)
-            })
-        } else {
-            matches!(v.sexptype(), LISTSXP | LANGSXP | DOTSXP) && n == b"names"
-        };
-        if builds {
-            safepoint(cx)?;
-        }
-        let o = s.out(cx);
-        let r = o.root();
-        cx.build(o, |cx| {
-            let v = robigo_rtbuiltins::attrib::get_attrib(cx, vec.bind(cx), &n)?;
-            Ok(v.unwrap_or(cx.nil()))
-        })?;
-        Ok(r.bind(cx).sexp())
-    }
-
-    // R: coerce.c:asInteger
-    [1] fn Rf_asInteger(x: Sexp) -> c_int => |cx, _s| {
-        robigo_rtbuiltins::coerce::vector::as_integer_warn(cx, x)
-    }
-
-    // R: coerce.c:asLogical
-    [1] fn Rf_asLogical(x: Sexp) -> c_int => |cx, _s| {
-        Ok(robigo_rtbuiltins::coerce::vector::as_logical(cx, x.bind(cx)))
-    }
-
-    // R: coerce.c:asReal
-    [1] fn Rf_asReal(x: Sexp) -> f64 => |cx, _s| {
-        robigo_rtbuiltins::coerce::vector::as_real_warn(cx, x)
     }
 
     // R: util.c:nthcdr
@@ -357,11 +316,6 @@ entry! {
         Ok(r.bind(cx).sexp())
     }
 
-    // R: coerce.c:asBool
-    [1] fn Rf_asBool(x: Sexp) -> bool => |cx, _s| {
-        robigo_rtbuiltins::util::as_bool(cx, x)
-    }
-
     /// `findVar(sym, rho)`: the value bound to `sym` in `rho` or an
     /// enclosure (a promise as it is: unforced), R_UnboundValue if none.
     // R: envir.c:findVar
@@ -434,4 +388,61 @@ entry! {
 pub unsafe extern "C" fn Rf_isInteger(s: Sexp) -> c_int {
     // SAFETY: caller's contract: `s` is a live SEXP; reads headers/attributes only.
     unsafe { (s.typ() == INTSXP && !crate::attrib::raw_inherits(s, b"factor")) as c_int }
+}
+
+crate::entry_internal! {
+    /// `getAttrib(vec, name)`: GNU R builds the result only for a
+    /// pairlist's, call's or `...`'s names and for compact `c(NA, n)` row
+    /// names, so only then does this collect first.
+    // R: attrib.c:getAttrib
+    [2] fn robigo_rtapi_get_attrib(vec: Sexp, name: Sexp) -> Sexp => |cx, s| {
+        if vec.bind(cx).sexptype() == CHARSXP {
+            return Err(cx.error("cannot have attributes on a CHARSXP"));
+        }
+        let v = vec.bind(cx);
+        if !robigo_rtbuiltins::attrib::has_attrib(v) && !matches!(v.sexptype(), LISTSXP | LANGSXP | DOTSXP) {
+            return Ok(cx.nil().sexp());
+        }
+        let name = attrib_name(cx, s, name)?;
+        let n = name.bind(cx).as_sym().unwrap().name_bytes();
+        let v = vec.bind(cx);
+        let builds = if n == b"row.names" {
+            robigo_rtbuiltins::attrib::get(v, b"row.names").is_some_and(|a| {
+                !a.value.is_altrep() && a.value.as_vector::<i32>().is_some_and(|r| r.len() == 2 && r.get(0) == robigo_heap::NA_INTEGER)
+            })
+        } else {
+            matches!(v.sexptype(), LISTSXP | LANGSXP | DOTSXP) && n == b"names"
+        };
+        if builds {
+            safepoint(cx)?;
+        }
+        let o = s.out(cx);
+        let r = o.root();
+        cx.build(o, |cx| {
+            let n = name.bind(cx).as_sym().unwrap().name_bytes();
+            let v = robigo_rtbuiltins::attrib::get_attrib(cx, vec.bind(cx), n)?;
+            Ok(v.unwrap_or(cx.nil()))
+        })?;
+        Ok(r.bind(cx).sexp())
+    }
+
+    // R: coerce.c:asInteger
+    [1] fn robigo_rtapi_as_integer(x: Sexp) -> c_int => |cx, _s| {
+        robigo_rtbuiltins::coerce::vector::as_integer_warn(cx, x)
+    }
+
+    // R: coerce.c:asLogical
+    [1] fn robigo_rtapi_as_logical(x: Sexp) -> c_int => |cx, _s| {
+        Ok(robigo_rtbuiltins::coerce::vector::as_logical(cx, x.bind(cx)))
+    }
+
+    // R: coerce.c:asReal
+    [1] fn robigo_rtapi_as_real(x: Sexp) -> f64 => |cx, _s| {
+        robigo_rtbuiltins::coerce::vector::as_real_warn(cx, x)
+    }
+
+    // R: coerce.c:asBool
+    [1] fn robigo_rtapi_as_bool(x: Sexp) -> bool => |cx, _s| {
+        robigo_rtbuiltins::util::as_bool(cx, x)
+    }
 }

@@ -1221,6 +1221,71 @@ pub unsafe fn try_enter_native_leaf<R>(f: impl FnOnce(&Cx) -> R) -> Option<R> {
     }
 }
 
+/// A quiet leaf runs with the caller's C segment still open. Refuse an
+/// unhealthy isolate or a call outside native code before reading the heap.
+///
+/// # Safety
+/// As for [`alloc_vector_for_c`]. The borrow lasts at most this leaf call.
+/// No allocation, reentry, panic or exit is allowed while it runs.
+#[inline(always)]
+unsafe fn quiet_isolate(g: &crate::CGlobals) -> Option<&crate::isolate::Isolate> {
+    // SAFETY: api.c checked the thread's block names a live isolate.
+    let iso = unsafe { &*g.isolate.cast::<crate::isolate::Isolate>() };
+    // SAFETY: as for alloc_vector_for_c, no other core borrow during the probe.
+    if unsafe { iso.core().scan_top() } == 0 || iso.check_health() == crate::isolate::IsolateHealth::Poisoned {
+        return None;
+    }
+    Some(iso)
+}
+
+/// Check the ownership that rooting the arguments on entry would check.
+///
+/// # Safety
+/// As for [`alloc_vector_for_c`]. Both arguments are live objects, except
+/// that the optional attribute name may be null.
+pub unsafe extern "C" fn can_read_for_c(g: *mut crate::CGlobals, x: Sexp, name: Sexp) -> bool {
+    if x.is_null() {
+        return false;
+    }
+    // SAFETY: the caller meets the quiet leaf contract.
+    unsafe { quiet_isolate(&*g) }.is_some_and(|iso| iso.owns(x) && (name.is_null() || iso.owns(name)))
+}
+
+/// # Safety
+/// As for [`alloc_vector_for_c`].
+pub unsafe extern "C" fn interrupt_quiet_for_c(g: *mut crate::CGlobals) -> bool {
+    // SAFETY: the caller meets the quiet leaf contract.
+    unsafe { quiet_isolate(&*g) }.is_some_and(crate::limits::interrupt_quiet)
+}
+
+/// # Safety
+/// As for [`alloc_vector_for_c`]. `name` points to a NUL-terminated string.
+/// The caller hands a hit to C via api.c's `seen` before any safepoint.
+pub unsafe extern "C" fn find_symbol_for_c(g: *mut crate::CGlobals, name: *const std::ffi::c_char) -> Sexp {
+    // SAFETY: the caller meets the quiet leaf contract and supplies a C string.
+    unsafe {
+        let Some(iso) = quiet_isolate(&*g) else { return Sexp::NULL };
+        let bytes = std::ffi::CStr::from_ptr(name).to_bytes();
+        iso.core().find_symbol(bytes).unwrap_or(Sexp::NULL)
+    }
+}
+
+/// # Safety
+/// As for [`alloc_vector_for_c`]. `name` points to `len` readable bytes.
+/// The caller hands a hit to C via api.c's `seen` before any safepoint.
+pub unsafe extern "C" fn find_char_for_c(g: *mut crate::CGlobals, name: *const u8, len: usize) -> Sexp {
+    // SAFETY: the caller meets the quiet leaf contract, len fits a C int.
+    unsafe {
+        let Some(iso) = quiet_isolate(&*g) else { return Sexp::NULL };
+        let bytes = std::slice::from_raw_parts(name, len);
+        // R: envir.c:mkCharLenCE normalizes all ASCII strings to native.
+        if bytes.iter().any(|&b| b == 0 || b > 127) {
+            return Sexp::NULL;
+        }
+        iso.core().find_char(bytes, robigo_heap::gp::charsxp::ASCII).unwrap_or(Sexp::NULL)
+    }
+}
+
 /// A small vector for C's `allocVector` with no machine entry: the heap's
 /// quiet path ([`robigo_heap::Core::alloc_vector_quiet`]) when C code a
 /// native entry runs calls it (the entry's C segment is open:

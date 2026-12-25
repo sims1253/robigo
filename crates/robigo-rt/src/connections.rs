@@ -5341,6 +5341,12 @@ pub fn with_output_to<T>(cx: &mut Cx, icon: i32, f: impl FnOnce(&mut Cx) -> RRes
 }
 
 pub(crate) fn sink_checkpoint(cx: &Cx) -> (usize, i32) {
+    // switch_or_tee_stdout and do_sink install the respective hooks with
+    // the first redirection. Keep the default checkpoint for rollback:
+    // even an export entered without sinks may install one before a panic.
+    if !cx.has_console_sinks() {
+        return (0, 2);
+    }
     let Some(t) = cx.ext::<Connections>() else { return (0, 2) };
     (t.sinks.borrow().len(), t.error_con.get())
 }

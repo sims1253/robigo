@@ -4,6 +4,7 @@
  * in thread-locals: each test runs its own isolate on its own thread. */
 #define _GNU_SOURCE /* RTLD_DEFAULT */
 #include <dlfcn.h>
+#define ENABLE_LEGACY_NONAPI_FUNS
 #include <R.h>
 #include <Rinternals.h>
 #include <R_ext/Altrep.h>
@@ -286,6 +287,7 @@ SEXP rt_collects_in(SEXP what, SEXP x)
     /* p is held by this local only, and a collection is due */
     if (!strcmp(w, "install known")) install("names");
     else if (!strcmp(w, "new name")) install(CHAR(STRING_ELT(x, 0)));
+    else if (!strcmp(w, "mkCharLenCE cached")) Rf_mkCharLenCE("names", 5, CE_UTF8);
     else if (!strcmp(w, "mkChar cached")) mkChar("names");
     else if (!strcmp(w, "ScalarLogical")) ScalarLogical(1);
     else if (!strcmp(w, "setAttrib existing")) setAttrib(x, R_NamesSymbol, getAttrib(x, R_NamesSymbol));
@@ -427,6 +429,79 @@ SEXP capi_eb_probe(void)
     setAttrib(out, R_NamesSymbol, nms);
     UNPROTECT(2);
     return out;
+}
+
+/* Quiet C reads and the paths that must still run machine entries. */
+SEXP rt_quiet_attr(SEXP x, SEXP name)
+{
+    return Rf_getAttrib(x, name);
+}
+
+SEXP rt_quiet_mutate(SEXP name, SEXP val)
+{
+    SEXP x = PROTECT(Rf_allocVector(VECSXP, 0));
+    Rf_setAttrib(x, name, val);
+    SEXP sym = Rf_install("probe");
+    if (Rf_getAttrib(x, sym) != val)
+        Rf_error("setAttrib lost the value");
+    SEXP a = PROTECT(Rf_cons(R_NamesSymbol, R_NilValue));
+    SET_TAG(a, sym);
+    SET_ATTRIB(x, a);
+    SEXP y = Rf_getAttrib(x, sym);
+    UNPROTECT(2);
+    return Rf_ScalarLogical(y == R_NamesSymbol);
+}
+
+SEXP rt_quiet_coerce(SEXP x, SEXP op)
+{
+    switch (INTEGER(op)[0]) {
+    case 0: return Rf_ScalarInteger(Rf_asInteger(x));
+    case 1: return Rf_ScalarReal(Rf_asReal(x));
+    case 2: return Rf_ScalarLogical(Rf_asLogical(x));
+    default: return Rf_ScalarLogical(Rf_asBool(x));
+    }
+}
+
+SEXP rt_quiet_cache(SEXP op)
+{
+    switch (INTEGER(op)[0]) {
+    case 0: return Rf_install("");
+    case 1: {
+        char buf[10002];
+        memset(buf, 'x', sizeof buf - 1);
+        buf[sizeof buf - 1] = 0;
+        return Rf_install(buf);
+    }
+    case 2: return Rf_mkCharLenCE("a\0b", 3, CE_UTF8);
+    case 3: return Rf_mkCharLenCE("x", -1, CE_NATIVE);
+    }
+    SEXP sym = Rf_install("rt_quiet_new_symbol");
+    if (sym != Rf_install("rt_quiet_new_symbol"))
+        Rf_error("symbol cache miss");
+    SEXP x = PROTECT(Rf_mkCharLenCE("rt_quiet_new_char", 17, CE_UTF8));
+    for (int enc = CE_NATIVE; enc <= CE_BYTES; ++enc) {
+        if (Rf_mkCharLenCE("rt_quiet_new_char", 17, enc) != x ||
+            Rf_mkCharLenCE("", 0, enc) != R_BlankString)
+            Rf_error("ASCII cache miss");
+    }
+    UNPROTECT(1);
+    return Rf_ScalarLogical(TRUE);
+}
+
+SEXP rt_home_interrupt(void)
+{
+    R_CheckUserInterrupt();
+    return R_NilValue;
+}
+
+SEXP rt_home_install(void)
+{
+    return Rf_install("names");
+}
+
+SEXP rt_home_get_attrib(void)
+{
+    return Rf_getAttrib(R_NilValue, R_NamesSymbol);
 }
 
 /* ---- misuse: objects of another isolate, exports with no isolate ----- */
