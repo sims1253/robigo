@@ -43,6 +43,9 @@ pub fn do_call(
         let rfun = s.out(cx).root();
         let o = rfun.reset(cx);
         crate::eval(cx, e0, rho, o)?;
+        if rfun.bind(cx).own_class() == Some(robigo_rtcore::altrep::own::OwnClass::DeferredString) {
+            cx.materialize(rfun)?;
+        }
         let f = rfun.bind(cx);
         if f.sexptype() != STRSXP || f.len() != Some(1) {
             return Err(cx.error_call(Some(call), "first argument must be a character string"));

@@ -505,8 +505,13 @@ fn rep_dflt(cx: &mut Cx, s: Scope<'_>, call: Root<'_>, args: Args<'_>, out: Out<
     // fail on the output vector's allocation size rather than expanding `x`.
     let m = crate::util::match_args(cx, call, &["x", "times", "length.out", "each", "..."], args)?;
     for k in [1usize, 2, 3] {
-        if m.formals[k].is_some_and(|i| args.get(cx, i).needs_rooted_altrep()) {
-            return Err(crate::util::not_yet(cx, Some(call), "rep() of a package ALTREP argument"));
+        if let Some(i) = m.formals[k] {
+            if args.get(cx, i).own_class() == Some(robigo_rtcore::altrep::own::OwnClass::DeferredString) {
+                cx.materialize(args.root(i))?;
+            }
+            if args.get(cx, i).needs_rooted_altrep() {
+                return Err(crate::util::not_yet(cx, Some(call), "rep() of a package ALTREP argument"));
+            }
         }
     }
     fn arg<'g>(cx: &'g Cx, m: &crate::util::Matched, args: Args<'_>, k: usize) -> Option<Ref<'g>> {
@@ -519,6 +524,9 @@ fn rep_dflt(cx: &mut Cx, s: Scope<'_>, call: Root<'_>, args: Args<'_>, out: Out<
     };
     if x.bind(cx).sexptype() == LISTSXP {
         return Err(cx.error_call(Some(call), "replication of pairlists is defunct"));
+    }
+    if x.bind(cx).own_class() == Some(robigo_rtcore::altrep::own::OwnClass::DeferredString) {
+        cx.materialize(x)?;
     }
     if x.bind(cx).needs_rooted_altrep() {
         return Err(crate::util::not_yet(cx, Some(call), "rep() of a package ALTREP vector"));
@@ -1522,4 +1530,31 @@ pub fn do_sequence(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     let c = dst.cx();
     out.set(c, dst.finish());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use robigo_rtcore::{Options, OwnedIsolate};
+
+    #[test]
+    fn rep_materializes_deferred_string_input() {
+        let mut iso = OwnedIsolate::with_options(Options::default());
+        let cx = iso.cx();
+        cx.scope(|cx, s| {
+            let seq = s.capture(cx, |cx, o| cx.compact_intrange(1, 3, o)).unwrap();
+            let ds = s.capture(cx, |cx, o| cx.new_deferred_string(seq, o)).unwrap();
+            let each = s.capture(cx, |cx, o| cx.build_scalar(o, 2i32)).unwrap();
+            let each_sym = cx.install_rooted(s, b"each").unwrap();
+            let call = s.root(cx, cx.nil());
+            let syms = [None, each_sym.bind(cx).as_sym()];
+            let args = s.args(cx, &[ds.bind(cx), each.bind(cx)], Some(&syms));
+            let out = s.out(cx);
+            let res = out.root();
+            rep_dflt(cx, s, call, args, out).unwrap();
+            let sv = res.bind(cx).as_vector::<Char<'_>>().unwrap();
+            let got: Vec<&[u8]> = (0..sv.len()).map(|i| sv.get(i).bytes()).collect();
+            assert_eq!(got, vec![b"1".as_slice(), b"1", b"2", b"2", b"3", b"3"]);
+        });
+    }
 }

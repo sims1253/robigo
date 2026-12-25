@@ -29,6 +29,20 @@ mod tests {
     /// the measured variants start from. A variant changes these with the
     /// definitions.
     #[test]
+    fn the_layout_is_h32_n48() {
+        assert_eq!((header::SIZE, vector::OFF_LEN, vector::OFF_TRUELEN, vector::OFF_DATA), (16, 16, 24, 32));
+        assert_eq!((charsxp::OFF_HASH, charsxp::OFF_DATA), (8, 32));
+        assert_eq!((node::OFF_CAR, node::OFF_CDR, node::OFF_TAG, node::OFF_AUX, node::SIZE), (16, 24, 32, 40, 48));
+        assert_eq!((extdata::OFF_PTR, extdata::OFF_OWNER, extdata::OFF_RELEASE, extdata::SIZE), (32, 40, 48, 56));
+        assert_eq!((slots::OFF_CALLER, slots::OFF_META, slots::OFF_SLOTS, slots::SLOT_SIZE), (48, 56, 64, 32));
+        assert_eq!(GRANULE, 16);
+        for t in [NILSXP, SYMSXP, LISTSXP, CLOSXP, ENVSXP, PROMSXP, LANGSXP, DOTSXP, EXTPTRSXP, BCODESXP, OBJSXP] {
+            assert_eq!(node::size(t), 48, "SEXPTYPE {t}");
+            assert!(node::has_aux(t));
+        }
+    }
+
+    #[test]
     fn sortedness_codec_round_trips_and_matches_gnur_rinternals() {
         let cases = [
             (Sortedness::KnownUnsorted, 1u16, 0i32),
@@ -47,20 +61,6 @@ mod tests {
         assert_eq!(Sortedness::from_code(6), None);
         assert_eq!(Sortedness::from_gnur(i32::MIN), None);
         assert_eq!(Sortedness::from_gnur(3), None);
-    }
-
-    #[test]
-    fn the_layout_is_h32_n48() {
-        assert_eq!((header::SIZE, vector::OFF_LEN, vector::OFF_TRUELEN, vector::OFF_DATA), (16, 16, 24, 32));
-        assert_eq!((charsxp::OFF_HASH, charsxp::OFF_DATA), (8, 32));
-        assert_eq!((node::OFF_CAR, node::OFF_CDR, node::OFF_TAG, node::OFF_AUX, node::SIZE), (16, 24, 32, 40, 48));
-        assert_eq!((extdata::OFF_PTR, extdata::OFF_OWNER, extdata::OFF_RELEASE, extdata::SIZE), (32, 40, 48, 56));
-        assert_eq!((slots::OFF_CALLER, slots::OFF_META, slots::OFF_SLOTS, slots::SLOT_SIZE), (48, 56, 64, 32));
-        assert_eq!(GRANULE, 16);
-        for t in [NILSXP, SYMSXP, LISTSXP, CLOSXP, ENVSXP, PROMSXP, LANGSXP, DOTSXP, EXTPTRSXP, BCODESXP, OBJSXP] {
-            assert_eq!(node::size(t), 48, "SEXPTYPE {t}");
-            assert!(node::has_aux(t));
-        }
     }
 
     #[test]

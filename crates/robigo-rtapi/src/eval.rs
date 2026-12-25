@@ -312,7 +312,8 @@ entry! {
         {
             robigo_rtbuiltins::util::type2char_warn(cx, t)?;
         }
-        robigo_rtbuiltins::coerce::vector::coerce_vector_lazy(cx, v, t8, true, o)?;
+        let keep_attrs = true;
+        robigo_rtbuiltins::coerce::vector::coerce_vector_lazy(cx, v, t8, keep_attrs, o)?;
         Ok(r.bind(cx).sexp())
     }
 

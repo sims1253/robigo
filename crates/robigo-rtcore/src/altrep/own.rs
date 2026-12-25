@@ -539,8 +539,7 @@ impl Cx {
                 Ok(Ref::from_sexp(x, cx))
             }
         })?;
-        // SAFETY: the fresh, rooted instance.
-        unsafe { crate::env::chain::mark_not_mutable(res.bind(self).sexp()) };
+        let _ = res;
         Ok(())
     }
 
@@ -723,6 +722,132 @@ impl Cx {
 
     #[cold]
     #[inline(never)]
+    fn materialize_deferred_string_vec<'s>(&mut self, s: crate::Scope<'s>, x: Root<'_>, n: usize) -> RResult<Root<'s>> {
+        let (arg_rooted, arg_ty, scipen, dec) = {
+            let Some((arg, info)) = self.deferred_string_arg_and_info(x.bind(self)) else {
+                return Err(self.error("robigo: deferred_string state missing during materialization"));
+            };
+            let scipen = info.as_vector::<i32>().filter(|v| !v.is_empty()).map_or(0, |v| v.get(0));
+            let dec = deferred_info_outdec(info);
+            (arg.needs_rooted_altrep(), arg.sexptype(), scipen, dec)
+        };
+        if arg_rooted {
+            let ans =
+                s.capture(self, |cx, o| cx.build(o, |cx| Ok(cx.alloc_vector::<crate::Char<'_>>(n)?.finish().into())))?;
+            self.fill_deferred_string(x, n, ans)?;
+            return Ok(ans);
+        }
+        let o = s.out(self);
+        let ans = o.root();
+        let mut buf = if arg_ty == REALSXP { Vec::with_capacity(32) } else { Vec::new() };
+        self.fill_strings(o, n, |cx, fill| {
+            let (arg, _) = cx
+                .deferred_string_arg_and_info(x.bind(cx))
+                .expect("robigo: unexpanded deferred_string during fill_strings");
+            let na = cx.na_string();
+            match arg_ty {
+                INTSXP => {
+                    let mut tmp = [0u8; 12];
+                    if arg.is_compact_seq() {
+                        let (_, n1, inc) = arg.compact_info();
+                        let (n1, inc) = (n1 as i64, inc as i64);
+                        for i in fill.start()..n {
+                            let v = (n1 + (i as i64) * inc) as i32;
+                            let ch = if v == NA_INTEGER {
+                                Ok(na)
+                            } else {
+                                cx.mk_char(format_i32_bytes(v, &mut tmp), crate::Encoding::Native)
+                            };
+                            if fill.put(i, ch)? {
+                                return Ok(Ok(()));
+                            }
+                        }
+                    } else if let Some(xs) = arg.as_vector::<i32>().and_then(|v| v.dataptr_or_null()) {
+                        for i in fill.start()..n {
+                            let v = xs[i];
+                            let ch = if v == NA_INTEGER {
+                                Ok(na)
+                            } else {
+                                cx.mk_char(format_i32_bytes(v, &mut tmp), crate::Encoding::Native)
+                            };
+                            if fill.put(i, ch)? {
+                                return Ok(Ok(()));
+                            }
+                        }
+                    } else {
+                        let iv = arg.as_vector::<i32>().expect("INTSXP source");
+                        for i in fill.start()..n {
+                            let v = iv.get(i);
+                            let ch = if v == NA_INTEGER {
+                                Ok(na)
+                            } else {
+                                cx.mk_char(format_i32_bytes(v, &mut tmp), crate::Encoding::Native)
+                            };
+                            if fill.put(i, ch)? {
+                                return Ok(Ok(()));
+                            }
+                        }
+                    }
+                }
+                REALSXP => {
+                    if arg.is_compact_seq() {
+                        let (_, n1, inc) = arg.compact_info();
+                        for i in fill.start()..n {
+                            let v = n1 + (i as f64) * inc;
+                            let ch = if robigo_text::is_na(v) {
+                                Ok(na)
+                            } else {
+                                buf.clear();
+                                format_real_scipen(&mut buf, v, &dec, scipen);
+                                let enc = if buf.is_ascii() { crate::Encoding::Native } else { crate::Encoding::Utf8 };
+                                cx.mk_char(&buf, enc)
+                            };
+                            if fill.put(i, ch)? {
+                                return Ok(Ok(()));
+                            }
+                        }
+                    } else if let Some(xs) = arg.as_vector::<f64>().and_then(|v| v.dataptr_or_null()) {
+                        for i in fill.start()..n {
+                            let v = xs[i];
+                            let ch = if robigo_text::is_na(v) {
+                                Ok(na)
+                            } else {
+                                buf.clear();
+                                format_real_scipen(&mut buf, v, &dec, scipen);
+                                let enc = if buf.is_ascii() { crate::Encoding::Native } else { crate::Encoding::Utf8 };
+                                cx.mk_char(&buf, enc)
+                            };
+                            if fill.put(i, ch)? {
+                                return Ok(Ok(()));
+                            }
+                        }
+                    } else {
+                        let rv = arg.as_vector::<f64>().expect("REALSXP source");
+                        for i in fill.start()..n {
+                            let v = rv.get(i);
+                            let ch = if robigo_text::is_na(v) {
+                                Ok(na)
+                            } else {
+                                buf.clear();
+                                format_real_scipen(&mut buf, v, &dec, scipen);
+                                let enc = if buf.is_ascii() { crate::Encoding::Native } else { crate::Encoding::Utf8 };
+                                cx.mk_char(&buf, enc)
+                            };
+                            if fill.put(i, ch)? {
+                                return Ok(Ok(()));
+                            }
+                        }
+                    }
+                }
+                _ => return Ok(Err(crate::Diag::error("unsupported type for deferred string coercion"))),
+            }
+            Ok(Ok(()))
+        })?;
+        Ok(ans)
+    }
+
+    #[cold]
+    #[inline(never)]
     fn fill_deferred_string(&mut self, x: Root<'_>, n: usize, ans: Root<'_>) -> RResult<()> {
         for i in 0..n {
             self.scope(|cx, t| {
@@ -847,10 +972,7 @@ impl Cx {
         if c == OwnClass::DeferredString {
             let n = self.deferred_string_len(x)?;
             return self.scope(|cx, s| {
-                let ans = s.capture(cx, |cx, o| {
-                    cx.build(o, |cx| Ok(cx.alloc_vector::<crate::Char<'_>>(n)?.finish().into()))
-                })?;
-                cx.fill_deferred_string(x, n, ans)?;
+                let ans = cx.materialize_deferred_string_vec(s, x, n)?;
                 // SAFETY: the rooted instance and its rooted expansion, of this
                 // heap; store expansion in `data2` (`cdr`) and release `data1`
                 // (`car`) matching GNU R's `deferred_string_Dataptr`.
