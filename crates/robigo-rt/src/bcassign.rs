@@ -559,6 +559,8 @@ pub(crate) enum Store {
 /// # Safety
 /// `sym` is a symbol and `idx` live expressions of `act`'s code.
 // R: subassign.c:do_subassign_dflt, do_subassign2_dflt
+// (inlined into each of its two callers: the call would cost a tenth of a store)
+#[inline(always)]
 pub(crate) unsafe fn store_element(
     cx: &mut Cx,
     act: &Act,
@@ -578,6 +580,14 @@ pub(crate) unsafe fn store_element(
     let is_1d = idx.1.is_none();
     // SAFETY: caller's contract and live registers/environment.
     unsafe {
+        // (only `[[<-` stores anything but a single element, in a list: told
+        // from the register, before any variable is looked up)
+        if !sub2
+            && let Some(v) = act.get(rhs).as_object()
+            && (v.is_altrep() || !matches!(v.typ(), LGLSXP | INTSXP | REALSXP | STRSXP) || v.std_len() != 1)
+        {
+            return Store::No;
+        }
         let rho = act.obj(R_ENV);
         let Some(x) = cx.local_writable_vector_raw(rho, sym) else {
             return Store::No;

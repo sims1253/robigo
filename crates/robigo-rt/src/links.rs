@@ -245,7 +245,10 @@ pub unsafe fn has_uncommitted_ref(cx: &Cx, target: Sexp) -> bool {
     }
     // SAFETY: `0..to` are live value-stack slots.
     let st = unsafe { cx.stack_slots(0, to) };
-    st[from..to].iter().any(|&s| s.as_object() == Some(target))
+    // (four slots to a step: every in-place element store walks them all)
+    let (fours, rest) = st[from..to].as_chunks::<4>();
+    fours.iter().any(|f| f[0].holds(target) || f[1].holds(target) || f[2].holds(target) || f[3].holds(target))
+        || rest.iter().any(|s| s.holds(target))
 }
 
 /// `INCREMENT_BCSTACK_LINKS(); INCLNK_stack_commit();`: every value on the
