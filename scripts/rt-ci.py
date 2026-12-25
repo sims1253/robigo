@@ -1168,11 +1168,13 @@ def steps(crates):
 # The gctorture shards (crate-torture, gctorture, feature-builds) and
 # release-crate-tests are main's only: ci.yml does not run them on a pull
 # request (its header says why, and how to run them before a merge).
-#   modes         the crates' tests and every mode they run under but
-#                 gctorture's (no-inplace, materialize, quarantine, the pin
-#                 report), boot_db, the
-#                 conformance and its short modes, tcache mutation, stress,
-#                 overshoot, E9's small limit and failures
+#   modes         the release binary and its tree, boot_db, the
+#                 conformance and its short modes, tcache/heap-image mutation,
+#                 stress, overshoot, E9's small limit and failures
+#   crate-modes   the crates' tests (quick profile), their quick database
+#                 tree, every quick mode they run under but gctorture's
+#                 (no-inplace, materialize, quarantine, the pin report), and
+#                 eval-depth-limit (#1035)
 #   jit           hostile byte code, the
 #                 byte-code crosscheck, and the JIT compiler/routing checks
 #                 (ROBIGO_RT_COMPILER=always, cmp.R dispatches, jit sweep,
