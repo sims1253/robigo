@@ -1,6 +1,6 @@
 use super::{
     Fail, FixedLenAlt, Pcre, Report, Subj, Text, fgrep_one, have, input, is_posix_ere_literal, only_ascii, pattern,
-    pcre_exec_error, strings, tre_comp_native, tre_exec, tre_fail, utf8clen, wide_input, wtrans,
+    pcre_exec_error, strings, tre_comp_native, tre_exec_with, tre_fail, utf8clen, wide_input, wtrans,
 };
 use crate::attrib::{Attr, Attrs};
 use crate::util::{as_bool2, as_logical};
@@ -442,6 +442,7 @@ fn regexpr(cx: &Cx, p0: Char<'_>, xs: &[Char<'_>], o: Opts, rep: &mut Report) ->
     let cc = names.as_ref().map_or(0, |v| v.len());
     // the pattern's length in characters, for `fixed = TRUE`
     let patlen = if !use_bytes && (use_utf8 || loc.utf8) { utf8_chars(&spat) } else { spat.len() } as i32;
+    let mut scratch = tre::ExecScratch::default();
     let found = if !global {
         if cc > 0 && n > i32::MAX as usize {
             return Err(Fail::Error("too long a vector".into()));
@@ -504,7 +505,7 @@ fn regexpr(cx: &Cx, p0: Char<'_>, xs: &[Char<'_>], o: Opts, rep: &mut Report) ->
                 },
                 (Matcher::Tre(re), s) => {
                     let mut pm = [Match::UNSET];
-                    let rc = tre_exec(re, s.subj(), &mut pm, 0)?;
+                    let rc = tre_exec_with(re, s.subj(), &mut pm, 0, &mut scratch)?;
                     (h.st[i], h.ml[i]) = match rc {
                         Ok(true) => (pm[0].so + 1, pm[0].eo - pm[0].so),
                         _ => (-1, -1),
@@ -546,7 +547,7 @@ fn regexpr(cx: &Cx, p0: Char<'_>, xs: &[Char<'_>], o: Opts, rep: &mut Report) ->
                         },
                     }
                 }
-                Matcher::Tre(re) => gregexpr_regexc(re, xi, use_bytes, use_wc, i, loc, rep)?,
+                Matcher::Tre(re) => gregexpr_regexc(re, xi, use_bytes, use_wc, i, loc, rep, &mut scratch)?,
             };
             elts.push(e);
         }
@@ -710,6 +711,7 @@ fn pcre_gregexpr(
 }
 
 // R: grep.c:gregexpr_Regexc
+#[allow(clippy::too_many_arguments)]
 fn gregexpr_regexc(
     re: &Regex,
     c: Char<'_>,
@@ -718,6 +720,7 @@ fn gregexpr_regexc(
     i: usize,
     loc: Locale,
     rep: &mut Report,
+    scratch: &mut tre::ExecScratch,
 ) -> Result<GElt, Fail> {
     let s = if use_wc {
         match wide_input(c, i, loc, rep) {
@@ -745,7 +748,7 @@ fn gregexpr_regexc(
                 Text::Bytes(b) => Subj::Bytes(&b[offset..]),
                 Text::Wide(w) => Subj::Wide(&w[offset..]),
             };
-            rc = tre_exec(re, sub, &mut pm, eflags)?;
+            rc = tre_exec_with(re, sub, &mut pm, eflags, scratch)?;
         }
         let found = rc == Ok(true);
         if found {
@@ -870,6 +873,7 @@ fn regexec(
         tre_comp_native(&s, cflags, loc).map_err(regcomp_error)?
     };
     let nmatch = re.re_nsub() + 1;
+    let mut scratch = tre::ExecScratch::default();
     let mut pm = vec![Match::UNSET; nmatch];
     let mut elts = Vec::with_capacity(xs.len());
     for (i, &xi) in xs.iter().enumerate() {
@@ -879,15 +883,16 @@ fn regexec(
         }
         let invalid = || Fail::Error(format!("input string {} is invalid in this locale", i + 1));
         let rc = if use_bytes {
-            tre_exec(&re, Subj::Bytes(xi.bytes()), &mut pm, 0)?
+            tre_exec_with(&re, Subj::Bytes(xi.bytes()), &mut pm, 0, &mut scratch)?
         } else if use_wc {
             let Some(wt) = wtrans(xi, loc, rep) else { return Err(invalid()) };
-            tre_exec(&re, Subj::Wide(&wt), &mut pm, 0)?
+            tre_exec_with(&re, Subj::Wide(&wt), &mut pm, 0, &mut scratch)?
         } else {
             let t = super::tr_native(xi, loc, rep).filter(|b| !loc.utf8 || super::mbcs_valid(b));
             let Some(t) = t else { return Err(invalid()) };
             // tre_regexec: multibyte in a UTF-8 locale, bytes in a single-byte one
-            let r = if loc.utf8 { re.exec_mbs(&t, &mut pm, 0) } else { re.exec_bytes(&t, &mut pm, 0) };
+            let r =
+                if loc.utf8 { re.exec_mbs(&t, &mut pm, 0) } else { re.exec_bytes_with(&t, &mut pm, 0, &mut scratch) };
             match r {
                 Ok(m) => Ok(m),
                 Err(tre::Error::Status(st)) => Err(st),

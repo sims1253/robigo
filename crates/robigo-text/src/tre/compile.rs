@@ -67,7 +67,7 @@ pub(super) struct Tnfa {
     pub initial: Vec<Transition>,
     pub final_state: usize,
     pub submatch_data: Vec<SubmatchData>,
-    /// Bytes that can start a match (8-bit locales only).
+    /// Bytes that can start a match in byte mode.
     pub firstpos_chars: Option<Box<[bool; 256]>>,
     pub first_char: i32,
     pub num_submatches: usize,
@@ -1140,9 +1140,10 @@ pub(super) fn compile(pat: &[i32], cflags: i32, locale: Locale) -> Result<Compil
     let mut transitions = vec![Transition::default(); add + 1];
     ast_to_tnfa(&ast, root, Some((&mut transitions, &offs)), &mut counts)?;
 
-    // In 8-bit locales, the characters that can start a match.
+    // A byte subject also has this alphabet under REG_USEBYTES in a
+    // multibyte locale. Only STR_BYTE execution uses the hint.
     tnfa.first_char = -1;
-    if mb_cur_max_one && ast.nodes[tree].nullable == 0 {
+    if cur_max_one && ast.nodes[tree].nullable == 0 {
         let mut chars = Box::new([false; 256]);
         let mut count = 0;
         for p in ast.nodes[root].firstpos.iter() {

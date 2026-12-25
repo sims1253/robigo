@@ -1,14 +1,36 @@
 use super::{
-    Elt, Fail, Pcre, Report, Subj, bytes_new, have, input, mark_bytes_old, mark_known, only_ascii, pattern,
-    pcre_exec_error, strings, tr_char, tre_comp_native, tre_exec, tre_fail, utf8clen, wide_input, wide_utf8, wtrans,
+    Elt, Fail, Input, Pcre, Report, Subj, append_wide_utf8, bytes_new, have, input, is_posix_ere_literal,
+    mark_bytes_old, mark_known, only_ascii, pattern, pcre_exec_error, strings, tr_char, tre_comp_native, tre_exec_with,
+    tre_fail, utf8clen, wide_input, wtrans,
 };
 use crate::attrib::{self, Attr, Attrs};
-use crate::util::as_bool2;
+use crate::util::{as_bool2, mk_char_checked};
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Char, Cx, Encoding, LARGE, ListKind, Out, RResult, RSym, Ref, Root, Safepoint};
 use robigo_text::tre::{self, Match, Regex};
+use std::ops::Range;
 
-type Pieces = Option<Vec<Elt>>;
+// After warnings and collections, rebind the subject through x or read
+// from the one translated buffer for this subject.
+struct Pieces {
+    translated: Option<Vec<u8>>,
+    ranges: Vec<Range<usize>>,
+    enc: Encoding,
+}
+
+impl Pieces {
+    fn from_input(buf: Input<'_>, ranges: Vec<Range<usize>>, enc: Encoding) -> Self {
+        Self { translated: buf.into_owned_bytes(), ranges, enc }
+    }
+
+    fn from_owned(buf: Vec<u8>, ranges: Vec<Range<usize>>, enc: Encoding) -> Self {
+        Self { translated: Some(buf), ranges, enc }
+    }
+
+    fn bytes<'a>(&'a self, xi: Char<'a>) -> &'a [u8] {
+        self.translated.as_deref().unwrap_or_else(|| xi.bytes())
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Mode {
@@ -45,47 +67,44 @@ pub fn do_strsplit(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     if x.bind(cx).sexptype() != STRSXP || tok.bind(cx).sexptype() != STRSXP {
         return Err(cx.error("non-character argument"));
     }
-    // Fast path: splitting a single short ASCII string on `""` (or `NULL`).
-    // Avoids allocating a `Vec<u8>` per byte (150k+ mallocs in reversecomplement).
-    {
-        let xv = strings(x.bind(cx));
-        let tv = strings(tok.bind(cx));
-        let split_empty =
-            tv.is_empty() || (tv.len() == 1 && tv.get(0) != cx.na_string() && tv.get(0).bytes().is_empty());
-        if xv.len() == 1 && split_empty {
-            let xi = xv.get(0);
-            if xi != cx.na_string() && xi.is_ascii() && xi.bytes().len() < 4096 {
-                let have_bytes = xi.enc() == Encoding::Bytes || (!tv.is_empty() && tv.get(0).enc() == Encoding::Bytes);
-                let enc = bytes_new(have_bytes);
-                let has_names = attrib::names(x.bind(cx)).is_some();
-                cx.build(out, |cx| {
-                    let b = strings(x.bind(cx)).get(0).bytes();
-                    let mut t = cx.alloc_vector::<Char<'_>>(b.len())?;
-                    let mut ascii_cache: [Option<Char<'_>>; 128] = [None; 128];
-                    for (j, &byte) in b.iter().enumerate() {
-                        let ch = match ascii_cache[byte as usize] {
-                            Some(c) => c,
-                            None => {
-                                let c = cx.mk_char(&[byte], enc)?;
-                                ascii_cache[byte as usize] = Some(c);
-                                c
+    // A single ASCII string split into characters needs no range table.
+    // Rebuild the character cache on every pass across a collection.
+    let xv = strings(x.bind(cx));
+    let tv = strings(tok.bind(cx));
+    if xv.len() == 1 && (tv.is_empty() || (tv.len() == 1 && tv.get(0).bytes().is_empty())) {
+        let xi = xv.get(0);
+        if xi != cx.na_string() && xi.is_ascii() {
+            let enc = bytes_new(xi.enc() == Encoding::Bytes || (!tv.is_empty() && tv.get(0).enc() == Encoding::Bytes));
+            let n = xi.bytes().len();
+            return cx.scope(|cx, s| {
+                let t = s.capture(cx, |cx, slot| {
+                    cx.fill_strings(slot, n, |cx, fill| {
+                        let b = strings(x.bind(cx)).get(0).bytes();
+                        let mut cache = [None; 128];
+                        for j in fill.start()..n {
+                            let entry = &mut cache[b[j] as usize];
+                            let ch = match *entry {
+                                Some(ch) => Ok(ch),
+                                None => cx.mk_char(&b[j..=j], enc).inspect(|&ch| *entry = Some(ch)),
+                            };
+                            if fill.put(j, ch)? {
+                                break;
                             }
-                        };
-                        t.set(j, ch);
-                    }
-                    let mut list = cx.alloc_vector::<Ref<'_>>(1)?;
-                    list.set(0, t.finish().into());
-                    if has_names {
-                        let mut a = Attrs::new();
-                        if let Some(nm) = attrib::names(x.bind(cx)) {
-                            a.install(Attr { tag: cx.sym(RSym::Names), value: nm });
                         }
+                        Ok(Ok(()))
+                    })
+                })?;
+                cx.build(out, |cx| {
+                    let mut list = cx.alloc_vector::<Ref<'_>>(1)?;
+                    list.set(0, t.bind(cx));
+                    if let Some(nm) = attrib::names(x.bind(cx)) {
+                        let mut a = Attrs::new();
+                        a.install(Attr { tag: cx.sym(RSym::Names), value: nm });
                         a.apply(cx, &mut list)?;
                     }
                     Ok(list.finish().into())
-                })?;
-                return Ok(());
-            }
+                })
+            });
         }
     }
     if perl {
@@ -93,71 +112,92 @@ pub fn do_strsplit(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     }
     let loc = cx.locale();
     let mut rep = Report::default();
+    let mut rows = Vec::new();
+    let n = strings(x.bind(cx)).len();
     let res = {
-        let cx: &Cx = cx;
-        let xv = strings(x.bind(cx));
-        let tv = strings(tok.bind(cx));
-        // treat split = NULL as split = ""
         let blank = [cx.blank_string()];
-        let toks: Vec<Char<'_>> =
-            if tv.is_empty() { blank.to_vec() } else { (0..tv.len()).map(|i| tv.get(i)).collect() };
-        let xs: Vec<Char<'_>> = (0..xv.len()).map(|i| xv.get(i)).collect();
-        split_all(cx, &xs, &toks, fixed, perl, use_bytes, loc, &mut rep)
+        let tv = strings(tok.bind(cx));
+        let toks = if tv.is_empty() { &blank[..] } else { tv.as_slice().unwrap() };
+        let xs = strings(x.bind(cx)).as_slice().unwrap();
+        // One byte-mode token and no per-element conversion or PCRE
+        // warnings: match each run of identical CHARSXPs once.
+        let mut runs = Vec::new();
+        let xs = if !perl
+            && toks.len() == 1
+            && (use_bytes || (toks[0].is_ascii() && only_ascii(cx, xs)))
+            && xs.windows(2).any(|w| w[0] == w[1])
+        {
+            rows.reserve(n);
+            for &xi in xs {
+                if runs.last() != Some(&xi) {
+                    runs.push(xi);
+                }
+                rows.push(runs.len() - 1);
+            }
+            &runs[..]
+        } else {
+            xs
+        };
+        split_all(cx, xs, toks, fixed, perl, use_bytes, loc, &mut rep)
     };
     let pieces = rep.finish(cx, call, res)?;
+    let row = |i: usize| if rows.is_empty() { i } else { rows[i] };
     let res = out.root();
-    // Elements with many pieces or a `>= LARGE` piece fill their inner STRSXP
-    // via `Cx::fill_strings` so collections run between pieces and Rule 1 holds
-    // even under `gctorture`. All other calls fill directly via `Cx::fill_list`.
+    // Large elements need collection points within the inner STRSXP.
     let needs_inner_fill =
-        pieces.iter().any(|p| p.as_ref().is_some_and(|v| v.len() >= 4096 || v.iter().any(|e| e.byte_len() >= LARGE)));
+        pieces.iter().flatten().any(|p| p.ranges.len() >= 4096 || p.ranges.iter().any(|r| r.len() >= LARGE));
     if !needs_inner_fill {
-        cx.fill_list(out, ListKind::List, pieces.len(), |cx, fill| {
-            for i in fill.start()..pieces.len() {
-                let t: Ref<'_> = match &pieces[i] {
-                    None => {
-                        let mut t = cx.alloc_vector::<Char<'_>>(1)?;
-                        t.set(0, cx.na_string());
-                        t.finish().into()
+        cx.fill_list(out, ListKind::List, n, |cx, fill| {
+            let xv = strings(x.bind(cx));
+            let mut last = None;
+            for i in fill.start()..n {
+                let k = row(i);
+                let t: Ref<'_> = if let Some((prev, t)) = last
+                    && prev == k
+                {
+                    // List stores maintain the reference counts for copy-on-modify.
+                    t
+                } else if let Some(p) = &pieces[k] {
+                    let b = p.bytes(xv.get(i));
+                    let mut t = cx.alloc_vector::<Char<'_>>(p.ranges.len())?;
+                    for (j, r) in p.ranges.iter().enumerate() {
+                        t.set(j, cx.mk_char(&b[r.clone()], p.enc)?);
                     }
-                    Some(v) => {
-                        let mut t = cx.alloc_vector::<Char<'_>>(v.len())?;
-                        for (j, e) in v.iter().enumerate() {
-                            t.set(j, e.make(cx)?);
-                        }
-                        t.finish().into()
-                    }
+                    t.finish().into()
+                } else {
+                    let mut t = cx.alloc_vector::<Char<'_>>(1)?;
+                    t.set(0, cx.na_string());
+                    t.finish().into()
                 };
+                last = Some((k, t));
                 if fill.put(i, Ok(t))? {
-                    return Ok(Ok(()));
+                    break;
                 }
             }
             Ok(Ok(()))
         })?;
     } else {
-        cx.build(out, |cx| Ok(cx.alloc_vector::<Ref<'_>>(pieces.len())?.finish().into()))?;
+        cx.build(out, |cx| Ok(cx.alloc_vector::<Ref<'_>>(n)?.finish().into()))?;
         cx.scope(|cx, s| {
             let slot = s.root(cx, cx.nil());
-            for (i, p) in pieces.iter().enumerate() {
-                let elt_out = slot.reset(cx);
-                match p {
-                    None => {
-                        cx.build(elt_out, |cx| {
-                            let mut t = cx.alloc_vector::<Char<'_>>(1)?;
-                            t.set(0, cx.na_string());
-                            Ok(t.finish().into())
-                        })?;
-                    }
-                    Some(v) => {
-                        cx.fill_strings(elt_out, v.len(), |cx, fill| {
-                            for j in fill.start()..v.len() {
-                                if fill.put(j, v[j].make_checked(cx))? {
-                                    return Ok(Ok(()));
+            for i in 0..n {
+                if i == 0 || row(i) != row(i - 1) {
+                    let p = pieces[row(i)].as_ref();
+                    let len = p.map_or(1, |p| p.ranges.len());
+                    let elt_out = slot.reset(cx);
+                    cx.fill_strings(elt_out, len, |cx, fill| {
+                        if let Some(p) = p {
+                            let b = p.bytes(strings(x.bind(cx)).get(i));
+                            for j in fill.start()..len {
+                                if fill.put(j, mk_char_checked(cx, &b[p.ranges[j].clone()], p.enc))? {
+                                    break;
                                 }
                             }
-                            Ok(Ok(()))
-                        })?;
-                    }
+                        } else {
+                            fill.put(0, Ok(cx.na_string()))?;
+                        }
+                        Ok(Ok(()))
+                    })?;
                 }
                 cx.set_vector_elt_shared(res, i, slot)?;
                 if cx.gc_due() {
@@ -197,7 +237,7 @@ fn split_all(
     use_bytes: bool,
     loc: robigo_rtcore::Locale,
     rep: &mut Report,
-) -> Result<Vec<Pieces>, Fail> {
+) -> Result<Vec<Option<Pieces>>, Fail> {
     let (len, tlen) = (xs.len(), toks.len());
     let have_bytes_input = have(toks, Encoding::Bytes) || have(xs, Encoding::Bytes);
     let mut use_bytes = use_bytes;
@@ -222,53 +262,60 @@ fn split_all(
         }
     }
     let m = Mode { fixed, perl, use_bytes, use_utf8, have_bytes_input, loc };
-    let mut ans: Vec<Pieces> = vec![None; len];
+    let mut ans: Vec<Option<Pieces>> = (0..len).map(|_| None).collect();
+    let mut scratch = tre::ExecScratch::default();
     // group by token for efficiency with PCRE/TRE versions
     for (itok, &this) in toks.iter().enumerate() {
         let elts = (itok..len).step_by(tlen);
         if this == cx.na_string() {
             // NA token doesn't split
             for i in elts {
-                ans[i] = Some(vec![mark_bytes_old(cx, xs[i], m.use_bytes, m.have_bytes_input)]);
+                if let Elt::Str(b, enc) = mark_bytes_old(cx, xs[i], m.use_bytes, m.have_bytes_input) {
+                    let ranges = std::iter::once(0..b.len()).collect();
+                    ans[i] = Some(Pieces::from_owned(b, ranges, enc));
+                }
             }
         } else if this.bytes().is_empty() {
             for i in elts {
                 ans[i] = split_chars(cx, &m, xs[i], i, rep);
             }
-        } else if m.fixed {
+        } else if m.fixed || (!m.perl && m.use_bytes && is_posix_ere_literal(this.bytes())) {
             split_fixed(cx, &m, this, itok, xs, elts, &mut ans, rep)?;
         } else if m.perl {
             split_perl(cx, &m, this, itok, xs, elts, &mut ans, rep)?;
         } else if !m.use_bytes && m.use_utf8 {
-            split_wide(cx, &m, this, itok, xs, elts, &mut ans, rep)?;
+            split_wide(cx, &m, this, itok, xs, elts, &mut ans, rep, &mut scratch)?;
         } else {
-            split_bytes(cx, &m, this, itok, xs, elts, &mut ans, rep)?;
+            split_bytes(cx, &m, this, itok, xs, elts, &mut ans, rep, &mut scratch)?;
         }
     }
     Ok(ans)
 }
 
-fn split_chars(cx: &Cx, m: &Mode, xi: Char<'_>, i: usize, rep: &mut Report) -> Pieces {
+fn split_chars(cx: &Cx, m: &Mode, xi: Char<'_>, i: usize, rep: &mut Report) -> Option<Pieces> {
     if xi == cx.na_string() {
         return None;
     }
     let buf = input(xi, i, m.use_bytes, m.use_utf8, m.loc, rep)?;
-    let mut t = Vec::with_capacity(buf.len());
+    let mut ranges = Vec::with_capacity(buf.len());
     if !m.use_bytes && (m.use_utf8 || m.loc.utf8) && !xi.is_ascii() {
-        // split into individual characters (not bytes); in a UTF-8 locale
-        // mbrtowc's characters are utf8clen's (the string is valid)
-        let enc = if m.use_utf8 { Encoding::Utf8 } else { mark_known(xi, m.loc) };
         let mut p = 0;
         while p < buf.len() {
-            let used = utf8clen(buf[p]).min(buf.len() - p);
-            t.push(Elt::Str(buf[p..p + used].to_vec(), enc));
-            p += used;
+            let end = (p + utf8clen(buf[p])).min(buf.len());
+            ranges.push(p..end);
+            p = end;
         }
     } else {
-        let enc = if m.use_bytes { bytes_new(m.have_bytes_input) } else { mark_known(xi, m.loc) };
-        t.extend(buf.iter().map(|&b| Elt::Str(vec![b], enc)));
+        ranges.extend((0..buf.len()).map(|i| i..i + 1));
     }
-    Some(t)
+    let enc = if !m.use_bytes && (m.use_utf8 || m.loc.utf8) && !xi.is_ascii() {
+        if m.use_utf8 { Encoding::Utf8 } else { mark_known(xi, m.loc) }
+    } else if m.use_bytes {
+        bytes_new(m.have_bytes_input)
+    } else {
+        mark_known(xi, m.loc)
+    };
+    Some(Pieces::from_input(buf, ranges, enc))
 }
 
 fn split_string<'a>(
@@ -288,11 +335,12 @@ fn split_fixed(
     itok: usize,
     xs: &[Char<'_>],
     elts: impl Iterator<Item = usize>,
-    ans: &mut [Pieces],
+    ans: &mut [Option<Pieces>],
     rep: &mut Report,
 ) -> Result<(), Fail> {
     let split = split_string(m, this, itok, rep)?;
     let slen = split.len();
+    let finder = (slen > 1).then(|| memchr::memmem::Finder::new(&split));
     for i in elts {
         let xi = xs[i];
         if xi == cx.na_string() {
@@ -302,20 +350,20 @@ fn split_fixed(
         let enc = piece_mark(m, xi);
         // This is UTF-8 safe since it compares whole strings
         let mut t = Vec::new();
-        let (mut last, mut p) = (0, 0);
-        while p < buf.len() {
-            if buf[p..].starts_with(&split) {
-                t.push(Elt::Str(buf[last..p].to_vec(), enc));
-                p += slen;
-                last = p;
-            } else {
-                p += 1;
-            }
+        let mut last = 0;
+        let emit = |p| {
+            t.push(last..p);
+            last = p + slen;
+        };
+        if let Some(finder) = &finder {
+            finder.find_iter(&buf).for_each(emit);
+        } else {
+            memchr::memchr_iter(split[0], &buf).for_each(emit);
         }
         if last < buf.len() {
-            t.push(Elt::Str(buf[last..].to_vec(), enc));
+            t.push(last..buf.len());
         }
-        ans[i] = Some(t);
+        ans[i] = Some(Pieces::from_input(buf, t, enc));
     }
     Ok(())
 }
@@ -328,7 +376,7 @@ fn split_perl(
     itok: usize,
     xs: &[Char<'_>],
     elts: impl Iterator<Item = usize>,
-    ans: &mut [Pieces],
+    ans: &mut [Option<Pieces>],
     rep: &mut Report,
 ) -> Result<(), Fail> {
     let split = split_string(m, this, itok, rep)?;
@@ -357,13 +405,13 @@ fn split_perl(
                     let (so, eo) = pm.get(0).expect("robigo: a match has offsets");
                     if eo > 0 {
                         // Match was non-empty.
-                        t.push(Elt::Str(rest[..so].to_vec(), enc));
+                        t.push(p..p + so);
                         p += eo;
                     } else {
                         // Match was empty: the next character.
                         // Only use_UTF8 input has been validated as UTF-8.
                         let clen = if m.use_utf8 { utf8clen(rest[0]) } else { 1 };
-                        t.push(Elt::Str(rest[..clen.min(rest.len())].to_vec(), enc));
+                        t.push(p..p + clen.min(rest.len()));
                         p += clen;
                     }
                 }
@@ -375,16 +423,20 @@ fn split_perl(
             }
         }
         if p < buf.len() {
-            t.push(Elt::Str(buf[p..].to_vec(), enc));
+            t.push(p..buf.len());
         }
-        ans[i] = Some(t);
+        ans[i] = Some(Pieces::from_input(buf, t, enc));
     }
     Ok(())
 }
 
-fn tre_first(re: &Regex, s: Subj<'_>) -> Result<Result<Option<Match>, tre::Status>, Fail> {
+fn tre_first(
+    re: &Regex,
+    s: Subj<'_>,
+    scratch: &mut tre::ExecScratch,
+) -> Result<Result<Option<Match>, tre::Status>, Fail> {
     let mut pm = [Match::UNSET];
-    Ok(tre_exec(re, s, &mut pm, 0)?.map(|m| m.then_some(pm[0])))
+    Ok(tre_exec_with(re, s, &mut pm, 0, scratch)?.map(|m| m.then_some(pm[0])))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -395,8 +447,9 @@ fn split_wide(
     itok: usize,
     xs: &[Char<'_>],
     elts: impl Iterator<Item = usize>,
-    ans: &mut [Pieces],
+    ans: &mut [Option<Pieces>],
     rep: &mut Report,
+    scratch: &mut tre::ExecScratch,
 ) -> Result<(), Fail> {
     let Some(wsplit) = wtrans(this, m.loc, rep) else {
         return Err(Fail::Error(format!("'split' string {} is invalid", itok + 1)));
@@ -412,28 +465,34 @@ fn split_wide(
         let Some(wbuf) = wide_input(xi, i, m.loc, rep) else { continue };
         let maybe_ascii = ascii_split && xi.is_ascii();
         let mut t = Vec::new();
+        let mut buf = Vec::new();
+        let mut emit = |wc: &[i32], n| {
+            let start = buf.len();
+            append_wide_utf8(&mut buf, wc, n, maybe_ascii);
+            t.push(start..buf.len());
+        };
         let mut p = 0;
         while p < wbuf.len() {
             let rest = &wbuf[p..];
             // (do_strsplit ignores tre_regwexec's errors)
-            let Ok(Some(mt)) = tre_first(&re, Subj::Wide(rest))? else { break };
+            let Ok(Some(mt)) = tre_first(&re, Subj::Wide(rest), scratch)? else { break };
             let (so, eo) = (mt.so as usize, mt.eo as usize);
             if eo > 0 {
                 // Match was non-empty.
-                t.push(Elt::Str(wide_utf8(&rest[..so], so, maybe_ascii), Encoding::Utf8));
+                emit(&rest[..so], so);
                 p += eo;
             } else {
                 // Match was empty: the next character, made with length
                 // rm_so (0) as the C does
-                t.push(Elt::Str(wide_utf8(&rest[..1], so, maybe_ascii), Encoding::Utf8));
+                emit(&rest[..1], so);
                 p += 1;
             }
         }
         if p < wbuf.len() {
             let rest = &wbuf[p..];
-            t.push(Elt::Str(wide_utf8(rest, rest.len(), maybe_ascii), Encoding::Utf8));
+            emit(rest, rest.len());
         }
-        ans[i] = Some(t);
+        ans[i] = Some(Pieces::from_owned(buf, t, Encoding::Utf8));
     }
     Ok(())
 }
@@ -446,8 +505,9 @@ fn split_bytes(
     itok: usize,
     xs: &[Char<'_>],
     elts: impl Iterator<Item = usize>,
-    ans: &mut [Pieces],
+    ans: &mut [Option<Pieces>],
     rep: &mut Report,
+    scratch: &mut tre::ExecScratch,
 ) -> Result<(), Fail> {
     // never use_UTF8
     let split = split_string(m, this, itok, rep)?;
@@ -468,7 +528,7 @@ fn split_bytes(
         let mut p = 0;
         while p < buf.len() {
             let rest = &buf[p..];
-            let mt = match tre_first(&re, Subj::Bytes(rest))? {
+            let mt = match tre_first(&re, Subj::Bytes(rest), scratch)? {
                 Ok(Some(mt)) => mt,
                 Ok(None) => break,
                 Err(st) => {
@@ -482,18 +542,18 @@ fn split_bytes(
             let (so, eo) = (mt.so as usize, mt.eo as usize);
             if eo > 0 {
                 // Match was non-empty.
-                t.push(Elt::Str(rest[..so].to_vec(), enc));
+                t.push(p..p + so);
                 p += eo;
             } else {
                 // Match was empty.
-                t.push(Elt::Str(rest[..1].to_vec(), enc));
+                t.push(p..p + 1);
                 p += 1;
             }
         }
         if p < buf.len() {
-            t.push(Elt::Str(buf[p..].to_vec(), enc));
+            t.push(p..buf.len());
         }
-        ans[i] = Some(t);
+        ans[i] = Some(Pieces::from_input(buf, t, enc));
     }
     Ok(())
 }
