@@ -326,6 +326,8 @@ fn force_x_i(
 
 /// `x[[i + 1]]` of an unclassed vector into `out`, when `x` is in standard
 /// storage or a compact sequence and has the element; else `out` back.
+/// The caller rejects a classed `x`: it is not looked for here, and its
+/// `[[` method would be passed over.
 // R: subset.c:do_subset2_dflt
 #[inline]
 pub(crate) fn element<'o>(cx: &mut Cx, x: Root<'_>, i: usize, out: Out<'o>) -> RResult<Option<Out<'o>>> {
