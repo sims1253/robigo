@@ -333,7 +333,7 @@ fn split_perl(
 ) -> Result<(), Fail> {
     let split = split_string(m, this, itok, rep)?;
     let re = Pcre::prepare_cached(cx, &split, m.use_utf8, false, m.loc, rep)?;
-    let mut pm = re.matcher();
+    let mut pm = re.matcher(cx);
     for i in elts {
         let xi = xs[i];
         if xi == cx.na_string() {

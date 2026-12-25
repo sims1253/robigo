@@ -234,7 +234,7 @@ fn substitute(
             Matcher::Fixed(spat.into_owned(), srep.into_owned(), true)
         } else if perl {
             re = Pcre::prepare_cached(cx, &spat, use_utf8, igcase, loc, rep)?;
-            Matcher::Perl(re.matcher(), srep.into_owned())
+            Matcher::Perl(re.matcher(cx), srep.into_owned())
         } else {
             let re = Regex::new_bytes(&spat, cflags, ctype(loc))
                 .map_err(|e| tre_fail(e, Some(&String::from_utf8_lossy(&spat)), rep))?;

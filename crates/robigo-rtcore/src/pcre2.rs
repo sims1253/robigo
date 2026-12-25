@@ -2,10 +2,9 @@
 //! `grep.c` uses it. Every `unsafe` FFI call is audited here so
 //! `robigo-rtbuiltins` stays `#![forbid(unsafe_code)]`.
 //!
-//! A [`Regex`] is a compiled pattern. A builtin makes one [`Matcher`] from it
-//! and matches all its strings with that: the matcher owns the offsets
-//! (`pcre2_match_data`), and shares the thread's one JIT stack, which is a
-//! mapping of up to 64 MiB and so too dear to make per string.
+//! Each isolate lazily owns one [`MatchContext`] and its JIT stack. A
+//! builtin borrows it and a compiled [`Regex`] for one [`Matcher`] per
+//! vector. Each matcher owns its own offsets, including on re-entry.
 //!
 //! What makes the interface safe is [`Subject`]: PCRE2 skips its UTF-8 check
 //! of the subject (`PCRE2_NO_UTF_CHECK`, O(length) on every match) only for a
@@ -13,10 +12,15 @@
 #![allow(unsafe_code)]
 
 use pcre2_sys::*;
-use std::cell::RefCell;
 use std::ffi::{c_int, c_void};
 use std::ptr::{self, NonNull};
-use std::rc::Rc;
+
+/// An empty Rust slice can have a dangling address. As in rust-pcre2,
+/// supply a readable byte even for older libraries that peek at empty
+/// subjects. The explicit length passed to PCRE2 stays zero.
+fn input_ptr(bytes: &[u8]) -> *const u8 {
+    if bytes.is_empty() { c"".as_ptr().cast() } else { bytes.as_ptr() }
+}
 
 /// A PCRE2 error code (of `pcre2_compile`, `pcre2_jit_compile` or
 /// `pcre2_match`).
@@ -67,8 +71,6 @@ pub fn version() -> String {
 /// A compiled pattern.
 pub struct Regex {
     code: NonNull<pcre2_code_8>,
-    /// `pcre2_jit_compile` succeeded: matching runs on the JIT stack.
-    jit: bool,
 }
 
 impl Drop for Regex {
@@ -91,13 +93,14 @@ impl Regex {
         }
         let (mut code, mut offset) = (0, 0);
         // SAFETY: the pattern is passed with its length and need not live
-        // past the call; with PCRE2_UTF, PCRE2 checks that it is valid UTF-8.
+        // past the call. PCRE2 validates UTF-8 if enabled, even by (*UTF).
+        // Both error outputs are writable and have the required C types.
         // A null compile context means the defaults.
         let re = unsafe {
-            pcre2_compile_8(pattern.as_ptr(), pattern.len(), options, &mut code, &mut offset, ptr::null_mut())
+            pcre2_compile_8(input_ptr(pattern), pattern.len(), options, &mut code, &mut offset, ptr::null_mut())
         };
         match NonNull::new(re) {
-            Some(code) => Ok(Regex { code, jit: false }),
+            Some(code) => Ok(Regex { code }),
             None => Err((Error(code), offset.min(pattern.len()))),
         }
     }
@@ -108,8 +111,7 @@ impl Regex {
         // SAFETY: `code` is a live compiled pattern, and `&mut self` says no
         // `Matcher` is using it.
         let rc = unsafe { pcre2_jit_compile_8(self.code.as_ptr(), PCRE2_JIT_COMPLETE) };
-        self.jit = rc == 0;
-        if self.jit { Ok(()) } else { Err(Error(rc)) }
+        if rc == 0 { Ok(()) } else { Err(Error(rc)) }
     }
 
     fn info_u32(&self, what: u32) -> usize {
@@ -133,9 +135,12 @@ impl Regex {
         // SAFETY: `code` is live and this item is stored as one pointer.
         let rc = unsafe { pcre2_pattern_info_8(self.code.as_ptr(), PCRE2_INFO_NAMETABLE, (&raw mut table).cast()) };
         assert!(rc == 0 && !table.is_null(), "robigo: pcre2_pattern_info(PCRE2_INFO_NAMETABLE)");
-        // SAFETY: the name table is `count` entries of `size` bytes inside
-        // the compiled pattern, which `self` keeps alive.
-        let table = unsafe { std::slice::from_raw_parts(table, count * size) };
+        let len = count.checked_mul(size).expect("robigo: PCRE2 name table overflow");
+        assert!(len <= isize::MAX as usize);
+        // SAFETY: PCRE2 reports `count` contiguous entries of `size` bytes
+        // inside the live, immutable pattern. The pointer is non-null and
+        // the length fits a Rust slice, including on 32-bit targets.
+        let table = unsafe { std::slice::from_raw_parts(table, len) };
         // an entry: the group's number, big-endian, then its name and a NUL
         for entry in table.chunks_exact(size) {
             let group = usize::from(u16::from_be_bytes([entry[0], entry[1]]));
@@ -146,11 +151,8 @@ impl Regex {
         names
     }
 
-    /// A matcher for this pattern, whose JIT stack may grow to
-    /// `max_jit_stack` bytes (0: the machine stack's 32 KiB, as after GNU R's
-    /// failed `pcre2_jit_stack_create`).
-    pub fn matcher(&self, max_jit_stack: usize) -> Matcher<'_> {
-        let context = self.jit.then(|| MatchContext::of_thread(max_jit_stack));
+    /// Reuse the caller's JIT stack, or PCRE2's default when absent.
+    pub fn matcher<'a>(&'a self, context: Option<&'a MatchContext>) -> Matcher<'a> {
         // SAFETY: `code` is live. The block has room for every group's
         // offsets, so `pcre2_match` never returns 0 (too small).
         let data = unsafe { pcre2_match_data_create_from_pattern_8(self.code.as_ptr(), ptr::null_mut()) };
@@ -159,19 +161,20 @@ impl Regex {
     }
 }
 
-/// A `pcre2_match_context` with a JIT stack assigned to it.
-struct MatchContext {
+/// One isolate's PCRE2 context and JIT stack. The raw handles make it
+/// neither Send nor Sync. Matching is synchronous and installs no callouts.
+pub struct MatchContext {
     context: NonNull<pcre2_match_context_8>,
     /// Null when PCRE2 could not make one (`max_jit_stack` 0).
     stack: *mut pcre2_jit_stack_8,
-    max: usize,
 }
 
 impl Drop for MatchContext {
     fn drop(&mut self) {
         // SAFETY: both came from their `create` functions and are freed once
-        // (a null stack is ignored); a `Matcher` holds an `Rc` while it can
-        // still match with them.
+        // (PCRE2 ignores a null stack). Matchers borrow this context, so
+        // none can use it during teardown. Free the context before its
+        // stack, which PCRE2 borrows but never frees for us.
         unsafe {
             pcre2_match_context_free_8(self.context.as_ptr());
             pcre2_jit_stack_free_8(self.stack);
@@ -180,20 +183,10 @@ impl Drop for MatchContext {
 }
 
 impl MatchContext {
-    /// This thread's context. GNU R has one JIT stack for the process; here
-    /// each thread may run an isolate, and one stack serves one match at a time.
+    /// Create a JIT stack that can grow to `max` bytes. A maximum of zero
+    /// or a stack allocation failure leaves PCRE2's default stack in use.
     // R: grep.c:setup_jit
-    fn of_thread(max: usize) -> Rc<MatchContext> {
-        thread_local! {
-            static CONTEXT: RefCell<Option<Rc<MatchContext>>> = const { RefCell::new(None) };
-        }
-        CONTEXT.with_borrow_mut(|c| match c {
-            Some(c) if c.max == max => Rc::clone(c),
-            _ => Rc::clone(c.insert(Rc::new(MatchContext::new(max)))),
-        })
-    }
-
-    fn new(max: usize) -> MatchContext {
+    pub fn new(max: usize) -> MatchContext {
         // SAFETY: a null general context means malloc and free.
         let context = unsafe { pcre2_match_context_create_8(ptr::null_mut()) };
         let context = NonNull::new(context).expect("robigo: no memory for PCRE2's match context");
@@ -205,7 +198,7 @@ impl MatchContext {
             // itself. It lives as long as the context (`Drop` frees both).
             unsafe { pcre2_jit_stack_assign_8(context.as_ptr(), None, stack.cast::<c_void>()) };
         }
-        MatchContext { context, stack, max }
+        MatchContext { context, stack }
     }
 }
 
@@ -240,7 +233,7 @@ impl<'a> Subject<'a> {
 pub struct Matcher<'r> {
     re: &'r Regex,
     data: NonNull<pcre2_match_data_8>,
-    context: Option<Rc<MatchContext>>,
+    context: Option<&'r MatchContext>,
     /// How many of `data`'s offset pairs the last match set (`pcre2_match`'s
     /// result): 0 when it did not match.
     groups: usize,
@@ -266,19 +259,20 @@ impl Matcher<'_> {
             options |= PCRE2_NO_UTF_CHECK;
         }
         let bytes = subject.as_bytes();
-        let context = self.context.as_ref().map_or(ptr::null_mut(), |c| c.context.as_ptr());
+        let context = self.context.map_or(ptr::null_mut(), |c| c.context.as_ptr());
         self.groups = 0;
-        // SAFETY: `code` is live (`re` borrows it) and `data` was made for
-        // it. The subject is passed with its length and is not kept
-        // (only `pcre2_substring_*`, not used here, would read it again). PCRE2 checks `start`
-        // against the length. PCRE2_NO_UTF_CHECK needs valid UTF-8 and a
-        // `start` on a character boundary: a `str` and the test above. The
-        // context's JIT stack is in use by no other match: it belongs to this
-        // thread, and a match runs no callback.
+        // SAFETY: the matcher borrows the compiled code and optional context
+        // and exclusively owns the corresponding match data. The context is
+        // single-threaded and PCRE2 runs no callbacks, so the stack is free
+        // for this call even if another matcher exists. PCRE2 checks the
+        // start offset against the explicit byte length (embedded NULs are
+        // data). We skip validation only for a str at a character boundary.
+        // Match data can retain the subject pointer, but we only read the
+        // offsets, never use substring APIs or request PCRE2_COPY_MATCHED_SUBJECT.
         let rc = unsafe {
             pcre2_match_8(
                 self.re.code.as_ptr(),
-                bytes.as_ptr(),
+                input_ptr(bytes),
                 bytes.len(),
                 start,
                 options,
@@ -313,7 +307,7 @@ impl Matcher<'_> {
 
 #[cfg(all(test, not(miri)))] // FFI
 mod tests {
-    use super::{Regex, Subject, version};
+    use super::{MatchContext, Regex, Subject, version};
 
     const STACK: usize = 64 * 1024 * 1024;
 
@@ -329,7 +323,8 @@ mod tests {
     fn groups_unset_groups_and_no_match() {
         let re = compile(b"(a)|(?<b>b)|(c)", false);
         assert_eq!(re.capture_names(), ["", "b", ""]);
-        let mut m = re.matcher(STACK);
+        let context = MatchContext::new(STACK);
+        let mut m = re.matcher(Some(&context));
         assert_eq!(m.get(0), None);
         assert_eq!(m.match_at(Subject::Bytes(b"xb"), 0, false), Ok(true));
         assert_eq!([m.get(0), m.get(1), m.get(2), m.get(3)], [Some((1, 2)), None, Some((1, 2)), None]);
@@ -341,7 +336,8 @@ mod tests {
     #[test]
     fn invalid_utf8_and_offsets_are_errors() {
         let re = compile(b".", true);
-        let mut m = re.matcher(STACK);
+        let context = MatchContext::new(STACK);
+        let mut m = re.matcher(Some(&context));
         // not a `str`, so PCRE2 checks it
         let bad = Subject::Bytes(b"a\xff");
         assert!(m.match_at(bad, 0, false).is_err());
@@ -355,7 +351,38 @@ mod tests {
         assert!(s.tail(1).is_none() && s.tail(4).is_none());
         assert_eq!(s.tail(2).unwrap().as_bytes(), b"a");
         // a pattern can turn UTF mode on itself
-        assert!(compile(b"(*UTF).", false).matcher(STACK).match_at(Subject::Bytes(b"\xff"), 0, false).is_err());
+        assert!(
+            compile(b"(*UTF).", false).matcher(Some(&context)).match_at(Subject::Bytes(b"\xff"), 0, false).is_err()
+        );
+    }
+
+    #[test]
+    fn empty_buffers_match_with_zero_length() {
+        let empty = Vec::new();
+        let re = compile(&empty, false);
+        let context = MatchContext::new(STACK);
+        let mut m = re.matcher(Some(&context));
+        assert_eq!(m.match_at(Subject::Bytes(&empty), 0, false), Ok(true));
+        assert_eq!(m.get(0), Some((0, 0)));
+        assert_eq!(m.match_at(Subject::Utf8(""), 0, false), Ok(true));
+        assert_eq!(m.get(0), Some((0, 0)));
+    }
+
+    #[test]
+    fn explicit_lengths_and_capture_reset_after_errors() {
+        let re = compile(b"(?<left>a)\0(b)", true);
+        let context = MatchContext::new(STACK);
+        let text = "é".repeat(1 << 20) + "a\0b";
+        for ctx in [None, Some(&context)] {
+            let mut m = re.matcher(ctx);
+            assert_eq!(m.match_at(Subject::Utf8(&text), 0, false), Ok(true));
+            assert_eq!(m.get(2), Some((text.len() - 1, text.len())));
+            assert!(m.match_at(Subject::Bytes(b"a\0b\xff"), 0, false).is_err());
+            assert_eq!(m.get(0), None);
+            assert_eq!(m.get(2), None);
+            assert_eq!(m.match_at(Subject::Bytes(b"a\0b"), 0, false), Ok(true));
+            assert_eq!(m.get(1), Some((0, 1)));
+        }
     }
 
     #[test]
@@ -367,7 +394,8 @@ mod tests {
             (b"[^^]\xff", b"a\xff", b"^\xff"),
         ] {
             let re = compile(pat, false);
-            let mut m = re.matcher(STACK);
+            let context = MatchContext::new(STACK);
+            let mut m = re.matcher(Some(&context));
             assert_eq!(m.match_at(Subject::Bytes(yes), 0, false), Ok(true));
             assert_eq!(m.match_at(Subject::Bytes(no), 0, false), Ok(false));
         }
@@ -377,29 +405,31 @@ mod tests {
     #[test]
     fn notbol_and_byte_patterns() {
         let re = compile(b"(?<=^)a", false);
-        let mut m = re.matcher(STACK);
+        let context = MatchContext::new(STACK);
+        let mut m = re.matcher(Some(&context));
         assert_eq!(m.match_at(Subject::Bytes(b"aa"), 0, false), Ok(true));
         assert_eq!(m.match_at(Subject::Bytes(b"aa"), 0, true), Ok(false));
         let re = compile(b"[\xe9\xfc]", false);
-        assert_eq!(re.matcher(STACK).match_at(Subject::Bytes(b"a\xfc"), 0, false), Ok(true));
+        assert_eq!(re.matcher(Some(&context)).match_at(Subject::Bytes(b"a\xfc"), 0, false), Ok(true));
         let (e, off) = Regex::new(b"\xe9(", false, false).err().unwrap();
         assert_eq!((e.message().as_str(), off), ("missing closing parenthesis", 2));
         assert!(Regex::new(b"\xe9", true, false).is_err());
     }
 
-    /// Matchers share the thread's JIT stack; its size may change between
-    /// them, and 0 (`R_PCRE_JIT_STACK_MAXSIZE=0`) leaves the machine stack.
+    /// Live matchers may share a stack, but never their capture offsets.
     #[test]
     fn matchers_share_a_stack() {
         let (a, b) = (compile(b"(?:(a)|b)*c", false), compile(b"b+", false));
         let deep = [b"ab".repeat(20_000), b"c".to_vec()].concat();
-        let (mut ma, mut mb) = (a.matcher(STACK), b.matcher(STACK));
+        let context = MatchContext::new(STACK);
+        let (mut ma, mut mb) = (a.matcher(Some(&context)), b.matcher(Some(&context)));
         for _ in 0..2 {
             assert_eq!(ma.match_at(Subject::Bytes(&deep), 0, false), Ok(true));
             assert_eq!(mb.match_at(Subject::Bytes(b"abb"), 0, false), Ok(true));
             assert_eq!((ma.get(0), mb.get(0)), (Some((0, deep.len())), Some((1, 3))));
         }
-        let mut small = b.matcher(0);
+        let small_context = MatchContext::new(0);
+        let mut small = b.matcher(Some(&small_context));
         assert_eq!(small.match_at(Subject::Bytes(b"abb"), 0, false), Ok(true));
         assert_eq!(ma.match_at(Subject::Bytes(&deep), 0, false), Ok(true));
     }

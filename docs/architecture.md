@@ -230,6 +230,9 @@ standard of trust.
     layout and value-stack rooting (`env/`, `vstack.rs`, `root.rs`,
     `handle.rs`), POSIX/C-library wrappers (`sys.rs`, `clib.rs`), PCRE2
     (`pcre2.rs`), and dynamically loaded LAPACK/ICU (`lapack.rs`, `icu.rs`).
+    The isolate's rebuilt PCRE2 cache owns its compiled patterns and lazy
+    JIT stack. Each matcher borrows its context and owns separate capture
+    data. Only a validated string at a character boundary skips UTF checks.
     Conservative stack loads happen in the C shim (`robigo_heap_scan_words`),
     never directly in Rust.
   - `robigo-rt`: the evaluator/VM hot loop (`vm.rs`, `eval.rs`, `call.rs`,

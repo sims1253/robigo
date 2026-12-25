@@ -70,6 +70,16 @@ print(grepl(limited, cata, perl = TRUE))
 shw(regexpr(limited, cata, perl = TRUE))
 print(sub(limited, "<\\1>", cata, perl = TRUE))
 
+# A warning handler can match with the same pattern or unwind the call.
+print(withCallingHandlers(gsub(limited, "<\\1>", cata, perl = TRUE),
+    warning = function(w) {
+        print(gsub(limited, "[\\1]", "aaaa", perl = TRUE))
+        invokeRestart("muffleWarning")
+    }))
+print(tryCatch(withCallingHandlers(grepl(limited, cata, perl = TRUE),
+    warning = function(w) stop("interrupted")), error = conditionMessage))
+print(gsub(limited, "[\\1]", "aa", perl = TRUE))
+
 # many matches in one long string that is not ASCII
 long <- strrep("caf\u00e9 12 ", 5000)
 r <- gregexpr("([a-z]+)|([0-9]+)", long, perl = TRUE)[[1]]

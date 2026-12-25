@@ -37,6 +37,7 @@ use robigo_rtcore::{Char, Cx, Encoding, Locale, RError, Root};
 use robigo_text::tre::{self, Match, Regex};
 use robigo_text::{Untranslatable, WideError};
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::sync::OnceLock;
 
 pub(crate) const NWARN: usize = 5;
@@ -847,34 +848,37 @@ pub(crate) fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 /// A compiled pattern, as the builtins with `perl = TRUE` use it.
 pub(crate) struct Pcre(pcre2::Regex);
 
-/// The PCRE2 JIT stack's maximum (`jit_stack_size`), and whether
-/// `R_PCRE_JIT_STACK_MAXSIZE` was invalid. GNU R reads it when it first
-/// allocates the stack, once.
-// R: grep.c:jit_stack_size
-fn jit_stack_size() -> (usize, bool) {
-    static S: OnceLock<(usize, bool)> = OnceLock::new();
-    *robigo_rtcore::once_excluding_fork(&S, || match robigo_inputs::var_os("R_PCRE_JIT_STACK_MAXSIZE") {
-        None => (64 * 1024 * 1024, false),
-        Some(p) => {
-            let p = p.to_string_lossy();
-            let (x, _) = robigo_text::strtod::r_strtod(p.as_bytes());
-            if (0.0..=1000.0).contains(&x) {
-                ((x * 1024.0 * 1024.0) as i32 as usize, false)
-            } else {
-                (64 * 1024 * 1024, true)
-            }
-        }
-    })
-}
-
 #[derive(Default)]
 struct PcreCache {
     entries: std::cell::RefCell<Vec<(Vec<u8>, bool, bool, std::rc::Rc<Pcre>)>>,
-    jit_stack_warned: std::cell::Cell<bool>,
+    stack_size: OnceCell<usize>,
+    context: OnceCell<pcre2::MatchContext>,
 }
 robigo_rtcore::impl_rebuilt_ext!(PcreCache);
 
 const PCRE_CACHE_CAP: usize = 32;
+
+impl PcreCache {
+    fn get(cx: &Cx) -> &Self {
+        cx.ext::<Self>().expect("robigo: perl builtins install the PCRE cache before matching")
+    }
+
+    /// Read and diagnose the stack limit once per isolate. Literal shortcuts
+    /// need the warning but have no need for the JIT stack itself.
+    // R: grep.c:jit_stack_size
+    fn stack_size(&self, rep: &mut Report) -> usize {
+        *self.stack_size.get_or_init(|| {
+            if let Some(p) = robigo_inputs::var_os("R_PCRE_JIT_STACK_MAXSIZE") {
+                let (x, _) = robigo_text::strtod::r_strtod(p.to_string_lossy().as_bytes());
+                if (0.0..=1000.0).contains(&x) {
+                    return (x * 1024.0 * 1024.0) as usize;
+                }
+                rep.warn("R_PCRE_JIT_STACK_MAXSIZE invalid and ignored");
+            }
+            64 * 1024 * 1024
+        })
+    }
+}
 
 impl Pcre {
     pub(crate) fn prepare_cached(
@@ -885,7 +889,8 @@ impl Pcre {
         loc: Locale,
         rep: &mut Report,
     ) -> Result<std::rc::Rc<Pcre>, Fail> {
-        if let Some(cache) = cx.ext::<PcreCache>() {
+        let cache = PcreCache::get(cx);
+        {
             let mut entries = cache.entries.borrow_mut();
             if let Some(pos) =
                 entries.iter().position(|(p, u, c, _)| *u == use_utf8 && *c == caseless && p.as_slice() == pattern)
@@ -897,11 +902,9 @@ impl Pcre {
             }
         }
         let warn_before = rep.warnings.len();
-        let compiled = std::rc::Rc::new(Self::prepare(cx, pattern, use_utf8, caseless, loc, rep)?);
-        // Only cache clean compilations (no warnings) when the cache is installed.
-        if rep.warnings.len() == warn_before
-            && let Some(cache) = cx.ext::<PcreCache>()
-        {
+        let compiled = std::rc::Rc::new(Self::prepare(cache, pattern, use_utf8, caseless, loc, rep)?);
+        // Only cache clean compilations (no warnings).
+        if rep.warnings.len() == warn_before {
             let mut entries = cache.entries.borrow_mut();
             if entries.len() >= PCRE_CACHE_CAP {
                 entries.remove(0);
@@ -917,25 +920,13 @@ impl Pcre {
         }
     }
 
-    /// Emit GNU R's `R_PCRE_JIT_STACK_MAXSIZE` warning once per isolate if the
-    /// env var is invalid, shared by [`Pcre::prepare_cached`] and the `perl = TRUE`
-    /// shortcuts that bypass it.
-    #[inline]
     pub(crate) fn check_jit_stack_warning(cx: &Cx, rep: &mut Report) {
-        if jit_stack_size().1 {
-            let should_warn = match cx.ext::<PcreCache>() {
-                Some(cache) => !cache.jit_stack_warned.replace(true),
-                None => true,
-            };
-            if should_warn {
-                rep.warn("R_PCRE_JIT_STACK_MAXSIZE invalid and ignored");
-            }
-        }
+        PcreCache::get(cx).stack_size(rep);
     }
 
     // R: grep.c:R_pcre2_prepare
     fn prepare(
-        cx: &Cx,
+        cache: &PcreCache,
         pattern: &[u8],
         use_utf8: bool,
         caseless: bool,
@@ -951,7 +942,9 @@ impl Pcre {
             Fail::Error(format!("invalid regular expression '{}'", pcre_native(pattern, use_utf8, loc)))
         })?;
         match re.jit_compile() {
-            Ok(()) => Self::check_jit_stack_warning(cx, rep),
+            Ok(()) => {
+                cache.context.get_or_init(|| pcre2::MatchContext::new(cache.stack_size(rep)));
+            }
             Err(e) if e.is_jit_unsupported() => {}
             Err(e) => rep.warn(format!("PCRE JIT compilation error\n\t'{}'", e.message())),
         }
@@ -964,8 +957,8 @@ impl Pcre {
 
     /// The matcher for one builtin call's strings: make it once, outside the
     /// loop over them.
-    pub(crate) fn matcher(&self) -> pcre2::Matcher<'_> {
-        self.0.matcher(jit_stack_size().0)
+    pub(crate) fn matcher<'a>(&'a self, cx: &'a Cx) -> pcre2::Matcher<'a> {
+        self.0.matcher(PcreCache::get(cx).context.get())
     }
 }
 
@@ -1000,6 +993,42 @@ fn pcre_native(s: &[u8], use_utf8: bool, loc: Locale) -> String {
 #[cfg(test)]
 mod tests {
     use super::{FixedLenAlt, is_posix_ere_literal};
+
+    #[test]
+    fn pcre_context_is_lazy_and_scoped_to_one_isolate() {
+        use super::{Pcre, PcreCache, Report};
+        use robigo_rtcore::{OwnedIsolate, pcre2};
+
+        let mut a = OwnedIsolate::new();
+        let mut b = OwnedIsolate::new();
+        let (a, b) = (a.cx(), b.cx());
+        for cx in [&mut *a, &mut *b] {
+            assert!(cx.ext::<PcreCache>().is_none());
+            Pcre::ensure_cache(cx);
+            Pcre::check_jit_stack_warning(cx, &mut Report::default());
+            assert!(PcreCache::get(cx).context.get().is_none());
+        }
+        let mut rep = Report::default();
+        let re = Pcre::prepare_cached(a, b"(a+)", false, false, a.locale(), &mut rep).unwrap();
+        assert!(PcreCache::get(b).context.get().is_none());
+        let mut outer = re.matcher(a);
+        assert_eq!(outer.match_at(pcre2::Subject::Bytes(b"aaa"), 0, false), Ok(true));
+        {
+            let nested = Pcre::prepare_cached(a, b"(a+)", false, false, a.locale(), &mut rep).unwrap();
+            assert!(std::rc::Rc::ptr_eq(&re, &nested));
+            let mut inner = nested.matcher(a);
+            assert_eq!(inner.match_at(pcre2::Subject::Bytes(b"a"), 0, false), Ok(true));
+            assert_eq!(inner.get(1), Some((0, 1)));
+        }
+        let other = Pcre::prepare_cached(b, b"(a+)", false, false, b.locale(), &mut rep).unwrap();
+        assert!(!std::rc::Rc::ptr_eq(&re, &other));
+        if pcre2::is_jit_available() {
+            let first = PcreCache::get(a).context.get().unwrap();
+            let second = PcreCache::get(b).context.get().unwrap();
+            assert!(!std::ptr::eq(first, second));
+        }
+        assert_eq!(outer.get(1), Some((0, 3)));
+    }
 
     #[test]
     fn fixed_len_alt_handles_overlaps_and_classes() {

@@ -766,6 +766,13 @@ list()
 [2] "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!"
 [3] "<aa>"                                     
 [4] "é"                                        
+[1] "[aaaa]"
+[1] "<a>"                                      
+[2] "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!"
+[3] "<aa>"                                     
+[4] "é"                                        
+[1] "interrupted"
+[1] "[aa]"
 [1] 10000
 [1] 39985 39990 39993 39998
 [1] 3 2 3 2

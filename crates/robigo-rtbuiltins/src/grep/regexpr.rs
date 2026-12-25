@@ -430,7 +430,7 @@ fn regexpr(cx: &Cx, p0: Char<'_>, xs: &[Char<'_>], o: Opts, rep: &mut Report) ->
         } else if perl {
             re = Pcre::prepare_cached(cx, &spat, use_utf8, igcase, loc, rep)?;
             names = Some(re.capture_names()).filter(|v| !v.is_empty());
-            Matcher::Perl(re.matcher())
+            Matcher::Perl(re.matcher(cx))
         } else {
             let cflags = tre::REG_EXTENDED | if igcase { tre::REG_ICASE } else { 0 };
             Matcher::Tre(
