@@ -35,6 +35,10 @@ use std::ptr::NonNull;
 pub struct Act {
     base: NonNull<Slot>,
     nregs: u32,
+    /// `old + 1` once this activation has linked its callers (`0` while
+    /// unlinked); plain `u32` (not `Cell`, keeping `Act` `Freeze` so `&Act`
+    /// stays `noalias readonly`) in the padding after `nregs`.
+    caller_links: u32,
     /// Where the value goes: an empty object slot of the caller.
     out: NonNull<Slot>,
     /// `R_EvalDepth` when the activation began: an evaluation point of depth
@@ -55,6 +59,8 @@ pub struct Act {
     /// immutable pre-shifted `Ins::c` bit mask).
     backjmp_hot: u16,
 }
+
+const _: () = assert!(size_of::<Act>() <= 40);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Flow {
@@ -86,6 +92,7 @@ impl Act {
         Act {
             base,
             nregs: nregs as u32,
+            caller_links: 0,
             out,
             depth,
             body,
@@ -94,6 +101,45 @@ impl Act {
             e0,
             backjmp_mask: 0,
             backjmp_hot: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn protect_callers(&mut self, cx: &Cx) {
+        if self.caller_links == 0 {
+            let old = crate::links::commit_callers(cx, self);
+            debug_assert!(old < u32::MAX as usize, "robigo: value stack depth {old} overflows u32 mark");
+            self.caller_links = old as u32 + 1;
+        }
+    }
+
+    /// R: eval.c:restore_bcEval_globals. Run on both normal and nonlocal
+    /// exits, while the frame and every suspended caller are still live.
+    #[inline]
+    fn execute(&mut self, cx: &mut Cx, pc: usize) -> RResult<Flow> {
+        let flow = run(cx, self, pc);
+        let mark = self.caller_links;
+        if mark != 0 {
+            // SAFETY: `mark - 1` was returned by `commit_callers` for this
+            // activation and `self.out` is still the caller's live result slot.
+            unsafe { self.release_caller_links(cx, (mark - 1) as usize) };
+        }
+        flow
+    }
+
+    /// # Safety
+    /// `old` was returned by [`crate::links::commit_callers`] for this
+    /// activation, and `self.out` is still the caller's live result slot.
+    #[cold]
+    #[inline(never)]
+    unsafe fn release_caller_links(&self, cx: &Cx, old: usize) {
+        // SAFETY: the only caller register the activation can write
+        // is its initially empty result slot. Hide the newly returned
+        // value during the non-allocating walk: it never gained a link.
+        unsafe {
+            let result = std::ptr::replace(self.out.as_ptr(), Slot::EMPTY);
+            crate::links::release(cx, old);
+            self.out.write(result);
         }
     }
 
@@ -278,7 +324,7 @@ pub unsafe fn exec(cx: &mut Cx, code: Sexp, rho: Sexp, out: NonNull<Slot>, body:
         }
         cx.safepoint(Safepoint::Entry)?;
         // R_BCIntActive: set by bcEval, cleared by eval
-        let flow = cx.bc_activation(v.profile == Profile::Bc, |cx| run(cx, &mut act, 0))?;
+        let flow = cx.bc_activation(v.profile == Profile::Bc, |cx| act.execute(cx, 0))?;
         if flow == Flow::Return && v.profile == Profile::Eval {
             // R: eval.c:do_return, findcontext's longjmp to the function's
             // record (the innermost now) restores R_PPStackTop
@@ -356,7 +402,7 @@ pub unsafe fn exec_from_pc(
             2 => cx.set_visible(false),
             _ => {}
         }
-        let flow = cx.bc_activation(v.profile == Profile::Bc, |cx| run(cx, &mut act, start_pc))?;
+        let flow = cx.bc_activation(v.profile == Profile::Bc, |cx| act.execute(cx, start_pc))?;
         if flow == Flow::Return && v.profile == Profile::Eval {
             cx.pp_restore_innermost();
         }
@@ -2455,6 +2501,7 @@ fn top_loop(cx: &mut Cx, act: &Act, dst: Reg, call: Sexp, depth: i32) -> RResult
 #[cold]
 #[inline(never)]
 unsafe fn bc_assign_top(cx: &mut Cx, act: &mut Act, dst: Reg, rhs: Reg, plan: Sexp, super_: bool) -> RResult<bool> {
+    act.protect_callers(cx);
     cx.scope(|cx, s| {
         // (the RETURN's operand: `dst` is the right-hand side's register
         // until the plan is done)
@@ -2466,8 +2513,8 @@ unsafe fn bc_assign_top(cx: &mut Cx, act: &mut Act, dst: Reg, rhs: Reg, plan: Se
             let _outer = PartHost::save(cx);
             cx.with_hidden_target(act.root(R_ENV), Some(value), |cx, id| {
                 crate::prims::state(cx).part_host.set(Some(id));
-                // SAFETY: the caller's contract.
-                unsafe { crate::bcassign::run(cx, act, dst, rhs, plan, super_) }
+                // SAFETY: the caller's contract; `act.protect_callers(cx)` ran above.
+                unsafe { crate::bcassign::run_protected(cx, act, dst, rhs, plan, super_) }
             })
         };
         match r {

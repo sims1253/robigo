@@ -3642,9 +3642,10 @@ impl Cx {
                 REAL | INT | LGL => Some(RawBinding::Scalar(slot_scalar(s))),
                 FORCED => Some(RawBinding::Forced(s.val())),
                 DELAYED => Some(RawBinding::Thunk(ArgLoc::of(s))),
-                // (a method's argument, an alias, and a growably-locked `CELL`
-                // slot too: [`Cx::slot_lookup_raw`] / `var_lookup_raw` handle
-                // them off the hot path)
+                // (unbound, cell, active, a growably-locked `CELL`, and a
+                // method's aliased argument stay out of line:
+                // [`Cx::slot_lookup_raw`] reads `CELL` and `ALIAS` directly
+                // without bloating the hot compiled-read path)
                 _ => None,
             }
         }
@@ -3662,13 +3663,34 @@ impl Cx {
                 && (layout::get(rho, layout::OFF_SHAPE) == shape || keyed_as(rho, shape, index))
             {
                 let s = SlotRef { owner: rho, index };
-                if s.kind() == ALIAS {
-                    let t = self.read_through(s);
-                    return if t.kind() == FORCED {
-                        RawBinding::Forced(t.val())
-                    } else {
-                        RawBinding::Thunk(ArgLoc::of(t))
-                    };
+                match s.kind() {
+                    // As in var_lookup_raw, locks affect writes only, while a
+                    // `GROWABLE_LOCK` cell must flush its mutability barrier
+                    // before exposing its value. Leave active bindings and
+                    // unbound/removed cells to the full enclosure lookup.
+                    CELL => {
+                        let cell = s.val();
+                        let value = cell.car();
+                        if value != self.iso().unbound {
+                            let gp = cell.gp();
+                            if gp & (ACTIVE_BINDING | GROWABLE_LOCK) == 0 {
+                                return RawBinding::Value(value);
+                            }
+                            if gp & ACTIVE_BINDING == 0 {
+                                expose_growable_cell(cell);
+                                return RawBinding::Value(value);
+                            }
+                        }
+                    }
+                    ALIAS => {
+                        let t = self.read_through(s);
+                        return if t.kind() == FORCED {
+                            RawBinding::Forced(t.val())
+                        } else {
+                            RawBinding::Thunk(ArgLoc::of(t))
+                        };
+                    }
+                    _ => {}
                 }
             }
             self.var_lookup_raw(sym, rho)

@@ -452,7 +452,7 @@ unsafe fn fast_idx_expr(cx: &Cx, expr: Sexp, rho: Sexp) -> Option<i64> {
     // SAFETY: caller's contract.
     unsafe {
         let from_sexp = |v: Sexp| -> Option<i64> {
-            if v.is_altrep() {
+            if v.is_altrep() || v.is_object() || v.attrib_raw() != cx.nil().sexp() || raw(cx, v).is_s4() {
                 return None;
             }
             match v.typ() {
@@ -503,11 +503,6 @@ unsafe fn try_simple_subassign_fast(cx: &mut Cx, act: &Act, dst: Reg, rhs: Reg, 
             return false;
         }
         let is_1d = a3.cdr() == nil;
-        // Skip 1D `[<-` (so growing `x[i] <- v` pays no extra lookup) and check
-        // cheap AST index shape before touching the environment frame.
-        if is_1d && !sub2 {
-            return false;
-        }
         if !matches!(a2.car().typ(), SYMSXP | INTSXP | REALSXP) {
             return false;
         }
@@ -515,11 +510,26 @@ unsafe fn try_simple_subassign_fast(cx: &mut Cx, act: &Act, dst: Reg, rhs: Reg, 
         let Some(x) = cx.local_writable_vector_raw(rho, sym) else {
             return false;
         };
+        // R: eval.c:DO_VECSUBASSIGN, subassign.c:VectorAssign.
+        // Leave attributes, lists and all coercions to the general setter.
+        let slot = act.get(rhs);
+        if is_1d && !sub2 {
+            if !matches!(x.typ(), REALSXP | INTSXP | LGLSXP | STRSXP) || x.attrib_raw() != nil || raw(cx, x).is_s4() {
+                return false;
+            }
+            if let Some(v) = slot.as_object() {
+                if v.typ() != x.typ() || v.attrib_raw() != nil || raw(cx, v).is_s4() {
+                    return false;
+                }
+            } else if x.typ() == REALSXP && slot.tag() == robigo_rtcore::Tag::Int {
+                return false;
+            }
+        }
         if links::has_uncommitted_ref(cx, x) {
             return false;
         }
         let k = if is_1d {
-            // 1D: `x[[i]] <- v`
+            // 1D: `x[i] <- v` / `x[[i]] <- v`
             let Some(i) = fast_idx_expr(cx, a2.car(), rho) else {
                 return false;
             };
@@ -560,7 +570,6 @@ unsafe fn try_simple_subassign_fast(cx: &mut Cx, act: &Act, dst: Reg, rhs: Reg, 
             }
             idx
         };
-        let slot = act.get(rhs);
         match (x.typ(), slot.tag()) {
             (REALSXP, robigo_rtcore::Tag::Real) => {
                 *(x.std_data() as *mut f64).add(k) = slot.as_real().unwrap();
@@ -582,9 +591,9 @@ unsafe fn try_simple_subassign_fast(cx: &mut Cx, act: &Act, dst: Reg, rhs: Reg, 
                 }
                 *(x.std_data() as *mut f64).add(k) = *(v.std_data() as *const f64);
             }
-            (INTSXP, robigo_rtcore::Tag::Object) => {
+            (INTSXP | LGLSXP, robigo_rtcore::Tag::Object) => {
                 let v = slot.as_object().unwrap();
-                if v.is_altrep() || v.is_object() || v.typ() != INTSXP || v.std_len() != 1 {
+                if v.is_altrep() || v.is_object() || v.typ() != x.typ() || v.std_len() != 1 {
                     return false;
                 }
                 *(x.std_data() as *mut i32).add(k) = *(v.std_data() as *const i32);
@@ -603,12 +612,14 @@ unsafe fn try_simple_subassign_fast(cx: &mut Cx, act: &Act, dst: Reg, rhs: Reg, 
             act.set(dst, slot);
             act.kill(rhs, u32::MAX);
         }
+        // R: eval.c:bcEval (LDCONST/GETVAR for the simple index sets R_Visible).
+        cx.set_visible(true);
         true
     }
 }
 
 /// Cheap inline pre-filter before calling [`try_simple_subassign_fast`]:
-/// rejects non-`[<-`/`[[<-`, multi-step, 1D `[<-`, and expression-index plans
+/// rejects non-`[<-`/`[[<-`, multi-step, and expression-index plans
 /// in ~10 instructions with no out-of-line call.
 ///
 /// # Safety
@@ -644,7 +655,7 @@ unsafe fn can_fast_subassign(cx: &Cx, plan: Sexp) -> bool {
         if a3 == nil {
             return false;
         }
-        if a3.cdr() == nil { k == K_SUB2 } else { matches!(a3.car().typ(), SYMSXP | INTSXP | REALSXP) }
+        a3.cdr() == nil || matches!(a3.car().typ(), SYMSXP | INTSXP | REALSXP)
     }
 }
 
@@ -653,7 +664,26 @@ unsafe fn can_fast_subassign(cx: &Cx, plan: Sexp) -> bool {
 // R: eval.c: STARTASSIGN, STARTASSIGN2, ENDASSIGN, ENDASSIGN2 (bcEval)
 // (never inlined into the VM loop: its body would shape the loop's code)
 #[inline(never)]
-pub unsafe fn run(cx: &mut Cx, act: &Act, dst: Reg, rhs: Reg, plan: Sexp, super_: bool) -> RResult<()> {
+pub unsafe fn run(cx: &mut Cx, act: &mut Act, dst: Reg, rhs: Reg, plan: Sexp, super_: bool) -> RResult<()> {
+    act.protect_callers(cx);
+    // SAFETY: caller's contract; callers are now protected.
+    unsafe { run_protected(cx, act, dst, rhs, plan, super_) }
+}
+
+/// As [`run`], after `act.protect_callers(cx)` has already run (used by
+/// `Op::BcAssignTop`, which borrows `act.root(R_ENV)` across the call).
+///
+/// # Safety
+/// As [`run`].
+#[inline]
+pub(crate) unsafe fn run_protected(
+    cx: &mut Cx,
+    act: &Act,
+    dst: Reg,
+    rhs: Reg,
+    plan: Sexp,
+    super_: bool,
+) -> RResult<()> {
     if !super_ {
         // SAFETY: `plan` is a live assignment plan constant of this isolate (caller's contract).
         let fast = unsafe { can_fast_subassign(cx, plan) && try_simple_subassign_fast(cx, act, dst, rhs, plan) };
@@ -1023,7 +1053,24 @@ fn default_args<'s, const LOAD_CONST: bool>(
 ) -> RResult<Evaluated<'s>> {
     let st_value = prims::state(cx).syms.value;
     let nil = cx.nil().sexp();
-    let args = args_of(cx, s, call, value.is_some());
+    // A single index needs one root, even for growth or a coercion that
+    // missed the in-place path. Keep its descriptor on the Rust stack.
+    let first = call.bind(cx).as_cons().unwrap().cdr().as_cons().unwrap().cdr();
+    let single = first.as_cons().filter(|cell| {
+        if value.is_some() {
+            cell.cdr().as_cons().is_some_and(|last| last.cdr().sexp() == nil)
+        } else {
+            cell.cdr().sexp() == nil
+        }
+    });
+    let single = single.map(|cell| (s.root(cx, cell.car()), cell.tag().sexp()));
+    let many;
+    let args = if let Some(arg) = &single {
+        std::slice::from_ref(arg)
+    } else {
+        many = args_of(cx, s, call, value.is_some());
+        &many
+    };
     let mut ev = Evaluated::new(cx, s, args.len() + 1 + value.is_some() as usize);
     ev.next(nil).set(cx, x.bind(cx));
     // (read once: almost no step holds a code; direct read avoids an
@@ -1033,7 +1080,7 @@ fn default_args<'s, const LOAD_CONST: bool>(
     if has_parts {
         eval_default_args_with_parts::<LOAD_CONST>(cx, step, args, rho, &mut ev)?;
     } else {
-        for (a, tag) in args {
+        for &(a, tag) in args {
             let o = ev.next(tag);
             eval_arg::<LOAD_CONST>(cx, a, rho, true, o)?;
         }
@@ -1052,11 +1099,11 @@ fn default_args<'s, const LOAD_CONST: bool>(
 fn eval_default_args_with_parts<'s, const LOAD_CONST: bool>(
     cx: &mut Cx,
     step: Root<'_>,
-    args: Vec<(Root<'s>, Sexp)>,
+    args: &[(Root<'s>, Sexp)],
     rho: Root<'_>,
     ev: &mut Evaluated<'s>,
 ) -> RResult<()> {
-    for (j, (a, tag)) in args.into_iter().enumerate() {
+    for (j, &(a, tag)) in args.iter().enumerate() {
         let o = ev.next(tag);
         let part = step_part(cx, step, j);
         if !part.is_null() {
