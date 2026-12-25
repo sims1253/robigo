@@ -91,7 +91,7 @@ pub(crate) struct SrcCtx<'p> {
 impl SrcCtx<'_> {
     pub(crate) fn file_at(&self, at: usize) -> Sexp {
         debug_assert!(!self.files.is_empty(), "a source context without its srcfile");
-        self.files.iter().rev().find(|(from, _)| *from <= at).map_or(self.files[0].1, |&(_, f)| f)
+        self.files[self.files.partition_point(|(from, _)| *from <= at) - 1].1
     }
 
     /// makeSrcref for the bytes of `span`, with the srcfile in effect at

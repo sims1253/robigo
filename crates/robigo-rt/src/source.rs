@@ -347,13 +347,23 @@ fn parse_text_inner<'s>(
     let text = robigo_syntax::lexable(src);
     let source = robigo_syntax::Source::new(&text, src).known_to_be_utf8(known_utf8).utf8_locale(cx.locale().utf8);
     let arena = robigo_syntax::Arena::new();
-    let (warnings, in_string, directives) = match robigo_syntax::lexer::Lexer::new(source).lex() {
-        Ok(l) => {
-            let m = if srcfile.is_some() { crate::reader::string_bytes(&l.toks, src) } else { Vec::new() };
-            (l.warnings, m, l.line_directives)
+    let mut warnings = Vec::new();
+    let mut directives = Vec::new();
+    let mut in_string = Vec::new();
+    let mut parse_data = None;
+    let parser = robigo_syntax::lexer::Lexer::new(source).lex().map(|mut lexed| {
+        warnings = std::mem::take(&mut lexed.warnings);
+        if srcfile.is_some() {
+            in_string = crate::reader::string_bytes(&lexed.toks, src, cx.locale().utf8);
+            directives = std::mem::take(&mut lexed.line_directives);
+            // A limited parse may stop inside this token stream. Record
+            // only its consumed prefix, with its own virtual newline.
+            if num < 0 && src.ends_with(b"\n") {
+                parse_data = robigo_syntax::parse_data::ParseDataInput::new(source, &lexed.toks).ok();
+            }
         }
-        Err(_) => (Vec::new(), vec![false; if srcfile.is_some() { src.len() } else { 0 }], Vec::new()),
-    };
+        robigo_syntax::parser::Parser::from_lexed(&arena, source, lexed)
+    });
     let signal = |cx: &mut Cx, upto: usize| -> RResult<()> {
         if warnings_already_signaled {
             return Ok(());
@@ -367,7 +377,7 @@ fn parse_text_inner<'s>(
     // (how far the lexer had read at an error: an action's lookahead)
     let mut frontier = None;
     let stack_ok = || cx.c_stack_headroom(crate::lower::PARSE_STACK_HEADROOM);
-    let parsed = robigo_syntax::parser::Parser::new(&arena, source).and_then(|p| {
+    let parsed = parser.and_then(|p| {
         let mut p = p.with_stack_check(&stack_ok);
         match p.program_n(if num < 0 { usize::MAX } else { num as usize }) {
             Ok(exprs) => Ok((exprs, p.consumed_end())),
@@ -392,7 +402,7 @@ fn parse_text_inner<'s>(
                 crate::reader::check_non_ascii_locale(cx, src)?;
             }
             if let Some(f) = srcfile {
-                cx.scope(|cx, s| crate::reader::attach_parse_data(cx, s, src, known_utf8, f, true))?;
+                cx.scope(|cx, s| crate::reader::attach_parse_data(cx, s, src, known_utf8, f, parse_data, true))?;
             }
             signal(cx, if e.incomplete { usize::MAX } else { frontier.map_or(e.offset, |f| f.0) })?;
             return Err(match e.style {
@@ -439,7 +449,7 @@ fn parse_text_inner<'s>(
         Some(f) => {
             let read = &src[..consumed];
             let dirs = &directives[..directives.partition_point(|d| d.at <= read.len())];
-            crate::reader::lower_all_src(cx, read, &exprs, known_utf8, f, &in_string[..read.len()], dirs, out)?;
+            crate::reader::lower_with_parse_data(cx, read, &exprs, known_utf8, f, &in_string, dirs, parse_data, out)?;
         }
         None => crate::reader::lower_all(cx, &exprs, known_utf8, out)?,
     }
@@ -592,7 +602,8 @@ pub fn do_edit_args(cx: &mut Cx, call: Root<'_>, items: &[Root<'_>], out: Out<'_
         let arena = robigo_syntax::Arena::new();
         let (warnings, in_string, directives) = match robigo_syntax::lexer::Lexer::new(source).lex() {
             Ok(l) => {
-                let m = if srcfile.is_some() { crate::reader::string_bytes(&l.toks, &src) } else { Vec::new() };
+                let m =
+                    if srcfile.is_some() { crate::reader::string_bytes(&l.toks, &src, known_utf8) } else { Vec::new() };
                 (l.warnings, m, l.line_directives)
             }
             Err(_) => (Vec::new(), vec![false; if srcfile.is_some() { src.len() } else { 0 }], Vec::new()),
@@ -636,7 +647,7 @@ pub fn do_edit_args(cx: &mut Cx, call: Root<'_>, items: &[Root<'_>], out: Out<'_
         let parsed_exprs = s.capture(cx, |cx, o| match srcfile {
             Some(f) => {
                 let dirs = &directives[..directives.partition_point(|d| d.at <= src.len())];
-                crate::reader::lower_all_src(cx, &src, &exprs, known_utf8, f, &in_string[..src.len()], dirs, o)
+                crate::reader::lower_all_src(cx, &src, &exprs, known_utf8, f, &in_string, dirs, o)
             }
             None => crate::reader::lower_all(cx, &exprs, known_utf8, o),
         })?;

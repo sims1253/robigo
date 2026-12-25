@@ -516,9 +516,15 @@ impl<'a, 's> Parser<'a, 's> {
 
     pub fn new(arena: &'a Arena, src: impl Into<Source<'a>>) -> Result<Self, ParseError> {
         let src = src.into();
-        let Lexed { toks, warnings, eof_line_col, eof_in_comment, .. } = Lexer::new(src).lex()?;
+        Ok(Self::from_lexed(arena, src, Lexer::new(src).lex()?))
+    }
+
+    /// Consume the output of `Lexer::new(src).lex()` after the caller has
+    /// inspected the tokens for source references or parse data.
+    pub fn from_lexed(arena: &'a Arena, src: Source<'a>, lexed: Lexed<'a>) -> Self {
+        let Lexed { toks, warnings, eof_line_col, eof_in_comment, .. } = lexed;
         let saw_placeholder = toks.iter().any(|t| matches!(t.tok, Tok::Placeholder));
-        Ok(Parser {
+        Parser {
             lex_error: lex_error_of(&toks),
             src: src.text,
             source: src,
@@ -543,7 +549,7 @@ impl<'a, 's> Parser<'a, 's> {
             depth: 0,
             stack_ok: None,
             feeder: None,
-        })
+        }
     }
 
     pub(crate) fn new_streaming(
