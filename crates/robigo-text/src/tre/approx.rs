@@ -122,6 +122,9 @@ fn set_params(r: &mut AReach, pa: &[i32], default_params: &AParams) -> Result<()
 /// The ring buffer of the delete pass: C's array of `reach_next` entries,
 /// 256 long and grown by 512 only while it is first filled, so that a
 /// pass that queues more states than it holds fails C's assertion.
+///
+/// `Default` leaves `buf` empty: [`Deque::reset`] must run before any
+/// `fill`/`push` (as `run_approx` does at the top of every delete pass).
 #[derive(Default)]
 struct Deque {
     buf: Vec<usize>,

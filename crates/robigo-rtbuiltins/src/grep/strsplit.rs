@@ -156,15 +156,17 @@ pub fn do_strsplit(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
         // One byte-mode token and no per-element conversion or PCRE
         // warnings: match each run of identical CHARSXPs once.
         let mut runs = Vec::new();
+        let mut run_starts = Vec::new();
         let xs = if !perl
             && toks.len() == 1
             && (use_bytes || (toks[0].is_ascii() && only_ascii(cx, xs)))
             && xs.windows(2).any(|w| w[0] == w[1])
         {
             rows.reserve(n);
-            for &xi in xs {
+            for (orig_i, &xi) in xs.iter().enumerate() {
                 if runs.last() != Some(&xi) {
                     runs.push(xi);
+                    run_starts.push(orig_i);
                 }
                 rows.push(runs.len() - 1);
             }
@@ -172,7 +174,7 @@ pub fn do_strsplit(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
         } else {
             xs
         };
-        split_all(cx, xs, toks, fixed, perl, use_bytes, loc, &mut rep)
+        split_all(cx, xs, &run_starts, toks, fixed, perl, use_bytes, loc, &mut rep)
     };
     let pieces = rep.finish(cx, call, res)?;
     let row = |i: usize| if rows.is_empty() { i } else { rows[i] };
@@ -265,6 +267,7 @@ pub fn do_strsplit(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
 fn split_all(
     cx: &Cx,
     xs: &[Char<'_>],
+    orig_idx: &[usize],
     toks: &[Char<'_>],
     fixed: bool,
     perl: bool,
@@ -320,7 +323,7 @@ fn split_all(
         } else if !m.use_bytes && m.use_utf8 {
             split_wide(cx, &m, this, itok, xs, elts, &mut ans, rep, &mut scratch)?;
         } else {
-            split_bytes(cx, &m, this, itok, xs, elts, &mut ans, rep, &mut scratch)?;
+            split_bytes(cx, &m, this, itok, xs, orig_idx, elts, &mut ans, rep, &mut scratch)?;
         }
     }
     Ok(ans)
@@ -538,6 +541,7 @@ fn split_bytes(
     this: Char<'_>,
     itok: usize,
     xs: &[Char<'_>],
+    orig_idx: &[usize],
     elts: impl Iterator<Item = usize>,
     ans: &mut [Option<Pieces>],
     rep: &mut Report,
@@ -568,7 +572,8 @@ fn split_bytes(
                 Err(st) => {
                     // AFAICS the only possible error report is REG_ESPACE
                     if st == tre::Status::Espace {
-                        rep.warn(format!("Out-of-memory error in regexp matching for element {}", i + 1));
+                        let elem = orig_idx.get(i).copied().unwrap_or(i) + 1;
+                        rep.warn(format!("Out-of-memory error in regexp matching for element {elem}"));
                     }
                     break;
                 }

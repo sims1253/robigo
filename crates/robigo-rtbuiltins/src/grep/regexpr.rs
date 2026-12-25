@@ -891,8 +891,11 @@ fn regexec(
             let t = super::tr_native(xi, loc, rep).filter(|b| !loc.utf8 || super::mbcs_valid(b));
             let Some(t) = t else { return Err(invalid()) };
             // tre_regexec: multibyte in a UTF-8 locale, bytes in a single-byte one
-            let r =
-                if loc.utf8 { re.exec_mbs(&t, &mut pm, 0) } else { re.exec_bytes_with(&t, &mut pm, 0, &mut scratch) };
+            let r = if loc.utf8 {
+                re.exec_mbs_with(&t, &mut pm, 0, &mut scratch)
+            } else {
+                re.exec_bytes_with(&t, &mut pm, 0, &mut scratch)
+            };
             match r {
                 Ok(m) => Ok(m),
                 Err(tre::Error::Status(st)) => Err(st),

@@ -10,7 +10,7 @@ keywords = ["r", "formatting", "printing", "encoding"]
 categories = ["text-processing", "value-formatting"]
 
 [dependencies]
-memchr = "2"
+memchr.workspace = true
 robigo-numerics.workspace = true
 robigo-collate-data.workspace = true
 icu_collator.workspace = true

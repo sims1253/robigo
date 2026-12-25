@@ -26,7 +26,7 @@ zlib-rs = { version = "0.6", default-features = false, features = ["std", "rust-
 bzip2 = "0.6"
 liblzma = "0.4"
 libc = "0.2"
-memchr = "2"
+memchr.workspace = true
 # Tier 1 native JIT on the IR (docs/g3.md §9.2, M6): the `jit` feature.
 cranelift-codegen = { workspace = true, optional = true }
 cranelift-frontend = { workspace = true, optional = true }

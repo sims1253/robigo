@@ -180,7 +180,18 @@ impl Regex {
     /// `tre_regexec` in a UTF-8 locale. Positions are byte offsets.
     // R: regexec.c:tre_regexec (STR_MBS)
     pub fn exec_mbs(&self, s: &[u8], pmatch: &mut [Match], eflags: i32) -> Result<bool, Error> {
-        exec::tre_match(&self.tnfa, self.locale, &Mbs(s), -1, pmatch, eflags)
+        self.exec_mbs_with(s, pmatch, eflags, &mut ExecScratch::default())
+    }
+
+    /// Like [`Self::exec_mbs`], reusing `scratch` across calls.
+    pub fn exec_mbs_with(
+        &self,
+        s: &[u8],
+        pmatch: &mut [Match],
+        eflags: i32,
+        scratch: &mut ExecScratch,
+    ) -> Result<bool, Error> {
+        exec::tre_match_with(&self.tnfa, self.locale, &Mbs(s), -1, pmatch, eflags, scratch)
     }
 
     /// Matches a wide string up to its end.
