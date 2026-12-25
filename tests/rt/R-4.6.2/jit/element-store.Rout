@@ -78,6 +78,9 @@ NA_real_, NA_real_, NA_real_, NA_real_, NA_real_, NA_real_),
     3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 
     3, 3))
 [1] 1 1 1
-[1] 5 9 8
+[1] 5 9 7
 [1] "the ... list contains fewer than 1 element"
-[1] 1 9 8
+[1] 1 9 3
+[1] 5 6 8
+[1] "the ... list contains fewer than 1 element"
+[1] 1 2 8
