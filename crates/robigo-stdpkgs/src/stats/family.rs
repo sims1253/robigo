@@ -2,48 +2,42 @@ use super::common::*;
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Cx, RResult, Root, Scope, Sexp};
 
-const THRESH: f64 = 30.0;
-const MTHRESH: f64 = -30.0;
-const INVEPS: f64 = 1.0 / f64::EPSILON;
-
-#[inline]
-fn x_d_omx(cx: &mut Cx, x: f64) -> RResult<f64> {
-    if !(0.0..=1.0).contains(&x) && !x.is_nan() {
-        return Err(cx.error(&format!("Value {} out of range (0, 1)", robigo_numerics::fmt_g(x))));
-    }
-    Ok(x / (1.0 - x))
-}
-
-#[inline]
-fn x_d_opx(x: f64) -> f64 {
-    x / (1.0 + x)
-}
-
-#[inline]
-fn y_log_y(y: f64, mu: f64) -> f64 {
-    if y != 0.0 { y * (y / mu).ln() } else { 0.0 }
-}
-
 // R: stats/src/family.c:logit_link
-#[cold]
 pub fn logit_link(cx: &mut Cx, s: Scope<'_>, mu: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let n = xlength(cx, mu)?;
     if n == 0 || mu.bind(cx).sexptype() != REALSXP {
         return Err(cx.error("Argument mu must be a nonempty numeric vector"));
     }
-    let rmu = read_real_vec(cx, mu)?;
-    let mut rans = vec![0.0; n];
-    for i in 0..n {
-        rans[i] = x_d_omx(cx, rmu[i])?.ln();
+    let mu_fb = fallback_real_vec(cx, mu)?;
+    let out = s.out(cx);
+    let ans = out.root();
+    let bad_x = {
+        let mut r = cx.alloc_rooted::<f64>(n)?;
+        let rcx = r.cx();
+        let rmu = borrow_real_slice(rcx, mu, mu_fb.as_deref());
+        let rans = r.as_mut_slice();
+        let mut bad: Option<f64> = None;
+        for (dst, &x) in rans.iter_mut().zip(&rmu[..n]) {
+            if !(0.0..=1.0).contains(&x) && !x.is_nan() {
+                bad = Some(x);
+                break;
+            }
+            *dst = (x / (1.0 - x)).ln();
+        }
+        if bad.is_none() {
+            out.set(rcx, r.finish());
+        }
+        bad
+    };
+    if let Some(x) = bad_x {
+        return Err(cx.error(&format!("Value {} out of range (0, 1)", robigo_numerics::fmt_g(x))));
     }
-    let ans = alloc_real_copy(cx, s, &rans)?;
     shallow_duplicate_attrib(cx, ans, mu)?;
     Ok(sexp(cx, ans))
 }
 
 // R: stats/src/family.c:logit_linkinv
-#[cold]
 pub fn logit_linkinv(cx: &mut Cx, s: Scope<'_>, eta: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let n = xlength(cx, eta)?;
@@ -51,26 +45,31 @@ pub fn logit_linkinv(cx: &mut Cx, s: Scope<'_>, eta: Root<'_>) -> RResult<Sexp> 
         return Err(cx.error("Argument eta must be a nonempty numeric vector"));
     }
     let eta = if eta.bind(cx).sexptype() != REALSXP { coerce_vec(cx, s, eta, REALSXP)? } else { eta };
-    let reta = read_real_vec(cx, eta)?;
-    let mut rans = vec![0.0; n];
-    for i in 0..n {
-        let etai = reta[i];
-        let tmp = if etai < MTHRESH {
-            f64::EPSILON
-        } else if etai > THRESH {
-            INVEPS
-        } else {
-            etai.exp()
+    let eta_fb = fallback_real_vec(cx, eta)?;
+    let mut out = s.out(cx);
+    let ans = out.root();
+    let mut cancel = cx.interrupt_cancel_flag();
+    loop {
+        let cancelled = {
+            let mut r = cx.alloc_rooted::<f64>(n)?;
+            let rcx = r.cx();
+            let reta = borrow_real_slice(rcx, eta, eta_fb.as_deref());
+            let c = robigo_kernels::elem::logit_linkinv_real(&reta[..n], r.as_mut_slice(), cancel);
+            out.set(rcx, r.finish());
+            c
         };
-        rans[i] = x_d_opx(tmp);
+        if !cancelled {
+            break;
+        }
+        cx.check_user_interrupt()?;
+        out = ans.reset(cx);
+        cancel = None;
     }
-    let ans = alloc_real_copy(cx, s, &rans)?;
     shallow_duplicate_attrib(cx, ans, eta)?;
     Ok(sexp(cx, ans))
 }
 
 // R: stats/src/family.c:logit_mu_eta
-#[cold]
 pub fn logit_mu_eta(cx: &mut Cx, s: Scope<'_>, eta: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let n = xlength(cx, eta)?;
@@ -78,21 +77,31 @@ pub fn logit_mu_eta(cx: &mut Cx, s: Scope<'_>, eta: Root<'_>) -> RResult<Sexp> {
         return Err(cx.error("Argument eta must be a nonempty numeric vector"));
     }
     let eta = if eta.bind(cx).sexptype() != REALSXP { coerce_vec(cx, s, eta, REALSXP)? } else { eta };
-    let reta = read_real_vec(cx, eta)?;
-    let mut rans = vec![0.0; n];
-    for i in 0..n {
-        let etai = reta[i];
-        let exp_e = etai.exp();
-        let opexp = 1.0 + exp_e;
-        rans[i] = if etai > THRESH || etai < MTHRESH { f64::EPSILON } else { exp_e / (opexp * opexp) };
+    let eta_fb = fallback_real_vec(cx, eta)?;
+    let mut out = s.out(cx);
+    let ans = out.root();
+    let mut cancel = cx.interrupt_cancel_flag();
+    loop {
+        let cancelled = {
+            let mut r = cx.alloc_rooted::<f64>(n)?;
+            let rcx = r.cx();
+            let reta = borrow_real_slice(rcx, eta, eta_fb.as_deref());
+            let c = robigo_kernels::elem::logit_mu_eta_real(&reta[..n], r.as_mut_slice(), cancel);
+            out.set(rcx, r.finish());
+            c
+        };
+        if !cancelled {
+            break;
+        }
+        cx.check_user_interrupt()?;
+        out = ans.reset(cx);
+        cancel = None;
     }
-    let ans = alloc_real_copy(cx, s, &rans)?;
     shallow_duplicate_attrib(cx, ans, eta)?;
     Ok(sexp(cx, ans))
 }
 
 // R: stats/src/family.c:binomial_dev_resids
-#[cold]
 pub fn binomial_dev_resids(cx: &mut Cx, s: Scope<'_>, y: Root<'_>, mu: Root<'_>, wt: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let n = xlength(cx, y)?;
@@ -107,26 +116,36 @@ pub fn binomial_dev_resids(cx: &mut Cx, s: Scope<'_>, y: Root<'_>, mu: Root<'_>,
     if lwt != n && lwt != 1 {
         return Err(cx.error(&format!("argument wt must be a numeric vector of length 1 or length {n}")));
     }
-    let ry = read_real_vec(cx, y)?;
-    let rmu = read_real_vec(cx, mu)?;
-    let rwt = read_real_vec(cx, wt)?;
-    let mut rans = vec![0.0; n];
-    if lmu > 1 {
-        for i in 0..n {
-            let mui = rmu[i];
-            let yi = ry[i];
-            let wi = rwt[if lwt > 1 { i } else { 0 }];
-            rans[i] = 2.0 * wi * (y_log_y(yi, mui) + y_log_y(1.0 - yi, 1.0 - mui));
+    let y_fb = fallback_real_vec(cx, y)?;
+    let mu_fb = fallback_real_vec(cx, mu)?;
+    let wt_fb = fallback_real_vec(cx, wt)?;
+    let mut out = s.out(cx);
+    let ans = out.root();
+    let mut cancel = cx.interrupt_cancel_flag();
+    loop {
+        let cancelled = {
+            let mut r = cx.alloc_rooted::<f64>(n)?;
+            let rcx = r.cx();
+            let ry = borrow_real_slice(rcx, y, y_fb.as_deref());
+            let rmu = borrow_real_slice(rcx, mu, mu_fb.as_deref());
+            let rwt = borrow_real_slice(rcx, wt, wt_fb.as_deref());
+            let c = robigo_kernels::elem::binomial_dev_resids_real(
+                &ry[..n],
+                &rmu[..lmu],
+                &rwt[..lwt],
+                r.as_mut_slice(),
+                cancel,
+            );
+            out.set(rcx, r.finish());
+            c
+        };
+        if !cancelled {
+            break;
         }
-    } else if n > 0 {
-        let mui = rmu[0];
-        for i in 0..n {
-            let yi = ry[i];
-            let wi = rwt[if lwt > 1 { i } else { 0 }];
-            rans[i] = 2.0 * wi * (y_log_y(yi, mui) + y_log_y(1.0 - yi, 1.0 - mui));
-        }
+        cx.check_user_interrupt()?;
+        out = ans.reset(cx);
+        cancel = None;
     }
-    let ans = alloc_real_copy(cx, s, &rans)?;
     shallow_duplicate_attrib(cx, ans, y)?;
     Ok(sexp(cx, ans))
 }

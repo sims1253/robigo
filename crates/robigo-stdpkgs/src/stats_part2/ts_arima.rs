@@ -716,7 +716,6 @@ fn with_starma<R>(
 }
 
 // R: stats/src/pacf.c:pacf1
-#[cold]
 pub fn pacf1(cx: &mut Cx, s: Scope<'_>, sacf: Root<'_>, lmax: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let nlag = as_int(cx, lmax)?.max(0) as usize;
@@ -901,7 +900,6 @@ pub fn starma_method(cx: &mut Cx, s: Scope<'_>, pg: Root<'_>, method: Root<'_>) 
 }
 
 // R: stats/src/pacf.c:Dotrans
-#[cold]
 pub fn dotrans(cx: &mut Cx, s: Scope<'_>, pg: Root<'_>, x: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let rx = read_real_vec(cx, x)?;
@@ -923,7 +921,6 @@ pub fn set_trans(cx: &mut Cx, s: Scope<'_>, pg: Root<'_>, ptrans: Root<'_>) -> R
 }
 
 // R: stats/src/pacf.c:arma0fa
-#[cold]
 pub fn arma0fa(cx: &mut Cx, s: Scope<'_>, pg: Root<'_>, inparams: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let inp = read_real_vec(cx, inparams)?;
@@ -1198,7 +1195,6 @@ pub fn gradtrans(cx: &mut Cx, s: Scope<'_>, pg: Root<'_>, x: Root<'_>) -> RResul
 }
 
 // R: stats/src/pacf.c:ARMAtoMA
-#[cold]
 pub fn arma_to_ma(cx: &mut Cx, _s: Scope<'_>, ar: Root<'_>, ma: Root<'_>, lag_max: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let phi = read_real_vec(cx, ar)?;
@@ -1222,6 +1218,26 @@ pub fn arma_to_ma(cx: &mut Cx, _s: Scope<'_>, ar: Root<'_>, ma: Root<'_>, lag_ma
     alloc_real_vec(cx, &psi)
 }
 
+#[inline]
+fn fallback_real_arg(cx: &mut Cx, x: Root<'_>) -> RResult<Option<Vec<f64>>> {
+    let r = x.bind(cx);
+    if r.sexptype() != REALSXP {
+        return Err(cx.error("REAL() can only be applied to a 'numeric', not a non-numeric"));
+    }
+    let Some(v) = r.as_vector::<f64>() else {
+        return Err(cx.error("REAL() can only be applied to a 'numeric', not a non-numeric"));
+    };
+    if v.dataptr_or_null().is_some() { Ok(None) } else { Ok(Some(crate::util::copy_vec(v))) }
+}
+
+#[inline(always)]
+fn borrow_real_arg<'a>(cx: &'a Cx, x: Root<'_>, fb: Option<&'a [f64]>) -> &'a [f64] {
+    match fb {
+        Some(s) => s,
+        None => x.bind(cx).as_vector::<f64>().unwrap().dataptr_or_null().unwrap(),
+    }
+}
+
 fn require_real_list_elem<'s>(cx: &mut Cx, s: Scope<'s>, list: Root<'_>, name: &[u8]) -> RResult<Root<'s>> {
     let Some(r) = get_list_element(cx, s, list, name) else {
         return Err(cx.error("invalid argument type"));
@@ -1240,7 +1256,6 @@ fn write_back_real(cx: &mut Cx, target: Root<'_>, vals: &[f64]) -> RResult<()> {
 }
 
 // R: stats/src/arima.c:KalmanLike
-#[cold]
 pub fn kalman_like(
     cx: &mut Cx,
     s: Scope<'_>,
@@ -1272,14 +1287,19 @@ pub fn kalman_like(
         None => NA_REAL,
     };
 
-    let y = read_real_vec(cx, sy)?;
-    let z = read_real_vec(cx, sz)?;
+    let y_fb = fallback_real_arg(cx, sy)?;
+    let z_fb = fallback_real_arg(cx, sz)?;
     let mut a = read_real_vec(cx, sa)?;
     let mut p_mat = read_real_vec(cx, sp)?;
-    let t_mat = read_real_vec(cx, st)?;
-    let v_mat = read_real_vec(cx, sv)?;
+    let t_fb = fallback_real_arg(cx, st)?;
+    let v_fb = fallback_real_arg(cx, sv)?;
     let mut pnew = read_real_vec(cx, spn)?;
     let up_thresh = as_int(cx, sup)?;
+
+    let y = borrow_real_arg(cx, sy, y_fb.as_deref());
+    let z = borrow_real_arg(cx, sz, z_fb.as_deref());
+    let t_mat = borrow_real_arg(cx, st, t_fb.as_deref());
+    let v_mat = borrow_real_arg(cx, sv, v_fb.as_deref());
 
     let n = y.len();
     let p = a.len();
@@ -1388,7 +1408,6 @@ pub fn kalman_like(
 }
 
 // R: stats/src/arima.c:KalmanSmooth
-#[cold]
 pub fn kalman_smooth(cx: &mut Cx, s: Scope<'_>, sy: Root<'_>, smod: Root<'_>, sup: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     if sy.bind(cx).sexptype() != REALSXP {
@@ -1596,7 +1615,6 @@ pub fn kalman_smooth(cx: &mut Cx, s: Scope<'_>, sy: Root<'_>, smod: Root<'_>, su
 }
 
 // R: stats/src/arima.c:KalmanFore
-#[cold]
 pub fn kalman_fore(cx: &mut Cx, s: Scope<'_>, nahead: Root<'_>, smod: Root<'_>, update: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let do_update = as_lgl(cx, update) != 0;
@@ -1685,7 +1703,6 @@ pub fn kalman_fore(cx: &mut Cx, s: Scope<'_>, nahead: Root<'_>, smod: Root<'_>, 
 }
 
 // R: stats/src/arima.c:ARIMA_undoPars
-#[cold]
 pub fn arima_undo_pars(cx: &mut Cx, _s: Scope<'_>, sin: Root<'_>, sarma: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let arma = read_int_vec(cx, sarma)?;
@@ -1705,7 +1722,6 @@ pub fn arima_undo_pars(cx: &mut Cx, _s: Scope<'_>, sin: Root<'_>, sarma: Root<'_
 }
 
 // R: stats/src/arima.c:ARIMA_transPars
-#[cold]
 pub fn arima_trans_pars(cx: &mut Cx, s: Scope<'_>, sin: Root<'_>, sarma: Root<'_>, strans: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let arma = read_int_vec(cx, sarma)?;
@@ -1765,7 +1781,6 @@ pub fn arima_trans_pars(cx: &mut Cx, s: Scope<'_>, sin: Root<'_>, sarma: Root<'_
 }
 
 // R: stats/src/arima.c:ARIMA_Invtrans
-#[cold]
 pub fn arima_invtrans(cx: &mut Cx, _s: Scope<'_>, sin: Root<'_>, sarma: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let arma = read_int_vec(cx, sarma)?;
@@ -1785,7 +1800,6 @@ pub fn arima_invtrans(cx: &mut Cx, _s: Scope<'_>, sin: Root<'_>, sarma: Root<'_>
 }
 
 // R: stats/src/arima.c:ARIMA_Gradtrans
-#[cold]
 pub fn arima_gradtrans(cx: &mut Cx, s: Scope<'_>, sin: Root<'_>, sarma: Root<'_>) -> RResult<Sexp> {
     const EPS: f64 = 1e-3;
     crate::util::safepoint(cx)?;
@@ -1831,34 +1845,21 @@ pub fn arima_gradtrans(cx: &mut Cx, s: Scope<'_>, sin: Root<'_>, sarma: Root<'_>
     Ok(mat.bind(cx).sexp())
 }
 
-// R: stats/src/arima.c:ARIMA_Like
-#[cold]
-pub fn arima_like(
-    cx: &mut Cx,
-    s: Scope<'_>,
-    sy: Root<'_>,
-    smod: Root<'_>,
-    sup: Root<'_>,
-    give_resid: Root<'_>,
-) -> RResult<Sexp> {
-    crate::util::safepoint(cx)?;
-    let sphi = require_real_list_elem(cx, s, smod, b"phi")?;
-    let stheta = require_real_list_elem(cx, s, smod, b"theta")?;
-    let sdelta = require_real_list_elem(cx, s, smod, b"Delta")?;
-    let sa = require_real_list_elem(cx, s, smod, b"a")?;
-    let sp = require_real_list_elem(cx, s, smod, b"P")?;
-    let spn = require_real_list_elem(cx, s, smod, b"Pn")?;
-
-    let y = read_real_vec(cx, sy)?;
-    let phi = read_real_vec(cx, sphi)?;
-    let theta = read_real_vec(cx, stheta)?;
-    let delta = read_real_vec(cx, sdelta)?;
-    let mut a = read_real_vec(cx, sa)?;
-    let mut p_mat = read_real_vec(cx, sp)?;
-    let mut pnew = read_real_vec(cx, spn)?;
-    let up_thresh = as_int(cx, sup)?;
-    let use_resid = as_lgl(cx, give_resid) == 1;
-
+#[allow(clippy::too_many_arguments)]
+fn arima_like_loop(
+    y: &[f64],
+    phi: &[f64],
+    theta: &[f64],
+    delta: &[f64],
+    a: &mut [f64],
+    p_mat: &mut [f64],
+    pnew: &mut [f64],
+    anew: &mut [f64],
+    m_vec: &mut [f64],
+    mm: &mut [f64],
+    up_thresh: i32,
+    mut rs_resid: Option<&mut [f64]>,
+) -> (f64, f64, usize) {
     let n = y.len();
     let rd = a.len();
     let p = phi.len();
@@ -1866,16 +1867,11 @@ pub fn arima_like(
     let d = delta.len();
     let r = rd - d;
 
-    let mut anew = vec![0.0f64; rd];
-    let mut m_vec = vec![0.0f64; rd];
-    let mut mm = if d > 0 { vec![0.0f64; rd * rd] } else { Vec::new() };
-    let mut rs_resid = if use_resid { vec![0.0f64; n] } else { Vec::new() };
-
     let mut sumlog = 0.0;
     let mut ssq = 0.0;
     let mut nu = 0usize;
 
-    for l in 0..n {
+    for (l, &yl) in y.iter().enumerate() {
         for i in 0..r {
             let mut tmp = if i < r - 1 { a[i + 1] } else { 0.0 };
             if i < p {
@@ -1893,6 +1889,7 @@ pub fn arima_like(
         }
         if (l as i32) > up_thresh {
             if d == 0 {
+                let p0 = p_mat[0];
                 for i in 0..r {
                     let vi = if i == 0 {
                         1.0
@@ -1901,6 +1898,7 @@ pub fn arima_like(
                     } else {
                         0.0
                     };
+                    let phi_i = if i < p { phi[i] } else { 0.0 };
                     for j in 0..r {
                         let mut tmp = if j == 0 {
                             vi
@@ -1910,13 +1908,13 @@ pub fn arima_like(
                             0.0
                         };
                         if i < p && j < p {
-                            tmp += phi[i] * phi[j] * p_mat[0];
+                            tmp += phi_i * phi[j] * p0;
                         }
                         if i < r - 1 && j < r - 1 {
                             tmp += p_mat[i + 1 + r * (j + 1)];
                         }
                         if i < p && j < r - 1 {
-                            tmp += phi[i] * p_mat[j + 1];
+                            tmp += phi_i * p_mat[j + 1];
                         }
                         if j < p && i < r - 1 {
                             tmp += phi[j] * p_mat[i + 1];
@@ -1984,51 +1982,181 @@ pub fn arima_like(
             }
         }
 
-        if !y[l].is_nan() {
-            let mut resid = y[l] - anew[0];
-            for i in 0..d {
-                resid -= delta[i] * anew[r + i];
-            }
-            for i in 0..rd {
-                let mut tmp = pnew[i];
-                for j in 0..d {
-                    tmp += pnew[i + (r + j) * rd] * delta[j];
+        if !yl.is_nan() {
+            let mut resid = yl - anew[0];
+            if d == 0 {
+                m_vec[..rd].copy_from_slice(&pnew[..rd]);
+                let gain = m_vec[0];
+                if gain < 1e4 {
+                    nu += 1;
+                    ssq += resid * resid / gain;
+                    sumlog += gain.ln();
                 }
-                m_vec[i] = tmp;
-            }
-            let mut gain = m_vec[0];
-            for j in 0..d {
-                gain += delta[j] * m_vec[r + j];
-            }
-            if gain < 1e4 {
-                nu += 1;
-                ssq += resid * resid / gain;
-                sumlog += gain.ln();
-            }
-            if use_resid {
-                rs_resid[l] = resid / gain.sqrt();
-            }
-            for i in 0..rd {
-                a[i] = anew[i] + m_vec[i] * resid / gain;
-            }
-            for i in 0..rd {
+                if let Some(res_out) = rs_resid.as_deref_mut() {
+                    res_out[l] = resid / gain.sqrt();
+                }
+                for i in 0..rd {
+                    a[i] = anew[i] + m_vec[i] * resid / gain;
+                }
                 for j in 0..rd {
-                    p_mat[i + j * rd] = pnew[i + j * rd] - m_vec[i] * m_vec[j] / gain;
+                    let mj = m_vec[j];
+                    let base = j * rd;
+                    for i in 0..rd {
+                        p_mat[i + base] = pnew[i + base] - m_vec[i] * mj / gain;
+                    }
+                }
+            } else {
+                for i in 0..d {
+                    resid -= delta[i] * anew[r + i];
+                }
+                for i in 0..rd {
+                    let mut tmp = pnew[i];
+                    for j in 0..d {
+                        tmp += pnew[i + (r + j) * rd] * delta[j];
+                    }
+                    m_vec[i] = tmp;
+                }
+                let mut gain = m_vec[0];
+                for j in 0..d {
+                    gain += delta[j] * m_vec[r + j];
+                }
+                if gain < 1e4 {
+                    nu += 1;
+                    ssq += resid * resid / gain;
+                    sumlog += gain.ln();
+                }
+                if let Some(res_out) = rs_resid.as_deref_mut() {
+                    res_out[l] = resid / gain.sqrt();
+                }
+                for i in 0..rd {
+                    a[i] = anew[i] + m_vec[i] * resid / gain;
+                }
+                for j in 0..rd {
+                    let mj = m_vec[j];
+                    let base = j * rd;
+                    for i in 0..rd {
+                        p_mat[i + base] = pnew[i + base] - m_vec[i] * mj / gain;
+                    }
                 }
             }
         } else {
-            a.copy_from_slice(&anew);
-            p_mat.copy_from_slice(&pnew);
-            if use_resid {
-                rs_resid[l] = NA_REAL;
+            a.copy_from_slice(anew);
+            p_mat.copy_from_slice(pnew);
+            if let Some(res_out) = rs_resid.as_deref_mut() {
+                res_out[l] = NA_REAL;
             }
         }
     }
+    let _ = n;
+    (ssq, sumlog, nu)
+}
 
-    // Mutate mod's a, P, Pn in place just like GNU R
-    write_back_real(cx, sa, &a)?;
-    write_back_real(cx, sp, &p_mat)?;
-    write_back_real(cx, spn, &pnew)?;
+// R: stats/src/arima.c:ARIMA_Like
+pub fn arima_like(
+    cx: &mut Cx,
+    s: Scope<'_>,
+    sy: Root<'_>,
+    smod: Root<'_>,
+    sup: Root<'_>,
+    give_resid: Root<'_>,
+) -> RResult<Sexp> {
+    crate::util::safepoint(cx)?;
+    let sphi = require_real_list_elem(cx, s, smod, b"phi")?;
+    let stheta = require_real_list_elem(cx, s, smod, b"theta")?;
+    let sdelta = require_real_list_elem(cx, s, smod, b"Delta")?;
+    let sa = require_real_list_elem(cx, s, smod, b"a")?;
+    let sp = require_real_list_elem(cx, s, smod, b"P")?;
+    let spn = require_real_list_elem(cx, s, smod, b"Pn")?;
+
+    let y_fb = fallback_real_arg(cx, sy)?;
+    let phi_fb = fallback_real_arg(cx, sphi)?;
+    let theta_fb = fallback_real_arg(cx, stheta)?;
+    let delta_fb = fallback_real_arg(cx, sdelta)?;
+    let a_fb = fallback_real_arg(cx, sa)?;
+    let p_fb = fallback_real_arg(cx, sp)?;
+    let pn_fb = fallback_real_arg(cx, spn)?;
+    let up_thresh = as_int(cx, sup)?;
+    let use_resid = as_lgl(cx, give_resid) == 1;
+
+    let (n, rd, d) = {
+        let y = borrow_real_arg(cx, sy, y_fb.as_deref());
+        let a_in = borrow_real_arg(cx, sa, a_fb.as_deref());
+        let delta = borrow_real_arg(cx, sdelta, delta_fb.as_deref());
+        (y.len(), a_in.len(), delta.len())
+    };
+
+    const SMALL_RD: usize = 16;
+    let mut rs_resid = if use_resid { vec![0.0f64; n] } else { Vec::new() };
+
+    let (ssq, sumlog, nu) = if rd <= SMALL_RD {
+        let mut a_buf = [0.0f64; SMALL_RD];
+        let mut p_buf = [0.0f64; SMALL_RD * SMALL_RD];
+        let mut pn_buf = [0.0f64; SMALL_RD * SMALL_RD];
+        let mut anew_buf = [0.0f64; SMALL_RD];
+        let mut m_buf = [0.0f64; SMALL_RD];
+        let mut mm_buf = [0.0f64; SMALL_RD * SMALL_RD];
+        let rd2 = rd * rd;
+        let res = {
+            let y = borrow_real_arg(cx, sy, y_fb.as_deref());
+            let phi = borrow_real_arg(cx, sphi, phi_fb.as_deref());
+            let theta = borrow_real_arg(cx, stheta, theta_fb.as_deref());
+            let delta = borrow_real_arg(cx, sdelta, delta_fb.as_deref());
+            a_buf[..rd].copy_from_slice(&borrow_real_arg(cx, sa, a_fb.as_deref())[..rd]);
+            p_buf[..rd2].copy_from_slice(&borrow_real_arg(cx, sp, p_fb.as_deref())[..rd2]);
+            pn_buf[..rd2].copy_from_slice(&borrow_real_arg(cx, spn, pn_fb.as_deref())[..rd2]);
+            arima_like_loop(
+                y,
+                phi,
+                theta,
+                delta,
+                &mut a_buf[..rd],
+                &mut p_buf[..rd2],
+                &mut pn_buf[..rd2],
+                &mut anew_buf[..rd],
+                &mut m_buf[..rd],
+                &mut mm_buf[..rd2],
+                up_thresh,
+                if use_resid { Some(&mut rs_resid) } else { None },
+            )
+        };
+        // Mutate mod's a, P, Pn in place just like GNU R
+        write_back_real(cx, sa, &a_buf[..rd])?;
+        write_back_real(cx, sp, &p_buf[..rd2])?;
+        write_back_real(cx, spn, &pn_buf[..rd2])?;
+        res
+    } else {
+        let mut a = read_real_vec(cx, sa)?;
+        let mut p_mat = read_real_vec(cx, sp)?;
+        let mut pnew = read_real_vec(cx, spn)?;
+        let mut anew = vec![0.0f64; rd];
+        let mut m_vec = vec![0.0f64; rd];
+        let mut mm = if d > 0 { vec![0.0f64; rd * rd] } else { Vec::new() };
+        let res = {
+            let y = borrow_real_arg(cx, sy, y_fb.as_deref());
+            let phi = borrow_real_arg(cx, sphi, phi_fb.as_deref());
+            let theta = borrow_real_arg(cx, stheta, theta_fb.as_deref());
+            let delta = borrow_real_arg(cx, sdelta, delta_fb.as_deref());
+            arima_like_loop(
+                y,
+                phi,
+                theta,
+                delta,
+                &mut a,
+                &mut p_mat,
+                &mut pnew,
+                &mut anew,
+                &mut m_vec,
+                &mut mm,
+                up_thresh,
+                if use_resid { Some(&mut rs_resid) } else { None },
+            )
+        };
+        // Mutate mod's a, P, Pn in place just like GNU R
+        write_back_real(cx, sa, &a)?;
+        write_back_real(cx, sp, &p_mat)?;
+        write_back_real(cx, spn, &pnew)?;
+        res
+    };
 
     if use_resid {
         let nres = alloc_real_root(cx, s, &[ssq, sumlog, nu as f64])?;
@@ -2043,7 +2171,6 @@ pub fn arima_like(
 
 // R: stats/src/arima.c:ARIMA_CSS
 #[allow(clippy::too_many_arguments)]
-#[cold]
 pub fn arima_css(
     cx: &mut Cx,
     s: Scope<'_>,
@@ -2055,47 +2182,77 @@ pub fn arima_css(
     give_resid: Root<'_>,
 ) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
-    let mut w = read_real_vec(cx, sy)?;
     let arma = read_int_vec(cx, sarma)?;
-    let phi = read_real_vec(cx, sphi)?;
-    let theta = read_real_vec(cx, stheta)?;
+    let phi_fb = fallback_real_arg(cx, sphi)?;
+    let theta_fb = fallback_real_arg(cx, stheta)?;
     let ncond = as_int(cx, sncond)?.max(0) as usize;
     let use_resid = as_lgl(cx, give_resid) == 1;
 
-    let n = w.len();
-    let p = phi.len();
-    let q = theta.len();
-    for _ in 0..arma[5] {
-        for l in (1..n).rev() {
-            w[l] -= w[l - 1];
+    let needs_diff = arma[5] > 0 || arma[6] > 0;
+    let mut w_owned = if needs_diff { Some(read_real_vec(cx, sy)?) } else { fallback_real_arg(cx, sy)? };
+    if needs_diff {
+        let w = w_owned.as_mut().unwrap();
+        let n = w.len();
+        for _ in 0..arma[5] {
+            for l in (1..n).rev() {
+                w[l] -= w[l - 1];
+            }
         }
-    }
-    let ns = arma[4].max(0) as usize;
-    for _ in 0..arma[6] {
-        for l in (ns..n).rev() {
-            w[l] -= w[l - ns];
-        }
-    }
-
-    let mut resid = vec![0.0f64; n];
-    let mut nu = 0usize;
-    let mut ssq = 0.0;
-    for l in ncond..n {
-        let mut tmp = w[l];
-        for j in 0..p {
-            tmp -= phi[j] * w[l - j - 1];
-        }
-        for j in 0..(l - ncond).min(q) {
-            tmp -= theta[j] * resid[l - j - 1];
-        }
-        resid[l] = tmp;
-        if !tmp.is_nan() {
-            nu += 1;
-            ssq += tmp * tmp;
+        let ns = arma[4].max(0) as usize;
+        for _ in 0..arma[6] {
+            for l in (ns..n).rev() {
+                w[l] -= w[l - ns];
+            }
         }
     }
 
-    if use_resid {
+    let (ssq, nu, resid_opt) = {
+        let w = borrow_real_arg(cx, sy, w_owned.as_deref());
+        let phi = borrow_real_arg(cx, sphi, phi_fb.as_deref());
+        let theta = borrow_real_arg(cx, stheta, theta_fb.as_deref());
+        let n = w.len();
+        let p = phi.len();
+        let q = theta.len();
+        let mut nu = 0usize;
+        let mut ssq = 0.0;
+        if !use_resid && q <= 32 {
+            let mut ring = [0.0f64; 32];
+            for l in ncond..n {
+                let mut tmp = w[l];
+                for j in 0..p {
+                    tmp -= phi[j] * w[l - j - 1];
+                }
+                for j in 0..(l - ncond).min(q) {
+                    tmp -= theta[j] * ring[(l - j - 1) & 31];
+                }
+                ring[l & 31] = tmp;
+                if !tmp.is_nan() {
+                    nu += 1;
+                    ssq += tmp * tmp;
+                }
+            }
+            (ssq, nu, None)
+        } else {
+            let mut resid = vec![0.0f64; n];
+            for l in ncond..n {
+                let mut tmp = w[l];
+                for j in 0..p {
+                    tmp -= phi[j] * w[l - j - 1];
+                }
+                for j in 0..(l - ncond).min(q) {
+                    tmp -= theta[j] * resid[l - j - 1];
+                }
+                resid[l] = tmp;
+                if !tmp.is_nan() {
+                    nu += 1;
+                    ssq += tmp * tmp;
+                }
+            }
+            (ssq, nu, if use_resid { Some(resid) } else { None })
+        }
+    };
+
+    if let Some(resid) = resid_opt {
         let r_val = alloc_real_root(cx, s, &[ssq / nu as f64])?;
         let r_res = alloc_real_root(cx, s, &resid)?;
         let res = alloc_list_root(cx, s, &[r_val, r_res], None)?;
@@ -2106,7 +2263,6 @@ pub fn arima_css(
 }
 
 // R: stats/src/arima.c:TSconv
-#[cold]
 pub fn ts_conv(cx: &mut Cx, s: Scope<'_>, sa: Root<'_>, sb: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let ra = coerce_real_vec(cx, s, sa)?;
@@ -2124,7 +2280,6 @@ pub fn ts_conv(cx: &mut Cx, s: Scope<'_>, sa: Root<'_>, sb: Root<'_>) -> RResult
 }
 
 // R: stats/src/arima.c:getQ0bis
-#[cold]
 pub fn get_q0_bis(cx: &mut Cx, s: Scope<'_>, sphi: Root<'_>, stheta: Root<'_>, stol: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let phi = read_real_vec(cx, sphi)?;
@@ -2242,7 +2397,6 @@ pub fn get_q0_bis(cx: &mut Cx, s: Scope<'_>, sphi: Root<'_>, stheta: Root<'_>, s
 }
 
 // R: stats/src/arima.c:getQ0
-#[cold]
 pub fn get_q0(cx: &mut Cx, s: Scope<'_>, sphi: Root<'_>, stheta: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let phi = read_real_vec(cx, sphi)?;

@@ -1,6 +1,7 @@
 use super::common::*;
+use robigo_heap::NA_REAL;
 use robigo_numerics::{
-    beta, binom, dist as nd, fdist, hyper, nbeta, nbinom, nchisq, nf, norm, nt, pgamma, signrank, tdist, tukey, wilcox,
+    beta, binom, dist as nd, fdist, hyper, nbeta, nbinom, nchisq, nf, nt, pgamma, signrank, tdist, tukey, wilcox,
 };
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Cx, RResult, Root, Scope, Sexp};
@@ -8,14 +9,24 @@ use robigo_rtcore::{Cx, RResult, Root, Scope, Sexp};
 const R_MSG_NA: &str = "NaNs produced";
 const R_MSG_NONNUM_MATH: &str = "Non-numeric argument to mathematical function";
 
-#[cold]
+#[inline]
+fn fill_nan_from_a(y: &mut [f64], a: &[f64], other_is_na: bool) {
+    if other_is_na {
+        y.fill(NA_REAL);
+    } else {
+        for (yi, &ai) in y.iter_mut().zip(a) {
+            *yi = if is_na_real(ai) { NA_REAL } else { f64::NAN };
+        }
+    }
+}
+
 fn math2_1(
     cx: &mut Cx,
     s: Scope<'_>,
     sa: Root<'_>,
     sb: Root<'_>,
     si: Root<'_>,
-    mut f: impl FnMut(&mut Cx, f64, f64, bool) -> RResult<f64>,
+    f: fn(f64, f64, bool) -> f64,
 ) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     if !is_numeric(cx, sa) || !is_numeric(cx, sb) {
@@ -31,41 +42,67 @@ fn math2_1(
         return Ok(sexp(cx, sy));
     }
     let n = na.max(nb);
-    let sa = coerce_vec(cx, s, sa, REALSXP)?;
-    let sb = coerce_vec(cx, s, sb, REALSXP)?;
-    let a = read_real_vec(cx, sa)?;
-    let b = read_real_vec(cx, sb)?;
+    let sa = if sa.bind(cx).sexptype() != REALSXP { coerce_vec(cx, s, sa, REALSXP)? } else { sa };
+    let sb = if sb.bind(cx).sexptype() != REALSXP { coerce_vec(cx, s, sb, REALSXP)? } else { sb };
+    let a_fb = fallback_real_vec(cx, sa)?;
+    let b_fb = fallback_real_vec(cx, sb)?;
     let m_opt = as_integer(cx, si)? != 0;
 
-    let mut y = vec![0.0; n];
+    let out = s.out(cx);
+    let sy = out.root();
     let mut naflag = false;
-    let (mut ia, mut ib) = (0usize, 0usize);
-    for yi in &mut y {
-        let ai = a[ia];
-        let bi = b[ib];
-        if let Some(na_val) = na_or_nan2(ai, bi) {
-            *yi = na_val;
+    {
+        let mut r = cx.alloc_rooted::<f64>(n)?;
+        let rcx = r.cx();
+        let a = borrow_real_slice(rcx, sa, a_fb.as_deref());
+        let b = borrow_real_slice(rcx, sb, b_fb.as_deref());
+        let y = r.as_mut_slice();
+        if na == n && nb == 1 {
+            let b0 = b[0];
+            if b0.is_nan() {
+                fill_nan_from_a(y, &a[..n], is_na_real(b0));
+            } else {
+                for (yi, &ai) in y.iter_mut().zip(&a[..n]) {
+                    if ai.is_nan() {
+                        *yi = if is_na_real(ai) { NA_REAL } else { f64::NAN };
+                    } else {
+                        let v = f(ai, b0, m_opt);
+                        *yi = v;
+                        if v.is_nan() {
+                            naflag = true;
+                        }
+                    }
+                }
+            }
         } else {
-            let v = f(cx, ai, bi, m_opt)?;
-            *yi = v;
-            if v.is_nan() {
-                naflag = true;
+            let (mut ia, mut ib) = (0usize, 0usize);
+            for yi in y.iter_mut() {
+                let (ai, bi) = (a[ia], b[ib]);
+                if let Some(na_val) = na_or_nan2(ai, bi) {
+                    *yi = na_val;
+                } else {
+                    let v = f(ai, bi, m_opt);
+                    *yi = v;
+                    if v.is_nan() {
+                        naflag = true;
+                    }
+                }
+                ia += 1;
+                if ia == na {
+                    ia = 0;
+                }
+                ib += 1;
+                if ib == nb {
+                    ib = 0;
+                }
             }
         }
-        ia += 1;
-        if ia == na {
-            ia = 0;
-        }
-        ib += 1;
-        if ib == nb {
-            ib = 0;
-        }
+        out.set(rcx, r.finish());
     }
     flush_nmath(cx)?;
     if naflag {
         cx.warning(R_MSG_NA)?;
     }
-    let sy = alloc_real_copy(cx, s, &y)?;
     if n == na {
         shallow_duplicate_attrib(cx, sy, sa)?;
     } else if n == nb {
@@ -74,7 +111,6 @@ fn math2_1(
     Ok(sexp(cx, sy))
 }
 
-#[cold]
 fn math2_2(
     cx: &mut Cx,
     s: Scope<'_>,
@@ -82,7 +118,7 @@ fn math2_2(
     sb: Root<'_>,
     si1: Root<'_>,
     si2: Root<'_>,
-    mut f: impl FnMut(&mut Cx, f64, f64, bool, bool) -> RResult<f64>,
+    f: fn(f64, f64, bool, bool) -> f64,
 ) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     if !is_numeric(cx, sa) || !is_numeric(cx, sb) {
@@ -98,42 +134,68 @@ fn math2_2(
         return Ok(sexp(cx, sy));
     }
     let n = na.max(nb);
-    let sa = coerce_vec(cx, s, sa, REALSXP)?;
-    let sb = coerce_vec(cx, s, sb, REALSXP)?;
-    let a = read_real_vec(cx, sa)?;
-    let b = read_real_vec(cx, sb)?;
+    let sa = if sa.bind(cx).sexptype() != REALSXP { coerce_vec(cx, s, sa, REALSXP)? } else { sa };
+    let sb = if sb.bind(cx).sexptype() != REALSXP { coerce_vec(cx, s, sb, REALSXP)? } else { sb };
+    let a_fb = fallback_real_vec(cx, sa)?;
+    let b_fb = fallback_real_vec(cx, sb)?;
     let i1 = as_integer(cx, si1)? != 0;
     let i2 = as_integer(cx, si2)? != 0;
 
-    let mut y = vec![0.0; n];
+    let out = s.out(cx);
+    let sy = out.root();
     let mut naflag = false;
-    let (mut ia, mut ib) = (0usize, 0usize);
-    for yi in &mut y {
-        let ai = a[ia];
-        let bi = b[ib];
-        if let Some(na_val) = na_or_nan2(ai, bi) {
-            *yi = na_val;
+    {
+        let mut r = cx.alloc_rooted::<f64>(n)?;
+        let rcx = r.cx();
+        let a = borrow_real_slice(rcx, sa, a_fb.as_deref());
+        let b = borrow_real_slice(rcx, sb, b_fb.as_deref());
+        let y = r.as_mut_slice();
+        if na == n && nb == 1 {
+            let b0 = b[0];
+            if b0.is_nan() {
+                fill_nan_from_a(y, &a[..n], is_na_real(b0));
+            } else {
+                for (yi, &ai) in y.iter_mut().zip(&a[..n]) {
+                    if ai.is_nan() {
+                        *yi = if is_na_real(ai) { NA_REAL } else { f64::NAN };
+                    } else {
+                        let v = f(ai, b0, i1, i2);
+                        *yi = v;
+                        if v.is_nan() {
+                            naflag = true;
+                        }
+                    }
+                }
+            }
         } else {
-            let v = f(cx, ai, bi, i1, i2)?;
-            *yi = v;
-            if v.is_nan() {
-                naflag = true;
+            let (mut ia, mut ib) = (0usize, 0usize);
+            for yi in y.iter_mut() {
+                let (ai, bi) = (a[ia], b[ib]);
+                if let Some(na_val) = na_or_nan2(ai, bi) {
+                    *yi = na_val;
+                } else {
+                    let v = f(ai, bi, i1, i2);
+                    *yi = v;
+                    if v.is_nan() {
+                        naflag = true;
+                    }
+                }
+                ia += 1;
+                if ia == na {
+                    ia = 0;
+                }
+                ib += 1;
+                if ib == nb {
+                    ib = 0;
+                }
             }
         }
-        ia += 1;
-        if ia == na {
-            ia = 0;
-        }
-        ib += 1;
-        if ib == nb {
-            ib = 0;
-        }
+        out.set(rcx, r.finish());
     }
     flush_nmath(cx)?;
     if naflag {
         cx.warning(R_MSG_NA)?;
     }
-    let sy = alloc_real_copy(cx, s, &y)?;
     if n == na {
         shallow_duplicate_attrib(cx, sy, sa)?;
     } else if n == nb {
@@ -142,7 +204,6 @@ fn math2_2(
     Ok(sexp(cx, sy))
 }
 
-#[cold]
 fn math3_1(
     cx: &mut Cx,
     s: Scope<'_>,
@@ -150,7 +211,7 @@ fn math3_1(
     sb: Root<'_>,
     sc: Root<'_>,
     si: Root<'_>,
-    mut f: impl FnMut(&mut Cx, f64, f64, f64, bool) -> RResult<f64>,
+    f: fn(f64, f64, f64, bool) -> f64,
 ) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     if !is_numeric(cx, sa) || !is_numeric(cx, sb) || !is_numeric(cx, sc) {
@@ -167,46 +228,74 @@ fn math3_1(
         return Ok(sexp(cx, sy));
     }
     let n = na.max(nb).max(nc);
-    let sa = coerce_vec(cx, s, sa, REALSXP)?;
-    let sb = coerce_vec(cx, s, sb, REALSXP)?;
-    let sc = coerce_vec(cx, s, sc, REALSXP)?;
-    let a = read_real_vec(cx, sa)?;
-    let b = read_real_vec(cx, sb)?;
-    let c = read_real_vec(cx, sc)?;
+    let sa = if sa.bind(cx).sexptype() != REALSXP { coerce_vec(cx, s, sa, REALSXP)? } else { sa };
+    let sb = if sb.bind(cx).sexptype() != REALSXP { coerce_vec(cx, s, sb, REALSXP)? } else { sb };
+    let sc = if sc.bind(cx).sexptype() != REALSXP { coerce_vec(cx, s, sc, REALSXP)? } else { sc };
+    let a_fb = fallback_real_vec(cx, sa)?;
+    let b_fb = fallback_real_vec(cx, sb)?;
+    let c_fb = fallback_real_vec(cx, sc)?;
     let i1 = as_integer(cx, si)? != 0;
 
-    let mut y = vec![0.0; n];
+    let out = s.out(cx);
+    let sy = out.root();
     let mut naflag = false;
-    let (mut ia, mut ib, mut ic) = (0usize, 0usize, 0usize);
-    for yi in &mut y {
-        let (ai, bi, ci) = (a[ia], b[ib], c[ic]);
-        if let Some(na_val) = na_or_nan3(ai, bi, ci) {
-            *yi = na_val;
+    {
+        let mut r = cx.alloc_rooted::<f64>(n)?;
+        let rcx = r.cx();
+        let a = borrow_real_slice(rcx, sa, a_fb.as_deref());
+        let b = borrow_real_slice(rcx, sb, b_fb.as_deref());
+        let c = borrow_real_slice(rcx, sc, c_fb.as_deref());
+        let y = r.as_mut_slice();
+        if na == n && nb == 1 && nc == 1 {
+            let (b0, c0) = (b[0], c[0]);
+            if b0.is_nan() || c0.is_nan() {
+                fill_nan_from_a(y, &a[..n], is_na_real(b0) || is_na_real(c0));
+            } else {
+                for (yi, &ai) in y.iter_mut().zip(&a[..n]) {
+                    if ai.is_nan() {
+                        *yi = if is_na_real(ai) { NA_REAL } else { f64::NAN };
+                    } else {
+                        let v = f(ai, b0, c0, i1);
+                        *yi = v;
+                        if v.is_nan() {
+                            naflag = true;
+                        }
+                    }
+                }
+            }
         } else {
-            let v = f(cx, ai, bi, ci, i1)?;
-            *yi = v;
-            if v.is_nan() {
-                naflag = true;
+            let (mut ia, mut ib, mut ic) = (0usize, 0usize, 0usize);
+            for yi in y.iter_mut() {
+                let (ai, bi, ci) = (a[ia], b[ib], c[ic]);
+                if let Some(na_val) = na_or_nan3(ai, bi, ci) {
+                    *yi = na_val;
+                } else {
+                    let v = f(ai, bi, ci, i1);
+                    *yi = v;
+                    if v.is_nan() {
+                        naflag = true;
+                    }
+                }
+                ia += 1;
+                if ia == na {
+                    ia = 0;
+                }
+                ib += 1;
+                if ib == nb {
+                    ib = 0;
+                }
+                ic += 1;
+                if ic == nc {
+                    ic = 0;
+                }
             }
         }
-        ia += 1;
-        if ia == na {
-            ia = 0;
-        }
-        ib += 1;
-        if ib == nb {
-            ib = 0;
-        }
-        ic += 1;
-        if ic == nc {
-            ic = 0;
-        }
+        out.set(rcx, r.finish());
     }
     flush_nmath(cx)?;
     if naflag {
         cx.warning(R_MSG_NA)?;
     }
-    let sy = alloc_real_copy(cx, s, &y)?;
     if n == na {
         shallow_duplicate_attrib(cx, sy, sa)?;
     } else if n == nb {
@@ -217,7 +306,6 @@ fn math3_1(
     Ok(sexp(cx, sy))
 }
 
-#[cold]
 #[allow(clippy::too_many_arguments)]
 fn math3_2(
     cx: &mut Cx,
@@ -227,7 +315,7 @@ fn math3_2(
     sc: Root<'_>,
     si: Root<'_>,
     sj: Root<'_>,
-    mut f: impl FnMut(&mut Cx, f64, f64, f64, bool, bool) -> RResult<f64>,
+    f: fn(f64, f64, f64, bool, bool) -> f64,
 ) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     if !is_numeric(cx, sa) || !is_numeric(cx, sb) || !is_numeric(cx, sc) {
@@ -244,47 +332,75 @@ fn math3_2(
         return Ok(sexp(cx, sy));
     }
     let n = na.max(nb).max(nc);
-    let sa = coerce_vec(cx, s, sa, REALSXP)?;
-    let sb = coerce_vec(cx, s, sb, REALSXP)?;
-    let sc = coerce_vec(cx, s, sc, REALSXP)?;
-    let a = read_real_vec(cx, sa)?;
-    let b = read_real_vec(cx, sb)?;
-    let c = read_real_vec(cx, sc)?;
+    let sa = if sa.bind(cx).sexptype() != REALSXP { coerce_vec(cx, s, sa, REALSXP)? } else { sa };
+    let sb = if sb.bind(cx).sexptype() != REALSXP { coerce_vec(cx, s, sb, REALSXP)? } else { sb };
+    let sc = if sc.bind(cx).sexptype() != REALSXP { coerce_vec(cx, s, sc, REALSXP)? } else { sc };
+    let a_fb = fallback_real_vec(cx, sa)?;
+    let b_fb = fallback_real_vec(cx, sb)?;
+    let c_fb = fallback_real_vec(cx, sc)?;
     let i1 = as_integer(cx, si)? != 0;
     let i2 = as_integer(cx, sj)? != 0;
 
-    let mut y = vec![0.0; n];
+    let out = s.out(cx);
+    let sy = out.root();
     let mut naflag = false;
-    let (mut ia, mut ib, mut ic) = (0usize, 0usize, 0usize);
-    for yi in &mut y {
-        let (ai, bi, ci) = (a[ia], b[ib], c[ic]);
-        if let Some(na_val) = na_or_nan3(ai, bi, ci) {
-            *yi = na_val;
+    {
+        let mut r = cx.alloc_rooted::<f64>(n)?;
+        let rcx = r.cx();
+        let a = borrow_real_slice(rcx, sa, a_fb.as_deref());
+        let b = borrow_real_slice(rcx, sb, b_fb.as_deref());
+        let c = borrow_real_slice(rcx, sc, c_fb.as_deref());
+        let y = r.as_mut_slice();
+        if na == n && nb == 1 && nc == 1 {
+            let (b0, c0) = (b[0], c[0]);
+            if b0.is_nan() || c0.is_nan() {
+                fill_nan_from_a(y, &a[..n], is_na_real(b0) || is_na_real(c0));
+            } else {
+                for (yi, &ai) in y.iter_mut().zip(&a[..n]) {
+                    if ai.is_nan() {
+                        *yi = if is_na_real(ai) { NA_REAL } else { f64::NAN };
+                    } else {
+                        let v = f(ai, b0, c0, i1, i2);
+                        *yi = v;
+                        if v.is_nan() {
+                            naflag = true;
+                        }
+                    }
+                }
+            }
         } else {
-            let v = f(cx, ai, bi, ci, i1, i2)?;
-            *yi = v;
-            if v.is_nan() {
-                naflag = true;
+            let (mut ia, mut ib, mut ic) = (0usize, 0usize, 0usize);
+            for yi in y.iter_mut() {
+                let (ai, bi, ci) = (a[ia], b[ib], c[ic]);
+                if let Some(na_val) = na_or_nan3(ai, bi, ci) {
+                    *yi = na_val;
+                } else {
+                    let v = f(ai, bi, ci, i1, i2);
+                    *yi = v;
+                    if v.is_nan() {
+                        naflag = true;
+                    }
+                }
+                ia += 1;
+                if ia == na {
+                    ia = 0;
+                }
+                ib += 1;
+                if ib == nb {
+                    ib = 0;
+                }
+                ic += 1;
+                if ic == nc {
+                    ic = 0;
+                }
             }
         }
-        ia += 1;
-        if ia == na {
-            ia = 0;
-        }
-        ib += 1;
-        if ib == nb {
-            ib = 0;
-        }
-        ic += 1;
-        if ic == nc {
-            ic = 0;
-        }
+        out.set(rcx, r.finish());
     }
     flush_nmath(cx)?;
     if naflag {
         cx.warning(R_MSG_NA)?;
     }
-    let sy = alloc_real_copy(cx, s, &y)?;
     if n == na {
         shallow_duplicate_attrib(cx, sy, sa)?;
     } else if n == nb {
@@ -295,7 +411,6 @@ fn math3_2(
     Ok(sexp(cx, sy))
 }
 
-#[cold]
 #[allow(clippy::too_many_arguments)]
 fn math4_1(
     cx: &mut Cx,
@@ -305,7 +420,7 @@ fn math4_1(
     sc: Root<'_>,
     sd: Root<'_>,
     si: Root<'_>,
-    mut f: impl FnMut(&mut Cx, f64, f64, f64, f64, bool) -> RResult<f64>,
+    f: fn(f64, f64, f64, f64, bool) -> f64,
 ) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     if !is_numeric(cx, sa) || !is_numeric(cx, sb) || !is_numeric(cx, sc) || !is_numeric(cx, sd) {
@@ -323,52 +438,81 @@ fn math4_1(
         return Ok(sexp(cx, sy));
     }
     let n = na.max(nb).max(nc).max(nd);
-    let sa = coerce_vec(cx, s, sa, REALSXP)?;
-    let sb = coerce_vec(cx, s, sb, REALSXP)?;
-    let sc = coerce_vec(cx, s, sc, REALSXP)?;
-    let sd = coerce_vec(cx, s, sd, REALSXP)?;
-    let a = read_real_vec(cx, sa)?;
-    let b = read_real_vec(cx, sb)?;
-    let c = read_real_vec(cx, sc)?;
-    let d = read_real_vec(cx, sd)?;
+    let sa = if sa.bind(cx).sexptype() != REALSXP { coerce_vec(cx, s, sa, REALSXP)? } else { sa };
+    let sb = if sb.bind(cx).sexptype() != REALSXP { coerce_vec(cx, s, sb, REALSXP)? } else { sb };
+    let sc = if sc.bind(cx).sexptype() != REALSXP { coerce_vec(cx, s, sc, REALSXP)? } else { sc };
+    let sd = if sd.bind(cx).sexptype() != REALSXP { coerce_vec(cx, s, sd, REALSXP)? } else { sd };
+    let a_fb = fallback_real_vec(cx, sa)?;
+    let b_fb = fallback_real_vec(cx, sb)?;
+    let c_fb = fallback_real_vec(cx, sc)?;
+    let d_fb = fallback_real_vec(cx, sd)?;
     let i1 = as_integer(cx, si)? != 0;
 
-    let mut y = vec![0.0; n];
+    let out = s.out(cx);
+    let sy = out.root();
     let mut naflag = false;
-    let (mut ia, mut ib, mut ic, mut id) = (0usize, 0usize, 0usize, 0usize);
-    for yi in &mut y {
-        let (ai, bi, ci, di) = (a[ia], b[ib], c[ic], d[id]);
-        if let Some(na_val) = na_or_nan4(ai, bi, ci, di) {
-            *yi = na_val;
+    {
+        let mut r = cx.alloc_rooted::<f64>(n)?;
+        let rcx = r.cx();
+        let a = borrow_real_slice(rcx, sa, a_fb.as_deref());
+        let b = borrow_real_slice(rcx, sb, b_fb.as_deref());
+        let c = borrow_real_slice(rcx, sc, c_fb.as_deref());
+        let d = borrow_real_slice(rcx, sd, d_fb.as_deref());
+        let y = r.as_mut_slice();
+        if na == n && nb == 1 && nc == 1 && nd == 1 {
+            let (b0, c0, d0) = (b[0], c[0], d[0]);
+            if b0.is_nan() || c0.is_nan() || d0.is_nan() {
+                fill_nan_from_a(y, &a[..n], is_na_real(b0) || is_na_real(c0) || is_na_real(d0));
+            } else {
+                for (yi, &ai) in y.iter_mut().zip(&a[..n]) {
+                    if ai.is_nan() {
+                        *yi = if is_na_real(ai) { NA_REAL } else { f64::NAN };
+                    } else {
+                        let v = f(ai, b0, c0, d0, i1);
+                        *yi = v;
+                        if v.is_nan() {
+                            naflag = true;
+                        }
+                    }
+                }
+            }
         } else {
-            let v = f(cx, ai, bi, ci, di, i1)?;
-            *yi = v;
-            if v.is_nan() {
-                naflag = true;
+            let (mut ia, mut ib, mut ic, mut id) = (0usize, 0usize, 0usize, 0usize);
+            for yi in y.iter_mut() {
+                let (ai, bi, ci, di) = (a[ia], b[ib], c[ic], d[id]);
+                if let Some(na_val) = na_or_nan4(ai, bi, ci, di) {
+                    *yi = na_val;
+                } else {
+                    let v = f(ai, bi, ci, di, i1);
+                    *yi = v;
+                    if v.is_nan() {
+                        naflag = true;
+                    }
+                }
+                ia += 1;
+                if ia == na {
+                    ia = 0;
+                }
+                ib += 1;
+                if ib == nb {
+                    ib = 0;
+                }
+                ic += 1;
+                if ic == nc {
+                    ic = 0;
+                }
+                id += 1;
+                if id == nd {
+                    id = 0;
+                }
             }
         }
-        ia += 1;
-        if ia == na {
-            ia = 0;
-        }
-        ib += 1;
-        if ib == nb {
-            ib = 0;
-        }
-        ic += 1;
-        if ic == nc {
-            ic = 0;
-        }
-        id += 1;
-        if id == nd {
-            id = 0;
-        }
+        out.set(rcx, r.finish());
     }
     flush_nmath(cx)?;
     if naflag {
         cx.warning(R_MSG_NA)?;
     }
-    let sy = alloc_real_copy(cx, s, &y)?;
     if n == na {
         shallow_duplicate_attrib(cx, sy, sa)?;
     } else if n == nb {
@@ -381,7 +525,6 @@ fn math4_1(
     Ok(sexp(cx, sy))
 }
 
-#[cold]
 #[allow(clippy::too_many_arguments)]
 fn math4_2(
     cx: &mut Cx,
@@ -392,7 +535,7 @@ fn math4_2(
     sd: Root<'_>,
     si: Root<'_>,
     sj: Root<'_>,
-    mut f: impl FnMut(&mut Cx, f64, f64, f64, f64, bool, bool) -> RResult<f64>,
+    f: fn(f64, f64, f64, f64, bool, bool) -> f64,
 ) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     if !is_numeric(cx, sa) || !is_numeric(cx, sb) || !is_numeric(cx, sc) || !is_numeric(cx, sd) {
@@ -410,53 +553,82 @@ fn math4_2(
         return Ok(sexp(cx, sy));
     }
     let n = na.max(nb).max(nc).max(nd);
-    let sa = coerce_vec(cx, s, sa, REALSXP)?;
-    let sb = coerce_vec(cx, s, sb, REALSXP)?;
-    let sc = coerce_vec(cx, s, sc, REALSXP)?;
-    let sd = coerce_vec(cx, s, sd, REALSXP)?;
-    let a = read_real_vec(cx, sa)?;
-    let b = read_real_vec(cx, sb)?;
-    let c = read_real_vec(cx, sc)?;
-    let d = read_real_vec(cx, sd)?;
+    let sa = if sa.bind(cx).sexptype() != REALSXP { coerce_vec(cx, s, sa, REALSXP)? } else { sa };
+    let sb = if sb.bind(cx).sexptype() != REALSXP { coerce_vec(cx, s, sb, REALSXP)? } else { sb };
+    let sc = if sc.bind(cx).sexptype() != REALSXP { coerce_vec(cx, s, sc, REALSXP)? } else { sc };
+    let sd = if sd.bind(cx).sexptype() != REALSXP { coerce_vec(cx, s, sd, REALSXP)? } else { sd };
+    let a_fb = fallback_real_vec(cx, sa)?;
+    let b_fb = fallback_real_vec(cx, sb)?;
+    let c_fb = fallback_real_vec(cx, sc)?;
+    let d_fb = fallback_real_vec(cx, sd)?;
     let i1 = as_integer(cx, si)? != 0;
     let i2 = as_integer(cx, sj)? != 0;
 
-    let mut y = vec![0.0; n];
+    let out = s.out(cx);
+    let sy = out.root();
     let mut naflag = false;
-    let (mut ia, mut ib, mut ic, mut id) = (0usize, 0usize, 0usize, 0usize);
-    for yi in &mut y {
-        let (ai, bi, ci, di) = (a[ia], b[ib], c[ic], d[id]);
-        if let Some(na_val) = na_or_nan4(ai, bi, ci, di) {
-            *yi = na_val;
+    {
+        let mut r = cx.alloc_rooted::<f64>(n)?;
+        let rcx = r.cx();
+        let a = borrow_real_slice(rcx, sa, a_fb.as_deref());
+        let b = borrow_real_slice(rcx, sb, b_fb.as_deref());
+        let c = borrow_real_slice(rcx, sc, c_fb.as_deref());
+        let d = borrow_real_slice(rcx, sd, d_fb.as_deref());
+        let y = r.as_mut_slice();
+        if na == n && nb == 1 && nc == 1 && nd == 1 {
+            let (b0, c0, d0) = (b[0], c[0], d[0]);
+            if b0.is_nan() || c0.is_nan() || d0.is_nan() {
+                fill_nan_from_a(y, &a[..n], is_na_real(b0) || is_na_real(c0) || is_na_real(d0));
+            } else {
+                for (yi, &ai) in y.iter_mut().zip(&a[..n]) {
+                    if ai.is_nan() {
+                        *yi = if is_na_real(ai) { NA_REAL } else { f64::NAN };
+                    } else {
+                        let v = f(ai, b0, c0, d0, i1, i2);
+                        *yi = v;
+                        if v.is_nan() {
+                            naflag = true;
+                        }
+                    }
+                }
+            }
         } else {
-            let v = f(cx, ai, bi, ci, di, i1, i2)?;
-            *yi = v;
-            if v.is_nan() {
-                naflag = true;
+            let (mut ia, mut ib, mut ic, mut id) = (0usize, 0usize, 0usize, 0usize);
+            for yi in y.iter_mut() {
+                let (ai, bi, ci, di) = (a[ia], b[ib], c[ic], d[id]);
+                if let Some(na_val) = na_or_nan4(ai, bi, ci, di) {
+                    *yi = na_val;
+                } else {
+                    let v = f(ai, bi, ci, di, i1, i2);
+                    *yi = v;
+                    if v.is_nan() {
+                        naflag = true;
+                    }
+                }
+                ia += 1;
+                if ia == na {
+                    ia = 0;
+                }
+                ib += 1;
+                if ib == nb {
+                    ib = 0;
+                }
+                ic += 1;
+                if ic == nc {
+                    ic = 0;
+                }
+                id += 1;
+                if id == nd {
+                    id = 0;
+                }
             }
         }
-        ia += 1;
-        if ia == na {
-            ia = 0;
-        }
-        ib += 1;
-        if ib == nb {
-            ib = 0;
-        }
-        ic += 1;
-        if ic == nc {
-            ic = 0;
-        }
-        id += 1;
-        if id == nd {
-            id = 0;
-        }
+        out.set(rcx, r.finish());
     }
     flush_nmath(cx)?;
     if naflag {
         cx.warning(R_MSG_NA)?;
     }
-    let sy = alloc_real_copy(cx, s, &y)?;
     if n == na {
         shallow_duplicate_attrib(cx, sy, sa)?;
     } else if n == nb {
@@ -472,9 +644,8 @@ fn math4_2(
 // --- MATH2_1 ---
 macro_rules! def_math2_1 {
     ($fn_name:ident, $target:path) => {
-        #[cold]
         pub fn $fn_name(cx: &mut Cx, s: Scope<'_>, sa: Root<'_>, sb: Root<'_>, si: Root<'_>) -> RResult<Sexp> {
-            math2_1(cx, s, sa, sb, si, |_, a, b, l| Ok($target(a, b, l)))
+            math2_1(cx, s, sa, sb, si, $target)
         }
     };
 }
@@ -489,7 +660,6 @@ def_math2_1!(do_dsignrank, signrank::dsignrank);
 // --- MATH2_2 ---
 macro_rules! def_math2_2 {
     ($fn_name:ident, $target:path) => {
-        #[cold]
         pub fn $fn_name(
             cx: &mut Cx,
             s: Scope<'_>,
@@ -498,7 +668,7 @@ macro_rules! def_math2_2 {
             si: Root<'_>,
             sj: Root<'_>,
         ) -> RResult<Sexp> {
-            math2_2(cx, s, sa, sb, si, sj, |_, a, b, lt, lp| Ok($target(a, b, lt, lp)))
+            math2_2(cx, s, sa, sb, si, sj, $target)
         }
     };
 }
@@ -516,7 +686,11 @@ def_math2_2!(do_qt, tdist::qt);
 def_math2_2!(do_qsignrank, signrank::qsignrank);
 
 // R 4.6.2: nmath/signrank.c:psignrank floors `x + 1e-7`.
-#[cold]
+fn psignrank_462(x: f64, n: f64, lt: bool, lp: bool) -> f64 {
+    let xf = if x.is_finite() { (x + 1e-7).floor() } else { x };
+    signrank::psignrank(xf, n, lt, lp)
+}
+
 pub fn do_psignrank(
     cx: &mut Cx,
     s: Scope<'_>,
@@ -525,16 +699,12 @@ pub fn do_psignrank(
     si: Root<'_>,
     sj: Root<'_>,
 ) -> RResult<Sexp> {
-    math2_2(cx, s, sa, sb, si, sj, |_, x, n, lt, lp| {
-        let xf = if x.is_finite() { (x + 1e-7).floor() } else { x };
-        Ok(signrank::psignrank(xf, n, lt, lp))
-    })
+    math2_2(cx, s, sa, sb, si, sj, psignrank_462)
 }
 
 // --- MATH3_1 ---
 macro_rules! def_math3_1 {
     ($fn_name:ident, $target:path) => {
-        #[cold]
         pub fn $fn_name(
             cx: &mut Cx,
             s: Scope<'_>,
@@ -543,7 +713,7 @@ macro_rules! def_math3_1 {
             sc: Root<'_>,
             si: Root<'_>,
         ) -> RResult<Sexp> {
-            math3_1(cx, s, sa, sb, sc, si, |_, a, b, c, l| Ok($target(a, b, c, l)))
+            math3_1(cx, s, sa, sb, sc, si, $target)
         }
     };
 }
@@ -558,21 +728,17 @@ def_math3_1!(do_dlogis, nd::dlogis);
 def_math3_1!(do_dnbinom, nbinom::dnbinom);
 def_math3_1!(do_dnbinom_mu, nbinom::dnbinom_mu_462);
 
-#[cold]
 #[allow(clippy::too_many_arguments)]
-fn math3_par<F: Copy>(
+fn math3_kernel(
     cx: &mut Cx,
     s: Scope<'_>,
     sa: Root<'_>,
     sb: Root<'_>,
     sc: Root<'_>,
-    read_flags: impl FnOnce(&mut Cx) -> RResult<F>,
-    serial: impl FnOnce(&mut Cx, Scope<'_>, Root<'_>, Root<'_>, Root<'_>) -> RResult<Sexp>,
-    kernel: impl Fn(&[f64], &[f64], &[f64], F, &mut [f64], Option<&std::sync::atomic::AtomicBool>) -> (bool, bool),
+    si: Root<'_>,
+    sj: Option<Root<'_>>,
+    kernel: fn(&[f64], &[f64], &[f64], bool, bool, &mut [f64], Option<&std::sync::atomic::AtomicBool>) -> (bool, bool),
 ) -> RResult<Sexp> {
-    if robigo_kernels::effective_threads() <= 1 {
-        return serial(cx, s, sa, sb, sc);
-    }
     crate::util::safepoint(cx)?;
     if !is_numeric(cx, sa) || !is_numeric(cx, sb) || !is_numeric(cx, sc) {
         return Err(cx.error(R_MSG_NONNUM_MATH));
@@ -588,28 +754,37 @@ fn math3_par<F: Copy>(
         return Ok(sexp(cx, sy));
     }
     let n = na.max(nb).max(nc);
-    if n < robigo_kernels::threshold(robigo_kernels::elem::COMPUTE_ELEM_DEFAULT_MIN) || n < 2 {
-        return serial(cx, s, sa, sb, sc);
-    }
-    let sa = coerce_vec(cx, s, sa, REALSXP)?;
-    let sb = coerce_vec(cx, s, sb, REALSXP)?;
-    let sc = coerce_vec(cx, s, sc, REALSXP)?;
-    let a = read_real_vec(cx, sa)?;
-    let b = read_real_vec(cx, sb)?;
-    let c = read_real_vec(cx, sc)?;
-    let flags = read_flags(cx)?;
+    let sa = if sa.bind(cx).sexptype() != REALSXP { coerce_vec(cx, s, sa, REALSXP)? } else { sa };
+    let sb = if sb.bind(cx).sexptype() != REALSXP { coerce_vec(cx, s, sb, REALSXP)? } else { sb };
+    let sc = if sc.bind(cx).sexptype() != REALSXP { coerce_vec(cx, s, sc, REALSXP)? } else { sc };
+    let a_fb = fallback_real_vec(cx, sa)?;
+    let b_fb = fallback_real_vec(cx, sb)?;
+    let c_fb = fallback_real_vec(cx, sc)?;
+    let i1 = as_integer(cx, si)? != 0;
+    let i2 = match sj {
+        Some(sj) => as_integer(cx, sj)? != 0,
+        None => false,
+    };
 
-    let sy = alloc_real(cx, s, n)?;
+    let mut out = s.out(cx);
+    let sy = out.root();
     let mut cancel = cx.interrupt_cancel_flag();
     let naflag = loop {
         let (naflag, cancelled) = {
-            let mut y = cx.owned_mut::<f64>(sy)?;
-            kernel(&a, &b, &c, flags, y.as_mut_slice(), cancel)
+            let mut r = cx.alloc_rooted::<f64>(n)?;
+            let rcx = r.cx();
+            let a = borrow_real_slice(rcx, sa, a_fb.as_deref());
+            let b = borrow_real_slice(rcx, sb, b_fb.as_deref());
+            let c = borrow_real_slice(rcx, sc, c_fb.as_deref());
+            let res = kernel(&a[..na], &b[..nb], &c[..nc], i1, i2, r.as_mut_slice(), cancel);
+            out.set(rcx, r.finish());
+            res
         };
         if !cancelled {
             break naflag;
         }
         cx.check_user_interrupt()?;
+        out = sy.reset(cx);
         cancel = None;
     };
     flush_nmath(cx)?;
@@ -626,18 +801,20 @@ fn math3_par<F: Copy>(
     Ok(sexp(cx, sy))
 }
 
-#[cold]
+fn dnorm_kernel_wrap(
+    x: &[f64],
+    mu: &[f64],
+    sigma: &[f64],
+    give_log: bool,
+    _unused: bool,
+    out: &mut [f64],
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> (bool, bool) {
+    robigo_kernels::elem::dnorm_real(x, mu, sigma, give_log, out, cancel)
+}
+
 pub fn do_dnorm(cx: &mut Cx, s: Scope<'_>, sa: Root<'_>, sb: Root<'_>, sc: Root<'_>, si: Root<'_>) -> RResult<Sexp> {
-    math3_par(
-        cx,
-        s,
-        sa,
-        sb,
-        sc,
-        |cx| Ok(as_integer(cx, si)? != 0),
-        |cx, s, sa, sb, sc| math3_1(cx, s, sa, sb, sc, si, |_, a, b, c, l| Ok(norm::dnorm(a, b, c, l))),
-        robigo_kernels::elem::dnorm_real,
-    )
+    math3_kernel(cx, s, sa, sb, sc, si, None, dnorm_kernel_wrap)
 }
 
 def_math3_1!(do_dweibull, nd::dweibull);
@@ -646,35 +823,109 @@ def_math3_1!(do_dnt, nt::dnt);
 def_math3_1!(do_dnchisq, nchisq::dnchisq);
 
 // R 4.6.2: nmath/wilcox.c:dwilcox checks m, n, x > INT_MAX before narrowing.
-#[cold]
 pub fn do_dwilcox(cx: &mut Cx, s: Scope<'_>, sa: Root<'_>, sb: Root<'_>, sc: Root<'_>, si: Root<'_>) -> RResult<Sexp> {
-    math3_1(cx, s, sa, sb, sc, si, |cx, x, m, n, l| {
-        if !(x.is_nan() || m.is_nan() || n.is_nan()) {
-            let mf = robigo_numerics::r_forceint(m);
-            let nf = robigo_numerics::r_forceint(n);
-            if mf > 0.0 && nf > 0.0 && !robigo_numerics::r_nonint(x) {
-                let xf = robigo_numerics::r_forceint(x);
-                if xf >= 0.0 && xf <= mf * nf {
-                    if mf > i32::MAX as f64 {
-                        return Err(cx.error(&format!("m({}) > INT_MAX", robigo_numerics::fmt_g(mf))));
-                    }
-                    if nf > i32::MAX as f64 {
-                        return Err(cx.error(&format!("n({}) > INT_MAX", robigo_numerics::fmt_g(nf))));
-                    }
-                    if xf > i32::MAX as f64 {
-                        return Err(cx.error(&format!("x({}) > INT_MAX", robigo_numerics::fmt_g(xf))));
+    crate::util::safepoint(cx)?;
+    if !is_numeric(cx, sa) || !is_numeric(cx, sb) || !is_numeric(cx, sc) {
+        return Err(cx.error(R_MSG_NONNUM_MATH));
+    }
+    let na = xlength(cx, sa)?;
+    let nb = xlength(cx, sb)?;
+    let nc = xlength(cx, sc)?;
+    if na == 0 || nb == 0 || nc == 0 {
+        let sy = alloc_real(cx, s, 0)?;
+        if na == 0 {
+            shallow_duplicate_attrib(cx, sy, sa)?;
+        }
+        return Ok(sexp(cx, sy));
+    }
+    let n = na.max(nb).max(nc);
+    let sa = if sa.bind(cx).sexptype() != REALSXP { coerce_vec(cx, s, sa, REALSXP)? } else { sa };
+    let sb = if sb.bind(cx).sexptype() != REALSXP { coerce_vec(cx, s, sb, REALSXP)? } else { sb };
+    let sc = if sc.bind(cx).sexptype() != REALSXP { coerce_vec(cx, s, sc, REALSXP)? } else { sc };
+    let a_fb = fallback_real_vec(cx, sa)?;
+    let b_fb = fallback_real_vec(cx, sb)?;
+    let c_fb = fallback_real_vec(cx, sc)?;
+    let give_log = as_integer(cx, si)? != 0;
+
+    let out = s.out(cx);
+    let sy = out.root();
+    let mut naflag = false;
+    let mut err: Option<String> = None;
+    {
+        let mut r = cx.alloc_rooted::<f64>(n)?;
+        let rcx = r.cx();
+        let a = borrow_real_slice(rcx, sa, a_fb.as_deref());
+        let b = borrow_real_slice(rcx, sb, b_fb.as_deref());
+        let c = borrow_real_slice(rcx, sc, c_fb.as_deref());
+        let y = r.as_mut_slice();
+        let (mut ia, mut ib, mut ic) = (0usize, 0usize, 0usize);
+        for yi in y.iter_mut() {
+            let (ai, bi, ci) = (a[ia], b[ib], c[ic]);
+            if let Some(na_val) = na_or_nan3(ai, bi, ci) {
+                *yi = na_val;
+            } else {
+                let mf = robigo_numerics::r_forceint(bi);
+                let nf = robigo_numerics::r_forceint(ci);
+                if mf > 0.0 && nf > 0.0 && !robigo_numerics::r_nonint(ai) {
+                    let xf = robigo_numerics::r_forceint(ai);
+                    if xf >= 0.0 && xf <= mf * nf {
+                        if mf > i32::MAX as f64 {
+                            err = Some(format!("m({}) > INT_MAX", robigo_numerics::fmt_g(mf)));
+                            break;
+                        }
+                        if nf > i32::MAX as f64 {
+                            err = Some(format!("n({}) > INT_MAX", robigo_numerics::fmt_g(nf)));
+                            break;
+                        }
+                        if xf > i32::MAX as f64 {
+                            err = Some(format!("x({}) > INT_MAX", robigo_numerics::fmt_g(xf)));
+                            break;
+                        }
                     }
                 }
+                let v = wilcox::dwilcox(ai, bi, ci, give_log);
+                *yi = v;
+                if v.is_nan() {
+                    naflag = true;
+                }
+            }
+            ia += 1;
+            if ia == na {
+                ia = 0;
+            }
+            ib += 1;
+            if ib == nb {
+                ib = 0;
+            }
+            ic += 1;
+            if ic == nc {
+                ic = 0;
             }
         }
-        Ok(wilcox::dwilcox(x, m, n, l))
-    })
+        if err.is_none() {
+            out.set(rcx, r.finish());
+        }
+    }
+    if let Some(msg) = err {
+        return Err(cx.error(&msg));
+    }
+    flush_nmath(cx)?;
+    if naflag {
+        cx.warning(R_MSG_NA)?;
+    }
+    if n == na {
+        shallow_duplicate_attrib(cx, sy, sa)?;
+    } else if n == nb {
+        shallow_duplicate_attrib(cx, sy, sb)?;
+    } else if n == nc {
+        shallow_duplicate_attrib(cx, sy, sc)?;
+    }
+    Ok(sexp(cx, sy))
 }
 
 // --- MATH3_2 ---
 macro_rules! def_math3_2 {
     ($fn_name:ident, $target:path) => {
-        #[cold]
         #[allow(clippy::too_many_arguments)]
         pub fn $fn_name(
             cx: &mut Cx,
@@ -685,7 +936,7 @@ macro_rules! def_math3_2 {
             si: Root<'_>,
             sj: Root<'_>,
         ) -> RResult<Sexp> {
-            math3_2(cx, s, sa, sb, sc, si, sj, |_, a, b, c, lt, lp| Ok($target(a, b, c, lt, lp)))
+            math3_2(cx, s, sa, sb, sc, si, sj, $target)
         }
     };
 }
@@ -709,7 +960,6 @@ def_math3_2!(do_qnbinom, nbinom::qnbinom);
 def_math3_2!(do_pnbinom_mu, nbinom::pnbinom_mu);
 def_math3_2!(do_qnbinom_mu, nbinom::qnbinom_mu);
 
-#[cold]
 #[allow(clippy::too_many_arguments)]
 pub fn do_pnorm(
     cx: &mut Cx,
@@ -720,19 +970,22 @@ pub fn do_pnorm(
     si: Root<'_>,
     sj: Root<'_>,
 ) -> RResult<Sexp> {
-    math3_par(
-        cx,
-        s,
-        sa,
-        sb,
-        sc,
-        |cx| Ok((as_integer(cx, si)? != 0, as_integer(cx, sj)? != 0)),
-        |cx, s, sa, sb, sc| math3_2(cx, s, sa, sb, sc, si, sj, |_, a, b, c, lt, lp| Ok(norm::pnorm(a, b, c, lt, lp))),
-        |a, b, c, (i1, i2), y, cancel| robigo_kernels::elem::pnorm_real(a, b, c, i1, i2, y, cancel),
-    )
+    math3_kernel(cx, s, sa, sb, sc, si, Some(sj), robigo_kernels::elem::pnorm_real)
 }
 
-def_math3_2!(do_qnorm, norm::qnorm);
+#[allow(clippy::too_many_arguments)]
+pub fn do_qnorm(
+    cx: &mut Cx,
+    s: Scope<'_>,
+    sa: Root<'_>,
+    sb: Root<'_>,
+    sc: Root<'_>,
+    si: Root<'_>,
+    sj: Root<'_>,
+) -> RResult<Sexp> {
+    math3_kernel(cx, s, sa, sb, sc, si, Some(sj), robigo_kernels::elem::qnorm_real)
+}
+
 def_math3_2!(do_pweibull, nd::pweibull);
 def_math3_2!(do_qweibull, nd::qweibull);
 def_math3_2!(do_punif, nd::punif);
@@ -747,7 +1000,6 @@ def_math3_2!(do_qwilcox, wilcox::qwilcox);
 // --- MATH4_1 ---
 macro_rules! def_math4_1 {
     ($fn_name:ident, $target:path) => {
-        #[cold]
         #[allow(clippy::too_many_arguments)]
         pub fn $fn_name(
             cx: &mut Cx,
@@ -758,7 +1010,7 @@ macro_rules! def_math4_1 {
             sd: Root<'_>,
             si: Root<'_>,
         ) -> RResult<Sexp> {
-            math4_1(cx, s, sa, sb, sc, sd, si, |_, a, b, c, d, l| Ok($target(a, b, c, d, l)))
+            math4_1(cx, s, sa, sb, sc, sd, si, $target)
         }
     };
 }
@@ -770,7 +1022,6 @@ def_math4_1!(do_dnf, nf::dnf);
 // --- MATH4_2 ---
 macro_rules! def_math4_2 {
     ($fn_name:ident, $target:path) => {
-        #[cold]
         #[allow(clippy::too_many_arguments)]
         pub fn $fn_name(
             cx: &mut Cx,
@@ -782,7 +1033,7 @@ macro_rules! def_math4_2 {
             si: Root<'_>,
             sj: Root<'_>,
         ) -> RResult<Sexp> {
-            math4_2(cx, s, sa, sb, sc, sd, si, sj, |_, a, b, c, d, lt, lp| Ok($target(a, b, c, d, lt, lp)))
+            math4_2(cx, s, sa, sb, sc, sd, si, sj, $target)
         }
     };
 }

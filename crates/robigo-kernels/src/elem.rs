@@ -1194,17 +1194,65 @@ pub fn math1_inplace(op: Math1Op, vals: &mut [f64], cancel: Option<&AtomicBool>)
     (naflag.load(Ordering::Relaxed), cancelled.load(Ordering::Relaxed))
 }
 
-// ---- flag-only normal distributions (dnorm / pnorm) -------------------------
+// ---- flag-only normal distributions (dnorm / pnorm / qnorm) & family --------
 
 #[inline(always)]
 fn na3(a: f64, b: f64, c: f64) -> Option<f64> {
-    if is_na_real(a) || is_na_real(b) || is_na_real(c) {
-        Some(robigo_numerics::NA_REAL)
-    } else if a.is_nan() || b.is_nan() || c.is_nan() {
-        Some(f64::NAN)
+    if a.is_nan() || b.is_nan() || c.is_nan() {
+        if is_na_real(a) || is_na_real(b) || is_na_real(c) { Some(robigo_numerics::NA_REAL) } else { Some(f64::NAN) }
     } else {
         None
     }
+}
+
+#[inline(always)]
+fn run_par_chunks_flag(
+    out: &mut [f64],
+    min_default: usize,
+    cancel: Option<&AtomicBool>,
+    chunk_fn: impl Fn(usize, &mut [f64]) -> bool + Sync,
+) -> (bool, bool) {
+    let n = out.len();
+    if n == 0 {
+        return (false, false);
+    }
+    let threads = pool::effective_threads();
+    let min_n = pool::threshold(min_default);
+    if threads <= 1 || n < min_n || n < 2 {
+        return (chunk_fn(0, out), false);
+    }
+
+    let nw = threads.min(n);
+    let slots = split_chunks(out, nw);
+    let naflag = AtomicBool::new(false);
+    let cancelled = AtomicBool::new(false);
+    pool::parallel_scope(nw, |wid, actual_nw| {
+        let mut idx = wid;
+        let mut local_na = false;
+        while idx < slots.len() {
+            let slot = &slots[idx];
+            // SAFETY: `{wid + k * actual_nw}` partitions `0..slots.len()` uniquely across workers.
+            let chunk = unsafe { &mut *slot.slice.get() };
+            let start = slot.start;
+            let mut off = 0usize;
+            while off < chunk.len() {
+                if let Some(flag) = cancel
+                    && flag.load(Ordering::Relaxed)
+                {
+                    cancelled.store(true, Ordering::Relaxed);
+                    break;
+                }
+                let end = (off + CANCEL_BLOCK).min(chunk.len());
+                local_na |= chunk_fn(start + off, &mut chunk[off..end]);
+                off = end;
+            }
+            idx += actual_nw;
+        }
+        if local_na {
+            naflag.store(true, Ordering::Relaxed);
+        }
+    });
+    (naflag.load(Ordering::Relaxed), cancelled.load(Ordering::Relaxed))
 }
 
 fn chunk_math3(
@@ -1217,6 +1265,37 @@ fn chunk_math3(
 ) -> bool {
     let (na, nb, nc) = (a.len(), b.len(), c.len());
     debug_assert!(na > 0 && nb > 0 && nc > 0, "math3 operands must be non-empty (got {na}, {nb}, {nc})");
+    // Fast path: vector `a` with scalar parameters `b` and `c` (the 99% case:
+    // `dnorm(x, 0, 1)`, `pnorm(q, 0, 1)`, `qnorm(p, 0, 1)`).
+    if nb == 1 && nc == 1 && start + out.len() <= na {
+        let b0 = b[0];
+        let c0 = c[0];
+        let a_slice = &a[start..start + out.len()];
+        if b0.is_nan() || c0.is_nan() {
+            if is_na_real(b0) || is_na_real(c0) {
+                out.fill(robigo_numerics::NA_REAL);
+            } else {
+                for (yi, &ai) in out.iter_mut().zip(a_slice) {
+                    *yi = if is_na_real(ai) { robigo_numerics::NA_REAL } else { f64::NAN };
+                }
+            }
+            return false;
+        }
+        let mut naflag = false;
+        for (yi, &ai) in out.iter_mut().zip(a_slice) {
+            if ai.is_nan() {
+                *yi = if is_na_real(ai) { robigo_numerics::NA_REAL } else { f64::NAN };
+            } else {
+                let v = f(ai, b0, c0);
+                if v.is_nan() {
+                    naflag = true;
+                }
+                *yi = v;
+            }
+        }
+        return naflag;
+    }
+
     let mut ia = start % na;
     let mut ib = start % nb;
     let mut ic = start % nc;
@@ -1259,49 +1338,9 @@ pub fn dnorm_real(
     out: &mut [f64],
     cancel: Option<&AtomicBool>,
 ) -> (bool, bool) {
-    let n = out.len();
-    if n == 0 {
-        return (false, false);
-    }
-    let threads = pool::effective_threads();
-    let min_n = pool::threshold(COMPUTE_ELEM_DEFAULT_MIN);
-    if threads <= 1 || n < min_n || n < 2 {
-        return (chunk_math3(x, mu, sigma, 0, out, |a, b, c| norm::dnorm(a, b, c, give_log)), false);
-    }
-
-    let nw = threads.min(n);
-    let slots = split_chunks(out, nw);
-    let naflag = AtomicBool::new(false);
-    let cancelled = AtomicBool::new(false);
-    pool::parallel_scope(nw, |wid, actual_nw| {
-        let mut idx = wid;
-        let mut local_na = false;
-        while idx < slots.len() {
-            let slot = &slots[idx];
-            // SAFETY: `{wid + k * actual_nw}` partitions `0..slots.len()` uniquely across workers.
-            let chunk = unsafe { &mut *slot.slice.get() };
-            let start = slot.start;
-            let mut off = 0usize;
-            while off < chunk.len() {
-                if let Some(flag) = cancel
-                    && flag.load(Ordering::Relaxed)
-                {
-                    cancelled.store(true, Ordering::Relaxed);
-                    break;
-                }
-                let end = (off + CANCEL_BLOCK).min(chunk.len());
-                local_na |= chunk_math3(x, mu, sigma, start + off, &mut chunk[off..end], |a, b, c| {
-                    norm::dnorm(a, b, c, give_log)
-                });
-                off = end;
-            }
-            idx += actual_nw;
-        }
-        if local_na {
-            naflag.store(true, Ordering::Relaxed);
-        }
-    });
-    (naflag.load(Ordering::Relaxed), cancelled.load(Ordering::Relaxed))
+    run_par_chunks_flag(out, COMPUTE_ELEM_DEFAULT_MIN, cancel, |start, chunk| {
+        chunk_math3(x, mu, sigma, start, chunk, |a, b, c| norm::dnorm(a, b, c, give_log))
+    })
 }
 
 /// Parallel `pnorm(q, mu, sigma, lower.tail = lower_tail, log.p = log_p)` over
@@ -1316,47 +1355,122 @@ pub fn pnorm_real(
     out: &mut [f64],
     cancel: Option<&AtomicBool>,
 ) -> (bool, bool) {
-    let n = out.len();
-    if n == 0 {
-        return (false, false);
-    }
-    let threads = pool::effective_threads();
-    let min_n = pool::threshold(COMPUTE_ELEM_DEFAULT_MIN);
-    if threads <= 1 || n < min_n || n < 2 {
-        return (chunk_math3(q, mu, sigma, 0, out, |a, b, c| norm::pnorm(a, b, c, lower_tail, log_p)), false);
-    }
+    run_par_chunks_flag(out, COMPUTE_ELEM_DEFAULT_MIN, cancel, |start, chunk| {
+        chunk_math3(q, mu, sigma, start, chunk, |a, b, c| norm::pnorm(a, b, c, lower_tail, log_p))
+    })
+}
 
-    let nw = threads.min(n);
-    let slots = split_chunks(out, nw);
-    let naflag = AtomicBool::new(false);
-    let cancelled = AtomicBool::new(false);
-    pool::parallel_scope(nw, |wid, actual_nw| {
-        let mut idx = wid;
-        let mut local_na = false;
-        while idx < slots.len() {
-            let slot = &slots[idx];
-            // SAFETY: `{wid + k * actual_nw}` partitions `0..slots.len()` uniquely across workers.
-            let chunk = unsafe { &mut *slot.slice.get() };
-            let start = slot.start;
-            let mut off = 0usize;
-            while off < chunk.len() {
-                if let Some(flag) = cancel
-                    && flag.load(Ordering::Relaxed)
-                {
-                    cancelled.store(true, Ordering::Relaxed);
-                    break;
-                }
-                let end = (off + CANCEL_BLOCK).min(chunk.len());
-                local_na |= chunk_math3(q, mu, sigma, start + off, &mut chunk[off..end], |a, b, c| {
-                    norm::pnorm(a, b, c, lower_tail, log_p)
-                });
-                off = end;
-            }
-            idx += actual_nw;
+/// Parallel `qnorm(p, mu, sigma, lower.tail = lower_tail, log.p = log_p)` over
+/// recycled double slices. Returns `(naflag, cancelled)`.
+#[allow(clippy::too_many_arguments)]
+pub fn qnorm_real(
+    p: &[f64],
+    mu: &[f64],
+    sigma: &[f64],
+    lower_tail: bool,
+    log_p: bool,
+    out: &mut [f64],
+    cancel: Option<&AtomicBool>,
+) -> (bool, bool) {
+    run_par_chunks_flag(out, COMPUTE_ELEM_DEFAULT_MIN, cancel, |start, chunk| {
+        chunk_math3(p, mu, sigma, start, chunk, |a, b, c| norm::qnorm(a, b, c, lower_tail, log_p))
+    })
+}
+
+// ---- stats/src/family.c binomial link & deviance kernels --------------------
+
+const LOGIT_THRESH: f64 = 30.0;
+const LOGIT_MTHRESH: f64 = -30.0;
+const LOGIT_INVEPS: f64 = 1.0 / f64::EPSILON;
+
+#[inline(always)]
+fn y_log_y(y: f64, mu: f64) -> f64 {
+    if y != 0.0 { y * (y / mu).ln() } else { 0.0 }
+}
+
+/// Parallel `stats::binomial()$linkinv(eta)`. Returns `cancelled`.
+// R: stats/src/family.c:logit_linkinv
+pub fn logit_linkinv_real(eta: &[f64], out: &mut [f64], cancel: Option<&AtomicBool>) -> bool {
+    let (_, cancelled) = run_par_chunks_flag(out, COMPUTE_ELEM_DEFAULT_MIN, cancel, |start, chunk| {
+        let es = &eta[start..start + chunk.len()];
+        for (o, &etai) in chunk.iter_mut().zip(es) {
+            let tmp = if etai < LOGIT_MTHRESH {
+                f64::EPSILON
+            } else if etai > LOGIT_THRESH {
+                LOGIT_INVEPS
+            } else {
+                etai.exp()
+            };
+            *o = tmp / (1.0 + tmp);
         }
-        if local_na {
-            naflag.store(true, Ordering::Relaxed);
-        }
+        false
     });
-    (naflag.load(Ordering::Relaxed), cancelled.load(Ordering::Relaxed))
+    cancelled
+}
+
+/// Parallel `stats::binomial()$mu.eta(eta)`. Returns `cancelled`.
+// R: stats/src/family.c:logit_mu_eta
+pub fn logit_mu_eta_real(eta: &[f64], out: &mut [f64], cancel: Option<&AtomicBool>) -> bool {
+    let (_, cancelled) = run_par_chunks_flag(out, COMPUTE_ELEM_DEFAULT_MIN, cancel, |start, chunk| {
+        let es = &eta[start..start + chunk.len()];
+        for (o, &etai) in chunk.iter_mut().zip(es) {
+            *o = if etai > LOGIT_THRESH || etai < LOGIT_MTHRESH {
+                f64::EPSILON
+            } else {
+                let exp_e = etai.exp();
+                let opexp = 1.0 + exp_e;
+                exp_e / (opexp * opexp)
+            };
+        }
+        false
+    });
+    cancelled
+}
+
+/// Parallel `stats::binomial()$dev.resids(y, mu, wt)`. Returns `cancelled`.
+// R: stats/src/family.c:binomial_dev_resids
+pub fn binomial_dev_resids_real(
+    y: &[f64],
+    mu: &[f64],
+    wt: &[f64],
+    out: &mut [f64],
+    cancel: Option<&AtomicBool>,
+) -> bool {
+    let lmu = mu.len();
+    let lwt = wt.len();
+    let (_, cancelled) = run_par_chunks_flag(out, COMPUTE_ELEM_DEFAULT_MIN, cancel, |start, chunk| {
+        let ys = &y[start..start + chunk.len()];
+        match (lmu > 1, lwt > 1) {
+            (true, true) => {
+                let mus = &mu[start..start + chunk.len()];
+                let wts = &wt[start..start + chunk.len()];
+                for (((o, &yi), &mui), &wi) in chunk.iter_mut().zip(ys).zip(mus).zip(wts) {
+                    *o = 2.0 * wi * (y_log_y(yi, mui) + y_log_y(1.0 - yi, 1.0 - mui));
+                }
+            }
+            (true, false) => {
+                let mus = &mu[start..start + chunk.len()];
+                let w0 = wt[0];
+                for ((o, &yi), &mui) in chunk.iter_mut().zip(ys).zip(mus) {
+                    *o = 2.0 * w0 * (y_log_y(yi, mui) + y_log_y(1.0 - yi, 1.0 - mui));
+                }
+            }
+            (false, true) => {
+                let m0 = mu[0];
+                let wts = &wt[start..start + chunk.len()];
+                for ((o, &yi), &wi) in chunk.iter_mut().zip(ys).zip(wts) {
+                    *o = 2.0 * wi * (y_log_y(yi, m0) + y_log_y(1.0 - yi, 1.0 - m0));
+                }
+            }
+            (false, false) => {
+                let m0 = mu[0];
+                let w0 = wt[0];
+                for (o, &yi) in chunk.iter_mut().zip(ys) {
+                    *o = 2.0 * w0 * (y_log_y(yi, m0) + y_log_y(1.0 - yi, 1.0 - m0));
+                }
+            }
+        }
+        false
+    });
+    cancelled
 }

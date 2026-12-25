@@ -19,11 +19,17 @@ pub fn build_root<'s>(
     Ok(r)
 }
 
-#[cold]
+#[inline]
 pub fn flush_nmath(cx: &mut Cx) -> RResult<()> {
     if !robigo_numerics::pending() {
         return Ok(());
     }
+    flush_nmath_slow(cx)
+}
+
+#[cold]
+#[inline(never)]
+fn flush_nmath_slow(cx: &mut Cx) -> RResult<()> {
     let alloc_err = robigo_numerics::take_alloc_error();
     let warnings = robigo_numerics::take_warnings();
     for w in warnings {
@@ -36,11 +42,31 @@ pub fn flush_nmath(cx: &mut Cx) -> RResult<()> {
 }
 
 // R: memory.c:SHALLOW_DUPLICATE_ATTRIB
-#[cold]
+#[inline]
 pub fn shallow_duplicate_attrib(cx: &mut Cx, to: Root<'_>, from: Root<'_>) -> RResult<()> {
-    let obj = from.bind(cx).is_object();
-    let s4 = from.bind(cx).is_s4();
-    let has_attrib = from.bind(cx).attrib().is_some_and(|a| a.sexptype() != NILSXP);
+    let (obj, s4, has_attrib) = {
+        let f = from.bind(cx);
+        (f.is_object(), f.is_s4(), f.attrib().is_some_and(|a| a.sexptype() != NILSXP))
+    };
+    if !has_attrib && !obj && !s4 {
+        let t = to.bind(cx);
+        if !t.is_object() && !t.is_s4() && !t.attrib().is_some_and(|a| a.sexptype() != NILSXP) {
+            return Ok(());
+        }
+    }
+    shallow_duplicate_attrib_slow(cx, to, from, obj, s4, has_attrib)
+}
+
+#[cold]
+#[inline(never)]
+fn shallow_duplicate_attrib_slow(
+    cx: &mut Cx,
+    to: Root<'_>,
+    from: Root<'_>,
+    obj: bool,
+    s4: bool,
+    has_attrib: bool,
+) -> RResult<()> {
     if has_attrib {
         cx.scope(|cx, s| {
             let a = from.bind(cx).attrib().unwrap();
@@ -177,6 +203,45 @@ pub fn coerce_vec<'s>(cx: &mut Cx, s: Scope<'s>, x: Root<'_>, ty: u8) -> RResult
     let r = o.root();
     robigo_rtbuiltins::coerce::coerce_vector(cx, x, ty, o)?;
     Ok(r)
+}
+
+/// Materialize `x` into a `Vec<f64>` only if it is not a contiguous standard `REALSXP`.
+/// Returns `Ok(None)` when `borrow_real_slice` can borrow `x`'s payload zero-copy.
+#[inline]
+pub fn fallback_real_vec(cx: &mut Cx, x: Root<'_>) -> RResult<Option<Vec<f64>>> {
+    if matches!(x.bind(cx).view(), View::Real(v) if v.dataptr_or_null().is_some()) {
+        Ok(None)
+    } else {
+        read_real_vec(cx, x).map(Some)
+    }
+}
+
+/// Borrow `x`'s contiguous `REALSXP` payload, or the pre-materialized fallback slice.
+#[inline(always)]
+pub fn borrow_real_slice<'a>(cx: &'a Cx, x: Root<'_>, fallback: Option<&'a [f64]>) -> &'a [f64] {
+    match fallback {
+        Some(s) => s,
+        None => x.bind(cx).as_vector::<f64>().unwrap().dataptr_or_null().unwrap(),
+    }
+}
+
+/// Materialize `x` into a `Vec<i32>` only if it is not a contiguous standard `INTSXP`.
+#[inline]
+pub fn fallback_int_vec(cx: &mut Cx, x: Root<'_>) -> RResult<Option<Vec<i32>>> {
+    if matches!(x.bind(cx).view(), View::Int(v) if v.dataptr_or_null().is_some()) {
+        Ok(None)
+    } else {
+        read_int_vec(cx, x).map(Some)
+    }
+}
+
+/// Borrow `x`'s contiguous `INTSXP` payload, or the pre-materialized fallback slice.
+#[inline(always)]
+pub fn borrow_int_slice<'a>(cx: &'a Cx, x: Root<'_>, fallback: Option<&'a [i32]>) -> &'a [i32] {
+    match fallback {
+        Some(s) => s,
+        None => x.bind(cx).as_vector::<i32>().unwrap().dataptr_or_null().unwrap(),
+    }
 }
 
 #[cold]
@@ -526,34 +591,28 @@ pub fn ncols(cx: &mut Cx, x: Root<'_>) -> RResult<usize> {
     })
 }
 
-#[inline]
+#[inline(always)]
 pub fn na_or_nan2(a: f64, b: f64) -> Option<f64> {
-    if is_na_real(a) || is_na_real(b) {
-        Some(NA_REAL)
-    } else if a.is_nan() || b.is_nan() {
-        Some(f64::NAN)
+    if a.is_nan() || b.is_nan() {
+        if is_na_real(a) || is_na_real(b) { Some(NA_REAL) } else { Some(f64::NAN) }
     } else {
         None
     }
 }
 
-#[inline]
+#[inline(always)]
 pub fn na_or_nan3(a: f64, b: f64, c: f64) -> Option<f64> {
-    if is_na_real(a) || is_na_real(b) || is_na_real(c) {
-        Some(NA_REAL)
-    } else if a.is_nan() || b.is_nan() || c.is_nan() {
-        Some(f64::NAN)
+    if a.is_nan() || b.is_nan() || c.is_nan() {
+        if is_na_real(a) || is_na_real(b) || is_na_real(c) { Some(NA_REAL) } else { Some(f64::NAN) }
     } else {
         None
     }
 }
 
-#[inline]
+#[inline(always)]
 pub fn na_or_nan4(a: f64, b: f64, c: f64, d: f64) -> Option<f64> {
-    if is_na_real(a) || is_na_real(b) || is_na_real(c) || is_na_real(d) {
-        Some(NA_REAL)
-    } else if a.is_nan() || b.is_nan() || c.is_nan() || d.is_nan() {
-        Some(f64::NAN)
+    if a.is_nan() || b.is_nan() || c.is_nan() || d.is_nan() {
+        if is_na_real(a) || is_na_real(b) || is_na_real(c) || is_na_real(d) { Some(NA_REAL) } else { Some(f64::NAN) }
     } else {
         None
     }

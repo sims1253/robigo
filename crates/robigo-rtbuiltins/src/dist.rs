@@ -1,8 +1,8 @@
 use crate::coerce::vector::as_integer_warn;
 use crate::util::{is_numeric, not_yet};
 use robigo_numerics::{
-    bessel, beta, binom, dist as nd, fdist, hyper, nbeta, nbinom, nchisq, nf, norm, nt, pgamma, polygamma, signrank,
-    tdist, tukey, wilcox,
+    bessel, beta, binom, dist as nd, fdist, hyper, nbeta, nbinom, nchisq, nf, nt, pgamma, polygamma, signrank, tdist,
+    tukey, wilcox,
 };
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Cx, Out, RResult, Ref, Root, View};
@@ -80,53 +80,83 @@ pub(crate) fn clear_nmath() {
     }
 }
 
+#[inline]
+fn fallback_reals(cx: &mut Cx, x: Root<'_>) -> RResult<Option<Vec<f64>>> {
+    if matches!(x.bind(cx).view(), View::Real(r) if r.dataptr_or_null().is_some()) {
+        Ok(None)
+    } else {
+        read_reals(cx, x).map(Some)
+    }
+}
+
+#[inline(always)]
+fn borrow_reals<'a>(cx: &'a Cx, x: Root<'_>, fb: Option<&'a [f64]>) -> &'a [f64] {
+    match fb {
+        Some(s) => s,
+        None => x.bind(cx).as_vector::<f64>().unwrap().dataptr_or_null().unwrap(),
+    }
+}
+
+#[inline]
+fn fill_nan_from_a(y: &mut [f64], a: &[f64], other_is_na: bool) {
+    if other_is_na {
+        y.fill(robigo_text::NA_REAL);
+    } else {
+        for (yi, &ai) in y.iter_mut().zip(a) {
+            *yi = if robigo_text::is_na(ai) { robigo_text::NA_REAL } else { f64::NAN };
+        }
+    }
+}
+
 /// `if_NA_Math*_set`: NA_REAL if any input is NA, else NaN if any input is NaN.
-#[inline]
+#[inline(always)]
 fn na2(a: f64, b: f64) -> Option<f64> {
-    if robigo_text::is_na(a) || robigo_text::is_na(b) {
-        Some(robigo_text::NA_REAL)
-    } else if a.is_nan() || b.is_nan() {
-        Some(f64::NAN)
+    if a.is_nan() || b.is_nan() {
+        if robigo_text::is_na(a) || robigo_text::is_na(b) { Some(robigo_text::NA_REAL) } else { Some(f64::NAN) }
     } else {
         None
     }
 }
 
-#[inline]
+#[inline(always)]
 fn na3(a: f64, b: f64, c: f64) -> Option<f64> {
-    if robigo_text::is_na(a) || robigo_text::is_na(b) || robigo_text::is_na(c) {
-        Some(robigo_text::NA_REAL)
-    } else if a.is_nan() || b.is_nan() || c.is_nan() {
-        Some(f64::NAN)
+    if a.is_nan() || b.is_nan() || c.is_nan() {
+        if robigo_text::is_na(a) || robigo_text::is_na(b) || robigo_text::is_na(c) {
+            Some(robigo_text::NA_REAL)
+        } else {
+            Some(f64::NAN)
+        }
     } else {
         None
     }
 }
 
-#[inline]
+#[inline(always)]
 fn na4(a: f64, b: f64, c: f64, d: f64) -> Option<f64> {
-    if robigo_text::is_na(a) || robigo_text::is_na(b) || robigo_text::is_na(c) || robigo_text::is_na(d) {
-        Some(robigo_text::NA_REAL)
-    } else if a.is_nan() || b.is_nan() || c.is_nan() || d.is_nan() {
-        Some(f64::NAN)
+    if a.is_nan() || b.is_nan() || c.is_nan() || d.is_nan() {
+        if robigo_text::is_na(a) || robigo_text::is_na(b) || robigo_text::is_na(c) || robigo_text::is_na(d) {
+            Some(robigo_text::NA_REAL)
+        } else {
+            Some(f64::NAN)
+        }
     } else {
         None
     }
 }
 
-fn check_numeric_args(cx: &mut Cx, roots: &[Root<'_>]) -> RResult<Vec<usize>> {
-    for &r in roots {
+fn check_numeric_args<const K: usize>(cx: &mut Cx, roots: [Root<'_>; K]) -> RResult<[usize; K]> {
+    for r in roots {
         if !is_numeric(r.bind(cx)) {
             return Err(cx.error(NONNUM));
         }
     }
-    let mut lens = Vec::with_capacity(roots.len());
-    for &r in roots {
+    let mut lens = [0usize; K];
+    for (dst, r) in lens.iter_mut().zip(roots) {
         let v: Ref<'_> = r.bind(cx);
         if v.needs_rooted_altrep() {
             return Err(not_yet(cx, None, "a math function of a package ALTREP vector"));
         }
-        lens.push(v.len().unwrap_or(0));
+        *dst = v.len().unwrap_or(0);
     }
     Ok(lens)
 }
@@ -150,44 +180,64 @@ pub(crate) fn math2_nmath(
     f: fn(f64, f64) -> f64,
     out: Out<'_>,
 ) -> RResult<()> {
-    let lens = check_numeric_args(cx, &[sa, sb])?;
-    let (na, nb) = (lens[0], lens[1]);
+    let [na, nb] = check_numeric_args(cx, [sa, sb])?;
     if na == 0 || nb == 0 {
         return empty_math_result(cx, sa, na, out);
     }
     let n = na.max(nb);
-    let a = read_reals(cx, sa)?;
-    let b = read_reals(cx, sb)?;
+    let a_fb = fallback_reals(cx, sa)?;
+    let b_fb = fallback_reals(cx, sb)?;
 
     let ans = out.root();
     let mut naflag = false;
     clear_nmath();
     {
         let mut r = cx.alloc_rooted::<f64>(n)?;
+        let c = r.cx();
+        let a = borrow_reals(c, sa, a_fb.as_deref());
+        let b = borrow_reals(c, sb, b_fb.as_deref());
         let y = r.as_mut_slice();
-        let (mut ia, mut ib) = (0, 0);
-        for yi in y.iter_mut() {
-            let (ai, bi) = (a[ia], b[ib]);
-            *yi = match na2(ai, bi) {
-                Some(v) => v,
-                None => {
-                    let v = f(ai, bi);
-                    if v.is_nan() {
-                        naflag = true;
-                    }
-                    v
+        if na == n && nb == 1 {
+            let b0 = b[0];
+            if b0.is_nan() {
+                fill_nan_from_a(y, &a[..n], robigo_text::is_na(b0));
+            } else {
+                for (yi, &ai) in y.iter_mut().zip(&a[..n]) {
+                    *yi = if ai.is_nan() {
+                        if robigo_text::is_na(ai) { robigo_text::NA_REAL } else { f64::NAN }
+                    } else {
+                        let v = f(ai, b0);
+                        if v.is_nan() {
+                            naflag = true;
+                        }
+                        v
+                    };
                 }
-            };
-            ia += 1;
-            if ia == na {
-                ia = 0;
             }
-            ib += 1;
-            if ib == nb {
-                ib = 0;
+        } else {
+            let (mut ia, mut ib) = (0, 0);
+            for yi in y.iter_mut() {
+                let (ai, bi) = (a[ia], b[ib]);
+                *yi = match na2(ai, bi) {
+                    Some(v) => v,
+                    None => {
+                        let v = f(ai, bi);
+                        if v.is_nan() {
+                            naflag = true;
+                        }
+                        v
+                    }
+                };
+                ia += 1;
+                if ia == na {
+                    ia = 0;
+                }
+                ib += 1;
+                if ib == nb {
+                    ib = 0;
+                }
             }
         }
-        let c = r.cx();
         out.set(c, r.finish());
     }
     flush_nmath(cx, naflag)?;
@@ -208,14 +258,13 @@ fn math2_1(
     f: fn(f64, f64, bool) -> f64,
     out: Out<'_>,
 ) -> RResult<()> {
-    let lens = check_numeric_args(cx, &[sa, sb])?;
-    let (na, nb) = (lens[0], lens[1]);
+    let [na, nb] = check_numeric_args(cx, [sa, sb])?;
     if na == 0 || nb == 0 {
         return empty_math_result(cx, sa, na, out);
     }
     let n = na.max(nb);
-    let a = read_reals(cx, sa)?;
-    let b = read_reals(cx, sb)?;
+    let a_fb = fallback_reals(cx, sa)?;
+    let b_fb = fallback_reals(cx, sb)?;
     let m_opt = as_integer_warn(cx, si)? != 0;
 
     let ans = out.root();
@@ -223,30 +272,51 @@ fn math2_1(
     clear_nmath();
     {
         let mut r = cx.alloc_rooted::<f64>(n)?;
+        let c = r.cx();
+        let a = borrow_reals(c, sa, a_fb.as_deref());
+        let b = borrow_reals(c, sb, b_fb.as_deref());
         let y = r.as_mut_slice();
-        let (mut ia, mut ib) = (0, 0);
-        for yi in y.iter_mut() {
-            let (ai, bi) = (a[ia], b[ib]);
-            *yi = match na2(ai, bi) {
-                Some(v) => v,
-                None => {
-                    let v = f(ai, bi, m_opt);
-                    if v.is_nan() {
-                        naflag = true;
-                    }
-                    v
+        if na == n && nb == 1 {
+            let b0 = b[0];
+            if b0.is_nan() {
+                fill_nan_from_a(y, &a[..n], robigo_text::is_na(b0));
+            } else {
+                for (yi, &ai) in y.iter_mut().zip(&a[..n]) {
+                    *yi = if ai.is_nan() {
+                        if robigo_text::is_na(ai) { robigo_text::NA_REAL } else { f64::NAN }
+                    } else {
+                        let v = f(ai, b0, m_opt);
+                        if v.is_nan() {
+                            naflag = true;
+                        }
+                        v
+                    };
                 }
-            };
-            ia += 1;
-            if ia == na {
-                ia = 0;
             }
-            ib += 1;
-            if ib == nb {
-                ib = 0;
+        } else {
+            let (mut ia, mut ib) = (0, 0);
+            for yi in y.iter_mut() {
+                let (ai, bi) = (a[ia], b[ib]);
+                *yi = match na2(ai, bi) {
+                    Some(v) => v,
+                    None => {
+                        let v = f(ai, bi, m_opt);
+                        if v.is_nan() {
+                            naflag = true;
+                        }
+                        v
+                    }
+                };
+                ia += 1;
+                if ia == na {
+                    ia = 0;
+                }
+                ib += 1;
+                if ib == nb {
+                    ib = 0;
+                }
             }
         }
-        let c = r.cx();
         out.set(c, r.finish());
     }
     flush_nmath(cx, naflag)?;
@@ -268,14 +338,13 @@ fn math2_2(
     f: fn(f64, f64, bool, bool) -> f64,
     out: Out<'_>,
 ) -> RResult<()> {
-    let lens = check_numeric_args(cx, &[sa, sb])?;
-    let (na, nb) = (lens[0], lens[1]);
+    let [na, nb] = check_numeric_args(cx, [sa, sb])?;
     if na == 0 || nb == 0 {
         return empty_math_result(cx, sa, na, out);
     }
     let n = na.max(nb);
-    let a = read_reals(cx, sa)?;
-    let b = read_reals(cx, sb)?;
+    let a_fb = fallback_reals(cx, sa)?;
+    let b_fb = fallback_reals(cx, sb)?;
     let i_1 = as_integer_warn(cx, si1)? != 0;
     let i_2 = as_integer_warn(cx, si2)? != 0;
 
@@ -284,30 +353,51 @@ fn math2_2(
     clear_nmath();
     {
         let mut r = cx.alloc_rooted::<f64>(n)?;
+        let c = r.cx();
+        let a = borrow_reals(c, sa, a_fb.as_deref());
+        let b = borrow_reals(c, sb, b_fb.as_deref());
         let y = r.as_mut_slice();
-        let (mut ia, mut ib) = (0, 0);
-        for yi in y.iter_mut() {
-            let (ai, bi) = (a[ia], b[ib]);
-            *yi = match na2(ai, bi) {
-                Some(v) => v,
-                None => {
-                    let v = f(ai, bi, i_1, i_2);
-                    if v.is_nan() {
-                        naflag = true;
-                    }
-                    v
+        if na == n && nb == 1 {
+            let b0 = b[0];
+            if b0.is_nan() {
+                fill_nan_from_a(y, &a[..n], robigo_text::is_na(b0));
+            } else {
+                for (yi, &ai) in y.iter_mut().zip(&a[..n]) {
+                    *yi = if ai.is_nan() {
+                        if robigo_text::is_na(ai) { robigo_text::NA_REAL } else { f64::NAN }
+                    } else {
+                        let v = f(ai, b0, i_1, i_2);
+                        if v.is_nan() {
+                            naflag = true;
+                        }
+                        v
+                    };
                 }
-            };
-            ia += 1;
-            if ia == na {
-                ia = 0;
             }
-            ib += 1;
-            if ib == nb {
-                ib = 0;
+        } else {
+            let (mut ia, mut ib) = (0, 0);
+            for yi in y.iter_mut() {
+                let (ai, bi) = (a[ia], b[ib]);
+                *yi = match na2(ai, bi) {
+                    Some(v) => v,
+                    None => {
+                        let v = f(ai, bi, i_1, i_2);
+                        if v.is_nan() {
+                            naflag = true;
+                        }
+                        v
+                    }
+                };
+                ia += 1;
+                if ia == na {
+                    ia = 0;
+                }
+                ib += 1;
+                if ib == nb {
+                    ib = 0;
+                }
             }
         }
-        let c = r.cx();
         out.set(c, r.finish());
     }
     flush_nmath(cx, naflag)?;
@@ -480,15 +570,14 @@ fn math3_1_try(
     f: fn(f64, f64, f64, bool) -> Result<f64, String>,
     out: Out<'_>,
 ) -> RResult<()> {
-    let lens = check_numeric_args(cx, &[sa, sb, sc])?;
-    let (na, nb, nc) = (lens[0], lens[1], lens[2]);
+    let [na, nb, nc] = check_numeric_args(cx, [sa, sb, sc])?;
     if na == 0 || nb == 0 || nc == 0 {
         return empty_math_result(cx, sa, na, out);
     }
     let n = na.max(nb).max(nc);
-    let a = read_reals(cx, sa)?;
-    let b = read_reals(cx, sb)?;
-    let c = read_reals(cx, sc)?;
+    let a_fb = fallback_reals(cx, sa)?;
+    let b_fb = fallback_reals(cx, sb)?;
+    let c_fb = fallback_reals(cx, sc)?;
     let i_1 = as_integer_warn(cx, si)? != 0;
 
     let ans = out.root();
@@ -497,6 +586,10 @@ fn math3_1_try(
     clear_nmath();
     {
         let mut r = cx.alloc_rooted::<f64>(n)?;
+        let cx_ref = r.cx();
+        let a = borrow_reals(cx_ref, sa, a_fb.as_deref());
+        let b = borrow_reals(cx_ref, sb, b_fb.as_deref());
+        let c = borrow_reals(cx_ref, sc, c_fb.as_deref());
         let y = r.as_mut_slice();
         let (mut ia, mut ib, mut ic) = (0, 0, 0);
         for yi in y.iter_mut() {
@@ -529,7 +622,6 @@ fn math3_1_try(
                 ic = 0;
             }
         }
-        let cx_ref = r.cx();
         out.set(cx_ref, r.finish());
     }
     if let Some(e) = err {
@@ -558,15 +650,14 @@ fn math3_2_try(
     f: fn(f64, f64, f64, bool, bool) -> Result<f64, String>,
     out: Out<'_>,
 ) -> RResult<()> {
-    let lens = check_numeric_args(cx, &[sa, sb, sc])?;
-    let (na, nb, nc) = (lens[0], lens[1], lens[2]);
+    let [na, nb, nc] = check_numeric_args(cx, [sa, sb, sc])?;
     if na == 0 || nb == 0 || nc == 0 {
         return empty_math_result(cx, sa, na, out);
     }
     let n = na.max(nb).max(nc);
-    let a = read_reals(cx, sa)?;
-    let b = read_reals(cx, sb)?;
-    let c = read_reals(cx, sc)?;
+    let a_fb = fallback_reals(cx, sa)?;
+    let b_fb = fallback_reals(cx, sb)?;
+    let c_fb = fallback_reals(cx, sc)?;
     let i_1 = as_integer_warn(cx, si)? != 0;
     let i_2 = as_integer_warn(cx, sj)? != 0;
 
@@ -576,6 +667,10 @@ fn math3_2_try(
     clear_nmath();
     {
         let mut r = cx.alloc_rooted::<f64>(n)?;
+        let cx_ref = r.cx();
+        let a = borrow_reals(cx_ref, sa, a_fb.as_deref());
+        let b = borrow_reals(cx_ref, sb, b_fb.as_deref());
+        let c = borrow_reals(cx_ref, sc, c_fb.as_deref());
         let y = r.as_mut_slice();
         let (mut ia, mut ib, mut ic) = (0, 0, 0);
         for yi in y.iter_mut() {
@@ -608,7 +703,6 @@ fn math3_2_try(
                 ic = 0;
             }
         }
-        let cx_ref = r.cx();
         out.set(cx_ref, r.finish());
     }
     if let Some(e) = err {
@@ -635,21 +729,36 @@ fn math2_bessel(
     max_alpha: f64,
     out: Out<'_>,
 ) -> RResult<()> {
-    let lens = check_numeric_args(cx, &[sa, sb])?;
-    let (na, nb) = (lens[0], lens[1]);
+    let [na, nb] = check_numeric_args(cx, [sa, sb])?;
     if na == 0 || nb == 0 {
         return empty_math_result(cx, sa, na, out);
     }
     let n = na.max(nb);
-    let a = read_reals(cx, sa)?;
-    let b = read_reals(cx, sb)?;
-    let mut work = alloc_bessel_work(cx, &b, max_alpha)?;
+    let a_fb = fallback_reals(cx, sa)?;
+    let b_fb = fallback_reals(cx, sb)?;
+    let mut work = {
+        let b_slice = borrow_reals(cx, sb, b_fb.as_deref());
+        // Compute max alpha before calling `alloc_bessel_work` so `cx` isn't borrowed.
+        let mut amax = 0.0f64;
+        for &bi in &b_slice[..nb] {
+            if bi.is_finite() {
+                let av = bi.abs();
+                if av <= max_alpha && av > amax {
+                    amax = av;
+                }
+            }
+        }
+        alloc_bessel_work(cx, &[amax], max_alpha)?
+    };
 
     let ans = out.root();
     let mut naflag = false;
     clear_nmath();
     {
         let mut r = cx.alloc_rooted::<f64>(n)?;
+        let c = r.cx();
+        let a = borrow_reals(c, sa, a_fb.as_deref());
+        let b = borrow_reals(c, sb, b_fb.as_deref());
         let y = r.as_mut_slice();
         let (mut ia, mut ib) = (0, 0);
         for yi in y.iter_mut() {
@@ -673,7 +782,6 @@ fn math2_bessel(
                 ib = 0;
             }
         }
-        let c = r.cx();
         out.set(c, r.finish());
     }
     flush_nmath(cx, naflag)?;
@@ -754,44 +862,41 @@ pub fn do_math2<const CODE: i32>(
 // math3_1, math3_2, math3B (arithmetic.c)
 
 /// Shared parallel-capable `math3` driver for flag-only normal distributions
-/// (`dnorm` / `pnorm`), falling back to `serial` when single-threaded or below
-/// threshold.
+/// (`dnorm` / `pnorm` / `qnorm`).
 #[allow(clippy::too_many_arguments)]
-fn math3_par<F: Copy>(
+fn math3_kernel(
     cx: &mut Cx,
     sa: Root<'_>,
     sb: Root<'_>,
     sc: Root<'_>,
-    read_flags: impl FnOnce(&mut Cx) -> RResult<F>,
-    serial: impl FnOnce(&mut Cx, Root<'_>, Root<'_>, Root<'_>, Out<'_>) -> RResult<()>,
-    kernel: impl Fn(&[f64], &[f64], &[f64], F, &mut [f64], Option<&std::sync::atomic::AtomicBool>) -> (bool, bool),
+    i1: bool,
+    i2: bool,
+    kernel: fn(&[f64], &[f64], &[f64], bool, bool, &mut [f64], Option<&std::sync::atomic::AtomicBool>) -> (bool, bool),
     out: Out<'_>,
 ) -> RResult<()> {
-    if robigo_kernels::effective_threads() <= 1 {
-        return serial(cx, sa, sb, sc, out);
-    }
-    let lens = check_numeric_args(cx, &[sa, sb, sc])?;
-    let (na, nb, nc) = (lens[0], lens[1], lens[2]);
+    let [na, nb, nc] = check_numeric_args(cx, [sa, sb, sc])?;
     if na == 0 || nb == 0 || nc == 0 {
         return empty_math_result(cx, sa, na, out);
     }
     let n = na.max(nb).max(nc);
-    if n < robigo_kernels::threshold(robigo_kernels::elem::COMPUTE_ELEM_DEFAULT_MIN) || n < 2 {
-        return serial(cx, sa, sb, sc, out);
-    }
-    let a = read_reals(cx, sa)?;
-    let b = read_reals(cx, sb)?;
-    let c = read_reals(cx, sc)?;
-    let flags = read_flags(cx)?;
+    let a_fb = fallback_reals(cx, sa)?;
+    let b_fb = fallback_reals(cx, sb)?;
+    let c_fb = fallback_reals(cx, sc)?;
 
     let ans = out.root();
     let mut out = out;
     let mut cancel = cx.interrupt_cancel_flag();
     let naflag = loop {
-        let mut r = cx.alloc_rooted::<f64>(n)?;
-        let (naflag, cancelled) = kernel(&a, &b, &c, flags, r.as_mut_slice(), cancel);
-        let cx_ref = r.cx();
-        out.set(cx_ref, r.finish());
+        let (naflag, cancelled) = {
+            let mut r = cx.alloc_rooted::<f64>(n)?;
+            let cx_ref = r.cx();
+            let a = borrow_reals(cx_ref, sa, a_fb.as_deref());
+            let b = borrow_reals(cx_ref, sb, b_fb.as_deref());
+            let c = borrow_reals(cx_ref, sc, c_fb.as_deref());
+            let res = kernel(&a[..na], &b[..nb], &c[..nc], i1, i2, r.as_mut_slice(), cancel);
+            out.set(cx_ref, r.finish());
+            res
+        };
         if !cancelled {
             break naflag;
         }
@@ -812,18 +917,26 @@ fn math3_par<F: Copy>(
     Ok(())
 }
 
+fn dnorm_kernel_wrap(
+    x: &[f64],
+    mu: &[f64],
+    sigma: &[f64],
+    give_log: bool,
+    _unused: bool,
+    out: &mut [f64],
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> (bool, bool) {
+    robigo_kernels::elem::dnorm_real(x, mu, sigma, give_log, out, cancel)
+}
+
 /// Parallel-capable `dnorm` (`math3_1`, flag-only: never queues nmath warnings).
 fn dnorm_par(cx: &mut Cx, sa: Root<'_>, sb: Root<'_>, sc: Root<'_>, si: Root<'_>, out: Out<'_>) -> RResult<()> {
-    math3_par(
-        cx,
-        sa,
-        sb,
-        sc,
-        |cx| Ok(as_integer_warn(cx, si)? != 0),
-        |cx, sa, sb, sc, out| math3_1(cx, sa, sb, sc, si, norm::dnorm, out),
-        robigo_kernels::elem::dnorm_real,
-        out,
-    )
+    let [na, nb, nc] = check_numeric_args(cx, [sa, sb, sc])?;
+    if na == 0 || nb == 0 || nc == 0 {
+        return empty_math_result(cx, sa, na, out);
+    }
+    let give_log = as_integer_warn(cx, si)? != 0;
+    math3_kernel(cx, sa, sb, sc, give_log, false, dnorm_kernel_wrap, out)
 }
 
 /// Parallel-capable `pnorm` (`math3_2`, flag-only: never queues nmath warnings).
@@ -836,16 +949,32 @@ fn pnorm_par(
     sj: Root<'_>,
     out: Out<'_>,
 ) -> RResult<()> {
-    math3_par(
-        cx,
-        sa,
-        sb,
-        sc,
-        |cx| Ok((as_integer_warn(cx, si)? != 0, as_integer_warn(cx, sj)? != 0)),
-        |cx, sa, sb, sc, out| math3_2(cx, sa, sb, sc, si, sj, norm::pnorm, out),
-        |a, b, c, (i1, i2), y, cancel| robigo_kernels::elem::pnorm_real(a, b, c, i1, i2, y, cancel),
-        out,
-    )
+    let [na, nb, nc] = check_numeric_args(cx, [sa, sb, sc])?;
+    if na == 0 || nb == 0 || nc == 0 {
+        return empty_math_result(cx, sa, na, out);
+    }
+    let i1 = as_integer_warn(cx, si)? != 0;
+    let i2 = as_integer_warn(cx, sj)? != 0;
+    math3_kernel(cx, sa, sb, sc, i1, i2, robigo_kernels::elem::pnorm_real, out)
+}
+
+/// Parallel-capable `qnorm` (`math3_2`, flag-only: never queues nmath warnings).
+fn qnorm_par(
+    cx: &mut Cx,
+    sa: Root<'_>,
+    sb: Root<'_>,
+    sc: Root<'_>,
+    si: Root<'_>,
+    sj: Root<'_>,
+    out: Out<'_>,
+) -> RResult<()> {
+    let [na, nb, nc] = check_numeric_args(cx, [sa, sb, sc])?;
+    if na == 0 || nb == 0 || nc == 0 {
+        return empty_math_result(cx, sa, na, out);
+    }
+    let i1 = as_integer_warn(cx, si)? != 0;
+    let i2 = as_integer_warn(cx, sj)? != 0;
+    math3_kernel(cx, sa, sb, sc, i1, i2, robigo_kernels::elem::qnorm_real, out)
 }
 
 /// `math3_1`: 3 numeric arguments + 1 integer flag (`give_log`).
@@ -859,15 +988,14 @@ fn math3_1(
     f: fn(f64, f64, f64, bool) -> f64,
     out: Out<'_>,
 ) -> RResult<()> {
-    let lens = check_numeric_args(cx, &[sa, sb, sc])?;
-    let (na, nb, nc) = (lens[0], lens[1], lens[2]);
+    let [na, nb, nc] = check_numeric_args(cx, [sa, sb, sc])?;
     if na == 0 || nb == 0 || nc == 0 {
         return empty_math_result(cx, sa, na, out);
     }
     let n = na.max(nb).max(nc);
-    let a = read_reals(cx, sa)?;
-    let b = read_reals(cx, sb)?;
-    let c = read_reals(cx, sc)?;
+    let a_fb = fallback_reals(cx, sa)?;
+    let b_fb = fallback_reals(cx, sb)?;
+    let c_fb = fallback_reals(cx, sc)?;
     let i_1 = as_integer_warn(cx, si)? != 0;
 
     let ans = out.root();
@@ -875,34 +1003,56 @@ fn math3_1(
     clear_nmath();
     {
         let mut r = cx.alloc_rooted::<f64>(n)?;
+        let cx_ref = r.cx();
+        let a = borrow_reals(cx_ref, sa, a_fb.as_deref());
+        let b = borrow_reals(cx_ref, sb, b_fb.as_deref());
+        let c = borrow_reals(cx_ref, sc, c_fb.as_deref());
         let y = r.as_mut_slice();
-        let (mut ia, mut ib, mut ic) = (0, 0, 0);
-        for yi in y.iter_mut() {
-            let (ai, bi, ci) = (a[ia], b[ib], c[ic]);
-            *yi = match na3(ai, bi, ci) {
-                Some(v) => v,
-                None => {
-                    let v = f(ai, bi, ci, i_1);
-                    if v.is_nan() {
-                        naflag = true;
-                    }
-                    v
+        if na == n && nb == 1 && nc == 1 {
+            let (b0, c0) = (b[0], c[0]);
+            if b0.is_nan() || c0.is_nan() {
+                fill_nan_from_a(y, &a[..n], robigo_text::is_na(b0) || robigo_text::is_na(c0));
+            } else {
+                for (yi, &ai) in y.iter_mut().zip(&a[..n]) {
+                    *yi = if ai.is_nan() {
+                        if robigo_text::is_na(ai) { robigo_text::NA_REAL } else { f64::NAN }
+                    } else {
+                        let v = f(ai, b0, c0, i_1);
+                        if v.is_nan() {
+                            naflag = true;
+                        }
+                        v
+                    };
                 }
-            };
-            ia += 1;
-            if ia == na {
-                ia = 0;
             }
-            ib += 1;
-            if ib == nb {
-                ib = 0;
-            }
-            ic += 1;
-            if ic == nc {
-                ic = 0;
+        } else {
+            let (mut ia, mut ib, mut ic) = (0, 0, 0);
+            for yi in y.iter_mut() {
+                let (ai, bi, ci) = (a[ia], b[ib], c[ic]);
+                *yi = match na3(ai, bi, ci) {
+                    Some(v) => v,
+                    None => {
+                        let v = f(ai, bi, ci, i_1);
+                        if v.is_nan() {
+                            naflag = true;
+                        }
+                        v
+                    }
+                };
+                ia += 1;
+                if ia == na {
+                    ia = 0;
+                }
+                ib += 1;
+                if ib == nb {
+                    ib = 0;
+                }
+                ic += 1;
+                if ic == nc {
+                    ic = 0;
+                }
             }
         }
-        let cx_ref = r.cx();
         out.set(cx_ref, r.finish());
     }
     flush_nmath(cx, naflag)?;
@@ -927,15 +1077,14 @@ fn math3_2(
     f: fn(f64, f64, f64, bool, bool) -> f64,
     out: Out<'_>,
 ) -> RResult<()> {
-    let lens = check_numeric_args(cx, &[sa, sb, sc])?;
-    let (na, nb, nc) = (lens[0], lens[1], lens[2]);
+    let [na, nb, nc] = check_numeric_args(cx, [sa, sb, sc])?;
     if na == 0 || nb == 0 || nc == 0 {
         return empty_math_result(cx, sa, na, out);
     }
     let n = na.max(nb).max(nc);
-    let a = read_reals(cx, sa)?;
-    let b = read_reals(cx, sb)?;
-    let c = read_reals(cx, sc)?;
+    let a_fb = fallback_reals(cx, sa)?;
+    let b_fb = fallback_reals(cx, sb)?;
+    let c_fb = fallback_reals(cx, sc)?;
     let i_1 = as_integer_warn(cx, si)? != 0;
     let i_2 = as_integer_warn(cx, sj)? != 0;
 
@@ -944,34 +1093,56 @@ fn math3_2(
     clear_nmath();
     {
         let mut r = cx.alloc_rooted::<f64>(n)?;
+        let cx_ref = r.cx();
+        let a = borrow_reals(cx_ref, sa, a_fb.as_deref());
+        let b = borrow_reals(cx_ref, sb, b_fb.as_deref());
+        let c = borrow_reals(cx_ref, sc, c_fb.as_deref());
         let y = r.as_mut_slice();
-        let (mut ia, mut ib, mut ic) = (0, 0, 0);
-        for yi in y.iter_mut() {
-            let (ai, bi, ci) = (a[ia], b[ib], c[ic]);
-            *yi = match na3(ai, bi, ci) {
-                Some(v) => v,
-                None => {
-                    let v = f(ai, bi, ci, i_1, i_2);
-                    if v.is_nan() {
-                        naflag = true;
-                    }
-                    v
+        if na == n && nb == 1 && nc == 1 {
+            let (b0, c0) = (b[0], c[0]);
+            if b0.is_nan() || c0.is_nan() {
+                fill_nan_from_a(y, &a[..n], robigo_text::is_na(b0) || robigo_text::is_na(c0));
+            } else {
+                for (yi, &ai) in y.iter_mut().zip(&a[..n]) {
+                    *yi = if ai.is_nan() {
+                        if robigo_text::is_na(ai) { robigo_text::NA_REAL } else { f64::NAN }
+                    } else {
+                        let v = f(ai, b0, c0, i_1, i_2);
+                        if v.is_nan() {
+                            naflag = true;
+                        }
+                        v
+                    };
                 }
-            };
-            ia += 1;
-            if ia == na {
-                ia = 0;
             }
-            ib += 1;
-            if ib == nb {
-                ib = 0;
-            }
-            ic += 1;
-            if ic == nc {
-                ic = 0;
+        } else {
+            let (mut ia, mut ib, mut ic) = (0, 0, 0);
+            for yi in y.iter_mut() {
+                let (ai, bi, ci) = (a[ia], b[ib], c[ic]);
+                *yi = match na3(ai, bi, ci) {
+                    Some(v) => v,
+                    None => {
+                        let v = f(ai, bi, ci, i_1, i_2);
+                        if v.is_nan() {
+                            naflag = true;
+                        }
+                        v
+                    }
+                };
+                ia += 1;
+                if ia == na {
+                    ia = 0;
+                }
+                ib += 1;
+                if ib == nb {
+                    ib = 0;
+                }
+                ic += 1;
+                if ic == nc {
+                    ic = 0;
+                }
             }
         }
-        let cx_ref = r.cx();
         out.set(cx_ref, r.finish());
     }
     flush_nmath(cx, naflag)?;
@@ -994,22 +1165,37 @@ fn math3_bessel(
     f: fn(f64, f64, f64, &mut [f64]) -> f64,
     out: Out<'_>,
 ) -> RResult<()> {
-    let lens = check_numeric_args(cx, &[sa, sb, sc])?;
-    let (na, nb, nc) = (lens[0], lens[1], lens[2]);
+    let [na, nb, nc] = check_numeric_args(cx, [sa, sb, sc])?;
     if na == 0 || nb == 0 || nc == 0 {
         return empty_math_result(cx, sa, na, out);
     }
     let n = na.max(nb).max(nc);
-    let a = read_reals(cx, sa)?;
-    let b = read_reals(cx, sb)?;
-    let c = read_reals(cx, sc)?;
-    let mut work = alloc_bessel_work(cx, &b, 1e9)?;
+    let a_fb = fallback_reals(cx, sa)?;
+    let b_fb = fallback_reals(cx, sb)?;
+    let c_fb = fallback_reals(cx, sc)?;
+    let mut work = {
+        let b_slice = borrow_reals(cx, sb, b_fb.as_deref());
+        let mut amax = 0.0f64;
+        for &bi in &b_slice[..nb] {
+            if bi.is_finite() {
+                let av = bi.abs();
+                if av <= 1e9 && av > amax {
+                    amax = av;
+                }
+            }
+        }
+        alloc_bessel_work(cx, &[amax], 1e9)?
+    };
 
     let ans = out.root();
     let mut naflag = false;
     clear_nmath();
     {
         let mut r = cx.alloc_rooted::<f64>(n)?;
+        let cx_ref = r.cx();
+        let a = borrow_reals(cx_ref, sa, a_fb.as_deref());
+        let b = borrow_reals(cx_ref, sb, b_fb.as_deref());
+        let c = borrow_reals(cx_ref, sc, c_fb.as_deref());
         let y = r.as_mut_slice();
         let (mut ia, mut ib, mut ic) = (0, 0, 0);
         for yi in y.iter_mut() {
@@ -1037,7 +1223,6 @@ fn math3_bessel(
                 ic = 0;
             }
         }
-        let cx_ref = r.cx();
         out.set(cx_ref, r.finish());
     }
     flush_nmath(cx, naflag)?;
@@ -1138,7 +1323,7 @@ pub fn do_math3<const CODE: i32>(
         24 => math3_2(cx, sa, sb, sc, args.root(3), args.root(4), nbinom::qnbinom, out),
         25 => dnorm_par(cx, sa, sb, sc, args.root(3), out),
         26 => pnorm_par(cx, sa, sb, sc, args.root(3), args.root(4), out),
-        27 => math3_2(cx, sa, sb, sc, args.root(3), args.root(4), norm::qnorm, out),
+        27 => qnorm_par(cx, sa, sb, sc, args.root(3), args.root(4), out),
         28 => math3_1(cx, sa, sb, sc, args.root(3), nd::dunif, out),
         29 => math3_2(cx, sa, sb, sc, args.root(3), args.root(4), nd::punif, out),
         30 => math3_2(cx, sa, sb, sc, args.root(3), args.root(4), nd::qunif, out),
@@ -1175,16 +1360,15 @@ fn math4_1(
     f: fn(f64, f64, f64, f64, bool) -> f64,
     out: Out<'_>,
 ) -> RResult<()> {
-    let lens = check_numeric_args(cx, &[sa, sb, sc, sd])?;
-    let (na, nb, nc, nd_len) = (lens[0], lens[1], lens[2], lens[3]);
+    let [na, nb, nc, nd_len] = check_numeric_args(cx, [sa, sb, sc, sd])?;
     if na == 0 || nb == 0 || nc == 0 || nd_len == 0 {
         return empty_math_result(cx, sa, na, out);
     }
     let n = na.max(nb).max(nc).max(nd_len);
-    let a = read_reals(cx, sa)?;
-    let b = read_reals(cx, sb)?;
-    let c = read_reals(cx, sc)?;
-    let d = read_reals(cx, sd)?;
+    let a_fb = fallback_reals(cx, sa)?;
+    let b_fb = fallback_reals(cx, sb)?;
+    let c_fb = fallback_reals(cx, sc)?;
+    let d_fb = fallback_reals(cx, sd)?;
     let i_1 = as_integer_warn(cx, si)? != 0;
 
     let ans = out.root();
@@ -1192,38 +1376,61 @@ fn math4_1(
     clear_nmath();
     {
         let mut r = cx.alloc_rooted::<f64>(n)?;
+        let cx_ref = r.cx();
+        let a = borrow_reals(cx_ref, sa, a_fb.as_deref());
+        let b = borrow_reals(cx_ref, sb, b_fb.as_deref());
+        let c = borrow_reals(cx_ref, sc, c_fb.as_deref());
+        let d = borrow_reals(cx_ref, sd, d_fb.as_deref());
         let y = r.as_mut_slice();
-        let (mut ia, mut ib, mut ic, mut id) = (0, 0, 0, 0);
-        for yi in y.iter_mut() {
-            let (ai, bi, ci, di) = (a[ia], b[ib], c[ic], d[id]);
-            *yi = match na4(ai, bi, ci, di) {
-                Some(v) => v,
-                None => {
-                    let v = f(ai, bi, ci, di, i_1);
-                    if v.is_nan() {
-                        naflag = true;
-                    }
-                    v
+        if na == n && nb == 1 && nc == 1 && nd_len == 1 {
+            let (b0, c0, d0) = (b[0], c[0], d[0]);
+            if b0.is_nan() || c0.is_nan() || d0.is_nan() {
+                fill_nan_from_a(y, &a[..n], robigo_text::is_na(b0) || robigo_text::is_na(c0) || robigo_text::is_na(d0));
+            } else {
+                for (yi, &ai) in y.iter_mut().zip(&a[..n]) {
+                    *yi = if ai.is_nan() {
+                        if robigo_text::is_na(ai) { robigo_text::NA_REAL } else { f64::NAN }
+                    } else {
+                        let v = f(ai, b0, c0, d0, i_1);
+                        if v.is_nan() {
+                            naflag = true;
+                        }
+                        v
+                    };
                 }
-            };
-            ia += 1;
-            if ia == na {
-                ia = 0;
             }
-            ib += 1;
-            if ib == nb {
-                ib = 0;
-            }
-            ic += 1;
-            if ic == nc {
-                ic = 0;
-            }
-            id += 1;
-            if id == nd_len {
-                id = 0;
+        } else {
+            let (mut ia, mut ib, mut ic, mut id) = (0, 0, 0, 0);
+            for yi in y.iter_mut() {
+                let (ai, bi, ci, di) = (a[ia], b[ib], c[ic], d[id]);
+                *yi = match na4(ai, bi, ci, di) {
+                    Some(v) => v,
+                    None => {
+                        let v = f(ai, bi, ci, di, i_1);
+                        if v.is_nan() {
+                            naflag = true;
+                        }
+                        v
+                    }
+                };
+                ia += 1;
+                if ia == na {
+                    ia = 0;
+                }
+                ib += 1;
+                if ib == nb {
+                    ib = 0;
+                }
+                ic += 1;
+                if ic == nc {
+                    ic = 0;
+                }
+                id += 1;
+                if id == nd_len {
+                    id = 0;
+                }
             }
         }
-        let cx_ref = r.cx();
         out.set(cx_ref, r.finish());
     }
     flush_nmath(cx, naflag)?;
@@ -1252,16 +1459,15 @@ fn math4_2(
     f: fn(f64, f64, f64, f64, bool, bool) -> f64,
     out: Out<'_>,
 ) -> RResult<()> {
-    let lens = check_numeric_args(cx, &[sa, sb, sc, sd])?;
-    let (na, nb, nc, nd_len) = (lens[0], lens[1], lens[2], lens[3]);
+    let [na, nb, nc, nd_len] = check_numeric_args(cx, [sa, sb, sc, sd])?;
     if na == 0 || nb == 0 || nc == 0 || nd_len == 0 {
         return empty_math_result(cx, sa, na, out);
     }
     let n = na.max(nb).max(nc).max(nd_len);
-    let a = read_reals(cx, sa)?;
-    let b = read_reals(cx, sb)?;
-    let c = read_reals(cx, sc)?;
-    let d = read_reals(cx, sd)?;
+    let a_fb = fallback_reals(cx, sa)?;
+    let b_fb = fallback_reals(cx, sb)?;
+    let c_fb = fallback_reals(cx, sc)?;
+    let d_fb = fallback_reals(cx, sd)?;
     let i_1 = as_integer_warn(cx, si)? != 0;
     let i_2 = as_integer_warn(cx, sj)? != 0;
 
@@ -1270,38 +1476,61 @@ fn math4_2(
     clear_nmath();
     {
         let mut r = cx.alloc_rooted::<f64>(n)?;
+        let cx_ref = r.cx();
+        let a = borrow_reals(cx_ref, sa, a_fb.as_deref());
+        let b = borrow_reals(cx_ref, sb, b_fb.as_deref());
+        let c = borrow_reals(cx_ref, sc, c_fb.as_deref());
+        let d = borrow_reals(cx_ref, sd, d_fb.as_deref());
         let y = r.as_mut_slice();
-        let (mut ia, mut ib, mut ic, mut id) = (0, 0, 0, 0);
-        for yi in y.iter_mut() {
-            let (ai, bi, ci, di) = (a[ia], b[ib], c[ic], d[id]);
-            *yi = match na4(ai, bi, ci, di) {
-                Some(v) => v,
-                None => {
-                    let v = f(ai, bi, ci, di, i_1, i_2);
-                    if v.is_nan() {
-                        naflag = true;
-                    }
-                    v
+        if na == n && nb == 1 && nc == 1 && nd_len == 1 {
+            let (b0, c0, d0) = (b[0], c[0], d[0]);
+            if b0.is_nan() || c0.is_nan() || d0.is_nan() {
+                fill_nan_from_a(y, &a[..n], robigo_text::is_na(b0) || robigo_text::is_na(c0) || robigo_text::is_na(d0));
+            } else {
+                for (yi, &ai) in y.iter_mut().zip(&a[..n]) {
+                    *yi = if ai.is_nan() {
+                        if robigo_text::is_na(ai) { robigo_text::NA_REAL } else { f64::NAN }
+                    } else {
+                        let v = f(ai, b0, c0, d0, i_1, i_2);
+                        if v.is_nan() {
+                            naflag = true;
+                        }
+                        v
+                    };
                 }
-            };
-            ia += 1;
-            if ia == na {
-                ia = 0;
             }
-            ib += 1;
-            if ib == nb {
-                ib = 0;
-            }
-            ic += 1;
-            if ic == nc {
-                ic = 0;
-            }
-            id += 1;
-            if id == nd_len {
-                id = 0;
+        } else {
+            let (mut ia, mut ib, mut ic, mut id) = (0, 0, 0, 0);
+            for yi in y.iter_mut() {
+                let (ai, bi, ci, di) = (a[ia], b[ib], c[ic], d[id]);
+                *yi = match na4(ai, bi, ci, di) {
+                    Some(v) => v,
+                    None => {
+                        let v = f(ai, bi, ci, di, i_1, i_2);
+                        if v.is_nan() {
+                            naflag = true;
+                        }
+                        v
+                    }
+                };
+                ia += 1;
+                if ia == na {
+                    ia = 0;
+                }
+                ib += 1;
+                if ib == nb {
+                    ib = 0;
+                }
+                ic += 1;
+                if ic == nc {
+                    ic = 0;
+                }
+                id += 1;
+                if id == nd_len {
+                    id = 0;
+                }
             }
         }
-        let cx_ref = r.cx();
         out.set(cx_ref, r.finish());
     }
     flush_nmath(cx, naflag)?;
