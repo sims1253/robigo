@@ -3,6 +3,7 @@ use crate::registry::Builtin;
 use crate::util::{is_numeric, not_yet};
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Args, Built, Cx, Diag, Dispatched, Generic, Out, RResult, Rcomplex, Ref, Root, View};
+use std::borrow::Cow;
 
 const NONNUM: &str = "non-numeric argument to mathematical function";
 
@@ -21,11 +22,14 @@ pub(crate) fn math_dispatch<'o>(
     }
 }
 
-fn reals(x: Ref<'_>) -> Option<Vec<f64>> {
+fn reals(x: Ref<'_>) -> Option<Cow<'_, [f64]>> {
     let int = |i: i32| if i == i32::MIN { robigo_text::NA_REAL } else { i as f64 };
     Some(match x.view() {
-        View::Real(v) => v.as_slice().unwrap().to_vec(),
-        View::Int(v) => v.as_slice().unwrap().iter().map(|&i| int(i)).collect(),
+        View::Real(v) => match v.dataptr_or_null() {
+            Some(src) => Cow::Borrowed(src),
+            None => (0..v.len()).map(|i| v.get(i)).collect(),
+        },
+        View::Int(v) => (0..v.len()).map(|i| int(v.get(i))).collect(),
         View::Lgl(v) => v.as_slice().unwrap().iter().map(|i| int(i.0)).collect(),
         _ => return None,
     })
@@ -302,6 +306,19 @@ fn math1<F: Fn(f64) -> f64>(cx: &mut Cx, call: Root<'_>, x: Root<'_>, f: F, nmat
 /// produced" is a `warning()`, against the context.
 // R: arithmetic.c:math2
 fn math2(cx: &mut Cx, call: Root<'_>, sa: Root<'_>, sb: Root<'_>, f: fn(f64, f64) -> f64, out: Out<'_>) -> RResult<()> {
+    math2_prepared(cx, call, sa, sb, |b| move |a| f(a, b), out)
+}
+
+// Prepare scalar arguments once. The result is filled by alloc_with while
+// its inputs are borrowed, before any attribute allocation can collect.
+fn math2_prepared<F: Fn(f64) -> f64>(
+    cx: &mut Cx,
+    call: Root<'_>,
+    sa: Root<'_>,
+    sb: Root<'_>,
+    prepare: impl Fn(f64) -> F,
+    out: Out<'_>,
+) -> RResult<()> {
     if !is_numeric(sa.bind(cx)) || !is_numeric(sb.bind(cx)) {
         return Err(cx.error_call(Some(call), NONNUM));
     }
@@ -330,18 +347,27 @@ fn math2(cx: &mut Cx, call: Root<'_>, sa: Root<'_>, sb: Root<'_>, f: fn(f64, f64
             return Ok(Built::fail(Diag::error_call(Some(call), NONNUM)));
         };
         let mut naflag = false;
-        let mut r = cx.alloc_with(n, |i| {
-            let (ai, bi) = (a[i % na], b[i % nb]);
+        let mut apply = |ai: f64, bi: f64, f: &F| {
             if robigo_text::is_na(ai) || robigo_text::is_na(bi) {
                 robigo_text::NA_REAL
             } else if ai.is_nan() || bi.is_nan() {
                 f64::NAN
             } else {
-                let y = f(ai, bi);
+                let y = f(ai);
                 naflag |= y.is_nan();
                 y
             }
-        })?;
+        };
+        let mut r = if nb == 1 {
+            let digit = b[0];
+            let f = prepare(digit);
+            cx.alloc_with(n, |i| apply(a[i], digit, &f))?
+        } else {
+            cx.alloc_with(n, |i| {
+                let bi = b[i % nb];
+                apply(a[i % na], bi, &prepare(bi))
+            })?
+        };
         attrs.apply(cx, &mut r)?;
         Ok(Built::done(r.finish()).with(naflag))
     })?;
@@ -993,8 +1019,22 @@ pub fn do_math2_special<const IS_SIGNIF: bool>(
         if args.get(cx, 0).sexptype() == CPLXSXP {
             return complex_math2(cx, args.root(0), args.root(1), IS_SIGNIF, out);
         }
-        let f = if IS_SIGNIF { robigo_numerics::fround::fprec } else { robigo_numerics::fround::fround };
-        math2(cx, call, args.root(0), args.root(1), f, out)
+        let (a, b) = (args.root(0), args.root(1));
+        if IS_SIGNIF {
+            math2_prepared(cx, call, a, b, robigo_numerics::fround::signif, out)
+        } else {
+            math2_prepared(
+                cx,
+                call,
+                a,
+                b,
+                |d| {
+                    let round = robigo_numerics::fround::Round::new(d);
+                    move |x| round.apply(x)
+                },
+                out,
+            )
+        }
     })
 }
 

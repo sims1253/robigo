@@ -1,11 +1,11 @@
 use super::helpers::{
     alloc_real_vec, as_int, as_real, coerce_int_vec, coerce_real_vec, ncols, nrows, read_int_vec, read_real_vec,
 };
+use robigo_numerics::rng::Rng;
+use robigo_rtbuiltins::rng::{get_rng_state, put_rng_state, with_rng};
 use robigo_rtcore::types::NILSXP;
 use robigo_rtcore::{Cx, RResult, Root, Scope, Sexp};
 
-// R: stats/src/rcont.c:rcont2
-#[cold]
 pub fn rcont2(
     cx: &mut Cx,
     nrow: usize,
@@ -17,6 +17,22 @@ pub fn rcont2(
     jwork: &mut [i32],
     matrix: &mut [i32],
 ) -> RResult<()> {
+    cx.check_user_interrupt()?;
+    with_rng(cx, |rng| draw_table(rng, nrow, ncol, nrowt, ncolt, ntotal, fact, jwork, matrix)).map_err(|e| cx.error(&e))
+}
+
+// R: stats/src/rcont.c:rcont2
+fn draw_table(
+    rng: &mut Rng,
+    nrow: usize,
+    ncol: usize,
+    nrowt: &[i32],
+    ncolt: &[i32],
+    ntotal: i32,
+    fact: &[f64],
+    jwork: &mut [i32],
+    matrix: &mut [i32],
+) -> Result<(), String> {
     let nr_1 = nrow - 1;
     let nc_1 = ncol - 1;
     let mut ib = 0i32;
@@ -44,7 +60,7 @@ pub fn rcont2(
                 break;
             }
 
-            let mut u = robigo_rtbuiltins::rng::unif_rand(cx)?;
+            let mut u = rng.unif_rand();
             let nlm: i32;
             'outer: loop {
                 let mut cur_nlm = (ia as f64 * (id as f64 / ie as f64) + 0.5) as i32;
@@ -60,7 +76,7 @@ pub fn rcont2(
                     break 'outer;
                 }
                 if x == 0.0 {
-                    return Err(cx.error(&format!("rcont2 [{l},{m}]: exp underflow to 0; algorithm failure")));
+                    return Err(format!("rcont2 [{l},{m}]: exp underflow to 0; algorithm failure"));
                 }
 
                 let mut sumprb = x;
@@ -81,7 +97,6 @@ pub fn rcont2(
                     }
 
                     loop {
-                        cx.check_user_interrupt()?;
                         let j = nll as f64 * (ii + nll) as f64;
                         let lsm = nll == 0;
                         if !lsm {
@@ -106,7 +121,7 @@ pub fn rcont2(
                     }
                 }
 
-                u = sumprb * robigo_rtbuiltins::rng::unif_rand(cx)?;
+                u = sumprb * rng.unif_rand();
             }
 
             matrix[l + m * nrow] = nlm;
@@ -169,87 +184,69 @@ pub fn d2x2xk(
     alloc_real_vec(cx, &d)
 }
 
-// R: stats/src/chisqsim.c:Fisher_sim
-#[cold]
-pub fn fisher_sim(cx: &mut Cx, s: Scope<'_>, sr: Root<'_>, sc: Root<'_>, sb: Root<'_>) -> RResult<Sexp> {
-    crate::util::safepoint(cx)?;
-    let nrowt = coerce_int_vec(cx, s, sr)?;
-    let ncolt = coerce_int_vec(cx, s, sc)?;
-    let nr = nrowt.len();
-    let nc = ncolt.len();
-    let b = as_int(cx, sb)?.max(0) as usize;
-    let n: i32 = nrowt.iter().sum();
-    let nu = n.max(0) as usize;
-
-    let mut fact = vec![0.0f64; nu + 1];
-    for i in 2..=nu {
+// R: stats/src/chisqsim.c:chisqsim, fisher_sim and ks.c:Smirnov_sim
+fn simulate(
+    cx: &mut Cx,
+    rows: &[i32],
+    cols: &[i32],
+    n: i32,
+    b: usize,
+    statistic: impl Fn(&[i32], &[f64]) -> f64,
+) -> RResult<Sexp> {
+    let (nr, nc) = (rows.len(), cols.len());
+    let mut fact = vec![0.0; n.max(0) as usize + 1];
+    for i in 2..fact.len() {
         fact[i] = fact[i - 1] + (i as f64).ln();
     }
-    let mut observed = vec![0i32; nr * nc];
-    let mut jwork = vec![0i32; nc];
-    let mut results = vec![0.0f64; b];
-
-    robigo_rtbuiltins::rng::get_rng_state(cx)?;
-    let res = (|| -> RResult<()> {
-        for iter in 0..b {
-            rcont2(cx, nr, nc, &nrowt, &ncolt, n, &fact, &mut jwork, &mut observed)?;
-            let mut ans = 0.0;
-            for j in 0..nc {
-                let base = j * nr;
-                for i in 0..nr {
-                    ans -= fact[observed[base + i] as usize];
-                }
+    let mut observed = vec![0; nr * nc];
+    let mut jwork = vec![0; nc];
+    let mut results = vec![0.0; b];
+    get_rng_state(cx)?;
+    // Interrupt handlers may re-enter R. Release the generator between
+    // batches, polling every table for large matrices.
+    let batch = (1024 / observed.len().max(1)).clamp(1, 128);
+    let res = results.chunks_mut(batch).try_for_each(|chunk| {
+        cx.check_user_interrupt()?;
+        with_rng(cx, |rng| {
+            for slot in chunk {
+                draw_table(rng, nr, nc, rows, cols, n, &fact, &mut jwork, &mut observed)?;
+                *slot = statistic(&observed, &fact);
             }
-            results[iter] = ans;
-        }
-        Ok(())
-    })();
-    robigo_rtbuiltins::rng::put_rng_state(cx)?;
+            Ok::<_, String>(())
+        })
+        .map_err(|e| cx.error(&e))
+    });
+    put_rng_state(cx)?;
     res?;
     alloc_real_vec(cx, &results)
 }
 
+// R: stats/src/chisqsim.c:Fisher_sim
+pub fn fisher_sim(cx: &mut Cx, s: Scope<'_>, sr: Root<'_>, sc: Root<'_>, sb: Root<'_>) -> RResult<Sexp> {
+    crate::util::safepoint(cx)?;
+    let rows = coerce_int_vec(cx, s, sr)?;
+    let cols = coerce_int_vec(cx, s, sc)?;
+    let b = as_int(cx, sb)?.max(0) as usize;
+    simulate(cx, &rows, &cols, rows.iter().sum(), b, |observed, fact| {
+        observed.iter().fold(0.0, |ans, &count| ans - fact[count as usize])
+    })
+}
+
 // R: stats/src/chisqsim.c:chisq_sim
-#[cold]
 pub fn chisq_sim(cx: &mut Cx, s: Scope<'_>, sr: Root<'_>, sc: Root<'_>, sb: Root<'_>, se: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
-    let nrowt = coerce_int_vec(cx, s, sr)?;
-    let ncolt = coerce_int_vec(cx, s, sc)?;
+    let rows = coerce_int_vec(cx, s, sr)?;
+    let cols = coerce_int_vec(cx, s, sc)?;
     let expected = coerce_real_vec(cx, s, se)?;
-    let nr = nrowt.len();
-    let nc = ncolt.len();
     let b = as_int(cx, sb)?.max(0) as usize;
-    let n: i32 = nrowt.iter().sum();
-    let nu = n.max(0) as usize;
-
-    let mut fact = vec![0.0f64; nu + 1];
-    for i in 2..=nu {
-        fact[i] = fact[i - 1] + (i as f64).ln();
-    }
-    let mut observed = vec![0i32; nr * nc];
-    let mut jwork = vec![0i32; nc];
-    let mut results = vec![0.0f64; b];
-
-    robigo_rtbuiltins::rng::get_rng_state(cx)?;
-    let res = (|| -> RResult<()> {
-        for iter in 0..b {
-            rcont2(cx, nr, nc, &nrowt, &ncolt, n, &fact, &mut jwork, &mut observed)?;
-            let mut chisq = 0.0;
-            for j in 0..nc {
-                let base = j * nr;
-                for i in 0..nr {
-                    let e = expected[base + i];
-                    let o = observed[base + i] as f64;
-                    chisq += (o - e) * (o - e) / e;
-                }
-            }
-            results[iter] = chisq;
+    simulate(cx, &rows, &cols, rows.iter().sum(), b, |observed, _| {
+        let mut chisq = 0.0;
+        for (&o, &e) in observed.iter().zip(&expected) {
+            let d = o as f64 - e;
+            chisq += d * d / e;
         }
-        Ok(())
-    })();
-    robigo_rtbuiltins::rng::put_rng_state(cx)?;
-    res?;
-    alloc_real_vec(cx, &results)
+        chisq
+    })
 }
 
 // R: stats/src/permdist.c:dpermdist2
@@ -651,40 +648,23 @@ pub fn smirnov_sim(
     }
     let ts_v = read_int_vec(cx, twosided)?;
     let is_two = ts_v[0] != 0;
-    let nu = n.max(0) as usize;
-    let mut fact = vec![0.0f64; nu + 1];
-    for i in 2..=nu {
-        fact[i] = fact[i - 1] + (i as f64).ln();
-    }
-    let mut observed = vec![0i32; nr * nc];
-    let mut jwork = vec![0i32; nc];
-    let mut results = vec![0.0f64; b];
-
-    robigo_rtbuiltins::rng::get_rng_state(cx)?;
-    let res = (|| -> RResult<()> {
-        for iter in 0..b {
-            rcont2(cx, nr, nc, &nrowt, &ncolt, n, &fact, &mut jwork, &mut observed)?;
-            let mut s_max = 0.0f64;
-            let mut cs0 = 0i32;
-            let mut cs1 = 0i32;
-            for j in 0..nr {
-                cs0 += observed[j];
-                cs1 += observed[nr + j];
-                let mut diff = cs0 as f64 / ncolt[0] as f64 - cs1 as f64 / ncolt[1] as f64;
-                if is_two {
-                    diff = diff.abs();
-                }
-                if diff > s_max {
-                    s_max = diff;
-                }
+    simulate(cx, &nrowt, &ncolt, n, b, |observed, _| {
+        let mut s_max = 0.0f64;
+        let mut cs0 = 0i32;
+        let mut cs1 = 0i32;
+        for j in 0..nr {
+            cs0 += observed[j];
+            cs1 += observed[nr + j];
+            let mut diff = cs0 as f64 / ncolt[0] as f64 - cs1 as f64 / ncolt[1] as f64;
+            if is_two {
+                diff = diff.abs();
             }
-            results[iter] = s_max;
+            if diff > s_max {
+                s_max = diff;
+            }
         }
-        Ok(())
-    })();
-    robigo_rtbuiltins::rng::put_rng_state(cx)?;
-    res?;
-    alloc_real_vec(cx, &results)
+        s_max
+    })
 }
 
 #[cold]

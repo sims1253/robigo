@@ -127,6 +127,7 @@ pub struct Rng {
     /// R's `dummy`: the seed buffer shared by all generators.
     pub seed: [u32; 628],
     kt_arr_buf: Vec<u32>,
+    pub(crate) poisson: Option<crate::rand::PoissonTable>,
 }
 
 impl Default for Rng {
@@ -138,6 +139,7 @@ impl Default for Rng {
             bm_norm_keep: 0.0,
             seed: [0; 628],
             kt_arr_buf: vec![0; QUALITY],
+            poisson: None,
         }
     }
 }
@@ -165,7 +167,15 @@ impl Rng {
     }
 
     /// R: main/RNG.c:unif_rand
+    #[inline]
     pub fn unif_rand(&mut self) -> f64 {
+        if self.kind == RngKind::MersenneTwister {
+            return Self::mt_uniform(self.mt_genrand());
+        }
+        self.other_uniform()
+    }
+
+    fn other_uniform(&mut self) -> f64 {
         let s = &mut self.seed;
         match self.kind {
             RngKind::WichmannHill => {
@@ -186,10 +196,7 @@ impl Rng {
                 s[1] = s[1].wrapping_mul(69069);
                 Self::fixup((s[0] ^ s[1]) as f64 * I2_32M1)
             }
-            RngKind::MersenneTwister => {
-                let v = self.mt_genrand();
-                Self::fixup(v)
-            }
+            RngKind::MersenneTwister => unreachable!(),
             RngKind::KnuthTaocp | RngKind::KnuthTaocp2 => {
                 let v = self.kt_next();
                 Self::fixup(v as f64 * KT)
@@ -374,40 +381,69 @@ impl Rng {
         self.seed[0] = N as u32;
     }
 
-    /// R: main/RNG.c:MT_genrand
-    fn mt_genrand(&mut self) -> f64 {
+    /// R: main/RNG.c:MT_genrand. Refresh only when the next draw is
+    /// requested, so a call ending on word 624 leaves that exact seed.
+    fn mt_refresh(&mut self) {
         const MAG01: [u32; 2] = [0x0, MATRIX_A];
-        // C reads `mti = dummy[0]` into an int; a negative value would
-        // index out of bounds there, we regenerate instead.
-        let mut mti = self.seed[0] as i32 as i64;
-        if mti >= N as i64 || mti < 0 {
-            if mti == (N + 1) as i64 {
-                self.mt_sgenrand(4357);
-            }
-            let mt = &mut self.seed[1..=N];
-            let mut kk = 0;
-            while kk < N - M {
-                let y = (mt[kk] & UPPER_MASK) | (mt[kk + 1] & LOWER_MASK);
-                mt[kk] = mt[kk + M] ^ (y >> 1) ^ MAG01[(y & 0x1) as usize];
-                kk += 1;
-            }
-            while kk < N - 1 {
-                let y = (mt[kk] & UPPER_MASK) | (mt[kk + 1] & LOWER_MASK);
-                mt[kk] = mt[kk + M - N] ^ (y >> 1) ^ MAG01[(y & 0x1) as usize];
-                kk += 1;
-            }
-            let y = (mt[N - 1] & UPPER_MASK) | (mt[0] & LOWER_MASK);
-            mt[N - 1] = mt[M - 1] ^ (y >> 1) ^ MAG01[(y & 0x1) as usize];
-            mti = 0;
+        if self.seed[0] == (N + 1) as u32 {
+            self.mt_sgenrand(4357);
         }
-        let mut y = self.seed[1 + mti as usize];
-        mti += 1;
+        let mt = &mut self.seed[1..=N];
+        let mut kk = 0;
+        while kk < N - M {
+            let y = (mt[kk] & UPPER_MASK) | (mt[kk + 1] & LOWER_MASK);
+            mt[kk] = mt[kk + M] ^ (y >> 1) ^ MAG01[(y & 0x1) as usize];
+            kk += 1;
+        }
+        while kk < N - 1 {
+            let y = (mt[kk] & UPPER_MASK) | (mt[kk + 1] & LOWER_MASK);
+            mt[kk] = mt[kk + M - N] ^ (y >> 1) ^ MAG01[(y & 0x1) as usize];
+            kk += 1;
+        }
+        let y = (mt[N - 1] & UPPER_MASK) | (mt[0] & LOWER_MASK);
+        mt[N - 1] = mt[M - 1] ^ (y >> 1) ^ MAG01[(y & 0x1) as usize];
+        self.seed[0] = 0;
+    }
+
+    #[inline]
+    fn mt_genrand(&mut self) -> u32 {
+        if self.seed[0] >= N as u32 {
+            self.mt_refresh();
+        }
+        self.seed[0] += 1;
+        Self::mt_temper(self.seed[self.seed[0] as usize])
+    }
+
+    #[inline]
+    fn mt_temper(mut y: u32) -> u32 {
         y ^= y >> 11;
         y ^= (y << 7) & TEMPERING_MASK_B;
         y ^= (y << 15) & TEMPERING_MASK_C;
         y ^= y >> 18;
-        self.seed[0] = mti as u32;
-        y as f64 * 2.3283064365386963e-10
+        y
+    }
+
+    #[inline]
+    fn mt_uniform(word: u32) -> f64 {
+        Self::fixup(word as f64 * 2.3283064365386963e-10)
+    }
+
+    /// Scalar bounds, validated by runif. Temper a contiguous run of
+    /// words at a time without advancing the generator past the output.
+    pub(crate) fn mt_uniforms(&mut self, mut out: &mut [f64], a: f64, b: f64) {
+        while !out.is_empty() {
+            if self.seed[0] >= N as u32 {
+                self.mt_refresh();
+            }
+            let start = self.seed[0] as usize;
+            let len = out.len().min(N - start);
+            let (block, rest) = out.split_at_mut(len);
+            for (slot, &word) in block.iter_mut().zip(&self.seed[start + 1..start + 1 + len]) {
+                *slot = a + (b - a) * Self::mt_uniform(Self::mt_temper(word));
+            }
+            self.seed[0] += len as u32;
+            out = rest;
+        }
     }
 
     // ----- Knuth TAOCP ----------------------------------------------------
@@ -524,11 +560,18 @@ impl Rng {
         (dn * u).floor()
     }
 
+    #[inline]
     fn rbits(&mut self, bits: i32) -> f64 {
         let mut v: i64 = 0;
         let mut n = 0;
         while n <= bits {
-            let v1 = (self.unif_rand() * 65536.0).floor() as i32;
+            // MT scales by 2^-32. Its fixup of zero still rounds down
+            // to zero here, so the high 16 bits are exactly R's v1.
+            let v1 = if self.kind == RngKind::MersenneTwister {
+                (self.mt_genrand() >> 16) as i32
+            } else {
+                (self.unif_rand() * 65536.0).floor() as i32
+            };
             v = 65536i64.wrapping_mul(v).wrapping_add(v1 as i64);
             n += 16;
         }
@@ -540,14 +583,26 @@ impl Rng {
         if self.sample_kind == SampleKind::Rounding {
             return self.unif_index_0(dn);
         }
-        if dn <= 0.0 {
-            return 0.0;
-        }
+        Self::index_sampler(dn)(self)
+    }
+
+    /// R: RNG.c:R_unif_index, with the rejection width shared by all
+    /// draws from a fixed population. Keep log2's rounding for large dn.
+    #[inline]
+    pub fn index_sampler(dn: f64) -> impl Fn(&mut Self) -> f64 {
         let bits = dn.log2().ceil() as i32;
-        loop {
-            let dv = self.rbits(bits);
-            if dn > dv {
-                return dv;
+        move |rng| {
+            if rng.sample_kind == SampleKind::Rounding {
+                return rng.unif_index_0(dn);
+            }
+            if dn <= 0.0 {
+                return 0.0;
+            }
+            loop {
+                let dv = rng.rbits(bits);
+                if dn > dv {
+                    return dv;
+                }
             }
         }
     }
@@ -829,6 +884,58 @@ impl Rng {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn seeded(seed: u32) -> Rng {
+        let mut r = Rng::default();
+        r.init(RngKind::MersenneTwister, seed, &mut || unreachable!()).unwrap();
+        r
+    }
+
+    #[test]
+    fn mt_blocks_match_individual_draws_and_seed() {
+        for seed in [0, 1, 42, u32::MAX] {
+            let (mut batch, mut scalar) = (seeded(seed), seeded(seed));
+            for n in [0, 623, 1, 624, 625, 1249, 1] {
+                for bounds in [[0., 1.], [-3.1, 4.7], [-0., 0.], [1., 0.], [-f64::MAX, f64::MAX]] {
+                    let mut out = vec![0.; n];
+                    let na = crate::rand::runif_fill(&mut batch, bounds, &mut out);
+                    assert_eq!(na, out.iter().any(|x| x.is_nan()));
+                    for x in out {
+                        let y = crate::rand::runif(&mut scalar, bounds[0], bounds[1]);
+                        assert_eq!(x.to_bits(), y.to_bits());
+                    }
+                    assert_eq!(batch.seed, scalar.seed);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rejection_chunks_match_scaled_uniforms() {
+        let (mut fast, mut reference) = (seeded(13), seeded(13));
+        for bits in 0..=52 {
+            for _ in 0..100 {
+                let mut v = 0u64;
+                for _ in (0..=bits).step_by(16) {
+                    v = (v << 16) | (reference.unif_rand() * 65536.).floor() as u64;
+                }
+                assert_eq!(fast.rbits(bits), (v & ((1u64 << bits) - 1)) as f64);
+            }
+            assert_eq!(fast.seed, reference.seed);
+        }
+    }
+
+    #[test]
+    fn poisson_table_is_independent_of_draw_history() {
+        let (mut cached, mut fresh) = (seeded(975), seeded(975));
+        for mu in [5., 0.1, 9.999, 10., 9.999, 0., 5.] {
+            for _ in 0..2000 {
+                fresh.poisson = None;
+                assert_eq!(crate::rand::rpois(&mut cached, mu), crate::rand::rpois(&mut fresh, mu));
+            }
+            assert_eq!(cached.seed, fresh.seed);
+        }
+    }
 
     #[test]
     fn mt_stream_matches_r() {

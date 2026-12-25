@@ -36,6 +36,22 @@ pub fn runif(rng: &mut Rng, a: f64, b: f64) -> f64 {
     }
 }
 
+/// R: nmath/runif.c, fixed bounds. Only MT has the block implementation.
+/// Return the same NaN flag the general random2 loop would accumulate.
+pub fn runif_fill(rng: &mut Rng, [a, b]: [f64; 2], out: &mut [f64]) -> bool {
+    if rng.kind == crate::rng::RngKind::MersenneTwister && a.is_finite() && b.is_finite() && a < b {
+        rng.mt_uniforms(out, a, b);
+        false
+    } else {
+        let mut na = false;
+        for slot in out {
+            *slot = runif(rng, a, b);
+            na |= slot.is_nan();
+        }
+        na
+    }
+}
+
 /// R: nmath/rexp.c
 pub fn rexp(rng: &mut Rng, scale: f64) -> f64 {
     if !scale.is_finite() || scale <= 0.0 {
@@ -193,6 +209,47 @@ pub fn rbinom(rng: &mut Rng, nin: f64, pp: f64) -> f64 {
     ix as f64
 }
 
+/// R: nmath/rpois.c, Case B's persistent inversion table. It depends
+/// only on mu, so is independent of the seed and normal/uniform kinds.
+pub(crate) struct PoissonTable {
+    mu: f64,
+    p: f64,
+    pp: [f64; 36],
+    last: usize,
+}
+
+impl PoissonTable {
+    fn new(mu: f64) -> Self {
+        let p = (-mu).exp();
+        let mut pp = [0.0; 36];
+        pp[0] = p;
+        Self { mu, p, pp, last: 0 }
+    }
+
+    fn invert(&mut self, u: f64) -> Option<f64> {
+        if u <= self.pp[0] {
+            return Some(0.0);
+        }
+        if self.last != 0 {
+            let start = if u <= 0.458 { 1 } else { self.last.min((self.mu as usize).max(1)) };
+            for k in start..=self.last {
+                if u <= self.pp[k] {
+                    return Some(k as f64);
+                }
+            }
+        }
+        for k in self.last + 1..=35 {
+            self.p *= self.mu / k as f64;
+            self.pp[k] = self.pp[k - 1] + self.p;
+            self.last = k;
+            if u <= self.pp[k] {
+                return Some(k as f64);
+            }
+        }
+        None
+    }
+}
+
 /// R: nmath/rpois.c
 pub fn rpois(rng: &mut Rng, mu: f64) -> f64 {
     const A0: f64 = -0.5;
@@ -214,41 +271,15 @@ pub fn rpois(rng: &mut Rng, mu: f64) -> f64 {
     if mu <= 0.0 {
         return 0.0;
     }
-    let big_mu = mu >= 10.0;
-    if !big_mu {
-        // Case B: table lookup / inversion
-        let m = imax2(1, mu as i32);
-        let mut l: i32 = 0;
-        let p0 = (-mu).exp();
-        let mut q = p0;
-        let mut p = p0;
-        let mut pp = [0.0f64; 36];
+    if mu < 10.0 {
+        if rng.poisson.as_ref().is_none_or(|t| t.mu != mu) {
+            rng.poisson = Some(PoissonTable::new(mu));
+        }
         loop {
             let u = rng.unif_rand();
-            if u <= p0 {
-                return 0.0;
+            if let Some(k) = rng.poisson.as_mut().unwrap().invert(u) {
+                return k;
             }
-            if l != 0 {
-                let start = if u <= 0.458 { 1 } else { imin2(l, m) };
-                for k in start..=l {
-                    if u <= pp[k as usize] {
-                        return k as f64;
-                    }
-                }
-                if l == 35 {
-                    continue;
-                }
-            }
-            l += 1;
-            for k in l..=35 {
-                p *= mu / k as f64;
-                q += p;
-                pp[k as usize] = q;
-                if u <= q {
-                    return k as f64;
-                }
-            }
-            l = 35;
         }
     }
 

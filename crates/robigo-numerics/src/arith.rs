@@ -27,6 +27,7 @@ fn floorl(x: LDouble) -> LDouble {
 
 /// `x1 %% x2` (without its warning: see [`fmod_warns`]).
 // R: arithmetic.c:myfmod
+#[inline]
 pub fn myfmod(x1: f64, x2: f64) -> f64 {
     if x2 == 0.0 {
         return f64::NAN;
@@ -40,6 +41,17 @@ pub fn myfmod(x1: f64, x2: f64) -> f64 {
             x1
         };
     }
+    if x1.abs() <= TWO_53 && x2.abs() <= TWO_53 && x1 == x1.trunc() && x2 == x2.trunc() {
+        // As in myfloor, |x1 / x2| cannot round up across an integer.
+        // Truncate first so the product stays within |x1| even for opposite
+        // signs. Both subtractions are exact, including +0 for multiples.
+        let rem = x1 - (x1 / x2).trunc() * x2;
+        return if rem != 0.0 && rem.is_sign_negative() != x2.is_sign_negative() { rem + x2 } else { rem };
+    }
+    myfmod_ld(x1, x2)
+}
+
+fn myfmod_ld(x1: f64, x2: f64) -> f64 {
     let q = crate::sse::hw_div(x1, x2);
     let x2l = LDouble::from_f64(x2);
     let tmp = LDouble::from_f64(x1) - LDouble::from_f64(q.floor()) * x2l;
@@ -80,6 +92,25 @@ fn myfloor_ld(x1: f64, x2: f64, q: f64) -> f64 {
 mod myfloor_tests {
     use super::*;
 
+    #[test]
+    fn modulus_boundaries_and_multiples() {
+        let mut xs: Vec<_> = (-256..=256).map(f64::from).collect();
+        xs.push(-0.0);
+        for i in 0..=128 {
+            let x = TWO_53 - i as f64;
+            xs.extend([x, -x]);
+        }
+        for &x in &xs {
+            for &y in &xs {
+                if y == 0.0 {
+                    assert!(myfmod(x, y).is_nan());
+                } else {
+                    assert_eq!(myfmod(x, y).to_bits(), myfmod_ld(x, y).to_bits(), "{x} %% {y}");
+                }
+            }
+        }
+    }
+
     /// The integer fast path of `myfloor` against the long double formula.
     #[test]
     fn integer_fast_path_is_the_long_double_result() {
@@ -99,6 +130,7 @@ mod myfloor_tests {
             if x2 == 0.0 {
                 continue;
             }
+            assert_eq!(myfmod(x1, x2).to_bits(), myfmod_ld(x1, x2).to_bits(), "{x1} %% {x2}");
             let q = x1 / x2;
             if q.abs() * C_EPS > 1.0 || q.abs() < 1.0 {
                 continue;
