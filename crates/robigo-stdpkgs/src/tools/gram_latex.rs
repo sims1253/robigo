@@ -232,12 +232,14 @@ impl LatexParser {
         self.cur_loc.last_byte = self.prevbytes[self.prevpos];
     }
 
+    #[cold]
     fn set_error(&mut self, loc: Loc, msg: String) {
         if self.error_msg.is_none() {
             self.error_msg = Some(format!("Parse error at {}:{}: {msg}", loc.first_line, loc.first_column));
         }
     }
 
+    #[cold]
     fn unexpected_token(&mut self, tok: &Token, expecting: Option<&str>) {
         let mut detail = if tok.kind.is_named() {
             let s = String::from_utf8_lossy(&tok.text);

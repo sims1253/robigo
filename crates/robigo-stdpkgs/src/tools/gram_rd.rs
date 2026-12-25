@@ -406,10 +406,12 @@ impl<'s> RdParser<'s> {
         self.cur_loc.last_byte = self.prevbytes[self.prevpos];
     }
 
+    #[cold]
     fn warn_msg(&self, cx: &mut Cx, msg: &str) -> RResult<()> {
         if self.w_calls { cx.warning(msg) } else { cx.warning_call(None, msg) }
     }
 
+    #[cold]
     fn warn_newline(&self, cx: &mut Cx) -> RResult<()> {
         if self.newline_in_string != 0 {
             self.warn_msg(
@@ -420,6 +422,7 @@ impl<'s> RdParser<'s> {
         Ok(())
     }
 
+    #[cold]
     fn yyerror(&mut self, cx: &mut Cx, loc: Loc, msg: &str) -> RResult<()> {
         self.warn_newline(cx)?;
         let full = if loc.first_line != loc.last_line {
@@ -430,6 +433,7 @@ impl<'s> RdParser<'s> {
         self.warn_msg(cx, &full)
     }
 
+    #[cold]
     fn unexpected(&mut self, cx: &mut Cx, tok: &Token, expecting: Option<&str>) -> RResult<()> {
         let mut msg = if tok.kind < 256 {
             format!("unexpected {}", tok_user_name(tok.kind))

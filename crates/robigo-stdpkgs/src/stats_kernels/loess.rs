@@ -12,6 +12,7 @@ pub struct NoopLoessCallbacks;
 impl LoessCallbacks for NoopLoessCallbacks {}
 
 // R: loessc.c:loesswarn
+#[cold]
 pub fn loesswarn_message(code: i32) -> &'static str {
     match code {
         100 => "wrong version number in lowesd.   Probably typo in caller.",

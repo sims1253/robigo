@@ -12,8 +12,10 @@
 //! - [`splines`][]: `bsplvd.f`, `bvalue.f`, `bvalus.f`, `qsbart.f`, `sgram.f`, `sinerp.f`,
 //!   `sslvrg.f`, `stxwx.f` (smoothing splines for `smooth.spline`)
 //!
-//! This module is `#![forbid(unsafe_code)]`, has zero global mutable state, and marks
-//! exported entry points `#[cold]` to avoid impacting VM hot-path instruction cache.
+//! This module is `#![forbid(unsafe_code)]`, and has zero global mutable state.
+//! `rtapi-cold-text.ld` keeps its code apart from the pages a start touches. Kernels are not
+//! marked `#[cold]`: LLVM compiles a cold function for size, and its loops with it. Only
+//! helpers that build error or warning text are.
 pub mod eureka;
 pub mod hclust;
 pub mod kmns;
