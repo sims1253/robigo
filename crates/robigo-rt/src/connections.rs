@@ -70,9 +70,10 @@ pub struct Connections {
     /// `R_ErrorCon`: connection index receiving `REprintf` (default `2` = stderr).
     error_con: Cell<i32>,
     error_con_pin: RefCell<Option<Global>>,
-    /// True if any output `textConnection` received bytes via a `&Cx` sink
-    /// and needs its bound R variable synced when `&mut Cx` is available.
-    dirty_outtext: Cell<bool>,
+    /// Bitmask of connection slots (`0..128`) whose output `textConnection`
+    /// received bytes via a `&Cx` sink and need their bound R variable synced
+    /// when `&mut Cx` is available.
+    dirty_outtext_mask: Cell<u128>,
 }
 impl robigo_rtcore::Persist for Connections {
     #[cold]
@@ -127,7 +128,7 @@ pub fn can_snapshot(cx: &Cx) -> Result<(), &'static str> {
         || !t.sinks.borrow().is_empty()
         || t.error_con.get() != 2
         || t.error_con_pin.borrow().is_some()
-        || t.dirty_outtext.get()
+        || t.dirty_outtext_mask.get() != 0
     {
         return Err("non-standard connection or sink open");
     }
@@ -155,7 +156,7 @@ impl Connections {
             sinks: RefCell::new(Vec::new()),
             error_con: Cell::new(2),
             error_con_pin: RefCell::new(None),
-            dirty_outtext: Cell::new(false),
+            dirty_outtext_mask: Cell::new(0),
         }
     }
 }
@@ -505,8 +506,11 @@ pub(crate) struct TextConn {
 }
 
 pub(crate) struct OutTextConn {
-    pub(crate) lines: Vec<Option<(Vec<u8>, Option<Encoding>)>>,
-    pub(crate) names: Option<Vec<Option<(Vec<u8>, Encoding)>>>,
+    /// Live `STRSXP` holding all lines synced so far (often growable so
+    /// `sync_outtext_slot` can append in place when unshared).
+    pub(crate) data: Option<Global>,
+    /// Complete lines (terminated by `\n`) buffered since the last sync to `data`.
+    pub(crate) pending: Vec<Vec<u8>>,
     pub(crate) lastline: Vec<u8>,
     pub(crate) env: Option<Global>,
     pub(crate) sym: Option<Global>,
@@ -524,8 +528,8 @@ struct FifoConn {
 
 struct PipeConn {
     child: Option<std::process::Child>,
-    stdout: Option<std::process::ChildStdout>,
-    stdin: Option<std::process::ChildStdin>,
+    stdout: Option<std::io::BufReader<std::process::ChildStdout>>,
+    stdin: Option<std::io::BufWriter<std::process::ChildStdin>>,
 }
 
 struct GzFile {
@@ -1290,7 +1294,9 @@ fn close_conn(c: &mut Conn) -> Option<String> {
             c.set_status(0);
         }
         Imp::Pipe(p) => {
-            p.stdin = None;
+            if let Some(mut stdin) = p.stdin.take() {
+                let _ = stdin.flush();
+            }
             p.stdout = None;
             let status = match p.child.take() {
                 Some(mut ch) => match ch.wait() {
@@ -1885,16 +1891,21 @@ fn conn_write(c: &mut Conn, buf: &[u8], allow_intr: bool) -> std::io::Result<Wri
             Ok(WriteRes::Done(buf.len()))
         }
         Imp::Fifo(f) => {
+            let blocking = c.c.blocking != 0;
             let Some(file) = f.file.as_mut() else {
                 return Err(std::io::Error::other("connection is not open"));
             };
-            file.write(buf).map(WriteRes::Done)
+            if blocking {
+                file.write_all(buf).map(|()| WriteRes::Done(buf.len()))
+            } else {
+                file.write(buf).map(WriteRes::Done)
+            }
         }
         Imp::Pipe(p) => {
             let Some(stdin) = p.stdin.as_mut() else {
                 return Err(std::io::Error::other("cannot write to this connection"));
             };
-            stdin.write(buf).map(WriteRes::Done)
+            stdin.write_all(buf).map(|()| WriteRes::Done(buf.len()))
         }
         Imp::Sock(s) => match s.write_bytes(buf, allow_intr) {
             sock::SockWrite::Done(true) => Ok(WriteRes::Done(buf.len())),
@@ -3144,6 +3155,105 @@ pub fn rconn_fgetc(cx: &mut Cx, con: *mut RconnC) -> RResult<c_int> {
     fgetc_cx_r(cx, n, |c| conn_fgetc(c, ours))
 }
 
+pub fn rconn_fgetc_slot(cx: &mut Cx, n: i32) -> RResult<c_int> {
+    let ours = our_fgetc(cx);
+    fgetc_cx_r(cx, n, |c| conn_fgetc(c, ours))
+}
+
+/// Fill `dst` with up to `dst.len()` bytes as `Rconn_fgetc` would return them
+/// (with CR/CRLF mapped to LF, pushback/iconv/gzip/warnings respected).
+/// Returns `0` only at EOF. Callers must only use this when reading to EOF
+/// (e.g. `count.fields`) so unread tail bytes are never over-consumed.
+pub fn rconn_fgetc_chunk_slot(cx: &mut Cx, n: i32, dst: &mut [u8]) -> RResult<usize> {
+    if dst.is_empty() {
+        return Ok(0);
+    }
+    cx.check_user_interrupt()?;
+    let ours = our_fgetc(cx);
+    let mut written = 0usize;
+    loop {
+        enum Step {
+            Filled,
+            Eof,
+            Need,
+            Warn(String),
+            Msg(String),
+        }
+        let step = with_conn(cx, n, |c| {
+            while written < dst.len() {
+                if let Some((avail, is_text_ff)) = c.fast_read_avail(ours) {
+                    if avail.is_empty() {
+                        return Step::Eof;
+                    }
+                    let limit = avail.len().min(dst.len() - written);
+                    let chunk = &avail[..limit];
+                    let cr_or_ff =
+                        if is_text_ff { memchr::memchr2(b'\r', 0xFF, chunk) } else { memchr::memchr(b'\r', chunk) };
+                    match cr_or_ff {
+                        None => {
+                            dst[written..written + limit].copy_from_slice(chunk);
+                            c.fast_consume(limit);
+                            written += limit;
+                        }
+                        Some(idx) => {
+                            let b = chunk[idx];
+                            if idx > 0 {
+                                dst[written..written + idx].copy_from_slice(&chunk[..idx]);
+                                written += idx;
+                            }
+                            c.fast_consume(idx + 1);
+                            if is_text_ff && b == 0xFF {
+                                return Step::Eof;
+                            }
+                            match after_cr(c) {
+                                Ok(R_EOF) => return Step::Eof,
+                                Ok(ch) => {
+                                    dst[written] = ch as u8;
+                                    written += 1;
+                                }
+                                Err(FgetcErr::Need) => return Step::Need,
+                                Err(FgetcErr::Warn(m)) => return Step::Warn(m),
+                                Err(FgetcErr::Msg(m)) => return Step::Msg(m),
+                            }
+                        }
+                    }
+                    continue;
+                }
+                match conn_fgetc(c, ours) {
+                    Ok(R_EOF) => return Step::Eof,
+                    Ok(ch) => {
+                        dst[written] = ch as u8;
+                        written += 1;
+                    }
+                    Err(FgetcErr::Need) => return Step::Need,
+                    Err(FgetcErr::Warn(m)) => return Step::Warn(m),
+                    Err(FgetcErr::Msg(m)) => return Step::Msg(m),
+                }
+            }
+            Step::Filled
+        })?;
+        match step {
+            Step::Filled | Step::Eof => return Ok(written),
+            Step::Msg(m) => return Err(cx.error(&m)),
+            Step::Warn(m) => {
+                cx.warning(&m)?;
+                if written > 0 {
+                    return Ok(written);
+                }
+            }
+            Step::Need => {
+                if written > 0 {
+                    return Ok(written);
+                }
+                match drive_need(cx, n)? {
+                    Ok(()) => {}
+                    Err(m) => return Err(cx.error(&m)),
+                }
+            }
+        }
+    }
+}
+
 /// The address of the C API's `fgetc` method (none before it is installed,
 /// as a connection's own `c.fgetc` is then): [`conn_fgetc`]'s check that C
 /// did not replace a connection's method.
@@ -3882,16 +3992,30 @@ impl<R: GzSrc> GzReader<R> {
         self.pos += k;
         let mut avail_out = len - k as u32;
         if avail_out > 0 {
-            let got = match self.src.src_read(&mut out[k..]) {
-                Ok(m) => m as u32,
-                Err(e) if self.kind == GzKind::Con => return Err(e),
-                // (fread's error is not looked at)
-                Err(_) => 0,
-            };
-            avail_out = avail_out.wrapping_sub(got);
-            if (avail_out as i32) < 0 {
-                // return (size_t) priv->s.avail_out, undivided
-                return Ok(GzStep::Whole(avail_out as usize));
+            if self.kind == GzKind::File && (avail_out as usize) < self.buf.len() {
+                if !self.src_eof {
+                    // Refill the 16 KiB input buffer like GNU R's buffered `FILE *`
+                    // instead of issuing tiny unbuffered `read(2)` syscalls.
+                    let n = self.src.src_read(&mut self.buf).unwrap_or(0);
+                    self.pos = 0;
+                    self.end = n;
+                    let take = n.min(avail_out as usize);
+                    out[k..k + take].copy_from_slice(&self.buf[..take]);
+                    self.pos = take;
+                    avail_out -= take as u32;
+                }
+            } else {
+                let got = match self.src.src_read(&mut out[k..]) {
+                    Ok(m) => m as u32,
+                    Err(e) if self.kind == GzKind::Con => return Err(e),
+                    // (fread's error is not looked at)
+                    Err(_) => 0,
+                };
+                avail_out = avail_out.wrapping_sub(got);
+                if (avail_out as i32) < 0 {
+                    // return (size_t) priv->s.avail_out, undivided
+                    return Ok(GzStep::Whole(avail_out as usize));
+                }
             }
         }
         // (size_t) len/size: after the wrapped connection's -1 with nothing
@@ -3922,6 +4046,16 @@ impl<R: GzSrc> GzReader<R> {
     /// the stop found filling it is not reached, so the state is no error).
     #[inline(always)]
     fn read_fast(&mut self, out: &mut [u8]) -> Option<usize> {
+        if self.transparent && self.z_err == Zerr::Ok {
+            let left = self.end - self.pos;
+            if out.len() <= left {
+                out.copy_from_slice(&self.buf[self.pos..self.pos + out.len()]);
+                self.pos += out.len();
+                self.out_pos = self.out_pos.saturating_add(out.len() as u64);
+                return Some(out.len());
+            }
+            return None;
+        }
         let left = self.oend - self.opos;
         if out.len() < left {
             out.copy_from_slice(&self.obuf[self.opos..self.opos + out.len()]);
@@ -4290,20 +4424,37 @@ pub(crate) fn read_raw_buffered(
     if c.c.buff.is_null()
         && let Imp::Gz(GzFile { io: Some(GzIo::Read(r)), .. }) = &mut c.imp
     {
-        let left = r.oend - r.opos;
-        if left > need {
-            let take = left - 1;
-            let take = if dst.try_reserve(take).is_ok() {
-                take
-            } else if dst.try_reserve(need).is_ok() {
-                need
-            } else {
-                return Err("cannot allocate memory to read from connection".into());
-            };
-            dst.extend_from_slice(&r.obuf[r.opos..r.opos + take]);
-            r.opos += take;
-            r.out_pos = r.out_pos.saturating_add(take as u64);
-            return Ok(take - need);
+        if r.transparent && r.z_err == Zerr::Ok {
+            let left = r.end - r.pos;
+            if left >= need {
+                let take = if dst.try_reserve(left).is_ok() {
+                    left
+                } else if dst.try_reserve(need).is_ok() {
+                    need
+                } else {
+                    return Err("cannot allocate memory to read from connection".into());
+                };
+                dst.extend_from_slice(&r.buf[r.pos..r.pos + take]);
+                r.pos += take;
+                r.out_pos = r.out_pos.saturating_add(take as u64);
+                return Ok(take - need);
+            }
+        } else {
+            let left = r.oend - r.opos;
+            if left > need {
+                let take = left - 1;
+                let take = if dst.try_reserve(take).is_ok() {
+                    take
+                } else if dst.try_reserve(need).is_ok() {
+                    need
+                } else {
+                    return Err("cannot allocate memory to read from connection".into());
+                };
+                dst.extend_from_slice(&r.obuf[r.opos..r.opos + take]);
+                r.opos += take;
+                r.out_pos = r.out_pos.saturating_add(take as u64);
+                return Ok(take - need);
+            }
         }
     }
     let start = dst.len();
@@ -4339,14 +4490,24 @@ pub(crate) fn read_raw_buffered(
     match conn_read_raw_held(c, &mut dst[start..], 0, held, allow_intr) {
         Ok(k) if k == need => {
             if let Imp::Gz(GzFile { io: Some(GzIo::Read(r)), .. }) = &mut c.imp {
-                let left = r.oend - r.opos;
-                if left > 1 {
-                    let extra = left - 1;
-                    if dst.try_reserve(extra).is_ok() {
-                        dst.extend_from_slice(&r.obuf[r.opos..r.opos + extra]);
-                        r.opos += extra;
+                if r.transparent && r.z_err == Zerr::Ok {
+                    let extra = r.end - r.pos;
+                    if extra > 0 && dst.try_reserve(extra).is_ok() {
+                        dst.extend_from_slice(&r.buf[r.pos..r.end]);
+                        r.pos = r.end;
                         r.out_pos = r.out_pos.saturating_add(extra as u64);
                         return Ok(extra);
+                    }
+                } else {
+                    let left = r.oend - r.opos;
+                    if left > 1 {
+                        let extra = left - 1;
+                        if dst.try_reserve(extra).is_ok() {
+                            dst.extend_from_slice(&r.obuf[r.opos..r.opos + extra]);
+                            r.opos += extra;
+                            r.out_pos = r.out_pos.saturating_add(extra as u64);
+                            return Ok(extra);
+                        }
                     }
                 }
             }
@@ -4363,6 +4524,24 @@ pub(crate) fn read_raw_buffered(
     }
 }
 
+/// Whether binary reads on connection `n` can safely be batched into larger
+/// `con->read` chunks (no per-call decoder warning semantics like compressed
+/// `gzfile`/`bzfile`/`xzfile`/`gzcon` or custom C connections).
+pub(super) fn can_batch_binary_read(cx: &Cx, n: i32) -> bool {
+    let t = table(cx).slots.borrow();
+    let Some(c) = usize::try_from(n).ok().filter(|&i| i < NCONNECTIONS).and_then(|i| t[i].as_deref()) else {
+        return false;
+    };
+    if c.is_custom() {
+        return false;
+    }
+    match &c.imp {
+        Imp::File(_) | Imp::Raw(_) | Imp::Pipe(_) => true,
+        Imp::Gz(GzFile { io: Some(GzIo::Read(r)), .. }) => r.transparent && r.z_err == Zerr::Ok,
+        _ => false,
+    }
+}
+
 pub(crate) fn unread_gz(cx: &Cx, n: i32, count: usize) {
     if count == 0 {
         return;
@@ -4370,10 +4549,16 @@ pub(crate) fn unread_gz(cx: &Cx, n: i32, count: usize) {
     let mut t = table(cx).slots.borrow_mut();
     if let Some(c) = usize::try_from(n).ok().filter(|&i| i < NCONNECTIONS).and_then(|i| t[i].as_deref_mut())
         && let Imp::Gz(GzFile { io: Some(GzIo::Read(r)), .. }) = &mut c.imp
-        && r.opos >= count
     {
-        r.opos -= count;
-        r.out_pos = r.out_pos.saturating_sub(count as u64);
+        if r.transparent {
+            if r.pos >= count {
+                r.pos -= count;
+                r.out_pos = r.out_pos.saturating_sub(count as u64);
+            }
+        } else if r.opos >= count {
+            r.opos -= count;
+            r.out_pos = r.out_pos.saturating_sub(count as u64);
+        }
     }
 }
 
@@ -4491,14 +4676,14 @@ fn rconn_printf(c: &mut Conn, parts: &[&[u8]], allow_intr: bool) -> Result<(), W
         }
         Imp::OutText(ot) => {
             for part in parts {
-                for &b in *part {
-                    if b == b'\n' {
-                        ot.lines.push(Some((std::mem::take(&mut ot.lastline), None)));
-                        ot.dirty = true;
-                    } else {
-                        ot.lastline.push(b);
-                    }
+                let mut slice = *part;
+                while let Some(nl) = memchr::memchr(b'\n', slice) {
+                    ot.lastline.extend_from_slice(&slice[..nl]);
+                    ot.pending.push(std::mem::take(&mut ot.lastline));
+                    ot.dirty = true;
+                    slice = &slice[nl + 1..];
                 }
+                ot.lastline.extend_from_slice(slice);
             }
             let incomplete = !ot.lastline.is_empty();
             c.set_incomplete(incomplete);
@@ -4942,7 +5127,8 @@ fn write_to_sink_con(cx: &Cx, con_num: i32, b: &[u8]) -> bool {
         && ot.dirty
         && ot.sym.is_some()
     {
-        table(cx).dirty_outtext.set(true);
+        let t = table(cx);
+        t.dirty_outtext_mask.set(t.dirty_outtext_mask.get() | (1u128 << (con_num as u32)));
     }
     let _ = conn_fflush(slot);
     true
@@ -5613,6 +5799,151 @@ pub fn do_isatty(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     Ok(())
 }
 
+fn has_non_names_attrib(cx: &Cx, x: Ref<'_>) -> bool {
+    let Some(mut a) = x.attrib() else {
+        return false;
+    };
+    let names_sym = cx.sym(RSym::Names).as_ref();
+    while let Some(c) = a.as_cons() {
+        if c.tag() != names_sym {
+            return true;
+        }
+        a = c.cdr();
+    }
+    false
+}
+
+/// Append `pending` lines to the `STRSXP` in `data_root`, growing in place
+/// when `allow_in_place` holds and `data_root` has room, or allocating a new
+/// geometrically-sized growable `STRSXP` (copying existing `CHARSXP` pointers
+/// without re-interning). Returns `true` if `data_root` was replaced with a
+/// new `STRSXP`.
+fn append_outtext_lines(cx: &mut Cx, data_root: Root<'_>, pending: &[Vec<u8>], allow_in_place: bool) -> RResult<bool> {
+    if pending.is_empty() {
+        return Ok(false);
+    }
+    let utf8 = cx.locale().utf8;
+    cx.scope(|cx, s| {
+        let old_len = data_root.bind(cx).len().unwrap_or(0);
+        let new_len = old_len + pending.len();
+        let can_in_place = allow_in_place
+            && !data_root.bind(cx).is_altrep()
+            && !has_non_names_attrib(cx, data_root.bind(cx))
+            && cx.grow_in_place(data_root, new_len);
+        let replaced = if can_in_place {
+            if let Some(nm) = robigo_rtbuiltins::attrib::get_sym(cx, data_root.bind(cx), RSym::Names) {
+                let nm_root = s.root(cx, nm);
+                if !nm_root.bind(cx).is_altrep() && cx.grow_in_place(nm_root, new_len) {
+                    let mut ul = cx.owned_list(nm_root)?;
+                    for idx in old_len..new_len {
+                        ul.set_blank(idx);
+                    }
+                } else {
+                    let nm_std = if nm_root.bind(cx).needs_rooted_altrep() {
+                        s.capture(cx, |cx, o| cx.altrep_to_std_vec(nm_root, false, o))?
+                    } else {
+                        nm_root
+                    };
+                    let cap = (old_len.saturating_mul(2)).max(new_len).max(16);
+                    let new_nm = s.capture(cx, |cx, o| {
+                        cx.build(o, |cx| {
+                            let src = nm_std.bind(cx).as_vector::<Char<'_>>();
+                            let mut nv = cx.alloc_vector::<Char<'_>>(cap)?;
+                            let blank = cx.mk_char(b"", Encoding::Native)?;
+                            let na = cx.na_string();
+                            for idx in 0..old_len {
+                                let ch = src.and_then(|v| (idx < v.len()).then(|| v.get(idx))).unwrap_or(blank);
+                                nv.set(idx, ch);
+                            }
+                            for idx in old_len..new_len {
+                                nv.set(idx, blank);
+                            }
+                            for idx in new_len..cap {
+                                nv.set(idx, na);
+                            }
+                            if new_len < cap {
+                                nv.set_growable(new_len);
+                            }
+                            Ok(nv.finish().into())
+                        })
+                    })?;
+                    let names_sym = s.root(cx, cx.sym(RSym::Names).as_ref());
+                    cx.install_attrib(data_root, names_sym, new_nm)?;
+                }
+            }
+            false
+        } else {
+            let src_root = if data_root.bind(cx).needs_rooted_altrep() {
+                s.capture(cx, |cx, o| cx.altrep_to_std_vec(data_root, false, o))?
+            } else {
+                data_root
+            };
+            let nm_opt = match robigo_rtbuiltins::attrib::get_sym(cx, data_root.bind(cx), RSym::Names) {
+                Some(nm) => {
+                    let nr = s.root(cx, nm);
+                    if nr.bind(cx).needs_rooted_altrep() {
+                        Some(s.capture(cx, |cx, o| cx.altrep_to_std_vec(nr, false, o))?)
+                    } else {
+                        Some(nr)
+                    }
+                }
+                None => None,
+            };
+            let cap = (old_len.saturating_mul(2)).max(new_len).max(16);
+            let new_vec = s.capture(cx, |cx, o| {
+                cx.build(o, |cx| {
+                    let src = src_root.bind(cx).as_vector::<Char<'_>>();
+                    let mut v = cx.alloc_vector::<Char<'_>>(cap)?;
+                    let na = cx.na_string();
+                    for idx in 0..old_len {
+                        let ch = src.and_then(|sv| (idx < sv.len()).then(|| sv.get(idx))).unwrap_or(na);
+                        v.set(idx, ch);
+                    }
+                    for idx in old_len..cap {
+                        v.set(idx, na);
+                    }
+                    if new_len < cap {
+                        v.set_growable(new_len);
+                    }
+                    if let Some(nm_std) = nm_opt {
+                        let nsrc = nm_std.bind(cx).as_vector::<Char<'_>>();
+                        let mut nv = cx.alloc_vector::<Char<'_>>(cap)?;
+                        let blank = cx.mk_char(b"", Encoding::Native)?;
+                        for idx in 0..old_len {
+                            let ch = nsrc.and_then(|sv| (idx < sv.len()).then(|| sv.get(idx))).unwrap_or(blank);
+                            nv.set(idx, ch);
+                        }
+                        for idx in old_len..new_len {
+                            nv.set(idx, blank);
+                        }
+                        for idx in new_len..cap {
+                            nv.set(idx, na);
+                        }
+                        if new_len < cap {
+                            nv.set_growable(new_len);
+                        }
+                        let mut a = Attrs::new();
+                        a.install(Attr { tag: cx.sym(RSym::Names), value: nv.finish().into() });
+                        a.apply(cx, &mut v)?;
+                    }
+                    Ok(v.finish().into())
+                })
+            })?;
+            data_root.reset(cx).set(cx, new_vec.bind(cx));
+            true
+        };
+        let ch_slot = s.root(cx, cx.nil());
+        for (i, bytes) in pending.iter().enumerate() {
+            // R: connections.c:mkCharLocal (UTF-8 locale marks non-ASCII lines CE_UTF8)
+            let enc = if utf8 && !bytes.is_ascii() { Encoding::Utf8 } else { Encoding::Native };
+            let ch_out = ch_slot.reset(cx);
+            cx.build(ch_out, |cx| Ok(cx.mk_char(bytes, enc)?.into()))?;
+            cx.owned_list(data_root)?.set(old_len + i, ch_slot);
+        }
+        Ok(replaced)
+    })
+}
+
 /// Sync an output `textConnection`'s bound R variable in its target
 /// environment (locking it, as GNU R's `text_vfprintf` does on each newline).
 // R: connections.c:text_vfprintf
@@ -5623,40 +5954,85 @@ pub(crate) fn sync_outtext_slot(cx: &mut Cx, n: i32) -> RResult<()> {
             return Ok(());
         };
         if let Imp::OutText(ot) = &mut slot.imp
-            && ot.dirty
-            && let (Some(env_g), Some(sym_g)) = (&ot.env, &ot.sym)
+            && (ot.dirty || !ot.pending.is_empty())
+            && let Some(data_g) = &ot.data
         {
             ot.dirty = false;
-            Some((ot.lines.clone(), ot.names.clone(), cx.global(env_g.bind(cx)), cx.global(sym_g.bind(cx))))
+            let pending = std::mem::take(&mut ot.pending);
+            let data_copy = cx.global(data_g.bind(cx));
+            let binding = match (&ot.env, &ot.sym) {
+                (Some(env_g), Some(sym_g)) => Some((cx.global(env_g.bind(cx)), cx.global(sym_g.bind(cx)))),
+                _ => None,
+            };
+            Some((pending, data_copy, binding))
         } else {
             None
         }
     };
-    if let Some((lines, names, env_g, sym_g)) = update {
+    if let Some((pending, data_g, binding)) = update {
+        let mut new_data_g: Option<Global> = None;
         let r = cx.scope(|cx, s| {
-            let env = s.root(cx, env_g.bind(cx));
-            let sym = s.root(cx, sym_g.bind(cx));
-            let val_out = s.out(cx);
-            let val = val_out.root();
-            build_outtext_vec(cx, &lines, names.as_deref(), val_out)?;
-            let _ = cx.unlock_binding(sym, env);
-            cx.define_var(sym, val, env)?;
-            cx.lock_binding(sym, env)?;
+            let data_root = s.root(cx, data_g.bind(cx));
+            if let Some((ref env_g, ref sym_g)) = binding {
+                let env = s.root(cx, env_g.bind(cx));
+                let sym = s.root(cx, sym_g.bind(cx));
+                let bound_matches = cx.binding_equals_raw(sym, env, data_root);
+                let allow_in_place = bound_matches && !cx.shared(data_root.bind(cx));
+                let replaced = append_outtext_lines(cx, data_root, &pending, allow_in_place)?;
+                if replaced {
+                    new_data_g = Some(cx.global(data_root.bind(cx)));
+                }
+                if replaced || !bound_matches {
+                    let _ = cx.unlock_binding(sym, env);
+                    cx.define_var(sym, data_root, env)?;
+                    cx.lock_binding_growable(sym, env)?;
+                } else if !cx.binding_is_locked(sym, env).unwrap_or(false) {
+                    cx.lock_binding_growable(sym, env)?;
+                }
+            } else {
+                let allow_in_place = !cx.referenced(data_root.bind(cx));
+                let replaced = append_outtext_lines(cx, data_root, &pending, allow_in_place)?;
+                if replaced {
+                    new_data_g = Some(cx.global(data_root.bind(cx)));
+                }
+            }
             Ok(())
         });
-        cx.release_global(env_g);
-        cx.release_global(sym_g);
+        cx.release_global(data_g);
+        if let Some((env_g, sym_g)) = binding {
+            cx.release_global(env_g);
+            cx.release_global(sym_g);
+        }
+        if let Some(ng) = new_data_g {
+            let old = {
+                let mut slots = table(cx).slots.borrow_mut();
+                if let Some(slot) = slots.get_mut(n as usize).and_then(|s| s.as_deref_mut())
+                    && let Imp::OutText(ot) = &mut slot.imp
+                {
+                    ot.data.replace(ng)
+                } else {
+                    Some(ng)
+                }
+            };
+            if let Some(old_g) = old {
+                cx.release_global(old_g);
+            }
+        }
         r?;
     }
     Ok(())
 }
 
 pub fn flush_dirty_outtext(cx: &mut Cx) -> RResult<()> {
-    if !table(cx).dirty_outtext.replace(false) {
-        return Ok(());
-    }
-    for i in 3..NCONNECTIONS {
-        sync_outtext_slot(cx, i as i32)?;
+    let mut mask = table(cx).dirty_outtext_mask.replace(0);
+    while mask != 0 {
+        let i = mask.trailing_zeros() as i32;
+        mask &= mask - 1;
+        if let Err(e) = sync_outtext_slot(cx, i) {
+            let t = table(cx);
+            t.dirty_outtext_mask.set(t.dirty_outtext_mask.get() | mask);
+            return Err(e);
+        }
     }
     Ok(())
 }
@@ -5669,44 +6045,70 @@ fn close_outtext(cx: &mut Cx, c: &mut Conn, release: bool) -> RResult<()> {
         };
         let had_last = !ot.lastline.is_empty();
         if had_last {
-            ot.lines.push(Some((std::mem::take(&mut ot.lastline), None)));
+            ot.pending.push(std::mem::take(&mut ot.lastline));
         }
-        let u = if let (Some(env_g), Some(sym_g)) = (&ot.env, &ot.sym) {
-            Some((
-                had_last || ot.dirty,
-                ot.lines.clone(),
-                ot.names.clone(),
-                cx.global(env_g.bind(cx)),
-                cx.global(sym_g.bind(cx)),
-            ))
-        } else {
-            None
-        };
+        let pending = std::mem::take(&mut ot.pending);
+        let need_write = had_last || ot.dirty || !pending.is_empty();
         ot.dirty = false;
-        u
+        let data_copy = ot.data.as_ref().map(|g| cx.global(g.bind(cx)));
+        let binding = match (&ot.env, &ot.sym) {
+            (Some(env_g), Some(sym_g)) => Some((cx.global(env_g.bind(cx)), cx.global(sym_g.bind(cx)))),
+            _ => None,
+        };
+        if binding.is_some() || need_write { Some((need_write, pending, data_copy, binding)) } else { None }
     };
     c.set_incomplete(false);
-    if let Some((need_write, lines, names, env_g, sym_g)) = update {
+    if let Some((need_write, pending, data_copy, binding)) = update {
+        let mut new_data_g: Option<Global> = None;
         let r = cx.scope(|cx, s| {
-            let env = s.root(cx, env_g.bind(cx));
-            let sym = s.root(cx, sym_g.bind(cx));
-            let _ = cx.unlock_binding(sym, env);
-            if need_write {
-                let val_out = s.out(cx);
-                let val = val_out.root();
-                build_outtext_vec(cx, &lines, names.as_deref(), val_out)?;
-                cx.define_var(sym, val, env)?;
+            let binding_roots = binding.as_ref().map(|(e, sy)| (s.root(cx, e.bind(cx)), s.root(cx, sy.bind(cx))));
+            if need_write && let Some(ref dg) = data_copy {
+                let data_root = s.root(cx, dg.bind(cx));
+                if let Some((env, sym)) = binding_roots {
+                    let bound_matches = cx.binding_equals_raw(sym, env, data_root);
+                    let allow_in_place = bound_matches && !cx.shared(data_root.bind(cx));
+                    let replaced = append_outtext_lines(cx, data_root, &pending, allow_in_place)?;
+                    if replaced {
+                        new_data_g = Some(cx.global(data_root.bind(cx)));
+                    }
+                    let _ = cx.unlock_binding(sym, env);
+                    if replaced || !bound_matches {
+                        cx.define_var(sym, data_root, env)?;
+                    }
+                } else {
+                    let allow_in_place = !cx.referenced(data_root.bind(cx));
+                    let replaced = append_outtext_lines(cx, data_root, &pending, allow_in_place)?;
+                    if replaced {
+                        new_data_g = Some(cx.global(data_root.bind(cx)));
+                    }
+                }
+            } else if let Some((env, sym)) = binding_roots {
+                let _ = cx.unlock_binding(sym, env);
             }
             Ok(())
         });
-        cx.release_global(env_g);
-        cx.release_global(sym_g);
+        if let Some(dg) = data_copy {
+            cx.release_global(dg);
+        }
+        if let Some((env_g, sym_g)) = binding {
+            cx.release_global(env_g);
+            cx.release_global(sym_g);
+        }
+        if let Some(ng) = new_data_g {
+            let old = if let Imp::OutText(ot) = &mut c.imp { ot.data.replace(ng) } else { Some(ng) };
+            if let Some(old_g) = old {
+                cx.release_global(old_g);
+            }
+        }
         r?;
     }
     if release {
         let Imp::OutText(ot) = &mut c.imp else {
             return Ok(());
         };
+        if let Some(data_g) = ot.data.take() {
+            cx.release_global(data_g);
+        }
         if let Some(sym_g) = ot.sym.take() {
             cx.release_global(sym_g);
         }
@@ -5925,8 +6327,8 @@ fn pipe_open(c: &mut Conn) -> OpenResult {
             Ok(ch) => ch,
             Err(e) => return Err(format!("cannot open pipe() cmd '{cmd_str}': {}", strerror(&e))),
         };
-        let stdin = if canwrite { child.stdin.take() } else { None };
-        let stdout = if canread { child.stdout.take() } else { None };
+        let stdin = if canwrite { child.stdin.take().map(std::io::BufWriter::new) } else { None };
+        let stdout = if canread { child.stdout.take().map(std::io::BufReader::new) } else { None };
         if let Imp::Pipe(p) = &mut c.imp {
             p.child = Some(child);
             p.stdin = stdin;
@@ -6023,56 +6425,32 @@ pub fn do_textconvalue(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
     crate::prims::check_arity(cx, call, args.len(), "textConnectionValue", 1, true)?;
     let i = conn_number_check(cx, args.root(0), "textConnection", "con")?;
     sync_outtext_slot(cx, i)?;
-    let (lines, names) = with_conn(cx, i, |c| -> Result<_, String> {
-        if !c.canwrite() {
-            return Err("'con' is not an output textConnection".into());
+    let data_g = {
+        let slots = table(cx).slots.borrow();
+        match usize::try_from(i).ok().filter(|&idx| idx < NCONNECTIONS).and_then(|idx| slots[idx].as_deref()) {
+            None => Err("invalid connection"),
+            Some(c) if !c.canwrite() => Err("'con' is not an output textConnection"),
+            Some(c) => match &c.imp {
+                Imp::OutText(ot) => Ok(ot.data.as_ref().map(|g| cx.global(g.bind(cx)))),
+                _ => Err("internal connection is not a textConnection"),
+            },
         }
-        let Imp::OutText(ot) = &c.imp else {
-            return Err("internal connection is not a textConnection".into());
-        };
-        Ok((ot.lines.clone(), ot.names.clone()))
-    })?
-    .map_err(|m| cx.error(&m))?;
-    build_outtext_vec(cx, &lines, names.as_deref(), out)
-}
-
-fn build_outtext_vec(
-    cx: &mut Cx,
-    lines: &[Option<(Vec<u8>, Option<Encoding>)>],
-    names: Option<&[Option<(Vec<u8>, Encoding)>]>,
-    out: Out<'_>,
-) -> RResult<()> {
-    let utf8 = cx.locale().utf8;
-    cx.build(out, |cx| {
-        let mut v = cx.alloc_vector::<Char<'_>>(lines.len())?;
-        for (idx, line) in lines.iter().enumerate() {
-            let ch = match line {
-                Some((bytes, Some(enc))) => cx.mk_char(bytes, *enc)?,
-                Some((bytes, None)) => {
-                    // R: connections.c:mkCharLocal (UTF-8 locale marks non-ASCII lines CE_UTF8)
-                    let enc = if utf8 && !bytes.is_ascii() { Encoding::Utf8 } else { Encoding::Native };
-                    cx.mk_char(bytes, enc)?
-                }
-                None => cx.na_string(),
-            };
-            v.set(idx, ch);
-        }
-        if let Some(ns) = names {
-            let mut nv = cx.alloc_vector::<Char<'_>>(lines.len())?;
-            for idx in 0..lines.len() {
-                let ch = match ns.get(idx) {
-                    Some(Some((bytes, enc))) => cx.mk_char(bytes, *enc)?,
-                    Some(None) => cx.na_string(),
-                    None => cx.mk_char(b"", Encoding::Native)?,
-                };
-                nv.set(idx, ch);
-            }
-            let mut a = Attrs::new();
-            a.install(Attr { tag: cx.sym(RSym::Names), value: nv.finish().into() });
-            a.apply(cx, &mut v)?;
-        }
-        Ok(v.finish().into())
-    })
+    }
+    .map_err(|m| cx.error(m))?;
+    if let Some(dg) = data_g {
+        cx.scope(|cx, s| {
+            let val = s.root(cx, dg.bind(cx));
+            // Mark immutable so subsequent writes to `con` never mutate the
+            // snapshot returned by `textConnectionValue()`.
+            cx.mark_not_mutable(val);
+            out.set(cx, val.bind(cx));
+            Ok(())
+        })?;
+        cx.release_global(dg);
+    } else {
+        cx.build(out, |cx| Ok(cx.alloc_vector::<Char<'_>>(0)?.finish().into()))?;
+    }
+    Ok(())
 }
 
 // R: connections.c:do_gzcon
@@ -6381,22 +6759,35 @@ pub fn do_writelines(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
             let mut slots = table(cx).slots.borrow_mut();
             match usize::try_from(n).ok().and_then(|i| slots.get_mut(i)).and_then(|s| s.as_deref_mut()) {
                 None => Err(WriteErr::Msg("invalid connection".to_string())),
-                Some(c) if matches!(c.imp, Imp::Sock(_)) => (|| -> Result<(), WriteErr> {
-                    let mut buf = Vec::new();
-                    for i in 0..text.len() {
-                        let line = translate_char0(cx, text.get(i), use_bytes);
-                        if !buf.is_empty() && buf.len() + line.len() + sep.len() > 65536 {
-                            rconn_printf(c, &[&buf], allow_intr)?;
-                            buf.clear();
+                Some(c)
+                    if matches!(
+                        c.imp,
+                        Imp::Sock(_)
+                            | Imp::Pipe(_)
+                            | Imp::Fifo(_)
+                            | Imp::Gz(_)
+                            | Imp::Bz(_)
+                            | Imp::Xz(_)
+                            | Imp::Gzcon(_)
+                    ) || c.outconv.is_some() =>
+                {
+                    (|| -> Result<(), WriteErr> {
+                        let mut buf = Vec::with_capacity(65536.min(text.len().saturating_mul(16).max(64)));
+                        for i in 0..text.len() {
+                            let line = translate_char0(cx, text.get(i), use_bytes);
+                            if !buf.is_empty() && buf.len() + line.len() + sep.len() > 65536 {
+                                rconn_printf(c, &[&buf], allow_intr)?;
+                                buf.clear();
+                            }
+                            buf.extend_from_slice(&line);
+                            buf.extend_from_slice(&sep);
                         }
-                        buf.extend_from_slice(&line);
-                        buf.extend_from_slice(&sep);
-                    }
-                    if !buf.is_empty() {
-                        rconn_printf(c, &[&buf], allow_intr)?;
-                    }
-                    Ok(())
-                })(),
+                        if !buf.is_empty() {
+                            rconn_printf(c, &[&buf], allow_intr)?;
+                        }
+                        Ok(())
+                    })()
+                }
                 Some(c) => (0..text.len()).try_for_each(|i| {
                     rconn_printf(c, &[&translate_char0(cx, text.get(i), use_bytes), &sep], allow_intr)
                 }),

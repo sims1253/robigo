@@ -402,7 +402,8 @@ impl Cx {
                 let mut list = iso.nil;
                 for s in frame::bindings(r, iso.nil).into_iter().rev() {
                     let l = Loc::of_slot(s);
-                    let c = iso.core().alloc_node(LISTSXP, l.raw(iso), list, s.sym())?;
+                    let v = l.raw_exposed(iso);
+                    let c = iso.core().alloc_node(LISTSXP, v, list, s.sym())?;
                     c.set_gp(l.bits(iso) & (ACTIVE_BINDING | BINDING_LOCK | ASSIGNMENT_PENDING | 15));
                     list = c;
                 }
@@ -450,19 +451,27 @@ impl Cx {
             Ok(None) => return Ok(false),
             Err(k) => return Err(super::special_error(self, k)),
         };
-        // SAFETY: found in this interval.
+        // SAFETY: found in this interval. Exposing the binding cell to callers
+        // (e.g. `R_findVarLocInFrame` / `STARTASSIGN`) must flush any deferred
+        // `GROWABLE_LOCK` mutability barrier first.
         let cell = match unsafe { l.at() } {
             At::FrameSlot(sl) => self.cell_back(sl)?,
             // SAFETY: not a slot: the location's object (a cell or a base
             // binding's symbol), live, reachable from the rooted frame.
-            _ => unsafe { l.object() },
+            _ => unsafe {
+                let _ = l.held_exposed(iso);
+                l.object()
+            },
         };
         // SAFETY: the cell (or symbol) is reachable from the rooted frame.
         out.set(self, unsafe { Ref::from_sexp(cell, self) });
         Ok(true)
     }
 
-    fn cell_back(&mut self, s: SlotRef) -> RResult<Sexp> {
+    /// Promote a slot to cell-backed (`CELL`), preserving its current value's
+    /// refcount (without flushing `GROWABLE_LOCK`). Used internally by
+    /// `lock_binding_growable` so growably-locked slots bypass `frame_slot_raw`.
+    pub(super) fn cell_back_raw(&mut self, s: SlotRef) -> RResult<Sexp> {
         // SAFETY: a bound slot found in this interval.
         if unsafe { s.kind() } == CELL {
             // SAFETY: as above: a cell slot's `val` is its cell.
@@ -496,6 +505,15 @@ impl Cx {
         })
     }
 
+    fn cell_back(&mut self, s: SlotRef) -> RResult<Sexp> {
+        let cell = self.cell_back_raw(s)?;
+        // SAFETY: `cell` is a live binding cell just obtained from `s`.
+        unsafe {
+            let _ = Loc::cell(cell).held_exposed(self.iso());
+        }
+        Ok(cell)
+    }
+
     /// Like [`Cx::var_loc_value`], but writes `R_UnboundValue` for an active
     /// binding without calling its function (GNU R's `BINDING_VALUE` macro in
     /// `eval.c:STARTASSIGN`).
@@ -509,7 +527,7 @@ impl Cx {
         let l = if c.sexptype() == SYMSXP { Loc::base(c.sexp()) } else { Loc::cell(c.sexp()) };
         // SAFETY: `cell` is rooted and its type and isolate ownership were checked above.
         unsafe {
-            let v = if l.bits(iso) & super::ACTIVE_BINDING != 0 { self.unbound().sexp() } else { l.raw(iso) };
+            let v = if l.bits(iso) & super::ACTIVE_BINDING != 0 { self.unbound().sexp() } else { l.raw_exposed(iso) };
             out.set(self, Ref::from_sexp(v, self));
         }
     }

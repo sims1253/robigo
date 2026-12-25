@@ -411,31 +411,120 @@ fn read_fixed_string(
 ) -> RResult<Option<Vec<u8>>> {
     let mut buf = Vec::with_capacity(len.min(1 << 16));
     if utf8 {
-        for i in 0..len {
-            let mut b = [0u8; 1];
-            if read_bytes(cx, ncon, &mut b)? == 0 {
-                if i == 0 {
-                    return Ok(None);
+        if super::can_batch_binary_read(cx, ncon) {
+            // Each UTF-8 character is at least 1 byte, so reading at most
+            // `len - chars_read` bytes at a time can never over-read past `len`
+            // characters. Only used on non-warning-emitting streams (`File`,
+            // `Raw`, `Pipe`, transparent `Gz`) so compressed decoder warnings
+            // match GNU R's byte-by-byte request counts.
+            let mut tmp = [0u8; 16384];
+            let mut chars_read = 0usize;
+            while chars_read < len {
+                let want = (len - chars_read).min(tmp.len());
+                let m = read_bytes(cx, ncon, &mut tmp[..want])?;
+                if m == 0 {
+                    if chars_read == 0 {
+                        return Ok(None);
+                    }
+                    break;
                 }
-                break;
+                if m < 0 {
+                    // (-1: the byte stays 0)
+                    buf.push(0);
+                    if *warn_on_nul {
+                        *warn_on_nul = false;
+                        cx.warning("truncating string with embedded nuls")?;
+                    }
+                    chars_read += 1;
+                    continue;
+                }
+                let got = m as usize;
+                let chunk = &tmp[..got];
+                let mut p = 0usize;
+                while p < chunk.len() {
+                    let start = p;
+                    while p < chunk.len() && chunk[p] < 0x80 && chunk[p] != 0 {
+                        p += 1;
+                    }
+                    if p > start {
+                        buf.extend_from_slice(&chunk[start..p]);
+                        chars_read += p - start;
+                    }
+                    if p >= chunk.len() {
+                        break;
+                    }
+                    let b = chunk[p];
+                    if b == 0 {
+                        buf.push(0);
+                        if *warn_on_nul {
+                            *warn_on_nul = false;
+                            cx.warning("truncating string with embedded nuls")?;
+                        }
+                        p += 1;
+                        chars_read += 1;
+                    } else {
+                        let clen = utf8clen(b);
+                        if clen == 1 {
+                            buf.push(b);
+                            p += 1;
+                            chars_read += 1;
+                        } else if p + clen <= chunk.len() {
+                            let mb = &chunk[p..p + clen];
+                            // NB: this only checks validity of multi-byte characters
+                            if robigo_text::mbrtowc_utf8(mb, 0).0 < 0 {
+                                return Err(cx.error("invalid UTF-8 input in readChar()"));
+                            }
+                            buf.extend_from_slice(mb);
+                            p += clen;
+                            chars_read += 1;
+                        } else {
+                            let q = buf.len();
+                            let have = chunk.len() - p;
+                            buf.extend_from_slice(&chunk[p..]);
+                            buf.resize(q + clen, 0);
+                            let tail = read_bytes(cx, ncon, &mut buf[q + have..])?;
+                            if tail < (clen - have) as c_int {
+                                return Err(cx.error("invalid UTF-8 input in readChar()"));
+                            }
+                            if robigo_text::mbrtowc_utf8(&buf[q..], 0).0 < 0 {
+                                return Err(cx.error("invalid UTF-8 input in readChar()"));
+                            }
+                            p = chunk.len();
+                            chars_read += 1;
+                        }
+                    }
+                }
+                if got < want {
+                    break;
+                }
             }
-            // (-1: the byte stays 0)
-            let clen = utf8clen(b[0]);
-            buf.push(b[0]);
-            if clen > 1 {
-                let q = buf.len() - 1;
-                buf.resize(q + clen, 0);
-                let m = read_bytes(cx, ncon, &mut buf[q + 1..])?;
-                if m < clen as c_int - 1 {
-                    return Err(cx.error("invalid UTF-8 input in readChar()"));
+        } else {
+            for i in 0..len {
+                let mut b = [0u8; 1];
+                if read_bytes(cx, ncon, &mut b)? == 0 {
+                    if i == 0 {
+                        return Ok(None);
+                    }
+                    break;
                 }
-                // NB: this only checks validity of multi-byte characters
-                if robigo_text::mbrtowc_utf8(&buf[q..], 0).0 < 0 {
-                    return Err(cx.error("invalid UTF-8 input in readChar()"));
+                // (-1: the byte stays 0)
+                let clen = utf8clen(b[0]);
+                buf.push(b[0]);
+                if clen > 1 {
+                    let q = buf.len() - 1;
+                    buf.resize(q + clen, 0);
+                    let m = read_bytes(cx, ncon, &mut buf[q + 1..])?;
+                    if m < clen as c_int - 1 {
+                        return Err(cx.error("invalid UTF-8 input in readChar()"));
+                    }
+                    // NB: this only checks validity of multi-byte characters
+                    if robigo_text::mbrtowc_utf8(&buf[q..], 0).0 < 0 {
+                        return Err(cx.error("invalid UTF-8 input in readChar()"));
+                    }
+                } else if b[0] == 0 && *warn_on_nul {
+                    *warn_on_nul = false;
+                    cx.warning("truncating string with embedded nuls")?;
                 }
-            } else if b[0] == 0 && *warn_on_nul {
-                *warn_on_nul = false;
-                cx.warning("truncating string with embedded nuls")?;
             }
         }
     } else {
@@ -915,75 +1004,48 @@ pub fn do_textconnection(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root
     } else if open[0] == b'w' || open[0] == b'a' {
         let mode_str = String::from_utf8_lossy(&open).into_owned();
         let stext_type = args.get(cx, 1).sexptype();
-        let (out_desc, sym_opt, init_lines, init_names) = if stext_type == robigo_heap::types::NILSXP {
-            (b"NULL".to_vec(), None, Vec::new(), None)
+        let (out_desc, sym_opt, data_g) = if stext_type == robigo_heap::types::NILSXP {
+            let dg = cx.scope(|cx, s| {
+                let v = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_vector::<Char<'_>>(0)?.finish().into())))?;
+                Ok(cx.global(v.bind(cx)))
+            })?;
+            (b"NULL".to_vec(), None, dg)
         } else if let Some(v) = args.get(cx, 1).as_vector::<Char<'_>>()
             && v.len() == 1
         {
             let Some(name_bytes) = text_bytes(cx, v.get(0), 1) else {
                 return Err(cx.error(BYTES_REFUSED));
             };
-            let (sym_g, lines, names) = cx.scope(
-                |cx,
-                 s|
-                 -> RResult<(
-                    robigo_rtcore::Global,
-                    Vec<Option<(Vec<u8>, Option<Encoding>)>>,
-                    Option<Vec<Option<(Vec<u8>, Encoding)>>>,
-                )> {
-                    let sym = cx.install_rooted(s, &name_bytes)?;
-                    let venv_root = args.root(3);
-                    let mut lines = Vec::new();
-                    let mut names = None;
-                    if mode_str == "w" {
+            let (sym_g, data_g) = cx.scope(|cx, s| -> RResult<(robigo_rtcore::Global, robigo_rtcore::Global)> {
+                let sym = cx.install_rooted(s, &name_bytes)?;
+                let venv_root = args.root(3);
+                let val_root = if mode_str == "w" {
+                    let val_out = s.out(cx);
+                    let val = val_out.root();
+                    cx.build(val_out, |cx| Ok(cx.alloc_vector::<Char<'_>>(0)?.finish().into()))?;
+                    cx.define_var(sym, val, venv_root)?;
+                    val
+                } else {
+                    // append mode: find existing character vector in venv frame
+                    let found_out = s.out(cx);
+                    let found = found_out.root();
+                    cx.find_var_in_frame3(venv_root, sym, true, found_out)?;
+                    let val = if found.bind(cx).sexptype() == STRSXP {
+                        found
+                    } else {
+                        cx.warning("text connection: appending to a non-existent char vector")?;
                         let val_out = s.out(cx);
                         let val = val_out.root();
                         cx.build(val_out, |cx| Ok(cx.alloc_vector::<Char<'_>>(0)?.finish().into()))?;
                         cx.define_var(sym, val, venv_root)?;
-                    } else {
-                        // append mode: find existing character vector in venv frame
-                        let found_out = s.out(cx);
-                        let found = found_out.root();
-                        cx.find_var_in_frame3(venv_root, sym, true, found_out)?;
-                        let is_existing_str = found.bind(cx).sexptype() == STRSXP;
-                        if is_existing_str {
-                            if let Some(sv) = found.bind(cx).as_vector::<Char<'_>>() {
-                                for idx in 0..sv.len() {
-                                    let ch = sv.get(idx);
-                                    if ch == cx.na_string() {
-                                        lines.push(None);
-                                    } else {
-                                        lines.push(Some((ch.bytes().to_vec(), Some(ch.enc()))));
-                                    }
-                                }
-                            }
-                            let names_ref =
-                                robigo_rtbuiltins::attrib::get_attrib(cx, found.bind(cx), b"names").ok().flatten();
-                            if let Some(nv) = names_ref.and_then(|r| r.as_vector::<Char<'_>>()) {
-                                let mut nvec = Vec::with_capacity(nv.len());
-                                for idx in 0..nv.len() {
-                                    let ch = nv.get(idx);
-                                    if ch == cx.na_string() {
-                                        nvec.push(None);
-                                    } else {
-                                        nvec.push(Some((ch.bytes().to_vec(), ch.enc())));
-                                    }
-                                }
-                                names = Some(nvec);
-                            }
-                        } else {
-                            cx.warning("text connection: appending to a non-existent char vector")?;
-                            let val_out = s.out(cx);
-                            let val = val_out.root();
-                            cx.build(val_out, |cx| Ok(cx.alloc_vector::<Char<'_>>(0)?.finish().into()))?;
-                            cx.define_var(sym, val, venv_root)?;
-                        }
-                        cx.lock_binding(sym, venv_root)?;
-                    }
-                    Ok((cx.global(sym.bind(cx)), lines, names))
-                },
-            )?;
-            (name_bytes, Some(sym_g), lines, names)
+                        val
+                    };
+                    cx.lock_binding(sym, venv_root)?;
+                    val
+                };
+                Ok((cx.global(sym.bind(cx)), cx.global(val_root.bind(cx))))
+            })?;
+            (name_bytes, Some(sym_g), data_g)
         } else {
             return Err(cx.error("invalid 'text' argument"));
         };
@@ -993,8 +1055,8 @@ pub fn do_textconnection(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root
             &out_desc,
             &mode_str,
             super::Imp::OutText(super::OutTextConn {
-                lines: init_lines,
-                names: init_names,
+                data: Some(data_g),
+                pending: Vec::new(),
                 lastline: Vec::new(),
                 env: Some(env_g),
                 sym: sym_opt,

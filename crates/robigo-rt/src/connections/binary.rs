@@ -111,6 +111,36 @@ impl Source<'_> {
     }
 
     // R: connections.c:do_readbin
+    /// Batched read for non-default element sizes (`size != sizedef`) on
+    /// streams without per-call decoder warning semantics: reads in
+    /// [`BLOCK`]-element chunks instead of one element per call.
+    fn read_checked(&mut self, cx: &mut Cx, size: usize, n: usize, out: &mut Vec<u8>) -> RResult<usize> {
+        match self {
+            Source::Raw { .. } => Ok(self.read(cx, size, n, out)? as usize),
+            Source::Conn(ncon) => {
+                let (ncon, mut m, mut n0) = (*ncon, 0usize, n);
+                while n0 > 0 {
+                    let n1 = n0.min(BLOCK);
+                    let at = out.len();
+                    out.resize(at + n1 * size, 0);
+                    let m0 = read_sized(cx, ncon, &mut out[at..], size)?;
+                    if m0 > n1 {
+                        out.truncate(at);
+                        return Err(cx.error("error reading from the connection"));
+                    }
+                    m += m0;
+                    if m0 < n1 {
+                        out.truncate(at + m0 * size);
+                        break;
+                    }
+                    n0 -= n1;
+                }
+                Ok(m)
+            }
+        }
+    }
+
+    // R: connections.c:do_readbin
     fn read_one(&mut self, cx: &mut Cx, size: usize, out: &mut Vec<u8>) -> RResult<bool> {
         let Source::Conn(ncon) = *self else { return Ok(self.read(cx, size, 1, out)? == 1) };
         let at = out.len();
@@ -360,8 +390,14 @@ fn read_bin(cx: &mut Cx, src: &mut Source, what: &[u8], n: usize, size: i32, sig
     let m = if size == sizedef {
         let m = src.read(cx, size, n, &mut bytes)?;
         lengthgets(cx, m, n, size, &mut bytes)?
+    } else if match *src {
+        Source::Raw { .. } => true,
+        Source::Conn(ncon) => super::can_batch_binary_read(cx, ncon),
+    } {
+        src.read_checked(cx, size, n, &mut bytes)?
     } else {
-        // element by element, as `con->read(&u, size, 1, con)`
+        // element by element, as `con->read(&u, size, 1, con)` (preserves
+        // exact warning counts on compressed/corrupt streams)
         let mut m = 0;
         while m < n && src.read_one(cx, size, &mut bytes)? {
             m += 1;
