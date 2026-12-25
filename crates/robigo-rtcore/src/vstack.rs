@@ -131,8 +131,8 @@ impl Slot {
     /// Whether the slot holds the object `x`. (The word first: it tells
     /// almost every slot apart by itself, where a tag seldom does.)
     #[inline(always)]
-    pub fn holds(self, x: Sexp) -> bool {
-        self.word == x.as_ptr() && self.tag == Tag::Object as u64
+    pub fn holds(self, x: crate::Ref<'_>) -> bool {
+        self.word == x.sexp().as_ptr() && self.tag == Tag::Object as u64
     }
     /// A mark the evaluator leaves on its own slots: a word that is neither
     /// an object (nothing traces it) nor a value ([`Slot::tag`] names no

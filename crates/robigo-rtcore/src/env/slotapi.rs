@@ -518,7 +518,7 @@ impl Cx {
     /// binding without calling its function (GNU R's `BINDING_VALUE` macro in
     /// `eval.c:STARTASSIGN`).
     // R: eval.c:BINDING_VALUE
-    #[inline]
+    #[inline(always)]
     pub fn var_loc_value_non_active(&self, cell: Root<'_>, out: Out<'_>) {
         let c = cell.bind(self);
         assert!(matches!(c.sexptype(), LISTSXP | SYMSXP), "robigo: not a binding cell");
