@@ -127,6 +127,7 @@ fn print_typed_matrix(
     warnings: &mut Vec<(usize, &'static str)>,
 ) -> Result<(), String> {
     let dec_warn = robigo_text::num::decimal_mark_warning(dec, pp);
+    debug_assert!(!print_ij || offset.saturating_add(c.saturating_mul(r)) <= elts.len());
     let gap = data.gap;
     // _PRINT_INIT_rl_rn
     let mut rlabw = match &labels.rl {
@@ -338,6 +339,13 @@ fn count(n: usize, one: &str, many: &str) -> String {
     format!(" {n} {}", if n == 1 { one } else { many })
 }
 
+/// Maximum number of elements read when printing an `r x c` matrix under `max`:
+/// `print_typed_matrix` formats column widths over all `r` rows of each displayed
+/// column `0..c.min(max)` (matching GNU R's `printarray.c:_COMPUTE_W_`).
+fn needed_matrix_elements(r: usize, c: usize, max: usize, total: usize) -> usize {
+    c.min(max).saturating_mul(r).min(total)
+}
+
 // R: printarray.c:printMatrix
 #[allow(clippy::too_many_arguments)]
 pub fn print_matrix(
@@ -351,7 +359,8 @@ pub fn print_matrix(
     out: &mut Vec<u8>,
     warnings: &mut Vec<(usize, &'static str)>,
 ) -> Result<(), String> {
-    let elts = Elts::of(cx, x, x.len().unwrap_or(0));
+    let needed = needed_matrix_elements(r, c, data.max, x.len().unwrap_or(0));
+    let elts = Elts::of(cx, x, needed);
     print_matrix_of(cx, &elts, (r, c), quote, right, labels, data, out, warnings)
 }
 
@@ -422,6 +431,37 @@ fn type_name(t: u8) -> &'static str {
     }
 }
 
+struct SliceBounds {
+    max_reached: bool,
+    nb_pr: usize,
+    nc_last: usize,
+    nr_last: usize,
+}
+
+fn array_slice_bounds(nr: usize, nc: usize, nb: usize, max: usize) -> SliceBounds {
+    let b = nr.saturating_mul(nc);
+    let max_reached = b > 0 && max / b < nb;
+    let (nb_pr, nc_last, nr_last) = if max_reached {
+        // (GNU R's int arithmetic: with max 0 no slice is printed)
+        let (m, bi, nci) = (max as i64, b as i64, nc as i64);
+        let mut nb_pr = (m + bi - 1) / bi;
+        // the last slice uses only nr_last rows (floor: nc could be huge)
+        let ne_last = m - bi * (nb_pr - 1);
+        let mut nc_last = if ne_last < nci { ne_last } else { nci };
+        let mut nr_last = if ne_last < nci { 1 } else { ne_last / nci };
+        if nr_last == 0 {
+            nb_pr -= 1;
+            nc_last = nci;
+            nr_last = nr as i64;
+        }
+        (nb_pr.max(0) as usize, nc_last.max(0) as usize, nr_last.max(0) as usize)
+    } else {
+        // print something when dim = c(a, b, 0)
+        (if nb > 0 { nb } else { 1 }, nc, nr)
+    };
+    SliceBounds { max_reached, nb_pr, nc_last, nr_last }
+}
+
 /// `printArray(x, dim, quote, right, dimnames)`: a 1-d array as a vector,
 /// a matrix (its dimnames' labels, `right` ignored as GNU R ignores it),
 /// or each `, , k` slice of the first two extents as a matrix, headed by
@@ -444,7 +484,28 @@ pub fn print_array(
         crate::print::print_vector(cx, x, true, quote, data, out, warnings);
         return Ok(());
     }
-    let elts = Elts::of(cx, x, x.len().unwrap_or(0));
+    let total = x.len().unwrap_or(0);
+    let needed = if ndim == 2 {
+        let r = dims[0].max(0) as usize;
+        let c = dims[1].max(0) as usize;
+        needed_matrix_elements(r, c, data.max, total)
+    } else {
+        let nr = dims[0].max(0) as usize;
+        let nc = dims[1].max(0) as usize;
+        let b = nr.saturating_mul(nc);
+        let nb: usize = dims[2..].iter().map(|&d| d.max(0) as usize).product();
+        let sb = array_slice_bounds(nr, nc, nb, data.max);
+        if nb == 0 || sb.nb_pr == 0 {
+            0
+        } else {
+            // Prior slices read all `b = nr * nc` elements; the final slice
+            // formats column widths across all `nr` rows of each displayed
+            // column `0..sb.nc_last` (matching `print_typed_matrix`), hence
+            // `sb.nc_last * nr` rather than `sb.nc_last * sb.nr_last`.
+            (sb.nb_pr - 1).saturating_mul(b).saturating_add(sb.nc_last.saturating_mul(nr)).min(total)
+        }
+    };
+    let elts = Elts::of(cx, x, needed);
     print_array_of(cx, &elts, x.sexptype(), dims, quote, right, dimnames, data, out, warnings)
 }
 
@@ -482,26 +543,7 @@ pub(crate) fn print_array_of(
     let labels = Labels { rl: dn0, cl: dn1, rn, cn };
     // nb: the number of matrix slices x[, , *, ...]
     let nb: usize = dims[2..].iter().map(|&d| d.max(0) as usize).product();
-    let max = data.max;
-    let max_reached = b > 0 && max / b < nb;
-    let (nb_pr, nc_last, nr_last) = if max_reached {
-        // (GNU R's int arithmetic: with max 0 no slice is printed)
-        let (m, bi, nci) = (max as i64, b as i64, nc as i64);
-        let mut nb_pr = (m + bi - 1) / bi;
-        // the last slice uses only nr_last rows (floor: nc could be huge)
-        let ne_last = m - bi * (nb_pr - 1);
-        let mut nc_last = if ne_last < nci { ne_last } else { nci };
-        let mut nr_last = if ne_last < nci { 1 } else { ne_last / nci };
-        if nr_last == 0 {
-            nb_pr -= 1;
-            nc_last = nci;
-            nr_last = nr as i64;
-        }
-        (nb_pr.max(0) as usize, nc_last.max(0) as usize, nr_last.max(0) as usize)
-    } else {
-        // print something when dim = c(a, b, 0)
-        (if nb > 0 { nb } else { 1 }, nc, nr)
-    };
+    let SliceBounds { max_reached, nb_pr, nc_last, nr_last } = array_slice_bounds(nr, nc, nb, data.max);
     let q = if quote { b'"' } else { 0 };
     for i in 0..nb_pr {
         let do_ij = nb > 0;

@@ -3068,18 +3068,37 @@ impl Cx {
         // mark (`lockable`; each may allocate and collect)
         // SAFETY: a rooted object.
         if bindings && r.sexptype() == ENVSXP && unsafe { kind(self.iso(), r.sexp()) } == Kind::Frame {
+            // Scan main slots and overflow block once in O(N) instead of
+            // rebuilding and sorting `frame::bindings` on every pending slot.
+            // SAFETY: `env` is a rooted slot frame.
+            let cap = unsafe { layout::capacity(env.bind(self).sexp()) };
+            for index in 0..cap {
+                let r = env.bind(self).sexp();
+                let sl = SlotRef { owner: r, index };
+                // SAFETY: `r` is a rooted slot frame and `index < cap`.
+                if unsafe { matches!(sl.kind(), DELAYED | FORCED | ALIAS) } {
+                    self.ensure_object(sl)?;
+                }
+            }
+            let mut idx = 0usize;
             loop {
                 let iso = self.iso();
                 let r = env.bind(self).sexp();
-                // SAFETY: a rooted slot frame, read without running code.
-                let pending = unsafe {
-                    frame::bindings(r, iso.nil).into_iter().find(|s| matches!(s.kind(), DELAYED | FORCED | ALIAS))
-                };
-                match pending {
-                    Some(s) => {
-                        self.ensure_object(s)?;
-                    }
-                    None => break,
+                // SAFETY: `r` is a rooted slot frame.
+                let b = unsafe { layout::get(r, layout::OFF_OVERFLOW) };
+                if b == iso.nil {
+                    break;
+                }
+                // SAFETY: `b` is a live overflow block of `r`.
+                let n = unsafe { layout::counter(b) as usize };
+                if idx >= n {
+                    break;
+                }
+                let sl = SlotRef { owner: b, index: idx };
+                idx += 1;
+                // SAFETY: `b` is a live overflow block and `sl.index < n`.
+                if unsafe { matches!(sl.kind(), DELAYED | FORCED | ALIAS) } {
+                    self.ensure_object(sl)?;
                 }
             }
         }
@@ -3105,8 +3124,20 @@ impl Cx {
                 match kind(iso, r) {
                     Kind::Hashed(t) => hashtab::for_each_cell(t, iso.nil, |c| chain::lock_cell(c)),
                     Kind::Frame => {
-                        for sl in frame::bindings(r, iso.nil) {
-                            Loc::of_slot(sl).set_locked(iso, true);
+                        for index in 0..layout::capacity(r) {
+                            let sl = SlotRef { owner: r, index };
+                            if sl.kind() != UNBOUND {
+                                Loc::of_slot(sl).set_locked(iso, true);
+                            }
+                        }
+                        let b = layout::get(r, layout::OFF_OVERFLOW);
+                        if b != iso.nil {
+                            for index in 0..layout::counter(b) as usize {
+                                let sl = SlotRef { owner: b, index };
+                                if sl.kind() != UNBOUND {
+                                    Loc::of_slot(sl).set_locked(iso, true);
+                                }
+                            }
                         }
                     }
                     // GNU R reads a user database's FRAME, which is empty

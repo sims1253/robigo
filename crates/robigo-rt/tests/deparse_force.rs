@@ -55,3 +55,59 @@ fn deparse_forces_the_promises_it_meets_in_order() {
         );
     }
 }
+
+#[test]
+fn deparse_nlines_does_not_force_promises_past_cutoff() {
+    for p in [Profile::Eval, Profile::Bc] {
+        let mut s = session(p);
+        s.val("forced <- 0");
+        // Build a 120-element list whose elements are long enough to wrap past
+        // 2 lines well before element 100, and put an exploding promise at 100.
+        // (No base R code is loaded in this test harness: use primitives/.Internal.)
+        s.val(
+            r#"
+            xs <- .Internal(vector("list", 120L))
+            for (i in 1L:120L) {
+                if (i == 100L) {
+                    xs[[i]] <- mkprom(quote({ forced <- forced + 1; .Internal(stop(TRUE, "boom")) }))
+                } else {
+                    xs[[i]] <- "element_value_long_string"
+                }
+            }
+            "#,
+        );
+        let out = s.val(".Internal(deparse(xs, 40L, TRUE, 0L, 2L))");
+        match out {
+            Val::Str(lines) => assert_eq!(lines.len(), 2, "{p:?}: expected 2 lines"),
+            other => panic!("{p:?}: expected character(2), got {other:?}"),
+        }
+        // Element 100 must NOT have been forced.
+        assert_eq!(s.val("forced"), Val::Real(vec![0.0]), "{p:?}");
+        // Without nlines cutoff, element 100 IS forced and raises "boom".
+        assert!(s.err(".Internal(deparse(xs, 40L, TRUE, 0L, -1L))").contains("boom"), "{p:?}");
+        assert_eq!(s.val("forced"), Val::Real(vec![1.0]), "{p:?}");
+    }
+}
+
+#[test]
+fn deparse_forces_many_promises_in_exact_order() {
+    let mut s = session(Profile::Eval);
+    s.val("k <- 0L");
+    s.val("log <- .Internal(vector(\"integer\", 200L))");
+    s.val(
+        r#"
+        xs <- .Internal(vector("list", 200L))
+        for (i in 1L:200L) {
+            expr <- as.call(list(
+                quote(`{`),
+                quote(k <- k + 1L),
+                as.call(list(quote(`<-`), as.call(list(quote(`[[`), quote(log), quote(k))), i)),
+                i
+            ))
+            xs[[i]] <- mkprom(expr)
+        }
+        "#,
+    );
+    let _ = s.val(".Internal(deparse(xs, 60L, TRUE, 0L, -1L))");
+    assert_eq!(s.val(".Internal(identical(log, 1L:200L, TRUE, TRUE, TRUE, TRUE, FALSE))"), Val::Lgl(vec![1]));
+}

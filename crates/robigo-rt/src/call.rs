@@ -1288,6 +1288,7 @@ fn reads_by_element(name: &str) -> bool {
             | "duplicated"
             | "anyDuplicated"
             | "unclass"
+            | "deparse"
     )
 }
 
