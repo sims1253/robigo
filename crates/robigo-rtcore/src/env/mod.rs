@@ -805,6 +805,41 @@ impl Loc {
         }
     }
 
+    /// Like [`Loc::held`], for paths that expose the bound object outside the
+    /// environment's own internals: if the binding is locked and non-active
+    /// (such as an `OutTextConn` binding locked via `lock_binding_growable`),
+    /// marks the object not-mutable before returning it.
+    ///
+    /// # Safety
+    /// As for [`Loc::bits`].
+    #[inline(always)]
+    unsafe fn held_exposed(self, iso: &Isolate) -> Held {
+        // SAFETY: the caller's contract.
+        unsafe {
+            let h = self.held(iso);
+            if let Held::Obj(v) = h
+                && self.bits(iso) & (BINDING_LOCK | ACTIVE_BINDING) == BINDING_LOCK
+            {
+                chain::mark_not_mutable(v);
+            }
+            h
+        }
+    }
+
+    /// Like [`Loc::raw`], applying [`Loc::held_exposed`]'s locked-binding
+    /// mutability barrier before exposing the object.
+    ///
+    /// # Safety
+    /// As for [`Loc::raw`].
+    #[inline(always)]
+    unsafe fn raw_exposed(self, iso: &Isolate) -> Sexp {
+        // SAFETY: the caller's contract.
+        match unsafe { self.held_exposed(iso) } {
+            Held::Obj(x) => x,
+            _ => unreachable!("robigo: the raw value of a slot that holds no object yet"),
+        }
+    }
+
     /// Whether the location holds a binding: a base binding may be unbound
     /// (`findGlobalVarLoc` names the symbol either way); a cell or slot a
     /// lookup found is bound.
@@ -968,17 +1003,19 @@ impl Loc {
     /// currently bound value not-mutable. Used only for output
     /// `textConnection` bindings whose growable `STRSXP` stays uniquely owned
     /// until R code reads or unlocks the binding (every read path and
-    /// `unlock_binding` marks locked values not-mutable before exposing them).
+    /// `unlock_binding` routes through [`Loc::held_exposed`], marking locked
+    /// values not-mutable before exposing them).
     ///
     /// # Safety
-    /// As for [`Loc::bits`].
-    unsafe fn set_locked_growable(self, iso: &Isolate) {
+    /// As for [`Loc::bits`]; `self` must not be `At::Base(_)` or an active
+    /// binding.
+    unsafe fn set_locked_growable(self) {
         // SAFETY: the caller's contract.
         unsafe {
             match self.at() {
                 At::Cell(c) => c.set_gp(c.gp() | BINDING_LOCK),
                 At::FrameSlot(s) => s.set_flag(META_LOCKED, true),
-                At::Base(s) => iso.envs().cell_mut(s, |c| c.bits |= BINDING_LOCK),
+                At::Base(_) => unreachable!("robigo: base bindings cannot be growably locked"),
             }
         }
     }
@@ -1089,16 +1126,13 @@ impl<'g> Binding<'g> {
         // unchanged (the minting rule), so the location and its value are
         // live objects of this isolate.
         unsafe {
-            match self.loc.held(iso) {
+            match self.loc.held_exposed(iso) {
                 Held::Obj(x) => {
-                    let bits = self.loc.bits(iso);
-                    if bits & ACTIVE_BINDING != 0 {
-                        BindingValue::Active(Ref::from_sexp(x, cx))
+                    let v = Ref::from_sexp(x, cx);
+                    if self.loc.bits(iso) & ACTIVE_BINDING != 0 {
+                        BindingValue::Active(v)
                     } else {
-                        if bits & BINDING_LOCK != 0 {
-                            chain::mark_not_mutable(x);
-                        }
-                        BindingValue::Value(Ref::from_sexp(x, cx))
+                        BindingValue::Value(v)
                     }
                 }
                 _ => BindingValue::Deferred,
@@ -1647,9 +1681,8 @@ impl Cx {
         let iso = self.iso();
         // SAFETY: as above (`ensure_object` returns the same, live slot).
         unsafe {
-            let v = l.raw(iso);
-            let bits = l.bits(iso);
-            if bits & ACTIVE_BINDING != 0 {
+            let v = l.raw_exposed(iso);
+            if l.bits(iso) & ACTIVE_BINDING != 0 {
                 if self.has_frame_event_hook() {
                     if let At::FrameSlot(s) = l.at() {
                         self.emit_frame_event(crate::FrameEvent::FrameReflect {
@@ -1663,9 +1696,6 @@ impl Cx {
                     let f = s.root(cx, Ref::from_sexp(v, cx));
                     cx.active_value(f, out)
                 });
-            }
-            if bits & BINDING_LOCK != 0 {
-                chain::mark_not_mutable(v);
             }
             out.set(self, Ref::from_sexp(v, self));
         }
@@ -2838,21 +2868,33 @@ impl Cx {
     /// Lock a binding without marking its current value not-mutable. Only for
     /// output `textConnection` bindings whose growable `STRSXP` is exclusively
     /// appended to by the connection until any R read or `unlock_binding`
-    /// observes it (at which point those paths mark it not-mutable).
+    /// observes it (at which point [`Loc::held_exposed`] marks it not-mutable).
+    /// Base bindings fall back to regular [`Cx::lock_binding`].
     pub fn lock_binding_growable(&mut self, sym: Root<'_>, env: Root<'_>) -> RResult<()> {
         let l = self.binding_loc(sym, env)?;
         let l = self.lockable(l)?;
+        let iso = self.iso();
         // SAFETY: found in this interval, nothing run since.
-        unsafe { l.set_locked_growable(self.iso()) };
+        unsafe {
+            debug_assert!(
+                l.bits(iso) & ACTIVE_BINDING == 0,
+                "robigo: lock_binding_growable called on an active binding"
+            );
+            if matches!(l.at(), At::Base(_)) || l.bits(iso) & ACTIVE_BINDING != 0 {
+                l.set_locked(iso, true);
+            } else {
+                l.set_locked_growable();
+            }
+        }
         Ok(())
     }
 
     /// Check whether `sym` in `env` is currently a non-active binding holding
     /// the exact object `val` (by identity), without marking a locked value
     /// not-mutable.
-    pub fn binding_equals_raw(&self, env: Root<'_>, sym: Root<'_>, val: Root<'_>) -> bool {
-        let r = env.bind(self);
+    pub fn binding_equals_raw(&self, sym: Root<'_>, env: Root<'_>, val: Root<'_>) -> bool {
         let s = sym.bind(self);
+        let r = env.bind(self);
         if r.sexptype() != ENVSXP || s.sexptype() != SYMSXP {
             return false;
         }
@@ -2888,16 +2930,14 @@ impl Cx {
     // R: envir.c:R_unLockBinding
     pub fn unlock_binding(&mut self, sym: Root<'_>, env: Root<'_>) -> RResult<()> {
         let l = self.binding_loc(sym, env)?;
-        // SAFETY: as in `lock_binding`. If this binding was locked with
-        // `lock_binding_growable`, mark its value not-mutable before unlocking
-        // so subsequent R mutations cannot alter a still-tracked backing vector.
+        // SAFETY: as in `lock_binding`. Flush the `lock_binding_growable`
+        // deferred mutability barrier via `held_exposed` before clearing
+        // `BINDING_LOCK`, so code that unlocks an `OutTextConn` binding and
+        // mutates the variable in place triggers copy-on-modify instead of
+        // mutating the connection's still-tracked backing vector.
         unsafe {
             let iso = self.iso();
-            if l.bits(iso) & (BINDING_LOCK | ACTIVE_BINDING) == BINDING_LOCK
-                && let Held::Obj(v) = l.held(iso)
-            {
-                chain::mark_not_mutable(v);
-            }
+            let _ = l.held_exposed(iso);
             l.set_locked(iso, false);
         }
         // (robigo-rt's JIT routing: `Cx::watched_changes`)
@@ -3505,10 +3545,7 @@ impl Cx {
             let s = SlotRef { owner: rho, index };
             match s.kind() {
                 VALUE => {
-                    let v = s.val();
-                    if s.has(META_LOCKED) {
-                        chain::mark_not_mutable(v);
-                    }
+                    let v = Loc::slot(s).raw_exposed(self.iso());
                     Some(RawBinding::Value(v))
                 }
                 REAL | INT | LGL => Some(RawBinding::Scalar(slot_scalar(s))),
@@ -3788,15 +3825,11 @@ impl Cx {
         // SAFETY: the caller's contract.
         unsafe {
             match var_loc(iso, sym, rho) {
-                Ok(Some(l)) => match l.held(iso) {
+                Ok(Some(l)) => match l.held_exposed(iso) {
                     Held::Obj(v) => {
-                        let bits = l.bits(iso);
-                        if bits & ACTIVE_BINDING != 0 {
+                        if l.bits(iso) & ACTIVE_BINDING != 0 {
                             RawBinding::Active(v)
                         } else {
-                            if bits & BINDING_LOCK != 0 {
-                                chain::mark_not_mutable(v);
-                            }
                             RawBinding::Value(v)
                         }
                     }

@@ -5976,7 +5976,7 @@ pub(crate) fn sync_outtext_slot(cx: &mut Cx, n: i32) -> RResult<()> {
             if let Some((ref env_g, ref sym_g)) = binding {
                 let env = s.root(cx, env_g.bind(cx));
                 let sym = s.root(cx, sym_g.bind(cx));
-                let bound_matches = cx.binding_equals_raw(env, sym, data_root);
+                let bound_matches = cx.binding_equals_raw(sym, env, data_root);
                 let allow_in_place = bound_matches && !cx.shared(data_root.bind(cx));
                 let replaced = append_outtext_lines(cx, data_root, &pending, allow_in_place)?;
                 if replaced {
@@ -6065,7 +6065,7 @@ fn close_outtext(cx: &mut Cx, c: &mut Conn, release: bool) -> RResult<()> {
             if need_write && let Some(ref dg) = data_copy {
                 let data_root = s.root(cx, dg.bind(cx));
                 if let Some((env, sym)) = binding_roots {
-                    let bound_matches = cx.binding_equals_raw(env, sym, data_root);
+                    let bound_matches = cx.binding_equals_raw(sym, env, data_root);
                     let allow_in_place = bound_matches && !cx.shared(data_root.bind(cx));
                     let replaced = append_outtext_lines(cx, data_root, &pending, allow_in_place)?;
                     if replaced {

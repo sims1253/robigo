@@ -82,6 +82,18 @@ fn console_getchar(cx: &mut Cx) -> RResult<i32> {
     Ok(first)
 }
 
+#[derive(Clone, Copy)]
+struct ScanFlags {
+    ttyflag: bool,
+    wasopen: bool,
+    skip_nul: bool,
+    /// When `true`, reads normalized `Rconn_fgetc` bytes in 16 KiB chunks via
+    /// [`ScanData::fill_buf`]. Only safe for readers that consume the
+    /// connection to EOF (such as `count.fields`); callers that stop after
+    /// `nlines` (such as `readTableHead`) must pass `false`.
+    buffered: bool,
+}
+
 struct ScanData {
     h: &'static dyn StdPkgsHost,
     sepchar: i32,
@@ -105,23 +117,20 @@ impl ScanData {
         sepchar: i32,
         quoteset: Vec<u8>,
         comchar: i32,
-        ttyflag: bool,
         con: ConnHandle,
-        wasopen: bool,
-        skip_nul: bool,
-        buffered: bool,
+        flags: ScanFlags,
     ) -> Self {
         Self {
             h,
             sepchar,
             quoteset,
             comchar,
-            ttyflag,
+            ttyflag: flags.ttyflag,
             con,
-            wasopen,
+            wasopen: flags.wasopen,
             save: 0,
-            skip_nul,
-            buffered,
+            skip_nul: flags.skip_nul,
+            buffered: flags.buffered,
             buf: Vec::new(),
             pos: 0,
             len: 0,
@@ -129,8 +138,15 @@ impl ScanData {
         }
     }
 
+    /// Refill the local 16 KiB read-ahead buffer via `conn_read_fgetc`.
+    ///
+    /// # Invariant
+    /// Only valid when `self.buffered` is `true` for EOF-consuming readers
+    /// (e.g. `count.fields`): buffered tail bytes are not pushed back into the
+    /// connection on early exit, so `readTableHead` must never call this.
     #[inline]
     fn fill_buf(&mut self, cx: &mut Cx) -> RResult<bool> {
+        debug_assert!(self.buffered, "fill_buf requires EOF-consuming buffered mode");
         if self.eof {
             return Ok(false);
         }
@@ -309,7 +325,14 @@ pub fn countfields(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], _env: Root<'
     let con = h.conn_get(cx, con_idx)?;
     let wasopen = h.conn_info(cx, con).is_open;
     let ttyflag = con_idx == 0;
-    let mut data = ScanData::new(h, sepchar, quoteset, comchar, ttyflag, con, wasopen, false, !ttyflag);
+    let mut data = ScanData::new(
+        h,
+        sepchar,
+        quoteset,
+        comchar,
+        con,
+        ScanFlags { ttyflag, wasopen, skip_nul: false, buffered: !ttyflag },
+    );
 
     if !ttyflag {
         if !wasopen {
@@ -343,110 +366,15 @@ pub fn countfields(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], _env: Root<'
     let mut quote: i32 = 0;
 
     if !ttyflag && data.sepchar != 0 && data.comchar != b'\n' as i32 && data.save == 0 {
-        let sep = data.sepchar as u8;
-        let com = data.comchar;
-        let mut special = [0u8; 256];
-        special[b'\n' as usize] = 1;
-        special[sep as usize] = 1;
-        if (0..=255).contains(&com) {
-            special[com as usize] = 1;
-        }
-        let mut is_quote = [false; 256];
-        for &q in &data.quoteset {
-            special[q as usize] = 1;
-            is_quote[q as usize] = true;
-        }
-        let mut quote_b: u8 = 0;
-        let mut in_comment = false;
+        let mut state = SepFastState::new(data.sepchar as u8, &data.quoteset, data.comchar, blskip);
         loop {
             if data.pos >= data.len && !data.fill_buf(cx)? {
-                if nfields != 0 {
-                    ans.push(nfields);
-                }
+                state.finish(&mut ans);
                 break;
             }
             let slice = &data.buf[data.pos..data.len];
-            let mut p = 0usize;
-            while p < slice.len() {
-                if in_comment {
-                    while p < slice.len() && slice[p] != b'\n' {
-                        p += 1;
-                    }
-                    if p >= slice.len() {
-                        break;
-                    }
-                    in_comment = false;
-                    p += 1;
-                    if nfields != 0 || blskip == 0 {
-                        ans.push(nfields);
-                        nfields = 0;
-                    }
-                    continue;
-                }
-                if inquote == 0 {
-                    let start = p;
-                    while p < slice.len() && special[slice[p] as usize] == 0 {
-                        p += 1;
-                    }
-                    if p > start && nfields == 0 {
-                        nfields = 1;
-                    }
-                    if p >= slice.len() {
-                        break;
-                    }
-                    let b = slice[p];
-                    p += 1;
-                    if i32::from(b) == com {
-                        in_comment = true;
-                    } else if b == b'\n' {
-                        if nfields != 0 || blskip == 0 {
-                            ans.push(nfields);
-                            nfields = 0;
-                        }
-                    } else {
-                        if nfields == 0 {
-                            nfields = 1;
-                        }
-                        if is_quote[b as usize] {
-                            inquote = (ans.len() as i32) + 1;
-                            quote_b = b;
-                        }
-                        if b == sep && inquote == 0 {
-                            nfields += 1;
-                        }
-                    }
-                } else {
-                    let start = p;
-                    while p < slice.len() && slice[p] != b'\n' && !is_quote[slice[p] as usize] {
-                        p += 1;
-                    }
-                    if p > start && nfields == 0 {
-                        nfields = 1;
-                    }
-                    if p >= slice.len() {
-                        break;
-                    }
-                    let b = slice[p];
-                    p += 1;
-                    if b == b'\n' {
-                        ans.push(robigo_heap::NA_INTEGER);
-                    } else {
-                        if nfields == 0 {
-                            nfields = 1;
-                        }
-                        if b == quote_b {
-                            inquote = 0;
-                        } else {
-                            inquote = (ans.len() as i32) + 1;
-                            quote_b = b;
-                        }
-                        if b == sep && inquote == 0 {
-                            nfields += 1;
-                        }
-                    }
-                }
-            }
-            data.pos += p;
+            state.feed(slice, &mut ans);
+            data.pos = data.len;
         }
     } else {
         loop {
@@ -599,7 +527,14 @@ pub fn readtablehead(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], _env: Root
     let ttyflag = con_idx == 0;
     // `readTableHead` reads only `nlines` lines (often from an already-open
     // connection), so it must never buffer ahead past `nlines`.
-    let mut data = ScanData::new(h, sepchar, quoteset, comchar, ttyflag, con, wasopen, skip_nul != 0, false);
+    let mut data = ScanData::new(
+        h,
+        sepchar,
+        quoteset,
+        comchar,
+        con,
+        ScanFlags { ttyflag, wasopen, skip_nul: skip_nul != 0, buffered: false },
+    );
 
     if !wasopen {
         set_conn_mode(cx, con, b"r");
@@ -1526,5 +1461,234 @@ fn writetable_body(
             }
         }
         flush_buf(cx, &mut out_buf)
+    }
+}
+
+/// Fast byte-slice state machine for `count.fields(..., sep != "")` (with
+/// `comment.char != "\n"`). Mirrors `io.c:countfields` byte for byte across
+/// arbitrary chunk boundaries.
+struct SepFastState {
+    sep: u8,
+    com: i32,
+    blskip: i32,
+    special: [u8; 256],
+    is_quote: [bool; 256],
+    nfields: i32,
+    inquote: i32,
+    quote_b: u8,
+    in_comment: bool,
+}
+
+impl SepFastState {
+    fn new(sep: u8, quoteset: &[u8], com: i32, blskip: i32) -> Self {
+        let mut special = [0u8; 256];
+        special[b'\n' as usize] = 1;
+        special[sep as usize] = 1;
+        if (0..=255).contains(&com) {
+            special[com as usize] = 1;
+        }
+        let mut is_quote = [false; 256];
+        for &q in quoteset {
+            special[q as usize] = 1;
+            is_quote[q as usize] = true;
+        }
+        Self { sep, com, blskip, special, is_quote, nfields: 0, inquote: 0, quote_b: 0, in_comment: false }
+    }
+
+    fn feed(&mut self, slice: &[u8], ans: &mut Vec<i32>) {
+        let mut p = 0usize;
+        while p < slice.len() {
+            if self.in_comment {
+                while p < slice.len() && slice[p] != b'\n' {
+                    p += 1;
+                }
+                if p >= slice.len() {
+                    break;
+                }
+                self.in_comment = false;
+                p += 1;
+                if self.nfields != 0 || self.blskip == 0 {
+                    ans.push(self.nfields);
+                    self.nfields = 0;
+                }
+                continue;
+            }
+            if self.inquote == 0 {
+                let start = p;
+                while p < slice.len() && self.special[slice[p] as usize] == 0 {
+                    p += 1;
+                }
+                if p > start && self.nfields == 0 {
+                    self.nfields = 1;
+                }
+                if p >= slice.len() {
+                    break;
+                }
+                let b = slice[p];
+                p += 1;
+                if i32::from(b) == self.com {
+                    self.in_comment = true;
+                } else if b == b'\n' {
+                    if self.nfields != 0 || self.blskip == 0 {
+                        ans.push(self.nfields);
+                        self.nfields = 0;
+                    }
+                } else {
+                    if self.nfields == 0 {
+                        self.nfields = 1;
+                    }
+                    if self.is_quote[b as usize] {
+                        self.inquote = (ans.len() as i32) + 1;
+                        self.quote_b = b;
+                    }
+                    if b == self.sep && self.inquote == 0 {
+                        self.nfields += 1;
+                    }
+                }
+            } else {
+                // `inquote` is only entered after `nfields` is set to at least 1,
+                // and `nfields` is never reset while inside a quote.
+                debug_assert!(self.nfields > 0);
+                while p < slice.len() && slice[p] != b'\n' && !self.is_quote[slice[p] as usize] {
+                    p += 1;
+                }
+                if p >= slice.len() {
+                    break;
+                }
+                let b = slice[p];
+                p += 1;
+                if b == b'\n' {
+                    ans.push(robigo_heap::NA_INTEGER);
+                } else {
+                    if b == self.quote_b {
+                        self.inquote = 0;
+                    } else {
+                        self.inquote = (ans.len() as i32) + 1;
+                        self.quote_b = b;
+                    }
+                    if b == self.sep && self.inquote == 0 {
+                        self.nfields += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self, ans: &mut Vec<i32>) {
+        if self.nfields != 0 {
+            ans.push(self.nfields);
+            self.nfields = 0;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Exact byte-by-byte scalar reference matching the `else` branch of
+    /// `countfields` for `sep != 0`.
+    fn countfields_sep_scalar(input: &[u8], sep: u8, quoteset: &[u8], comchar: i32, blskip: i32) -> Vec<i32> {
+        let mut idx = 0usize;
+        let next_char = |idx: &mut usize, in_quote: bool| -> i32 {
+            let mut c = if *idx < input.len() {
+                let b = input[*idx];
+                *idx += 1;
+                i32::from(b)
+            } else {
+                R_EOF
+            };
+            if c == comchar && !in_quote {
+                loop {
+                    c = if *idx < input.len() {
+                        let b = input[*idx];
+                        *idx += 1;
+                        i32::from(b)
+                    } else {
+                        R_EOF
+                    };
+                    if c == b'\n' as i32 || c == R_EOF {
+                        break;
+                    }
+                }
+            }
+            c
+        };
+        let mut ans = Vec::new();
+        let mut nfields = 0i32;
+        let mut inquote = 0i32;
+        let mut quote = 0i32;
+        loop {
+            let c = next_char(&mut idx, inquote > 0);
+            if c == R_EOF {
+                if nfields != 0 {
+                    ans.push(nfields);
+                }
+                break;
+            } else if c == b'\n' as i32 {
+                if inquote != 0 {
+                    ans.push(robigo_heap::NA_INTEGER);
+                } else if nfields != 0 || blskip == 0 {
+                    ans.push(nfields);
+                    nfields = 0;
+                    inquote = 0;
+                }
+            } else {
+                if nfields == 0 {
+                    nfields += 1;
+                }
+                if inquote != 0 && c == quote {
+                    inquote = 0;
+                } else if (0..=255).contains(&c) && quoteset.contains(&(c as u8)) {
+                    inquote = (ans.len() as i32) + 1;
+                    quote = c;
+                }
+                if c == i32::from(sep) && inquote == 0 {
+                    nfields += 1;
+                }
+            }
+        }
+        ans
+    }
+
+    #[test]
+    fn countfields_fast_matches_scalar_across_chunk_sizes() {
+        let cases: &[(&[u8], u8, &[u8], i32)] = &[
+            (b"", b',', b"\"'", i32::from(b'#')),
+            (b"\n\n\n", b',', b"\"'", i32::from(b'#')),
+            (b"a,b,c\n1,2,3\n", b',', b"\"'", i32::from(b'#')),
+            (b",a,b,\n,\n", b',', b"\"'", i32::from(b'#')),
+            (b"# comment\n\na,b#inline,comm\n#eof_comment", b',', b"\"'", i32::from(b'#')),
+            (b"\"a\nb\nc\",2,3\nx,\"#not_comment\",z\n", b',', b"\"'", i32::from(b'#')),
+            (b"\"a'b,c\"d,e\n'x\"y,z',1\n", b',', b"\"'", i32::from(b'#')),
+            (b"no_trailing_nl,2,3", b',', b"\"'", i32::from(b'#')),
+            (b"\"unterminated,quote\nstill_in", b',', b"\"'", i32::from(b'#')),
+            (b"a,b,c\n", b',', b"", NO_COMCHAR),
+            // Pathological: quote char equals separator, or comment char equals separator.
+            (b"a,b,c\n,,\n", b',', b",", i32::from(b'#')),
+            (b"a#b#c\n1#2\n", b'#', b"\"", i32::from(b'#')),
+        ];
+        for &(input, sep, quoteset, comchar) in cases {
+            for blskip in [0, 1] {
+                let want = countfields_sep_scalar(input, sep, quoteset, comchar, blskip);
+                for chunk_size in [1, 2, 3, 7, 16, 1024] {
+                    let mut st = SepFastState::new(sep, quoteset, comchar, blskip);
+                    let mut got = Vec::new();
+                    for chunk in input.chunks(chunk_size) {
+                        st.feed(chunk, &mut got);
+                    }
+                    st.finish(&mut got);
+                    assert_eq!(
+                        got,
+                        want,
+                        "mismatch for input={:?}, sep={}, blskip={}, chunk_size={}",
+                        String::from_utf8_lossy(input),
+                        sep as char,
+                        blskip,
+                        chunk_size
+                    );
+                }
+            }
+        }
     }
 }

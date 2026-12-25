@@ -1253,3 +1253,119 @@ fn locking_an_alias_marks_the_shared_promise() {
         });
     });
 }
+
+#[test]
+fn growable_locked_binding_saturates_refcnt_on_every_read_path() {
+    fn make_growable<'s>(cx: &mut Cx, s: robigo_rtcore::Scope<'s>) -> Root<'s> {
+        let v = s
+            .capture(cx, |cx, o| {
+                cx.build(o, |cx| {
+                    let mut v = cx.alloc_vector::<robigo_rtcore::Char<'_>>(16)?;
+                    let na = cx.na_string();
+                    for i in 0..16 {
+                        v.set(i, na);
+                    }
+                    v.set_growable(1);
+                    Ok(v.finish().into())
+                })
+            })
+            .unwrap();
+        assert!(!cx.shared(v.bind(cx)));
+        v
+    }
+
+    fn bind_growable<'s>(
+        cx: &mut Cx,
+        s: robigo_rtcore::Scope<'s>,
+        g: Root<'_>,
+        sh: Root<'_>,
+        is_hashed: bool,
+    ) -> (Root<'s>, Root<'s>, Root<'s>) {
+        let f =
+            if is_hashed { s.root(cx, cx.new_env(g.bind(cx), true, 29).unwrap()) } else { call_frame(cx, s, sh, &[]) };
+        let x = sym(cx, s, "x");
+        let v = make_growable(cx, s);
+        cx.define_var(x, v, f).unwrap();
+        cx.lock_binding_growable(x, f).unwrap();
+        assert!(cx.binding_is_locked(x, f).unwrap());
+        assert!(cx.binding_equals_raw(x, f, v));
+        assert!(!cx.shared(v.bind(cx)), "lock_binding_growable must keep refcnt == 1");
+        assert!(cx.grow_in_place(v, 2), "must grow in place while unread");
+        (f, x, v)
+    }
+
+    let mut iso = iso();
+    let cx = iso.cx();
+    cx.scope(|cx, s| {
+        let g = s.root(cx, cx.global_env());
+        let sh = shape(cx, s, &["x"]);
+
+        // Test every read/exposure path on both a shaped slot frame (`At::FrameSlot`)
+        // and a hashed frame (`At::Cell`).
+        for is_hashed in [false, true] {
+            // 1. find_var_in_frame3 (`binding_value`)
+            {
+                let (f, x, v) = bind_growable(cx, s, g, sh, is_hashed);
+                let out = s.out(cx);
+                cx.find_var_in_frame3(f, x, true, out).unwrap();
+                assert!(cx.shared(v.bind(cx)), "find_var_in_frame3 must saturate refcnt");
+                assert!(!cx.grow_in_place(v, 3));
+            }
+            // 2. frame_binding().get(cx) (`Binding::get`)
+            {
+                let (f, x, v) = bind_growable(cx, s, g, sh, is_hashed);
+                let robigo_rtcore::View::Env(er) = f.bind(cx).view() else { panic!() };
+                let Lookup::Bound(b) = cx.frame_binding(er, x.bind(cx).as_sym().unwrap()) else { panic!() };
+                let BindingValue::Value(_) = b.get(cx) else { panic!() };
+                assert!(cx.shared(v.bind(cx)), "Binding::get must saturate refcnt");
+            }
+            // 3. var_lookup_raw
+            {
+                let (f, x, v) = bind_growable(cx, s, g, sh, is_hashed);
+                let b = unsafe { cx.var_lookup_raw(x.bind(cx).sexp(), f.bind(cx).sexp()) };
+                assert!(matches!(b, robigo_rtcore::RawBinding::Value(_)));
+                assert!(cx.shared(v.bind(cx)), "var_lookup_raw must saturate refcnt");
+            }
+            // 4. frame_slot_raw (slot frames only)
+            if !is_hashed {
+                let (f, _x, v) = bind_growable(cx, s, g, sh, is_hashed);
+                let b = unsafe { cx.frame_slot_raw(f.bind(cx).sexp(), sh.bind(cx).sexp(), 0) };
+                assert!(matches!(b, Some(robigo_rtcore::RawBinding::Value(_))));
+                assert!(cx.shared(v.bind(cx)), "frame_slot_raw must saturate refcnt");
+            }
+            // 5. find_var_loc_in_frame + var_loc_value_non_active
+            {
+                let (f, x, v) = bind_growable(cx, s, g, sh, is_hashed);
+                let co = s.out(cx);
+                let cell = co.root();
+                assert!(cx.find_var_loc_in_frame(f, x, co).unwrap());
+                assert!(cx.shared(v.bind(cx)), "find_var_loc_in_frame must saturate refcnt");
+                let vo = s.out(cx);
+                cx.var_loc_value_non_active(cell, vo);
+                assert!(cx.shared(v.bind(cx)));
+            }
+            // 6. frame_snapshot (slot frames only — prevents C walking FRAME from mutating live growable STRSXP)
+            if !is_hashed {
+                let (f, _x, v) = bind_growable(cx, s, g, sh, is_hashed);
+                let snap = s.out(cx);
+                cx.frame_snapshot(f, snap).unwrap();
+                assert!(cx.shared(v.bind(cx)), "frame_snapshot must saturate refcnt");
+            }
+            // 7. unlock_binding
+            {
+                let (f, x, v) = bind_growable(cx, s, g, sh, is_hashed);
+                cx.unlock_binding(x, f).unwrap();
+                assert!(cx.shared(v.bind(cx)), "unlock_binding must saturate refcnt");
+            }
+        }
+
+        // Base environment falls back to normal lock_binding (marks not-mutable immediately).
+        let base = s.root(cx, cx.base_env());
+        let bx = sym(cx, s, "__robigo_test_growable_base__");
+        let bv = make_growable(cx, s);
+        cx.define_var(bx, bv, base).unwrap();
+        cx.lock_binding_growable(bx, base).unwrap();
+        assert!(cx.shared(bv.bind(cx)), "base bindings must not remain growably locked");
+        cx.unlock_binding(bx, base).unwrap();
+    });
+}

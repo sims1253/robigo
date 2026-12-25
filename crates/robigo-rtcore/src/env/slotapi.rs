@@ -402,7 +402,8 @@ impl Cx {
                 let mut list = iso.nil;
                 for s in frame::bindings(r, iso.nil).into_iter().rev() {
                     let l = Loc::of_slot(s);
-                    let c = iso.core().alloc_node(LISTSXP, l.raw(iso), list, s.sym())?;
+                    let v = l.raw_exposed(iso);
+                    let c = iso.core().alloc_node(LISTSXP, v, list, s.sym())?;
                     c.set_gp(l.bits(iso) & (ACTIVE_BINDING | BINDING_LOCK | ASSIGNMENT_PENDING | 15));
                     list = c;
                 }
@@ -450,12 +451,17 @@ impl Cx {
             Ok(None) => return Ok(false),
             Err(k) => return Err(super::special_error(self, k)),
         };
-        // SAFETY: found in this interval.
+        // SAFETY: found in this interval. Exposing the binding cell to callers
+        // (e.g. `R_findVarLocInFrame` / `STARTASSIGN`) must flush any deferred
+        // `lock_binding_growable` mutability barrier first.
         let cell = match unsafe { l.at() } {
             At::FrameSlot(sl) => self.cell_back(sl)?,
             // SAFETY: not a slot: the location's object (a cell or a base
             // binding's symbol), live, reachable from the rooted frame.
-            _ => unsafe { l.object() },
+            _ => unsafe {
+                let _ = l.held_exposed(iso);
+                l.object()
+            },
         };
         // SAFETY: the cell (or symbol) is reachable from the rooted frame.
         out.set(self, unsafe { Ref::from_sexp(cell, self) });
@@ -478,7 +484,7 @@ impl Cx {
                 let s = SlotRef { owner: owner.bind(cx).sexp(), index };
                 // SAFETY: a value or active slot of a rooted frame: `val` is
                 // an object; nothing collects.
-                unsafe { iso.core().alloc_node(LISTSXP, s.val(), iso.nil, s.sym()) }
+                unsafe { iso.core().alloc_node(LISTSXP, Loc::slot(s).raw_exposed(iso), iso.nil, s.sym()) }
             })?;
             let iso = cx.iso();
             let s = SlotRef { owner: owner.bind(cx).sexp(), index };
@@ -509,16 +515,7 @@ impl Cx {
         let l = if c.sexptype() == SYMSXP { Loc::base(c.sexp()) } else { Loc::cell(c.sexp()) };
         // SAFETY: `cell` is rooted and its type and isolate ownership were checked above.
         unsafe {
-            let bits = l.bits(iso);
-            let v = if bits & super::ACTIVE_BINDING != 0 {
-                self.unbound().sexp()
-            } else {
-                let raw = l.raw(iso);
-                if bits & BINDING_LOCK != 0 {
-                    super::chain::mark_not_mutable(raw);
-                }
-                raw
-            };
+            let v = if l.bits(iso) & super::ACTIVE_BINDING != 0 { self.unbound().sexp() } else { l.raw_exposed(iso) };
             out.set(self, Ref::from_sexp(v, self));
         }
     }
