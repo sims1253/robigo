@@ -12,19 +12,28 @@ use robigo_rtcore::{Cx, RResult, Root};
 /// destroy in between). `con_destroy` drops the underlying `RconnC`, so a
 /// stale handle would dangle if retained across operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ConnHandle(usize);
+pub struct ConnHandle {
+    raw: usize,
+    slot: i32,
+}
 
 impl ConnHandle {
     #[doc(hidden)]
     #[inline]
-    pub const fn from_raw(raw: usize) -> Self {
-        Self(raw)
+    pub const fn from_raw(raw: usize, slot: i32) -> Self {
+        Self { raw, slot }
     }
 
     #[doc(hidden)]
     #[inline]
     pub const fn as_raw(self) -> usize {
-        self.0
+        self.raw
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub const fn slot(self) -> i32 {
+        self.slot
     }
 }
 
@@ -55,6 +64,10 @@ pub trait StdPkgsHost: Sync {
 
     /// Read one byte (`Rconn_fgetc(con)`), returning `-1` on EOF.
     fn conn_fgetc(&self, cx: &mut Cx, con: ConnHandle) -> RResult<i32>;
+
+    /// Read up to `buf.len()` normalized `Rconn_fgetc` bytes (returning `0`
+    /// only at EOF). Only for callers reading to EOF (such as `count.fields`).
+    fn conn_read_fgetc(&self, cx: &mut Cx, con: ConnHandle, buf: &mut [u8]) -> RResult<usize>;
 
     fn conn_push_back(&self, cx: &mut Cx, con: ConnHandle, new_line: bool, bytes: &[u8]) -> RResult<()>;
 

@@ -480,9 +480,9 @@ fn cat(
         let sepr = sepr_root.bind(cx).as_vector::<Char<'_>>().unwrap();
         let labs = labs_root.bind(cx).as_vector::<Char<'_>>();
         let lablen = labs.map_or(0, |l| l.len());
-        let native = |c: Char<'_>| -> Result<Vec<u8>, String> {
+        fn native_cow<'a>(cx: &'a Cx, na: Char<'a>, c: Char<'a>) -> Result<std::borrow::Cow<'a, [u8]>, String> {
             if c == na {
-                return Ok(b"NA".to_vec());
+                return Ok(std::borrow::Cow::Borrowed(b"NA"));
             }
             if c.enc() == robigo_rtcore::Encoding::Bytes {
                 // R: builtin.c:trChar (CE_BYTES)
@@ -498,11 +498,29 @@ fn cat(
                         out.push(HEX[(k & 0x0f) as usize]);
                     }
                 }
-                return Ok(out);
+                return Ok(std::borrow::Cow::Owned(out));
             }
             robigo_rtbuiltins::text::to_native(robigo_rtbuiltins::coerce::text(c), cx.locale())
-                .map(|b| b.into_owned())
                 .map_err(|e| e.to_string())
+        }
+        const CAT_BUF_LIMIT: usize = 65536;
+        let mut out_buf: Vec<u8> = Vec::new();
+        let flush_out = |buf: &mut Vec<u8>| {
+            if !buf.is_empty() {
+                cx.rprintf(buf);
+                buf.clear();
+            }
+        };
+        let push_out = |buf: &mut Vec<u8>, bytes: &[u8]| {
+            if !buf.is_empty() && buf.len() + bytes.len() >= CAT_BUF_LIMIT {
+                cx.rprintf(buf);
+                buf.clear();
+            }
+            if bytes.len() >= CAT_BUF_LIMIT {
+                cx.rprintf(bytes);
+            } else {
+                buf.extend_from_slice(bytes);
+            }
         };
         let sepw = |ntot: usize| -> usize {
             if sepr.is_empty() {
@@ -511,14 +529,24 @@ fn cat(
                 rstrlen(robigo_rtbuiltins::coerce::text(sepr.get(ntot % sepr.len())), 0, loc) as usize
             }
         };
-        let printsep = |ntot: usize| -> Result<(), String> {
-            if !sepr.is_empty() {
-                cx.rprintf(&native(sepr.get(ntot % sepr.len()))?);
+        let mut single_sep: Option<Vec<u8>> = None;
+        let mut printsep = |buf: &mut Vec<u8>, ntot: usize| -> Result<(), String> {
+            if sepr.len() == 1 {
+                if let Some(s) = single_sep.as_deref() {
+                    push_out(buf, s);
+                } else {
+                    let s = native_cow(cx, na, sepr.get(0))?;
+                    push_out(buf, &s);
+                    single_sep = Some(s.into_owned());
+                }
+            } else if !sepr.is_empty() {
+                let s = native_cow(cx, na, sepr.get(ntot % sepr.len()))?;
+                push_out(buf, &s);
             }
             Ok(())
         };
-        let newline = |width: &mut usize, ntot: usize| {
-            cx.rprintf(b"\n");
+        let newline = |buf: &mut Vec<u8>, width: &mut usize, ntot: usize| {
+            push_out(buf, b"\n");
             *width = 0;
             if let Some(l) = labs
                 && lablen > 0
@@ -528,11 +556,11 @@ fn cat(
                 let mut b = Vec::new();
                 encode_string(&mut b, s, 1, 0, Justify::Left, false, &pp);
                 b.push(b' ');
-                cx.rprintf(&b);
+                push_out(buf, &b);
                 *width += s.map_or(pp.na_width_noquote, |s| rstrlen(s, 0, loc)) as usize + 1;
             }
         };
-        let run = || -> Result<(), String> {
+        let mut run = || -> Result<(), String> {
             let View::List(elements) = objs.view() else {
                 return Err("robigo: cat()'s objects are not a list".into());
             };
@@ -543,10 +571,11 @@ fn cat(
             let mut width = 0usize;
             let mut ntot = 0usize;
             let mut nlines = 0usize;
+            let mut enc_buf: Vec<u8> = Vec::new();
             for iobj in 0..elements.len() {
                 let s = elements.get(iobj);
                 if iobj != 0 && s.sexptype() != NILSXP {
-                    printsep(ntot)?;
+                    printsep(&mut out_buf, ntot)?;
                     ntot += 1;
                 }
                 let n = r_length(cx, s);
@@ -554,29 +583,6 @@ fn cat(
                 if n == 0 {
                     continue;
                 }
-                if let Some(l) = labs
-                    && iobj == 0
-                    && fill_int > 0
-                {
-                    let c = l.get(nlines % lablen);
-                    let mut b = native(c)?;
-                    b.push(b' ');
-                    cx.rprintf(&b);
-                    width += rstrlen(robigo_rtbuiltins::coerce::text(c), 0, loc) as usize + 1;
-                    nlines += 1;
-                }
-                let elt = |i: usize| -> Result<Vec<u8>, String> {
-                    match s.view() {
-                        View::Str(v) => native(v.get(i)),
-                        View::Sym(sym) => Ok(sym.name_bytes().to_vec()),
-                        _ => {
-                            let mut b = Vec::new();
-                            deparse::encode_element(cx, s, i, 0, &pp, &mut b);
-                            b.truncate(511);
-                            Ok(b)
-                        }
-                    }
-                };
                 if !(robigo_rtbuiltins::util::is_vector_atomic(s) || s.sexptype() == SYMSXP) {
                     return Err(format!(
                         "argument {} (type '{}') cannot be handled by 'cat'",
@@ -584,23 +590,79 @@ fn cat(
                         type_to_char(s)
                     ));
                 }
+                if pwidth == usize::MAX {
+                    // Default `fill = FALSE` fast path: no line-wrapping or
+                    // `rstrlen` width tracking, and zero per-element Vec allocs
+                    // for character vectors.
+                    match s.view() {
+                        View::Str(v) => {
+                            for i in 0..n {
+                                let p = native_cow(cx, na, v.get(i))?;
+                                push_out(&mut out_buf, &p);
+                                if i < n - 1 {
+                                    printsep(&mut out_buf, ntot)?;
+                                    ntot += 1;
+                                }
+                            }
+                        }
+                        View::Sym(sym) => {
+                            push_out(&mut out_buf, sym.name_bytes());
+                        }
+                        _ => {
+                            for i in 0..n {
+                                enc_buf.clear();
+                                deparse::encode_element(cx, s, i, 0, &pp, &mut enc_buf);
+                                enc_buf.truncate(511);
+                                push_out(&mut out_buf, &enc_buf);
+                                if i < n - 1 {
+                                    printsep(&mut out_buf, ntot)?;
+                                    ntot += 1;
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if let Some(l) = labs
+                    && iobj == 0
+                    && fill_int > 0
+                {
+                    let c = l.get(nlines % lablen);
+                    let b = native_cow(cx, na, c)?;
+                    push_out(&mut out_buf, &b);
+                    push_out(&mut out_buf, b" ");
+                    width += rstrlen(robigo_rtbuiltins::coerce::text(c), 0, loc) as usize + 1;
+                    nlines += 1;
+                }
+                let elt = |i: usize| -> Result<std::borrow::Cow<'_, [u8]>, String> {
+                    match s.view() {
+                        View::Str(v) => native_cow(cx, na, v.get(i)),
+                        View::Sym(sym) => Ok(std::borrow::Cow::Borrowed(sym.name_bytes())),
+                        _ => {
+                            let mut b = Vec::new();
+                            deparse::encode_element(cx, s, i, 0, &pp, &mut b);
+                            b.truncate(511);
+                            Ok(std::borrow::Cow::Owned(b))
+                        }
+                    }
+                };
                 let mut p = elt(0)?;
                 let mut w = p.len();
                 let mut sw = sepw(ntot);
                 if iobj > 0 && width + w + sw > pwidth {
-                    newline(&mut width, nlines);
+                    newline(&mut out_buf, &mut width, nlines);
                     nlines += 1;
                 }
                 for i in 0..n {
-                    cx.rprintf(&p);
+                    push_out(&mut out_buf, &p);
                     width += w + sw;
                     if i < n - 1 {
-                        printsep(ntot)?;
+                        printsep(&mut out_buf, ntot)?;
                         p = elt(i + 1)?;
                         w = p.len();
                         sw = sepw(ntot);
                         if width + w + sw > pwidth {
-                            newline(&mut width, nlines);
+                            newline(&mut out_buf, &mut width, nlines);
                             nlines += 1;
                         }
                         ntot += 1;
@@ -608,11 +670,13 @@ fn cat(
                 }
             }
             if pwidth != usize::MAX || nlsep {
-                cx.rprintf(b"\n");
+                push_out(&mut out_buf, b"\n");
             }
             Ok(())
         };
-        run().err()
+        let err = run().err();
+        flush_out(&mut out_buf);
+        err
     };
     match failure {
         Some(m) => Err(cx.error(&m)),

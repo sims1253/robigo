@@ -92,10 +92,78 @@ struct ScanData {
     wasopen: bool,
     save: i32,
     skip_nul: bool,
+    buffered: bool,
+    buf: Vec<u8>,
+    pos: usize,
+    len: usize,
+    eof: bool,
 }
 
 impl ScanData {
+    fn new(
+        h: &'static dyn StdPkgsHost,
+        sepchar: i32,
+        quoteset: Vec<u8>,
+        comchar: i32,
+        ttyflag: bool,
+        con: ConnHandle,
+        wasopen: bool,
+        skip_nul: bool,
+        buffered: bool,
+    ) -> Self {
+        Self {
+            h,
+            sepchar,
+            quoteset,
+            comchar,
+            ttyflag,
+            con,
+            wasopen,
+            save: 0,
+            skip_nul,
+            buffered,
+            buf: Vec::new(),
+            pos: 0,
+            len: 0,
+            eof: false,
+        }
+    }
+
+    #[inline]
+    fn fill_buf(&mut self, cx: &mut Cx) -> RResult<bool> {
+        if self.eof {
+            return Ok(false);
+        }
+        if self.buf.is_empty() {
+            self.buf.resize(16384, 0);
+        }
+        let n = self.h.conn_read_fgetc(cx, self.con, &mut self.buf)?;
+        self.pos = 0;
+        self.len = n;
+        if n == 0 {
+            self.eof = true;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    #[inline(always)]
     fn scanchar_raw(&mut self, cx: &mut Cx) -> RResult<i32> {
+        if self.buffered {
+            loop {
+                if self.pos < self.len {
+                    let b = self.buf[self.pos];
+                    self.pos += 1;
+                    if b == 0 && self.skip_nul {
+                        continue;
+                    }
+                    return Ok(i32::from(b));
+                }
+                if !self.fill_buf(cx)? {
+                    return Ok(R_EOF);
+                }
+            }
+        }
         let mut c = if self.ttyflag { console_getchar(cx)? } else { self.h.conn_fgetc(cx, self.con)? };
         if c == 0 && self.skip_nul {
             while c == 0 {
@@ -241,7 +309,7 @@ pub fn countfields(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], _env: Root<'
     let con = h.conn_get(cx, con_idx)?;
     let wasopen = h.conn_info(cx, con).is_open;
     let ttyflag = con_idx == 0;
-    let mut data = ScanData { h, sepchar, quoteset, comchar, ttyflag, con, wasopen, save: 0, skip_nul: false };
+    let mut data = ScanData::new(h, sepchar, quoteset, comchar, ttyflag, con, wasopen, false, !ttyflag);
 
     if !ttyflag {
         if !wasopen {
@@ -274,67 +342,175 @@ pub fn countfields(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], _env: Root<'
     let mut inquote: i32 = 0;
     let mut quote: i32 = 0;
 
-    loop {
-        let c = data.scanchar(cx, inquote > 0)?;
-        if c == R_EOF {
-            if nfields != 0 {
-                ans.push(nfields);
+    if !ttyflag && data.sepchar != 0 && data.comchar != b'\n' as i32 && data.save == 0 {
+        let sep = data.sepchar as u8;
+        let com = data.comchar;
+        let mut special = [0u8; 256];
+        special[b'\n' as usize] = 1;
+        special[sep as usize] = 1;
+        if (0..=255).contains(&com) {
+            special[com as usize] = 1;
+        }
+        let mut is_quote = [false; 256];
+        for &q in &data.quoteset {
+            special[q as usize] = 1;
+            is_quote[q as usize] = true;
+        }
+        let mut quote_b: u8 = 0;
+        let mut in_comment = false;
+        loop {
+            if data.pos >= data.len && !data.fill_buf(cx)? {
+                if nfields != 0 {
+                    ans.push(nfields);
+                }
+                break;
             }
-            break;
-        } else if c == b'\n' as i32 {
-            if inquote != 0 {
-                ans.push(robigo_heap::NA_INTEGER);
-            } else if nfields != 0 || blskip == 0 {
-                ans.push(nfields);
-                nfields = 0;
-                inquote = 0;
-            }
-        } else if data.sepchar != 0 {
-            if nfields == 0 {
-                nfields += 1;
-            }
-            if inquote != 0 && c == quote {
-                inquote = 0;
-            } else if data.in_quoteset(c) {
-                inquote = (ans.len() as i32) + 1;
-                quote = c;
-            }
-            if c == data.sepchar && inquote == 0 {
-                nfields += 1;
-            }
-        } else if !r_space(c, is_latin1) {
-            if data.in_quoteset(c) {
-                quote = c;
-                inquote = (ans.len() as i32) + 1;
-                loop {
-                    let c2 = data.scanchar(cx, inquote > 0)?;
-                    if c2 == quote {
+            let slice = &data.buf[data.pos..data.len];
+            let mut p = 0usize;
+            while p < slice.len() {
+                if in_comment {
+                    while p < slice.len() && slice[p] != b'\n' {
+                        p += 1;
+                    }
+                    if p >= slice.len() {
                         break;
+                    }
+                    in_comment = false;
+                    p += 1;
+                    if nfields != 0 || blskip == 0 {
+                        ans.push(nfields);
+                        nfields = 0;
+                    }
+                    continue;
+                }
+                if inquote == 0 {
+                    let start = p;
+                    while p < slice.len() && special[slice[p] as usize] == 0 {
+                        p += 1;
+                    }
+                    if p > start && nfields == 0 {
+                        nfields = 1;
+                    }
+                    if p >= slice.len() {
+                        break;
+                    }
+                    let b = slice[p];
+                    p += 1;
+                    if i32::from(b) == com {
+                        in_comment = true;
+                    } else if b == b'\n' {
+                        if nfields != 0 || blskip == 0 {
+                            ans.push(nfields);
+                            nfields = 0;
+                        }
+                    } else {
+                        if nfields == 0 {
+                            nfields = 1;
+                        }
+                        if is_quote[b as usize] {
+                            inquote = (ans.len() as i32) + 1;
+                            quote_b = b;
+                        }
+                        if b == sep && inquote == 0 {
+                            nfields += 1;
+                        }
+                    }
+                } else {
+                    let start = p;
+                    while p < slice.len() && slice[p] != b'\n' && !is_quote[slice[p] as usize] {
+                        p += 1;
+                    }
+                    if p > start && nfields == 0 {
+                        nfields = 1;
+                    }
+                    if p >= slice.len() {
+                        break;
+                    }
+                    let b = slice[p];
+                    p += 1;
+                    if b == b'\n' {
+                        ans.push(robigo_heap::NA_INTEGER);
+                    } else {
+                        if nfields == 0 {
+                            nfields = 1;
+                        }
+                        if b == quote_b {
+                            inquote = 0;
+                        } else {
+                            inquote = (ans.len() as i32) + 1;
+                            quote_b = b;
+                        }
+                        if b == sep && inquote == 0 {
+                            nfields += 1;
+                        }
+                    }
+                }
+            }
+            data.pos += p;
+        }
+    } else {
+        loop {
+            let c = data.scanchar(cx, inquote > 0)?;
+            if c == R_EOF {
+                if nfields != 0 {
+                    ans.push(nfields);
+                }
+                break;
+            } else if c == b'\n' as i32 {
+                if inquote != 0 {
+                    ans.push(robigo_heap::NA_INTEGER);
+                } else if nfields != 0 || blskip == 0 {
+                    ans.push(nfields);
+                    nfields = 0;
+                    inquote = 0;
+                }
+            } else if data.sepchar != 0 {
+                if nfields == 0 {
+                    nfields += 1;
+                }
+                if inquote != 0 && c == quote {
+                    inquote = 0;
+                } else if data.in_quoteset(c) {
+                    inquote = (ans.len() as i32) + 1;
+                    quote = c;
+                }
+                if c == data.sepchar && inquote == 0 {
+                    nfields += 1;
+                }
+            } else if !r_space(c, is_latin1) {
+                if data.in_quoteset(c) {
+                    quote = c;
+                    inquote = (ans.len() as i32) + 1;
+                    loop {
+                        let c2 = data.scanchar(cx, inquote > 0)?;
+                        if c2 == quote {
+                            break;
+                        }
+                        if c2 == R_EOF {
+                            if !data.wasopen {
+                                let _ = host(cx).conn_close(cx, data.con);
+                            }
+                            return Err(cx.error(&format!("quoted string on line {inquote} terminated by EOF")));
+                        } else if c2 == b'\n' as i32 {
+                            ans.push(robigo_heap::NA_INTEGER);
+                        }
+                    }
+                    inquote = 0;
+                } else {
+                    let mut c2;
+                    loop {
+                        c2 = data.scanchar(cx, false)?;
+                        if r_space(c2, is_latin1) || c2 == R_EOF {
+                            break;
+                        }
                     }
                     if c2 == R_EOF {
-                        if !data.wasopen {
-                            let _ = host(cx).conn_close(cx, data.con);
-                        }
-                        return Err(cx.error(&format!("quoted string on line {inquote} terminated by EOF")));
-                    } else if c2 == b'\n' as i32 {
-                        ans.push(robigo_heap::NA_INTEGER);
+                        c2 = b'\n' as i32;
                     }
+                    data.unscanchar(c2);
                 }
-                inquote = 0;
-            } else {
-                let mut c2;
-                loop {
-                    c2 = data.scanchar(cx, false)?;
-                    if r_space(c2, is_latin1) || c2 == R_EOF {
-                        break;
-                    }
-                }
-                if c2 == R_EOF {
-                    c2 = b'\n' as i32;
-                }
-                data.unscanchar(c2);
+                nfields += 1;
             }
-            nfields += 1;
         }
     }
 
@@ -421,7 +597,9 @@ pub fn readtablehead(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], _env: Root
     let con = h.conn_get(cx, con_idx)?;
     let wasopen = h.conn_info(cx, con).is_open;
     let ttyflag = con_idx == 0;
-    let mut data = ScanData { h, sepchar, quoteset, comchar, ttyflag, con, wasopen, save: 0, skip_nul: skip_nul != 0 };
+    // `readTableHead` reads only `nlines` lines (often from an already-open
+    // connection), so it must never buffer ahead past `nlines`.
+    let mut data = ScanData::new(h, sepchar, quoteset, comchar, ttyflag, con, wasopen, skip_nul != 0, false);
 
     if !wasopen {
         set_conn_mode(cx, con, b"r");

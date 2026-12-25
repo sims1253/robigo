@@ -120,7 +120,7 @@ impl StdPkgsHost for RtapiHost {
 
     fn conn_get(&self, cx: &mut Cx, idx: i32) -> RResult<ConnHandle> {
         let con = robigo_rt::connections::get_connection(cx, idx)?;
-        Ok(ConnHandle::from_raw(con as usize))
+        Ok(ConnHandle::from_raw(con as usize, idx))
     }
 
     fn conn_info(&self, _cx: &Cx, con: ConnHandle) -> ConnInfo {
@@ -170,7 +170,11 @@ impl StdPkgsHost for RtapiHost {
     }
 
     fn conn_fgetc(&self, cx: &mut Cx, con: ConnHandle) -> RResult<i32> {
-        robigo_rt::connections::rconn_fgetc(cx, conn_ptr(con))
+        robigo_rt::connections::rconn_fgetc_slot(cx, con.slot())
+    }
+
+    fn conn_read_fgetc(&self, cx: &mut Cx, con: ConnHandle, buf: &mut [u8]) -> RResult<usize> {
+        robigo_rt::connections::rconn_fgetc_chunk_slot(cx, con.slot(), buf)
     }
 
     fn conn_push_back(&self, cx: &mut Cx, con: ConnHandle, new_line: bool, bytes: &[u8]) -> RResult<()> {

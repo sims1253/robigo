@@ -509,7 +509,16 @@ impl Cx {
         let l = if c.sexptype() == SYMSXP { Loc::base(c.sexp()) } else { Loc::cell(c.sexp()) };
         // SAFETY: `cell` is rooted and its type and isolate ownership were checked above.
         unsafe {
-            let v = if l.bits(iso) & super::ACTIVE_BINDING != 0 { self.unbound().sexp() } else { l.raw(iso) };
+            let bits = l.bits(iso);
+            let v = if bits & super::ACTIVE_BINDING != 0 {
+                self.unbound().sexp()
+            } else {
+                let raw = l.raw(iso);
+                if bits & BINDING_LOCK != 0 {
+                    super::chain::mark_not_mutable(raw);
+                }
+                raw
+            };
             out.set(self, Ref::from_sexp(v, self));
         }
     }

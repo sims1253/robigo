@@ -964,6 +964,25 @@ impl Loc {
         }
     }
 
+    /// Like [`Loc::set_locked`], setting the lock bit without marking the
+    /// currently bound value not-mutable. Used only for output
+    /// `textConnection` bindings whose growable `STRSXP` stays uniquely owned
+    /// until R code reads or unlocks the binding (every read path and
+    /// `unlock_binding` marks locked values not-mutable before exposing them).
+    ///
+    /// # Safety
+    /// As for [`Loc::bits`].
+    unsafe fn set_locked_growable(self, iso: &Isolate) {
+        // SAFETY: the caller's contract.
+        unsafe {
+            match self.at() {
+                At::Cell(c) => c.set_gp(c.gp() | BINDING_LOCK),
+                At::FrameSlot(s) => s.set_flag(META_LOCKED, true),
+                At::Base(s) => iso.envs().cell_mut(s, |c| c.bits |= BINDING_LOCK),
+            }
+        }
+    }
+
     /// # Safety
     /// As for [`Loc::bits`]; a slot holds its function as a value.
     unsafe fn set_active_bit(self, iso: &Isolate) {
@@ -1072,11 +1091,14 @@ impl<'g> Binding<'g> {
         unsafe {
             match self.loc.held(iso) {
                 Held::Obj(x) => {
-                    let v = Ref::from_sexp(x, cx);
-                    if self.loc.bits(iso) & ACTIVE_BINDING != 0 {
-                        BindingValue::Active(v)
+                    let bits = self.loc.bits(iso);
+                    if bits & ACTIVE_BINDING != 0 {
+                        BindingValue::Active(Ref::from_sexp(x, cx))
                     } else {
-                        BindingValue::Value(v)
+                        if bits & BINDING_LOCK != 0 {
+                            chain::mark_not_mutable(x);
+                        }
+                        BindingValue::Value(Ref::from_sexp(x, cx))
                     }
                 }
                 _ => BindingValue::Deferred,
@@ -1626,7 +1648,8 @@ impl Cx {
         // SAFETY: as above (`ensure_object` returns the same, live slot).
         unsafe {
             let v = l.raw(iso);
-            if l.bits(iso) & ACTIVE_BINDING != 0 {
+            let bits = l.bits(iso);
+            if bits & ACTIVE_BINDING != 0 {
                 if self.has_frame_event_hook() {
                     if let At::FrameSlot(s) = l.at() {
                         self.emit_frame_event(crate::FrameEvent::FrameReflect {
@@ -1640,6 +1663,9 @@ impl Cx {
                     let f = s.root(cx, Ref::from_sexp(v, cx));
                     cx.active_value(f, out)
                 });
+            }
+            if bits & BINDING_LOCK != 0 {
+                chain::mark_not_mutable(v);
             }
             out.set(self, Ref::from_sexp(v, self));
         }
@@ -2809,6 +2835,38 @@ impl Cx {
         Ok(())
     }
 
+    /// Lock a binding without marking its current value not-mutable. Only for
+    /// output `textConnection` bindings whose growable `STRSXP` is exclusively
+    /// appended to by the connection until any R read or `unlock_binding`
+    /// observes it (at which point those paths mark it not-mutable).
+    pub fn lock_binding_growable(&mut self, sym: Root<'_>, env: Root<'_>) -> RResult<()> {
+        let l = self.binding_loc(sym, env)?;
+        let l = self.lockable(l)?;
+        // SAFETY: found in this interval, nothing run since.
+        unsafe { l.set_locked_growable(self.iso()) };
+        Ok(())
+    }
+
+    /// Check whether `sym` in `env` is currently a non-active binding holding
+    /// the exact object `val` (by identity), without marking a locked value
+    /// not-mutable.
+    pub fn binding_equals_raw(&self, env: Root<'_>, sym: Root<'_>, val: Root<'_>) -> bool {
+        let r = env.bind(self);
+        let s = sym.bind(self);
+        if r.sexptype() != ENVSXP || s.sexptype() != SYMSXP {
+            return false;
+        }
+        let iso = self.iso();
+        let target = val.bind(self).sexp();
+        // SAFETY: `r` and `s` are rooted objects of this isolate.
+        unsafe {
+            match loc_in_frame(iso, r.sexp(), s.sexp()) {
+                Ok(Some(l)) => l.bits(iso) & ACTIVE_BINDING == 0 && matches!(l.held(iso), Held::Obj(v) if v == target),
+                _ => false,
+            }
+        }
+    }
+
     /// The binding of `l` as `LOCK_BINDING` finds it: an argument (delayed,
     /// forced, or a method's alias of its generic's) is its promise from
     /// now on, which the lock marks not mutable for good
@@ -2830,8 +2888,18 @@ impl Cx {
     // R: envir.c:R_unLockBinding
     pub fn unlock_binding(&mut self, sym: Root<'_>, env: Root<'_>) -> RResult<()> {
         let l = self.binding_loc(sym, env)?;
-        // SAFETY: as in `lock_binding`.
-        unsafe { l.set_locked(self.iso(), false) };
+        // SAFETY: as in `lock_binding`. If this binding was locked with
+        // `lock_binding_growable`, mark its value not-mutable before unlocking
+        // so subsequent R mutations cannot alter a still-tracked backing vector.
+        unsafe {
+            let iso = self.iso();
+            if l.bits(iso) & (BINDING_LOCK | ACTIVE_BINDING) == BINDING_LOCK
+                && let Held::Obj(v) = l.held(iso)
+            {
+                chain::mark_not_mutable(v);
+            }
+            l.set_locked(iso, false);
+        }
         // (robigo-rt's JIT routing: `Cx::watched_changes`)
         let r = env.bind(self).sexp();
         let iso = self.iso();
@@ -3436,7 +3504,13 @@ impl Cx {
             debug_assert!(index < shape.std_len() as usize, "robigo: a slot index past its shape");
             let s = SlotRef { owner: rho, index };
             match s.kind() {
-                VALUE => Some(RawBinding::Value(s.val())),
+                VALUE => {
+                    let v = s.val();
+                    if s.has(META_LOCKED) {
+                        chain::mark_not_mutable(v);
+                    }
+                    Some(RawBinding::Value(v))
+                }
                 REAL | INT | LGL => Some(RawBinding::Scalar(slot_scalar(s))),
                 FORCED => Some(RawBinding::Forced(s.val())),
                 DELAYED => Some(RawBinding::Thunk(ArgLoc::of(s))),
@@ -3716,9 +3790,13 @@ impl Cx {
             match var_loc(iso, sym, rho) {
                 Ok(Some(l)) => match l.held(iso) {
                     Held::Obj(v) => {
-                        if l.bits(iso) & ACTIVE_BINDING != 0 {
+                        let bits = l.bits(iso);
+                        if bits & ACTIVE_BINDING != 0 {
                             RawBinding::Active(v)
                         } else {
+                            if bits & BINDING_LOCK != 0 {
+                                chain::mark_not_mutable(v);
+                            }
                             RawBinding::Value(v)
                         }
                     }
