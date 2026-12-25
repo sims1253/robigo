@@ -129,34 +129,163 @@ pub fn rfilter(cx: &mut Cx, _s: Scope<'_>, sx: Root<'_>, sfilter: Root<'_>, sout
     Ok(sout.bind(cx).sexp())
 }
 
-// R: stats/src/filter.c:acf
-#[cold]
-pub fn acf(cx: &mut Cx, s: Scope<'_>, sx: Root<'_>, lmax: Root<'_>, s_cor: Root<'_>) -> RResult<Sexp> {
-    crate::util::safepoint(cx)?;
-    let nx = nrows(cx, sx)?.max(0) as usize;
-    let ns = ncols(cx, sx)?.max(0) as usize;
-    let nl = as_int(cx, lmax)?.max(0) as usize;
-    let cor = as_lgl(cx, s_cor) == 1;
-    let x = coerce_real_vec(cx, s, sx)?;
+#[inline]
+fn acf_dot_f64(a: &[f64], b: &[f64]) -> f64 {
+    debug_assert_eq!(a.len(), b.len());
+    let mut s0 = 0.0;
+    let mut s1 = 0.0;
+    let mut s2 = 0.0;
+    let mut s3 = 0.0;
+    let mut ca = a.chunks_exact(4);
+    let mut cb = b.chunks_exact(4);
+    for (xa, xb) in ca.by_ref().zip(cb.by_ref()) {
+        s0 += xa[0] * xb[0];
+        s1 += xa[1] * xb[1];
+        s2 += xa[2] * xb[2];
+        s3 += xa[3] * xb[3];
+    }
+    let mut sum = (s0 + s1) + (s2 + s3);
+    for (&xa, &xb) in ca.remainder().iter().zip(cb.remainder()) {
+        sum += xa * xb;
+    }
+    sum
+}
 
+/// Compute 4 consecutive lag dot products `sum_{i=0}^{nx-1-(lag+k)} col_u[i+lag+k] * col_v[i]`
+/// for `k = 0..4` in a single pass over `col_v` to cut memory traffic 4x and saturate AVX2 FMAs.
+#[inline]
+fn acf_dot_4lags(col_u: &[f64], col_v: &[f64], lag: usize) -> [f64; 4] {
+    let nx = col_u.len();
+    let Some(m3) = nx.checked_sub(lag + 3) else {
+        return [0.0; 4];
+    };
+    let u0 = &col_u[lag..lag + m3];
+    let u1 = &col_u[lag + 1..lag + 1 + m3];
+    let u2 = &col_u[lag + 2..lag + 2 + m3];
+    let u3 = &col_u[lag + 3..lag + 3 + m3];
+    let bv = &col_v[..m3];
+
+    let mut a0 = [0.0f64; 4];
+    let mut a1 = [0.0f64; 4];
+    let mut a2 = [0.0f64; 4];
+    let mut a3 = [0.0f64; 4];
+
+    let n4 = m3 & !3;
+    let mut i = 0usize;
+    while i < n4 {
+        let b0 = bv[i];
+        let b1 = bv[i + 1];
+        let b2 = bv[i + 2];
+        let b3 = bv[i + 3];
+
+        a0[0] += u0[i] * b0;
+        a0[1] += u0[i + 1] * b1;
+        a0[2] += u0[i + 2] * b2;
+        a0[3] += u0[i + 3] * b3;
+
+        a1[0] += u1[i] * b0;
+        a1[1] += u1[i + 1] * b1;
+        a1[2] += u1[i + 2] * b2;
+        a1[3] += u1[i + 3] * b3;
+
+        a2[0] += u2[i] * b0;
+        a2[1] += u2[i + 1] * b1;
+        a2[2] += u2[i + 2] * b2;
+        a2[3] += u2[i + 3] * b3;
+
+        a3[0] += u3[i] * b0;
+        a3[1] += u3[i + 1] * b1;
+        a3[2] += u3[i + 2] * b2;
+        a3[3] += u3[i + 3] * b3;
+
+        i += 4;
+    }
+
+    let mut s0 = (a0[0] + a0[1]) + (a0[2] + a0[3]);
+    let mut s1 = (a1[0] + a1[1]) + (a1[2] + a1[3]);
+    let mut s2 = (a2[0] + a2[1]) + (a2[2] + a2[3]);
+    let mut s3 = (a3[0] + a3[1]) + (a3[2] + a3[3]);
+    while i < m3 {
+        let b = bv[i];
+        s0 += u0[i] * b;
+        s1 += u1[i] * b;
+        s2 += u2[i] * b;
+        s3 += u3[i] * b;
+        i += 1;
+    }
+    // Tail elements where lag+0, lag+1, lag+2 still overlap col_v.
+    for i in m3..(nx - lag) {
+        s0 += col_u[i + lag] * col_v[i];
+    }
+    for i in m3..(nx - (lag + 1)) {
+        s1 += col_u[i + lag + 1] * col_v[i];
+    }
+    for i in m3..(nx - (lag + 2)) {
+        s2 += col_u[i + lag + 2] * col_v[i];
+    }
+    [s0, s1, s2, s3]
+}
+
+fn acf_compute(x: &[f64], nx: usize, ns: usize, nl: usize, cor: bool) -> Vec<f64> {
     let d1 = nl + 1;
     let d2 = ns * d1;
     let mut out = vec![0.0f64; d1 * ns * ns];
-
+    let mut has_nan = vec![false; ns];
     for u in 0..ns {
+        let col = &x[u * nx..(u + 1) * nx];
+        has_nan[u] = col.iter().any(|v| v.is_nan());
+    }
+
+    let nx_f = nx as f64;
+    for u in 0..ns {
+        let col_u = &x[u * nx..(u + 1) * nx];
         for v in 0..ns {
-            for lag in 0..=nl {
-                let mut sum = 0.0;
-                let mut nu = 0usize;
-                for i in 0..nx.saturating_sub(lag) {
-                    let a = x[i + lag + nx * u];
-                    let b = x[i + nx * v];
-                    if !a.is_nan() && !b.is_nan() {
-                        nu += 1;
-                        sum += a * b;
+            let col_v = &x[v * nx..(v + 1) * nx];
+            let base = d1 * u + d2 * v;
+            if !has_nan[u] && !has_nan[v] {
+                if nx == 0 {
+                    out[base..base + d1].fill(NA_REAL);
+                } else {
+                    let max_valid_lag = nl.min(nx - 1);
+                    let mut lag = 0usize;
+                    while lag + 3 <= max_valid_lag {
+                        let sums = acf_dot_4lags(col_u, col_v, lag);
+                        out[base + lag] = sums[0] / nx_f;
+                        out[base + lag + 1] = sums[1] / nx_f;
+                        out[base + lag + 2] = sums[2] / nx_f;
+                        out[base + lag + 3] = sums[3] / nx_f;
+                        lag += 4;
+                    }
+                    while lag <= max_valid_lag {
+                        let m = nx - lag;
+                        out[base + lag] = acf_dot_f64(&col_u[lag..lag + m], &col_v[..m]) / nx_f;
+                        lag += 1;
+                    }
+                    for l in (max_valid_lag + 1)..=nl {
+                        out[base + l] = NA_REAL;
                     }
                 }
-                out[lag + d1 * u + d2 * v] = if nu > 0 { sum / (nu + lag) as f64 } else { NA_REAL };
+            } else {
+                for lag in 0..=nl {
+                    let m = nx.saturating_sub(lag);
+                    if m == 0 {
+                        out[base + lag] = NA_REAL;
+                        continue;
+                    }
+                    let mut sum = 0.0;
+                    let mut nu = 0usize;
+                    let au = &col_u[lag..lag + m];
+                    let bv = &col_v[..m];
+                    for i in 0..m {
+                        let a = au[i];
+                        let b = bv[i];
+                        if !a.is_nan() && !b.is_nan() {
+                            nu += 1;
+                            sum += a * b;
+                        }
+                    }
+                    out[base + lag] = if nu > 0 { sum / (nu + lag) as f64 } else { NA_REAL };
+                }
             }
         }
     }
@@ -173,9 +302,10 @@ pub fn acf(cx: &mut Cx, s: Scope<'_>, sx: Root<'_>, lmax: Root<'_>, s_cor: Root<
             for u in 0..ns {
                 for v in 0..ns {
                     let denom = se[u] * se[v];
+                    let base = d1 * u + d2 * v;
                     for lag in 0..=nl {
-                        let a = out[lag + d1 * u + d2 * v] / denom;
-                        out[lag + d1 * u + d2 * v] = if a > 1.0 {
+                        let a = out[base + lag] / denom;
+                        out[base + lag] = if a > 1.0 {
                             1.0
                         } else if a < -1.0 {
                             -1.0
@@ -187,6 +317,27 @@ pub fn acf(cx: &mut Cx, s: Scope<'_>, sx: Root<'_>, lmax: Root<'_>, s_cor: Root<
             }
         }
     }
+    out
+}
+
+// R: stats/src/filter.c:acf
+pub fn acf(cx: &mut Cx, s: Scope<'_>, sx: Root<'_>, lmax: Root<'_>, s_cor: Root<'_>) -> RResult<Sexp> {
+    crate::util::safepoint(cx)?;
+    let nx = nrows(cx, sx)?.max(0) as usize;
+    let ns = ncols(cx, sx)?.max(0) as usize;
+    let nl = as_int(cx, lmax)?.max(0) as usize;
+    let cor = as_lgl(cx, s_cor) == 1;
+
+    let x_owned = if sx.bind(cx).sexptype() != REALSXP || crate::util::try_real_slice(cx, sx).is_none() {
+        Some(coerce_real_vec(cx, s, sx)?)
+    } else {
+        None
+    };
+
+    let out = {
+        let x = x_owned.as_deref().unwrap_or_else(|| crate::util::try_real_slice(cx, sx).unwrap());
+        acf_compute(x, nx, ns, nl, cor)
+    };
 
     let ans = alloc_real_root(cx, s, &out)?;
     let dim = alloc_int_root(cx, s, &[(nl + 1) as i32, ns as i32, ns as i32])?;
@@ -1297,4 +1448,89 @@ pub fn multi_yw_impl(
         coef[i * blk..(i + 1) * blk].copy_from_slice(&a_arr[order][i].data);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn acf_ref(x: &[f64], nx: usize, ns: usize, nl: usize, cor: bool) -> Vec<f64> {
+        let d1 = nl + 1;
+        let d2 = ns * d1;
+        let mut out = vec![0.0f64; d1 * ns * ns];
+        for u in 0..ns {
+            for v in 0..ns {
+                for lag in 0..=nl {
+                    let mut sum = 0.0;
+                    let mut nu = 0usize;
+                    for i in 0..nx.saturating_sub(lag) {
+                        let a = x[i + lag + nx * u];
+                        let b = x[i + nx * v];
+                        if !a.is_nan() && !b.is_nan() {
+                            nu += 1;
+                            sum += a * b;
+                        }
+                    }
+                    out[lag + d1 * u + d2 * v] = if nu > 0 { sum / (nu + lag) as f64 } else { NA_REAL };
+                }
+            }
+        }
+        if cor {
+            if nx == 1 {
+                for u in 0..ns {
+                    out[d1 * u + d2 * u] = 1.0;
+                }
+            } else {
+                let mut se = vec![0.0f64; ns];
+                for u in 0..ns {
+                    se[u] = out[d1 * u + d2 * u].sqrt();
+                }
+                for u in 0..ns {
+                    for v in 0..ns {
+                        let denom = se[u] * se[v];
+                        for lag in 0..=nl {
+                            let a = out[lag + d1 * u + d2 * v] / denom;
+                            out[lag + d1 * u + d2 * v] = if a > 1.0 {
+                                1.0
+                            } else if a < -1.0 {
+                                -1.0
+                            } else {
+                                a
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn acf_na_lag_exceeds_nx_does_not_panic() {
+        let cases: &[(&[f64], usize, usize, usize)] = &[
+            (&[1.0, NA_REAL, 3.0, 4.0, 5.0], 5, 1, 10),
+            (&[1.0, 2.0, 3.0, 4.0, 5.0], 5, 1, 10),
+            (&[1.0, 2.0, 3.0], 3, 1, 10),
+            (&[NA_REAL], 1, 1, 5),
+            (&[], 0, 1, 5),
+            (&[1.0, NA_REAL, 3.0, 4.0, 5.0, 6.0], 3, 2, 8),
+        ];
+        for &(x, nx, ns, nl) in cases {
+            for cor in [false, true] {
+                let got = acf_compute(x, nx, ns, nl, cor);
+                let exp = acf_ref(x, nx, ns, nl, cor);
+                assert_eq!(got.len(), exp.len());
+                for (i, (&g, &e)) in got.iter().zip(exp.iter()).enumerate() {
+                    if e.is_nan() {
+                        assert!(g.is_nan(), "expected NaN at idx {i} for nx={nx}, nl={nl}, cor={cor}, got {g}");
+                    } else {
+                        assert!(
+                            (g - e).abs() <= 1e-12,
+                            "mismatch at idx {i} for nx={nx}, nl={nl}, cor={cor}: {g} vs {e}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

@@ -1,4 +1,5 @@
 use super::common::*;
+use crate::util::{try_int_slice, try_real_slice};
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Char, Cx, RResult, Ref, Root, Scope, Sexp};
 
@@ -10,7 +11,7 @@ struct ApprMeth {
     kind: i32,
 }
 
-#[cold]
+#[inline]
 fn approx1(v: f64, x: &[f64], y: &[f64], meth: &ApprMeth) -> f64 {
     let n = x.len();
     if n == 0 {
@@ -46,17 +47,19 @@ fn approx1(v: f64, x: &[f64], y: &[f64], meth: &ApprMeth) -> f64 {
 }
 
 /// Matches GNU R's `REAL(x)` accessor contract: requires `REALSXP` rather
-/// than silently returning an empty vector on non-numeric inputs.
-fn require_real_vec(cx: &mut Cx, x: Root<'_>) -> RResult<Vec<f64>> {
+/// than silently returning an empty vector on non-numeric inputs. Returns
+/// `Ok(None)` when `x` can be borrowed zero-copy via `try_real_slice`, and
+/// `Ok(Some(vec))` only when `x` is an unexpanded ALTREP vector.
+#[inline]
+fn require_real_owned_if_needed(cx: &mut Cx, x: Root<'_>) -> RResult<Option<Vec<f64>>> {
     if x.bind(cx).sexptype() != REALSXP {
         let ty = robigo_rtbuiltins::util::type_to_char(x.bind(cx));
         return Err(cx.error(&format!("REAL() can only be applied to a 'numeric', not a '{ty}'")));
     }
-    read_real_vec(cx, x)
+    if try_real_slice(cx, x).is_some() { Ok(None) } else { Ok(Some(read_real_vec(cx, x)?)) }
 }
 
 // R: stats/src/approx.c:ApproxTest
-#[cold]
 #[allow(clippy::too_many_arguments)]
 pub fn approx_test(
     cx: &mut Cx,
@@ -68,8 +71,8 @@ pub fn approx_test(
     na_rm: Root<'_>,
 ) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
-    let xv = require_real_vec(cx, x)?;
-    let yv = require_real_vec(cx, y)?;
+    let x_owned = require_real_owned_if_needed(cx, x)?;
+    let y_owned = require_real_owned_if_needed(cx, y)?;
     let m = as_integer(cx, method)?;
     let fv = as_real(cx, f)?;
     let narm = as_logical(cx, na_rm)? != 0;
@@ -82,27 +85,30 @@ pub fn approx_test(
         }
         _ => return Err(cx.error("approx(): invalid interpolation method")),
     }
-    if xv.len() != yv.len() {
-        return Err(cx.error("approx(): invalid x / y lengths"));
-    }
-    if narm {
-        for i in 0..xv.len() {
-            if xv[i].is_nan() || yv[i].is_nan() {
-                return Err(cx.error("approx(): attempted to interpolate NA values"));
+    let err_msg: Option<&'static str> = {
+        let xv = x_owned.as_deref().unwrap_or_else(|| try_real_slice(cx, x).unwrap());
+        let yv = y_owned.as_deref().unwrap_or_else(|| try_real_slice(cx, y).unwrap());
+        if xv.len() != yv.len() {
+            Some("approx(): invalid x / y lengths")
+        } else if narm {
+            if xv.iter().zip(yv.iter()).any(|(&xi, &yi)| xi.is_nan() || yi.is_nan()) {
+                Some("approx(): attempted to interpolate NA values")
+            } else {
+                None
             }
+        } else if xv.iter().any(|&xi| xi.is_nan()) {
+            Some("approx(x,y, .., na.rm=FALSE): NA values in x are not allowed")
+        } else {
+            None
         }
-    } else {
-        for &xi in &xv {
-            if xi.is_nan() {
-                return Err(cx.error("approx(x,y, .., na.rm=FALSE): NA values in x are not allowed"));
-            }
-        }
+    };
+    if let Some(msg) = err_msg {
+        return Err(cx.error(msg));
     }
     Ok(cx.nil().sexp())
 }
 
 // R: stats/src/approx.c:Approx
-#[cold]
 #[allow(clippy::too_many_arguments)]
 pub fn approx(
     cx: &mut Cx,
@@ -117,13 +123,10 @@ pub fn approx(
     _na_rm: Root<'_>,
 ) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
-    let xout = coerce_vec(cx, s, v, REALSXP)?;
-    let xv = require_real_vec(cx, x)?;
-    let yv = require_real_vec(cx, y)?;
-    if xv.len() != yv.len() {
-        return Err(cx.error("approx(): invalid x / y lengths"));
-    }
-    let xout_v = read_real_vec(cx, xout)?;
+    let xout = if v.bind(cx).sexptype() == REALSXP { v } else { coerce_vec(cx, s, v, REALSXP)? };
+    let x_owned = require_real_owned_if_needed(cx, x)?;
+    let y_owned = require_real_owned_if_needed(cx, y)?;
+    let xout_owned = if try_real_slice(cx, xout).is_none() { Some(read_real_vec(cx, xout)?) } else { None };
     let fv = as_real(cx, f)?;
     let meth = ApprMeth {
         ylow: as_real(cx, yleft)?,
@@ -132,16 +135,53 @@ pub fn approx(
         f2: fv,
         kind: as_integer(cx, method)?,
     };
-    let mut yout = vec![0.0f64; xout_v.len()];
-    for i in 0..xout_v.len() {
-        let xo = xout_v[i];
-        yout[i] = if xo.is_nan() { xo } else { approx1(xo, &xv, &yv, &meth) };
+
+    enum Out {
+        Scalar(f64),
+        Small([f64; 16], usize),
+        Large(Vec<f64>),
     }
-    let ans = alloc_real_copy(cx, s, &yout)?;
+
+    let out = {
+        let xv = x_owned.as_deref().unwrap_or_else(|| try_real_slice(cx, x).unwrap());
+        let yv = y_owned.as_deref().unwrap_or_else(|| try_real_slice(cx, y).unwrap());
+        if xv.len() != yv.len() {
+            None
+        } else {
+            let xout_v = xout_owned.as_deref().unwrap_or_else(|| try_real_slice(cx, xout).unwrap());
+            let nout = xout_v.len();
+            if nout == 1 {
+                let xo = xout_v[0];
+                let yo = if xo.is_nan() { xo } else { approx1(xo, xv, yv, &meth) };
+                Some(Out::Scalar(yo))
+            } else if nout <= 16 {
+                let mut buf = [0.0f64; 16];
+                for i in 0..nout {
+                    let xo = xout_v[i];
+                    buf[i] = if xo.is_nan() { xo } else { approx1(xo, xv, yv, &meth) };
+                }
+                Some(Out::Small(buf, nout))
+            } else {
+                let mut yout = Vec::with_capacity(nout);
+                for &xo in xout_v {
+                    yout.push(if xo.is_nan() { xo } else { approx1(xo, xv, yv, &meth) });
+                }
+                Some(Out::Large(yout))
+            }
+        }
+    };
+
+    let Some(out) = out else {
+        return Err(cx.error("approx(): invalid x / y lengths"));
+    };
+    let ans = match out {
+        Out::Scalar(v) => scalar_real(cx, s, v)?,
+        Out::Small(buf, n) => alloc_real_copy(cx, s, &buf[..n])?,
+        Out::Large(yout) => alloc_real_copy(cx, s, &yout)?,
+    };
     Ok(sexp(cx, ans))
 }
 
-#[cold]
 fn natural_spline(n: usize, x: &[f64], y: &[f64], b: &mut [f64], c: &mut [f64], d: &mut [f64]) {
     if n < 2 {
         return;
@@ -191,7 +231,6 @@ fn natural_spline(n: usize, x: &[f64], y: &[f64], b: &mut [f64], c: &mut [f64], 
     d[nm1] = 0.0;
 }
 
-#[cold]
 fn fmm_spline(n: usize, x: &[f64], y: &[f64], b: &mut [f64], c: &mut [f64], d: &mut [f64]) {
     if n < 2 {
         return;
@@ -244,7 +283,6 @@ fn fmm_spline(n: usize, x: &[f64], y: &[f64], b: &mut [f64], c: &mut [f64], d: &
     d[nm1] = d[nm1 - 1];
 }
 
-#[cold]
 fn periodic_spline(n: usize, x: &[f64], y: &[f64], b: &mut [f64], c: &mut [f64], d: &mut [f64]) {
     if n < 2 || y[0] != y[n - 1] {
         return;
@@ -329,27 +367,31 @@ fn periodic_spline(n: usize, x: &[f64], y: &[f64], b: &mut [f64], c: &mut [f64],
 }
 
 // R: stats/src/splines.c:SplineCoef
-#[cold]
 pub fn spline_coef(cx: &mut Cx, s: Scope<'_>, method: Root<'_>, x: Root<'_>, y: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
-    let x = coerce_vec(cx, s, x, REALSXP)?;
-    let y = coerce_vec(cx, s, y, REALSXP)?;
+    let x = if x.bind(cx).sexptype() == REALSXP { x } else { coerce_vec(cx, s, x, REALSXP)? };
+    let y = if y.bind(cx).sexptype() == REALSXP { y } else { coerce_vec(cx, s, y, REALSXP)? };
     let n = xlength(cx, x)?;
     let m = as_integer(cx, method)?;
     if xlength(cx, y)? != n {
         return Err(cx.error("inputs of different lengths"));
     }
-    let xv = read_real_vec(cx, x)?;
-    let yv = read_real_vec(cx, y)?;
-    let mut bv = vec![0.0f64; n];
-    let mut cv = vec![0.0f64; n];
-    let mut dv = vec![0.0f64; n];
-    match m {
-        1 => periodic_spline(n, &xv, &yv, &mut bv, &mut cv, &mut dv),
-        2 => natural_spline(n, &xv, &yv, &mut bv, &mut cv, &mut dv),
-        3 => fmm_spline(n, &xv, &yv, &mut bv, &mut cv, &mut dv),
-        _ => {}
-    }
+    let x_owned = if try_real_slice(cx, x).is_none() { Some(read_real_vec(cx, x)?) } else { None };
+    let y_owned = if try_real_slice(cx, y).is_none() { Some(read_real_vec(cx, y)?) } else { None };
+    let (bv, cv, dv) = {
+        let xv = x_owned.as_deref().unwrap_or_else(|| try_real_slice(cx, x).unwrap());
+        let yv = y_owned.as_deref().unwrap_or_else(|| try_real_slice(cx, y).unwrap());
+        let mut bv = vec![0.0f64; n];
+        let mut cv = vec![0.0f64; n];
+        let mut dv = vec![0.0f64; n];
+        match m {
+            1 => periodic_spline(n, xv, yv, &mut bv, &mut cv, &mut dv),
+            2 => natural_spline(n, xv, yv, &mut bv, &mut cv, &mut dv),
+            3 => fmm_spline(n, xv, yv, &mut bv, &mut cv, &mut dv),
+            _ => {}
+        }
+        (bv, cv, dv)
+    };
 
     let b = alloc_real_copy(cx, s, &bv)?;
     let c = alloc_real_copy(cx, s, &cv)?;
@@ -368,113 +410,211 @@ pub fn spline_coef(cx: &mut Cx, s: Scope<'_>, method: Root<'_>, x: Root<'_>, y: 
     Ok(sexp(cx, ans))
 }
 
-#[cold]
-fn get_list_elt<'s>(cx: &mut Cx, s: Scope<'s>, list: Root<'_>, key: &[u8]) -> RResult<Root<'s>> {
-    if list.bind(cx).sexptype() != VECSXP {
-        return Err(cx.error("invalid argument type"));
-    }
-    let Some(names) = get_attrib(cx, s, list, b"names")? else {
-        return Ok(s.root(cx, cx.nil()));
-    };
-    if names.bind(cx).sexptype() != STRSXP {
-        return Ok(s.root(cx, cx.nil()));
-    }
-    let Some(nv) = names.bind(cx).as_vector::<Char<'_>>() else {
-        return Err(cx.error("invalid argument type"));
-    };
-    let Some(lv) = list.bind(cx).as_vector::<Ref<'_>>() else {
-        return Err(cx.error("invalid argument type"));
-    };
-    for i in 0..lv.len().min(nv.len()) {
-        if nv.get(i).bytes() == key {
-            return Ok(s.root(cx, lv.get(i)));
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn eval_spline_point(
+    ul: f64,
+    method: i32,
+    nx: usize,
+    n_1: usize,
+    x: &[f64],
+    y: &[f64],
+    b: &[f64],
+    c: &[f64],
+    d: &[f64],
+    i: &mut usize,
+) -> f64 {
+    let mut idx = *i;
+    if ul < x[idx] || (idx < n_1 && x[idx + 1] < ul) {
+        idx = 0;
+        let mut j = nx;
+        while j > idx + 1 {
+            let k = (idx + j) / 2;
+            if ul < x[k] {
+                j = k;
+            } else {
+                idx = k;
+            }
         }
+        *i = idx;
     }
-    Ok(s.root(cx, cx.nil()))
+    let dx = ul - x[idx];
+    let tmp = if method == 2 && ul < x[0] { 0.0 } else { d[idx] };
+    y[idx] + dx * (b[idx] + dx * (c[idx] + dx * tmp))
 }
 
 // R: stats/src/splines.c:SplineEval
-#[cold]
 pub fn spline_eval(cx: &mut Cx, s: Scope<'_>, xout: Root<'_>, z: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
-    let xout = coerce_vec(cx, s, xout, REALSXP)?;
-    let u = read_real_vec(cx, xout)?;
-    let nu = u.len();
-    let zn = get_list_elt(cx, s, z, b"n")?;
+    let xout = if xout.bind(cx).sexptype() == REALSXP { xout } else { coerce_vec(cx, s, xout, REALSXP)? };
+
+    if z.bind(cx).sexptype() != VECSXP {
+        return Err(cx.error("invalid argument type"));
+    }
+
+    // Extract all 7 spline list fields in one pass over `names` without
+    // allocating or repeating attribute lookups.
+    let mut invalid_type = false;
+    let (zn, zmethod, rx_r, ry_r, rb_r, rc_r, rd_r) = {
+        let nil = s.root(cx, cx.nil());
+        let mut f_n = None;
+        let mut f_method = None;
+        let mut f_x = None;
+        let mut f_y = None;
+        let mut f_b = None;
+        let mut f_c = None;
+        let mut f_d = None;
+        let zr = z.bind(cx);
+        if let Some(names) = robigo_rtbuiltins::attrib::get_value(zr, b"names")
+            && names.sexptype() == STRSXP
+        {
+            if let (Some(nv), Some(lv)) = (names.as_vector::<Char<'_>>(), zr.as_vector::<Ref<'_>>()) {
+                let lim = lv.len().min(nv.len());
+                for i in 0..lim {
+                    match nv.get(i).bytes() {
+                        b"n" if f_n.is_none() => f_n = Some(s.root(cx, lv.get(i))),
+                        b"method" if f_method.is_none() => f_method = Some(s.root(cx, lv.get(i))),
+                        b"x" if f_x.is_none() => f_x = Some(s.root(cx, lv.get(i))),
+                        b"y" if f_y.is_none() => f_y = Some(s.root(cx, lv.get(i))),
+                        b"b" if f_b.is_none() => f_b = Some(s.root(cx, lv.get(i))),
+                        b"c" if f_c.is_none() => f_c = Some(s.root(cx, lv.get(i))),
+                        b"d" if f_d.is_none() => f_d = Some(s.root(cx, lv.get(i))),
+                        _ => {}
+                    }
+                }
+            } else {
+                invalid_type = true;
+            }
+        }
+        (
+            f_n.unwrap_or(nil),
+            f_method.unwrap_or(nil),
+            f_x.unwrap_or(nil),
+            f_y.unwrap_or(nil),
+            f_b.unwrap_or(nil),
+            f_c.unwrap_or(nil),
+            f_d.unwrap_or(nil),
+        )
+    };
+    if invalid_type {
+        return Err(cx.error("invalid argument type"));
+    }
+
     let nx = match zn.bind(cx).sexptype() {
         INTSXP => {
-            let v = read_int_vec(cx, zn)?;
-            if v.is_empty() || v[0] < 0 {
-                return Err(cx.error("invalid or missing 'n' component in spline object"));
+            let v0 = if let Some(sl) = try_int_slice(cx, zn) {
+                sl.first().copied()
+            } else {
+                read_int_vec(cx, zn)?.first().copied()
+            };
+            match v0 {
+                Some(v) if v >= 0 => v as usize,
+                _ => return Err(cx.error("invalid or missing 'n' component in spline object")),
             }
-            v[0] as usize
         }
         REALSXP => {
-            let v = read_real_vec(cx, zn)?;
-            if v.is_empty() || !(v[0].is_finite() && v[0] >= 0.0 && v[0].fract() == 0.0) {
-                return Err(cx.error("invalid or missing 'n' component in spline object"));
+            let v0 = if let Some(sl) = try_real_slice(cx, zn) {
+                sl.first().copied()
+            } else {
+                read_real_vec(cx, zn)?.first().copied()
+            };
+            match v0 {
+                Some(v) if v.is_finite() && v >= 0.0 && v.fract() == 0.0 => v as usize,
+                _ => return Err(cx.error("invalid or missing 'n' component in spline object")),
             }
-            v[0] as usize
         }
         _ => return Err(cx.error("unimplemented type in 'asXlen'")),
     };
-    let zmethod = get_list_elt(cx, s, z, b"method")?;
     let method = as_integer(cx, zmethod)?;
-    let rx_r = get_list_elt(cx, s, z, b"x")?;
-    let ry_r = get_list_elt(cx, s, z, b"y")?;
-    let rb_r = get_list_elt(cx, s, z, b"b")?;
-    let rc_r = get_list_elt(cx, s, z, b"c")?;
-    let rd_r = get_list_elt(cx, s, z, b"d")?;
-    let x = read_real_vec(cx, rx_r)?;
-    let y = read_real_vec(cx, ry_r)?;
-    let b = read_real_vec(cx, rb_r)?;
-    let c = read_real_vec(cx, rc_r)?;
-    let d = read_real_vec(cx, rd_r)?;
-    if nx == 0 || x.len() < nx || y.len() < nx || b.len() < nx || c.len() < nx || d.len() < nx {
-        return Err(cx.error("invalid spline object"));
+
+    // Only materialize components that are not contiguous standard REALSXP.
+    let u_owned = if try_real_slice(cx, xout).is_none() { Some(read_real_vec(cx, xout)?) } else { None };
+    let x_owned = if try_real_slice(cx, rx_r).is_none() { Some(read_real_vec(cx, rx_r)?) } else { None };
+    let y_owned = if try_real_slice(cx, ry_r).is_none() { Some(read_real_vec(cx, ry_r)?) } else { None };
+    let b_owned = if try_real_slice(cx, rb_r).is_none() { Some(read_real_vec(cx, rb_r)?) } else { None };
+    let c_owned = if try_real_slice(cx, rc_r).is_none() { Some(read_real_vec(cx, rc_r)?) } else { None };
+    let d_owned = if try_real_slice(cx, rd_r).is_none() { Some(read_real_vec(cx, rd_r)?) } else { None };
+
+    enum Out {
+        Scalar(f64),
+        Small([f64; 16], usize),
+        Large(Vec<f64>),
     }
 
-    let mut v = vec![0.0f64; nu];
-    let n_1 = nx.saturating_sub(1);
-    if method == 1 && nx > 1 {
-        let dx = x[n_1] - x[0];
-        for l in 0..nu {
-            let mut vl = (u[l] - x[0]) % dx;
-            if vl < 0.0 {
-                vl += dx;
-            }
-            v[l] = vl + x[0];
-        }
-    } else {
-        v.copy_from_slice(&u);
-    }
-
-    let mut i = 0usize;
-    for vl in &mut v {
-        let ul = *vl;
-        if ul < x[i] || (i < n_1 && x[i + 1] < ul) {
-            i = 0;
-            let mut j = nx;
-            while j > i + 1 {
-                let k = (i + j) / 2;
-                if ul < x[k] {
-                    j = k;
-                } else {
-                    i = k;
+    let out = {
+        let u = u_owned.as_deref().unwrap_or_else(|| try_real_slice(cx, xout).unwrap());
+        let x = x_owned.as_deref().unwrap_or_else(|| try_real_slice(cx, rx_r).unwrap());
+        let y = y_owned.as_deref().unwrap_or_else(|| try_real_slice(cx, ry_r).unwrap());
+        let b = b_owned.as_deref().unwrap_or_else(|| try_real_slice(cx, rb_r).unwrap());
+        let c = c_owned.as_deref().unwrap_or_else(|| try_real_slice(cx, rc_r).unwrap());
+        let d = d_owned.as_deref().unwrap_or_else(|| try_real_slice(cx, rd_r).unwrap());
+        if nx == 0 || x.len() < nx || y.len() < nx || b.len() < nx || c.len() < nx || d.len() < nx {
+            None
+        } else {
+            let nu = u.len();
+            let n_1 = nx.saturating_sub(1);
+            let periodic = method == 1 && nx > 1;
+            let period = if periodic { x[n_1] - x[0] } else { 0.0 };
+            let x0 = x[0];
+            let mut idx = 0usize;
+            if nu == 1 {
+                let mut ul = u[0];
+                if periodic {
+                    ul = (ul - x0) % period;
+                    if ul < 0.0 {
+                        ul += period;
+                    }
+                    ul += x0;
                 }
+                let res = eval_spline_point(ul, method, nx, n_1, x, y, b, c, d, &mut idx);
+                Some(Out::Scalar(res))
+            } else if nu <= 16 {
+                let mut buf = [0.0f64; 16];
+                for l in 0..nu {
+                    let mut ul = u[l];
+                    if periodic {
+                        ul = (ul - x0) % period;
+                        if ul < 0.0 {
+                            ul += period;
+                        }
+                        ul += x0;
+                    }
+                    buf[l] = eval_spline_point(ul, method, nx, n_1, x, y, b, c, d, &mut idx);
+                }
+                Some(Out::Small(buf, nu))
+            } else {
+                let mut v = Vec::with_capacity(nu);
+                if periodic {
+                    for &raw_u in u {
+                        let mut ul = (raw_u - x0) % period;
+                        if ul < 0.0 {
+                            ul += period;
+                        }
+                        ul += x0;
+                        v.push(eval_spline_point(ul, method, nx, n_1, x, y, b, c, d, &mut idx));
+                    }
+                } else {
+                    for &ul in u {
+                        v.push(eval_spline_point(ul, method, nx, n_1, x, y, b, c, d, &mut idx));
+                    }
+                }
+                Some(Out::Large(v))
             }
         }
-        let dx = ul - x[i];
-        let tmp = if method == 2 && ul < x[0] { 0.0 } else { d[i] };
-        *vl = y[i] + dx * (b[i] + dx * (c[i] + dx * tmp));
-    }
+    };
 
-    let ans = alloc_real_copy(cx, s, &v)?;
+    let Some(out) = out else {
+        return Err(cx.error("invalid spline object"));
+    };
+    let ans = match out {
+        Out::Scalar(val) => scalar_real(cx, s, val)?,
+        Out::Small(buf, n) => alloc_real_copy(cx, s, &buf[..n])?,
+        Out::Large(v) => alloc_real_copy(cx, s, &v)?,
+    };
     Ok(sexp(cx, ans))
 }
 
 // R: stats/src/monoSpl.c:monoFC_m
-#[cold]
 pub fn mono_fc_m(cx: &mut Cx, s: Scope<'_>, m: Root<'_>, sx: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let n = xlength(cx, m)?;
@@ -496,22 +636,25 @@ pub fn mono_fc_m(cx: &mut Cx, s: Scope<'_>, m: Root<'_>, sx: Root<'_>) -> RResul
         return Err(cx.error("Argument Sx must be numeric vector one shorter than m[]"));
     }
     let mut mv = read_real_vec(cx, val)?;
-    let sv = read_real_vec(cx, sx)?;
-    for k in 0..(n - 1) {
-        let sk = sv[k];
-        let k1 = k + 1;
-        if sk == 0.0 {
-            mv[k] = 0.0;
-            mv[k1] = 0.0;
-        } else {
-            let alpha = mv[k] / sk;
-            let beta = mv[k1] / sk;
-            let a2b3 = 2.0 * alpha + beta - 3.0;
-            let ab23 = alpha + 2.0 * beta - 3.0;
-            if a2b3 > 0.0 && ab23 > 0.0 && alpha * (a2b3 + ab23) < a2b3 * a2b3 {
-                let tau_s = 3.0 * sk / (alpha * alpha + beta * beta).sqrt();
-                mv[k] = tau_s * alpha;
-                mv[k1] = tau_s * beta;
+    let s_owned = if try_real_slice(cx, sx).is_none() { Some(read_real_vec(cx, sx)?) } else { None };
+    {
+        let sv = s_owned.as_deref().unwrap_or_else(|| try_real_slice(cx, sx).unwrap());
+        for k in 0..(n - 1) {
+            let sk = sv[k];
+            let k1 = k + 1;
+            if sk == 0.0 {
+                mv[k] = 0.0;
+                mv[k1] = 0.0;
+            } else {
+                let alpha = mv[k] / sk;
+                let beta = mv[k1] / sk;
+                let a2b3 = 2.0 * alpha + beta - 3.0;
+                let ab23 = alpha + 2.0 * beta - 3.0;
+                if a2b3 > 0.0 && ab23 > 0.0 && alpha * (a2b3 + ab23) < a2b3 * a2b3 {
+                    let tau_s = 3.0 * sk / (alpha * alpha + beta * beta).sqrt();
+                    mv[k] = tau_s * alpha;
+                    mv[k1] = tau_s * beta;
+                }
             }
         }
     }
@@ -520,7 +663,6 @@ pub fn mono_fc_m(cx: &mut Cx, s: Scope<'_>, m: Root<'_>, sx: Root<'_>) -> RResul
 }
 
 // R: stats/src/isoreg.c:isoreg
-#[cold]
 pub fn isoreg(cx: &mut Cx, s: Scope<'_>, y: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let n = xlength(cx, y)?;
@@ -538,13 +680,17 @@ pub fn isoreg(cx: &mut Cx, s: Scope<'_>, y: Root<'_>) -> RResult<Sexp> {
         return Ok(sexp(cx, ans));
     }
 
-    let yv = require_real_vec(cx, y)?;
-    let mut yc = vec![0.0f64; n + 1];
-    let mut tmp = 0.0;
-    for i in 0..n {
-        tmp += yv[i];
-        yc[i + 1] = tmp;
-    }
+    let y_owned = require_real_owned_if_needed(cx, y)?;
+    let yc = {
+        let yv = y_owned.as_deref().unwrap_or_else(|| try_real_slice(cx, y).unwrap());
+        let mut yc = vec![0.0f64; n + 1];
+        let mut tmp = 0.0;
+        for i in 0..n {
+            tmp += yv[i];
+            yc[i + 1] = tmp;
+        }
+        yc
+    };
     if !yc[n].is_finite() {
         return Err(cx.error(&format!("non-finite sum(y) == {} is not allowed", robigo_numerics::fmt_g(yc[n]))));
     }

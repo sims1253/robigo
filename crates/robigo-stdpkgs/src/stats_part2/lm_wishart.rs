@@ -152,32 +152,158 @@ pub fn influence(cx: &mut Cx, s: Scope<'_>, mqr: Root<'_>, se: Root<'_>, stol: R
     Ok(ans.bind(cx).sexp())
 }
 
+#[inline]
+fn dot_f64(a: &[f64], b: &[f64]) -> f64 {
+    debug_assert_eq!(a.len(), b.len());
+    let mut s0 = 0.0;
+    let mut s1 = 0.0;
+    let mut s2 = 0.0;
+    let mut s3 = 0.0;
+    let mut ca = a.chunks_exact(4);
+    let mut cb = b.chunks_exact(4);
+    for (xa, xb) in ca.by_ref().zip(cb.by_ref()) {
+        s0 += xa[0] * xb[0];
+        s1 += xa[1] * xb[1];
+        s2 += xa[2] * xb[2];
+        s3 += xa[3] * xb[3];
+    }
+    let mut sum = (s0 + s1) + (s2 + s3);
+    for (&xa, &xb) in ca.remainder().iter().zip(cb.remainder()) {
+        sum += xa * xb;
+    }
+    sum
+}
+
+#[inline]
+fn axpy_f64(y: &mut [f64], x: &[f64], alpha: f64) {
+    debug_assert_eq!(y.len(), x.len());
+    let mut cy = y.chunks_exact_mut(4);
+    let mut cx = x.chunks_exact(4);
+    for (dy, dx) in cy.by_ref().zip(cx.by_ref()) {
+        dy[0] += dx[0] * alpha;
+        dy[1] += dx[1] * alpha;
+        dy[2] += dx[2] * alpha;
+        dy[3] += dx[3] * alpha;
+    }
+    for (dy, &dx) in cy.into_remainder().iter_mut().zip(cx.remainder()) {
+        *dy += dx * alpha;
+    }
+}
+
+/// Upper-triangular matrix product `prod = tmp * U`, where both `tmp` and `U`
+/// are column-major `p x p` upper-triangular matrices. Only writes the upper
+/// triangle of `prod` (caller keeps lower triangle of `prod` zeroed).
+fn dtrmm_uu_right(p: usize, tmp: &[f64], u: &[f64], prod: &mut [f64]) {
+    let mut col = 0usize;
+    while col + 4 <= p {
+        let c0 = col;
+        let c1 = col + 1;
+        let c2 = col + 2;
+        let c3 = col + 3;
+        let (p0, rest) = prod[c0 * p..].split_at_mut(p);
+        let (p1, rest) = rest.split_at_mut(p);
+        let (p2, rest) = rest.split_at_mut(p);
+        let p3 = &mut rest[..p];
+        p0[..=c0].fill(0.0);
+        p1[..=c1].fill(0.0);
+        p2[..=c2].fill(0.0);
+        p3[..=c3].fill(0.0);
+
+        for k in 0..=c0 {
+            let tk = &tmp[k * p..k * p + k + 1];
+            let u0 = u[k + c0 * p];
+            let u1 = u[k + c1 * p];
+            let u2 = u[k + c2 * p];
+            let u3 = u[k + c3 * p];
+            let mut r = 0usize;
+            let n4 = (k + 1) & !3;
+            while r < n4 {
+                let t0 = tk[r];
+                let t1 = tk[r + 1];
+                let t2 = tk[r + 2];
+                let t3 = tk[r + 3];
+                p0[r] += t0 * u0;
+                p0[r + 1] += t1 * u0;
+                p0[r + 2] += t2 * u0;
+                p0[r + 3] += t3 * u0;
+                p1[r] += t0 * u1;
+                p1[r + 1] += t1 * u1;
+                p1[r + 2] += t2 * u1;
+                p1[r + 3] += t3 * u1;
+                p2[r] += t0 * u2;
+                p2[r + 1] += t1 * u2;
+                p2[r + 2] += t2 * u2;
+                p2[r + 3] += t3 * u2;
+                p3[r] += t0 * u3;
+                p3[r + 1] += t1 * u3;
+                p3[r + 2] += t2 * u3;
+                p3[r + 3] += t3 * u3;
+                r += 4;
+            }
+            while r <= k {
+                let t = tk[r];
+                p0[r] += t * u0;
+                p1[r] += t * u1;
+                p2[r] += t * u2;
+                p3[r] += t * u3;
+                r += 1;
+            }
+        }
+        // Remaining triangular tail for columns c1, c2, c3.
+        {
+            let k = c1;
+            let tk = &tmp[k * p..k * p + k + 1];
+            axpy_f64(&mut p1[..=k], tk, u[k + c1 * p]);
+            axpy_f64(&mut p2[..=k], tk, u[k + c2 * p]);
+            axpy_f64(&mut p3[..=k], tk, u[k + c3 * p]);
+        }
+        {
+            let k = c2;
+            let tk = &tmp[k * p..k * p + k + 1];
+            axpy_f64(&mut p2[..=k], tk, u[k + c2 * p]);
+            axpy_f64(&mut p3[..=k], tk, u[k + c3 * p]);
+        }
+        {
+            let k = c3;
+            let tk = &tmp[k * p..k * p + k + 1];
+            axpy_f64(&mut p3[..=k], tk, u[k + c3 * p]);
+        }
+        col += 4;
+    }
+    while col < p {
+        let pc = &mut prod[col * p..col * p + col + 1];
+        pc.fill(0.0);
+        for k in 0..=col {
+            let tk = &tmp[k * p..k * p + k + 1];
+            axpy_f64(&mut pc[..=k], tk, u[k + col * p]);
+        }
+        col += 1;
+    }
+}
+
 fn dpotrf_upper(n: usize, a: &mut [f64]) -> usize {
     for j in 0..n {
-        let mut ajj = a[j + j * n];
-        for k in 0..j {
-            let v = a[k + j * n];
-            ajj -= v * v;
-        }
+        let col_j_off = j * n;
+        let ajj = a[col_j_off + j] - dot_f64(&a[col_j_off..col_j_off + j], &a[col_j_off..col_j_off + j]);
         if ajj <= 0.0 || ajj.is_nan() {
-            a[j + j * n] = ajj;
+            a[col_j_off + j] = ajj;
             return j + 1;
         }
-        ajj = ajj.sqrt();
-        a[j + j * n] = ajj;
+        let diag = ajj.sqrt();
+        a[col_j_off + j] = diag;
+        let inv_diag = 1.0 / diag;
+        let (left, right) = a.split_at_mut((j + 1) * n);
+        let col_j = &left[col_j_off..col_j_off + j];
         for col in (j + 1)..n {
-            let mut sum = a[j + col * n];
-            for k in 0..j {
-                sum -= a[k + j * n] * a[k + col * n];
-            }
-            a[j + col * n] = sum / ajj;
+            let c_off = (col - (j + 1)) * n;
+            let sum = right[c_off + j] - dot_f64(col_j, &right[c_off..c_off + j]);
+            right[c_off + j] = sum * inv_diag;
         }
     }
     0
 }
 
 // R: stats/src/rWishart.c:rWishart
-#[cold]
 pub fn r_wishart(cx: &mut Cx, s: Scope<'_>, sns: Root<'_>, snu: Root<'_>, scal: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let dim_val = robigo_rtbuiltins::attrib::get_value(scal.bind(cx), b"dim");
@@ -207,6 +333,11 @@ pub fn r_wishart(cx: &mut Cx, s: Scope<'_>, sns: Root<'_>, snu: Root<'_>, scal: 
     if info != 0 {
         return Err(cx.error("'scal' matrix is not positive-definite"));
     }
+    let u_all_finite = nu.is_finite()
+        && nu < 1.0e150
+        && (0..p).all(|col| sc_cp[col * p..col * p + col + 1].iter().all(|v| v.is_finite()));
+    let blas_mode =
+        if u_all_finite { robigo_numerics::blas::BlasMode::Finite } else { robigo_numerics::blas::BlasMode::Full };
 
     let n_u = n as usize;
     let mut out = vec![0.0f64; psqr * n_u];
@@ -216,34 +347,24 @@ pub fn r_wishart(cx: &mut Cx, s: Scope<'_>, sns: Root<'_>, snu: Root<'_>, scal: 
     robigo_rtbuiltins::rng::get_rng_state(cx)?;
     robigo_rtbuiltins::rng::with_rng(cx, |rng| {
         for sample in 0..n_u {
-            // std_rWishart_factor(nu, p, upper = 1, tmp)
-            tmp.fill(0.0);
+            // std_rWishart_factor(nu, p, upper = 1, tmp) — exact GNU R RNG draw order.
+            // Lower triangle of `tmp` remains 0.0 across samples.
             for j in 0..p {
                 tmp[j * (p + 1)] = robigo_numerics::rand::rchisq(rng, nu - j as f64).sqrt();
                 for i in 0..j {
                     tmp[i + j * p] = rng.norm_rand();
                 }
             }
-            // dtrmm("R", "U", "N", "N"): prod = tmp * U (U = upper triangle of sc_cp)
-            prod.fill(0.0);
-            for col in 0..p {
-                for k in 0..=col {
-                    let u_kc = sc_cp[k + col * p];
-                    for row in 0..p {
-                        prod[row + col * p] += tmp[row + k * p] * u_kc;
-                    }
-                }
-            }
-            // dsyrk("U", "T"): ansj = prod^T * prod, then symmetrize
+            // dtrmm("R", "U", "N", "N"): prod = tmp * U (both upper triangular).
+            // Lower triangle of `prod` remains 0.0 across samples.
+            dtrmm_uu_right(p, &tmp, &sc_cp, &mut prod);
+
+            // dsyrk("U", "T"): ansj = prod^T * prod via blocked AVX2 BLAS, then symmetrize.
             let ansj = &mut out[sample * psqr..(sample + 1) * psqr];
-            for col in 0..p {
-                for row in 0..=col {
-                    let mut sum = 0.0;
-                    for k in 0..p {
-                        sum += prod[k + row * p] * prod[k + col * p];
-                    }
-                    ansj[row + col * p] = sum;
-                    ansj[col + row * p] = sum;
+            robigo_kernels::blas::dsyrk_upper(blas_mode, true, p, p, &prod, p, ansj, p, None);
+            for i in 1..p {
+                for k in 0..i {
+                    ansj[i + k * p] = ansj[k + i * p];
                 }
             }
         }

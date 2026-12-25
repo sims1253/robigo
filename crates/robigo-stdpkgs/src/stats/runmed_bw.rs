@@ -608,14 +608,139 @@ pub fn runmed(
 
 const DELMAX: f64 = 1000.0;
 
+#[inline]
+fn dot_f64(a: &[f64], b: &[f64]) -> f64 {
+    debug_assert_eq!(a.len(), b.len());
+    let mut s0 = 0.0;
+    let mut s1 = 0.0;
+    let mut s2 = 0.0;
+    let mut s3 = 0.0;
+    let mut ca = a.chunks_exact(4);
+    let mut cb = b.chunks_exact(4);
+    for (xa, xb) in ca.by_ref().zip(cb.by_ref()) {
+        s0 += xa[0] * xb[0];
+        s1 += xa[1] * xb[1];
+        s2 += xa[2] * xb[2];
+        s3 += xa[3] * xb[3];
+    }
+    let mut sum = (s0 + s1) + (s2 + s3);
+    for (&xa, &xb) in ca.remainder().iter().zip(cb.remainder()) {
+        sum += xa * xb;
+    }
+    sum
+}
+
+/// In-place radix-2 Cooley-Tukey FFT (`re.len() == im.len() == N`, power of two).
+fn fft_radix2(re: &mut [f64], im: &mut [f64]) {
+    let n = re.len();
+    debug_assert!(n.is_power_of_two() && n == im.len());
+    // Bit-reversal permutation.
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+    // Butterfly stages with twiddle recurrence re-normalized every 16 steps.
+    let mut len = 2usize;
+    while len <= n {
+        let half = len >> 1;
+        let step = -2.0 * std::f64::consts::PI / (len as f64);
+        let (wstep_im, wstep_re) = step.sin_cos();
+        let mut base = 0usize;
+        while base < n {
+            let mut wr = 1.0;
+            let mut wi = 0.0;
+            for k in 0..half {
+                if k & 15 == 0 && k != 0 {
+                    let (s, c) = (step * (k as f64)).sin_cos();
+                    wr = c;
+                    wi = s;
+                }
+                let i0 = base + k;
+                let i1 = i0 + half;
+                let ur = re[i0];
+                let ui = im[i0];
+                let vr = re[i1] * wr - im[i1] * wi;
+                let vi = re[i1] * wi + im[i1] * wr;
+                re[i0] = ur + vr;
+                im[i0] = ui + vi;
+                re[i1] = ur - vr;
+                im[i1] = ui - vi;
+                let next_wr = wr * wstep_re - wi * wstep_im;
+                wi = wr * wstep_im + wi * wstep_re;
+                wr = next_wr;
+            }
+            base += len;
+        }
+        len <<= 1;
+    }
+}
+
+/// Compute pairwise bin-distance counts `cnt[0] = sum h*(h-1)/2` and
+/// `cnt[d] = sum_b hist[b] * hist[b + d]` for `1 <= d < hist.len().min(cnt.len())`.
+fn autocorrelate_counts(hist: &[f64], cnt: &mut [f64]) {
+    let m = hist.len();
+    let max_d = m.min(cnt.len());
+    if max_d == 0 {
+        return;
+    }
+    let mut c0 = 0.0;
+    let mut sum_sq = 0.0;
+    let mut all_non_neg = true;
+    for &h in hist {
+        if h < 0.0 {
+            all_non_neg = false;
+        }
+        c0 += h * (h - 1.0);
+        sum_sq += h * h;
+    }
+    cnt[0] = 0.5 * c0;
+    if max_d <= 1 {
+        return;
+    }
+    // For larger non-negative bin counts whose squared L2 norm guarantees FFT
+    // rounding error << 0.001 (far below 0.5), radix-2 FFT + round() recovers
+    // exact integer counts in O(m log m) instead of O(m^2).
+    if m > 512 && all_non_neg && sum_sq <= 1.0e10 {
+        let fft_len = (2 * m).next_power_of_two();
+        let mut re = vec![0.0f64; fft_len];
+        let mut im = vec![0.0f64; fft_len];
+        re[..m].copy_from_slice(hist);
+        fft_radix2(&mut re, &mut im);
+        for k in 0..fft_len {
+            re[k] = re[k] * re[k] + im[k] * im[k];
+            im[k] = 0.0;
+        }
+        // Power spectrum is real and even, so its forward FFT equals its
+        // unnormalized inverse FFT.
+        fft_radix2(&mut re, &mut im);
+        let inv_n = 1.0 / (fft_len as f64);
+        for d in 1..max_d {
+            cnt[d] = (re[d] * inv_n).max(0.0).round();
+        }
+        return;
+    }
+    for d in 1..max_d {
+        cnt[d] = dot_f64(&hist[..m - d], &hist[d..m]);
+    }
+}
+
 // R: stats/src/bandwidths.c:bw_ucv
-#[cold]
 pub fn bw_ucv(cx: &mut Cx, s: Scope<'_>, sn: Root<'_>, sd: Root<'_>, cnt: Root<'_>, sh: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let h = as_real(cx, sh)?;
     let d = as_real(cx, sd)?;
     let n = as_integer(cx, sn)?;
-    let x = read_real_vec(cx, cnt)?;
+    let x_owned = if crate::util::try_real_slice(cx, cnt).is_none() { Some(read_real_vec(cx, cnt)?) } else { None };
+    let x = x_owned.as_deref().unwrap_or_else(|| crate::util::try_real_slice(cx, cnt).unwrap());
     let mut sum = 0.0;
     let sqrt8 = 8.0_f64.sqrt();
     for (i, &xi) in x.iter().enumerate() {
@@ -633,13 +758,13 @@ pub fn bw_ucv(cx: &mut Cx, s: Scope<'_>, sn: Root<'_>, sd: Root<'_>, cnt: Root<'
 }
 
 // R: stats/src/bandwidths.c:bw_bcv
-#[cold]
 pub fn bw_bcv(cx: &mut Cx, s: Scope<'_>, sn: Root<'_>, sd: Root<'_>, cnt: Root<'_>, sh: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let h = as_real(cx, sh)?;
     let d = as_real(cx, sd)?;
     let n = as_integer(cx, sn)?;
-    let x = read_real_vec(cx, cnt)?;
+    let x_owned = if crate::util::try_real_slice(cx, cnt).is_none() { Some(read_real_vec(cx, cnt)?) } else { None };
+    let x = x_owned.as_deref().unwrap_or_else(|| crate::util::try_real_slice(cx, cnt).unwrap());
     let mut sum = 0.0;
     for (i, &xi) in x.iter().enumerate() {
         let mut delta = (i as f64) * d / h;
@@ -656,13 +781,13 @@ pub fn bw_bcv(cx: &mut Cx, s: Scope<'_>, sn: Root<'_>, sd: Root<'_>, cnt: Root<'
 }
 
 // R: stats/src/bandwidths.c:bw_phi4
-#[cold]
 pub fn bw_phi4(cx: &mut Cx, s: Scope<'_>, sn: Root<'_>, sd: Root<'_>, cnt: Root<'_>, sh: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let h = as_real(cx, sh)?;
     let d = as_real(cx, sd)?;
     let n = as_integer(cx, sn)?;
-    let x = read_real_vec(cx, cnt)?;
+    let x_owned = if crate::util::try_real_slice(cx, cnt).is_none() { Some(read_real_vec(cx, cnt)?) } else { None };
+    let x = x_owned.as_deref().unwrap_or_else(|| crate::util::try_real_slice(cx, cnt).unwrap());
     let mut sum = 0.0;
     for (i, &xi) in x.iter().enumerate() {
         let mut delta = (i as f64) * d / h;
@@ -680,13 +805,13 @@ pub fn bw_phi4(cx: &mut Cx, s: Scope<'_>, sn: Root<'_>, sd: Root<'_>, cnt: Root<
 }
 
 // R: stats/src/bandwidths.c:bw_phi6
-#[cold]
 pub fn bw_phi6(cx: &mut Cx, s: Scope<'_>, sn: Root<'_>, sd: Root<'_>, cnt: Root<'_>, sh: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let h = as_real(cx, sh)?;
     let d = as_real(cx, sd)?;
     let n = as_integer(cx, sn)?;
-    let x = read_real_vec(cx, cnt)?;
+    let x_owned = if crate::util::try_real_slice(cx, cnt).is_none() { Some(read_real_vec(cx, cnt)?) } else { None };
+    let x = x_owned.as_deref().unwrap_or_else(|| crate::util::try_real_slice(cx, cnt).unwrap());
     let mut sum = 0.0;
     for (i, &xi) in x.iter().enumerate() {
         let mut delta = (i as f64) * d / h;
@@ -703,18 +828,14 @@ pub fn bw_phi6(cx: &mut Cx, s: Scope<'_>, sn: Root<'_>, sd: Root<'_>, cnt: Root<
     Ok(sexp(cx, ans))
 }
 
-// R: stats/src/bandwidths.c:bw_den
-#[cold]
-pub fn bw_den(cx: &mut Cx, s: Scope<'_>, nbin: Root<'_>, sx: Root<'_>) -> RResult<Sexp> {
-    crate::util::safepoint(cx)?;
-    let nb = as_integer(cx, nbin)? as usize;
-    let x = read_real_vec(cx, sx)?;
+/// Core computation for `bw_den`, separated for unit testing against GNU R's O(n^2) spec.
+fn bw_den_compute(nb: usize, x: &[f64]) -> Result<(f64, Vec<f64>), usize> {
     let n = x.len();
     let mut xmin = f64::INFINITY;
     let mut xmax = f64::NEG_INFINITY;
     for (i, &xi) in x.iter().enumerate() {
         if !xi.is_finite() {
-            return Err(cx.error(&format!("non-finite x[{}] in bandwidth calculation", i + 1)));
+            return Err(i + 1);
         }
         if xi < xmin {
             xmin = xi;
@@ -725,32 +846,82 @@ pub fn bw_den(cx: &mut Cx, s: Scope<'_>, nbin: Root<'_>, sx: Root<'_>) -> RResul
     }
     let rang = (xmax - xmin) * 1.01;
     if rang == 0.0 {
-        return Err(cx.error("data are constant in bandwidth calculation"));
+        return Err(0);
     }
     let dd = rang / (nb as f64);
-
     let mut cnt = vec![0.0f64; nb];
-    if xmin / dd < (i32::MIN as f64) || xmax / dd > (i32::MAX as f64) {
-        for i in 1..n {
-            let ii = ((x[i] - xmin) / dd) as i32;
-            for j in 0..i {
-                let jj = ((x[j] - xmin) / dd) as i32;
-                if let Some(slot) = cnt.get_mut((ii - jj).unsigned_abs() as usize) {
-                    *slot += 1.0;
-                }
+    if n <= 1 || nb == 0 {
+        return Ok((dd, cnt));
+    }
+
+    let shifted = xmin / dd < (i32::MIN as f64) || xmax / dd > (i32::MAX as f64);
+    let mut bins = Vec::with_capacity(n);
+    let mut b_min = i32::MAX;
+    let mut b_max = i32::MIN;
+    if shifted {
+        for &xi in x {
+            let b = ((xi - xmin) / dd) as i32;
+            bins.push(b);
+            if b < b_min {
+                b_min = b;
+            }
+            if b > b_max {
+                b_max = b;
             }
         }
     } else {
+        for &xi in x {
+            let b = (xi / dd) as i32;
+            bins.push(b);
+            if b < b_min {
+                b_min = b;
+            }
+            if b > b_max {
+                b_max = b;
+            }
+        }
+    }
+
+    let span_i64 = (b_max as i64) - (b_min as i64) + 1;
+    let use_hist = span_i64 > 0
+        && (span_i64 as usize) <= nb.saturating_add(4)
+        && (n as u64).saturating_mul(n as u64) > 8u64.saturating_mul(span_i64 as u64);
+
+    if use_hist {
+        let span = span_i64 as usize;
+        let mut hist = vec![0.0f64; span];
+        for &b in &bins {
+            hist[((b as i64) - (b_min as i64)) as usize] += 1.0;
+        }
+        autocorrelate_counts(&hist, &mut cnt);
+    } else {
         for i in 1..n {
-            let ii = (x[i] / dd) as i32;
-            for j in 0..i {
-                let jj = (x[j] / dd) as i32;
-                if let Some(slot) = cnt.get_mut((ii - jj).unsigned_abs() as usize) {
-                    *slot += 1.0;
+            let ii = bins[i];
+            for &jj in &bins[..i] {
+                let d = ii.abs_diff(jj) as usize;
+                if d < nb {
+                    cnt[d] += 1.0;
                 }
             }
         }
     }
+    Ok((dd, cnt))
+}
+
+// R: stats/src/bandwidths.c:bw_den
+pub fn bw_den(cx: &mut Cx, s: Scope<'_>, nbin: Root<'_>, sx: Root<'_>) -> RResult<Sexp> {
+    crate::util::safepoint(cx)?;
+    let nb = as_integer(cx, nbin)? as usize;
+    let x_owned = if crate::util::try_real_slice(cx, sx).is_none() { Some(read_real_vec(cx, sx)?) } else { None };
+    let res = {
+        let x = x_owned.as_deref().unwrap_or_else(|| crate::util::try_real_slice(cx, sx).unwrap());
+        bw_den_compute(nb, x)
+    };
+    let (dd, cnt) = match res {
+        Ok(v) => v,
+        Err(0) => return Err(cx.error("data are constant in bandwidth calculation")),
+        Err(idx) => return Err(cx.error(&format!("non-finite x[{idx}] in bandwidth calculation"))),
+    };
 
     let ans = alloc_list(cx, s, 2)?;
     let d_s = scalar_real(cx, s, dd)?;
@@ -761,28 +932,22 @@ pub fn bw_den(cx: &mut Cx, s: Scope<'_>, nbin: Root<'_>, sx: Root<'_>) -> RResul
 }
 
 // R: stats/src/bandwidths.c:bw_den_binned
-#[cold]
 pub fn bw_den_binned(cx: &mut Cx, s: Scope<'_>, sx: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
-    let x = read_int_vec(cx, sx)?;
-    let nb = x.len();
-    let mut cnt = vec![0.0f64; nb];
-    for ii in 0..nb {
-        let w = x[ii] as f64;
-        cnt[0] += w * (w - 1.0);
-        for jj in 0..ii {
-            cnt[ii - jj] += w * (x[jj] as f64);
-        }
-    }
-    if nb > 0 {
-        cnt[0] *= 0.5;
-    }
+    let x_owned = if crate::util::try_int_slice(cx, sx).is_none() { Some(read_int_vec(cx, sx)?) } else { None };
+    let cnt = {
+        let x = x_owned.as_deref().unwrap_or_else(|| crate::util::try_int_slice(cx, sx).unwrap());
+        let nb = x.len();
+        let hist: Vec<f64> = x.iter().map(|&v| v as f64).collect();
+        let mut cnt = vec![0.0f64; nb];
+        autocorrelate_counts(&hist, &mut cnt);
+        cnt
+    };
     let ans = alloc_real_copy(cx, s, &cnt)?;
     Ok(sexp(cx, ans))
 }
 
 // R: stats/src/massdist.c:BinDist
-#[cold]
 #[allow(clippy::too_many_arguments)]
 pub fn bin_dist(
     cx: &mut Cx,
@@ -794,8 +959,8 @@ pub fn bin_dist(
     sn: Root<'_>,
 ) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
-    let sx = coerce_vec(cx, s, sx, REALSXP)?;
-    let sw = coerce_vec(cx, s, sw, REALSXP)?;
+    let sx = if sx.bind(cx).sexptype() == REALSXP { sx } else { coerce_vec(cx, s, sx, REALSXP)? };
+    let sw = if sw.bind(cx).sexptype() == REALSXP { sw } else { coerce_vec(cx, s, sw, REALSXP)? };
     let n = as_integer(cx, sn)?;
     if n == NA_INTEGER || n <= 0 {
         return Err(cx.error("invalid 'n' argument"));
@@ -803,37 +968,135 @@ pub fn bin_dist(
     let nu = n as usize;
     let xlo = as_real(cx, slo)?;
     let xhi = as_real(cx, shi)?;
-    let x = read_real_vec(cx, sx)?;
-    let w = read_real_vec(cx, sw)?;
+    let x_owned = if crate::util::try_real_slice(cx, sx).is_none() { Some(read_real_vec(cx, sx)?) } else { None };
+    let w_owned = if crate::util::try_real_slice(cx, sw).is_none() { Some(read_real_vec(cx, sw)?) } else { None };
 
-    let ixmin = 0i32;
-    let ixmax = n - 2;
-    let xdelta = (xhi - xlo) / ((n - 1) as f64);
-    let mut y = vec![0.0f64; 2 * nu];
+    let y = {
+        let x = x_owned.as_deref().unwrap_or_else(|| crate::util::try_real_slice(cx, sx).unwrap());
+        let w = w_owned.as_deref().unwrap_or_else(|| crate::util::try_real_slice(cx, sw).unwrap());
 
-    for i in 0..x.len() {
-        if x[i].is_finite() {
-            let xpos = (x[i] - xlo) / xdelta;
-            // Unlike C where `(int) floor(NaN)` produces `INT_MIN` and misses
-            // every bin below, Rust's `NaN as i32` saturates to `0` and would
-            // poison `y[0]`/`y[1]`. Skip non-finite `xpos` too.
-            if !xpos.is_finite() || xpos > (i32::MAX as f64) || xpos < (i32::MIN as f64) {
-                continue;
-            }
-            let ix = xpos.floor() as i32;
-            let fx = xpos - (ix as f64);
-            let wi = w[i];
-            if ixmin <= ix && ix <= ixmax {
-                y[ix as usize] += (1.0 - fx) * wi;
-                y[(ix + 1) as usize] += fx * wi;
-            } else if ix == -1 {
-                y[0] += fx * wi;
-            } else if ix == ixmax + 1 {
-                y[ix as usize] += (1.0 - fx) * wi;
+        let ixmin = 0i32;
+        let ixmax = n - 2;
+        let xdelta = (xhi - xlo) / ((n - 1) as f64);
+        let mut y = vec![0.0f64; 2 * nu];
+
+        for i in 0..x.len() {
+            let xi = x[i];
+            if xi.is_finite() {
+                let xpos = (xi - xlo) / xdelta;
+                // Unlike C where `(int) floor(NaN)` produces `INT_MIN` and misses
+                // every bin below, Rust's `NaN as i32` saturates to `0` and would
+                // poison `y[0]`/`y[1]`. Skip non-finite `xpos` too.
+                if !xpos.is_finite() || xpos > (i32::MAX as f64) || xpos < (i32::MIN as f64) {
+                    continue;
+                }
+                let ix = xpos.floor() as i32;
+                let fx = xpos - (ix as f64);
+                let wi = w[i];
+                if ixmin <= ix && ix <= ixmax {
+                    y[ix as usize] += (1.0 - fx) * wi;
+                    y[(ix + 1) as usize] += fx * wi;
+                } else if ix == -1 {
+                    y[0] += fx * wi;
+                } else if ix == ixmax + 1 {
+                    y[ix as usize] += (1.0 - fx) * wi;
+                }
             }
         }
-    }
+        y
+    };
 
     let ans = alloc_real_copy(cx, s, &y)?;
     Ok(sexp(cx, ans))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bw_den_ref(nb: usize, x: &[f64]) -> (f64, Vec<f64>) {
+        let n = x.len();
+        let mut xmin = f64::INFINITY;
+        let mut xmax = f64::NEG_INFINITY;
+        for &xi in x {
+            if xi < xmin {
+                xmin = xi;
+            }
+            if xi > xmax {
+                xmax = xi;
+            }
+        }
+        let dd = (xmax - xmin) * 1.01 / (nb as f64);
+        let mut cnt = vec![0.0f64; nb];
+        if xmin / dd < (i32::MIN as f64) || xmax / dd > (i32::MAX as f64) {
+            for i in 1..n {
+                let ii = ((x[i] - xmin) / dd) as i32;
+                for j in 0..i {
+                    let jj = ((x[j] - xmin) / dd) as i32;
+                    if let Some(slot) = cnt.get_mut((ii - jj).unsigned_abs() as usize) {
+                        *slot += 1.0;
+                    }
+                }
+            }
+        } else {
+            for i in 1..n {
+                let ii = (x[i] / dd) as i32;
+                for j in 0..i {
+                    let jj = (x[j] / dd) as i32;
+                    if let Some(slot) = cnt.get_mut((ii - jj).unsigned_abs() as usize) {
+                        *slot += 1.0;
+                    }
+                }
+            }
+        }
+        (dd, cnt)
+    }
+
+    #[test]
+    fn bw_den_matches_reference_dense_and_fft() {
+        let mut rng = 0x1234_5678_9abc_def0u64;
+        let mut next_f64 = || {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((rng >> 11) as f64) * (1.0 / ((1u64 << 53) as f64)) * 10.0 - 5.0
+        };
+        for &(nb, n) in &[(1, 10), (16, 200), (256, 400), (1000, 1200), (2048, 800)] {
+            let x: Vec<f64> = (0..n).map(|_| next_f64()).collect();
+            let (dd_ref, cnt_ref) = bw_den_ref(nb, &x);
+            let (dd_fast, cnt_fast) = bw_den_compute(nb, &x).unwrap();
+            assert_eq!(dd_ref.to_bits(), dd_fast.to_bits(), "dd mismatch for nb={nb}, n={n}");
+            assert_eq!(cnt_ref, cnt_fast, "cnt mismatch for nb={nb}, n={n}");
+        }
+        // Shifted far from zero (triggers shifted branch)
+        let x_far: Vec<f64> = (0..600).map(|i| 1.0e15 + (i as f64) * 1e-3).collect();
+        let (dd_ref, cnt_ref) = bw_den_ref(1000, &x_far);
+        let (dd_fast, cnt_fast) = bw_den_compute(1000, &x_far).unwrap();
+        assert_eq!(dd_ref.to_bits(), dd_fast.to_bits());
+        assert_eq!(cnt_ref, cnt_fast);
+    }
+
+    #[test]
+    fn autocorrelate_counts_negative_bins_not_clamped() {
+        let nb = 600usize;
+        let mut hist = vec![0.0f64; nb];
+        hist[0] = 2.0;
+        hist[1] = -3.0;
+        hist[10] = 5.0;
+        hist[11] = -4.0;
+        hist[599] = -2.0;
+
+        let mut expected = vec![0.0f64; nb];
+        for ii in 0..nb {
+            let w = hist[ii];
+            expected[0] += w * (w - 1.0);
+            for jj in 0..ii {
+                expected[ii - jj] += w * hist[jj];
+            }
+        }
+        expected[0] *= 0.5;
+
+        let mut got = vec![0.0f64; nb];
+        autocorrelate_counts(&hist, &mut got);
+        assert_eq!(got, expected);
+        assert!(got[1] < 0.0, "expected negative correlation at lag 1, got {}", got[1]);
+    }
 }

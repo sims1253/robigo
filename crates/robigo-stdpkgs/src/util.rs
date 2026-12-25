@@ -1,5 +1,5 @@
 use robigo_rtcore::types::NILSXP;
-use robigo_rtcore::{Char, Cx, NeedGc, RError, RResult, Ref, Root, Safepoint, Scope, Sexp, Vector};
+use robigo_rtcore::{Char, Cx, NeedGc, RError, RResult, Ref, Root, Safepoint, Scope, Sexp, Vector, View};
 
 pub(crate) fn copy_vec<'g, T: robigo_rtcore::Elt<'g> + Copy>(v: Vector<'g, T>) -> Vec<T> {
     if !v.as_ref().is_altrep()
@@ -8,6 +8,26 @@ pub(crate) fn copy_vec<'g, T: robigo_rtcore::Elt<'g> + Copy>(v: Vector<'g, T>) -
         s.to_vec()
     } else {
         (0..v.len()).map(|i| v.get(i)).collect()
+    }
+}
+
+/// Zero-copy slice borrow for standard `REALSXP` storage (or expanded compact
+/// sequence), returning `None` for unexpanded ALTREP or non-`REALSXP`.
+#[inline]
+pub(crate) fn try_real_slice<'g>(cx: &'g Cx, x: Root<'_>) -> Option<&'g [f64]> {
+    match x.bind(cx).view() {
+        View::Real(v) => v.dataptr_or_null(),
+        _ => None,
+    }
+}
+
+/// Zero-copy slice borrow for standard `INTSXP` storage (or expanded compact
+/// sequence), returning `None` for unexpanded ALTREP or non-`INTSXP`.
+#[inline]
+pub(crate) fn try_int_slice<'g>(cx: &'g Cx, x: Root<'_>) -> Option<&'g [i32]> {
+    match x.bind(cx).view() {
+        View::Int(v) => v.dataptr_or_null(),
+        _ => None,
     }
 }
 
