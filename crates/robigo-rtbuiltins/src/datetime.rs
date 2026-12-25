@@ -49,14 +49,80 @@ const MONTH_DAYS: [i32; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 
 // R: datetime.c:isleap, days_in_year, days_in_month (C int arithmetic,
 // which wraps on the NA year)
+#[inline]
 fn isleap(y: i32) -> bool {
     (y.wrapping_rem(4) == 0 && y.wrapping_rem(100) != 0) || y.wrapping_rem(400) == 0
 }
-fn days_in_year(y: i32) -> i32 {
-    if isleap(y) { 366 } else { 365 }
+#[inline]
+fn isleap_i64(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
 }
+#[inline]
 fn days_in_month(mon: i32, yr: i32) -> i32 {
     if mon == 1 && isleap(1900i32.wrapping_add(yr)) { 29 } else { MONTH_DAYS[mon as usize] }
+}
+
+/// Days from `1970-01-01` to `y-01-01` in the proleptic Gregorian calendar
+/// (year 0 is a leap year). O(1) replacement for GNU R's year-by-year loop
+/// in `mkdate00`.
+#[inline]
+fn days_from_1970_jan1(y: i64) -> i64 {
+    let ym1 = y - 1;
+    365 * y + ym1.div_euclid(4) - ym1.div_euclid(100) + ym1.div_euclid(400) - 719_527
+}
+
+/// Howard Hinnant's O(1) civil calendar conversion: days since `1970-01-01`
+/// to `(year, mon0, mday, yday)` where `mon0` is `0..=11`, `mday` is `1..=31`,
+/// and `yday` is `0..=365`.
+#[inline]
+fn civil_from_days(z: i64) -> (i64, i32, i32, i32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u32;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    if mp < 10 {
+        let leap = isleap_i64(y) as u32;
+        (y, (mp + 2) as i32, d as i32, (doy + 59 + leap) as i32)
+    } else {
+        (y + 1, (mp - 10) as i32, d as i32, (doy - 306) as i32)
+    }
+}
+
+/// Contiguous slice fast path for dense numeric vectors, falling back to
+/// `Vector::get` for unexpanded ALTREP (e.g. `CompactIntseq`).
+enum NumSlice<'a, T> {
+    Slice(&'a [T]),
+    Vec(robigo_rtcore::Vector<'a, T>),
+}
+
+impl<'a, T: robigo_rtcore::Elt<'a> + Copy> NumSlice<'a, T> {
+    #[inline]
+    fn from_vec(v: robigo_rtcore::Vector<'a, T>) -> Self {
+        match v.dataptr_or_null() {
+            Some(s) => Self::Slice(s),
+            None => Self::Vec(v),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Slice(s) => s.len(),
+            Self::Vec(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    fn get(&self, i: usize) -> T {
+        match self {
+            Self::Slice(s) => s[i],
+            Self::Vec(v) => v.get(i),
+        }
+    }
 }
 
 /// `validate_tm(tm)`: `tm` adjusted to a valid date-time; 0 if it was one,
@@ -174,7 +240,6 @@ fn mkdate00(tm: &mut Tm) -> f64 {
         tm.wday = NA_INTEGER;
         return NA_REAL;
     }
-    let mut day = tm.mday - 1;
     let mut year0 = 1900i32.wrapping_add(tm.year);
     let mut excess = 0.0f64;
     // (`-year0 / 400` of INT_MIN: what the oracle's build computes, the
@@ -186,29 +251,15 @@ fn mkdate00(tm: &mut Tm) -> f64 {
         excess = (-1 - (-(year0 as i64) / 400)) as f64;
         year0 = year0.wrapping_sub(c_int(excess * 400.0));
     }
-    for &d in MONTH_DAYS.iter().take(tm.mon.max(0) as usize) {
-        day += d;
-    }
-    if tm.mon > 1 && isleap(year0) {
-        day += 1;
-    }
-    tm.yday = day;
-    if year0 > 1970 {
-        for year in 1970..year0 {
-            day += days_in_year(year);
-        }
-    } else if year0 < 1970 {
-        let mut year = 1969;
-        while year >= year0 {
-            day -= days_in_year(year);
-            year -= 1;
-        }
-    }
+    let yday = (tm.mday - 1) + MON_YDAY[isleap(year0) as usize][tm.mon.clamp(0, 12) as usize];
+    tm.yday = yday;
+    let day = yday + days_from_1970_jan1(year0 as i64) as i32;
     // weekday: Epoch day was a Thursday
-    tm.wday = ((day % 7) + 4) % 7;
-    if tm.wday < 0 {
-        tm.wday += 7;
+    let mut wday = ((day % 7) + 4) % 7;
+    if wday < 0 {
+        wday += 7;
     }
+    tm.wday = wday;
     day as f64 + excess * 146097.0
 }
 
@@ -498,7 +549,7 @@ impl Strptime<'_> {
                         self.tm.mon = cnt as i32;
                         want_xday = true;
                     }
-                    'c' => match self.recursive(s, rp, "%a %b %e %H:%M:%S %Y")? {
+                    'c' => match self.internal(s, rp, &REC_FMT_C)? {
                         Some(r) => rp = r,
                         None => fail!(),
                     },
@@ -512,14 +563,14 @@ impl Strptime<'_> {
                         want_xday = true;
                     }
                     'F' => {
-                        match self.recursive(s, rp, "%Y-%m-%d")? {
+                        match self.internal(s, rp, &REC_FMT_F)? {
                             Some(r) => rp = r,
                             None => fail!(),
                         }
                         want_xday = true;
                     }
                     'x' | 'D' => {
-                        match self.recursive(s, rp, "%y/%m/%d")? {
+                        match self.internal(s, rp, &REC_FMT_D)? {
                             Some(r) => rp = r,
                             None => fail!(),
                         }
@@ -558,11 +609,11 @@ impl Strptime<'_> {
                             }
                         }
                     }
-                    'r' => match self.recursive(s, rp, "%I:%M:%S %p")? {
+                    'r' => match self.internal(s, rp, &REC_FMT_R_LOWER)? {
                         Some(r) => rp = r,
                         None => fail!(),
                     },
-                    'R' => match self.recursive(s, rp, "%H:%M")? {
+                    'R' => match self.internal(s, rp, &REC_FMT_R_UPPER)? {
                         Some(r) => rp = r,
                         None => fail!(),
                     },
@@ -586,7 +637,7 @@ impl Strptime<'_> {
                         }
                     }
                     'S' => self.tm.sec = get_number!(0, 61, 2),
-                    'X' | 'T' => match self.recursive(s, rp, "%H:%M:%S")? {
+                    'X' | 'T' => match self.internal(s, rp, &REC_FMT_T)? {
                         Some(r) => rp = r,
                         None => fail!(),
                     },
@@ -831,11 +882,128 @@ impl Strptime<'_> {
         }
         Ok(Some(rp))
     }
+}
 
-    fn recursive(&mut self, s: &[u32], rp: usize, fmt: &str) -> Result<Option<usize>, StrptimeError> {
-        let f: Vec<u32> = fmt.chars().map(|c| c as u32).collect();
-        self.internal(s, rp, &f)
+const fn ascii_to_u32<const N: usize>(s: &[u8; N]) -> [u32; N] {
+    let mut out = [0u32; N];
+    let mut i = 0;
+    while i < N {
+        out[i] = s[i] as u32;
+        i += 1;
     }
+    out
+}
+
+const REC_FMT_C: [u32; 20] = ascii_to_u32(b"%a %b %e %H:%M:%S %Y");
+const REC_FMT_F: [u32; 8] = ascii_to_u32(b"%Y-%m-%d");
+const REC_FMT_D: [u32; 8] = ascii_to_u32(b"%y/%m/%d");
+const REC_FMT_R_LOWER: [u32; 11] = ascii_to_u32(b"%I:%M:%S %p");
+const REC_FMT_R_UPPER: [u32; 5] = ascii_to_u32(b"%H:%M");
+const REC_FMT_T: [u32; 8] = ascii_to_u32(b"%H:%M:%S");
+
+#[derive(Clone, Copy)]
+enum FastParseFmt {
+    Dash,
+    Slash,
+    HmsDash,
+}
+
+fn compile_fast_parse_fmt(fmt: &[u8]) -> Option<FastParseFmt> {
+    let nul = fmt.iter().position(|&b| b == 0).unwrap_or(fmt.len());
+    match &fmt[..nul] {
+        b"%Y-%m-%d" | b"%F" => Some(FastParseFmt::Dash),
+        b"%Y/%m/%d" => Some(FastParseFmt::Slash),
+        b"%Y-%m-%d %H:%M:%S" | b"%F %T" | b"%F %H:%M:%S" | b"%Y-%m-%d %T" => Some(FastParseFmt::HmsDash),
+        _ => None,
+    }
+}
+
+#[inline]
+fn parse_2d(b: &[u8], off: usize) -> Option<i32> {
+    let d0 = b[off].wrapping_sub(b'0');
+    let d1 = b[off + 1].wrapping_sub(b'0');
+    if d0 < 10 && d1 < 10 { Some((d0 as i32) * 10 + (d1 as i32)) } else { None }
+}
+
+#[inline]
+fn parse_4d(b: &[u8], off: usize) -> Option<i32> {
+    let d0 = b[off].wrapping_sub(b'0');
+    let d1 = b[off + 1].wrapping_sub(b'0');
+    let d2 = b[off + 2].wrapping_sub(b'0');
+    let d3 = b[off + 3].wrapping_sub(b'0');
+    if d0 < 10 && d1 < 10 && d2 < 10 && d3 < 10 {
+        Some((d0 as i32) * 1000 + (d1 as i32) * 100 + (d2 as i32) * 10 + (d3 as i32))
+    } else {
+        None
+    }
+}
+
+struct FastParsed {
+    year_tm: i32,
+    mon0: i32,
+    mday: i32,
+    hour: i32,
+    min: i32,
+    sec: i32,
+    wday: i32,
+    yday: i32,
+}
+
+/// Direct ASCII byte fast parser for common ISO formats. Returns `None` on
+/// any non-standard input (non-ASCII trailing bytes, > 1000 bytes in UTF-8
+/// locale, leading spaces, 1-digit fields, invalid calendar dates, 24:00:00,
+/// leap seconds) so the full `r_strptime` parser handles it identically to
+/// GNU R.
+#[inline]
+fn fast_parse_ascii(bytes: &[u8], wide: bool, fmt: FastParseFmt) -> Option<FastParsed> {
+    if wide && bytes.len() > 1000 {
+        return None;
+    }
+    let (sep, need_hms) = match fmt {
+        FastParseFmt::Dash => (b'-', false),
+        FastParseFmt::Slash => (b'/', false),
+        FastParseFmt::HmsDash => (b'-', true),
+    };
+    let min_len = if need_hms { 19 } else { 10 };
+    if bytes.len() < min_len {
+        return None;
+    }
+    if bytes[4] != sep || bytes[7] != sep {
+        return None;
+    }
+    let year = parse_4d(bytes, 0)?;
+    let mon = parse_2d(bytes, 5)?;
+    let mday = parse_2d(bytes, 8)?;
+    if !(1..=12).contains(&mon) || mday < 1 {
+        return None;
+    }
+    let mon0 = mon - 1;
+    let leap = isleap(year);
+    let max_day = if mon0 == 1 && leap { 29 } else { MONTH_DAYS[mon0 as usize] };
+    if mday > max_day {
+        return None;
+    }
+    let (hour, min, sec) = if need_hms {
+        if bytes[10] != b' ' || bytes[13] != b':' || bytes[16] != b':' {
+            return None;
+        }
+        let h = parse_2d(bytes, 11)?;
+        let m = parse_2d(bytes, 14)?;
+        let s = parse_2d(bytes, 17)?;
+        if h > 23 || m > 59 || s > 59 {
+            return None;
+        }
+        (h, m, s)
+    } else {
+        (0, 0, 0)
+    };
+    if bytes.len() > min_len && !bytes[min_len..].is_ascii() {
+        return None;
+    }
+    let yday = MON_YDAY[leap as usize][mon0 as usize] + (mday - 1);
+    let days = days_from_1970_jan1(year as i64) + yday as i64;
+    let wday = (days + 4).rem_euclid(7) as i32;
+    Some(FastParsed { year_tm: year - 1900, mon0, mday, hour, min, sec, wday, yday })
 }
 
 /// `R_strptime(buf, format, tm, psecs, poffset)`: whether `buf` matched
@@ -1021,6 +1189,20 @@ fn tz_warn(cx: &mut Cx, set_failed: bool) -> RResult<()> {
     Ok(())
 }
 
+struct CachedParseFmt {
+    raw: Vec<u8>,
+    parsed: Result<Vec<u32>, StrptimeError>,
+    fast: Option<FastParseFmt>,
+}
+
+impl CachedParseFmt {
+    fn new(wide: bool, raw: Vec<u8>) -> Self {
+        let fast = compile_fast_parse_fmt(&raw);
+        let parsed = strptime_format(wide, &raw);
+        Self { raw, parsed, fast }
+    }
+}
+
 // R: datetime.c:do_strptime
 pub fn do_strptime(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("strptime", true).check_arity(cx, call, args)?;
@@ -1048,7 +1230,7 @@ pub fn do_strptime(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     let wide = loc.utf8;
     // the conversions run in the zone set_tz set; their warnings and errors
     // are raised there, as R_strptime raises them (R code may see TZ)
-    let (tzone, rows) = in_tz(cx, &tz, is_utc, "strptime()", |cx, mut sess| {
+    let (tzone, (zones, cols)) = in_tz(cx, &tz, is_utc, "strptime()", |cx, mut sess| {
         // SET_TZONE: now, in case the conversions change it
         let tzone: Vec<Vec<u8>> = match sess.as_deref() {
             None => vec![tz.clone()],
@@ -1057,8 +1239,11 @@ pub fn do_strptime(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
                 vec![tz.clone(), a.to_vec(), b.to_vec()]
             }
         };
-        let mut rows: Vec<LtRow> = Vec::with_capacity(nn);
         let mut zones = Zones::default();
+        if is_utc {
+            zones.id(&tz);
+        }
+        let mut cols = LtCols::with_capacity(nn, is_utc);
         // kept across elements: x's bytes and characters, and the formats as
         // r_strptime reads them, each made at its first use (a format that
         // only NA elements would use is never translated, as in GNU R).
@@ -1066,14 +1251,21 @@ pub fn do_strptime(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
         // any other keeps the last one, reused while the next element's
         // bytes are the same (`rep(f, n)`), so what is kept stays bounded.
         let (mut xs, mut chars) = (Vec::new(), Vec::new());
-        let per_index = m <= 64 && m < nn;
-        let mut fmts: Vec<Option<Result<Vec<u32>, StrptimeError>>> = if per_index { vec![None; m] } else { Vec::new() };
-        let mut last: Option<(Vec<u8>, Result<Vec<u32>, StrptimeError>)> = None;
+        let per_index = m <= 64;
+        let mut fmts: Vec<Option<CachedParseFmt>> = if per_index { (0..m).map(|_| None).collect() } else { Vec::new() };
+        let mut last: Option<CachedParseFmt> = None;
         for i in 0..nn {
-            let tr = {
-                let x = args.get(cx, 0).as_vector::<Char<'_>>().unwrap().get(i % n);
+            enum Elem {
+                Na,
+                Fast(FastParsed),
+                Slow,
+                BytesErr,
+            }
+            let elem = {
+                let x_vec = args.get(cx, 0).as_vector::<Char<'_>>().unwrap();
+                let x = x_vec.get(recycle_idx(i, n, nn));
                 if x == cx.na_string() {
-                    None
+                    Elem::Na
                 } else {
                     fn tr(
                         c: Char<'_>,
@@ -1081,140 +1273,230 @@ pub fn do_strptime(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
                     ) -> Result<std::borrow::Cow<'_, [u8]>, robigo_text::TranslateError> {
                         crate::text::to_native(crate::coerce::text(c), loc)
                     }
-                    let xr = tr(x, loc).map(|b| {
-                        xs.clear();
-                        xs.extend_from_slice(&b);
-                    });
-                    let f = || args.get(cx, 1).as_vector::<Char<'_>>().unwrap().get(i % m);
-                    let fr = if per_index {
-                        match &fmts[i % m] {
-                            Some(_) => Ok(()),
-                            None => tr(f(), loc).map(|b| fmts[i % m] = Some(strptime_format(wide, &b))),
+                    let f_ch = args.get(cx, 1).as_vector::<Char<'_>>().unwrap().get(recycle_idx(i, m, nn));
+                    let f_ok = if per_index {
+                        let fi = recycle_idx(i, m, nn);
+                        if fmts[fi].is_none() {
+                            match tr(f_ch, loc) {
+                                Ok(b) => {
+                                    fmts[fi] = Some(CachedParseFmt::new(wide, b.into_owned()));
+                                    true
+                                }
+                                Err(_) => false,
+                            }
+                        } else {
+                            true
                         }
                     } else {
-                        tr(f(), loc).map(|b| {
-                            if !last.as_ref().is_some_and(|(src, _)| src.as_slice() == &*b) {
-                                last = Some((b.to_vec(), strptime_format(wide, &b)));
+                        match tr(f_ch, loc) {
+                            Ok(b) => {
+                                if !last.as_ref().is_some_and(|c| c.raw.as_slice() == &*b) {
+                                    last = Some(CachedParseFmt::new(wide, b.into_owned()));
+                                }
+                                true
                             }
-                        })
+                            Err(_) => false,
+                        }
                     };
-                    Some((xr, fr))
-                }
-            };
-            let na = match tr {
-                None => true,
-                Some((Ok(()), Ok(()))) => false,
-                Some(_) => {
-                    return Err(tz_error(cx, "translating strings with \"bytes\" encoding is not allowed"));
-                }
-            };
-            let mut tm = Tm {
-                sec: 0,
-                min: 0,
-                hour: 0,
-                year: NA_INTEGER,
-                mon: NA_INTEGER,
-                mday: NA_INTEGER,
-                yday: NA_INTEGER,
-                wday: NA_INTEGER,
-                gmtoff: NA_INTEGER as i64,
-                isdst: -1,
-            };
-            let mut psecs = 0.0f64;
-            let mut offset = NA_INTEGER;
-            let mut invalid = na;
-            if !na {
-                let mut p = Strptime {
-                    tm: &mut tm,
-                    psecs: &mut psecs,
-                    poffset: &mut offset,
-                    wide,
-                    loc: crate::text::ctype(loc),
-                    warnings: Vec::new(),
-                };
-                let format = if per_index {
-                    fmts[i % m].as_ref().expect("the format of a non-NA element")
-                } else {
-                    &last.as_ref().expect("the format of a non-NA element").1
-                };
-                let r = r_strptime(&mut p, &xs, format, &mut chars);
-                let warnings = std::mem::take(&mut p.warnings);
-                for w in warnings {
-                    // (warning() under prepare_reset_tz's context)
-                    cx.warning_in_ccode_context(&w)?;
-                }
-                match r {
-                    Ok(ok) => invalid = !ok,
-                    Err(StrptimeError(msg)) => return Err(tz_error(cx, &msg)),
-                }
-            }
-            let mut ptm: Option<Tm> = None; // ptm = &tm2 when set
-            if !invalid {
-                // Solaris sets missing fields to 0
-                if tm.mday == 0 {
-                    tm.mday = NA_INTEGER;
-                }
-                if tm.mon == NA_INTEGER || tm.mday == NA_INTEGER || tm.year == NA_INTEGER {
-                    glibc_fix(&mut tm, &mut invalid, sess.as_deref_mut());
-                }
-                tm.isdst = -1;
-                if offset != NA_INTEGER {
-                    // the offset is known but not the time zone: to
-                    // time_t, adjusted, and back
-                    // (GNU R's `invalid = true` when mktime0 fails is
-                    // overwritten by validate_tm's verdict below)
-                    let mut tm2 = tm.clone();
-                    let (t0, _) = mktime0(&mut tm2, None);
-                    if t0 != -1.0 {
-                        // offset = -0800 is Seattle; a failed
-                        // localtime0 leaves ptm NULL in GNU R
-                        if let Some(t) = localtime0(t0 - offset as f64, sess.as_deref_mut()) {
-                            ptm = Some(t);
+                    if !f_ok {
+                        Elem::BytesErr
+                    } else {
+                        let cf = if per_index {
+                            fmts[recycle_idx(i, m, nn)].as_ref().unwrap()
+                        } else {
+                            last.as_ref().unwrap()
+                        };
+                        if x.enc() != Encoding::Bytes
+                            && let Some(fast_fmt) = cf.fast
+                            && let Some(fp) = fast_parse_ascii(x.bytes(), wide, fast_fmt)
+                        {
+                            Elem::Fast(fp)
+                        } else {
+                            match tr(x, loc) {
+                                Ok(b) => {
+                                    xs.clear();
+                                    xs.extend_from_slice(&b);
+                                    Elem::Slow
+                                }
+                                Err(_) => Elem::BytesErr,
+                            }
                         }
                     }
-                } else {
-                    // wday, yday, isdst set, without adjusting the
-                    // structure at DST boundaries
+                }
+            };
+            match elem {
+                Elem::BytesErr => {
+                    return Err(tz_error(cx, "translating strings with \"bytes\" encoding is not allowed"));
+                }
+                Elem::Na => {
+                    let (zone, gmtoff) = if is_utc { (0, 0) } else { (zones.id(b""), NA_INTEGER) };
+                    cols.push_invalid(NA_REAL, zone, gmtoff);
+                }
+                Elem::Fast(fp) if is_utc => {
+                    cols.push_valid_parts(
+                        fp.sec as f64,
+                        fp.min,
+                        fp.hour,
+                        fp.mday,
+                        fp.mon0,
+                        fp.year_tm,
+                        fp.wday,
+                        fp.yday,
+                        0,
+                        0,
+                        0,
+                    );
+                }
+                Elem::Fast(fp) => {
+                    let mut tm = Tm {
+                        sec: fp.sec,
+                        min: fp.min,
+                        hour: fp.hour,
+                        mday: fp.mday,
+                        mon: fp.mon0,
+                        year: fp.year_tm,
+                        wday: fp.wday,
+                        yday: fp.yday,
+                        isdst: -1,
+                        gmtoff: NA_INTEGER as i64,
+                    };
                     let mut tm2 = tm.clone();
-                    if is_utc {
-                        tm.isdst = 0;
-                    }
-                    // (mktime may fail, e.g. in the spring-forward gap)
                     if mktime0(&mut tm2, sess.as_deref_mut()).0 != -1.0 {
                         tm.wday = tm2.wday;
                         tm.yday = tm2.yday;
-                        // not when the hours or minutes were moved
-                        // across a gap (PR#18581)
-                        if !is_utc && tm.hour == tm2.hour && tm.min == tm2.min {
+                        if tm.hour == tm2.hour && tm.min == tm2.min {
                             tm.isdst = tm2.isdst;
                         }
                     }
-                }
-                invalid = validate_tm(&mut tm) != 0;
-            }
-            let frac = if invalid { NA_REAL } else { psecs - psecs.floor() };
-            let (zone, gmtoff) = if is_utc {
-                (zones.id(&tz), 0)
-            } else {
-                // tm.tm_zone (none: strptime sets none), else
-                // R_tzname[tm.tm_isdst] as the conversions left it
-                let zone = match sess.as_deref() {
-                    Some(s) if !invalid && tm.isdst >= 0 => {
-                        let [a, b] = s.tzname();
-                        zones.id(if tm.isdst == 0 { a } else { b })
+                    let invalid = validate_tm(&mut tm) != 0;
+                    let zone = match sess.as_deref() {
+                        Some(s) if !invalid && tm.isdst >= 0 => {
+                            let [a, b] = s.tzname();
+                            zones.id(if tm.isdst == 0 { a } else { b })
+                        }
+                        _ => zones.id(b""),
+                    };
+                    let gmtoff = if invalid { NA_INTEGER } else { tm.gmtoff as i32 };
+                    if invalid {
+                        cols.push_invalid(NA_REAL, zone, gmtoff);
+                    } else {
+                        cols.push_valid(&tm, 0.0, zone, gmtoff);
                     }
-                    _ => zones.id(b""),
-                };
-                (zone, if invalid { NA_INTEGER } else { tm.gmtoff as i32 })
-            };
-            rows.push(LtRow { tm: ptm.unwrap_or(tm), valid: !invalid, frac, zone, gmtoff });
+                }
+                Elem::Slow => {
+                    let mut tm = Tm {
+                        sec: 0,
+                        min: 0,
+                        hour: 0,
+                        year: NA_INTEGER,
+                        mon: NA_INTEGER,
+                        mday: NA_INTEGER,
+                        yday: NA_INTEGER,
+                        wday: NA_INTEGER,
+                        gmtoff: NA_INTEGER as i64,
+                        isdst: -1,
+                    };
+                    let mut psecs = 0.0f64;
+                    let mut offset = NA_INTEGER;
+                    let mut invalid;
+                    {
+                        let mut p = Strptime {
+                            tm: &mut tm,
+                            psecs: &mut psecs,
+                            poffset: &mut offset,
+                            wide,
+                            loc: crate::text::ctype(loc),
+                            warnings: Vec::new(),
+                        };
+                        let format = if per_index {
+                            &fmts[recycle_idx(i, m, nn)].as_ref().expect("the format of a non-NA element").parsed
+                        } else {
+                            &last.as_ref().expect("the format of a non-NA element").parsed
+                        };
+                        let r = r_strptime(&mut p, &xs, format, &mut chars);
+                        let warnings = std::mem::take(&mut p.warnings);
+                        for w in warnings {
+                            // (warning() under prepare_reset_tz's context)
+                            cx.warning_in_ccode_context(&w)?;
+                        }
+                        match r {
+                            Ok(ok) => invalid = !ok,
+                            Err(StrptimeError(msg)) => return Err(tz_error(cx, &msg)),
+                        }
+                    }
+                    let mut ptm: Option<Tm> = None; // ptm = &tm2 when set
+                    if !invalid {
+                        // Solaris sets missing fields to 0
+                        if tm.mday == 0 {
+                            tm.mday = NA_INTEGER;
+                        }
+                        if tm.mon == NA_INTEGER || tm.mday == NA_INTEGER || tm.year == NA_INTEGER {
+                            glibc_fix(&mut tm, &mut invalid, sess.as_deref_mut());
+                        }
+                        tm.isdst = -1;
+                        if offset != NA_INTEGER {
+                            // the offset is known but not the time zone: to
+                            // time_t, adjusted, and back
+                            // (GNU R's `invalid = true` when mktime0 fails is
+                            // overwritten by validate_tm's verdict below)
+                            let mut tm2 = tm.clone();
+                            let (t0, _) = mktime0(&mut tm2, None);
+                            if t0 != -1.0 {
+                                // offset = -0800 is Seattle; a failed
+                                // localtime0 leaves ptm NULL in GNU R
+                                if let Some(t) = localtime0(t0 - offset as f64, sess.as_deref_mut()) {
+                                    ptm = Some(t);
+                                }
+                            }
+                        } else {
+                            // wday, yday, isdst set, without adjusting the
+                            // structure at DST boundaries
+                            let mut tm2 = tm.clone();
+                            if is_utc {
+                                tm.isdst = 0;
+                            }
+                            // (mktime may fail, e.g. in the spring-forward gap)
+                            if mktime0(&mut tm2, sess.as_deref_mut()).0 != -1.0 {
+                                tm.wday = tm2.wday;
+                                tm.yday = tm2.yday;
+                                // not when the hours or minutes were moved
+                                // across a gap (PR#18581)
+                                if !is_utc && tm.hour == tm2.hour && tm.min == tm2.min {
+                                    tm.isdst = tm2.isdst;
+                                }
+                            }
+                        }
+                        invalid = validate_tm(&mut tm) != 0;
+                    }
+                    let frac = if invalid { NA_REAL } else { psecs - psecs.floor() };
+                    let (zone, gmtoff) = if is_utc {
+                        (0, 0)
+                    } else {
+                        // tm.tm_zone (none: strptime sets none), else
+                        // R_tzname[tm.tm_isdst] as the conversions left it
+                        let zone = match sess.as_deref() {
+                            Some(s) if !invalid && tm.isdst >= 0 => {
+                                let [a, b] = s.tzname();
+                                zones.id(if tm.isdst == 0 { a } else { b })
+                            }
+                            _ => zones.id(b""),
+                        };
+                        (zone, if invalid { NA_INTEGER } else { tm.gmtoff as i32 })
+                    };
+                    if invalid {
+                        cols.push_invalid(frac, zone, gmtoff);
+                    } else {
+                        let out_tm = ptm.as_ref().unwrap_or(&tm);
+                        cols.push_valid(out_tm, frac, zone, gmtoff);
+                    }
+                }
+            }
         }
-        Ok((tzone, (zones, rows)))
+        Ok((tzone, (zones, cols)))
     })?;
-    let (zones, rows) = rows;
     let x = args.root(0);
     cx.scope(|cx, s| {
-        let ans = s.capture(cx, |cx, o| cx.build(o, |cx| make_lt(cx, &rows, &zones, &tzone)))?;
+        let ans = s.capture(cx, |cx, o| cx.build(o, |cx| make_lt(cx, &cols, &zones, &tzone)))?;
         // END_MAKElt: the year's names are x's, then recycled when N > n
         let nm = names_of(cx, s, x);
         let year = year_of(cx, s, ans);
@@ -1241,12 +1523,97 @@ pub fn do_strptime(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
     })
 }
 
-struct LtRow {
-    tm: Tm,
-    valid: bool,
-    frac: f64,
-    zone: u32,
-    gmtoff: i32,
+/// Structure-of-arrays buffer for building a `"POSIXlt"` list, allowing
+/// `make_lt` to copy each numeric column with a single `alloc_copy` memcpy
+/// and skip per-row zone/gmtoff storage in UTC mode.
+struct LtCols {
+    sec: Vec<f64>,
+    min: Vec<i32>,
+    hour: Vec<i32>,
+    mday: Vec<i32>,
+    mon: Vec<i32>,
+    year: Vec<i32>,
+    wday: Vec<i32>,
+    yday: Vec<i32>,
+    isdst: Vec<i32>,
+    /// `None` when every row shares zone 0 and gmtoff 0 (UTC/GMT).
+    zone: Option<Vec<u32>>,
+    gmtoff: Option<Vec<i32>>,
+}
+
+impl LtCols {
+    fn with_capacity(n: usize, uniform_utc: bool) -> Self {
+        Self {
+            sec: Vec::with_capacity(n),
+            min: Vec::with_capacity(n),
+            hour: Vec::with_capacity(n),
+            mday: Vec::with_capacity(n),
+            mon: Vec::with_capacity(n),
+            year: Vec::with_capacity(n),
+            wday: Vec::with_capacity(n),
+            yday: Vec::with_capacity(n),
+            isdst: Vec::with_capacity(n),
+            zone: if uniform_utc { None } else { Some(Vec::with_capacity(n)) },
+            gmtoff: if uniform_utc { None } else { Some(Vec::with_capacity(n)) },
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn push_valid_parts(
+        &mut self,
+        sec: f64,
+        min: i32,
+        hour: i32,
+        mday: i32,
+        mon: i32,
+        year: i32,
+        wday: i32,
+        yday: i32,
+        isdst: i32,
+        zone: u32,
+        gmtoff: i32,
+    ) {
+        self.sec.push(sec);
+        self.min.push(min);
+        self.hour.push(hour);
+        self.mday.push(mday);
+        self.mon.push(mon);
+        self.year.push(year);
+        self.wday.push(wday);
+        self.yday.push(yday);
+        self.isdst.push(isdst);
+        if let Some(z) = &mut self.zone {
+            z.push(zone);
+        }
+        if let Some(g) = &mut self.gmtoff {
+            g.push(gmtoff);
+        }
+    }
+
+    #[inline]
+    fn push_valid(&mut self, t: &Tm, frac: f64, zone: u32, gmtoff: i32) {
+        self.push_valid_parts(
+            t.sec as f64 + frac,
+            t.min,
+            t.hour,
+            t.mday,
+            t.mon,
+            t.year,
+            t.wday,
+            t.yday,
+            t.isdst,
+            zone,
+            gmtoff,
+        );
+    }
+
+    #[inline]
+    fn push_invalid(&mut self, frac: f64, zone: u32, gmtoff: i32) {
+        self.push_valid_parts(
+            frac, NA_INTEGER, NA_INTEGER, NA_INTEGER, NA_INTEGER, NA_INTEGER, NA_INTEGER, NA_INTEGER, -1, zone, gmtoff,
+        );
+    }
 }
 
 /// The zone names of a "POSIXlt" result's rows, each kept once (the rows
@@ -1268,56 +1635,62 @@ impl Zones {
     }
 }
 
-/// The "POSIXlt" list of `rows` (`makelt` for each, the zone and gmtoff
+/// The "POSIXlt" list of `cols` (`makelt` for each, the zone and gmtoff
 /// components), then `END_MAKElt`: its names, class `c("POSIXlt",
 /// "POSIXt")`, the `tzone` attribute and `balanced = TRUE`. (The year's
 /// names, which `END_MAKElt` sets through `setAttrib`, are the caller's.)
 // R: datetime.c:makelt, END_MAKElt
-fn make_lt<'g>(cx: &'g Cx, rows: &[LtRow], zones: &Zones, tzone: &[Vec<u8>]) -> Result<Ref<'g>, robigo_rtcore::NeedGc> {
-    let nn = rows.len();
-    // each zone's CHARSXP, made at its first row (no collection runs
-    // within this `&Cx`: an allocation that needs one fails instead)
-    let mut made: Vec<Option<Char<'g>>> = vec![None; zones.0.len()];
-    let mut sec = cx.alloc_vector::<f64>(nn)?;
-    let mut ints: Vec<_> = (0..8).map(|_| cx.alloc_vector::<i32>(nn)).collect::<Result<Vec<_>, _>>()?;
+fn make_lt<'g>(cx: &'g Cx, cols: &LtCols, zones: &Zones, tzone: &[Vec<u8>]) -> Result<Ref<'g>, robigo_rtcore::NeedGc> {
+    let nn = cols.sec.len();
+    let sec = cx.alloc_copy(&cols.sec)?;
+    let min = cx.alloc_copy(&cols.min)?;
+    let hour = cx.alloc_copy(&cols.hour)?;
+    let mday = cx.alloc_copy(&cols.mday)?;
+    let mon = cx.alloc_copy(&cols.mon)?;
+    let year = cx.alloc_copy(&cols.year)?;
+    let wday = cx.alloc_copy(&cols.wday)?;
+    let yday = cx.alloc_copy(&cols.yday)?;
+    let isdst = cx.alloc_copy(&cols.isdst)?;
     let mut zone = cx.alloc_vector::<Char<'_>>(nn)?;
-    let mut gmtoff = cx.alloc_vector::<i32>(nn)?;
-    for (i, r) in rows.iter().enumerate() {
-        let t = &r.tm;
-        if r.valid {
-            sec.as_mut_slice()[i] = t.sec as f64 + r.frac;
-            for (k, v) in [t.min, t.hour, t.mday, t.mon, t.year, t.wday, t.yday, t.isdst].into_iter().enumerate() {
-                ints[k].as_mut_slice()[i] = v;
-            }
-        } else {
-            sec.as_mut_slice()[i] = r.frac;
-            for v in ints.iter_mut().take(7) {
-                v.as_mut_slice()[i] = NA_INTEGER;
-            }
-            ints[7].as_mut_slice()[i] = -1; // isdst
+    if let Some(z_ids) = &cols.zone {
+        let mut made: Vec<Option<Char<'g>>> = vec![None; zones.0.len()];
+        for (i, &zid) in z_ids.iter().enumerate() {
+            let z = match made[zid as usize] {
+                Some(z) => z,
+                None => {
+                    let z = cx.mk_char(&zones.0[zid as usize], Encoding::Native)?;
+                    made[zid as usize] = Some(z);
+                    z
+                }
+            };
+            zone.set(i, z);
         }
-        let z = match made[r.zone as usize] {
-            Some(z) => z,
-            None => {
-                let z = cx.mk_char(&zones.0[r.zone as usize], Encoding::Native)?;
-                made[r.zone as usize] = Some(z);
-                z
-            }
-        };
-        zone.set(i, z);
-        gmtoff.as_mut_slice()[i] = r.gmtoff;
+    } else if nn > 0 {
+        let z0 = cx.mk_char(&zones.0[0], Encoding::Native)?;
+        for i in 0..nn {
+            zone.set(i, z0);
+        }
     }
-    let mut comps: Vec<Ref<'_>> = Vec::with_capacity(11);
-    comps.push(sec.finish().into());
-    for v in ints {
-        comps.push(v.finish().into());
-    }
-    comps.push(zone.finish().into());
-    comps.push(gmtoff.finish().into());
+    let gmtoff = match &cols.gmtoff {
+        Some(g) => cx.alloc_copy(g)?,
+        None => {
+            let mut g = cx.alloc_vector::<i32>(nn)?;
+            g.as_mut_slice().fill(0);
+            g
+        }
+    };
     let mut ans = cx.alloc_vector::<Ref<'_>>(11)?;
-    for (i, c) in comps.into_iter().enumerate() {
-        ans.set(i, c);
-    }
+    ans.set(0, sec.finish().into());
+    ans.set(1, min.finish().into());
+    ans.set(2, hour.finish().into());
+    ans.set(3, mday.finish().into());
+    ans.set(4, mon.finish().into());
+    ans.set(5, year.finish().into());
+    ans.set(6, wday.finish().into());
+    ans.set(7, yday.finish().into());
+    ans.set(8, isdst.finish().into());
+    ans.set(9, zone.finish().into());
+    ans.set(10, gmtoff.finish().into());
     let mut names = cx.alloc_vector::<Char<'_>>(11)?;
     for (i, nm) in LTNAMES.iter().enumerate() {
         names.set(i, cx.mk_char(nm, Encoding::Native)?);
@@ -1447,6 +1820,15 @@ fn comp_xlength(cx: &mut Cx, call: Option<Root<'_>>, c: Root<'_>, what: &str) ->
     Ok(crate::coerce::xlength(c.bind(cx)))
 }
 
+/// Fast O(1) day count for valid, non-wrapping Gregorian dates (`validate_tm`
+/// already known to be a no-op).
+#[inline]
+fn fast_civil_days(year_tm: i32, mon: i32, mday: i32) -> f64 {
+    let year = 1900i64 + year_tm as i64;
+    let yday = MON_YDAY[isleap_i64(year) as usize][mon as usize] + (mday - 1);
+    (days_from_1970_jan1(year) + yday as i64) as f64
+}
+
 // R: datetime.c:do_asPOSIXct
 pub fn do_as_posixct(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("as.POSIXct", true).check_arity(cx, call, args)?;
@@ -1468,57 +1850,178 @@ pub fn do_as_posixct(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
                 }
             }
         }
-        let ans = in_tz(cx, &tz, is_utc, "as.POSIXct()", |cx, mut sess| {
-            let cx: &Cx = cx;
-            let mut ans = Vec::with_capacity(n);
-            // the components' data, read once (valid_posixlt coerced them;
-            // nothing in the loop allocates or runs R code). Use Vector::get
-            // so unexpanded ALTREP components (e.g. CompactIntseq) work without
-            // materializing.
-            let secs_of = match comps[0].bind(cx).view() {
-                View::Real(v) => v,
-                _ => unreachable!("coerced"),
-            };
-            // the integer components mktime reads, with their positions
-            // (wday and yday, 6 and 7, it ignores)
-            let int_of = |k: usize| match comps[k].bind(cx).view() {
-                View::Int(v) => (v, k),
-                _ => unreachable!("coerced"),
-            };
-            let [min_of, hour_of, mday_of, mon_of, year_of, isdst_of] = [1, 2, 3, 4, 5, 8].map(int_of);
-            for i in 0..n {
-                // element i % nlen[k] (no division for a full-length one)
-                let at = |k: usize| if nlen[k] == n { i } else { i % nlen[k] };
-                let int = |(v, k): (robigo_rtcore::Vector<'_, i32>, usize)| v.get(at(k));
-                let secs = secs_of.get(at(0));
-                let fsecs = secs.floor();
-                let mut tm = Tm {
-                    // avoid (int) NAN
-                    sec: if secs.is_finite() { c_int(fsecs) } else { NA_INTEGER },
-                    min: int(min_of),
-                    hour: int(hour_of),
-                    mday: int(mday_of),
-                    mon: int(mon_of),
-                    year: int(year_of),
-                    // mktime ignores tm.tm_wday and tm.tm_yday
-                    isdst: if is_utc { 0 } else { int(isdst_of) },
-                    ..Tm::default()
-                };
-                let v = if !secs.is_finite() {
-                    secs
-                } else if [tm.min, tm.hour, tm.mday, tm.mon, tm.year].contains(&NA_INTEGER) {
-                    NA_REAL
-                } else {
-                    // MKTIME_SETS_ERRNO: -1 is an error only with errno set
-                    let (tmp, errno) = mktime0(&mut tm, sess.as_deref_mut());
-                    if tmp == -1.0 && errno { NA_REAL } else { tmp + (secs - fsecs) }
-                };
-                ans.push(v);
+        let v = if is_utc {
+            if cx.under_loader() {
+                return Err(not_yet(cx, None, "as.POSIXct() inside a shared library initializer or finalizer"));
             }
-            Ok(ans)
-        })?;
+            s.capture(cx, |cx, o| {
+                cx.build(o, |cx| {
+                    let mut out_vec = cx.alloc_vector::<f64>(n)?;
+                    let dst = out_vec.as_mut_slice();
+                    let secs_v = NumSlice::from_vec(match comps[0].bind(cx).view() {
+                        View::Real(v) => v,
+                        _ => unreachable!("coerced"),
+                    });
+                    let int_slice = |k: usize| {
+                        NumSlice::from_vec(match comps[k].bind(cx).view() {
+                            View::Int(v) => v,
+                            _ => unreachable!("coerced"),
+                        })
+                    };
+                    let min_v = int_slice(1);
+                    let hour_v = int_slice(2);
+                    let mday_v = int_slice(3);
+                    let mon_v = int_slice(4);
+                    let year_v = int_slice(5);
+                    if let (
+                        NumSlice::Slice(ss),
+                        NumSlice::Slice(mins),
+                        NumSlice::Slice(hours),
+                        NumSlice::Slice(mdays),
+                        NumSlice::Slice(mons),
+                        NumSlice::Slice(years),
+                    ) = (&secs_v, &min_v, &hour_v, &mday_v, &mon_v, &year_v)
+                        && nlen[0] == n
+                        && nlen[1] == n
+                        && nlen[2] == n
+                        && nlen[3] == n
+                        && nlen[4] == n
+                        && nlen[5] == n
+                    {
+                        for i in 0..n {
+                            let secs = ss[i];
+                            let min = mins[i];
+                            let hour = hours[i];
+                            let mday = mdays[i];
+                            let mon = mons[i];
+                            let year = years[i];
+                            let fsecs = secs.floor();
+                            dst[i] = if !secs.is_finite() {
+                                secs
+                            } else if (0.0..=60.0).contains(&fsecs)
+                                && (0..=59).contains(&min)
+                                && (0..=23).contains(&hour)
+                                && (0..=11).contains(&mon)
+                                && (-1_000_000..=1_000_000).contains(&year)
+                                && mday >= 1
+                                && mday <= days_in_month(mon, year)
+                            {
+                                let day = fast_civil_days(year, mon, mday);
+                                let tmp = (fsecs as i32) as f64
+                                    + (min as f64 * 60.0)
+                                    + (hour as f64 * 3600.0)
+                                    + day * 86400.0;
+                                tmp + (secs - fsecs)
+                            } else if min == NA_INTEGER
+                                || hour == NA_INTEGER
+                                || mday == NA_INTEGER
+                                || mon == NA_INTEGER
+                                || year == NA_INTEGER
+                            {
+                                NA_REAL
+                            } else {
+                                let mut tm =
+                                    Tm { sec: c_int(fsecs), min, hour, mday, mon, year, isdst: 0, ..Tm::default() };
+                                let (tmp, errno) = mktime0(&mut tm, None);
+                                if tmp == -1.0 && errno { NA_REAL } else { tmp + (secs - fsecs) }
+                            };
+                        }
+                    } else {
+                        for i in 0..n {
+                            let secs = secs_v.get(recycle_idx(i, nlen[0], n));
+                            let min = min_v.get(recycle_idx(i, nlen[1], n));
+                            let hour = hour_v.get(recycle_idx(i, nlen[2], n));
+                            let mday = mday_v.get(recycle_idx(i, nlen[3], n));
+                            let mon = mon_v.get(recycle_idx(i, nlen[4], n));
+                            let year = year_v.get(recycle_idx(i, nlen[5], n));
+                            let fsecs = secs.floor();
+                            dst[i] = if !secs.is_finite() {
+                                secs
+                            } else if (0.0..=60.0).contains(&fsecs)
+                                && (0..=59).contains(&min)
+                                && (0..=23).contains(&hour)
+                                && (0..=11).contains(&mon)
+                                && (-1_000_000..=1_000_000).contains(&year)
+                                && mday >= 1
+                                && mday <= days_in_month(mon, year)
+                            {
+                                let day = fast_civil_days(year, mon, mday);
+                                let tmp = (fsecs as i32) as f64
+                                    + (min as f64 * 60.0)
+                                    + (hour as f64 * 3600.0)
+                                    + day * 86400.0;
+                                tmp + (secs - fsecs)
+                            } else if min == NA_INTEGER
+                                || hour == NA_INTEGER
+                                || mday == NA_INTEGER
+                                || mon == NA_INTEGER
+                                || year == NA_INTEGER
+                            {
+                                NA_REAL
+                            } else {
+                                let mut tm =
+                                    Tm { sec: c_int(fsecs), min, hour, mday, mon, year, isdst: 0, ..Tm::default() };
+                                let (tmp, errno) = mktime0(&mut tm, None);
+                                if tmp == -1.0 && errno { NA_REAL } else { tmp + (secs - fsecs) }
+                            };
+                        }
+                    }
+                    Ok(out_vec.finish().into())
+                })
+            })?
+        } else {
+            let ans = in_tz(cx, &tz, false, "as.POSIXct()", |cx, mut sess| {
+                let cx: &Cx = cx;
+                let mut ans = Vec::with_capacity(n);
+                let secs_v = NumSlice::from_vec(match comps[0].bind(cx).view() {
+                    View::Real(v) => v,
+                    _ => unreachable!("coerced"),
+                });
+                let int_slice = |k: usize| {
+                    NumSlice::from_vec(match comps[k].bind(cx).view() {
+                        View::Int(v) => v,
+                        _ => unreachable!("coerced"),
+                    })
+                };
+                let min_v = int_slice(1);
+                let hour_v = int_slice(2);
+                let mday_v = int_slice(3);
+                let mon_v = int_slice(4);
+                let year_v = int_slice(5);
+                let isdst_v = int_slice(8);
+                for i in 0..n {
+                    let secs = secs_v.get(recycle_idx(i, nlen[0], n));
+                    let fsecs = secs.floor();
+                    let mut tm = Tm {
+                        sec: if secs.is_finite() { c_int(fsecs) } else { NA_INTEGER },
+                        min: min_v.get(recycle_idx(i, nlen[1], n)),
+                        hour: hour_v.get(recycle_idx(i, nlen[2], n)),
+                        mday: mday_v.get(recycle_idx(i, nlen[3], n)),
+                        mon: mon_v.get(recycle_idx(i, nlen[4], n)),
+                        year: year_v.get(recycle_idx(i, nlen[5], n)),
+                        isdst: isdst_v.get(recycle_idx(i, nlen[8], n)),
+                        ..Tm::default()
+                    };
+                    let v = if !secs.is_finite() {
+                        secs
+                    } else if tm.min == NA_INTEGER
+                        || tm.hour == NA_INTEGER
+                        || tm.mday == NA_INTEGER
+                        || tm.mon == NA_INTEGER
+                        || tm.year == NA_INTEGER
+                    {
+                        NA_REAL
+                    } else {
+                        let (tmp, errno) = mktime0(&mut tm, sess.as_deref_mut());
+                        if tmp == -1.0 && errno { NA_REAL } else { tmp + (secs - fsecs) }
+                    };
+                    ans.push(v);
+                }
+                Ok(ans)
+            })?;
+            s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&ans)?.finish().into())))?
+        };
         // names() and class()
-        let v = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&ans)?.finish().into())))?;
         let nm = names_of(cx, s, comps[5]);
         set_names_from(cx, s, v, nm)?;
         set_class_of(cx, s, v, &[b"POSIXct", b"POSIXt"])?;
@@ -1531,17 +2034,6 @@ fn coerce_real<'s>(cx: &mut Cx, s: robigo_rtcore::Scope<'s>, x: Root<'_>) -> RRe
     s.capture(cx, |cx, o| crate::coerce::vector::coerce_vector(cx, x, REALSXP, o))
 }
 
-fn reals(cx: &mut Cx, call: Option<Root<'_>>, x: Root<'_>, what: &str) -> RResult<Vec<f64>> {
-    if x.bind(cx).needs_rooted_altrep() {
-        return Err(not_yet(cx, call, &format!("{what} of a package ALTREP vector")));
-    }
-    let v = x.bind(cx).as_vector::<f64>().unwrap();
-    Ok(match v.dataptr_or_null() {
-        Some(sl) => sl.to_vec(),
-        None => (0..v.len()).map(|i| v.get(i)).collect(),
-    })
-}
-
 // R: datetime.c:do_asPOSIXlt
 pub fn do_as_posixlt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("as.POSIXlt", true).check_arity(cx, call, args)?;
@@ -1550,8 +2042,10 @@ pub fn do_as_posixlt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
         // GET_tz_CHECK_n_TZONE
         let (tz, is_utc) = get_tz(cx, args.root(1))?;
         set_tz_check(cx, is_utc)?;
-        let (tzone, rows) = in_tz(cx, &tz, is_utc, "as.POSIXlt()", |cx, mut sess| {
-            let xs = reals(cx, None, x, "as.POSIXlt()")?;
+        let (tzone, (zones, cols)) = in_tz(cx, &tz, is_utc, "as.POSIXlt()", |cx, mut sess| {
+            if x.bind(cx).needs_rooted_altrep() {
+                return Err(not_yet(cx, None, "as.POSIXlt() of a package ALTREP vector"));
+            }
             // SET_TZONE: now, in case the conversions change it
             let tzone: Vec<Vec<u8>> = match sess.as_deref() {
                 None => vec![tz.clone()],
@@ -1560,36 +2054,43 @@ pub fn do_as_posixlt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
                     vec![tz.clone(), a.to_vec(), b.to_vec()]
                 }
             };
+            let xv = NumSlice::from_vec(x.bind(cx).as_vector::<f64>().unwrap());
+            let n = xv.len();
             let mut zones = Zones::default();
-            let rows: Vec<LtRow> = xs
-                .iter()
-                .map(|&d| {
-                    let ptm = if d.is_finite() { localtime0(d, sess.as_deref_mut()) } else { None };
-                    let valid = ptm.is_some();
-                    let frac = if valid { d - d.floor() } else { d };
-                    let tm = ptm.unwrap_or_default();
-                    let (zone, gmtoff) = if is_utc {
-                        (zones.id(&tz), 0)
-                    } else {
-                        // R_tzname[tm_isdst] as this conversion left it (glibc's
-                        // localtime_r sets tzname for the time converted); or
-                        // ptm->tm_zone, which POSIX does not specify
-                        let zone = match sess.as_deref() {
-                            Some(s) if valid && tm.isdst >= 0 => {
-                                let [a, b] = s.tzname();
-                                zones.id(if tm.isdst == 0 { a } else { b })
-                            }
-                            _ => zones.id(b""),
-                        };
-                        (zone, if valid { tm.gmtoff as i32 } else { NA_INTEGER })
+            if is_utc {
+                zones.id(&tz);
+            }
+            let mut cols = LtCols::with_capacity(n, is_utc);
+            for i in 0..n {
+                let d = xv.get(i);
+                let ptm = if d.is_finite() { localtime0(d, sess.as_deref_mut()) } else { None };
+                let valid = ptm.is_some();
+                let frac = if valid { d - d.floor() } else { d };
+                let tm = ptm.unwrap_or_default();
+                let (zone, gmtoff) = if is_utc {
+                    (0, 0)
+                } else {
+                    // R_tzname[tm_isdst] as this conversion left it (glibc's
+                    // localtime_r sets tzname for the time converted); or
+                    // ptm->tm_zone, which POSIX does not specify
+                    let zone = match sess.as_deref() {
+                        Some(s) if valid && tm.isdst >= 0 => {
+                            let [a, b] = s.tzname();
+                            zones.id(if tm.isdst == 0 { a } else { b })
+                        }
+                        _ => zones.id(b""),
                     };
-                    LtRow { tm, valid, frac, zone, gmtoff }
-                })
-                .collect();
-            Ok((tzone, (zones, rows)))
+                    (zone, if valid { tm.gmtoff as i32 } else { NA_INTEGER })
+                };
+                if valid {
+                    cols.push_valid(&tm, frac, zone, gmtoff);
+                } else {
+                    cols.push_invalid(frac, zone, gmtoff);
+                }
+            }
+            Ok((tzone, (zones, cols)))
         })?;
-        let (zones, rows) = rows;
-        let ans = s.capture(cx, |cx, o| cx.build(o, |cx| make_lt(cx, &rows, &zones, &tzone)))?;
+        let ans = s.capture(cx, |cx, o| cx.build(o, |cx| make_lt(cx, &cols, &zones, &tzone)))?;
         let (nm, year) = (names_of(cx, s, x), year_of(cx, s, ans));
         set_names_from(cx, s, year, nm)?;
         out.set(cx, ans.bind(cx));
@@ -1611,65 +2112,123 @@ pub fn do_d2posixlt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
             _ => return Err(cx.error("invalid 'tz' value")),
         };
         let tz = if tz.is_empty() { b"UTC".to_vec() } else { tz };
-        let xs = reals(cx, Some(call), x, "Date2POSIXlt()")?;
-        let rows: Vec<LtRow> = xs
-            .iter()
-            .map(|&x_i| {
-                let mut tm = Tm::default();
-                let mut valid = x_i.is_finite();
-                if valid {
-                    let rounds = (x_i.floor() / 146097.0).floor();
-                    let mut day = c_int(x_i.floor() - 146097.0 * rounds);
-                    // weekday: 1970-01-01 was a Thursday
-                    tm.wday = ((day % 7) + 4) % 7;
-                    if tm.wday < 0 {
-                        tm.wday += 7;
-                    }
-                    // year & day within year
-                    let mut y: i32 = 1970;
-                    if day >= 0 {
-                        loop {
-                            let tmp = days_in_year(y);
-                            if day < tmp {
-                                break;
+        if x.bind(cx).needs_rooted_altrep() {
+            return Err(not_yet(cx, Some(call), "Date2POSIXlt() of a package ALTREP vector"));
+        }
+        let ans = s.capture(cx, |cx, o| {
+            cx.build(o, |cx| {
+                let xv = NumSlice::from_vec(x.bind(cx).as_vector::<f64>().unwrap());
+                let n = xv.len();
+                let mut sec = cx.alloc_vector::<f64>(n)?;
+                let mut min = cx.alloc_vector::<i32>(n)?;
+                let mut hour = cx.alloc_vector::<i32>(n)?;
+                let mut mday = cx.alloc_vector::<i32>(n)?;
+                let mut mon = cx.alloc_vector::<i32>(n)?;
+                let mut year = cx.alloc_vector::<i32>(n)?;
+                let mut wday = cx.alloc_vector::<i32>(n)?;
+                let mut yday = cx.alloc_vector::<i32>(n)?;
+                let mut isdst = cx.alloc_vector::<i32>(n)?;
+                let mut zone = cx.alloc_vector::<Char<'_>>(n)?;
+                let mut gmtoff = cx.alloc_vector::<i32>(n)?;
+                let tz_char = cx.mk_char(&tz, Encoding::Native)?;
+                {
+                    let sec_s = sec.as_mut_slice();
+                    let min_s = min.as_mut_slice();
+                    let hour_s = hour.as_mut_slice();
+                    let mday_s = mday.as_mut_slice();
+                    let mon_s = mon.as_mut_slice();
+                    let year_s = year.as_mut_slice();
+                    let wday_s = wday.as_mut_slice();
+                    let yday_s = yday.as_mut_slice();
+                    let isdst_s = isdst.as_mut_slice();
+                    let gmtoff_s = gmtoff.as_mut_slice();
+                    for i in 0..n {
+                        let x_i = xv.get(i);
+                        let mut valid = x_i.is_finite();
+                        if valid {
+                            let xf = x_i.floor();
+                            if (-3.65e9..=3.65e9).contains(&xf) {
+                                let z = xf as i64;
+                                let (y, m, d, yd) = civil_from_days(z);
+                                sec_s[i] = 0.0;
+                                min_s[i] = 0;
+                                hour_s[i] = 0;
+                                mday_s[i] = d;
+                                mon_s[i] = m;
+                                year_s[i] = (y - 1900) as i32;
+                                wday_s[i] = (z + 4).rem_euclid(7) as i32;
+                                yday_s[i] = yd;
+                                isdst_s[i] = 0;
+                            } else {
+                                let rounds = (xf / 146097.0).floor();
+                                let day = c_int(xf - 146097.0 * rounds);
+                                let mut wd = ((day % 7) + 4) % 7;
+                                if wd < 0 {
+                                    wd += 7;
+                                }
+                                let (y, m, d, yd) = civil_from_days(day as i64);
+                                let year0 = (y - 1900) as f64 + rounds * 400.0;
+                                if year0 > i32::MAX as f64 || year0 < i32::MIN as f64 {
+                                    valid = false;
+                                } else {
+                                    sec_s[i] = 0.0;
+                                    min_s[i] = 0;
+                                    hour_s[i] = 0;
+                                    mday_s[i] = d;
+                                    mon_s[i] = m;
+                                    year_s[i] = year0 as i32;
+                                    wday_s[i] = wd;
+                                    yday_s[i] = yd;
+                                    isdst_s[i] = 0;
+                                }
                             }
-                            day -= tmp;
-                            y += 1;
                         }
-                    } else {
-                        while day < 0 {
-                            y -= 1;
-                            day += days_in_year(y);
+                        if !valid {
+                            sec_s[i] = x_i;
+                            min_s[i] = NA_INTEGER;
+                            hour_s[i] = NA_INTEGER;
+                            mday_s[i] = NA_INTEGER;
+                            mon_s[i] = NA_INTEGER;
+                            year_s[i] = NA_INTEGER;
+                            wday_s[i] = NA_INTEGER;
+                            yday_s[i] = NA_INTEGER;
+                            isdst_s[i] = -1;
                         }
-                    }
-                    // Avoid overflows
-                    let year0 = (y - 1900) as f64 + rounds * 400.0;
-                    if year0 > i32::MAX as f64 || year0 < i32::MIN as f64 {
-                        valid = false;
-                    } else {
-                        let y = year0 as i32;
-                        tm.year = y;
-                        tm.yday = day;
-                        // month within year
-                        let mut mon = 0;
-                        loop {
-                            let tmp = days_in_month(mon, y);
-                            if day < tmp {
-                                break;
-                            }
-                            day -= tmp;
-                            mon += 1;
-                        }
-                        tm.mon = mon;
-                        tm.mday = day + 1;
-                        tm.isdst = 0; // no dst in GMT
+                        gmtoff_s[i] = 0;
                     }
                 }
-                LtRow { tm, valid, frac: if valid { 0.0 } else { x_i }, zone: 0, gmtoff: 0 }
+                for i in 0..n {
+                    zone.set(i, tz_char);
+                }
+                let mut ans = cx.alloc_vector::<Ref<'_>>(11)?;
+                ans.set(0, sec.finish().into());
+                ans.set(1, min.finish().into());
+                ans.set(2, hour.finish().into());
+                ans.set(3, mday.finish().into());
+                ans.set(4, mon.finish().into());
+                ans.set(5, year.finish().into());
+                ans.set(6, wday.finish().into());
+                ans.set(7, yday.finish().into());
+                ans.set(8, isdst.finish().into());
+                ans.set(9, zone.finish().into());
+                ans.set(10, gmtoff.finish().into());
+                let mut names = cx.alloc_vector::<Char<'_>>(11)?;
+                for (i, nm) in LTNAMES.iter().enumerate() {
+                    names.set(i, cx.mk_char(nm, Encoding::Native)?);
+                }
+                let mut class = cx.alloc_vector::<Char<'_>>(2)?;
+                class.set(0, cx.mk_char(b"POSIXlt", Encoding::Native)?);
+                class.set(1, cx.mk_char(b"POSIXt", Encoding::Native)?);
+                let mut tzv = cx.alloc_vector::<Char<'_>>(1)?;
+                tzv.set(0, tz_char);
+                let mut a = Attrs::new();
+                a.install(Attr { tag: cx.sym(RSym::Names), value: names.finish().into() });
+                a.set_class(cx.sym(RSym::Class), Some(class.finish().into()));
+                a.install(Attr { tag: cx.install(b"tzone")?, value: tzv.finish().into() });
+                a.install(Attr { tag: cx.install(b"balanced")?, value: cx.logical_value(1) });
+                a.apply(cx, &mut ans)?;
+                Ok(ans.finish().into())
             })
-            .collect();
-        let ans = s.capture(cx, |cx, o| {
-            cx.build(o, |cx| make_lt(cx, &rows, &Zones(vec![tz.clone()]), std::slice::from_ref(&tz)))
         })?;
         let (nm, year) = (names_of(cx, s, x), year_of(cx, s, ans));
         set_names_from(cx, s, year, nm)?;
@@ -1704,41 +2263,109 @@ pub fn do_posixlt2d(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
                 }
             }
         }
-        let mut ans = Vec::with_capacity(n);
-        for i in 0..n {
-            let real = |cx: &Cx, k: usize| match comps[k].bind(cx).view() {
-                View::Real(v) => v.get(i % nlen[k]),
-                _ => unreachable!("coerced"),
-            };
-            let int = |cx: &Cx, k: usize| match comps[k].bind(cx).view() {
-                View::Int(v) => v.get(i % nlen[k]),
-                _ => unreachable!("coerced"),
-            };
-            let secs = real(cx, 0);
-            let fsecs = secs.floor();
-            let mut tm = Tm {
-                // avoid (int) NAN
-                sec: if secs.is_finite() { c_int(fsecs) } else { NA_INTEGER },
-                min: int(cx, 1),
-                hour: int(cx, 2),
-                mday: int(cx, 3),
-                mon: int(cx, 4),
-                year: int(cx, 5),
-                isdst: 0,
-                ..Tm::default()
-            };
-            let v = if !secs.is_finite() {
-                secs
-            } else if [tm.min, tm.hour, tm.mday, tm.mon, tm.year].contains(&NA_INTEGER) {
-                NA_REAL
-            } else if validate_tm(&mut tm) < 0 {
-                NA_REAL
-            } else {
-                mkdate00(&mut tm)
-            };
-            ans.push(v);
-        }
-        let v = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&ans)?.finish().into())))?;
+        let v = s.capture(cx, |cx, o| {
+            cx.build(o, |cx| {
+                let mut out_vec = cx.alloc_vector::<f64>(n)?;
+                let dst = out_vec.as_mut_slice();
+                let secs_v = NumSlice::from_vec(match comps[0].bind(cx).view() {
+                    View::Real(v) => v,
+                    _ => unreachable!("coerced"),
+                });
+                let int_slice = |k: usize| {
+                    NumSlice::from_vec(match comps[k].bind(cx).view() {
+                        View::Int(v) => v,
+                        _ => unreachable!("coerced"),
+                    })
+                };
+                let min_v = int_slice(1);
+                let hour_v = int_slice(2);
+                let mday_v = int_slice(3);
+                let mon_v = int_slice(4);
+                let year_v = int_slice(5);
+                if let (
+                    NumSlice::Slice(ss),
+                    NumSlice::Slice(mins),
+                    NumSlice::Slice(hours),
+                    NumSlice::Slice(mdays),
+                    NumSlice::Slice(mons),
+                    NumSlice::Slice(years),
+                ) = (&secs_v, &min_v, &hour_v, &mday_v, &mon_v, &year_v)
+                    && nlen[0] == n
+                    && nlen[1] == n
+                    && nlen[2] == n
+                    && nlen[3] == n
+                    && nlen[4] == n
+                    && nlen[5] == n
+                {
+                    for i in 0..n {
+                        let secs = ss[i];
+                        let min = mins[i];
+                        let hour = hours[i];
+                        let mday = mdays[i];
+                        let mon = mons[i];
+                        let year = years[i];
+                        let fsecs = secs.floor();
+                        dst[i] = if !secs.is_finite() {
+                            secs
+                        } else if (0.0..=60.0).contains(&fsecs)
+                            && (0..=59).contains(&min)
+                            && (0..=23).contains(&hour)
+                            && (0..=11).contains(&mon)
+                            && (-1_000_000..=1_000_000).contains(&year)
+                            && mday >= 1
+                            && mday <= days_in_month(mon, year)
+                        {
+                            fast_civil_days(year, mon, mday)
+                        } else if min == NA_INTEGER
+                            || hour == NA_INTEGER
+                            || mday == NA_INTEGER
+                            || mon == NA_INTEGER
+                            || year == NA_INTEGER
+                        {
+                            NA_REAL
+                        } else {
+                            let mut tm =
+                                Tm { sec: c_int(fsecs), min, hour, mday, mon, year, isdst: 0, ..Tm::default() };
+                            if validate_tm(&mut tm) < 0 { NA_REAL } else { mkdate00(&mut tm) }
+                        };
+                    }
+                } else {
+                    for i in 0..n {
+                        let secs = secs_v.get(recycle_idx(i, nlen[0], n));
+                        let min = min_v.get(recycle_idx(i, nlen[1], n));
+                        let hour = hour_v.get(recycle_idx(i, nlen[2], n));
+                        let mday = mday_v.get(recycle_idx(i, nlen[3], n));
+                        let mon = mon_v.get(recycle_idx(i, nlen[4], n));
+                        let year = year_v.get(recycle_idx(i, nlen[5], n));
+                        let fsecs = secs.floor();
+                        dst[i] = if !secs.is_finite() {
+                            secs
+                        } else if (0.0..=60.0).contains(&fsecs)
+                            && (0..=59).contains(&min)
+                            && (0..=23).contains(&hour)
+                            && (0..=11).contains(&mon)
+                            && (-1_000_000..=1_000_000).contains(&year)
+                            && mday >= 1
+                            && mday <= days_in_month(mon, year)
+                        {
+                            fast_civil_days(year, mon, mday)
+                        } else if min == NA_INTEGER
+                            || hour == NA_INTEGER
+                            || mday == NA_INTEGER
+                            || mon == NA_INTEGER
+                            || year == NA_INTEGER
+                        {
+                            NA_REAL
+                        } else {
+                            let mut tm =
+                                Tm { sec: c_int(fsecs), min, hour, mday, mon, year, isdst: 0, ..Tm::default() };
+                            if validate_tm(&mut tm) < 0 { NA_REAL } else { mkdate00(&mut tm) }
+                        };
+                    }
+                }
+                Ok(out_vec.finish().into())
+            })
+        })?;
         let nm = names_of(cx, s, comps[5]);
         set_names_from(cx, s, v, nm)?;
         set_class_of(cx, s, v, &[b"Date"])?;
@@ -1748,25 +2375,389 @@ pub fn do_posixlt2d(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
 }
 
 // R: datetime.c:likely_strftime_overflow
+#[inline]
 fn likely_strftime_overflow(tm: &Tm) -> bool {
     // (SIZEOF_INT <= 4: the exact limits)
     let year = 1900.0 + tm.year as f64;
     year > i32::MAX as f64 || year < i32::MIN as f64
 }
 
-fn c_fixed(s: f64, w: usize, p: usize) -> Vec<u8> {
-    format!("{s:0w$.p$}").into_bytes()
+const DIGITS_200: &[u8; 200] = b"\
+    0001020304050607080910111213141516171819\
+    2021222324252627282930313233343536373839\
+    4041424344454647484950515253545556575859\
+    6061626364656667686970717273747576777879\
+    8081828384858687888990919293949596979899";
+
+#[inline]
+fn push_2d(out: &mut Vec<u8>, v: usize) {
+    let idx = v * 2;
+    out.push(DIGITS_200[idx]);
+    out.push(DIGITS_200[idx + 1]);
 }
 
-/// The format of element `i` with datetime.c's `%OS` handling: the first
-/// `%OS<d>` (or `%OS`, `digits` decimals) as the seconds with that many
-/// decimals, truncated (at most 6); none is `%S`.
+#[inline]
+fn push_4d(out: &mut Vec<u8>, v: usize) {
+    let hi = (v / 100) * 2;
+    let lo = (v % 100) * 2;
+    out.push(DIGITS_200[hi]);
+    out.push(DIGITS_200[hi + 1]);
+    out.push(DIGITS_200[lo]);
+    out.push(DIGITS_200[lo + 1]);
+}
+
+#[inline]
+fn fmt_ymd_arr(year: i32, mon0: i32, mday: i32, sep: u8) -> [u8; 10] {
+    let y = year as usize;
+    let yh = (y / 100) * 2;
+    let yl = (y % 100) * 2;
+    let m = (mon0 + 1) as usize * 2;
+    let d = mday as usize * 2;
+    [
+        DIGITS_200[yh],
+        DIGITS_200[yh + 1],
+        DIGITS_200[yl],
+        DIGITS_200[yl + 1],
+        sep,
+        DIGITS_200[m],
+        DIGITS_200[m + 1],
+        sep,
+        DIGITS_200[d],
+        DIGITS_200[d + 1],
+    ]
+}
+
+#[inline]
+fn fmt_ymd_hms_arr(year: i32, mon0: i32, mday: i32, hour: i32, min: i32, sec: i32) -> [u8; 19] {
+    let y = year as usize;
+    let yh = (y / 100) * 2;
+    let yl = (y % 100) * 2;
+    let m = (mon0 + 1) as usize * 2;
+    let d = mday as usize * 2;
+    let hh = hour as usize * 2;
+    let mm = min as usize * 2;
+    let ss = sec as usize * 2;
+    [
+        DIGITS_200[yh],
+        DIGITS_200[yh + 1],
+        DIGITS_200[yl],
+        DIGITS_200[yl + 1],
+        b'-',
+        DIGITS_200[m],
+        DIGITS_200[m + 1],
+        b'-',
+        DIGITS_200[d],
+        DIGITS_200[d + 1],
+        b' ',
+        DIGITS_200[hh],
+        DIGITS_200[hh + 1],
+        b':',
+        DIGITS_200[mm],
+        DIGITS_200[mm + 1],
+        b':',
+        DIGITS_200[ss],
+        DIGITS_200[ss + 1],
+    ]
+}
+
+#[inline]
+fn fmt_hms_arr(hour: i32, min: i32, sec: i32) -> [u8; 8] {
+    let hh = hour as usize * 2;
+    let mm = min as usize * 2;
+    let ss = sec as usize * 2;
+    [
+        DIGITS_200[hh],
+        DIGITS_200[hh + 1],
+        b':',
+        DIGITS_200[mm],
+        DIGITS_200[mm + 1],
+        b':',
+        DIGITS_200[ss],
+        DIGITS_200[ss + 1],
+    ]
+}
+
+#[derive(Clone)]
+enum FmtToken {
+    Lit(Vec<u8>),
+    Year4,
+    Year2,
+    Mon2,
+    Mday2,
+    MdaySpace,
+    Hour2,
+    Min2,
+    Sec2,
+    IsoDate,
+    IsoTime,
+    HourMin,
+    Os(Option<i32>),
+}
+
+#[derive(Clone)]
+enum FastFmt {
+    Ymd,
+    YmdSlash,
+    YmdHms,
+    Hms,
+    Tokens { tokens: Vec<FmtToken>, needs_year4: bool, needs_nonneg_year: bool },
+}
+
+impl FastFmt {
+    #[inline]
+    fn can_format_year(&self, year: i32) -> bool {
+        match self {
+            Self::Ymd | Self::YmdSlash | Self::YmdHms => (1000..=9999).contains(&year),
+            Self::Hms => true,
+            Self::Tokens { needs_year4, needs_nonneg_year, .. } => {
+                if *needs_year4 && !(1000..=9999).contains(&year) {
+                    return false;
+                }
+                if *needs_nonneg_year && year < 0 {
+                    return false;
+                }
+                true
+            }
+        }
+    }
+
+    fn format_into(
+        &self,
+        out: &mut Vec<u8>,
+        year: i32,
+        mon0: i32,
+        mday: i32,
+        hour: i32,
+        min: i32,
+        sec: i32,
+        secs: f64,
+        fsecs: f64,
+        digits: i32,
+        ns0: &mut i32,
+    ) -> bool {
+        out.clear();
+        match self {
+            Self::Ymd => out.extend_from_slice(&fmt_ymd_arr(year, mon0, mday, b'-')),
+            Self::YmdSlash => out.extend_from_slice(&fmt_ymd_arr(year, mon0, mday, b'/')),
+            Self::YmdHms => out.extend_from_slice(&fmt_ymd_hms_arr(year, mon0, mday, hour, min, sec)),
+            Self::Hms => out.extend_from_slice(&fmt_hms_arr(hour, min, sec)),
+            Self::Tokens { tokens, .. } => {
+                for tok in tokens {
+                    match tok {
+                        FmtToken::Lit(b) => out.extend_from_slice(b),
+                        FmtToken::Year4 => push_4d(out, year as usize),
+                        FmtToken::Year2 => push_2d(out, (year % 100) as usize),
+                        FmtToken::Mon2 => push_2d(out, (mon0 + 1) as usize),
+                        FmtToken::Mday2 => push_2d(out, mday as usize),
+                        FmtToken::MdaySpace => {
+                            let d = mday as usize;
+                            if d < 10 {
+                                out.push(b' ');
+                                out.push(b'0' + d as u8);
+                            } else {
+                                push_2d(out, d);
+                            }
+                        }
+                        FmtToken::Hour2 => push_2d(out, hour as usize),
+                        FmtToken::Min2 => push_2d(out, min as usize),
+                        FmtToken::Sec2 => push_2d(out, sec as usize),
+                        FmtToken::IsoDate => out.extend_from_slice(&fmt_ymd_arr(year, mon0, mday, b'-')),
+                        FmtToken::IsoTime => out.extend_from_slice(&fmt_hms_arr(hour, min, sec)),
+                        FmtToken::HourMin => {
+                            push_2d(out, hour as usize);
+                            out.push(b':');
+                            push_2d(out, min as usize);
+                        }
+                        FmtToken::Os(opt_d) => {
+                            let mut ns = match *opt_d {
+                                Some(d) => d,
+                                None => {
+                                    if *ns0 == -1 {
+                                        *ns0 = if digits == NA_INTEGER { 0 } else { digits };
+                                    }
+                                    *ns0
+                                }
+                            };
+                            if ns > 6 {
+                                ns = 6;
+                            }
+                            if ns > 0 {
+                                use std::io::Write;
+                                let t = 10f64.powi(ns);
+                                let s = sec as f64 + (secs - fsecs);
+                                let s = c_int(s * t) as f64 / t;
+                                let _ = write!(out, "{s:0w$.p$}", w = ns as usize + 3, p = ns as usize);
+                            } else {
+                                push_2d(out, sec as usize);
+                            }
+                        }
+                    }
+                    if out.len() > 2048 {
+                        return false;
+                    }
+                }
+            }
+        }
+        out.len() <= 2048
+    }
+}
+
+fn compile_fast_fmt(fmt: &[u8]) -> Option<FastFmt> {
+    if fmt.is_empty() {
+        return None;
+    }
+    match fmt {
+        b"%Y-%m-%d" | b"%F" => return Some(FastFmt::Ymd),
+        b"%Y/%m/%d" => return Some(FastFmt::YmdSlash),
+        b"%Y-%m-%d %H:%M:%S" | b"%F %T" | b"%F %H:%M:%S" | b"%Y-%m-%d %T" => return Some(FastFmt::YmdHms),
+        b"%H:%M:%S" | b"%T" => return Some(FastFmt::Hms),
+        _ => {}
+    }
+    let os_windows = fmt.windows(3).filter(|w| *w == b"%OS").count();
+    if os_windows > 1 {
+        return None;
+    }
+    let mut tokens = Vec::new();
+    let mut lit = Vec::new();
+    let mut needs_year4 = false;
+    let mut needs_nonneg_year = false;
+    let mut seen_os = 0usize;
+    let mut i = 0;
+    while i < fmt.len() {
+        if fmt[i] != b'%' {
+            lit.push(fmt[i]);
+            i += 1;
+            continue;
+        }
+        let &c = fmt.get(i + 1)?;
+        match c {
+            b'%' => {
+                lit.push(b'%');
+                i += 2;
+                continue;
+            }
+            b't' => {
+                lit.push(b'\t');
+                i += 2;
+                continue;
+            }
+            b'n' => {
+                lit.push(b'\n');
+                i += 2;
+                continue;
+            }
+            _ => {}
+        }
+        if !lit.is_empty() {
+            tokens.push(FmtToken::Lit(std::mem::take(&mut lit)));
+        }
+        match c {
+            b'Y' => {
+                needs_year4 = true;
+                tokens.push(FmtToken::Year4);
+                i += 2;
+            }
+            b'y' => {
+                needs_nonneg_year = true;
+                tokens.push(FmtToken::Year2);
+                i += 2;
+            }
+            b'm' => {
+                tokens.push(FmtToken::Mon2);
+                i += 2;
+            }
+            b'd' => {
+                tokens.push(FmtToken::Mday2);
+                i += 2;
+            }
+            b'e' => {
+                tokens.push(FmtToken::MdaySpace);
+                i += 2;
+            }
+            b'H' => {
+                tokens.push(FmtToken::Hour2);
+                i += 2;
+            }
+            b'M' => {
+                tokens.push(FmtToken::Min2);
+                i += 2;
+            }
+            b'S' => {
+                tokens.push(FmtToken::Sec2);
+                i += 2;
+            }
+            b'F' => {
+                needs_year4 = true;
+                tokens.push(FmtToken::IsoDate);
+                i += 2;
+            }
+            b'T' => {
+                tokens.push(FmtToken::IsoTime);
+                i += 2;
+            }
+            b'R' => {
+                tokens.push(FmtToken::HourMin);
+                i += 2;
+            }
+            b'O' if fmt.get(i + 2) == Some(&b'S') => {
+                seen_os += 1;
+                if let Some(&d) = fmt.get(i + 3)
+                    && d.is_ascii_digit()
+                {
+                    tokens.push(FmtToken::Os(Some((d - b'0') as i32)));
+                    i += 4;
+                } else {
+                    tokens.push(FmtToken::Os(None));
+                    i += 3;
+                }
+            }
+            _ => return None,
+        }
+    }
+    if seen_os != os_windows {
+        // e.g. "%%OS": GNU R's naive strstr(q, "%OS") matches inside "%%OS"
+        return None;
+    }
+    if !lit.is_empty() {
+        tokens.push(FmtToken::Lit(lit));
+    }
+    Some(FastFmt::Tokens { tokens, needs_year4, needs_nonneg_year })
+}
+
+struct CachedFmt {
+    raw: Vec<u8>,
+    cstr: std::ffi::CString,
+    fast: Option<FastFmt>,
+    has_os: bool,
+    has_pct_z: bool,
+    is_empty_ok: bool,
+}
+
+impl CachedFmt {
+    fn new(raw: Vec<u8>) -> Self {
+        let nul = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+        let trimmed = &raw[..nul];
+        let cstr = std::ffi::CString::new(trimmed).unwrap_or_default();
+        let has_os = trimmed.windows(3).any(|w| w == b"%OS");
+        let has_pct_z = trimmed.windows(2).any(|w| w == b"%z");
+        let is_empty_ok = matches!(trimmed, b"%Z" | b"%z" | b"%P" | b"%p");
+        let fast = compile_fast_fmt(trimmed);
+        Self { raw: trimmed.to_vec(), cstr, fast, has_os, has_pct_z, is_empty_ok }
+    }
+}
+
+/// Expand the first `%OS` / `%OS<d>` in `q` into `out` (NUL-terminated),
+/// reusing `out`'s allocation across elements.
 // R: datetime.c:do_formatPOSIXlt
-fn os_format(q: &[u8], tm: &Tm, secs: f64, fsecs: f64, digits: i32, ns0: &mut i32) -> Vec<u8> {
+fn os_format_into(q: &[u8], tm: &Tm, secs: f64, fsecs: f64, digits: i32, ns0: &mut i32, out: &mut Vec<u8>) {
+    use std::io::Write;
+    out.clear();
     let Some(at) = q.windows(3).position(|w| w == b"%OS") else {
-        return q.to_vec();
+        out.extend_from_slice(q);
+        out.push(0);
+        return;
     };
-    let mut buf2 = q[..at].to_vec();
+    out.extend_from_slice(&q[..at]);
     let next = q.get(at + 3).copied().unwrap_or(0);
     let (mut ns, nused) = if next.is_ascii_digit() {
         ((next - b'0') as i32, 4)
@@ -1784,12 +2775,17 @@ fn os_format(q: &[u8], tm: &Tm, secs: f64, fsecs: f64, digits: i32, ns0: &mut i3
         let t = 10f64.powi(ns);
         let s = tm.sec as f64 + (secs - fsecs);
         let s = c_int(s * t) as f64 / t;
-        buf2.extend_from_slice(&c_fixed(s, ns as usize + 3, ns as usize));
+        let _ = write!(out, "{s:0w$.p$}", w = ns as usize + 3, p = ns as usize);
     } else {
-        buf2.extend_from_slice(b"%S");
+        out.extend_from_slice(b"%S");
     }
-    buf2.extend_from_slice(q.get(at + nused..).unwrap_or(&[]));
-    buf2
+    out.extend_from_slice(q.get(at + nused..).unwrap_or(&[]));
+    out.push(0);
+}
+
+#[inline]
+fn recycle_idx(i: usize, len: usize, n_out: usize) -> usize {
+    if len == n_out { i } else { i % len }
 }
 
 // R: datetime.c:do_formatPOSIXlt
@@ -1870,159 +2866,346 @@ pub fn do_format_posixlt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root
             );
             return Err(not_yet(cx, Some(call), &msg));
         };
-        // (a row: the element's string, or NA)
-        enum Cell {
-            Na,
-            Text(Vec<u8>),
-        }
         enum Stop {
             Overflow,
             Untranslatable(String),
         }
         let tz1 = tz.as_ref().and_then(|t| t.first().cloned()).unwrap_or_default();
-        let cells = in_tz(cx, &tz1, !need_tz, "format.POSIXlt()", |cx, mut sess| {
-            let converted = {
-                let cx: &Cx = cx;
-                let real = |k: usize, i: usize| match comps[k].bind(cx).view() {
-                    View::Real(v) => v.get(i % nlen[k]),
-                    _ => unreachable!("coerced"),
-                };
-                let int = |k: usize, i: usize| match comps[k].bind(cx).view() {
-                    View::Int(v) => v.get(i % nlen[k]),
-                    _ => unreachable!("coerced"),
-                };
-                let zone_of = |i: usize| -> Vec<u8> {
-                    comps[9].bind(cx).as_vector::<Char<'_>>().unwrap().get(i % nlen[9]).bytes().to_vec()
-                };
-                let mut ns0 = -1;
-                let mut cells = Vec::with_capacity(nn_out);
-                let mut stop = None;
-                // (memset once: tm_gmtoff stays 0 without a gmtoff component)
-                let mut gmtoff_prev: i64 = 0;
-                for i in 0..nn_out {
-                    let secs = real(0, i);
-                    let fsecs = secs.floor();
-                    let mut tm = Tm {
-                        // avoid (int) NAN
-                        sec: if secs.is_finite() && fsecs >= i32::MIN as f64 && fsecs <= i32::MAX as f64 {
-                            fsecs as i32
-                        } else {
-                            NA_INTEGER
-                        },
-                        min: int(1, i),
-                        hour: int(2, i),
-                        mday: int(3, i),
-                        mon: int(4, i),
-                        year: int(5, i),
-                        wday: int(6, i),
-                        yday: int(7, i),
-                        isdst: int(8, i),
-                        gmtoff: gmtoff_prev,
-                    };
-                    // strncpy(tm_zone, CHAR(zone), 19)
-                    let tm_zone: Option<Vec<u8>> = have_zone.then(|| {
-                        let z = zone_of(i);
-                        z[..z.len().min(19)].to_vec()
-                    });
-                    let cell = if !secs.is_finite() {
-                        if robigo_text::is_na(secs) {
-                            Cell::Na
-                        } else if secs.is_nan() {
-                            Cell::Text(b"NaN".to_vec())
-                        } else if secs > 0.0 {
-                            Cell::Text(b"Inf".to_vec())
-                        } else {
-                            Cell::Text(b"-Inf".to_vec())
+        let ans = in_tz(cx, &tz1, !need_tz, "format.POSIXlt()", |cx, mut sess| {
+            let mut ns0 = -1;
+            let mut gmtoff_prev: i64 = 0;
+            let mut stop: Option<Stop> = None;
+            let mut scratch = Vec::with_capacity(64);
+            let mut os_fmt_buf = Vec::new();
+            let mut raw_buf = [0u8; 2049];
+            let per_index = m <= 64;
+            let mut fmts: Vec<Option<CachedFmt>> = if per_index { (0..m).map(|_| None).collect() } else { Vec::new() };
+            let mut last_fmt: Option<CachedFmt> = None;
+
+            let ans = s.capture(cx, |cx, ans_out| {
+                cx.fill_strings(ans_out, nn_out, |cx, fill| {
+                    let sec_v = NumSlice::from_vec(comps[0].bind(cx).as_vector::<f64>().unwrap());
+                    let min_v = NumSlice::from_vec(comps[1].bind(cx).as_vector::<i32>().unwrap());
+                    let hour_v = NumSlice::from_vec(comps[2].bind(cx).as_vector::<i32>().unwrap());
+                    let mday_v = NumSlice::from_vec(comps[3].bind(cx).as_vector::<i32>().unwrap());
+                    let mon_v = NumSlice::from_vec(comps[4].bind(cx).as_vector::<i32>().unwrap());
+                    let year_v = NumSlice::from_vec(comps[5].bind(cx).as_vector::<i32>().unwrap());
+                    let wday_v = NumSlice::from_vec(comps[6].bind(cx).as_vector::<i32>().unwrap());
+                    let yday_v = NumSlice::from_vec(comps[7].bind(cx).as_vector::<i32>().unwrap());
+                    let isdst_v = NumSlice::from_vec(comps[8].bind(cx).as_vector::<i32>().unwrap());
+                    let zone_v = have_zone.then(|| comps[9].bind(cx).as_vector::<Char<'_>>().unwrap());
+                    let gmtoff_v =
+                        have_zone.then(|| NumSlice::from_vec(comps[10].bind(cx).as_vector::<i32>().unwrap()));
+                    let fmt_v = sformat.bind(cx).as_vector::<Char<'_>>().unwrap();
+
+                    let append_tz = |buf: &mut Vec<u8>, i: usize, isdst: i32| {
+                        if use_tz == 0 {
+                            return;
                         }
-                    } else if [tm.min, tm.hour, tm.mday, tm.mon, tm.year].contains(&NA_INTEGER) {
-                        Cell::Na
-                    } else if validate_tm(&mut tm) < 0 || likely_strftime_overflow(&tm) {
-                        Cell::Na
-                    } else {
-                        let q = match tr_format(cx, i % m) {
-                            Ok(q) => q,
-                            Err(msg) => {
-                                stop = Some(Stop::Untranslatable(msg));
-                                break;
+                        if let Some(zv) = zone_v {
+                            let p = zv.get(recycle_idx(i, nlen[9], nn_out)).bytes();
+                            if !p.is_empty() {
+                                buf.push(b' ');
+                                buf.extend_from_slice(p);
                             }
+                        } else if let Some(t) = &tz {
+                            let ii = if t.len() == 3 {
+                                if isdst > 0 {
+                                    2
+                                } else if isdst == 0 {
+                                    1
+                                } else {
+                                    0
+                                }
+                            } else {
+                                0
+                            };
+                            let p = &t[ii];
+                            if !p.is_empty() {
+                                buf.push(b' ');
+                                buf.extend_from_slice(p);
+                            }
+                        }
+                    };
+
+                    for i in fill.start()..nn_out {
+                        let secs = sec_v.get(recycle_idx(i, nlen[0], nn_out));
+                        if !secs.is_finite() {
+                            let ch = if robigo_text::is_na(secs) {
+                                Ok(cx.na_string())
+                            } else if secs.is_nan() {
+                                cx.mk_char(b"NaN", Encoding::Native)
+                            } else if secs > 0.0 {
+                                cx.mk_char(b"Inf", Encoding::Native)
+                            } else {
+                                cx.mk_char(b"-Inf", Encoding::Native)
+                            };
+                            if fill.put(i, ch)? {
+                                return Ok(Ok(()));
+                            }
+                            continue;
+                        }
+                        let min = min_v.get(recycle_idx(i, nlen[1], nn_out));
+                        let hour = hour_v.get(recycle_idx(i, nlen[2], nn_out));
+                        let mday = mday_v.get(recycle_idx(i, nlen[3], nn_out));
+                        let mon = mon_v.get(recycle_idx(i, nlen[4], nn_out));
+                        let year_tm = year_v.get(recycle_idx(i, nlen[5], nn_out));
+                        if min == NA_INTEGER
+                            || hour == NA_INTEGER
+                            || mday == NA_INTEGER
+                            || mon == NA_INTEGER
+                            || year_tm == NA_INTEGER
+                        {
+                            if fill.put(i, Ok(cx.na_string()))? {
+                                return Ok(Ok(()));
+                            }
+                            continue;
+                        }
+
+                        let fsecs = secs.floor();
+                        let already_valid = (0.0..=60.0).contains(&fsecs)
+                            && (0..=59).contains(&min)
+                            && (0..=23).contains(&hour)
+                            && (0..=11).contains(&mon)
+                            && (-1_000_000..=1_000_000).contains(&year_tm)
+                            && mday >= 1
+                            && mday <= days_in_month(mon, year_tm);
+
+                        let fi = recycle_idx(i, m, nn_out);
+                        macro_rules! resolve_fmt {
+                            () => {
+                                if per_index {
+                                    if fmts[fi].is_none() {
+                                        let ch = fmt_v.get(fi);
+                                        match crate::text::to_native(crate::coerce::text(ch), loc) {
+                                            Ok(b) => fmts[fi] = Some(CachedFmt::new(b.into_owned())),
+                                            Err(e) => {
+                                                stop = Some(Stop::Untranslatable(e.to_string()));
+                                                return Ok(Ok(()));
+                                            }
+                                        }
+                                    }
+                                    fmts[fi].as_ref().unwrap()
+                                } else {
+                                    let ch = fmt_v.get(fi);
+                                    match crate::text::to_native(crate::coerce::text(ch), loc) {
+                                        Ok(b) => {
+                                            if !last_fmt.as_ref().is_some_and(|c| c.raw.as_slice() == &*b) {
+                                                last_fmt = Some(CachedFmt::new(b.into_owned()));
+                                            }
+                                            last_fmt.as_ref().unwrap()
+                                        }
+                                        Err(e) => {
+                                            stop = Some(Stop::Untranslatable(e.to_string()));
+                                            return Ok(Ok(()));
+                                        }
+                                    }
+                                }
+                            };
+                        }
+
+                        // Fast path: already-valid date/time + pure-numeric FastFmt.
+                        if already_valid {
+                            let cf: &CachedFmt = resolve_fmt!();
+                            let year = 1900 + year_tm;
+                            if let Some(fast) = &cf.fast
+                                && fast.can_format_year(year)
+                            {
+                                let sec_i = fsecs as i32;
+                                let next_gmtoff = if let Some(gv) = &gmtoff_v
+                                    && m > 1
+                                {
+                                    let tmp = gv.get(recycle_idx(i, nlen[10], nn_out));
+                                    if tmp != NA_INTEGER { tmp as i64 } else { gmtoff_prev }
+                                } else {
+                                    gmtoff_prev
+                                };
+                                let ch = if use_tz == 0 {
+                                    match fast {
+                                        FastFmt::Ymd => {
+                                            let arr = fmt_ymd_arr(year, mon, mday, b'-');
+                                            cx.mk_char(&arr, Encoding::Native)
+                                        }
+                                        FastFmt::YmdSlash => {
+                                            let arr = fmt_ymd_arr(year, mon, mday, b'/');
+                                            cx.mk_char(&arr, Encoding::Native)
+                                        }
+                                        FastFmt::YmdHms => {
+                                            let arr = fmt_ymd_hms_arr(year, mon, mday, hour, min, sec_i);
+                                            cx.mk_char(&arr, Encoding::Native)
+                                        }
+                                        FastFmt::Hms => {
+                                            let arr = fmt_hms_arr(hour, min, sec_i);
+                                            cx.mk_char(&arr, Encoding::Native)
+                                        }
+                                        FastFmt::Tokens { .. } => {
+                                            if !fast.format_into(
+                                                &mut scratch,
+                                                year,
+                                                mon,
+                                                mday,
+                                                hour,
+                                                min,
+                                                sec_i,
+                                                secs,
+                                                fsecs,
+                                                digits,
+                                                &mut ns0,
+                                            ) {
+                                                stop = Some(Stop::Overflow);
+                                                return Ok(Ok(()));
+                                            }
+                                            crate::util::mk_char_checked(cx, &scratch, Encoding::Native)
+                                        }
+                                    }
+                                } else {
+                                    if !fast.format_into(
+                                        &mut scratch,
+                                        year,
+                                        mon,
+                                        mday,
+                                        hour,
+                                        min,
+                                        sec_i,
+                                        secs,
+                                        fsecs,
+                                        digits,
+                                        &mut ns0,
+                                    ) {
+                                        stop = Some(Stop::Overflow);
+                                        return Ok(Ok(()));
+                                    }
+                                    let isdst = isdst_v.get(recycle_idx(i, nlen[8], nn_out));
+                                    append_tz(&mut scratch, i, isdst);
+                                    crate::util::mk_char_checked(cx, &scratch, Encoding::Native)
+                                };
+                                let stopped = fill.put(i, ch)?;
+                                gmtoff_prev = next_gmtoff;
+                                if stopped {
+                                    return Ok(Ok(()));
+                                }
+                                continue;
+                            }
+                        }
+
+                        // General path: validate_tm and overflow check BEFORE translating sformat,
+                        // matching GNU R's order.
+                        let mut tm = Tm {
+                            sec: if fsecs >= i32::MIN as f64 && fsecs <= i32::MAX as f64 {
+                                fsecs as i32
+                            } else {
+                                NA_INTEGER
+                            },
+                            min,
+                            hour,
+                            mday,
+                            mon,
+                            year: year_tm,
+                            wday: wday_v.get(recycle_idx(i, nlen[6], nn_out)),
+                            yday: yday_v.get(recycle_idx(i, nlen[7], nn_out)),
+                            isdst: isdst_v.get(recycle_idx(i, nlen[8], nn_out)),
+                            gmtoff: gmtoff_prev,
                         };
-                        let buf2 = os_format(&q, &tm, secs, fsecs, digits, &mut ns0);
+                        if validate_tm(&mut tm) < 0 || likely_strftime_overflow(&tm) {
+                            if fill.put(i, Ok(cx.na_string()))? {
+                                return Ok(Ok(()));
+                            }
+                            continue;
+                        }
+                        let cf: &CachedFmt = resolve_fmt!();
+                        if let Some(fast) = &cf.fast
+                            && let Some(year) = 1900i32.checked_add(tm.year)
+                            && fast.can_format_year(year)
+                        {
+                            let next_gmtoff = if let Some(gv) = &gmtoff_v
+                                && m > 1
+                            {
+                                let tmp = gv.get(recycle_idx(i, nlen[10], nn_out));
+                                if tmp != NA_INTEGER { tmp as i64 } else { gmtoff_prev }
+                            } else {
+                                gmtoff_prev
+                            };
+                            if !fast.format_into(
+                                &mut scratch,
+                                year,
+                                tm.mon,
+                                tm.mday,
+                                tm.hour,
+                                tm.min,
+                                tm.sec,
+                                secs,
+                                fsecs,
+                                digits,
+                                &mut ns0,
+                            ) {
+                                stop = Some(Stop::Overflow);
+                                return Ok(Ok(()));
+                            }
+                            append_tz(&mut scratch, i, tm.isdst);
+                            let ch = crate::util::mk_char_checked(cx, &scratch, Encoding::Native);
+                            let stopped = fill.put(i, ch)?;
+                            gmtoff_prev = next_gmtoff;
+                            if stopped {
+                                return Ok(Ok(()));
+                            }
+                            continue;
+                        }
+
                         let mut mktime_first = false;
-                        if have_zone {
-                            // (so not in UTC; coerced above)
-                            let tmp = int(10, i);
-                            if tmp == NA_INTEGER && buf2.windows(2).any(|w| w == b"%z") {
-                                // at least on glibc mktime corrects it
+                        if let Some(gv) = &gmtoff_v {
+                            let tmp = gv.get(recycle_idx(i, nlen[10], nn_out));
+                            if tmp == NA_INTEGER && cf.has_pct_z {
                                 mktime_first = true;
                             } else {
                                 tm.gmtoff = tmp as i64;
                             }
                         }
-                        gmtoff_prev = tm.gmtoff;
-                        let r = match sess.as_deref_mut() {
-                            Some(s) => s.strftime(&buf2, &tm, tm_zone.as_deref(), mktime_first, &lc),
-                            None => clib::strftime(&buf2, &tm, tm_zone.as_deref(), mktime_first, &lc),
+                        let mut zone_buf = [0u8; 20];
+                        let tm_zone = zone_v.map(|zv| {
+                            let zb = zv.get(recycle_idx(i, nlen[9], nn_out)).bytes();
+                            let copy_len = zb.iter().position(|&b| b == 0).unwrap_or(zb.len()).min(19);
+                            zone_buf[..copy_len].copy_from_slice(&zb[..copy_len]);
+                            zone_buf[copy_len] = 0;
+                            std::ffi::CStr::from_bytes_until_nul(&zone_buf[..=copy_len]).unwrap()
+                        });
+                        let fmt_cstr: &std::ffi::CStr = if cf.has_os {
+                            os_format_into(&cf.raw, &tm, secs, fsecs, digits, &mut ns0, &mut os_fmt_buf);
+                            std::ffi::CStr::from_bytes_until_nul(&os_fmt_buf).unwrap()
+                        } else {
+                            &cf.cstr
                         };
-                        if r.zero && !matches!(&buf2[..], b"%Z" | b"%z" | b"%P" | b"%p") {
+                        let n_written = match sess.as_deref_mut() {
+                            Some(s) => s.strftime_into(fmt_cstr, &tm, tm_zone, mktime_first, &lc, &mut raw_buf),
+                            None => clib::strftime_into(fmt_cstr, &tm, tm_zone, mktime_first, &lc, &mut raw_buf),
+                        };
+                        if n_written == 0 && !cf.is_empty_ok {
                             stop = Some(Stop::Overflow);
-                            break;
+                            return Ok(Ok(()));
                         }
-                        let mut buff = r.bytes;
-                        if use_tz != 0 {
-                            if have_zone {
-                                let p = zone_of(i);
-                                if !p.is_empty() {
-                                    buff.push(b' ');
-                                    buff.extend_from_slice(&p);
-                                }
-                            } else if let Some(t) = &tz {
-                                let ii = if t.len() == 3 {
-                                    if tm.isdst > 0 {
-                                        2
-                                    } else if tm.isdst == 0 {
-                                        1
-                                    } else {
-                                        0 // the base time zone name
-                                    }
-                                } else {
-                                    0
-                                };
-                                let p = &t[ii];
-                                if !p.is_empty() {
-                                    buff.push(b' ');
-                                    buff.extend_from_slice(p);
-                                }
-                            }
+                        let ch = if use_tz == 0 {
+                            crate::util::mk_char_checked(cx, &raw_buf[..n_written], Encoding::Native)
+                        } else {
+                            scratch.clear();
+                            scratch.extend_from_slice(&raw_buf[..n_written]);
+                            append_tz(&mut scratch, i, tm.isdst);
+                            crate::util::mk_char_checked(cx, &scratch, Encoding::Native)
+                        };
+                        let stopped = fill.put(i, ch)?;
+                        gmtoff_prev = tm.gmtoff;
+                        if stopped {
+                            return Ok(Ok(()));
                         }
-                        Cell::Text(buff)
-                    };
-                    cells.push(cell);
-                }
-                match stop {
-                    Some(e) => Err(e),
-                    None => Ok(cells),
-                }
-            };
+                    }
+                    Ok(Ok(()))
+                })
+            })?;
             drop(lc);
             // (raised in the zone, before reset_tz, as GNU R raises them)
-            let cells = match converted {
-                Ok(v) => v,
-                Err(Stop::Overflow) => return Err(tz_error(cx, "output string exceeded 2048 bytes")),
-                Err(Stop::Untranslatable(m)) => return Err(tz_error(cx, &m)),
-            };
-            Ok(cells)
-        })?;
-        let ans = s.capture(cx, |cx, o| {
-            cx.build(o, |cx| {
-                let mut ans = cx.alloc_vector::<Char<'_>>(cells.len())?;
-                for (i, c) in cells.iter().enumerate() {
-                    match c {
-                        Cell::Na => ans.set(i, cx.na_string()),
-                        Cell::Text(b) => ans.set(i, cx.mk_char(b, Encoding::Native)?),
-                    }
-                }
-                Ok(ans.finish().into())
-            })
+            match stop {
+                Some(Stop::Overflow) => Err(tz_error(cx, "output string exceeded 2048 bytes")),
+                Some(Stop::Untranslatable(m)) => Err(tz_error(cx, &m)),
+                None => Ok(ans),
+            }
         })?;
         // the year's names (length nlen[5]) padded to n, then recycled to N
         if let Some(nm) = names_of(cx, s, comps[5]) {
@@ -2346,4 +3529,157 @@ pub fn do_balance_posixlt<const OP: u8>(
         out.set(cx, ans.bind(cx));
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mkdate00_ref(tm: &mut Tm) -> f64 {
+        if tm.mday == NA_INTEGER || tm.year == NA_INTEGER || tm.mon == NA_INTEGER {
+            tm.yday = NA_INTEGER;
+            tm.wday = NA_INTEGER;
+            return NA_REAL;
+        }
+        let mut day = tm.mday - 1;
+        let mut year0 = 1900i32.wrapping_add(tm.year);
+        let mut excess = 0.0f64;
+        if year0 >= 400 {
+            excess = ((year0 / 400) - 1) as f64;
+            year0 = year0.wrapping_sub(c_int(excess * 400.0));
+        } else if year0 < 0 {
+            excess = (-1 - (-(year0 as i64) / 400)) as f64;
+            year0 = year0.wrapping_sub(c_int(excess * 400.0));
+        }
+        for &d in MONTH_DAYS.iter().take(tm.mon.max(0) as usize) {
+            day += d;
+        }
+        if tm.mon > 1 && isleap(year0) {
+            day += 1;
+        }
+        tm.yday = day;
+        let diy = |y: i32| if isleap(y) { 366 } else { 365 };
+        if year0 > 1970 {
+            for year in 1970..year0 {
+                day += diy(year);
+            }
+        } else if year0 < 1970 {
+            let mut year = 1969;
+            while year >= year0 {
+                day -= diy(year);
+                year -= 1;
+            }
+        }
+        tm.wday = ((day % 7) + 4) % 7;
+        if tm.wday < 0 {
+            tm.wday += 7;
+        }
+        day as f64 + excess * 146097.0
+    }
+
+    #[test]
+    fn mkdate00_matches_reference_across_years_and_extremes() {
+        let mut years: Vec<i32> = (-4800..=4800).step_by(37).collect();
+        years.extend([
+            -4713,
+            -401,
+            -400,
+            -399,
+            -1,
+            0,
+            1,
+            100,
+            400,
+            1600,
+            1700,
+            1800,
+            1900,
+            1969,
+            1970,
+            1971,
+            2000,
+            2024,
+            2100,
+            9999,
+            10000,
+            i32::MIN + 1,
+            i32::MIN + 1900,
+            i32::MAX - 1900,
+            i32::MAX - 1899,
+            i32::MAX,
+        ]);
+        for y in years {
+            for &(mon, mday) in &[(0, 1), (1, 28), (1, 29), (2, 1), (11, 31)] {
+                let mut a = Tm { year: y, mon, mday, ..Tm::default() };
+                let mut b = a.clone();
+                let da = mkdate00(&mut a);
+                let db = mkdate00_ref(&mut b);
+                assert_eq!(da.to_bits(), db.to_bits(), "year={y} mon={mon} mday={mday}");
+                assert_eq!(a.yday, b.yday, "yday mismatch year={y} mon={mon} mday={mday}");
+                assert_eq!(a.wday, b.wday, "wday mismatch year={y} mon={mon} mday={mday}");
+                if (-1_000_000..=1_000_000).contains(&y) && mday <= days_in_month(mon, y) {
+                    assert_eq!(fast_civil_days(y, mon, mday).to_bits(), db.to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn civil_from_days_roundtrips_two_gregorian_cycles() {
+        // Test every single day across 800 years spanning negative years, year 0,
+        // 1900, 1969, 1970, 2000, 2100.
+        for &(start, end) in &[(-725_000i64, -718_000), (-30_000, 60_000), (146_000, 150_000)] {
+            for z in start..=end {
+                let (y, mon0, mday, yday) = civil_from_days(z);
+                assert!((0..=11).contains(&mon0));
+                assert!((1..=days_in_month(mon0, (y - 1900) as i32)).contains(&mday));
+                let mut tm = Tm { year: (y - 1900) as i32, mon: mon0, mday, ..Tm::default() };
+                let back = mkdate00(&mut tm);
+                assert_eq!(back, z as f64, "z={z} -> ({y}, {mon0}, {mday})");
+                assert_eq!(tm.yday, yday, "yday z={z}");
+                assert_eq!(tm.wday, (z + 4).rem_euclid(7) as i32, "wday z={z}");
+            }
+        }
+    }
+
+    #[test]
+    fn fast_parse_ascii_cases() {
+        assert!(fast_parse_ascii(b"2020-02-29", true, FastParseFmt::Dash).is_some());
+        assert!(fast_parse_ascii(b"2000-02-29", true, FastParseFmt::Dash).is_some());
+        assert!(fast_parse_ascii(b"2021-02-29", true, FastParseFmt::Dash).is_none());
+        assert!(fast_parse_ascii(b"1900-02-29", true, FastParseFmt::Dash).is_none());
+        assert!(fast_parse_ascii(b"2020-02-30", true, FastParseFmt::Dash).is_none());
+        assert!(fast_parse_ascii(b"2020-01-01xyz", true, FastParseFmt::Dash).is_some());
+        assert!(fast_parse_ascii(b"2020-01-01\xff", true, FastParseFmt::Dash).is_none());
+        assert!(fast_parse_ascii(b"10000-01-01", true, FastParseFmt::Dash).is_none());
+        assert!(fast_parse_ascii(b"-0001-01-01", true, FastParseFmt::Dash).is_none());
+        let p = fast_parse_ascii(b"0001-01-01", true, FastParseFmt::Dash).unwrap();
+        assert_eq!((p.year_tm, p.mon0, p.mday, p.wday, p.yday), (-1899, 0, 1, 1, 0));
+        assert!(fast_parse_ascii(b"2020-01-01 24:00:00", true, FastParseFmt::HmsDash).is_none());
+        assert!(fast_parse_ascii(b"2020-01-01 23:59:60", true, FastParseFmt::HmsDash).is_none());
+        assert!(fast_parse_ascii(b"2020-01-01 23:59:59", true, FastParseFmt::HmsDash).is_some());
+        let mut long_s = b"2020-01-01".to_vec();
+        long_s.resize(1001, b'x');
+        assert!(fast_parse_ascii(&long_s, true, FastParseFmt::Dash).is_none());
+        assert!(fast_parse_ascii(&long_s, false, FastParseFmt::Dash).is_some());
+    }
+
+    #[test]
+    fn compile_fast_fmt_edge_cases() {
+        assert!(compile_fast_fmt(b"").is_none());
+        assert!(compile_fast_fmt(b"%%OS").is_none());
+        assert!(compile_fast_fmt(b"%OS9 and %OS1").is_none());
+        assert!(compile_fast_fmt(b"%Y-%m-%d %Z").is_none());
+        let f = compile_fast_fmt(b"%Y-%m-%d").unwrap();
+        assert!(f.can_format_year(1000));
+        assert!(f.can_format_year(9999));
+        assert!(!f.can_format_year(999));
+        assert!(!f.can_format_year(-1));
+        assert!(!f.can_format_year(10000));
+        let f_os = compile_fast_fmt(b"%Y-%m-%d %H:%M:%OS3").unwrap();
+        let mut buf = Vec::new();
+        let mut ns0 = -1;
+        assert!(f_os.format_into(&mut buf, 2024, 0, 2, 3, 4, 5, 5.1239, 5.0, 0, &mut ns0));
+        assert_eq!(&buf, b"2024-01-02 03:04:05.123");
+    }
 }

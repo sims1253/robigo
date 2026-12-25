@@ -306,32 +306,29 @@ fn resolve_strftime_l() -> Option<StrftimeLFn> {
     }
 }
 
-pub(super) fn strftime_raw(
-    fmt: &[u8],
+pub(super) fn strftime_into_raw(
+    fmt: &std::ffi::CStr,
     tm: &Tm,
-    _zone: Option<&[u8]>,
+    _zone: Option<&std::ffi::CStr>,
     mktime_first: bool,
     lc: &LcTimeInner,
-) -> Strftime {
+    buf: &mut [u8; 2049],
+) -> usize {
     let mut c = WinTm::from_tm(tm);
     if mktime_first {
         // SAFETY: caller holds `ENV` exclusive.
         unsafe { _mktime64(&mut c) };
     }
-    let f = CString::new(fmt).unwrap_or_default();
-    let mut buf = vec![0u8; 2049];
     // SAFETY: 2049-byte writable buffer, NUL-terminated format, valid WinTm and `_locale_t`.
-    let n = unsafe {
+    unsafe {
         if let Some(strftime_l) = resolve_strftime_l()
             && !lc.loc.is_null()
         {
-            strftime_l(buf.as_mut_ptr().cast(), buf.len(), f.as_ptr(), &c, lc.loc)
+            strftime_l(buf.as_mut_ptr().cast(), buf.len(), fmt.as_ptr(), &c, lc.loc)
         } else {
-            strftime(buf.as_mut_ptr().cast(), buf.len(), f.as_ptr(), &c)
+            strftime(buf.as_mut_ptr().cast(), buf.len(), fmt.as_ptr(), &c)
         }
-    };
-    buf.truncate(n);
-    Strftime { bytes: buf, zero: n == 0 }
+    }
 }
 
 // ---- Environment -----------------------------------------------------------

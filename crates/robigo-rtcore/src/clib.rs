@@ -1676,44 +1676,68 @@ pub struct Strftime {
     pub zero: bool,
 }
 
-/// `strftime(buff, 2049, fmt, &tm)` of `tm` with `tm_zone` = `zone` (None:
+/// `strftime(buf, 2049, fmt, &tm)` of `tm` with `tm_zone` = `zone` (None:
 /// a null pointer) and `tm_gmtoff` from `tm`, in `lc`'s `LC_TIME`; first
 /// `tm.tm_gmtoff = 0; mktime(&tm)` when `mktime_first` (datetime.c's fix of
-/// an NA gmtoff for "%z", which also sets `tm_zone`). The caller holds the
-/// environment exclusive ([`tz_lock`]): strftime reads, and mktime (when
-/// `mktime_first`) writes, `tzname`.
-fn strftime_raw(fmt: &[u8], tm: &Tm, zone: Option<&[u8]>, mktime_first: bool, lc: &LcTime) -> Strftime {
+/// an NA gmtoff for "%z", which also sets `tm_zone`). Writes into `buf` and
+/// returns the number of bytes written (0 on overflow or empty output).
+/// The caller holds the environment exclusive ([`tz_lock`]): strftime reads,
+/// and mktime (when `mktime_first`) writes, `tzname`.
+fn strftime_into_raw(
+    fmt: &std::ffi::CStr,
+    tm: &Tm,
+    zone: Option<&std::ffi::CStr>,
+    mktime_first: bool,
+    lc: &LcTime,
+    buf: &mut [u8; 2049],
+) -> usize {
     robigo_inputs::note_time_zone();
     #[cfg(target_os = "windows")]
     {
-        win::strftime_raw(fmt, tm, zone, mktime_first, &lc.inner)
+        win::strftime_into_raw(fmt, tm, zone, mktime_first, &lc.inner, buf)
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let f = std::ffi::CString::new(fmt).unwrap_or_default();
-        let z = zone.map(|z| std::ffi::CString::new(z).unwrap_or_default());
         let mut c = tm.to_c();
-        set_zone(&mut c, z.as_ref().map_or(std::ptr::null(), |z| z.as_ptr()));
+        set_zone(&mut c, zone.map_or(std::ptr::null(), |z| z.as_ptr()));
         if mktime_first {
             set_gmtoff(&mut c, 0);
             // SAFETY: a valid tm, written by mktime (tm_zone then points at
             // glibc's own static name); the time zone is held by the caller.
             unsafe { libc::mktime(&mut c) };
         }
-        let mut buf = vec![0u8; 2049];
         // SAFETY: a buffer of 2049 bytes, a NUL-terminated format, a valid tm
-        // whose tm_zone is null, `z` (alive until the end) or glibc's; `lc` a
-        // live locale object.
-        let n = unsafe { libc::strftime_l(buf.as_mut_ptr().cast(), buf.len(), f.as_ptr(), &c, lc.loc) };
-        buf.truncate(n);
-        Strftime { bytes: buf, zero: n == 0 }
+        // whose tm_zone is null, `zone` (alive until the end) or glibc's; `lc`
+        // a live locale object.
+        unsafe { libc::strftime_l(buf.as_mut_ptr().cast(), buf.len(), fmt.as_ptr(), &c, lc.loc) }
     }
+}
+
+fn strftime_raw(fmt: &[u8], tm: &Tm, zone: Option<&[u8]>, mktime_first: bool, lc: &LcTime) -> Strftime {
+    let f = std::ffi::CString::new(fmt).unwrap_or_default();
+    let z = zone.map(|z| std::ffi::CString::new(z).unwrap_or_default());
+    let mut buf = [0u8; 2049];
+    let n = strftime_into_raw(&f, tm, z.as_deref(), mktime_first, lc, &mut buf);
+    Strftime { bytes: buf[..n].to_vec(), zero: n == 0 }
 }
 
 /// [`strftime_raw`] in the process's time zone (`TZ` as it is), under the
 /// environment's lock, exclusive (strftime and mktime may write tzname).
 pub fn strftime(fmt: &[u8], tm: &Tm, zone: Option<&[u8]>, mktime_first: bool, lc: &LcTime) -> Strftime {
     in_process_zone(tz_lock, || strftime_raw(fmt, tm, zone, mktime_first, lc))
+}
+
+/// [`strftime_into_raw`] in the process's time zone (`TZ` as it is), under the
+/// environment's lock, exclusive (strftime and mktime may write tzname).
+pub fn strftime_into(
+    fmt: &std::ffi::CStr,
+    tm: &Tm,
+    zone: Option<&std::ffi::CStr>,
+    mktime_first: bool,
+    lc: &LcTime,
+    buf: &mut [u8; 2049],
+) -> usize {
+    in_process_zone(tz_lock, || strftime_into_raw(fmt, tm, zone, mktime_first, lc, buf))
 }
 
 /// The process's time zone set to one for a conversion (datetime.c's
@@ -2116,6 +2140,21 @@ impl TzSession {
         let r = strftime_raw(fmt, tm, zone, mktime_first, lc);
         self.capture();
         r
+    }
+
+    pub fn strftime_into(
+        &mut self,
+        fmt: &std::ffi::CStr,
+        tm: &Tm,
+        zone: Option<&std::ffi::CStr>,
+        mktime_first: bool,
+        lc: &LcTime,
+        buf: &mut [u8; 2049],
+    ) -> usize {
+        let _tz = tz_lock();
+        let n = strftime_into_raw(fmt, tm, zone, mktime_first, lc, buf);
+        self.capture();
+        n
     }
 
     pub fn tzname(&self) -> [&[u8]; 2] {
