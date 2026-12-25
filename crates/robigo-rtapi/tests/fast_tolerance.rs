@@ -122,6 +122,33 @@ fn parse_r_float(tok: &str) -> Option<f64> {
 }
 
 #[test]
+fn cov_workers_preserve_column_reduction_order() {
+    let bin = rt_bin();
+    let script = r#"
+        x <- matrix(sin(1:2313), 257L)
+        y <- x[, 1:4]
+        x[7L, 3L] <- NA_real_
+        y[2L, 4L] <- NaN
+        cat(sprintf("%a", c(stats::cov(x), stats::cor(x),
+            stats::cov(x, y), stats::cor(x, y, use = "complete.obs"))))
+    "#;
+    for policy in ["exact", "fast"] {
+        let run = |threads: &str| {
+            let out = rt_cmd(&bin, policy)
+                .env("ROBIGO_THREADS", threads)
+                .env("ROBIGO_PAR_MIN", "1")
+                .args(["-e", script])
+                .output()
+                .expect("running robigo-rt");
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            assert!(!out.stdout.is_empty());
+            out.stdout
+        };
+        assert_eq!(run("1"), run("4"), "cov/cor changed with thread count in {policy} mode");
+    }
+}
+
+#[test]
 fn fast_reduction_kernels_obey_ulp_bounds() {
     let bin = rt_bin();
     let script = r#"
@@ -230,6 +257,11 @@ Xna[18L, 4L] <- NA_real_
 emit("cov.na_or_complete", 512L, stats::cov(Xna, use = "na.or.complete"))
 emit("cov.pairwise", 512L, stats::cov(Xna, use = "pairwise.complete.obs"))
 emit("cor.pairwise", 512L, stats::cor(Xna, use = "pairwise.complete.obs"))
+Yna <- X[, 1:2]
+Yna[12L, 1L] <- NaN
+emit("cov.xy", 512L, stats::cov(Xna, Yna))
+emit("cor.xy.complete", 512L, stats::cor(Xna, Yna, use = "complete.obs"))
+emit("cor.xy.pairwise", 512L, stats::cor(Xna, Yna, use = "pairwise.complete.obs"))
 
 # Special values preserve NaN/Inf class.
 emit("special.inf", 0L, c(sum(c(1, Inf)), sum(c(1, -Inf)), sum(c(Inf, -Inf))))

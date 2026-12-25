@@ -54,12 +54,6 @@ fn clamp_f64(x: f64) -> f64 {
     }
 }
 
-#[inline]
-fn sqrt_ld<A: Accumulator>(x: A) -> A {
-    x.sqrt()
-}
-
-#[cold]
 fn is_factor(cx: &mut Cx, x: Root<'_>) -> RResult<bool> {
     if x.bind(cx).sexptype() != INTSXP || !x.bind(cx).is_object() {
         return Ok(false);
@@ -79,605 +73,289 @@ fn is_factor(cx: &mut Cx, x: Root<'_>) -> RResult<bool> {
     })
 }
 
-#[cold]
-fn cov_pairwise_one<A: Accumulator>(xx: &[f64], yy: &[f64], sd_0: &mut bool, cor: bool, kendall: bool) -> f64 {
-    let n = xx.len();
-    let mut nobs = 0usize;
-    let mut xmean = A::from_f64(0.0);
-    let mut ymean = A::from_f64(0.0);
-    if !kendall {
-        for k in 0..n {
-            if !(xx[k].is_nan() || yy[k].is_nan()) {
-                nobs += 1;
-                xmean += A::from_f64(xx[k]);
-                ymean += A::from_f64(yy[k]);
-            }
-        }
-    } else {
-        for k in 0..n {
-            if !(xx[k].is_nan() || yy[k].is_nan()) {
-                nobs += 1;
-            }
-        }
+/// R: stats/src/cov.c:MEAN, MEAN_. Keep the correction in LDOUBLE, then
+/// round the corrected mean to double *before* centering the products.
+fn cov_mean<A: Accumulator>(xs: &[f64]) -> f64 {
+    let n = A::from_f64(xs.len() as f64);
+    let mut m = A::ZERO.sum_from(xs) / n;
+    if m.to_f64().is_finite() {
+        m += m.sum_dev(xs) / n;
     }
-    if nobs < 2 {
+    m.to_f64()
+}
+
+#[derive(Clone, Copy)]
+struct Column<'a> {
+    values: &'a [f64],
+    missing: bool,
+    mean: f64,
+}
+
+impl Column<'_> {
+    // R: stats/src/cov.c:cov_na_1, cov_na_2, cov_complete1, cov_complete2
+    fn covariance<A: Accumulator>(self, other: Self, diagonal: bool, kendall: bool, divisor: A) -> f64 {
+        if self.missing || other.missing {
+            return NA_REAL;
+        }
+        let x = self.values;
+        let y = other.values;
+        if kendall {
+            let mut sum = A::ZERO;
+            for k in 0..x.len() {
+                for j in 0..x.len() {
+                    sum += A::from_f64(r_sign(x[k] - x[j]) * r_sign(y[k] - y[j]));
+                }
+            }
+            return sum.to_f64();
+        }
+        let xm = A::from_f64(self.mean);
+        let sum = if diagonal { xm.sum_sq_dev(x) } else { xm.sum_cross_dev(x, A::from_f64(other.mean), y) };
+        (sum / divisor).to_f64()
+    }
+
+    // R: stats/src/cov.c:COV_SDEV. With two inputs the square root is
+    // taken *before* conversion to double, unlike the symmetric case.
+    fn sd<A: Accumulator>(self, kendall: bool, divisor: A) -> f64 {
+        if self.missing {
+            return NA_REAL;
+        }
+        let sum = if kendall {
+            let mut sum = A::ZERO;
+            for &x in self.values {
+                for &y in self.values {
+                    if x != y {
+                        sum += A::ONE;
+                    }
+                }
+            }
+            sum
+        } else {
+            A::from_f64(self.mean).sum_sq_dev(self.values) / divisor
+        };
+        sum.sqrt().to_f64()
+    }
+}
+
+// R: stats/src/cov.c:COV_PAIRWISE_BODY. The pair-specific means are
+// uncorrected and stay in LDOUBLE. Kendall counts unordered pairs here.
+fn pairwise<A: Accumulator>(x: &[f64], y: &[f64], cor: bool, kendall: bool, sd_0: &mut bool) -> f64 {
+    if x.len() < 2 {
         return NA_REAL;
     }
-    let mut sum = A::from_f64(0.0);
-    let mut xsd = A::from_f64(0.0);
-    let mut ysd = A::from_f64(0.0);
-    let n1 = (nobs - 1) as f64;
-    if !kendall {
-        xmean /= A::from_f64(nobs as f64);
-        ymean /= A::from_f64(nobs as f64);
-    }
-    for k in 0..n {
-        if !(xx[k].is_nan() || yy[k].is_nan()) {
-            if !kendall {
-                let xm = A::from_f64(xx[k]) - xmean;
-                let ym = A::from_f64(yy[k]) - ymean;
+    let mut xsd = A::ZERO;
+    let mut ysd = A::ZERO;
+    let mut sum = A::ZERO;
+    if kendall {
+        for k in 0..x.len() {
+            for j in 0..k {
+                let xm = A::from_f64(r_sign(x[k] - x[j]));
+                let ym = A::from_f64(r_sign(y[k] - y[j]));
                 sum += xm * ym;
                 if cor {
                     xsd += xm * xm;
                     ysd += ym * ym;
                 }
-            } else {
-                for n1i in 0..k {
-                    if !(xx[n1i].is_nan() || yy[n1i].is_nan()) {
-                        let xm = A::from_f64(r_sign(xx[k] - xx[n1i]));
-                        let ym = A::from_f64(r_sign(yy[k] - yy[n1i]));
-                        sum += xm * ym;
-                        if cor {
-                            xsd += xm * xm;
-                            ysd += ym * ym;
-                        }
-                    }
-                }
             }
+        }
+    } else {
+        let n = A::from_f64(x.len() as f64);
+        let xm = A::ZERO.sum_from(x) / n;
+        let ym = A::ZERO.sum_from(y) / n;
+        sum = xm.sum_cross_dev(x, ym, y);
+        if cor {
+            xsd = xm.sum_sq_dev(x);
+            ysd = ym.sum_sq_dev(y);
+        }
+    }
+    if cor && (xsd == A::ZERO || ysd == A::ZERO) {
+        *sd_0 = true;
+        return NA_REAL;
+    }
+    if !kendall {
+        let n1 = A::from_f64((x.len() - 1) as f64);
+        sum /= n1;
+        if cor {
+            xsd /= n1;
+            ysd /= n1;
         }
     }
     if cor {
-        if xsd == A::from_f64(0.0) || ysd == A::from_f64(0.0) {
-            *sd_0 = true;
-            return NA_REAL;
-        }
-        if !kendall {
-            let n1_ld = A::from_f64(n1);
-            xsd /= n1_ld;
-            ysd /= n1_ld;
-            sum /= n1_ld;
-        }
-        sum /= sqrt_ld::<A>(xsd) * sqrt_ld::<A>(ysd);
-        sum = clamp_ld::<A>(sum);
-    } else if !kendall {
-        sum /= A::from_f64(n1);
+        sum /= xsd.sqrt() * ysd.sqrt();
+        sum = clamp_ld(sum);
     }
     sum.to_f64()
 }
 
-#[cold]
-fn cov_pairwise1<A: Accumulator>(
-    n: usize,
-    ncx: usize,
-    x: &[f64],
-    ans: &mut [f64],
-    sd_0: &mut bool,
+// Distribute independent columns, never split a reduction. Take the longest
+// columns of a symmetric result first. Only plain slices reach the workers.
+fn fill_columns(ans: &mut [f64], rows: usize, n: usize, fill: impl Fn(usize, &mut [f64]) + Sync) {
+    let threads = robigo_kernels::effective_threads();
+    let work = ans.len().saturating_mul(n);
+    let columns = ans.chunks_exact_mut(rows).enumerate();
+    if threads <= 1 || columns.len() <= 1 || work < robigo_kernels::threshold(2_000_000) {
+        for (i, col) in columns {
+            fill(i, col);
+        }
+    } else {
+        let count = columns.len();
+        let pending = std::sync::Mutex::new(columns.rev());
+        robigo_kernels::pool::parallel_scope(count, |_, _| {
+            loop {
+                let next = pending.lock().unwrap().next();
+                let Some((i, col)) = next else { break };
+                fill(i, col);
+            }
+        });
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CovOptions {
     cor: bool,
     kendall: bool,
-) {
-    for i in 0..ncx {
-        let xx = &x[i * n..(i + 1) * n];
-        for j in 0..=i {
-            let yy = &x[j * n..(j + 1) * n];
-            let v = cov_pairwise_one::<A>(xx, yy, sd_0, cor, kendall);
-            ans[i + j * ncx] = v;
-            ans[j + i * ncx] = v;
-        }
-    }
+    pairwise: bool,
+    everything: bool,
 }
 
-#[cold]
-#[allow(clippy::too_many_arguments)]
-fn cov_pairwise2<A: Accumulator>(
+fn cov_matrix<'a, A: Accumulator + Sync>(
     n: usize,
-    ncx: usize,
-    ncy: usize,
-    x: &[f64],
-    y: &[f64],
+    x: &'a [f64],
+    y: Option<&'a [f64]>,
     ans: &mut [f64],
-    sd_0: &mut bool,
-    cor: bool,
-    kendall: bool,
-) {
-    for i in 0..ncx {
-        let xx = &x[i * n..(i + 1) * n];
-        for j in 0..ncy {
-            let yy = &y[j * n..(j + 1) * n];
-            ans[i + j * ncx] = cov_pairwise_one::<A>(xx, yy, sd_0, cor, kendall);
-        }
-    }
-}
-
-#[cold]
-fn compute_means_ind<A: Accumulator>(n: usize, nc: usize, x: &[f64], ind: &[i32], nobs: usize) -> Vec<f64> {
-    let mut xm = vec![0.0f64; nc];
-    let nobs_ld = A::from_f64(nobs as f64);
-    for i in 0..nc {
-        let xx = &x[i * n..(i + 1) * n];
-        let mut sum = A::from_f64(0.0);
-        for k in 0..n {
-            if ind[k] != 0 {
-                sum += A::from_f64(xx[k]);
-            }
-        }
-        let mut tmp = sum / nobs_ld;
-        if tmp.to_f64().is_finite() {
-            sum = A::from_f64(0.0);
-            for k in 0..n {
-                if ind[k] != 0 {
-                    sum += A::from_f64(xx[k]) - tmp;
-                }
-            }
-            tmp += sum / nobs_ld;
-        }
-        xm[i] = tmp.to_f64();
-    }
-    xm
-}
-
-#[cold]
-fn compute_means_na<A: Accumulator>(n: usize, nc: usize, x: &[f64], has_na: &[bool]) -> Vec<f64> {
-    let mut xm = vec![0.0f64; nc];
-    let n_ld = A::from_f64(n as f64);
-    for i in 0..nc {
-        if has_na[i] {
-            xm[i] = NA_REAL;
-        } else {
-            let xx = &x[i * n..(i + 1) * n];
-            let mut sum = A::from_f64(0.0);
-            for &v in xx {
-                sum += A::from_f64(v);
-            }
-            let mut tmp = sum / n_ld;
-            if tmp.to_f64().is_finite() {
-                sum = A::from_f64(0.0);
-                for &v in xx {
-                    sum += A::from_f64(v) - tmp;
-                }
-                tmp += sum / n_ld;
-            }
-            xm[i] = tmp.to_f64();
-        }
-    }
-    xm
-}
-
-#[cold]
-#[allow(clippy::too_many_arguments)]
-fn cov_complete1<A: Accumulator>(
-    n: usize,
-    ncx: usize,
-    x: &[f64],
-    ind: &[i32],
-    ans: &mut [f64],
-    sd_0: &mut bool,
-    cor: bool,
-    kendall: bool,
-) {
-    let nobs = ind.iter().filter(|&&v| v != 0).count();
-    if nobs <= 1 {
+    opts: CovOptions,
+) -> bool {
+    if n <= 1 || ans.is_empty() {
         ans.fill(NA_REAL);
-        return;
+        return false;
     }
-    let mut xm = if !kendall { compute_means_ind::<A>(n, ncx, x, ind, nobs) } else { vec![0.0; ncx] };
-    let n1 = A::from_f64((nobs - 1) as f64);
+    let CovOptions { cor, kendall, pairwise: pair, everything } = opts;
+    let columns = |data: &'a [f64]| {
+        data.chunks_exact(n)
+            .map(|values: &[f64]| {
+                let missing = (everything || pair) && values.iter().any(|v| v.is_nan());
+                let mean = if missing {
+                    NA_REAL
+                } else if pair || kendall {
+                    0.0
+                } else {
+                    cov_mean::<A>(values)
+                };
+                Column { values, missing, mean }
+            })
+            .collect::<Vec<_>>()
+    };
+    let xs = columns(x);
+    let ys = y.map(columns);
+    let rows = xs.len();
+    let mut sd_0 = false;
+    let divisor = A::from_f64((n - 1) as f64);
 
-    for i in 0..ncx {
-        let xx = &x[i * n..(i + 1) * n];
-        if !kendall {
-            let xxm = A::from_f64(xm[i]);
-            for j in 0..=i {
-                let yy = &x[j * n..(j + 1) * n];
-                let yym = A::from_f64(xm[j]);
-                let mut sum = A::from_f64(0.0);
-                for k in 0..n {
-                    if ind[k] != 0 {
-                        sum += (A::from_f64(xx[k]) - xxm) * (A::from_f64(yy[k]) - yym);
+    if pair {
+        let mut xx = Vec::new();
+        let mut yy = Vec::new();
+        for (i, &a) in xs.iter().enumerate() {
+            for (j, &b) in ys.as_deref().unwrap_or(&xs[..=i]).iter().enumerate() {
+                let (x, y) = if a.missing || b.missing {
+                    xx.clear();
+                    yy.clear();
+                    for (&u, &v) in a.values.iter().zip(b.values) {
+                        if !u.is_nan() && !v.is_nan() {
+                            xx.push(u);
+                            yy.push(v);
+                        }
                     }
+                    (&xx[..], &yy[..])
+                } else {
+                    (a.values, b.values)
+                };
+                let value = pairwise::<A>(x, y, cor, kendall, &mut sd_0);
+                ans[i + j * rows] = value;
+                if ys.is_none() {
+                    ans[j + i * rows] = value;
                 }
-                let v = (sum / n1).to_f64();
-                ans[i + j * ncx] = v;
-                ans[j + i * ncx] = v;
             }
-        } else {
-            for j in 0..=i {
-                let yy = &x[j * n..(j + 1) * n];
-                let mut sum = A::from_f64(0.0);
-                for k in 0..n {
-                    if ind[k] != 0 {
-                        for n1i in 0..n {
-                            if ind[n1i] != 0 {
-                                sum += A::from_f64(r_sign(xx[k] - xx[n1i]) * r_sign(yy[k] - yy[n1i]));
-                            }
+        }
+    } else if let Some(ys) = ys {
+        fill_columns(ans, rows, n, |j, col| {
+            for (v, &a) in col.iter_mut().zip(&xs) {
+                *v = a.covariance(ys[j], false, kendall, divisor);
+            }
+        });
+        if cor {
+            let xsd: Vec<_> = xs.iter().map(|a| a.sd(kendall, divisor)).collect();
+            for (b, col) in ys.iter().zip(ans.chunks_exact_mut(rows)) {
+                if !b.missing {
+                    let ysd = b.sd(kendall, divisor);
+                    for (i, v) in col.iter_mut().enumerate() {
+                        if !xs[i].missing {
+                            *v = correlation(*v, xsd[i], ysd, &mut sd_0);
                         }
                     }
                 }
-                let v = sum.to_f64();
-                ans[i + j * ncx] = v;
-                ans[j + i * ncx] = v;
             }
         }
-    }
-
-    if cor {
-        for i in 0..ncx {
-            xm[i] = ans[i + i * ncx].sqrt();
+    } else {
+        fill_columns(ans, rows, n, |i, col| {
+            for j in 0..=i {
+                col[j] = xs[i].covariance(xs[j], i == j, kendall, divisor);
+            }
+        });
+        let mut sd = Vec::new();
+        if cor {
+            sd.extend(xs.iter().enumerate().map(|(i, a)| if a.missing { a.mean } else { ans[i + i * rows].sqrt() }));
         }
-        for i in 0..ncx {
+        for i in 0..rows {
             for j in 0..i {
-                if xm[i] == 0.0 || xm[j] == 0.0 {
-                    *sd_0 = true;
-                    ans[i + j * ncx] = NA_REAL;
-                    ans[j + i * ncx] = NA_REAL;
-                } else {
-                    let s = clamp_f64(ans[i + j * ncx] / (xm[i] * xm[j]));
-                    ans[i + j * ncx] = s;
-                    ans[j + i * ncx] = s;
+                let mut value = ans[j + i * rows];
+                // R: cov_na_1 checks only has_na[i] here, even if j was missing.
+                if cor && !xs[i].missing {
+                    value = correlation(value, sd[i], sd[j], &mut sd_0);
+                    ans[j + i * rows] = value;
                 }
+                ans[i + j * rows] = value;
             }
-            ans[i + i * ncx] = 1.0;
+            if cor {
+                ans[i + i * rows] = 1.0;
+            }
         }
+    }
+    sd_0
+}
+
+fn correlation(cov: f64, xsd: f64, ysd: f64, sd_0: &mut bool) -> f64 {
+    if xsd == 0.0 || ysd == 0.0 {
+        *sd_0 = true;
+        NA_REAL
+    } else {
+        clamp_f64(cov / (xsd * ysd))
     }
 }
 
-#[cold]
-#[allow(clippy::too_many_arguments)]
-fn cov_na_1<A: Accumulator>(
-    n: usize,
-    ncx: usize,
-    x: &[f64],
-    has_na: &[bool],
-    ans: &mut [f64],
-    sd_0: &mut bool,
-    cor: bool,
-    kendall: bool,
-) {
-    if n <= 1 {
-        ans.fill(NA_REAL);
-        return;
-    }
-    let mut xm = if !kendall { compute_means_na::<A>(n, ncx, x, has_na) } else { vec![0.0; ncx] };
-    let n1 = A::from_f64((n - 1) as f64);
-
-    for i in 0..ncx {
-        if has_na[i] {
-            for j in 0..=i {
-                ans[i + j * ncx] = NA_REAL;
-                ans[j + i * ncx] = NA_REAL;
-            }
-        } else {
-            let xx = &x[i * n..(i + 1) * n];
-            if !kendall {
-                let xxm = A::from_f64(xm[i]);
-                for j in 0..=i {
-                    if has_na[j] {
-                        ans[i + j * ncx] = NA_REAL;
-                        ans[j + i * ncx] = NA_REAL;
-                    } else {
-                        let yy = &x[j * n..(j + 1) * n];
-                        let yym = A::from_f64(xm[j]);
-                        let mut sum = A::from_f64(0.0);
-                        for k in 0..n {
-                            sum += (A::from_f64(xx[k]) - xxm) * (A::from_f64(yy[k]) - yym);
-                        }
-                        let v = (sum / n1).to_f64();
-                        ans[i + j * ncx] = v;
-                        ans[j + i * ncx] = v;
-                    }
-                }
-            } else {
-                for j in 0..=i {
-                    if has_na[j] {
-                        ans[i + j * ncx] = NA_REAL;
-                        ans[j + i * ncx] = NA_REAL;
-                    } else {
-                        let yy = &x[j * n..(j + 1) * n];
-                        let mut sum = A::from_f64(0.0);
-                        for k in 0..n {
-                            for n1i in 0..n {
-                                sum += A::from_f64(r_sign(xx[k] - xx[n1i]) * r_sign(yy[k] - yy[n1i]));
-                            }
-                        }
-                        let v = sum.to_f64();
-                        ans[i + j * ncx] = v;
-                        ans[j + i * ncx] = v;
-                    }
-                }
-            }
-        }
-    }
-
-    if cor {
-        for i in 0..ncx {
-            if !has_na[i] {
-                xm[i] = ans[i + i * ncx].sqrt();
-            }
-        }
-        for i in 0..ncx {
-            if !has_na[i] {
-                for j in 0..i {
-                    if !has_na[j] {
-                        if xm[i] == 0.0 || xm[j] == 0.0 {
-                            *sd_0 = true;
-                            ans[i + j * ncx] = NA_REAL;
-                            ans[j + i * ncx] = NA_REAL;
-                        } else {
-                            let s = clamp_f64(ans[i + j * ncx] / (xm[i] * xm[j]));
-                            ans[i + j * ncx] = s;
-                            ans[j + i * ncx] = s;
-                        }
-                    }
-                }
-            }
-            ans[i + i * ncx] = 1.0;
-        }
-    }
-}
-
-#[cold]
-#[allow(clippy::too_many_arguments)]
-fn cov_complete2<A: Accumulator>(
-    n: usize,
-    ncx: usize,
-    ncy: usize,
-    x: &[f64],
-    y: &[f64],
-    ind: &[i32],
-    ans: &mut [f64],
-    sd_0: &mut bool,
-    cor: bool,
-    kendall: bool,
-) {
-    let nobs = ind.iter().filter(|&&v| v != 0).count();
-    if nobs <= 1 {
-        ans.fill(NA_REAL);
-        return;
-    }
-    let mut xm = if !kendall { compute_means_ind::<A>(n, ncx, x, ind, nobs) } else { vec![0.0; ncx] };
-    let mut ym = if !kendall { compute_means_ind::<A>(n, ncy, y, ind, nobs) } else { vec![0.0; ncy] };
-    let n1 = A::from_f64((nobs - 1) as f64);
-
-    for i in 0..ncx {
-        let xx = &x[i * n..(i + 1) * n];
-        if !kendall {
-            let xxm = A::from_f64(xm[i]);
-            for j in 0..ncy {
-                let yy = &y[j * n..(j + 1) * n];
-                let yym = A::from_f64(ym[j]);
-                let mut sum = A::from_f64(0.0);
-                for k in 0..n {
-                    if ind[k] != 0 {
-                        sum += (A::from_f64(xx[k]) - xxm) * (A::from_f64(yy[k]) - yym);
-                    }
-                }
-                ans[i + j * ncx] = (sum / n1).to_f64();
-            }
-        } else {
-            for j in 0..ncy {
-                let yy = &y[j * n..(j + 1) * n];
-                let mut sum = A::from_f64(0.0);
-                for k in 0..n {
-                    if ind[k] != 0 {
-                        for n1i in 0..n {
-                            if ind[n1i] != 0 {
-                                sum += A::from_f64(r_sign(xx[k] - xx[n1i]) * r_sign(yy[k] - yy[n1i]));
-                            }
-                        }
-                    }
-                }
-                ans[i + j * ncx] = sum.to_f64();
-            }
-        }
-    }
-
-    if cor {
-        for (data, nc, means) in [(x, ncx, &mut xm), (y, ncy, &mut ym)] {
-            for i in 0..nc {
-                let xx = &data[i * n..(i + 1) * n];
-                let mut sum = A::from_f64(0.0);
-                if !kendall {
-                    let xxm = A::from_f64(means[i]);
-                    for k in 0..n {
-                        if ind[k] != 0 {
-                            let d = A::from_f64(xx[k]) - xxm;
-                            sum += d * d;
-                        }
-                    }
-                    sum /= n1;
-                } else {
-                    for k in 0..n {
-                        if ind[k] != 0 {
-                            for n1i in 0..n {
-                                if ind[n1i] != 0 && xx[k] != xx[n1i] {
-                                    sum += A::from_f64(1.0);
-                                }
-                            }
-                        }
-                    }
-                }
-                means[i] = sqrt_ld::<A>(sum).to_f64();
-            }
-        }
-        for i in 0..ncx {
-            for j in 0..ncy {
-                if xm[i] == 0.0 || ym[j] == 0.0 {
-                    *sd_0 = true;
-                    ans[i + j * ncx] = NA_REAL;
-                } else {
-                    ans[i + j * ncx] = clamp_f64(ans[i + j * ncx] / (xm[i] * ym[j]));
-                }
-            }
-        }
-    }
-}
-
-#[cold]
-#[allow(clippy::too_many_arguments)]
-fn cov_na_2<A: Accumulator>(
-    n: usize,
-    ncx: usize,
-    ncy: usize,
-    x: &[f64],
-    y: &[f64],
-    has_na_x: &[bool],
-    has_na_y: &[bool],
-    ans: &mut [f64],
-    sd_0: &mut bool,
-    cor: bool,
-    kendall: bool,
-) {
-    if n <= 1 {
-        ans.fill(NA_REAL);
-        return;
-    }
-    let mut xm = if !kendall { compute_means_na::<A>(n, ncx, x, has_na_x) } else { vec![0.0; ncx] };
-    let mut ym = if !kendall { compute_means_na::<A>(n, ncy, y, has_na_y) } else { vec![0.0; ncy] };
-    let n1 = A::from_f64((n - 1) as f64);
-
-    for i in 0..ncx {
-        if has_na_x[i] {
-            for j in 0..ncy {
-                ans[i + j * ncx] = NA_REAL;
-            }
-        } else {
-            let xx = &x[i * n..(i + 1) * n];
-            if !kendall {
-                let xxm = A::from_f64(xm[i]);
-                for j in 0..ncy {
-                    if has_na_y[j] {
-                        ans[i + j * ncx] = NA_REAL;
-                    } else {
-                        let yy = &y[j * n..(j + 1) * n];
-                        let yym = A::from_f64(ym[j]);
-                        let mut sum = A::from_f64(0.0);
-                        for k in 0..n {
-                            sum += (A::from_f64(xx[k]) - xxm) * (A::from_f64(yy[k]) - yym);
-                        }
-                        ans[i + j * ncx] = (sum / n1).to_f64();
-                    }
-                }
-            } else {
-                for j in 0..ncy {
-                    if has_na_y[j] {
-                        ans[i + j * ncx] = NA_REAL;
-                    } else {
-                        let yy = &y[j * n..(j + 1) * n];
-                        let mut sum = A::from_f64(0.0);
-                        for k in 0..n {
-                            for n1i in 0..n {
-                                sum += A::from_f64(r_sign(xx[k] - xx[n1i]) * r_sign(yy[k] - yy[n1i]));
-                            }
-                        }
-                        ans[i + j * ncx] = sum.to_f64();
-                    }
-                }
-            }
-        }
-    }
-
-    if cor {
-        for (data, nc, has_na, means) in [(x, ncx, has_na_x, &mut xm), (y, ncy, has_na_y, &mut ym)] {
-            for i in 0..nc {
-                if !has_na[i] {
-                    let xx = &data[i * n..(i + 1) * n];
-                    let mut sum = A::from_f64(0.0);
-                    if !kendall {
-                        let xxm = A::from_f64(means[i]);
-                        for &v in xx {
-                            let d = A::from_f64(v) - xxm;
-                            sum += d * d;
-                        }
-                        sum /= n1;
-                    } else {
-                        for k in 0..n {
-                            for n1i in 0..n {
-                                if xx[k] != xx[n1i] {
-                                    sum += A::from_f64(1.0);
-                                }
-                            }
-                        }
-                    }
-                    means[i] = sqrt_ld::<A>(sum).to_f64();
-                }
-            }
-        }
-        for i in 0..ncx {
-            if !has_na_x[i] {
-                for j in 0..ncy {
-                    if !has_na_y[j] {
-                        if xm[i] == 0.0 || ym[j] == 0.0 {
-                            *sd_0 = true;
-                            ans[i + j * ncx] = NA_REAL;
-                        } else {
-                            ans[i + j * ncx] = clamp_f64(ans[i + j * ncx] / (xm[i] * ym[j]));
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[cold]
-fn find_na(n: usize, nc: usize, x: &[f64]) -> Vec<bool> {
-    let mut has_na = vec![false; nc];
-    for j in 0..nc {
-        let z = &x[j * n..(j + 1) * n];
-        if z.iter().any(|v| v.is_nan()) {
-            has_na[j] = true;
-        }
-    }
-    has_na
-}
-
-#[cold]
-fn complete_ind(
-    cx: &mut Cx,
-    n: usize,
-    ncx: usize,
-    x: &[f64],
-    y: Option<(usize, &[f64])>,
-    na_fail: bool,
-) -> RResult<Vec<i32>> {
-    let mut ind = vec![1i32; n];
-    for j in 0..ncx {
-        let z = &x[j * n..(j + 1) * n];
-        for i in 0..n {
-            if z[i].is_nan() {
+// R: stats/src/cov.c:complete1, complete2. Only allocate a mask on the
+// first missing value. Pack the shared set of rows once, in source order.
+fn complete_rows(n: usize, x: &[f64], y: Option<&[f64]>, na_fail: bool) -> Result<Option<Vec<bool>>, &'static str> {
+    let mut keep = None;
+    for col in x.chunks_exact(n).chain(y.unwrap_or_default().chunks_exact(n)) {
+        for (i, v) in col.iter().enumerate() {
+            if v.is_nan() {
                 if na_fail {
-                    return Err(cx.error("missing observations in cov/cor"));
+                    return Err("missing observations in cov/cor");
                 }
-                ind[i] = 0;
+                keep.get_or_insert_with(|| vec![true; n])[i] = false;
             }
         }
     }
-    if let Some((ncy, yv)) = y {
-        for j in 0..ncy {
-            let z = &yv[j * n..(j + 1) * n];
-            for i in 0..n {
-                if z[i].is_nan() {
-                    if na_fail {
-                        return Err(cx.error("missing observations in cov/cor"));
-                    }
-                    ind[i] = 0;
-                }
-            }
-        }
-    }
-    Ok(ind)
+    Ok(keep)
 }
 
-#[cold]
+fn pack(data: &[f64], keep: &[bool], nobs: usize) -> Vec<f64> {
+    let mut out = Vec::with_capacity(data.len() / keep.len() * nobs);
+    for col in data.chunks_exact(keep.len()) {
+        out.extend(col.iter().zip(keep).filter_map(|(&x, &ok)| ok.then_some(x)));
+    }
+    out
+}
+
 fn corcov(
     cx: &mut Cx,
     s: Scope<'_>,
@@ -747,37 +425,41 @@ fn corcov(
         return Err(cx.error("'x' is empty"));
     }
 
-    let xv = read_real_vec(cx, x)?;
-    let mut ans_buf = vec![0.0f64; ncx * ncy];
-    let mut sd_0 = false;
-
-    if let Some(yc) = y_coerced {
-        let yv = read_real_vec(cx, yc)?;
-        if everything {
-            let hnx = find_na(n, ncx, &xv);
-            let hny = find_na(n, ncy, &yv);
-            by_policy!(policy, cov_na_2(n, ncx, ncy, &xv, &yv, &hnx, &hny, &mut ans_buf, &mut sd_0, cor_flag, kendall));
-        } else if !pair {
-            let ind = complete_ind(cx, n, ncx, &xv, Some((ncy, &yv)), na_fail)?;
-            by_policy!(policy, cov_complete2(n, ncx, ncy, &xv, &yv, &ind, &mut ans_buf, &mut sd_0, cor_flag, kendall));
-            if empty_err && !ind.contains(&1) {
-                return Err(cx.error("no complete element pairs"));
-            }
+    // Materialize non-contiguous ALTREP inputs before borrowing either
+    // slice. No runtime calls or safepoints occur during the reductions.
+    let materialize = |cx: &mut Cx, input: Root<'_>| {
+        if input.bind(cx).as_vector::<f64>().and_then(|v| v.dataptr_or_null()).is_some() {
+            Ok(None)
         } else {
-            by_policy!(policy, cov_pairwise2(n, ncx, ncy, &xv, &yv, &mut ans_buf, &mut sd_0, cor_flag, kendall));
+            read_real_vec(cx, input).map(Some)
         }
-    } else if everything {
-        let hnx = find_na(n, ncx, &xv);
-        by_policy!(policy, cov_na_1(n, ncx, &xv, &hnx, &mut ans_buf, &mut sd_0, cor_flag, kendall));
-    } else if !pair {
-        let ind = complete_ind(cx, n, ncx, &xv, None, na_fail)?;
-        by_policy!(policy, cov_complete1(n, ncx, &xv, &ind, &mut ans_buf, &mut sd_0, cor_flag, kendall));
-        if empty_err && !ind.contains(&1) {
-            return Err(cx.error("no complete element pairs"));
+    };
+    let x_owned = materialize(cx, x)?;
+    let y_owned = y_coerced.map(|yc| materialize(cx, yc)).transpose()?.flatten();
+    let slice = |input: Root<'_>| input.bind(cx).as_vector::<f64>().and_then(|v| v.dataptr_or_null()).unwrap();
+    let mut xv = x_owned.as_deref().unwrap_or_else(|| slice(x));
+    let mut yv = y_coerced.map(|yc| y_owned.as_deref().unwrap_or_else(|| slice(yc)));
+    let mut nobs = n;
+    let (packed_x, packed_y);
+    if !everything && !pair && n != 0 {
+        match complete_rows(n, xv, yv, na_fail) {
+            Err(message) => return Err(cx.error(message)),
+            Ok(None) => {}
+            Ok(Some(keep)) => {
+                nobs = keep.iter().filter(|&&ok| ok).count();
+                if empty_err && nobs == 0 {
+                    return Err(cx.error("no complete element pairs"));
+                }
+                packed_x = pack(xv, &keep, nobs);
+                packed_y = yv.map(|ys| pack(ys, &keep, nobs));
+                xv = &packed_x;
+                yv = packed_y.as_deref();
+            }
         }
-    } else {
-        by_policy!(policy, cov_pairwise1(n, ncx, &xv, &mut ans_buf, &mut sd_0, cor_flag, kendall));
     }
+    let opts = CovOptions { cor: cor_flag, kendall, pairwise: pair, everything };
+    let mut ans_buf = vec![0.0; ncx * ncy];
+    let sd_0 = by_policy!(policy, cov_matrix(nobs, xv, yv, &mut ans_buf, opts));
 
     let ans = if ansmat { alloc_matrix_real(cx, s, ncx, ncy)? } else { alloc_real(cx, s, ncx * ncy)? };
     write_real_vec(cx, ans, &ans_buf);
@@ -836,7 +518,6 @@ fn corcov(
 }
 
 // R: stats/src/cov.c:cor
-#[cold]
 pub fn cor(
     cx: &mut Cx,
     s: Scope<'_>,
@@ -849,7 +530,6 @@ pub fn cor(
 }
 
 // R: stats/src/cov.c:cov
-#[cold]
 pub fn cov(
     cx: &mut Cx,
     s: Scope<'_>,

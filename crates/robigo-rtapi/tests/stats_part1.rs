@@ -121,6 +121,34 @@ fn stats_part1_distn_and_random() {
 }
 
 #[test]
+fn cov_centering_and_missing_rows() {
+    booted(|| {
+        let mut s = stats_session();
+        let code = r#"
+            # GNU R 4.6.2 cov.c rounds the corrected mean to double, but
+            # pairwise uses the uncorrected long double mean even without NAs.
+            x <- 1e9 + c(1,2,7,9,10,5,0)/10
+            y <- 1e9 + c(2,7,8,2,6,1,1)/10
+            bits <- function(use) sprintf("%a", c(.Call(P1_cov, x, NULL, use, FALSE),
+                .Call(P1_cov, x, y, use, FALSE), .Call(P1_cor, x, y, use, FALSE)))
+            stopifnot(identical(bits(4L), c("0x1.43c76ea8b75abp-3", "0x1.45bac342cdcp-5", "0x1.52a98b8ad4f55p-2")))
+            stopifnot(identical(bits(3L), c("0x1.43c76ea8b759ep-3", "0x1.45bac342cdc31p-5", "0x1.52a98b8ad4f9ap-2")))
+
+            # Shared complete rows versus a different mask for each pair.
+            x <- cbind(c(NA,1:5), 6:1)
+            y <- cbind(c(1,NaN,3,7,2,4), 2:7)
+            stopifnot(identical(as.vector(.Call(P1_cov, x, y, 2L, FALSE)), c(-1/3,1/3,5/3,-5/3)))
+            stopifnot(identical(as.vector(.Call(P1_cov, x, y, 3L, FALSE)), c(-1/3,-1.85,2.5,-3.5)))
+            m <- cbind(c(NA,1,2), c(0,0,0))
+            w <- tryCatch(.Call(P1_cor, m, NULL, 4L, FALSE), warning = conditionMessage)
+            stopifnot(identical(w, "the standard deviation is zero"))
+            TRUE
+        "#;
+        assert_eq!(s.val(code), Val::Lgl(vec![1]));
+    });
+}
+
+#[test]
 fn stats_part1_family_nls_complete_cov() {
     booted(|| {
         let mut s = stats_session();
