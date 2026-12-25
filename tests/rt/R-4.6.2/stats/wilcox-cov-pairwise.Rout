@@ -74,3 +74,14 @@ NA
 [1] TRUE
 [1] 11 NA  7
 [1] "'.Random.seed' has wrong length"
+<simpleError in dwilcox(1, 2^31, 1): m(2.14748e+09) > INT_MAX>
+<simpleError in dwilcox(1, 1, Inf): n(inf) > INT_MAX>
+<simpleError in dwilcox(2^31, 1e+05, 1e+05): x(2.14748e+09) > INT_MAX>
+<simpleError in pwilcox(1, 2^31, 1): m(2.14748e+09) > INT_MAX>
+<simpleError in pwilcox(c(1, 1), 1, c(2, 2^31)): n(2.14748e+09) > INT_MAX>
+<simpleError in qwilcox(0.5, 2^31, 1): m(2.14748e+09) > INT_MAX>
+<simpleError in qwilcox(0.5, 1, 2^31): n(2.14748e+09) > INT_MAX>
+[1] 0
+[1] 0
+[1] 1
+[1]          0 2147483648

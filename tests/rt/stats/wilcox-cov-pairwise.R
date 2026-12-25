@@ -43,3 +43,12 @@ rwilcox(3, c(5, NA), 4)
 # the generator's state is read before the parameters are looked at
 .Random.seed <- c(10403L, 1L)
 tryCatch(rwilcox(1, 2^31, 1), error = conditionMessage)
+# a size past INT_MAX is an error, checked after the answers that need no table
+for (e in expression(
+  dwilcox(1, 2^31, 1), dwilcox(1, 1, Inf), dwilcox(2^31, 1e5, 1e5),
+  pwilcox(1, 2^31, 1), pwilcox(c(1, 1), 1, c(2, 2^31)), qwilcox(.5, 2^31, 1), qwilcox(.5, 1, 2^31)))
+  print(tryCatch(eval(e), error = identity))
+dwilcox(1.5, 2^31, 1)
+pwilcox(-1, 2^31, 1)
+pwilcox(2^31, 2^31, 1)
+qwilcox(0:1, 2^31, 1)

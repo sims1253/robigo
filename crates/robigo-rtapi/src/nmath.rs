@@ -577,26 +577,7 @@ entry! {
     }
 
     [1] fn Rf_dwilcox(x: f64, m: f64, n: f64, give_log: c_int) -> f64 => |cx, _s| {
-        // R 4.6.2: nmath/wilcox.c:dwilcox checks m, n, x > INT_MAX before narrowing.
-        if !(x.is_nan() || m.is_nan() || n.is_nan()) {
-            let mf = robigo_numerics::r_forceint(m);
-            let nf = robigo_numerics::r_forceint(n);
-            if mf > 0.0 && nf > 0.0 && !robigo_numerics::r_nonint(x) {
-                let xf = robigo_numerics::r_forceint(x);
-                if xf >= 0.0 && xf <= mf * nf {
-                    if mf > i32::MAX as f64 {
-                        return Err(cx.error(&format!("m({}) > INT_MAX", robigo_numerics::fmt_g(mf))));
-                    }
-                    if nf > i32::MAX as f64 {
-                        return Err(cx.error(&format!("n({}) > INT_MAX", robigo_numerics::fmt_g(nf))));
-                    }
-                    if xf > i32::MAX as f64 {
-                        return Err(cx.error(&format!("x({}) > INT_MAX", robigo_numerics::fmt_g(xf))));
-                    }
-                }
-            }
-        }
-        let r = wilcox::dwilcox(x, m, n, give_log != 0);
+        let r = wilcox::dwilcox(x, m, n, give_log != 0).map_err(|e| cx.error(&e))?;
         flush_nmath(cx)?;
         Ok(r)
     }
@@ -778,7 +759,7 @@ entry! {
     }
 
     [2] fn Rf_pwilcox(q: f64, m: f64, n: f64, lower_tail: c_int, log_p: c_int) -> f64 => |cx, _s| {
-        let r = wilcox::pwilcox(q, m, n, lower_tail != 0, log_p != 0);
+        let r = wilcox::pwilcox(q, m, n, lower_tail != 0, log_p != 0).map_err(|e| cx.error(&e))?;
         flush_nmath(cx)?;
         Ok(r)
     }
@@ -930,7 +911,7 @@ entry! {
     }
 
     [2] fn Rf_qwilcox(x: f64, m: f64, n: f64, lower_tail: c_int, log_p: c_int) -> f64 => |cx, _s| {
-        let r = wilcox::qwilcox(x, m, n, lower_tail != 0, log_p != 0);
+        let r = wilcox::qwilcox(x, m, n, lower_tail != 0, log_p != 0).map_err(|e| cx.error(&e))?;
         flush_nmath(cx)?;
         Ok(r)
     }

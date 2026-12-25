@@ -75,53 +75,61 @@ fn cwilcox(k: i32, m: i32, n: i32) -> f64 {
     })
 }
 
-/// R: nmath/wilcox.c:dwilcox
-pub fn dwilcox(x: f64, m: f64, n: f64, give_log: bool) -> f64 {
+/// `v` as a C `int`, or GNU R's error for a size (or statistic) past it.
+fn int(name: &str, v: f64) -> Result<i32, String> {
+    if v > i32::MAX as f64 { Err(format!("{name}({}) > INT_MAX", fmt_g(v))) } else { Ok(v as i32) }
+}
+
+/// `Err`: GNU R's message for a size past `INT_MAX`.
+// R: nmath/wilcox.c:dwilcox
+pub fn dwilcox(x: f64, m: f64, n: f64, give_log: bool) -> Result<f64, String> {
     if x.is_nan() || m.is_nan() || n.is_nan() {
-        return x + m + n;
+        return Ok(x + m + n);
     }
     let m = r_forceint(m);
     let n = r_forceint(n);
     if m <= 0.0 || n <= 0.0 {
-        return ML_NAN;
+        return Ok(ML_NAN);
     }
 
     if r_nonint(x) {
-        return r_d__0(give_log);
+        return Ok(r_d__0(give_log));
     }
     let x = r_forceint(x);
     if x < 0.0 || x > m * n {
-        return r_d__0(give_log);
+        return Ok(r_d__0(give_log));
     }
 
-    let (mm, nn, xx) = (m as i32, n as i32, x as i32);
-    if give_log { cwilcox(xx, mm, nn).ln() - lchoose(m + n, n) } else { cwilcox(xx, mm, nn) / choose(m + n, n) }
+    let (mm, nn, xx) = (int("m", m)?, int("n", n)?, int("x", x)?);
+    let c = cwilcox(xx, mm, nn);
+    Ok(if give_log { c.ln() - lchoose(m + n, n) } else { c / choose(m + n, n) })
 }
 
-/// R: nmath/wilcox.c:pwilcox
-pub fn pwilcox(q: f64, m: f64, n: f64, lower_tail: bool, log_p: bool) -> f64 {
+/// `Err`: GNU R's message for a size past `INT_MAX`.
+// R: nmath/wilcox.c:pwilcox
+pub fn pwilcox(q: f64, m: f64, n: f64, lower_tail: bool, log_p: bool) -> Result<f64, String> {
     if q.is_nan() || m.is_nan() || n.is_nan() {
-        return q + m + n;
+        return Ok(q + m + n);
     }
     if !m.is_finite() || !n.is_finite() {
-        return ML_NAN;
+        return Ok(ML_NAN);
     }
     let m = r_forceint(m);
     let n = r_forceint(n);
     if m <= 0.0 || n <= 0.0 {
-        return ML_NAN;
+        return Ok(ML_NAN);
     }
 
     let mut q = (q + 1e-7).floor();
 
     if q < 0.0 {
-        return r_dt_0(lower_tail, log_p);
+        return Ok(r_dt_0(lower_tail, log_p));
     }
     if q >= m * n {
-        return r_dt_1(lower_tail, log_p);
+        return Ok(r_dt_1(lower_tail, log_p));
     }
 
-    let (mm, nn) = (m as i32, n as i32);
+    let (mm, nn) = (int("m", m)?, int("n", n)?);
     let c = choose(m + n, n);
     let mut p = 0.0;
     let mut lower_tail = lower_tail;
@@ -142,32 +150,33 @@ pub fn pwilcox(q: f64, m: f64, n: f64, lower_tail: bool, log_p: bool) -> f64 {
         lower_tail = !lower_tail; // p = 1 - p;
     }
 
-    r_dt_val(p, lower_tail, log_p)
+    Ok(r_dt_val(p, lower_tail, log_p))
 }
 
-/// R: nmath/wilcox.c:qwilcox
-pub fn qwilcox(x: f64, m: f64, n: f64, lower_tail: bool, log_p: bool) -> f64 {
+/// `Err`: GNU R's message for a size past `INT_MAX`.
+// R: nmath/wilcox.c:qwilcox
+pub fn qwilcox(x: f64, m: f64, n: f64, lower_tail: bool, log_p: bool) -> Result<f64, String> {
     if x.is_nan() || m.is_nan() || n.is_nan() {
-        return x + m + n;
+        return Ok(x + m + n);
     }
     if !x.is_finite() || !m.is_finite() || !n.is_finite() {
-        return ML_NAN;
+        return Ok(ML_NAN);
     }
     if r_q_p01_check(x, log_p) {
-        return ML_NAN;
+        return Ok(ML_NAN);
     }
 
     let m = r_forceint(m);
     let n = r_forceint(n);
     if m <= 0.0 || n <= 0.0 {
-        return ML_NAN;
+        return Ok(ML_NAN);
     }
 
     if x == r_dt_0(lower_tail, log_p) {
-        return 0.0;
+        return Ok(0.0);
     }
     if x == r_dt_1(lower_tail, log_p) {
-        return m * n;
+        return Ok(m * n);
     }
 
     let mut x = x;
@@ -175,7 +184,7 @@ pub fn qwilcox(x: f64, m: f64, n: f64, lower_tail: bool, log_p: bool) -> f64 {
         x = r_dt_qiv(x, lower_tail, log_p); // lower_tail, non-log "p"
     }
 
-    let (mm, nn) = (m as i32, n as i32);
+    let (mm, nn) = (int("m", m)?, int("n", n)?);
     let c = choose(m + n, n);
     let mut p = 0.0;
     let mut q = 0;
@@ -200,5 +209,5 @@ pub fn qwilcox(x: f64, m: f64, n: f64, lower_tail: bool, log_p: bool) -> f64 {
         }
     }
 
-    q as f64
+    Ok(q as f64)
 }
