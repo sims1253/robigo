@@ -54,11 +54,12 @@ crate::entry_internal! {
     // R: altrep.c:INTEGER_IS_SORTED, REAL_IS_SORTED, LOGICAL_IS_SORTED,
     // STRING_IS_SORTED, altclasses.c:compact_intseq_Is_sorted
     [1] fn robigo_rtapi_alt_is_sorted(x: Sexp) -> c_int => |cx, _s| {
+        const _: () = assert!(robigo_heap::extra::vector::SORT_META_MASK == 0x1e00);
         let r = x.bind(cx);
-        if let Some(v) = r.own_is_sorted() {
+        if let Some(v) = r.known_sorted() {
             return Ok(v);
         }
-        if !r.is_package_altrep() {
+        if !r.altrep_storage().needs_rooted_access() {
             return Ok(UNKNOWN_SORTEDNESS);
         }
         cx.altrep_is_sorted(x)
@@ -68,10 +69,10 @@ crate::entry_internal! {
     // altclasses.c:compact_intseq_No_NA
     [1] fn robigo_rtapi_alt_no_na(x: Sexp) -> c_int => |cx, _s| {
         let r = x.bind(cx);
-        if let Some(v) = r.own_no_na() {
-            return Ok(v as c_int);
+        if r.known_no_na() {
+            return Ok(1);
         }
-        if !r.is_package_altrep() {
+        if !r.altrep_storage().needs_rooted_access() {
             return Ok(0);
         }
         Ok(cx.altrep_no_na(x)? as c_int)

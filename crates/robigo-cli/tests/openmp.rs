@@ -199,7 +199,7 @@ fn cmd_install_openmp_package_and_serial_fallback() {
         u <- "caf\u00e9"; Encoding(u) <- "UTF-8"
         strs <- rep(c("hello", "", NA_character_, u), 64L)
         ints <- 1:64 + 0L
-        reals <- as.double(1:32)
+        reals <- 1:32 + 0.0
         lgls <- rep(c(TRUE, FALSE, NA), 16L)
         res <- omp_scan(strs, ints, reals, lgls)
         cat(paste(res, collapse = ","), "\n", sep = "")

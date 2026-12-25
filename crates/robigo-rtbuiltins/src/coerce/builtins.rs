@@ -1,4 +1,4 @@
-use super::vector::{coerce_vector, coerce_vector_with};
+use super::vector::{coerce_vector, coerce_vector_lazy};
 use crate::attrib::{self, Attrs};
 use crate::registry;
 use crate::util::check1arg;
@@ -139,7 +139,7 @@ pub(crate) fn ascommon(cx: &mut Cx, call: Root<'_>, u: Root<'_>, ty: u8, clear: 
     if is_vector || is_list || is_language || (t == SYMSXP && ty == EXPRSXP) {
         let res = out.root();
         if ty != ANYSXP && t != ty {
-            coerce_vector_with(cx, u, ty, !clear, out)?;
+            coerce_vector_lazy(cx, u, ty, !clear, out)?;
         } else {
             out.set(cx, uv);
         }
@@ -218,6 +218,12 @@ pub fn do_asatomic<const CODE: i32>(
             return without_attrib_altrep(cx, x, out);
         }
         return cx.build(out, |cx| without_attrib(cx, x.bind(cx)));
+    }
+    if ty == REALSXP
+        && x.bind(cx).own_class() == Some(robigo_rtcore::altrep::own::OwnClass::CompactIntseq)
+        && !attrib::has_attrib(x.bind(cx))
+    {
+        return cx.coerce_compact_to_real_lazy(x, out);
     }
     ascommon(cx, call, x, ty, true, out)
 }
@@ -416,8 +422,32 @@ fn is_family<'o>(
 
 // R: coerce.c:do_isna
 pub fn do_isna(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out<'_>) -> RResult<()> {
-    let Some(out) = is_family(cx, crate::row!("is.na"), &IS_NA, call, args, env, out)? else { return Ok(()) };
+    let row = crate::row!("is.na");
+    row.check_arity(cx, call, args)?;
+    check1arg(cx, args, call, "x")?;
+    let Dispatched::Default(out) = dispatch_or_eval(cx, &IS_NA, call, args, env, out)? else { return Ok(()) };
     let x = args.root(0);
+    if x.bind(cx).needs_rooted_altrep() {
+        if let Some((arg, _)) = cx.deferred_string_arg_and_info(x.bind(cx)) {
+            if !arg.needs_rooted_altrep() {
+                return cx.build(out, |cx| {
+                    let xv = x.bind(cx);
+                    let (arg, _) = cx.deferred_string_arg_and_info(xv).unwrap();
+                    if arg.known_no_na() {
+                        return lgl_like(cx, xv, arg.len().unwrap_or(0), |_| false);
+                    }
+                    match arg.view() {
+                        View::Int(v) => lgl_like(cx, xv, v.len(), |i| v.get(i) == i32::MIN),
+                        View::Real(v) => lgl_like(cx, xv, v.len(), |i| v.get(i).is_nan()),
+                        _ => unreachable!("robigo: deferred_string source is INTSXP or REALSXP"),
+                    }
+                });
+            }
+            cx.materialize(x)?;
+        } else {
+            return Err(not_yet(cx, Some(call), "is.na() of a package ALTREP vector"));
+        }
+    }
     let t = x.bind(cx).sexptype();
     let other = !matches!(t, LGLSXP | INTSXP | REALSXP | CPLXSXP | STRSXP | LISTSXP | VECSXP | RAWSXP | NILSXP);
     if other {
@@ -585,13 +615,25 @@ fn any_na(cx: &mut Cx, call: Root<'_>, x: Root<'_>, recursive: bool, env: Root<'
         });
     }
     let xv = x.bind(cx);
+    if xv.known_no_na() {
+        return Ok(false);
+    }
     let na = cx.na_string();
     Ok(match xv.view() {
         // (INTEGER_NO_NA, then ITERATE_BY_REGION: one of robigo's compact
         // sequences, reached in a list, is read by element)
-        View::Real(v) => v.elements().iter().any(|x| x.is_nan()),
-        View::Int(v) => v.elements().contains(&i32::MIN),
-        View::Lgl(v) => v.elements().iter().any(|x| x.0 == i32::MIN),
+        View::Real(v) => match v.dataptr_or_null() {
+            Some(s) => s.iter().any(|x| x.is_nan()),
+            None => (0..v.len()).any(|i| v.get(i).is_nan()),
+        },
+        View::Int(v) => match v.dataptr_or_null() {
+            Some(s) => s.contains(&i32::MIN),
+            None => (0..v.len()).any(|i| v.get(i) == i32::MIN),
+        },
+        View::Lgl(v) => match v.dataptr_or_null() {
+            Some(s) => s.iter().any(|x| x.0 == i32::MIN),
+            None => (0..v.len()).any(|i| v.get(i).0 == i32::MIN),
+        },
         View::Cplx(v) => v.as_slice().unwrap().iter().any(|z| z.r.is_nan() || z.i.is_nan()),
         View::Str(v) => v.as_slice().unwrap().contains(&na),
         View::Raw(_) | View::Null => false,
@@ -673,7 +715,7 @@ pub fn do_storage_mode(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
     }
     // coerceVector then SHALLOW_DUPLICATE_ATTRIB(ans, obj): an atomic
     // coercion keeps every attribute already
-    coerce_vector(cx, obj, ty, out)
+    coerce_vector_lazy(cx, obj, ty, true, out)
 }
 
 // R: coerce.c:do_docall

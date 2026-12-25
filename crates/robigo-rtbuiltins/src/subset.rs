@@ -161,7 +161,17 @@ fn vector_subset(cx: &mut Cx, x: Root<'_>, s: Root<'_>, call: Root<'_>, out: Out
 
 fn vector_subset_by(cx: &mut Cx, x: Root<'_>, s: Root<'_>, call: Root<'_>, out: Out<'_>) -> RResult<()> {
     let idx = make_subscript(cx, x, s, true, Some(call))?;
-    if x.bind(cx).needs_rooted_altrep() {
+    let need_rooted = {
+        let xv = x.bind(cx);
+        xv.needs_rooted_altrep()
+            || attrib::names(xv).is_some_and(|n| n.needs_rooted_altrep())
+            || (attrib::is_array(xv)
+                && attrib::len(attrib::get_value(xv, b"dimnames")) == 1
+                && attrib::get_value(xv, b"dimnames")
+                    .and_then(|dn| dn.as_vector::<Ref<'_>>().map(|l| l.get(0)))
+                    .is_some_and(|n| n.needs_rooted_altrep()))
+    };
+    if need_rooted {
         return vector_subset_package_altrep(cx, x, &idx, call, out);
     }
     cx.build(out, |cx| {
@@ -200,6 +210,26 @@ fn extract_subset_package_altrep(
     call: Option<Root<'_>>,
     out: Out<'_>,
 ) -> RResult<()> {
+    // R: altclasses.c:deferred_string_Extract_subset — subset the underlying
+    // INTSXP/REALSXP source and wrap in a new deferred_string with the same info.
+    if !x.bind(cx).is_object()
+        && !attrib::has_attrib(x.bind(cx))
+        && cx.deferred_string_arg_and_info(x.bind(cx)).is_some()
+    {
+        return cx.scope(|cx, s| {
+            let (arg, info) = cx.deferred_string_arg_and_info(x.bind(cx)).unwrap();
+            let arg_r = s.root(cx, arg);
+            let info_r = s.root(cx, info);
+            let sub = s.capture(cx, |cx, o| {
+                if arg_r.bind(cx).needs_rooted_altrep() {
+                    extract_subset_package_altrep(cx, arg_r, idx, call, o)
+                } else {
+                    cx.build(o, |cx| extract_subset(cx, arg_r.bind(cx), idx))
+                }
+            })?;
+            cx.new_deferred_string_with_info(sub, Some(info_r), out)
+        });
+    }
     let nx = cx.altrep_length(x)?;
     let n = idx.len();
     cx.scope(|cx, s| {
@@ -351,7 +381,13 @@ fn vector_subset_package_altrep(
     out: Out<'_>,
 ) -> RResult<()> {
     cx.scope(|cx, s| {
-        let ansr = s.capture(cx, |cx, o| extract_subset_package_altrep(cx, x, idx, Some(call), o))?;
+        let ansr = s.capture(cx, |cx, o| {
+            if x.bind(cx).needs_rooted_altrep() {
+                extract_subset_package_altrep(cx, x, idx, Some(call), o)
+            } else {
+                cx.build(o, |cx| extract_subset(cx, x.bind(cx), idx))
+            }
+        })?;
         // Attach subsetted names (or 1-d array row names) and srcref if present on `x`
         // (matching GNU R's `VectorSubset`, which applies them unconditionally after `ExtractSubset`).
         if ansr.bind(cx).sexptype() != NILSXP {
@@ -980,6 +1016,14 @@ pub fn do_subset2_dflt(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
             } else {
                 crate::builtin::length(cx, xr.bind(cx)).unwrap_or(0)
             };
+            if thesub.bind(cx).sexptype() == STRSXP
+                && let Some(nm) = attrib::names(xr.bind(cx))
+                && nm.own_class().is_some()
+                && !nm.own_is_expanded()
+            {
+                let nm_r = s.root(cx, nm);
+                cx.materialize(nm_r)?;
+            }
             let (off, warnings) = {
                 let cx = &*cx;
                 let xv = xr.bind(cx);

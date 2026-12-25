@@ -312,7 +312,7 @@ entry! {
         {
             robigo_rtbuiltins::util::type2char_warn(cx, t)?;
         }
-        robigo_rtbuiltins::coerce::vector::coerce_vector(cx, v, t8, o)?;
+        robigo_rtbuiltins::coerce::vector::coerce_vector_lazy(cx, v, t8, true, o)?;
         Ok(r.bind(cx).sexp())
     }
 
@@ -415,6 +415,9 @@ crate::entry_internal! {
         };
         if builds {
             safepoint(cx)?;
+            if name.bind(cx).as_sym().unwrap().name_bytes() == b"row.names" {
+                cx.ensure_own_classes()?;
+            }
         }
         let o = s.out(cx);
         let r = o.root();

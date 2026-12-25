@@ -216,14 +216,26 @@ impl Cx {
     /// GNU R's other rule (`MAYBE_REFERENCED` outside an assignment call) is
     /// the caller's, with [`Ref::maybe_referenced`] and
     /// [`Cx::shallow_duplicate`]. Panics unless `x` holds a vector of `T`.
+    /// Record `wrap_meta` sortedness and `no_na` metadata on a standard vector.
+    /// No-op for ALTREP, immortal, or frozen objects.
+    pub fn set_sorted_meta(&mut self, x: Root<'_>, srt: i32, no_na: bool) {
+        let r = x.bind(self);
+        // SAFETY: live rooted vector of this isolate; `set_sorted_meta` skips
+        // ALTREP, immortal, and frozen objects.
+        unsafe { r.sexp().set_sorted_meta(srt, no_na) };
+    }
+
     pub fn unique_mut<'u, T: Plain>(&'u mut self, x: Root<'_>) -> RResult<Unique<'u, T>> {
         self.make_unique(x, |t| t == T::SEXPTYPE)?;
         let r = x.bind(self);
         let (sx, n) = (r.sexp(), r.len().expect("robigo: a standard vector has a length"));
         // SAFETY: `make_unique` left a standard vector of `T` in `x`, of this
-        // heap, that no other object references; the handle borrows the
-        // capability, so nothing else reads or writes it meanwhile.
-        Ok(unsafe { Unique::new(sx, n, self) })
+        // heap, that no other object references; clear any sorted/no_na metadata
+        // before handing out a mutable slice.
+        unsafe {
+            sx.clear_sorted_meta();
+            Ok(Unique::new(sx, n, self))
+        }
     }
 
     #[inline]
@@ -250,7 +262,10 @@ impl Cx {
         // SAFETY: `sx` is a live standard vector of `T` with `n` elements and
         // `REFCNT == 0` (no other reference exists), and `&mut self` prevents
         // GC or concurrent access while `f` runs.
-        let slice = unsafe { std::slice::from_raw_parts_mut(sx.std_data() as *mut T, n) };
+        let slice = unsafe {
+            sx.clear_sorted_meta();
+            std::slice::from_raw_parts_mut(sx.std_data() as *mut T, n)
+        };
         Some(f(slice))
     }
 
@@ -283,6 +298,7 @@ impl Cx {
         // standard/expanded vector of `U`, and `&mut self` prevents GC or
         // re-entry while `f` runs, so the two slices are valid and disjoint.
         let (d_slice, o_slice) = unsafe {
+            sx.clear_sorted_meta();
             (std::slice::from_raw_parts_mut(sx.std_data() as *mut T, n), std::slice::from_raw_parts(optr, olen))
         };
         Some(f(d_slice, o_slice))
@@ -292,6 +308,8 @@ impl Cx {
         self.make_unique(x, |t| matches!(t, VECSXP | EXPRSXP | STRSXP))?;
         let r = x.bind(self);
         let (sx, n) = (r.sexp(), r.len().expect("robigo: a standard vector has a length"));
+        // SAFETY: `sx` is a live unique standard vector about to be mutated.
+        unsafe { sx.clear_sorted_meta() };
         Ok(UniqueList { x: sx, n, cx: self })
     }
 
@@ -308,13 +326,18 @@ impl Cx {
         let (sx, n) = (r.sexp(), r.len().expect("robigo: a standard vector has a length"));
         // SAFETY: a standard vector of `T` of this heap that no other object
         // shares (checked); the handle borrows the capability.
-        Ok(unsafe { Unique::new(sx, n, self) })
+        unsafe {
+            sx.clear_sorted_meta();
+            Ok(Unique::new(sx, n, self))
+        }
     }
 
     pub fn owned_list<'u>(&'u mut self, x: Root<'_>) -> RResult<UniqueList<'u>> {
         self.check_owned(x, |t| matches!(t, VECSXP | EXPRSXP | STRSXP))?;
         let r = x.bind(self);
         let (sx, n) = (r.sexp(), r.len().expect("robigo: a standard vector has a length"));
+        // SAFETY: `sx` is a live owned standard vector about to be mutated.
+        unsafe { sx.clear_sorted_meta() };
         Ok(UniqueList { x: sx, n, cx: self })
     }
 
@@ -366,7 +389,10 @@ impl Cx {
         // SAFETY: element `i` of a live standard vector of `T` of this heap;
         // `&mut self` borrows the capability, so no `Ref` or slice of it
         // coexists, and plain data needs no barrier.
-        unsafe { (sx.std_data() as *mut T).add(i).write(v) };
+        unsafe {
+            sx.clear_sorted_meta();
+            (sx.std_data() as *mut T).add(i).write(v);
+        }
         Ok(())
     }
 
@@ -441,7 +467,10 @@ impl Cx {
         // SAFETY: `x`'s object is unique (`make_unique`) and its elements do
         // not overlap the slice the kernel reads (a copy where they would);
         // the kernel gets no capability, so nothing else reaches either.
-        let xs_slice = unsafe { std::slice::from_raw_parts_mut(px, nx) };
+        let xs_slice = unsafe {
+            xs.sexp().clear_sorted_meta();
+            std::slice::from_raw_parts_mut(px, nx)
+        };
         Ok(kernel(xs_slice, ys_slice))
     }
 }
@@ -1123,7 +1152,10 @@ impl Cx {
     pub fn grow_in_place(&mut self, x: Root<'_>, newlen: usize) -> bool {
         let r = x.bind(self);
         let t = r.sexptype();
-        assert!(robigo_heap::is_vector_type(t) && t != CHARSXP && !r.is_altrep(), "robigo: growing a non-vector");
+        if r.is_altrep() {
+            return false;
+        }
+        assert!(robigo_heap::is_vector_type(t) && t != CHARSXP, "robigo: growing a non-vector");
         let Ok(newlen) = isize::try_from(newlen) else {
             return false;
         };
@@ -1148,6 +1180,7 @@ impl Cx {
                     d.offset(i).write(fill);
                 }
             }
+            v.clear_sorted_meta();
             v.set_std_len(newlen);
         }
         if t == STRSXP {
@@ -1205,18 +1238,22 @@ impl UniqueList<'_> {
         // SAFETY: a live list.
         let xt = unsafe { self.x.typ() };
         assert!(
-            (xt == STRSXP) == (st == STRSXP) && matches!(st, STRSXP | VECSXP | EXPRSXP) && !s.is_altrep(),
+            (xt == STRSXP) == (st == STRSXP)
+                && matches!(st, STRSXP | VECSXP | EXPRSXP)
+                && (!s.is_altrep() || s.is_expanded_deferred_string()),
             "robigo: copying a list element from a SEXPTYPE {st} vector into a SEXPTYPE {xt} one"
         );
         let n = s.len().unwrap();
         assert!(j < n, "robigo: element {j} of {n}");
-        // SAFETY: element `j` of a live standard pointer vector is a live
-        // object of this heap; the store keeps the barrier and the counts.
+        // SAFETY: element `j` of a live standard pointer vector (or materialized
+        // `DeferredString`'s `data2` standard STRSXP) is a live object of this
+        // heap; the store keeps the barrier and the counts.
         unsafe {
             if xt == STRSXP {
                 cx.invalidate_name_cache(self.x);
             }
-            let e = *(s.sexp().std_data() as *const Sexp).add(j);
+            let src_vec = if s.is_altrep() { s.sexp().cdr() } else { s.sexp() };
+            let e = *(src_vec.std_data() as *const Sexp).add(j);
             self.x.set_elt(i, e);
         }
     }

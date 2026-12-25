@@ -268,11 +268,32 @@ fn altrep_storage_is_decoupled_from_own_ownership_and_deferred_string_routes_roo
         let ch0_after = s.capture(cx, |cx, o| cx.altstring_elt_root(ds_na, 0, o)).unwrap();
         assert_eq!(ch0_after.bind(cx).as_char().unwrap().bytes(), b"7");
 
-        let real_src =
-            s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&[100_000.0f64])?.finish().into()))).unwrap();
-        let err = s.capture(cx, |cx, o| cx.new_deferred_string(real_src, o)).unwrap_err();
+        // REALSXP deferred_string captures scipen and OutDec at creation time.
+        cx.set_scipen(-5);
+        cx.set_out_dec(b",");
+        let real_src = s
+            .capture(cx, |cx, o| {
+                cx.build(o, |cx| Ok(cx.alloc_copy(&[1.5f64, 100_000.25, robigo_numerics::NA_REAL])?.finish().into()))
+            })
+            .unwrap();
+        let ds_real = s.capture(cx, |cx, o| cx.new_deferred_string(real_src, o)).unwrap();
+        // Changing options after creation must not affect the deferred string.
+        cx.set_scipen(0);
+        cx.set_out_dec(b".");
+        let r0 = s.capture(cx, |cx, o| cx.altstring_elt_root(ds_real, 0, o)).unwrap();
+        let r1 = s.capture(cx, |cx, o| cx.altstring_elt_root(ds_real, 1, o)).unwrap();
+        let r2 = s.capture(cx, |cx, o| cx.altstring_elt_root(ds_real, 2, o)).unwrap();
+        assert_eq!(r0.bind(cx).as_char().unwrap().bytes(), b"1,5e+00");
+        assert_eq!(r1.bind(cx).as_char().unwrap().bytes(), b"1,0000025e+05");
+        assert_eq!(r2.bind(cx), cx.na_string().as_ref());
+
+        // Unsupported source types (e.g. LGLSXP) are rejected matching GNU R.
+        let lgl_src = s
+            .capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&[robigo_rtcore::Lgl(1)])?.finish().into())))
+            .unwrap();
+        let err = s.capture(cx, |cx, o| cx.new_deferred_string(lgl_src, o)).unwrap_err();
         let msg = error_message(cx, err);
-        assert!(msg.contains("deferred_string from non-integer source"), "unexpected error: {msg}");
+        assert!(msg.contains("unsupported type for deferred string coercion"), "unexpected error: {msg}");
     });
 }
 

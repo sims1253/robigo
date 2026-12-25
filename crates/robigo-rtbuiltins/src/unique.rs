@@ -635,6 +635,24 @@ pub fn do_duplicated<const CODE: i32>(
     if x.bind(cx).needs_rooted_altrep() || incomp.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, Some(call), &format!("{name}() of a package ALTREP vector")));
     }
+    let use_incomp = {
+        let inc = incomp.bind(cx);
+        let len = crate::coerce::xlength(inc);
+        len > 0 && !(inc.sexptype() == LGLSXP && len == 1 && inc.as_vector::<Lgl>().is_some_and(|v| v.get(0).0 == 0))
+    };
+    // R: unique.c:any_duplicated / sorted_any_duplicated — O(1) for compact
+    // sequences and O(n) linear scan (zero hash table) for sorted vectors.
+    if CODE == 2 && !use_incomp {
+        if let Some(ind) = fast_any_duplicated(x.bind(cx), from_last) {
+            return cx.build(out, |cx| {
+                Ok(if ind > i32::MAX as usize {
+                    cx.alloc_copy(&[ind as f64])?.finish().into()
+                } else {
+                    cx.alloc_copy(&[ind as i32])?.finish().into()
+                })
+            });
+        }
+    }
     if x.bind(cx).is_altrep() {
         // R: unique.c:duplicated allocates the LGLSXP(n) flag vector before
         // expanding/hashing `x` (so huge compact sequences fail with LGLSXP's size).
@@ -660,11 +678,6 @@ pub fn do_duplicated<const CODE: i32>(
             nmax = Some(v as usize);
         }
     }
-    let use_incomp = {
-        let inc = incomp.bind(cx);
-        let len = crate::coerce::xlength(inc);
-        len > 0 && !(inc.sexptype() == LGLSXP && len == 1 && inc.as_vector::<Lgl>().is_some_and(|v| v.get(0).0 == 0))
-    };
     let run_dup = |cx: &mut Cx, inc_root: Option<Root<'_>>, out: Out<'_>| -> RResult<()> {
         cx.build_with(out, |cx| {
             let xv = x.bind(cx);
@@ -741,6 +754,139 @@ pub fn any_duplicated3_c(cx: &mut Cx, x: Root<'_>, incomp: Root<'_>, from_last: 
     any_duplicated_with(cx, x, Some(incomp), from_last)
 }
 
+fn fast_any_duplicated(x: Ref<'_>, from_last: bool) -> Option<usize> {
+    // Compact sequences with nonzero increment in exact integer range have no duplicates (O(1)).
+    if x.is_compact_seq() {
+        let (n, n1, inc) = x.compact_info();
+        if n <= 1 {
+            return Some(0);
+        }
+        if x.sexptype() == INTSXP && inc != 0.0 {
+            return Some(0);
+        }
+        if x.sexptype() == REALSXP && inc != 0.0 {
+            let last = n1 + inc * (n - 1) as f64;
+            // Below 2^53 every integer double is exact, so consecutive values differ by |inc| >= 1.
+            if inc.abs() >= 1.0 && n1.abs() < 9_007_199_254_740_992.0 && last.abs() < 9_007_199_254_740_992.0 {
+                return Some(0);
+            }
+        }
+    }
+    let srt = x.known_sorted()?;
+    if !matches!(srt, -2 | -1 | 1 | 2) {
+        return None;
+    }
+    // R: unique.c:sorted_any_duplicated — linear scan of adjacent elements, zero hash table.
+    match x.view() {
+        View::Int(v) => {
+            let s = v.dataptr_or_null()?;
+            if s.len() <= 1 {
+                return Some(0);
+            }
+            if from_last {
+                for i in (0..s.len() - 1).rev() {
+                    if s[i] == s[i + 1] {
+                        return Some(i + 1);
+                    }
+                }
+            } else {
+                for i in 1..s.len() {
+                    if s[i] == s[i - 1] {
+                        return Some(i + 1);
+                    }
+                }
+            }
+            Some(0)
+        }
+        View::Real(v) => {
+            let s = v.dataptr_or_null()?;
+            let n = s.len();
+            if n <= 1 {
+                return Some(0);
+            }
+            let na1st = matches!(srt, 2 | -2);
+            let numnas = if na1st {
+                s.iter().take_while(|x| x.is_nan()).count()
+            } else {
+                s.iter().rev().take_while(|x| x.is_nan()).count()
+            };
+            let napivot = n - numnas;
+            let scan_nans = |start: usize, count: usize, rev: bool| -> usize {
+                if count <= 1 {
+                    return 0;
+                }
+                let (mut seen_na, mut seen_nan) = (false, false);
+                if rev {
+                    for i in (start..start + count).rev() {
+                        if robigo_text::is_na(s[i]) {
+                            if seen_na {
+                                return i + 1;
+                            }
+                            seen_na = true;
+                        } else {
+                            if seen_nan {
+                                return i + 1;
+                            }
+                            seen_nan = true;
+                        }
+                    }
+                } else {
+                    for (off, &val) in s[start..start + count].iter().enumerate() {
+                        if robigo_text::is_na(val) {
+                            if seen_na {
+                                return start + off + 1;
+                            }
+                            seen_na = true;
+                        } else {
+                            if seen_nan {
+                                return start + off + 1;
+                            }
+                            seen_nan = true;
+                        }
+                    }
+                }
+                0
+            };
+            let scan_nonnans = |start: usize, count: usize, rev: bool| -> usize {
+                if count <= 1 {
+                    return 0;
+                }
+                if rev {
+                    for i in (start..start + count - 1).rev() {
+                        if s[i] == s[i + 1] {
+                            return i + 1;
+                        }
+                    }
+                } else {
+                    for i in start + 1..start + count {
+                        if s[i] == s[i - 1] {
+                            return i + 1;
+                        }
+                    }
+                }
+                0
+            };
+            let ind = if from_last {
+                if na1st {
+                    let r = scan_nonnans(numnas, napivot, true);
+                    if r != 0 { r } else { scan_nans(0, numnas, true) }
+                } else {
+                    let r = scan_nans(napivot, numnas, true);
+                    if r != 0 { r } else { scan_nonnans(0, napivot, true) }
+                }
+            } else if na1st {
+                let r = scan_nans(0, numnas, false);
+                if r != 0 { r } else { scan_nonnans(numnas, napivot, false) }
+            } else {
+                let r = scan_nonnans(0, napivot, false);
+                if r != 0 { r } else { scan_nans(napivot, numnas, false) }
+            };
+            Some(ind)
+        }
+        _ => None,
+    }
+}
+
 fn any_duplicated_with(cx: &mut Cx, x: Root<'_>, incomp: Option<Root<'_>>, from_last: bool) -> RResult<usize> {
     if !attrib::is_vector(x.bind(cx)) {
         return Err(cx.error("'duplicated' applies only to vectors"));
@@ -751,14 +897,10 @@ fn any_duplicated_with(cx: &mut Cx, x: Root<'_>, incomp: Option<Root<'_>>, from_
     if crate::coerce::xlength(x.bind(cx)) == 0 {
         return Ok(0);
     }
-    // Unexpanded integer compact sequences (e.g. `seq_len(20000000L)`) have
-    // strictly distinct exact `i32` elements when `inc != 0`, so return 0
-    // without expanding or allocating a hash table (R: unique.c:sorted_any_duplicated).
-    if x.bind(cx).own_class().is_some() && !x.bind(cx).own_is_expanded() && x.bind(cx).sexptype() == INTSXP {
-        let (n, _, inc) = x.bind(cx).compact_info();
-        if n <= 1 || inc != 0.0 {
-            return Ok(0);
-        }
+    if incomp.is_none()
+        && let Some(ind) = fast_any_duplicated(x.bind(cx), from_last)
+    {
+        return Ok(ind);
     }
     if x.bind(cx).is_altrep() {
         cx.materialize(x)?;
@@ -934,11 +1076,11 @@ fn match_transform(cx: &mut Cx, s: Root<'_>, env: Root<'_>, out: Out<'_>) -> RRe
 /// data the same way) and a package's class is refused.
 fn expand_operands(cx: &mut Cx, ops: &[Root<'_>]) -> RResult<()> {
     for &v in ops {
+        if v.bind(cx).own_class().is_some() {
+            cx.materialize(v)?;
+        }
         if v.bind(cx).needs_rooted_altrep() {
             return Err(not_yet(cx, None, "match() of a package ALTREP vector"));
-        }
-        if v.bind(cx).is_altrep() {
-            cx.materialize(v)?;
         }
     }
     Ok(())

@@ -1188,12 +1188,15 @@ fn encode_element2_into(
     pp: &robigo_text::PrintParams<'_>,
     out: &mut Vec<u8>,
 ) -> RResult<()> {
-    let x = x_root.bind(cx);
-    let n = x.len().unwrap_or(0) as isize;
+    let n = {
+        let x = x_root.bind(cx);
+        if x.needs_rooted_altrep() { cx.altrep_length(x_root)? } else { x.len().unwrap_or(0) }
+    } as isize;
     if idx < 0 || idx >= n {
         return Err(cx.error("index out of range"));
     }
     let idx = idx as usize;
+    let x = x_root.bind(cx);
     if x.sexptype() == STRSXP {
         if let Some(sv) = x.as_vector::<Char<'_>>() {
             match robigo_rtbuiltins::text::to_native(robigo_rtbuiltins::coerce::text(sv.get(idx)), cx.locale()) {

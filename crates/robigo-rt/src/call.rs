@@ -1183,6 +1183,9 @@ pub(crate) fn materialize_args(cx: &mut Cx, def: &prims::PrimDef, args: Args<'_>
 #[inline(never)]
 fn materialize_args_slow(cx: &mut Cx, def: &prims::PrimDef, args: Args<'_>) -> RResult<()> {
     if reads_by_element(def.name) {
+        if !reads_deferred_lazily(def.name) {
+            return cx.materialize_deferred_args(args);
+        }
         return Ok(());
     }
     cx.materialize_args(args)
@@ -1277,6 +1280,11 @@ fn reads_by_element(name: &str) -> bool {
             | ">"
             | "!"
             | "is.na"
+            | "anyNA"
+            | "is.unsorted"
+            | "sorted_fpass"
+            | "wrap_meta"
+            | "list"
             | "as.integer"
             | "as.double"
             | "as.numeric"
@@ -1284,11 +1292,77 @@ fn reads_by_element(name: &str) -> bool {
             | "as.character"
             | "as.complex"
             | "as.raw"
+            | "as.vector"
             | "unique"
             | "duplicated"
             | "anyDuplicated"
             | "unclass"
             | "deparse"
+    )
+}
+
+/// Subset of [`reads_by_element`] whose implementations handle unexpanded
+/// `DeferredString` ALTREPs without requiring a materialized `STRSXP`.
+/// Builtins in `reads_by_element` that are NOT listed here (e.g. `==`, `unique`,
+/// `as.integer`, `writeBin`) materialize `DeferredString` arguments while
+/// still leaving `CompactSeq` arguments unexpanded.
+fn reads_deferred_lazily(name: &str) -> bool {
+    matches!(
+        name,
+        "length"
+            | "seq_along"
+            | ".Call"
+            | ".External"
+            | ".External2"
+            | "typeof"
+            | "is.vector"
+            | "is.null"
+            | "is.logical"
+            | "is.integer"
+            | "is.double"
+            | "is.complex"
+            | "is.character"
+            | "is.symbol"
+            | "is.name"
+            | "is.environment"
+            | "is.list"
+            | "is.pairlist"
+            | "is.expression"
+            | "is.raw"
+            | "is.object"
+            | "isS4"
+            | "is.numeric"
+            | "is.matrix"
+            | "is.array"
+            | "is.atomic"
+            | "is.recursive"
+            | "is.call"
+            | "is.language"
+            | "is.function"
+            | "attributes"
+            | "attr"
+            | "class"
+            | "oldClass"
+            | "inherits"
+            | "names"
+            | "dim"
+            | "dimnames"
+            | "inspect"
+            | "invisible"
+            | "assign"
+            | "identical"
+            | "putconst"
+            | "serialize"
+            | "serializeb"
+            | "serializeToConn"
+            | "is.na"
+            | "anyNA"
+            | "sorted_fpass"
+            | "wrap_meta"
+            | "list"
+            | "as.character"
+            | "as.vector"
+            | "unclass"
     )
 }
 

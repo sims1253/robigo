@@ -350,6 +350,9 @@ impl<'g> DeparseCx<'g> {
             })?;
             let base = s.root(cx, cx.base_env());
             let v = s.capture(cx, |cx, o| crate::eval(cx, call, base, o))?;
+            if v.bind(cx).own_class().is_some() {
+                cx.materialize(v)?;
+            }
             let v = v.bind(cx);
             let mut lines = Vec::new();
             if let Some(c) = v.as_vector::<robigo_rtcore::Char<'_>>() {

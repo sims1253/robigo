@@ -517,6 +517,83 @@ impl Sexp {
         }
     }
 
+    /// Encoded sortedness metadata from `wrap_meta` on a standard vector
+    /// (`None` if unknown or if `self` is ALTREP).
+    /// Values match GNU R's `SORTED_*` constants (`0`, `1`, `2`, `-1`, `-2`).
+    ///
+    /// # Safety
+    /// `self` must be a live vector.
+    #[inline(always)]
+    pub unsafe fn sorted_meta(self) -> Option<i32> {
+        // SAFETY: `self` is a live vector; `flags` and `extra` are header fields.
+        unsafe {
+            if self.is_altrep() {
+                return None;
+            }
+            match (self.extra() & extra::vector::SORTED_MASK) >> extra::vector::SORTED_SHIFT {
+                1 => Some(0),
+                2 => Some(1),
+                3 => Some(2),
+                4 => Some(-1),
+                5 => Some(-2),
+                _ => None,
+            }
+        }
+    }
+
+    /// Whether `self` is a standard vector marked `NO_NA` by `wrap_meta`.
+    ///
+    /// # Safety
+    /// `self` must be a live vector.
+    #[inline(always)]
+    pub unsafe fn no_na_meta(self) -> bool {
+        // SAFETY: `self` is a live vector; `flags` and `extra` are header fields.
+        unsafe { !self.is_altrep() && (self.extra() & extra::vector::NO_NA) != 0 }
+    }
+
+    /// Record `wrap_meta` sortedness and `no_na` metadata on a non-ALTREP,
+    /// non-immortal, non-frozen standard vector.
+    ///
+    /// # Safety
+    /// `self` must be a live standard vector.
+    #[inline(always)]
+    pub unsafe fn set_sorted_meta(self, srt: i32, no_na: bool) {
+        // SAFETY: `self` is a live standard vector; `SORT_META_MASK` is disjoint
+        // from all other `extra::vector` and `TYPE_BLIND` bits.
+        unsafe {
+            if self.is_altrep() || (self.flags() & (flags::IMMORTAL | flags::FROZEN)) != 0 {
+                return;
+            }
+            let code: u16 = match srt {
+                0 => 1,
+                1 => 2,
+                2 => 3,
+                -1 => 4,
+                -2 => 5,
+                _ => 0,
+            };
+            let bits = (code << extra::vector::SORTED_SHIFT) | if no_na { extra::vector::NO_NA } else { 0 };
+            let cur = self.extra() & !extra::vector::SORT_META_MASK;
+            self.set_extra(cur | bits);
+        }
+    }
+
+    /// Clear `wrap_meta` sortedness and `no_na` metadata before an in-place
+    /// mutation of a standard vector.
+    ///
+    /// # Safety
+    /// `self` must be a live vector.
+    #[inline(always)]
+    pub unsafe fn clear_sorted_meta(self) {
+        // SAFETY: `self` is a live vector; clearing `SORT_META_MASK` leaves all
+        // other header bits intact.
+        unsafe {
+            if !self.is_altrep() && (self.extra() & extra::vector::SORT_META_MASK) != 0 {
+                self.set_extra(self.extra() & !extra::vector::SORT_META_MASK);
+            }
+        }
+    }
+
     // -- vectors
     /// # Safety
     /// `self` must be a live vector or CHARSXP that is not ALTREP. On an

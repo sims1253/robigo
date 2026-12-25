@@ -201,8 +201,8 @@ pub enum Val {
 pub fn describe(x: Ref<'_>) -> Val {
     match x.view() {
         View::Null => Val::Null,
-        View::Real(v) => Val::Real(v.as_slice().unwrap().to_vec()),
-        View::Int(v) => Val::Int(v.as_slice().unwrap().to_vec()),
+        View::Real(v) => Val::Real(v.elements().into_owned()),
+        View::Int(v) => Val::Int(v.elements().into_owned()),
         View::Lgl(v) => Val::Lgl(v.as_slice().unwrap().iter().map(|l| l.0).collect()),
         View::Str(v) => {
             Val::Str(v.as_slice().unwrap().iter().map(|c| String::from_utf8_lossy(c.bytes()).into_owned()).collect())

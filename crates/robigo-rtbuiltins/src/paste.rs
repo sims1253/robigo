@@ -382,7 +382,11 @@ fn elt<'g>(cx: &'g Cx, x: Root<'_>, j: usize) -> Ref<'g> {
 
 fn as_character<'s>(cx: &mut Cx, s: robigo_rtcore::Scope<'s>, xj: Root<'_>, env: Root<'_>) -> RResult<Root<'s>> {
     let call = s.capture(cx, |cx, out| cx.build(out, |cx| cx.lang2(cx.sym(RSym::AsCharacter).into(), xj.bind(cx))))?;
-    s.capture(cx, |cx, out| cx.eval(call, env, out))
+    let r = s.capture(cx, |cx, out| cx.eval(call, env, out))?;
+    if r.bind(cx).own_class().is_some() {
+        cx.materialize(r)?;
+    }
+    Ok(r)
 }
 
 fn first<'g>(cx: &'g Cx, r: Root<'_>) -> Char<'g> {

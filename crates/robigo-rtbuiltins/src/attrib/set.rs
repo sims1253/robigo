@@ -11,7 +11,7 @@
 //! reach the object through the facade's writers (`install_attrib`,
 //! `remove_attrib`, `set_tag`, ...), which keep the barrier and the counts.
 use super::{dims, get_value, has_attrib, inherits, is_array, is_vector};
-use crate::coerce::vector::{NA_INTEGER, as_character_factor, as_real, coerce_vector, coerce_vector_with};
+use crate::coerce::vector::{NA_INTEGER, as_character_factor, as_real, coerce_vector};
 use crate::coerce::{dispatch_or_eval, xlength, xlength_mut};
 use crate::util::{is_numeric, is_vector_atomic, not_yet, type_to_char};
 use robigo_rtcore::RSym;
@@ -172,7 +172,7 @@ pub fn namesgets(cx: &mut Cx, x: Root<'_>, val: Root<'_>) -> RResult<()> {
                 }
             }
         } else {
-            coerce_vector(cx, val, STRSXP, o)?;
+            crate::coerce::vector::coerce_vector_lazy(cx, val, STRSXP, true, o)?;
         }
         let (xt, s4) = (x.bind(cx).sexptype(), x.bind(cx).is_s4());
         let checked = is_vector(x.bind(cx)) || matches!(xt, LISTSXP | LANGSXP);
@@ -180,7 +180,22 @@ pub fn namesgets(cx: &mut Cx, x: Root<'_>, val: Root<'_>) -> RResult<()> {
         // Length method, and for the objects xlength counts as 1)
         let (lx, lv) = (x.bind(cx).len(), v.bind(cx).len());
         if (lx.is_none() && x.bind(cx).needs_rooted_altrep()) || (lv.is_none() && v.bind(cx).needs_rooted_altrep()) {
-            names_lengths_altrep(cx, x, v, checked)?;
+            if v.bind(cx).own_class().is_some() && !x.bind(cx).is_package_altrep() {
+                let nx = xlength_mut(cx, x)?;
+                let nv = xlength_mut(cx, v)?;
+                if nv < nx {
+                    cx.materialize(v)?;
+                    let o = s.out(cx);
+                    let r = o.root();
+                    cx.build(o, |cx| crate::seq::xlengthgets(cx, v.bind(cx), nx))?;
+                    v.replace_from(cx, r);
+                } else if checked && nx != nv {
+                    let msg = format!("'names' attribute [{nv}] must be the same length as the vector [{nx}]");
+                    return Err(cx.error(&msg));
+                }
+            } else {
+                names_lengths_altrep(cx, x, v, checked)?;
+            }
         } else {
             let nx = lx.unwrap_or(1);
             if lv.unwrap_or(1) < nx {
@@ -208,6 +223,9 @@ pub fn namesgets(cx: &mut Cx, x: Root<'_>, val: Root<'_>) -> RResult<()> {
             return dimnamesgets(cx, x, l);
         }
         if matches!(xt, LISTSXP | LANGSXP) {
+            if v.bind(cx).own_class().is_some() {
+                cx.materialize(v)?;
+            }
             // the tags read the names' elements (STRING_ELT)
             if v.bind(cx).needs_rooted_altrep() {
                 return Err(not_yet(cx, None, "package ALTREP names of a pairlist or call"));
@@ -340,7 +358,7 @@ fn as_char_simpl<'s>(cx: &mut Cx, s: Scope<'s>, v: Root<'_>) -> RResult<Root<'s>
     }
     let o = s.out(cx);
     let r = o.root();
-    coerce_vector_with(cx, v, STRSXP, false, o)?;
+    crate::coerce::vector::coerce_vector_lazy(cx, v, STRSXP, false, o)?;
     // SET_ATTRIB(this2, R_NilValue); SET_OBJECT(this2, 0): a fresh result
     if has_attrib(r.bind(cx)) || r.bind(cx).is_object() {
         let nil = s.root(cx, cx.nil());
@@ -605,7 +623,12 @@ fn row_names_gets(cx: &mut Cx, x: Root<'_>, val: Root<'_>) -> RResult<()> {
         let compact = if n == 2 && iv.get(0) == NA_INTEGER {
             Some(iv.get(1))
         } else if n > 2 {
-            (0..n).all(|i| iv.get(i) as i64 == i as i64 + 1).then_some(n as i32)
+            if vv.own_class() == Some(robigo_rtcore::altrep::own::OwnClass::CompactIntseq) {
+                let (len, n1, inc) = vv.compact_info();
+                (n1 == 1.0 && inc == 1.0 && len <= i32::MAX as usize).then_some(len as i32)
+            } else {
+                (0..n).all(|i| iv.get(i) as i64 == i as i64 + 1).then_some(n as i32)
+            }
         } else {
             None
         };

@@ -220,8 +220,27 @@ fn inspect_tree(cx: &mut Cx, pre: usize, vr: Root<'_>, deep: i32, pvec: usize, b
                     let _ = writeln!(buf, " {n1:.0} : {n2:.0} ({kind})");
                 }
                 robigo_rtcore::altrep::own::OwnClass::DeferredString => {
-                    let n = cx.altrep_length(vr)?;
-                    let _ = writeln!(buf, " deferred string (len={n}, {kind})");
+                    // R: altclasses.c:deferred_string_Inspect
+                    cx.scope(|cx, s| {
+                        let st_out = s.out(cx);
+                        let st_root = st_out.root();
+                        if cx.deferred_string_fixup_and_state(vr, st_out)? {
+                            buf.push_str("  <deferred string conversion>\n");
+                            if deep != 0 {
+                                let arg = s.root(cx, st_root.bind(cx).as_cons().unwrap().car());
+                                inspect_tree(cx, pre + 2, arg, deep - 1, pvec, buf)?;
+                            }
+                        } else {
+                            buf.push_str("  <expanded string conversion>\n");
+                            if deep != 0 {
+                                // SAFETY: expanded `DeferredString` holds a live STRSXP in `cdr()`.
+                                let exp_ref = unsafe { Ref::from_sexp(vr.bind(cx).sexp().cdr(), cx) };
+                                let exp_r = s.root(cx, exp_ref);
+                                inspect_tree(cx, pre + 2, exp_r, deep - 1, pvec, buf)?;
+                            }
+                        }
+                        Ok(())
+                    })?;
                 }
             }
             if vr.bind(cx).attrib().is_some_and(|a| a.sexptype() != NILSXP) {
