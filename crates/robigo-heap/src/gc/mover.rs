@@ -388,7 +388,8 @@ impl Core {
                 q
             } else {
                 let base = b as usize;
-                let c = *self.heap.chunks.iter().find(|c| c.base == base)?;
+                let ci = self.heap.chunks.binary_search_by_key(&base, |c| c.base).ok()?;
+                let c = self.heap.chunks[ci];
                 let size = c.end - base - DATA_OFF;
                 // (its charge goes with it: the old chunk is retired, not swept)
                 let q = self.heap.try_alloc_large(size, *crate::heap::large_cells(base) as usize)?;
@@ -534,7 +535,7 @@ impl Core {
             moved.small.push(p);
         }
         for base in large {
-            let Some(i) = self.heap.chunks.iter().position(|c| c.base == base) else { continue };
+            let Ok(i) = self.heap.chunks.binary_search_by_key(&base, |c| c.base) else { continue };
             let c = self.heap.chunks[i];
             let p = (base + DATA_OFF) as *mut u8;
             let size = c.end - base - DATA_OFF;
@@ -604,7 +605,8 @@ impl Core {
         // and each weak reference is a standard vector of object words;
         // `for_each_marked` yields live objects, whose fields are edges.
         unsafe {
-            for x in self.precious.iter_mut().chain(self.weak_refs.iter_mut()) {
+            self.precious.forward(f);
+            for x in self.weak_refs.iter_mut() {
                 f.edge(x);
             }
             for x in (*self.remembered.0.get()).iter_mut() {
@@ -668,14 +670,23 @@ impl Core {
     /// # Safety
     /// As for [`Core::retire`]: nothing refers to their objects.
     unsafe fn retire_large(&mut self, large: Vec<usize>) {
+        let mut any = false;
         for base in large {
-            let Some(i) = self.heap.chunks.iter().position(|c| c.base == base) else { continue };
-            let c = self.heap.chunks.remove(i);
-            // SAFETY: the chunk is out of the heap's list (the sweep and the
-            // resolver no longer see it) and nothing refers to its object;
-            // the region is whole pages of the chunk's own allocation.
+            let Ok(i) = self.heap.chunks.binary_search_by_key(&base, |c| c.base) else { continue };
+            let c = self.heap.chunks[i];
+            if c.end == 0 {
+                continue;
+            }
+            self.heap.chunks[i].end = 0;
+            any = true;
+            // SAFETY: the chunk is out of the heap's list (compacted below,
+            // before the sweep and resolver run) and nothing refers to its
+            // object; the region is whole pages of the chunk's own allocation.
             unsafe { crate::os::protect(c.base, c.end - c.base, crate::os::Access::None) };
             self.quarantine.push(c);
+        }
+        if any {
+            self.heap.chunks.retain(|c| c.end != 0);
         }
     }
 

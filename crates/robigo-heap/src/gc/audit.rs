@@ -789,6 +789,7 @@ impl Core {
             .collect();
         let installed: Vec<Sexp> = self.syms.iter().collect();
         let weak_refs: Vec<Sexp> = self.weak_refs.iter().copied().filter(|w| !w.is_null()).collect();
+        let precious_keys: Vec<Sexp> = self.precious.keys().collect();
 
         // SAFETY: all roots, heap lists, and reachable edges are live.
         unsafe {
@@ -800,7 +801,7 @@ impl Core {
                 .chain(&frozen)
                 .chain(&logged)
                 .chain(pins.iter().map(|p| &p.0))
-                .chain(&self.precious)
+                .chain(&precious_keys)
                 .chain(&self.late.boundary)
                 .chain(&installed)
                 .chain(&weak_refs)
