@@ -674,6 +674,8 @@ def rt_instr(binary, rows, jobs, outdir, tag, cycles=False, ranges=None, colls=N
     {row: (lowest, highest)} count over them. `colls` (a dict) gets each
     row's collections at N and 2N, [n, 2n] (idiom-vs-r.py refuses a row
     whose window holds one unless it is marked `collects`)."""
+    if not rows:
+        return ({}, {}) if cycles else {}
     long = [r for r in ("fib", "binarytrees") if r in rows]
     order = long + [r for r in rows if r not in long]
     n = max(1, min(jobs, len(order)))
@@ -1100,6 +1102,20 @@ def cmd_rt_bars(a):
     if doc:
         spec = rt_with_gnur(spec, doc)
         gnur_source = f"GNU R {doc['version']} measured on this CPU signature ({a.gnur})"
+    shard = getattr(a, "shard", None)
+    if shard:
+        parse_shard(shard)
+        all_rows = [b["row"] for b in spec["bar"]] + [g["row"] for g in spec.get("guard", [])]
+        # Spread heavy rows (fib, binarytrees) across different shards before round-robin partitioning.
+        long = [r for r in ("fib", "binarytrees") if r in all_rows]
+        ordered_rows = long + [r for r in all_rows if r not in long]
+        keep_rows = set(shard_items(ordered_rows, shard))
+        spec = {
+            **spec,
+            "bar": [b for b in spec["bar"] if b["row"] in keep_rows],
+            "guard": [g for g in spec.get("guard", []) if g["row"] in keep_rows],
+            "rss": shard_items(spec["rss"], shard),
+        }
     rows = [b["row"] for b in spec["bar"]] + [g["row"] for g in spec.get("guard", [])]
     files = [r["program"] for r in spec["rss"]]
     # each binary boots its own build's trees, as in rt-starts: packed by
@@ -1161,7 +1177,7 @@ def cmd_rt_bars(a):
         collects = [r["name"] for r in tomllib.load(f)["row"] if r.get("collects") and r["name"] in rows]
     notes += rt_collection_notes(collects, colls["new"], colls["main"])
     notes += rt_unchecked_notes(colls)
-    print("### robigo-rt's M1 bars (scripts/perf.py rt-bars)\n")
+    print(f"### robigo-rt's M1 bars (scripts/perf.py rt-bars{f', shard {shard}' if shard else ''})\n")
     print(f"CPU: {model}, signature {sig}.")
     for label, ident in idents.items():
         report_identity(label, ident, out=sys.stdout)
@@ -1337,6 +1353,7 @@ def main():
     p.add_argument("--trees", help="the R_HOME trees robigo-rt's build wrote, a tarball (rt-startup.py "
                                    "--pack-trees); built here in a scratch directory when not given (not in CI)")
     p.add_argument("--main-trees", help="the same for main's binary")
+    p.add_argument("--shard", help="run only shard K/N of rows and peak-RSS programs (1-based round-robin, e.g. 1/3)")
     p = sub.add_parser("rt-starts", help="robigo-rt's starts ([[startup]] of the bars file) against main's")
     p.add_argument("--robigo-rt", required=True, help="the robigo-rt binary")
     p.add_argument("--main", help="main's robigo-rt (the merge's base), measured beside it")

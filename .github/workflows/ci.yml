@@ -1790,9 +1790,16 @@ jobs:
   # Estimated cycles under the pinned cache model are reported, never failed
   # on (docs/ledger/g3/2026-11-16-cycles-study.md).
   perf-rt:
+    name: perf-rt${{ github.event_name == 'pull_request' && format(' ({0})', matrix.shard) || '' }}
     needs: [select, build, perf-base]
     if: ${{ !cancelled() && !failure() && needs.select.outputs.heavy == 'true' }}
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        # Shard pull-request M1 bars 3 ways in parallel (~3x faster critical-path
+        # wall time; main runs 1/1 for one unified summary table).
+        shard: ${{ fromJSON(github.event_name == 'pull_request' && '["1/3", "2/3", "3/3"]' || '["1/1"]') }}
     container:
       image: ${{ needs.select.outputs.image_oracle_4_6_2 }}
       credentials:
@@ -1888,10 +1895,14 @@ jobs:
           path: rt-gnur.json
           key: ${{ steps.gnur.outputs.cache-primary-key }}
       - name: M1 bars
+        env:
+          PERF_RT_SHARD: ${{ matrix.shard }}
         run: |
-          python3 scripts/test-perf-rt-bars.py
-          # (the overlayfs tests must run here, on the container's layer)
-          ROBIGO_TEST_OVERLAY=1 python3 scripts/test-rss.py
+          if [ "$PERF_RT_SHARD" = "1/1" ] || [ "$PERF_RT_SHARD" = "1/3" ]; then
+            python3 scripts/test-perf-rt-bars.py
+            # (the overlayfs tests must run here, on the container's layer)
+            ROBIGO_TEST_OVERLAY=1 python3 scripts/test-rss.py
+          fi
           # the trees rt-bars unpacks, on the workspace's bind mount: rss.py
           # refuses files on the container's overlayfs (as in rt-gnur above)
           export TMPDIR="$RUNNER_TEMP"
@@ -1902,7 +1913,7 @@ jobs:
           # (rt-bars' --boot: the rows' boot for both binaries, the default
           # boot's since the flip; each binary boots the trees packed for it
           # by `build` / `perf-base`, as in `perf-rt-starts`)
-          python3 scripts/perf.py rt-bars --cold --robigo-rt dist/robigo --trees dist/rt-trees.tar "${main_flag[@]}" \
+          python3 scripts/perf.py rt-bars --cold --shard "$PERF_RT_SHARD" --robigo-rt dist/robigo --trees dist/rt-trees.tar "${main_flag[@]}" \
             --gnur rt-gnur.json --boot rdb --cycles --jobs "$(nproc)" | tee -a "$GITHUB_STEP_SUMMARY"
 
   # Startup measurements ([[startup]] of m1-bars.toml): runs in parallel with
