@@ -35,6 +35,8 @@ use robigo_heap::types::*;
 use robigo_rtcore::{Cx, Global, Out, RError, RResult, Ref, Root};
 use std::collections::HashMap;
 
+type FxHashMap<K, V> = HashMap<K, V, robigo_heap::BuildFx>;
+
 pub(super) enum WErr {
     R(RError),
     Restart,
@@ -76,7 +78,7 @@ pub(super) struct Writer<'h> {
     pub out: OutStream,
     /// The reference table: an object's address and its index (1-based).
     // address-key: cleared at the top of every WErr::Restart pass after any collection
-    refs: HashMap<usize, i32>,
+    refs: FxHashMap<usize, i32>,
     count: i32,
     hook: Option<Root<'h>>,
     /// The effect points' results so far, by their position in the walk.
@@ -90,7 +92,7 @@ pub(super) struct Writer<'h> {
     /// result `effects` keeps at the walk's position (`seq`) for the whole
     /// call, across restarts (a debug assertion checks the one).
     // address-key: cleared at the top of every WErr::Restart pass after any collection
-    jit: HashMap<usize, usize>,
+    jit: FxHashMap<usize, usize>,
     seq: usize,
     depth: usize,
     /// A C API stream's (`R_Serialize(s, stream)`), and how much of the
@@ -138,11 +140,11 @@ pub(super) fn serialize_to<'h>(
     debug_assert!(native.is_none() || out.chunks.is_some(), "a C API stream's output is chunked");
     let mut w = Writer {
         out,
-        refs: HashMap::new(),
+        refs: FxHashMap::default(),
         count: 0,
         hook,
         effects: Vec::new(),
-        jit: HashMap::new(),
+        jit: FxHashMap::default(),
         seq: 0,
         depth: 0,
         native,
@@ -232,7 +234,7 @@ impl Writer<'_> {
         cx: &mut Cx,
         s: Sexp,
         // address-key: scoped to one pass; dropped and rebuilt on WErr::Restart
-        reps: &mut HashMap<usize, Option<i32>>,
+        reps: &mut FxHashMap<usize, Option<i32>>,
         next: &mut i32,
     ) -> W<()> {
         // SAFETY: the caller's contract: a live BCODESXP, its CAR the code
@@ -281,7 +283,7 @@ impl Writer<'_> {
         cx: &mut Cx,
         s: Sexp,
         // address-key: scoped to one pass; dropped and rebuilt on WErr::Restart
-        reps: &mut HashMap<usize, Option<i32>>,
+        reps: &mut FxHashMap<usize, Option<i32>>,
         next: &mut i32,
     ) -> W<()> {
         cx.check_c_stack()?;
@@ -781,7 +783,9 @@ impl Writer<'_> {
                         self.out.integer(i);
                         return Ok(());
                     }
-                    if let Some(&i) = self.refs.get(&s.addr()) {
+                    if matches!(t, SYMSXP | ENVSXP | EXTPTRSXP | WEAKREFSXP)
+                        && let Some(&i) = self.refs.get(&s.addr())
+                    {
                         self.out_ref_index(i);
                         return Ok(());
                     }
@@ -899,7 +903,30 @@ impl Writer<'_> {
                                 OutStream::complexes,
                             )?;
                         }
-                        STRSXP | VECSXP | EXPRSXP => {
+                        STRSXP => {
+                            let n = s.std_len() as usize;
+                            self.write_length(n);
+                            let na = cx.na_string().as_ref().sexp();
+                            let data = s.std_data() as *const Sexp;
+                            for i in 0..n {
+                                let e = *data.add(i);
+                                if e.typ() == CHARSXP {
+                                    let flags = pack_flags(CHARSXP as i32, e.gp(), e.is_object(), false, false);
+                                    self.out.integer(flags);
+                                    if e == na {
+                                        self.out.integer(-1);
+                                    } else {
+                                        let b = e.char_bytes();
+                                        self.out.integer(b.len() as i32);
+                                        self.out.string(b);
+                                    }
+                                } else {
+                                    self.item(cx, e)?;
+                                }
+                                self.stream_out(cx)?;
+                            }
+                        }
+                        VECSXP | EXPRSXP => {
                             let n = s.std_len() as usize;
                             self.write_length(n);
                             for i in 0..n {
@@ -979,16 +1006,90 @@ impl Writer<'_> {
             return self.out_string_vec(cx, spec);
         }
         self.out.integer(ENVSXP as i32);
-        // SAFETY: a live environment reachable from the rooted object; the
-        // frame snapshot is kept by its effect point's global.
+        // SAFETY: a live environment reachable from the rooted object.
         unsafe {
             self.out.integer((s.gp() & FRAME_LOCK_MASK != 0) as i32);
             self.item(cx, robigo_heap::env::enclos(s))?;
             let r = Ref::from_sexp(s, cx);
-            let frame = if cx.env_is_hashed(r) {
-                robigo_heap::env::frame(s)
+            if cx.env_is_hashed(r) {
+                self.item(cx, robigo_heap::env::frame(s))?;
+            } else if s.has_flag(robigo_heap::slots::SLOTS) {
+                self.write_slot_frame(cx, s)?;
             } else {
-                let g = cx.global(r);
+                self.item(cx, robigo_heap::env::frame(s))?;
+            }
+            let table = cx.env_hashtab(Ref::from_sexp(s, cx)).sexp();
+            self.item(cx, table)?;
+            self.item(cx, s.attrib_raw())?;
+        }
+        Ok(())
+    }
+
+    /// Emit an unhashed slot frame directly as `LISTSXP` cells (matching
+    /// [`Cx::frame_snapshot`]'s exact listing order, binding flags, unboxed
+    /// scalars, and promise slots) without allocating a pairlist or triggering
+    /// `self.effect` / `WErr::Restart`. Falls back to `frame_snapshot` only if
+    /// an active S3-dispatch `ALIAS` slot is present.
+    ///
+    /// # Safety
+    /// `s` is a live slot-frame `ENVSXP` reachable from the rooted object, and
+    /// nothing has collected since it was read.
+    #[inline(never)]
+    unsafe fn write_slot_frame(&mut self, cx: &mut Cx, s: Sexp) -> W<()> {
+        use robigo_heap::gp::cell::{ACTIVE_BINDING, ASSIGNMENT_PENDING, BINDING_LOCK};
+        use robigo_heap::slots::*;
+
+        struct SlotEntry {
+            stamp: u32,
+            kind: u64,
+            sym: Sexp,
+            val: Sexp,
+            val_bits: u64,
+            aux: Sexp,
+            meta: u64,
+        }
+
+        // SAFETY: the caller's contract.
+        unsafe {
+            let nil = cx.nil().sexp();
+            let cap = *(s.as_ptr().add(OFF_META) as *const u64) as u32 as usize;
+            let overflow = s.sexp_at(OFF_OVERFLOW);
+            let ov_used =
+                if overflow != nil { (*(overflow.as_ptr().add(OFF_META) as *const u64) >> 32) as usize } else { 0 };
+            if cap == 0 && ov_used == 0 {
+                self.out.integer(NILVALUE_SXP);
+                return Ok(());
+            }
+            let mut entries = Vec::with_capacity(cap + ov_used);
+            let mut has_alias = false;
+            for (owner, n) in [(s, cap), (overflow, ov_used)] {
+                if n == 0 {
+                    continue;
+                }
+                for index in 0..n {
+                    let base = owner.as_ptr().add(OFF_SLOTS + index * SLOT_SIZE);
+                    let key = *(base.add(SLOT_KEY) as *const u64);
+                    let kind = key & KIND_MASK;
+                    if kind == UNBOUND {
+                        continue;
+                    }
+                    if kind == ALIAS {
+                        has_alias = true;
+                        break;
+                    }
+                    let sym = Sexp::from_ptr((key & !KIND_MASK) as usize as *mut u8);
+                    let val_bits = *(base.add(SLOT_VAL) as *const u64);
+                    let val = *(base.add(SLOT_VAL) as *const Sexp);
+                    let aux = *(base.add(SLOT_AUX) as *const Sexp);
+                    let meta = *(base.add(SLOT_META) as *const u64);
+                    entries.push(SlotEntry { stamp: meta as u32, kind, sym, val, val_bits, aux, meta });
+                }
+                if has_alias {
+                    break;
+                }
+            }
+            if has_alias {
+                let g = cx.global(Ref::from_sexp(s, cx));
                 let f = self.effect(cx, |cx, out| {
                     cx.scope(|cx, sc| {
                         let e = sc.root(cx, g.bind(cx));
@@ -996,14 +1097,83 @@ impl Writer<'_> {
                     })
                 });
                 cx.release_global(g);
-                f?
-            };
-            self.item(cx, frame)?;
-            let table = cx.env_hashtab(Ref::from_sexp(s, cx)).sexp();
-            self.item(cx, table)?;
-            self.item(cx, s.attrib_raw())?;
+                return self.item(cx, f?);
+            }
+            if entries.is_empty() {
+                self.out.integer(NILVALUE_SXP);
+                return Ok(());
+            }
+            if entries.len() > 1 {
+                entries.sort_unstable_by_key(|e| std::cmp::Reverse(e.stamp));
+            }
+            let caller = s.sexp_at(OFF_CALLER);
+            for (idx, e) in entries.iter().enumerate() {
+                if idx & 63 == 0 {
+                    cx.check_c_stack()?;
+                }
+                let gp = if e.kind == CELL {
+                    e.val.gp() & (ACTIVE_BINDING | BINDING_LOCK | ASSIGNMENT_PENDING | 15)
+                } else {
+                    let mut b = ((e.meta >> META_MISSING_SHIFT) & 3) as u16;
+                    if e.kind == ACTIVE {
+                        b |= ACTIVE_BINDING;
+                    }
+                    if e.meta & META_LOCKED != 0 {
+                        b |= BINDING_LOCK;
+                    }
+                    if e.meta & META_PENDING != 0 {
+                        b |= ASSIGNMENT_PENDING;
+                    }
+                    b
+                };
+                self.out.integer(pack_flags(LISTSXP as i32, gp, false, false, true));
+                self.item(cx, e.sym)?;
+                match e.kind {
+                    VALUE | ACTIVE => self.item(cx, e.val)?,
+                    CELL => self.item(cx, e.val.car())?,
+                    REAL => {
+                        self.out.integer(pack_flags(REALSXP as i32, 0, false, false, false));
+                        self.write_length(1);
+                        self.out.reals(&[f64::from_bits(e.val_bits)]);
+                    }
+                    INT => {
+                        self.out.integer(pack_flags(INTSXP as i32, 0, false, false, false));
+                        self.write_length(1);
+                        self.out.ints(&[e.val_bits as u32 as i32]);
+                    }
+                    LGL => {
+                        self.out.integer(pack_flags(LGLSXP as i32, 0, false, false, false));
+                        self.write_length(1);
+                        self.out.ints(&[e.val_bits as u32 as i32]);
+                    }
+                    DELAYED => {
+                        if e.meta & META_BYTECODE != 0 && e.aux.typ() != BCODESXP {
+                            return Err(cx
+                                .error("robigo: serializing a promise of byte code is not implemented yet")
+                                .into());
+                        }
+                        let prseen = ((e.meta >> META_PRSEEN_SHIFT) & 3) as u16;
+                        let penv = if e.meta & META_ORIGIN_SELF != 0 { s } else { caller };
+                        let phastag = penv != nil;
+                        self.out.integer(pack_flags(PROMSXP as i32, prseen, false, false, phastag));
+                        if phastag {
+                            self.item(cx, penv)?;
+                        }
+                        self.out.integer(UNBOUNDVALUE_SXP);
+                        self.item(cx, e.aux)?;
+                    }
+                    FORCED => {
+                        self.out.integer(pack_flags(PROMSXP as i32, 0, false, false, false));
+                        self.item(cx, e.val)?;
+                        self.item(cx, e.aux)?;
+                    }
+                    k => unreachable!("robigo: write_slot_frame on slot of kind {k}"),
+                }
+                self.stream_out(cx)?;
+            }
+            self.out.integer(NILVALUE_SXP);
+            Ok(())
         }
-        Ok(())
     }
 }
 
@@ -1029,8 +1199,8 @@ fn name_text(cx: &Cx, name: Sexp) -> Vec<u8> {
 /// nothing on the heap).
 // R: serialize.c:ScanForCircles, ScanForCircles1, AddCircleHash
 // address-key: returned map is scoped to one pass and rebuilt on WErr::Restart
-unsafe fn scan_for_circles(cx: &Cx, s: Sexp) -> HashMap<usize, Option<i32>> {
-    let mut seen: HashMap<Ref<'_>, bool> = HashMap::new();
+unsafe fn scan_for_circles(cx: &Cx, s: Sexp) -> FxHashMap<usize, Option<i32>> {
+    let mut seen: FxHashMap<Ref<'_>, bool> = FxHashMap::default();
     let mut stack = vec![s];
     while let Some(x) = stack.pop() {
         // SAFETY: the caller's contract: everything reached is live.

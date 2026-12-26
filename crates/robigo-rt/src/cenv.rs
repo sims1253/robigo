@@ -129,12 +129,175 @@ impl Table {
     }
 }
 
+/// Compact open-addressed set of immutable `SYMSXP` `sym_id()`s (storing
+/// `id + 1`, with `0` = empty). Keeps `.text` tiny (no `HashSet`
+/// monomorphization) and keys purely on integer symbol IDs.
+struct SymIdSet {
+    slots: Vec<u32>,
+    len: usize,
+}
+
+impl SymIdSet {
+    fn with_capacity(n: usize) -> SymIdSet {
+        let cap = (n.saturating_mul(2)).next_power_of_two().max(32);
+        SymIdSet { slots: vec![0; cap], len: 0 }
+    }
+
+    #[inline]
+    fn slot(key: u32, len: usize) -> usize {
+        ((key as u64).wrapping_mul(0xf135_7aea_2e62_a9c5).rotate_left(26) as usize) & (len - 1)
+    }
+
+    fn insert(&mut self, id: u32) -> bool {
+        let key = id.checked_add(1).expect("robigo: sym_id overflow");
+        if self.len * 4 >= self.slots.len() * 3 {
+            let new_cap = self.slots.len() * 2;
+            let mut next = vec![0u32; new_cap];
+            let mask = new_cap - 1;
+            for &v in &self.slots {
+                if v != 0 {
+                    let mut p = Self::slot(v, new_cap);
+                    while next[p] != 0 {
+                        p = (p + 1) & mask;
+                    }
+                    next[p] = v;
+                }
+            }
+            self.slots = next;
+        }
+        let mask = self.slots.len() - 1;
+        let mut p = Self::slot(key, self.slots.len());
+        loop {
+            let v = self.slots[p];
+            if v == 0 {
+                self.slots[p] = key;
+                self.len += 1;
+                return true;
+            }
+            if v == key {
+                return false;
+            }
+            p = (p + 1) & mask;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn contains(&self, id: u32) -> bool {
+        let key = id.wrapping_add(1);
+        let mask = self.slots.len() - 1;
+        let mut p = Self::slot(key, self.slots.len());
+        loop {
+            let v = self.slots[p];
+            if v == 0 {
+                return false;
+            }
+            if v == key {
+                return true;
+            }
+            p = (p + 1) & mask;
+        }
+    }
+}
+
+/// A compile frame's local symbols: linear `Vec` for small frames (`<= 16`),
+/// with a cold `SymIdSet` of immutable `sym_id()`s for large frames so
+/// `Cenv::find`, `add_unit_vars`, and `add_top_vars` stay O(1) per symbol.
+struct VarFrame {
+    vars: Vec<Sexp>,
+    ids: Option<Box<SymIdSet>>,
+}
+
+impl VarFrame {
+    fn new() -> VarFrame {
+        VarFrame { vars: Vec::new(), ids: None }
+    }
+
+    /// # Safety
+    /// Every element of `vars` is a live object of the current isolate.
+    unsafe fn from_vec(vars: Vec<Sexp>) -> VarFrame {
+        let ids = if vars.len() > crate::compile::LOCAL_HASH_THRESHOLD {
+            // SAFETY: caller's contract.
+            Some(unsafe { build_sym_id_set(&vars) })
+        } else {
+            None
+        };
+        VarFrame { vars, ids }
+    }
+
+    /// # Safety
+    /// Every element of `self.vars` and `extra` is a live object of the current isolate.
+    unsafe fn extend_unique(&mut self, extra: &[Sexp]) {
+        if self.ids.is_some() || self.vars.len() + extra.len() > crate::compile::LOCAL_HASH_THRESHOLD {
+            // SAFETY: caller's contract.
+            unsafe { extend_unique_sym_ids(self, extra) };
+            return;
+        }
+        for &v in extra {
+            if !self.vars.contains(&v) {
+                self.vars.push(v);
+            }
+        }
+    }
+
+    /// # Safety
+    /// `sym` is a live object of the current isolate.
+    #[inline]
+    unsafe fn contains(&self, sym: Sexp) -> bool {
+        match &self.ids {
+            // SAFETY: caller's contract: `sym` is live; every `SYMSXP` has a unique `sym_id()`.
+            Some(ids) if unsafe { sym.typ() } == SYMSXP => ids.contains(unsafe { sym.sym_id() }),
+            _ => self.vars.contains(&sym),
+        }
+    }
+}
+
+/// # Safety
+/// Every element of `vars` is live.
+#[cold]
+#[inline(never)]
+unsafe fn build_sym_id_set(vars: &[Sexp]) -> Box<SymIdSet> {
+    let mut set = SymIdSet::with_capacity(vars.len());
+    // SAFETY: caller's contract.
+    unsafe {
+        for &v in vars {
+            if v.typ() == SYMSXP {
+                set.insert(v.sym_id());
+            }
+        }
+    }
+    Box::new(set)
+}
+
+/// # Safety
+/// Every element of `frame.vars` and `extra` is live.
+#[cold]
+#[inline(never)]
+unsafe fn extend_unique_sym_ids(frame: &mut VarFrame, extra: &[Sexp]) {
+    let ids = frame.ids.get_or_insert_with(|| {
+        // SAFETY: caller's contract.
+        unsafe { build_sym_id_set(&frame.vars) }
+    });
+    // SAFETY: caller's contract.
+    unsafe {
+        for &v in extra {
+            if v.typ() == SYMSXP {
+                if ids.insert(v.sym_id()) {
+                    frame.vars.push(v);
+                }
+            } else if !frame.vars.contains(&v) {
+                frame.vars.push(v);
+            }
+        }
+    }
+}
+
 /// cmp.R's compiler environment. It holds raw environments and symbols,
 /// so it is branded with the `&'g Cx` it was made under: no collection
 /// (which needs `&mut Cx`) can happen while it lives (#738).
 pub struct Cenv<'g> {
-    units: Vec<Vec<Sexp>>,
-    top_extra: Vec<Sexp>,
+    units: Vec<VarFrame>,
+    top_extra: VarFrame,
     chain: Vec<(Sexp, FType)>,
     /// `topenv(env)` as cmp.R took it (`frameTypes`, and `getInlineInfo`'s
     /// `topenv(cntxt$env$env)`, cmp.R:1353): with the
@@ -151,7 +314,7 @@ impl<'g> Cenv<'g> {
     pub fn for_translation() -> Cenv<'g> {
         Cenv {
             units: Vec::new(),
-            top_extra: Vec::new(),
+            top_extra: VarFrame::new(),
             chain: Vec::new(),
             top: None,
             routes: false,
@@ -240,7 +403,7 @@ impl<'g> Cenv<'g> {
         }
         Ok(Cenv {
             units: Vec::new(),
-            top_extra: Vec::new(),
+            top_extra: VarFrame::new(),
             chain,
             top: Some(top),
             routes: false,
@@ -278,7 +441,7 @@ impl<'g> Cenv<'g> {
                     let n = shape.std_len() as usize;
                     let syms: Vec<Sexp> = (0..n).map(|i| *(shape.std_data() as *const Sexp).add(i)).collect();
                     let mut c = Cenv::of_env(cx, robigo_heap::env::enclos(rho))?;
-                    c.units.push(syms);
+                    c.units.push(VarFrame::from_vec(syms));
                     return Ok(c);
                 }
             }
@@ -290,18 +453,16 @@ impl<'g> Cenv<'g> {
     /// Each of `vars` is a live symbol (symbols are immortal) of the isolate
     /// this environment compiles for.
     pub unsafe fn add_top_vars(&mut self, vars: Vec<Sexp>) {
-        for v in vars {
-            if !self.top_extra.contains(&v) {
-                self.top_extra.push(v);
-            }
-        }
+        // SAFETY: caller's contract.
+        unsafe { self.top_extra.extend_unique(&vars) };
     }
 
     /// # Safety
     /// Each of `vars` is a live symbol (symbols are immortal) of the isolate
     /// this environment compiles for.
     pub unsafe fn push_unit(&mut self, vars: Vec<Sexp>) {
-        self.units.push(vars);
+        // SAFETY: caller's contract.
+        self.units.push(unsafe { VarFrame::from_vec(vars) });
     }
 
     /// # Safety
@@ -309,31 +470,29 @@ impl<'g> Cenv<'g> {
     /// this environment compiles for.
     pub unsafe fn add_unit_vars(&mut self, vars: &[Sexp]) {
         let u = self.units.last_mut().expect("robigo: no function frame to add to");
-        for &v in vars {
-            if !u.contains(&v) {
-                u.push(v);
-            }
-        }
+        // SAFETY: caller's contract.
+        unsafe { u.extend_unique(vars) };
     }
 
     pub fn pop_unit(&mut self) -> Vec<Sexp> {
-        self.units.pop().expect("robigo: no function frame to pop")
+        self.units.pop().expect("robigo: no function frame to pop").vars
     }
 
     pub fn unit(&self) -> &[Sexp] {
-        self.units.last().map_or(&[], |u| &u[..])
+        self.units.last().map_or(&[], |u| &u.vars[..])
     }
 
     /// # Safety
     /// `sym` is a symbol of `cx`'s isolate.
     // R: cmp.R:findCenvVar
     pub unsafe fn find(&self, cx: &Cx, sym: Sexp) -> Found {
-        if self.units.iter().any(|u| u.contains(&sym)) {
+        // SAFETY: caller's contract.
+        if self.units.iter().any(|u| unsafe { u.contains(sym) }) {
             return Found::Local;
         }
         for (j, &(env, ft)) in self.chain.iter().enumerate() {
             // SAFETY: the caller's contract; the chain is live.
-            if (j == 0 && self.top_extra.contains(&sym)) || unsafe { exists_in_frame(cx, env, sym) } {
+            if (j == 0 && unsafe { self.top_extra.contains(sym) }) || unsafe { exists_in_frame(cx, env, sym) } {
                 return if ft == FType::Local { Found::Local } else { Found::In(env, ft) };
             }
         }
@@ -1794,8 +1953,12 @@ unsafe fn warning_call(cx: &Cx, at: CompileWarning) -> Result<Sexp, NeedGc> {
 /// The elements of `elist` are live.
 unsafe fn find_locals_list1(cx: &Cx, st: &RtState, elist: &[Sexp], shadowed: &[Sexp]) -> Result<Vec<Sexp>, Need> {
     let mut vars: Vec<Sexp> = Vec::new();
+    let mut seen: Option<Box<crate::compile::PosMap<Ref<'_>, u16>>> = None;
     let mut add = |v: Sexp| {
-        if !vars.contains(&v) {
+        if vars.len() > crate::compile::LOCAL_HASH_THRESHOLD {
+            // SAFETY: `vars` and `v` are live symbols in `cx`'s isolate.
+            unsafe { crate::compile::push_unique_sexp_hashed(cx, &mut vars, &mut seen, v) };
+        } else if !vars.contains(&v) {
             vars.push(v);
         }
     };
