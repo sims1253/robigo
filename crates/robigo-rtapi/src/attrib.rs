@@ -664,7 +664,8 @@ pub(crate) fn sort_vector_in_place(cx: &mut Cx, x: Root<'_>, decreasing: bool) -
         unsafe { sx.clear_sorted_meta() };
     }
     if ty == STRSXP {
-        cx.invalidate_name_cache(sx);
+        // SAFETY: a live vector of this isolate.
+        cx.forget_name_cache(unsafe { Ref::from_sexp(sx, cx) });
     }
     match ty {
         LGLSXP | INTSXP => {
@@ -815,7 +816,8 @@ fn copy_vector_impl(cx: &mut Cx, dst: Root<'_>, src: Root<'_>, byrow: Option<(us
             };
             // SAFETY: a live standard vector.
             unsafe { ds.clear_sorted_meta() };
-            cx.invalidate_name_cache(ds);
+            // SAFETY: a live vector of this isolate.
+            cx.forget_name_cache(unsafe { Ref::from_sexp(ds, cx) });
             // SAFETY: live standard STRSXP of length `ns`; no safepoints in loop.
             let ddata = unsafe { ds.std_data().cast::<Sexp>() };
             for k in 0..ns {
@@ -844,7 +846,8 @@ fn copy_vector_impl(cx: &mut Cx, dst: Root<'_>, src: Root<'_>, byrow: Option<(us
         unsafe { ds.clear_sorted_meta() };
     }
     if dt == STRSXP {
-        cx.invalidate_name_cache(ds);
+        // SAFETY: a live vector of this isolate.
+        cx.forget_name_cache(unsafe { Ref::from_sexp(ds, cx) });
     }
     match dt {
         LGLSXP => {
