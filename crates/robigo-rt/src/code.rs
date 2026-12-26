@@ -2727,6 +2727,40 @@ pub unsafe fn decode(code: Sexp) -> Built {
     }
 }
 
+/// Cold O(N + M) slot indexer used when `syms.len() > LOCAL_HASH_THRESHOLD`.
+///
+/// Takes `sym_of` by trait object so this helper is compiled once into
+/// `.text.cold` across all `index_slots` callers.
+///
+/// # Safety
+/// `ins` points to `n` instructions; `syms` and every `sym_of(e)` are live
+/// symbols in `cx`'s isolate.
+#[cold]
+#[inline(never)]
+unsafe fn index_slots_hashed(cx: &Cx, ins: *mut Ins, n: usize, syms: &[Sexp], sym_of: &dyn Fn(usize) -> Sexp) {
+    let mut map: crate::compile::PosMap<robigo_rtcore::Ref<'_>, u16> =
+        crate::compile::PosMap::with_capacity_and_hasher(syms.len(), Default::default());
+    for (at, &s) in syms.iter().enumerate() {
+        let slot = if at < u16::MAX as usize { at as u16 + 1 } else { 0 };
+        // SAFETY: caller's contract: every symbol in `syms` is live in `cx`'s isolate.
+        let r = unsafe { robigo_rtcore::Ref::from_sexp(s, cx) };
+        map.entry(r).or_insert(slot);
+    }
+    // SAFETY: caller's contract: `ins` points to `n` instructions and `sym_of(e)` is live.
+    unsafe {
+        for k in 0..n {
+            let i = &mut *ins.add(k);
+            if matches!(i.op, crate::ir::Op::GetVar | crate::ir::Op::GetVarMissOk | crate::ir::Op::SetVar) {
+                let sym = robigo_rtcore::Ref::from_sexp(sym_of(i.e as usize), cx);
+                i.f = map.get(&sym).copied().unwrap_or(0);
+            } else if i.op == crate::ir::Op::GetFun {
+                let sym = robigo_rtcore::Ref::from_sexp(sym_of(i.e as usize), cx);
+                i.f = u16::from(!map.contains_key(&sym));
+            }
+        }
+    }
+}
+
 /// Write each `GetVar`, `GetVarMissOk` and `SetVar` instruction's slot index (plus one)
 /// into its `f`: the position of its symbol (`sym_of(e)`) in `shape`, or 0
 /// when the symbol has no slot there (or `shape` is R_NilValue). The VM
@@ -2744,6 +2778,10 @@ unsafe fn index_slots(cx: &Cx, ins: *mut Ins, n: usize, shape: Sexp, sym_of: imp
         } else {
             std::slice::from_raw_parts(shape.std_data() as *const Sexp, shape.std_len() as usize)
         };
+        if syms.len() > crate::compile::LOCAL_HASH_THRESHOLD && syms.len().saturating_mul(n) > 8192 {
+            index_slots_hashed(cx, ins, n, syms, &sym_of);
+            return;
+        }
         for k in 0..n {
             let i = &mut *ins.add(k);
             if matches!(i.op, crate::ir::Op::GetVar | crate::ir::Op::GetVarMissOk | crate::ir::Op::SetVar) {
@@ -2802,8 +2840,11 @@ pub unsafe fn reshape(cx: &Cx, code: Sexp, formals: Sexp) -> Result<Sexp, NeedGc
             ftags.push(f.tag());
             f = f.cdr();
         }
-        let locals: Vec<Sexp> =
-            (0..old_shape.std_len() as usize).map(|i| el(old_shape, i)).filter(|s| !ftags.contains(s)).collect();
+        let locals: Vec<Sexp> = if ftags.len() > crate::compile::LOCAL_HASH_THRESHOLD {
+            filter_formals_hashed(cx, old_shape, &ftags)
+        } else {
+            (0..old_shape.std_len() as usize).map(|i| el(old_shape, i)).filter(|s| !ftags.contains(s)).collect()
+        };
         let shape = make_shape(cx, formals, &locals)?;
         cx.mark_code_source(robigo_rtcore::Ref::from_sexp(formals, cx), CodeSource::Formals);
         copy_closure_code(cx, code, formals, shape, shape)
@@ -2868,8 +2909,15 @@ pub unsafe fn adopt_shape(cx: &Cx, code: Sexp, shape: Sexp) -> bool {
             f = f.cdr();
         }
         let syms = |x: Sexp, k: usize| (0..k).map(move |i| el(x, i));
-        if m < n || (0..nf).any(|i| el(own, i) != el(shape, i)) || syms(own, n).any(|s| !syms(shape, m).any(|t| t == s))
-        {
+        if m < n || (0..nf).any(|i| el(own, i) != el(shape, i)) {
+            return false;
+        }
+        let contains_all = if m > crate::compile::LOCAL_HASH_THRESHOLD && n > 16 {
+            shape_contains_all_hashed(cx, own, n, shape, m)
+        } else {
+            !syms(own, n).any(|s| !syms(shape, m).any(|t| t == s))
+        };
+        if !contains_all {
             return false;
         }
         if m != n || (0..n).any(|i| el(own, i) != el(shape, i)) {
@@ -3153,6 +3201,42 @@ fn other(p: Profile) -> Profile {
     match p {
         Profile::Eval => Profile::Bc,
         Profile::Bc => Profile::Eval,
+    }
+}
+
+/// # Safety
+/// `old_shape` is a live VECSXP of symbols and `ftags` are live symbols.
+#[cold]
+#[inline(never)]
+unsafe fn filter_formals_hashed(cx: &Cx, old_shape: Sexp, ftags: &[Sexp]) -> Vec<Sexp> {
+    let mut fset: crate::compile::PosMap<robigo_rtcore::Ref<'_>, u16> =
+        crate::compile::PosMap::with_capacity_and_hasher(ftags.len(), Default::default());
+    // SAFETY: caller's contract.
+    unsafe {
+        for &t in ftags {
+            fset.insert(robigo_rtcore::Ref::from_sexp(t, cx), 0);
+        }
+        let n = old_shape.std_len() as usize;
+        let ptr = old_shape.std_data() as *const Sexp;
+        (0..n).map(|i| *ptr.add(i)).filter(|&s| !fset.contains_key(&robigo_rtcore::Ref::from_sexp(s, cx))).collect()
+    }
+}
+
+/// # Safety
+/// `own` and `shape` are live VECSXPs of at least `n` and `m` symbols.
+#[cold]
+#[inline(never)]
+unsafe fn shape_contains_all_hashed(cx: &Cx, own: Sexp, n: usize, shape: Sexp, m: usize) -> bool {
+    let mut set: crate::compile::PosMap<robigo_rtcore::Ref<'_>, u16> =
+        crate::compile::PosMap::with_capacity_and_hasher(m, Default::default());
+    // SAFETY: caller's contract.
+    unsafe {
+        let sp = shape.std_data() as *const Sexp;
+        for i in 0..m {
+            set.insert(robigo_rtcore::Ref::from_sexp(*sp.add(i), cx), 0);
+        }
+        let op = own.std_data() as *const Sexp;
+        (0..n).all(|i| set.contains_key(&robigo_rtcore::Ref::from_sexp(*op.add(i), cx)))
     }
 }
 
