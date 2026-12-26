@@ -128,6 +128,8 @@ impl BzRead {
     /// Read at least `need` bytes into `dst`, using a 32 KiB read-ahead buffer
     /// for small reads so streaming readers (e.g. `readRDS`) don't invoke
     /// bzip2 decompression 4 bytes at a time. Returns `(got_need, extra, magic_warn)`.
+    /// When fewer than `need` bytes are available, `dst` is left unchanged and
+    /// all buffered and newly decoded bytes remain in `obuf` for later reads.
     pub(super) fn read_buffered(&mut self, need: usize, dst: &mut Vec<u8>) -> Result<(usize, usize, bool), ()> {
         const CHUNK: usize = 32 * 1024;
         let avail = self.oend - self.opos;
@@ -143,47 +145,71 @@ impl BzRead {
             self.opos += take;
             return Ok((need, take - need, false));
         }
-        if dst.try_reserve(need).is_err() {
-            return Err(());
-        }
-        if avail > 0 {
-            dst.extend_from_slice(&self.obuf[self.opos..self.oend]);
-            self.opos = 0;
-            self.oend = 0;
-        }
+        // Check deferred magic warning before draining `obuf`, so buffered
+        // bytes remain readable on subsequent calls if this read fails short.
         if self.ahead_magic_warn {
             self.ahead_magic_warn = false;
             return Ok((avail, 0, true));
         }
-        let rem = need - avail;
-        if rem >= CHUNK {
+        if need > CHUNK {
             let start = dst.len();
-            dst.resize(start + rem, 0);
-            let (got, warn) = self.read_raw_into(&mut dst[start..]);
-            dst.truncate(start + got);
+            if dst.try_reserve(need).is_err() {
+                return Err(());
+            }
+            if avail > 0 {
+                dst.extend_from_slice(&self.obuf[self.opos..self.oend]);
+            }
+            let rem = need - avail;
+            let fill_start = dst.len();
+            dst.resize(fill_start + rem, 0);
+            let (got, warn) = self.read_raw_into(&mut dst[fill_start..]);
+            if got == rem {
+                self.opos = 0;
+                self.oend = 0;
+                return Ok((need, 0, warn));
+            }
+            if got > 0 {
+                let total = avail + got;
+                let mut saved = Vec::new();
+                if saved.try_reserve_exact(total).is_ok() {
+                    saved.extend_from_slice(&dst[start..start + total]);
+                    self.obuf = saved;
+                    self.opos = 0;
+                    self.oend = total;
+                }
+            }
+            dst.truncate(start);
             return Ok((avail + got, 0, warn));
         }
         if self.obuf.len() < CHUNK {
             self.obuf.resize(CHUNK, 0);
         }
-        // Temporarily take `obuf` out? No, split borrow by moving Vec locally.
+        if avail > 0 && self.opos > 0 {
+            self.obuf.copy_within(self.opos..self.oend, 0);
+        }
+        self.opos = 0;
+        self.oend = avail;
         let mut obuf = std::mem::take(&mut self.obuf);
-        let (got, warn) = self.read_raw_into(&mut obuf[..CHUNK]);
+        let (got, warn) = self.read_raw_into(&mut obuf[avail..CHUNK]);
         self.obuf = obuf;
-        if got >= rem {
+        let total = avail + got;
+        self.oend = total;
+        if total >= need {
             if warn {
                 self.ahead_magic_warn = true;
             }
-            let take = if dst.try_reserve(got).is_ok() { got } else { rem };
+            let take = if dst.try_reserve(total).is_ok() {
+                total
+            } else if dst.try_reserve(need).is_ok() {
+                need
+            } else {
+                return Err(());
+            };
             dst.extend_from_slice(&self.obuf[..take]);
             self.opos = take;
-            self.oend = got;
-            Ok((need, take - rem, false))
+            Ok((need, take - need, false))
         } else {
-            dst.extend_from_slice(&self.obuf[..got]);
-            self.opos = 0;
-            self.oend = 0;
-            Ok((avail + got, 0, warn))
+            Ok((total, 0, warn))
         }
     }
 
