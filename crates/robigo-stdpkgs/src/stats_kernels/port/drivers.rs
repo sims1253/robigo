@@ -9,7 +9,6 @@ use super::util::{
 };
 
 // R: portsrc.f:DRMNG
-#[cold]
 #[allow(clippy::too_many_arguments)]
 pub fn drmng<Cb: PortCallbacks>(
     d: &mut [f64],
@@ -430,7 +429,6 @@ pub fn drmng<Cb: PortCallbacks>(
 }
 
 // R: portsrc.f:DRMNGB
-#[cold]
 #[allow(clippy::too_many_arguments)]
 pub fn drmngb<Cb: PortCallbacks>(
     b: &[f64],
@@ -953,7 +951,6 @@ pub fn drmngb<Cb: PortCallbacks>(
 }
 
 // R: portsrc.f:DRMNF
-#[cold]
 #[allow(clippy::too_many_arguments)]
 pub fn drmnf<Cb: PortCallbacks>(
     d: &mut [f64],
@@ -1083,7 +1080,6 @@ pub fn drmnf<Cb: PortCallbacks>(
 }
 
 // R: portsrc.f:DRMNFB
-#[cold]
 #[allow(clippy::too_many_arguments)]
 pub fn drmnfb<Cb: PortCallbacks>(
     b: &[f64],
@@ -1220,7 +1216,6 @@ pub fn drmnfb<Cb: PortCallbacks>(
 }
 
 // R: portsrc.f:DRMNH
-#[cold]
 #[allow(clippy::too_many_arguments)]
 pub fn drmnh<Cb: PortCallbacks>(
     d: &mut [f64],
@@ -1644,7 +1639,6 @@ pub fn drmnh<Cb: PortCallbacks>(
 }
 
 // R: portsrc.f:DRMNHB
-#[cold]
 #[allow(clippy::too_many_arguments)]
 pub fn drmnhb<Cb: PortCallbacks>(
     b: &[f64],
@@ -2175,7 +2169,6 @@ pub fn drmnhb<Cb: PortCallbacks>(
 }
 
 // R: port.c:nlminb_iterate
-#[cold]
 #[allow(clippy::too_many_arguments)]
 pub fn nlminb_iterate<Cb: PortCallbacks>(
     b: Option<&[f64]>,

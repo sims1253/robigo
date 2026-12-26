@@ -67,6 +67,11 @@ pub enum Flow {
     Ret,
     RegionEnd,
     Return,
+    /// At a back-edge of an `Eval` loop, to be looked at
+    /// ([`crate::eval_tier::back_edge`]). Only the loop's own region run sees
+    /// it (`call.rs`'s `loop_context`): `Eval` code's loops all have one, and
+    /// [`exec_from_pc`] resumes inside a loop in byte code only.
+    BackEdge,
 }
 
 impl Act {
@@ -277,6 +282,34 @@ fn not_an_object(r: Reg) -> ! {
 /// by the caller for the call; `out` is an empty value-stack slot of this
 /// isolate that stays live.
 pub unsafe fn exec(cx: &mut Cx, code: Sexp, rho: Sexp, out: NonNull<Slot>, body: bool, unboxed: bool) -> RResult<bool> {
+    // SAFETY: the caller's contract.
+    unsafe { exec_in::<false>(cx, code, rho, out, body, unboxed) }
+}
+
+/// [`exec`] of a loop's `Bc` code in place of `Eval` code
+/// ([`crate::eval_tier`]): `R_BCIntActive` stays 0, so `error()` and
+/// `warning()` report what they do from the AST.
+///
+/// # Safety
+/// As for [`exec`].
+pub(crate) unsafe fn exec_as_eval(cx: &mut Cx, code: Sexp, rho: Sexp, out: NonNull<Slot>) -> RResult<bool> {
+    // SAFETY: the caller's contract.
+    unsafe { exec_in::<true>(cx, code, rho, out, false, false) }
+}
+
+/// [`exec`], and with `AS_EVAL` [`exec_as_eval`].
+///
+/// # Safety
+/// As for [`exec`].
+#[inline(always)]
+unsafe fn exec_in<const AS_EVAL: bool>(
+    cx: &mut Cx,
+    code: Sexp,
+    rho: Sexp,
+    out: NonNull<Slot>,
+    body: bool,
+    unboxed: bool,
+) -> RResult<bool> {
     // (`Ret` leaves a scalar unboxed on `unboxed` alone: only a closure's
     // body may have it)
     debug_assert!(body || !unboxed, "robigo: an unboxed result for code that is not a closure's body");
@@ -324,7 +357,7 @@ pub unsafe fn exec(cx: &mut Cx, code: Sexp, rho: Sexp, out: NonNull<Slot>, body:
         }
         cx.safepoint(Safepoint::Entry)?;
         // R_BCIntActive: set by bcEval, cleared by eval
-        let flow = cx.bc_activation(v.profile == Profile::Bc, |cx| act.execute(cx, 0))?;
+        let flow = cx.bc_activation(!AS_EVAL && v.profile == Profile::Bc, |cx| act.execute(cx, 0))?;
         if flow == Flow::Return && v.profile == Profile::Eval {
             // R: eval.c:do_return, findcontext's longjmp to the function's
             // record (the innermost now) restores R_PPStackTop
@@ -403,6 +436,7 @@ pub unsafe fn exec_from_pc(
             _ => {}
         }
         let flow = cx.bc_activation(v.profile == Profile::Bc, |cx| act.execute(cx, start_pc))?;
+        debug_assert_ne!(flow, Flow::BackEdge, "robigo: `Eval` code resumed inside a loop");
         if flow == Flow::Return && v.profile == Profile::Eval {
             cx.pp_restore_innermost();
         }
@@ -419,7 +453,7 @@ pub unsafe fn exec_from_pc(
 /// excess where GNU R's AST runs code there (robigo_rtcore's ppacct). Byte
 /// code keeps the excess its activation started with.
 #[inline(always)]
-fn pp_point(cx: &Cx, act: &Act, v: &View, pc: usize) {
+pub(crate) fn pp_point(cx: &Cx, act: &Act, v: &View, pc: usize) {
     if v.profile == Profile::Eval {
         // SAFETY: `pc` is an instruction of the live `Eval` code.
         cx.set_pp_excess(act.e0 + unsafe { v.ppk(pc) });
@@ -1164,6 +1198,8 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                         let (next_pc, ticked) = crate::eval::bc_tick_backjmp(cx, act, i.target(), pc - 1, i.c)?;
                         moved |= ticked;
                         next_pc
+                    } else if crate::eval_tier::tick(cx, pc - 1) {
+                        return Ok(Flow::BackEdge);
                     } else {
                         i.target()
                     };

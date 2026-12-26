@@ -6,7 +6,6 @@ use robigo_rtcore::types::REALSXP;
 use robigo_rtcore::{Cx, RResult, Root, Scope, Sexp};
 
 // R: stats/src/lm.c:Cdqrls
-#[cold]
 pub fn cdqrls(cx: &mut Cx, s: Scope<'_>, sx: Root<'_>, sy: Root<'_>, stol: Root<'_>, schk: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let rtol = as_real(cx, stol)?;
@@ -115,7 +114,6 @@ pub fn cdqrls(cx: &mut Cx, s: Scope<'_>, sx: Root<'_>, sy: Root<'_>, stol: Root<
 }
 
 // R: stats/src/influence.c:influence
-#[cold]
 pub fn influence(cx: &mut Cx, s: Scope<'_>, mqr: Root<'_>, se: Root<'_>, stol: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let Some(sqr) = get_list_element(cx, s, mqr, b"qr") else {

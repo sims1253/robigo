@@ -1903,7 +1903,7 @@ impl CompiledOptClosure {
         }
         // SAFETY: `fun` is a live `CLOSXP`; `tag()` is its `CLOENV`.
         let enclos = unsafe { fun.tag() };
-        self.guard_syms.iter().all(|&sym| super::loops::base_guard_ok(cx, sym, enclos))
+        self.guard_syms.iter().all(|&sym| super::base_guard_ok(cx, sym, enclos))
     }
 }
 

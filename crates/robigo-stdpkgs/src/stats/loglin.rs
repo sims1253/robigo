@@ -2,7 +2,6 @@ use super::common::*;
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Cx, RResult, Root, Scope, Sexp};
 
-#[cold]
 fn collap(nvar: usize, x: &[f64], y: &mut [f64], locy: usize, dim: &[i32], config: &[i32]) {
     let mut size = vec![0usize; nvar + 1];
     let mut coord = vec![0i32; nvar];
@@ -48,7 +47,6 @@ fn collap(nvar: usize, x: &[f64], y: &mut [f64], locy: usize, dim: &[i32], confi
     }
 }
 
-#[cold]
 #[allow(clippy::too_many_arguments)]
 fn adjust(nvar: usize, x: &mut [f64], y: &[f64], z: &[f64], locz: usize, dim: &[i32], config: &[i32], d: &mut f64) {
     let mut size = vec![0usize; nvar + 1];
@@ -103,7 +101,6 @@ fn adjust(nvar: usize, x: &mut [f64], y: &[f64], z: &[f64], locz: usize, dim: &[
     }
 }
 
-#[cold]
 #[allow(clippy::too_many_arguments)]
 fn loglin_core(
     cx: &mut Cx,
@@ -216,7 +213,6 @@ fn loglin_core(
 }
 
 // R: stats/src/loglin.c:LogLin
-#[cold]
 #[allow(clippy::too_many_arguments)]
 pub fn log_lin(
     cx: &mut Cx,

@@ -64,7 +64,6 @@ fn read_seed7(cx: &mut Cx, x: Root<'_>) -> RResult<[i32; 7]> {
 }
 
 // R: parallel/src/rngstream.c:nextStream
-#[cold]
 pub fn next_stream<'s>(cx: &mut Cx, s: Scope<'s>, x: Root<'_>) -> RResult<Root<'s>> {
     safepoint(cx)?;
     let seed = read_seed7(cx, x)?;
@@ -73,7 +72,6 @@ pub fn next_stream<'s>(cx: &mut Cx, s: Scope<'s>, x: Root<'_>) -> RResult<Root<'
 }
 
 // R: parallel/src/rngstream.c:nextSubStream
-#[cold]
 pub fn next_sub_stream<'s>(cx: &mut Cx, s: Scope<'s>, x: Root<'_>) -> RResult<Root<'s>> {
     safepoint(cx)?;
     let seed = read_seed7(cx, x)?;

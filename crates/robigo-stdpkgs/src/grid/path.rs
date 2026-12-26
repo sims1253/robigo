@@ -6,7 +6,6 @@ use crate::ge::{GContext, ge_host};
 use robigo_rtcore::{Cx, RResult, Root, Scope, Sexp};
 
 // R: grid/src/path.c:L_stroke
-#[cold]
 pub fn l_stroke(cx: &mut Cx, s: Scope<'_>, path: Root<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     let currentgp = grid_state_element(cx, s, dd, GSS_GPAR);
@@ -25,7 +24,6 @@ pub fn l_stroke(cx: &mut Cx, s: Scope<'_>, path: Root<'_>) -> RResult<Sexp> {
 }
 
 // R: grid/src/path.c:L_fill
-#[cold]
 pub fn l_fill(cx: &mut Cx, s: Scope<'_>, path: Root<'_>, rule: Root<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     let gp_orig = grid_state_element(cx, s, dd, GSS_GPAR);
@@ -52,7 +50,6 @@ pub fn l_fill(cx: &mut Cx, s: Scope<'_>, path: Root<'_>, rule: Root<'_>) -> RRes
 }
 
 // R: grid/src/path.c:L_fillStroke
-#[cold]
 pub fn l_fill_stroke(cx: &mut Cx, s: Scope<'_>, path: Root<'_>, rule: Root<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     let gp_orig = grid_state_element(cx, s, dd, GSS_GPAR);

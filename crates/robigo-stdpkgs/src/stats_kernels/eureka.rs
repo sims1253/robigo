@@ -8,7 +8,6 @@
 /// - `var`: output innovations variance vector of length `>= lr`.
 /// - `a`: scratch workspace of length `>= lr`.
 // R: eureka.f:eureka
-#[cold]
 pub fn eureka(lr: usize, r: &[f64], g: &[f64], f: &mut [f64], var: &mut [f64], a: &mut [f64]) {
     if lr == 0 {
         return;

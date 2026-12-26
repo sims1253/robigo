@@ -6481,6 +6481,13 @@ fn append_outtext_lines(cx: &mut Cx, data_root: Root<'_>, pending: &[Vec<u8>], a
     })
 }
 
+/// Unlock an output `textConnection`'s variable. The user may have removed
+/// it: a write makes it again, and nothing is reported.
+// R: connections.c:text_vfprintf, outtext_close
+fn unlock_outtext(cx: &mut Cx, sym: Root<'_>, env: Root<'_>) -> RResult<()> {
+    if cx.exists_var_in_frame(env, sym)? { cx.unlock_binding(sym, env) } else { Ok(()) }
+}
+
 /// Sync an output `textConnection`'s bound R variable in its target
 /// environment (locking it, as GNU R's `text_vfprintf` does on each newline).
 // R: connections.c:text_vfprintf
@@ -6520,7 +6527,7 @@ pub(crate) fn sync_outtext_slot(cx: &mut Cx, n: i32) -> RResult<()> {
                     new_data_g = Some(cx.global(data_root.bind(cx)));
                 }
                 if replaced || !bound_matches {
-                    let _ = cx.unlock_binding(sym, env);
+                    unlock_outtext(cx, sym, env)?;
                     cx.define_var(sym, data_root, env)?;
                     cx.lock_binding_growable(sym, env)?;
                 } else if !cx.binding_is_locked(sym, env).unwrap_or(false) {
@@ -6608,7 +6615,7 @@ fn close_outtext(cx: &mut Cx, c: &mut Conn, release: bool) -> RResult<()> {
                     if replaced {
                         new_data_g = Some(cx.global(data_root.bind(cx)));
                     }
-                    let _ = cx.unlock_binding(sym, env);
+                    unlock_outtext(cx, sym, env)?;
                     if replaced || !bound_matches {
                         cx.define_var(sym, data_root, env)?;
                     }
@@ -6620,7 +6627,7 @@ fn close_outtext(cx: &mut Cx, c: &mut Conn, release: bool) -> RResult<()> {
                     }
                 }
             } else if let Some((env, sym)) = binding_roots {
-                let _ = cx.unlock_binding(sym, env);
+                unlock_outtext(cx, sym, env)?;
             }
             Ok(())
         });

@@ -381,7 +381,6 @@ fn in_chull(n: usize, x: &[f64]) -> Vec<i32> {
 }
 
 // R: chull.c:chull
-#[cold]
 pub fn chull_impl(
     cx: &mut robigo_rtcore::Cx,
     s: robigo_rtcore::Scope<'_>,

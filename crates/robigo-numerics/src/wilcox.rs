@@ -4,309 +4,287 @@ use super::gamma::{choose, lchoose};
 use super::*;
 use std::cell::RefCell;
 
-/// Cached Loeffler recurrence tables for `cwilcox(k, m, n)` and cumulative
-/// sums `sum_{i=0..=k} w[i] / choose(m + n, n)` for one `(m, n)` pair (`m <= n`).
+/// wilcox.c's static table: one half of the distribution for the sizes it
+/// was made for, filled up to `w.len() - 1` (`max_k`).
 ///
-/// R: nmath/wilcox.c (`w`, `sigma`, `allocated_m`, `allocated_n`, `max_k`).
-struct WilcoxCache {
+/// GNU R keeps it from one element of `x`, `m` and `n` to the next (the R
+/// wrappers free it, [`wilcox_free`]) and makes a new one only for a larger
+/// `m` or `n`: a call for smaller sizes reads what the larger ones filled.
+/// The results show it, so robigo keeps it as long.
+struct Table {
     m: i32,
     n: i32,
-    max_k: i32,
     w: Vec<f64>,
     sigma: Vec<i32>,
-    cdf_c: f64,
+    /// How much of `w` GNU R would have filled. [`Table::first`] looks
+    /// further ahead, for the sizes `by`; other sizes do not see that.
+    filled: usize,
+    by: (i32, i32),
+    /// Running sums of `w[i] / cdf_c`, for as long as calls divide by the
+    /// same `cdf_c`: `[pq]wilcox` add these up again for every element.
     cdf: Vec<f64>,
+    cdf_c: f64,
 }
 
-impl WilcoxCache {
-    const fn new() -> Self {
-        Self { m: 0, n: 0, max_k: -1, w: Vec::new(), sigma: Vec::new(), cdf_c: 0.0, cdf: Vec::new() }
-    }
+/// An allocation that failed: elements, bytes each.
+type NoMemory = (u64, u64);
 
-    fn clear(&mut self) {
-        self.m = 0;
-        self.n = 0;
-        self.max_k = -1;
-        self.w = Vec::new();
-        self.sigma = Vec::new();
-        self.cdf_c = 0.0;
-        self.cdf = Vec::new();
-    }
+const EMPTY: Table =
+    Table { m: 0, n: 0, w: Vec::new(), sigma: Vec::new(), filled: 0, by: (0, 0), cdf: Vec::new(), cdf_c: 0.0 };
 
-    /// R: nmath/wilcox.c:w_init_maybe
-    fn init_maybe(&mut self, i: i32, j: i32) -> Result<(), (u64, u64)> {
-        debug_assert!(i > 0 && j > 0 && i <= j);
-        if self.m == i && self.n == j && !self.w.is_empty() {
+thread_local! {
+    static TABLE: RefCell<Table> = const { RefCell::new(EMPTY) };
+}
+
+/// Free the table the last `[dpq]wilcox` left.
+// R: nmath/wilcox.c:wilcox_free
+pub fn wilcox_free() {
+    TABLE.with_borrow_mut(|t| *t = EMPTY);
+}
+
+impl Table {
+    /// Keeps the table unless `m` or `n` is larger than it was made for.
+    // R: nmath/wilcox.c:w_init_maybe
+    fn init(&mut self, m: i32, n: i32) -> Result<(), NoMemory> {
+        if m <= self.m && n <= self.n {
+            if self.by != (m, n) {
+                self.by = (m, n);
+                self.w.truncate(self.filled);
+                self.sigma.truncate(self.filled);
+                self.cdf.truncate(self.filled);
+            }
             return Ok(());
         }
-        let u = (i as u64).saturating_mul(j as u64);
-        let nelem = u / 2 + 1;
-        self.clear();
-        if nelem > usize::MAX as u64 {
-            return Err((nelem, 8));
-        }
-        let len = nelem as usize;
-        let mut w = Vec::new();
-        if w.try_reserve_exact(len).is_err() {
-            return Err((nelem, 8));
-        }
-        let mut sigma = Vec::new();
-        if sigma.try_reserve_exact(len).is_err() {
-            return Err((nelem, 4));
-        }
-        w.resize(len, 0.0);
-        sigma.resize(len, 0);
-        self.w = w;
-        self.sigma = sigma;
-        self.m = i;
-        self.n = j;
-        self.max_k = -1;
+        *self = EMPTY;
+        let len = m as u64 * n as u64 / 2 + 1;
+        let room = usize::try_from(len).map_err(|_| (len, 8))?;
+        self.w.try_reserve_exact(room).map_err(|_| (len, 8))?;
+        self.sigma.try_reserve_exact(room).map_err(|_| (len, 4))?;
+        (self.m, self.n) = (m, n);
+        self.by = (m, n);
         Ok(())
     }
 
-    /// R: nmath/wilcox.c:w_fill_to_k + cwilcox_sigma
-    ///
-    /// Lazily extends `sigma` and `w` through `new_k`. The divisor sum
-    /// `cwilcox_sigma(k, m, n) = sum_{d|k, d<=m} d - sum_{d|k, n<d<=m+n} d`
-    /// is computed over `[max_k + 1 ..= new_k]` by sieving multiples of `d`,
-    /// producing exact integer values identical to GNU R's per-k trial division.
-    fn fill_to_k(&mut self, new_k: i32) {
-        if new_k <= self.max_k {
+    // R: nmath/wilcox.c:w_fill_to_k
+    fn fill_to(&mut self, m: i32, n: i32, k: usize) {
+        let from = self.w.len();
+        if k < from {
             return;
         }
-        let start = (self.max_k + 1) as usize;
-        let end = new_k as usize;
-        let m = self.m as usize;
-        let n = self.n as usize;
-
-        let lo = start.max(1);
-        if lo <= end {
-            let iter1 = m.min(end);
-            for d in 1..=iter1 {
-                let mut mult = lo.div_ceil(d) * d;
-                let di = d as i32;
-                while mult <= end {
-                    self.sigma[mult] += di;
-                    mult += d;
+        // cwilcox_sigma(k): the divisors of `k` up to `m`, less those from
+        // `n + 1` to `m + n`; here by the multiples of each divisor
+        self.sigma.resize(k + 1, 0);
+        let (m, n) = (m as usize, n as usize);
+        let mut sieve = |divisors: std::ops::RangeInclusive<usize>, sign: i32| {
+            for d in divisors {
+                for i in (from.max(1).div_ceil(d) * d..=k).step_by(d) {
+                    self.sigma[i] += sign * d as i32;
                 }
             }
-            let iter2 = (m + n).min(end);
-            if n < iter2 {
-                for d in (n + 1)..=iter2 {
-                    let mut mult = lo.div_ceil(d) * d;
-                    let di = d as i32;
-                    while mult <= end {
-                        self.sigma[mult] -= di;
-                        mult += d;
-                    }
-                }
-            }
-        }
-
-        for k in start..=end {
-            if k == 0 {
-                self.w[0] = 1.0;
+        };
+        sieve(1..=m.min(k), 1);
+        sieve(n + 1..=(m + n).min(k), -1);
+        for k in from..=k {
+            let v = if k == 0 {
+                1.0
             } else {
-                let mut s = 0.0;
-                for i in 0..k {
-                    s += self.w[i] * self.sigma[k - i] as f64;
-                }
-                self.w[k] = s / k as f64;
-            }
+                // the recursion formula: w[i] * sigma[k - i], in order
+                let terms = self.w.iter().zip(self.sigma[1..=k].iter().rev());
+                terms.fold(0.0, |s, (&w, &g)| s + w * g as f64) / k as f64
+            };
+            self.w.push(v);
         }
-        self.max_k = new_k;
     }
 
-    /// R: nmath/wilcox.c:cwilcox
-    fn cwilcox(&mut self, k: i32, m: i32, n: i32) -> Result<f64, (u64, u64)> {
-        let u = (m as i64) * (n as i64);
-        if k < 0 || (k as i64) > u {
+    /// The number of choices with statistic `k`.
+    // R: nmath/wilcox.c:cwilcox
+    fn cwilcox(&mut self, k: i32, m: i32, n: i32) -> Result<f64, NoMemory> {
+        let u = m.wrapping_mul(n);
+        if k < 0 || k > u {
             return Ok(0.0);
         }
-        let c = u / 2;
-        let k = if (k as i64) > c { (u - k as i64) as i32 } else { k };
-        let (i, j) = if m < n { (m, n) } else { (n, m) };
-        if i == 0 || j == 0 || k == 0 {
+        let k = if k > u / 2 { u - k } else { k }; // hence k <= floor(u / 2)
+        let (i, j) = (m.min(n), m.max(n));
+        if i == 0 || k == 0 {
             return Ok(if k == 0 { 1.0 } else { 0.0 });
         }
-        self.init_maybe(i, j)?;
-        self.fill_to_k(k);
-        Ok(self.w[k as usize])
+        self.init(i, j)?;
+        let k = k as usize;
+        self.fill_to(i, j, k);
+        self.filled = self.filled.max(k + 1);
+        Ok(self.w[k])
     }
 
-    /// Ensures `self.cdf[..=target]` holds exact sequential prefix sums
-    /// `sum_{idx=0..=k} w[idx] / c_binom` for `(i, j)` (`i <= j`, `target <= i*j/2`).
-    fn ensure_cdf(&mut self, target: usize, i: i32, j: i32, c_binom: f64) -> Result<(), (u64, u64)> {
-        self.init_maybe(i, j)?;
-        self.fill_to_k(target as i32);
-        if self.cdf_c.to_bits() != c_binom.to_bits() {
-            self.cdf.clear();
-            self.cdf_c = c_binom;
+    /// `cwilcox(0) / c + ... + cwilcox(k) / c`, added in that order.
+    fn sum_to(&mut self, k: i32, m: i32, n: i32, c: f64) -> Result<f64, NoMemory> {
+        let u = m.checked_mul(n).unwrap_or(0);
+        if k < 1 || k > u / 2 {
+            // (past the half that is stored, or a size GNU R's `int` product
+            // overflows for)
+            let mut p = 0.0;
+            for i in 0..=k {
+                p += self.cwilcox(i, m, n)? / c;
+            }
+            return Ok(p);
         }
-        let mut idx = self.cdf.len();
-        if idx <= target {
-            let mut acc = if idx == 0 { 0.0 } else { self.cdf[idx - 1] };
-            while idx <= target {
-                acc += self.w[idx] / c_binom;
-                self.cdf.push(acc);
-                idx += 1;
+        self.sums_to(k as usize, m, n, c)?;
+        self.filled = self.filled.max(k as usize + 1);
+        Ok(self.cdf[k as usize])
+    }
+
+    /// Makes `cdf` up to `k`, which is in the half that is stored.
+    fn sums_to(&mut self, k: usize, m: i32, n: i32, c: f64) -> Result<(), NoMemory> {
+        let (i, j) = (m.min(n), m.max(n));
+        self.init(i, j)?;
+        if self.cdf_c.to_bits() != c.to_bits() {
+            self.cdf.clear();
+            self.cdf_c = c;
+        }
+        if k >= self.cdf.len() {
+            self.fill_to(i, j, k);
+            let mut p = self.cdf.last().copied().unwrap_or(0.0);
+            for w in &self.w[self.cdf.len()..=k] {
+                p += w / c;
+                self.cdf.push(p);
             }
         }
         Ok(())
     }
 
-    /// Cumulative sum `sum_{idx=0..=target} cwilcox(idx, m, n) / c_binom`
-    /// where `target <= (m * n) / 2`.
-    fn cdf_at(&mut self, target: usize, m: i32, n: i32, c_binom: f64) -> Result<f64, (u64, u64)> {
-        let (i, j) = if m < n { (m, n) } else { (n, m) };
-        self.ensure_cdf(target, i, j, c_binom)?;
-        Ok(self.cdf[target])
-    }
-
-    /// Smallest `q >= 0` with `cdf(q) >= target` (if `inclusive`) or `cdf(q) > target`.
-    fn find_quantile(&mut self, target: f64, inclusive: bool, m: i32, n: i32, c_binom: f64) -> Result<i32, (u64, u64)> {
-        let (i, j) = if m < n { (m, n) } else { (n, m) };
-        let u = (i as usize) * (j as usize);
-        let half = u / 2;
-        self.init_maybe(i, j)?;
-        if self.cdf_c.to_bits() != c_binom.to_bits() {
-            self.cdf.clear();
-            self.cdf_c = c_binom;
+    /// The first `q` whose sum up to it `reached` accepts.
+    fn first(&mut self, m: i32, n: i32, c: f64, reached: impl Fn(f64) -> bool) -> Result<i32, NoMemory> {
+        // (a quantile of 0 leaves the table as it is)
+        let mut p = self.cwilcox(0, m, n)? / c;
+        if reached(p) {
+            return Ok(0);
         }
-
-        let reached = |p: f64| if inclusive { p >= target } else { p > target };
-
-        if self.cdf.is_empty() || !reached(*self.cdf.last().unwrap()) {
-            // Extend lazily in chunks so small quantiles don't build the whole table.
-            while self.cdf.len() <= half {
-                let next_end = (self.cdf.len() + 63).min(half);
-                self.ensure_cdf(next_end, i, j, c_binom)?;
-                if reached(*self.cdf.last().unwrap()) {
-                    break;
-                }
+        let half = m.checked_mul(n).unwrap_or(0) / 2;
+        let mut q = 1;
+        // in steps, so that a small quantile does not make all the sums
+        while q <= half {
+            let to = half.min(q | 63);
+            self.sums_to(to as usize, m, n, c)?;
+            let sums = &self.cdf[q as usize..=to as usize];
+            // (one by one: a table made for a larger size and filled for a
+            // smaller one can hold counts below 0, so the sums may fall)
+            let at = sums.iter().position(|&p| reached(p));
+            p = self.cdf[to as usize];
+            q = at.map_or(to + 1, |i| q + i as i32);
+            self.filled = self.filled.max(q as usize + usize::from(at.is_some()));
+            if at.is_some() {
+                return Ok(q);
             }
         }
-
-        if let Some(&last) = self.cdf.last()
-            && reached(last)
-        {
-            let q = if inclusive {
-                self.cdf.partition_point(|&p| p < target)
-            } else {
-                self.cdf.partition_point(|&p| p <= target)
-            };
-            return Ok(q as i32);
-        }
-
-        // Rare case (e.g. odd m*n with x slightly above 0.5 + 10*DBL_EPSILON):
-        // continue past half using symmetry w[u - q].
-        let mut p = *self.cdf.last().unwrap_or(&0.0);
-        let mut q = half + 1;
-        while q <= u {
-            p += self.w[u - q] / c_binom;
-            if reached(p) {
-                return Ok(q as i32);
+        loop {
+            p += self.cwilcox(q, m, n)? / c;
+            // (when the whole sum is not enough, as for a table made for
+            // other sizes or too many choices for a double, GNU R counts on
+            // until its `int` overflows; this ends at the largest statistic)
+            if reached(p) || q as i64 >= m as i64 * n as i64 || q == i32::MAX {
+                return Ok(q);
             }
             q += 1;
         }
-        Ok(u as i32)
     }
 }
 
-thread_local! {
-    static CACHE: RefCell<WilcoxCache> = const { RefCell::new(WilcoxCache::new()) };
+/// `v` as a C `int`, or GNU R's error for a size (or statistic) past it.
+fn int(name: &str, v: f64) -> Result<i32, String> {
+    if v > i32::MAX as f64 { Err(format!("{name}({}) > INT_MAX", fmt_g(v))) } else { Ok(v as i32) }
 }
 
-/// R: nmath/wilcox.c:wilcox_free
-pub fn wilcox_free() {
-    CACHE.with(|c| c.borrow_mut().clear());
-}
-
-/// R: nmath/wilcox.c:dwilcox
-pub fn dwilcox(x: f64, m: f64, n: f64, give_log: bool) -> f64 {
+/// `Err`: GNU R's message for a size past `INT_MAX`.
+// R: nmath/wilcox.c:dwilcox
+pub fn dwilcox(x: f64, m: f64, n: f64, give_log: bool) -> Result<f64, String> {
     if x.is_nan() || m.is_nan() || n.is_nan() {
-        return x + m + n;
+        return Ok(x + m + n);
     }
     let m = r_forceint(m);
     let n = r_forceint(n);
     if m <= 0.0 || n <= 0.0 {
-        return ML_NAN;
+        return Ok(ML_NAN);
     }
 
     if r_nonint(x) {
-        return r_d__0(give_log);
+        return Ok(r_d__0(give_log));
     }
     let x = r_forceint(x);
     if x < 0.0 || x > m * n {
-        return r_d__0(give_log);
+        return Ok(r_d__0(give_log));
     }
 
-    let (mm, nn, xx) = (m as i32, n as i32, x as i32);
-    let cw = match CACHE.with(|c| c.borrow_mut().cwilcox(xx, mm, nn)) {
-        Ok(v) => v,
-        Err((nelem, elsize)) => return alloc_error(nelem, elsize),
+    let (mm, nn, xx) = (int("m", m)?, int("n", n)?, int("x", x)?);
+    let c = match TABLE.with_borrow_mut(|t| t.cwilcox(xx, mm, nn)) {
+        Ok(c) => c,
+        Err((nelem, size)) => return Ok(alloc_error(nelem, size)),
     };
-    if give_log { cw.ln() - lchoose(m + n, n) } else { cw / choose(m + n, n) }
+    Ok(if give_log { c.ln() - lchoose(m + n, n) } else { c / choose(m + n, n) })
 }
 
-/// R: nmath/wilcox.c:pwilcox
-pub fn pwilcox(q: f64, m: f64, n: f64, lower_tail: bool, log_p: bool) -> f64 {
+/// `Err`: GNU R's message for a size past `INT_MAX`.
+// R: nmath/wilcox.c:pwilcox
+pub fn pwilcox(q: f64, m: f64, n: f64, lower_tail: bool, log_p: bool) -> Result<f64, String> {
     if q.is_nan() || m.is_nan() || n.is_nan() {
-        return q + m + n;
+        return Ok(q + m + n);
     }
     if !m.is_finite() || !n.is_finite() {
-        return ML_NAN;
+        return Ok(ML_NAN);
     }
     let m = r_forceint(m);
     let n = r_forceint(n);
     if m <= 0.0 || n <= 0.0 {
-        return ML_NAN;
+        return Ok(ML_NAN);
     }
 
     let q = (q + 1e-7).floor();
 
     if q < 0.0 {
-        return r_dt_0(lower_tail, log_p);
+        return Ok(r_dt_0(lower_tail, log_p));
     }
     if q >= m * n {
-        return r_dt_1(lower_tail, log_p);
+        return Ok(r_dt_1(lower_tail, log_p));
     }
 
-    let (mm, nn) = (m as i32, n as i32);
+    let (mm, nn) = (int("m", m)?, int("n", n)?);
     let c = choose(m + n, n);
-    let (target, lower_tail) =
-        if q <= m * n / 2.0 { (q as usize, lower_tail) } else { ((m * n - q) as usize - 1, !lower_tail) };
-    let p = match CACHE.with(|cache| cache.borrow_mut().cdf_at(target, mm, nn, c)) {
-        Ok(v) => v,
-        Err((nelem, elsize)) => return alloc_error(nelem, elsize),
+    // Use summation of probs over the shorter range
+    let (last, lower_tail) = if q <= m * n / 2.0 {
+        (q, lower_tail)
+    } else {
+        (m * n - q - 1.0, !lower_tail) // p = 1 - p;
+    };
+    let p = match TABLE.with_borrow_mut(|t| t.sum_to(last as i32, mm, nn, c)) {
+        Ok(p) => p,
+        Err((nelem, size)) => return Ok(alloc_error(nelem, size)),
     };
 
-    r_dt_val(p, lower_tail, log_p)
+    Ok(r_dt_val(p, lower_tail, log_p))
 }
 
-/// R: nmath/wilcox.c:qwilcox
-pub fn qwilcox(x: f64, m: f64, n: f64, lower_tail: bool, log_p: bool) -> f64 {
+/// `Err`: GNU R's message for a size past `INT_MAX`.
+// R: nmath/wilcox.c:qwilcox
+pub fn qwilcox(x: f64, m: f64, n: f64, lower_tail: bool, log_p: bool) -> Result<f64, String> {
     if x.is_nan() || m.is_nan() || n.is_nan() {
-        return x + m + n;
+        return Ok(x + m + n);
     }
     if !x.is_finite() || !m.is_finite() || !n.is_finite() {
-        return ML_NAN;
+        return Ok(ML_NAN);
     }
     if r_q_p01_check(x, log_p) {
-        return ML_NAN;
+        return Ok(ML_NAN);
     }
 
     let m = r_forceint(m);
     let n = r_forceint(n);
     if m <= 0.0 || n <= 0.0 {
-        return ML_NAN;
+        return Ok(ML_NAN);
     }
 
     if x == r_dt_0(lower_tail, log_p) {
-        return 0.0;
+        return Ok(0.0);
     }
     if x == r_dt_1(lower_tail, log_p) {
-        return m * n;
+        return Ok(m * n);
     }
 
     let mut x = x;
@@ -314,28 +292,36 @@ pub fn qwilcox(x: f64, m: f64, n: f64, lower_tail: bool, log_p: bool) -> f64 {
         x = r_dt_qiv(x, lower_tail, log_p); // lower_tail, non-log "p"
     }
 
-    let (mm, nn) = (m as i32, n as i32);
+    let (mm, nn) = (int("m", m)?, int("n", n)?);
     let c = choose(m + n, n);
-    let q = if x <= 0.5 {
-        let target = x - 10.0 * DBL_EPSILON;
-        match CACHE.with(|cache| cache.borrow_mut().find_quantile(target, true, mm, nn, c)) {
-            Ok(q) => q,
-            Err((nelem, elsize)) => return alloc_error(nelem, elsize),
+    let q = TABLE.with_borrow_mut(|t| {
+        if x <= 0.5 {
+            x -= 10.0 * DBL_EPSILON;
+            t.first(mm, nn, c, |p| p >= x)
+        } else {
+            x = 1.0 - x + 10.0 * DBL_EPSILON;
+            Ok((m * n - t.first(mm, nn, c, |p| p > x)? as f64) as i32)
         }
-    } else {
-        let target = 1.0 - x + 10.0 * DBL_EPSILON;
-        match CACHE.with(|cache| cache.borrow_mut().find_quantile(target, false, mm, nn, c)) {
-            Ok(q) => (m * n - q as f64) as i32,
-            Err((nelem, elsize)) => return alloc_error(nelem, elsize),
-        }
-    };
-
-    q as f64
+    });
+    match q {
+        Ok(q) => Ok(q as f64),
+        Err((nelem, size)) => Ok(alloc_error(nelem, size)),
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{dwilcox as d, pwilcox as p, qwilcox as q, *};
+
+    fn dwilcox(x: f64, m: f64, n: f64, log: bool) -> f64 {
+        d(x, m, n, log).unwrap()
+    }
+    fn pwilcox(x: f64, m: f64, n: f64, lower: bool, log: bool) -> f64 {
+        p(x, m, n, lower, log).unwrap()
+    }
+    fn qwilcox(x: f64, m: f64, n: f64, lower: bool, log: bool) -> f64 {
+        q(x, m, n, lower, log).unwrap()
+    }
 
     #[test]
     fn wilcox_cache_and_symmetry() {
@@ -357,9 +343,103 @@ mod tests {
         // Odd m*n edge around 0.5 + 10*DBL_EPSILON (matches GNU R's 10*eps tolerance)
         assert_eq!(qwilcox(0.5 + 1e-15, 5.0, 7.0, true, false), 17.0);
         assert_eq!(qwilcox(0.5 + 1e-14, 5.0, 7.0, true, false), 18.0);
-        // Switch parameters without wilcox_free() — must not serve stale table.
         assert!((dwilcox(0.0, 3.0, 3.0, false) - 0.05).abs() < 1e-15);
         wilcox_free();
         assert!((dwilcox(0.0, 3.0, 3.0, false) - 0.05).abs() < 1e-15);
+    }
+
+    /// wilcox.c as it is written, but for `x` and the sizes, which are whole
+    /// and in range.
+    #[derive(Default)]
+    struct Literal {
+        w: Vec<f64>,
+        sigma: Vec<i32>,
+        m: i32,
+        n: i32,
+    }
+
+    impl Literal {
+        fn cwilcox(&mut self, k: i32, m: i32, n: i32) -> f64 {
+            let u = m * n;
+            if k < 0 || k > u {
+                return 0.0;
+            }
+            let k = if k > u / 2 { u - k } else { k };
+            let (i, j) = (m.min(n), m.max(n));
+            if k == 0 {
+                return 1.0;
+            }
+            if i > self.m || j > self.n {
+                *self = Literal { m: i, n: j, ..Default::default() };
+            }
+            for k in self.w.len() as i32..=k {
+                let of = |d: &i32| k % d == 0;
+                let sigma = (1..=i.min(k)).filter(of).sum::<i32>() - (j + 1..=(i + j).min(k)).filter(of).sum::<i32>();
+                self.sigma.push(sigma);
+                let mut s = 0.0;
+                for i in 0..k as usize {
+                    s += self.w[i] * self.sigma[k as usize - i] as f64;
+                }
+                self.w.push(if k == 0 { 1.0 } else { s / k as f64 });
+            }
+            self.w[k as usize]
+        }
+
+        fn pwilcox(&mut self, q: f64, m: i32, n: i32) -> f64 {
+            let (c, u) = (choose((m + n) as f64, n as f64), (m * n) as f64);
+            let (q, lower) = if q <= u / 2.0 { (q as i32, true) } else { ((u - q) as i32 - 1, false) };
+            let p = (0..=q).fold(0.0, |p, i| p + self.cwilcox(i, m, n) / c);
+            r_dt_val(p, lower, false)
+        }
+
+        fn qwilcox(&mut self, x: f64, m: i32, n: i32) -> f64 {
+            let c = choose((m + n) as f64, n as f64);
+            let (mut p, mut q) = (0.0, 0);
+            loop {
+                p += self.cwilcox(q, m, n) / c;
+                // (the end of the sum: see `Table::first`)
+                if q == m * n {
+                    return if x <= 0.5 { q as f64 } else { 0.0 };
+                }
+                if x <= 0.5 && p >= x - 10.0 * DBL_EPSILON {
+                    return q as f64;
+                }
+                if x > 0.5 && p > 1.0 - x + 10.0 * DBL_EPSILON {
+                    return (m * n - q) as f64;
+                }
+                q += 1;
+            }
+        }
+    }
+
+    /// Sizes that change from call to call share the table as in GNU R.
+    #[test]
+    fn mixed_sizes_share_the_table_as_wilcox_c_does() {
+        let mut seed = 1u64;
+        let mut unif = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for round in 0..3000 {
+            wilcox_free();
+            let mut c = Literal::default();
+            let largest = [4.0, 12.0, 25.0][round % 3];
+            for call in 0..8 {
+                let (m, n) = (1.0 + (unif() * largest).floor(), 1.0 + (unif() * largest).floor());
+                let (mi, ni) = (m as i32, n as i32);
+                let (x, p) = ((unif() * m * n).floor(), unif().max(1e-9));
+                let (got, want) = match (unif() * 3.0) as i32 {
+                    0 => (dwilcox(x, m, n, false), c.cwilcox(x as i32, mi, ni) / choose(m + n, n)),
+                    1 => (pwilcox(x, m, n, true, false), c.pwilcox(x, mi, ni)),
+                    _ => (qwilcox(p, m, n, true, false), c.qwilcox(p, mi, ni)),
+                };
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "round {round}, call {call}: x {x}, p {p}, m {m}, n {n}: {got} {want}"
+                );
+            }
+        }
+        wilcox_free();
     }
 }

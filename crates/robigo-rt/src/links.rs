@@ -108,17 +108,14 @@ pub unsafe fn unskip_args(base: NonNull<Slot>) {
 }
 
 #[inline(always)]
-fn frame_at(st: &[Slot], h: usize, w: u64) -> ((usize, usize), (usize, usize)) {
+fn frame_at(st: &[Slot], h: usize, w: u64) -> ((usize, usize), Option<(usize, usize)>) {
     let nregs = (w & !HEAD) as usize;
     let r0 = h + FRAME_HEAD;
     let regs = (r0 + (crate::ir::R_FIRST as usize).min(nregs), r0 + nregs);
-    let skip = match st[h + 1].as_mark() {
-        Some(a) => {
-            let first = r0 + (a & 0xffff_ffff) as usize;
-            (first, first + (a >> 32) as usize)
-        }
-        None => (0, 0),
-    };
+    let skip = st[h + 1].as_mark().map(|a| {
+        let first = r0 + (a & 0xffff_ffff) as usize;
+        (first, first + (a >> 32) as usize)
+    });
     (regs, skip)
 }
 
@@ -145,17 +142,20 @@ unsafe fn links<const INC: bool>(st: &[Slot]) {
 /// # Safety
 /// As for [`links`].
 #[inline(always)]
-unsafe fn links_less<const INC: bool>(st: &[Slot], (lo, hi): (usize, usize), (s0, s1): (usize, usize)) {
+unsafe fn links_less<const INC: bool>(st: &[Slot], (lo, hi): (usize, usize), skip: Option<(usize, usize)>) {
     // SAFETY: the caller's contract.
     unsafe {
-        if s1 <= s0 || s1 <= lo || s0 >= hi {
-            links::<INC>(&st[lo..hi]);
-        } else {
-            if lo < s0 {
-                links::<INC>(&st[lo..s0]);
-            }
-            if s1 < hi {
-                links::<INC>(&st[s1..hi]);
+        match skip {
+            // (its own arm: almost no activation on the stack skips any)
+            None => links::<INC>(&st[lo..hi]),
+            Some((s0, s1)) if s1 <= s0 || s1 <= lo || s0 >= hi => links::<INC>(&st[lo..hi]),
+            Some((s0, s1)) => {
+                if lo < s0 {
+                    links::<INC>(&st[lo..s0]);
+                }
+                if s1 < hi {
+                    links::<INC>(&st[s1..hi]);
+                }
             }
         }
     }
@@ -292,6 +292,9 @@ fn commit_to(cx: &Cx, depth: usize) -> usize {
 }
 
 // R: eval.c:DECREMENT_BCSTACK_LINKS, eval.c:DECLNK_stack
+// (inlined, as the rest of an assignment's fixed work is: `bcassign::body`
+// has two copies, which would make this a call in the hot one)
+#[inline(always)]
 pub fn release(cx: &Cx, old: usize) {
     let m = &crate::prims::state(cx).links;
     // the marks nest: a commit's release comes before its enclosing one's
@@ -366,10 +369,13 @@ impl Linked {
         }
     }
 
+    #[inline(always)]
     pub fn release(mut self) {
         self.drop_links();
+        std::mem::forget(self);
     }
 
+    #[inline(always)]
     fn drop_links(&mut self) {
         match std::mem::replace(&mut self.held, Held::Done) {
             Held::Slots { base, n } => {

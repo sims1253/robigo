@@ -20,7 +20,7 @@
 //!   identical length `N` or plain numeric/logical scalars (length `1`), so no
 //!   recycling warnings, S3 dispatch, or attribute merges can occur.
 //! - Every base operator/builtin in the fused span is guarded via
-//!   [`super::loops::base_guard_ok`] before execution.
+//!   [`super::base_guard_ok`] before execution.
 //! - Hardware-inline elementwise ops (`+`, `-`, `*`, `/`, unary `-`, `abs`,
 //!   `trunc`, `sqrt`) are fused; `sqrt` checks `< 0.0` before computing and
 //!   immediately bails (`1`) so the unfused bytecode runs from `start_pc` in
@@ -33,8 +33,9 @@
 #![allow(unsafe_code)]
 
 use super::abi::{JitCtx, OFF_CTX_CX, STATUS_OK, VIS_KEEP};
+use super::base_guard_ok;
 use super::ensure_engine;
-use super::loops::{base_guard_ok, emit_x86_nan};
+use super::loops::emit_x86_nan;
 use crate::code::View;
 use crate::ir::{F_CLR_B, F_CLR_C, F_NAMES, F_TICK, MATH_SQRT, Op, Profile, Reg};
 use crate::vm::Act;
