@@ -1846,29 +1846,17 @@ fn analyze_loop(
                 let nil = cx.nil().sexp();
                 match target {
                     GetFunTarget::PureCallee(ci) => {
-                        // SAFETY: `call` is a live `LANGSXP` constant; walk its argument pairlist.
-                        let mut a = unsafe { call.cdr() };
-                        let mut exprs = Vec::new();
-                        while a != nil {
-                            // SAFETY: `a` is a live pairlist node in `call`.
-                            if unsafe { a.typ() != LISTSXP || a.tag() != nil } || exprs.len() >= MAX_ARGS {
-                                return Err(RejectReason::CallTarget);
-                            }
-                            // SAFETY: `a.car()` is a live argument expression in `call`.
+                        // SAFETY: a live closure and a live `LANGSXP` constant.
+                        let args = unsafe { super::closures::match_pure_args(cx, callees[ci].fun, call) }
+                            .ok_or(RejectReason::CallTarget)?;
+                        let mut exprs = Vec::with_capacity(args.len());
+                        for a in args {
+                            // SAFETY: a live argument of `call`, or a scalar constant.
                             let e = unsafe {
-                                parse_scalar_expr(
-                                    cx,
-                                    a.car(),
-                                    v.shape,
-                                    is_slot_frame,
-                                    &mut get_or_add_var,
-                                    &mut base_guards,
-                                )
+                                parse_scalar_expr(cx, a, v.shape, is_slot_frame, &mut get_or_add_var, &mut base_guards)
                             }
                             .ok_or(RejectReason::CallTarget)?;
                             exprs.push(e);
-                            // SAFETY: `a` is a live pairlist node.
-                            a = unsafe { a.cdr() };
                         }
                         if exprs.is_empty() {
                             return Err(RejectReason::CallTarget);

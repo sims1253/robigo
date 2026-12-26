@@ -1484,6 +1484,88 @@ fn resolved_hit<'g>(
     Some(r.hit.as_ref().map(|(i, f, m)| (*i, f.bind(cx), *m)))
 }
 
+/// The variables a method's frame binds beyond its own.
+pub(crate) fn is_s3_var(cx: &Cx, sym: Sexp) -> bool {
+    s3_var_syms(cx).contains(&sym)
+}
+
+/// The method usemethod finds for `generic` on `x` (a value of type
+/// `typ`; None: an unboxed scalar), when the memo's entry proves it by
+/// itself ([`resolved_hit`]): Some(None) for no method, None when only a
+/// real search tells. It allocates nothing. `callrho` is the caller's
+/// environment; a caller that runs inline has no frame, and gives its
+/// shape and its closure's environment instead. The methods are looked for
+/// from `defrho`'s top environment (`top`), or from `defrho` itself.
+///
+/// # Safety
+/// `x`, `callrho`, `shape` (a frame's shape) and `defrho` are live objects
+/// of `cx`'s isolate; nothing collects while the result is held.
+// R: objects.c:usemethod, attrib.c:R_data_class2
+pub(crate) unsafe fn proven_method(
+    cx: &Cx,
+    generic: &[u8],
+    x: Option<Sexp>,
+    typ: u8,
+    callrho: Sexp,
+    shape: Option<Sexp>,
+    defrho: Sexp,
+    top: bool,
+) -> Option<Option<Sexp>> {
+    if crate::dispatch_log::enabled() || crate::witness::enabled(cx) {
+        return None;
+    }
+    let sy = syms(cx);
+    // SAFETY: the caller's contract.
+    let (callrho, defrho) = unsafe { (Ref::from_sexp(callrho, cx), Ref::from_sexp(defrho, cx)) };
+    let defrho = if top { topenv(cx, None, defrho) } else { defrho };
+    let st = prims::state(cx);
+    let implicit = st.cond.implicit_classes.borrow();
+    let mut dim_len = 0;
+    let mut klass = None;
+    if let Some(x) = x {
+        // SAFETY: the caller's contract.
+        let x = unsafe { Ref::from_sexp(x, cx) };
+        if x.is_s4() {
+            return None;
+        }
+        let mut a = x.attrib();
+        while let Some(c) = a.and_then(|a| a.as_cons()) {
+            let tag = c.tag().sexp();
+            if tag == sy.class_attr && len_of(Some(c.car())) > 0 {
+                klass = Some(c.car());
+                break;
+            } else if tag == sy.dim {
+                dim_len = len_of(Some(c.car()));
+            }
+            a = Some(c.cdr());
+        }
+    }
+    let klass = match klass {
+        Some(k) => k,
+        None => {
+            let kind = match dim_len {
+                0 => 0,
+                2 => 2,
+                _ => 1,
+            };
+            implicit.0[kind * 12 + implicit_type_slot(typ)?].as_ref()?.bind(cx)
+        }
+    };
+    let key = dispatch_key(generic, klass);
+    let memo = st.cond.dispatch_memo.borrow();
+    let e = memo.0.get(key, |e| e.hash == key && same_dispatch(cx, e, generic, klass, defrho))?;
+    if let Some(shape) = shape {
+        // SAFETY: the caller's contract: a live shape.
+        let shape = unsafe { Ref::from_sexp(shape, cx) };
+        if !shape_lacks(shape, |s| e.methods.iter().flatten().any(|&m| m == s)) {
+            return None;
+        }
+    }
+    let r = e.resolved.borrow();
+    let hit = resolved_hit(cx, r.as_deref()?, &e.methods, &e.shapes, callrho, defrho)?;
+    Some(hit.map(|(_, f, _)| f.sexp()))
+}
+
 pub(crate) struct Search<'s> {
     klass: Root<'s>,
     /// The method found (its index, function and symbol), Some(None) for

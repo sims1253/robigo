@@ -73,7 +73,7 @@ mod restore;
 mod slotapi;
 
 pub use promise::{ArgLoc, BindingType, bytecode_expr};
-pub use slotapi::{Scalar, SlotInit};
+pub use slotapi::{Scalar, Seen, SlotInit};
 
 use crate::exit::{RError, RResult};
 use crate::handle::{EnvRef, Ref, Sym};
@@ -3972,6 +3972,29 @@ impl Cx {
         }
     }
 
+    /// [`Cx::var_lookup_raw`] in `rho`'s own frame only; `Special` also for
+    /// a growably locked binding, whose reading marks its value.
+    ///
+    /// # Safety
+    /// As for [`Cx::var_lookup_raw`].
+    // R: envir.c:findVarInFrame3
+    pub unsafe fn frame_lookup_raw(&self, sym: Sexp, rho: Sexp) -> RawBinding {
+        let iso = self.iso();
+        // SAFETY: the caller's contract; a location found is read at once.
+        unsafe {
+            match loc_in_frame(iso, rho, sym) {
+                Ok(None) => RawBinding::Unbound,
+                Ok(Some(l)) if l.bits(iso) & (ACTIVE_BINDING | GROWABLE_LOCK) == 0 => match (l.held(iso), l.at()) {
+                    (Held::Obj(v), _) => RawBinding::Value(v),
+                    (Held::Unboxed, At::FrameSlot(s)) => RawBinding::Scalar(slot_scalar(s)),
+                    (Held::Thunk, At::FrameSlot(s)) if s.kind() == FORCED => RawBinding::Forced(s.val()),
+                    _ => RawBinding::Special,
+                },
+                _ => RawBinding::Special,
+            }
+        }
+    }
+
     /// # Safety
     /// As for [`Cx::var_lookup_raw`].
     // R: envir.c:findFun3
@@ -4086,6 +4109,25 @@ impl Cx {
     /// `rho` is a live environment and `sym` is a live symbol of this isolate.
     #[inline]
     pub unsafe fn local_writable_vector_raw(&self, rho: Sexp, sym: Sexp) -> Option<Sexp> {
+        // SAFETY: the caller's contract; the value found is live.
+        unsafe {
+            let val = self.local_plain_value_raw(rho, sym)?;
+            if !robigo_heap::is_vector_type(val.typ()) || val.typ() == CHARSXP {
+                return None;
+            }
+            (!self.shared(Ref::from_sexp(val, self))).then_some(val)
+        }
+    }
+
+    /// The value of `rho`'s own binding of `sym` when a complex assignment
+    /// to `sym` may write into it with no more ado: an ordinary binding (not
+    /// locked, active, an argument, or being assigned to), its value neither
+    /// classed nor ALTREP. Whether the value is shared is the caller's test.
+    ///
+    /// # Safety
+    /// `rho` is a live environment and `sym` is a live symbol of this isolate.
+    #[inline]
+    pub unsafe fn local_plain_value_raw(&self, rho: Sexp, sym: Sexp) -> Option<Sexp> {
         let iso = self.iso();
         if iso.rtrace_count.get() != 0 {
             return None;
@@ -4124,16 +4166,48 @@ impl Cx {
                 }
                 _ => return None,
             };
-            if val == iso.unbound || val.is_object() || val.is_altrep() {
-                return None;
+            (val != iso.unbound && !val.is_object() && !val.is_altrep()).then_some(val)
+        }
+    }
+
+    /// `defineVar(sym, v, rho)` where that is one store: `rho` has a binding
+    /// of `sym` that is not locked, active or watched, and neither its value
+    /// nor `v` is one a function lookup sees. False, with nothing done, for
+    /// any other ([`Cx::define_var`] is for them).
+    ///
+    /// # Safety
+    /// `rho`, `sym` and `v` are live objects of this isolate: an environment
+    /// that is not the global one, a symbol, and a value (not
+    /// `R_UnboundValue`).
+    // R: envir.c:defineVar
+    #[inline]
+    pub unsafe fn store_existing_raw(&self, rho: Sexp, sym: Sexp, v: Sexp) -> bool {
+        let iso = self.iso();
+        // SAFETY: the caller's contract; the location is used before anything
+        // else runs.
+        unsafe {
+            if rho.gp() & GLOBAL_FRAME != 0
+                || sym.gp() & robigo_heap::gp::sym::SPECIAL_SYMBOL != 0
+                || !matches!(kind(iso, rho), Kind::Hashed(_) | Kind::Frame)
+            {
+                return false;
             }
-            if !robigo_heap::is_vector_type(val.typ()) || val.typ() == CHARSXP {
-                return None;
+            let Ok(Some(l)) = loc_in_frame(iso, rho, sym) else { return false };
+            if let At::FrameSlot(s) = l.at()
+                && (s.has(META_ALIASED) || s.kind() == ALIAS)
+            {
+                return false;
             }
-            if self.shared(Ref::from_sexp(val, self)) {
-                return None;
+            if l.bits(iso) & (BINDING_LOCK | ACTIVE_BINDING | WATCHED | ASSIGNMENT_PENDING) != 0
+                || l.holds_fn_like(iso)
+                || fn_like(iso, v)
+            {
+                return false;
             }
-            Some(val)
+            self.note_write(rho);
+            l.store(iso, v);
+            l.clear_missing();
+            true
         }
     }
 

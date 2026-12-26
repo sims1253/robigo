@@ -453,3 +453,94 @@ fn list_reads_leave_what_the_real_calls_leave() {
         assert!(n >= if gctorture() { 1 } else { 5 }, "{src}: inline runs {n}");
     }
 }
+
+const S3: &str = r#"
+st <- function(x, cl) { class(x) <- cl; x }
+stop <- function(m) .Internal(stop(FALSE, m))
+area <- function(s, ...) UseMethod("area")
+area.sq <- function(s, ...) s$side^2
+area.rect <- function(s, scale = 1, ...) s$w * s$h * scale
+area.numeric <- function(s, ...) s * 2
+area.matrix <- function(s, ...) 1
+area.default <- function(s, ...) 0
+who <- function(x, y) UseMethod("who")
+who.sq <- function(x, y) .Generic
+who.rect <- function(x, y) y
+who.foo <- function(x, y) { n <<- n + y; invisible(n) }
+who.env <- function(x, y) x$v + y
+who.dol <- function(x, y) x$v
+both <- function(a, b) area(a) + area(b)
+arg <- function(x) x + 1
+none <- function(x) x$zz
+part <- function(x) x$si
+`$.dol` <- function(x, name) list(name, 1)
+n <- 0
+sq <- st(list(side = 3), "sq")
+rc <- st(list(w = 2, h = 5), c("rect", "sq"))
+foo <- st(1, "foo")
+dol <- st(list(v = 1), "dol")
+en <- .Internal(new.env(TRUE, globalenv(), 29L)); en$v <- 4; en$side <- 2; cen <- st(en, "env")
+m <- 1:4; dim(m) <- c(2L, 2L)
+"#;
+
+#[test]
+fn s3_calls_leave_what_the_real_calls_leave() {
+    let mut r = jit_isolated();
+    r.val(S3);
+    // (inline: whether the calls are expected to run so)
+    for (src, inline) in [
+        ("p <- function() { s <- 0; for (k in 1:5) s <- s + area(sq); s }; p()", true),
+        (
+            "p <- function() { s <- 0; for (k in 1:5) s <- s + area(rc) + area(rc, 3) + area(rc, scale = k); s }; p()",
+            true,
+        ),
+        (
+            "p <- function() { s <- 0; for (k in 1:5) s <- s + area(1.5) + area(k * 2) + area(m) + area(\"a\"); s }; p()",
+            true,
+        ),
+        ("p <- function() { s <- 0; for (k in 1:5) s <- s + both(sq, rc); s }; p()", false),
+        ("p <- function() { s <- 0; for (k in 1:5) s <- s + arg(sq$side) + arg(en$v); s }; p()", true),
+        ("p <- function() { n <<- 0; for (k in 1:5) who(foo, k); who(foo, 1) }; p()", true),
+        ("p <- function() { s <- 0; for (k in 1:5) s <- s + who(cen, k); s }; p()", true),
+        // (an argument no method reads is not forced; a forced one is, once)
+        ("p <- function() { for (k in 1:5) area(sq, stop(\"no\")); area(sq) }; p()", false),
+        ("p <- function() { for (k in 1:5) z <- who(rc, stop(\"yes\")); z }; p()", false),
+        // what only the real call can do
+        ("p <- function() { for (k in 1:5) z <- who(sq, k); z }; p()", false),
+        ("p <- function() { for (k in 1:5) z <- who(dol, k); z }; p()", false),
+        ("p <- function() { for (k in 1:5) z <- who(1, k); z }; p()", false),
+        ("p <- function() { for (k in 1:5) z <- area(); z }; p()", false),
+        ("p <- function() { for (k in 1:5) z <- part(sq); z }; p()", false),
+        ("p <- function() { for (k in 1:5) z <- none(en); z }; p()", true),
+        ("p <- function() { for (k in 1:5) z <- none(1); z }; p()", false),
+        // a method in the caller's frame, and a method defined between calls
+        ("p <- function() { area.sq <- function(s, ...) -1; s <- 0; for (k in 1:5) s <- s + area(sq); s }; p()", false),
+        (
+            "p <- function() { s <- 0; for (k in 1:9) { if (k == 6) area.new <<- function(s, ...) 7; \
+             s <- s * 10 + area(st(1, \"new\")) }; .Internal(remove(\"area.new\", globalenv(), FALSE)); s }; p()",
+            false,
+        ),
+    ] {
+        for _ in 0..3 {
+            let _ = r.run(src);
+        }
+        let (on, off, n) = both(&mut r, src);
+        assert_eq!(on, off, "{src}");
+        assert!(!inline || n >= if gctorture() { 1 } else { 3 }, "{src}: inline runs {n}");
+    }
+}
+
+#[test]
+fn the_depth_limit_falls_where_real_s3_calls_put_it() {
+    let mut r = jit_isolated();
+    r.val(S3);
+    r.val("deep <- function(k) if (k == 0) area(sq) + area(sq$side) else deep(k - 1)");
+    r.val(".Internal(options(expressions = 60))");
+    for _ in 0..4 {
+        r.val("for (i in 1:5) deep(1)");
+    }
+    for k in 5..60 {
+        let (on, off, _) = both(&mut r, &format!("deep({k})"));
+        assert_eq!(on, off, "depth {k}");
+    }
+}

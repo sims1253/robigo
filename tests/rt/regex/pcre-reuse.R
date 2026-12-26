@@ -1,0 +1,10 @@
+# One pattern's match data serves every string, and startsWith recycles.
+library(utils)
+x <- c("a1b22", NA, "", "zz", "b7a9", strrep("ab12", 50))
+print(gsub("([a-z])(\\d+)", "<\\2\\1>", x, perl = TRUE)); print(sub("(\\w)(\\w)?", "\\U\\2\\E-\\1", x, perl = TRUE))
+print(gsub("(x)?z", "[\\1]", x, perl = TRUE)); print(gsub("(?=b)|(c)", "_\\1", x, perl = TRUE))
+str(regexpr("(?<l>[a-z])(?<n>\\d+)", x, perl = TRUE)); str(gregexpr("(?<l>[a-z])(\\d)", x[c(1, 4, 5)], perl = TRUE))
+u <- c("\u00e9t\u00e9 1", "stra\u00dfe 22"); print(gsub("(\\p{L}+) (\\d)", "\\2 \\U\\1", u, perl = TRUE))
+print(startsWith(x, "a")); print(startsWith("abc", c("a", "ab", NA, "", "x"))); print(endsWith(c("ab", "cb", "c"), c("b", "c")))
+print(startsWith(character(), "a")); print(startsWith("a", character())); print(startsWith(u, "\u00e9")); print(startsWith(iconv(u, "UTF-8", "latin1"), "\u00e9"))
+print(endsWith(letters[1:5], c("a", "b"))); print(tryCatch(startsWith(1, "a"), error = conditionMessage))

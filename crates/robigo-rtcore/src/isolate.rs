@@ -164,6 +164,37 @@ pub enum FormalEntryState {
     Value,
 }
 
+const EXT_PLACES: usize = 64;
+
+type ExtTable = [Option<(std::any::TypeId, *const ())>; EXT_PLACES];
+
+fn no_ext_table() -> UnsafeCell<ExtTable> {
+    UnsafeCell::new([None; EXT_PLACES])
+}
+
+/// A type's place in `Isolate::ext_table`: the last bits of its id, which is
+/// a hash already (a constant where the type is known).
+#[inline(always)]
+fn ext_place(t: std::any::TypeId) -> usize {
+    struct Last(u64);
+    impl std::hash::Hasher for Last {
+        fn finish(&self) -> u64 {
+            self.0
+        }
+        fn write(&mut self, bytes: &[u8]) {
+            for &b in bytes {
+                self.0 = self.0 << 8 | b as u64;
+            }
+        }
+        fn write_u64(&mut self, x: u64) {
+            self.0 = x;
+        }
+    }
+    let mut h = Last(0);
+    std::hash::Hash::hash(&t, &mut h);
+    std::hash::Hasher::finish(&h) as usize % EXT_PLACES
+}
+
 #[derive(Persist)]
 pub struct Isolate {
     #[persist(with = "crate::persist::core_field")]
@@ -206,6 +237,11 @@ pub struct Isolate {
     /// evaluator reads its state on every call).
     #[persist(rebuild = "UnsafeCell::new(Vec::new())")]
     ext_index: UnsafeCell<Vec<(std::any::TypeId, *const ())>>,
+    /// `ext_index` by [`ext_place`]: the first state of each place. Layers
+    /// past the evaluator's own are read on hot paths too, and finding one
+    /// by scanning cost a step per state before it.
+    #[persist(rebuild = "no_ext_table()")]
+    ext_table: UnsafeCell<ExtTable>,
     #[persist(rebuild = "UnsafeCell::new(Vec::new())")]
     pub(crate) ext_meta: UnsafeCell<Vec<&'static crate::persist::ExtVtable>>,
     /// The start's input record ([`Cx::set_start_inputs`]), the isolate's
@@ -615,6 +651,22 @@ impl Isolate {
         }
     }
 
+    /// The address of the extension of type `t`: from the table, or from the
+    /// list when another type has its place there.
+    ///
+    /// # Safety
+    /// No [`Isolate::set_ext`] is running.
+    #[inline(always)]
+    unsafe fn ext_at(&self, t: std::any::TypeId) -> Option<*const ()> {
+        // SAFETY: the caller's contract: nothing writes the table or the list.
+        unsafe {
+            match (*self.ext_table.get())[ext_place(t)] {
+                Some((u, p)) if u == t => Some(p),
+                _ => (*self.ext_index.get()).iter().find(|e| e.0 == t).map(|e| e.1),
+            }
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn ext<T: 'static>(&self) -> Option<&T> {
         let t = std::any::TypeId::of::<T>();
@@ -625,7 +677,7 @@ impl Isolate {
         // the list holds at its position (set together by `set_ext`, its
         // type compared here); the values are boxed, so it stays valid while
         // the list grows.
-        unsafe { (*self.ext_index.get()).iter().find(|e| e.0 == t).map(|e| &*(e.1 as *const T)) }
+        unsafe { self.ext_at(t).map(|p| &*(p as *const T)) }
     }
 
     /// # Safety
@@ -634,7 +686,7 @@ impl Isolate {
     pub(crate) unsafe fn ext_mut<T: 'static>(&self) -> Option<&mut T> {
         let t = std::any::TypeId::of::<T>();
         // SAFETY: caller's contract (`&mut Cx` ends every `&Cx` borrow).
-        unsafe { (*self.ext_index.get()).iter().find(|e| e.0 == t).map(|e| &mut *(e.1 as *mut T)) }
+        unsafe { self.ext_at(t).map(|p| &mut *(p as *mut T)) }
     }
 
     /// # Safety
@@ -672,6 +724,11 @@ impl Isolate {
                     index.push((t, p));
                     meta.push(vt);
                 }
+            }
+            // (its place in the table, unless another type took it first)
+            let place = &mut (*self.ext_table.get())[ext_place(t)];
+            if place.is_none_or(|(u, _)| u == t) {
+                *place = Some((t, p));
             }
             old
         };
@@ -2180,6 +2237,7 @@ impl OwnedIsolate {
             active: Cell::new(true),
             ext: UnsafeCell::new(Vec::new()),
             ext_index: UnsafeCell::new(Vec::new()),
+            ext_table: no_ext_table(),
             ext_meta: UnsafeCell::new(Vec::new()),
             start_inputs: std::cell::OnceCell::new(),
             hooks: Cell::new(Hooks::default()),

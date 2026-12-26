@@ -24,6 +24,10 @@
 //! is due (and the run gives up), so nothing can move or free the raw
 //! objects it holds.
 //!
+//! A generic, whose body is `UseMethod("name")`, runs the method that the
+//! dispatch memo proves ([`crate::dispatch::proven_method`]) when that is a
+//! pure closure too.
+//!
 //! A body may be byte code or `Eval` code, GNU R's AST, which is what GNU R
 //! runs for a closure its JIT never compiles (a small one defined inside
 //! another function). `Eval` code counts every evaluation it makes, and its
@@ -60,6 +64,15 @@ const MAX_SLOTS: usize = 4;
 const MAX_ARG_REGS: usize = 8;
 const MAX_NEST: u32 = 12;
 
+/// [`Header::inline_formals`]: the number of formals, whether `...` is one,
+/// whether the code has an instruction that only [`body_rare`]'s loop runs,
+/// and whether it names a variable of S3 dispatch (`.Generic`, ...), which
+/// only a method's real frame binds.
+const N_FORMALS: u8 = 0x1f;
+const NEEDS_RARE: u8 = 0x20;
+const DOTS: u8 = 0x40;
+const S3_VARS: u8 = 0x80;
+
 const UNDECIDED: u8 = 0;
 const YES: u8 = 1;
 const NO: u8 = 2;
@@ -87,9 +100,29 @@ pub(crate) unsafe fn candidate(cx: &Cx, code: Sexp, op: Sexp) -> bool {
 unsafe fn decide(cx: &Cx, code: Sexp, op: Sexp, hdr: *mut Header) -> bool {
     // SAFETY: the caller's contract.
     let nf = unsafe { qualifies(cx, code, op) };
-    // SAFETY: the header of a live blob, plain data.
+    // SAFETY: the live code's constants; the header of a live blob, plain
+    // data.
     unsafe {
-        (*hdr).inline_formals = nf.unwrap_or(0) as u8;
+        let v = View::of(code);
+        let s3 = nf.is_some()
+            && (0..v.nins).map(|pc| v.at(pc)).any(|i| {
+                matches!(i.op, Op::GetVar | Op::SetVar | Op::SetVar2 | Op::GetFun | Op::Guard)
+                    && crate::dispatch::is_s3_var(cx, v.k(i.e))
+            });
+        let dots = crate::prims::state(cx).syms.dots;
+        let mut f = op.car();
+        let has_dots = (0..nf.unwrap_or(0)).any(|_| {
+            let t = f.tag();
+            f = f.cdr();
+            t == dots
+        });
+        let rare = nf.is_some()
+            && (0..v.nins)
+                .map(|pc| v.at(pc))
+                .any(|i| i.op == Op::Dollar || i.op == Op::SpecialFn && i.a != crate::ir::NO_REG);
+        let flag = |on: bool, bit: u8| if on { bit } else { 0 };
+        (*hdr).inline_formals =
+            nf.unwrap_or(0) as u8 | flag(s3, S3_VARS) | flag(has_dots, DOTS) | flag(rare, NEEDS_RARE);
         (*hdr).inline = if nf.is_some() { YES } else { NO };
     }
     if nf.is_some() {
@@ -174,11 +207,19 @@ unsafe fn program(cx: &Cx, code: Sexp, nins: usize) -> (*const u8, *const Fused)
 }
 
 /// # Safety
+/// `code` is a live code object.
+#[inline(always)]
+unsafe fn header(code: Sexp) -> *const Header {
+    // SAFETY: the caller's contract: element 0 is the blob with its header.
+    unsafe { (*(code.inline_data() as *const Sexp)).inline_data() as *const Header }
+}
+
+/// # Safety
 /// `code` is a live code object judged inlinable.
 #[inline(always)]
 unsafe fn formals_of(code: Sexp) -> usize {
     // SAFETY: the caller's contract: element 0 is the blob with its header.
-    unsafe { (*((*(code.inline_data() as *const Sexp)).inline_data() as *const Header)).inline_formals as usize }
+    unsafe { ((*header(code)).inline_formals & N_FORMALS) as usize }
 }
 
 /// # Safety
@@ -201,17 +242,28 @@ unsafe fn qualifies(cx: &Cx, code: Sexp, op: Sexp) -> Option<usize> {
         }
         let shape_syms = shape.std_data() as *const Sexp;
         let dots = crate::prims::state(cx).syms.dots;
-        // the shape's first slots are the formals, in order (`make_shape`),
-        // and `...` is not one
+        // the shape's first slots are the formals, in order (`make_shape`);
+        // `...` may be one that nothing reads (no `GetVar` names it and no
+        // call passes it on) and that takes no argument ([`match_named`])
         let mut f = op.car();
         let mut nf = 0;
+        let mut has_dots = false;
         while f.typ() == LISTSXP {
-            if nf == MAX_FORMALS || nf == n || f.tag() != *shape_syms.add(nf) || f.tag() == dots {
+            if nf == MAX_FORMALS || nf == n || f.tag() != *shape_syms.add(nf) {
                 return None;
             }
+            has_dots |= f.tag() == dots;
             nf += 1;
             f = f.cdr();
         }
+        let nil = cx.nil().sexp();
+        let passes_dots = |call: Sexp| {
+            let mut a = call.cdr();
+            while a != nil && a.car() != dots {
+                a = a.cdr();
+            }
+            a != nil
+        };
         let in_shape = |s: Sexp| (0..n).any(|k| *shape_syms.add(k) == s);
         for pc in 0..v.nins {
             let i = v.at(pc);
@@ -220,7 +272,6 @@ unsafe fn qualifies(cx: &Cx, code: Sexp, op: Sexp) -> Option<usize> {
                 | Op::LdScalar
                 | Op::Jmp
                 | Op::BrFalse
-                | Op::Call
                 | Op::Arith
                 | Op::Arith1
                 | Op::Relop
@@ -235,7 +286,8 @@ unsafe fn qualifies(cx: &Cx, code: Sexp, op: Sexp) -> Option<usize> {
                 | Op::Move
                 | Op::SetVis
                 | Op::Nop => true,
-                Op::GetVar => v.k(i.e).gp() & robigo_rtcore::DDVAL == 0 && (i.f as usize) <= n,
+                Op::Call => !has_dots || !passes_dots(v.k(i.e)),
+                Op::GetVar => v.k(i.e) != dots && v.k(i.e).gp() & robigo_rtcore::DDVAL == 0 && (i.f as usize) <= n,
                 // a store into a local's slot. Not a formal's: the real
                 // call's promise for it, dropped from the frame by the
                 // store, keeps the references to its expression and value
@@ -253,7 +305,9 @@ unsafe fn qualifies(cx: &Cx, code: Sexp, op: Sexp) -> Option<usize> {
                 Op::Resume | Op::PpCheck => eval,
                 Op::SetVar2 => v.k(i.e).gp() & robigo_rtcore::DDVAL == 0,
                 Op::BaseGuard => !eval && !in_shape(v.k(i.e).car()),
-                Op::SpecialFn => !eval && i.a == crate::ir::NO_REG,
+                Op::SpecialFn => !eval && (i.a == crate::ir::NO_REG || nf > 0 && generic_name(cx, &v, i).is_some()),
+                // `x$name`
+                Op::Dollar => !eval && v.k(i.c).typ() == SYMSXP,
                 Op::EvalConst => !eval,
                 Op::CallBuiltin => {
                     !eval && i.c == 1 && i.fl & F_NAMES == 0 && {
@@ -275,6 +329,32 @@ unsafe fn qualifies(cx: &Cx, code: Sexp, op: Sexp) -> Option<usize> {
             return None;
         }
         Some(nf)
+    }
+}
+
+/// The generic's name in the code's instruction `i`, `UseMethod("name")`: a
+/// plain ASCII string and no object named.
+///
+/// # Safety
+/// `i` is an [`Op::SpecialFn`] with a register, of the live code `v`.
+unsafe fn generic_name<'g>(cx: &'g Cx, v: &View, i: Ins) -> Option<robigo_rtcore::Char<'g>> {
+    // SAFETY: the caller's contract: its operands are a call and a primitive.
+    unsafe {
+        let (call, prim) = (v.k(i.e), v.k(i.c));
+        if crate::prims::def(cx, prim).name != "UseMethod" {
+            return None;
+        }
+        let nil = cx.nil().sexp();
+        let a = call.cdr();
+        if a == nil || a.cdr() != nil || a.tag() != nil {
+            return None;
+        }
+        let g = Ref::from_sexp(a.car(), cx);
+        if g.sexptype() != STRSXP || g.is_altrep() {
+            return None;
+        }
+        let g = g.as_vector::<robigo_rtcore::Char<'g>>()?;
+        (g.len() == 1 && g.get(0).as_ref() != cx.na_string().as_ref() && g.get(0).is_ascii()).then(|| g.get(0))
     }
 }
 
@@ -324,6 +404,10 @@ trait Scope {
     /// does changes it (`options()` is not run inline, and a run gives up
     /// before an error's handling raises it).
     fn limit(&self) -> i32;
+
+    /// Where the scope's code looks for S3 methods: its environment, or an
+    /// inline frame's shape and its closure's environment.
+    fn callrho(&self) -> (Sexp, Option<Sexp>);
 }
 
 struct Real {
@@ -387,10 +471,21 @@ impl Scope for Real {
     fn limit(&self) -> i32 {
         self.limit
     }
+
+    fn callrho(&self) -> (Sexp, Option<Sexp>) {
+        (self.rho, None)
+    }
 }
 
 struct Frame<'a> {
     code: Sexp,
+    op: Sexp,
+    call: Sexp,
+    /// Whether it is an S3 method's, whose real frame binds the variables
+    /// of dispatch too.
+    method: bool,
+    /// Set when the run gives up over what no call from its site can do.
+    never: bool,
     shape: Sexp,
     enclos: Sexp,
     caller: &'a dyn Scope,
@@ -427,7 +522,7 @@ impl Real {
 impl Scope for Frame<'_> {
     fn read(&self, cx: &Cx, sym: Sexp, slot: u16, shape: Sexp) -> Option<Slot> {
         // SAFETY: a symbol constant of live code.
-        if unsafe { sym.gp() } & robigo_rtcore::DDVAL != 0 {
+        if unsafe { sym.gp() } & robigo_rtcore::DDVAL != 0 || self.method && crate::dispatch::is_s3_var(cx, sym) {
             return None;
         }
         match self.formal(sym, slot, shape) {
@@ -477,6 +572,10 @@ impl Scope for Frame<'_> {
 
     fn limit(&self) -> i32 {
         self.limit
+    }
+
+    fn callrho(&self) -> (Sexp, Option<Sexp>) {
+        (self.enclos, Some(self.shape))
     }
 }
 
@@ -554,6 +653,14 @@ unsafe fn pure<S: Scope + ?Sized>(cx: &Cx, code: Sexp, scope: &S) -> Option<Slot
             Op::DfltSubset if i.g == 2 && i.c == 2 && i.fl & F_NAMES == 0 => unsafe {
                 list_elt(cx, r(i.b)?, r(i.b + 1)?)?
             },
+            // SAFETY: a register's object is live; a symbol constant.
+            Op::Dollar => unsafe {
+                let m = v.k(i.c);
+                if m.typ() != SYMSXP {
+                    return None;
+                }
+                dollar(cx, r(i.b)?.as_object()?, m, Some(scope.log()), scope.callrho())?
+            },
             Op::Ret if i.g != 2 => return r(i.b).filter(|x| *x != Slot::EMPTY),
             _ => return None,
         };
@@ -562,6 +669,183 @@ unsafe fn pure<S: Scope + ?Sized>(cx: &Cx, code: Sexp, scope: &S) -> Option<Slot
         unsafe { *regs.get_unchecked_mut(i.a as usize) = w };
     }
     None
+}
+
+/// `x$name` where it runs no code and names what is there: an element of a
+/// list by its whole name, or a variable of an environment. A classed `x`
+/// must be known to have no method for `$`. `log`: the writes of the inline
+/// run under way.
+///
+/// # Safety
+/// `x` and `name`, a symbol, are live, and so are `callrho`'s objects
+/// ([`Scope::callrho`]); nothing collects while the result is held.
+// R: eval.c:bcEval (DOLLAR), subset.c:R_subset3_dflt
+pub(crate) unsafe fn dollar(
+    cx: &Cx,
+    x: Sexp,
+    name: Sexp,
+    log: Option<&WriteLog>,
+    callrho: (Sexp, Option<Sexp>),
+) -> Option<Slot> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let t = x.typ();
+        if !matches!(t, VECSXP | ENVSXP) {
+            return None;
+        }
+        if x.is_object()
+            && crate::dispatch::proven_method(cx, b"$", Some(x), t, callrho.0, callrho.1, cx.base_env().sexp(), false)?
+                .is_some()
+        {
+            return None;
+        }
+        let sym = Ref::from_sexp(name, cx).as_sym()?;
+        if !sym.name_is_ascii() {
+            return None;
+        }
+        if t == ENVSXP {
+            // (a variable the run's `<<-` wrote: the environment may hold it)
+            if log.is_some_and(|l| l.has(name)) {
+                return None;
+            }
+            return match cx.frame_lookup_raw(name, x) {
+                robigo_rtcore::RawBinding::Unbound => Some(Slot::object(cx.nil().sexp())),
+                b => read(cx, b),
+            };
+        }
+        if x.is_altrep() {
+            return None;
+        }
+        let k = crate::bcassign::named_elt(cx, Ref::from_sexp(x, cx), Ref::from_sexp(name, cx))?;
+        (k < x.std_len() as usize).then(|| Slot::object(*(x.std_data() as *const Sexp).add(k)))
+    }
+}
+
+/// `UseMethod(generic)` in the frame `fr` of a generic, at depth `at`: the
+/// method's run, whose value is the generic's. The method takes the call's
+/// arguments, those the generic forced as their values.
+///
+/// # Safety
+/// As for [`enter`]; `i` is the frame's code's `UseMethod` ([`generic_name`]).
+// R: objects.c:do_usemethod, dispatchMethod
+#[cold]
+#[inline(never)]
+unsafe fn use_method(cx: &mut Cx, v: &View, fr: &mut Frame<'_>, i: Ins, nest: u32) -> Option<Slot> {
+    // SAFETY: the caller's contract; the lookups only read.
+    unsafe {
+        // (a write not made yet could bind a method, or hide one)
+        if nest + 1 >= MAX_NEST || cx.safepoint_pending() || !fr.log().is_empty() {
+            return None;
+        }
+        let n = formals_of(fr.code);
+        let from = sources(cx, fr.op, fr.call, n)?;
+        // GetObject: the argument of the first formal
+        from[0]?;
+        let first = fr.op.car().tag();
+        if first == (*fr.st).syms.dots {
+            return None;
+        }
+        // `eval`'s count: of the generic's name, and of the promise GetObject
+        // forces, which is evaluated a level down
+        let force = matches!(fr.args[0], Arg::Expr(_)) as i32;
+        let c = cx.evalcount().get() + 1 + force;
+        if c > 1000 || fr.depth + i.d as i32 + force > fr.limit {
+            return None;
+        }
+        cx.evalcount().set(c);
+        let x = slot_read(cx, fr, 0, first, i.d + force as u16)?;
+        let (obj, typ) = match x.tag() {
+            Tag::Real => (None, REALSXP),
+            Tag::Int => (None, INTSXP),
+            Tag::Logical => (None, LGLSXP),
+            _ => (Some(x.as_object()?), x.as_object()?.typ()),
+        };
+        let (callrho, shape) = fr.caller.callrho();
+        let method = {
+            let generic = generic_name(cx, v, i)?;
+            crate::dispatch::proven_method(cx, generic.bytes(), obj, typ, callrho, shape, fr.enclos, true)??
+        };
+        if method.typ() != CLOSXP || method.extra() & extra::closure::NO_INLINE != 0 {
+            fr.never = true;
+            return None;
+        }
+        let Some(code) = inline_code(cx, &*fr.st, method) else {
+            // (code the JIT has not compiled yet is not judged)
+            fr.never = is_judged_no(cx, method);
+            return None;
+        };
+        if (*header(code)).inline_formals & S3_VARS != 0 {
+            fr.never = true;
+            return None;
+        }
+        let m = formals_of(code);
+        let mut args = [Arg::Unbound; MAX_SLOTS];
+        let to = sources(cx, method, fr.call, m)?;
+        let mut f = method.car();
+        for k in 0..m {
+            args[k] = match to[k] {
+                Some(j) => fr.args[(0..n).find(|&g| from[g] == Some(j))?],
+                None if f.tag() == (*fr.st).syms.dots => Arg::Unbound,
+                None => default(cx, f.car())?,
+            };
+            f = f.cdr();
+        }
+        cx.set_eval_depth(fr.depth + i.d as i32);
+        let fill = |_: &Cx, _: &crate::prims::RtState, to: &mut [Arg; MAX_SLOTS]| {
+            *to = args;
+            true
+        };
+        run(cx, code, method, fr.call, fr.caller, fill, fr.depth + i.d as i32, nest + 1, true).ok()
+    }
+}
+
+/// Which argument of `call` (its position) each of the `n` formals of `op`
+/// takes, matched by whole names and then by position; None when an
+/// argument matches no formal but `...`, or a name is not a formal's.
+///
+/// # Safety
+/// `op`, a closure, and `call` are live.
+// R: match.c:matchArgs_NR
+unsafe fn sources(cx: &Cx, op: Sexp, call: Sexp, n: usize) -> Option<[Option<u8>; MAX_FORMALS]> {
+    let nil = cx.nil().sexp();
+    let dots = crate::prims::state(cx).syms.dots;
+    let mut from = [None; MAX_FORMALS];
+    // SAFETY: the caller's contract; the walks only read.
+    unsafe {
+        let tag = |k: usize| (0..k).fold(op.car(), |f, _| f.cdr()).tag();
+        let mut a = call.cdr();
+        let mut j = 0u8;
+        while a != nil {
+            if j as usize == MAX_FORMALS {
+                return None;
+            }
+            if a.tag() != nil {
+                let k = (0..n).find(|&k| tag(k) == a.tag())?;
+                if from[k].replace(j).is_some() {
+                    return None;
+                }
+            }
+            a = a.cdr();
+            j += 1;
+        }
+        let mut k = 0;
+        a = call.cdr();
+        j = 0;
+        while a != nil {
+            if a.tag() == nil {
+                while k < n && from[k].is_some() {
+                    k += 1;
+                }
+                if k == n || tag(k) == dots {
+                    return None;
+                }
+                from[k] = Some(j);
+            }
+            a = a.cdr();
+            j += 1;
+        }
+        Some(from)
+    }
 }
 
 /// # Safety
@@ -980,6 +1264,33 @@ unsafe fn enter(
     at: i32,
     nest: u32,
 ) -> Result<Slot, GiveUp> {
+    // SAFETY: the caller's contract; the isolate's state outlives the run.
+    unsafe {
+        let fill =
+            |cx: &Cx, st: &crate::prims::RtState, args: &mut [Arg; MAX_SLOTS]| match_args(cx, st, op, call, code, args);
+        run(cx, code, op, call, caller, fill, at, nest, false)
+    }
+}
+
+/// [`enter`] with `fill` writing `op`'s formals' arguments, false when they
+/// do not match, in place: the frame is on every inline call's path.
+/// `method`: `UseMethod` calls it.
+///
+/// # Safety
+/// As for [`enter`].
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn run(
+    cx: &mut Cx,
+    code: Sexp,
+    op: Sexp,
+    call: Sexp,
+    caller: &dyn Scope,
+    fill: impl FnOnce(&Cx, &crate::prims::RtState, &mut [Arg; MAX_SLOTS]) -> bool,
+    at: i32,
+    nest: u32,
+    method: bool,
+) -> Result<Slot, GiveUp> {
     // SAFETY: the caller's contract.
     unsafe {
         let v = View::of(code);
@@ -993,6 +1304,10 @@ unsafe fn enter(
         let depth = at + bc as i32;
         let mut fr = Frame {
             code,
+            op,
+            call,
+            method,
+            never: false,
             shape: v.shape,
             enclos: op.tag(),
             caller,
@@ -1002,7 +1317,7 @@ unsafe fn enter(
             st: caller.st(),
             limit: caller.limit(),
         };
-        if !match_args(cx, &*fr.st, op, call, formals_of(code), &mut fr.args) {
+        if !fill(cx, &*fr.st, &mut fr.args) {
             return Err(Unmatched);
         }
         if bc {
@@ -1015,25 +1330,35 @@ unsafe fn enter(
             }
             cx.bc_evalcount().set(c);
         }
-        body(cx, &v, &mut fr, nest).ok_or(Run)
+        if method || (*header(code)).inline_formals & NEEDS_RARE != 0 {
+            return body_rare(cx, &mut fr, nest).ok_or(if fr.never { Unmatched } else { Run });
+        }
+        body::<false>(cx, &v, &mut fr, nest).ok_or(Run)
     }
 }
 
 /// # Safety
-/// `op` and `call` are live.
+/// `op` and `call` are live, and so is `code`, `op`'s, judged inlinable.
+#[inline(always)]
 unsafe fn match_args(
     cx: &Cx,
     st: &crate::prims::RtState,
     op: Sexp,
     call: Sexp,
-    n: usize,
+    code: Sexp,
     args: &mut [Arg; MAX_SLOTS],
 ) -> bool {
     // SAFETY: the caller's contract; the walk only reads.
     unsafe {
+        let flags = (*header(code)).inline_formals;
+        let n = (flags & N_FORMALS) as usize;
+        if flags & DOTS != 0 {
+            return match_named(cx, st, op, call, n, args);
+        }
         // the common case: every actual by position
         let nil = cx.nil().sexp();
         let mut el = call.cdr();
+        let mut f = op.car();
         let mut k = 0;
         while el != nil {
             if el.tag() != nil {
@@ -1046,12 +1371,9 @@ unsafe fn match_args(
             args[k] = a;
             k += 1;
             el = el.cdr();
-        }
-        // the formals after the actuals: their defaults
-        let mut f = op.car();
-        for _ in 0..k {
             f = f.cdr();
         }
+        // the formals after the actuals: their defaults
         while k < n {
             let Some(d) = default(cx, f.car()) else { return false };
             args[k] = d;
@@ -1098,7 +1420,7 @@ unsafe fn actual(cx: &Cx, st: &crate::prims::RtState, e: Sexp) -> Option<Arg> {
 }
 
 /// # Safety
-/// As for [`match_args`].
+/// `op` and `call` are live; `n` is the number of `op`'s formals.
 #[cold]
 #[inline(never)]
 unsafe fn match_named(
@@ -1144,7 +1466,12 @@ unsafe fn match_named(
         let mut f = op.car();
         for k in 0..n {
             if !set[k] {
-                if p < npos {
+                if f.tag() == st.syms.dots {
+                    // (what is left goes into it)
+                    if p < npos {
+                        return false;
+                    }
+                } else if p < npos {
                     args[k] = positional[p];
                     p += 1;
                 } else {
@@ -1164,26 +1491,109 @@ unsafe fn match_named(
 /// ([`candidate`]): at most [`MAX_REGS`] registers, which its instructions'
 /// operands index.
 #[inline(always)]
-unsafe fn body(cx: &mut Cx, v: &View, fr: &mut Frame<'_>, nest: u32) -> Option<Slot> {
+unsafe fn body<const RARE: bool>(cx: &mut Cx, v: &View, fr: &mut Frame<'_>, nest: u32) -> Option<Slot> {
     // SAFETY: the frame's live code; nothing moves during the run.
     let (kinds, steps) = unsafe { program(cx, fr.code, v.nins) };
     // (the loop without a table tests nothing per instruction)
     // SAFETY: the caller's contract.
     unsafe {
         if kinds.is_null() {
-            body_loop::<false>(cx, v, fr, nest, kinds, steps)
+            body_loop::<false, RARE>(cx, v, fr, nest, kinds, steps)
         } else {
-            body_loop::<true>(cx, v, fr, nest, kinds, steps)
+            body_loop::<true, RARE>(cx, v, fr, nest, kinds, steps)
         }
     }
 }
 
-/// [`body`]'s loop; `FUSED`: `kinds` and `steps` are the code's table.
+/// [`body`] for code with `$` or `UseMethod`, and for S3 methods: a loop of
+/// its own, since those instructions' operands cost the common loop
+/// registers at every step.
+///
+/// # Safety
+/// The frame's code is live closure code that qualified ([`candidate`]).
+#[inline(never)]
+unsafe fn body_rare(cx: &mut Cx, fr: &mut Frame<'_>, nest: u32) -> Option<Slot> {
+    // SAFETY: the caller's contract. (A view of its own: lending the
+    // caller's would keep that one in memory on the common path.)
+    unsafe {
+        let v = View::of(fr.code);
+        body::<true>(cx, &v, fr, nest)
+    }
+}
+
+/// An inline run's registers. Those of the code are initialized, and the
+/// first few always; clearing all of them would be a good part of a small
+/// function's call.
+struct Regs([std::mem::MaybeUninit<Slot>; MAX_REGS]);
+
+impl Regs {
+    const FEW: usize = 8;
+
+    /// Not yet [`Regs::clear`]ed.
+    const NEW: Regs = Regs([const { std::mem::MaybeUninit::uninit() }; MAX_REGS]);
+
+    /// Empties the registers of code with `n` of them.
+    // (in place: a constructor's result was copied, all 256 bytes)
+    #[inline(always)]
+    fn clear(&mut self, n: usize) {
+        for x in &mut self.0[..Self::FEW] {
+            x.write(Slot::EMPTY);
+        }
+        if n > Self::FEW {
+            self.clear_rest();
+        }
+    }
+
+    /// (out of line: the compiler makes one `memset` call of both loops)
+    #[cold]
+    #[inline(never)]
+    fn clear_rest(&mut self) {
+        for x in &mut self.0[Self::FEW..] {
+            x.write(Slot::EMPTY);
+        }
+    }
+
+    /// # Safety
+    /// `x` is below the count [`Regs::clear`] was given, which is at most
+    /// MAX_REGS.
+    #[inline(always)]
+    unsafe fn get(&self, x: u16) -> Slot {
+        // SAFETY: the caller's contract: initialized by `clear`.
+        unsafe { self.0.get_unchecked(x as usize).assume_init() }
+    }
+
+    #[inline(always)]
+    fn set(&mut self, x: u16, s: Slot) {
+        self.0[x as usize].write(s);
+    }
+
+    /// # Safety
+    /// `x` is below MAX_REGS.
+    #[inline(always)]
+    unsafe fn set_unchecked(&mut self, x: u16, s: Slot) {
+        // SAFETY: the caller's contract.
+        unsafe { self.0.get_unchecked_mut(x as usize) }.write(s);
+    }
+
+    /// The registers initialized.
+    ///
+    /// # Safety
+    /// `n` is the count [`Regs::clear`] was given.
+    unsafe fn all(&mut self, n: usize) -> &mut [Slot] {
+        let n = if n > Self::FEW { MAX_REGS } else { Self::FEW };
+        // SAFETY: `clear` initialized as many, and MaybeUninit<Slot> is laid
+        // out as Slot.
+        unsafe { std::slice::from_raw_parts_mut(self.0.as_mut_ptr() as *mut Slot, n) }
+    }
+}
+
+/// [`body`]'s loop; `FUSED`: `kinds` and `steps` are the code's table;
+/// `RARE`: the code may have `$` or `UseMethod` ([`body_rare`]).
 ///
 /// # Safety
 /// As for [`body`].
 #[inline(always)]
-unsafe fn body_loop<const FUSED: bool>(
+unsafe fn body_loop<const FUSED: bool, const RARE: bool>(
     cx: &mut Cx,
     v: &View,
     fr: &mut Frame<'_>,
@@ -1191,7 +1601,8 @@ unsafe fn body_loop<const FUSED: bool>(
     kinds: *const u8,
     steps: *const Fused,
 ) -> Option<Slot> {
-    let mut regs = [Slot::EMPTY; MAX_REGS];
+    let mut regs = Regs::NEW;
+    regs.clear(v.nregs);
     let slack = fr.limit - fr.depth;
     let mut pc = 0;
     // (ROBIGO_POISON_DEAD: the instruction just run, whose deaths are made
@@ -1199,7 +1610,8 @@ unsafe fn body_loop<const FUSED: bool>(
     let mut last = None;
     loop {
         if let Some((li, at)) = last.take() {
-            crate::early::poison_deaths(&mut regs, &li, at);
+            // SAFETY: the count they were cleared with.
+            crate::early::poison_deaths(unsafe { regs.all(v.nregs) }, &li, at);
         }
         // SAFETY: the table has one byte per instruction, and the steps it
         // indexes.
@@ -1247,12 +1659,20 @@ unsafe fn body_loop<const FUSED: bool>(
             debug_assert!((x as usize) < MAX_REGS);
             // SAFETY: an operand register of the code, below its register
             // count and so below MAX_REGS (the caller's contract).
-            let s = unsafe { *regs.get_unchecked(x as usize) };
+            let s = unsafe { regs.get(x) };
             s.check_live();
             (s != Slot::EMPTY).then_some(s)
         };
         let w = match i.op {
-            Op::Nop | Op::SpecialFn => continue,
+            Op::Nop => continue,
+            Op::SpecialFn => {
+                if !RARE || i.a == crate::ir::NO_REG {
+                    continue;
+                }
+                // (UseMethod does not return to the generic)
+                // SAFETY: the frame's live code ([`qualifies`]).
+                return unsafe { use_method(cx, v, fr, i, nest) };
+            }
             // SAFETY: constants of the live code object.
             Op::LdConst => unsafe { Slot::object(v.k(i.e)) },
             // SAFETY: as above; the compiler loads plain scalar constants
@@ -1348,7 +1768,7 @@ unsafe fn body_loop<const FUSED: bool>(
                 if !ok {
                     pc = i.target();
                 } else if i.a != 0 {
-                    *regs.get_mut(i.a as usize)? = Slot::int(cx.pp_top());
+                    regs.set(i.a, Slot::int(cx.pp_top()));
                 }
                 continue;
             }
@@ -1426,12 +1846,18 @@ unsafe fn body_loop<const FUSED: bool>(
                 cx.set_visible(true);
                 x
             }
+            Op::Dollar if RARE => {
+                // SAFETY: a register's object is live; a symbol constant.
+                let x = unsafe { dollar(cx, r(i.b)?.as_object()?, v.k(i.c), Some(fr.log()), fr.callrho())? };
+                cx.set_visible(true);
+                x
+            }
             Op::SetVar2 => {
                 // SAFETY: a symbol constant; the enclosure is live.
                 let obj = unsafe { super_assign(cx, fr.log(), v.k(i.e), r(i.a)?, fr.enclos)? };
                 // SAFETY: the value `super_assign` logged: live, as nothing
                 // collects while the run holds it (`WriteLog`'s doc).
-                *regs.get_mut(i.a as usize)? = unsafe { Slot::object(obj) };
+                regs.set(i.a, unsafe { Slot::object(obj) });
                 continue;
             }
             Op::Resume => {
@@ -1512,7 +1938,7 @@ unsafe fn body_loop<const FUSED: bool>(
             Op::Clear => Slot::EMPTY,
             Op::ClearRange => {
                 for k in i.a..i.b {
-                    *regs.get_mut(k as usize)? = Slot::EMPTY;
+                    regs.set(k, Slot::EMPTY);
                 }
                 continue;
             }
@@ -1535,7 +1961,7 @@ unsafe fn body_loop<const FUSED: bool>(
         }
         debug_assert!((i.a as usize) < MAX_REGS);
         // SAFETY: as for `r`.
-        unsafe { *regs.get_unchecked_mut(i.a as usize) = w };
+        unsafe { regs.set_unchecked(i.a, w) };
     }
 }
 
@@ -1889,7 +2315,7 @@ unsafe fn fused(
     cx: &mut Cx,
     v: &View,
     fr: &mut Frame<'_>,
-    regs: &mut [Slot; MAX_REGS],
+    regs: &mut Regs,
     s: Fused,
     at: *mut Fused,
     pc: usize,
@@ -1918,7 +2344,8 @@ unsafe fn fused(
         }
         F_ARITH_RET => {
             // Arith (its R_Visible after the value), then Ret of it
-            let (x, y) = (regs[s.a as usize], regs[s.b as usize]);
+            // SAFETY: registers of the code the step stands for.
+            let (x, y) = unsafe { (regs.get(s.a as u16), regs.get(s.b as u16)) };
             let bc = v.profile == Profile::Bc;
             if let (Some(a), Some(b)) = (x.as_real(), y.as_real()) {
                 // (see arith_slots)
@@ -1970,7 +2397,7 @@ unsafe fn fused(
                 };
                 match enter(cx, code, f, v.k(s.e2), &*fr, fr.depth + s.d as i32, nest + 1) {
                     Ok(x) => {
-                        regs[s.a as usize] = x;
+                        regs.set(s.a as u16, x);
                         Step::Next(s.tgt as usize)
                     }
                     Err(_) => Step::Done(None),

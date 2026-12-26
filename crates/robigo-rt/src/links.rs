@@ -245,7 +245,15 @@ pub unsafe fn has_uncommitted_ref(cx: &Cx, target: Sexp) -> bool {
     }
     // SAFETY: `0..to` are live value-stack slots.
     let st = unsafe { cx.stack_slots(0, to) };
-    st[from..to].iter().any(|&s| s.as_object() == Some(target))
+    // (the word before the tag: the answer is nearly always no, and one
+    // comparison a slot says so)
+    let word = target.as_ptr().addr();
+    let held = |s: &robigo_rtcore::Slot| s.has_word(word) && s.as_object() == Some(target);
+    let (fours, rest) = st[from..to].as_chunks::<4>();
+    fours.iter().any(|[a, b, c, d]| {
+        (a.has_word(word) | b.has_word(word) | c.has_word(word) | d.has_word(word))
+            && (held(a) || held(b) || held(c) || held(d))
+    }) || rest.iter().any(held)
 }
 
 /// `INCREMENT_BCSTACK_LINKS(); INCLNK_stack_commit();`: every value on the

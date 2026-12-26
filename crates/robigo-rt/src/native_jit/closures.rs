@@ -694,6 +694,58 @@ pub(crate) enum ClosureEntry {
     ApplyRejected,
 }
 
+/// The expression each formal of `fun` gets from the arguments of `call`, for
+/// a callee whose arguments are pure scalars, so that neither when nor
+/// whether they are evaluated can be seen: matched by exact name, then by
+/// position; a formal without one gets its default, a scalar constant.
+/// `None` for any other call (a partial match, `...`, a computed default, no
+/// value), which [`crate::args`] does.
+///
+/// # Safety
+/// `fun` is a live `CLOSXP` and `call` a live `LANGSXP`.
+// R: match.c:matchArgs_NR
+pub(super) unsafe fn match_pure_args(cx: &Cx, fun: Sexp, call: Sexp) -> Option<Vec<Sexp>> {
+    let nil = cx.nil().sexp();
+    let dots = crate::prims::state(cx).syms.dots;
+    let mut names: Vec<Sexp> = Vec::with_capacity(MAX_ARGS);
+    let mut defaults: Vec<Sexp> = Vec::with_capacity(MAX_ARGS);
+    // SAFETY: the caller's contract: live pairlists, only read.
+    unsafe {
+        let mut f = fun.car();
+        while f != nil {
+            if names.len() == MAX_ARGS || f.typ() != LISTSXP || f.tag() == dots || names.contains(&f.tag()) {
+                return None;
+            }
+            names.push(f.tag());
+            defaults.push(f.car());
+            f = f.cdr();
+        }
+        let mut given: Vec<Option<Sexp>> = vec![None; names.len()];
+        let mut a = call.cdr();
+        while a != nil {
+            if a.typ() != LISTSXP {
+                return None;
+            }
+            if a.tag() != nil {
+                let k = names.iter().position(|&n| n == a.tag())?;
+                if given[k].replace(a.car()).is_some() {
+                    return None;
+                }
+            }
+            a = a.cdr();
+        }
+        let mut a = call.cdr();
+        while a != nil {
+            if a.tag() == nil {
+                let k = given.iter().position(Option::is_none)?;
+                given[k] = Some(a.car());
+            }
+            a = a.cdr();
+        }
+        given.into_iter().zip(defaults).map(|(g, d)| g.or_else(|| crate::code::plain_scalar(d).then_some(d))).collect()
+    }
+}
+
 /// Ultra-cheap 1-load pre-filter inlined into `args::apply` so non-bytecode,
 /// debugged, or statically rejected closures (like `plain`, `defaults`,
 /// `named`, `guard-dots`, `unlist`, `paste`, `binarytrees`) pay a single
@@ -2232,20 +2284,19 @@ unsafe fn analyze_closure(
             Op::Call => {
                 // SAFETY: call constant.
                 let call = unsafe { v.k(ins.e) };
-                // SAFETY: `call` is a live `LANGSXP` constant.
-                let mut a = unsafe { call.cdr() };
+                let callee = if fun_reg_is_self[ins.b as usize] {
+                    fun
+                } else {
+                    fun_reg_sub[ins.b as usize].ok_or(RejectReason::CallTarget)?.1
+                };
+                // SAFETY: a live closure and a live `LANGSXP` constant.
+                let args = unsafe { match_pure_args(cx, callee, call) }.ok_or(RejectReason::CallTarget)?;
                 let mut exprs = Vec::with_capacity(MAX_ARGS);
-                while a != nil {
-                    // SAFETY: `a` is a live pairlist node in `call`.
-                    if unsafe { a.typ() != LISTSXP || a.tag() != nil } {
-                        return Err(RejectReason::CallTarget);
-                    }
-                    // SAFETY: `a.car()` is a live argument expression in `call`.
-                    let e = unsafe { parse_self_arg_expr(cx, a.car(), &shape_syms, &slot_types, &mut guard_syms) }
+                for a in args {
+                    // SAFETY: a live argument of `call`, or a default of the callee.
+                    let e = unsafe { parse_self_arg_expr(cx, a, &shape_syms, &slot_types, &mut guard_syms) }
                         .ok_or(RejectReason::CallTarget)?;
                     exprs.push(e);
-                    // SAFETY: `a` is a live pairlist node.
-                    a = unsafe { a.cdr() };
                 }
                 if fun_reg_is_self[ins.b as usize] {
                     if exprs.len() != nargs {

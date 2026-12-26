@@ -1,0 +1,45 @@
+[1] "9"    "10"   "30"   "20"   "none" "none"
+[1] -3
+[1] "local"
+[1] "none"
+[1] "gen"                             "gen.a(xa, stop(\"not forced\"))"
+[3] "xa"                             
+[1] 9
+[1] "no applicable method for 'gen' applied to an object of class \"c('double', 'numeric')\""
+[[1]]
+[1] 1
+
+[[2]]
+[1] 1
+
+[[3]]
+NULL
+
+[[4]]
+NULL
+
+[1] "<v>"
+forced
+[1] 6 7
+[1] TRUE
+[1] 12
+[1] "in"
+[1] "$ operator is invalid for atomic vectors"
+[1] TRUE
+[[1]]
+[1] 1 3 5
+
+[[2]]
+[1] 3 4
+
+[[3]]
+[1] 6
+
+[[1]]
+[1]  0  1  3  6 10 15
+
+[[2]]
+[1] 5 4 3 2 1 0
+
+a b   
+8 2 9 
