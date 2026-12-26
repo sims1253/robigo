@@ -132,6 +132,11 @@ pub fn enabled(cx: &Cx) -> bool {
     prims::state(cx).witness.is_some()
 }
 
+#[inline]
+pub(crate) fn active(cx: &Cx) -> bool {
+    prims::state(cx).witness.as_ref().is_some_and(|w| w.active.get())
+}
+
 pub fn signalled(cx: &Cx) {
     if let Some(w) = &prims::state(cx).witness
         && w.active.get()

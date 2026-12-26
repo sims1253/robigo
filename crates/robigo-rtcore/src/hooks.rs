@@ -301,7 +301,7 @@ impl Default for Hooks {
         Hooks {
             eval: no_eval,
             eval_bytecode: no_eval,
-            eval_call: no_eval,
+            eval_call: |cx, call, env, out| (cx.iso().hooks.get().eval)(cx, call, env, out),
             force_and_call: |cx, _, _, _, _| Err(not_yet(cx, "'forceAndCall'")),
             force_and_call_indexed: |cx, call, env, _, _, out| cx.force_and_call(call, 1, env, out),
             apply: no_apply,

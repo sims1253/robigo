@@ -62,6 +62,10 @@ pub fn apply_special_args(
             if prims::state(cx).ref_eval.get() {
                 return crate::ref_eval::run_special(cx, call, args, fun, sp, def, rho, out);
             }
+            if sp == prims::Special::Quote {
+                cx.set_visible(true);
+                return do_quote(cx, call, args, out);
+            }
             cx.scope(|cx, s| {
                 let code = compile::compile_special_with(cx, call, args, off)?;
                 // SAFETY: fresh.
@@ -107,6 +111,33 @@ pub fn apply_special_args(
             Ok(())
         }),
     }
+}
+
+// R: coerce.c:do_quote
+fn do_quote(cx: &mut Cx, call: Root<'_>, args: Option<Root<'_>>, out: Out<'_>) -> RResult<()> {
+    cx.scope(|cx, s| {
+        let arglist = match args {
+            Some(a) => a,
+            None => s.root(cx, call.bind(cx).as_cons().map_or(cx.nil(), |c| c.cdr())),
+        };
+        let n = arglist.bind(cx).len().unwrap_or(0);
+        prims::check_arity(cx, call, n, "quote", 1, false)?;
+        if let Some(tag) = arglist.bind(cx).as_cons().and_then(|c| c.tag().as_sym()) {
+            let supplied = tag.name_bytes();
+            if !b"expr".starts_with(supplied) {
+                let msg = cx.tr_r_fmt("supplied argument name '%s' does not match '%s'", &[supplied, b"expr"]);
+                return Err(cx.error_call_bytes(Some(call), &msg));
+            }
+            if !supplied.is_empty() && supplied.len() < b"expr".len() && cx.warn_partial_match_args() {
+                let supplied = supplied.to_vec();
+                cx.partial_match_warning(Some(call), &supplied, b"expr")?;
+            }
+        }
+        let val = s.root(cx, arglist.bind(cx).as_cons().unwrap().car());
+        cx.mark_not_mutable(val);
+        out.set(cx, val.bind(cx));
+        Ok(())
+    })
 }
 
 /// The isolate's `force_and_call` hook: `R_forceAndCall(call, n, rho)`
