@@ -1159,15 +1159,20 @@ PLANT_FEATURE = "robigo-rtbuiltins/diff-plant"
 
 
 def cmd_ci(a):
-    """rt-ci.py's step: every row against the release binary the steps before
-    built, then the plant check with a build of robigo-rt with the plants."""
-    target = cargo_target()
+    """rt-ci.py's step: every row against the release binary (either a prebuilt
+    binary supplied via --robigo-rt / ROBIGO_BUILTIN_DIFF_RT, or built here),
+    then the plant check with a quick build of robigo-rt with the plants."""
     work = os.path.join(ROOT, ".robigo", "builtin-diff")
     os.makedirs(work, exist_ok=True)
-    rel = os.path.join(target, "release", "robigo-rt")
-    build = ["cargo", "build", "--release", "--locked", "-p", "robigo-rtapi", "--bin", "robigo-rt"]
-    if subprocess.run(build, cwd=ROOT).returncode != 0:
-        return 1
+    prebuilt = getattr(a, "robigo_rt", None) or os.environ.get("ROBIGO_BUILTIN_DIFF_RT")
+    if prebuilt:
+        rel = prebuilt
+    else:
+        target = cargo_target()
+        rel = os.path.join(target, "release", "robigo-rt")
+        build = ["cargo", "build", "--release", "--locked", "-p", "robigo-rtapi", "--bin", "robigo-rt"]
+        if subprocess.run(build, cwd=ROOT).returncode != 0:
+            return 1
     base = os.path.join(work, "robigo-rt")
     shutil.copy2(rel, base)
     a.robigo_rt, a.only, a.show, a.update, a.regen_known, a.keep, a.timing = base, None, 5, False, False, False, True
@@ -1177,6 +1182,7 @@ def cmd_ci(a):
     # The planted-divergence binary only verifies semantic failure detection
     # across each compared record field; building it in `quick` (opt-level 3,
     # no thin LTO, 256 CGUs) avoids a second full single-CGU release link.
+    target = cargo_target()
     plant_build = ["cargo", "build", "--profile", "quick", "--locked", "-p", "robigo-rtapi", "--bin", "robigo-rt",
                    "--features", PLANT_FEATURE]
     if subprocess.run(plant_build, cwd=ROOT).returncode != 0:

@@ -764,10 +764,13 @@ jobs:
           retention-days: 14
 
   # A4's builtin differential with its planted divergences
-  # (robigo-rtbuiltins/diff-plant), against builtin-diff-data's GNU R records
+  # (robigo-rtbuiltins/diff-plant), against builtin-diff-data's GNU R records.
+  # Reuses `build`'s release `robigo` binary and packed R_HOME trees when
+  # available (skipping the ~4m release build and ~1m db-tree build), falling
+  # back to building from source when `build` is skipped (stacked PRs).
   rt-builtin-diff:
-    needs: [select, builtin-diff-data]
-    if: ${{ needs.select.outputs.rt == 'true' }}
+    needs: [select, build, builtin-diff-data]
+    if: ${{ !cancelled() && needs.select.outputs.rt == 'true' && (needs.build.result == 'success' || needs.build.result == 'skipped') && needs.builtin-diff-data.result == 'success' }}
     runs-on: ubuntu-24.04
     container:
       image: ${{ needs.select.outputs.image_rust }}
@@ -780,9 +783,20 @@ jobs:
       - uses: ./.github/actions/setup
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: rt
-          # (rt saves this cache; two jobs saving one key would race)
-          save-if: false
+          # Own cache key for the quick `diff-plant` build so it does not
+          # cold-compile ~2.5m on every run against `rt`'s release-only cache.
+          key: rt-builtin-diff
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/download-artifact@v8
+        if: needs.build.result == 'success'
+        with:
+          name: robigo
+          path: dist
+      - name: Unpack prebuilt release binary and R_HOME trees
+        if: needs.build.result == 'success'
+        run: |
+          chmod +x dist/robigo
+          tar -xf dist/rt-trees.tar
       # GNU R 4.6.2's pinned sources: robigo-rt binds base's R code from
       # them (crates/robigo-rt/src/base.rs). The tarball is cached;
       # scripts/r-src.sh checks its sha256 and extracts it.
@@ -816,6 +830,10 @@ jobs:
           ROBIGO_BUILTIN_DIFF_ORACLE: ${{ needs.select.outputs.image_oracle_4_6_2 }}
         run: |
           python3 scripts/test-builtin-diff.py
+          if [ -x "$PWD/dist/robigo" ]; then
+            export ROBIGO_BUILTIN_DIFF_RT="$PWD/dist/robigo"
+            export ROBIGO_RT_PREBUILT_TREE=1
+          fi
           python3 scripts/rt-ci.py --shard builtin-diff
 
   # G5 track A: robigo-rt built and tested natively on aarch64 Linux

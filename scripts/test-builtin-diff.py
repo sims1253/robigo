@@ -736,6 +736,38 @@ class RtRuns(unittest.TestCase):
         with open(a.plant_rt, "rb") as f:
             self.assertEqual(f.read(), b"quick")
 
+    def test_ci_reuses_prebuilt_binary_when_provided(self):
+        # When ROBIGO_BUILTIN_DIFF_RT (or --robigo-rt) is set, cmd_ci skips the
+        # release build and only compiles the quick diff-plant binary.
+        import types
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        prebuilt = os.path.join(d, "prebuilt-robigo")
+        with open(prebuilt, "wb") as f:
+            f.write(b"prebuilt")
+        os.makedirs(os.path.join(d, "quick"), exist_ok=True)
+        with open(os.path.join(d, "quick", "robigo-rt"), "wb") as f:
+            f.write(b"quick")
+        cmds = []
+
+        def fake_run(cmd, cwd=None):
+            cmds.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0)
+
+        a = types.SimpleNamespace(data=d, seed=0, boot=bd.DEFAULT_BOOT, jobs=2, no_docker=True)
+        with unittest.mock.patch.dict(os.environ, {"ROBIGO_BUILTIN_DIFF_RT": prebuilt}), \
+                unittest.mock.patch.object(bd, "cargo_target", return_value=d), \
+                unittest.mock.patch.object(bd.subprocess, "run", fake_run), \
+                unittest.mock.patch.object(bd, "cmd_check_rows", return_value=0), \
+                unittest.mock.patch.object(bd, "cmd_run", return_value=0), \
+                unittest.mock.patch.object(bd, "cmd_plant", return_value=0):
+            self.assertEqual(bd.cmd_ci(a), 0)
+        self.assertEqual(len(cmds), 1)
+        self.assertEqual(cmds[0][:4], ["cargo", "build", "--profile", "quick"])
+        self.assertIn(bd.PLANT_FEATURE, cmds[0])
+        with open(a.robigo_rt, "rb") as f:
+            self.assertEqual(f.read(), b"prebuilt")
+
 
 if __name__ == "__main__":
     unittest.main()
