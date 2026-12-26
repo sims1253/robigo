@@ -347,7 +347,6 @@ pub fn report_at_exit(cx: &Cx) {
     }
 }
 
-#[allow(unsafe_code)]
 pub(crate) fn base_guard_ok(cx: &Cx, sym: Sexp, rho: Sexp) -> bool {
     // SAFETY: `sym` is immortal, `rho` is rooted, `base_env` is immortal.
     unsafe {

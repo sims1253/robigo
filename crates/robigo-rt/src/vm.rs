@@ -69,7 +69,8 @@ pub enum Flow {
     Return,
     /// At a back-edge of an `Eval` loop, to be looked at
     /// ([`crate::eval_tier::back_edge`]). Only the loop's own region run sees
-    /// it (`call.rs`'s `loop_context`): `Eval` code's loops all have one.
+    /// it (`call.rs`'s `loop_context`): `Eval` code's loops all have one, and
+    /// [`exec_from_pc`] resumes inside a loop in byte code only.
     BackEdge,
 }
 
@@ -435,6 +436,7 @@ pub unsafe fn exec_from_pc(
             _ => {}
         }
         let flow = cx.bc_activation(v.profile == Profile::Bc, |cx| act.execute(cx, start_pc))?;
+        debug_assert_ne!(flow, Flow::BackEdge, "robigo: `Eval` code resumed inside a loop");
         if flow == Flow::Return && v.profile == Profile::Eval {
             cx.pp_restore_innermost();
         }
