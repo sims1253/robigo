@@ -1672,13 +1672,13 @@ jobs:
           } >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v6
         id: gnur-cache
-        if: github.event_name == 'pull_request' && steps.select.outputs.run == 'true'
+        if: steps.select.outputs.run == 'true'
         with:
           path: gnur.json
           key: ${{ steps.gnur.outputs.key }}
           restore-keys: ${{ steps.gnur.outputs.prefix }}
       - name: The CPU signature and GNU R's records
-        if: github.event_name == 'pull_request' && steps.select.outputs.run == 'true'
+        if: steps.select.outputs.run == 'true'
         env:
           SIG: ${{ steps.gnur.outputs.sig }}
           HIT: ${{ steps.gnur-cache.outputs.cache-hit }}
@@ -1702,7 +1702,7 @@ jobs:
           python3 scripts/perf-gnur.py fill --shard "$PERF_SHARD" gnur.json "$PERF_FILTER" | tee -a "$GITHUB_STEP_SUMMARY"
           ROBIGO_RT_CHECKOUT="$PWD/base-checkout" python3 scripts/perf.py run --metric instr --runtime robigo --oracle gnur.json \
             --shard "$PERF_SHARD" --robigo base/robigo --jobs "$(nproc)" --out base/perf.json --quiet "${filter_flag[@]}"
-      - name: Measure robigo (and GNU R on main)
+      - name: Measure robigo (and fill any uncached GNU R records on main)
         if: steps.select.outputs.run == 'true'
         env:
           # Empty: every benchmark. Only pull requests get a filter.
@@ -1711,18 +1711,18 @@ jobs:
           filter_flag=()
           if [ -n "$PERF_FILTER" ]; then filter_flag=(--filter "$PERF_FILTER"); fi
           if [ "${{ github.ref }}" = "refs/heads/main" ]; then
-            ROBIGO_RT_CHECKOUT="$PWD/dist-checkout" python3 scripts/perf.py run --metric instr --runtime both --robigo dist/robigo \
-              --jobs "$(nproc)" --out perf.json --quiet "${filter_flag[@]}"
+            python3 scripts/perf-gnur.py fill gnur.json | tee -a "$GITHUB_STEP_SUMMARY"
+            ROBIGO_RT_CHECKOUT="$PWD/dist-checkout" python3 scripts/perf.py run --metric instr --runtime robigo --oracle gnur.json \
+              --robigo dist/robigo --jobs "$(nproc)" --out perf.json --quiet "${filter_flag[@]}"
           else
-            oracle_flag=()
-            runtime="robigo"
             if [ -f base/perf.json ]; then
-              oracle_flag=(--oracle base/perf.json)
+              ROBIGO_RT_CHECKOUT="$PWD/dist-checkout" python3 scripts/perf.py run --metric instr --runtime robigo --oracle base/perf.json \
+                --shard "$PERF_SHARD" --robigo dist/robigo --jobs "$(nproc)" --out perf.json --quiet "${filter_flag[@]}"
             else
-              runtime="both"
+              python3 scripts/perf-gnur.py fill --shard "$PERF_SHARD" gnur.json "$PERF_FILTER" | tee -a "$GITHUB_STEP_SUMMARY"
+              ROBIGO_RT_CHECKOUT="$PWD/dist-checkout" python3 scripts/perf.py run --metric instr --runtime robigo --oracle gnur.json \
+                --shard "$PERF_SHARD" --robigo dist/robigo --jobs "$(nproc)" --out perf.json --quiet "${filter_flag[@]}"
             fi
-            ROBIGO_RT_CHECKOUT="$PWD/dist-checkout" python3 scripts/perf.py run --metric instr --runtime "$runtime" "${oracle_flag[@]}" \
-              --shard "$PERF_SHARD" --robigo dist/robigo --jobs "$(nproc)" --out perf.json --quiet "${filter_flag[@]}"
           fi
       - name: Compare with main
         if: github.event_name == 'pull_request' && steps.select.outputs.run == 'true'
@@ -1745,8 +1745,10 @@ jobs:
             --base-robigo base/robigo --robigo dist/robigo \
             --base-checkout "$PWD/base-checkout" --checkout "$PWD/dist-checkout" | tee -a "$GITHUB_STEP_SUMMARY"
       # what an instruction count does not show (stalls, the kernel's time):
-      # small programs timed against GNU R, each under a ceiling
+      # small programs timed against GNU R, each under a ceiling. Run once per
+      # run (shard 1/3 on pull requests, 1/1 on main) rather than 3x redundantly.
       - name: Wall time against GNU R
+        if: matrix.shard == '1/3' || matrix.shard == '1/1'
         run: |
           ROBIGO_RT_CHECKOUT="$PWD/dist-checkout" python3 scripts/wall-check.py --robigo dist/robigo --markdown \
             | tee -a "$GITHUB_STEP_SUMMARY"
@@ -1756,7 +1758,7 @@ jobs:
           python3 scripts/perf.py report perf.json --markdown >> "$GITHUB_STEP_SUMMARY"
           python3 scripts/perf-gnur.py extract perf.json gnur.json
       - uses: actions/cache/save@v6
-        if: github.ref == 'refs/heads/main' && steps.select.outputs.run == 'true'
+        if: github.ref == 'refs/heads/main' && steps.select.outputs.run == 'true' && steps.gnur-cache.outputs.cache-hit != 'true'
         with:
           path: gnur.json
           key: ${{ steps.gnur.outputs.key }}
