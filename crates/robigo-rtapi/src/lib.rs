@@ -1206,6 +1206,7 @@ pub(crate) fn restore_after_load(
     trycatch::install(cx);
     support::install(cx);
     pkgs::methods::restore_after_load(cx, restored)?;
+    trycatch::restore_after_load(cx, restored)?;
     Ok(())
 }
 
