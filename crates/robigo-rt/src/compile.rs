@@ -50,7 +50,7 @@ fn mix(h: u64, n: u64) -> u64 {
     (h ^ n).wrapping_mul(0xf135_7aea_2e62_a9c5)
 }
 
-#[inline]
+#[inline(never)]
 fn mix_bytes(mut h: u64, bytes: &[u8]) -> u64 {
     let mut chunks = bytes.chunks_exact(8);
     for c in &mut chunks {
@@ -100,6 +100,340 @@ impl std::hash::Hasher for PosHasher {
 }
 
 pub(crate) type PosMap<K, V> = HashMap<K, V, BuildHasherDefault<PosHasher>>;
+
+/// Below this size, linear scans on local-variable symbol vectors are faster
+/// and allocate nothing; above it, compiler passes promote to a `PosMap`.
+pub(crate) const LOCAL_HASH_THRESHOLD: usize = 16;
+
+/// Below this constant-pool size, `Comp::kv` scans linearly so small functions
+/// pay zero hash-table overhead.
+const KV_HASH_THRESHOLD: usize = 32;
+
+/// Push `sym` into `vec` if absent, promoting `seen` to `PosMap<Ref<'g>, u16>`
+/// (reusing `Comp::pool`'s existing `HashMap` monomorphization).
+///
+/// # Safety
+/// Every `Sexp` in `vec` and `sym` is live in `cx`'s isolate.
+#[cold]
+#[inline(never)]
+pub(crate) unsafe fn push_unique_sexp_hashed<'g>(
+    cx: &'g Cx,
+    vec: &mut Vec<Sexp>,
+    seen: &mut Option<Box<PosMap<Ref<'g>, u16>>>,
+    sym: Sexp,
+) {
+    let set = seen.get_or_insert_with(|| {
+        let mut s = PosMap::with_capacity_and_hasher(vec.len().saturating_mul(2), Default::default());
+        for &v in vec.iter() {
+            // SAFETY: caller's contract.
+            s.insert(unsafe { Ref::from_sexp(v, cx) }, 0);
+        }
+        Box::new(s)
+    });
+    if set.len() < vec.len() {
+        for &v in vec.iter() {
+            // SAFETY: caller's contract.
+            set.insert(unsafe { Ref::from_sexp(v, cx) }, 0);
+        }
+    }
+    // SAFETY: caller's contract.
+    if set.insert(unsafe { Ref::from_sexp(sym, cx) }, 0).is_none() {
+        vec.push(sym);
+    }
+}
+
+/// Extend `dst` with unique elements from `extra` (up to `cap`) using `PosMap`.
+///
+/// # Safety
+/// Every `Sexp` in `dst` and `extra` is live in `cx`'s isolate.
+#[cold]
+#[inline(never)]
+pub(crate) unsafe fn extend_unique_sexp_hashed(cx: &Cx, dst: &mut Vec<Sexp>, extra: &[Sexp], cap: usize) {
+    let cap_hint = dst.len().saturating_add(extra.len()).min(cap);
+    let mut set = PosMap::with_capacity_and_hasher(cap_hint, Default::default());
+    for &v in dst.iter() {
+        // SAFETY: caller's contract.
+        set.insert(unsafe { Ref::from_sexp(v, cx) }, 0);
+    }
+    for &v in extra {
+        if dst.len() >= cap {
+            break;
+        }
+        // SAFETY: caller's contract.
+        if set.insert(unsafe { Ref::from_sexp(v, cx) }, 0).is_none() {
+            dst.push(v);
+        }
+    }
+}
+
+/// Compact chained hash table for `Comp::kv` when `consts.len() > KV_HASH_THRESHOLD`.
+///
+/// Avoids instantiating a separate `HashMap` monomorphization: `slots` is a
+/// power-of-2 bucket head array (`u32::MAX` = empty), `tags[j]` packs
+/// `(sexptype, 56-bit structural hash)`, and `next[j]` links colliding indices
+/// in descending order (lookup keeps the smallest matching index to preserve
+/// `do_putconst`'s first-match semantics).
+struct KvBuckets {
+    slots: Vec<u32>,
+    tags: Vec<u64>,
+    next: Vec<u32>,
+}
+
+impl KvBuckets {
+    fn new() -> KvBuckets {
+        KvBuckets { slots: vec![u32::MAX; 128], tags: Vec::new(), next: Vec::new() }
+    }
+
+    #[inline]
+    fn tag(sexptype: u8, hash: u64) -> u64 {
+        ((sexptype as u64) << 56) | (hash & 0x00ff_ffff_ffff_ffff)
+    }
+
+    #[inline]
+    fn bucket(tag: u64, len: usize) -> usize {
+        (tag.wrapping_mul(0xf135_7aea_2e62_a9c5).rotate_left(26) as usize) & (len - 1)
+    }
+
+    fn push(&mut self, tag: u64, j: u32) {
+        debug_assert_eq!(self.tags.len(), j as usize);
+        if self.tags.len() * 4 >= self.slots.len() * 3 {
+            let new_len = self.slots.len() * 2;
+            self.slots.clear();
+            self.slots.resize(new_len, u32::MAX);
+            for (idx, &t) in self.tags.iter().enumerate() {
+                let b = Self::bucket(t, new_len);
+                self.next[idx] = self.slots[b];
+                self.slots[b] = idx as u32;
+            }
+        }
+        let b = Self::bucket(tag, self.slots.len());
+        self.tags.push(tag);
+        self.next.push(self.slots[b]);
+        self.slots[b] = j;
+    }
+}
+
+/// Canonical float bits matching `compute_identical(..., IDENT_USE_CLOENV)`:
+/// `+0.0` and `-0.0` compare equal (`num_eq = true`), all `NA_real_` payloads
+/// compare equal to each other (`single_na = true`), and all non-NA `NaN`s
+/// compare equal to each other (but distinct from `NA_real_`).
+#[inline]
+fn canonical_f64_bits(f: f64) -> u64 {
+    if f == 0.0 {
+        0
+    } else if f.is_nan() {
+        if robigo_text::is_na(f) { 0x7ff8_0000_0000_07a2 } else { 0x7ff8_0000_0000_0000 }
+    } else {
+        f.to_bits()
+    }
+}
+
+/// Structural hash of a `CHARSXP` compatible with `Seql`: `NA_STRING` gets a
+/// dedicated sentinel, `"bytes"` strings hash their raw bytes in a separate
+/// domain, and all other strings hash their UTF-8 translation so `latin1`,
+/// `UTF-8`, and native strings that compare equal under `Seql` hash identically.
+#[cold]
+#[inline(never)]
+fn kv_hash_char(cx: &Cx, ch: robigo_rtcore::Char<'_>, h: u64) -> u64 {
+    if ch == cx.na_string() {
+        return mix(h, 0x9e37_79b9_7f4a_7c15);
+    }
+    let s = robigo_rtbuiltins::coerce::text(ch);
+    let (domain, translated) = if s.enc() == robigo_text::Enc::Bytes {
+        (0xfeed_face_0000_0001, None)
+    } else {
+        (0xfeed_face_0000_0002, robigo_rtbuiltins::text::to_utf8(s, cx.locale()).ok())
+    };
+    let bytes: &[u8] = translated.as_deref().unwrap_or_else(|| s.bytes());
+    mix_bytes(mix(mix(h, domain), bytes.len() as u64), bytes)
+}
+
+/// Structural hash of a constant compatible with
+/// `compute_identical(cx, x, y, IDENT_USE_CLOENV)`: whenever
+/// `compute_identical` returns `Ok(true)`, `kv_hash(cx, x, 0) == kv_hash(cx, y, 0)`.
+#[cold]
+#[inline(never)]
+fn kv_hash(cx: &Cx, x: Ref<'_>, depth: u8) -> u64 {
+    use robigo_rtcore::View;
+    let t = x.sexptype();
+    let mut h = mix(t as u64, (x.is_object() as u64) | ((x.is_s4() as u64) << 1));
+    if t == CHARSXP {
+        return kv_hash_char(cx, x.as_char().unwrap(), h);
+    }
+    if let View::Closure(c) = x.view() {
+        let mut ph = PosHasher(h);
+        std::hash::Hash::hash(&c.env(), &mut ph);
+        return std::hash::Hasher::finish(&ph);
+    }
+    // Hash attributes order-independently (`IDENT_ATTR_BY_ORDER == 0`).
+    // Skip `"row.names"` values because compact and expanded `row.names`
+    // compare identical under `row_names_identical`.
+    let mut nattr = 0u64;
+    let mut attr_xor = 0u64;
+    for a in robigo_rtbuiltins::attrib::attrs(x) {
+        nattr += 1;
+        let name = a.tag.name_bytes();
+        let mut ah = mix_bytes(0x517c_c1b7_2722_0a95, name);
+        if depth < 2 && name != b"row.names" {
+            ah = mix(ah, kv_hash(cx, a.value, depth + 1));
+        }
+        attr_xor ^= ah;
+    }
+    if nattr != 0 {
+        h = mix(mix(h, nattr), attr_xor);
+    }
+    match x.view() {
+        View::Sym(s) => mix(h, s.id().0 as u64),
+        View::Env(_) | View::Builtin(_) | View::Special(_) | View::WeakRef(_) => {
+            let mut ph = PosHasher(h);
+            std::hash::Hash::hash(&x, &mut ph);
+            ph.0
+        }
+        View::Lgl(a) => {
+            let n = a.len();
+            h = mix(h, n as u64);
+            for i in 0..n.min(8) {
+                h = mix(h, a.get(i).0 as u32 as u64);
+            }
+            h
+        }
+        View::Int(a) => {
+            let n = a.len();
+            h = mix(h, n as u64);
+            for i in 0..n.min(8) {
+                h = mix(h, a.get(i) as u32 as u64);
+            }
+            h
+        }
+        View::Real(a) => {
+            let n = a.len();
+            h = mix(h, n as u64);
+            for i in 0..n.min(8) {
+                h = mix(h, canonical_f64_bits(a.get(i)));
+            }
+            h
+        }
+        View::Cplx(a) => {
+            if let Some(s) = a.as_slice() {
+                h = mix(h, s.len() as u64);
+                for c in s.iter().take(8) {
+                    h = mix(mix(h, canonical_f64_bits(c.r)), canonical_f64_bits(c.i));
+                }
+            }
+            h
+        }
+        View::Raw(a) => {
+            if let Some(s) = a.as_slice() {
+                h = mix_bytes(mix(h, s.len() as u64), &s[..s.len().min(16)]);
+            }
+            h
+        }
+        View::Str(a) => {
+            if let Some(s) = a.as_slice() {
+                h = mix(h, s.len() as u64);
+                for &ch in s.iter().take(8) {
+                    h = kv_hash_char(cx, ch, h);
+                }
+            }
+            h
+        }
+        View::List(a) | View::Expr(a) => {
+            let n = a.len();
+            h = mix(h, n as u64);
+            if depth < 3 {
+                for i in 0..n.min(8) {
+                    h = mix(h, kv_hash(cx, a.get(i), depth + 1));
+                }
+            }
+            h
+        }
+        View::Lang(_) | View::Pairlist(_) | View::Dots(_) => {
+            let mut cur = x.as_cons();
+            let mut count = 0u64;
+            while let Some(c) = cur {
+                if count == 16 {
+                    h = mix(h, 0xffff_ffff);
+                    break;
+                }
+                count += 1;
+                if let Some(sym) = c.tag().as_sym() {
+                    h = kv_hash_char(cx, sym.name(cx), mix(h, 1));
+                } else {
+                    h = mix(h, 0);
+                }
+                if depth < 4 {
+                    h = mix(h, kv_hash(cx, c.car(), depth + 1));
+                } else {
+                    h = mix(h, c.car().sexptype() as u64);
+                }
+                cur = c.cdr().as_cons();
+            }
+            mix(h, count)
+        }
+        _ => h,
+    }
+}
+
+/// Build the character jump table for a large `switch()` (`nm.len() > 16`) in O(N)
+/// using a small open-addressed index table (no extra `HashSet` monomorphization).
+///
+/// # Safety
+/// Every `Sexp` in `nm` is a live `CHARSXP` in `cx`'s isolate.
+#[cold]
+#[inline(never)]
+unsafe fn build_switch_table_hashed(
+    cx: &Cx,
+    nm: &[Sexp],
+    miss: &[bool],
+    labels: &[usize],
+    have_dflt: bool,
+    dflt: usize,
+) -> Vec<(Sexp, usize)> {
+    let n = nm.len();
+    let mut next_non_miss = vec![n; n];
+    let mut cur = n;
+    for i in (0..n).rev() {
+        if !miss[i] {
+            cur = i;
+        }
+        next_non_miss[i] = cur;
+    }
+    let bytes_of = |c: Sexp| -> &[u8] {
+        // SAFETY: caller's contract: every element of `nm` is a live CHARSXP.
+        unsafe { Ref::from_sexp(c, cx) }.as_char().map_or(&[][..], |ch| ch.bytes())
+    };
+    let cap = (n.saturating_mul(2)).next_power_of_two().max(32);
+    let mask = cap - 1;
+    let mut slots: Vec<u32> = vec![0; cap];
+    let mut table: Vec<(Sexp, usize)> = Vec::with_capacity(n + 1);
+    let mut blank_first: Option<usize> = None;
+    for (i, &c) in nm.iter().enumerate() {
+        let b = bytes_of(c);
+        if b.is_empty() {
+            if blank_first.is_none() {
+                blank_first = Some(i);
+            }
+            continue;
+        }
+        let mut p = (mix_bytes(b.len() as u64, b).rotate_left(26) as usize) & mask;
+        loop {
+            let entry = slots[p];
+            if entry == 0 {
+                slots[p] = (i + 1) as u32;
+                table.push((c, labels[next_non_miss[i]]));
+                break;
+            }
+            if bytes_of(nm[(entry - 1) as usize]) == b {
+                break;
+            }
+            p = (p + 1) & mask;
+        }
+    }
+    let blank_s = cx.blank_string().as_ref().sexp();
+    let dflt_label = if have_dflt { blank_first.map_or(dflt, |i| labels[next_non_miss[i]]) } else { dflt };
+    table.push((blank_s, dflt_label));
+    table
+}
 
 /// A compiled-in name (names.c's table, a builtin's `PrimDef::name`): a
 /// `&'static str` of the binary, never a string a program supplies, so a
@@ -369,24 +703,41 @@ pub(crate) unsafe fn closure_frame_shape(cx: &Cx, f: Sexp) -> Result<Sexp, robig
         let nil = cx.nil().sexp();
         let (formals, body) = (f.car(), source_body(cx, f));
         let mut locals: Vec<Sexp> = Vec::new();
+        let mut seen: Option<Box<PosMap<Ref<'_>, u16>>> = None;
         // Cap collected locals well below the 65,536-slot frame limit so
         // pathological ASTs (e.g. massive quoted/generated blocks) can never
         // make a valid first call fail on slot overflow.
         const MAX_LOCALS: usize = 4096;
-        fn push_unique(locals: &mut Vec<Sexp>, sym: Sexp) {
-            if locals.len() < MAX_LOCALS && !locals.contains(&sym) {
+        unsafe fn push_unique<'g>(
+            cx: &'g Cx,
+            locals: &mut Vec<Sexp>,
+            seen: &mut Option<Box<PosMap<Ref<'g>, u16>>>,
+            sym: Sexp,
+        ) {
+            if locals.len() >= MAX_LOCALS {
+                return;
+            }
+            if locals.len() > LOCAL_HASH_THRESHOLD {
+                // SAFETY: caller ensures `locals` and `sym` are live in `cx`'s isolate.
+                unsafe { push_unique_sexp_hashed(cx, locals, seen, sym) };
+            } else if !locals.contains(&sym) {
                 locals.push(sym);
             }
         }
-        unsafe fn push_target(cx: &Cx, locals: &mut Vec<Sexp>, x: Sexp) -> Result<(), robigo_heap::NeedGc> {
+        unsafe fn push_target<'g>(
+            cx: &'g Cx,
+            locals: &mut Vec<Sexp>,
+            seen: &mut Option<Box<PosMap<Ref<'g>, u16>>>,
+            x: Sexp,
+        ) -> Result<(), robigo_heap::NeedGc> {
             // SAFETY: caller ensures `x` is a live object of `cx`'s isolate.
             unsafe {
                 if x.typ() == SYMSXP {
-                    push_unique(locals, x);
+                    push_unique(cx, locals, seen, x);
                 } else if x.typ() == STRSXP && x.std_len() == 1 {
                     let s = *(x.std_data() as *const Sexp);
                     match cenv::install_tr(cx, s) {
-                        Ok(Ok((sym, _))) => push_unique(locals, sym),
+                        Ok(Ok((sym, _))) => push_unique(cx, locals, seen, sym),
                         Err(Need::Gc(e)) => return Err(e),
                         Ok(Err(_)) | Err(_) => {}
                     }
@@ -394,12 +745,13 @@ pub(crate) unsafe fn closure_frame_shape(cx: &Cx, f: Sexp) -> Result<Sexp, robig
             }
             Ok(())
         }
-        unsafe fn walk(
-            cx: &Cx,
+        unsafe fn walk<'g>(
+            cx: &'g Cx,
             e: Sexp,
             nil: Sexp,
             st: &RtState,
             locals: &mut Vec<Sexp>,
+            seen: &mut Option<Box<PosMap<Ref<'g>, u16>>>,
             depth: usize,
         ) -> Result<(), robigo_heap::NeedGc> {
             // SAFETY: caller ensures `e` is a live object of this isolate.
@@ -420,11 +772,11 @@ pub(crate) unsafe fn closure_frame_shape(cx: &Cx, f: Sexp) -> Result<Sexp, robig
                     if args != nil {
                         let var = args.car();
                         if var.typ() == SYMSXP {
-                            push_unique(locals, var);
+                            push_unique(cx, locals, seen, var);
                         }
                         let mut cur = args.cdr();
                         while cur != nil {
-                            walk(cx, cur.car(), nil, st, locals, depth + 1)?;
+                            walk(cx, cur.car(), nil, st, locals, seen, depth + 1)?;
                             cur = cur.cdr();
                         }
                     }
@@ -434,7 +786,7 @@ pub(crate) unsafe fn closure_frame_shape(cx: &Cx, f: Sexp) -> Result<Sexp, robig
                     if args != nil {
                         let lhs = args.car();
                         if lhs.typ() == SYMSXP || lhs.typ() == STRSXP {
-                            push_target(cx, locals, lhs)?;
+                            push_target(cx, locals, seen, lhs)?;
                         } else if lhs.typ() == LANGSXP {
                             let mut target = lhs;
                             let mut steps = 0;
@@ -446,22 +798,22 @@ pub(crate) unsafe fn closure_frame_shape(cx: &Cx, f: Sexp) -> Result<Sexp, robig
                                 target = t_args.car();
                                 steps += 1;
                             }
-                            push_target(cx, locals, target)?;
-                            push_unique(locals, st.syms.tmpval);
+                            push_target(cx, locals, seen, target)?;
+                            push_unique(cx, locals, seen, st.syms.tmpval);
                         }
                     }
                 } else if (head == st.syms.assign_fn || head == st.syms.delayed_assign) && args != nil {
-                    push_target(cx, locals, args.car())?;
+                    push_target(cx, locals, seen, args.car())?;
                 }
                 let mut cur = args;
                 while cur != nil {
-                    walk(cx, cur.car(), nil, st, locals, depth + 1)?;
+                    walk(cx, cur.car(), nil, st, locals, seen, depth + 1)?;
                     cur = cur.cdr();
                 }
             }
             Ok(())
         }
-        walk(cx, body, nil, st, &mut locals, 0)?;
+        walk(cx, body, nil, st, &mut locals, &mut seen, 0)?;
         crate::code::make_shape(cx, formals, &locals)
     }
 }
@@ -1991,6 +2343,7 @@ struct Comp<'g> {
     ins: Vec<Ins>,
     consts: Vec<Sexp>,
     pool: PosMap<Ref<'g>, u16>,
+    kv_buckets: Option<Box<KvBuckets>>,
     next: Reg,
     max: Reg,
     max_depth: u16,
@@ -2027,6 +2380,7 @@ struct Comp<'g> {
     /// code's formals.
     part_returns: u32,
     locals: Vec<Sexp>,
+    locals_set: Option<Box<PosMap<Ref<'g>, u16>>>,
     sites: u16,
     bc: Option<Cenv<'g>>,
     /// `Eval`: GNU R's evaluator protections at the entry of the `eval` of
@@ -2163,6 +2517,7 @@ impl<'g> Comp<'g> {
             ins: b.ins,
             consts: b.consts,
             pool: b.pool,
+            kv_buckets: None,
             next: R_FIRST,
             max: R_FIRST,
             max_depth: 0,
@@ -2174,6 +2529,7 @@ impl<'g> Comp<'g> {
             top_loop: false,
             part_returns: 0,
             locals: b.locals,
+            locals_set: None,
             sites: 0,
             bc,
             pp: 0,
@@ -2199,7 +2555,13 @@ impl<'g> Comp<'g> {
         // back to the frame's dynamic table.
         const MAX_LOCALS: usize = 4096;
         if let Some(c) = &self.bc {
-            for &v in c.unit() {
+            let unit = c.unit();
+            if b.locals.len() + unit.len() > LOCAL_HASH_THRESHOLD {
+                // SAFETY: `b.locals` and `c.unit()` hold live symbols in `self.cx`'s isolate.
+                unsafe { extend_unique_sexp_hashed(self.cx, &mut b.locals, unit, MAX_LOCALS) };
+                return;
+            }
+            for &v in unit {
                 if b.locals.len() >= MAX_LOCALS {
                     break;
                 }
@@ -2207,6 +2569,16 @@ impl<'g> Comp<'g> {
                     b.locals.push(v);
                 }
             }
+        }
+    }
+
+    #[inline]
+    fn push_local(&mut self, sym: Sexp) {
+        if self.locals.len() > LOCAL_HASH_THRESHOLD {
+            // SAFETY: `self.locals` and `sym` hold live symbols in `self.cx`'s isolate.
+            unsafe { push_unique_sexp_hashed(self.cx, &mut self.locals, &mut self.locals_set, sym) };
+        } else if !self.locals.contains(&sym) {
+            self.locals.push(sym);
         }
     }
 
@@ -2280,7 +2652,9 @@ impl<'g> Comp<'g> {
             self.ins.clear();
             self.consts.clear();
             self.pool = PosMap::default();
+            self.kv_buckets = None;
             self.locals.clear();
+            self.locals_set = None;
             self.ppk.clear();
             self.loops.clear();
             self.arg_codes.clear();
@@ -2382,12 +2756,18 @@ impl<'g> Comp<'g> {
         if self.profile != Profile::Bc {
             return self.k(x);
         }
+        if self.consts.len() > KV_HASH_THRESHOLD {
+            return self.kv_hashed(x);
+        }
         let cx = self.cx;
         // SAFETY: live constants: the source's, or folds rooted by the
         // compile's round.
         let xr = unsafe { robigo_rtcore::Ref::from_sexp(x, cx) };
         for (j, &y) in self.consts.iter().enumerate() {
-            let i = u16::try_from(FIRST_CONST + j).expect("robigo: too many constants in one code object");
+            let Ok(i) = u16::try_from(FIRST_CONST + j) else {
+                self.too_large.get_or_insert("a code object of more than 65535 constants");
+                return FIRST_CONST as u16;
+            };
             if y == x {
                 return i;
             }
@@ -2408,6 +2788,67 @@ impl<'g> Comp<'g> {
             }
         }
         self.k(x)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn kv_hashed(&mut self, x: Sexp) -> u16 {
+        let cx = self.cx;
+        // SAFETY: live constants: the source's, or folds rooted by the
+        // compile's round.
+        let xr = unsafe { Ref::from_sexp(x, cx) };
+        let buckets = self.kv_buckets.get_or_insert_with(|| Box::new(KvBuckets::new()));
+        // Catch up any constants inserted via `self.k` (or before `len > KV_HASH_THRESHOLD`).
+        while buckets.tags.len() < self.consts.len() {
+            let j = buckets.tags.len();
+            // SAFETY: every constant in `self.consts` is live for `'g`.
+            let cr = unsafe { Ref::from_sexp(self.consts[j], cx) };
+            let tag = KvBuckets::tag(cr.sexptype(), kv_hash(cx, cr, 0));
+            buckets.push(tag, j as u32);
+        }
+        let tag = KvBuckets::tag(xr.sexptype(), kv_hash(cx, xr, 0));
+        let b = KvBuckets::bucket(tag, buckets.slots.len());
+        let mut cur = buckets.slots[b];
+        let mut best: Option<usize> = None;
+        while cur != u32::MAX {
+            let j = cur as usize;
+            if buckets.tags[j] == tag {
+                let y = self.consts[j];
+                // SAFETY: as above.
+                let yr = unsafe { Ref::from_sexp(y, cx) };
+                if y == x
+                    || matches!(
+                        robigo_rtbuiltins::identical::compute_identical(
+                            cx,
+                            xr,
+                            yr,
+                            robigo_rtbuiltins::identical::IDENT_USE_CLOENV
+                        ),
+                        Ok(true)
+                    )
+                {
+                    best = Some(j);
+                }
+            }
+            cur = buckets.next[j];
+        }
+        if let Some(j) = best {
+            return match u16::try_from(FIRST_CONST + j) {
+                Ok(i) => i,
+                Err(_) => {
+                    self.too_large.get_or_insert("a code object of more than 65535 constants");
+                    FIRST_CONST as u16
+                }
+            };
+        }
+        let prev_len = self.consts.len();
+        let idx = self.k(x);
+        if self.consts.len() > prev_len {
+            // `self.k` appended `x` at `prev_len`; index it immediately using
+            // the tag already computed above.
+            self.kv_buckets.as_mut().unwrap().push(tag, prev_len as u32);
+        }
+        idx
     }
 
     fn emit(&mut self, i: Ins) -> usize {
@@ -3265,22 +3706,28 @@ impl<'g> Comp<'g> {
         // empty), the default "" last
         let mut table: Vec<(Sexp, usize)> = Vec::new();
         if let Some(nm) = &nm {
-            let same = |a: Sexp, b: Sexp| {
-                // SAFETY: CHARSXPs.
-                let (a, b) = unsafe { (robigo_rtcore::Ref::from_sexp(a, cx), robigo_rtcore::Ref::from_sexp(b, cx)) };
-                a.as_char().map(|c| c.bytes()) == b.as_char().map(|c| c.bytes())
-            };
-            let action = |name: Sexp| {
-                let start = nm.iter().position(|&c| same(c, name)).unwrap();
-                (start..n).find(|&i| !miss[i]).unwrap_or(n)
-            };
-            for &c in nm {
-                if !blank(c) && !table.iter().any(|&(u, _)| same(u, c)) {
-                    table.push((c, labels[action(c)]));
+            if nm.len() > LOCAL_HASH_THRESHOLD {
+                // SAFETY: `nm` holds live CHARSXPs of `cx`'s isolate.
+                table = unsafe { build_switch_table_hashed(cx, nm, &miss, &labels, have_dflt, dflt) };
+            } else {
+                let same = |a: Sexp, b: Sexp| {
+                    // SAFETY: CHARSXPs.
+                    let (a, b) =
+                        unsafe { (robigo_rtcore::Ref::from_sexp(a, cx), robigo_rtcore::Ref::from_sexp(b, cx)) };
+                    a.as_char().map(|c| c.bytes()) == b.as_char().map(|c| c.bytes())
+                };
+                let action = |name: Sexp| {
+                    let start = nm.iter().position(|&c| same(c, name)).unwrap();
+                    (start..n).find(|&i| !miss[i]).unwrap_or(n)
+                };
+                for &c in nm {
+                    if !blank(c) && !table.iter().any(|&(u, _)| same(u, c)) {
+                        table.push((c, labels[action(c)]));
+                    }
                 }
+                let blank_s = cx.blank_string().as_ref().sexp();
+                table.push((blank_s, if have_dflt { labels[action(blank_s)] } else { dflt }));
             }
-            let blank_s = cx.blank_string().as_ref().sexp();
-            table.push((blank_s, if have_dflt { labels[action(blank_s)] } else { dflt }));
         }
         // EXPR
         let r = self.alloc();
@@ -4308,9 +4755,7 @@ impl<'g> Comp<'g> {
                         return self.error_op(e, "non-symbol loop variable", true);
                     }
                     let top = self.top_loop(e, dst, d);
-                    if !self.locals.contains(&sym) {
-                        self.locals.push(sym);
-                    }
+                    self.push_local(sym);
                     let state = self.alloc_n(FOR_STATE);
                     // R: eval.c:2773: save RDEBUG(rho) BEFORE evaluating the
                     // sequence expression, and restore it at ForDone.
@@ -4665,13 +5110,11 @@ impl<'g> Comp<'g> {
                             while t.typ() == LANGSXP && t.cdr() != nil {
                                 t = t.cdr().car();
                             }
-                            if t.typ() == SYMSXP && s != Special::Assign2 && !self.locals.contains(&t) {
-                                self.locals.push(t);
+                            if t.typ() == SYMSXP && s != Special::Assign2 {
+                                self.push_local(t);
                             }
                             let tmp = self.st.syms.tmpval;
-                            if !self.locals.contains(&tmp) {
-                                self.locals.push(tmp);
-                            }
+                            self.push_local(tmp);
                             return Ok(());
                         }
                         _ => return self.error_op(e, "invalid (do_set) left-hand side to assignment", true),
@@ -4680,8 +5123,8 @@ impl<'g> Comp<'g> {
                     let mut i = Ins::new(if s == Special::Assign2 { Op::SetVar2 } else { Op::SetVar });
                     i.a = dst;
                     i.e = self.k(sym);
-                    if s != Special::Assign2 && !self.locals.contains(&sym) {
-                        self.locals.push(sym);
+                    if s != Special::Assign2 {
+                        self.push_local(sym);
                     }
                     self.emit(i);
                     // do_set's R_Visible = FALSE, and cmp.R's INVISIBLE after
@@ -5655,5 +6098,34 @@ mod tests {
         let mut ins = vec![vis, Ins::new(Op::Ret), jmp(Op::Jmp, 1)];
         fold_vis_into_ret(&mut ins, false);
         assert_eq!(ins[0].op, Op::SetVis);
+    }
+
+    #[test]
+    fn kv_hash_matches_compute_identical_edge_cases() {
+        use robigo_rtbuiltins::identical::{IDENT_USE_CLOENV, compute_identical};
+        use robigo_rtcore::Encoding;
+
+        // +0.0 and -0.0 normalize identically; NA_real_ and non-NA NaN separate.
+        assert_eq!(super::canonical_f64_bits(0.0), super::canonical_f64_bits(-0.0));
+        let na = robigo_text::NA_REAL;
+        let nan1 = f64::NAN;
+        let nan2 = -f64::NAN;
+        assert_ne!(super::canonical_f64_bits(na), super::canonical_f64_bits(nan1));
+        assert_eq!(super::canonical_f64_bits(nan1), super::canonical_f64_bits(nan2));
+
+        let mut iso = robigo_rtcore::OwnedIsolate::new();
+        let cx = iso.cx();
+        // UTF-8 "café" vs latin1 "café" compare Seql-equal -> must hash equal;
+        // "bytes" encoding with the same raw bytes is NOT Seql-equal.
+        let utf8 = cx.mk_char("café".as_bytes(), Encoding::Utf8).unwrap().as_ref();
+        let lat1 = cx.mk_char(b"caf\xe9", Encoding::Latin1).unwrap().as_ref();
+        let bytes_u = cx.mk_char("café".as_bytes(), Encoding::Bytes).unwrap().as_ref();
+        let bytes_l = cx.mk_char(b"caf\xe9", Encoding::Bytes).unwrap().as_ref();
+        assert_eq!(compute_identical(cx, utf8, lat1, IDENT_USE_CLOENV), Ok(true));
+        assert_eq!(super::kv_hash(cx, utf8, 0), super::kv_hash(cx, lat1, 0));
+        assert_eq!(compute_identical(cx, utf8, bytes_u, IDENT_USE_CLOENV), Ok(false));
+        assert_eq!(compute_identical(cx, lat1, bytes_l, IDENT_USE_CLOENV), Ok(false));
+        assert_ne!(super::kv_hash(cx, utf8, 0), super::kv_hash(cx, bytes_u, 0));
+        assert_ne!(super::kv_hash(cx, lat1, 0), super::kv_hash(cx, bytes_l, 0));
     }
 }
