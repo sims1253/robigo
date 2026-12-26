@@ -2008,3 +2008,486 @@ fn native_matrix_scalar_reads_drop_dimnames() {
     assert!(stats.loop_entries > 0, "{stats:?}");
     assert_eq!(stats.loop_deopts, 0);
 }
+
+/// Bit-exact comparison of `Val` trees, distinguishing `NA_real_` from `NaN`
+/// (and comparing `NaN` values without failing on IEEE `NaN != NaN`).
+fn assert_val_bits_eq(left: &Val, right: &Val) {
+    match (left, right) {
+        (Val::Real(a), Val::Real(b)) => {
+            assert_eq!(a.len(), b.len(), "Real length mismatch: {a:?} vs {b:?}");
+            for (idx, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+                if x.is_nan() && y.is_nan() {
+                    let x_na = x.to_bits() == 0x7ff0_0000_0000_07a2;
+                    let y_na = y.to_bits() == 0x7ff0_0000_0000_07a2;
+                    assert_eq!(
+                        x_na,
+                        y_na,
+                        "NA_real_ vs NaN mismatch at [{idx}]: {:#018x} vs {:#018x}",
+                        x.to_bits(),
+                        y.to_bits()
+                    );
+                } else {
+                    assert_eq!(
+                        x.to_bits(),
+                        y.to_bits(),
+                        "Real bit mismatch at [{idx}]: {x} ({:#018x}) vs {y} ({:#018x})",
+                        x.to_bits(),
+                        y.to_bits()
+                    );
+                }
+            }
+        }
+        (Val::List(a), Val::List(b)) => {
+            assert_eq!(a.len(), b.len(), "List length mismatch: {a:?} vs {b:?}");
+            for (x, y) in a.iter().zip(b.iter()) {
+                assert_val_bits_eq(x, y);
+            }
+        }
+        _ => assert_eq!(left, right),
+    }
+}
+
+#[test]
+fn lgl_subassign_to_real_and_int_vectors_and_matrices() {
+    let mut jit = jit_session(eager_verify_cfg());
+    let mut vm = jit_session(Config::disabled());
+    let src = r#"
+        f <- function(x) {
+            n <- length(x)
+            yr <- .Internal(vector("double", n))
+            yi <- .Internal(vector("integer", n))
+            for (i in seq_len(n)) {
+                yr[i] <- x[i] > 0
+                yi[i] <- x[i] > 0
+            }
+            list(yr, is.na(yr), is.nan(yr), yi)
+        }
+        f_mat <- function(x) {
+            mr <- .Internal(vector("double", 8L)); dim(mr) <- c(2L, 4L)
+            mi <- .Internal(vector("integer", 8L)); dim(mi) <- c(2L, 4L)
+            for (j in seq_len(4L)) {
+                for (i in seq_len(2L)) {
+                    k <- (j - 1L) * 2L + i
+                    mr[i, j] <- x[k] > 0
+                    mi[i, j] <- x[k] > 0
+                }
+            }
+            list(mr, mi)
+        }
+        f_cow <- function(x) {
+            n <- length(x)
+            orig <- c(9, 9, 9, 9, 9, 9, 9, 9)
+            y <- orig
+            for (i in seq_len(n)) y[i] <- x[i] > 0
+            list(orig, y)
+        }
+        x <- c(-2.5, 0.0, 3.5, NA_real_, 0 / 0, 1 / 0, -1 / 0, 1.0)
+        list(f(x), f_mat(x), f_cow(x))
+    "#;
+    let jv = jit.val(src);
+    let vv = vm.val(src);
+    assert_val_bits_eq(&jv, &vv);
+    let st = native_jit::stats(jit.cx());
+    assert!(st.loops_compiled >= 2, "expected lgl subassign loops to compile natively: {st:?}");
+    assert!(st.loop_entries >= 2, "expected lgl subassign loops to enter natively: {st:?}");
+}
+
+#[test]
+fn if_else_scalar_type_join_and_typeof_preservation() {
+    let mut jit = jit_session(eager_verify_cfg());
+    let mut vm = jit_session(Config::disabled());
+
+    // Fast native cases: widened Int/Lgl -> Real and Lgl -> Int in type-oblivious consumers
+    let fast_src = r#"
+        f_sum <- function(n) {
+            s <- 0
+            for (i in seq_len(n)) s <- s + (if (i %% 2L == 0L) i else 0)
+            s
+        }
+        f_vec <- function(n) {
+            y <- .Internal(vector("double", n))
+            for (i in seq_len(n)) y[i] <- if (i %% 2L == 0L) i else 0
+            y
+        }
+        f_na <- function(n) {
+            y <- .Internal(vector("double", n))
+            for (i in seq_len(n)) y[i] <- if (i %% 2L == 0L) NA_integer_ else 1.5
+            list(y, is.na(y), is.nan(y))
+        }
+        f_lgl_int <- function(n) {
+            y <- .Internal(vector("integer", n))
+            for (i in seq_len(n)) y[i] <- if (i == 3L) NA else if (i %% 2L == 0L) TRUE else i
+            y
+        }
+        f_dead <- function(n) {
+            k <- 0L
+            s <- 0
+            for (i in seq_len(n)) {
+                if (i %% 2L == 0L) k <- k + 1L else s <- s + 0.5
+            }
+            list(k, s)
+        }
+        list(f_sum(50L), f_vec(10L), f_na(6L), f_lgl_int(6L), f_dead(50L))
+    "#;
+    assert_val_bits_eq(&jit.val(fast_src), &vm.val(fast_src));
+    let st = native_jit::stats(jit.cx());
+    assert!(st.loops_compiled >= 5, "expected all 5 if/else join loops to compile natively: {st:?}");
+    assert!(st.loop_entries >= 5, "expected all 5 if/else join loops to run natively: {st:?}");
+    if std::env::var("ROBIGO_NO_INPLACE").as_deref() != Ok("1") {
+        assert_eq!(st.loop_deopts, 0, "unexpected deopt on if/else join loops: {st:?}");
+    }
+
+    // Adversarial cases: SetVar typeof() and integer overflow MUST match VM identically.
+    let adv_src = r#"
+        f_typeof <- function(n) {
+            v <- 0
+            for (i in seq_len(n)) v <- if (i %% 2L == 0L) i else 0
+            list(v, .Internal(typeof(v)))
+        }
+        f_ovf <- function(n) {
+            s <- 0
+            for (i in seq_len(n)) {
+                x <- (if (i == n) 2147483647L else 0.0) + 1L
+                s <- s + (if (is.na(x)) 100 else x)
+            }
+            s
+        }
+        list(f_typeof(10L), f_typeof(9L), f_ovf(5L))
+    "#;
+    assert_eq!(jit.val(adv_src), vm.val(adv_src));
+}
+
+#[test]
+fn scalar_predicates_coercions_and_log10_log2() {
+    let mut jit = jit_session(eager_verify_cfg());
+    let mut vm = jit_session(Config::disabled());
+
+    let src = r#"
+        f_real <- function(x) {
+            n <- length(x)
+            o_na <- .Internal(vector("logical", n))
+            o_nan <- .Internal(vector("logical", n))
+            o_fin <- .Internal(vector("logical", n))
+            o_inf <- .Internal(vector("logical", n))
+            o_lgl <- .Internal(vector("logical", n))
+            o_num <- .Internal(vector("double", n))
+            for (i in seq_len(n)) {
+                v <- x[i]
+                o_na[i] <- is.na(v)
+                o_nan[i] <- is.nan(v)
+                o_fin[i] <- is.finite(v)
+                o_inf[i] <- is.infinite(v)
+                o_lgl[i] <- as.logical(v)
+                o_num[i] <- as.numeric(i)
+            }
+            list(o_na, o_nan, o_fin, o_inf, o_lgl, o_num)
+        }
+        f_int <- function(x) {
+            n <- length(x)
+            o_na <- .Internal(vector("logical", n))
+            o_nan <- .Internal(vector("logical", n))
+            o_fin <- .Internal(vector("logical", n))
+            o_inf <- .Internal(vector("logical", n))
+            o_lgl <- .Internal(vector("logical", n))
+            for (i in seq_len(n)) {
+                v <- x[i]
+                o_na[i] <- is.na(v)
+                o_nan[i] <- is.nan(v)
+                o_fin[i] <- is.finite(v)
+                o_inf[i] <- is.infinite(v)
+                o_lgl[i] <- as.logical(v)
+            }
+            list(o_na, o_nan, o_fin, o_inf, o_lgl)
+        }
+        f_logs <- function(x) {
+            n <- length(x)
+            o10 <- .Internal(vector("double", n))
+            o2 <- .Internal(vector("double", n))
+            for (i in seq_len(n)) {
+                o10[i] <- log10(x[i])
+                o2[i] <- log2(x[i])
+            }
+            list(o10, is.na(o10), is.nan(o10), o2, is.na(o2), is.nan(o2))
+        }
+        xr <- c(NA_real_, 0 / 0, 1 / 0, -1 / 0, 0.0, -0.0, 1.0, -2.5)
+        xi <- c(NA_integer_, 0L, 1L, -5L)
+        xl <- c(1.0, 10.0, 100.0, 8.0, 0.0, 1 / 0, NA_real_, 0 / 0)
+        list(f_real(xr), f_int(xi), f_logs(xl))
+    "#;
+    assert_val_bits_eq(&jit.val(src), &vm.val(src));
+    let st = native_jit::stats(jit.cx());
+    assert!(st.loops_compiled >= 3, "expected predicate/log loops to compile natively: {st:?}");
+    assert!(st.loop_entries >= 3, "expected predicate/log loops to run natively: {st:?}");
+    if std::env::var("ROBIGO_NO_INPLACE").as_deref() != Ok("1") {
+        assert_eq!(st.loop_deopts, 0, "unexpected deopt on non-warning predicate/log loops: {st:?}");
+    }
+
+    // Negative argument to log10/log2 must deopt and emit "NaNs produced" warning.
+    let warn = ".Internal(options(list(warn = 2L)))";
+    jit.val(warn);
+    vm.val(warn);
+    for expr in ["f_logs(c(1.0, 2.0, -1.0))", "f_logs(c(1.0, -1 / 0))"] {
+        assert_eq!(jit.err(expr), vm.err(expr), "{expr}");
+    }
+}
+
+#[test]
+fn negative_dividend_integer_mod_and_intdiv_no_deopt() {
+    let mut jit = jit_session(eager_verify_cfg());
+    let mut vm = jit_session(Config::disabled());
+
+    // Fast path: negative dividend with positive divisor must NOT deopt!
+    let fast = r#"
+        f_neg <- function(n) {
+            s <- 0L
+            for (i in seq_len(n)) {
+                a <- i - 50L
+                s <- s + (a %% 7L) + (a %/% 7L)
+            }
+            s
+        }
+        f_neg(200L)
+    "#;
+    assert_eq!(jit.val(fast), vm.val(fast));
+    let st = native_jit::stats(jit.cx());
+    assert!(st.loops_compiled >= 1 && st.loop_entries >= 1, "{st:?}");
+    assert_eq!(st.loop_deopts, 0, "negative dividend with positive divisor must not deopt: {st:?}");
+
+    // Adversarial values: i32::MIN + 1, NA_integer_, b == 0, b < 0, b == NA_integer_.
+    let adv = r#"
+        f_pair <- function(as_, b) {
+            n <- length(as_)
+            om <- .Internal(vector("integer", n))
+            od <- .Internal(vector("integer", n))
+            for (i in seq_len(n)) {
+                om[i] <- as_[i] %% b
+                od[i] <- as_[i] %/% b
+            }
+            list(om, od)
+        }
+        as_ <- c(-2147483647L, -15L, -14L, -8L, -7L, -1L, 0L, 1L, 7L, 8L, 2147483647L, NA_integer_)
+        list(
+            f_pair(as_, 1L),
+            f_pair(as_, 2L),
+            f_pair(as_, 7L),
+            f_pair(as_, 2147483647L),
+            f_pair(as_, 0L),
+            f_pair(as_, -3L),
+            f_pair(as_, NA_integer_)
+        )
+    "#;
+    assert_eq!(jit.val(adv), vm.val(adv));
+}
+
+#[test]
+fn matrix_with_dimnames_both_orders_and_s3_dispatch() {
+    let mut jit = jit_session(eager_verify_cfg());
+    let mut vm = jit_session(Config::disabled());
+
+    // Both attr orders (dim then dimnames; dimnames then dim) + in-place writes preserving dimnames
+    let src = r#"
+        upd <- function(m) {
+            s <- 0
+            for (j in seq_len(3L)) {
+                for (i in seq_len(2L)) {
+                    v <- m[i, j] + 10
+                    m[i, j] <- v
+                    s <- s + v
+                }
+            }
+            list(m, s, attributes(s), dimnames(m))
+        }
+        m1 <- c(1, 2, 3, 4, 5, 6)
+        dim(m1) <- c(2L, 3L)
+        dimnames(m1) <- list(c("r1", "r2"), c("c1", "c2", "c3"))
+        m2 <- c(1, 2, 3, 4, 5, 6)
+        attributes(m2) <- list(dimnames = list(c("r1", "r2"), c("c1", "c2", "c3")), dim = c(2L, 3L))
+        list(upd(m1), upd(m2))
+    "#;
+    assert_eq!(jit.val(src), vm.val(src));
+    let st = native_jit::stats(jit.cx());
+    assert!(st.loops_compiled >= 1 && st.loop_entries >= 2, "{st:?}");
+    if std::env::var("ROBIGO_NO_INPLACE").as_deref() != Ok("1") {
+        assert_eq!(st.loop_deopts, 0, "{st:?}");
+    }
+
+    // Single non-NULL dimnames axis preserves name in GNU R -> must decline native drop-name path.
+    let partial = r#"
+        m3 <- c(1L, 2L, 3L, 4L)
+        dim(m3) <- c(2L, 2L)
+        dimnames(m3) <- list(NULL, c("c1", "c2"))
+        f3 <- function(m) {
+            s <- 0L
+            for (j in seq_len(2L)) for (i in seq_len(2L)) s <- s + m[i, j]
+            list(s, names(s))
+        }
+        f3(m3)
+    "#;
+    assert_eq!(jit.val(partial), vm.val(partial));
+
+    // S3 class on matrix with dimnames MUST dispatch `[`!
+    let s3 = r#"
+        m4 <- c(1, 2, 3, 4)
+        dim(m4) <- c(2L, 2L)
+        dimnames(m4) <- list(c("a", "b"), c("x", "y"))
+        class(m4) <- "my_mat"
+        `[.my_mat` <- function(x, i, j) 999
+        f4 <- function(m) {
+            s <- 0
+            for (i in seq_len(2L)) s <- s + m[i, 1L]
+            s
+        }
+        f4(m4)
+    "#;
+    assert_eq!(jit.val(s3), real(1998.0));
+    assert_eq!(jit.val(s3), vm.val(s3));
+}
+
+#[test]
+fn inner_for_over_vecvar_and_cow_aliasing() {
+    let mut jit = jit_session(eager_verify_cfg());
+    let mut vm = jit_session(Config::disabled());
+
+    let fast = r#"
+        f_vi <- function(m, cols) {
+            s <- 0
+            for (i in seq_len(4L)) {
+                for (j in cols) s <- s + m[i, j]
+            }
+            s
+        }
+        f_vr <- function(cols) {
+            s <- 0
+            for (i in seq_len(5L)) {
+                for (j in cols) s <- s + j * i
+            }
+            s
+        }
+        m <- as.double(1:20); dim(m) <- c(4L, 5L)
+        cols_i <- c(5L, 2L, 4L, 1L, 3L)
+        cols_c <- 1:5
+        cols_r <- c(1.5, 2.5, 3.5)
+        list(f_vi(m, cols_i), f_vi(m, cols_c), f_vr(cols_r))
+    "#;
+    assert_eq!(jit.val(fast), vm.val(fast));
+    let st = native_jit::stats(jit.cx());
+    assert!(st.loops_compiled >= 2 && st.loop_entries >= 3, "{st:?}");
+    assert_eq!(st.loop_deopts, 0, "{st:?}");
+
+    // Empty cols, direct mutation of cols, aliased mutation of cols, and mid-loop deopt!
+    let adv = r#"
+        f_empty <- function(cols) {
+            j <- 42L
+            for (i in seq_len(3L)) for (j in cols) {}
+            j
+        }
+        f_mut <- function() {
+            cols <- c(1L, 2L, 3L)
+            s <- 0L
+            for (i in seq_len(2L)) {
+                for (j in cols) {
+                    cols[2L] <- 10L
+                    s <- s + j
+                }
+            }
+            list(s, cols)
+        }
+        f_alias <- function() {
+            cols <- c(1L, 2L, 3L)
+            alias <- cols
+            s <- 0L
+            for (i in seq_len(2L)) {
+                for (j in cols) {
+                    alias[2L] <- 10L
+                    s <- s + j
+                }
+            }
+            list(s, cols, alias)
+        }
+        f_mid_deopt <- function(v, cols) {
+            s <- 0
+            for (i in seq_len(2L)) {
+                for (j in cols) {
+                    x <- v[j]
+                    if (!is.na(x)) s <- s + x
+                }
+            }
+            s
+        }
+        v2 <- as.double(1:6)
+        list(
+            f_empty(.Internal(vector("integer", 0L))),
+            f_mut(),
+            f_alias(),
+            f_mid_deopt(v2, c(1L, 2L, 99L, 3L))
+        )
+    "#;
+    assert_eq!(jit.val(adv), vm.val(adv));
+}
+
+#[test]
+fn native_closures_formal_setvar_and_self_rec_int_to_real() {
+    let mut jit = jit_session(eager_verify_cfg());
+    let mut vm = jit_session(Config::disabled());
+
+    let src = r#"
+        collatz <- function(n) {
+            steps <- 0L
+            while (n > 1L) {
+                if (n %% 2L == 0L) n <- n %/% 2L else n <- 3L * n + 1L
+                steps <- steps + 1L
+            }
+            steps
+        }
+        gcd_iter <- function(a, b) {
+            while (b != 0L) {
+                t <- a %% b
+                a <- b
+                b <- t
+            }
+            a
+        }
+        gcd_rec <- function(a, b) if (b == 0L) a else gcd_rec(b, a %% b)
+        power_mod <- function(base, exp, mod) {
+            res <- 1L
+            base <- base %% mod
+            while (exp > 0L) {
+                if (exp %% 2L == 1L) res <- (res * base) %% mod
+                exp <- exp %/% 2L
+                base <- (base * base) %% mod
+            }
+            res
+        }
+        fib <- function(n) if (n <= 1) n else fib(n - 1) + fib(n - 2)
+        fib_ret <- function(n) { if (n <= 1) return(n); fib_ret(n - 1) + fib_ret(n - 2) }
+        fact <- function(n) if (n <= 1) 1 else n * fact(n - 1)
+        list(
+            collatz(27L),
+            collatz(1L),
+            gcd_iter(1071L, 462L),
+            gcd_rec(1071L, 462L),
+            power_mod(7L, 100L, 1009L),
+            fib(0L), .Internal(typeof(fib(0L))),
+            fib(1L), .Internal(typeof(fib(1L))),
+            fib(2L), .Internal(typeof(fib(2L))),
+            fib(15L), .Internal(typeof(fib(15L))),
+            fib(15.0), .Internal(typeof(fib(15.0))),
+            fib_ret(1L), .Internal(typeof(fib_ret(1L))),
+            fib_ret(15L), .Internal(typeof(fib_ret(15L))),
+            fact(1L), .Internal(typeof(fact(1L))),
+            fact(10L), .Internal(typeof(fact(10L)))
+        )
+    "#;
+    assert_eq!(jit.val(src), vm.val(src));
+    if !materialize_env() {
+        let st = native_jit::stats(jit.cx());
+        assert!(st.closures_compiled >= 7, "expected all 7 closures (incl promoted Real) to compile: {st:?}");
+        assert!(st.closure_entries >= 10, "expected closures to run natively: {st:?}");
+    }
+
+    // Integer overflow inside collatz (3L * n + 1L) must bail cleanly to VM with exact warning/error.
+    let warn = ".Internal(options(list(warn = 2L)))";
+    jit.val(warn);
+    vm.val(warn);
+    assert_eq!(jit.err("collatz(1000000001L)"), vm.err("collatz(1000000001L)"));
+}
