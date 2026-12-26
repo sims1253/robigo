@@ -244,6 +244,124 @@ fn find_var_in_frame(cx: &mut Cx, rho: Root<'_>, sym: Root<'_>, out: Out<'_>) ->
     Ok(r.bind(cx).sexp() != cx.unbound().sexp())
 }
 
+/// Fast non-allocating lookup in a plain environment frame, mirroring
+/// `find_var_in_frame3(rho, sym, true)` for plain `Value` bindings and `Unbound`.
+/// Returns `None` when the slow path (`Deferred` / `Active` / `Special`) is needed.
+#[inline]
+fn frame_var_fast<'g>(cx: &'g Cx, env: Ref<'g>, sym_sexp: Sexp) -> Option<Option<Ref<'g>>> {
+    let View::Env(e) = env.view() else { return None };
+    let sym = symref(cx, sym_sexp).as_sym()?;
+    match cx.frame_binding(e, sym) {
+        robigo_rtcore::Lookup::Unbound => Some(None),
+        robigo_rtcore::Lookup::Bound(b) => match b.get(cx) {
+            robigo_rtcore::BindingValue::Value(v) => Some(Some(v)),
+            _ => None,
+        },
+        robigo_rtcore::Lookup::Special => None,
+    }
+}
+
+/// Zero-allocation extraction of the single class name bytes (matching
+/// `R_data_class`'s first element) and optional existing length-1 class
+/// `STRSXP` object (carrying any `"package"` attribute).
+#[inline]
+fn class_bytes_fast<'g>(cx: &'g Cx, obj: Ref<'g>) -> Option<(&'g [u8], Option<Ref<'g>>)> {
+    let class_sym = cx.sym(RSym::Class).as_ref().sexp();
+    let dim_sym = cx.sym(RSym::Dim).as_ref().sexp();
+    let mut has_dim = false;
+    if let Some(mut cur) = obj.attrib() {
+        while let Some(c) = cur.as_cons() {
+            let tag = c.tag().sexp();
+            if tag == class_sym {
+                let k = c.car();
+                if let Some(sv) = k.as_vector::<Char<'_>>()
+                    && !sv.is_empty()
+                {
+                    let bytes = sv.get(0).bytes();
+                    return Some((bytes, (sv.len() == 1).then_some(k)));
+                }
+            } else if tag == dim_sym && c.car().len().unwrap_or(0) > 0 {
+                has_dim = true;
+            }
+            cur = c.cdr();
+        }
+    }
+    if has_dim {
+        return None;
+    }
+    let bytes: &[u8] = match obj.sexptype() {
+        REALSXP => b"numeric",
+        INTSXP => b"integer",
+        LGLSXP => b"logical",
+        STRSXP => b"character",
+        CPLXSXP => b"complex",
+        RAWSXP => b"raw",
+        VECSXP => b"list",
+        NILSXP => b"NULL",
+        CLOSXP | SPECIALSXP | BUILTINSXP => b"function",
+        ENVSXP => b"environment",
+        SYMSXP => b"name",
+        OBJSXP => {
+            if obj.is_s4() {
+                b"S4"
+            } else {
+                b"object"
+            }
+        }
+        _ => return None,
+    };
+    Some((bytes, None))
+}
+
+struct LabelBuf {
+    inline: [u8; 128],
+    len: usize,
+    heap: Vec<u8>,
+}
+
+impl LabelBuf {
+    #[inline]
+    fn new() -> Self {
+        Self { inline: [0; 128], len: 0, heap: Vec::new() }
+    }
+
+    #[inline]
+    fn push_byte(&mut self, b: u8) {
+        if self.heap.is_empty() && self.len < self.inline.len() {
+            self.inline[self.len] = b;
+            self.len += 1;
+        } else {
+            self.push_slice_heap(&[b]);
+        }
+    }
+
+    #[inline]
+    fn push_slice(&mut self, s: &[u8]) {
+        if self.heap.is_empty() && self.len + s.len() <= self.inline.len() {
+            self.inline[self.len..self.len + s.len()].copy_from_slice(s);
+            self.len += s.len();
+        } else {
+            self.push_slice_heap(s);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_slice_heap(&mut self, s: &[u8]) {
+        if self.heap.is_empty() {
+            self.heap.reserve(self.len + s.len());
+            self.heap.extend_from_slice(&self.inline[..self.len]);
+        }
+        self.heap.extend_from_slice(s);
+        self.len = self.heap.len();
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        if self.heap.is_empty() { &self.inline[..self.len] } else { &self.heap }
+    }
+}
+
 fn find_var(cx: &mut Cx, rho: Root<'_>, sym: Root<'_>, out: Out<'_>) -> RResult<bool> {
     let r = out.root();
     cx.find_var(sym, rho, out)?;
@@ -361,6 +479,8 @@ fn check_symbol_or_string(cx: &mut Cx, obj: Root<'_>, non_empty: bool, what: &st
 }
 
 // R: methods_list_dispatch.c:R_conditionMessage
+#[cold]
+#[inline(never)]
 fn condition_message(cx: &mut Cx, cond: Root<'_>) -> RResult<String> {
     let sym_cm = syms(cx).condition_message;
     cx.scope(|cx, s| {
@@ -368,7 +488,7 @@ fn condition_message(cx: &mut Cx, cond: Root<'_>) -> RResult<String> {
         let base = s.root(cx, cx.base_env());
         let out = s.out(cx);
         let res = out.root();
-        robigo_rt::eval(cx, call, base, out)?;
+        cx.eval_call(call, base, out)?;
         let r = res.bind(cx);
         if r.sexptype() != STRSXP {
             let t = robigo_rtbuiltins::util::sexptype2char(r.sexptype());
@@ -406,8 +526,18 @@ fn element_named(cx: &mut Cx, obj: Root<'_>, what: &[u8], out: Out<'_>) -> RResu
 
 // R: methods_list_dispatch.c:is_missing_arg
 fn is_missing_arg(cx: &mut Cx, symbol: Root<'_>, ev: Root<'_>) -> RResult<bool> {
-    if symbol.bind(cx).sexptype() != SYMSXP {
+    let Some(sym) = symbol.bind(cx).as_sym() else {
         return Err(cx.error("'symbol' must be a SYMSXP"));
+    };
+    if let View::Env(ev_env) = ev.bind(cx).view() {
+        match cx.frame_binding(ev_env, sym) {
+            robigo_rtcore::Lookup::Bound(b) => return Ok(b.missing(cx) != 0),
+            robigo_rtcore::Lookup::Unbound => {
+                let name = String::from_utf8_lossy(sym.name_bytes()).into_owned();
+                return Err(cx.error(&format!("could not find symbol '{name}' in frame of call")));
+            }
+            robigo_rtcore::Lookup::Special => {}
+        }
     }
     cx.scope(|cx, s| {
         let o = s.out(cx);
@@ -424,6 +554,52 @@ fn is_missing_arg(cx: &mut Cx, symbol: Root<'_>, ev: Root<'_>) -> RResult<bool> 
 }
 
 fn eval_arg_with_cleanup(
+    cx: &mut Cx,
+    expr: Root<'_>,
+    env: Root<'_>,
+    fname: Root<'_>,
+    arg_sym: Root<'_>,
+    out: Out<'_>,
+) -> RResult<()> {
+    // Fast path: if `expr` is a plain symbol already bound to an evaluated
+    // non-promise value or an already-forced promise/slot, return its value
+    // immediately with zero allocations and zero error-handler setup.
+    if let Some(sym) = expr.bind(cx).as_sym()
+        && !sym.name_bytes().starts_with(b"..")
+        && let View::Env(ev_env) = env.bind(cx).view()
+        && !env.bind(cx).is_object()
+        && let robigo_rtcore::Lookup::Bound(b) = cx.var_binding(sym, ev_env)
+    {
+        match b.get(cx) {
+            robigo_rtcore::BindingValue::Value(v) => {
+                let s = v.sexp();
+                if s != cx.unbound().sexp() && s != cx.missing_arg().sexp() {
+                    if v.sexptype() != PROMSXP {
+                        out.set(cx, v);
+                        return Ok(());
+                    }
+                    if let View::Promise(p) = v.view()
+                        && !p.is_unboxed()
+                        && p.value().sexp() != cx.unbound().sexp()
+                    {
+                        out.set(cx, p.value());
+                        return Ok(());
+                    }
+                }
+            }
+            robigo_rtcore::BindingValue::Deferred => {
+                if cx.inspect_formal_entry_state(ev_env.as_ref(), sym) == robigo_rtcore::FormalEntryState::AlreadyForced
+                {
+                    return robigo_rt::eval(cx, expr, env, out);
+                }
+            }
+            robigo_rtcore::BindingValue::Active(_) => {}
+        }
+    }
+    eval_arg_with_cleanup_slow(cx, expr, env, fname, arg_sym, out)
+}
+
+fn eval_arg_with_cleanup_slow(
     cx: &mut Cx,
     expr: Root<'_>,
     env: Root<'_>,
@@ -470,6 +646,8 @@ fn find_method(cx: &mut Cx, mlist: Root<'_>, class: &[u8], fname: Root<'_>, out:
 }
 
 // R: methods_list_dispatch.c:R_S_MethodsListSelect
+#[cold]
+#[inline(never)]
 fn s_methods_list_select(
     cx: &mut Cx,
     fname: Root<'_>,
@@ -495,7 +673,7 @@ fn s_methods_list_select(
         })?;
         crate::trycatch::with_calling_error_handler(
             cx,
-            |cx, o| robigo_rt::eval(cx, call, mns, o),
+            |cx, o| cx.eval_call(call, mns, o),
             |cx, _cond| {
                 let name = check_symbol_or_string(cx, fname, true, "Function name for method selection called internally")?;
                 let name_s = String::from_utf8_lossy(&name);
@@ -512,8 +690,10 @@ fn s_methods_list_select(
 fn load_method(cx: &mut Cx, def: Root<'_>, fname: Root<'_>, ev: Root<'_>, out: Out<'_>) -> RResult<()> {
     let sy = syms(cx);
     cx.scope(|cx, s| {
-        // Collect attributes first so `define_var` doesn't invalidate `Ref`s.
-        let mut pairs: Vec<(Sexp, Root<'_>)> = Vec::new();
+        // Collect attributes into a small stack array so `define_var` doesn't
+        // invalidate `Ref`s and the hot path performs zero heap Vec allocations.
+        let mut pairs: [Option<(Sexp, Root<'_>)>; 3] = [None; 3];
+        let mut npairs = 0usize;
         let mut found = 1usize; // class attribute
         let mut total = 0usize;
         {
@@ -521,14 +701,17 @@ fn load_method(cx: &mut Cx, def: Root<'_>, fname: Root<'_>, ev: Root<'_>, out: O
                 while let Some(c) = cur.as_cons() {
                     total += 1;
                     let t = c.tag().sexp();
-                    if t == sy.target {
-                        pairs.push((sy.dot_target, s.root(cx, c.car())));
+                    if t == sy.target && npairs < 3 {
+                        pairs[npairs] = Some((sy.dot_target, s.root(cx, c.car())));
+                        npairs += 1;
                         found += 1;
-                    } else if t == sy.defined {
-                        pairs.push((sy.dot_defined, s.root(cx, c.car())));
+                    } else if t == sy.defined && npairs < 3 {
+                        pairs[npairs] = Some((sy.dot_defined, s.root(cx, c.car())));
+                        npairs += 1;
                         found += 1;
-                    } else if t == sy.next_method {
-                        pairs.push((sy.dot_next_method, s.root(cx, c.car())));
+                    } else if t == sy.next_method && npairs < 3 {
+                        pairs[npairs] = Some((sy.dot_next_method, s.root(cx, c.car())));
+                        npairs += 1;
                         found += 1;
                     } else if t == sy.srcref || t == sy.generic {
                         found += 1;
@@ -537,7 +720,7 @@ fn load_method(cx: &mut Cx, def: Root<'_>, fname: Root<'_>, ev: Root<'_>, out: O
                 }
             }
         }
-        for (sym_sexp, val) in pairs {
+        for &(sym_sexp, val) in pairs[..npairs].iter().flatten() {
             let sym_r = sym_root(cx, s, sym_sexp);
             cx.define_var(sym_r, val, ev)?;
         }
@@ -545,29 +728,44 @@ fn load_method(cx: &mut Cx, def: Root<'_>, fname: Root<'_>, ev: Root<'_>, out: O
         cx.define_var(dot_m, def, ev)?;
 
         if found < total {
-            let fn_bytes = as_char_bytes(cx, fname)?;
-            if fn_bytes == b"loadMethod" {
-                out.set(cx, def.bind(cx));
-                return Ok(());
-            }
-            let call = s.capture(cx, |cx, o| {
-                cx.build(o, |cx| {
-                    let head = cx.lang3(
-                        symref(cx, sy.triple_colon),
-                        symref(cx, sy.methods_name),
-                        symref(cx, sy.load_method_name),
-                    )?;
-                    let a3 = cx.cons(ev.bind(cx), cx.nil())?;
-                    let a2 = cx.cons(fname.bind(cx), a3)?;
-                    let a1 = cx.cons(def.bind(cx), a2)?;
-                    mk_lang(cx, head, a1)
-                })
-            })?;
-            robigo_rt::eval(cx, call, ev, out)
+            load_method_extra(cx, def, fname, ev, sy, out)
         } else {
             out.set(cx, def.bind(cx));
             Ok(())
         }
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn load_method_extra(
+    cx: &mut Cx,
+    def: Root<'_>,
+    fname: Root<'_>,
+    ev: Root<'_>,
+    sy: MethodsSyms,
+    out: Out<'_>,
+) -> RResult<()> {
+    let fn_bytes = as_char_bytes(cx, fname)?;
+    if fn_bytes == b"loadMethod" {
+        out.set(cx, def.bind(cx));
+        return Ok(());
+    }
+    cx.scope(|cx, s| {
+        let call = s.capture(cx, |cx, o| {
+            cx.build(o, |cx| {
+                let head = cx.lang3(
+                    symref(cx, sy.triple_colon),
+                    symref(cx, sy.methods_name),
+                    symref(cx, sy.load_method_name),
+                )?;
+                let a3 = cx.cons(ev.bind(cx), cx.nil())?;
+                let a2 = cx.cons(fname.bind(cx), a3)?;
+                let a1 = cx.cons(def.bind(cx), a2)?;
+                mk_lang(cx, head, a1)
+            })
+        })?;
+        cx.eval_call(call, ev, out)
     })
 }
 
@@ -669,6 +867,8 @@ fn do_dispatch(
 }
 
 // R: methods_list_dispatch.c:R_selectByPackage
+#[cold]
+#[inline(never)]
 fn select_by_package(cx: &mut Cx, table: Root<'_>, classes: Root<'_>, nargs: usize, out: Out<'_>) -> RResult<bool> {
     let mut label = Vec::new();
     for i in 0..nargs {
@@ -694,6 +894,8 @@ fn select_by_package(cx: &mut Cx, table: Root<'_>, classes: Root<'_>, nargs: usi
 }
 
 // R: methods_list_dispatch.c:do_inherited_table
+#[cold]
+#[inline(never)]
 fn do_inherited_table(
     cx: &mut Cx,
     class_objs: Root<'_>,
@@ -729,11 +931,13 @@ fn do_inherited_table(
                 mk_lang(cx, f.bind(cx), a1)
             })
         })?;
-        robigo_rt::eval(cx, call, ev, out)
+        cx.eval_call(call, ev, out)
     })
 }
 
 // R: methods_list_dispatch.c:dots_class
+#[cold]
+#[inline(never)]
 fn dots_class(cx: &mut Cx, ev: Root<'_>, fname: Root<'_>, arg_sym: Root<'_>, out: Out<'_>) -> RResult<()> {
     let sy = syms(cx);
     cx.scope(|cx, s| {
@@ -760,6 +964,8 @@ fn dots_class(cx: &mut Cx, ev: Root<'_>, fname: Root<'_>, arg_sym: Root<'_>, out
 }
 
 // R: methods_list_dispatch.c:do_mtable
+#[cold]
+#[inline(never)]
 fn do_mtable(cx: &mut Cx, fdef: Root<'_>, ev: Root<'_>) -> RResult<()> {
     let sy = syms(cx);
     cx.scope(|cx, s| {
@@ -782,7 +988,7 @@ fn do_mtable(cx: &mut Cx, fdef: Root<'_>, ev: Root<'_>) -> RResult<()> {
         };
         let call = s.capture(cx, |cx, o| cx.build(o, |cx| cx.lang2(f.bind(cx), fdef.bind(cx))))?;
         let out = s.out(cx);
-        robigo_rt::eval(cx, call, ev, out)
+        cx.eval_call(call, ev, out)
     })
 }
 
@@ -815,8 +1021,76 @@ fn exec_dispatched_method(cx: &mut Cx, f: Root<'_>, fname: Root<'_>, ev: Root<'_
 
 // ---- Rust callbacks registered with `robigo_rt::s4` ----------------------
 
-// R: methods_list_dispatch.c:R_dispatchGeneric
+enum DispatchClassArg<'s> {
+    Missing,
+    ClassObj(Root<'s>),
+    Val(Root<'s>),
+}
+
 #[cold]
+#[inline(never)]
+fn materialize_dispatch_classes<'s>(cx: &mut Cx, s: Scope<'s>, items: &[DispatchClassArg<'_>]) -> RResult<Root<'s>> {
+    let mut resolved: Vec<Root<'s>> = Vec::with_capacity(items.len());
+    for item in items {
+        let cls = match *item {
+            DispatchClassArg::Missing => {
+                ensure_state(cx);
+                let p = state(cx).s_missing.borrow().as_ref().map(|g| g.bind(cx).sexp());
+                match p {
+                    // SAFETY: preserved by `Global`.
+                    Some(m) => s.root(cx, unsafe { Ref::from_sexp(m, cx) }),
+                    None => s.capture(cx, |cx, o| cx.build(o, |cx| cx.mk_string(b"missing", Encoding::Native)))?,
+                }
+            }
+            DispatchClassArg::ClassObj(r) => s.root(cx, r.bind(cx)),
+            DispatchClassArg::Val(arg) => data_class_single(cx, s, arg)?,
+        };
+        resolved.push(cls);
+    }
+    s.capture(cx, |cx, o| {
+        cx.build(o, |cx| {
+            let mut v = cx.alloc_vector::<Ref<'_>>(resolved.len())?;
+            for (i, r) in resolved.iter().enumerate() {
+                v.set(i, r.bind(cx));
+            }
+            Ok(v.finish().into())
+        })
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn dispatch_generic_miss(
+    cx: &mut Cx,
+    items: &[DispatchClassArg<'_>],
+    pkg_table: Option<Root<'_>>,
+    fdef: Root<'_>,
+    mtable: Root<'_>,
+    ev: Root<'_>,
+    out: Out<'_>,
+) -> RResult<()> {
+    cx.scope(|cx, s| {
+        let classes = materialize_dispatch_classes(cx, s, items)?;
+        if let Some(tbl) = pkg_table {
+            let m2_out = s.out(cx);
+            let m2 = m2_out.root();
+            if select_by_package(cx, tbl, classes, items.len(), m2_out)? {
+                out.set(cx, m2.bind(cx));
+                return Ok(());
+            }
+        }
+        do_inherited_table(cx, classes, fdef, mtable, ev, out)
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn dispatch_generic_bad_fdef(cx: &mut Cx, fdef: Root<'_>) -> RResult<()> {
+    let cls = class_string(cx, fdef)?;
+    Err(cx.error(&format!("expected a generic function or a primitive for dispatch, got an object of class \"{cls}\"")))
+}
+
+// R: methods_list_dispatch.c:R_dispatchGeneric
 fn r_dispatch_generic(cx: &mut Cx, fname: Root<'_>, ev: Root<'_>, fdef: Root<'_>, out: Out<'_>) -> RResult<()> {
     let sy = syms(cx);
     cx.scope(|cx, s| {
@@ -838,102 +1112,130 @@ fn r_dispatch_generic(cx: &mut Cx, fname: Root<'_>, ev: Root<'_>, fdef: Root<'_>
                 let env_r = s.root(cx, c.env());
                 (pg_r, env_r)
             }
-            _ => {
-                let cls = class_string(cx, fdef)?;
-                return Err(cx.error(&format!(
-                    "expected a generic function or a primitive for dispatch, got an object of class \"{cls}\""
-                )));
-            }
+            _ => return dispatch_generic_bad_fdef(cx, fdef),
         };
 
-        let all_mt_sym = sym_root(cx, s, sy.all_mtable);
-        let mt_out = s.out(cx);
-        let mut mtable = mt_out.root();
-        let mut has_mt = find_var_in_frame(cx, f_env, all_mt_sym, mt_out)?;
-        if !has_mt {
+        let lookup_in_fenv = |cx: &mut Cx, sym_sexp: Sexp| -> RResult<Option<Root<'_>>> {
+            if let Some(opt) = frame_var_fast(cx, f_env.bind(cx), sym_sexp) {
+                return Ok(opt.map(|r| s.root(cx, r)));
+            }
+            let sym_r = sym_root(cx, s, sym_sexp);
+            let vo = s.out(cx);
+            let vr = vo.root();
+            if find_var_in_frame(cx, f_env, sym_r, vo)? { Ok(Some(vr)) } else { Ok(None) }
+        };
+
+        let mut mtable_opt = lookup_in_fenv(cx, sy.all_mtable)?;
+        if mtable_opt.is_none() {
             do_mtable(cx, fdef, ev)?;
-            let mt_out2 = s.out(cx);
-            mtable = mt_out2.root();
-            has_mt = find_var_in_frame(cx, f_env, all_mt_sym, mt_out2)?;
+            mtable_opt = lookup_in_fenv(cx, sy.all_mtable)?;
         }
+        let sigargs_opt = lookup_in_fenv(cx, sy.sig_args)?;
+        let siglen_opt = lookup_in_fenv(cx, sy.sig_length)?;
 
-        let sigargs_sym = sym_root(cx, s, sy.sig_args);
-        let sa_out = s.out(cx);
-        let sigargs = sa_out.root();
-        let has_sa = find_var_in_frame(cx, f_env, sigargs_sym, sa_out)?;
-
-        let siglen_sym = sym_root(cx, s, sy.sig_length);
-        let sl_out = s.out(cx);
-        let siglength = sl_out.root();
-        let has_sl = find_var_in_frame(cx, f_env, siglen_sym, sl_out)?;
-
-        if !has_sa || !has_sl || !has_mt {
+        let (Some(mtable), Some(sigargs), Some(siglength)) = (mtable_opt, sigargs_opt, siglen_opt) else {
             return Err(cx.error(
                 "generic seems not to have been initialized for table dispatch---need to have '.SigArgs' and '.AllMtable' assigned in its environment",
             ));
-        }
+        };
 
-        let nargs_i = robigo_rtbuiltins::coerce::vector::as_integer_warn(cx, siglength)?;
+        let nargs_i = match siglength.bind(cx).view() {
+            View::Int(v) if v.len() == 1 && v.get(0) != robigo_heap::NA_INTEGER => v.get(0),
+            View::Real(v) if v.len() == 1 && v.get(0).is_finite() => v.get(0) as i32,
+            _ => robigo_rtbuiltins::coerce::vector::as_integer_warn(cx, siglength)?,
+        };
         let nargs = if nargs_i < 0 { 0usize } else { nargs_i as usize };
         let sigargs_len = sigargs.bind(cx).len().unwrap_or(0);
         if nargs > sigargs_len {
             return Err(cx.error("'.SigArgs' is shorter than '.SigLength' says it should be"));
         }
 
-        let classes = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_vector::<Ref<'_>>(nargs)?.finish().into())))?;
-        let mut label = Vec::new();
+        let mut inline_items: [DispatchClassArg<'_>; 4] = [
+            DispatchClassArg::Missing,
+            DispatchClassArg::Missing,
+            DispatchClassArg::Missing,
+            DispatchClassArg::Missing,
+        ];
+        let mut heap_items: Vec<DispatchClassArg<'_>> = if nargs > 4 { Vec::with_capacity(nargs) } else { Vec::new() };
+        let mut label = LabelBuf::new();
+
         for i in 0..nargs {
+            if i > 0 {
+                label.push_byte(b'#');
+            }
             let arg_sym = {
                 let v = sigargs.bind(cx).as_vector::<Ref<'_>>().unwrap().get(i);
                 s.root(cx, v)
             };
-            let this_class = if is_missing_arg(cx, arg_sym, ev)? {
-                ensure_state(cx);
-                let p = state(cx).s_missing.borrow().as_ref().map(|g| g.bind(cx).sexp());
-                match p {
-                    // SAFETY: preserved by `Global`.
-                    Some(m) => s.root(cx, unsafe { Ref::from_sexp(m, cx) }),
-                    None => s.capture(cx, |cx, o| cx.build(o, |cx| cx.mk_string(b"missing", Encoding::Native)))?,
-                }
+            let item = if is_missing_arg(cx, arg_sym, ev)? {
+                label.push_slice(b"missing");
+                DispatchClassArg::Missing
             } else if arg_sym.bind(cx).sexp() == sy.dots {
-                s.capture(cx, |cx, o| dots_class(cx, ev, fname, arg_sym, o))?
+                let this_class = s.capture(cx, |cx, o| dots_class(cx, ev, fname, arg_sym, o))?;
+                if let Some(sv) = this_class.bind(cx).as_vector::<Char<'_>>()
+                    && !sv.is_empty()
+                {
+                    label.push_slice(sv.get(0).bytes());
+                } else {
+                    let cbytes = as_char_bytes(cx, this_class)?;
+                    label.push_slice(&cbytes);
+                }
+                DispatchClassArg::ClassObj(this_class)
             } else {
                 let arg = s.capture(cx, |cx, o| eval_arg_with_cleanup(cx, arg_sym, ev, fname, arg_sym, o))?;
-                data_class_single(cx, s, arg)?
+                if let Some((cbytes, cls_opt)) = class_bytes_fast(cx, arg.bind(cx)) {
+                    label.push_slice(cbytes);
+                    match cls_opt {
+                        Some(cls_ref) => DispatchClassArg::ClassObj(s.root(cx, cls_ref)),
+                        None => DispatchClassArg::Val(arg),
+                    }
+                } else {
+                    let this_class = data_class_single(cx, s, arg)?;
+                    if let Some(sv) = this_class.bind(cx).as_vector::<Char<'_>>()
+                        && !sv.is_empty()
+                    {
+                        label.push_slice(sv.get(0).bytes());
+                    } else {
+                        let cbytes = as_char_bytes(cx, this_class)?;
+                        label.push_slice(&cbytes);
+                    }
+                    DispatchClassArg::ClassObj(this_class)
+                }
             };
-            // SAFETY: `classes` is a freshly allocated VECSXP of length `nargs`; `i < nargs`.
-            unsafe {
-                let c_sexp = classes.bind(cx).sexp();
-                let dst = c_sexp.std_data().cast::<Sexp>().add(i);
-                let val = this_class.bind(cx).sexp();
-                c_sexp.store(dst, val);
+            if nargs <= 4 {
+                inline_items[i] = item;
+            } else {
+                heap_items.push(item);
             }
-            if i > 0 {
-                label.push(b'#');
-            }
-            let cbytes = as_char_bytes(cx, this_class)?;
-            label.extend_from_slice(&cbytes);
         }
 
-        let label_sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(&label)?.into())))?;
-        let m_out = s.out(cx);
-        let mut method = m_out.root();
-        let mut found = find_var_in_frame(cx, mtable, label_sym, m_out)?;
-        if found && method.bind(cx).sexptype() == ENVSXP {
-            let m2_out = s.out(cx);
-            let m2 = m2_out.root();
-            found = select_by_package(cx, method, classes, nargs, m2_out)?;
-            method = m2;
-        }
-        if !found {
-            method = s.capture(cx, |cx, o| do_inherited_table(cx, classes, fdef, mtable, ev, o))?;
-        }
+        let items_slice = if nargs <= 4 { &inline_items[..nargs] } else { &heap_items[..] };
+        let label_bytes = label.as_slice();
+        let method_opt: Option<Root<'_>> = if let Some(sym) = cx.find_symbol(label_bytes) {
+            let sym_sexp = sym.as_ref().sexp();
+            if let Some(opt) = frame_var_fast(cx, mtable.bind(cx), sym_sexp) {
+                opt.map(|r| s.root(cx, r))
+            } else {
+                let label_sym = sym_root(cx, s, sym_sexp);
+                let m_out = s.out(cx);
+                let m_r = m_out.root();
+                if find_var_in_frame(cx, mtable, label_sym, m_out)? { Some(m_r) } else { None }
+            }
+        } else {
+            None
+        };
+
+        let method = match method_opt {
+            Some(m) if m.bind(cx).sexptype() != ENVSXP => m,
+            pkg_or_none => {
+                s.capture(cx, |cx, o| dispatch_generic_miss(cx, items_slice, pkg_or_none, fdef, mtable, ev, o))?
+            }
+        };
         exec_dispatched_method(cx, method, fname, ev, out)
     })
 }
 
 // R: methods_list_dispatch.c:R_standardGeneric
-#[cold]
 fn r_standard_generic(cx: &mut Cx, fname: Root<'_>, ev: Root<'_>, fdef: Root<'_>, out: Out<'_>) -> RResult<()> {
     ensure_state(cx);
     if !state(cx).initialized.get() {
@@ -1021,7 +1323,6 @@ fn r_standard_generic(cx: &mut Cx, fname: Root<'_>, ev: Root<'_>, fdef: Root<'_>
 }
 
 // R: methods_list_dispatch.c:R_quick_dispatch
-#[cold]
 fn r_quick_dispatch(
     cx: &mut Cx,
     args_list: Root<'_>,
@@ -1035,20 +1336,44 @@ fn r_quick_dispatch(
     }
     let sy = syms(cx);
     cx.scope(|cx, s| {
-        let all_mt_sym = sym_root(cx, s, sy.all_mtable);
-        let mt_out = s.out(cx);
-        let mtable = mt_out.root();
-        if !find_var_in_frame(cx, generic_env, all_mt_sym, mt_out)? || mtable.bind(cx).sexptype() != ENVSXP {
+        let mtable = match frame_var_fast(cx, generic_env.bind(cx), sy.all_mtable) {
+            Some(Some(r)) => s.root(cx, r),
+            Some(None) => {
+                out.set(cx, cx.nil());
+                return Ok(false);
+            }
+            None => {
+                let all_mt_sym = sym_root(cx, s, sy.all_mtable);
+                let mt_out = s.out(cx);
+                let mt = mt_out.root();
+                if !find_var_in_frame(cx, generic_env, all_mt_sym, mt_out)? {
+                    out.set(cx, cx.nil());
+                    return Ok(false);
+                }
+                mt
+            }
+        };
+        if mtable.bind(cx).sexptype() != ENVSXP {
             out.set(cx, cx.nil());
             return Ok(false);
         }
-        let sl_sym = sym_root(cx, s, sy.sig_length);
-        let sl_out = s.out(cx);
-        let sl_obj = sl_out.root();
-        if !find_var_in_frame(cx, generic_env, sl_sym, sl_out)? {
-            out.set(cx, cx.nil());
-            return Ok(false);
-        }
+        let sl_obj = match frame_var_fast(cx, generic_env.bind(cx), sy.sig_length) {
+            Some(Some(r)) => s.root(cx, r),
+            Some(None) => {
+                out.set(cx, cx.nil());
+                return Ok(false);
+            }
+            None => {
+                let sl_sym = sym_root(cx, s, sy.sig_length);
+                let sl_out = s.out(cx);
+                let sl = sl_out.root();
+                if !find_var_in_frame(cx, generic_env, sl_sym, sl_out)? {
+                    out.set(cx, cx.nil());
+                    return Ok(false);
+                }
+                sl
+            }
+        };
         let nsig: i32 = match sl_obj.bind(cx).view() {
             View::Real(v) if !v.is_empty() => v.get(0) as i32,
             View::Int(v) if !v.is_empty() => v.get(0),
@@ -1058,10 +1383,12 @@ fn r_quick_dispatch(
             }
         };
         const NBUF: usize = 200;
-        let mut buf: Vec<u8> = Vec::with_capacity(64);
+        let mut buf = [0u8; NBUF];
+        let mut blen: usize = 0;
         let mut nargs: i32 = 0;
         let mut cur = args_list;
         let mns = methods_ns_root(cx, s);
+        let missing_sexp = cx.missing_arg().sexp();
         while cur.bind(cx).sexptype() != NILSXP && nargs < nsig {
             let (car_r, cdr_r) = match cur.bind(cx).as_cons() {
                 Some(c) => (s.root(cx, c.car()), s.root(cx, c.cdr())),
@@ -1069,43 +1396,79 @@ fn r_quick_dispatch(
             };
             cur = cdr_r;
             let obj = if car_r.bind(cx).sexptype() == PROMSXP {
-                s.capture(cx, |cx, o| robigo_rt::eval(cx, car_r, mns, o))?
+                if let View::Promise(p) = car_r.bind(cx).view()
+                    && !p.is_unboxed()
+                    && p.value().sexp() != cx.unbound().sexp()
+                {
+                    s.root(cx, p.value())
+                } else {
+                    s.capture(cx, |cx, o| robigo_rt::eval(cx, car_r, mns, o))?
+                }
             } else {
                 car_r
             };
-            let cls_bytes: Vec<u8> = if obj.bind(cx).sexp() == cx.missing_arg().sexp() {
-                b"missing".to_vec()
+            let mut append_bytes = |cls: &[u8]| -> bool {
+                let sep = usize::from(blen > 0);
+                if blen + sep + cls.len() + 2 > NBUF {
+                    return false;
+                }
+                if sep != 0 {
+                    buf[blen] = b'#';
+                    blen += 1;
+                }
+                buf[blen..blen + cls.len()].copy_from_slice(cls);
+                blen += cls.len();
+                true
+            };
+            let ok = if obj.bind(cx).sexp() == missing_sexp {
+                append_bytes(b"missing")
+            } else if let Some((cbytes, _)) = class_bytes_fast(cx, obj.bind(cx)) {
+                append_bytes(cbytes)
             } else {
                 let dc = data_class_single(cx, s, obj)?;
-                dc.bind(cx)
-                    .as_vector::<Char<'_>>()
-                    .filter(|v| !v.is_empty())
-                    .map(|v| v.get(0).bytes().to_vec())
-                    .unwrap_or_default()
+                let dc_ref = dc.bind(cx);
+                let cbytes =
+                    dc_ref.as_vector::<Char<'_>>().filter(|v| !v.is_empty()).map(|v| v.get(0).bytes()).unwrap_or(b"");
+                append_bytes(cbytes)
             };
-            if buf.len() + cls_bytes.len() + 2 > NBUF {
+            if !ok {
                 out.set(cx, cx.nil());
                 return Ok(false);
             }
-            if !buf.is_empty() {
-                buf.push(b'#');
-            }
-            buf.extend_from_slice(&cls_bytes);
             nargs += 1;
         }
         while nargs < nsig {
-            if buf.len() + b"missing".len() + 2 > NBUF {
+            if blen + 1 + b"missing".len() + 2 > NBUF {
                 out.set(cx, cx.nil());
                 return Ok(false);
             }
-            buf.push(b'#');
-            buf.extend_from_slice(b"missing");
+            buf[blen] = b'#';
+            blen += 1;
+            buf[blen..blen + b"missing".len()].copy_from_slice(b"missing");
+            blen += b"missing".len();
             nargs += 1;
         }
-        let sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(&buf)?.into())))?;
+        let Some(sym) = cx.find_symbol(&buf[..blen]) else {
+            out.set(cx, cx.nil());
+            return Ok(false);
+        };
+        let sym_sexp = sym.as_ref().sexp();
+        if let Some(opt) = frame_var_fast(cx, mtable.bind(cx), sym_sexp) {
+            return match opt {
+                Some(v) => {
+                    out.set(cx, v);
+                    Ok(true)
+                }
+                None => {
+                    out.set(cx, cx.nil());
+                    Ok(false)
+                }
+            };
+        }
+        let sym_r = sym_root(cx, s, sym_sexp);
         let vo = s.out(cx);
         let vr = vo.root();
-        let found = find_var_in_frame(cx, mtable, sym, vo)?;
+        let found = find_var_in_frame(cx, mtable, sym_r, vo)?;
         if !found {
             out.set(cx, cx.nil());
             return Ok(false);
@@ -1116,7 +1479,6 @@ fn r_quick_dispatch(
 }
 
 // R: methods_list_dispatch.c:R_quick_method_check
-#[cold]
 fn r_quick_method_check(
     cx: &mut Cx,
     args_list: Root<'_>,
@@ -1700,7 +2062,7 @@ fn r_next_method_call(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], _env: Roo
         if prim_case {
             let res = crate::trycatch::with_calling_error_handler(
                 cx,
-                |cx, o| robigo_rt::eval(cx, e, ev, o),
+                |cx, o| cx.eval_call(e, ev, o),
                 |cx, cond| {
                     let msg = condition_message(cx, cond)?;
                     Err(cx.error(&format!("error in evaluating a 'primitive' next method: {msg}")))
@@ -1713,7 +2075,7 @@ fn r_next_method_call(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], _env: Roo
             let _ = robigo_rt::s4::do_set_prim_method(cx, op, b"set", Some(nil), Some(nil), o);
             res
         } else {
-            robigo_rt::eval(cx, e, ev, out)
+            cx.eval_call(e, ev, out)
         }
     })
 }

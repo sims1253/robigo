@@ -930,11 +930,12 @@ fn ehg133<Cb: LoessCallbacks>(
     cb: &mut Cb,
 ) {
     let mut delta = [0.0_f64; 8];
+    let mut g = vec![[0.0_f64; 9]; vc];
     for i in 0..m {
         for i1 in 0..d {
             delta[i1] = z[i1 * m + i];
         }
-        s[i] = ehg128(&delta[..d], d, ncmax, vc, a, xi, lo, hi, c, v, nvmax, vval, cb);
+        s[i] = ehg128(&delta[..d], d, ncmax, vc, a, xi, lo, hi, c, v, nvmax, vval, &mut g, cb);
     }
 }
 
@@ -995,32 +996,66 @@ fn ehg141<Cb: LoessCallbacks>(
 
 // R: loessf.f:lowesc
 pub fn lowesc(n: usize, l: &mut [f64], ll: &mut [f64], trl: &mut f64, delta1: &mut f64, delta2: &mut f64) {
+    if n == 0 {
+        *trl = 0.0;
+        *delta1 = 0.0;
+        *delta2 = 0.0;
+        return;
+    }
     for i in 0..n {
         l[i * n + i] -= 1.0;
     }
-    for i in 0..n {
-        for j in 0..=i {
-            ll[j * n + i] = ddot_strided(n, &l[i..], n, &l[j..], n);
+    // Compute the upper triangle of LL = (L - I)(L - I)^T via blocked/SIMD
+    // DSYRK (exact IEEE-754 k-order matching ddot_strided).
+    robigo_kernels::blas::dsyrk_upper(robigo_numerics::blas::BlasMode::Full, false, n, n, l, n, ll, n, None);
+    // Mirror upper triangle to lower triangle in cache-friendly tiles so `ll`
+    // is full symmetric as expected by callers.
+    const TILE: usize = 32;
+    let mut jc = 0;
+    while jc < n {
+        let j_end = (jc + TILE).min(n);
+        let mut ic = 0;
+        while ic < j_end {
+            let i_end = (ic + TILE).min(n);
+            for j in jc..j_end {
+                let col_j = j * n;
+                let upper_i = i_end.min(j);
+                for i in ic..upper_i {
+                    ll[i * n + j] = ll[col_j + i];
+                }
+            }
+            ic += TILE;
         }
+        jc += TILE;
     }
+    let mut tr = 0.0;
+    let mut d1 = 0.0;
     for i in 0..n {
-        for j in (i + 1)..n {
-            ll[j * n + i] = ll[i * n + j];
-        }
+        let diag = i * n + i;
+        l[diag] += 1.0;
+        tr += l[diag];
+        d1 += ll[diag];
     }
-    for i in 0..n {
-        l[i * n + i] += 1.0;
+    *trl = tr;
+    *delta1 = d1;
+    // Since LL is symmetric, tr(LL^2) = sum_{i,j} LL[i,j]^2 = ||LL||_F^2.
+    let mut d2_0 = 0.0;
+    let mut d2_1 = 0.0;
+    let mut d2_2 = 0.0;
+    let mut d2_3 = 0.0;
+    let chunks = ll[..n * n].chunks_exact(4);
+    let rem = chunks.remainder();
+    for c in chunks {
+        d2_0 += c[0] * c[0];
+        d2_1 += c[1] * c[1];
+        d2_2 += c[2] * c[2];
+        d2_3 += c[3] * c[3];
     }
-    *trl = 0.0;
-    *delta1 = 0.0;
-    for i in 0..n {
-        *trl += l[i * n + i];
-        *delta1 += ll[i * n + i];
+    let mut d2 = (d2_0 + d2_1) + (d2_2 + d2_3);
+    for &x in rem {
+        d2 += x * x;
     }
-    *delta2 = 0.0;
-    for i in 0..n {
-        *delta2 += ddot_strided(n, &ll[i..], n, &ll[i * n..], 1);
-    }
+    *delta2 = d2;
 }
 
 // R: loessf.f:ehg169
@@ -1111,7 +1146,8 @@ fn ehg176<Cb: LoessCallbacks>(z: f64, cb: &mut Cb) -> f64 {
         -9.0572e-2, 4.4844, -1.0856e-2, -0.7736, -5.3718e-2, -0.3495, 2.6152e-2, -0.7286, -5.8387e-2, 0.1611,
         9.5807e-2, -0.7978, -3.1926e-2, -0.4457, -6.4170e-2, 3.2813e-2, -2.0636e-2, 0.3350, 4.0172e-2, -4.1032e-2,
     ];
-    ehg128(&[z], 1, 17, 2, &A, &XI, &LO, &HI, &C, &V, 10, &VVAL, cb)
+    let mut g = [[0.0_f64; 9]; 2];
+    ehg128(&[z], 1, 17, 2, &A, &XI, &LO, &HI, &C, &V, 10, &VVAL, &mut g, cb)
 }
 
 // R: loessf.f:lowesa
@@ -1163,6 +1199,7 @@ fn ehg191<Cb: LoessCallbacks>(
     cb: &mut Cb,
 ) {
     let mut zi = [0.0_f64; 8];
+    let mut g = vec![[0.0_f64; 9]; vc];
     let dp1 = d + 1;
     for j in 1..=n {
         let j_i32 = j as i32;
@@ -1186,7 +1223,7 @@ fn ehg191<Cb: LoessCallbacks>(
             for i1 in 0..d {
                 zi[i1] = z[i1 * m + i];
             }
-            l[(j - 1) * m + i] = ehg128(&zi[..d], d, ncmax, vc, a, xi, lo, hi, c, v, nvmax, vval2, cb);
+            l[(j - 1) * m + i] = ehg128(&zi[..d], d, ncmax, vc, a, xi, lo, hi, c, v, nvmax, vval2, &mut g, cb);
         }
     }
 }
@@ -1255,6 +1292,7 @@ fn ehg128<Cb: LoessCallbacks>(
     v: &[f64],
     nvmax: usize,
     vval: &[f64],
+    g: &mut [[f64; 9]],
     cb: &mut Cb,
 ) -> f64 {
     let dp1 = d + 1;
@@ -1273,7 +1311,6 @@ fn ehg128<Cb: LoessCallbacks>(
         j = i1;
     }
 
-    let mut g = [[0.0_f64; 9]; 256];
     for i12 in 0..vc {
         let vid = (c[(j - 1) * vc + i12] - 1) as usize;
         for i11 in 0..=d {
@@ -1724,6 +1761,7 @@ fn ehg139<Cb: LoessCallbacks>(
     let mut tol = 0.0;
     let mut phi = vec![0usize; n];
     let mut eta_in = vec![0.0_f64; nf];
+    let mut g_scratch = vec![[0.0_f64; 9]; vc];
 
     for l in 0..nv {
         for i5 in 0..d {
@@ -1806,7 +1844,7 @@ fn ehg139<Cb: LoessCallbacks>(
                         for i5 in 0..d {
                             z[i5] = x[i5 * n + row];
                         }
-                        let term = ehg128(&z[..d], d, ncmax, vc, a, xi, lo, hi, c, v, nvmax, vval2, cb);
+                        let term = ehg128(&z[..d], d, ncmax, vc, a, xi, lo, hi, c, v, nvmax, vval2, &mut g_scratch, cb);
                         diagl[row] += term;
                         for i5 in 0..dp1 {
                             vval2[l * dp1 + i5] = 0.0;
@@ -2507,4 +2545,59 @@ fn ehg137<Cb: LoessCallbacks>(
         cb.warn_code(185);
     }
     nleaf
+}
+
+#[cfg(test)]
+mod lowesc_tests {
+    use super::{ddot_strided, lowesc};
+
+    fn lowesc_ref(n: usize, l: &mut [f64], ll: &mut [f64]) -> (f64, f64, f64) {
+        for i in 0..n {
+            l[i * n + i] -= 1.0;
+        }
+        for i in 0..n {
+            for j in 0..=i {
+                ll[j * n + i] = ddot_strided(n, &l[i..], n, &l[j..], n);
+            }
+        }
+        for i in 0..n {
+            for j in (i + 1)..n {
+                ll[j * n + i] = ll[i * n + j];
+            }
+        }
+        for i in 0..n {
+            l[i * n + i] += 1.0;
+        }
+        let mut trl = 0.0;
+        let mut d1 = 0.0;
+        for i in 0..n {
+            trl += l[i * n + i];
+            d1 += ll[i * n + i];
+        }
+        let mut d2 = 0.0;
+        for i in 0..n {
+            d2 += ddot_strided(n, &ll[i..], n, &ll[i * n..], 1);
+        }
+        (trl, d1, d2)
+    }
+
+    #[test]
+    fn lowesc_matches_reference_across_sizes() {
+        for &n in &[0usize, 1, 2, 5, 31, 32, 33, 65] {
+            let mut l1: Vec<f64> = (0..n * n).map(|i| ((i * 17 + 3) % 29) as f64 / 13.0 - 0.5).collect();
+            let mut l2 = l1.clone();
+            let mut ll1 = vec![0.0; n * n];
+            let mut ll2 = vec![0.0; n * n];
+            let (mut tr1, mut d1_1, mut d2_1) = (0.0, 0.0, 0.0);
+            lowesc(n, &mut l1, &mut ll1, &mut tr1, &mut d1_1, &mut d2_1);
+            let (tr2, d1_2, d2_2) = lowesc_ref(n, &mut l2, &mut ll2);
+            assert_eq!(l1, l2, "L not restored identically for n={n}");
+            for i in 0..n * n {
+                assert!((ll1[i] - ll2[i]).abs() <= 1e-12, "LL mismatch at {i} for n={n}: {} vs {}", ll1[i], ll2[i]);
+            }
+            assert!((tr1 - tr2).abs() <= 1e-12, "trl mismatch for n={n}");
+            assert!((d1_1 - d1_2).abs() <= 1e-12, "delta1 mismatch for n={n}");
+            assert!((d2_1 - d2_2).abs() <= 1e-10 * d2_2.abs().max(1.0), "delta2 mismatch for n={n}: {d2_1} vs {d2_2}");
+        }
+    }
 }

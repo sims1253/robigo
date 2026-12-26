@@ -1,7 +1,7 @@
 use super::common::*;
 use robigo_heap::NA_REAL;
 use robigo_rtcore::types::*;
-use robigo_rtcore::{Char, Cx, RResult, Ref, Root, Scope, Sexp};
+use robigo_rtcore::{Char, Cx, RResult, Ref, Root, Scope, Sexp, View};
 
 #[derive(Clone, Copy)]
 struct DerivSyms<'s> {
@@ -119,27 +119,47 @@ fn caddr<'s>(cx: &Cx, s: Scope<'s>, x: Root<'_>) -> Root<'s> {
     s.root(cx, node_car(cx, node_cdr(cx, node_cdr(cx, x.bind(cx)))))
 }
 
+#[inline]
 fn is_zero(cx: &mut Cx, x: Root<'_>) -> bool {
+    let r = x.bind(cx);
+    if !r.is_object() {
+        return match r.view() {
+            View::Real(v) => !v.is_empty() && v.get(0) == 0.0,
+            View::Int(v) => !v.is_empty() && v.get(0) == 0,
+            View::Lgl(v) => !v.is_empty() && v.get(0).0 == 0,
+            View::Alt(_) => is_numeric(cx, x) && as_real(cx, x).is_ok_and(|v| v == 0.0),
+            _ => false,
+        };
+    }
     is_numeric(cx, x) && as_real(cx, x).is_ok_and(|v| v == 0.0)
 }
 
+#[inline]
 fn is_one(cx: &mut Cx, x: Root<'_>) -> bool {
+    let r = x.bind(cx);
+    if !r.is_object() {
+        return match r.view() {
+            View::Real(v) => !v.is_empty() && v.get(0) == 1.0,
+            View::Int(v) => !v.is_empty() && v.get(0) == 1,
+            View::Lgl(v) => !v.is_empty() && v.get(0).0 == 1,
+            View::Alt(_) => is_numeric(cx, x) && as_real(cx, x).is_ok_and(|v| v == 1.0),
+            _ => false,
+        };
+    }
     is_numeric(cx, x) && as_real(cx, x).is_ok_and(|v| v == 1.0)
 }
 
 fn is_uminus(cx: &mut Cx, syms: &DerivSyms<'_>, x: Root<'_>) -> RResult<bool> {
-    let is_minus_call = {
-        let r = x.bind(cx);
-        r.sexptype() == LANGSXP && node_car(cx, r).sexp() == syms.minus.bind(cx).sexp()
-    };
-    if is_minus_call {
-        match xlength(cx, x)? {
-            2 => Ok(true),
-            3 => {
-                let r = x.bind(cx);
-                Ok(node_car(cx, node_cdr(cx, node_cdr(cx, r))).sexp() == cx.missing_arg().sexp())
-            }
-            _ => Err(cx.error("invalid form in unary minus check")),
+    let r = x.bind(cx);
+    if r.sexptype() == LANGSXP && node_car(cx, r).sexp() == syms.minus.bind(cx).sexp() {
+        let c1 = node_cdr(cx, r);
+        let c2 = node_cdr(cx, c1);
+        if c2.sexptype() == NILSXP {
+            Ok(true)
+        } else if node_cdr(cx, c2).sexptype() == NILSXP {
+            Ok(node_car(cx, c2).sexp() == cx.missing_arg().sexp())
+        } else {
+            Err(cx.error("invalid form in unary minus check"))
         }
     } else {
         Ok(false)
@@ -612,8 +632,7 @@ fn deriv_d<'s>(cx: &mut Cx, s: Scope<'s>, syms: &DerivSyms<'s>, expr: Root<'s>, 
 }
 
 #[inline]
-fn is_binop(cx: &Cx, expr: Root<'_>, sym: Root<'_>) -> bool {
-    let r = expr.bind(cx);
+fn is_binop_ref(cx: &Cx, r: Ref<'_>, sym: Root<'_>) -> bool {
     if r.sexptype() != LANGSXP || node_car(cx, r).sexp() != sym.bind(cx).sexp() {
         return false;
     }
@@ -622,66 +641,93 @@ fn is_binop(cx: &Cx, expr: Root<'_>, sym: Root<'_>) -> bool {
     c1.sexptype() == LISTSXP && c2.sexptype() == LISTSXP && node_cdr(cx, c2).sexptype() == NILSXP
 }
 
-fn add_parens<'s>(cx: &mut Cx, s: Scope<'s>, syms: &DerivSyms<'s>, expr: Root<'s>) -> RResult<Root<'s>> {
-    if expr.bind(cx).sexptype() == LANGSXP {
-        let mut e = cdr(cx, s, expr);
-        while e.bind(cx).sexptype() != NILSXP {
-            let cur = car(cx, s, e);
-            let updated = add_parens(cx, s, syms, cur)?;
-            cx.set_car(e, updated);
-            e = cdr(cx, s, e);
+fn wrap_arg_in_parens(cx: &mut Cx, syms: &DerivSyms<'_>, expr: Root<'_>, second_arg: bool) -> RResult<()> {
+    cx.scope(|cx, s| {
+        let r = expr.bind(cx);
+        let cell_ref = if second_arg { node_cdr(cx, node_cdr(cx, r)) } else { node_cdr(cx, r) };
+        let cell = s.root(cx, cell_ref);
+        let arg = s.root(cx, node_car(cx, cell_ref));
+        let wrapped = lang2(cx, s, syms.paren, arg)?;
+        cx.set_car(cell, wrapped);
+        Ok(())
+    })
+}
+
+fn add_parens(cx: &mut Cx, syms: &DerivSyms<'_>, expr: Root<'_>) -> RResult<()> {
+    if expr.bind(cx).sexptype() != LANGSXP {
+        return Ok(());
+    }
+    // Recurse only into LANGSXP arguments using a local scope so temporary
+    // roots never accumulate on the caller's outer scope.
+    let mut arg_idx = 0usize;
+    loop {
+        let next_lang = {
+            let mut cur = node_cdr(cx, expr.bind(cx));
+            let mut k = 0usize;
+            while k < arg_idx && cur.sexptype() != NILSXP {
+                cur = node_cdr(cx, cur);
+                k += 1;
+            }
+            if cur.sexptype() == NILSXP {
+                break;
+            }
+            let c = node_car(cx, cur);
+            c.sexptype() == LANGSXP
+        };
+        if next_lang {
+            cx.scope(|cx, s| {
+                let mut cur = node_cdr(cx, expr.bind(cx));
+                for _ in 0..arg_idx {
+                    cur = node_cdr(cx, cur);
+                }
+                let child = s.root(cx, node_car(cx, cur));
+                add_parens(cx, syms, child)
+            })?;
+        }
+        arg_idx += 1;
+    }
+
+    let r = expr.bind(cx);
+    if is_binop_ref(cx, r, syms.plus) {
+        let a2 = node_car(cx, node_cdr(cx, node_cdr(cx, r)));
+        if is_binop_ref(cx, a2, syms.plus) {
+            wrap_arg_in_parens(cx, syms, expr, true)?;
+        }
+    } else if is_binop_ref(cx, r, syms.minus) {
+        let a2 = node_car(cx, node_cdr(cx, node_cdr(cx, r)));
+        if is_binop_ref(cx, a2, syms.plus) || is_binop_ref(cx, a2, syms.minus) {
+            wrap_arg_in_parens(cx, syms, expr, true)?;
+        }
+    } else if is_binop_ref(cx, r, syms.times) || is_binop_ref(cx, r, syms.divide) {
+        let a2 = node_car(cx, node_cdr(cx, node_cdr(cx, r)));
+        let wrap_a2 = is_binop_ref(cx, a2, syms.plus)
+            || is_binop_ref(cx, a2, syms.minus)
+            || is_binop_ref(cx, a2, syms.times)
+            || is_binop_ref(cx, a2, syms.divide);
+        let a1 = node_car(cx, node_cdr(cx, r));
+        let wrap_a1 = is_binop_ref(cx, a1, syms.plus) || is_binop_ref(cx, a1, syms.minus);
+        if wrap_a2 {
+            wrap_arg_in_parens(cx, syms, expr, true)?;
+        }
+        if wrap_a1 {
+            wrap_arg_in_parens(cx, syms, expr, false)?;
+        }
+    } else if is_binop_ref(cx, r, syms.power) {
+        let a1 = node_car(cx, node_cdr(cx, r));
+        let wrap_a1 = is_binop_ref(cx, a1, syms.power);
+        let a2 = node_car(cx, node_cdr(cx, node_cdr(cx, r)));
+        let wrap_a2 = is_binop_ref(cx, a2, syms.plus)
+            || is_binop_ref(cx, a2, syms.minus)
+            || is_binop_ref(cx, a2, syms.times)
+            || is_binop_ref(cx, a2, syms.divide);
+        if wrap_a1 {
+            wrap_arg_in_parens(cx, syms, expr, false)?;
+        }
+        if wrap_a2 {
+            wrap_arg_in_parens(cx, syms, expr, true)?;
         }
     }
-    if is_binop(cx, expr, syms.plus) {
-        let a2 = caddr(cx, s, expr);
-        if is_binop(cx, a2, syms.plus) {
-            let wrapped = lang2(cx, s, syms.paren, a2)?;
-            let cell = cdr(cx, s, cdr(cx, s, expr));
-            cx.set_car(cell, wrapped);
-        }
-    } else if is_binop(cx, expr, syms.minus) {
-        let a2 = caddr(cx, s, expr);
-        if is_binop(cx, a2, syms.plus) || is_binop(cx, a2, syms.minus) {
-            let wrapped = lang2(cx, s, syms.paren, a2)?;
-            let cell = cdr(cx, s, cdr(cx, s, expr));
-            cx.set_car(cell, wrapped);
-        }
-    } else if is_binop(cx, expr, syms.times) || is_binop(cx, expr, syms.divide) {
-        let a2 = caddr(cx, s, expr);
-        if is_binop(cx, a2, syms.plus)
-            || is_binop(cx, a2, syms.minus)
-            || is_binop(cx, a2, syms.times)
-            || is_binop(cx, a2, syms.divide)
-        {
-            let wrapped = lang2(cx, s, syms.paren, a2)?;
-            let cell = cdr(cx, s, cdr(cx, s, expr));
-            cx.set_car(cell, wrapped);
-        }
-        let a1 = cadr(cx, s, expr);
-        if is_binop(cx, a1, syms.plus) || is_binop(cx, a1, syms.minus) {
-            let wrapped = lang2(cx, s, syms.paren, a1)?;
-            let cell = cdr(cx, s, expr);
-            cx.set_car(cell, wrapped);
-        }
-    } else if is_binop(cx, expr, syms.power) {
-        let a1 = cadr(cx, s, expr);
-        if is_binop(cx, a1, syms.power) {
-            let wrapped = lang2(cx, s, syms.paren, a1)?;
-            let cell = cdr(cx, s, expr);
-            cx.set_car(cell, wrapped);
-        }
-        let a2 = caddr(cx, s, expr);
-        if is_binop(cx, a2, syms.plus)
-            || is_binop(cx, a2, syms.minus)
-            || is_binop(cx, a2, syms.times)
-            || is_binop(cx, a2, syms.divide)
-        {
-            let wrapped = lang2(cx, s, syms.paren, a2)?;
-            let cell = cdr(cx, s, cdr(cx, s, expr));
-            cx.set_car(cell, wrapped);
-        }
-    }
-    Ok(expr)
+    Ok(())
 }
 
 #[cold]
@@ -748,11 +794,64 @@ pub fn do_d(cx: &mut Cx, s: Scope<'_>, args: Root<'_>) -> RResult<Sexp> {
     let var_sym = install(cx, s, &var_bytes)?;
     let syms = DerivSyms::new(cx, s)?;
     let d_expr = deriv_d(cx, s, &syms, expr, var_sym)?;
-    let ans = add_parens(cx, s, &syms, d_expr)?;
-    Ok(sexp(cx, ans))
+    add_parens(cx, &syms, d_expr)?;
+    Ok(sexp(cx, d_expr))
 }
 
-fn expr_equal(cx: &mut Cx, s: Scope<'_>, e1: Root<'_>, e2: Root<'_>) -> RResult<bool> {
+enum ExprEqErr {
+    Invalid,
+    AltRep,
+}
+
+fn expr_equal_ref<'g>(cx: &'g Cx, mut e1: Ref<'g>, mut e2: Ref<'g>) -> Result<bool, ExprEqErr> {
+    loop {
+        let t1 = e1.sexptype();
+        let t2 = e2.sexptype();
+        if t1 != t2 {
+            return Ok(false);
+        }
+        match t1 {
+            NILSXP => return Ok(true),
+            SYMSXP => return Ok(e1.sexp() == e2.sexp()),
+            LGLSXP => match (e1.view(), e2.view()) {
+                (View::Lgl(v1), View::Lgl(v2)) if !v1.is_empty() && !v2.is_empty() => {
+                    return Ok(v1.get(0).0 == v2.get(0).0);
+                }
+                _ => return Err(ExprEqErr::AltRep),
+            },
+            INTSXP => match (e1.view(), e2.view()) {
+                (View::Int(v1), View::Int(v2)) if !v1.is_empty() && !v2.is_empty() => {
+                    return Ok(v1.get(0) == v2.get(0));
+                }
+                _ => return Err(ExprEqErr::AltRep),
+            },
+            REALSXP => match (e1.view(), e2.view()) {
+                (View::Real(v1), View::Real(v2)) if !v1.is_empty() && !v2.is_empty() => {
+                    return Ok(v1.get(0) == v2.get(0));
+                }
+                _ => return Err(ExprEqErr::AltRep),
+            },
+            CPLXSXP => match (e1.view(), e2.view()) {
+                (View::Cplx(v1), View::Cplx(v2)) if !v1.is_empty() && !v2.is_empty() => {
+                    let (c1, c2) = (v1.get(0), v2.get(0));
+                    return Ok(c1.r == c2.r && c1.i == c2.i);
+                }
+                _ => return Err(ExprEqErr::AltRep),
+            },
+            LANGSXP | LISTSXP => {
+                if !expr_equal_ref(cx, node_car(cx, e1), node_car(cx, e2))? {
+                    return Ok(false);
+                }
+                e1 = node_cdr(cx, e1);
+                e2 = node_cdr(cx, e2);
+            }
+            _ => return Err(ExprEqErr::Invalid),
+        }
+    }
+}
+
+#[cold]
+fn expr_equal_slow(cx: &mut Cx, e1: Root<'_>, e2: Root<'_>) -> RResult<bool> {
     let t1 = e1.bind(cx).sexptype();
     let t2 = e2.bind(cx).sexptype();
     if t1 != t2 {
@@ -765,57 +864,199 @@ fn expr_equal(cx: &mut Cx, s: Scope<'_>, e1: Root<'_>, e2: Root<'_>) -> RResult<
         INTSXP => Ok(read_int_vec(cx, e1)?[0] == read_int_vec(cx, e2)?[0]),
         REALSXP => Ok(read_real_vec(cx, e1)?[0] == read_real_vec(cx, e2)?[0]),
         CPLXSXP => Ok(read_cplx_vec(cx, e1)?[0] == read_cplx_vec(cx, e2)?[0]),
-        LANGSXP | LISTSXP => {
+        LANGSXP | LISTSXP => cx.scope(|cx, s| {
             let (c1, d1) = (car(cx, s, e1), cdr(cx, s, e1));
             let (c2, d2) = (car(cx, s, e2), cdr(cx, s, e2));
-            Ok(expr_equal(cx, s, c1, c2)? && expr_equal(cx, s, d1, d2)?)
-        }
+            Ok(expr_equal_slow(cx, c1, c2)? && expr_equal_slow(cx, d1, d2)?)
+        }),
         _ => Err(cx.error("invalid expression in 'equal'")),
     }
 }
 
-fn accumulate(cx: &mut Cx, s: Scope<'_>, expr: Root<'_>, exprlist: Root<'_>) -> RResult<usize> {
-    let mut e = exprlist;
-    let mut k = 0usize;
-    while cdr(cx, s, e).bind(cx).sexptype() != NILSXP {
-        e = cdr(cx, s, e);
-        k += 1;
-        let cur = car(cx, s, e);
-        if expr_equal(cx, s, expr, cur)? {
-            return Ok(k);
-        }
-    }
-    let cell_r = build_root(cx, s, |cx| cx.cons(expr.bind(cx), cx.nil()))?;
-    cx.set_cdr(e, cell_r);
-    Ok(k + 1)
+#[inline]
+fn mix64(mut h: u64, v: u64) -> u64 {
+    h ^= v;
+    h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    h ^ (h >> 32)
 }
 
-fn accumulate2(cx: &mut Cx, s: Scope<'_>, expr: Root<'_>, exprlist: Root<'_>) -> RResult<usize> {
-    let mut e = exprlist;
-    let mut k = 0usize;
-    while cdr(cx, s, e).bind(cx).sexptype() != NILSXP {
-        e = cdr(cx, s, e);
-        k += 1;
+fn expr_hash_ref<'g>(cx: &'g Cx, mut e: Ref<'g>) -> Result<u64, ExprEqErr> {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    loop {
+        let ty = e.sexptype();
+        h = mix64(h, ty as u64);
+        match ty {
+            NILSXP => return Ok(h),
+            SYMSXP => {
+                let id = e.as_sym().unwrap().id().0 as u64;
+                return Ok(mix64(h, id));
+            }
+            LGLSXP => match e.view() {
+                View::Lgl(v) if !v.is_empty() => return Ok(mix64(h, v.get(0).0 as u64)),
+                _ => return Err(ExprEqErr::AltRep),
+            },
+            INTSXP => match e.view() {
+                View::Int(v) if !v.is_empty() => return Ok(mix64(h, v.get(0) as u64)),
+                _ => return Err(ExprEqErr::AltRep),
+            },
+            REALSXP => match e.view() {
+                View::Real(v) if !v.is_empty() => {
+                    let x = v.get(0);
+                    let bits = if x == 0.0 { 0u64 } else { x.to_bits() };
+                    return Ok(mix64(h, bits));
+                }
+                _ => return Err(ExprEqErr::AltRep),
+            },
+            CPLXSXP => match e.view() {
+                View::Cplx(v) if !v.is_empty() => {
+                    let c = v.get(0);
+                    let rb = if c.r == 0.0 { 0u64 } else { c.r.to_bits() };
+                    let ib = if c.i == 0.0 { 0u64 } else { c.i.to_bits() };
+                    return Ok(mix64(mix64(h, rb), ib));
+                }
+                _ => return Err(ExprEqErr::AltRep),
+            },
+            LANGSXP | LISTSXP => {
+                let ch = expr_hash_ref(cx, node_car(cx, e))?;
+                h = mix64(h, ch);
+                e = node_cdr(cx, e);
+            }
+            _ => return Err(ExprEqErr::Invalid),
+        }
     }
-    let cell_r = build_root(cx, s, |cx| cx.cons(expr.bind(cx), cx.nil()))?;
-    cx.set_cdr(e, cell_r);
-    Ok(k + 1)
+}
+
+struct ExprList<'s> {
+    head: Root<'s>,
+    tail: Root<'s>,
+    entries: Vec<Root<'s>>,
+    hashes: Vec<u64>,
+    var_syms: Vec<Option<Root<'s>>>,
+    buckets: Vec<u32>,
+    next: Vec<u32>,
+}
+
+impl<'s> ExprList<'s> {
+    fn new(head: Root<'s>) -> Self {
+        Self {
+            head,
+            tail: head,
+            entries: Vec::with_capacity(32),
+            hashes: Vec::with_capacity(32),
+            var_syms: Vec::with_capacity(32),
+            buckets: vec![u32::MAX; 64],
+            next: Vec::with_capacity(32),
+        }
+    }
+
+    fn append_cell(&mut self, cx: &mut Cx, s: Scope<'s>, expr: Root<'_>) -> RResult<()> {
+        let cell = build_root(cx, s, |cx| cx.cons(expr.bind(cx), cx.nil()))?;
+        cx.set_cdr(self.tail, cell);
+        self.tail = cell;
+        Ok(())
+    }
+
+    fn rehash(&mut self) {
+        let new_len = self.buckets.len() * 2;
+        let mask = new_len - 1;
+        self.buckets.clear();
+        self.buckets.resize(new_len, u32::MAX);
+        for (idx, &h) in self.hashes.iter().enumerate() {
+            let slot = (h as usize) & mask;
+            self.next[idx] = self.buckets[slot];
+            self.buckets[slot] = idx as u32;
+        }
+    }
+
+    fn accumulate(&mut self, cx: &mut Cx, s: Scope<'s>, expr: Root<'s>) -> RResult<usize> {
+        match expr_hash_ref(cx, expr.bind(cx)) {
+            Ok(h) => {
+                let mask = self.buckets.len() - 1;
+                let slot = (h as usize) & mask;
+                let mut cur = self.buckets[slot];
+                while cur != u32::MAX {
+                    let idx = cur as usize;
+                    if self.hashes[idx] == h {
+                        let eq = match expr_equal_ref(cx, expr.bind(cx), self.entries[idx].bind(cx)) {
+                            Ok(b) => b,
+                            Err(ExprEqErr::Invalid) => return Err(cx.error("invalid expression in 'equal'")),
+                            Err(ExprEqErr::AltRep) => expr_equal_slow(cx, expr, self.entries[idx])?,
+                        };
+                        if eq {
+                            return Ok(idx + 1);
+                        }
+                    }
+                    cur = self.next[idx];
+                }
+                self.append_cell(cx, s, expr)?;
+                let idx = self.entries.len();
+                self.entries.push(expr);
+                self.hashes.push(h);
+                self.var_syms.push(None);
+                self.next.push(self.buckets[slot]);
+                self.buckets[slot] = idx as u32;
+                if self.entries.len() * 2 > self.buckets.len() {
+                    self.rehash();
+                }
+                Ok(idx + 1)
+            }
+            Err(ExprEqErr::Invalid) => Err(cx.error("invalid expression in 'equal'")),
+            Err(ExprEqErr::AltRep) => {
+                for (idx, &existing) in self.entries.iter().enumerate() {
+                    if expr_equal_slow(cx, expr, existing)? {
+                        return Ok(idx + 1);
+                    }
+                }
+                self.append_cell(cx, s, expr)?;
+                self.entries.push(expr);
+                self.hashes.push(0);
+                self.var_syms.push(None);
+                self.next.push(u32::MAX);
+                Ok(self.entries.len())
+            }
+        }
+    }
+
+    fn var_sym(&mut self, cx: &mut Cx, s: Scope<'s>, k: usize, tag: &str) -> RResult<Root<'s>> {
+        if let Some(sym) = self.var_syms[k - 1] {
+            return Ok(sym);
+        }
+        let sym = make_variable(cx, s, k, tag)?;
+        self.var_syms[k - 1] = Some(sym);
+        Ok(sym)
+    }
 }
 
 fn make_variable<'s>(cx: &mut Cx, s: Scope<'s>, k: usize, tag: &str) -> RResult<Root<'s>> {
-    let name = format!("{tag}{k}");
-    if name.len() >= 64 {
+    let mut buf = [0u8; 64];
+    let tlen = tag.len();
+    let mut digits = [0u8; 20];
+    let mut dlen = 0usize;
+    let mut n = k;
+    loop {
+        digits[dlen] = b'0' + (n % 10) as u8;
+        dlen += 1;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if tlen + dlen >= 64 {
         return Err(cx.error("too many variables"));
     }
-    install(cx, s, name.as_bytes())
+    buf[..tlen].copy_from_slice(tag.as_bytes());
+    for i in 0..dlen {
+        buf[tlen + i] = digits[dlen - 1 - i];
+    }
+    install(cx, s, &buf[..tlen + dlen])
 }
 
-fn find_subexprs(
+fn find_subexprs<'s>(
     cx: &mut Cx,
-    s: Scope<'_>,
-    syms: &DerivSyms<'_>,
-    expr: Root<'_>,
-    exprlist: Root<'_>,
+    s: Scope<'s>,
+    syms: &DerivSyms<'s>,
+    expr: Root<'s>,
+    exprlist: &mut ExprList<'s>,
     tag: &str,
 ) -> RResult<usize> {
     match expr.bind(cx).sexptype() {
@@ -829,8 +1070,7 @@ fn find_subexprs(
             }
         }
         LANGSXP => {
-            let head = car(cx, s, expr);
-            if same(cx, head, syms.paren) {
+            if node_car(cx, expr.bind(cx)).sexp() == syms.paren.bind(cx).sexp() {
                 let inner = cadr(cx, s, expr);
                 find_subexprs(cx, s, syms, inner, exprlist, tag)
             } else {
@@ -839,27 +1079,95 @@ fn find_subexprs(
                     let cur = car(cx, s, e);
                     let k = find_subexprs(cx, s, syms, cur, exprlist, tag)?;
                     if k != 0 {
-                        let v = make_variable(cx, s, k, tag)?;
+                        let v = exprlist.var_sym(cx, s, k, tag)?;
                         cx.set_car(e, v);
                     }
                     e = cdr(cx, s, e);
                 }
-                accumulate(cx, s, expr, exprlist)
+                exprlist.accumulate(cx, s, expr)
             }
         }
         _ => Err(cx.error("invalid expression in 'FindSubexprs'")),
     }
 }
 
-fn count_occurrences(cx: &Cx, s: Scope<'_>, sym: Root<'_>, lst: Root<'_>) -> usize {
-    match lst.bind(cx).sexptype() {
-        SYMSXP => usize::from(same(cx, lst, sym)),
-        LISTSXP | LANGSXP => {
-            let c = car(cx, s, lst);
-            let d = cdr(cx, s, lst);
-            count_occurrences(cx, s, sym, c) + count_occurrences(cx, s, sym, d)
+fn expr_has_tag_prefix<'g>(cx: &'g Cx, mut e: Ref<'g>, prefix: &[u8]) -> bool {
+    loop {
+        match e.sexptype() {
+            SYMSXP => return e.as_sym().is_some_and(|sym| sym.name_bytes().starts_with(prefix)),
+            LISTSXP | LANGSXP => {
+                if expr_has_tag_prefix(cx, node_car(cx, e), prefix) {
+                    return true;
+                }
+                e = node_cdr(cx, e);
+            }
+            _ => return false,
         }
-        _ => 0,
+    }
+}
+
+fn count_occurrences_capped<'g>(cx: &'g Cx, sym: Sexp, mut lst: Ref<'g>, mut count: usize) -> usize {
+    loop {
+        match lst.sexptype() {
+            SYMSXP => return count + usize::from(lst.sexp() == sym),
+            LISTSXP | LANGSXP => {
+                count = count_occurrences_capped(cx, sym, node_car(cx, lst), count);
+                if count >= 2 {
+                    return count;
+                }
+                lst = node_cdr(cx, lst);
+            }
+            _ => return count,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_var_uses<'g, 's>(
+    cx: &'g Cx,
+    s: Scope<'s>,
+    mut node: Ref<'g>,
+    mut parent: Ref<'g>,
+    mut is_car: bool,
+    cell_idx: usize,
+    sym_table: &[(u32, u32)],
+    counts: &mut [u32],
+    first_use: &mut [Option<(Root<'s>, bool)>],
+) {
+    let mask = sym_table.len() - 1;
+    loop {
+        match node.sexptype() {
+            SYMSXP => {
+                let sid = node.as_sym().unwrap().id().0;
+                let mut slot = ((sid.wrapping_mul(0x9e37_79b9)) as usize) & mask;
+                loop {
+                    let (k, v) = sym_table[slot];
+                    if k == u32::MAX {
+                        break;
+                    }
+                    if k == sid {
+                        let idx = v as usize;
+                        if cell_idx > idx {
+                            counts[idx] += 1;
+                            if counts[idx] == 1 {
+                                first_use[idx] = Some((s.root(cx, parent), is_car));
+                            }
+                        }
+                        break;
+                    }
+                    slot = (slot + 1) & mask;
+                }
+                return;
+            }
+            LISTSXP | LANGSXP => {
+                let c = node_car(cx, node);
+                scan_var_uses(cx, s, c, node, true, cell_idx, sym_table, counts, first_use);
+                parent = node;
+                is_car = false;
+                node = node_cdr(cx, node);
+            }
+            _ => return,
+        }
     }
 }
 
@@ -1047,7 +1355,8 @@ pub fn deriv(cx: &mut Cx, s: Scope<'_>, args: Root<'_>) -> RResult<Sexp> {
     let args = if items.is_empty() { &items[..] } else { &items[1..] };
     let syms = DerivSyms::new(cx, s)?;
     let brace = install(cx, s, b"{")?;
-    let exprlist = build_root(cx, s, |cx| cx.lcons(brace.bind(cx), cx.nil()))?;
+    let exprlist_head = build_root(cx, s, |cx| cx.lcons(brace.bind(cx), cx.nil()))?;
+    let mut exprlist = ExprList::new(exprlist_head);
 
     let expr0 = args[0];
     let expr = if expr0.bind(cx).sexptype() == EXPRSXP {
@@ -1087,85 +1396,89 @@ pub fn deriv(cx: &mut Cx, s: Scope<'_>, args: Root<'_>) -> RResult<Sexp> {
     }
     let tag = String::from_utf8_lossy(&tag_bytes).into_owned();
     let hessian = as_logical(cx, args[4])? != 0;
+    let has_tag_collision = expr_has_tag_prefix(cx, expr.bind(cx), tag.as_bytes());
+
+    let mut name_syms = Vec::with_capacity(nderiv);
+    for i in 0..nderiv {
+        name_syms.push(install_char(cx, s, names, i)?);
+    }
 
     let ans = dup(cx, s, expr)?;
-    let f_index = find_subexprs(cx, s, &syms, ans, exprlist, &tag)?;
+    let f_index = find_subexprs(cx, s, &syms, ans, &mut exprlist, &tag)?;
     let mut d_index = vec![0usize; nderiv];
     let mut d2_index = if hessian { vec![0usize; (nderiv * (1 + nderiv)) / 2] } else { Vec::new() };
+    let mut da_copies = Vec::with_capacity(nderiv);
 
     let mut k = 0usize;
     for i in 0..nderiv {
-        let vi = install_char(cx, s, names, i)?;
+        let vi = name_syms[i];
         let a = dup(cx, s, expr)?;
         let da = deriv_d(cx, s, &syms, a, vi)?;
         let da_copy = dup(cx, s, da)?;
-        d_index[i] = find_subexprs(cx, s, &syms, da, exprlist, &tag)?;
+        da_copies.push(da_copy);
+        d_index[i] = find_subexprs(cx, s, &syms, da, &mut exprlist, &tag)?;
         if hessian {
             for j in i..nderiv {
-                let vj = install_char(cx, s, names, j)?;
+                let vj = name_syms[j];
                 let a2 = dup(cx, s, da_copy)?;
                 let d2a = deriv_d(cx, s, &syms, a2, vj)?;
-                d2_index[k] = find_subexprs(cx, s, &syms, d2a, exprlist, &tag)?;
+                d2_index[k] = find_subexprs(cx, s, &syms, d2a, &mut exprlist, &tag)?;
                 k += 1;
             }
         }
     }
 
-    let nexpr = xlength(cx, exprlist)? - 1;
+    let nexpr = exprlist.entries.len();
     if f_index != 0 {
-        let v = make_variable(cx, s, f_index, &tag)?;
-        accumulate2(cx, s, v, exprlist)?;
+        let v = exprlist.var_sym(cx, s, f_index, &tag)?;
+        exprlist.append_cell(cx, s, v)?;
     } else {
         let _ = dup(cx, s, expr)?;
-        accumulate2(cx, s, expr, exprlist)?;
+        exprlist.append_cell(cx, s, expr)?;
     }
     let nil = s.root(cx, cx.nil());
-    accumulate2(cx, s, nil, exprlist)?;
+    exprlist.append_cell(cx, s, nil)?;
     if hessian {
-        accumulate2(cx, s, nil, exprlist)?;
+        exprlist.append_cell(cx, s, nil)?;
     }
 
     let m = missing(cx, s);
     k = 0;
     for i in 0..nderiv {
         if d_index[i] != 0 {
-            let v = make_variable(cx, s, d_index[i], &tag)?;
-            accumulate2(cx, s, v, exprlist)?;
+            let v = exprlist.var_sym(cx, s, d_index[i], &tag)?;
+            exprlist.append_cell(cx, s, v)?;
             if hessian {
-                let vi = install_char(cx, s, names, i)?;
-                let a = dup(cx, s, expr)?;
-                let da = deriv_d(cx, s, &syms, a, vi)?;
+                let da = da_copies[i];
                 for j in i..nderiv {
                     if d2_index[k] != 0 {
-                        let v2 = make_variable(cx, s, d2_index[k], &tag)?;
-                        accumulate2(cx, s, v2, exprlist)?;
+                        let v2 = exprlist.var_sym(cx, s, d2_index[k], &tag)?;
+                        exprlist.append_cell(cx, s, v2)?;
                     } else {
-                        let vj = install_char(cx, s, names, j)?;
+                        let vj = name_syms[j];
                         let a2 = dup(cx, s, da)?;
                         let d2a = deriv_d(cx, s, &syms, a2, vj)?;
-                        accumulate2(cx, s, d2a, exprlist)?;
+                        exprlist.append_cell(cx, s, d2a)?;
                     }
                     k += 1;
                 }
             }
         } else {
-            let vi = install_char(cx, s, names, i)?;
-            let a = dup(cx, s, expr)?;
-            let da = deriv_d(cx, s, &syms, a, vi)?;
-            accumulate2(cx, s, da, exprlist)?;
+            let da = da_copies[i];
+            exprlist.append_cell(cx, s, da)?;
             if hessian {
                 for j in i..nderiv {
                     if d2_index[k] != 0 {
-                        let v2 = make_variable(cx, s, d2_index[k], &tag)?;
-                        accumulate2(cx, s, v2, exprlist)?;
+                        let v2 = exprlist.var_sym(cx, s, d2_index[k], &tag)?;
+                        exprlist.append_cell(cx, s, v2)?;
                     } else {
-                        let vj = install_char(cx, s, names, j)?;
+                        let vj = name_syms[j];
                         let a2 = dup(cx, s, da)?;
                         let d2a = deriv_d(cx, s, &syms, a2, vj)?;
                         if is_zero(cx, d2a) {
-                            accumulate2(cx, s, m, exprlist)?;
+                            exprlist.append_cell(cx, s, m)?;
                         } else {
-                            accumulate2(cx, s, d2a, exprlist)?;
+                            exprlist.append_cell(cx, s, d2a)?;
                         }
                     }
                     k += 1;
@@ -1174,34 +1487,83 @@ pub fn deriv(cx: &mut Cx, s: Scope<'_>, args: Root<'_>) -> RResult<Sexp> {
         }
     }
 
-    accumulate2(cx, s, nil, exprlist)?;
-    accumulate2(cx, s, nil, exprlist)?;
+    exprlist.append_cell(cx, s, nil)?;
+    exprlist.append_cell(cx, s, nil)?;
     if hessian {
-        accumulate2(cx, s, nil, exprlist)?;
+        exprlist.append_cell(cx, s, nil)?;
     }
 
     let assign_sym = install(cx, s, b"<-")?;
-    let mut cur = cdr(cx, s, exprlist);
-    for i in 0..nexpr {
-        let var_i = make_variable(cx, s, i + 1, &tag)?;
-        let rest = cdr(cx, s, cur);
-        if count_occurrences(cx, s, var_i, rest) < 2 {
-            let val = car(cx, s, cur);
-            let replaced = replace_sym(cx, s, var_i, val, rest);
-            cx.set_cdr(cur, replaced);
-            cx.set_car(cur, m);
-        } else {
-            let val = car(cx, s, cur);
-            let pval = add_parens(cx, s, &syms, val)?;
-            let stmt = lang3(cx, s, assign_sym, var_i, pval)?;
-            cx.set_car(cur, stmt);
+    let mut cur = cdr(cx, s, exprlist.head);
+    if !has_tag_collision && nexpr > 0 {
+        for i in 0..nexpr {
+            let _ = exprlist.var_sym(cx, s, i + 1, &tag)?;
         }
-        cur = cdr(cx, s, cur);
+        let tsize = (nexpr * 2).next_power_of_two().max(16);
+        let tmask = tsize - 1;
+        let mut sym_table = vec![(u32::MAX, u32::MAX); tsize];
+        for i in 0..nexpr {
+            let sid = exprlist.var_syms[i].unwrap().bind(cx).as_sym().unwrap().id().0;
+            let mut slot = ((sid.wrapping_mul(0x9e37_79b9)) as usize) & tmask;
+            while sym_table[slot].0 != u32::MAX {
+                slot = (slot + 1) & tmask;
+            }
+            sym_table[slot] = (sid, i as u32);
+        }
+        let mut counts = vec![0u32; nexpr];
+        let mut first_use: Vec<Option<(Root<'_>, bool)>> = vec![None; nexpr];
+        {
+            let mut cell = node_cdr(cx, exprlist.head.bind(cx));
+            let mut cell_idx = 0usize;
+            while cell.sexptype() != NILSXP {
+                scan_var_uses(cx, s, node_car(cx, cell), cell, true, cell_idx, &sym_table, &mut counts, &mut first_use);
+                cell = node_cdr(cx, cell);
+                cell_idx += 1;
+            }
+        }
+        for i in 0..nexpr {
+            let var_i = exprlist.var_syms[i].unwrap();
+            if counts[i] < 2 {
+                if let Some((parent, is_car)) = first_use[i] {
+                    let val = car(cx, s, cur);
+                    if is_car {
+                        cx.set_car(parent, val);
+                    } else {
+                        cx.set_cdr(parent, val);
+                    }
+                }
+                cx.set_car(cur, m);
+            } else {
+                let val = car(cx, s, cur);
+                add_parens(cx, &syms, val)?;
+                let stmt = lang3(cx, s, assign_sym, var_i, val)?;
+                cx.set_car(cur, stmt);
+            }
+            cur = cdr(cx, s, cur);
+        }
+    } else {
+        for i in 0..nexpr {
+            let var_i = exprlist.var_sym(cx, s, i + 1, &tag)?;
+            let rest = cdr(cx, s, cur);
+            if count_occurrences_capped(cx, var_i.bind(cx).sexp(), rest.bind(cx), 0) < 2 {
+                let val = car(cx, s, cur);
+                let replaced = replace_sym(cx, s, var_i, val, rest);
+                cx.set_cdr(cur, replaced);
+                cx.set_car(cur, m);
+            } else {
+                let val = car(cx, s, cur);
+                add_parens(cx, &syms, val)?;
+                let stmt = lang3(cx, s, assign_sym, var_i, val)?;
+                cx.set_car(cur, stmt);
+            }
+            cur = cdr(cx, s, cur);
+        }
     }
 
     // .value <- ...
     let val_sym = install(cx, s, b".value")?;
-    let v_expr = add_parens(cx, s, &syms, car(cx, s, cur))?;
+    let v_expr = car(cx, s, cur);
+    add_parens(cx, &syms, v_expr)?;
     let v_stmt = lang3(cx, s, assign_sym, val_sym, v_expr)?;
     cx.set_car(cur, v_stmt);
     cur = cdr(cx, s, cur);
@@ -1224,7 +1586,8 @@ pub fn deriv(cx: &mut Cx, s: Scope<'_>, args: Root<'_>) -> RResult<Sexp> {
             let nv = names.bind(cx).as_vector::<Char<'_>>().unwrap();
             s.root(cx, nv.get(i).as_ref())
         };
-        let pe = add_parens(cx, s, &syms, car(cx, s, cur))?;
+        let pe = car(cx, s, cur);
+        add_parens(cx, &syms, pe)?;
         let da = deriv_assign(cx, s, ni, pe)?;
         cx.set_car(cur, da);
         cur = cdr(cx, s, cur);
@@ -1232,15 +1595,15 @@ pub fn deriv(cx: &mut Cx, s: Scope<'_>, args: Root<'_>) -> RResult<Sexp> {
             for j in i..nderiv {
                 let c = car(cx, s, cur);
                 if !is_missing(cx, c) {
-                    let pe2 = add_parens(cx, s, &syms, c)?;
+                    add_parens(cx, &syms, c)?;
                     let stmt = if i == j {
-                        hess_assign1(cx, s, ni, pe2)?
+                        hess_assign1(cx, s, ni, c)?
                     } else {
                         let nj = {
                             let nv = names.bind(cx).as_vector::<Char<'_>>().unwrap();
                             s.root(cx, nv.get(j).as_ref())
                         };
-                        hess_assign2(cx, s, ni, nj, pe2)?
+                        hess_assign2(cx, s, ni, nj, c)?
                     };
                     cx.set_car(cur, stmt);
                 }
@@ -1260,8 +1623,8 @@ pub fn deriv(cx: &mut Cx, s: Scope<'_>, args: Root<'_>) -> RResult<Sexp> {
     }
     cx.set_car(cur, val_sym);
 
-    let pruned = prune(cx, s, cdr(cx, s, exprlist));
-    cx.set_cdr(exprlist, pruned);
+    let pruned = prune(cx, s, cdr(cx, s, exprlist.head));
+    cx.set_cdr(exprlist.head, pruned);
 
     let funarg = if funarg.bind(cx).sexptype() == LGLSXP && read_lgl_vec(cx, funarg)?.first().copied().unwrap_or(0) != 0
     {
@@ -1273,7 +1636,7 @@ pub fn deriv(cx: &mut Cx, s: Scope<'_>, args: Root<'_>) -> RResult<Sexp> {
     let result = if funarg.bind(cx).sexptype() == CLOSXP {
         let formals = s.root(cx, node_car(cx, funarg.bind(cx)));
         let rho = s.root(cx, node_tag(cx, funarg.bind(cx)));
-        mk_closure(cx, s, formals, exprlist, rho)?
+        mk_closure(cx, s, formals, exprlist.head, rho)?
     } else if funarg.bind(cx).sexptype() == STRSXP {
         let fn_names = dup(cx, s, funarg)?;
         let n_fn = xlength(cx, fn_names)?;
@@ -1285,10 +1648,10 @@ pub fn deriv(cx: &mut Cx, s: Scope<'_>, args: Root<'_>) -> RResult<Sexp> {
             formals = cell_r;
         }
         let global = s.root(cx, cx.global_env());
-        mk_closure(cx, s, formals, exprlist, global)?
+        mk_closure(cx, s, formals, exprlist.head, global)?
     } else {
         let ev = build_root(cx, s, |cx| cx.alloc_expression(1).map(|v| v.finish().as_ref()))?;
-        set_vec_elt(cx, ev, 0, exprlist)?;
+        set_vec_elt(cx, ev, 0, exprlist.head)?;
         ev
     };
 

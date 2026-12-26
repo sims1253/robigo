@@ -36,8 +36,11 @@ fn draw_table(
     let nr_1 = nrow - 1;
     let nc_1 = ncol - 1;
     let mut ib = 0i32;
+    let fact = if ntotal >= 0 && (ntotal as usize) < fact.len() { &fact[..=ntotal as usize] } else { fact };
+    let jwork = &mut jwork[..nc_1];
+    let matrix = &mut matrix[..nrow * ncol];
 
-    jwork[..nc_1].copy_from_slice(&ncolt[..nc_1]);
+    jwork.copy_from_slice(&ncolt[..nc_1]);
 
     let mut jc = ntotal;
     for l in 0..nr_1 {
@@ -60,28 +63,31 @@ fn draw_table(
                 break;
             }
 
+            let cur_nlm_init = (ia as f64 * (id as f64 / ie as f64) + 0.5) as i32;
+            let x_init = (fact[ia as usize] + fact[ib as usize] + fact[ic as usize] + fact[id as usize]
+                - fact[ie as usize]
+                - fact[cur_nlm_init as usize]
+                - fact[(id - cur_nlm_init) as usize]
+                - fact[(ia - cur_nlm_init) as usize]
+                - fact[(ii + cur_nlm_init) as usize])
+                .exp();
+
             let mut u = rng.unif_rand();
             let nlm: i32;
             'outer: loop {
-                let mut cur_nlm = (ia as f64 * (id as f64 / ie as f64) + 0.5) as i32;
-                let mut x = (fact[ia as usize] + fact[ib as usize] + fact[ic as usize] + fact[id as usize]
-                    - fact[ie as usize]
-                    - fact[cur_nlm as usize]
-                    - fact[(id - cur_nlm) as usize]
-                    - fact[(ia - cur_nlm) as usize]
-                    - fact[(ii + cur_nlm) as usize])
-                    .exp();
-                if x >= u {
-                    nlm = cur_nlm;
+                if x_init >= u {
+                    nlm = cur_nlm_init;
                     break 'outer;
                 }
-                if x == 0.0 {
+                if x_init == 0.0 {
                     return Err(format!("rcont2 [{l},{m}]: exp underflow to 0; algorithm failure"));
                 }
 
-                let mut sumprb = x;
-                let mut y = x;
-                let mut nll = cur_nlm;
+                let mut cur_nlm = cur_nlm_init;
+                let mut x = x_init;
+                let mut sumprb = x_init;
+                let mut y = x_init;
+                let mut nll = cur_nlm_init;
                 let mut lsp: bool;
                 loop {
                     let j = (id - cur_nlm) as f64 * (ia - cur_nlm) as f64;
@@ -525,37 +531,52 @@ pub fn psmirnov_exact(
 
 // R: stats/src/ks.c:m_multiply
 fn m_multiply(a: &[f64], b: &[f64], c: &mut [f64], m: usize) {
-    for i in 0..m {
-        for j in 0..m {
-            let mut s = 0.0;
-            for k in 0..m {
-                s += a[i * m + k] * b[k * m + j];
-            }
-            c[i * m + j] = s;
-        }
+    if m == 0 {
+        return;
     }
+    if m == 1 {
+        c[0] = a[0] * b[0];
+        return;
+    }
+    // Row-major C = A * B is identical to column-major C^T = B^T * A^T, so
+    // calling col-major DGEMM with swapped operands (b, a) computes row-major
+    // A * B directly with zero transposes or copies.
+    robigo_kernels::blas::dgemm(
+        robigo_numerics::blas::BlasMode::Full,
+        robigo_numerics::blas::Trans::NN,
+        m,
+        m,
+        m,
+        b,
+        m,
+        a,
+        m,
+        c,
+        m,
+        None,
+    );
 }
 
 // R: stats/src/ks.c:m_power
-fn m_power(a: &[f64], ea: i32, v: &mut [f64], ev: &mut i32, m: usize, n: i32) {
+fn m_power(a: &[f64], ea: i32, v: &mut Vec<f64>, ev: &mut i32, scratch: &mut Vec<f64>, m: usize, n: i32) {
+    let mm = m * m;
     if n == 1 {
-        v[..m * m].copy_from_slice(&a[..m * m]);
+        v[..mm].copy_from_slice(&a[..mm]);
         *ev = ea;
         return;
     }
-    m_power(a, ea, v, ev, m, n / 2);
-    let mut b = vec![0.0f64; m * m];
-    m_multiply(v, v, &mut b, m);
+    m_power(a, ea, v, ev, scratch, m, n / 2);
+    m_multiply(v, v, scratch, m);
     let eb = 2 * *ev;
     if n % 2 == 0 {
-        v[..m * m].copy_from_slice(&b);
+        std::mem::swap(v, scratch);
         *ev = eb;
     } else {
-        m_multiply(a, &b, v, m);
+        m_multiply(a, scratch, v, m);
         *ev = ea + eb;
     }
     if v[(m / 2) * m + (m / 2)] > 1e140 {
-        for x in &mut v[..m * m] {
+        for x in &mut v[..mm] {
             *x *= 1e-140;
         }
         *ev += 140;
@@ -569,6 +590,7 @@ fn k2x(n: i32, d: f64) -> f64 {
     let h = k as f64 - n as f64 * d;
     let mut hmat = vec![0.0f64; m * m];
     let mut qmat = vec![0.0f64; m * m];
+    let mut scratch = vec![0.0f64; m * m];
 
     for i in 0..m {
         for j in 0..m {
@@ -593,7 +615,7 @@ fn k2x(n: i32, d: f64) -> f64 {
         }
     }
     let mut eq = 0i32;
-    m_power(&hmat, 0, &mut qmat, &mut eq, m, n);
+    m_power(&hmat, 0, &mut qmat, &mut eq, &mut scratch, m, n);
     let mut s = qmat[(k - 1) * m + (k - 1)];
     for i in 1..=n {
         s = s * i as f64 / n as f64;
