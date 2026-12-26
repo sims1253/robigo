@@ -40,7 +40,10 @@ pub fn run_pending_finalizers(cx: &mut Cx) {
         return;
     }
     let st = crate::prims::state(cx);
-    if st.running_finalizers.get() {
+    // Defer pending finalizers while a shadow `ROBIGO_JIT_WITNESS` check is
+    // running cmp.R: V2's own compile does not poll, and pending finalizers
+    // remain queued for the next normal poll after the witness exits.
+    if st.running_finalizers.get() || crate::witness::active(cx) {
         return;
     }
     st.running_finalizers.set(true);
