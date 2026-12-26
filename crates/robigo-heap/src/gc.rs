@@ -27,7 +27,7 @@ use crate::layout::{GRANULE, charsxp, charsxp_bytes, data_off, extdata, granule_
 use crate::trace::{Trace, Visitor};
 use crate::types::*;
 use crate::{Sexp, flags, gp, hash_bytes, is_vector_type};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 
 pub(crate) mod audit;
@@ -472,6 +472,66 @@ const SWEPT_PARTLY: usize = 1;
 #[cfg(test)]
 const SWEPT_EMPTY: usize = 2;
 
+/// `R_PreserveObject` / `R_ReleaseObject` multiset: O(1) insert and release,
+/// preserving exact duplicate counts and forwarding keys under `gc_move`.
+#[derive(Default)]
+pub(super) struct PreciousSet {
+    counts: HashMap<Sexp, u32, BuildFx>,
+}
+
+impl PreciousSet {
+    #[inline]
+    pub(super) fn insert(&mut self, x: Sexp) {
+        let e = self.counts.entry(x).or_insert(0);
+        *e = e.checked_add(1).expect("robigo: R_PreserveObject count overflow");
+    }
+
+    #[inline]
+    pub(super) fn remove(&mut self, x: Sexp) {
+        if let std::collections::hash_map::Entry::Occupied(mut e) = self.counts.entry(x) {
+            let c = e.get_mut();
+            if *c <= 1 {
+                e.remove();
+            } else {
+                *c -= 1;
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.counts.is_empty()
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.counts.len()
+    }
+
+    #[inline]
+    pub(super) fn keys(&self) -> impl Iterator<Item = Sexp> + '_ {
+        self.counts.keys().copied()
+    }
+
+    #[inline]
+    pub(super) fn iter(&self) -> impl Iterator<Item = (Sexp, u32)> + '_ {
+        self.counts.iter().map(|(&k, &v)| (k, v))
+    }
+
+    pub(super) fn forward(&mut self, v: &mut dyn Visitor) {
+        if self.counts.is_empty() {
+            return;
+        }
+        let old = std::mem::take(&mut self.counts);
+        let mut next = HashMap::with_capacity_and_hasher(old.len(), BuildFx::default());
+        for (mut x, count) in old {
+            v.edge(&mut x);
+            *next.entry(x).or_insert(0) += count;
+        }
+        self.counts = next;
+    }
+}
+
 pub struct Core {
     heap: Heap,
     #[cfg(test)]
@@ -500,6 +560,16 @@ pub struct Core {
     /// minor collection and rebuilt on every major collection (Ruby RGenGC
     /// write-barrier-unprotected rule, docs/core.md §11).
     unprotected_old: Vec<Sexp>,
+    /// Lazy O(1) membership index for `unprotected_old`, populated only once
+    /// `unprotected_old.len() > 16`.
+    unprotected_old_set: HashSet<Sexp, BuildFx>,
+    /// True while the embedder has any live object with RDEBUG/RSTEP/RTRACE
+    /// set; when true, `on_death` counts collected flagged objects so minor
+    /// GCs keep counts exact without scanning the full old heap.
+    watch_debug_trace: bool,
+    dead_debug: u32,
+    dead_fun_trace: u32,
+    dead_rtrace: u32,
     in_minor_mark: bool,
     /// Set by `mark_obj` during minor tracing when it touches a non-tenured
     /// (`age < 2`) large chunk, so the parent stays in `old_dirty` until the
@@ -576,9 +646,8 @@ pub struct Core {
     printnames: crate::image::buf::SexpBuf,
     arena_nodes: usize,
 
-    /// R_PreserveObject's multiset, as GNU R's precious list: a stack,
-    /// released from the top (O(1) for the usual LIFO churn)
-    precious: Vec<Sexp>,
+    /// R_PreserveObject's multiset (O(1) preserve and release).
+    precious: PreciousSet,
     refusal: Option<AllocError>,
 
     gc_reporting: bool,
@@ -1270,6 +1339,11 @@ impl Core {
             arm_barriers: false,
             young_chars: Vec::new(),
             unprotected_old: Vec::new(),
+            unprotected_old_set: HashSet::with_hasher(BuildFx::default()),
+            watch_debug_trace: false,
+            dead_debug: 0,
+            dead_fun_trace: 0,
+            dead_rtrace: 0,
             in_minor_mark: false,
             saw_young_large: false,
             keep_dirty: Vec::new(),
@@ -1316,7 +1390,7 @@ impl Core {
             },
             printnames: crate::image::buf::SexpBuf::new(),
             arena_nodes: 0,
-            precious: Vec::new(),
+            precious: PreciousSet::default(),
             refusal: None,
             gc_reporting: false,
             gc_report: Vec::new(),
@@ -2667,7 +2741,7 @@ impl Core {
     /// until it is released.
     #[inline]
     pub unsafe fn preserve(&mut self, x: Sexp) {
-        self.precious.push(x);
+        self.precious.insert(x);
     }
 
     /// End the most recent [`Core::preserve`] of `x` (none: nothing happens).
@@ -2685,9 +2759,7 @@ impl Core {
     /// or match nothing and leak the entry.
     #[inline]
     pub unsafe fn release(&mut self, x: Sexp) {
-        if let Some(k) = self.precious.iter().rposition(|&p| p == x) {
-            self.precious.swap_remove(k);
-        }
+        self.precious.remove(x);
     }
 
     /// # Safety
@@ -3086,6 +3158,34 @@ impl Core {
         }
     }
 
+    #[inline]
+    pub(super) fn push_unprotected_old(&mut self, x: Sexp) {
+        if !self.unprotected_old_set.is_empty() {
+            if self.unprotected_old_set.insert(x) {
+                self.unprotected_old.push(x);
+            }
+            return;
+        }
+        if self.unprotected_old.contains(&x) {
+            return;
+        }
+        self.unprotected_old.push(x);
+        if self.unprotected_old.len() > 16 {
+            self.unprotected_old_set.reserve(self.unprotected_old.len());
+            for &elt in &self.unprotected_old {
+                self.unprotected_old_set.insert(elt);
+            }
+        }
+    }
+
+    #[inline]
+    fn clear_unprotected_old(&mut self) {
+        self.unprotected_old.clear();
+        if !self.unprotected_old_set.is_empty() {
+            self.unprotected_old_set.clear();
+        }
+    }
+
     /// # Safety
     /// `p` is a live mortal object of this heap during marking.
     #[inline(never)]
@@ -3098,7 +3198,7 @@ impl Core {
                     if p.flags() & flags::BARRIER != 0 {
                         p.set_flag_raw(flags::BARRIER, false);
                     }
-                    self.unprotected_old.push(p);
+                    self.push_unprotected_old(p);
                 } else if p.flags() & flags::BARRIER == 0 {
                     p.set_flag_raw(flags::BARRIER, true);
                 }
@@ -3273,20 +3373,58 @@ impl Core {
     /// # Safety
     /// As for [`Core::process_weak_refs`].
     unsafe fn weak_fixpoint<const Y: bool>(&mut self) {
+        if self.weak_refs.is_empty() {
+            return;
+        }
         // SAFETY: `register_weak_ref`'s contract makes every entry an
         // initialized WEAKREFSXP. `collect` marked them, and nothing has been
         // swept since, so their fields still point at objects (or, in a young
         // collection, at old copies, which `weak_field_y` resolves).
         unsafe {
-            loop {
-                let mut changed = false;
-                for i in 0..self.weak_refs.len() {
-                    let w = self.weak_refs[i];
-                    if w.is_null() {
-                        continue;
+            let mut changed = false;
+            let mut pending: Vec<Sexp> = Vec::new();
+            for i in 0..self.weak_refs.len() {
+                let w = self.weak_refs[i];
+                if w.is_null() {
+                    continue;
+                }
+                let key = Self::weak_field_y::<Y>(w, 0);
+                if self.is_marked(key) {
+                    let mut newly_marked = false;
+                    for k in 1..3 {
+                        let v = Self::weak_field_y::<Y>(w, k);
+                        if !self.is_marked(v) {
+                            let v = self.mark_y::<Y>(v);
+                            if Y {
+                                Self::set_weak_field(w, k, v);
+                            }
+                            newly_marked = true;
+                        }
                     }
+                    if newly_marked {
+                        self.trace_y::<Y>();
+                        changed = true;
+                    }
+                } else {
+                    pending.push(w);
+                }
+            }
+            if !changed || pending.is_empty() {
+                return;
+            }
+            // Iterate `pending` in reverse on each pass and compact untriggered
+            // entries into `next` in exact reverse order: swapping `pending` and
+            // `next` naturally alternates backward and forward passes while
+            // preserving registration order (never scrambling via swap_remove),
+            // so forward, reverse, and head-last chains all converge in O(N).
+            let mut next: Vec<Sexp> = Vec::with_capacity(pending.len());
+            while changed && !pending.is_empty() {
+                changed = false;
+                next.clear();
+                for &w in pending.iter().rev() {
                     let key = Self::weak_field_y::<Y>(w, 0);
                     if self.is_marked(key) {
+                        let mut newly_marked = false;
                         for k in 1..3 {
                             let v = Self::weak_field_y::<Y>(w, k);
                             if !self.is_marked(v) {
@@ -3294,15 +3432,18 @@ impl Core {
                                 if Y {
                                     Self::set_weak_field(w, k, v);
                                 }
-                                changed = true;
+                                newly_marked = true;
                             }
                         }
+                        if newly_marked {
+                            self.trace_y::<Y>();
+                            changed = true;
+                        }
+                    } else {
+                        next.push(w);
                     }
                 }
-                self.trace_y::<Y>();
-                if !changed {
-                    break;
-                }
+                std::mem::swap(&mut pending, &mut next);
             }
         }
     }
@@ -3743,10 +3884,20 @@ impl Core {
         // collection each list entry and field takes its object's address
         // after marking (its copy's if it moved).
         unsafe {
-            for i in 0..self.precious.len() {
-                let p = self.mark_y::<Y>(self.precious[i]);
+            if !self.precious.is_empty() {
+                let old = std::mem::take(&mut self.precious);
                 if Y {
-                    self.precious[i] = p;
+                    let mut next = HashMap::with_capacity_and_hasher(old.len(), BuildFx::default());
+                    for (x, count) in old.counts {
+                        let p = self.mark_y::<Y>(x);
+                        *next.entry(p).or_insert(0) += count;
+                    }
+                    self.precious = PreciousSet { counts: next };
+                } else {
+                    for x in old.keys() {
+                        self.mark_y::<Y>(x);
+                    }
+                    self.precious = old;
                 }
             }
             for i in 0..self.weak_refs.len() {
@@ -3842,7 +3993,7 @@ impl Core {
             }
             self.heap.young_large.clear();
             self.young_chars.clear();
-            self.unprotected_old.clear();
+            self.clear_unprotected_old();
             self.keep_dirty.clear();
             self.in_minor_mark = false;
             let old_dirty = &mut *self.remembered.4.get();
@@ -3888,9 +4039,7 @@ impl Core {
                     if x.flags() & flags::BARRIER != 0 {
                         x.set_flag_raw(flags::BARRIER, false);
                     }
-                    if !self.unprotected_old.contains(&x) {
-                        self.unprotected_old.push(x);
-                    }
+                    self.push_unprotected_old(x);
                 } else if x.flags() & flags::BARRIER == 0 {
                     x.set_flag_raw(flags::BARRIER, true);
                 }
@@ -3922,8 +4071,12 @@ impl Core {
         // SAFETY: as in `mark_heap_roots_as`; `old_dirty` and `unprotected_old`
         // contain live old objects whose fields are null or live.
         unsafe {
-            for i in 0..self.precious.len() {
-                self.mark_obj(self.precious[i]);
+            if !self.precious.is_empty() {
+                let old = std::mem::take(&mut self.precious);
+                for x in old.keys() {
+                    self.mark_obj(x);
+                }
+                self.precious = old;
             }
             for i in 0..self.weak_refs.len() {
                 self.mark_obj(self.weak_refs[i]);
@@ -4195,9 +4348,37 @@ impl Core {
             {
                 self.releases.push(call);
             }
+            if self.watch_debug_trace {
+                self.note_dead_debug_trace(p);
+            }
         }
         #[cfg(test)]
         tests::death(self, true);
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe fn note_dead_debug_trace(&mut self, p: *mut u8) {
+        // SAFETY: `p` is a dead object whose header has not been overwritten yet.
+        unsafe {
+            let s = Sexp::from_ptr(p);
+            if s.typ() == POISON_TYPE {
+                return;
+            }
+            if s.rdebug() {
+                self.dead_debug = self.dead_debug.saturating_add(1);
+            }
+            if s.rstep() {
+                self.dead_debug = self.dead_debug.saturating_add(1);
+            }
+            if s.rtrace() {
+                if matches!(s.typ(), CLOSXP | BUILTINSXP | SPECIALSXP) {
+                    self.dead_fun_trace = self.dead_fun_trace.saturating_add(1);
+                } else {
+                    self.dead_rtrace = self.dead_rtrace.saturating_add(1);
+                }
+            }
+        }
     }
 
     /// Minor (young-only) sweep: visits ONLY `heap.young_blocks` and
@@ -4314,9 +4495,7 @@ impl Core {
                                 if p.flags() & flags::BARRIER != 0 {
                                     p.set_flag_raw(flags::BARRIER, false);
                                 }
-                                if !self.unprotected_old.contains(&p) {
-                                    self.unprotected_old.push(p);
-                                }
+                                self.push_unprotected_old(p);
                             } else if p.flags() & flags::BARRIER == 0 {
                                 p.set_flag_raw(flags::BARRIER, true);
                             }
@@ -4329,6 +4508,9 @@ impl Core {
             }
             if let Ok(idx) = self.heap.chunks.binary_search_by_key(&base, |c| c.base) {
                 let c = self.heap.chunks[idx];
+                if c.end == 0 {
+                    continue;
+                }
                 let total = c.end - c.base;
                 // SAFETY: dead large chunk; release its cells and EXTDATA hook,
                 // then either cache the backing chunk for reuse (avoiding
@@ -4355,14 +4537,13 @@ impl Core {
                         && total <= crate::heap::LARGE_CACHE_MAX_CHUNK
                         && self.heap.large_cache_bytes + total <= cache_cap
                     {
-                        self.heap.large_cache.push(c);
-                        self.heap.large_cache_bytes += total;
+                        self.heap.push_large_cache(c);
                     } else {
                         std::alloc::dealloc(c.base as *mut u8, c.layout());
                     }
                 }
                 self.heap.reserved -= total;
-                self.heap.chunks.remove(idx);
+                self.heap.chunks[idx].end = 0;
                 freed += 1;
                 freed_bytes += total as u64;
                 released_large = true;
@@ -4370,6 +4551,7 @@ impl Core {
         }
         self.heap.young_large = surviving_young_large;
         if released_large {
+            self.heap.chunks.retain(|c| c.end != 0);
             if let (Some(first), Some(last)) = (self.heap.chunks.first(), self.heap.chunks.last()) {
                 self.heap.min_addr = first.base;
                 self.heap.max_addr = last.end;
@@ -4618,27 +4800,42 @@ impl Core {
         for b in to_pool {
             self.heap.empty_pool.push(b);
         }
-        for &(_, base, end) in &dead_small_chunks {
-            self.heap.empty_pool.retain(|&b| !(b as usize >= base && (b as usize) < end));
+        if !dead_small_chunks.is_empty() {
+            debug_assert!(dead_small_chunks.windows(2).all(|w| w[0].2 <= w[1].1));
+            let is_dead = |b: *mut Block| {
+                let addr = b as usize;
+                if dead_small_chunks.len() <= 4 {
+                    dead_small_chunks.iter().any(|&(_, base, end)| addr >= base && addr < end)
+                } else {
+                    let k = dead_small_chunks.partition_point(|&(_, base, _)| base <= addr);
+                    k > 0 && addr < dead_small_chunks[k - 1].2
+                }
+            };
+            self.heap.empty_pool.retain(|&b| !is_dead(b));
             for cs in &mut self.heap.classes {
-                cs.blocks.retain(|&b| !(b as usize >= base && (b as usize) < end));
+                cs.blocks.retain(|&b| !is_dead(b));
             }
         }
-        let mut release: Vec<usize> = dead_chunks;
-        release.extend(dead_small_chunks.iter().map(|&(idx, _, _)| idx));
-        release.sort_unstable();
-        release.dedup();
-        for &idx in release.iter().rev() {
-            let c = self.heap.chunks[idx];
-            let total = c.end - c.base;
-            if !c.image {
-                // SAFETY: `try_new_chunk` allocated exactly this layout, and
-                // the loops above dropped every list entry that points into
-                // it. (An image's chunk is its mapping's: dropped only.)
-                unsafe { std::alloc::dealloc(c.base as *mut u8, c.layout()) }
+        if !dead_chunks.is_empty() || !dead_small_chunks.is_empty() {
+            for idx in dead_chunks.into_iter().chain(dead_small_chunks.into_iter().map(|(idx, _, _)| idx)) {
+                let c = self.heap.chunks[idx];
+                if c.end == 0 {
+                    continue;
+                }
+                let total = c.end - c.base;
+                if self.heap.cur_small_chunk == Some(c.base) {
+                    self.heap.cur_small_chunk = None;
+                }
+                if !c.image {
+                    // SAFETY: `try_new_chunk` allocated exactly this layout,
+                    // and the loops above dropped every list entry that points
+                    // into it. (An image's chunk is its mapping's: dropped only.)
+                    unsafe { std::alloc::dealloc(c.base as *mut u8, c.layout()) }
+                }
+                self.heap.reserved -= total;
+                self.heap.chunks[idx].end = 0;
             }
-            self.heap.reserved -= total;
-            self.heap.chunks.remove(idx);
+            self.heap.chunks.retain(|c| c.end != 0);
         }
         if let (Some(first), Some(last)) = (self.heap.chunks.first(), self.heap.chunks.last()) {
             self.heap.min_addr = first.base;
@@ -4969,6 +5166,30 @@ impl Core {
     #[inline(always)]
     pub fn collections(&self) -> u64 {
         self.stats.collections
+    }
+
+    #[inline(always)]
+    pub fn major_collections(&self) -> u64 {
+        self.stats.major_collections
+    }
+
+    #[inline(always)]
+    pub fn set_watch_debug_trace(&mut self, on: bool) {
+        self.watch_debug_trace = on;
+        if !on {
+            self.dead_debug = 0;
+            self.dead_fun_trace = 0;
+            self.dead_rtrace = 0;
+        }
+    }
+
+    #[inline(always)]
+    pub fn take_dead_debug_trace(&mut self) -> (u32, u32, u32) {
+        let out = (self.dead_debug, self.dead_fun_trace, self.dead_rtrace);
+        self.dead_debug = 0;
+        self.dead_fun_trace = 0;
+        self.dead_rtrace = 0;
+        out
     }
 
     /// Whether a panic during collection or freezing left this heap poisoned
@@ -5631,5 +5852,196 @@ mod tests {
         // SAFETY: as above.
         unsafe { c.collect(&mut roots) };
         assert!(c.gc_time(false).iter().all(|&t| t >= 0.0));
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn precious_set_handles_duplicates_fifo_lifo_and_gc_move() {
+        for gc_move in [false, true] {
+            let mut c = Core::new();
+            // SAFETY: fresh core with no collections run yet.
+            unsafe { c.set_gc_move(gc_move) };
+            let mut roots: Vec<Sexp> = Vec::new();
+            let mut objs: Vec<Sexp> = (0..64).map(|_| c.alloc_vector(INTSXP, 2).unwrap()).collect();
+            // SAFETY: every object is live and owned by `c`.
+            unsafe {
+                // Preserve all once, plus duplicates for even indices.
+                for (i, &x) in objs.iter().enumerate() {
+                    c.preserve(x);
+                    if i % 2 == 0 {
+                        c.preserve(x);
+                        c.preserve(x);
+                    }
+                }
+                // Release an unpreserved object: must be a harmless no-op.
+                let unpreserved = c.alloc_vector(INTSXP, 1).unwrap();
+                c.release(unpreserved);
+                // Keep `objs` in `roots` too when `gc_move` is on so we can
+                // observe the forwarded addresses for releasing later.
+                roots.extend_from_slice(&objs);
+                c.collect(&mut roots);
+                objs = roots.clone();
+                // Drop `roots` so ONLY `precious` keeps `objs` alive!
+                roots.clear();
+                // Release FIFO on first half, LIFO on second half (once each).
+                for &x in &objs[..32] {
+                    c.release(x);
+                }
+                for &x in objs[32..].iter().rev() {
+                    c.release(x);
+                }
+                // Re-root only even indices to verify they stayed alive (count 2 left),
+                // and verify odd indices are no longer in `precious`.
+                assert_eq!(c.precious.len(), 32, "gc_move={gc_move}: odd entries gone, even remain");
+                let mut evens: Vec<Sexp> = objs.iter().copied().step_by(2).collect();
+                c.collect(&mut evens);
+                // Release remaining 2 preserves per even entry.
+                for &x in &evens {
+                    c.release(x);
+                    c.release(x);
+                }
+                assert!(c.precious.is_empty(), "gc_move={gc_move}: all preserves released");
+                let mut empty: Vec<Sexp> = Vec::new();
+                c.collect(&mut empty);
+            }
+        }
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn weak_fixpoint_resolves_forward_reverse_chains_and_collects_unrooted_cycles() {
+        for order in ["forward", "reverse", "head_last"] {
+            let mut c = Core::new();
+            let nil = c.nil();
+            let n = 400usize;
+            let keys: Vec<Sexp> = (0..n).map(|_| c.alloc_vector(INTSXP, 1).unwrap()).collect();
+            let indices: Vec<usize> = match order {
+                "forward" => (0..n - 1).collect(),
+                "reverse" => (0..n - 1).rev().collect(),
+                "head_last" => (1..n - 1).chain([0]).collect(),
+                _ => unreachable!(),
+            };
+            // SAFETY: fresh objects of `c`, rooted through `keys` and `weak_refs`.
+            unsafe {
+                for i in indices {
+                    let w = c.alloc_vector(WEAKREFSXP, 4).unwrap();
+                    let d = w.std_data() as *mut Sexp;
+                    *d.add(0) = keys[i];
+                    *d.add(1) = keys[i + 1];
+                    *d.add(2) = nil;
+                    *d.add(3) = nil;
+                    c.register_weak_ref(w);
+                }
+                // Also add a 3-node unrooted cycle whose keys must all be finalized.
+                let cyc: Vec<Sexp> = (0..3).map(|_| c.alloc_vector(INTSXP, 1).unwrap()).collect();
+                for i in 0..3 {
+                    let w = c.alloc_vector(WEAKREFSXP, 4).unwrap();
+                    let d = w.std_data() as *mut Sexp;
+                    *d.add(0) = cyc[i];
+                    *d.add(1) = cyc[(i + 1) % 3];
+                    *d.add(2) = nil;
+                    *d.add(3) = nil;
+                    c.register_weak_ref(w);
+                }
+                // Root ONLY keys[0]: entire chain of 400 stays live; only the 3 cycle refs become ready.
+                let mut roots = vec![keys[0]];
+                c.collect(&mut roots);
+                assert_eq!(c.pending_finalizer_count(), 3, "order={order}: only unrooted cycle finalizes");
+                // Clear ready cycle refs, drop root -> all remaining n-1 chain refs finalize.
+                while c.pop_finalizable_before(usize::MAX).is_some() {}
+                c.end_finalizer_pass();
+                roots.clear();
+                c.collect(&mut roots);
+                assert_eq!(c.pending_finalizer_count(), n - 1, "order={order}: whole chain finalizes");
+            }
+        }
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn large_cache_bucketing_chunk_compaction_and_dead_small_chunks() {
+        let mut c = Core::new();
+        let mut roots: Vec<Sexp> = Vec::new();
+        // Trigger initial major GC so subsequent allocations can hit minor GCs.
+        // SAFETY: empty roots.
+        unsafe { c.collect(&mut roots) };
+
+        // Allocate 64 large chunks of distinct sizes, let them die, reallocate same sizes.
+        for _round in 0..3 {
+            let mut batch: Vec<Sexp> = (0..64).map(|i| c.alloc_vector(REALSXP, 9000 + i * 32).unwrap()).collect();
+            let _ = &mut batch;
+            batch.clear();
+            // Trigger minor GC via safepoint if due, or explicit collect on final round.
+            // SAFETY: empty roots.
+            unsafe { c.safepoint(Safepoint::PollAlloc, &mut roots) };
+        }
+
+        // Allocate enough small objects to span > 6 small chunks (> 6 MiB), then drop all
+        // and run a major GC to exercise the > 4 dead_small_chunks HashSet retain path
+        // and cur_small_chunk invalidation.
+        {
+            let mut smalls: Vec<Sexp> = (0..12_000).map(|_| c.alloc_vector(REALSXP, 64).unwrap()).collect();
+            smalls.clear();
+        }
+        // SAFETY: empty roots.
+        unsafe { c.collect(&mut roots) };
+        // Allocate fresh small objects after releasing all dead small chunks.
+        for _ in 0..128 {
+            let x = c.alloc_vector(REALSXP, 8).unwrap();
+            roots.push(x);
+        }
+        // SAFETY: `roots` holds live objects.
+        unsafe { c.collect(&mut roots) };
+        assert_eq!(roots.len(), 128);
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn unprotected_old_dedups_past_hashset_threshold_across_minor_gcs() {
+        let mut c = Core::new();
+        let mut roots: Vec<Sexp> = Vec::new();
+        // Initial major GC so gen GC barriers are active.
+        // SAFETY: empty roots.
+        unsafe { c.collect(&mut roots) };
+
+        // Create 40 VECSXP objects marked SEEN_BY_C (> 16 HashSet threshold).
+        for _ in 0..40 {
+            let v = c.alloc_vector(VECSXP, 1).unwrap();
+            // SAFETY: fresh live VECSXP.
+            unsafe { v.mark_seen_by_c() };
+            roots.push(v);
+        }
+        // Major GC promotes all 40 into unprotected_old when generational GC
+        // barriers are armed (`ROBIGO_GC_MOVE=1` and `ROBIGO_GCTORTURE=1` run
+        // full collections only without arming barriers).
+        // SAFETY: `roots` holds all 40 live vectors.
+        unsafe { c.collect(&mut roots) };
+        if !c.gc_move && c.gen_gc_enabled && !c.torture() {
+            assert!(c.unprotected_old.len() >= 40);
+        }
+        let len_after_first = c.unprotected_old.len();
+
+        // Store fresh young INTSXP elements raw (without barrier, simulating C DATAPTR writes)
+        // and trigger minor GCs via repeated allocations; verify no duplicates accumulate
+        // in `unprotected_old` and young children survive!
+        for (i, &v) in roots.iter().enumerate() {
+            let child = c.alloc_vector(INTSXP, 1).unwrap();
+            // SAFETY: fresh INTSXP, VECSXP of length 1.
+            unsafe {
+                *(child.std_data() as *mut i32) = i as i32 + 100;
+                *(v.std_data() as *mut Sexp) = child;
+                c.remember(v);
+            }
+        }
+        assert_eq!(c.unprotected_old.len(), len_after_first, "no duplicates in unprotected_old");
+        // SAFETY: `roots` holds the live vectors.
+        unsafe { c.collect(&mut roots) };
+        for (i, &v) in roots.iter().enumerate() {
+            // SAFETY: `v` is a live VECSXP of length 1 holding our INTSXP child.
+            unsafe {
+                let child = *(v.std_data() as *const Sexp);
+                assert_eq!(*(child.std_data() as *const i32), i as i32 + 100);
+            }
+        }
     }
 }

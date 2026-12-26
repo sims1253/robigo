@@ -9,8 +9,10 @@
 //!
 //! The collector (marking, conservative scanning, sweeping) is in
 //! `gc.rs`.
+use crate::gc::BuildFx;
 use crate::layout::{GRANULE, header};
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
+use std::collections::HashMap;
 
 pub const BLOCK: usize = 65536;
 /// The block header: 64 bytes of fields, the start bitmap and the mark
@@ -334,8 +336,12 @@ pub struct Heap {
     pub refuse_chunks: bool,
     pub young_blocks: Vec<*mut Block>,
     pub young_large: Vec<usize>,
-    pub large_cache: Vec<Chunk>,
+    pub large_cache: HashMap<usize, Vec<Chunk>, BuildFx>,
     pub large_cache_bytes: usize,
+    /// Base address of the sole small chunk (if any) that still has unclaimed
+    /// blocks (`claimed < CHUNK_BLOCKS`), allowing `fresh_block` to avoid an
+    /// O(chunks) linear scan.
+    pub cur_small_chunk: Option<usize>,
 }
 
 pub const LARGE_CACHE_MAX_BYTES: usize = 512 << 20;
@@ -360,11 +366,7 @@ impl Drop for Heap {
             // may refer to it any more. (An image's chunks are its mapping's.)
             unsafe { dealloc(c.base as *mut u8, c.layout()) }
         }
-        for c in self.large_cache.drain(..) {
-            // SAFETY: as above; cached chunks came from `try_new_chunk` and
-            // are not in `self.chunks`.
-            unsafe { dealloc(c.base as *mut u8, c.layout()) }
-        }
+        self.flush_large_cache();
     }
 }
 
@@ -381,16 +383,41 @@ impl Heap {
             remembered: std::ptr::null_mut(),
             young_blocks: Vec::new(),
             young_large: Vec::new(),
-            large_cache: Vec::new(),
+            large_cache: HashMap::with_hasher(BuildFx::default()),
             large_cache_bytes: 0,
+            cur_small_chunk: None,
         }
     }
 
+    pub fn push_large_cache(&mut self, c: Chunk) {
+        let total = c.end - c.base;
+        self.large_cache.entry(total).or_default().push(c);
+        self.large_cache_bytes += total;
+    }
+
+    fn pop_large_cache(&mut self, total: usize) -> Option<Chunk> {
+        if self.large_cache_bytes == 0 {
+            return None;
+        }
+        let bucket = self.large_cache.get_mut(&total)?;
+        let c = bucket.pop()?;
+        if bucket.is_empty() {
+            self.large_cache.remove(&total);
+        }
+        self.large_cache_bytes -= total;
+        Some(c)
+    }
+
     pub fn flush_large_cache(&mut self) {
-        for c in self.large_cache.drain(..) {
-            // SAFETY: each cached chunk came from `try_new_chunk` and was
-            // removed from `self.chunks`.
-            unsafe { dealloc(c.base as *mut u8, c.layout()) }
+        if self.large_cache_bytes == 0 {
+            return;
+        }
+        for (_, mut bucket) in self.large_cache.drain() {
+            for c in bucket.drain(..) {
+                // SAFETY: each cached chunk came from `try_new_chunk` and was
+                // removed from `self.chunks`.
+                unsafe { dealloc(c.base as *mut u8, c.layout()) }
+            }
         }
         self.large_cache_bytes = 0;
     }
@@ -418,18 +445,14 @@ impl Heap {
             return None;
         }
         let total = if large { min_payload.div_ceil(BLOCK).checked_mul(BLOCK)? } else { CHUNK_BYTES };
-        if large && !self.large_cache.is_empty() {
-            if let Some(pos) = self.large_cache.iter().position(|c| c.end - c.base == total) {
-                let c = self.large_cache.swap_remove(pos);
-                self.large_cache_bytes -= total;
-                let base = c.base;
-                let idx = self.chunks.partition_point(|ch| ch.base < base);
-                self.chunks.insert(idx, c);
-                self.min_addr = self.min_addr.min(base);
-                self.max_addr = self.max_addr.max(c.end);
-                self.reserved += total;
-                return Some((base as *mut u8, idx));
-            }
+        if large && let Some(c) = self.pop_large_cache(total) {
+            let base = c.base;
+            let idx = self.chunks.partition_point(|ch| ch.base < base);
+            self.chunks.insert(idx, c);
+            self.min_addr = self.min_addr.min(base);
+            self.max_addr = self.max_addr.max(c.end);
+            self.reserved += total;
+            return Some((base as *mut u8, idx));
         }
         let layout = chunk_layout(total)?;
         // SAFETY: `total` is not zero: a block, or a positive number of them
@@ -488,16 +511,24 @@ impl Heap {
     /// An unclaimed block, from a new chunk if every chunk is claimed;
     /// None if the system refuses the chunk.
     fn fresh_block(&mut self) -> Option<*mut Block> {
-        for ci in (0..self.chunks.len()).rev() {
-            let c = &self.chunks[ci];
-            if !c.large && !c.image && (c.claimed as usize) < CHUNK_BLOCKS {
+        if let Some(base) = self.cur_small_chunk {
+            if let Ok(ci) = self.chunks.binary_search_by_key(&base, |c| c.base) {
+                let c = &mut self.chunks[ci];
+                debug_assert!(!c.large && !c.image && (c.claimed as usize) < CHUNK_BLOCKS);
                 let b = (c.base + c.claimed as usize * BLOCK) as *mut Block;
-                self.chunks[ci].claimed += 1;
+                c.claimed += 1;
+                if c.claimed as usize == CHUNK_BLOCKS {
+                    self.cur_small_chunk = None;
+                }
                 return Some(b);
             }
+            self.cur_small_chunk = None;
         }
         let (base, idx) = self.try_new_chunk(false, 0)?;
         self.chunks[idx].claimed = 1;
+        if CHUNK_BLOCKS > 1 {
+            self.cur_small_chunk = Some(base as usize);
+        }
         Some(base as *mut Block)
     }
 

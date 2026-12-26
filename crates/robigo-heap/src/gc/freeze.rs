@@ -709,7 +709,7 @@ impl Core {
                     // barrier (Ruby RGenGC rule, docs/core.md §11).
                     x.set_flag_raw(flags::BARRIER, false);
                     x.mark_seen_by_c();
-                    self.unprotected_old.push(x);
+                    self.push_unprotected_old(x);
                 }
             }
         }
@@ -1443,7 +1443,7 @@ impl Core {
         let mut work = Vec::new();
         roots.trace(&mut Edges(&mut work));
 
-        work.extend_from_slice(&self.precious);
+        work.extend(self.precious.keys());
         work.extend_from_slice(&self.weak_refs);
         // SAFETY: outside marking, the log is not borrowed elsewhere.
         let log = unsafe { &*self.remembered.0.get() };

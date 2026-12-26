@@ -1056,14 +1056,30 @@ impl Cx {
         self.iso().browser_last_command.set(cmd);
     }
 
+    #[inline(always)]
+    fn sync_watch_debug_trace(&self, was_active: bool) {
+        let iso = self.iso();
+        let active = (iso.debug_count.get() | iso.fun_trace_count.get() | iso.rtrace_count.get()) != 0;
+        if active != was_active {
+            // SAFETY: one call into the core; no other borrow is live.
+            let core = unsafe { iso.core() };
+            core.set_watch_debug_trace(active);
+            if active {
+                iso.last_resync_gc.set(core.major_collections());
+            }
+        }
+    }
+
     /// Adjust `debug_count` when a caller flips `env::DEBUG` directly.
     #[inline(always)]
     pub fn adjust_debug_count(&self, inc: bool) {
         let iso = self.iso();
+        let was_active = (iso.debug_count.get() | iso.fun_trace_count.get() | iso.rtrace_count.get()) != 0;
         let d = if inc { iso.debug_count.get().saturating_add(1) } else { iso.debug_count.get().saturating_sub(1) };
         iso.debug_count.set(d);
         self.recompute_debug_or_trace_count();
         self.sync_ast_resume_floor();
+        self.sync_watch_debug_trace(was_active);
     }
 
     #[inline(always)]
@@ -1126,6 +1142,7 @@ impl Cx {
         // SAFETY: `s` is a live object of this isolate.
         if on != was && unsafe { s.set_rtrace(on) } {
             let iso = self.iso();
+            let was_active = (iso.debug_count.get() | iso.fun_trace_count.get() | iso.rtrace_count.get()) != 0;
             if matches!(
                 typ,
                 robigo_heap::types::CLOSXP | robigo_heap::types::BUILTINSXP | robigo_heap::types::SPECIALSXP
@@ -1139,6 +1156,7 @@ impl Cx {
                 let rc = &iso.rtrace_count;
                 rc.set(if on { rc.get().saturating_add(1) } else { rc.get().saturating_sub(1) });
             }
+            self.sync_watch_debug_trace(was_active);
         }
     }
 
@@ -1146,11 +1164,38 @@ impl Cx {
     pub(crate) fn maybe_resync_debug_trace_after_gc(&self) {
         let iso = self.iso();
         if (iso.debug_count.get() | iso.fun_trace_count.get() | iso.rtrace_count.get()) != 0 {
-            // SAFETY: one read of the core's collection counter.
-            let gc = unsafe { iso.core() }.collections();
-            if gc != iso.last_resync_gc.get() {
-                iso.last_resync_gc.set(gc);
-                self.resync_debug_trace_after_gc();
+            self.sync_debug_trace_after_gc();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sync_debug_trace_after_gc(&self) {
+        let iso = self.iso();
+        // SAFETY: one access to the core after collection; no other borrow is live.
+        let (major, dead) = unsafe {
+            let core = iso.core();
+            (core.major_collections(), core.take_dead_debug_trace())
+        };
+        if major != iso.last_resync_gc.get() {
+            iso.last_resync_gc.set(major);
+            self.resync_debug_trace_after_gc();
+            return;
+        }
+        let (dd, df, dr) = dead;
+        if (dd | df | dr) != 0 {
+            let debug = iso.debug_count.get().saturating_sub(dd);
+            let fun_trace = iso.fun_trace_count.get().saturating_sub(df);
+            let rtrace = iso.rtrace_count.get().saturating_sub(dr);
+            iso.debug_count.set(debug);
+            iso.fun_trace_count.set(fun_trace);
+            iso.rtrace_count.set(rtrace);
+            self.recompute_debug_or_trace_count();
+            iso.envs().set_fun_trace_active(fun_trace != 0);
+            self.sync_ast_resume_floor();
+            if (debug | fun_trace | rtrace) == 0 {
+                // SAFETY: one call into the core; no other borrow is live.
+                unsafe { iso.core() }.set_watch_debug_trace(false);
             }
         }
     }
@@ -1167,6 +1212,10 @@ impl Cx {
         iso.rtrace_count.set(rtrace);
         iso.envs().set_fun_trace_active(fun_trace != 0);
         self.sync_ast_resume_floor();
+        if (debug | fun_trace | rtrace) == 0 {
+            // SAFETY: one call into the core; no other borrow is live.
+            unsafe { iso.core() }.set_watch_debug_trace(false);
+        }
     }
 
     pub fn stack_depth(&self) -> usize {

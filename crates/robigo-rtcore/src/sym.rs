@@ -225,16 +225,17 @@ pub(crate) unsafe fn is_special(s: Sexp) -> bool {
     unsafe { s.gp() & SPECIAL_SYMBOL != 0 }
 }
 
-/// Every symbol this isolate installed, in the order GNU R's symbol table
-/// is walked (`envir.c:BuiltinNames`): chain `R_Newhashpjw(name) % HSIZE`
-/// ascending, and within a chain newest first, since `install` prepends.
-/// The ids are the order the process's arena made the symbols in, which is
-/// this isolate's install order when it is the only one, so this is GNU
-/// R's order whenever the symbols were installed in GNU R's order.
+/// Every symbol this isolate installed that matches `keep`, in the order GNU
+/// R's symbol table is walked (`envir.c:BuiltinNames`): chain
+/// `R_Newhashpjw(name) % HSIZE` ascending, and within a chain newest first,
+/// since `install` prepends. Filtering before collecting and sorting avoids
+/// O(S log S) sorting over all session symbols when listing `baseenv()` or
+/// `.Internal` names.
 /// (`R_UnboundValue` and `R_MissingArg` are not installed, as in GNU R.)
-pub(crate) fn for_each_installed(core: &Core, mut f: impl FnMut(Sexp)) {
+pub(crate) fn for_each_installed_matching(core: &Core, mut keep: impl FnMut(Sexp) -> bool, mut f: impl FnMut(Sexp)) {
     let mut syms: Vec<(u64, Sexp)> = core
         .symbols()
+        .filter(|&s| keep(s))
         // SAFETY: the heap's symbol table holds live (immortal) symbols.
         // Pack `(hash % HSIZE)` ascending and `id` descending into a single u64 key.
         .map(|s| unsafe { ((((hash_of(s) % HSIZE) as u64) << 32) | (!id_of(s).0 as u64), s) })

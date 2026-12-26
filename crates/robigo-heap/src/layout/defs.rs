@@ -611,6 +611,11 @@ pub mod extra {
         /// running, so its supplied arguments are also held by the call's
         /// argument list as GNU R's are (robigo-rtcore's `env::promise`).
         pub const CALL_LIVE: u16 = 1 << 6;
+        /// On a slot frame: at least one entry in `EnvState::residues`
+        /// references this frame (as a ghost/retired argument or alias), so
+        /// `Cx::end_call` and residue lookups must consult `Residues::list`.
+        /// Cleared when `end_call` finishes cleaning up the frame.
+        pub const HAS_RESIDUES: u16 = 1 << 11;
         /// On a slot frame: R code or C had the frame as a value (a
         /// context's `cloenv` or `sysparent` read as one), where no count
         /// shows it, so the frame is never recycled (robigo-rtcore's
@@ -619,9 +624,11 @@ pub mod extra {
         const _: () = assert!(super::super::disjoint(&[
             super::TYPE_BLIND as u64,
             DEBUG as u64,
+            super::vector::TRACE as u64,
             WATCH_UNLOCK as u64,
             WATCH_WRITE as u64,
             CALL_LIVE as u64,
+            HAS_RESIDUES as u64,
             ESCAPED as u64
         ]));
     }

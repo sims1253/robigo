@@ -2736,11 +2736,11 @@ impl Cx {
             match kind(iso, r) {
                 Kind::Base => {
                     // SAFETY: the core is reached for this walk only.
-                    sym::for_each_installed(iso.core(), |s| {
-                        if !iso.envs().cell(s).value.is_null() {
-                            push(s, Loc::base(s))
-                        }
-                    })
+                    sym::for_each_installed_matching(
+                        iso.core(),
+                        |s| !iso.envs().cell(s).value.is_null() && (all || s.sym_name_bytes().first() != Some(&b'.')),
+                        |s| push(s, Loc::base(s)),
+                    )
                 }
                 Kind::Empty => {}
                 Kind::Special(_) => return None,
@@ -2807,13 +2807,11 @@ impl Cx {
             // reads the isolate's symbol cells, not the core); each `s` is
             // an installed (immortal, live) symbol of this heap.
             unsafe {
-                sym::for_each_installed(iso.core(), |s| {
-                    let keep =
-                        if intern { !iso.envs().internal(s).is_null() } else { !iso.envs().cell(s).value.is_null() };
-                    if keep {
-                        syms.push(s);
-                    }
-                });
+                sym::for_each_installed_matching(
+                    iso.core(),
+                    |s| if intern { !iso.envs().internal(s).is_null() } else { !iso.envs().cell(s).value.is_null() },
+                    |s| syms.push(s),
+                );
             }
             let mut ans = cx.alloc_vector::<Ref<'_>>(syms.len())?;
             for (i, &s) in syms.iter().enumerate() {
