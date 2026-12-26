@@ -8325,9 +8325,13 @@ mod gz_cx_tests {
     }
 
     fn tempfile_for_test(tag: &str) -> std::fs::File {
+        #[cfg(target_os = "wasi")]
+        let (dir, pid) = (std::path::PathBuf::from("/tmp"), 0u32);
+        #[cfg(not(target_os = "wasi"))]
+        let (dir, pid) = (std::env::temp_dir(), std::process::id());
         let nanos =
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        let path = std::env::temp_dir().join(format!("robigo_{tag}_{}_{nanos}.tmp", std::process::id()));
+        let path = dir.join(format!("robigo_{tag}_{pid}_{nanos}.tmp"));
         let f =
             std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).expect("tmp");
         let _ = std::fs::remove_file(&path);
