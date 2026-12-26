@@ -1711,7 +1711,10 @@ jobs:
           filter_flag=()
           if [ -n "$PERF_FILTER" ]; then filter_flag=(--filter "$PERF_FILTER"); fi
           if [ "${{ github.ref }}" = "refs/heads/main" ]; then
-            python3 scripts/perf-gnur.py fill gnur.json | tee -a "$GITHUB_STEP_SUMMARY"
+            # fill's exit-1 gate judges a pull request's answers; main only
+            # records the cache, so leave a fresh GNU R failure to extract
+            python3 scripts/perf-gnur.py fill gnur.json | tee -a "$GITHUB_STEP_SUMMARY" \
+              || echo "::warning::GNU R's records incomplete; extract will leave the failures out of the cache"
             ROBIGO_RT_CHECKOUT="$PWD/dist-checkout" python3 scripts/perf.py run --metric instr --runtime robigo --oracle gnur.json \
               --robigo dist/robigo --jobs "$(nproc)" --out perf.json --quiet "${filter_flag[@]}"
           else
@@ -1748,7 +1751,7 @@ jobs:
       # small programs timed against GNU R, each under a ceiling. Run once per
       # run (shard 1/3 on pull requests, 1/1 on main) rather than 3x redundantly.
       - name: Wall time against GNU R
-        if: matrix.shard == '1/3' || matrix.shard == '1/1'
+        if: startsWith(matrix.shard, '1/')
         run: |
           ROBIGO_RT_CHECKOUT="$PWD/dist-checkout" python3 scripts/wall-check.py --robigo dist/robigo --markdown \
             | tee -a "$GITHUB_STEP_SUMMARY"
