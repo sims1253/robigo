@@ -1142,10 +1142,10 @@ jobs:
           path: dist
           retention-days: 7
 
-  # perf's base on a pull request: robigo and its R_HOME trees built from the
-  # merge's base, HEAD^1, beside `build`. On the M7 Flip PR itself (where
-  # HEAD^1's robigo-cli still links the old runtime), builds HEAD^1's
-  # `robigo-rt` as `dist/robigo` so `perf` compares G3 apples-to-apples.
+  # perf's base on a pull request: robigo and its R_HOME trees for the
+  # merge's base, HEAD^1, beside `build`. First tries to reuse `main`'s
+  # already-built `robigo` artifact for that exact SHA (~25s); falls back to
+  # building HEAD^1 from source (~6.5m) if main's artifact is absent or expired.
   perf-base:
     needs: select
     if: ${{ needs.select.outputs.heavy == 'true' && github.event_name == 'pull_request' }}
@@ -1161,29 +1161,92 @@ jobs:
         with:
           # the merge commit and its parents: the base is HEAD^1
           fetch-depth: 2
+      - name: Look up prebuilt robigo artifact for HEAD^1 on main
+        id: lookup
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          git config --global --add safe.directory '*'
+          base_sha=$(git rev-parse HEAD^1)
+          echo "base_sha=$base_sha" >> "$GITHUB_OUTPUT"
+          run_id=$(python3 - "$REPO" "$base_sha" <<'PY' || true
+          import json, subprocess, sys
+          repo, sha = sys.argv[1], sys.argv[2]
+          def api(path):
+              p = subprocess.run(["gh", "api", path], capture_output=True, text=True)
+              return json.loads(p.stdout) if p.returncode == 0 else {}
+          runs = api(f"repos/{repo}/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha={sha}&per_page=10").get("workflow_runs", [])
+          for r in sorted(runs, key=lambda x: x.get("created_at", ""), reverse=True):
+              rid = r["id"]
+              arts = api(f"repos/{repo}/actions/runs/{rid}/artifacts?per_page=100").get("artifacts", [])
+              if any(a.get("name") == "robigo" and not a.get("expired") for a in arts):
+                  jobs = api(f"repos/{repo}/actions/runs/{rid}/jobs?per_page=100").get("jobs", [])
+                  if any(j.get("name") == "build" and j.get("conclusion") == "success" for j in jobs):
+                      print(rid)
+                      break
+          PY
+          )
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+          if [ -n "$run_id" ]; then
+            echo "Found main CI run $run_id with prebuilt robigo artifact for $base_sha" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No prebuilt main artifact found for $base_sha; building from source" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Download prebuilt robigo artifact from main
+        if: steps.lookup.outputs.run_id != ''
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: robigo
+          path: dist
+          run-id: ${{ steps.lookup.outputs.run_id }}
+          github-token: ${{ github.token }}
+      - name: Verify reused main artifact
+        id: reuse
+        env:
+          BASE_SHA: ${{ steps.lookup.outputs.base_sha }}
+        run: |
+          if [ -f dist/robigo ] && [ -f dist/rt-trees.tar ]; then
+            chmod +x dist/robigo
+            rm -f dist/libR.so
+            printf '%s\n' "$BASE_SHA" > dist/BASELINE
+            echo "hit=true" >> "$GITHUB_OUTPUT"
+            echo "Reusing main's prebuilt robigo + rt-trees.tar for $BASE_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            rm -rf dist
+            echo "hit=false" >> "$GITHUB_OUTPUT"
+          fi
       # Restore rlapack before checking out HEAD^1 so the action exists even on
       # branches whose base predates .github/actions/rlapack-cache.
       - uses: ./.github/actions/rlapack-cache
+        if: steps.reuse.outputs.hit != 'true'
       - name: The merge's base
+        if: steps.reuse.outputs.hit != 'true'
         run: |
           git config --global --add safe.directory '*'
           cp scripts/rt-startup.py scripts/scratch.py "$RUNNER_TEMP/"
           git checkout -q --detach HEAD^1
           git log -1 --format='base: %H %s' | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: ./.github/actions/setup
+        if: steps.reuse.outputs.hit != 'true'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: steps.reuse.outputs.hit != 'true'
         with:
           # build's cache: main's base is what it was built for
           shared-key: release
           key: ${{ hashFiles('Cargo.lock') }}
           save-if: false
       - uses: actions/cache/restore@v6
+        if: steps.reuse.outputs.hit != 'true'
         with:
           path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
           key: r-4.6.2-tarball
       - name: GNU R 4.6.2 sources
+        if: steps.reuse.outputs.hit != 'true'
         run: scripts/r-src.sh
       - name: Build and pack trees for perf
+        if: steps.reuse.outputs.hit != 'true'
         run: |
           mkdir -p dist
           target=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
