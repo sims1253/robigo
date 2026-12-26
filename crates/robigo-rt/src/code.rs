@@ -2778,7 +2778,7 @@ unsafe fn index_slots(cx: &Cx, ins: *mut Ins, n: usize, shape: Sexp, sym_of: imp
         } else {
             std::slice::from_raw_parts(shape.std_data() as *const Sexp, shape.std_len() as usize)
         };
-        if syms.len() > crate::compile::LOCAL_HASH_THRESHOLD {
+        if syms.len() > crate::compile::LOCAL_HASH_THRESHOLD && syms.len().saturating_mul(n) > 8192 {
             index_slots_hashed(cx, ins, n, syms, &sym_of);
             return;
         }
@@ -2909,12 +2909,15 @@ pub unsafe fn adopt_shape(cx: &Cx, code: Sexp, shape: Sexp) -> bool {
             f = f.cdr();
         }
         let syms = |x: Sexp, k: usize| (0..k).map(move |i| el(x, i));
-        let contains_all = if m > crate::compile::LOCAL_HASH_THRESHOLD {
+        if m < n || (0..nf).any(|i| el(own, i) != el(shape, i)) {
+            return false;
+        }
+        let contains_all = if m > crate::compile::LOCAL_HASH_THRESHOLD && n > 16 {
             shape_contains_all_hashed(cx, own, n, shape, m)
         } else {
             !syms(own, n).any(|s| !syms(shape, m).any(|t| t == s))
         };
-        if m < n || (0..nf).any(|i| el(own, i) != el(shape, i)) || !contains_all {
+        if !contains_all {
             return false;
         }
         if m != n || (0..n).any(|i| el(own, i) != el(shape, i)) {

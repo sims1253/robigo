@@ -50,7 +50,7 @@ fn mix(h: u64, n: u64) -> u64 {
     (h ^ n).wrapping_mul(0xf135_7aea_2e62_a9c5)
 }
 
-#[inline(never)]
+#[inline]
 fn mix_bytes(mut h: u64, bytes: &[u8]) -> u64 {
     let mut chunks = bytes.chunks_exact(8);
     for c in &mut chunks {
@@ -103,11 +103,12 @@ pub(crate) type PosMap<K, V> = HashMap<K, V, BuildHasherDefault<PosHasher>>;
 
 /// Below this size, linear scans on local-variable symbol vectors are faster
 /// and allocate nothing; above it, compiler passes promote to a `PosMap`.
-pub(crate) const LOCAL_HASH_THRESHOLD: usize = 16;
+pub(crate) const LOCAL_HASH_THRESHOLD: usize = 32;
 
-/// Below this constant-pool size, `Comp::kv` scans linearly so small functions
-/// pay zero hash-table overhead.
-const KV_HASH_THRESHOLD: usize = 32;
+/// Below this constant-pool size or `Comp::kv` call count, `Comp::kv` scans
+/// linearly so small/medium functions (including `bctrans` closures in
+/// `rdb-nocache`) pay zero hash-table build overhead.
+const KV_HASH_THRESHOLD: usize = 128;
 
 /// Push `sym` into `vec` if absent, promoting `seen` to `PosMap<Ref<'g>, u16>`
 /// (reusing `Comp::pool`'s existing `HashMap` monomorphization).
@@ -351,7 +352,7 @@ fn kv_hash(cx: &Cx, x: Ref<'_>, depth: u8) -> u64 {
             let mut cur = x.as_cons();
             let mut count = 0u64;
             while let Some(c) = cur {
-                if count == 16 {
+                if count == 8 {
                     h = mix(h, 0xffff_ffff);
                     break;
                 }
@@ -361,7 +362,7 @@ fn kv_hash(cx: &Cx, x: Ref<'_>, depth: u8) -> u64 {
                 } else {
                     h = mix(h, 0);
                 }
-                if depth < 4 {
+                if depth < 2 {
                     h = mix(h, kv_hash(cx, c.car(), depth + 1));
                 } else {
                     h = mix(h, c.car().sexptype() as u64);
@@ -2344,6 +2345,7 @@ struct Comp<'g> {
     consts: Vec<Sexp>,
     pool: PosMap<Ref<'g>, u16>,
     kv_buckets: Option<Box<KvBuckets>>,
+    kv_calls: u16,
     next: Reg,
     max: Reg,
     max_depth: u16,
@@ -2518,6 +2520,7 @@ impl<'g> Comp<'g> {
             consts: b.consts,
             pool: b.pool,
             kv_buckets: None,
+            kv_calls: 0,
             next: R_FIRST,
             max: R_FIRST,
             max_depth: 0,
@@ -2653,6 +2656,7 @@ impl<'g> Comp<'g> {
             self.consts.clear();
             self.pool = PosMap::default();
             self.kv_buckets = None;
+            self.kv_calls = 0;
             self.locals.clear();
             self.locals_set = None;
             self.ppk.clear();
@@ -2756,7 +2760,8 @@ impl<'g> Comp<'g> {
         if self.profile != Profile::Bc {
             return self.k(x);
         }
-        if self.consts.len() > KV_HASH_THRESHOLD {
+        self.kv_calls = self.kv_calls.saturating_add(1);
+        if self.consts.len() > KV_HASH_THRESHOLD && self.kv_calls as usize > KV_HASH_THRESHOLD {
             return self.kv_hashed(x);
         }
         let cx = self.cx;
