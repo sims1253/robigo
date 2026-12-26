@@ -129,6 +129,29 @@ class Timeouts(unittest.TestCase):
             gate.cmd_run(SimpleNamespace(pkgs=['x@1.0'], tests=None, diff=False))
         self.assertEqual(str(e.exception), 'cran-gate: x: pass --tests')
 
+    def test_run_parallel_preserves_order_and_collects_failures(self):
+        """--jobs > 1 runs packages concurrently while reporting results in manifest order."""
+        import threading
+        a = SimpleNamespace(pkgs=['slow@1.0', 'fast@1.0', 'fail@1.0'], tests='tests', diff=False, jobs=3)
+        started = threading.Barrier(3, timeout=5)
+
+        def test(pkg):
+            started.wait()
+            if pkg.name == 'fail':
+                gate.die('boom')
+            return gate.Outcome(pkg.version, 2, 0, [], [])
+
+        exp = {n: {'version': '1.0', 'passed': 2, 'failed': 0} for n in ('slow', 'fast', 'fail')}
+        out = io.StringIO()
+        with patch.object(gate, 'robigo_test', test), patch.object(gate, 'entry', lambda _: None), \
+                patch('json.load', lambda _: exp), contextlib.redirect_stdout(out), \
+                self.assertRaises(SystemExit) as e:
+            gate.cmd_run(a)
+        self.assertEqual(e.exception.code, 1)
+        lines = [ln for ln in out.getvalue().splitlines() if ln.startswith(('slow ', 'fast ', 'fail '))]
+        self.assertEqual([ln.split()[0] for ln in lines], ['slow', 'fast', 'fail'])
+        self.assertIn('2/3 package(s) match GNU R; failing: fail', out.getvalue())
+
 
 class Manifest(unittest.TestCase):
     def test_optional_fields(self):

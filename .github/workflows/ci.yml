@@ -1487,19 +1487,50 @@ jobs:
       - run: |
           chmod +x dist/robigo
           tar -xf dist/rt-trees.tar
-      - name: Run the CRAN gate
+      - uses: actions/cache/restore@v6
+        id: cran-src
+        with:
+          path: |
+            ~/.cache/robigo-cran/src
+            ~/.cache/robigo-packages/src
+          key: cran-src-${{ hashFiles('tests/cran/packages.tsv', 'scripts/dist-test.py') }}
+          restore-keys: cran-src-
+      # Run the CRAN gate (packages in parallel) concurrently with the release
+      # tarball check (`dist.sh` + `dist-test.py`, ~58s): both read
+      # `.robigo/rt-home-db` read-only and write into disjoint cache/temp paths.
+      - name: Run the CRAN gate and release tarball check (parallel)
         run: |
           python3 scripts/test-cran-gate.py
-          ROBIGO="$PWD/dist/robigo" python3 scripts/cran-gate.py run | tee -a "$GITHUB_STEP_SUMMARY"
-      # the release tarball of this binary and its tree (the build job's,
-      # nothing built again), unpacked elsewhere with this image's GNU R off
-      # the PATH: R CMD INSTALL, install.packages() with dependencies, R CMD
-      # config (docs/verification.md, The release tarball)
-      - name: The release tarball installs packages without GNU R
-        if: ${{ !cancelled() }}
-        run: |
-          scripts/dist.sh --tree .robigo/rt-home-db --libr dist/libR.so dist/robigo "$RUNNER_TEMP/robigo-x86_64-unknown-linux-gnu.tar.gz"
-          python3 scripts/dist-test.py "$RUNNER_TEMP/robigo-x86_64-unknown-linux-gnu.tar.gz"
+          cran_log="$RUNNER_TEMP/cran-gate.log"
+          dist_log="$RUNNER_TEMP/dist-test.log"
+          (
+            MAKEFLAGS="-j$(nproc)" ROBIGO="$PWD/dist/robigo" \
+              python3 scripts/cran-gate.py run --jobs "$(nproc)"
+          ) > "$cran_log" 2>&1 &
+          cran_pid=$!
+          (
+            scripts/dist.sh --tree .robigo/rt-home-db --libr dist/libR.so dist/robigo "$RUNNER_TEMP/robigo-x86_64-unknown-linux-gnu.tar.gz"
+            python3 scripts/dist-test.py "$RUNNER_TEMP/robigo-x86_64-unknown-linux-gnu.tar.gz"
+          ) > "$dist_log" 2>&1 &
+          dist_pid=$!
+          cran_rc=0; dist_rc=0
+          wait "$cran_pid" || cran_rc=$?
+          wait "$dist_pid" || dist_rc=$?
+          echo "::group::CRAN gate (exit $cran_rc)"
+          cat "$cran_log"
+          cat "$cran_log" >> "$GITHUB_STEP_SUMMARY"
+          echo "::endgroup::"
+          echo "::group::Release tarball installs packages without GNU R (exit $dist_rc)"
+          cat "$dist_log"
+          echo "::endgroup::"
+          [ "$cran_rc" -eq 0 ] && [ "$dist_rc" -eq 0 ]
+      - uses: actions/cache/save@v6
+        if: github.ref == 'refs/heads/main' && steps.cran-src.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cache/robigo-cran/src
+            ~/.cache/robigo-packages/src
+          key: cran-src-${{ hashFiles('tests/cran/packages.tsv', 'scripts/dist-test.py') }}
 
   # Main only. The package suite's per-commit tier (scripts/package-suite.py,
   # docs/verification.md "Top CRAN packages"), against GNU R 4.6.2's

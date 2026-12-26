@@ -56,6 +56,7 @@ package's outcome is `timeout`.
 """
 import argparse
 import collections
+import concurrent.futures
 import fcntl
 import hashlib
 import json
@@ -66,6 +67,7 @@ import signal
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 import urllib.request
 from typing import NamedTuple
@@ -252,17 +254,30 @@ def entry(name):
     return None
 
 
+_FETCH_LOCKS = {}
+_FETCH_LOCKS_GUARD = threading.Lock()
+
+
+def _fetch_lock(key):
+    with _FETCH_LOCKS_GUARD:
+        lock = _FETCH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _FETCH_LOCKS[key] = lock
+        return lock
+
+
 def fetch(name, version):
     src = os.path.join(CACHE, "src", f"{name}_{version}.tar.gz")
     build = os.path.join(CACHE, "build", f"{name}-{version}")
     os.makedirs(os.path.dirname(src), exist_ok=True)
     os.makedirs(os.path.dirname(build), exist_ok=True)
-    with open(build + ".lock", "w") as lf:
+    with _fetch_lock((name, version)), open(build + ".lock", "w") as lf:
         fcntl.flock(lf, fcntl.LOCK_EX)
         if not os.path.exists(src):
             url = f"{REPO}/{name}_{version}.tar.gz"
             print(f"fetching {url}", flush=True)
-            tmp_src = f"{src}.tmp.{os.getpid()}"
+            tmp_src = f"{src}.tmp.{os.getpid()}.{threading.get_ident()}"
             # CRAN now and then drops a connection; retry a few times before giving up.
             for attempt in range(1, 4):
                 try:
@@ -450,16 +465,18 @@ def report(out, status=0):
 
 
 _HOME = {}
+_HOME_LOCK = threading.Lock()
 
 
 def robigo_home():
     """R.home() of the binary under test ("" if it fails to start). A
     start that hangs is the outcome `timeout`, as any other step's."""
     b = robigo_bin()
-    if b not in _HOME:
-        p = run_step("start", [b, "--vanilla", "--slave", "-e", "cat(R.home())"], START_TIMEOUT)
-        _HOME[b] = p.stdout.strip() if p.returncode == 0 else ""
-    return _HOME[b]
+    with _HOME_LOCK:
+        if b not in _HOME:
+            p = run_step("start", [b, "--vanilla", "--slave", "-e", "cat(R.home())"], START_TIMEOUT)
+            _HOME[b] = p.stdout.strip() if p.returncode == 0 else ""
+        return _HOME[b]
 
 
 def rt_lib_dir(pkg):
@@ -691,28 +708,46 @@ def judge(got, want, known):
     return not new and not gone, new + gone
 
 
+def _eval_pkg(e):
+    try:
+        return ("ok", robigo_test(e))
+    except StepTimeout as ex:
+        return ("timeout", ex)
+    except SystemExit as ex:
+        return ("exit", ex)
+
+
 def cmd_run(a):
     exp = json.load(open(EXPECTED)) if os.path.exists(EXPECTED) else {}
     known = known_differences()
     specs = a.pkgs or [f"{e.name}@{e.version}" for e in manifest()]
-    ok, bad = [], []
+    resolved = []
     for spec in specs:
         e = resolve(spec, a.tests)
         if not e.tests:
             # an unlisted package: the tarball's root is no tests directory
             die(f"{e.name}: pass --tests")
+        resolved.append(e)
+    jobs = max(1, int(getattr(a, "jobs", 1) or 1))
+    if jobs > 1 and len(resolved) > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(jobs, len(resolved))) as pool:
+            results = list(pool.map(_eval_pkg, resolved))
+    else:
+        results = [_eval_pkg(e) for e in resolved]
+    ok, bad = [], []
+    for e, (kind, payload) in zip(resolved, results):
         name, version = e.name, e.version
         want = exp.get(name)
-        try:
-            got = robigo_test(e)
-        except StepTimeout as ex:
+        if kind == "timeout":
+            ex = payload
             outcome = f"{ex.step} after {ex.limit}s"
             bad.append((name, f"timeout ({outcome})"))
             print(f"{name} {version}: TIMEOUT ({outcome})")
             if a.diff:
                 print(ex.output)
             continue
-        except SystemExit as ex:
+        if kind == "exit":
+            ex = payload
             # an install that failed, or a test run that exited nonzero
             # the headline alone, without the colon that led to its tail
             why = str(ex).removeprefix("cran-gate: ").split("\n", 1)[0].rstrip(":")
@@ -721,6 +756,7 @@ def cmd_run(a):
             if a.diff:
                 print(ex)
             continue
+        got = payload
         if want is None:
             show(name, got, "  (not recorded)")
             bad.append((name, "not recorded"))
@@ -772,6 +808,7 @@ def main():
     q.add_argument("--tests"); q.set_defaults(fn=cmd_record)
     q = sub.add_parser("run"); q.add_argument("pkgs", nargs="*")
     q.add_argument("--tests"); q.add_argument("--diff", action="store_true")
+    q.add_argument("--jobs", type=int, default=1, help="packages to install and test in parallel")
     q.add_argument("--rt", action="store_true", dest="sub_rt"); q.set_defaults(fn=cmd_run)
     a = p.parse_args()
     USE_RT = bool(a.rt or getattr(a, "sub_rt", False))
