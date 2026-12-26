@@ -24,10 +24,18 @@ pub(crate) mod pow10l_table;
 #[cfg(test)]
 mod testgen;
 
-/// An 80-bit x87 extended-precision value (stored in 16 bytes).
+/// An 80-bit x87 extended-precision value (10 active bytes, 16-byte aligned
+/// to match C `long double`'s 16-byte SysV ABI size and alignment).
+///
+/// Storing only the 10 active bytes in `[u8; 10]` (with 6 implicit struct
+/// padding bytes) lets x87 `fstp tbyte ptr` initialize `MaybeUninit<[u8; 10]>`
+/// completely without a prior 16-byte zero store, avoiding partial
+/// store-to-load forwarding stalls while keeping zero undefined behavior.
 #[derive(Clone, Copy)]
 #[repr(C, align(16))]
-pub struct LDouble(pub(crate) [u8; 16]);
+pub struct LDouble(pub(crate) [u8; 10]);
+
+const _: () = assert!(std::mem::size_of::<LDouble>() == 16 && std::mem::align_of::<LDouble>() == 16);
 
 impl std::fmt::Debug for LDouble {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -39,6 +47,7 @@ impl std::fmt::Debug for LDouble {
 mod imp {
     use super::LDouble;
     use std::arch::asm;
+    use std::mem::MaybeUninit;
 
     /// Assembly on the x87 stack, whose registers it clobbers, and on the
     /// operands it is given.
@@ -46,7 +55,7 @@ mod imp {
         ($($operands:tt)*) => {
             // SAFETY: the instructions read and write only their operands,
             // which are live locals and references of the enclosing function,
-            // each 16 bytes for a `tbyte` access. They pop what they push, so
+            // each 10+ bytes for a `tbyte` access. They pop what they push, so
             // the x87 stack stays empty, and every register is declared.
             unsafe {
                 asm!(
@@ -61,46 +70,49 @@ mod imp {
 
     #[inline]
     pub fn from_f64(x: f64) -> LDouble {
-        let mut out = LDouble([0; 16]);
+        let mut out = MaybeUninit::<[u8; 10]>::uninit();
         x87!(
             "fld qword ptr [{x}]",
             "fstp tbyte ptr [{o}]",
             x = in(reg) &x,
-            o = in(reg) out.0.as_mut_ptr(),
+            o = in(reg) out.as_mut_ptr(),
         );
-        out
+        // SAFETY: `fstp tbyte ptr` initialized all 10 bytes of `out`.
+        LDouble(unsafe { out.assume_init() })
     }
 
     /// `(long double) x` for a 64-bit integer: exact (`fild`).
     #[inline]
     pub fn from_i64(x: i64) -> LDouble {
-        let mut out = LDouble([0; 16]);
+        let mut out = MaybeUninit::<[u8; 10]>::uninit();
         x87!(
             "fild qword ptr [{x}]",
             "fstp tbyte ptr [{o}]",
             x = in(reg) &x,
-            o = in(reg) out.0.as_mut_ptr(),
+            o = in(reg) out.as_mut_ptr(),
         );
-        out
+        // SAFETY: `fstp tbyte ptr` initialized all 10 bytes of `out`.
+        LDouble(unsafe { out.assume_init() })
     }
 
     #[inline]
     pub fn to_f64(x: &LDouble) -> f64 {
-        let mut out = 0.0f64;
+        let mut out = MaybeUninit::<f64>::uninit();
         x87!(
             "fld tbyte ptr [{x}]",
             "fstp qword ptr [{o}]",
             x = in(reg) x.0.as_ptr(),
-            o = in(reg) &mut out,
+            o = in(reg) out.as_mut_ptr(),
         );
-        out
+        // SAFETY: `fstp qword ptr` initialized all 8 bytes of `out`.
+        unsafe { out.assume_init() }
     }
 
     macro_rules! binop {
         ($name:ident, $insn:literal) => {
             #[inline]
             pub fn $name(a: &LDouble, b: &LDouble) -> LDouble {
-                let mut out = LDouble([0; 16]);
+                let mut out = MaybeUninit::<[u8; 10]>::uninit();
                 x87!(
                     "fld tbyte ptr [{a}]",
                     "fld tbyte ptr [{b}]",
@@ -108,9 +120,10 @@ mod imp {
                     "fstp tbyte ptr [{o}]",
                     a = in(reg) a.0.as_ptr(),
                     b = in(reg) b.0.as_ptr(),
-                    o = in(reg) out.0.as_mut_ptr(),
+                    o = in(reg) out.as_mut_ptr(),
                 );
-                out
+                // SAFETY: `fstp tbyte ptr` initialized all 10 bytes of `out`.
+                LDouble(unsafe { out.assume_init() })
             }
         };
     }
@@ -121,11 +134,35 @@ mod imp {
     binop!(mul, "fmulp st(1), st(0)");
     binop!(div, "fdivp st(1), st(0)");
 
+    macro_rules! binop_f64 {
+        ($name:ident, $insn:literal) => {
+            #[inline]
+            pub fn $name(a: &LDouble, b: f64) -> LDouble {
+                let mut out = MaybeUninit::<[u8; 10]>::uninit();
+                x87!(
+                    "fld tbyte ptr [{a}]",
+                    $insn,
+                    "fstp tbyte ptr [{o}]",
+                    a = in(reg) a.0.as_ptr(),
+                    b = in(reg) &b,
+                    o = in(reg) out.as_mut_ptr(),
+                );
+                // SAFETY: `fstp tbyte ptr` initialized all 10 bytes of `out`.
+                LDouble(unsafe { out.assume_init() })
+            }
+        };
+    }
+
+    binop_f64!(add_f64, "fadd qword ptr [{b}]");
+    binop_f64!(sub_f64, "fsub qword ptr [{b}]");
+    binop_f64!(mul_f64, "fmul qword ptr [{b}]");
+    binop_f64!(div_f64, "fdiv qword ptr [{b}]");
+
     macro_rules! scaled_i64 {
         ($name:ident, $insn:literal) => {
             #[inline]
             pub fn $name(a: i64, b: i64) -> f64 {
-                let mut out = 0.0;
+                let mut out = MaybeUninit::<f64>::uninit();
                 x87!(
                     "fild qword ptr [{a}]",
                     "fild qword ptr [{b}]",
@@ -133,9 +170,10 @@ mod imp {
                     "fstp qword ptr [{o}]",
                     a = in(reg) &a,
                     b = in(reg) &b,
-                    o = in(reg) &mut out,
+                    o = in(reg) out.as_mut_ptr(),
                 );
-                out
+                // SAFETY: `fstp qword ptr` initialized all 8 bytes of `out`.
+                unsafe { out.assume_init() }
             }
         };
     }
@@ -145,40 +183,44 @@ mod imp {
     /// `sqrtl`: glibc uses the (correctly rounded) x87 `fsqrt`.
     #[inline]
     pub fn sqrt(a: &LDouble) -> LDouble {
-        let mut out = LDouble([0; 16]);
+        let mut out = MaybeUninit::<[u8; 10]>::uninit();
         x87!(
             "fld tbyte ptr [{a}]",
             "fsqrt",
             "fstp tbyte ptr [{o}]",
             a = in(reg) a.0.as_ptr(),
-            o = in(reg) out.0.as_mut_ptr(),
+            o = in(reg) out.as_mut_ptr(),
         );
-        out
+        // SAFETY: `fstp tbyte ptr` initialized all 10 bytes of `out`.
+        LDouble(unsafe { out.assume_init() })
     }
 
     /// `s = init; for x in xs: s += x` with `s` kept on the FPU stack, as
     /// GNU R's C loops do (`fadd m64` loads each double exactly).
     ///
-    /// Loop control is unrolled 4x strictly in-order (zero reassociation) so
+    /// Loop control is unrolled 8x strictly in-order (zero reassociation) so
     /// the x87 rounding sequence is bit-for-bit identical to the 1-at-a-time
-    /// loop while cutting counter/branch instructions by 4x (`#515`).
+    /// loop while cutting counter/branch instructions by 8x (`#515`).
     pub fn sum_from(init: &LDouble, xs: &[f64]) -> LDouble {
-        let mut out = LDouble([0; 16]);
+        let mut out = MaybeUninit::<[u8; 10]>::uninit();
         x87!(
             "fld tbyte ptr [{i}]",
-            "cmp {n}, 4",
+            "sub {n}, 8",
             "jb 4f",
             "2:",
             "fadd qword ptr [{p}]",
             "fadd qword ptr [{p} + 8]",
             "fadd qword ptr [{p} + 16]",
             "fadd qword ptr [{p} + 24]",
-            "add {p}, 32",
-            "sub {n}, 4",
-            "cmp {n}, 4",
+            "fadd qword ptr [{p} + 32]",
+            "fadd qword ptr [{p} + 40]",
+            "fadd qword ptr [{p} + 48]",
+            "fadd qword ptr [{p} + 56]",
+            "add {p}, 64",
+            "sub {n}, 8",
             "jae 2b",
             "4:",
-            "test {n}, {n}",
+            "add {n}, 8",
             "jz 3f",
             "5:",
             "fadd qword ptr [{p}]",
@@ -190,14 +232,15 @@ mod imp {
             i = in(reg) init.0.as_ptr(),
             p = inout(reg) xs.as_ptr() => _,
             n = inout(reg) xs.len() => _,
-            o = in(reg) out.0.as_mut_ptr(),
+            o = in(reg) out.as_mut_ptr(),
         );
-        out
+        // SAFETY: `fstp tbyte ptr` initialized all 10 bytes of `out`.
+        LDouble(unsafe { out.assume_init() })
     }
 
     /// `s = init; for x in xs: s *= x`.
     pub fn prod_from(init: &LDouble, xs: &[f64]) -> LDouble {
-        let mut out = LDouble([0; 16]);
+        let mut out = MaybeUninit::<[u8; 10]>::uninit();
         x87!(
             "fld tbyte ptr [{i}]",
             "test {n}, {n}",
@@ -212,15 +255,16 @@ mod imp {
             i = in(reg) init.0.as_ptr(),
             p = inout(reg) xs.as_ptr() => _,
             n = inout(reg) xs.len() => _,
-            o = in(reg) out.0.as_mut_ptr(),
+            o = in(reg) out.as_mut_ptr(),
         );
-        out
+        // SAFETY: `fstp tbyte ptr` initialized all 10 bytes of `out`.
+        LDouble(unsafe { out.assume_init() })
     }
 
     /// `s = init; for i: s += xs[i]; out[i] = (double) s`.
     pub fn cumsum_from(init: &LDouble, xs: &[f64], ys: &mut [f64]) -> LDouble {
         assert!(ys.len() >= xs.len());
-        let mut out = LDouble([0; 16]);
+        let mut out = MaybeUninit::<[u8; 10]>::uninit();
         x87!(
             "fld tbyte ptr [{i}]",
             "test {n}, {n}",
@@ -238,15 +282,16 @@ mod imp {
             p = inout(reg) xs.as_ptr() => _,
             q = inout(reg) ys.as_mut_ptr() => _,
             n = inout(reg) xs.len() => _,
-            o = in(reg) out.0.as_mut_ptr(),
+            o = in(reg) out.as_mut_ptr(),
         );
-        out
+        // SAFETY: `fstp tbyte ptr` initialized all 10 bytes of `out`.
+        LDouble(unsafe { out.assume_init() })
     }
 
     /// `s = init; for i: s *= xs[i]; out[i] = (double) s`.
     pub fn cumprod_from(init: &LDouble, xs: &[f64], ys: &mut [f64]) -> LDouble {
         assert!(ys.len() >= xs.len());
-        let mut out = LDouble([0; 16]);
+        let mut out = MaybeUninit::<[u8; 10]>::uninit();
         x87!(
             "fld tbyte ptr [{i}]",
             "test {n}, {n}",
@@ -264,14 +309,15 @@ mod imp {
             p = inout(reg) xs.as_ptr() => _,
             q = inout(reg) ys.as_mut_ptr() => _,
             n = inout(reg) xs.len() => _,
-            o = in(reg) out.0.as_mut_ptr(),
+            o = in(reg) out.as_mut_ptr(),
         );
-        out
+        // SAFETY: `fstp tbyte ptr` initialized all 10 bytes of `out`.
+        LDouble(unsafe { out.assume_init() })
     }
 
     /// `t = 0; for x in xs: t += ((long double) x - m) * ((long double) x - m)`.
     pub fn sum_sq_dev(m: &LDouble, xs: &[f64]) -> LDouble {
-        let mut out = LDouble([0; 16]);
+        let mut out = MaybeUninit::<[u8; 10]>::uninit();
         x87!(
             "fldz",
             "fld tbyte ptr [{m}]",
@@ -291,15 +337,16 @@ mod imp {
             m = in(reg) m.0.as_ptr(),
             p = inout(reg) xs.as_ptr() => _,
             n = inout(reg) xs.len() => _,
-            o = in(reg) out.0.as_mut_ptr(),
+            o = in(reg) out.as_mut_ptr(),
         );
-        out
+        // SAFETY: `fstp tbyte ptr` initialized all 10 bytes of `out`.
+        LDouble(unsafe { out.assume_init() })
     }
 
     /// `t = 0; for i: t += ((long double) xs[i] - xm) * ((long double) ys[i] - ym)`.
     pub fn sum_cross_dev(xm: &LDouble, xs: &[f64], ym: &LDouble, ys: &[f64]) -> LDouble {
         assert!(ys.len() >= xs.len());
-        let mut out = LDouble([0; 16]);
+        let mut out = MaybeUninit::<[u8; 10]>::uninit();
         x87!(
             "fldz",
             "fld tbyte ptr [{ym}]",
@@ -326,9 +373,10 @@ mod imp {
             p = inout(reg) xs.as_ptr() => _,
             q = inout(reg) ys.as_ptr() => _,
             n = inout(reg) xs.len() => _,
-            o = in(reg) out.0.as_mut_ptr(),
+            o = in(reg) out.as_mut_ptr(),
         );
-        out
+        // SAFETY: `fstp tbyte ptr` initialized all 10 bytes of `out`.
+        LDouble(unsafe { out.assume_init() })
     }
 
     /// `acc[i] += xs[i]` for each `i`.
@@ -367,7 +415,7 @@ mod imp {
 
     /// `t = 0; for x in xs: t += (long double) x - m` (mean's second pass).
     pub fn sum_dev(m: &LDouble, xs: &[f64]) -> LDouble {
-        let mut out = LDouble([0; 16]);
+        let mut out = MaybeUninit::<[u8; 10]>::uninit();
         x87!(
             "fld tbyte ptr [{m}]",
             "fldz",
@@ -386,9 +434,10 @@ mod imp {
             m = in(reg) m.0.as_ptr(),
             p = inout(reg) xs.as_ptr() => _,
             n = inout(reg) xs.len() => _,
-            o = in(reg) out.0.as_mut_ptr(),
+            o = in(reg) out.as_mut_ptr(),
         );
-        out
+        // SAFETY: `fstp tbyte ptr` initialized all 10 bytes of `out`.
+        LDouble(unsafe { out.assume_init() })
     }
 
     /// `t = x1 - fq * x2`, `f = floorl(t / x2)`: the C code keeps both on the
@@ -459,15 +508,16 @@ mod imp {
     /// rounding mode, as x87 `frndint` does.
     #[inline]
     pub fn rint(a: &LDouble) -> LDouble {
-        let mut out = LDouble([0; 16]);
+        let mut out = MaybeUninit::<[u8; 10]>::uninit();
         x87!(
             "fld tbyte ptr [{a}]",
             "frndint",
             "fstp tbyte ptr [{o}]",
             a = in(reg) a.0.as_ptr(),
-            o = in(reg) out.0.as_mut_ptr(),
+            o = in(reg) out.as_mut_ptr(),
         );
-        out
+        // SAFETY: `fstp tbyte ptr` initialized all 10 bytes of `out`.
+        LDouble(unsafe { out.assume_init() })
     }
 
     /// `powl(x, y)`: off glibc, the port of glibc's (another C library's
@@ -485,10 +535,10 @@ mod imp {
         unsafe extern "C" {
             fn powl();
         }
-        let mut out = LDouble([0; 16]);
+        let mut out = MaybeUninit::<[u8; 10]>::uninit();
         // SAFETY: as for `x87!`, and `powl` is C's `long double powl(long
         // double, long double)`, called with the stack aligned for it (no
-        // `nostack`), its arguments in place and its result popped.
+        // `nostack`), its arguments in place and its result popped into all 10 bytes of `out`.
         unsafe {
             // SysV: long double arguments are passed in memory (16 bytes
             // each), the result returned in st(0). The output pointer is
@@ -504,33 +554,34 @@ mod imp {
                 "fstp tbyte ptr [r12]",
                 x = in(reg) x.0.as_ptr(),
                 y = in(reg) y.0.as_ptr(),
-                in("r12") out.0.as_mut_ptr(),
+                in("r12") out.as_mut_ptr(),
                 f = sym powl,
                 clobber_abi("C"),
             );
+            LDouble(out.assume_init())
         }
-        out
     }
 
     /// The x87 microcode instructions themselves, for the property tests
     /// (`soft::Microcode`): `f2xm1` (2^x − 1).
     #[cfg(all(test, target_os = "linux", target_env = "gnu"))]
     pub fn f2xm1(x: &LDouble) -> LDouble {
-        let mut out = LDouble([0; 16]);
+        let mut out = MaybeUninit::<[u8; 10]>::uninit();
         x87!(
             "fld tbyte ptr [{x}]",
             "f2xm1",
             "fstp tbyte ptr [{o}]",
             x = in(reg) x.0.as_ptr(),
-            o = in(reg) out.0.as_mut_ptr(),
+            o = in(reg) out.as_mut_ptr(),
         );
-        out
+        // SAFETY: `fstp tbyte ptr` initialized all 10 bytes of `out`.
+        LDouble(unsafe { out.assume_init() })
     }
 
     /// `fyl2x`: y·log2(x).
     #[cfg(all(test, target_os = "linux", target_env = "gnu"))]
     pub fn fyl2x(x: &LDouble, y: &LDouble) -> LDouble {
-        let mut out = LDouble([0; 16]);
+        let mut out = MaybeUninit::<[u8; 10]>::uninit();
         x87!(
             "fld tbyte ptr [{y}]",
             "fld tbyte ptr [{x}]",
@@ -538,15 +589,16 @@ mod imp {
             "fstp tbyte ptr [{o}]",
             x = in(reg) x.0.as_ptr(),
             y = in(reg) y.0.as_ptr(),
-            o = in(reg) out.0.as_mut_ptr(),
+            o = in(reg) out.as_mut_ptr(),
         );
-        out
+        // SAFETY: `fstp tbyte ptr` initialized all 10 bytes of `out`.
+        LDouble(unsafe { out.assume_init() })
     }
 
     /// `fyl2xp1`: y·log2(1 + x).
     #[cfg(all(test, target_os = "linux", target_env = "gnu"))]
     pub fn fyl2xp1(x: &LDouble, y: &LDouble) -> LDouble {
-        let mut out = LDouble([0; 16]);
+        let mut out = MaybeUninit::<[u8; 10]>::uninit();
         x87!(
             "fld tbyte ptr [{y}]",
             "fld tbyte ptr [{x}]",
@@ -554,15 +606,16 @@ mod imp {
             "fstp tbyte ptr [{o}]",
             x = in(reg) x.0.as_ptr(),
             y = in(reg) y.0.as_ptr(),
-            o = in(reg) out.0.as_mut_ptr(),
+            o = in(reg) out.as_mut_ptr(),
         );
-        out
+        // SAFETY: `fstp tbyte ptr` initialized all 10 bytes of `out`.
+        LDouble(unsafe { out.assume_init() })
     }
 
     /// Compare: returns -1, 0, 1, or 2 for unordered.
     #[inline]
     pub fn cmp(a: &LDouble, b: &LDouble) -> i32 {
-        let flags: u16;
+        let sw: u16;
         x87!(
             "fld tbyte ptr [{b}]",
             "fld tbyte ptr [{a}]",
@@ -570,21 +623,648 @@ mod imp {
             "fnstsw ax",
             a = in(reg) a.0.as_ptr(),
             b = in(reg) b.0.as_ptr(),
-            out("ax") flags,
+            out("ax") sw,
         );
-        // C3 (bit 14), C2 (bit 10), C0 (bit 8): compares st(0)=a with st(1)=b
-        let c0 = flags & 0x0100 != 0;
-        let c2 = flags & 0x0400 != 0;
-        let c3 = flags & 0x4000 != 0;
-        if c2 {
-            2
-        } else if c3 {
-            0
-        } else if c0 {
-            -1
-        } else {
-            1
+        // C3=bit 14 (0x4000), C2=bit 10 (0x0400), C0=bit 8 (0x0100)
+        match sw & 0x4500 {
+            0x0000 => 1,  // a > b
+            0x0100 => -1, // a < b
+            0x4000 => 0,  // a == b
+            _ => 2,       // unordered (NaN)
         }
+    }
+
+    /// Compare `LDouble` against `f64`: returns -1, 0, 1, or 2 for unordered.
+    #[inline]
+    pub fn cmp_f64(a: &LDouble, b: f64) -> i32 {
+        let sw: u16;
+        x87!(
+            "fld qword ptr [{b}]",
+            "fld tbyte ptr [{a}]",
+            "fucompp",
+            "fnstsw ax",
+            a = in(reg) a.0.as_ptr(),
+            b = in(reg) &b,
+            out("ax") sw,
+        );
+        match sw & 0x4500 {
+            0x0000 => 1,  // a > b
+            0x0100 => -1, // a < b
+            0x4000 => 0,  // a == b
+            _ => 2,       // unordered (NaN)
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Fused x87 loop kernels for nmath noncentral & hypergeometric series.
+    // Keeping the active LDOUBLE accumulators on st(0)..st(7) across loop
+    // iterations eliminates per-op tbyte spills and inline-asm barriers
+    // while preserving GNU R's exact 80-bit rounding order.
+
+    /// R: nmath/phyper.c:pdhyper inner loop.
+    pub fn pdhyper_sum(x: f64, nb_m_n: f64, n1: f64, nr1: f64) -> f64 {
+        let eps = f64::EPSILON;
+        let one = 1.0f64;
+        let zero = 0.0f64;
+        let mut sc = MaybeUninit::<f64>::uninit();
+        x87!(
+            "fld qword ptr [{eps}]",
+            "fldz",
+            "fld1",
+            "2:",
+            "ucomisd {x}, {zero}",
+            "jbe 3f",
+            "fld st(1)",
+            "fmul st(0), st(3)",
+            "fld st(1)",
+            "fucomip st(0), st(1)",
+            "fstp st(0)",
+            "jb 3f",
+            "movapd {t1}, {nb_m_n}",
+            "addsd {t1}, {x}",
+            "mulsd {t1}, {x}",
+            "movapd {t2}, {n1}",
+            "subsd {t2}, {x}",
+            "divsd {t1}, {t2}",
+            "movapd {t2}, {nr1}",
+            "subsd {t2}, {x}",
+            "divsd {t1}, {t2}",
+            "movsd qword ptr [{sc}], {t1}",
+            "fmul qword ptr [{sc}]",
+            "fadd st(1), st(0)",
+            "subsd {x}, {one}",
+            "jmp 2b",
+            "3:",
+            "fstp st(0)",
+            "fstp qword ptr [{sc}]",
+            "fstp st(0)",
+            x = inout(xmm_reg) x => _,
+            nb_m_n = in(xmm_reg) nb_m_n,
+            n1 = in(xmm_reg) n1,
+            nr1 = in(xmm_reg) nr1,
+            one = in(xmm_reg) one,
+            zero = in(xmm_reg) zero,
+            eps = in(reg) &eps,
+            sc = in(reg) sc.as_mut_ptr(),
+            t1 = out(xmm_reg) _,
+            t2 = out(xmm_reg) _,
+        );
+        // SAFETY: `fstp qword ptr [{sc}]` wrote the final f64 sum.
+        unsafe { sc.assume_init() }
+    }
+
+    /// R: nmath/dnbeta.c:dnbeta inner left+right sum.
+    pub fn dnbeta_sum(k_max: f64, a: f64, b: f64, dx2: f64, eps: f64) -> LDouble {
+        let one = 1.0f64;
+        let zero = 0.0f64;
+        let mut sc = 0.0f64;
+        let mut out = MaybeUninit::<[u8; 10]>::uninit();
+        x87!(
+            "fld qword ptr [{eps}]",
+            "fld1",
+            "fld1",
+            "movapd {k}, {kmax}",
+            "2:",
+            "ucomisd {k}, {zero}",
+            "jbe 3f",
+            "fld st(1)",
+            "fmul st(0), st(3)",
+            "fld st(1)",
+            "fucomip st(0), st(1)",
+            "fstp st(0)",
+            "jbe 3f",
+            "subsd {k}, {one}",
+            "movapd {t1}, {k}",
+            "addsd {t1}, {one}",
+            "movapd {t2}, {k}",
+            "addsd {t2}, {a}",
+            "mulsd {t1}, {t2}",
+            "addsd {t2}, {b}",
+            "divsd {t1}, {t2}",
+            "divsd {t1}, {dx2}",
+            "movsd qword ptr [{sc}], {t1}",
+            "fmul qword ptr [{sc}]",
+            "fadd st(1), st(0)",
+            "jmp 2b",
+            "3:",
+            "fstp st(0)",
+            "fld1",
+            "movapd {k}, {kmax}",
+            "4:",
+            "movapd {t2}, {k}",
+            "addsd {t2}, {a}",
+            "movapd {t1}, {t2}",
+            "addsd {t1}, {b}",
+            "mulsd {t1}, {dx2}",
+            "divsd {t1}, {t2}",
+            "movapd {t2}, {k}",
+            "addsd {t2}, {one}",
+            "divsd {t1}, {t2}",
+            "movapd {k}, {t2}",
+            "movsd qword ptr [{sc}], {t1}",
+            "fmul qword ptr [{sc}]",
+            "fadd st(1), st(0)",
+            "fld st(1)",
+            "fmul st(0), st(3)",
+            "fld st(1)",
+            "fucomip st(0), st(1)",
+            "fstp st(0)",
+            "ja 4b",
+            "fstp st(0)",
+            "fstp tbyte ptr [{o}]",
+            "fstp st(0)",
+            kmax = in(xmm_reg) k_max,
+            a = in(xmm_reg) a,
+            b = in(xmm_reg) b,
+            dx2 = in(xmm_reg) dx2,
+            one = in(xmm_reg) one,
+            zero = in(xmm_reg) zero,
+            eps = in(reg) &eps,
+            sc = in(reg) &mut sc,
+            o = in(reg) out.as_mut_ptr(),
+            k = out(xmm_reg) _,
+            t1 = out(xmm_reg) _,
+            t2 = out(xmm_reg) _,
+        );
+        // SAFETY: `fstp tbyte ptr [{o}]` initialized all 10 bytes of `out`.
+        LDouble(unsafe { out.assume_init() })
+    }
+
+    /// R: nmath/dnchisq.c:dnchisq upper + lower tail sum.
+    pub fn dnchisq_sum(mid: f64, dfmid: f64, imax: f64, x2: f64, eps: f64) -> f64 {
+        let c1e10 = 1e-10f64;
+        let one = 1.0f64;
+        let two = 2.0f64;
+        let zero = 0.0f64;
+        let mut sc = [0.0f64; 2];
+        x87!(
+            "fld qword ptr [{c1e10}]",
+            "fld qword ptr [{mid}]",
+            "fld st(0)",
+            "movapd {df}, {dfmid}",
+            "movapd {i}, {imax}",
+            "2:",
+            "addsd {i}, {one}",
+            "movapd {q}, {x2}",
+            "divsd {q}, {i}",
+            "divsd {q}, {df}",
+            "addsd {df}, {two}",
+            "movsd qword ptr [{sc}], {q}",
+            "fmul qword ptr [{sc}]",
+            "fadd st(1), st(0)",
+            "ucomisd {q}, {one}",
+            "jae 2b",
+            "movapd {t1}, {one}",
+            "subsd {t1}, {q}",
+            "mulsd {t1}, {eps}",
+            "movsd qword ptr [{sc} + 8], {t1}",
+            "fld qword ptr [{sc} + 8]",
+            "fld st(1)",
+            "fmul qword ptr [{sc}]",
+            "fucomip st(0), st(1)",
+            "fstp st(0)",
+            "ja 2b",
+            "fld st(1)",
+            "fmul st(0), st(3)",
+            "fld st(1)",
+            "fucomip st(0), st(1)",
+            "fstp st(0)",
+            "ja 2b",
+            "fstp st(0)",
+            "fld qword ptr [{mid}]",
+            "movapd {df}, {dfmid}",
+            "movapd {i}, {imax}",
+            "3:",
+            "ucomisd {i}, {zero}",
+            "je 4f",
+            "jp 4f",
+            "subsd {df}, {two}",
+            "movapd {q}, {i}",
+            "mulsd {q}, {df}",
+            "divsd {q}, {x2}",
+            "subsd {i}, {one}",
+            "movsd qword ptr [{sc}], {q}",
+            "fmul qword ptr [{sc}]",
+            "fadd st(1), st(0)",
+            "ucomisd {one}, {q}",
+            "jbe 3b",
+            "movapd {t1}, {one}",
+            "subsd {t1}, {q}",
+            "mulsd {t1}, {eps}",
+            "movsd qword ptr [{sc} + 8], {t1}",
+            "fld qword ptr [{sc} + 8]",
+            "fld st(1)",
+            "fmul qword ptr [{sc}]",
+            "fxch st(1)",
+            "fucomip st(0), st(1)",
+            "fstp st(0)",
+            "jae 4f",
+            "jmp 3b",
+            "4:",
+            "fstp st(0)",
+            "fstp qword ptr [{sc}]",
+            "fstp st(0)",
+            mid = in(reg) &mid,
+            c1e10 = in(reg) &c1e10,
+            sc = in(reg) sc.as_mut_ptr(),
+            dfmid = in(xmm_reg) dfmid,
+            imax = in(xmm_reg) imax,
+            x2 = in(xmm_reg) x2,
+            eps = in(xmm_reg) eps,
+            one = in(xmm_reg) one,
+            two = in(xmm_reg) two,
+            zero = in(xmm_reg) zero,
+            df = out(xmm_reg) _,
+            i = out(xmm_reg) _,
+            q = out(xmm_reg) _,
+            t1 = out(xmm_reg) _,
+        );
+        sc[0]
+    }
+
+    /// R: nmath/pnbeta.c:pnbeta_raw recurrence loop.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pnbeta_loop(
+        ans: LDouble,
+        sumq: LDouble,
+        q: LDouble,
+        gx: LDouble,
+        temp: f64,
+        mut j: f64,
+        x: f64,
+        a: f64,
+        b: f64,
+        c: f64,
+        errmax: f64,
+        j_max: f64,
+    ) -> (LDouble, f64, f64) {
+        #[repr(C, align(16))]
+        struct Buf {
+            ans: LDouble,
+            sumq: LDouble,
+            q: LDouble,
+            gx: LDouble,
+            sc: f64,
+        }
+        const _: () = {
+            assert!(std::mem::offset_of!(Buf, ans) == 0);
+            assert!(std::mem::offset_of!(Buf, sumq) == 16);
+            assert!(std::mem::offset_of!(Buf, q) == 32);
+            assert!(std::mem::offset_of!(Buf, gx) == 48);
+            assert!(std::mem::offset_of!(Buf, sc) == 64);
+        };
+        let mut buf = Buf { ans, sumq, q, gx, sc: 0.0 };
+        let ab = a + b;
+        let one = 1.0f64;
+        let errbd: f64;
+        x87!(
+            "fld tbyte ptr [{bp}]",
+            "fld tbyte ptr [{bp} + 16]",
+            "fld tbyte ptr [{bp} + 32]",
+            "fld tbyte ptr [{bp} + 48]",
+            "2:",
+            "addsd {j}, {one}",
+            "fst qword ptr [{bp} + 64]",
+            "subsd {temp}, qword ptr [{bp} + 64]",
+            "movapd {t1}, {ab}",
+            "addsd {t1}, {j}",
+            "subsd {t1}, {one}",
+            "mulsd {t1}, {x}",
+            "movapd {t2}, {a}",
+            "addsd {t2}, {j}",
+            "divsd {t1}, {t2}",
+            "movsd qword ptr [{bp} + 64], {t1}",
+            "fmul qword ptr [{bp} + 64]",
+            "movapd {t1}, {c}",
+            "divsd {t1}, {j}",
+            "movsd qword ptr [{bp} + 64], {t1}",
+            "fxch st(1)",
+            "fmul qword ptr [{bp} + 64]",
+            "fsub st(2), st(0)",
+            "movsd qword ptr [{bp} + 64], {temp}",
+            "fld qword ptr [{bp} + 64]",
+            "fmul st(0), st(1)",
+            "faddp st(4), st(0)",
+            "fld qword ptr [{bp} + 64]",
+            "fsub st(0), st(2)",
+            "fmul st(0), st(3)",
+            "fstp qword ptr [{bp} + 64]",
+            "fxch st(1)",
+            "movsd {t1}, qword ptr [{bp} + 64]",
+            "ucomisd {t1}, {errmax}",
+            "jbe 3f",
+            "ucomisd {jmax}, {j}",
+            "ja 2b",
+            "3:",
+            "fstp st(0)",
+            "fstp st(0)",
+            "fstp st(0)",
+            "fstp tbyte ptr [{bp}]",
+            bp = in(reg) &mut buf,
+            temp = inout(xmm_reg) temp => _,
+            j = inout(xmm_reg) j,
+            x = in(xmm_reg) x,
+            a = in(xmm_reg) a,
+            ab = in(xmm_reg) ab,
+            c = in(xmm_reg) c,
+            errmax = in(xmm_reg) errmax,
+            jmax = in(xmm_reg) j_max,
+            one = in(xmm_reg) one,
+            t1 = out(xmm_reg) errbd,
+            t2 = out(xmm_reg) _,
+        );
+        (buf.ans, errbd, j)
+    }
+
+    /// R: nmath/pnt.c:pnt twin-series convergence loop.
+    /// Returns `(tnc, status)` where `status` is 0 (converged), 1 (`ME_PRECISION`), 2 (`ME_NOCONV`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn pnt_loop(
+        tnc: LDouble,
+        s: LDouble,
+        p: LDouble,
+        q: LDouble,
+        xodd: LDouble,
+        godd: LDouble,
+        xeven: LDouble,
+        geven: LDouble,
+        a: f64,
+        b: f64,
+        x: f64,
+        lambda: f64,
+        errmax: f64,
+        itrmax: i32,
+    ) -> (LDouble, i32) {
+        #[repr(C, align(16))]
+        struct Buf {
+            tnc: LDouble,
+            geven: LDouble,
+            s: LDouble,
+            p: LDouble,
+            q: LDouble,
+            xodd: LDouble,
+            godd: LDouble,
+            xeven: LDouble,
+            sc: f64,
+            c_neg_1e10: f64,
+            half: f64,
+            errmax: f64,
+            x: f64,
+            lambda: f64,
+            b: f64,
+            one: f64,
+        }
+        const _: () = {
+            assert!(std::mem::offset_of!(Buf, tnc) == 0);
+            assert!(std::mem::offset_of!(Buf, geven) == 16);
+            assert!(std::mem::offset_of!(Buf, s) == 32);
+            assert!(std::mem::offset_of!(Buf, p) == 48);
+            assert!(std::mem::offset_of!(Buf, q) == 64);
+            assert!(std::mem::offset_of!(Buf, xodd) == 80);
+            assert!(std::mem::offset_of!(Buf, godd) == 96);
+            assert!(std::mem::offset_of!(Buf, xeven) == 112);
+            assert!(std::mem::offset_of!(Buf, sc) == 128);
+            assert!(std::mem::offset_of!(Buf, c_neg_1e10) == 136);
+            assert!(std::mem::offset_of!(Buf, half) == 144);
+            assert!(std::mem::offset_of!(Buf, errmax) == 152);
+            assert!(std::mem::offset_of!(Buf, x) == 160);
+            assert!(std::mem::offset_of!(Buf, lambda) == 168);
+            assert!(std::mem::offset_of!(Buf, b) == 176);
+            assert!(std::mem::offset_of!(Buf, one) == 184);
+        };
+        let mut buf = Buf {
+            tnc,
+            geven,
+            s,
+            p,
+            q,
+            xodd,
+            godd,
+            xeven,
+            sc: 0.0,
+            c_neg_1e10: -1e-10,
+            half: 0.5,
+            errmax,
+            x,
+            lambda,
+            b,
+            one: 1.0,
+        };
+        let status: i32;
+        x87!(
+            "fld tbyte ptr [{bp} + 32]",
+            "fld tbyte ptr [{bp} + 64]",
+            "fld tbyte ptr [{bp} + 48]",
+            "fld tbyte ptr [{bp} + 80]",
+            "fld tbyte ptr [{bp} + 96]",
+            "fld tbyte ptr [{bp} + 112]",
+            "mov {it:e}, 1",
+            "2:",
+            "addsd {a}, qword ptr [{bp} + 184]",
+            "fxch st(1)",
+            "fsub st(2), st(0)",
+            "movapd {t1}, {a}",
+            "addsd {t1}, qword ptr [{bp} + 176]",
+            "movapd {t2}, {t1}",
+            "subsd {t1}, qword ptr [{bp} + 184]",
+            "mulsd {t1}, qword ptr [{bp} + 160]",
+            "divsd {t1}, {a}",
+            "movsd qword ptr [{bp} + 128], {t1}",
+            "fmul qword ptr [{bp} + 128]",
+            "fxch st(1)",
+            "fld tbyte ptr [{bp} + 16]",
+            "fsub st(1), st(0)",
+            "subsd {t2}, qword ptr [{bp} + 144]",
+            "mulsd {t2}, qword ptr [{bp} + 160]",
+            "movapd {t1}, {a}",
+            "addsd {t1}, qword ptr [{bp} + 144]",
+            "divsd {t2}, {t1}",
+            "movsd qword ptr [{bp} + 128], {t2}",
+            "fmul qword ptr [{bp} + 128]",
+            "fstp tbyte ptr [{bp} + 16]",
+            "lea {tmp:e}, [{it:e} + {it:e}]",
+            "cvtsi2sd {t1}, {tmp:e}",
+            "movsd {t2}, qword ptr [{bp} + 168]",
+            "divsd {t2}, {t1}",
+            "movsd qword ptr [{bp} + 128], {t2}",
+            "fxch st(3)",
+            "fmul qword ptr [{bp} + 128]",
+            "fsub st(5), st(0)",
+            "fxch st(3)",
+            "inc {tmp:e}",
+            "cvtsi2sd {t1}, {tmp:e}",
+            "movsd {t2}, qword ptr [{bp} + 168]",
+            "divsd {t2}, {t1}",
+            "movsd qword ptr [{bp} + 128], {t2}",
+            "fxch st(4)",
+            "fmul qword ptr [{bp} + 128]",
+            "fxch st(4)",
+            "fld tbyte ptr [{bp}]",
+            "fld st(4)",
+            "fmul st(0), st(4)",
+            "faddp st(1), st(0)",
+            "fld st(5)",
+            "fmul st(0), st(2)",
+            "faddp st(1), st(0)",
+            "fstp tbyte ptr [{bp}]",
+            "fld qword ptr [{bp} + 136]",
+            "fucomip st(0), st(6)",
+            "ja 5f",
+            "cmp {it:e}, 1",
+            "jle 4f",
+            "fldz",
+            "fucomip st(0), st(6)",
+            "jae 6f",
+            "4:",
+            "fld st(5)",
+            "fadd st(0), st(0)",
+            "fld st(3)",
+            "fsub st(0), st(3)",
+            "fmulp st(1), st(0)",
+            "fabs",
+            "fstp qword ptr [{bp} + 128]",
+            "movsd {t1}, qword ptr [{bp} + 152]",
+            "ucomisd {t1}, qword ptr [{bp} + 128]",
+            "ja 6f",
+            "cmp {it:e}, {itrmax:e}",
+            "je 7f",
+            "inc {it:e}",
+            "jmp 2b",
+            "5:",
+            "mov {status:e}, 1",
+            "jmp 8f",
+            "6:",
+            "xor {status:e}, {status:e}",
+            "jmp 8f",
+            "7:",
+            "mov {status:e}, 2",
+            "8:",
+            "fstp st(0)",
+            "fstp st(0)",
+            "fstp st(0)",
+            "fstp st(0)",
+            "fstp st(0)",
+            "fstp st(0)",
+            bp = in(reg) &mut buf,
+            a = inout(xmm_reg) a => _,
+            itrmax = in(reg) itrmax,
+            it = out(reg) _,
+            tmp = out(reg) _,
+            status = out(reg) status,
+            t1 = out(xmm_reg) _,
+            t2 = out(xmm_reg) _,
+        );
+        (buf.tnc, status)
+    }
+
+    /// R: nmath/pnchisq.c:pnchisq_raw main series loop (`!lam_sml && !t_sml`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn pnchisq_hot_loop(
+        ans: LDouble,
+        v: LDouble,
+        u: LDouble,
+        t: LDouble,
+        term: f64,
+        mut n: i32,
+        itrmax: i32,
+        f_2n: f64,
+        f_x_2n: f64,
+        x: f64,
+        lam: f64,
+        errmax: f64,
+        reltol: f64,
+    ) -> (LDouble, i32) {
+        #[repr(C, align(16))]
+        struct Buf {
+            ans: LDouble,
+            v: LDouble,
+            u: LDouble,
+            t: LDouble,
+            term: f64,
+            sc: f64,
+            x: f64,
+            lam: f64,
+            errmax: f64,
+            reltol: f64,
+            two: f64,
+            zero: f64,
+        }
+        const _: () = {
+            assert!(std::mem::offset_of!(Buf, ans) == 0);
+            assert!(std::mem::offset_of!(Buf, v) == 16);
+            assert!(std::mem::offset_of!(Buf, u) == 32);
+            assert!(std::mem::offset_of!(Buf, t) == 48);
+            assert!(std::mem::offset_of!(Buf, term) == 64);
+            assert!(std::mem::offset_of!(Buf, sc) == 72);
+            assert!(std::mem::offset_of!(Buf, x) == 80);
+            assert!(std::mem::offset_of!(Buf, lam) == 88);
+            assert!(std::mem::offset_of!(Buf, errmax) == 96);
+            assert!(std::mem::offset_of!(Buf, reltol) == 104);
+            assert!(std::mem::offset_of!(Buf, two) == 112);
+            assert!(std::mem::offset_of!(Buf, zero) == 120);
+        };
+        let mut buf = Buf { ans, v, u, t, term, sc: 0.0, x, lam, errmax, reltol, two: 2.0, zero: 0.0 };
+        x87!(
+            "fld tbyte ptr [{bp}]",
+            "fld tbyte ptr [{bp} + 16]",
+            "fld tbyte ptr [{bp} + 32]",
+            "fld tbyte ptr [{bp} + 48]",
+            "2:",
+            "cmp {n:e}, {itrmax:e}",
+            "jg 4f",
+            "ucomisd {fx2n}, qword ptr [{bp} + 120]",
+            "jbe 3f",
+            "movsd qword ptr [{bp} + 72], {fx2n}",
+            "fld st(0)",
+            "fmul qword ptr [{bp} + 80]",
+            "fdiv qword ptr [{bp} + 72]",
+            "fstp qword ptr [{bp} + 72]",
+            "movsd {t1}, qword ptr [{bp} + 96]",
+            "ucomisd {t1}, qword ptr [{bp} + 72]",
+            "jb 3f",
+            "fld qword ptr [{bp} + 64]",
+            "fld st(4)",
+            "fmul qword ptr [{bp} + 104]",
+            "fucomip st(0), st(1)",
+            "fstp st(0)",
+            "jae 4f",
+            "3:",
+            "cvtsi2sd {t1}, {n:e}",
+            "movsd {t2}, qword ptr [{bp} + 88]",
+            "divsd {t2}, {t1}",
+            "movsd qword ptr [{bp} + 72], {t2}",
+            "fxch st(1)",
+            "fmul qword ptr [{bp} + 72]",
+            "fadd st(2), st(0)",
+            "fxch st(1)",
+            "movsd {t2}, qword ptr [{bp} + 80]",
+            "divsd {t2}, {f2n}",
+            "movsd qword ptr [{bp} + 72], {t2}",
+            "fmul qword ptr [{bp} + 72]",
+            "fld st(0)",
+            "fmul st(0), st(3)",
+            "fstp qword ptr [{bp} + 64]",
+            "fxch st(3)",
+            "fadd qword ptr [{bp} + 64]",
+            "fxch st(3)",
+            "inc {n:e}",
+            "addsd {f2n}, qword ptr [{bp} + 112]",
+            "addsd {fx2n}, qword ptr [{bp} + 112]",
+            "jmp 2b",
+            "4:",
+            "fstp st(0)",
+            "fstp st(0)",
+            "fstp st(0)",
+            "fstp tbyte ptr [{bp}]",
+            bp = in(reg) &mut buf,
+            n = inout(reg) n,
+            itrmax = in(reg) itrmax,
+            f2n = inout(xmm_reg) f_2n => _,
+            fx2n = inout(xmm_reg) f_x_2n => _,
+            t1 = out(xmm_reg) _,
+            t2 = out(xmm_reg) _,
+        );
+        (buf.ans, n)
     }
 }
 
@@ -598,22 +1278,26 @@ mod imp {
 }
 
 impl LDouble {
-    pub const ZERO: LDouble = LDouble([0; 16]);
+    pub const ZERO: LDouble = LDouble([0; 10]);
     /// 1.0: significand 0x8000000000000000, biased exponent 0x3fff (the
     /// x87 encoding, on every platform).
-    pub const ONE: LDouble = LDouble([0, 0, 0, 0, 0, 0, 0, 0x80, 0xff, 0x3f, 0, 0, 0, 0, 0, 0]);
+    pub const ONE: LDouble = LDouble([0, 0, 0, 0, 0, 0, 0, 0x80, 0xff, 0x3f]);
 
     /// The 16 bytes a C `long double` occupies (`writeBin` size 16). The
-    /// x87 store writes 10; the tail is whatever the slot held, which in
-    /// connections.c's `static long double ld1` is zero.
+    /// 10-byte x87 value sits at offset 0 and the 6-byte tail is zeroed,
+    /// matching GNU R's `static long double ld1` in connections.c.
     #[inline]
     pub fn to_bytes(self) -> [u8; 16] {
-        self.0
+        let mut b = [0u8; 16];
+        b[..10].copy_from_slice(&self.0);
+        b
     }
 
     #[inline]
     pub fn from_bytes(b: [u8; 16]) -> LDouble {
-        LDouble(b)
+        let mut raw = [0u8; 10];
+        raw.copy_from_slice(&b[..10]);
+        LDouble(raw)
     }
 
     #[inline]
@@ -733,6 +1417,32 @@ impl LDouble {
         imp::cmp(self, self) == 2
     }
 
+    /// Convert to `f64`, clamping finite values with `|self| > f64::MAX` to
+    /// `±Inf` (GNU R's `summary.c:rsum` / `rprod` overflow clamp).
+    #[inline]
+    pub fn to_f64_clamped(self) -> f64 {
+        // Biased exponent of f64::MAX is 16383 + 1023 = 0x43fe. Any value
+        // with exponent < 0x43fe has |self| < 2^1023 < f64::MAX (and is
+        // finite and non-NaN), so no clamp check is needed.
+        let exp = u16::from_le_bytes([self.0[8], self.0[9]]) & 0x7fff;
+        if exp < 0x43fe {
+            return self.to_f64();
+        }
+        self.to_f64_clamped_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn to_f64_clamped_slow(self) -> f64 {
+        if self.cmp_f64(f64::MAX) == 1 {
+            f64::INFINITY
+        } else if self.cmp_f64(-f64::MAX) == -1 {
+            f64::NEG_INFINITY
+        } else {
+            self.to_f64()
+        }
+    }
+
     /// Compare: -1, 0, 1, or 2 for unordered.
     #[inline]
     pub(crate) fn cmp_code(&self, other: &LDouble) -> i32 {
@@ -777,6 +1487,264 @@ impl LDouble {
     pub fn add_each(acc: &mut [LDouble], xs: &[f64]) {
         imp::add_each(acc, xs)
     }
+
+    /// Compare `self` with an `f64`: -1, 0, 1, or 2 for unordered.
+    #[inline]
+    pub(crate) fn cmp_f64(&self, other: f64) -> i32 {
+        imp::cmp_f64(self, other)
+    }
+
+    /// R: nmath/phyper.c:pdhyper inner loop.
+    pub(crate) fn pdhyper_sum(x: f64, nb_m_n: f64, n1: f64, nr1: f64) -> f64 {
+        #[cfg(all(target_arch = "x86_64", not(feature = "soft-ldouble")))]
+        {
+            imp::pdhyper_sum(x, nb_m_n, n1, nr1)
+        }
+        #[cfg(any(not(target_arch = "x86_64"), feature = "soft-ldouble"))]
+        {
+            let mut x = x;
+            let mut sum = LDouble::ZERO;
+            let mut term = LDouble::ONE;
+            while x > 0.0 && term >= sum * f64::EPSILON {
+                term *= x * (nb_m_n + x) / (n1 - x) / (nr1 - x);
+                sum += term;
+                x -= 1.0;
+            }
+            sum.to_f64()
+        }
+    }
+
+    /// R: nmath/dnbeta.c:dnbeta inner left+right sum.
+    pub(crate) fn dnbeta_sum(k_max: f64, a: f64, b: f64, dx2: f64, eps: f64) -> LDouble {
+        #[cfg(all(target_arch = "x86_64", not(feature = "soft-ldouble")))]
+        {
+            imp::dnbeta_sum(k_max, a, b, dx2, eps)
+        }
+        #[cfg(any(not(target_arch = "x86_64"), feature = "soft-ldouble"))]
+        {
+            let mut sum = LDouble::ONE;
+            let mut term = LDouble::ONE;
+            let mut k = k_max;
+            while k > 0.0 && term > sum * eps {
+                k -= 1.0;
+                let q = (k + 1.0) * (k + a) / (k + a + b) / dx2;
+                term *= q;
+                sum += term;
+            }
+            term = LDouble::ONE;
+            k = k_max;
+            loop {
+                let q = dx2 * (k + a + b) / (k + a) / (k + 1.0);
+                k += 1.0;
+                term *= q;
+                sum += term;
+                if !(term > sum * eps) {
+                    break;
+                }
+            }
+            sum
+        }
+    }
+
+    /// R: nmath/dnchisq.c:dnchisq upper + lower tail sum.
+    pub(crate) fn dnchisq_sum(mid: f64, dfmid: f64, imax: f64, x2: f64, eps: f64) -> f64 {
+        #[cfg(all(target_arch = "x86_64", not(feature = "soft-ldouble")))]
+        {
+            imp::dnchisq_sum(mid, dfmid, imax, x2, eps)
+        }
+        #[cfg(any(not(target_arch = "x86_64"), feature = "soft-ldouble"))]
+        {
+            let mut sum = LDouble::from_f64(mid);
+            let mut term = LDouble::from_f64(mid);
+            let mut df = dfmid;
+            let mut i = imax;
+            loop {
+                i += 1.0;
+                let q = x2 / i / df;
+                df += 2.0;
+                term *= q;
+                sum += term;
+                if !(q >= 1.0 || (term * q).cmp_f64((1.0 - q) * eps) == 1 || term > sum * 1e-10) {
+                    break;
+                }
+            }
+            term = LDouble::from_f64(mid);
+            df = dfmid;
+            i = imax;
+            while i != 0.0 {
+                df -= 2.0;
+                let q = i * df / x2;
+                i -= 1.0;
+                term *= q;
+                sum += term;
+                if q < 1.0 && matches!((term * q).cmp_f64((1.0 - q) * eps), -1 | 0) {
+                    break;
+                }
+            }
+            sum.to_f64()
+        }
+    }
+
+    /// R: nmath/pnbeta.c:pnbeta_raw recurrence loop.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn pnbeta_loop(
+        ans: LDouble,
+        sumq: LDouble,
+        q: LDouble,
+        gx: LDouble,
+        temp: f64,
+        j: f64,
+        x: f64,
+        a: f64,
+        b: f64,
+        c: f64,
+        errmax: f64,
+        j_max: f64,
+    ) -> (LDouble, f64, f64) {
+        #[cfg(all(target_arch = "x86_64", not(feature = "soft-ldouble")))]
+        {
+            imp::pnbeta_loop(ans, sumq, q, gx, temp, j, x, a, b, c, errmax, j_max)
+        }
+        #[cfg(any(not(target_arch = "x86_64"), feature = "soft-ldouble"))]
+        {
+            let mut ans = ans;
+            let mut sumq = sumq;
+            let mut q = q;
+            let mut gx = gx;
+            let mut temp = temp;
+            let mut j = j;
+            let mut errbd;
+            loop {
+                j += 1.0;
+                temp -= gx.to_f64();
+                gx *= x * (a + b + j - 1.0) / (a + j);
+                q *= c / j;
+                sumq -= q;
+                let ax = LDouble::from_f64(temp) * q;
+                ans += ax;
+                errbd = ((LDouble::from_f64(temp) - gx) * sumq).to_f64();
+                if !(errbd > errmax && j < j_max) {
+                    break;
+                }
+            }
+            (ans, errbd, j)
+        }
+    }
+
+    /// R: nmath/pnt.c:pnt twin-series convergence loop.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn pnt_loop(
+        tnc: LDouble,
+        s: LDouble,
+        p: LDouble,
+        q: LDouble,
+        xodd: LDouble,
+        godd: LDouble,
+        xeven: LDouble,
+        geven: LDouble,
+        a: f64,
+        b: f64,
+        x: f64,
+        lambda: f64,
+        errmax: f64,
+        itrmax: i32,
+    ) -> (LDouble, i32) {
+        #[cfg(all(target_arch = "x86_64", not(feature = "soft-ldouble")))]
+        {
+            imp::pnt_loop(tnc, s, p, q, xodd, godd, xeven, geven, a, b, x, lambda, errmax, itrmax)
+        }
+        #[cfg(any(not(target_arch = "x86_64"), feature = "soft-ldouble"))]
+        {
+            let mut tnc = tnc;
+            let mut s = s;
+            let mut p = p;
+            let mut q = q;
+            let mut xodd = xodd;
+            let mut godd = godd;
+            let mut xeven = xeven;
+            let mut geven = geven;
+            let mut a = a;
+            let mut it = 1;
+            loop {
+                a += 1.0;
+                xodd -= godd;
+                xeven -= geven;
+                godd *= x * (a + b - 1.0) / a;
+                geven *= x * (a + b - 0.5) / (a + 0.5);
+                p *= lambda / (2.0 * it as f64);
+                q *= lambda / (2.0 * it as f64 + 1.0);
+                tnc = tnc + p * xodd + q * xeven;
+                s -= p;
+                if s.cmp_f64(-1e-10) == -1 {
+                    return (tnc, 1);
+                }
+                if matches!(s.cmp_f64(0.0), -1 | 0) && it > 1 {
+                    return (tnc, 0);
+                }
+                let errbd = (LDouble::from_f64(2.0) * s * (xodd - godd)).to_f64();
+                if errbd.abs() < errmax {
+                    return (tnc, 0);
+                }
+                if it == itrmax {
+                    return (tnc, 2);
+                }
+                it += 1;
+            }
+        }
+    }
+
+    /// R: nmath/pnchisq.c:pnchisq_raw main series loop (`!lam_sml && !t_sml`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn pnchisq_hot_loop(
+        ans: LDouble,
+        v: LDouble,
+        u: LDouble,
+        t: LDouble,
+        term: f64,
+        n: i32,
+        itrmax: i32,
+        f_2n: f64,
+        f_x_2n: f64,
+        x: f64,
+        lam: f64,
+        errmax: f64,
+        reltol: f64,
+    ) -> (LDouble, i32) {
+        #[cfg(all(target_arch = "x86_64", not(feature = "soft-ldouble")))]
+        {
+            imp::pnchisq_hot_loop(ans, v, u, t, term, n, itrmax, f_2n, f_x_2n, x, lam, errmax, reltol)
+        }
+        #[cfg(any(not(target_arch = "x86_64"), feature = "soft-ldouble"))]
+        {
+            let mut ans = ans;
+            let mut v = v;
+            let mut u = u;
+            let mut t = t;
+            let mut term = term;
+            let mut n = n;
+            let mut f_2n = f_2n;
+            let mut f_x_2n = f_x_2n;
+            while n <= itrmax {
+                if f_x_2n > 0.0 {
+                    let bound = (t * x / f_x_2n).to_f64();
+                    let is_b = bound <= errmax;
+                    let is_r = LDouble::from_f64(term) <= ans * reltol;
+                    if is_b && is_r {
+                        break;
+                    }
+                }
+                u *= lam / n as f64;
+                v += u;
+                t *= x / f_2n;
+                term = (v * t).to_f64();
+                ans += term;
+                n += 1;
+                f_2n += 2.0;
+                f_x_2n += 2.0;
+            }
+            (ans, n)
+        }
+    }
 }
 
 impl From<f64> for LDouble {
@@ -792,7 +1760,7 @@ impl Default for LDouble {
 }
 
 macro_rules! ops {
-    ($tr:ident, $m:ident, $atr:ident, $am:ident, $f:path) => {
+    ($tr:ident, $m:ident, $atr:ident, $am:ident, $f:path, $f64:path) => {
         impl std::ops::$tr for LDouble {
             type Output = LDouble;
             #[inline]
@@ -804,7 +1772,7 @@ macro_rules! ops {
             type Output = LDouble;
             #[inline]
             fn $m(self, rhs: f64) -> LDouble {
-                $f(&self, &LDouble::from_f64(rhs))
+                $f64(&self, rhs)
             }
         }
         impl std::ops::$atr for LDouble {
@@ -816,16 +1784,16 @@ macro_rules! ops {
         impl std::ops::$atr<f64> for LDouble {
             #[inline]
             fn $am(&mut self, rhs: f64) {
-                *self = $f(self, &LDouble::from_f64(rhs));
+                *self = $f64(self, rhs);
             }
         }
     };
 }
 
-ops!(Add, add, AddAssign, add_assign, imp::add);
-ops!(Sub, sub, SubAssign, sub_assign, imp::sub);
-ops!(Mul, mul, MulAssign, mul_assign, imp::mul);
-ops!(Div, div, DivAssign, div_assign, imp::div);
+ops!(Add, add, AddAssign, add_assign, imp::add, imp::add_f64);
+ops!(Sub, sub, SubAssign, sub_assign, imp::sub, imp::sub_f64);
+ops!(Mul, mul, MulAssign, mul_assign, imp::mul, imp::mul_f64);
+ops!(Div, div, DivAssign, div_assign, imp::div, imp::div_f64);
 
 impl PartialEq for LDouble {
     fn eq(&self, other: &LDouble) -> bool {
@@ -930,6 +1898,47 @@ mod tests {
             assert_eq!(bits(m.sum_dev(xs)), bits(t), "sum_dev n={n}");
         }
     }
+
+    #[test]
+    fn to_f64_clamped_boundaries() {
+        let ref_clamped = |x: LDouble| {
+            if x > LDouble::from_f64(f64::MAX) {
+                f64::INFINITY
+            } else if x < LDouble::from_f64(-f64::MAX) {
+                f64::NEG_INFINITY
+            } else {
+                x.to_f64()
+            }
+        };
+        // Just above f64::MAX (within 0.5 ulp, where to_f64() rounds back down
+        // to f64::MAX while to_f64_clamped() must return +/-Inf).
+        let eps_hi = LDouble::from_f64(f64::from_bits(0x7c80_0000_0000_0000)); // 2^969 = 0.25 * ulp(f64::MAX)
+        let just_over = LDouble::from_f64(f64::MAX) + eps_hi;
+        let just_under = LDouble::from_f64(-f64::MAX) - eps_hi;
+        let cases = [
+            LDouble::ZERO,
+            LDouble::from_f64(-0.0),
+            LDouble::from_f64(1.5),
+            LDouble::from_f64(-1.5),
+            LDouble::from_f64(f64::MIN_POSITIVE),
+            LDouble::from_f64(f64::MAX),
+            LDouble::from_f64(-f64::MAX),
+            just_over,
+            just_under,
+            LDouble::from_f64(f64::MAX) * 2.0,
+            LDouble::from_f64(-f64::MAX) * 2.0,
+            LDouble::from_f64(f64::INFINITY),
+            LDouble::from_f64(f64::NEG_INFINITY),
+            LDouble::from_f64(f64::NAN),
+            LDouble::from_f64(f64::from_bits(0x7ff0_0000_0000_07a2)), // NA_REAL
+        ];
+        assert_eq!(just_over.to_f64(), f64::MAX);
+        assert_eq!(just_over.to_f64_clamped(), f64::INFINITY);
+        assert_eq!(just_under.to_f64_clamped(), f64::NEG_INFINITY);
+        for x in cases {
+            assert_eq!(x.to_f64_clamped().to_bits(), ref_clamped(x).to_bits());
+        }
+    }
 }
 
 /// Property tests: the software 80-bit implementation must agree with
@@ -948,7 +1957,7 @@ mod x87_vs_soft {
         std::env::var("ROBIGO_LDPROP_N").ok().and_then(|v| v.parse().ok()).unwrap_or(1_000_000)
     }
 
-    fn bits(x: &LDouble) -> [u8; 16] {
+    fn bits(x: &LDouble) -> [u8; 10] {
         x.0
     }
 
@@ -1749,6 +2758,272 @@ mod x87_vs_soft {
             }
             drop(check);
             tally.finish();
+        }
+    }
+
+    #[test]
+    fn f64_ops_and_cmp_match_soft() {
+        let f64_vals = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            0.5,
+            1e-308,
+            f64::MIN_POSITIVE,
+            f64::from_bits(1),
+            f64::MAX,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            crate::NA_REAL,
+        ];
+        for a in edges() {
+            if matches!(soft::class(&a).0, soft::Class::PseudoNan | soft::Class::Unnormal) {
+                continue;
+            }
+            for &b in &f64_vals {
+                assert_eq!(bits(&imp::add_f64(&a, b)), bits(&soft::add_f64(&a, b)), "add_f64({}, {b:?})", hex(&a));
+                assert_eq!(bits(&imp::sub_f64(&a, b)), bits(&soft::sub_f64(&a, b)), "sub_f64({}, {b:?})", hex(&a));
+                assert_eq!(bits(&imp::mul_f64(&a, b)), bits(&soft::mul_f64(&a, b)), "mul_f64({}, {b:?})", hex(&a));
+                assert_eq!(bits(&imp::div_f64(&a, b)), bits(&soft::div_f64(&a, b)), "div_f64({}, {b:?})", hex(&a));
+                assert_eq!(imp::cmp_f64(&a, b), soft::cmp_f64(&a, b), "cmp_f64({}, {b:?})", hex(&a));
+            }
+        }
+    }
+
+    #[test]
+    fn fused_nmath_kernels_match_scalar_bit_for_bit() {
+        // 1. pdhyper_sum
+        for &(x, nr, nb, n) in &[
+            (0.0, 500.0, 500.0, 200.0),
+            (1.0, 500.0, 500.0, 200.0),
+            (50.0, 500.0, 500.0, 200.0),
+            (100.0, 500.0, 500.0, 200.0),
+            (20.0, 100.0, 50.0, 40.0),
+            (f64::NAN, 10.0, 10.0, 5.0),
+        ] {
+            let mut sx = x;
+            let mut sum = LDouble::ZERO;
+            let mut term = LDouble::ONE;
+            let nb_m_n = nb - n;
+            let n1 = n + 1.0;
+            let nr1 = nr + 1.0;
+            while sx > 0.0 && term >= sum * f64::EPSILON {
+                term *= sx * (nb_m_n + sx) / (n1 - sx) / (nr1 - sx);
+                sum += term;
+                sx -= 1.0;
+            }
+            let got = imp::pdhyper_sum(x, nb_m_n, n1, nr1);
+            assert_eq!(got.to_bits(), sum.to_f64().to_bits(), "pdhyper_sum({x}, {nr}, {nb}, {n})");
+        }
+
+        // 2. dnbeta_sum
+        for &(k_max, a, b, dx2) in &[(0.0, 2.0, 3.0, 0.5), (5.0, 5.0, 5.0, 2.5), (40.0, 1.5, 2.5, 50.0)] {
+            let eps = 1e-15;
+            let mut sum = LDouble::ONE;
+            let mut term = LDouble::ONE;
+            let mut k = k_max;
+            while k > 0.0 && term > sum * eps {
+                k -= 1.0;
+                term *= (k + 1.0) * (k + a) / (k + a + b) / dx2;
+                sum += term;
+            }
+            term = LDouble::ONE;
+            k = k_max;
+            loop {
+                let q = dx2 * (k + a + b) / (k + a) / (k + 1.0);
+                k += 1.0;
+                term *= q;
+                sum += term;
+                if !(term > sum * eps) {
+                    break;
+                }
+            }
+            let got = imp::dnbeta_sum(k_max, a, b, dx2, eps);
+            assert_eq!(bits(&got), bits(&sum), "dnbeta_sum({k_max}, {a}, {b}, {dx2})");
+        }
+
+        // 3. dnchisq_sum
+        for &(mid, dfmid, imax, x2) in &[(0.05, 10.0, 0.0, 25.0), (0.02, 20.0, 5.0, 50.0), (1e-12, 100.0, 45.0, 500.0)]
+        {
+            let eps = 5e-15;
+            let mut sum = LDouble::from_f64(mid);
+            let mut term = LDouble::from_f64(mid);
+            let mut df = dfmid;
+            let mut i = imax;
+            loop {
+                i += 1.0;
+                let q = x2 / i / df;
+                df += 2.0;
+                term *= q;
+                sum += term;
+                if !(q >= 1.0 || term * q > LDouble::from_f64((1.0 - q) * eps) || term > sum * 1e-10) {
+                    break;
+                }
+            }
+            term = LDouble::from_f64(mid);
+            df = dfmid;
+            i = imax;
+            while i != 0.0 {
+                df -= 2.0;
+                let q = i * df / x2;
+                i -= 1.0;
+                term *= q;
+                sum += term;
+                if q < 1.0 && term * q <= LDouble::from_f64((1.0 - q) * eps) {
+                    break;
+                }
+            }
+            let got = imp::dnchisq_sum(mid, dfmid, imax, x2, eps);
+            assert_eq!(got.to_bits(), sum.to_f64().to_bits(), "dnchisq_sum({mid}, {dfmid}, {imax}, {x2})");
+        }
+
+        // 4. pnbeta_loop
+        for &(x, a, b, ncp) in &[(0.5f64, 5.0f64, 5.0f64, 10.0f64), (0.9, 2.0, 3.0, 50.0), (0.2, 5.0, 5.0, 200.0)] {
+            let c = ncp / 2.0;
+            let x0 = (c - 7.0 * c.sqrt()).max(0.0).floor();
+            let a0 = a + x0;
+            let l_beta = crate::gamma::lbeta(a0, b);
+            let (temp0, _, _) = crate::toms708::bratio(a0, b, x, 1.0 - x, false);
+            let gx0 = LDouble::from_f64((a0 * x.ln() + b * (1.0 - x).ln() - l_beta - a0.ln()).exp());
+            let q0 = LDouble::from_f64(if a0 > a {
+                (-c + x0 * c.ln() - crate::gamma::lgammafn(x0 + 1.0)).exp()
+            } else {
+                (-c).exp()
+            });
+            let sumq0 = LDouble::ONE - q0;
+            let ans0 = q0 * temp0;
+            let mut ans = ans0;
+            let mut sumq = sumq0;
+            let mut q = q0;
+            let mut gx = gx0;
+            let mut temp = temp0;
+            let mut j = x0.floor();
+            let mut errbd;
+            loop {
+                j += 1.0;
+                temp -= gx.to_f64();
+                gx *= x * (a + b + j - 1.0) / (a + j);
+                q *= c / j;
+                sumq -= q;
+                ans += LDouble::from_f64(temp) * q;
+                errbd = ((LDouble::from_f64(temp) - gx) * sumq).to_f64();
+                if !(errbd > 1e-9 && j < 10000.0 + x0) {
+                    break;
+                }
+            }
+            let (g_ans, g_err, g_j) =
+                imp::pnbeta_loop(ans0, sumq0, q0, gx0, temp0, x0.floor(), x, a, b, c, 1e-9, 10000.0 + x0);
+            assert_eq!(bits(&g_ans), bits(&ans), "pnbeta_loop ans ({x}, {a}, {b}, {ncp})");
+            assert_eq!(g_err.to_bits(), errbd.to_bits(), "pnbeta_loop errbd");
+            assert_eq!(g_j.to_bits(), j.to_bits(), "pnbeta_loop j");
+        }
+
+        // 5. pnt_loop
+        for &(t, df, ncp) in &[(2.0f64, 10.0f64, 5.0f64), (10.0, 5.0, 15.0), (40.0, 10.0, 38.5), (0.01, 20.0, 0.5)] {
+            let mut x = t * t;
+            let rxb = (df / (x + df)).powf(0.5 * df);
+            x = x / (x + df);
+            let lambda = ncp * ncp;
+            let p0 = LDouble::from_f64(0.5 * (-0.5 * lambda).exp());
+            let q0 = LDouble::from_f64(crate::M_SQRT_2DPI) * p0 * ncp;
+            let mut s0 = LDouble::from_f64(0.5) - p0;
+            if s0.cmp_f64(1e-7) == -1 {
+                s0 = LDouble::from_f64(-0.5 * crate::expm1(-0.5 * lambda));
+            }
+            let a0 = 0.5;
+            let b = 0.5 * df;
+            let albeta = crate::M_LN_SQRT_PI + crate::gamma::lgammafn(b) - crate::gamma::lgammafn(0.5 + b);
+            let xodd0 = LDouble::from_f64(crate::beta::pbeta(x, a0, b, true, false));
+            let godd0 = LDouble::from_f64(2.0 * rxb * (a0 * x.ln() - albeta).exp());
+            let tnc0 = LDouble::from_f64(b * x);
+            let xeven0 = if tnc0.cmp_f64(f64::EPSILON) == -1 { tnc0 } else { LDouble::from_f64(1.0 - rxb) };
+            let geven0 = tnc0 * rxb;
+            let tnc_init = p0 * xodd0 + q0 * xeven0;
+
+            let (mut tnc, mut s, mut p, mut q, mut xodd, mut godd, mut xeven, mut geven, mut a) =
+                (tnc_init, s0, p0, q0, xodd0, godd0, xeven0, geven0, a0);
+            let mut it = 1;
+            let want_status = loop {
+                a += 1.0;
+                xodd -= godd;
+                xeven -= geven;
+                godd *= x * (a + b - 1.0) / a;
+                geven *= x * (a + b - 0.5) / (a + 0.5);
+                p *= lambda / (2.0 * it as f64);
+                q *= lambda / (2.0 * it as f64 + 1.0);
+                tnc = tnc + p * xodd + q * xeven;
+                s -= p;
+                if s.cmp_f64(-1e-10) == -1 {
+                    break 1;
+                }
+                if matches!(s.cmp_f64(0.0), -1 | 0) && it > 1 {
+                    break 0;
+                }
+                if (LDouble::from_f64(2.0) * s * (xodd - godd)).to_f64().abs() < 1e-12 {
+                    break 0;
+                }
+                if it == 1000 {
+                    break 2;
+                }
+                it += 1;
+            };
+            let (g_tnc, g_status) =
+                imp::pnt_loop(tnc_init, s0, p0, q0, xodd0, godd0, xeven0, geven0, a0, b, x, lambda, 1e-12, 1000);
+            assert_eq!(g_status, want_status, "pnt_loop status ({t}, {df}, {ncp})");
+            assert_eq!(bits(&g_tnc), bits(&tnc), "pnt_loop tnc ({t}, {df}, {ncp})");
+        }
+
+        // 6. pnchisq_hot_loop
+        for &(x, f, theta) in &[(100.0f64, 10.0f64, 100.0f64), (150.0, 20.0, 85.0), (200.0, 5.0, 120.0)] {
+            let lam = 0.5 * theta;
+            let u0 = LDouble::from_f64((-lam).exp());
+            let v0 = u0;
+            let x2 = 0.5 * x;
+            let f2 = 0.5 * f;
+            let lt = f2 * x2.ln() - x2 - crate::gamma::lgammafn(f2 + 1.0);
+            let t0 = crate::ldmath::expl(LDouble::from_f64(lt));
+            let term0 = (v0 * t0).to_f64();
+            let ans0 = LDouble::from_f64(term0);
+
+            let (mut ans, mut v, mut u, mut t, mut term) = (ans0, v0, u0, t0, term0);
+            let mut n = 1;
+            let mut f_2n = f + 2.0;
+            let mut f_x_2n = f - x + 2.0;
+            while n <= 100000 {
+                if f_x_2n > 0.0 {
+                    let bound = (t * x / f_x_2n).to_f64();
+                    if bound <= 1e-12 && LDouble::from_f64(term) <= ans * (8.0 * f64::EPSILON) {
+                        break;
+                    }
+                }
+                u *= lam / n as f64;
+                v += u;
+                t *= x / f_2n;
+                term = (v * t).to_f64();
+                ans += term;
+                n += 1;
+                f_2n += 2.0;
+                f_x_2n += 2.0;
+            }
+            let (g_ans, g_n) = imp::pnchisq_hot_loop(
+                ans0,
+                v0,
+                u0,
+                t0,
+                term0,
+                1,
+                100000,
+                f + 2.0,
+                f - x + 2.0,
+                x,
+                lam,
+                1e-12,
+                8.0 * f64::EPSILON,
+            );
+            assert_eq!(g_n, n, "pnchisq_hot_loop n ({x}, {f}, {theta})");
+            assert_eq!(bits(&g_ans), bits(&ans), "pnchisq_hot_loop ans ({x}, {f}, {theta})");
         }
     }
 }

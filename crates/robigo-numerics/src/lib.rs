@@ -239,7 +239,6 @@ mod libm {
         pub safe fn lgamma_r(x: f64, sign: &mut i32) -> f64;
         pub safe fn logb(x: f64) -> f64;
         pub safe fn ldexp(x: f64, e: i32) -> f64;
-        pub safe fn nearbyint(x: f64) -> f64;
         pub safe fn expm1(x: f64) -> f64;
         pub safe fn log1p(x: f64) -> f64;
         pub safe fn acosh(x: f64) -> f64;
@@ -383,7 +382,7 @@ pub fn ldexp(x: f64, e: i32) -> f64 {
 /// C `nearbyint` in the default rounding mode (ties to even).
 #[inline]
 pub fn nearbyint(x: f64) -> f64 {
-    libm::nearbyint(x)
+    x.round_ties_even()
 }
 
 #[inline]
@@ -878,6 +877,29 @@ mod tests {
         assert_eq!(logb(8.0), 3.0);
         assert_eq!(nearbyint(2.5), 2.0);
         assert_eq!(nearbyint(3.5), 4.0);
+        assert_eq!(r_forceint(-2.5), -2.0);
+        assert_eq!(r_forceint(-1.5), -2.0);
+        assert_eq!(r_forceint(-0.5).to_bits(), (-0.0f64).to_bits());
+        assert_eq!(r_forceint(0.5).to_bits(), 0.0f64.to_bits());
+        assert_eq!(r_forceint(-0.3).to_bits(), (-0.0f64).to_bits());
+        assert_eq!(r_forceint(f64::INFINITY), f64::INFINITY);
+        assert_eq!(r_forceint(f64::NEG_INFINITY), f64::NEG_INFINITY);
+        assert!(r_forceint(NA_REAL).is_nan());
+        assert_eq!(r_forceint(NA_REAL).to_bits() as u32, 1954);
+        // Constant-power multiplication matches ldexp across subnormals & extremes.
+        for &v in &[0.0, -0.0, f64::from_bits(1), f64::MIN_POSITIVE, 1.5, f64::MAX, f64::INFINITY, NA_REAL] {
+            for &(k, p) in
+                &[(-16, 1.0 / 65536.0), (-4, 0.0625), (-2, 0.25), (-1, 0.5), (1, 2.0), (4, 16.0), (16, 65536.0)]
+            {
+                let got = v * p;
+                let want = ldexp(v, k);
+                if want.is_nan() {
+                    assert!(got.is_nan());
+                } else {
+                    assert_eq!(got.to_bits(), want.to_bits(), "v={v:?}, k={k}");
+                }
+            }
+        }
     }
 
     #[test]

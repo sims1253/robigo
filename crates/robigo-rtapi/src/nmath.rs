@@ -262,15 +262,19 @@ pub unsafe extern "C" fn Rf_dpsifn(
     }
 }
 
-/// `signrank_free()`: robigo-numerics uses stack/per-call buffers, nothing to free.
+/// `signrank_free()`: release cached signed-rank DP table.
 // R: nmath/signrank.c:signrank_free
 #[unsafe(no_mangle)]
-pub extern "C" fn signrank_free() {}
+pub extern "C" fn signrank_free() {
+    signrank::signrank_free();
+}
 
-/// `wilcox_free()`: robigo-numerics uses stack/per-call buffers, nothing to free.
+/// `wilcox_free()`: release cached Wilcoxon DP table.
 // R: nmath/wilcox.c:wilcox_free
 #[unsafe(no_mangle)]
-pub extern "C" fn wilcox_free() {}
+pub extern "C" fn wilcox_free() {
+    wilcox::wilcox_free();
+}
 
 // ---- Entries (may warn, error, or allocate) ---------------------------------
 

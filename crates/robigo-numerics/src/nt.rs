@@ -1,7 +1,6 @@
 //! The noncentral t distribution: dnt.c, pnt.c, qnt.c.
 
 use super::gamma::lgammafn;
-use super::ldmath::{eq, gt, le, lt};
 use super::ldouble::LDouble;
 use super::*;
 
@@ -88,81 +87,50 @@ pub fn pnt(t: f64, df: f64, ncp: f64, lower_tail: bool, log_p: bool) -> f64 {
     let tnc = if x > 0.0 {
         // <==>  t != 0
         let lambda = del * del;
-        let mut p = LDouble::from_f64(0.5 * (-0.5 * lambda).exp());
-        if eq(p, LDouble::from_f64(0.0)) {
+        let p = LDouble::from_f64(0.5 * (-0.5 * lambda).exp());
+        if p.cmp_f64(0.0) == 0 {
             // underflow!
             // ========== really use another algorithm for this case !!!
             ml_warning(ME_UNDERFLOW, "pnt");
             ml_warning(ME_RANGE, "pnt"); // |ncp| too large
             return r_dt_0(lower_tail, log_p);
         }
-        let mut q = LDouble::from_f64(M_SQRT_2DPI) * p * del;
+        let q = LDouble::from_f64(M_SQRT_2DPI) * p * del;
         let mut s = LDouble::from_f64(0.5) - p;
         // s = 0.5 - p = 0.5*(1 - exp(-.5 L)) = -0.5*expm1(-.5 L))
-        if lt(s, LDouble::from_f64(1e-7)) {
+        if s.cmp_f64(1e-7) == -1 {
             s = LDouble::from_f64(-0.5 * expm1(-0.5 * lambda));
         }
-        let mut a = 0.5;
+        let a = 0.5;
         let b = 0.5 * df;
         // rxb = (1 - x) ^ b   [ ~= 1 - b*x for tiny x --> see 'xeven' below]
         //       where '(1 - x)' =: rxb {accurately!} above
         rxb = rxb.powf(b);
         let albeta = M_LN_SQRT_PI + lgammafn(b) - lgammafn(0.5 + b);
-        let mut xodd = LDouble::from_f64(super::beta::pbeta(x, a, b, true, false));
-        let mut godd = LDouble::from_f64(2.0 * rxb * (a * x.ln() - albeta).exp());
-        let mut xeven;
-        let mut geven;
+        let xodd = LDouble::from_f64(super::beta::pbeta(x, a, b, true, false));
+        let godd = LDouble::from_f64(2.0 * rxb * (a * x.ln() - albeta).exp());
         let tnc0 = LDouble::from_f64(b * x);
-        if lt(tnc0, LDouble::from_f64(DBL_EPSILON)) {
-            xeven = tnc0;
-        } else {
-            xeven = LDouble::from_f64(1.0 - rxb);
-        }
-        geven = tnc0 * rxb;
-        let mut tnc = p * xodd + q * xeven;
+        let xeven = if tnc0.cmp_f64(DBL_EPSILON) == -1 { tnc0 } else { LDouble::from_f64(1.0 - rxb) };
+        let geven = tnc0 * rxb;
+        let tnc = p * xodd + q * xeven;
 
         // repeat until convergence or iteration limit
-        let mut it = 1;
-        loop {
-            a += 1.0;
-            xodd -= godd;
-            xeven -= geven;
-            godd *= x * (a + b - 1.0) / a;
-            geven *= x * (a + b - 0.5) / (a + 0.5);
-            p *= lambda / (2.0 * it as f64);
-            q *= lambda / (2.0 * it as f64 + 1.0);
-            tnc = tnc + p * xodd + q * xeven;
-            s -= p;
-            // R 2.4.0 added test for rounding error here.
-            if lt(s, LDouble::from_f64(-1e-10)) {
-                // happens e.g. for (t,df,ncp)=(40,10,38.5), after 799 it.
-                ml_warning(ME_PRECISION, "pnt");
-                break;
-            }
-            if le(s, LDouble::from_f64(0.0)) && it > 1 {
-                break;
-            }
-            let errbd = (LDouble::from_f64(2.0) * s * (xodd - godd)).to_f64();
-            if errbd.abs() < ERRMAX {
-                break; // convergence
-            }
-            if it == ITRMAX {
-                // non-convergence:
-                ml_warning(ME_NOCONV, "pnt");
-                break;
-            }
-            it += 1;
+        let (tnc, status) = LDouble::pnt_loop(tnc, s, p, q, xodd, godd, xeven, geven, a, b, x, lambda, ERRMAX, ITRMAX);
+        if status == 1 {
+            ml_warning(ME_PRECISION, "pnt");
+        } else if status == 2 {
+            ml_warning(ME_NOCONV, "pnt");
         }
         tnc
     } else {
         // x = t = 0
-        LDouble::from_f64(0.0)
+        LDouble::ZERO
     };
 
-    let tnc = tnc + LDouble::from_f64(super::norm::pnorm(-del, 0.0, 1.0, true, false));
+    let tnc = tnc + super::norm::pnorm(-del, 0.0, 1.0, true, false);
 
     let lower_tail = lower_tail != negdel; // xor
-    if gt(tnc, LDouble::from_f64(1.0 - 1e-10)) && lower_tail {
+    if tnc.cmp_f64(1.0 - 1e-10) == 1 && lower_tail {
         ml_warning(ME_PRECISION, "pnt{final}");
     }
 
