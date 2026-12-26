@@ -812,6 +812,10 @@ pub(crate) unsafe fn store_element(
             if !grown {
                 return Store::No;
             }
+        } else if !matches!(elt, Elt::Other) {
+            // (what `sort` recorded of the elements ends with the store, as
+            // it does when the vector grows; a list records nothing)
+            x.clear_sorted_meta();
         }
         match elt {
             Elt::Real(v) => *(x.std_data() as *mut f64).add(k) = v,

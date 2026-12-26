@@ -230,13 +230,13 @@ fn prepare_apply_batch<'s>(
     let (nf, x_slot, arg_types, arg_vals) = unsafe { match_apply_formals(cx, fun_sexp, rho, ty0) }?;
     // SAFETY: `fun_sexp` is live and `1 <= nf <= MAX_ARGS`.
     let mut resolved = unsafe { super::closures::resolve_apply_closure(cx, fun_sexp, nf, &arg_types) }?;
-    resolved.fresh_result |= fresh_elements(nf, xx.bind(cx));
+    resolved.fresh_result |= resolved.fresh_or_arg && fresh_elements(nf, xx.bind(cx));
     Some((fun_root, resolved, ty0, x_slot, arg_vals))
 }
 
-/// Whether a closure of `nf` arguments may return the element of `x` it is
-/// called with: `X[[i]]` of an atomic vector is a new object each time, of a
-/// list the list's own. (Any other argument is the caller's.)
+/// Whether the arguments of a closure of `nf` arguments are new objects each
+/// time, which it may return: `X[[i]]` of an atomic vector is one, of a list
+/// the list's own. (Any other argument is the caller's.)
 fn fresh_elements(nf: usize, x: robigo_rtcore::Ref<'_>) -> bool {
     nf == 1 && !matches!(x.view(), robigo_rtcore::View::List(_))
 }
@@ -520,10 +520,10 @@ pub(super) fn try_apply_native_closure<'o>(
     };
     arg_vals[x_slot] = val0;
 
-    let require_fresh = !fresh_elements(nf, x.bind(cx));
+    let fresh_args = fresh_elements(nf, x.bind(cx));
     // SAFETY: `fun_sexp` is rooted, `1 <= nf <= MAX_ARGS`.
     let Some((ret_ty, raw_res, eval_ticks)) =
-        (unsafe { super::closures::try_call_apply_scalars(cx, fun_sexp, nf, &arg_types, &arg_vals, require_fresh) })
+        (unsafe { super::closures::try_call_apply_scalars(cx, fun_sexp, nf, &arg_types, &arg_vals, fresh_args) })
     else {
         return Ok(Some(out));
     };

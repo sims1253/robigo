@@ -82,6 +82,9 @@ struct VarSpec {
     needs_entry: bool,
     named: bool,
     super_assign: bool,
+    /// The loop may store into the vector the variable holds (`x[i] <- v`,
+    /// or `x <- y` copied in place).
+    stored: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1429,6 +1432,7 @@ fn analyze_loop(
             needs_entry,
             named: false,
             super_assign: false,
+            stored: false,
         });
         var_map.insert((sym, slot), idx);
         Some(idx)
@@ -2078,6 +2082,9 @@ fn analyze_loop(
             return Err(RejectReason::UnsupportedType);
         }
         vars[idx].super_assign = true;
+    }
+    for (vi, vs) in vars.iter_mut().enumerate() {
+        vs.stored = vs.written || local_subassign_vars.contains(&vi) || super_subassign_vars.contains(&vi);
     }
 
     // Pass 2: determine every variable's runtime `JType` and assign buffer indices.
@@ -6741,6 +6748,10 @@ fn run_compiled_loop(
                         && binding_writable
                         // SAFETY: `src_vec` is a live standard vector.
                         && unsafe { src_vec.refcnt() <= 1 && (src_vec.extra() & extra::vector::TRACE == 0) };
+                    if writable && vs.stored {
+                        // SAFETY: `src_vec` is a live standard vector.
+                        unsafe { src_vec.clear_sorted_meta() };
+                    }
                     vecs[vs.buf_idx] = VecDesc {
                         // SAFETY: `src_vec` is a non-ALTREP standard vector.
                         data: unsafe { src_vec.std_data() },
@@ -6765,6 +6776,10 @@ fn run_compiled_loop(
                         && binding_writable
                         // SAFETY: `b_val` is a live standard matrix.
                         && unsafe { b_val.refcnt() <= 1 && (b_val.extra() & extra::vector::TRACE == 0) };
+                    if writable && vs.stored {
+                        // SAFETY: `b_val` is a live standard matrix.
+                        unsafe { b_val.clear_sorted_meta() };
+                    }
                     // SAFETY: `probe_sexp_type` verified `dim` is a length-2 `INTSXP`.
                     let (nrow, ncol) = unsafe {
                         let (d, _) = matrix_dim_attrs(cx, b_val.attrib_raw())?;

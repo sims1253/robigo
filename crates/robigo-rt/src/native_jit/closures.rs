@@ -189,6 +189,10 @@ pub(crate) struct CompiledClosure {
     /// rather than forwarding an input argument (preserving `tracemem` / object
     /// identity in `lapply`).
     pub(crate) fresh_result: bool,
+    /// True when the result is fresh or an argument the closure was called
+    /// with, never an object that outlives the call (a free variable's
+    /// value, a constant of a body the AST interpreter runs).
+    pub(crate) fresh_or_arg: bool,
     /// Number of `eval()` ticks the closure body performs in `Profile::Eval`
     /// (`0` for `Profile::Bc`, which ticks `bc_evalcount` inside native code).
     pub(crate) eval_ticks: i32,
@@ -1319,6 +1323,7 @@ pub(crate) struct ResolvedApplyClosure {
     pub(crate) code_stamp: u64,
     pub(crate) ret_ty: JType,
     pub(crate) fresh_result: bool,
+    pub(crate) fresh_or_arg: bool,
     pub(crate) eval_ticks: i32,
 }
 
@@ -1534,7 +1539,18 @@ pub(crate) unsafe fn resolve_apply_closure(
     }
 
     let eng = cx.ext::<super::Engine>().expect("robigo: native JIT engine");
-    let (code_ptr, meta_idx, code_stamp, ret_ty, fresh_result, eval_ticks, eval_depth_req, self_sym, guards_ok) = {
+    let (
+        code_ptr,
+        meta_idx,
+        code_stamp,
+        ret_ty,
+        fresh_result,
+        fresh_or_arg,
+        eval_ticks,
+        eval_depth_req,
+        self_sym,
+        guards_ok,
+    ) = {
         let inner = eng.inner.borrow();
         let Some(ClosureEntry::Compiled(cc)) = inner.closures.get(&key) else {
             return None;
@@ -1549,6 +1565,7 @@ pub(crate) unsafe fn resolve_apply_closure(
             cc.code_stamp,
             cc.ret_ty,
             cc.fresh_result,
+            cc.fresh_or_arg,
             cc.eval_ticks,
             cc.eval_depth_req,
             cc.self_sym,
@@ -1564,7 +1581,7 @@ pub(crate) unsafe fn resolve_apply_closure(
             return None;
         }
     }
-    Some(ResolvedApplyClosure { code_ptr, meta_idx, code_stamp, ret_ty, fresh_result, eval_ticks })
+    Some(ResolvedApplyClosure { code_ptr, meta_idx, code_stamp, ret_ty, fresh_result, fresh_or_arg, eval_ticks })
 }
 
 pub(crate) fn record_apply_stats(cx: &Cx, entries: u64, bails: u64) {
@@ -1579,7 +1596,7 @@ pub(crate) fn record_apply_stats(cx: &Cx, entries: u64, bails: u64) {
 /// and `vapply`) for a pure scalar closure with already-extracted unboxed
 /// arguments `(arg_types[..nargs], arg_vals[..nargs])`.
 ///
-/// When `require_fresh` is true (`lapply`), falls back if the closure can
+/// Unless `fresh_args` (the arguments are new objects), falls back if the closure can
 /// forward an existing input object unchanged (preserving `tracemem` / object
 /// identity).
 ///
@@ -1592,14 +1609,14 @@ pub(crate) unsafe fn try_call_apply_scalars(
     nargs: usize,
     arg_types: &[JType; MAX_ARGS],
     arg_vals: &[u64; MAX_ARGS],
-    require_fresh: bool,
+    fresh_args: bool,
 ) -> Option<(JType, u64, i32)> {
     // SAFETY: caller guarantees `fun` is live and `1 <= nargs <= MAX_ARGS`.
     let resolved = unsafe { resolve_apply_closure(cx, fun, nargs, arg_types) }?;
     if !matches!(resolved.ret_ty, JType::Real | JType::Int | JType::Lgl) {
         return None;
     }
-    if require_fresh && !resolved.fresh_result {
+    if !(resolved.fresh_result || fresh_args && resolved.fresh_or_arg) {
         return None;
     }
     if cx.evalcount().get() + 4 + resolved.eval_ticks > 1000 {
@@ -1829,6 +1846,17 @@ enum SelfArgExpr {
 }
 
 impl SelfArgExpr {
+    /// Whether the value may be a constant of the body itself: a coercion
+    /// and a unary plus may return their argument.
+    fn may_be_const(&self) -> bool {
+        match self {
+            SelfArgExpr::ConstReal(_) | SelfArgExpr::ConstInt(_) | SelfArgExpr::ConstLgl(_) => true,
+            SelfArgExpr::Slot(..) | SelfArgExpr::Binary(..) => false,
+            SelfArgExpr::Builtin(kind, a, _) => !kind.fresh() && a.may_be_const(),
+            SelfArgExpr::Unary(op, a) => *op != MINUSOP && a.may_be_const(),
+        }
+    }
+
     fn ty(&self) -> JType {
         match self {
             SelfArgExpr::ConstReal(_) => JType::Real,
@@ -1879,6 +1907,7 @@ struct ClosurePlan {
     sub_calls: HashMap<usize, SubCallPlan>,
     sub_callee_guards: Vec<SubCalleeGuard>,
     fresh_result: bool,
+    fresh_or_arg: bool,
     reachable: Vec<bool>,
     reg_types_before: Vec<Vec<Option<JType>>>,
     edge_promotes: HashMap<(usize, usize), Vec<Reg>>,
@@ -2140,6 +2169,7 @@ fn compile_ast_apply_closure(
         sub_callees: Vec::new(),
         fresh_result: matches!(expr, SelfArgExpr::Binary(_, _, _) | SelfArgExpr::Unary(MINUSOP, _))
             || matches!(expr, SelfArgExpr::Builtin(kind, _, _) if kind.fresh()),
+        fresh_or_arg: !expr.may_be_const(),
         eval_ticks,
         eval_depth_req,
         watched: cx.watched_changes(),
@@ -2888,6 +2918,49 @@ unsafe fn analyze_closure(
                     }
                 }
                 let fresh_result = !ret_regs.is_empty() && ret_regs.iter().all(|&r| !reg_may_be_input[r]);
+                // Which registers and variables may hold an object that
+                // outlives the call: a free variable's value or what a call
+                // returned, wherever it is copied to. (A scalar constant is a
+                // new object each time: bcEval's LDCONST unboxes it.)
+                let mut reg_kept = vec![false; v.nregs];
+                let mut slot_kept = vec![false; nslots];
+                loop {
+                    let mut grew = false;
+                    let mut mark = |to: &mut bool, from: bool| {
+                        grew |= from && !*to;
+                        *to |= from;
+                    };
+                    for pc in (0..v.nins).filter(|&pc| reachable[pc]) {
+                        // SAFETY: `pc < v.nins`.
+                        let ins = unsafe { v.at(pc) };
+                        let (a, b) = (ins.a as usize, ins.b as usize);
+                        match ins.op {
+                            Op::Call => mark(&mut reg_kept[a], true),
+                            Op::GetVar => {
+                                let kept = ins.f == 0 || slot_kept[ins.f as usize - 1];
+                                mark(&mut reg_kept[a], kept);
+                            }
+                            Op::SetVar => mark(&mut slot_kept[ins.f as usize - 1], reg_kept[a]),
+                            Op::Move => {
+                                let kept = reg_kept[b];
+                                mark(&mut reg_kept[a], kept);
+                            }
+                            Op::Arith1 if ins.g as u8 == PLUSOP => {
+                                let kept = reg_kept[b];
+                                mark(&mut reg_kept[a], kept);
+                            }
+                            Op::CallBuiltin if !builtins[pc].expect("analyzed builtin").fresh() => {
+                                let kept = reg_kept[b..b + ins.c as usize].contains(&true);
+                                mark(&mut reg_kept[a], kept);
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !grew {
+                        break;
+                    }
+                }
+                let fresh_or_arg = !ret_regs.is_empty() && ret_regs.iter().all(|&r| !reg_kept[r]);
                 let reg_types_before: Vec<Vec<Option<JType>>> = reg_in
                     .into_iter()
                     .map(|opt| {
@@ -2908,6 +2981,7 @@ unsafe fn analyze_closure(
                     sub_calls,
                     sub_callee_guards,
                     fresh_result,
+                    fresh_or_arg,
                     reachable,
                     reg_types_before,
                     edge_promotes,
@@ -3758,6 +3832,7 @@ unsafe fn compile_closure_in_active_gen(
         free_scalars: plan.free_scalars.clone(),
         sub_callees: emitted_sub_callees,
         fresh_result: plan.fresh_result,
+        fresh_or_arg: plan.fresh_or_arg,
         eval_ticks: 0,
         eval_depth_req: 0,
         watched: cx.watched_changes(),

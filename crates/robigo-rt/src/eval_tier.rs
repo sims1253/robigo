@@ -149,10 +149,6 @@ struct Names {
     reads: Vec<Sexp>,
     writes: Vec<Sexp>,
     calls: Vec<Sexp>,
-    /// Inside an assignment's target, whose indices run as byte code of
-    /// their own: `warning()` there (`as.integer`'s of a string) would not
-    /// report the assignment.
-    in_target: bool,
 }
 
 fn add(v: &mut Vec<Sexp>, s: Sexp) {
@@ -201,7 +197,6 @@ fn scan<'g>(cx: &'g Cx, e: Ref<'g>, n: &mut Names) -> bool {
                 (b"break" | b"next", args) => args.is_empty(),
                 (b"for" | b"while" | b"repeat" | b"if", _) => false,
                 (b"[", &[x, ref idx @ ..]) => scan(cx, x, n) && scan_index(cx, idx, n),
-                (name, _) if n.in_target && name.starts_with(b"as.") => false,
                 (name, args) => allowed(name) && args.iter().all(|&a| scan(cx, a, n)),
             }
         }
@@ -225,11 +220,7 @@ fn scan_target<'g>(cx: &'g Cx, t: Ref<'g>, n: &mut Names) -> bool {
     if !matches!(c.car().as_sym().map(|f| f.name(cx).bytes()), Some(b"[" | b"[[")) || x.car().sexptype() != SYMSXP {
         return false;
     }
-    // (an index may hold an assignment, with a target of its own)
-    let outer = std::mem::replace(&mut n.in_target, true);
-    let ok = scan(cx, t, n);
-    n.in_target = outer;
-    if !ok {
+    if !scan(cx, t, n) {
         return false;
     }
     // the assignment function, looked up too
