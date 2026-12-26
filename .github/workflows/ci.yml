@@ -142,33 +142,53 @@ jobs:
         run: scripts/lint-job.sh
 
   miri:
+    name: miri (${{ matrix.part }})
     # main only (the header's main-only jobs)
     if: ${{ github.event_name != 'pull_request' }}
     runs-on: ubuntu-24.04
-    # (the heap image's tests write and load a heap under Miri, about three
-    # minutes each: the job took 14 minutes before them. Measured with them,
-    # cold, on a Colab VM no faster than this runner: the rt-core step 885 s,
-    # the heap step 691 s, 26 minutes together; 40 is that and half again)
-    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        # Split rtcore and heap Miri suites into parallel runners (~2x faster
+        # wall time) with rust-cache and cargo-nextest caching.
+        part: [rtcore, heap]
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
       # one toolchain for every Miri step below (each step stands alone)
       - name: Miri toolchain
         run: rustup toolchain install nightly-2026-11-02 --profile minimal --component miri,rust-src
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: miri-${{ matrix.part }}-nightly-2026-11-02
+          cache-all-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Miri interprets on one CPU per process: nextest (pinned) runs each
       # test in a process of its own, one per CPU. It runs no doctests.
+      - uses: actions/cache/restore@v6
+        id: nextest-cache
+        with:
+          path: ~/.cargo/bin/cargo-nextest
+          key: cargo-nextest-0.9.154-4168dffaa1d41dd9
       - name: nextest
+        if: steps.nextest-cache.outputs.cache-hit != 'true'
         run: |
           ver=0.9.154
           sha=4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31
           curl -fsSL "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${ver}/cargo-nextest-${ver}-x86_64-unknown-linux-gnu.tar.gz" -o "$RUNNER_TEMP/nextest.tar.gz"
           printf '%s  %s\n' "$sha" "$RUNNER_TEMP/nextest.tar.gz" | sha256sum -c -
+          mkdir -p "$HOME/.cargo/bin"
           tar -xzf "$RUNNER_TEMP/nextest.tar.gz" -C "$HOME/.cargo/bin" cargo-nextest
+      - uses: actions/cache/save@v6
+        if: github.ref == 'refs/heads/main' && matrix.part == 'rtcore' && steps.nextest-cache.outputs.cache-hit != 'true'
+        with:
+          path: ~/.cargo/bin/cargo-nextest
+          key: cargo-nextest-0.9.154-4168dffaa1d41dd9
       # G3's object API (docs/g3.md §2.2): the isolate's cells, scopes, roots,
       # re-entry and the heap's allocation; not the value stack's mmap (an
-      # allocator stands in) or collections (the heap's C shim). It adds about
-      # 11 s to the job (1 min 45 s cold, PR #642), well inside the timeout.
+      # allocator stands in) or collections (the heap's C shim).
       - name: Miri on the rt-core facade
+        if: matrix.part == 'rtcore'
         run: |
           cargo +nightly-2026-11-02 miri nextest run --locked --no-fail-fast -p robigo-rtcore
           cargo +nightly-2026-11-02 miri test --locked -p robigo-rtcore --doc
@@ -177,6 +197,7 @@ jobs:
       # bitmaps, the size classes, and the symbol arena's threads interning
       # at once (H5). The collector's tests need the C shim.
       - name: Miri on the heap's layout and bitmaps
+        if: matrix.part == 'heap'
         run: cargo +nightly-2026-11-02 miri nextest run --locked --no-fail-fast -p robigo-heap --lib -- 'layout::' 'heap::bitmap_tests' 'heap::medium_tests' 'arena::' 'gc::freeze' 'image::'
 
   # G3's runtime crates (docs/g3.md §14.1, §16): their tests, then the
@@ -548,9 +569,9 @@ jobs:
       - name: rt-ci.py, shard start-torture
         run: python3 scripts/rt-ci.py --shard start-torture
 
-  # the two long conformance runs under gctorture, plain and with
-  # GC_MOVE=young:16: a conformance build only (the crates' tests under
-  # gctorture run in rt-crate-torture). Main only.
+  # plain E3 conformance under gctorture (a conformance build only; the crates'
+  # tests under gctorture run in rt-crate-torture, and GC_MOVE=young:16 runs in
+  # parallel in rt-gctorture-move). Main only.
   rt-gctorture:
     needs: select
     if: ${{ needs.select.outputs.rt == 'true' && github.event_name != 'pull_request' }}
@@ -560,7 +581,7 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 126
+    timeout-minutes: 68
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
@@ -590,6 +611,47 @@ jobs:
         if: always()
         with:
           name: rt-case-times-gctorture
+          path: ${{ runner.temp }}/rt-case-times
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # conformance under ROBIGO_GC_MOVE=young:16 with gctorture, the boot heap
+  # frozen (split from rt-gctorture so main's longest job runs in parallel).
+  # Main only.
+  rt-gctorture-move:
+    needs: select
+    if: ${{ needs.select.outputs.rt == 'true' && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ needs.select.outputs.image_rust }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    timeout-minutes: 68
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: rt
+          # (rt saves this cache; two jobs saving one key would race)
+          save-if: false
+      - uses: actions/cache/restore@v6
+        id: rsrc462
+        with:
+          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
+          key: r-4.6.2-tarball
+      - name: GNU R 4.6.2 sources
+        run: scripts/r-src.sh
+      - uses: ./.github/actions/rlapack-cache
+      - name: rt-ci.py, shard gctorture-move
+        env:
+          RT_CI_TIMES_DIR: ${{ runner.temp }}/rt-case-times
+        run: python3 scripts/rt-ci.py --shard gctorture-move
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: rt-case-times-gctorture-move
           path: ${{ runner.temp }}/rt-case-times
           if-no-files-found: ignore
           retention-days: 14
@@ -662,9 +724,11 @@ jobs:
       - uses: ./.github/actions/setup
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: rt
-          # (rt saves this cache; two jobs saving one key would race)
-          save-if: false
+          # Own cache key: rt only caches robigo-rtapi's conformance build, so
+          # sharing key=rt with save-if=false forced an ~18m cold release rebuild
+          # of all 8 RT_CRATES' test dependencies on every main push.
+          key: rt-release-crate-tests
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # GNU R 4.6.2's pinned sources: robigo-rt binds base's R code from
       # them (crates/robigo-rt/src/base.rs). The tarball is cached;
       # scripts/r-src.sh checks its sha256 and extracts it.
@@ -1993,7 +2057,7 @@ jobs:
   check:
     name: Check
     if: ${{ always() }}
-    needs: [select, lint, miri, rdb-data, builtin-diff-data, rt, rt-crate-modes, rt-jit, rt-crate-torture, rt-start-torture, rt-gctorture, rt-feature-builds, rt-no-jit, rt-builtin-diff, rt-debug-assertions, rt-release-crate-tests, rt-arm, rt-wasm-build, rt-wasm, build, perf-base, release-tests, test, corpora, fuzz, cran, package-gate, perf, perf-rt, perf-rt-starts]
+    needs: [select, lint, miri, rdb-data, builtin-diff-data, rt, rt-crate-modes, rt-jit, rt-crate-torture, rt-start-torture, rt-gctorture, rt-gctorture-move, rt-feature-builds, rt-no-jit, rt-builtin-diff, rt-debug-assertions, rt-release-crate-tests, rt-arm, rt-wasm-build, rt-wasm, build, perf-base, release-tests, test, corpora, fuzz, cran, package-gate, perf, perf-rt, perf-rt-starts]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
