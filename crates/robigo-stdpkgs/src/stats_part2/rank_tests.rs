@@ -113,42 +113,82 @@ pub fn q_ansari(cx: &mut Cx, s: Scope<'_>, p: Root<'_>, sm: Root<'_>, sn: Root<'
     alloc_real_vec(cx, &qv)
 }
 
+/// Compute Mahonian numbers `T(n, k)` for `0 <= k <= cap` (with `cap <= u_n / 2`)
+/// using the exact O(n * cap) <= O(n^3 / 4) symmetric sliding-window recurrence.
+///
+/// Only the rising half `k <= u_m / 2` is computed via the sliding window:
+/// because `T(m - 1, k) >= T(m - 1, k - m)` on the rising half, every increment
+/// `prev[k] - prev[k - m]` is non-negative, preventing catastrophic floating-point
+/// cancellation at large `n`. The falling half is mirrored by exact symmetry
+/// `T(m, u_m - k) = T(m, k)`.
 // R: stats/src/kendall.c:ckendall
-fn ckendall(k: i32, n: usize, w: &mut [Option<Vec<f64>>]) -> f64 {
-    let ni = n as i32;
-    let u = ni * (ni - 1) / 2;
-    if k < 0 || k > u {
-        return 0.0;
+fn mahonian_half(nu: usize, cap: usize) -> Vec<f64> {
+    let mut prev = vec![0.0f64; cap + 1];
+    let mut cur = vec![0.0f64; cap + 1];
+    prev[0] = 1.0;
+
+    for m in 2..=nu {
+        let u_m = m * (m - 1) / 2;
+        let half_m = u_m / 2;
+        let lim = half_m.min(cap);
+
+        let mut acc = 1.0f64;
+        cur[0] = 1.0;
+
+        let rise_end = m.min(lim + 1);
+        for k in 1..rise_end {
+            acc += prev[k];
+            cur[k] = acc;
+        }
+        for k in m..=lim {
+            acc += prev[k] - prev[k - m];
+            cur[k] = acc;
+        }
+
+        let mirror_end = u_m.min(cap);
+        for k in (half_m + 1)..=mirror_end {
+            cur[k] = cur[u_m - k];
+        }
+
+        std::mem::swap(&mut prev, &mut cur);
     }
-    if w[n].is_none() {
-        w[n] = Some(vec![-1.0; (u + 1) as usize]);
-    }
-    let ku = k as usize;
-    if w[n].as_ref().unwrap()[ku] < 0.0 {
-        let val = if n == 1 {
-            if k == 0 { 1.0 } else { 0.0 }
-        } else {
-            let mut s = 0.0;
-            for i in 0..ni {
-                s += ckendall(k - i, n - 1, w);
-            }
-            s
-        };
-        w[n].as_mut().unwrap()[ku] = val;
-    }
-    w[n].as_ref().unwrap()[ku]
+
+    prev
 }
 
-// R: stats/src/kendall.c:pKendall
-#[cold]
-pub fn p_kendall(cx: &mut Cx, s: Scope<'_>, q: Root<'_>, sn: Root<'_>) -> RResult<Sexp> {
-    crate::util::safepoint(cx)?;
-    let qv = coerce_real_vec(cx, s, q)?;
-    let n = as_int(cx, sn)?;
+// R: stats/src/kendall.c:pkendall
+fn pkendall_slice(qv: &[f64], n: i32) -> Vec<f64> {
     let nu = n.max(0) as usize;
-    let mut w: Vec<Option<Vec<f64>>> = vec![None; nu + 1];
-    let denom = robigo_numerics::gammafn((n + 1) as f64);
-    let max_k = (n * (n - 1) / 2) as f64;
+    let denom = robigo_numerics::gammafn(n as f64 + 1.0);
+    let u_n = if nu >= 2 { nu * (nu - 1) / 2 } else { 0 };
+    let max_k = u_n as f64;
+
+    let mut max_qf: Option<usize> = None;
+    for &qi in qv {
+        let qf = (qi + 1e-7).floor();
+        if qf >= 0.0 && qf <= max_k {
+            let k = (qf as usize).min(u_n);
+            max_qf = Some(max_qf.map_or(k, |cur| cur.max(k)));
+        }
+    }
+
+    let cdf: Vec<f64> = match max_qf {
+        None => Vec::new(),
+        Some(_) if nu == 0 => vec![0.0],
+        Some(_) if nu == 1 => vec![1.0],
+        Some(max_q) => {
+            let cap = max_q.min(u_n / 2);
+            let counts = mahonian_half(nu, cap);
+            let mut prefix = Vec::with_capacity(max_q + 1);
+            let mut acc = 0.0;
+            for j in 0..=max_q {
+                let sym_j = j.min(u_n - j);
+                acc += counts[sym_j];
+                prefix.push(acc);
+            }
+            prefix
+        }
+    };
 
     let mut pv = vec![0.0; qv.len()];
     for (i, &qi) in qv.iter().enumerate() {
@@ -157,16 +197,22 @@ pub fn p_kendall(cx: &mut Cx, s: Scope<'_>, q: Root<'_>, sn: Root<'_>) -> RResul
             pv[i] = 0.0;
         } else if qf > max_k {
             pv[i] = 1.0;
+        } else if qf.is_nan() {
+            pv[i] = 0.0 / denom;
         } else {
-            let mut p = 0.0;
-            let mut j = 0i32;
-            while (j as f64) <= qf {
-                p += ckendall(j, nu, &mut w);
-                j += 1;
-            }
-            pv[i] = p / denom;
+            let k = (qf as usize).min(u_n);
+            pv[i] = cdf[k] / denom;
         }
     }
+    pv
+}
+
+// R: stats/src/kendall.c:pKendall
+pub fn p_kendall(cx: &mut Cx, s: Scope<'_>, q: Root<'_>, sn: Root<'_>) -> RResult<Sexp> {
+    crate::util::safepoint(cx)?;
+    let qv = coerce_real_vec(cx, s, q)?;
+    let n = as_int(cx, sn)?;
+    let pv = pkendall_slice(&qv, n);
     alloc_real_vec(cx, &pv)
 }
 
@@ -418,4 +464,88 @@ pub fn swilk(cx: &mut Cx, s: Scope<'_>, x: Root<'_>) -> RResult<Sexp> {
         return Err(cx.error(&format!("ifault={ifault}. This should not happen")));
     }
     alloc_real_vec(cx, &[w, pw])
+}
+
+#[cfg(test)]
+mod kendall_tests {
+    use super::{mahonian_half, pkendall_slice};
+
+    fn ckendall_ref(k: i32, n: usize, w: &mut [Option<Vec<f64>>]) -> f64 {
+        let ni = n as i32;
+        let u = ni * (ni - 1) / 2;
+        if k < 0 || k > u {
+            return 0.0;
+        }
+        if w[n].is_none() {
+            w[n] = Some(vec![-1.0; (u + 1) as usize]);
+        }
+        let ku = k as usize;
+        if w[n].as_ref().unwrap()[ku] < 0.0 {
+            let val = if n == 1 {
+                if k == 0 { 1.0 } else { 0.0 }
+            } else {
+                let mut s = 0.0;
+                for i in 0..ni {
+                    s += ckendall_ref(k - i, n - 1, w);
+                }
+                s
+            };
+            w[n].as_mut().unwrap()[ku] = val;
+        }
+        w[n].as_ref().unwrap()[ku]
+    }
+
+    #[test]
+    fn mahonian_half_matches_reference_and_factorial_sum() {
+        for n in 2..=18usize {
+            let u = n * (n - 1) / 2;
+            let half = u / 2;
+            let fast = mahonian_half(n, half);
+            let mut w = vec![None; n + 1];
+            for k in 0..=u {
+                let got = fast[k.min(u - k)];
+                let exp = ckendall_ref(k as i32, n, &mut w);
+                assert_eq!(got, exp, "exact mismatch at n={n}, k={k}");
+            }
+        }
+        for n in 19..=60usize {
+            let u = n * (n - 1) / 2;
+            let half = u / 2;
+            let fast = mahonian_half(n, half);
+            assert_eq!(fast[0], 1.0);
+            let total: f64 = (0..=u).map(|k| fast[k.min(u - k)]).sum();
+            let fact = robigo_numerics::gammafn((n + 1) as f64);
+            let rel = (total - fact).abs() / fact;
+            assert!(rel < 1e-13, "sum mismatch at n={n}: rel={rel}");
+        }
+    }
+
+    #[test]
+    fn pkendall_small_and_negative_n_never_panics() {
+        let qs = [-1.0, 0.0, 0.5, 1.0, 2.0, 3.0, 4.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+
+        // GNU R 4.6.2: n = 0 => [0, 0, 0, 1, 1, 1, 1, 0, 1, 0]
+        assert_eq!(pkendall_slice(&qs, 0), vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0]);
+        // GNU R 4.6.2: n = 1 => [0, 1, 1, 1, 1, 1, 1, 0, 1, 0]
+        assert_eq!(pkendall_slice(&qs, 1), vec![0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0]);
+        // GNU R 4.6.2: n = 2 => [0, 0.5, 0.5, 1, 1, 1, 1, 0, 1, 0]
+        assert_eq!(pkendall_slice(&qs, 2), vec![0.0, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0]);
+
+        // Negative n (including NA_integer_ = i32::MIN): GNU R segfaults/OOMs,
+        // robigo must never panic OOB.
+        for &n in &[-2, -1, i32::MIN] {
+            let out = pkendall_slice(&qs, n);
+            assert_eq!(out.len(), qs.len());
+            assert_eq!(out[0], 0.0);
+            assert!(out[1].is_nan());
+            assert!(out[2].is_nan());
+            assert_eq!(out[3], 1.0);
+            assert_eq!(out[4], 1.0);
+            assert_eq!(out[5], 1.0);
+            assert_eq!(out[6], 1.0);
+            assert!(out[7].is_nan());
+            assert_eq!(out[8], 1.0);
+            assert_eq!(out[9], 0.0);
+        }
+    }
 }

@@ -315,62 +315,180 @@ fn str_match(s: &[u8], t: &[u8]) -> bool {
     }
 }
 
-fn hex_digit(cx: &mut Cx, b: u8) -> RResult<u32> {
-    match b {
-        b'0'..=b'9' => Ok((b - b'0') as u32),
-        b'A'..=b'F' => Ok(10 + (b - b'A') as u32),
-        b'a'..=b'f' => Ok(10 + (b - b'a') as u32),
-        _ => Err(cx.error("invalid hex digit in 'color' or 'lty'")),
+const HEX_VAL: [u8; 256] = {
+    let mut t = [0xffu8; 256];
+    let mut i = 0usize;
+    while i < 10 {
+        t[b'0' as usize + i] = i as u8;
+        i += 1;
+    }
+    let mut j = 0usize;
+    while j < 6 {
+        t[b'A' as usize + j] = (10 + j) as u8;
+        t[b'a' as usize + j] = (10 + j) as u8;
+        j += 1;
+    }
+    t
+};
+
+const COLOR_TABLE_SIZE: usize = 2048;
+const COLOR_TABLE_MASK: usize = COLOR_TABLE_SIZE - 1;
+const COLOR_TABLE_EMPTY: u16 = u16::MAX;
+const MAX_COLOR_NAME_LEN: usize = 20;
+
+#[inline]
+const fn color_hash_bytes(bytes: &[u8]) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    let mut i = 0;
+    while i < bytes.len() {
+        h ^= bytes[i] as u32;
+        h = h.wrapping_mul(0x0100_0193);
+        i += 1;
+    }
+    h
+}
+
+/// Compile-time open-addressed hash table over `COLOR_DATABASE` (all 657 entries
+/// are ASCII lowercase alphanumeric with max length 20). Zero runtime init,
+/// zero heap allocation, zero fork-lock overhead.
+const COLOR_NAME_TABLE: [u16; COLOR_TABLE_SIZE] = {
+    let mut table = [COLOR_TABLE_EMPTY; COLOR_TABLE_SIZE];
+    let mut i = 0;
+    while i < COLOR_DATABASE.len() {
+        let name = COLOR_DATABASE[i].name.as_bytes();
+        let mut slot = (color_hash_bytes(name) as usize) & COLOR_TABLE_MASK;
+        while table[slot] != COLOR_TABLE_EMPTY {
+            slot = (slot + 1) & COLOR_TABLE_MASK;
+        }
+        table[slot] = i as u16;
+        i += 1;
+    }
+    table
+};
+
+enum ColorParseErr {
+    RgbSpec,
+    HexDigit,
+    ColorName,
+    ColorSpec,
+}
+
+#[cold]
+fn color_parse_err(cx: &mut Cx, err: ColorParseErr, s: &[u8]) -> robigo_rtcore::RError {
+    match err {
+        ColorParseErr::RgbSpec => cx.error("invalid RGB specification"),
+        ColorParseErr::HexDigit => cx.error("invalid hex digit in 'color' or 'lty'"),
+        ColorParseErr::ColorName => cx.error(&format!("invalid color name '{}'", String::from_utf8_lossy(s))),
+        ColorParseErr::ColorSpec => {
+            cx.error(&format!("invalid color specification \"{}\"", String::from_utf8_lossy(s)))
+        }
+    }
+}
+
+#[inline]
+fn rgb2col_raw(rgb: &[u8]) -> Result<u32, ColorParseErr> {
+    if rgb.first() != Some(&b'#') {
+        return Err(ColorParseErr::RgbSpec);
+    }
+    match rgb.len() {
+        7 => {
+            let r1 = HEX_VAL[rgb[1] as usize];
+            let r2 = HEX_VAL[rgb[2] as usize];
+            let g1 = HEX_VAL[rgb[3] as usize];
+            let g2 = HEX_VAL[rgb[4] as usize];
+            let b1 = HEX_VAL[rgb[5] as usize];
+            let b2 = HEX_VAL[rgb[6] as usize];
+            if (r1 | r2 | g1 | g2 | b1 | b2) == 0xff {
+                return Err(ColorParseErr::HexDigit);
+            }
+            Ok(r_rgb(((r1 << 4) | r2) as u32, ((g1 << 4) | g2) as u32, ((b1 << 4) | b2) as u32))
+        }
+        9 => {
+            let r1 = HEX_VAL[rgb[1] as usize];
+            let r2 = HEX_VAL[rgb[2] as usize];
+            let g1 = HEX_VAL[rgb[3] as usize];
+            let g2 = HEX_VAL[rgb[4] as usize];
+            let b1 = HEX_VAL[rgb[5] as usize];
+            let b2 = HEX_VAL[rgb[6] as usize];
+            let a1 = HEX_VAL[rgb[7] as usize];
+            let a2 = HEX_VAL[rgb[8] as usize];
+            if (r1 | r2 | g1 | g2 | b1 | b2 | a1 | a2) == 0xff {
+                return Err(ColorParseErr::HexDigit);
+            }
+            Ok(r_rgba(
+                ((r1 << 4) | r2) as u32,
+                ((g1 << 4) | g2) as u32,
+                ((b1 << 4) | b2) as u32,
+                ((a1 << 4) | a2) as u32,
+            ))
+        }
+        4 => {
+            let r = HEX_VAL[rgb[1] as usize];
+            let g = HEX_VAL[rgb[2] as usize];
+            let b = HEX_VAL[rgb[3] as usize];
+            if (r | g | b) == 0xff {
+                return Err(ColorParseErr::HexDigit);
+            }
+            Ok(r_rgb(17 * r as u32, 17 * g as u32, 17 * b as u32))
+        }
+        5 => {
+            let r = HEX_VAL[rgb[1] as usize];
+            let g = HEX_VAL[rgb[2] as usize];
+            let b = HEX_VAL[rgb[3] as usize];
+            let a = HEX_VAL[rgb[4] as usize];
+            if (r | g | b | a) == 0xff {
+                return Err(ColorParseErr::HexDigit);
+            }
+            Ok(r_rgba(17 * r as u32, 17 * g as u32, 17 * b as u32, 17 * a as u32))
+        }
+        _ => Err(ColorParseErr::RgbSpec),
     }
 }
 
 // R: colors.c:rgb2col
 fn rgb2col(cx: &mut Cx, rgb: &[u8]) -> RResult<u32> {
-    if rgb.first() != Some(&b'#') {
-        return Err(cx.error("invalid RGB specification"));
+    rgb2col_raw(rgb).map_err(|e| color_parse_err(cx, e, rgb))
+}
+
+#[inline]
+fn lookup_color_name(nm: &[u8]) -> Option<u32> {
+    if nm == b"NA" || nm == b"transparent" {
+        return Some(R_TRANWHITE);
     }
-    match rgb.len() {
-        9 => {
-            let a = 16 * hex_digit(cx, rgb[7])? + hex_digit(cx, rgb[8])?;
-            let r = 16 * hex_digit(cx, rgb[1])? + hex_digit(cx, rgb[2])?;
-            let g = 16 * hex_digit(cx, rgb[3])? + hex_digit(cx, rgb[4])?;
-            let b = 16 * hex_digit(cx, rgb[5])? + hex_digit(cx, rgb[6])?;
-            Ok(r_rgba(r, g, b, a))
+    let mut buf = [0u8; MAX_COLOR_NAME_LEN];
+    let mut len = 0usize;
+    let mut h: u32 = 0x811c_9dc5;
+    for &b in nm {
+        if b == b' ' {
+            continue;
         }
-        7 => {
-            let r = 16 * hex_digit(cx, rgb[1])? + hex_digit(cx, rgb[2])?;
-            let g = 16 * hex_digit(cx, rgb[3])? + hex_digit(cx, rgb[4])?;
-            let b = 16 * hex_digit(cx, rgb[5])? + hex_digit(cx, rgb[6])?;
-            Ok(r_rgb(r, g, b))
+        if len >= MAX_COLOR_NAME_LEN {
+            return None;
         }
-        5 => {
-            let a = 17 * hex_digit(cx, rgb[4])?;
-            let r = 17 * hex_digit(cx, rgb[1])?;
-            let g = 17 * hex_digit(cx, rgb[2])?;
-            let b = 17 * hex_digit(cx, rgb[3])?;
-            Ok(r_rgba(r, g, b, a))
+        let lb = b.to_ascii_lowercase();
+        buf[len] = lb;
+        len += 1;
+        h ^= lb as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    let key = &buf[..len];
+    let mut slot = (h as usize) & COLOR_TABLE_MASK;
+    loop {
+        let idx = COLOR_NAME_TABLE[slot];
+        if idx == COLOR_TABLE_EMPTY {
+            return None;
         }
-        4 => {
-            let r = 17 * hex_digit(cx, rgb[1])?;
-            let g = 17 * hex_digit(cx, rgb[2])?;
-            let b = 17 * hex_digit(cx, rgb[3])?;
-            Ok(r_rgb(r, g, b))
+        let entry = &COLOR_DATABASE[idx as usize];
+        if entry.name.as_bytes() == key {
+            return Some(entry.code);
         }
-        _ => Err(cx.error("invalid RGB specification")),
+        slot = (slot + 1) & COLOR_TABLE_MASK;
     }
 }
 
 // R: colors.c:name2col
 fn name2col(cx: &mut Cx, nm: &[u8]) -> RResult<u32> {
-    if nm == b"NA" || nm == b"transparent" {
-        return Ok(R_TRANWHITE);
-    }
-    for entry in COLOR_DATABASE {
-        if str_match(entry.name.as_bytes(), nm) {
-            return Ok(entry.code);
-        }
-    }
-    Err(cx.error(&format!("invalid color name '{}'", String::from_utf8_lossy(nm))))
+    lookup_color_name(nm).ok_or_else(|| color_parse_err(cx, ColorParseErr::ColorName, nm))
 }
 
 // R: colors.c:incol2name
@@ -391,26 +509,39 @@ pub fn in_col2name_str(col: u32) -> String {
     }
 }
 
+#[inline]
+fn str2col_raw(s: &[u8], bg: u32, pal: &[u32]) -> Result<u32, ColorParseErr> {
+    match s.first() {
+        Some(&b'#') => rgb2col_raw(s),
+        Some(b) if b.is_ascii_digit() => {
+            let indx = if s.len() <= 9 && s.iter().all(|c| c.is_ascii_digit()) {
+                let mut acc = 0i32;
+                for &c in s {
+                    acc = acc * 10 + (c - b'0') as i32;
+                }
+                acc
+            } else {
+                let (val, end) = robigo_text::strtod::r_strtod(s);
+                if end != s.len() {
+                    return Err(ColorParseErr::ColorSpec);
+                }
+                val as i32
+            };
+            if indx == 0 { Ok(bg) } else { Ok(pal[((indx - 1) as usize) % pal.len()]) }
+        }
+        _ => lookup_color_name(s).ok_or(ColorParseErr::ColorName),
+    }
+}
+
 // R: colors.c:str2col
 pub fn str2col(cx: &mut Cx, s: &[u8], bg: u32) -> RResult<u32> {
-    if s.first() == Some(&b'#') {
-        rgb2col(cx, s)
-    } else if s.first().is_some_and(|b| b.is_ascii_digit()) {
-        let (val, end) = robigo_text::strtod::r_strtod(s);
-        if end != s.len() {
-            return Err(cx.error(&format!("invalid color specification \"{}\"", String::from_utf8_lossy(s))));
-        }
-        let indx = val as i32;
-        if indx == 0 {
-            return Ok(bg);
-        }
+    let res = {
         let st = state(cx);
         let psize = st.palette_size.get();
         let pal = st.palette.borrow();
-        Ok(pal[((indx - 1) as usize) % psize])
-    } else {
-        name2col(cx, s)
-    }
+        str2col_raw(s, bg, &pal[..psize])
+    };
+    res.map_err(|e| color_parse_err(cx, e, s))
 }
 
 // R: colors.c:inRGBpar3 (Rust internal version)
@@ -420,8 +551,22 @@ pub fn in_rgb_par3_impl(cx: &mut Cx, xr: robigo_rtcore::Root<'_>, i: usize, bg: 
         STRSXP => {
             let v = x.as_vector::<Char<'_>>().unwrap();
             let c = v.get(i);
-            let bytes = if c == cx.na_string() { b"NA".to_vec() } else { c.bytes().to_vec() };
-            return str2col(cx, &bytes, bg);
+            if c == cx.na_string() {
+                return Ok(R_TRANWHITE);
+            }
+            let res = {
+                let st = state(cx);
+                let psize = st.palette_size.get();
+                let pal = st.palette.borrow();
+                str2col_raw(c.bytes(), bg, &pal[..psize])
+            };
+            return match res {
+                Ok(col) => Ok(col),
+                Err(err) => {
+                    let bad = c.bytes().to_vec();
+                    Err(color_parse_err(cx, err, &bad))
+                }
+            };
         }
         LGLSXP => {
             let v = x.as_vector::<robigo_rtcore::Lgl>().unwrap().get(i).0;
@@ -880,7 +1025,6 @@ pub fn rgb2hsv_impl(cx: &mut Cx, sc: Scope<'_>, rr: Root<'_>) -> RResult<Sexp> {
 }
 
 // R: colors.c:col2rgb
-#[cold]
 pub fn col2rgb_impl(cx: &mut Cx, sc: Scope<'_>, cr: Root<'_>, ar: Root<'_>) -> RResult<Sexp> {
     let alph = robigo_rtbuiltins::util::as_logical(cx, ar.bind(cx));
     if alph == NA_LOGICAL {
@@ -899,13 +1043,89 @@ pub fn col2rgb_impl(cx: &mut Cx, sc: Scope<'_>, cr: Root<'_>, ar: Root<'_>) -> R
 
     let nrow = 3 + alph_u;
     let mut ans = Vec::with_capacity(nrow * n);
-    for i in 0..n {
-        let icol = in_rgb_par3_impl(cx, cv, i, R_TRANWHITE)?;
-        ans.push(r_red(icol));
-        ans.push(r_green(icol));
-        ans.push(r_blue(icol));
-        if alph_u != 0 {
-            ans.push(r_alpha(icol));
+    let cv_ref = cv.bind(cx);
+    if let Some(sv) = cv_ref.as_vector::<Char<'_>>() {
+        let na_str = cx.na_string();
+        let err_opt: Option<(ColorParseErr, Vec<u8>)> = {
+            let st = state(cx);
+            let psize = st.palette_size.get();
+            let pal_guard = st.palette.borrow();
+            let pal = &pal_guard[..psize];
+            let mut last_sexp: Option<Sexp> = None;
+            let mut last_col: u32 = 0;
+            let mut err_out = None;
+            for i in 0..n {
+                let c = sv.get(i);
+                let cs = c.as_ref().sexp();
+                let icol = if last_sexp == Some(cs) {
+                    last_col
+                } else if c == na_str {
+                    last_sexp = Some(cs);
+                    last_col = R_TRANWHITE;
+                    R_TRANWHITE
+                } else {
+                    match str2col_raw(c.bytes(), R_TRANWHITE, pal) {
+                        Ok(col) => {
+                            last_sexp = Some(cs);
+                            last_col = col;
+                            col
+                        }
+                        Err(e) => {
+                            err_out = Some((e, c.bytes().to_vec()));
+                            break;
+                        }
+                    }
+                };
+                ans.push(r_red(icol));
+                ans.push(r_green(icol));
+                ans.push(r_blue(icol));
+                if alph_u != 0 {
+                    ans.push(r_alpha(icol));
+                }
+            }
+            err_out
+        };
+        if let Some((err, bad)) = err_opt {
+            return Err(color_parse_err(cx, err, &bad));
+        }
+    } else if let Some(iv) = cv_ref.as_vector::<i32>() {
+        let bad_neg: Option<i32> = {
+            let st = state(cx);
+            let psize = st.palette_size.get();
+            let pal_guard = st.palette.borrow();
+            let pal = &pal_guard[..psize];
+            let mut neg = None;
+            for i in 0..n {
+                let v = iv.get(i);
+                let icol = if v == NA_INTEGER || v == 0 {
+                    R_TRANWHITE
+                } else if v < 0 {
+                    neg = Some(v);
+                    break;
+                } else {
+                    pal[((v - 1) as usize) % psize]
+                };
+                ans.push(r_red(icol));
+                ans.push(r_green(icol));
+                ans.push(r_blue(icol));
+                if alph_u != 0 {
+                    ans.push(r_alpha(icol));
+                }
+            }
+            neg
+        };
+        if let Some(indx) = bad_neg {
+            return Err(cx.error(&format!("numerical color values must be >= 0, found {indx}")));
+        }
+    } else {
+        for i in 0..n {
+            let icol = in_rgb_par3_impl(cx, cv, i, R_TRANWHITE)?;
+            ans.push(r_red(icol));
+            ans.push(r_green(icol));
+            ans.push(r_blue(icol));
+            if alph_u != 0 {
+                ans.push(r_alpha(icol));
+            }
         }
     }
 
@@ -1034,4 +1254,36 @@ pub fn palette2_impl(cx: &mut Cx, sc: Scope<'_>, vr: Root<'_>) -> RResult<Sexp> 
     let out_r = out.root();
     cx.build(out, |cx| Ok(cx.alloc_copy(&prev)?.finish().into()))?;
     Ok(out_r.bind(cx).sexp())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn color_table_matches_all_db_and_edge_cases() {
+        for entry in COLOR_DATABASE {
+            assert_eq!(lookup_color_name(entry.name.as_bytes()), Some(entry.code), "exact {}", entry.name);
+            let upper = entry.name.to_ascii_uppercase();
+            assert_eq!(lookup_color_name(upper.as_bytes()), Some(entry.code), "upper {}", entry.name);
+            let spaced = format!("  {}  ", entry.name);
+            assert_eq!(lookup_color_name(spaced.as_bytes()), Some(entry.code), "spaced {}", entry.name);
+        }
+        assert_eq!(lookup_color_name(b"NA"), Some(R_TRANWHITE));
+        assert_eq!(lookup_color_name(b"transparent"), Some(R_TRANWHITE));
+        assert_eq!(lookup_color_name(b"na"), None);
+        assert_eq!(lookup_color_name(b" NA "), None);
+        assert_eq!(lookup_color_name(b"TRANSPARENT"), None);
+        assert_eq!(lookup_color_name(b"trans parent"), None);
+        assert_eq!(lookup_color_name(b"  Yellow Green  "), lookup_color_name(b"yellowgreen"));
+        assert_eq!(lookup_color_name(b""), None);
+        assert_eq!(lookup_color_name(b"   "), None);
+        assert_eq!(lookup_color_name(b"notacolornameatall12345"), None);
+        assert_eq!(rgb2col_raw(b"#f0a").ok(), Some(r_rgb(0xff, 0x00, 0xaa)));
+        assert_eq!(rgb2col_raw(b"#f0a8").ok(), Some(r_rgba(0xff, 0x00, 0xaa, 0x88)));
+        assert_eq!(rgb2col_raw(b"#123456").ok(), Some(r_rgb(0x12, 0x34, 0x56)));
+        assert_eq!(rgb2col_raw(b"#12345678").ok(), Some(r_rgba(0x12, 0x34, 0x56, 0x78)));
+        assert!(rgb2col_raw(b"#12345g").is_err());
+        assert!(rgb2col_raw(b"#12").is_err());
+    }
 }
