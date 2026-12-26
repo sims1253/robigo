@@ -128,11 +128,11 @@ impl Slot {
         // object's word ([`Slot::object`]'s contract).
         (self.tag == Tag::Object as u64).then(|| unsafe { Sexp::from_ptr(self.word) })
     }
-    /// Whether the slot holds the object `x`. (The word first: it tells
-    /// almost every slot apart by itself, where a tag seldom does.)
+    /// Whether the slot's word is `addr`: true of every slot that holds the object there,
+    /// and of a scalar whose bits happen to be that address.
     #[inline(always)]
-    pub fn holds(self, x: crate::Ref<'_>) -> bool {
-        self.word == x.sexp().as_ptr() && self.tag == Tag::Object as u64
+    pub fn has_word(&self, addr: usize) -> bool {
+        self.word.addr() == addr
     }
     /// A mark the evaluator leaves on its own slots: a word that is neither
     /// an object (nothing traces it) nor a value ([`Slot::tag`] names no

@@ -823,6 +823,7 @@ dependencies = [
  "robigo-kernels",
  "robigo-numerics",
  "robigo-rtcore",
+ "robigo-text",
  "trybuild",
 ]
 
@@ -866,6 +867,7 @@ dependencies = [
  "icu_collator",
  "icu_locale_core",
  "icu_normalizer",
+ "memchr",
  "robigo-collate-data",
  "robigo-numerics",
 ]

@@ -1501,6 +1501,9 @@ fn switch_in(cx: &mut Cx, call: Root<'_>, ac: Root<'_>, rho: Root<'_>, out: Out<
     cx.scope(|cx, s| {
         let e = s.root(cx, arg(cx, ac, 0).unwrap().0);
         let x = eval_root(cx, s, e, rho)?;
+        if x.bind(cx).own_class() == Some(robigo_rtcore::altrep::own::OwnClass::DeferredString) {
+            cx.materialize(x)?;
+        }
         let xv = x.bind(cx);
         if !robigo_rtbuiltins::attrib::is_vector(xv) || xv.len() != Some(1) {
             return Err(cx.error_call(Some(call), "EXPR must be a length 1 vector"));

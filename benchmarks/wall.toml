@@ -1,0 +1,80 @@
+# Wall time against GNU R, for scripts/wall-check.py: small programs whose
+# cost an instruction count does not show (x87 stores that stall, a mapping
+# made per string), or that one slow path decides. `ceiling` is the most
+# robigo's time may be of GNU R's: about twice what it was when the case was
+# added, so that only a lost fast path or a new stall reaches it, not a noisy
+# machine. A case GNU R spends under 5 ms on measures nothing: size it up.
+setup = '''
+set.seed(1)
+x <- runif(1e6); y <- rev(x); m <- matrix(x, 1000)
+w <- paste0("w", sample.int(5000L, 1e5, TRUE))
+'''
+
+
+[case.cor]
+expr = 'cor(m)'
+ceiling = 2.5
+
+[case.var]
+expr = 'for (i in 1:5) var(x, y)'
+ceiling = 2.5
+
+[case.mod]
+expr = 'for (i in 1:3) x %% 0.1'
+ceiling = 3
+
+[case.intdiv]
+expr = 'for (i in 1:3) x %/% 0.1'
+ceiling = 3
+
+[case.gsub_perl]
+expr = 'gsub("(\\d)", "<\\1>", w, perl = TRUE)'
+ceiling = 2
+
+[case.startsWith]
+expr = 'for (i in 1:10) startsWith(w, "w1")'
+ceiling = 4
+
+[case.runif]
+expr = 'for (i in 1:3) runif(1e6)'
+ceiling = 2
+
+[case.rexp]
+expr = 'rexp(1e6)'
+ceiling = 2.5
+
+[case.rpois]
+expr = 'rpois(1e6, 4)'
+ceiling = 2.5
+
+[case.runif_one]
+expr = 's <- 0; for (i in 1:50000) s <- s + runif(1)'
+ceiling = 3.5
+
+[case.list_field]
+expr = 'p <- list(x = 0, n = 0L); for (i in 1:200000) p$x <- p$x + 1'
+ceiling = 4
+
+[case.env_field]
+expr = 'p <- new.env(); p$x <- 0; for (i in 1:200000) p$x <- p$x + 1'
+ceiling = 3
+
+[case.list_element]
+expr = 'l <- vector("list", 1e5); for (i in 1:100000) l[[i]] <- c(i, i)'
+ceiling = 2.5
+
+[case.grow]
+expr = 'v <- numeric(0); for (i in 1:200000) v[i] <- i'
+ceiling = 3
+
+[case.mapply]
+expr = 'mapply(function(a, b) a + b, 1:50000, 1:50000)'
+ceiling = 2
+
+[case.reduce]
+expr = 'Reduce(function(a, b) a + b, as.double(1:100000), accumulate = TRUE)'
+ceiling = 2
+
+[case.list_append]
+expr = 'v <- list(); for (i in 1:100000) v[[length(v) + 1]] <- i'
+ceiling = 2

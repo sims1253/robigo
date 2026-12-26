@@ -1744,6 +1744,12 @@ jobs:
           python3 scripts/perf-paired.py base/perf.json perf.json \
             --base-robigo base/robigo --robigo dist/robigo \
             --base-checkout "$PWD/base-checkout" --checkout "$PWD/dist-checkout" | tee -a "$GITHUB_STEP_SUMMARY"
+      # what an instruction count does not show (stalls, the kernel's time):
+      # small programs timed against GNU R, each under a ceiling
+      - name: Wall time against GNU R
+        run: |
+          ROBIGO_RT_CHECKOUT="$PWD/dist-checkout" python3 scripts/wall-check.py --robigo dist/robigo --markdown \
+            | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Report
         if: github.ref == 'refs/heads/main'
         run: |

@@ -676,6 +676,11 @@ pub mod extra {
         /// boot, so that its replacement writes over no frozen object. C1's
         /// translation-cache stub sets it. The freeze tests it on RAWSXPs only.
         pub const NO_FREEZE: u16 = 1 << 3;
+        /// Set on a materialized `DeferredString` ALTREP once its `data2` (`cdr`)
+        /// holds the complete standard `STRSXP`, allowing Tier-1 readers to check
+        /// `!needs_rooted_altrep()` and read `cdr()` in a single header bit test
+        /// without dereferencing `cdr()` or calling out-of-line helpers.
+        pub const ALTREP_EXPANDED: u16 = 1 << 14;
         /// 2-bit ALTREP storage representation discriminator (bits 5..=6, `#1273`),
         /// decoupled from [`OWN_ALTREP`] class ownership and exported to C via
         /// [`super::super::TABLE`]. Zero means standard contiguous storage (when
@@ -695,12 +700,24 @@ pub mod extra {
         const _: () = assert!(ALTREP_STORAGE_COMPACT_SEQ.is_power_of_two());
         const _: () = assert!((ALTREP_STORAGE_COMPACT_SEQ & ALTREP_STORAGE_MASK) == ALTREP_STORAGE_COMPACT_SEQ);
         const _: () = assert!((ALTREP_STORAGE_COMPACT_SEQ & ALTREP_STORAGE_DEFERRED_STRING) == 0);
+        /// 3-bit sortedness metadata (bits 9..=11), recorded by `.Internal(wrap_meta)`
+        /// on standard vectors and cleared on any in-place write.
+        /// 0 = unknown, 1 = KNOWN_UNSORTED, 2 = SORTED_INCR, 3 = SORTED_INCR_NA_1ST,
+        /// 4 = SORTED_DECR, 5 = SORTED_DECR_NA_1ST.
+        pub const SORTED_SHIFT: u32 = 9;
+        pub const SORTED_MASK: u16 = 0b111 << SORTED_SHIFT;
+        /// Known to contain no NAs (bit 12), recorded by `.Internal(wrap_meta)`
+        /// on standard vectors and cleared on any in-place write.
+        pub const NO_NA: u16 = 1 << 12;
+        pub const SORT_META_MASK: u16 = SORTED_MASK | NO_NA;
         const _: () = assert!(super::super::disjoint(&[
             super::TYPE_BLIND as u64,
             TRACE as u64,
             OWN_ALTREP as u64,
             NO_FREEZE as u64,
+            ALTREP_EXPANDED as u64,
             ALTREP_STORAGE_MASK as u64,
+            SORT_META_MASK as u64,
         ]));
     }
 
@@ -716,7 +733,9 @@ pub mod extra {
             super::vector::TRACE as u64,
             super::vector::OWN_ALTREP as u64,
             super::vector::NO_FREEZE as u64,
+            super::vector::ALTREP_EXPANDED as u64,
             super::vector::ALTREP_STORAGE_MASK as u64,
+            super::vector::SORT_META_MASK as u64,
             WEAK_CACHE as u64
         ]));
     }

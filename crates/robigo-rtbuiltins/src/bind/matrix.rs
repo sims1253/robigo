@@ -59,6 +59,9 @@ fn bind_mode(cx: &mut Cx, args: &[BindArg<'_>]) -> RResult<Option<u8>> {
 // R: bind.c:do_bind, cbind, rbind
 pub fn bind_default(cx: &mut Cx, cbind: bool, args: &[BindArg<'_>], out: Out<'_>) -> RResult<()> {
     for a in args {
+        if a.value.bind(cx).own_class() == Some(robigo_rtcore::altrep::own::OwnClass::DeferredString) {
+            cx.materialize(a.value)?;
+        }
         let v = a.value.bind(cx);
         if v.needs_rooted_altrep() {
             let what = if cbind { "cbind() of a package ALTREP vector" } else { "rbind() of a package ALTREP vector" };

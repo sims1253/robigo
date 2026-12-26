@@ -399,6 +399,18 @@ fn call_routine(
     r
 }
 
+/// Pure-Rust built-in packages (`stats`, `graphics`, `grDevices`, ...) whose
+/// shims go through `call_routine` read character vectors via Tier-1
+/// `as_vector::<Char>()`; materialize only `DeferredString` arguments here
+/// (leaving `CompactSeq` and external C packages untouched).
+fn materialize_builtin_deferred_args(cx: &mut Cx, r: &Resolved, args: Args<'_>) -> RResult<()> {
+    // SAFETY: `r.symbol.dll`, when non-null, points to a loaded `DllInfo`.
+    if args.any_altrep() && !r.symbol.dll.is_null() && unsafe { (*r.symbol.dll).handle.is_null() } {
+        cx.materialize_deferred_args(args)?;
+    }
+    Ok(())
+}
+
 // R: dotcode.c:do_dotcall, R_doDotCall; eval.c's PP_FOREIGN builtin call
 // (its check_stack_balance is the evaluator's, where GNU R's `eval` makes
 // it)
@@ -417,6 +429,9 @@ fn do_dotcall(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: O
     check_num_args(cx, call, &r, nargs)?;
     match crate::rdynload::resolve_rust_fn(cx, &r.symbol, r.fun, SymType::Call, Some(nargs)) {
         crate::rdynload::RustDispatch::Call(rust_fn) => {
+            if args.any_altrep() {
+                cx.materialize_deferred_args(args)?;
+            }
             let mut roots = [args.root(0); MAX_ARGS];
             for (k, slot) in roots.iter_mut().enumerate().take(nargs) {
                 let i = r.keep.as_ref().map_or(k + 1, |v| v[k]);
@@ -438,6 +453,7 @@ fn do_dotcall(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: O
         }
         crate::rdynload::RustDispatch::Foreign => {}
     }
+    materialize_builtin_deferred_args(cx, &r, args)?;
     let nil = cx.nil().sexp();
     let mut a = [nil.as_ptr().cast::<c_void>(); MAX_ARGS];
     for k in 0..nargs {
@@ -483,6 +499,9 @@ fn external(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out
     check_num_args(cx, call, &r, nargs)?;
     match crate::rdynload::resolve_rust_fn(cx, &r.symbol, r.fun, SymType::External, Some(nargs)) {
         crate::rdynload::RustDispatch::Call(rust_fn) => {
+            if args.any_altrep() {
+                cx.materialize_deferred_args(args)?;
+            }
             if two {
                 cx.set_visible(true);
             }
@@ -510,6 +529,7 @@ fn external(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out: Out
         }
         crate::rdynload::RustDispatch::Foreign => {}
     }
+    materialize_builtin_deferred_args(cx, &r, args)?;
     cx.scope(|cx, s| {
         let o = s.out(cx);
         let list = o.root();

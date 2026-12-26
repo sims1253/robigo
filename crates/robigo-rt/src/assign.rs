@@ -373,6 +373,11 @@ unsafe fn applydefine_element(cx: &mut Cx, act: &Act, dst: Reg, rhs: Reg, call: 
         if a2.tag() != nil || (a3 != nil && (a3.tag() != nil || a3.cdr() != nil)) {
             return Store::No;
         }
+        // (an index that is a call is more evaluations than are counted here)
+        let is_index = |e: Sexp| matches!(e.typ(), SYMSXP | INTSXP | REALSXP);
+        if !is_index(a2.car()) || (a3 != nil && !is_index(a3.car())) {
+            return Store::No;
+        }
         let ticks = TICKS + i32::from(a3 != nil);
         let rho = act.obj(R_ENV);
         if cx.any_fun_trace()

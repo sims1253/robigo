@@ -1,0 +1,335 @@
+List of 2
+ $ :List of 2
+  ..$ a: num 3
+  ..$ b: chr "w"
+ $ :List of 2
+  ..$ a: num 1
+  ..$ b: chr "z"
+  [,1] [,2] [,3]
+v    1    9    3
+w    1    2    3
+[1] 100
+List of 2
+ $ a: num 3
+ $ b: chr "w"
+List of 2
+ $ v: NULL
+ $ w: num [1:2] 1 2
+[1] 50  2
+List of 3
+ $ beta : num 2
+ $ be   : num 3
+ $ gamma: num 4
+List of 1
+ $ gamma: num 4
+[1] 4
+NULL
+List of 1
+ $ a:List of 1
+  ..$ a:List of 1
+  .. ..$ a: num 1
+List of 2
+ $ :List of 2
+  ..$ : num 1
+  ..$ : num 2
+ $ :List of 1
+  ..$ :List of 2
+  .. ..$ :List of 2
+  .. .. ..$ : num 1
+  .. .. ..$ : num 2
+  .. ..$ : num 2
+List of 5
+ $ k : num 10
+ $ k : num 2
+ $   : num 3
+ $ NA: num 4
+ $ NA: num 5
+[1] 5 6 6
+[1] 2
+q + 1
+s
+[1] 40
+List of 2
+ $ :List of 2
+  ..$ a: num 3
+  ..$ b: chr "w"
+ $ :List of 2
+  ..$ a: num 1
+  ..$ b: chr "z"
+  [,1] [,2] [,3]
+v    1    9    3
+w    1    2    3
+[1] 100
+List of 2
+ $ a: num 3
+ $ b: chr "w"
+List of 2
+ $ v: NULL
+ $ w: num [1:2] 1 2
+[1] 50  2
+List of 3
+ $ beta : num 2
+ $ be   : num 3
+ $ gamma: num 4
+List of 1
+ $ gamma: num 4
+[1] 4
+NULL
+List of 1
+ $ a:List of 1
+  ..$ a:List of 1
+  .. ..$ a: num 1
+List of 2
+ $ :List of 2
+  ..$ : num 1
+  ..$ : num 2
+ $ :List of 1
+  ..$ :List of 2
+  .. ..$ :List of 2
+  .. .. ..$ : num 1
+  .. .. ..$ : num 2
+  .. ..$ : num 2
+List of 5
+ $ k : num 10
+ $ k : num 2
+ $   : num 3
+ $ NA: num 4
+ $ NA: num 5
+[1] 5 6 6
+[1] 2
+q + 1
+s
+[1] 40
+List of 2
+ $ :List of 2
+  ..$ a: num 3
+  ..$ b: chr "w"
+ $ :List of 2
+  ..$ a: num 1
+  ..$ b: chr "z"
+  [,1] [,2] [,3]
+v    1    9    3
+w    1    2    3
+[1] 100
+List of 2
+ $ a: num 3
+ $ b: chr "w"
+List of 2
+ $ v: NULL
+ $ w: num [1:2] 1 2
+[1] 50  2
+List of 3
+ $ beta : num 2
+ $ be   : num 3
+ $ gamma: num 4
+List of 1
+ $ gamma: num 4
+[1] 4
+NULL
+List of 1
+ $ a:List of 1
+  ..$ a:List of 1
+  .. ..$ a: num 1
+List of 2
+ $ :List of 2
+  ..$ : num 1
+  ..$ : num 2
+ $ :List of 1
+  ..$ :List of 2
+  .. ..$ :List of 2
+  .. .. ..$ : num 1
+  .. .. ..$ : num 2
+  .. ..$ : num 2
+List of 5
+ $ k : num 10
+ $ k : num 2
+ $   : num 3
+ $ NA: num 4
+ $ NA: num 5
+[1] 5 6 6
+[1] 2
+q + 1
+s
+[1] 40
+[1] 15
+[1] "cannot change value of locked binding for 'n'"
+[1] TRUE
+[1] TRUE
+set 1 
+set 2 
+[1] 4
+[1] "cannot add bindings to a locked environment"
+[1] 3
+[1] "one"
+[1] "two"
+[1] "could not find function \"fn\""
+[1] 4
+[1] "s"
+[1] "out"
+[1] 2
+[1] 0 5 6
+[1] 15
+[1] "cannot change value of locked binding for 'n'"
+[1] TRUE
+[1] TRUE
+set 1 
+set 2 
+[1] 4
+[1] "cannot add bindings to a locked environment"
+[1] 3
+[1] "one"
+[1] "two"
+[1] "could not find function \"fn\""
+[1] 4
+[1] "s"
+[1] "out"
+[1] 2
+[1] 0 5 6
+[1] 15
+[1] "cannot change value of locked binding for 'n'"
+[1] TRUE
+[1] TRUE
+set 1 
+set 2 
+[1] 4
+[1] "cannot add bindings to a locked environment"
+[1] 3
+[1] "one"
+[1] "two"
+[1] "could not find function \"fn\""
+[1] 4
+[1] "s"
+[1] "out"
+[1] 2
+[1] 0 5 6
+[1] 40
+[1] 821
+[1] "character"
+[1] 43
+[1] 20.0  2.5
+[1] NA  2
+[1] "q" NA  "r"
+[1] NA
+ [1] 0 0 0 0 1 1 1 1 1 1
+a                 
+1 2 3 4 5 6 7 8 9 
+a       
+1 2 0 4 
+[1] 21 20
+[1] 20
+List of 3
+ $ : chr "e"
+ $ : NULL
+ $ : num 1
+     [,1] [,2]
+[1,]    0    5
+[2,]    0    6
+[1] 0 0 5 6 1
+[1] 4 4 4
+[1] 4 1 4
+[1] b b
+Levels: a b
+[1]  1 NA
+[1] NA NA
+[1] 2 9
+[1] 5 5
+[1] 40
+[1] 821
+[1] "character"
+[1] 43
+[1] 20.0  2.5
+[1] NA  2
+[1] "q" NA  "r"
+[1] NA
+ [1] 0 0 0 0 1 1 1 1 1 1
+a                 
+1 2 3 4 5 6 7 8 9 
+a       
+1 2 0 4 
+[1] 21 20
+[1] 20
+List of 3
+ $ : chr "e"
+ $ : NULL
+ $ : num 1
+     [,1] [,2]
+[1,]    0    5
+[2,]    0    6
+[1] 0 0 5 6 1
+[1] 4 4 4
+[1] 4 1 4
+[1] b b
+Levels: a b
+[1]  1 NA
+[1] NA NA
+[1] 2 9
+[1] 5 5
+[1] 40
+[1] 821
+[1] "character"
+[1] 43
+[1] 20.0  2.5
+[1] NA  2
+[1] "q" NA  "r"
+[1] NA
+ [1] 0 0 0 0 1 1 1 1 1 1
+a                 
+1 2 3 4 5 6 7 8 9 
+a       
+1 2 0 4 
+[1] 21 20
+[1] 20
+List of 3
+ $ : chr "e"
+ $ : NULL
+ $ : num 1
+     [,1] [,2]
+[1,]    0    5
+[2,]    0    6
+[1] 0 0 5 6 1
+[1] 4 4 4
+[1] 4 1 4
+[1] b b
+Levels: a b
+[1]  1 NA
+[1] NA NA
+[1] 2 9
+[1] 5 5
+[1] 10
+$a
+[1] 2
+
+[1] 61 60
+[1] 1830
+[1] 60 NA NA NA NA  1
+a   
+1 2 
+[1] "a" "b"
+[1] 66
+[1] 77  2
+[1] 61 60
+[1] 1830
+[1] 60 NA NA NA NA  1
+a   
+1 2 
+[1] "a" "b"
+[1] 66
+[1] 77  2
+[1] 61 60
+[1] 1830
+[1] 60 NA NA NA NA  1
+a   
+1 2 
+[1] "a" "b"
+[1] 66
+[1] 77  2
+TRUE TRUE TRUE 
+TRUE TRUE TRUE 
+TRUE TRUE TRUE 
+TRUE TRUE TRUE 
+TRUE TRUE TRUE 
+FALSE FALSE FALSE 
+FALSE FALSE FALSE 
+FALSE FALSE FALSE 
+TRUE TRUE TRUE 
+FALSE FALSE FALSE 

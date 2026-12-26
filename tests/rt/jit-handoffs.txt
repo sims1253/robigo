@@ -155,6 +155,7 @@ tests/rt/jit/compile-version-fallback.R	entry-point	2
 tests/rt/jit/compile-version-recheck.R	entry-point	1
 tests/rt/jit/early-bytecode-depth.R	depth	1
 tests/rt/jit/fold.R	fold-condition	2
+tests/rt/jit/loop-call-args.R	check-call	1
 tests/rt/jit/namespace.R	run	1
 tests/rt/jit/namespace.R	stop	6
 tests/rt/jit/route-check-bounds.R	warning	1

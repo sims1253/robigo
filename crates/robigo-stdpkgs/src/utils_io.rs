@@ -850,9 +850,8 @@ pub fn typeconvert(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], env: Root<'_
 
         // Screen on first non-NA entry.
         let screen_err: Result<(), Vec<u8>> = (|| {
-            let sv = cvec.bind(cx).as_vector::<Char<'_>>().unwrap();
-            for i in 0..len {
-                let c = sv.get(i);
+            let xs = cvec.bind(cx).as_vector::<Char<'_>>().unwrap().as_slice().unwrap();
+            for &c in xs {
                 let b = c.bytes();
                 if c.as_ref().sexp() != na_sexp
                     && !b.is_empty()
@@ -874,9 +873,8 @@ pub fn typeconvert(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], env: Root<'_
         if info.is_logical {
             let mut v = Vec::with_capacity(len);
             let step_err: Result<(), Vec<u8>> = (|| {
-                let sv = cvec.bind(cx).as_vector::<Char<'_>>().unwrap();
-                for i in 0..len {
-                    let c = sv.get(i);
+                let xs = cvec.bind(cx).as_vector::<Char<'_>>().unwrap().as_slice().unwrap();
+                for &c in xs {
                     let b = c.bytes();
                     if c.as_ref().sexp() == na_sexp
                         || b.is_empty()
@@ -907,9 +905,8 @@ pub fn typeconvert(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], env: Root<'_
         if result.is_none() && info.is_integer {
             let mut v = Vec::with_capacity(len);
             let step_err: Result<(), Vec<u8>> = (|| {
-                let sv = cvec.bind(cx).as_vector::<Char<'_>>().unwrap();
-                for i in 0..len {
-                    let c = sv.get(i);
+                let xs = cvec.bind(cx).as_vector::<Char<'_>>().unwrap().as_slice().unwrap();
+                for &c in xs {
                     let b = c.bytes();
                     if c.as_ref().sexp() == na_sexp
                         || b.is_empty()
@@ -941,10 +938,9 @@ pub fn typeconvert(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], env: Root<'_
             let mut v = Vec::with_capacity(len);
             let mut warnings: Vec<Vec<u8>> = Vec::new();
             let step_err: Result<(), Vec<u8>> = (|| {
-                let sv = cvec.bind(cx).as_vector::<Char<'_>>().unwrap();
+                let xs = cvec.bind(cx).as_vector::<Char<'_>>().unwrap().as_slice().unwrap();
                 let mut last: Option<(_, f64)> = None;
-                for i in 0..len {
-                    let c = sv.get(i);
+                for &c in xs {
                     let c_sexp = c.as_ref().sexp();
                     // Pointer equality is byte equality: CHARSXP bytes never
                     // change and stay pinned for `'g`, so the cached value is
@@ -995,9 +991,8 @@ pub fn typeconvert(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], env: Root<'_
             let mut v = Vec::with_capacity(len);
             let mut warnings: Vec<Vec<u8>> = Vec::new();
             let step_err: Result<(), Vec<u8>> = (|| {
-                let sv = cvec.bind(cx).as_vector::<Char<'_>>().unwrap();
-                for i in 0..len {
-                    let c = sv.get(i);
+                let xs = cvec.bind(cx).as_vector::<Char<'_>>().unwrap().as_slice().unwrap();
+                for &c in xs {
                     let b = c.bytes();
                     if c.as_ref().sexp() == na_sexp
                         || b.is_empty()
@@ -1183,15 +1178,19 @@ fn encode_element2_into(
     pp: &robigo_text::PrintParams<'_>,
     out: &mut Vec<u8>,
 ) -> RResult<()> {
-    let x = x_root.bind(cx);
-    let n = x.len().unwrap_or(0) as isize;
+    let n = match x_root.bind(cx).len() {
+        Some(n) => n,
+        None if x_root.bind(cx).is_altrep() => cx.altrep_length(x_root)?,
+        None => 0,
+    } as isize;
     if idx < 0 || idx >= n {
         return Err(cx.error("index out of range"));
     }
     let idx = idx as usize;
+    let x = x_root.bind(cx);
     if x.sexptype() == STRSXP {
-        if let Some(sv) = x.as_vector::<Char<'_>>() {
-            match robigo_rtbuiltins::text::to_native(robigo_rtbuiltins::coerce::text(sv.get(idx)), cx.locale()) {
+        if let Some(xs) = x.as_vector::<Char<'_>>().and_then(|sv| sv.as_slice()) {
+            match robigo_rtbuiltins::text::to_native(robigo_rtbuiltins::coerce::text(xs[idx]), cx.locale()) {
                 Ok(native) => {
                     append_quoted_bytes(&native, quote, qmethod, out);
                     return Ok(());

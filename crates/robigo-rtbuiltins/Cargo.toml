@@ -17,7 +17,7 @@ robigo-kernels.workspace = true
 robigo-numerics = { path = "../robigo-numerics" }
 robigo-rtcore = { path = "../robigo-rtcore" }
 robigo-text = { path = "../robigo-text" }
-memchr = "2"
+memchr.workspace = true
 
 [features]
 # A4's planted divergences (scripts/builtin-diff.py plant): one deliberate

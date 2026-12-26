@@ -341,7 +341,7 @@ pub fn dispatch_xlength(cx: &mut Cx, x: Root<'_>, call: Root<'_>, rho: Root<'_>)
             return Ok(n);
         }
     }
-    match crate::builtin::length(cx, x.bind(cx)) {
+    match crate::builtin::length_mut(cx, x)? {
         Some(n) => Ok(n as i64),
         None => Err(not_yet(cx, Some(call), "lengths() of this environment")),
     }

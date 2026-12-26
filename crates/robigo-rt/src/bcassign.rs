@@ -500,12 +500,162 @@ pub(crate) unsafe fn fast_idx_expr(cx: &Cx, expr: Sexp, rho: Sexp) -> Option<i64
     }
 }
 
+/// The index `a + b` or `a - b` of two variables or numeric literals that
+/// are plain numbers: `sign` gives the operation, 1 or -1, if it is base's.
+///
+/// # Safety
+/// `args` is the live argument list of a call; otherwise as for
+/// [`fast_idx_expr`].
+#[inline(never)]
+unsafe fn offset_idx_expr(cx: &Cx, args: Sexp, rho: Sexp, sign: impl Fn() -> Option<f64>) -> Option<i64> {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let nil = cx.nil().sexp();
+        let rest = args.cdr();
+        if rest == nil || rest.cdr() != nil {
+            return None;
+        }
+        let num = |expr: Sexp| -> Option<f64> {
+            let of = |v: Sexp| {
+                if v.is_altrep() || v.is_object() {
+                    return None;
+                }
+                match v.typ() {
+                    INTSXP if v.std_len() == 1 => {
+                        let i = *(v.std_data() as *const i32);
+                        (i != i32::MIN).then_some(i as f64)
+                    }
+                    REALSXP if v.std_len() == 1 => Some(*(v.std_data() as *const f64)),
+                    _ => None,
+                }
+            };
+            match expr.typ() {
+                SYMSXP if expr.gp() & robigo_rtcore::DDVAL != 0 => None,
+                SYMSXP => match cx.var_lookup_raw(expr, rho) {
+                    robigo_rtcore::RawBinding::Scalar(robigo_rtcore::Scalar::Int(i)) if i != i32::MIN => Some(i as f64),
+                    robigo_rtcore::RawBinding::Scalar(robigo_rtcore::Scalar::Real(d)) => Some(d),
+                    robigo_rtcore::RawBinding::Value(v) | robigo_rtcore::RawBinding::Forced(v) => of(v),
+                    _ => None,
+                },
+                INTSXP | REALSXP => of(expr),
+                _ => None,
+            }
+        };
+        let (a, b) = (num(args.car())?, num(rest.car())?);
+        let k = a + sign()? * b;
+        // (an index past an integer's range, where two integers overflow, and
+        // a NaN are the full assignment's)
+        (k >= 1.0 && k <= i32::MAX as f64).then_some(k as i64)
+    }
+}
+
+/// [`fast_idx_expr`], a sum or difference of two such ([`offset_idx_expr`]),
+/// and `length(x) + 1`, the usual index of an append: a constant added to the
+/// length of a plain vector `x`, by base's functions.
+///
+/// # Safety
+/// As for [`fast_idx_expr`].
+#[inline]
+unsafe fn elt_idx_expr(cx: &Cx, expr: Sexp, rho: Sexp) -> Option<i64> {
+    // SAFETY: the caller's contract; a live call's cells.
+    unsafe {
+        if expr.typ() != LANGSXP {
+            return fast_idx_expr(cx, expr, rho);
+        }
+        let nil = cx.nil().sexp();
+        let is_base = |head: Sexp, name: &str| {
+            head.typ() == SYMSXP
+                && Ref::from_sexp(head, cx).as_sym().is_some_and(|s| s.name_bytes() == name.as_bytes())
+                && cx
+                    .fun_lookup_raw(head, rho)
+                    .is_some_and(|f| crate::prims::prim_name(cx, Ref::from_sexp(f, cx)) == Some(name))
+        };
+        let len = expr.cdr();
+        if len == nil {
+            return None;
+        }
+        if len.car().typ() != LANGSXP {
+            return offset_idx_expr(cx, len, rho, || {
+                if cx.any_fun_trace() {
+                    None
+                } else if is_base(expr.car(), "+") {
+                    Some(1.0)
+                } else if is_base(expr.car(), "-") {
+                    Some(-1.0)
+                } else {
+                    None
+                }
+            });
+        }
+        if !is_base(expr.car(), "+") {
+            return None;
+        }
+        let (add, of) = (len.cdr(), len.car().cdr());
+        if add == nil || add.cdr() != nil || of == nil || of.cdr() != nil || of.tag() != nil || of.car().typ() != SYMSXP
+        {
+            return None;
+        }
+        if !matches!(add.car().typ(), INTSXP | REALSXP) || !is_base(len.car().car(), "length") || cx.any_fun_trace() {
+            return None;
+        }
+        match cx.var_lookup_raw(of.car(), rho) {
+            robigo_rtcore::RawBinding::Value(x) | robigo_rtcore::RawBinding::Forced(x)
+                if robigo_heap::is_vector_type(x.typ()) && !x.is_object() && !x.is_altrep() =>
+            {
+                Some(x.std_len() as i64 + fast_idx_expr(cx, add.car(), rho)?)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// A right-hand side of one element.
+enum Elt {
+    Real(f64),
+    Int(i32),
+    Lgl(i32),
+    Str(Sexp),
+    Other,
+}
+
+/// The one element a register's value is: a scalar, or a plain vector of
+/// length one. A classed value is `Other`.
+///
+/// # Safety
+/// `slot` is a register's, its object live.
+#[inline]
+unsafe fn scalar_of(slot: robigo_rtcore::Slot) -> Elt {
+    use robigo_rtcore::Tag;
+    match slot.tag() {
+        Tag::Real => Elt::Real(slot.as_real().unwrap()),
+        Tag::Int => Elt::Int(slot.as_int().unwrap()),
+        Tag::Logical => Elt::Lgl(slot.as_int().unwrap()),
+        Tag::Object => {
+            let v = slot.as_object().unwrap();
+            // SAFETY: the caller's contract; the payload is read by the
+            // type, of a standard vector of one element.
+            unsafe {
+                if v.is_altrep() || v.is_object() {
+                    return Elt::Other;
+                }
+                match v.typ() {
+                    REALSXP if v.std_len() == 1 => Elt::Real(*(v.std_data() as *const f64)),
+                    INTSXP if v.std_len() == 1 => Elt::Int(*(v.std_data() as *const i32)),
+                    LGLSXP if v.std_len() == 1 => Elt::Lgl(*(v.std_data() as *const i32)),
+                    STRSXP if v.std_len() == 1 => Elt::Str(*(v.std_data() as *const Sexp)),
+                    _ => Elt::Other,
+                }
+            }
+        }
+        Tag::Empty => Elt::Other,
+    }
+}
+
 /// The byte code's [`store_element`]: the simple assignment of `plan`,
 /// without `links::commit`/`restore`, `default_args` and the default method.
 ///
 /// # Safety
 /// `plan` is a live `Op::BcAssign` plan constant of this isolate.
-#[cold]
 #[inline(never)]
 unsafe fn try_simple_subassign_fast(cx: &mut Cx, act: &Act, dst: Reg, rhs: Reg, plan: Sexp) -> Store {
     let nil = cx.nil().sexp();
@@ -551,10 +701,10 @@ pub(crate) enum Store {
 /// `sym[i] <- v`, `sym[i, j] <- v` (`sub2`: `[[`) for the value in register
 /// `rhs` (then in `dst`), done in place when the variable holds an unshared
 /// unclassed vector that takes the value as it is and `i` and `j` are
-/// variables or numbers in range. Allocates nothing.
+/// variables or numbers in range; `i` alone may also be a sum or a
+/// `length(x) + 1` ([`elt_idx_expr`]). Allocates nothing.
 /// `x[n + 1] <- v` grows a vector with room to spare, and `x[[i]] <- v`
-/// stores any vector, function or environment in a list:
-/// neither can make a cycle, since `x`, unshared, is not part of `v`.
+/// stores what is [`storable`] in a list.
 ///
 /// # Safety
 /// `sym` is a symbol and `idx` live expressions of `act`'s code.
@@ -570,11 +720,7 @@ pub(crate) unsafe fn store_element(
     idx: (Sexp, Option<Sexp>),
     sub2: bool,
 ) -> Store {
-    let is_index = |e: Sexp| {
-        // SAFETY: the caller's contract.
-        matches!(unsafe { e.typ() }, SYMSXP | INTSXP | REALSXP)
-    };
-    if cx.no_inplace() || !is_index(idx.0) || idx.1.is_some_and(|j| !is_index(j)) {
+    if cx.no_inplace() {
         return Store::No;
     }
     let is_1d = idx.1.is_none();
@@ -592,7 +738,12 @@ pub(crate) unsafe fn store_element(
         let Some(x) = cx.local_writable_vector_raw(rho, sym) else {
             return Store::No;
         };
-        let Some(i) = fast_idx_expr(cx, idx.0, rho) else {
+        // (an S4 bit is the general setter's: subassign.c:do_subassign_dflt)
+        if !sub2 && raw(cx, x).is_s4() {
+            return Store::No;
+        }
+        let i = if is_1d { elt_idx_expr(cx, idx.0, rho) } else { fast_idx_expr(cx, idx.0, rho) };
+        let Some(i) = i else {
             return Store::No;
         };
         let j = match idx.1 {
@@ -638,44 +789,21 @@ pub(crate) unsafe fn store_element(
             }
             (i - 1) as usize
         };
+        // the value as an element of `x`, if it is one with no coercion of
+        // the vector
         let slot = act.get(rhs);
-        use robigo_rtcore::Tag;
-        /// An element as its vector stores it.
-        enum Elt {
-            Real(f64),
-            Int(i32),
-            Str(Sexp),
-            Obj(Sexp),
-        }
-        // a value of one element, of the vector's type
-        let single =
-            |t: u8| slot.as_object().filter(|v| !v.is_altrep() && !v.is_object() && v.typ() == t && v.std_len() == 1);
-        // an integer or logical value (NA is the same) in a double vector
-        let real = |v: i32| Elt::Real(if v == i32::MIN { robigo_text::NA_REAL } else { v as f64 });
-        let elt = match (x.typ(), slot.tag()) {
-            (REALSXP, Tag::Real) => Elt::Real(slot.as_real().unwrap()),
-            (REALSXP, Tag::Int | Tag::Logical) => real(slot.as_int().unwrap()),
-            (INTSXP, Tag::Int) | (LGLSXP, Tag::Logical) => Elt::Int(slot.as_int().unwrap()),
-            (REALSXP, Tag::Object) if let Some(v) = single(REALSXP) => Elt::Real(*(v.std_data() as *const f64)),
-            (REALSXP, Tag::Object) if let Some(v) = single(INTSXP).or_else(|| single(LGLSXP)) => {
-                real(*(v.std_data() as *const i32))
-            }
-            (INTSXP, Tag::Object) if let Some(v) = single(INTSXP) => Elt::Int(*(v.std_data() as *const i32)),
-            (STRSXP, Tag::Object) if let Some(v) = single(STRSXP) => Elt::Str(*(v.std_data() as *const Sexp)),
-            (VECSXP, Tag::Object) if is_1d && sub2 => {
-                let v = slot.as_object().unwrap();
-                let plain = !v.is_altrep()
-                    && matches!(
-                        v.typ(),
-                        LGLSXP | INTSXP | REALSXP | CPLXSXP | STRSXP | RAWSXP | VECSXP | CLOSXP | ENVSXP
-                    );
-                if !plain {
-                    return Store::No;
-                }
-                Elt::Obj(v)
-            }
-            _ => return Store::No,
+        let elt = if x.typ() == VECSXP { Elt::Other } else { scalar_of(slot) };
+        let fits = match (x.typ(), &elt) {
+            (REALSXP, Elt::Real(_) | Elt::Int(_) | Elt::Lgl(_))
+            | (INTSXP, Elt::Int(_) | Elt::Lgl(_))
+            | (LGLSXP, Elt::Lgl(_))
+            | (STRSXP, Elt::Str(_)) => true,
+            (VECSXP, _) => is_1d && sub2 && slot.as_object().is_some_and(|v| storable(cx, v)),
+            _ => false,
         };
+        if !fits {
+            return Store::No;
+        }
         if k >= x.std_len() as usize {
             let grown = cx.scope(|cx, s| {
                 let xr = s.root(cx, Ref::from_sexp(x, cx));
@@ -687,56 +815,154 @@ pub(crate) unsafe fn store_element(
         }
         match elt {
             Elt::Real(v) => *(x.std_data() as *mut f64).add(k) = v,
-            Elt::Int(v) => *(x.std_data() as *mut i32).add(k) = v,
+            // (NA is the same in an integer and a logical)
+            Elt::Int(v) | Elt::Lgl(v) if x.typ() == REALSXP => {
+                *(x.std_data() as *mut f64).add(k) = if v == i32::MIN { robigo_text::NA_REAL } else { v as f64 };
+            }
+            Elt::Int(v) | Elt::Lgl(v) => *(x.std_data() as *mut i32).add(k) = v,
             Elt::Str(c) => cx.set_str_elt_raw(x, k, c),
-            Elt::Obj(v) => x.set_elt(k, v),
+            Elt::Other => x.set_elt(k, slot.as_object().unwrap()),
         }
-        if dst != rhs {
-            act.set(dst, slot);
-            act.kill(rhs, u32::MAX);
-        }
+        finish_fast(act, dst, rhs);
         Store::Done
     }
 }
 
+/// Whether a list held by its variable only may hold `v` as it is.
+/// `NULL` deletes an element instead. `R_FixupRHS` copies a value that
+/// contains the list, which would be a cycle: a vector, closure or
+/// environment holding the list counts as a reference to it, so the list
+/// would be shared; values of the other types (calls, pairlists) are left to
+/// the full assignment.
+///
+/// # Safety
+/// `v` is a live object.
+// R: memory.c:R_FixupRHS
+unsafe fn storable(cx: &Cx, v: Sexp) -> bool {
+    // SAFETY: the caller's contract.
+    unsafe {
+        v != cx.unbound().sexp()
+            && matches!(
+                v.typ(),
+                LGLSXP | INTSXP | REALSXP | CPLXSXP | STRSXP | RAWSXP | VECSXP | CLOSXP | BUILTINSXP | ENVSXP
+            )
+    }
+}
+
+/// The assignment's value is its right-hand side.
+fn finish_fast(act: &Act, dst: Reg, rhs: Reg) {
+    if dst != rhs {
+        // SAFETY: a register's live value, moved to another register.
+        unsafe { act.set(dst, act.get(rhs)) };
+        act.kill(rhs, u32::MAX);
+    }
+}
+
+/// `x$name <- v` where it is one store: `x` is this frame's variable, and
+/// either a list nothing else holds with an element of that name, or an
+/// environment with an ordinary binding of it.
+///
+/// # Safety
+/// `plan` is a live `Op::BcAssign` plan constant of this isolate, of one
+/// `K_DOLLAR` step.
+#[inline(never)]
+unsafe fn try_dollar_fast(cx: &mut Cx, act: &Act, dst: Reg, rhs: Reg, plan: Sexp) -> bool {
+    if cx.no_inplace() {
+        return false;
+    }
+    cx.scope(|cx, s| {
+        // SAFETY: the caller's contract. The value is boxed first, which may
+        // collect: the plan is rooted over it, and all else is read after it.
+        unsafe {
+            let plan = s.root(cx, Ref::from_sexp(plan, cx));
+            let Ok(v) = crate::vm::boxed(cx, act, rhs) else { return false };
+            let el = |x: Sexp, i: usize| *(x.std_data() as *const Sexp).add(i);
+            let plan = plan.bind(cx).sexp();
+            let member = el(el(el(plan, P_SETTERS), 0), S_WHAT);
+            let rho = act.obj(R_ENV);
+            let Some(x) = cx.local_plain_value_raw(rho, el(plan, P_SYM)) else { return false };
+            match x.typ() {
+                ENVSXP => {
+                    if v == cx.unbound().sexp() || !cx.store_existing_raw(x, member, v) {
+                        return false;
+                    }
+                }
+                VECSXP => {
+                    if cx.shared(Ref::from_sexp(x, cx)) || !storable(cx, v) || links::has_uncommitted_ref(cx, x) {
+                        return false;
+                    }
+                    let Some(i) = named_elt(cx, Ref::from_sexp(x, cx), Ref::from_sexp(member, cx)) else {
+                        return false;
+                    };
+                    x.set_elt(i, v);
+                }
+                _ => return false,
+            }
+        }
+        finish_fast(act, dst, rhs);
+        true
+    })
+}
+
+/// The first element of the list `x` named as the symbol `member`, found by
+/// identity: equal ASCII strings are one CHARSXP. `None` says nothing (the
+/// name may match in another encoding, or in part).
+#[inline]
+pub(crate) fn named_elt(cx: &Cx, x: Ref<'_>, member: Ref<'_>) -> Option<usize> {
+    let sym = member.as_sym()?;
+    if !sym.name_is_ascii() || sym.name_bytes().is_empty() {
+        return None;
+    }
+    let names = robigo_rtbuiltins::attrib::get_sym(cx, x, robigo_rtcore::RSym::Names)?;
+    if names.is_altrep() {
+        return None;
+    }
+    let (names, want) = (names.as_vector::<robigo_rtcore::Char<'_>>()?, sym.name(cx));
+    (0..names.len()).find(|&i| names.get(i) == want)
+}
+
 /// Cheap inline pre-filter before calling [`try_simple_subassign_fast`]:
-/// rejects non-`[<-`/`[[<-`, multi-step and expression-index plans
-/// in ~10 instructions with no out-of-line call.
+/// rejects non-`[<-`/`[[<-`, multi-step, and expression-index plans in ~10
+/// instructions with no out-of-line call. `x$name <- v` is
+/// [`try_dollar_fast`]'s.
 ///
 /// # Safety
 /// `plan` is a live `Op::BcAssign` plan constant of this isolate.
 #[inline(always)]
-unsafe fn can_fast_subassign(cx: &Cx, plan: Sexp) -> bool {
+unsafe fn can_fast_subassign(cx: &Cx, plan: Sexp) -> Option<u8> {
     // SAFETY: caller's contract: `plan` is a compiled assignment plan (`PLAN_LEN`-element VECSXP
     // whose P_GETTERS and P_SETTERS are VECSXPs, and each setter step is a STEP_LEN-element VECSXP).
     unsafe {
         let el = |x: Sexp, i: usize| *(x.std_data() as *const Sexp).add(i);
         if el(plan, P_GETTERS).std_len() != 0 {
-            return false;
+            return None;
         }
         let setters = el(plan, P_SETTERS);
         if setters.std_len() != 1 {
-            return false;
+            return None;
         }
         let step = el(setters, 0);
         let k = *(el(step, S_KIND).std_data() as *const i32) as u8;
+        if k == K_DOLLAR {
+            return Some(k);
+        }
         if k != K_SUB && k != K_SUB2 {
-            return false;
+            return None;
         }
         let nil = cx.nil().sexp();
         let a1 = el(step, S_CALL).cdr();
         if a1 == nil {
-            return false;
+            return None;
         }
         let a2 = a1.cdr();
-        if a2 == nil || !matches!(a2.car().typ(), SYMSXP | INTSXP | REALSXP) {
-            return false;
+        if a2 == nil || !matches!(a2.car().typ(), SYMSXP | INTSXP | REALSXP | LANGSXP) {
+            return None;
         }
         let a3 = a2.cdr();
         if a3 == nil {
-            return false;
+            return None;
         }
-        a3.cdr() == nil || matches!(a3.car().typ(), SYMSXP | INTSXP | REALSXP)
+        (a3.cdr() == nil || matches!(a3.car().typ(), SYMSXP | INTSXP | REALSXP)).then_some(k)
     }
 }
 
@@ -767,10 +993,10 @@ pub(crate) unsafe fn run_protected(
 ) -> RResult<()> {
     // SAFETY: `plan` is a live assignment plan constant of this isolate (caller's contract).
     let store = unsafe {
-        if !super_ && can_fast_subassign(cx, plan) {
-            try_simple_subassign_fast(cx, act, dst, rhs, plan)
-        } else {
-            Store::No
+        match if super_ { None } else { can_fast_subassign(cx, plan) } {
+            Some(K_DOLLAR) if try_dollar_fast(cx, act, dst, rhs, plan) => Store::Done,
+            None | Some(K_DOLLAR) => Store::No,
+            Some(_) => try_simple_subassign_fast(cx, act, dst, rhs, plan),
         }
     };
     if store == Store::Done {
@@ -1075,6 +1301,14 @@ pub(crate) fn dollar(
             cx.set_visible(true);
             return Ok(());
         }
+    }
+    if x.bind(cx).sexptype() == VECSXP
+        && !x.bind(cx).is_altrep()
+        && let Some(i) = named_elt(cx, x.bind(cx), member.bind(cx))
+    {
+        out.set(cx, x.bind(cx).as_vector::<Ref<'_>>().unwrap().get(i));
+        cx.set_visible(true);
+        return Ok(());
     }
     let sym = member.bind(cx).as_sym().unwrap();
     if x.bind(cx).sexptype() == ENVSXP && sym.name_is_ascii() {

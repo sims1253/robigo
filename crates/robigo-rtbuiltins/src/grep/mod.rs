@@ -86,25 +86,11 @@ pub(crate) enum Elt {
 }
 
 impl Elt {
-    pub(crate) fn make<'g>(&self, cx: &'g Cx) -> Result<Char<'g>, robigo_rtcore::NeedGc> {
-        match self {
-            Elt::Na => Ok(cx.na_string()),
-            Elt::Str(b, e) => cx.mk_char(b, *e),
-        }
-    }
-
     /// The CHARSXP, upholding H's Rule 1 for `fill_strings` (`LARGE` check).
     pub(crate) fn make_checked<'g>(&self, cx: &'g Cx) -> Result<Char<'g>, robigo_rtcore::NeedGc> {
         match self {
             Elt::Na => Ok(cx.na_string()),
             Elt::Str(b, e) => crate::util::mk_char_checked(cx, b, *e),
-        }
-    }
-
-    pub(crate) fn byte_len(&self) -> usize {
-        match self {
-            Elt::Na => 0,
-            Elt::Str(b, _) => b.len(),
         }
     }
 
@@ -178,12 +164,19 @@ pub(crate) fn mark_known(r: Char<'_>, loc: Locale) -> Encoding {
 /// 8192).
 // R: grep.c:mkCharWLenASCII, util.c:wcstoutf8, util.c:Rwcrtomb32
 pub(crate) fn wide_utf8(wc: &[i32], nc: usize, maybe_ascii: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    append_wide_utf8(&mut out, wc, nc, maybe_ascii);
+    out
+}
+
+fn append_wide_utf8(out: &mut Vec<u8>, wc: &[i32], nc: usize, maybe_ascii: bool) {
     if maybe_ascii && wc[..nc].iter().all(|&u| (u as u32) <= 127) {
-        return wc[..nc].iter().map(|&u| u as u8).collect();
+        out.extend(wc[..nc].iter().map(|&u| u as u8));
+        return;
     }
     let nb = (nc + 1) * 4;
-    let limit = if nb <= 8192 { nb } else { usize::MAX };
-    let mut out = Vec::with_capacity(nb.min(4 * wc.len() + 1));
+    let limit = if nb <= 8192 { out.len() + nb } else { usize::MAX };
+    out.reserve(nb.min(4 * wc.len() + 1));
     for &u in wc {
         let c = u as u32;
         // utf8_table1: the length of the UTF-8 form, up to 6 bytes
@@ -217,7 +210,6 @@ pub(crate) fn wide_utf8(wc: &[i32], nc: usize, maybe_ascii: bool) -> Vec<u8> {
             }
         }
     }
-    out
 }
 
 // ---- validity and translation ---------------------------------------------
@@ -318,6 +310,14 @@ impl<'a> Input<'a> {
             Self::Utf8(s) => pcre2::Subject::Utf8(s),
         }
     }
+
+    pub(crate) fn into_owned_bytes(self) -> Option<Vec<u8>> {
+        match self {
+            Self::Bytes(Cow::Owned(b)) => Some(b),
+            Self::Utf8(Cow::Owned(s)) => Some(s.into_bytes()),
+            Self::Bytes(Cow::Borrowed(_)) | Self::Utf8(Cow::Borrowed(_)) => None,
+        }
+    }
 }
 
 impl std::ops::Deref for Input<'_> {
@@ -415,23 +415,6 @@ impl Text<'_> {
 pub(crate) enum Subj<'a> {
     Bytes(&'a [u8]),
     Wide(&'a [i32]),
-}
-
-pub(crate) fn tre_exec(
-    re: &Regex,
-    s: Subj<'_>,
-    pm: &mut [Match],
-    eflags: i32,
-) -> Result<Result<bool, tre::Status>, Fail> {
-    let r = match s {
-        Subj::Bytes(b) => re.exec_bytes(b, pm, eflags),
-        Subj::Wide(w) => re.exec_wide(w, pm, eflags),
-    };
-    match r {
-        Ok(m) => Ok(Ok(m)),
-        Err(tre::Error::Status(st)) => Ok(Err(st)),
-        Err(e) => Err(exec_fail(e)),
-    }
 }
 
 pub(crate) fn tre_exec_with(

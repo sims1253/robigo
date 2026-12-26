@@ -470,7 +470,7 @@ impl<'a> Args<'a> {
             let s = unsafe { *self.base.add(i).as_ptr() };
             s.check_live();
             // SAFETY: a live object of the window's isolate.
-            s.as_object().is_some_and(|x| unsafe { x.altrep_storage().needs_rooted_access() })
+            s.as_object().is_some_and(|x| unsafe { x.needs_rooted_altrep() })
         })
     }
 

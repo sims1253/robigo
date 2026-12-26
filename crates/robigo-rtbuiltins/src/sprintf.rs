@@ -869,7 +869,11 @@ fn through_r<'s>(cx: &mut Cx, s: Scope<'s>, f: &[u8], x: Root<'_>, env: Root<'_>
             cx.lang2(f.into(), x.bind(cx))
         })
     })?;
-    s.capture(cx, |cx, o| cx.eval(call, env, o))
+    let r = s.capture(cx, |cx, o| cx.eval(call, env, o))?;
+    if r.bind(cx).own_class().is_some() {
+        cx.materialize(r)?;
+    }
+    Ok(r)
 }
 
 fn relength(

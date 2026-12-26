@@ -17,6 +17,33 @@ use layout::{
 use robigo_heap::types::*;
 use robigo_heap::{NeedGc, Sexp, env};
 
+/// Which of a sequence of names are the first of their kind: by comparing
+/// each with those before it, and past a few by a set, so that a function of
+/// thousands of formals is not quadratic in them.
+// address-key: symbols, which are immortal and do not move
+pub struct Seen<T>(Option<std::collections::HashSet<T>>);
+
+impl<T: Copy + Eq + std::hash::Hash> Seen<T> {
+    const FEW: usize = 32;
+
+    #[inline(always)]
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        Seen(None)
+    }
+
+    /// Whether `x` is not in `before`, the names asked about before it.
+    #[inline(always)]
+    pub fn is_first(&mut self, before: &[T], x: T) -> bool {
+        if before.len() < Self::FEW { !before.contains(&x) } else { self.is_first_of_many(before, x) }
+    }
+
+    #[cold]
+    fn is_first_of_many(&mut self, before: &[T], x: T) -> bool {
+        self.0.get_or_insert_with(|| before.iter().copied().collect()).insert(x)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Scalar {
     Real(f64),
@@ -78,8 +105,9 @@ impl Cx {
     /// the same shape object are laid out alike, which is what slot indices
     /// and `<<-`'s memo rely on. Panics if a symbol repeats.
     pub fn new_shape<'g>(&'g self, syms: &[Sym<'g>]) -> Result<Ref<'g>, NeedGc> {
+        let mut seen = Seen::new();
         for (i, s) in syms.iter().enumerate() {
-            assert!(!syms[..i].contains(s), "robigo: a shape with a repeated symbol");
+            assert!(seen.is_first(&syms[..i], *s), "robigo: a shape with a repeated symbol");
         }
         let mut v = self.alloc_vector::<Ref<'g>>(syms.len())?;
         for (i, s) in syms.iter().enumerate() {

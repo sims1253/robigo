@@ -664,17 +664,31 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                 Op::StartSubset => {
                     // SAFETY: a constant of the live code object.
                     let call = unsafe { v.k(i.e) };
-                    let done = start_subset(cx, act, i.a, i.b, call, i.c == 2)?;
-                    reload!();
-                    if done {
-                        pc = i.target();
+                    // SAFETY: a register's object is live.
+                    let plain = act.get(i.b).as_object().is_some_and(|x| unsafe { !x.is_object() });
+                    if !plain {
+                        let done = start_subset(cx, act, i.a, i.b, call, i.c == 2)?;
+                        reload!();
+                        if done {
+                            pc = i.target();
+                        }
                     }
                 }
                 Op::DfltSubset => {
                     // SAFETY: as above.
                     let call = unsafe { v.k(i.e) };
-                    dflt_subset(cx, act, i.a, call, i.b, i.c as usize, i.fl & F_NAMES != 0, i.g == 2)?;
-                    reload!();
+                    let (names, sub2) = (i.fl & F_NAMES != 0, i.g == 2);
+                    // (neither allocates: the code object stays where it is)
+                    let done = !names
+                        && match i.c {
+                            2 => vec_elt(cx, act, i.a, i.b, sub2),
+                            3 => mat_subset_fast(cx, act, i.a, i.b, sub2),
+                            _ => false,
+                        };
+                    if !done {
+                        dflt_subset(cx, act, i.a, call, i.b, i.c as usize, names, sub2)?;
+                        reload!();
+                    }
                 }
                 Op::Dollar => {
                     // SAFETY: as above.
@@ -688,9 +702,18 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                     if i.fl & F_VIS != 0 {
                         cx.set_visible(true);
                     }
+                    // (a value that is there is not missing; a `..n` has no
+                    // binding of its own)
                     // SAFETY: the running code's constants (or rooted values): live, of this isolate.
-                    unsafe { crate::eval::get_var_missok(cx, act, i.a, sym, v.profile == Profile::Bc) }?;
-                    reload!();
+                    let found = unsafe {
+                        sym.gp() & robigo_rtcore::DDVAL == 0
+                            && crate::eval::get_var_fast(cx, act, i.a, sym, i.f, v.shape)
+                    };
+                    if !found {
+                        // SAFETY: as above.
+                        unsafe { crate::eval::get_var_missok(cx, act, i.a, sym, v.profile == Profile::Bc) }?;
+                        reload!();
+                    }
                 }
                 Op::Switch => {
                     // SAFETY: constants of the live code object.
@@ -1457,7 +1480,7 @@ fn slow_builtin(cx: &mut Cx, act: &mut Act, pc_after: &mut usize, n: usize) -> R
     let mut v = unsafe { View::of(act.obj(R_CODE)) };
     // SAFETY: `pc` is the executing instruction index.
     let i = unsafe { v.at(pc) };
-    if v.profile == Profile::Bc && matches!(i.op, Op::Arith | Op::Arith1) {
+    if matches!(i.op, Op::Arith | Op::Arith1) {
         let has_long_real = act.get(i.b).as_object().is_some_and(|o| {
             // SAFETY: `o` is a live rooted operand object in `act`.
             unsafe { o.typ() == REALSXP && !o.is_altrep() && o.std_len() >= crate::native_jit::FUSION_MIN_LEN as isize }
@@ -1468,7 +1491,13 @@ fn slow_builtin(cx: &mut Cx, act: &mut Act, pc_after: &mut usize, n: usize) -> R
                     o.typ() == REALSXP && !o.is_altrep() && o.std_len() >= crate::native_jit::FUSION_MIN_LEN as isize
                 }
             }));
-        if has_long_real {
+        if !has_long_real {
+            if i.op == Op::Arith && short_vec_arith(cx, act, &i)? {
+                clear_operands(act, &i, pc + 1);
+                cx.set_visible(true);
+                return Ok(());
+            }
+        } else if v.profile == Profile::Bc {
             if let Some(next_pc) = crate::native_jit::Active::try_fuse_vec(cx, act, pc)? {
                 *pc_after = next_pc;
                 return Ok(());
@@ -1485,6 +1514,66 @@ fn slow_builtin(cx: &mut Cx, act: &mut Act, pc_after: &mut usize, n: usize) -> R
     pp_point(cx, act, &v, pc);
     // SAFETY: the running code's constants (or rooted values): live, of this isolate.
     unsafe { crate::call::call_builtin_regs(cx, act, i.a, fun, call, i.b, n, false) }
+}
+
+/// `R_binary` of `+ - * /` on a plain double vector shorter than
+/// `FUSION_MIN_LEN` and one of its length or a number, where the call
+/// around the arithmetic would cost more than the arithmetic: the value into
+/// the instruction's destination. False, with nothing done, for any other.
+// R: arithmetic.c:R_binary, arithmetic.c:real_binary
+#[inline(never)]
+fn short_vec_arith(cx: &mut Cx, act: &Act, i: &Ins) -> RResult<bool> {
+    use robigo_rtbuiltins::kernel::arith::{self as k, ArithOp, RealArg};
+    let op = ArithOp::from_code(i.g as u8);
+    if !matches!(op, ArithOp::Plus | ArithOp::Minus | ArithOp::Times | ArithOp::Div) {
+        return Ok(false);
+    }
+    // the length of a plain double vector of standard storage
+    let vector = |cx: &Cx, r: Reg| {
+        let x = act.get(r).as_object()?;
+        // SAFETY: a register's object is live.
+        unsafe {
+            (x.typ() == REALSXP && !x.is_altrep() && x.attrib_raw() == cx.nil().sexp()).then(|| x.std_len() as usize)
+        }
+    };
+    let number = |r: Reg| matches!(act.get(r).tag(), Tag::Real | Tag::Int);
+    let (nx, ny) = (vector(cx, i.b), vector(cx, i.c));
+    let n = match (nx, ny) {
+        (Some(a), Some(b)) if a == b || b == 1 => a,
+        (Some(1), Some(b)) => b,
+        (Some(a), None) if number(i.c) => a,
+        (None, Some(b)) if number(i.b) => b,
+        _ => return Ok(false),
+    };
+    if n == 0 || n >= crate::native_jit::FUSION_MIN_LEN {
+        return Ok(false);
+    }
+    let (b, c) = (act.get(i.b), act.get(i.c));
+    let int_operand = b.tag() == Tag::Int || c.tag() == Tag::Int;
+    // (an unboxed number, copied out of its register)
+    let real = |s: Slot| [s.as_real().unwrap_or(0.0)];
+    let int = |s: Slot| [s.as_int().unwrap_or(0)];
+    let (br, bi, cr, ci) = (real(b), int(b), real(c), int(c));
+    let x = cx.retry_alloc(|cx| {
+        let mut v = cx.alloc_vector::<f64>(n)?;
+        let doubles = |r: Reg| {
+            // SAFETY: an object register holds a live vector of doubles in
+            // standard storage (`vector` above), read again here since a
+            // retry follows a collection; nothing collects or writes it
+            // while the kernel reads it, and the result is a fresh vector.
+            act.get(r)
+                .as_object()
+                .map(|x| unsafe { std::slice::from_raw_parts(x.std_data() as *const f64, x.std_len() as usize) })
+        };
+        let is_int = |s: Slot| s.tag() == Tag::Int;
+        let xs = doubles(i.b).map_or(if is_int(b) { RealArg::Int(&bi) } else { RealArg::Real(&br) }, RealArg::Real);
+        let ys = doubles(i.c).map_or(if is_int(c) { RealArg::Int(&ci) } else { RealArg::Real(&cr) }, RealArg::Real);
+        k::real_binary(op, xs, ys, int_operand, v.as_mut_slice());
+        Ok(v.finish().as_ref().sexp())
+    })?;
+    // SAFETY: fresh, of this isolate; nothing collected since.
+    unsafe { act.set(i.a, Slot::object(x)) };
+    Ok(true)
 }
 
 /// `defineVar(sym, value, rho)` (`<-`) or `setVar(sym, value, ENCLOS(rho))`
@@ -2237,7 +2326,7 @@ fn vec_subset_fast(cx: &mut Cx, act: &Act, dst: Reg, base: Reg, sub2: bool) -> R
         return Ok(false);
     };
     // SAFETY: a register's object is live.
-    if unsafe { x.is_altrep() } {
+    if unsafe { x.is_altrep() && !x.is_compact_seq() } {
         return Ok(false);
     }
     let i = stack_index(act, base + 1) - 1;
@@ -2314,20 +2403,51 @@ fn clear_subset_operands(cx: &mut Cx, act: &Act, base: Reg) {
     cx.set_visible(true);
 }
 
+/// [`vec_subset_fast`]'s commonest case, which allocates nothing: an element
+/// of a plain double, integer or logical vector.
+// R: eval.c:DO_FAST_VECELT
 #[inline(never)]
-fn mat_subset_fast(cx: &mut Cx, act: &Act, dst: Reg, base: Reg, sub2: bool) -> RResult<bool> {
+fn vec_elt(cx: &mut Cx, act: &Act, dst: Reg, base: Reg, sub2: bool) -> bool {
+    let Some(x) = act.get(base).as_object() else {
+        return false;
+    };
+    // SAFETY: a register's object is live; the length and payload of a
+    // vector in standard storage are read below its length.
+    unsafe {
+        let t = x.typ();
+        if !matches!(t, REALSXP | INTSXP | LGLSXP) || x.is_altrep() || !sub2 && x.attrib_raw() != cx.nil().sexp() {
+            return false;
+        }
+        let i = stack_index(act, base + 1) - 1;
+        if i < 0 || i >= x.std_len() as i64 {
+            return false;
+        }
+        let p = x.std_data();
+        let slot = match t {
+            REALSXP => Slot::real(*(p as *const f64).add(i as usize)),
+            INTSXP => Slot::int(*(p as *const i32).add(i as usize)),
+            _ => Slot::logical(*(p as *const i32).add(i as usize)),
+        };
+        act.set(dst, slot);
+    }
+    clear_subset_operands(cx, act, base);
+    true
+}
+
+#[inline(never)]
+fn mat_subset_fast(cx: &mut Cx, act: &Act, dst: Reg, base: Reg, sub2: bool) -> bool {
     use robigo_rtcore::View as V;
     let Some(x) = act.get(base).as_object() else {
-        return Ok(false);
+        return false;
     };
     // SAFETY: a register's object is live.
     if unsafe { x.is_altrep() } {
-        return Ok(false);
+        return false;
     }
     let i = stack_index(act, base + 1);
     let j = stack_index(act, base + 2);
     if i <= 0 || j <= 0 {
-        return Ok(false);
+        return false;
     }
     // SAFETY: a register's object is live, of this isolate.
     let xr = unsafe { Ref::from_sexp(x, cx) };
@@ -2337,32 +2457,32 @@ fn mat_subset_fast(cx: &mut Cx, act: &Act, dst: Reg, base: Reg, sub2: bool) -> R
         match xr.attrib().filter(|a| a.sexptype() != NILSXP) {
             Some(a) => match a.as_cons() {
                 Some(c) if c.tag() == cx.sym(robigo_rtcore::RSym::Dim).into() && c.cdr() == cx.nil() => c.car(),
-                _ => return Ok(false),
+                _ => return false,
             },
-            None => return Ok(false),
+            None => return false,
         }
     } else {
         match robigo_rtbuiltins::attrib::get_sym(cx, xr, robigo_rtcore::RSym::Dim) {
             Some(d) => d,
-            None => return Ok(false),
+            None => return false,
         }
     };
     let Some(d) = dim_ref.as_ints() else {
-        return Ok(false);
+        return false;
     };
     if d.len() != 2 {
-        return Ok(false);
+        return false;
     }
     let (nrow, ncol) = (d[0] as i64, d[1] as i64);
     if i > nrow || j > ncol {
-        return Ok(false);
+        return false;
     }
     let k = (i - 1 + nrow * (j - 1)) as usize;
     let slot = match xr.view() {
         V::Real(v) if k < v.len() => Slot::real(v.get(k)),
         V::Int(v) if k < v.len() => Slot::int(v.get(k)),
         V::Lgl(v) if k < v.len() => Slot::logical(v.get(k).0),
-        _ => return Ok(false),
+        _ => return false,
     };
     // SAFETY: unboxed scalar slot.
     unsafe { act.set(dst, slot) };
@@ -2370,7 +2490,7 @@ fn mat_subset_fast(cx: &mut Cx, act: &Act, dst: Reg, base: Reg, sub2: bool) -> R
     act.kill(base + 1, u32::MAX);
     act.kill(base + 2, u32::MAX);
     cx.set_visible(true);
-    Ok(true)
+    true
 }
 
 // R: eval.c:VECSUBSET_PTR, DO_SUBSET_N, DO_DFLTDISPATCH
@@ -2388,11 +2508,9 @@ fn dflt_subset(
     sub2: bool,
 ) -> RResult<()> {
     // VECSUBSET's and VECSUBSET2's fast path: one index, no names (cmp.R
-    // compiles any other form to MATSUBSET, SUBSET_N or DFLTSUBSET)
+    // compiles any other form to MATSUBSET, SUBSET_N or DFLTSUBSET); `run`
+    // has tried [`vec_elt`] and [`mat_subset_fast`]
     if n == 2 && !names && vec_subset_fast(cx, act, dst, base, sub2)? {
-        return Ok(());
-    }
-    if n == 3 && !names && mat_subset_fast(cx, act, dst, base, sub2)? {
         return Ok(());
     }
     // SAFETY: as in `start_subset`.
@@ -2436,6 +2554,24 @@ fn dflt_subset(
 
 // R: eval.c:bcEval DOLLAR
 fn dollar(cx: &mut Cx, act: &Act, dst: Reg, r: Reg, call: Sexp, sym: Sexp) -> RResult<()> {
+    // SAFETY: a register's object, the code's constant (a symbol, or not:
+    // tested) and the activation's environment are live; the value found is
+    // stored at once.
+    let found = unsafe {
+        match act.get(r).as_object() {
+            Some(x) if sym.typ() == SYMSXP => crate::inline::dollar(cx, x, sym, None, (act.rho(), None)),
+            _ => None,
+        }
+    };
+    if let Some(v) = found {
+        // SAFETY: as above.
+        unsafe { act.set(dst, v) };
+        if dst != r {
+            act.kill(r, u32::MAX);
+        }
+        cx.set_visible(true);
+        return Ok(());
+    }
     // SAFETY: constants of the rooted code, kept where a collection
     // updates them.
     unsafe {
@@ -2467,6 +2603,9 @@ fn switch_entry(cx: &mut Cx, act: &Act, r: Reg, call: Sexp, names: Sexp, ni: usi
         let (call, names) = unsafe { (s.root(cx, Ref::from_sexp(call, cx)), s.root(cx, Ref::from_sexp(names, cx))) };
         boxed(cx, act, r)?;
         let value = act.root(r);
+        if value.bind(cx).own_class() == Some(robigo_rtcore::altrep::own::OwnClass::DeferredString) {
+            cx.materialize(value)?;
+        }
         let x = value.bind(cx);
         if !robigo_rtbuiltins::attrib::is_vector(x) || x.len() != Some(1) {
             return Err(cx.error_call(Some(call), "EXPR must be a length 1 vector"));

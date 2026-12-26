@@ -202,6 +202,9 @@ fn force_and_call_with(
                             {
                                 return Ok(());
                             }
+                            if force_plain(cx, s2, pr, rho)? {
+                                return Ok(());
+                            }
                             let o = s2.out(cx);
                             // R: eval(p, rho)
                             crate::eval::eval_promise(cx, pr, o)
@@ -377,17 +380,141 @@ pub(crate) fn x_i_guards(cx: &Cx, call: Root<'_>, rho: Root<'_>, x: Root<'_>, in
     if xv.is_object() {
         return false;
     }
-    // SAFETY: an immortal symbol and a rooted environment; read only.
-    let value_of = |sym: Sexp| crate::bcassign::forced_value(cx, unsafe { cx.var_lookup_raw(sym, rv) });
-    if value_of(xs) != Some(xv.sexp()) || value_of(is) != Some(ind.bind(cx).sexp()) {
-        return false;
+    // SAFETY: the call's symbols, immortal, and a rooted environment.
+    unsafe {
+        bound_value(cx, xs, rv) == Some(xv.sexp())
+            && bound_value(cx, is, rv) == Some(ind.bind(cx).sexp())
+            && is_base_subset2(cx, b2, rv)
     }
-    // SAFETY: as above.
-    match unsafe { cx.fun_lookup_raw(b2, rv) } {
+}
+
+/// Whether the function `sym` names from `rho` is base's `[[`.
+///
+/// # Safety
+/// `sym` is a live symbol and `rho` a live environment of this isolate.
+unsafe fn is_base_subset2(cx: &Cx, sym: Sexp, rho: Sexp) -> bool {
+    // SAFETY: the caller's contract; read only.
+    match unsafe { cx.fun_lookup_raw(sym, rho) } {
         // SAFETY: a function bound in a live frame.
         Some(f) => prims::prim_name(cx, unsafe { Ref::from_sexp(f, cx) }) == Some("[["),
         None => false,
     }
+}
+
+/// The object evaluating the symbol `sym` in `rho` reads, when that runs
+/// nothing: its binding's value, or a forced promise's.
+///
+/// # Safety
+/// As for [`is_base_subset2`].
+unsafe fn bound_value(cx: &Cx, sym: Sexp, rho: Sexp) -> Option<Sexp> {
+    // SAFETY: the caller's contract; read only.
+    crate::bcassign::forced_value(cx, unsafe { cx.var_lookup_raw(sym, rho) })
+}
+
+/// What evaluating an argument reads, as [`plain_read`] finds it.
+#[derive(Clone, Copy)]
+enum Read {
+    /// an object some variable or list holds
+    Obj(Sexp),
+    /// the element of this vector at this 0-based index
+    Elt(Sexp, usize),
+}
+
+/// What `expr` evaluates to in `rho` when it is a variable, or `[[` of one
+/// element of such an expression by a variable or constant (`x[[i]]`,
+/// `mapply`'s `dots[[1L]][[i]]`), its vectors unclassed, so that
+/// evaluating it runs no code and allocates its value at most. `ticks` counts
+/// the `eval`s GNU R makes, `depth` how deep they nest.
+///
+/// # Safety
+/// `expr` and `rho` are live objects of this isolate, `rho` an environment.
+unsafe fn plain_read(cx: &Cx, expr: Sexp, rho: Sexp, ticks: &mut i32, depth: &mut i32) -> Option<Read> {
+    *ticks += 1;
+    *depth += 1;
+    let nil = cx.nil().sexp();
+    // SAFETY: the caller's contract: a live call's cells and constants, read
+    // within this `&Cx` interval.
+    unsafe {
+        match expr.typ() {
+            // (`..1` is read from the dots, not from a variable of that name)
+            SYMSXP if expr.gp() & robigo_rtcore::DDVAL != 0 => None,
+            SYMSXP => {
+                let v = bound_value(cx, expr, rho)?;
+                (v != cx.missing_arg().sexp() && v != cx.unbound().sexp()).then_some(Read::Obj(v))
+            }
+            LANGSXP => {
+                let (head, a1) = (expr.car(), expr.cdr());
+                if head.typ() != SYMSXP || a1 == nil || a1.tag() != nil {
+                    return None;
+                }
+                let a2 = a1.cdr();
+                if a2 == nil || a2.tag() != nil || a2.cdr() != nil || a1.car().typ() == PROMSXP {
+                    return None;
+                }
+                let x = match plain_read(cx, a1.car(), rho, ticks, depth)? {
+                    Read::Obj(x) => x,
+                    Read::Elt(l, i) if l.typ() == VECSXP && !l.is_altrep() => *(l.std_data() as *const Sexp).add(i),
+                    Read::Elt(..) => return None,
+                };
+                *ticks += 1;
+                let i = crate::bcassign::fast_idx_expr(cx, a2.car(), rho)? as usize - 1;
+                let xv = Ref::from_sexp(x, cx);
+                (!xv.is_object()
+                    && robigo_rtbuiltins::attrib::is_vector(xv)
+                    && xv.len().is_some_and(|n| i < n)
+                    && is_base_subset2(cx, head, rho))
+                .then_some(Read::Elt(x, i))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// `forcePromise` of the promise `p` of an argument [`plain_read`] can read,
+/// with its value computed directly: `Reduce`'s `init` and `x[[i]]`,
+/// `mapply`'s `dots[[1L]][[i]]`. As for [`force_x_i`], only when GNU R's
+/// force of it is unobservable; false, with nothing done, when it is not.
+// R: eval.c:R_forceAndCall, forcePromise, eval; subset.c:do_subset2
+fn force_plain(cx: &mut Cx, s: robigo_rtcore::Scope<'_>, p: Root<'_>, rho: Root<'_>) -> RResult<bool> {
+    let pv = p.bind(cx);
+    let code = match pv.view() {
+        robigo_rtcore::View::Promise(pr) if cx.promise_unforced_ast(pv) && pr.env() == rho.bind(cx) => pr.code().sexp(),
+        _ => return Ok(false),
+    };
+    if cx.safepoint_pending() || cx.any_fun_trace() || prims::state(cx).ref_eval.get() {
+        return Ok(false);
+    }
+    // (the promise's own eval)
+    let (mut ticks, mut levels) = (1, 1);
+    // SAFETY: the live promise's code, and a rooted environment.
+    let Some(read) = (unsafe { plain_read(cx, code, rho.bind(cx).sexp(), &mut ticks, &mut levels) }) else {
+        return Ok(false);
+    };
+    let depth = cx.eval_depth();
+    if depth + levels + 1 > cx.expressions() || !cx.c_stack_headroom(X_I_STACK) || cx.evalcount().get() + ticks > 1000 {
+        return Ok(false);
+    }
+    let (Read::Obj(x) | Read::Elt(x, _)) = read;
+    // SAFETY: a live object read above; nothing ran since.
+    let x = s.root(cx, unsafe { Ref::from_sexp(x, cx) });
+    let v = match read {
+        Read::Obj(_) => x,
+        Read::Elt(_, i) => {
+            let v = s.out(cx);
+            let vr = v.root();
+            // (the depth GNU R allocates the element at)
+            cx.set_eval_depth(depth + 2);
+            let left = element(cx, x, i, v);
+            cx.set_eval_depth(depth);
+            if left?.is_some() {
+                return Ok(false);
+            }
+            vr
+        }
+    };
+    cx.evalcount().set(cx.evalcount().get() + ticks);
+    cx.set_promise_forced(p, v);
+    Ok(true)
 }
 
 // R: eval.c:do_forceAndCall

@@ -180,7 +180,18 @@ impl Regex {
     /// `tre_regexec` in a UTF-8 locale. Positions are byte offsets.
     // R: regexec.c:tre_regexec (STR_MBS)
     pub fn exec_mbs(&self, s: &[u8], pmatch: &mut [Match], eflags: i32) -> Result<bool, Error> {
-        exec::tre_match(&self.tnfa, self.locale, &Mbs(s), -1, pmatch, eflags)
+        self.exec_mbs_with(s, pmatch, eflags, &mut ExecScratch::default())
+    }
+
+    /// Like [`Self::exec_mbs`], reusing `scratch` across calls.
+    pub fn exec_mbs_with(
+        &self,
+        s: &[u8],
+        pmatch: &mut [Match],
+        eflags: i32,
+        scratch: &mut ExecScratch,
+    ) -> Result<bool, Error> {
+        exec::tre_match_with(&self.tnfa, self.locale, &Mbs(s), -1, pmatch, eflags, scratch)
     }
 
     /// Matches a wide string up to its end.
@@ -210,7 +221,19 @@ impl Regex {
         params: &AParams,
         eflags: i32,
     ) -> Result<Option<AMatch>, Error> {
-        exec::tre_match_approx(&self.tnfa, self.locale, s, -1, pmatch, params, eflags)
+        self.aexec_bytes_with(s, pmatch, params, eflags, &mut ExecScratch::default())
+    }
+
+    /// Like [`Self::aexec_bytes`], reusing the execution buffers across subjects.
+    pub fn aexec_bytes_with(
+        &self,
+        s: &[u8],
+        pmatch: &mut [Match],
+        params: &AParams,
+        eflags: i32,
+        scratch: &mut ExecScratch,
+    ) -> Result<Option<AMatch>, Error> {
+        exec::tre_match_approx(&self.tnfa, self.locale, s, -1, pmatch, params, eflags, scratch)
     }
 
     /// Matches a string in the locale's multibyte encoding approximately:
@@ -223,7 +246,16 @@ impl Regex {
         params: &AParams,
         eflags: i32,
     ) -> Result<Option<AMatch>, Error> {
-        exec::tre_match_approx(&self.tnfa, self.locale, &Mbs(s), -1, pmatch, params, eflags)
+        exec::tre_match_approx(
+            &self.tnfa,
+            self.locale,
+            &Mbs(s),
+            -1,
+            pmatch,
+            params,
+            eflags,
+            &mut ExecScratch::default(),
+        )
     }
 
     /// Matches a wide string approximately.
@@ -235,7 +267,19 @@ impl Regex {
         params: &AParams,
         eflags: i32,
     ) -> Result<Option<AMatch>, Error> {
-        exec::tre_match_approx(&self.tnfa, self.locale, s, -1, pmatch, params, eflags)
+        self.aexec_wide_with(s, pmatch, params, eflags, &mut ExecScratch::default())
+    }
+
+    /// Like [`Self::aexec_wide`], reusing the execution buffers across subjects.
+    pub fn aexec_wide_with(
+        &self,
+        s: &[i32],
+        pmatch: &mut [Match],
+        params: &AParams,
+        eflags: i32,
+        scratch: &mut ExecScratch,
+    ) -> Result<Option<AMatch>, Error> {
+        exec::tre_match_approx(&self.tnfa, self.locale, s, -1, pmatch, params, eflags, scratch)
     }
 }
 
@@ -249,6 +293,44 @@ mod tests {
         let mut pm = vec![Match::UNSET; re.re_nsub() + 1];
         let ws: Vec<i32> = s.chars().map(|c| c as i32).collect();
         re.exec_wide(&ws, &mut pm, 0).unwrap().then(|| pm.iter().map(|m| (m.so, m.eo)).collect())
+    }
+
+    #[test]
+    fn byte_prefix_in_utf8_locale_respects_nul_and_assertions() {
+        let re = Regex::new_bytes(b"zzz[0-9]+", REG_EXTENDED, Locale::Utf8).unwrap();
+        assert_eq!(re.tnfa.first_char, i32::from(b'z'));
+        let mut pm = [Match::UNSET];
+        assert!(!re.exec_bytes(b"x\0zzz1", &mut pm, 0).unwrap());
+        assert!(re.exec_bytes_n(b"x\0zzz1", &mut pm, 0).unwrap());
+        assert_eq!(pm[0], Match { so: 2, eo: 6 });
+        let re = Regex::new_bytes(br"\bz", REG_EXTENDED, Locale::Utf8).unwrap();
+        assert!(re.exec_bytes(b"xz z", &mut pm, 0).unwrap());
+        assert_eq!(pm[0], Match { so: 3, eo: 4 });
+        let re = Regex::new_bytes(b"z+", REG_EXTENDED | REG_ICASE, Locale::Utf8).unwrap();
+        assert!(re.exec_bytes(b"ZZ", &mut pm, 0).unwrap());
+    }
+
+    #[test]
+    fn reuse_approx_across_patterns_subjects_and_costs() {
+        let mut scratch = ExecScratch::default();
+        for pat in [b"(brown)".as_slice(), b"a", b"(a+)(b*)"] {
+            let re = Regex::new_bytes(pat, REG_EXTENDED, Locale::Utf8).unwrap();
+            for s in [b"brown".as_slice(), b"brwn", b"", b"aaab", b"zzz"] {
+                for max_cost in [1, 0, 2] {
+                    let params = AParams { max_cost, ..AParams::default() };
+                    let mut expected = [Match::UNSET; 3];
+                    let result = re.aexec_bytes(s, &mut expected, &params, 0).unwrap();
+                    let mut actual = [Match::UNSET; 3];
+                    assert_eq!(re.aexec_bytes_with(s, &mut actual, &params, 0, &mut scratch).unwrap(), result);
+                    assert_eq!(actual, expected);
+                    let wide: Vec<i32> = s.iter().copied().map(i32::from).collect();
+                    assert_eq!(
+                        re.aexec_wide_with(&wide, &mut [], &params, 0, &mut scratch).unwrap().is_some(),
+                        result.is_some()
+                    );
+                }
+            }
+        }
     }
 
     #[test]

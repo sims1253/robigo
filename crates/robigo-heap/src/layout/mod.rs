@@ -17,6 +17,7 @@
 //! - `access`: `Sexp`'s field accessors over those offsets.
 mod access;
 mod defs;
+pub use access::Sortedness;
 pub use defs::*;
 
 #[cfg(test)]
@@ -39,6 +40,27 @@ mod tests {
             assert_eq!(node::size(t), 48, "SEXPTYPE {t}");
             assert!(node::has_aux(t));
         }
+    }
+
+    #[test]
+    fn sortedness_codec_round_trips_and_matches_gnur_rinternals() {
+        let cases = [
+            (Sortedness::KnownUnsorted, 1u16, 0i32),
+            (Sortedness::SortedIncr, 2u16, 1i32),
+            (Sortedness::SortedIncrNa1st, 3u16, 2i32),
+            (Sortedness::SortedDecr, 4u16, -1i32),
+            (Sortedness::SortedDecrNa1st, 5u16, -2i32),
+        ];
+        for (s, code, gnur) in cases {
+            assert_eq!(s.code(), code);
+            assert_eq!(Sortedness::from_code(code), Some(s));
+            assert_eq!(s.to_gnur(), gnur);
+            assert_eq!(Sortedness::from_gnur(gnur), Some(s));
+        }
+        assert_eq!(Sortedness::from_code(0), None);
+        assert_eq!(Sortedness::from_code(6), None);
+        assert_eq!(Sortedness::from_gnur(i32::MIN), None);
+        assert_eq!(Sortedness::from_gnur(3), None);
     }
 
     #[test]

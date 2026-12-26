@@ -8,6 +8,9 @@ use std::rc::Rc;
 pub struct RngState(Rc<RefCell<Rng>>);
 robigo_rtcore::impl_blocking_ext!(RngState);
 
+/// `Rng::seed`'s length: the longest generator's seed.
+const SEED_WORDS: usize = 628;
+
 const RNG_DEFAULT: RngKind = RngKind::MersenneTwister;
 const N01_DEFAULT: N01Kind = N01Kind::Inversion;
 const SAMPLE_DEFAULT: SampleKind = SampleKind::Rejection;
@@ -230,11 +233,16 @@ pub fn get_rng_state(cx: &mut Cx) -> RResult<()> {
         }
         // copy_seeds_in: INTEGER(seeds)[1..=len_seed] (past a shorter
         // vector's end in C)
-        let words: Vec<u32> = seeds.bind(cx).as_ints().unwrap()[1..].iter().take(len_seed).map(|&w| w as u32).collect();
-        if words.len() < len_seed {
+        let mut words = [0i32; SEED_WORDS];
+        let Some(from) = seeds.bind(cx).as_ints().unwrap().get(1..=len_seed) else {
             return Err(not_yet(cx, None, "a '.Random.seed' shorter than its generator's seed"));
-        }
-        with_rng(cx, |r| r.seed[..len_seed].copy_from_slice(&words));
+        };
+        words[..len_seed].copy_from_slice(from);
+        with_rng(cx, |r| {
+            for (to, &w) in r.seed[..len_seed].iter_mut().zip(&words) {
+                *to = w as u32;
+            }
+        });
         fixup_seeds(cx, kind, false)
     })
 }
@@ -250,7 +258,15 @@ pub fn put_rng_state(cx: &mut Cx) -> RResult<()> {
         with_rng(cx, |r| (r.kind as i32 + 100 * r.n01_kind as i32 + 10000 * r.sample_kind as i32, r.kind.n_seed()));
     // copy_seeds_out: the seed words as they are after the lookup (an
     // active binding's getter may have moved the generator)
-    let words = |cx: &mut Cx| -> Vec<i32> { with_rng(cx, |r| r.seed[..len_seed].iter().map(|&w| w as i32).collect()) };
+    let words = |cx: &mut Cx| {
+        let mut words = [0i32; SEED_WORDS];
+        with_rng(cx, |r| {
+            for (to, &w) in words[..len_seed].iter_mut().zip(&r.seed) {
+                *to = w as i32;
+            }
+        });
+        words
+    };
     cx.scope(|cx, s| {
         let sym = seeds_sym(cx, s);
         let g = s.root(cx, cx.global_env());
@@ -267,7 +283,7 @@ pub fn put_rng_state(cx: &mut Cx) -> RResult<()> {
             let mut u = cx.owned_mut::<i32>(seeds)?;
             let p = u.as_mut_slice();
             p[0] = kinds;
-            p[1..].copy_from_slice(&words);
+            p[1..].copy_from_slice(&words[..len_seed]);
             return Ok(());
         }
         // need to allocate a fresh .Random.seed vector
@@ -276,7 +292,7 @@ pub fn put_rng_state(cx: &mut Cx) -> RResult<()> {
                 let mut v = cx.alloc_vector::<i32>(len_seed + 1)?;
                 let p = v.as_mut_slice();
                 p[0] = kinds;
-                p[1..].copy_from_slice(&words);
+                p[1..].copy_from_slice(&words[..len_seed]);
                 Ok(v.finish().into())
             })
         })?;

@@ -447,6 +447,70 @@ mod imp {
         out
     }
 
+    /// `t = x1 - fq * x2`, `f = floorl(t / x2)`: the C code keeps both on the
+    /// FPU stack, and so do these. Storing and reloading 80-bit temporaries
+    /// between operations stalls each one on the last (about 10x the time for
+    /// the same instructions).
+    ///
+    /// Where `0 <= t < x2`, which is nearly always for a positive `x2` (`fq`
+    /// is `floor(x1 / x2)`), `f` is 0 with no division or rounding: the
+    /// quotient's first 64 bits are of a number below 1. `$zero` leaves the
+    /// result for it (`+ 0` as the C code's sums turn -0 into 0), `$tail` the
+    /// result from `f`, `t`, `x2` on the stack.
+    macro_rules! floor_rest {
+        ($name:ident, [$($zero:literal),*], [$($tail:literal),*]) => {
+            #[inline]
+            pub fn $name(x1: f64, x2: f64, fq: f64) -> f64 {
+                let mut out = 0.0f64;
+                x87!(
+                    "fld qword ptr [{x2}]",
+                    "fld qword ptr [{x1}]",
+                    "fld qword ptr [{fq}]",
+                    "fmul st(0), st(2)",
+                    "fsubp st(1), st(0)",
+                    // t, x2
+                    "fldz",
+                    "fcomip st(0), st(1)",
+                    "ja 3f",
+                    "fld st(1)",
+                    "fcomip st(0), st(1)",
+                    // (or unordered)
+                    "jna 3f",
+                    $($zero,)*
+                    "fldz",
+                    "faddp st(1), st(0)",
+                    "jmp 4f",
+                    "3:",
+                    "fld st(0)",
+                    "fdiv st(0), st(2)",
+                    "fld st(0)",
+                    "frndint",
+                    // rint(t / x2), t / x2, t, x2
+                    "fcomi st(0), st(1)",
+                    "fstp st(1)",
+                    "jna 2f",
+                    "fld1",
+                    "fsubp st(1), st(0)",
+                    "2:",
+                    // f, t, x2
+                    $($tail,)*
+                    "4:",
+                    "fstp qword ptr [{o}]",
+                    "fstp st(0)",
+                    x1 = in(reg) &x1,
+                    x2 = in(reg) &x2,
+                    fq = in(reg) &fq,
+                    o = in(reg) &mut out,
+                );
+                out
+            }
+        };
+    }
+    // (double) (t - f * x2)
+    floor_rest!(fmod_rest, [], ["fmul st(0), st(2)", "fsubp st(1), st(0)"]);
+    // (double) (fq + f)
+    floor_rest!(floor_div_rest, ["fstp st(0)", "fld qword ptr [{fq}]"], ["fadd qword ptr [{fq}]", "fstp st(1)"]);
+
     /// `nearbyintl`: round to an integer in the current (nearest-even)
     /// rounding mode, as x87 `frndint` does.
     #[inline]
@@ -668,6 +732,57 @@ impl LDouble {
         {
             (Self::from_i64(a) / Self::from_i64(b)).to_f64()
         }
+    }
+
+    /// `floorl(self)`.
+    #[cfg(any(test, not(target_arch = "x86_64"), feature = "soft-ldouble"))]
+    fn floor(self) -> LDouble {
+        let r = self.rint();
+        if r > self { r - 1.0 } else { r }
+    }
+
+    /// `x1 %% x2`'s remainder given `fq = floor(x1 / x2)`:
+    /// `t = x1 - fq * x2; (double) (t - floorl(t / x2) * x2)`.
+    // R: arithmetic.c:myfmod
+    #[inline]
+    pub fn fmod_rest(x1: f64, x2: f64, fq: f64) -> f64 {
+        #[cfg(all(target_arch = "x86_64", not(feature = "soft-ldouble")))]
+        {
+            imp::fmod_rest(x1, x2, fq)
+        }
+        #[cfg(any(not(target_arch = "x86_64"), feature = "soft-ldouble"))]
+        {
+            Self::fmod_rest_by_op(x1, x2, fq)
+        }
+    }
+
+    /// `x1 %/% x2` given `fq = floor(x1 / x2)`:
+    /// `t = x1 - fq * x2; (double) (fq + floorl(t / x2))`.
+    // R: arithmetic.c:myfloor
+    #[inline]
+    pub fn floor_div_rest(x1: f64, x2: f64, fq: f64) -> f64 {
+        #[cfg(all(target_arch = "x86_64", not(feature = "soft-ldouble")))]
+        {
+            imp::floor_div_rest(x1, x2, fq)
+        }
+        #[cfg(any(not(target_arch = "x86_64"), feature = "soft-ldouble"))]
+        {
+            Self::floor_div_rest_by_op(x1, x2, fq)
+        }
+    }
+
+    #[cfg(any(test, not(target_arch = "x86_64"), feature = "soft-ldouble"))]
+    fn fmod_rest_by_op(x1: f64, x2: f64, fq: f64) -> f64 {
+        let x2 = Self::from_f64(x2);
+        let t = Self::from_f64(x1) - Self::from_f64(fq) * x2;
+        (t - (t / x2).floor() * x2).to_f64()
+    }
+
+    #[cfg(any(test, not(target_arch = "x86_64"), feature = "soft-ldouble"))]
+    fn floor_div_rest_by_op(x1: f64, x2: f64, fq: f64) -> f64 {
+        let (x2, fq) = (Self::from_f64(x2), Self::from_f64(fq));
+        let t = Self::from_f64(x1) - fq * x2;
+        (fq + (t / x2).floor()).to_f64()
     }
 
     pub fn is_nan(&self) -> bool {
@@ -1708,6 +1823,48 @@ mod x87_vs_soft {
             }
             drop(check);
             tally.finish();
+        }
+    }
+}
+
+#[cfg(test)]
+mod floor_rest_tests {
+    use super::LDouble;
+
+    /// The kernels against the same formula one operation at a time, to the
+    /// bit: random bit patterns (every exponent, infinities, NaNs), close
+    /// quotients, and exact multiples.
+    #[test]
+    fn kernels_are_the_formula_by_operation() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let same = |a: f64, b: f64| a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan());
+        let check = |x1: f64, x2: f64| {
+            let fq = (x1 / x2).floor();
+            let (a, b) = (LDouble::fmod_rest(x1, x2, fq), LDouble::fmod_rest_by_op(x1, x2, fq));
+            assert!(same(a, b), "{x1:e} %% {x2:e}: {a:e} {b:e}");
+            let (a, b) = (LDouble::floor_div_rest(x1, x2, fq), LDouble::floor_div_rest_by_op(x1, x2, fq));
+            assert!(same(a, b), "{x1:e} %/% {x2:e}: {a:e} {b:e}");
+        };
+        let zs = [0.0, -0.0, 1.0, -1.0, 5e-324, -5e-324, f64::MAX, f64::INFINITY, f64::NEG_INFINITY, f64::NAN];
+        for a in zs {
+            for b in zs {
+                check(a, b);
+            }
+        }
+        for k in 0..200_000u32 {
+            let (a, b) = (f64::from_bits(next()), f64::from_bits(next()));
+            check(a, b);
+            let u = (next() >> 11) as f64 / (1u64 << 53) as f64;
+            let v = ((next() >> 11) as f64 / (1u64 << 53) as f64 - 0.5) * 10f64.powi((k % 9) as i32 - 4);
+            check(u, v);
+            check((k as f64) * v, v);
+            check(-(k as f64) * 0.1, 0.1);
         }
     }
 }

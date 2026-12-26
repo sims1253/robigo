@@ -330,13 +330,17 @@ impl Cx {
     /// Make the class objects of this isolate the first time: all of them
     /// at once, so that a method under `&Cx` can make an instance of
     /// another class ([`Cx::coerce_compact`]).
+    #[cold]
+    #[inline(never)]
     fn make_own_classes(&mut self) -> RResult<()> {
         if self.ext::<OwnClasses>().is_some_and(|c| c.0.borrow().iter().all(Option::is_some)) {
+            self.iso().own_classes_ready.set(true);
             return Ok(());
         }
         for c in OwnClass::ALL {
             self.make_own_class_object(c)?;
         }
+        self.iso().own_classes_ready.set(true);
         Ok(())
     }
 
@@ -416,23 +420,88 @@ impl Cx {
         Ok(())
     }
 
+    /// Ensure all runtime-owned ALTREP class objects exist in this isolate
+    /// so `&Cx` paths (like `attrib::get_attrib` returning compact `row.names`)
+    /// can allocate compact sequences without `&mut Cx`.
+    #[inline(always)]
+    pub fn ensure_own_classes(&mut self) -> RResult<()> {
+        if self.iso().own_classes_ready.get() {
+            return Ok(());
+        }
+        self.make_own_classes()
+    }
+
+    /// Construct a compact `n1:n2` sequence under `&Cx` (for `get_attrib` of
+    /// compact `row.names`). Returns a standard scalar when `n == 1` and an
+    /// empty integer vector when `n == 0`. Falls back to a standard vector if
+    /// `OwnClasses` has not been initialized yet in this isolate.
+    // R: altclasses.c:R_compact_intrange
+    #[cold]
+    #[inline(never)]
+    pub fn compact_intrange_ref<'g>(&'g self, n1: i64, n2: i64) -> Result<Ref<'g>, crate::NeedGc> {
+        let n = if n1 <= n2 { n2 - n1 + 1 } else { n1 - n2 + 1 } as usize;
+        if n == 0 {
+            return Ok(self.alloc_vector::<i32>(0)?.finish().into());
+        }
+        let inc = if n1 <= n2 { 1.0 } else { -1.0 };
+        let (min, max) = (i32::MIN as i64, i32::MAX as i64);
+        let is_real = n1 <= min || n1 > max || n2 <= min || n2 > max;
+        if n == 1 {
+            return if is_real {
+                Ok(self.alloc_copy(&[n1 as f64])?.finish().into())
+            } else {
+                Ok(self.alloc_copy(&[n1 as i32])?.finish().into())
+            };
+        }
+        let c = if is_real { OwnClass::CompactRealseq } else { OwnClass::CompactIntseq };
+        let class =
+            self.ext::<OwnClasses>().and_then(|oc| oc.0.borrow()[c.index()].as_ref().map(|g| g.bind(self).sexp()));
+        let Some(class) = class else {
+            return if is_real {
+                Ok(self.alloc_with(n, |i| n1 as f64 + inc * i as f64)?.finish().into())
+            } else {
+                let inc_i = inc as i64;
+                Ok(self.alloc_with(n, |i| (n1 + inc_i * i as i64) as i32)?.finish().into())
+            };
+        };
+        let info: Ref<'g> = self.alloc_copy(&[n as f64, n1 as f64, inc])?.finish().into();
+        // SAFETY: `info` is fresh, `class` is held by a global of this isolate,
+        // and ALTREP + OWN_ALTREP + CompactSeq storage are set before any GC.
+        unsafe {
+            let x = self.alloc_node_raw(c.base_type(), info.sexp(), self.nil().sexp(), class)?;
+            x.set_flag(robigo_heap::flags::ALTREP, true);
+            mark_own(x, c);
+            crate::env::chain::mark_not_mutable(x);
+            Ok(Ref::from_sexp(x, self))
+        }
+    }
+
     /// Construct a runtime-owned allocating `deferred_string` ALTREP (`STRSXP`,
     /// `OWN_ALTREP` + `AltrepStorage::DeferredString`, `#1273`) backed by an
-    /// `INTSXP` source vector `src` (standard or `CompactIntseq`).
-    ///
-    /// Integer decimal formatting matches GNU R independently of `scipen` and
-    /// `OutDec`; `REALSXP` deferred formatting (which requires capturing those
-    /// options) is intentionally rejected until `as.character()` wires up full
-    /// deferred-string creation.
-    ///
-    /// Marks `src` immutable (`MARK_NOT_MUTABLE`, matching GNU R's
-    /// `R_deferred_coerceToString`) before capturing it in `data1`, and
-    /// releases `data1` once materialized into `data2`. Reading elements
-    /// allocates `CHARSXP`s under `&mut Cx` (Tier 3 rooted fallible access).
+    /// `INTSXP` or `REALSXP` source vector `src` (standard or `CompactSeq`),
+    /// capturing current `scipen` and `OutDec` options in `data1 = CONS(src, info)`
+    /// matching GNU R 4.6.2's `R_deferred_coerceToString`.
+    // R: altclasses.c:R_deferred_coerceToString
     pub fn new_deferred_string(&mut self, src: Root<'_>, out: Out<'_>) -> RResult<()> {
+        self.new_deferred_string_with_info(src, None, out)
+    }
+
+    /// Construct a `deferred_string` ALTREP with an optional pre-built `info`
+    /// (`ScalarInteger(scipen)` with optional `"OutDec"` attribute), matching
+    /// GNU R's `R_deferred_coerceToString(v, info)` used by `unserialize` and
+    /// `deferred_string_Extract_subset`.
+    // R: altclasses.c:R_deferred_coerceToString
+    #[cold]
+    #[inline(never)]
+    pub fn new_deferred_string_with_info(
+        &mut self,
+        src: Root<'_>,
+        info: Option<Root<'_>>,
+        out: Out<'_>,
+    ) -> RResult<()> {
         let st = src.bind(self).sexptype();
-        if st != INTSXP {
-            return Err(self.error("robigo: 'deferred_string from non-integer source' is not implemented yet"));
+        if !matches!(st, INTSXP | REALSXP) {
+            return Err(self.error("unsupported type for deferred string coercion"));
         }
         // R: altclasses.c:R_deferred_coerceToString — capture must make `src`
         // immutable so subsequent writes copy `src` rather than mutating our
@@ -441,26 +510,89 @@ impl Cx {
         unsafe { crate::env::chain::mark_not_mutable(src.bind(self).sexp()) };
         self.make_own_classes()?;
         let res = out.root();
+        let scipen = self.scipen();
+        let out_dec = self.out_dec();
         self.build(out, |cx| {
+            let info_ref: Ref<'_> = match info {
+                Some(ir) => ir.bind(cx),
+                None => {
+                    let mut iv = cx.alloc_copy(&[scipen])?;
+                    if &*out_dec != b"." {
+                        let enc = if out_dec.is_ascii() { crate::Encoding::Native } else { crate::Encoding::Utf8 };
+                        let dec_str = cx.mk_string(&out_dec, enc)?;
+                        let sym = cx.install(b"OutDec")?;
+                        let al = cx.cons_tagged(dec_str, cx.nil(), sym)?;
+                        iv.set_attrib(al);
+                    }
+                    iv.finish().into()
+                }
+            };
+            let state = cx.cons(src.bind(cx), info_ref)?;
             let class = cx.own_class_object(OwnClass::DeferredString);
-            let data1 = src.bind(cx).sexp();
-            // SAFETY: `data1` is rooted via `src` and marked immutable, `class`
-            // is held by a global, and ALTREP + OWN_ALTREP + DeferredString
-            // storage are set before any safepoint.
+            // SAFETY: `state` is fresh (`CONS(src, info)`), `class` is held by
+            // a global, and ALTREP + OWN_ALTREP + DeferredString storage are
+            // set before any safepoint.
             unsafe {
-                let x = cx.alloc_node_raw(STRSXP, data1, cx.nil().sexp(), class)?;
+                let x = cx.alloc_node_raw(STRSXP, state.sexp(), cx.nil().sexp(), class)?;
                 x.set_flag(robigo_heap::flags::ALTREP, true);
                 mark_own(x, OwnClass::DeferredString);
                 Ok(Ref::from_sexp(x, cx))
             }
         })?;
-        // SAFETY: the fresh, rooted instance.
-        unsafe { crate::env::chain::mark_not_mutable(res.bind(self).sexp()) };
+        let _ = res;
         Ok(())
     }
 
+    /// Return `(arg, info)` for an unexpanded `DeferredString` ALTREP (`data1 = CONS(arg, info)`),
+    /// or `None` if `x` is not a `DeferredString` or is already fully expanded.
+    #[inline]
+    pub fn deferred_string_arg_and_info<'g>(&'g self, x: Ref<'g>) -> Option<(Ref<'g>, Ref<'g>)> {
+        if x.own_class() != Some(OwnClass::DeferredString) {
+            return None;
+        }
+        // SAFETY: `x` is a live `DeferredString`; `car()` is either `R_NilValue`
+        // (fully expanded) or `CONS(arg, info)`.
+        let state = unsafe { Ref::from_sexp(x.sexp().car(), self) };
+        let c = state.as_cons()?;
+        Some((c.car(), c.cdr()))
+    }
+
+    /// GNU R's `DEFERRED_STRING_FIXUP_ARG_ATTRIBS(state)` + return `state` for
+    /// `Serialized_state` and `Inspect`. Returns `Ok(true)` and writes `state`
+    /// to `out` when unexpanded, or `Ok(false)` when already fully expanded.
+    // R: altclasses.c:deferred_string_Serialized_state, DEFERRED_STRING_FIXUP_ARG_ATTRIBS
+    #[cold]
+    #[inline(never)]
+    pub fn deferred_string_fixup_and_state(&mut self, x: Root<'_>, out: Out<'_>) -> RResult<bool> {
+        let Some((arg_has_attr, state_is_cons)) = ({
+            let xv = x.bind(self);
+            // SAFETY: `x` is a live `DeferredString`.
+            let state = unsafe { Ref::from_sexp(xv.sexp().car(), self) };
+            state.as_cons().map(|c| (c.car().attrib().is_some_and(|a| a.sexptype() != NILSXP), true))
+        }) else {
+            return Ok(false);
+        };
+        debug_assert!(state_is_cons);
+        if arg_has_attr {
+            self.scope(|cx, s| {
+                // SAFETY: `x` is a live unexpanded `DeferredString`.
+                let state = s.root(cx, unsafe { Ref::from_sexp(x.bind(cx).sexp().car(), cx) });
+                let arg = s.root(cx, state.bind(cx).as_cons().unwrap().car());
+                let dup = s.capture(cx, |cx, o| cx.shallow_duplicate(arg, o))?;
+                let nil = s.root(cx, cx.nil());
+                cx.set_attrib_list(dup, nil);
+                cx.set_car(state, dup);
+                Ok(())
+            })?;
+        }
+        // SAFETY: `x` is a live unexpanded `DeferredString`.
+        let state = unsafe { Ref::from_sexp(x.bind(self).sexp().car(), self) };
+        out.set(self, state);
+        Ok(true)
+    }
+
     /// Length of a `DeferredString` ALTREP: `data2`'s length once materialized
-    /// (since `data1` is released on materialization), else `data1`'s length.
+    /// (since `data1` is released on materialization), else `CAR(data1)`'s length.
     pub(crate) fn deferred_string_len(&mut self, x: Root<'_>) -> RResult<usize> {
         {
             let xv = x.bind(self);
@@ -471,18 +603,37 @@ impl Cx {
                 // SAFETY: `exp` is a live standard STRSXP vector of this isolate.
                 return Ok(unsafe { exp.std_len() as usize });
             }
-            // SAFETY: unexpanded `DeferredString` holds its source vector in `car()`.
-            let data1 = unsafe { Ref::from_sexp(xv.sexp().car(), self) };
-            if let Some(n) = data1.len() {
+            // SAFETY: unexpanded `DeferredString` holds `CONS(arg, info)` in `car()`.
+            let state = unsafe { Ref::from_sexp(xv.sexp().car(), self) };
+            let arg = state.as_cons().expect("robigo: unexpanded deferred_string state is a cons cell").car();
+            if let Some(n) = arg.len() {
                 return Ok(n);
             }
         }
         self.scope(|cx, s| {
-            // SAFETY: `x` is rooted; re-read `data1` (CAR) under `cx`.
-            let data1 = unsafe { Ref::from_sexp(x.bind(cx).sexp().car(), cx) };
-            let d1 = s.root(cx, data1);
-            cx.altrep_length(d1)
+            // SAFETY: `x` is rooted; re-read `CAR(data1)` under `cx`.
+            let state = unsafe { Ref::from_sexp(x.bind(cx).sexp().car(), cx) };
+            let arg = s.root(cx, state.as_cons().unwrap().car());
+            cx.altrep_length(arg)
         })
+    }
+
+    // R: altclasses.c:deferred_string_No_NA
+    pub(crate) fn deferred_string_no_na(&mut self, x: Root<'_>) -> RResult<bool> {
+        let Some((arg, _)) = self.deferred_string_arg_and_info(x.bind(self)) else {
+            return Ok(false);
+        };
+        if arg.known_no_na() {
+            return Ok(true);
+        }
+        if arg.needs_rooted_altrep() {
+            return self.scope(|cx, s| {
+                let (arg_r, _) = cx.deferred_string_arg_and_info(x.bind(cx)).unwrap();
+                let ar = s.root(cx, arg_r);
+                cx.altrep_no_na(ar)
+            });
+        }
+        Ok(false)
     }
 
     /// Format element `i` of a `DeferredString` ALTREP whose length `len` the
@@ -505,25 +656,52 @@ impl Cx {
             }
         }
         self.scope(|cx, s| {
-            // SAFETY: `x` is a live unexpanded `DeferredString`; `car()` is its INTSXP source.
-            let d1_ref = unsafe { Ref::from_sexp(x.bind(cx).sexp().car(), cx) };
-            let d1 = s.root(cx, d1_ref);
-            if d1_ref.sexptype() != INTSXP {
-                return Err(cx.error("robigo: 'deferred_string from non-integer source' is not implemented yet"));
+            // SAFETY: `x` is a live unexpanded `DeferredString`; `car()` is `CONS(arg, info)`.
+            let state = unsafe { Ref::from_sexp(x.bind(cx).sexp().car(), cx) };
+            let cell = state.as_cons().expect("robigo: unexpanded deferred_string state is a cons cell");
+            let arg_ref = cell.car();
+            let info_ref = cell.cdr();
+            let st = arg_ref.sexptype();
+            match st {
+                INTSXP => {
+                    let v = if arg_ref.needs_rooted_altrep() {
+                        let d1 = s.root(cx, arg_ref);
+                        cx.altinteger_elt(d1, i)?
+                    } else {
+                        arg_ref.as_vector::<i32>().expect("INTSXP source").get(i)
+                    };
+                    if v == NA_INTEGER {
+                        return Ok(cx.na_string().as_ref().sexp());
+                    }
+                    let mut tmp = [0u8; 12];
+                    let bytes = format_i32_bytes(v, &mut tmp);
+                    let o = s.out(cx);
+                    let r = o.root();
+                    cx.build(o, |cx| Ok(cx.mk_char(bytes, crate::Encoding::Native)?.into()))?;
+                    Ok(r.bind(cx).sexp())
+                }
+                REALSXP => {
+                    let scipen = info_ref.as_vector::<i32>().filter(|v| !v.is_empty()).map_or(0, |v| v.get(0));
+                    let dec = deferred_info_outdec(info_ref);
+                    let v = if arg_ref.needs_rooted_altrep() {
+                        let d1 = s.root(cx, arg_ref);
+                        cx.altreal_elt(d1, i)?
+                    } else {
+                        arg_ref.as_vector::<f64>().expect("REALSXP source").get(i)
+                    };
+                    if robigo_text::is_na(v) {
+                        return Ok(cx.na_string().as_ref().sexp());
+                    }
+                    let mut buf = Vec::with_capacity(32);
+                    format_real_scipen(&mut buf, v, &dec, scipen);
+                    let enc = if buf.is_ascii() { crate::Encoding::Native } else { crate::Encoding::Utf8 };
+                    let o = s.out(cx);
+                    let r = o.root();
+                    cx.build(o, |cx| Ok(cx.mk_char(&buf, enc)?.into()))?;
+                    Ok(r.bind(cx).sexp())
+                }
+                _ => Err(cx.error("unsupported type for deferred string coercion")),
             }
-            let v = if d1.bind(cx).needs_rooted_altrep() {
-                cx.altinteger_elt(d1, i)?
-            } else {
-                d1.bind(cx).as_vector::<i32>().expect("INTSXP source").get(i)
-            };
-            if v == NA_INTEGER {
-                return Ok(cx.na_string().as_ref().sexp());
-            }
-            let bytes = v.to_string();
-            let o = s.out(cx);
-            let r = o.root();
-            cx.build(o, |cx| Ok(cx.mk_char(bytes.as_bytes(), crate::Encoding::Native)?.into()))?;
-            Ok(r.bind(cx).sexp())
         })
     }
 
@@ -542,6 +720,134 @@ impl Cx {
         self.deferred_string_elt_of_len(x, i, len)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn materialize_deferred_string_vec<'s>(&mut self, s: crate::Scope<'s>, x: Root<'_>, n: usize) -> RResult<Root<'s>> {
+        let (arg_rooted, arg_ty, scipen, dec) = {
+            let Some((arg, info)) = self.deferred_string_arg_and_info(x.bind(self)) else {
+                return Err(self.error("robigo: deferred_string state missing during materialization"));
+            };
+            let scipen = info.as_vector::<i32>().filter(|v| !v.is_empty()).map_or(0, |v| v.get(0));
+            let dec = deferred_info_outdec(info);
+            (arg.needs_rooted_altrep(), arg.sexptype(), scipen, dec)
+        };
+        if arg_rooted {
+            let ans =
+                s.capture(self, |cx, o| cx.build(o, |cx| Ok(cx.alloc_vector::<crate::Char<'_>>(n)?.finish().into())))?;
+            self.fill_deferred_string(x, n, ans)?;
+            return Ok(ans);
+        }
+        let o = s.out(self);
+        let ans = o.root();
+        let mut buf = if arg_ty == REALSXP { Vec::with_capacity(32) } else { Vec::new() };
+        self.fill_strings(o, n, |cx, fill| {
+            let (arg, _) = cx
+                .deferred_string_arg_and_info(x.bind(cx))
+                .expect("robigo: unexpanded deferred_string during fill_strings");
+            let na = cx.na_string();
+            match arg_ty {
+                INTSXP => {
+                    let mut tmp = [0u8; 12];
+                    if arg.is_compact_seq() {
+                        let (_, n1, inc) = arg.compact_info();
+                        let (n1, inc) = (n1 as i64, inc as i64);
+                        for i in fill.start()..n {
+                            let v = (n1 + (i as i64) * inc) as i32;
+                            let ch = if v == NA_INTEGER {
+                                Ok(na)
+                            } else {
+                                cx.mk_char(format_i32_bytes(v, &mut tmp), crate::Encoding::Native)
+                            };
+                            if fill.put(i, ch)? {
+                                return Ok(Ok(()));
+                            }
+                        }
+                    } else if let Some(xs) = arg.as_vector::<i32>().and_then(|v| v.dataptr_or_null()) {
+                        for i in fill.start()..n {
+                            let v = xs[i];
+                            let ch = if v == NA_INTEGER {
+                                Ok(na)
+                            } else {
+                                cx.mk_char(format_i32_bytes(v, &mut tmp), crate::Encoding::Native)
+                            };
+                            if fill.put(i, ch)? {
+                                return Ok(Ok(()));
+                            }
+                        }
+                    } else {
+                        let iv = arg.as_vector::<i32>().expect("INTSXP source");
+                        for i in fill.start()..n {
+                            let v = iv.get(i);
+                            let ch = if v == NA_INTEGER {
+                                Ok(na)
+                            } else {
+                                cx.mk_char(format_i32_bytes(v, &mut tmp), crate::Encoding::Native)
+                            };
+                            if fill.put(i, ch)? {
+                                return Ok(Ok(()));
+                            }
+                        }
+                    }
+                }
+                REALSXP => {
+                    if arg.is_compact_seq() {
+                        let (_, n1, inc) = arg.compact_info();
+                        for i in fill.start()..n {
+                            let v = n1 + (i as f64) * inc;
+                            let ch = if robigo_text::is_na(v) {
+                                Ok(na)
+                            } else {
+                                buf.clear();
+                                format_real_scipen(&mut buf, v, &dec, scipen);
+                                let enc = if buf.is_ascii() { crate::Encoding::Native } else { crate::Encoding::Utf8 };
+                                cx.mk_char(&buf, enc)
+                            };
+                            if fill.put(i, ch)? {
+                                return Ok(Ok(()));
+                            }
+                        }
+                    } else if let Some(xs) = arg.as_vector::<f64>().and_then(|v| v.dataptr_or_null()) {
+                        for i in fill.start()..n {
+                            let v = xs[i];
+                            let ch = if robigo_text::is_na(v) {
+                                Ok(na)
+                            } else {
+                                buf.clear();
+                                format_real_scipen(&mut buf, v, &dec, scipen);
+                                let enc = if buf.is_ascii() { crate::Encoding::Native } else { crate::Encoding::Utf8 };
+                                cx.mk_char(&buf, enc)
+                            };
+                            if fill.put(i, ch)? {
+                                return Ok(Ok(()));
+                            }
+                        }
+                    } else {
+                        let rv = arg.as_vector::<f64>().expect("REALSXP source");
+                        for i in fill.start()..n {
+                            let v = rv.get(i);
+                            let ch = if robigo_text::is_na(v) {
+                                Ok(na)
+                            } else {
+                                buf.clear();
+                                format_real_scipen(&mut buf, v, &dec, scipen);
+                                let enc = if buf.is_ascii() { crate::Encoding::Native } else { crate::Encoding::Utf8 };
+                                cx.mk_char(&buf, enc)
+                            };
+                            if fill.put(i, ch)? {
+                                return Ok(Ok(()));
+                            }
+                        }
+                    }
+                }
+                _ => return Ok(Err(crate::Diag::error("unsupported type for deferred string coercion"))),
+            }
+            Ok(Ok(()))
+        })?;
+        Ok(ans)
+    }
+
+    #[cold]
+    #[inline(never)]
     fn fill_deferred_string(&mut self, x: Root<'_>, n: usize, ans: Root<'_>) -> RResult<()> {
         for i in 0..n {
             self.scope(|cx, t| {
@@ -607,13 +913,13 @@ impl Cx {
 
     /// `coerceVector`'s `ALTREP_COERCE` under `&Cx`: the class's `Coerce`
     /// of a compact integer sequence to double, a compact real sequence of
-    /// the same range (`compact_intseq_Coerce`), marked not mutable. It is
-    /// made expanded: `coerceVector`'s callers read the result through
-    /// `REAL` (expanding it in GNU R), which a `&Cx` caller cannot do, and
-    /// the expansion costs what the standard coercion's vector would. None
-    /// when the class has no coercion to `t` (GNU R's NULL: the standard
-    /// coercion runs), and for a sequence with attributes, which the
-    /// standard coercion copies (`SHALLOW_DUPLICATE_ATTRIB`) the same.
+    /// the same range (`compact_intseq_Coerce`), marked not mutable.
+    ///
+    /// When `x` is unexpanded (e.g., `as.double(1:1e7)`), returns an
+    /// **unexpanded** `CompactRealseq` in O(1) without allocating `8*n` bytes.
+    /// When `x` was already expanded (e.g. a non-ALTREP-aware builtin whose
+    /// `materialize_args` expanded `x` and now expects `as_slice()`), keeps it
+    /// expanded so `&Cx` slice readers never panic.
     // R: coerce.c:coerceVector, altclasses.c:compact_intseq_Coerce
     pub fn coerce_compact<'g>(&'g self, x: Ref<'g>, t: u8) -> Result<Option<Ref<'g>>, crate::NeedGc> {
         if x.own_class() != Some(OwnClass::CompactIntseq)
@@ -624,18 +930,32 @@ impl Cx {
         }
         let (n, n1, inc) = x.compact_info();
         let info: Ref<'g> = self.alloc_copy(&[n as f64, n1, inc])?.finish().into();
-        let e: Ref<'g> = self.alloc_with(n, |i| n1 + inc * i as f64)?.finish().into();
+        let exp: Sexp = if x.own_is_expanded() {
+            let e: Ref<'g> = self.alloc_with(n, |i| n1 + inc * i as f64)?.finish().into();
+            e.sexp()
+        } else {
+            self.nil().sexp()
+        };
         // (made with the integer class, which `x` is an instance of)
         let class = self.own_class_object(OwnClass::CompactRealseq);
-        // SAFETY: fresh `info` and expansion and the immortal class object
+        // SAFETY: fresh `info`, optional expansion, and the immortal class object
         // of this heap; the flag is set before anything can collect.
         unsafe {
-            let y = self.alloc_node_raw(REALSXP, info.sexp(), e.sexp(), class)?;
+            let y = self.alloc_node_raw(REALSXP, info.sexp(), exp, class)?;
             y.set_flag(robigo_heap::flags::ALTREP, true);
             mark_own(y, OwnClass::CompactRealseq);
             crate::env::chain::mark_not_mutable(y);
             Ok(Some(Ref::from_sexp(y, self)))
         }
+    }
+
+    /// Always-lazy `compact_intseq_Coerce` to `CompactRealseq` (for `as.double` /
+    /// `as.numeric`), returning an unexpanded `CompactRealseq` even if the source
+    /// `CompactIntseq` was previously expanded.
+    // R: altclasses.c:compact_intseq_Coerce
+    pub fn coerce_compact_to_real_lazy(&mut self, x: Root<'_>, out: Out<'_>) -> RResult<()> {
+        let (n, n1, inc) = x.bind(self).compact_info();
+        self.new_compact(OwnClass::CompactRealseq, n, n1, inc, out)
     }
 
     /// GNU R's `DATAPTR(x)` of an instance of one of robigo's classes: its
@@ -652,10 +972,7 @@ impl Cx {
         if c == OwnClass::DeferredString {
             let n = self.deferred_string_len(x)?;
             return self.scope(|cx, s| {
-                let ans = s.capture(cx, |cx, o| {
-                    cx.build(o, |cx| Ok(cx.alloc_vector::<crate::Char<'_>>(n)?.finish().into()))
-                })?;
-                cx.fill_deferred_string(x, n, ans)?;
+                let ans = cx.materialize_deferred_string_vec(s, x, n)?;
                 // SAFETY: the rooted instance and its rooted expansion, of this
                 // heap; store expansion in `data2` (`cdr`) and release `data1`
                 // (`car`) matching GNU R's `deferred_string_Dataptr`.
@@ -663,6 +980,7 @@ impl Cx {
                     let sx = x.bind(cx).sexp();
                     sx.set_cdr(ans.bind(cx).sexp());
                     sx.set_car(cx.nil().sexp());
+                    sx.mark_altrep_expanded();
                 }
                 Ok(())
             });
@@ -758,21 +1076,32 @@ impl Cx {
         })
     }
 
-    /// [`Cx::materialize`] of each of `args` that is ALTREP: what a
-    /// builtin whose GNU R counterpart reads its arguments through
-    /// `DATAPTR` (`INTEGER`, `REAL`, ...) does first.
+    /// [`Cx::materialize`] of each of `args` that is a runtime-owned ALTREP
+    /// (`CompactSeq` or `DeferredString`): what a builtin whose GNU R
+    /// counterpart reads its arguments through `DATAPTR` (`INTEGER`, `REAL`,
+    /// `STRING_PTR_RO`, ...) does first.
     #[inline(always)]
     pub fn materialize_args(&mut self, args: crate::Args<'_>) -> RResult<()> {
         if args.any_altrep() { self.materialize_each(args) } else { Ok(()) }
     }
 
+    /// Materialize only unexpanded `DeferredString` arguments in `args`,
+    /// leaving `CompactSeq` arguments unexpanded. Used for builtins that read
+    /// `CompactSeq` by element/metadata but need a materialized `STRSXP` for
+    /// character inputs.
+    #[cold]
+    #[inline(never)]
+    pub fn materialize_deferred_args(&mut self, args: crate::Args<'_>) -> RResult<()> {
+        if args.any_altrep() { self.materialize_deferred_each(args) } else { Ok(()) }
+    }
+
     /// [`Cx::materialize_args`] for the subset and subassign defaults
     /// (`[`, `[[`, `[<-`, `[[<-`), which read `x`, the first argument, by
-    /// element (`ExtractSubset`'s `*_ELT`) or copy it (`Duplicate`'s
-    /// `Get_region`) and expand only the subscripts and the value they
-    /// read through `INTEGER` and `REAL`. One of robigo's compact
-    /// sequences with attributes (as only `unserialize` makes one: a `dim`,
-    /// say) is expanded all the same, for the matrix and array paths.
+    /// element (`ExtractSubset`'s `*_ELT` / `deferred_string_Extract_subset`)
+    /// or copy it (`Duplicate`'s `Get_region`) and expand only the subscripts
+    /// and the value they read through `INTEGER` and `REAL`. One of robigo's
+    /// compact sequences with attributes (as only `unserialize` makes one: a
+    /// `dim`, say) is expanded all the same, for the matrix and array paths.
     // R: subset.c:ExtractSubset, subscript.c:integerSubscript
     #[inline(always)]
     pub fn materialize_subset_args(&mut self, args: crate::Args<'_>) -> RResult<()> {
@@ -784,10 +1113,11 @@ impl Cx {
     fn materialize_subset_args_slow(&mut self, args: crate::Args<'_>) -> RResult<()> {
         let first = (!args.is_empty() && {
             let x = args.get(self, 0);
-            x.is_compact_seq() && x.attrib().is_none_or(|a| a.sexptype() == NILSXP)
+            (x.is_compact_seq() && x.attrib().is_none_or(|a| a.sexptype() == NILSXP))
+                || x.altrep_storage() == AltrepStorage::DeferredString
         }) as usize;
         for i in first..args.len() {
-            if args.get(self, i).is_compact_seq() {
+            if args.get(self, i).own_class().is_some() {
                 self.materialize(args.root(i))?;
             }
         }
@@ -797,7 +1127,17 @@ impl Cx {
     #[cold]
     fn materialize_each(&mut self, args: crate::Args<'_>) -> RResult<()> {
         for i in 0..args.len() {
-            if args.get(self, i).is_compact_seq() {
+            if args.get(self, i).own_class().is_some() {
+                self.materialize(args.root(i))?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cold]
+    fn materialize_deferred_each(&mut self, args: crate::Args<'_>) -> RResult<()> {
+        for i in 0..args.len() {
+            if args.get(self, i).altrep_storage() == AltrepStorage::DeferredString {
                 self.materialize(args.root(i))?;
             }
         }
@@ -871,8 +1211,59 @@ impl Cx {
     }
 }
 
+fn format_i32_bytes(x: i32, buf: &mut [u8; 12]) -> &[u8] {
+    let mut idx = buf.len();
+    let neg = x < 0;
+    let mut n = x.unsigned_abs();
+    loop {
+        idx -= 1;
+        buf[idx] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if neg {
+        idx -= 1;
+        buf[idx] = b'-';
+    }
+    &buf[idx..]
+}
+
+fn format_real_scipen(out: &mut Vec<u8>, x: f64, dec: &[u8], scipen: i32) {
+    if scipen >= 0
+        && x.is_finite()
+        && x.trunc() == x
+        && (-99_999.0..=99_999.0).contains(&x)
+        && (x != 0.0 || x.is_sign_positive())
+    {
+        let mut tmp = [0u8; 12];
+        out.extend_from_slice(format_i32_bytes(x as i32, &mut tmp));
+        return;
+    }
+    let pp = robigo_text::PrintParams { digits: 15, scipen, ..robigo_text::PrintParams::DEFAULT };
+    let f = robigo_text::num::format_real(&[x], 0, &pp);
+    robigo_text::num::encode_real_drop0(out, x, f, dec, &pp);
+}
+
+fn deferred_info_outdec(info: Ref<'_>) -> crate::isolate::OutDec {
+    let mut c = info.attrib().and_then(|a| a.as_cons());
+    while let Some(cell) = c {
+        if cell.tag().as_sym().is_some_and(|s| s.name_bytes() == b"OutDec") {
+            if let Some(v) = cell.car().as_vector::<crate::Char<'_>>()
+                && v.len() == 1
+            {
+                return crate::isolate::OutDec::from_bytes(v.get(0).bytes());
+            }
+            break;
+        }
+        c = cell.cdr().as_cons();
+    }
+    crate::isolate::OutDec::from_bytes(b".")
+}
+
 fn has_unexpanded_here(e: Ref<'_>, depth: Option<usize>) -> bool {
-    (e.is_compact_seq() && !e.own_is_expanded()) || has_unexpanded(e, depth)
+    (e.own_class().is_some() && !e.own_is_expanded()) || has_unexpanded(e, depth)
 }
 
 fn has_unexpanded(x: Ref<'_>, depth: Option<usize>) -> bool {

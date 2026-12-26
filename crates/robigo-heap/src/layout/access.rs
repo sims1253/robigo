@@ -7,6 +7,75 @@ use super::*;
 use crate::Sexp;
 use crate::types::*;
 
+/// Sortedness metadata recorded on a standard atomic vector by
+/// `.Internal(wrap_meta)`.
+///
+/// Maps 1-to-1 with GNU R 4.6.2's `Rinternals.h` enum (`KNOWN_UNSORTED = 0`,
+/// `SORTED_INCR = 1`, `SORTED_INCR_NA_1ST = 2`, `SORTED_DECR = -1`,
+/// `SORTED_DECR_NA_1ST = -2`; `UNKNOWN_SORTEDNESS = INT_MIN` is represented
+/// as `None`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Sortedness {
+    KnownUnsorted,
+    SortedIncr,
+    SortedIncrNa1st,
+    SortedDecr,
+    SortedDecrNa1st,
+}
+
+impl Sortedness {
+    /// 3-bit header code stored in `extra::vector::SORTED_MASK` (0 = unknown).
+    #[inline(always)]
+    pub const fn code(self) -> u16 {
+        match self {
+            Self::KnownUnsorted => 1,
+            Self::SortedIncr => 2,
+            Self::SortedIncrNa1st => 3,
+            Self::SortedDecr => 4,
+            Self::SortedDecrNa1st => 5,
+        }
+    }
+
+    /// Decode the 3-bit header code from `extra::vector::SORTED_MASK`.
+    #[inline(always)]
+    pub const fn from_code(code: u16) -> Option<Self> {
+        Some(match code {
+            1 => Self::KnownUnsorted,
+            2 => Self::SortedIncr,
+            3 => Self::SortedIncrNa1st,
+            4 => Self::SortedDecr,
+            5 => Self::SortedDecrNa1st,
+            _ => return None,
+        })
+    }
+
+    /// Convert to GNU R 4.6.2's `Rinternals.h` `SORTED_*` constant.
+    #[inline(always)]
+    pub const fn to_gnur(self) -> i32 {
+        match self {
+            Self::KnownUnsorted => 0,
+            Self::SortedIncr => 1,
+            Self::SortedIncrNa1st => 2,
+            Self::SortedDecr => -1,
+            Self::SortedDecrNa1st => -2,
+        }
+    }
+
+    /// Convert from GNU R 4.6.2's `Rinternals.h` `SORTED_*` constant (`None`
+    /// for `UNKNOWN_SORTEDNESS` / any out-of-range value).
+    #[inline(always)]
+    pub const fn from_gnur(v: i32) -> Option<Self> {
+        Some(match v {
+            0 => Self::KnownUnsorted,
+            1 => Self::SortedIncr,
+            2 => Self::SortedIncrNa1st,
+            -1 => Self::SortedDecr,
+            -2 => Self::SortedDecrNa1st,
+            _ => return None,
+        })
+    }
+}
+
 impl Sexp {
     // -- header
     /// # Safety
@@ -514,6 +583,137 @@ impl Sexp {
             );
             let cur = self.extra() & !extra::vector::ALTREP_STORAGE_MASK;
             self.set_extra(cur | storage.extra_bits());
+        }
+    }
+
+    /// Whether `self` is an ALTREP vector that requires rooted `&mut Cx`
+    /// access (package ALTREP or unexpanded `DeferredString`). Compact
+    /// sequences and materialized `DeferredString`s (`ALTREP_EXPANDED`) are
+    /// readable directly under `&Cx`.
+    ///
+    /// # Safety
+    /// `self` must be a live object.
+    #[inline(always)]
+    pub unsafe fn needs_rooted_altrep(self) -> bool {
+        // SAFETY: `flags` and `extra` are header fields on every live object.
+        unsafe {
+            self.is_altrep()
+                && (self.extra() & (extra::vector::ALTREP_STORAGE_COMPACT_SEQ | extra::vector::ALTREP_EXPANDED)) == 0
+        }
+    }
+
+    /// Whether `self` is a materialized `DeferredString` whose `cdr()` holds
+    /// the complete standard `STRSXP`.
+    ///
+    /// # Safety
+    /// `self` must be a live object.
+    #[inline(always)]
+    pub unsafe fn is_expanded_deferred_string(self) -> bool {
+        // SAFETY: `flags` and `extra` are header fields on every live object.
+        unsafe { self.is_altrep() && (self.extra() & extra::vector::ALTREP_EXPANDED) != 0 }
+    }
+
+    /// Mark a materialized `DeferredString` ALTREP once its `cdr()` holds the
+    /// complete standard `STRSXP`.
+    ///
+    /// # Safety
+    /// `self` must be a live `DeferredString` ALTREP whose `cdr()` is already
+    /// populated with its standard `STRSXP` expansion.
+    #[inline(always)]
+    pub unsafe fn mark_altrep_expanded(self) {
+        // SAFETY: live ALTREP vector; `ALTREP_EXPANDED` is disjoint from all
+        // other `extra::vector` bits.
+        unsafe { self.set_extra(self.extra() | extra::vector::ALTREP_EXPANDED) }
+    }
+
+    /// Whether `self` is a non-ALTREP atomic vector whose `extra` bits 9..=12
+    /// store `wrap_meta` sortedness/`NO_NA` metadata (disjoint from the
+    /// type-specific meanings of those bits on `ENVSXP`/`SYMSXP`/`PROMSXP`).
+    ///
+    /// # Safety
+    /// `self` must be a live object.
+    #[inline(always)]
+    unsafe fn may_carry_wrap_meta(self) -> bool {
+        // SAFETY: `self` is a live object; `flags` and `typ` are header fields.
+        unsafe { !self.is_altrep() && matches!(self.typ(), LGLSXP | INTSXP | REALSXP | STRSXP) }
+    }
+
+    /// Encoded sortedness metadata from `wrap_meta` on a standard atomic vector
+    /// (`None` if unknown, ALTREP, or a non-atomic-vector type whose `extra`
+    /// bits have type-specific meanings).
+    ///
+    /// # Safety
+    /// `self` must be a live object.
+    #[inline(always)]
+    pub unsafe fn sorted_meta(self) -> Option<Sortedness> {
+        // SAFETY: `self` is a live object; `typ`, `flags`, and `extra` are header fields.
+        unsafe {
+            if !self.may_carry_wrap_meta() {
+                return None;
+            }
+            Sortedness::from_code((self.extra() & extra::vector::SORTED_MASK) >> extra::vector::SORTED_SHIFT)
+        }
+    }
+
+    /// Whether `self` is a standard atomic vector marked `NO_NA` by `wrap_meta`
+    /// (`false` for ALTREP or any non-atomic-vector type whose `extra` bit 12
+    /// aliases type-specific flags such as `ENVSXP`/`SYMSXP`/`PROMSXP`).
+    ///
+    /// # Safety
+    /// `self` must be a live object.
+    #[inline(always)]
+    pub unsafe fn no_na_meta(self) -> bool {
+        // SAFETY: `self` is a live object; `typ`, `flags`, and `extra` are header fields.
+        unsafe { self.may_carry_wrap_meta() && (self.extra() & extra::vector::NO_NA) != 0 }
+    }
+
+    /// Record `wrap_meta` sortedness and `no_na` metadata on a non-ALTREP,
+    /// non-immortal, non-frozen standard atomic vector (`LGLSXP`, `INTSXP`,
+    /// `REALSXP`, or `STRSXP`).
+    ///
+    /// # Safety
+    /// `self` must be a live standard vector.
+    #[cold]
+    #[inline(never)]
+    pub unsafe fn set_sorted_meta(self, srt: Option<Sortedness>, no_na: bool) {
+        // SAFETY: `self` is a live standard vector; `SORT_META_MASK` is disjoint
+        // from all other `extra::vector` and `TYPE_BLIND` bits.
+        unsafe {
+            if !self.may_carry_wrap_meta() || (self.flags() & (flags::IMMORTAL | flags::FROZEN)) != 0 {
+                return;
+            }
+            let code = srt.map_or(0, Sortedness::code);
+            let bits = (code << extra::vector::SORTED_SHIFT) | if no_na { extra::vector::NO_NA } else { 0 };
+            let cur = self.extra() & !extra::vector::SORT_META_MASK;
+            self.set_extra(cur | bits);
+        }
+    }
+
+    /// Clear `wrap_meta` sortedness and `no_na` metadata before an in-place
+    /// mutation of a standard vector.
+    ///
+    /// # Safety
+    /// `self` must be a live vector.
+    #[inline(always)]
+    pub unsafe fn clear_sorted_meta(self) {
+        // SAFETY: `self` is a live vector; clearing `SORT_META_MASK` leaves all
+        // other header bits intact.
+        unsafe {
+            debug_assert!(crate::is_vector_type(self.typ()), "clear_sorted_meta called on non-vector");
+            if (self.extra() & extra::vector::SORT_META_MASK) != 0 {
+                self.clear_sorted_meta_slow();
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe fn clear_sorted_meta_slow(self) {
+        // SAFETY: caller upholds `self` is a live object.
+        unsafe {
+            if self.may_carry_wrap_meta() {
+                self.set_extra(self.extra() & !extra::vector::SORT_META_MASK);
+            }
         }
     }
 

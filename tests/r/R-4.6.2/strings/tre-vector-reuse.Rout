@@ -1,0 +1,154 @@
+$a
+[1] "changed" "b"      
+
+$b
+[1] "a" "b"
+
+$c
+character(0)
+
+$d
+[1] NA
+
+$e
+[1] ""  "a" "" 
+
+[[1]]
+[1] "aba"
+
+[[2]]
+[1] ""  ""  "a"
+
+[[3]]
+character(0)
+
+[[4]]
+[1] NA
+
+[[1]]
+[1] "a" "1" "b" "2"
+
+[[2]]
+[1] "é" "1" "λ" "2"
+
+[[3]]
+character(0)
+
+[[1]]
+[1] "α" "β"
+
+[[2]]
+[1] "a" "b" "c"
+
+[[3]]
+[1] "" ""
+
+[[4]]
+[1] "a" ""  "b"
+
+[1] 4200
+[1]  TRUE  TRUE  TRUE FALSE FALSE  TRUE FALSE
+[1] 1 2 3 5 6
+[1]  TRUE  TRUE  TRUE FALSE FALSE  TRUE FALSE
+[1] 1
+[1] "zzz"   ""      "azzZ5" NA     
+[[1]]
+[1] 3
+attr(,"match.length")
+[1] 2
+attr(,"index.type")
+[1] "chars"
+attr(,"useBytes")
+[1] TRUE
+
+[[2]]
+[1] -1
+attr(,"match.length")
+[1] -1
+attr(,"index.type")
+[1] "chars"
+attr(,"useBytes")
+[1] TRUE
+
+[[3]]
+[1] -1
+attr(,"match.length")
+[1] -1
+attr(,"index.type")
+[1] "chars"
+attr(,"useBytes")
+[1] TRUE
+
+[[4]]
+[1] -1
+attr(,"match.length")
+[1] -1
+attr(,"index.type")
+[1] "chars"
+attr(,"useBytes")
+[1] TRUE
+
+[[5]]
+[1] -1
+attr(,"match.length")
+[1] -1
+attr(,"index.type")
+[1] "chars"
+attr(,"useBytes")
+[1] TRUE
+
+[[6]]
+[1] NA
+attr(,"match.length")
+[1] NA
+
+[[1]]
+[1] 1 1
+attr(,"match.length")
+[1] 2 1
+attr(,"index.type")
+[1] "chars"
+attr(,"useBytes")
+[1] TRUE
+
+[[2]]
+[1] 1 1
+attr(,"match.length")
+[1] 2 1
+attr(,"index.type")
+[1] "chars"
+attr(,"useBytes")
+[1] TRUE
+
+[[3]]
+[1] -1
+attr(,"match.length")
+[1] -1
+attr(,"index.type")
+[1] "chars"
+attr(,"useBytes")
+[1] TRUE
+
+[[4]]
+[1] -1
+attr(,"match.length")
+[1] -1
+attr(,"index.type")
+[1] "chars"
+attr(,"useBytes")
+[1] TRUE
+
+[[5]]
+[1] 2 2
+attr(,"match.length")
+[1] 2 1
+attr(,"index.type")
+[1] "chars"
+attr(,"useBytes")
+[1] TRUE
+
+[[6]]
+[1] NA
+attr(,"match.length")
+[1] NA
+

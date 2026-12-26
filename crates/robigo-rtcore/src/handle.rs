@@ -163,9 +163,47 @@ impl<'g> Ref<'g> {
         unsafe { self.sexp().is_compact_seq() }
     }
 
+    /// Whether this object is an already-materialized `DeferredString` ALTREP
+    /// whose `data2` (`cdr`) is a complete standard `STRSXP` readable without
+    /// allocation.
+    #[inline(always)]
+    pub fn is_expanded_deferred_string(self) -> bool {
+        // SAFETY: live; `flags` and `extra` are header fields.
+        unsafe { self.sexp().is_expanded_deferred_string() }
+    }
+
     #[inline(always)]
     pub fn needs_rooted_altrep(self) -> bool {
-        self.altrep_storage().needs_rooted_access()
+        // SAFETY: live; `flags` and `extra` are header fields.
+        unsafe { self.sexp().needs_rooted_altrep() }
+    }
+
+    /// Known sortedness metadata (`SORTED_INCR`, `SORTED_DECR`, etc.) from a
+    /// compact sequence or a standard vector's `wrap_meta` header bits.
+    #[inline(always)]
+    pub fn known_sorted(self) -> Option<i32> {
+        if self.is_compact_seq() {
+            return self.own_is_sorted();
+        }
+        if !self.is_altrep() {
+            // SAFETY: live vector header.
+            return unsafe { self.sexp().sorted_meta() }.map(robigo_heap::layout::Sortedness::to_gnur);
+        }
+        None
+    }
+
+    /// Whether this vector is known to contain no `NA`/`NaN` values from a
+    /// compact sequence or a standard vector's `wrap_meta` header bits.
+    #[inline(always)]
+    pub fn known_no_na(self) -> bool {
+        if self.is_compact_seq() {
+            return true;
+        }
+        if !self.is_altrep() {
+            // SAFETY: live vector header.
+            return unsafe { self.sexp().no_na_meta() };
+        }
+        false
     }
 
     /// Whether this object is a package-defined C ALTREP vector
@@ -253,7 +291,14 @@ impl<'g> Ref<'g> {
         let t = self.sexptype();
         if robigo_heap::is_vector_type(t) {
             if self.is_altrep() {
-                return self.is_compact_seq().then(|| compact_seq_len(self));
+                if self.is_compact_seq() {
+                    return Some(compact_seq_len(self));
+                }
+                if self.is_expanded_deferred_string() {
+                    // SAFETY: `ALTREP_EXPANDED` is set iff `cdr()` holds the materialized STRSXP.
+                    return Some(unsafe { self.sexp().cdr().std_len() as usize });
+                }
+                return None;
             }
             // SAFETY: a live vector; not ALTREP, so it has a length word.
             return Some(unsafe { self.sexp().std_len() } as usize);
@@ -308,20 +353,26 @@ impl<'g> Ref<'g> {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn as_vector<T: Elt<'g>>(self) -> Option<Vector<'g, T>> {
-        let alt_ok = if T::COMPACT_SEQ { !self.needs_rooted_altrep() } else { !self.is_altrep() };
+        let alt_ok = if T::COMPACT_SEQ || T::OWN_EXPANDABLE { !self.needs_rooted_altrep() } else { !self.is_altrep() };
         (T::accepts(self.sexptype()) && alt_ok).then_some(Vector { r: self, _t: PhantomData })
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn as_scalar<T: Elt<'g>>(self) -> Option<T> {
-        // (no instance of robigo's classes has length 1: a length-1 range is
-        // the standard scalar, `new_compact`; so one test of the header)
-        if !T::accepts(self.sexptype()) || self.is_altrep() {
+        if !T::accepts(self.sexptype()) {
             return None;
         }
-        let x = self.sexp();
+        let x = if self.is_altrep() {
+            if !(T::OWN_EXPANDABLE && self.is_expanded_deferred_string()) {
+                return None;
+            }
+            // SAFETY: `ALTREP_EXPANDED` is set iff `cdr()` holds the materialized STRSXP.
+            unsafe { self.sexp().cdr() }
+        } else {
+            self.sexp()
+        };
         // SAFETY: a live vector of `T` elements in standard storage, read at
         // index 0 when its length word says 1.
         unsafe { (x.std_len() == 1).then(|| *(x.std_data() as *const T)) }
@@ -446,6 +497,7 @@ impl Lgl {
 pub unsafe trait Elt<'g>: Copy + 'g {
     const SEXPTYPE: u8;
     const COMPACT_SEQ: bool = false;
+    const OWN_EXPANDABLE: bool = false;
     fn accepts(t: u8) -> bool {
         t == Self::SEXPTYPE
     }
@@ -495,6 +547,7 @@ unsafe impl<'g, T: Plain> Elt<'g> for T {
 // every store writes it: robigo-heap's `put_ptr_word`).
 unsafe impl<'g> Elt<'g> for Char<'g> {
     const SEXPTYPE: u8 = STRSXP;
+    const OWN_EXPANDABLE: bool = true;
 }
 // SAFETY: a VECSXP's or EXPRSXP's elements are live objects (filled with
 // R_NilValue, stores take live objects), one object word each; `Ref` has a
@@ -536,8 +589,16 @@ impl<'g, T: Elt<'g>> Vector<'g, T> {
         if T::COMPACT_SEQ && self.r.is_altrep() {
             return compact_seq_len(self.r);
         }
+        let x = if T::OWN_EXPANDABLE && self.r.is_altrep() {
+            // SAFETY: `Vector<Char>` is only constructed when `!needs_rooted_altrep()`,
+            // so an ALTREP `Char` vector always has `ALTREP_EXPANDED` set and its
+            // materialized standard `STRSXP` in `cdr()`.
+            unsafe { self.r.sexp().cdr() }
+        } else {
+            self.r.sexp()
+        };
         // SAFETY: a live vector in standard storage, which has a length word.
-        unsafe { self.r.sexp().std_len() as usize }
+        unsafe { x.std_len() as usize }
     }
 
     #[inline(always)]
@@ -574,7 +635,14 @@ impl<'g, T: Elt<'g>> Vector<'g, T> {
     /// expanded `CompactSeq`; None for an unexpanded `CompactSeq`.
     #[inline(always)]
     pub fn dataptr_or_null(self) -> Option<&'g [T]> {
-        let x = if T::COMPACT_SEQ && self.r.is_altrep() { own_expansion(self.r)? } else { self.r.sexp() };
+        let x = if T::COMPACT_SEQ && self.r.is_altrep() {
+            own_expansion(self.r)?
+        } else if T::OWN_EXPANDABLE && self.r.is_altrep() {
+            // SAFETY: materialized `DeferredString` holds its standard `STRSXP` in `cdr()`.
+            unsafe { self.r.sexp().cdr() }
+        } else {
+            self.r.sexp()
+        };
         // SAFETY: a live vector of `T` elements (`Elt`'s contract) in
         // standard storage, `len` of them at its data pointer, which stays
         // valid and unwritten for 'g (module docs).
@@ -586,12 +654,15 @@ impl<'g, T: Elt<'g>> Vector<'g, T> {
         if T::COMPACT_SEQ && self.r.is_altrep() {
             return self.compact_get(i);
         }
-        // SAFETY: as in `as_slice`: standard storage, its length word read
-        // directly.
-        let s = unsafe {
-            let x = self.r.sexp();
-            std::slice::from_raw_parts(x.std_data() as *const T, x.std_len() as usize)
+        let x = if T::OWN_EXPANDABLE && self.r.is_altrep() {
+            // SAFETY: materialized `DeferredString` holds its standard `STRSXP` in `cdr()`.
+            unsafe { self.r.sexp().cdr() }
+        } else {
+            self.r.sexp()
         };
+        // SAFETY: as in `as_slice`: standard storage (or materialized expansion),
+        // its length word read directly.
+        let s = unsafe { std::slice::from_raw_parts(x.std_data() as *const T, x.std_len() as usize) };
         s[i]
     }
 
@@ -695,7 +766,13 @@ impl<'g> StdVec<'g> {
             return 0;
         }
         if self.0.is_altrep() {
-            return compact_seq_len(self.0);
+            return if self.0.is_compact_seq() {
+                compact_seq_len(self.0)
+            } else {
+                // SAFETY: `StdVec` is only constructed when `!needs_rooted_altrep()`,
+                // so a non-`CompactSeq` ALTREP here is an expanded `DeferredString`.
+                unsafe { self.0.sexp().cdr().std_len() as usize }
+            };
         }
         // SAFETY: a live vector in standard storage, which has a length word.
         unsafe { self.0.sexp().std_len() as usize }

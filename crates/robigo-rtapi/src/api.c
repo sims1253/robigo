@@ -816,6 +816,9 @@ static inline void *dataptr(SEXP x)
     }
     if (RB_LEN(x) == 0)
         return (void *) 1;
+    /* Writable C pointer invalidates wrap_meta sorted/no_na bits (extra::vector::SORT_META_MASK). */
+    if (RB_EXTRA(x) & 0x1e00u)
+        RB_EXTRA(x) &= (uint16_t) ~0x1e00u;
     return RB_DATA(x);
 }
 
@@ -996,6 +999,8 @@ void (SET_LOGICAL_ELT)(SEXP x, R_xlen_t i, int v)
     if (RB_TYPE(x) != LGLSXP)
         robigo_rtapi_error("bad LGLSXP vector");
     check_bounds_elt(x, i);
+    if (!RB_IS_ALTREP(x) && (RB_EXTRA(x) & 0x1e00u))
+        RB_EXTRA(x) &= (uint16_t) ~0x1e00u;
     ((int *) (RB_IS_ALTREP(x) ? DATAPTR(x) : RB_DATA(x)))[i] = v;
 }
 
@@ -1004,6 +1009,8 @@ void (SET_INTEGER_ELT)(SEXP x, R_xlen_t i, int v)
     if (RB_TYPE(x) != INTSXP && RB_TYPE(x) != LGLSXP)
         robigo_rtapi_error("bad INTSXP vector");
     check_bounds_elt(x, i);
+    if (!RB_IS_ALTREP(x) && (RB_EXTRA(x) & 0x1e00u))
+        RB_EXTRA(x) &= (uint16_t) ~0x1e00u;
     ((int *) (RB_IS_ALTREP(x) ? DATAPTR(x) : RB_DATA(x)))[i] = v;
 }
 
@@ -1012,6 +1019,8 @@ void (SET_REAL_ELT)(SEXP x, R_xlen_t i, double v)
     if (RB_TYPE(x) != REALSXP)
         robigo_rtapi_error("bad REALSXP vector");
     check_bounds_elt(x, i);
+    if (!RB_IS_ALTREP(x) && (RB_EXTRA(x) & 0x1e00u))
+        RB_EXTRA(x) &= (uint16_t) ~0x1e00u;
     ((double *) (RB_IS_ALTREP(x) ? DATAPTR(x) : RB_DATA(x)))[i] = v;
 }
 
@@ -1157,21 +1166,37 @@ GET_REGION(COMPLEX_GET_REGION, Rcomplex, DATAPTR_OR_NULL, no_own_region)
 #undef GET_REGION
 #undef no_own_region
 
-/* R: altrep.c:INTEGER_IS_SORTED, INTEGER_NO_NA and the others' */
-#define IS_SORTED(TYPE)                                                   \
-    int(TYPE##_IS_SORTED)(SEXP x)                                         \
-    {                                                                     \
-        return RB_IS_ALTREP(x) ? robigo_rtapi_alt_is_sorted(x) : INT_MIN /* UNKNOWN_SORTEDNESS */; \
+/* R: altrep.c:INTEGER_IS_SORTED, Rinternals.h:1155 SORTED_* enum */
+static inline int std_is_sorted(SEXP x)
+{
+    switch ((RB_EXTRA(x) & 0x0e00u) >> 9) {
+    case 1: return 0;  /* KNOWN_UNSORTED */
+    case 2: return 1;  /* SORTED_INCR */
+    case 3: return 2;  /* SORTED_INCR_NA_1ST */
+    case 4: return -1; /* SORTED_DECR */
+    case 5: return -2; /* SORTED_DECR_NA_1ST */
+    default: return INT_MIN; /* UNKNOWN_SORTEDNESS */
     }
-#define NO_NA(TYPE) \
-    int(TYPE##_NO_NA)(SEXP x) { return RB_IS_ALTREP(x) ? robigo_rtapi_alt_no_na(x) : 0; }
-IS_SORTED(INTEGER) /* (LOGICAL_IS_SORTED is libR's own: attribute_hidden) */
-IS_SORTED(REAL)
-IS_SORTED(STRING)
-NO_NA(INTEGER)
-NO_NA(REAL)
-NO_NA(LOGICAL)
-NO_NA(STRING)
+}
+#define IS_SORTED(TYPE, SEXP_T)                                                    \
+    int(TYPE##_IS_SORTED)(SEXP x)                                                  \
+    {                                                                              \
+        if (RB_IS_ALTREP(x)) return robigo_rtapi_alt_is_sorted(x);                 \
+        return RB_TYPE(x) == (SEXP_T) ? std_is_sorted(x) : INT_MIN;                \
+    }
+#define NO_NA(TYPE, SEXP_T)                                                        \
+    int(TYPE##_NO_NA)(SEXP x)                                                      \
+    {                                                                              \
+        if (RB_IS_ALTREP(x)) return robigo_rtapi_alt_no_na(x);                     \
+        return RB_TYPE(x) == (SEXP_T) && ((RB_EXTRA(x) & 0x1000u) != 0);           \
+    }
+IS_SORTED(INTEGER, INTSXP) /* (LOGICAL_IS_SORTED is libR's own: attribute_hidden) */
+IS_SORTED(REAL, REALSXP)
+IS_SORTED(STRING, STRSXP)
+NO_NA(INTEGER, INTSXP)
+NO_NA(REAL, REALSXP)
+NO_NA(LOGICAL, LGLSXP)
+NO_NA(STRING, STRSXP)
 #undef IS_SORTED
 #undef NO_NA
 
@@ -1315,6 +1340,8 @@ void (SET_STRING_ELT)(SEXP x, R_xlen_t i, SEXP v)
     }
     if (i < 0 || i >= RB_LEN(x))
         robigo_rtapi_set_index_error("SET_STRING_ELT", i, RB_LEN(x));
+    if (RB_EXTRA(x) & 0x1e00u)
+        RB_EXTRA(x) &= (uint16_t) ~0x1e00u;
     robigo_rtapi_store(x, (SEXP *) RB_DATA(x) + i, v);
 }
 

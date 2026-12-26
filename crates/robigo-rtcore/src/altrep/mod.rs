@@ -513,7 +513,7 @@ impl Cx {
     #[inline(never)]
     pub fn altrep_serialized_state(&mut self, x: Root<'_>, out: Out<'_>) -> RResult<bool> {
         if x.bind(self).altrep_storage() == AltrepStorage::DeferredString {
-            return Ok(false);
+            return self.deferred_string_fixup_and_state(x, out);
         }
         let f = x.bind(self).altrep_methods().serialized_state;
         if f.is_null() {
@@ -704,7 +704,7 @@ impl Cx {
         name: &str,
     ) -> RResult<()> {
         let xv = x.bind(self);
-        if !xv.needs_rooted_altrep() || !expected.contains(&xv.sexptype()) {
+        if !xv.altrep_storage().needs_rooted_access() || !expected.contains(&xv.sexptype()) {
             return Err(self.error(&format!("{name}: expected an allocating ALTREP vector of matching type")));
         }
         if check_bounds {
@@ -987,7 +987,7 @@ impl Cx {
     #[inline(never)]
     pub fn altrep_is_sorted(&mut self, x: Root<'_>) -> RResult<i32> {
         let xv = x.bind(self);
-        assert!(xv.needs_rooted_altrep(), "altrep_is_sorted: expected an allocating ALTREP vector");
+        assert!(xv.altrep_storage().needs_rooted_access(), "altrep_is_sorted: expected an allocating ALTREP vector");
         if xv.altrep_storage() == AltrepStorage::DeferredString {
             return Ok(UNKNOWN_SORTEDNESS);
         }
@@ -1014,9 +1014,9 @@ impl Cx {
     #[inline(never)]
     pub fn altrep_no_na(&mut self, x: Root<'_>) -> RResult<bool> {
         let xv = x.bind(self);
-        assert!(xv.needs_rooted_altrep(), "altrep_no_na: expected an allocating ALTREP vector");
+        assert!(xv.altrep_storage().needs_rooted_access(), "altrep_no_na: expected an allocating ALTREP vector");
         if xv.altrep_storage() == AltrepStorage::DeferredString {
-            return Ok(false);
+            return self.deferred_string_no_na(x);
         }
         let f = match xv.sexptype() {
             INTSXP | REALSXP => xv.altnum_methods().no_na,
@@ -1044,7 +1044,7 @@ impl Cx {
     #[inline(never)]
     pub fn altrep_sum(&mut self, x: Root<'_>, narm: bool, out: Out<'_>) -> RResult<bool> {
         let xv = x.bind(self);
-        assert!(xv.needs_rooted_altrep(), "altrep_sum: expected an allocating ALTREP vector");
+        assert!(xv.altrep_storage().needs_rooted_access(), "altrep_sum: expected an allocating ALTREP vector");
         if xv.altrep_storage() == AltrepStorage::DeferredString {
             return Ok(false);
         }
@@ -1076,7 +1076,7 @@ impl Cx {
     #[inline(never)]
     pub fn altrep_min(&mut self, x: Root<'_>, narm: bool, out: Out<'_>) -> RResult<bool> {
         let xv = x.bind(self);
-        assert!(xv.needs_rooted_altrep(), "altrep_min: expected an allocating ALTREP vector");
+        assert!(xv.altrep_storage().needs_rooted_access(), "altrep_min: expected an allocating ALTREP vector");
         if xv.altrep_storage() == AltrepStorage::DeferredString {
             return Ok(false);
         }
@@ -1107,7 +1107,7 @@ impl Cx {
     #[inline(never)]
     pub fn altrep_max(&mut self, x: Root<'_>, narm: bool, out: Out<'_>) -> RResult<bool> {
         let xv = x.bind(self);
-        assert!(xv.needs_rooted_altrep(), "altrep_max: expected an allocating ALTREP vector");
+        assert!(xv.altrep_storage().needs_rooted_access(), "altrep_max: expected an allocating ALTREP vector");
         if xv.altrep_storage() == AltrepStorage::DeferredString {
             return Ok(false);
         }

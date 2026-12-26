@@ -91,12 +91,20 @@ fn row_names(v: Ref<'_>) -> RowNames<'_> {
 
 fn row_names_identical(cx: &Cx, x: Ref<'_>, y: Ref<'_>, flags: u32) -> Result<bool, NotYet> {
     let is_seq = |v: Ref<'_>, n: usize| {
-        v.sexptype() == INTSXP
-            && !crate::attrib::has_attrib(v)
-            && v.as_vector::<i32>().is_some_and(|v| {
-                let xs = v.elements();
-                xs.len() == n && xs.iter().enumerate().all(|(i, &x)| x == i as i32 + 1)
-            })
+        if v.sexptype() != INTSXP || crate::attrib::has_attrib(v) {
+            return false;
+        }
+        if v.is_compact_seq() {
+            let (len, n1, inc) = v.compact_info();
+            return len == n && (n == 0 || (n1 == 1.0 && (n == 1 || inc == 1.0)));
+        }
+        v.as_vector::<i32>().is_some_and(|v| {
+            v.len() == n
+                && match v.dataptr_or_null() {
+                    Some(xs) => xs.iter().enumerate().all(|(i, &x)| x == i as i32 + 1),
+                    None => (0..n).all(|i| v.get(i) == i as i32 + 1),
+                }
+        })
     };
     match (row_names(x), row_names(y)) {
         (RowNames::Seq(a), RowNames::Seq(b)) => Ok(a == b),
@@ -170,14 +178,49 @@ fn compute_identical_inner(cx: &Cx, x: Ref<'_>, y: Ref<'_>, flags: u32) -> Resul
     let single_na = flags & IDENT_NA_AS_BITS == 0;
     Ok(match (x.view(), y.view()) {
         (View::Null, _) => true,
-        // (INTEGER_RO and REAL_RO expand one of robigo's compact sequences
-        // in GNU R; this reads its elements without, under `&Cx`)
-        (View::Lgl(a), View::Lgl(b)) => a.elements() == b.elements(),
-        (View::Int(a), View::Int(b)) => a.elements() == b.elements(),
+        // Compare compact sequences in O(1) via compact_info(), and fall back to
+        // slice equality or zero-allocation element streaming (early exit on mismatch).
+        (View::Lgl(a), View::Lgl(b)) => {
+            if a.len() != b.len() {
+                false
+            } else if let (Some(sa), Some(sb)) = (a.dataptr_or_null(), b.dataptr_or_null()) {
+                sa == sb
+            } else {
+                (0..a.len()).all(|i| a.get(i) == b.get(i))
+            }
+        }
+        (View::Int(a), View::Int(b)) => {
+            if x.is_compact_seq() && y.is_compact_seq() {
+                let (na, a1, ia) = x.compact_info();
+                let (nb, b1, ib) = y.compact_info();
+                na == nb && (na == 0 || (a1 == b1 && (na == 1 || ia == ib)))
+            } else if a.len() != b.len() {
+                false
+            } else if let (Some(sa), Some(sb)) = (a.dataptr_or_null(), b.dataptr_or_null()) {
+                sa == sb
+            } else {
+                (0..a.len()).all(|i| a.get(i) == b.get(i))
+            }
+        }
         (View::Raw(a), View::Raw(b)) => a.as_slice() == b.as_slice() && a.as_slice().is_some(),
         (View::Real(a), View::Real(b)) => {
-            let (a, b) = (a.elements(), b.elements());
-            a.len() == b.len() && !a.iter().zip(b.iter()).any(|(&p, &q)| ne_with_nan(p, q, num_eq, single_na))
+            if x.is_compact_seq() && y.is_compact_seq() {
+                let (na, a1, ia) = x.compact_info();
+                let (nb, b1, ib) = y.compact_info();
+                if na != nb {
+                    false
+                } else if na == 0 || (!ne_with_nan(a1, b1, num_eq, single_na) && (na == 1 || ia == ib)) {
+                    true
+                } else {
+                    !(0..na).any(|i| ne_with_nan(a.get(i), b.get(i), num_eq, single_na))
+                }
+            } else if a.len() != b.len() {
+                false
+            } else if let (Some(sa), Some(sb)) = (a.dataptr_or_null(), b.dataptr_or_null()) {
+                !sa.iter().zip(sb.iter()).any(|(&p, &q)| ne_with_nan(p, q, num_eq, single_na))
+            } else {
+                !(0..a.len()).any(|i| ne_with_nan(a.get(i), b.get(i), num_eq, single_na))
+            }
         }
         (View::Cplx(a), View::Cplx(b)) => {
             let (a, b) = (a.as_slice().unwrap(), b.as_slice().unwrap());
@@ -463,6 +506,55 @@ fn compute_identical_altrep_inner(cx: &mut Cx, x: Root<'_>, y: Root<'_>, flags: 
                 if y.bind(cx).needs_rooted_altrep() { cx.altrep_length(y)? } else { y.bind(cx).len().unwrap_or(0) };
             if nx != ny {
                 return Ok(false);
+            }
+            // Fast path for STRSXP when either side is an unexpanded DeferredString:
+            // avoid full materialization by comparing identical deferred states in O(1)
+            // or streaming element-by-element with early exit.
+            if t == STRSXP
+                && (cx.deferred_string_arg_and_info(x.bind(cx)).is_some()
+                    || cx.deferred_string_arg_and_info(y.bind(cx)).is_some())
+            {
+                let same_info =
+                    match (cx.deferred_string_arg_and_info(x.bind(cx)), cx.deferred_string_arg_and_info(y.bind(cx))) {
+                        (Some((_, ix)), Some((_, iy))) => compute_identical(cx, ix, iy, 0).unwrap_or(false),
+                        _ => false,
+                    };
+                if same_info {
+                    let same_arg = cx.scope(|cx, s| {
+                        let (ax, _) = cx.deferred_string_arg_and_info(x.bind(cx)).unwrap();
+                        let (ay, _) = cx.deferred_string_arg_and_info(y.bind(cx)).unwrap();
+                        let axr = s.root(cx, ax);
+                        let ayr = s.root(cx, ay);
+                        compute_identical_altrep(cx, axr, ayr, 0)
+                    })?;
+                    if same_arg {
+                        return Ok(true);
+                    }
+                }
+                let x_rooted = x.bind(cx).needs_rooted_altrep();
+                let y_rooted = y.bind(cx).needs_rooted_altrep();
+                for i in 0..nx {
+                    let eq = cx.scope(|cx, s| {
+                        let ex = if x_rooted {
+                            s.capture(cx, |cx, o| cx.altstring_elt_root(x, i, o))?
+                        } else {
+                            s.root(cx, x.bind(cx).as_vector::<Char<'_>>().unwrap().get(i).as_ref())
+                        };
+                        let ey = if y_rooted {
+                            s.capture(cx, |cx, o| cx.altstring_elt_root(y, i, o))?
+                        } else {
+                            s.root(cx, y.bind(cx).as_vector::<Char<'_>>().unwrap().get(i).as_ref())
+                        };
+                        let na = cx.na_string();
+                        let (p, q) = (ex.bind(cx).as_char().unwrap(), ey.bind(cx).as_char().unwrap());
+                        let (n1, n2) = (p == na, q == na);
+                        Ok(!(n1 ^ n2) && (n1 && n2 || seql(cx, p, q)))
+                    })?;
+                    if !eq {
+                        return Ok(false);
+                    }
+                }
+                return Ok(true);
             }
             // Compare elements via read-only DATAPTR (atomics) or ALTSTRING_ELT (STRSXP),
             // without attributes (already compared above).

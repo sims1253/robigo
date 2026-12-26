@@ -54,6 +54,7 @@ icu_locale_core = { version = "~2.4.0", default-features = false }
 # zlib (connections.c's gzip, the lazy-load databases) on zlib-rs, one
 # configuration for every crate that reads them
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+memchr = "2"
 # Cranelift codegen stack for robigo-rt's Tier 1 JIT.
 # Disable default `unwind` (`gimli`) and `timing` features on cranelift-codegen
 # to cut binary size and startup RSS.

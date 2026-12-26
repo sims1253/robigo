@@ -1,6 +1,6 @@
 use super::{
     Fail, FixedLenAlt, Pcre, Report, Text, fgrep_one, have, input, is_posix_ere_literal, only_ascii, pattern,
-    pcre_exec_error, strings, tre_exec, tre_fail, wide_input, wtrans,
+    pcre_exec_error, strings, tre_exec_with, tre_fail, wide_input, wtrans,
 };
 use crate::attrib::{self, Attr, Attrs};
 use crate::util::as_bool2;
@@ -257,6 +257,7 @@ fn matches(cx: &Cx, p0: Char<'_>, xs: &[Char<'_>], o: Opts, rep: &mut Report) ->
             )
         }
     };
+    let mut scratch = tre::ExecScratch::default();
     let mut ind = vec![false; xs.len()];
     for (i, &xi) in xs.iter().enumerate() {
         if xi == cx.na_string() {
@@ -283,7 +284,7 @@ fn matches(cx: &Cx, p0: Char<'_>, xs: &[Char<'_>], o: Opts, rep: &mut Report) ->
                     false
                 }
             },
-            (Matcher::Tre(re), s) => match tre_exec(re, s.subj(), &mut [], 0)? {
+            (Matcher::Tre(re), s) => match tre_exec_with(re, s.subj(), &mut [], 0, &mut scratch)? {
                 Ok(m) => m,
                 Err(st) => {
                     // AFAICS the only possible error report is REG_ESPACE

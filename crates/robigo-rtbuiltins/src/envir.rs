@@ -48,6 +48,9 @@ pub fn do_assign(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, ou
     let def = crate::row!("assign", true);
     def.check_arity(cx, call, args)?;
     let x = args.root(0);
+    if x.bind(cx).own_class() == Some(robigo_rtcore::altrep::own::OwnClass::DeferredString) {
+        cx.materialize(x)?;
+    }
     let n = match x.bind(cx).view() {
         View::Str(v) => v.len(),
         _ => 0,
@@ -111,6 +114,9 @@ pub fn do_delayed(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
     let def = crate::row!("delayedAssign", true);
     def.check_arity(cx, call, args)?;
     let x = args.root(0);
+    if x.bind(cx).own_class() == Some(robigo_rtcore::altrep::own::OwnClass::DeferredString) {
+        cx.materialize(x)?;
+    }
     let n = match x.bind(cx).view() {
         View::Str(v) => v.len(),
         _ => 0,
