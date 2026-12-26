@@ -297,7 +297,7 @@ pub fn stirlerr(n: f64) -> f64 {
         if n <= 5.25 {
             if n >= 1.0 {
                 let l_n = n.ln();
-                return c_lgamma(n) + n * (1.0 - l_n) + ldexp(l_n - M_LN_2PI, -1);
+                return c_lgamma(n) + n * (1.0 - l_n) + (l_n - M_LN_2PI) * 0.5;
             } else {
                 return super::pgamma::lgamma1p(n) - (n + 0.5) * n.ln() + n - M_LN_SQRT_2PI;
             }

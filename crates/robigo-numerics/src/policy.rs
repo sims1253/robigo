@@ -172,6 +172,10 @@ impl Accumulator for LDouble {
         self.to_f64()
     }
     #[inline]
+    fn to_f64_clamped(self) -> f64 {
+        self.to_f64_clamped()
+    }
+    #[inline]
     fn sqrt(self) -> Self {
         self.sqrt()
     }

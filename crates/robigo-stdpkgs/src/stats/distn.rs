@@ -914,10 +914,11 @@ def_math4_2!(do_qnf, nf::qnf);
 def_math4_2!(do_ptukey, tukey::ptukey);
 def_math4_2!(do_qtukey, tukey::qtukey);
 
-/// `.External(C_signrank_free)` — no-op since robigo-numerics uses per-call buffers.
+/// `.External(C_signrank_free)` — release cached signed-rank DP table.
 // R: stats/src/distn.c:stats_signrank_free
 #[cold]
 pub fn stats_signrank_free(cx: &mut Cx, _s: Scope<'_>, _args: Root<'_>) -> RResult<Sexp> {
+    signrank::signrank_free();
     Ok(cx.nil().sexp())
 }
 
@@ -925,6 +926,6 @@ pub fn stats_signrank_free(cx: &mut Cx, _s: Scope<'_>, _args: Root<'_>) -> RResu
 // R: stats/src/distn.c:stats_wilcox_free
 #[cold]
 pub fn stats_wilcox_free(cx: &mut Cx, _s: Scope<'_>, _args: Root<'_>) -> RResult<Sexp> {
-    robigo_numerics::wilcox::wilcox_free();
+    wilcox::wilcox_free();
     Ok(cx.nil().sexp())
 }

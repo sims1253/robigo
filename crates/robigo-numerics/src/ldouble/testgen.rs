@@ -25,7 +25,7 @@ impl Rng {
 }
 
 pub(crate) fn ld(se: u16, m: u64) -> LDouble {
-    let mut b = [0u8; 16];
+    let mut b = [0u8; 10];
     b[..8].copy_from_slice(&m.to_le_bytes());
     b[8..10].copy_from_slice(&se.to_le_bytes());
     LDouble(b)

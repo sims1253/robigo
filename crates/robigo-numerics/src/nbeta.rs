@@ -4,7 +4,7 @@
 
 use super::beta::dbeta;
 use super::gamma::{lbeta, lgammafn};
-use super::ldmath::{gt, log1pl, logl};
+use super::ldmath::{log1pl, logl};
 use super::ldouble::LDouble;
 use super::pgamma::dpois_raw;
 use super::toms708::bratio;
@@ -44,7 +44,7 @@ pub fn dnbeta(x: f64, a: f64, b: f64, ncp: f64, give_log: bool) -> f64 {
     };
 
     // The starting "middle term" --- first look at its log scale:
-    let mut term = LDouble::from_f64(dbeta(x, a + k_max as f64, b, true));
+    let term = LDouble::from_f64(dbeta(x, a + k_max as f64, b, true));
     let p_k_d = dpois_raw(k_max as f64, ncp2, true);
     if x == 0.0 || !term.to_f64().is_finite() || !p_k_d.is_finite() {
         // if term = +Inf
@@ -58,28 +58,7 @@ pub fn dnbeta(x: f64, a: f64, b: f64, ncp: f64, give_log: bool) -> f64 {
     // mid = 1 = the rescaled value, instead of  mid = exp(p_k);
 
     // Now sum from the inside out
-    let mut sum = LDouble::from_f64(1.0); // = mid term
-    term = LDouble::from_f64(1.0); // = mid term
-    // middle to the left
-    let mut k = k_max as f64;
-    while k > 0.0 && gt(term, sum * eps) {
-        k -= 1.0;
-        let q = (k + 1.0) * (k + a) / (k + a + b) / dx2; // 1 / r_k
-        term *= q;
-        sum += term;
-    }
-    // middle to the right
-    term = LDouble::from_f64(1.0);
-    k = k_max as f64;
-    loop {
-        let q = dx2 * (k + a + b) / (k + a) / (k + 1.0); // r_{old k}
-        k += 1.0;
-        term *= q;
-        sum += term;
-        if !gt(term, sum * eps) {
-            break;
-        }
-    }
+    let sum = LDouble::dnbeta_sum(k_max as f64, a, b, dx2, eps);
 
     r_d_exp((p_k + logl(sum)).to_f64(), give_log)
 }
@@ -110,11 +89,10 @@ pub fn pnbeta_raw(x: f64, o_x: f64, a: f64, b: f64, ncp: f64) -> LDouble {
     let a0 = a + x0;
     let l_beta = lbeta(a0, b);
     // temp = pbeta_raw(x, a0, b, TRUE, FALSE), but using (x, o_x):
-    let (mut temp, _wc, _ierr) = bratio(a0, b, x, o_x, false);
+    let (temp, _wc, _ierr) = bratio(a0, b, x, o_x, false);
 
-    let mut gx =
-        LDouble::from_f64((a0 * x.ln() + b * if x < 0.5 { log1p(-x) } else { o_x.ln() } - l_beta - a0.ln()).exp());
-    let mut q = LDouble::from_f64(if a0 > a {
+    let gx = LDouble::from_f64((a0 * x.ln() + b * if x < 0.5 { log1p(-x) } else { o_x.ln() } - l_beta - a0.ln()).exp());
+    let q = LDouble::from_f64(if a0 > a {
         // x0 >= 1 (and *not* x0 << a)
         (-c + x0 * c.ln() - lgammafn(x0 + 1.0)).exp()
     } else {
@@ -122,25 +100,12 @@ pub fn pnbeta_raw(x: f64, o_x: f64, a: f64, b: f64, ncp: f64) -> LDouble {
         (-c).exp()
     });
 
-    let mut sumq = LDouble::from_f64(1.0) - q;
-    let mut ans = q * temp;
+    let sumq = LDouble::ONE - q;
+    let ans = q * temp;
 
     // recurse over subsequent terms until convergence is achieved
-    let mut j = x0.floor(); // x0 could be billions, and is in package EnvStats
-    let mut errbd;
-    loop {
-        j += 1.0;
-        temp -= gx.to_f64();
-        gx *= x * (a + b + j - 1.0) / (a + j);
-        q *= c / j;
-        sumq -= q;
-        let ax = LDouble::from_f64(temp) * q;
-        ans += ax;
-        errbd = ((LDouble::from_f64(temp) - gx) * sumq).to_f64();
-        if !(errbd > ERRMAX && j < ITRMAX as f64 + x0) {
-            break;
-        }
-    }
+    let (ans, errbd, j) =
+        LDouble::pnbeta_loop(ans, sumq, q, gx, temp, x0.floor(), x, a, b, c, ERRMAX, ITRMAX as f64 + x0);
 
     if errbd > ERRMAX {
         ml_warning(ME_PRECISION, "pnbeta");
@@ -161,13 +126,13 @@ pub fn pnbeta2(x: f64, o_x: f64, a: f64, b: f64, ncp: f64, lower_tail: bool, log
     if lower_tail {
         if log_p { logl(ans).to_f64() } else { ans.to_f64() }
     } else {
-        if gt(ans, LDouble::from_f64(1.0 - 1e-10)) {
+        if ans.cmp_f64(1.0 - 1e-10) == 1 {
             ml_warning(ME_PRECISION, "pnbeta");
         }
-        if gt(ans, LDouble::from_f64(1.0)) {
-            ans = LDouble::from_f64(1.0); // Precaution
+        if ans.cmp_f64(1.0) == 1 {
+            ans = LDouble::ONE; // Precaution
         }
-        if log_p { log1pl(LDouble::from_f64(0.0) - ans).to_f64() } else { (LDouble::from_f64(1.0) - ans).to_f64() }
+        if log_p { log1pl(LDouble::ZERO - ans).to_f64() } else { (LDouble::ONE - ans).to_f64() }
     }
 }
 

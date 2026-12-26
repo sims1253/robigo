@@ -36,7 +36,9 @@ pub fn dnorm(x: f64, mu: f64, sigma: f64, give_log: bool) -> f64 {
     if x > (-2.0 * M_LN2 * (DBL_MIN_EXP + 1 - DBL_MANT_DIG) as f64).sqrt() {
         return 0.0;
     }
-    let x1 = ldexp(r_forceint(ldexp(x, 16)), -16);
+    const POW2_16: f64 = 65536.0;
+    const POW2_M16: f64 = 1.0 / 65536.0;
+    let x1 = r_forceint(x * POW2_16) * POW2_M16;
     let x2 = x - x1;
     M_1_SQRT_2PI / sigma * ((-0.5 * x1 * x1).exp() * ((-0.5 * x2 - x1) * x2).exp())
 }
@@ -136,10 +138,10 @@ pub fn pnorm_both_cell(
     let lower = i_tail != 1;
     let upper = i_tail != 0;
 
-    let d_2 = |v: f64| ldexp(v, -1);
+    let d_2 = |v: f64| v * 0.5;
     // do_del(X) followed by swap_tail
     let do_del = |xv: f64, temp: f64| {
-        let xsq = ldexp(ldexp(xv, 4).trunc(), -4);
+        let xsq = (xv * 16.0).trunc() * 0.0625;
         let del = (xv - xsq) * (xv + xsq);
         if log_p {
             cum.set(Some((-xsq * d_2(xsq)) - d_2(del) + temp.ln()));
@@ -322,7 +324,7 @@ pub fn qnorm(p: f64, mu: f64, sigma: f64, lower_tail: bool, log_p: bool) -> f64 
         } else if r >= 6.4e8 {
             val = r * M_SQRT2;
         } else {
-            let s2 = -ldexp(lp, 1);
+            let s2 = -(lp * 2.0);
             let mut x2 = s2 - (M_2PI * s2).ln();
             if r < 36000.0 {
                 x2 = s2 - (M_2PI * x2).ln() - 2.0 / (2.0 + x2);

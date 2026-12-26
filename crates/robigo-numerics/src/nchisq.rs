@@ -59,41 +59,9 @@ pub fn dnchisq(x: f64, df: f64, ncp: f64, give_log: bool) -> f64 {
         }
     }
 
-    let mut sum = LDouble::from_f64(mid);
-
-    // errorbound := term * q / (1-q)  now subsumed in while() / if() below:
-
-    // upper tail
-    let mut term = LDouble::from_f64(mid);
-    let mut df = dfmid;
-    let mut i = imax;
     let x2 = x * ncp2;
-    let mut q;
-    loop {
-        i += 1.0;
-        q = x2 / i / df;
-        df += 2.0;
-        term *= q;
-        sum += term;
-        if !(q >= 1.0 || term * q > LDouble::from_f64((1.0 - q) * EPS) || term > sum * 1e-10) {
-            break;
-        }
-    }
-    // lower tail
-    term = LDouble::from_f64(mid);
-    df = dfmid;
-    i = imax;
-    while i != 0.0 {
-        df -= 2.0;
-        q = i * df / x2;
-        i -= 1.0;
-        term *= q;
-        sum += term;
-        if q < 1.0 && term * q <= LDouble::from_f64((1.0 - q) * EPS) {
-            break;
-        }
-    }
-    r_d_val(sum.to_f64(), give_log)
+    let sum = LDouble::dnchisq_sum(mid, dfmid, imax, x2, EPS);
+    r_d_val(sum, give_log)
 }
 
 /// R: nmath/pnchisq.c:pnchisq
@@ -220,7 +188,7 @@ pub fn pnchisq_raw(
                 // lower_tail=TRUE and strictly increasing to 1 for
                 // lower_tail=FALSE
                 sum += pr * pchisq(x, f + 2.0 * i as f64, lower_tail, false);
-                if sum2 >= LDouble::from_f64(1.0 - 1e-15) {
+                if matches!(sum2.cmp_f64(1.0 - 1e-15), 0 | 1) {
                     break;
                 }
                 i += 1;
@@ -290,7 +258,7 @@ pub fn pnchisq_raw(
     let mut n = 1;
     let mut f_2n = f + 2.0;
     f_x_2n += 2.0;
-    while n <= itrmax {
+    while n <= itrmax && (lam_sml || t_sml) {
         // f_2n    === f + 2*n
         // f_x_2n  === f - x + 2*n   > 0  <==> (f+2n)  >   x
         if f_x_2n > 0.0 {
@@ -334,6 +302,12 @@ pub fn pnchisq_raw(
         n += 1;
         f_2n += 2.0;
         f_x_2n += 2.0;
+    }
+    if !lam_sml && !t_sml && n <= itrmax {
+        let (a_out, n_out) =
+            LDouble::pnchisq_hot_loop(ans, v, u, t, term.to_f64(), n, itrmax, f_2n, f_x_2n, x, lam, errmax, reltol);
+        ans = a_out;
+        n = n_out;
     }
 
     if n > itrmax {

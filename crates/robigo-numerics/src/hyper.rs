@@ -55,15 +55,8 @@ use super::ldouble::LDouble;
 /// R: nmath/phyper.c:pdhyper -- phyper(x, ..)/dhyper(x, ..) (log scale if
 /// log_p), assuming x * (NR + NB) <= n * NR. `sum` and `term` are
 /// `long double` in C.
-fn pdhyper(mut x: f64, nr: f64, nb: f64, n: f64, log_p: bool) -> f64 {
-    let mut sum = LDouble::from_f64(0.0);
-    let mut term = LDouble::from_f64(1.0);
-    while x > 0.0 && term >= sum * DBL_EPSILON {
-        term *= x * (nb - n + x) / (n + 1.0 - x) / (nr + 1.0 - x);
-        sum += term;
-        x -= 1.0;
-    }
-    let ss = sum.to_f64();
+fn pdhyper(x: f64, nr: f64, nb: f64, n: f64, log_p: bool) -> f64 {
+    let ss = LDouble::pdhyper_sum(x, nb - n, n + 1.0, nr + 1.0);
     if log_p { log1p(ss) } else { 1.0 + ss }
 }
 
@@ -185,12 +178,56 @@ fn afc(i: i32) -> f64 {
     (di + 0.5) * di.ln() - di + M_LN_SQRT_2PI + (0.0833333333333333 - 0.00277777777777778 / i2) / di
 }
 
+/// R: nmath/rhyper.c cached setup parameters, stored per-`Rng` (isolate-local).
+pub(crate) struct RhyperCache {
+    n1s: i32,
+    n2s: i32,
+    ks: i32,
+    n1: i32,
+    n2: i32,
+    k: i32,
+    m: i32,
+    minjx: i32,
+    maxjx: i32,
+    // branch II (HIN)
+    w: f64,
+    // branch III (H2PE)
+    a: f64,
+    xl: f64,
+    xr: f64,
+    lamdl: f64,
+    lamdr: f64,
+    p1: f64,
+    p2: f64,
+    p3: f64,
+}
+
+impl RhyperCache {
+    fn new() -> Self {
+        Self {
+            n1s: -1,
+            n2s: -1,
+            ks: -1,
+            n1: 0,
+            n2: 0,
+            k: 0,
+            m: 0,
+            minjx: 0,
+            maxjx: 0,
+            w: 0.0,
+            a: 0.0,
+            xl: 0.0,
+            xr: 0.0,
+            lamdl: 0.0,
+            lamdr: 0.0,
+            p1: 0.0,
+            p2: 0.0,
+            p3: 0.0,
+        }
+    }
+}
+
 /// R: nmath/rhyper.c:rhyper -- NR 'red', NB 'blue', n drawn; how many red.
-///
-/// The C code caches its set-up in statics keyed by (nn1, nn2, kk); the
-/// cached values are pure functions of those parameters (the one static
-/// overwritten during sampling, `s`, is only read during set-up), so the
-/// set-up is recomputed on every call here with identical results.
 pub fn rhyper(rng: &mut Rng, nn1in: f64, nn2in: f64, kkin: f64) -> f64 {
     if !nn1in.is_finite() || !nn2in.is_finite() || !kkin.is_finite() {
         return ML_NAN;
@@ -212,14 +249,87 @@ pub fn rhyper(rng: &mut Rng, nn1in: f64, nn2in: f64, kkin: f64) -> f64 {
     let nn1 = nn1in as i32;
     let nn2 = nn2in as i32;
     let kk = kkin as i32;
-
-    // set-up (setup1: n1, n2; setup2: k)
     let big_n = nn1 as f64 + nn2 as f64;
-    let (n1, n2) = if nn1 <= nn2 { (nn1, nn2) } else { (nn2, nn1) };
-    let k = if kk as f64 + kk as f64 >= big_n { (big_n - kk as f64) as i32 } else { kk };
-    let m = ((k as f64 + 1.0) * (n1 as f64 + 1.0) / (big_n + 2.0)) as i32;
-    let minjx = imax2(0, k - n2);
-    let maxjx = imin2(n1, k);
+
+    // set-up (setup1: n1, n2; setup2: k), cached on `rng.hyper`
+    let (n1, n2, k, m, minjx, maxjx, w, a, xl, xr, lamdl, lamdr, p1, p2, p3) = {
+        let c = rng.hyper.get_or_insert_with(|| Box::new(RhyperCache::new()));
+        let (setup1, setup2) = if nn1 != c.n1s || nn2 != c.n2s {
+            (true, true)
+        } else if kk != c.ks {
+            (false, true)
+        } else {
+            (false, false)
+        };
+        if setup1 {
+            c.n1s = nn1;
+            c.n2s = nn2;
+            if nn1 <= nn2 {
+                c.n1 = nn1;
+                c.n2 = nn2;
+            } else {
+                c.n1 = nn2;
+                c.n2 = nn1;
+            }
+        }
+        if setup2 {
+            c.ks = kk;
+            if kk as f64 + kk as f64 >= big_n {
+                c.k = (big_n - kk as f64) as i32;
+            } else {
+                c.k = kk;
+            }
+        }
+        if setup1 || setup2 {
+            c.m = ((c.k as f64 + 1.0) * (c.n1 as f64 + 1.0) / (big_n + 2.0)) as i32;
+            c.minjx = imax2(0, c.k - c.n2);
+            c.maxjx = imin2(c.n1, c.k);
+            if c.minjx == c.maxjx {
+                // branch I: degenerate
+            } else if c.m - c.minjx < 10 {
+                // branch II: HIN
+                const CON: f64 = 57.5646273248511421;
+                let lw = if c.k < c.n2 {
+                    afc(c.n2) + afc(c.n1 + c.n2 - c.k) - afc(c.n2 - c.k) - afc(c.n1 + c.n2)
+                } else {
+                    afc(c.n1) + afc(c.k) - afc(c.k - c.n2) - afc(c.n1 + c.n2)
+                };
+                c.w = (lw + CON).exp();
+            } else {
+                // branch III: H2PE
+                let s = ((big_n - c.k as f64) * c.k as f64 * c.n1 as f64 * c.n2 as f64 / (big_n - 1.0) / big_n / big_n)
+                    .sqrt();
+                let d = ((1.5 * s) as i32) as f64 + 0.5;
+                c.xl = c.m as f64 - d + 0.5;
+                c.xr = c.m as f64 + d + 0.5;
+                c.a = afc(c.m) + afc(c.n1 - c.m) + afc(c.k - c.m) + afc(c.n2 - c.k + c.m);
+                let kl = (c.a
+                    - afc(c.xl as i32)
+                    - afc((c.n1 as f64 - c.xl) as i32)
+                    - afc((c.k as f64 - c.xl) as i32)
+                    - afc((c.n2 as f64 - c.k as f64 + c.xl) as i32))
+                .exp();
+                let kr = (c.a
+                    - afc((c.xr - 1.0) as i32)
+                    - afc((c.n1 as f64 - c.xr + 1.0) as i32)
+                    - afc((c.k as f64 - c.xr + 1.0) as i32)
+                    - afc((c.n2 as f64 - c.k as f64 + c.xr - 1.0) as i32))
+                .exp();
+                c.lamdl = -(c.xl * (c.n2 as f64 - c.k as f64 + c.xl)
+                    / (c.n1 as f64 - c.xl + 1.0)
+                    / (c.k as f64 - c.xl + 1.0))
+                    .ln();
+                c.lamdr = -((c.n1 as f64 - c.xr + 1.0) * (c.k as f64 - c.xr + 1.0)
+                    / c.xr
+                    / (c.n2 as f64 - c.k as f64 + c.xr))
+                    .ln();
+                c.p1 = d + d;
+                c.p2 = c.p1 + kl / c.lamdl;
+                c.p3 = c.p2 + kr / c.lamdr;
+            }
+        }
+        (c.n1, c.n2, c.k, c.m, c.minjx, c.maxjx, c.w, c.a, c.xl, c.xr, c.lamdl, c.lamdr, c.p1, c.p2, c.p3)
+    };
 
     let mut ix: i32;
     if minjx == maxjx {
@@ -228,13 +338,6 @@ pub fn rhyper(rng: &mut Rng, nn1in: f64, nn2in: f64, kkin: f64) -> f64 {
     } else if m - minjx < 10 {
         // II: (Scaled) algorithm HIN (inverse transformation)
         const SCALE: f64 = 1e25;
-        const CON: f64 = 57.5646273248511421;
-        let lw = if k < n2 {
-            afc(n2) + afc(n1 + n2 - k) - afc(n2 - k) - afc(n1 + n2)
-        } else {
-            afc(n1) + afc(k) - afc(k - n2) - afc(n1 + n2)
-        };
-        let w = (lw + CON).exp();
         'l10: loop {
             let mut p = w;
             ix = minjx;
@@ -252,29 +355,6 @@ pub fn rhyper(rng: &mut Rng, nn1in: f64, nn2in: f64, kkin: f64) -> f64 {
         }
     } else {
         // III: H2PE Algorithm
-        let s = ((big_n - k as f64) * k as f64 * n1 as f64 * n2 as f64 / (big_n - 1.0) / big_n / big_n).sqrt();
-        let d = ((1.5 * s) as i32) as f64 + 0.5;
-        let xl = m as f64 - d + 0.5;
-        let xr = m as f64 + d + 0.5;
-        let a = afc(m) + afc(n1 - m) + afc(k - m) + afc(n2 - k + m);
-        let kl = (a
-            - afc(xl as i32)
-            - afc((n1 as f64 - xl) as i32)
-            - afc((k as f64 - xl) as i32)
-            - afc((n2 as f64 - k as f64 + xl) as i32))
-        .exp();
-        let kr = (a
-            - afc((xr - 1.0) as i32)
-            - afc((n1 as f64 - xr + 1.0) as i32)
-            - afc((k as f64 - xr + 1.0) as i32)
-            - afc((n2 as f64 - k as f64 + xr - 1.0) as i32))
-        .exp();
-        let lamdl = -(xl * (n2 as f64 - k as f64 + xl) / (n1 as f64 - xl + 1.0) / (k as f64 - xl + 1.0)).ln();
-        let lamdr = -((n1 as f64 - xr + 1.0) * (k as f64 - xr + 1.0) / xr / (n2 as f64 - k as f64 + xr)).ln();
-        let p1 = d + d;
-        let p2 = p1 + kl / lamdl;
-        let p3 = p2 + kr / lamdr;
-
         let mut n_uv = 0;
         loop {
             // L30:
@@ -391,4 +471,36 @@ pub fn rhyper(rng: &mut Rng, nn1in: f64, nn2in: f64, kkin: f64) -> f64 {
         ix = kk - ix;
     }
     ix as f64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rng::Rng;
+
+    #[test]
+    fn rhyper_cache_matches_uncached_draws() {
+        let cases = [
+            (10.0, 0.0, 5.0),      // branch I: degenerate
+            (5.0, 50.0, 10.0),     // branch II: HIN (k < n2)
+            (10.0, 12.0, 15.0),    // branch II: HIN (kk + kk >= N)
+            (50.0, 50.0, 25.0),    // branch III: H2PE small
+            (500.0, 500.0, 250.0), // branch III: H2PE large (squeeze)
+            (500.0, 500.0, 300.0), // setup2 only (same nn1, nn2; changed kk)
+            (300.0, 200.0, 100.0), // nn1 > nn2 swap
+        ];
+        use crate::rng::RngKind;
+        let mut rng_cached = Rng::default();
+        rng_cached.init(RngKind::MersenneTwister, 12345, &mut || 1).unwrap();
+        let mut rng_fresh = Rng::default();
+        rng_fresh.init(RngKind::MersenneTwister, 12345, &mut || 1).unwrap();
+        for &(n1, n2, k) in &cases {
+            for _ in 0..20 {
+                let a = rhyper(&mut rng_cached, n1, n2, k);
+                rng_fresh.hyper = None;
+                let b = rhyper(&mut rng_fresh, n1, n2, k);
+                assert_eq!(a.to_bits(), b.to_bits(), "mismatch for ({n1}, {n2}, {k})");
+            }
+        }
+    }
 }
