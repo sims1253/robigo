@@ -1170,12 +1170,21 @@ jobs:
           git config --global --add safe.directory '*'
           base_sha=$(git rev-parse HEAD^1)
           echo "base_sha=$base_sha" >> "$GITHUB_OUTPUT"
-          run_id=$(python3 - "$REPO" "$base_sha" <<'PY' || true
+          if [ -n "$(git diff --name-only HEAD^1 -- rust-toolchain.toml .github/ci-image/)" ]; then
+            echo "run_id=" >> "$GITHUB_OUTPUT"
+            echo "PR changes toolchain/CI image inputs; building HEAD^1 from source in the PR image" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          run_id=""
+          if ! run_id=$(python3 - "$REPO" "$base_sha" <<'PY'
           import json, subprocess, sys
           repo, sha = sys.argv[1], sys.argv[2]
           def api(path):
               p = subprocess.run(["gh", "api", path], capture_output=True, text=True)
-              return json.loads(p.stdout) if p.returncode == 0 else {}
+              if p.returncode != 0:
+                  sys.stderr.write(p.stderr)
+                  sys.exit(1)
+              return json.loads(p.stdout)
           runs = api(f"repos/{repo}/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha={sha}&per_page=10").get("workflow_runs", [])
           for r in sorted(runs, key=lambda x: x.get("created_at", ""), reverse=True):
               rid = r["id"]
@@ -1186,7 +1195,10 @@ jobs:
                       print(rid)
                       break
           PY
-          )
+          ); then
+            echo "::warning::prebuilt-robigo lookup failed (see stderr above); building HEAD^1 from source"
+            run_id=""
+          fi
           echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
           if [ -n "$run_id" ]; then
             echo "Found main CI run $run_id with prebuilt robigo artifact for $base_sha" | tee -a "$GITHUB_STEP_SUMMARY"
