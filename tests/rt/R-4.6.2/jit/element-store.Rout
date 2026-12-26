@@ -84,3 +84,13 @@ NA_real_, NA_real_, NA_real_, NA_real_, NA_real_, NA_real_),
 [1] 5 6 8
 [1] "the ... list contains fewer than 1 element"
 [1] 1 2 8
+list(c(NA, 20, 6, 7, 5), list(1, 2L), c(1L, 1L, 3L))
+list(c(NA, 20, 6, 7, 5), list(1, 2L), c(1L, 1L, 3L))
+list(c(NA, 20, 6, 7, 5), list(1, 2L), c(1L, 1L, 3L))
+list(c(NA, 20, 6, 7, 5), list(1, 2L), c(1L, 1L, 3L))
+[1] 6 7
+[1] 6 7
+[1] 6 7
+[1] 11
+[1] 11
+[1] 11

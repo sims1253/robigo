@@ -89,3 +89,19 @@ for (b in expression({ `..1` <- c(1, 2, 3); ..1[[2]] <- 9; get("..1") },
   print(tryCatch((function(...) eval(b))(), error = conditionMessage))
   f <- function(...) NULL; body(f) <- b; print(compiler::cmpfun(f)(c(5, 6, 7)))
 }
+# an index that is a sum or a length, compiled and interpreted; `..1` in one
+# is read from the dots, not from a variable of that name
+b <- quote({
+  `..1` <- 1; x <- c(10, 20, 30, 40); i <- 2L
+  x[i + 1L] <- 1L; x[[i - 1]] <- NA; x[length(x) + 1] <- 5; x[..1 + 1] <- 7; x[[..1]] <- 6
+  l <- list(1); l[[length(l) + 1]] <- "a"; l[[i + 1]] <- i; l[[..1 - 1]] <- sum
+  n <- 1:3; n[[i + 0]] <- NA; n[i] <- TRUE
+  list(x, l[-2], n)
+})
+for (k in 1:2) str((function(...) eval(b))(3))
+f <- function(...) NULL; body(f) <- b; f <- compiler::cmpfun(f)
+for (k in 1:2) str(f(3))
+g <- function(...) { `..1` <- 100; sapply(1:2, function(i, a) a + i, ..1) }
+for (k in 1:3) print(g(5))
+g <- function(...) { `..1` <- 100; Reduce(function(a, b) a + b, 1:3, ..1) }
+for (k in 1:3) print(g(5))
