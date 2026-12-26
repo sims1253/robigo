@@ -217,6 +217,27 @@ pub(crate) struct CodeGeneration {
     pub(crate) meta_indices: Vec<u32>,
 }
 
+/// The address of the runtime helper compiled code calls as `name`. A `match`,
+/// not [`JITBuilder::symbol`]'s map: every process starting the JIT would hash
+/// the names, and with seeds of its own, so its instruction count would vary.
+fn helper_address(name: &str) -> Option<*const u8> {
+    Some(match name {
+        "robigo_jit_poll_check" => abi::jit_poll_check as *const u8,
+        "robigo_jit_interrupt_check" => abi::jit_interrupt_check as *const u8,
+        "robigo_jit_r_pow" => abi::jit_r_pow as *const u8,
+        "robigo_jit_myfmod" => abi::jit_myfmod as *const u8,
+        "robigo_jit_myfloor" => abi::jit_myfloor as *const u8,
+        "robigo_jit_hypot" => abi::jit_hypot as *const u8,
+        "robigo_jit_math1" => abi::jit_math1 as *const u8,
+        "robigo_jit_logbase" => abi::jit_logbase as *const u8,
+        "robigo_jit_list_set_scalar" => abi::jit_list_set_scalar as *const u8,
+        "robigo_jit_list_get_scalar" => abi::jit_list_get_scalar as *const u8,
+        "robigo_jit_super_assign_scalar" => abi::jit_super_assign_scalar as *const u8,
+        "robigo_jit_read_free_scalar" => abi::jit_read_free_scalar as *const u8,
+        _ => return None,
+    })
+}
+
 impl CodeGeneration {
     fn new(id: u64, cfg: Config, use_epoch: u64) -> CodeGeneration {
         let mut flags = settings::builder();
@@ -232,18 +253,7 @@ impl CodeGeneration {
             .finish(settings::Flags::new(flags))
             .expect("robigo: cranelift ISA finish");
         let mut jb = JITBuilder::with_isa(isa, default_libcall_names());
-        jb.symbol("robigo_jit_poll_check", abi::jit_poll_check as *const u8);
-        jb.symbol("robigo_jit_interrupt_check", abi::jit_interrupt_check as *const u8);
-        jb.symbol("robigo_jit_r_pow", abi::jit_r_pow as *const u8);
-        jb.symbol("robigo_jit_myfmod", abi::jit_myfmod as *const u8);
-        jb.symbol("robigo_jit_myfloor", abi::jit_myfloor as *const u8);
-        jb.symbol("robigo_jit_hypot", abi::jit_hypot as *const u8);
-        jb.symbol("robigo_jit_math1", abi::jit_math1 as *const u8);
-        jb.symbol("robigo_jit_logbase", abi::jit_logbase as *const u8);
-        jb.symbol("robigo_jit_list_set_scalar", abi::jit_list_set_scalar as *const u8);
-        jb.symbol("robigo_jit_list_get_scalar", abi::jit_list_get_scalar as *const u8);
-        jb.symbol("robigo_jit_super_assign_scalar", abi::jit_super_assign_scalar as *const u8);
-        jb.symbol("robigo_jit_read_free_scalar", abi::jit_read_free_scalar as *const u8);
+        jb.symbol_lookup_fn(Box::new(helper_address));
         let mut module = JITModule::new(jb);
 
         let ptr_ty = module.target_config().pointer_type();

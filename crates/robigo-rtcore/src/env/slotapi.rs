@@ -21,7 +21,7 @@ use robigo_heap::{NeedGc, Sexp, env};
 /// each with those before it, and past a few by a set, so that a function of
 /// thousands of formals is not quadratic in them.
 // address-key: symbols, which are immortal and do not move
-pub struct Seen<T>(Option<std::collections::HashSet<T>>);
+pub struct Seen<T>(Option<std::collections::HashSet<T, robigo_heap::BuildFx>>);
 
 impl<T: Copy + Eq + std::hash::Hash> Seen<T> {
     const FEW: usize = 32;
