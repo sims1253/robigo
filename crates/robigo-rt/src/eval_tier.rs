@@ -225,9 +225,10 @@ fn scan_target<'g>(cx: &'g Cx, t: Ref<'g>, n: &mut Names) -> bool {
     if !matches!(c.car().as_sym().map(|f| f.name(cx).bytes()), Some(b"[" | b"[[")) || x.car().sexptype() != SYMSXP {
         return false;
     }
-    n.in_target = true;
+    // (an index may hold an assignment, with a target of its own)
+    let outer = std::mem::replace(&mut n.in_target, true);
     let ok = scan(cx, t, n);
-    n.in_target = false;
+    n.in_target = outer;
     if !ok {
         return false;
     }
@@ -297,13 +298,12 @@ fn rest_vector(cx: &mut Cx, act: &Act, r: &Rest, out: robigo_rtcore::Out<'_>) ->
     // SAFETY: a live sequence.
     let (t, altrep) = unsafe { (seq.typ(), seq.is_altrep()) };
     if altrep {
+        use robigo_rtcore::altrep::own::{OwnClass, compact_info};
         // SAFETY: a compact sequence ([`rest`]).
-        let (_, n1, inc) = unsafe { robigo_rtcore::altrep::own::compact_info(seq) };
-        let at = |i: usize| n1 + inc * i as f64;
-        if t == INTSXP {
-            return cx.compact_intrange(at(r.next) as i64, at(r.next + r.left - 1) as i64, out);
-        }
-        return cx.build(out, |cx| Ok(cx.alloc_with::<f64>(r.left, |k| at(r.next + k))?.finish().into()));
+        let (_, n1, inc) = unsafe { compact_info(seq) };
+        // (compact too, and of the same type: it may be longer than memory)
+        let class = if t == INTSXP { OwnClass::CompactIntseq } else { OwnClass::CompactRealseq };
+        return cx.compact_unserialize(class, r.left, n1 + inc * r.next as f64, inc, out);
     }
     cx.build(out, |cx| {
         let v = cx.alloc_vector_raw(t, r.left)?;
