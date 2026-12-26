@@ -420,15 +420,39 @@ jobs:
           name: rdb-oracle-lib
           path: .robigo/oracle-lib
       # L1's byte-exactness bar and V3's crosscheck on GNU R's lazy-load databases
-      # (quick profile, reusing the quick build already compiled above).
+      # (quick profile, reusing the 8-crate quick build already compiled above).
+      # Invoking single-package `cargo test -p robigo-rtapi` would drop the
+      # 8-crate feature unification (`robigo-heap/test-support` from
+      # robigo-rtcore's dev-dependencies) and recompile robigo-rt + robigo-rtapi
+      # (~85s). Resolve the already-built `all` test binaries using the exact
+      # same RT_CRATES package set and run them directly.
       - name: GNU R's lazy-load databases (rdb_roundtrip, rdb_crosscheck)
         run: |
           report="$RUNNER_TEMP/bc-crosscheck-base.txt"
+          rt_pkgs=()
+          while IFS= read -r c; do rt_pkgs+=(-p "$c"); done < <(python3 scripts/rt-ci.py --list)
+          cargo test --profile quick --locked "${rt_pkgs[@]}" --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/rt-crate-modes-tests.jsonl"
+          read -r rt_all rtapi_all < <(python3 -c '
+          import json, sys
+          found = {}
+          for line in open(sys.argv[1]):
+              m = json.loads(line)
+              if m.get("reason") == "compiler-artifact" and m.get("executable") \
+                 and m.get("profile", {}).get("test") \
+                 and m.get("target", {}).get("name") == "all":
+                  mp = m.get("manifest_path", "")
+                  if mp.endswith("/crates/robigo-rt/Cargo.toml"):
+                      found["rt"] = m["executable"]
+                  elif mp.endswith("/crates/robigo-rtapi/Cargo.toml"):
+                      found["rtapi"] = m["executable"]
+          assert "rt" in found and "rtapi" in found, f"missing all test binaries: {found}"
+          print(found["rt"], found["rtapi"])
+          ' "$RUNNER_TEMP/rt-crate-modes-tests.jsonl")
           status=0
           ROBIGO_ORACLE_LIBRARY="$PWD/.robigo/oracle-lib" \
-            cargo test --profile quick --locked -p robigo-rt --test all -- rdb_roundtrip:: --nocapture || status=$?
+            "$rt_all" rdb_roundtrip:: --nocapture || status=$?
           ROBIGO_ORACLE_LIBRARY="$PWD/.robigo/oracle-lib" ROBIGO_BC_CROSSCHECK=1 ROBIGO_BC_CROSSCHECK_REPORT="$report" \
-            cargo test --profile quick --locked -p robigo-rtapi --test all -- rdb_crosscheck:: --nocapture || status=$?
+            "$rtapi_all" rdb_crosscheck:: --nocapture || status=$?
           if [ -f "$report" ]; then sed 's/: .*//' "$report" | sort | uniq -c; fi
           exit "$status"
       - uses: actions/upload-artifact@v7
