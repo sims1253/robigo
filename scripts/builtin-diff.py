@@ -1162,13 +1162,16 @@ def cmd_ci(a):
     """rt-ci.py's step: every row against the release binary (either a prebuilt
     binary supplied via --robigo-rt / ROBIGO_BUILTIN_DIFF_RT, or built here),
     then the plant check with a quick build of robigo-rt with the plants."""
+    target = cargo_target()
     work = os.path.join(ROOT, ".robigo", "builtin-diff")
     os.makedirs(work, exist_ok=True)
     prebuilt = getattr(a, "robigo_rt", None) or os.environ.get("ROBIGO_BUILTIN_DIFF_RT")
     if prebuilt:
+        if not (os.path.isfile(prebuilt) and os.access(prebuilt, os.X_OK)):
+            print(f"builtin-diff: prebuilt robigo-rt '{prebuilt}' is not an executable file", file=sys.stderr)
+            return 1
         rel = prebuilt
     else:
-        target = cargo_target()
         rel = os.path.join(target, "release", "robigo-rt")
         build = ["cargo", "build", "--release", "--locked", "-p", "robigo-rtapi", "--bin", "robigo-rt"]
         if subprocess.run(build, cwd=ROOT).returncode != 0:
@@ -1182,7 +1185,6 @@ def cmd_ci(a):
     # The planted-divergence binary only verifies semantic failure detection
     # across each compared record field; building it in `quick` (opt-level 3,
     # no thin LTO, 256 CGUs) avoids a second full single-CGU release link.
-    target = cargo_target()
     plant_build = ["cargo", "build", "--profile", "quick", "--locked", "-p", "robigo-rtapi", "--bin", "robigo-rt",
                    "--features", PLANT_FEATURE]
     if subprocess.run(plant_build, cwd=ROOT).returncode != 0:

@@ -745,6 +745,7 @@ class RtRuns(unittest.TestCase):
         prebuilt = os.path.join(d, "prebuilt-robigo")
         with open(prebuilt, "wb") as f:
             f.write(b"prebuilt")
+        os.chmod(prebuilt, 0o755)
         os.makedirs(os.path.join(d, "quick"), exist_ok=True)
         with open(os.path.join(d, "quick", "robigo-rt"), "wb") as f:
             f.write(b"quick")
