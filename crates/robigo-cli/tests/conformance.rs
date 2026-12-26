@@ -70,13 +70,30 @@ fn compiled_matches_interpreted() {
         let out = cmd.env("ROBIGO_RT_CHECKOUT", &checkout).env("ROBIGO_JIT", jit).output().expect("spawn robigo");
         (out.stdout, out.stderr, out.status.code())
     };
-    let mut bad = Vec::new();
-    for s in &scripts {
-        let vm = run(s, "0");
-        let jit = run(s, "1");
-        if jit != vm {
-            bad.push(s.strip_prefix(&root).unwrap().display().to_string());
+    let jobs = std::env::var("ROBIGO_CONF_JOBS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get()))
+        .min(scripts.len().max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let bad = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..jobs {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(s) = scripts.get(i) else { break };
+                    let vm = run(s, "0");
+                    let jit = run(s, "1");
+                    if jit != vm {
+                        bad.lock().unwrap().push(s.strip_prefix(&root).unwrap().display().to_string());
+                    }
+                }
+            });
         }
-    }
+    });
+    let mut bad = bad.into_inner().unwrap();
+    bad.sort();
     assert!(bad.is_empty(), "JIT=1 and JIT=0 differ for: {:?}", bad);
 }
