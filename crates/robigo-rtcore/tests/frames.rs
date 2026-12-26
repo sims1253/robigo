@@ -1438,14 +1438,22 @@ fn large_slot_frame_shape_snapshot_and_lock_environment() {
         }
         assert_eq!(count, 128 + 16, "frame_snapshot must include all inline + overflow bindings");
 
-        // Also verify lock_environment on a fresh large delayed slot frame.
+        // Also verify lock_environment on a fresh large delayed slot frame (inline + overflow).
         let fo2 = s.out(cx);
         let f2 = fo2.root();
         cx.new_closure_frame(sh, g, g, &args, fo2).unwrap();
+        for j in 0..8 {
+            let ov = sym(cx, s, &format!("ov2_{j}"));
+            cx.define_scalar(ov, robigo_rtcore::Scalar::Int(j), f2).unwrap();
+        }
         cx.lock_environment(f2, true).unwrap();
         for name in &names {
             let sy = sym(cx, s, name);
             assert!(cx.binding_is_locked(sy, f2).unwrap());
+        }
+        for j in 0..8 {
+            let ov = sym(cx, s, &format!("ov2_{j}"));
+            assert!(cx.binding_is_locked(ov, f2).unwrap());
         }
     });
 }
@@ -1485,5 +1493,16 @@ fn ls_baseenv_and_builtin_symbols_filter_before_sort() {
         assert!(names2.contains(&String::from("robigo_base_a")));
         assert!(names2.contains(&String::from(".robigo_base_dot")));
         assert!(!names2.iter().any(|n| n.starts_with("robigo_extra_sym_")));
+
+        let bs_out = s.out(cx);
+        let bs = bs_out.root();
+        cx.builtin_symbols(false, bs_out).unwrap();
+        let bv = bs.bind(cx).as_vector::<robigo_rtcore::Ref<'_>>().unwrap();
+        let bnames: Vec<String> = (0..bv.len())
+            .map(|i| String::from_utf8_lossy(bv.get(i).as_sym().unwrap().name_bytes()).into_owned())
+            .collect();
+        assert!(bnames.contains(&String::from("robigo_base_a")));
+        assert!(bnames.contains(&String::from(".robigo_base_dot")));
+        assert!(!bnames.iter().any(|n| n.starts_with("robigo_extra_sym_")));
     });
 }

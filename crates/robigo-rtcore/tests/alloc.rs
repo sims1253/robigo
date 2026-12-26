@@ -584,6 +584,7 @@ fn deep_duplicate_does_not_trace_nested_children() {
     });
 }
 
+#[cfg(not(miri))]
 #[test]
 fn minor_gc_decrements_debug_and_rtrace_counts_when_young_objects_die() {
     let mut iso = OwnedIsolate::new();
@@ -603,10 +604,12 @@ fn minor_gc_decrements_debug_and_rtrace_counts_when_young_objects_die() {
         }
         // Allocate enough young garbage (~20 MiB, > GNU R's 6 MiB initial v_size)
         // to trigger minor GC(s) (or major under ROBIGO_GC_MOVE=1).
+        let before_rtrace_gc = cx.gc_stats().collections;
         for _ in 0..350_000 {
             let _ = cx.alloc_copy(&[0i32; 16]);
-            cx.safepoint(robigo_heap::Safepoint::PollAlloc).unwrap();
+            cx.safepoint(Safepoint::PollAlloc).unwrap();
         }
+        assert!(cx.gc_stats().collections > before_rtrace_gc, "allocation loop must trigger a collection");
         // `kept` is still alive and traced.
         assert!(cx.any_rtrace(), "kept traced object must keep any_rtrace() true");
         cx.set_rtrace(kept.bind(cx), false);
@@ -619,10 +622,12 @@ fn minor_gc_decrements_debug_and_rtrace_counts_when_young_objects_die() {
             cx.set_rstep(clo, true);
             assert!(cx.any_debug());
         }
+        let before_debug_gc = cx.gc_stats().collections;
         for _ in 0..350_000 {
             let _ = cx.alloc_copy(&[0i32; 16]);
-            cx.safepoint(robigo_heap::Safepoint::PollAlloc).unwrap();
+            cx.safepoint(Safepoint::PollAlloc).unwrap();
         }
+        assert!(cx.gc_stats().collections > before_debug_gc, "allocation loop must trigger a collection");
         assert!(!cx.any_debug(), "minor-collected debug/step closure must clear any_debug() without explicit gc()");
     });
 }

@@ -1353,6 +1353,9 @@ impl Residues {
 
     #[cfg(debug_assertions)]
     pub(super) fn any_alias_of(&self, f: Sexp) -> bool {
+        if self.aliases.get() == 0 {
+            return false;
+        }
         // SAFETY: as in `push`; read only.
         let v = unsafe { &*self.list.get() };
         v.iter().any(|r| !r.target.is_null() && (r.frame == f || r.target == f))

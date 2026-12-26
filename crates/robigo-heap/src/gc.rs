@@ -3412,65 +3412,38 @@ impl Core {
             if !changed || pending.is_empty() {
                 return;
             }
-            // Alternate backward and forward passes over remaining unmarked-key
-            // weak refs, tracing immediately and swap-removing triggered
-            // entries so both forward and reverse chains converge in O(N).
-            let mut backward = true;
+            // Iterate `pending` in reverse on each pass and compact untriggered
+            // entries into `next` in exact reverse order: swapping `pending` and
+            // `next` naturally alternates backward and forward passes while
+            // preserving registration order (never scrambling via swap_remove),
+            // so forward, reverse, and head-last chains all converge in O(N).
+            let mut next: Vec<Sexp> = Vec::with_capacity(pending.len());
             while changed && !pending.is_empty() {
                 changed = false;
-                if backward {
-                    let mut i = pending.len();
-                    while i > 0 {
-                        i -= 1;
-                        let w = pending[i];
-                        let key = Self::weak_field_y::<Y>(w, 0);
-                        if self.is_marked(key) {
-                            pending.swap_remove(i);
-                            let mut newly_marked = false;
-                            for k in 1..3 {
-                                let v = Self::weak_field_y::<Y>(w, k);
-                                if !self.is_marked(v) {
-                                    let v = self.mark_y::<Y>(v);
-                                    if Y {
-                                        Self::set_weak_field(w, k, v);
-                                    }
-                                    newly_marked = true;
+                next.clear();
+                for &w in pending.iter().rev() {
+                    let key = Self::weak_field_y::<Y>(w, 0);
+                    if self.is_marked(key) {
+                        let mut newly_marked = false;
+                        for k in 1..3 {
+                            let v = Self::weak_field_y::<Y>(w, k);
+                            if !self.is_marked(v) {
+                                let v = self.mark_y::<Y>(v);
+                                if Y {
+                                    Self::set_weak_field(w, k, v);
                                 }
-                            }
-                            if newly_marked {
-                                self.trace_y::<Y>();
-                                changed = true;
+                                newly_marked = true;
                             }
                         }
-                    }
-                } else {
-                    let mut i = 0;
-                    while i < pending.len() {
-                        let w = pending[i];
-                        let key = Self::weak_field_y::<Y>(w, 0);
-                        if self.is_marked(key) {
-                            pending.swap_remove(i);
-                            let mut newly_marked = false;
-                            for k in 1..3 {
-                                let v = Self::weak_field_y::<Y>(w, k);
-                                if !self.is_marked(v) {
-                                    let v = self.mark_y::<Y>(v);
-                                    if Y {
-                                        Self::set_weak_field(w, k, v);
-                                    }
-                                    newly_marked = true;
-                                }
-                            }
-                            if newly_marked {
-                                self.trace_y::<Y>();
-                                changed = true;
-                            }
-                        } else {
-                            i += 1;
+                        if newly_marked {
+                            self.trace_y::<Y>();
+                            changed = true;
                         }
+                    } else {
+                        next.push(w);
                     }
                 }
-                backward = !backward;
+                std::mem::swap(&mut pending, &mut next);
             }
         }
     }
@@ -5937,12 +5910,17 @@ mod tests {
     #[cfg(not(miri))]
     #[test]
     fn weak_fixpoint_resolves_forward_reverse_chains_and_collects_unrooted_cycles() {
-        for reverse in [false, true] {
+        for order in ["forward", "reverse", "head_last"] {
             let mut c = Core::new();
             let nil = c.nil();
             let n = 400usize;
             let keys: Vec<Sexp> = (0..n).map(|_| c.alloc_vector(INTSXP, 1).unwrap()).collect();
-            let indices: Vec<usize> = if reverse { (0..n - 1).rev().collect() } else { (0..n - 1).collect() };
+            let indices: Vec<usize> = match order {
+                "forward" => (0..n - 1).collect(),
+                "reverse" => (0..n - 1).rev().collect(),
+                "head_last" => (1..n - 1).chain([0]).collect(),
+                _ => unreachable!(),
+            };
             // SAFETY: fresh objects of `c`, rooted through `keys` and `weak_refs`.
             unsafe {
                 for i in indices {
@@ -5968,13 +5946,13 @@ mod tests {
                 // Root ONLY keys[0]: entire chain of 400 stays live; only the 3 cycle refs become ready.
                 let mut roots = vec![keys[0]];
                 c.collect(&mut roots);
-                assert_eq!(c.pending_finalizer_count(), 3, "reverse={reverse}: only unrooted cycle finalizes");
+                assert_eq!(c.pending_finalizer_count(), 3, "order={order}: only unrooted cycle finalizes");
                 // Clear ready cycle refs, drop root -> all remaining n-1 chain refs finalize.
                 while c.pop_finalizable_before(usize::MAX).is_some() {}
                 c.end_finalizer_pass();
                 roots.clear();
                 c.collect(&mut roots);
-                assert_eq!(c.pending_finalizer_count(), n - 1, "reverse={reverse}: whole chain finalizes");
+                assert_eq!(c.pending_finalizer_count(), n - 1, "order={order}: whole chain finalizes");
             }
         }
     }
