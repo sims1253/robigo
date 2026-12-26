@@ -6033,11 +6033,12 @@ mod tests {
             unsafe { v.mark_seen_by_c() };
             roots.push(v);
         }
-        // Major GC promotes all 40 into unprotected_old (when generational GC
-        // barriers are armed; `ROBIGO_GC_MOVE=1` runs full collections only).
+        // Major GC promotes all 40 into unprotected_old when generational GC
+        // barriers are armed (`ROBIGO_GC_MOVE=1` and `ROBIGO_GCTORTURE=1` run
+        // full collections only without arming barriers).
         // SAFETY: `roots` holds all 40 live vectors.
         unsafe { c.collect(&mut roots) };
-        if !c.gc_move && c.gen_gc_enabled {
+        if !c.gc_move && c.gen_gc_enabled && !c.torture() {
             assert!(c.unprotected_old.len() >= 40);
         }
         let len_after_first = c.unprotected_old.len();
