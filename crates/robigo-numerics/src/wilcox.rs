@@ -16,6 +16,10 @@ struct Table {
     n: i32,
     w: Vec<f64>,
     sigma: Vec<i32>,
+    /// How much of `w` GNU R would have filled. [`Table::first`] looks
+    /// further ahead, for the sizes `by`; other sizes do not see that.
+    filled: usize,
+    by: (i32, i32),
     /// Running sums of `w[i] / cdf_c`, for as long as calls divide by the
     /// same `cdf_c`: `[pq]wilcox` add these up again for every element.
     cdf: Vec<f64>,
@@ -25,7 +29,8 @@ struct Table {
 /// An allocation that failed: elements, bytes each.
 type NoMemory = (u64, u64);
 
-const EMPTY: Table = Table { m: 0, n: 0, w: Vec::new(), sigma: Vec::new(), cdf: Vec::new(), cdf_c: 0.0 };
+const EMPTY: Table =
+    Table { m: 0, n: 0, w: Vec::new(), sigma: Vec::new(), filled: 0, by: (0, 0), cdf: Vec::new(), cdf_c: 0.0 };
 
 thread_local! {
     static TABLE: RefCell<Table> = const { RefCell::new(EMPTY) };
@@ -42,6 +47,12 @@ impl Table {
     // R: nmath/wilcox.c:w_init_maybe
     fn init(&mut self, m: i32, n: i32) -> Result<(), NoMemory> {
         if m <= self.m && n <= self.n {
+            if self.by != (m, n) {
+                self.by = (m, n);
+                self.w.truncate(self.filled);
+                self.sigma.truncate(self.filled);
+                self.cdf.truncate(self.filled);
+            }
             return Ok(());
         }
         *self = EMPTY;
@@ -50,6 +61,7 @@ impl Table {
         self.w.try_reserve_exact(room).map_err(|_| (len, 8))?;
         self.sigma.try_reserve_exact(room).map_err(|_| (len, 4))?;
         (self.m, self.n) = (m, n);
+        self.by = (m, n);
         Ok(())
     }
 
@@ -97,8 +109,10 @@ impl Table {
             return Ok(if k == 0 { 1.0 } else { 0.0 });
         }
         self.init(i, j)?;
-        self.fill_to(i, j, k as usize);
-        Ok(self.w[k as usize])
+        let k = k as usize;
+        self.fill_to(i, j, k);
+        self.filled = self.filled.max(k + 1);
+        Ok(self.w[k])
     }
 
     /// `cwilcox(0) / c + ... + cwilcox(k) / c`, added in that order.
@@ -113,7 +127,13 @@ impl Table {
             }
             return Ok(p);
         }
-        let k = k as usize;
+        self.sums_to(k as usize, m, n, c)?;
+        self.filled = self.filled.max(k as usize + 1);
+        Ok(self.cdf[k as usize])
+    }
+
+    /// Makes `cdf` up to `k`, which is in the half that is stored.
+    fn sums_to(&mut self, k: usize, m: i32, n: i32, c: f64) -> Result<(), NoMemory> {
         let (i, j) = (m.min(n), m.max(n));
         self.init(i, j)?;
         if self.cdf_c.to_bits() != c.to_bits() {
@@ -128,28 +148,38 @@ impl Table {
                 self.cdf.push(p);
             }
         }
-        Ok(self.cdf[k])
+        Ok(())
     }
 
     /// The first `q` whose sum up to it `reached` accepts.
     fn first(&mut self, m: i32, n: i32, c: f64, reached: impl Fn(f64) -> bool) -> Result<i32, NoMemory> {
+        // (a quantile of 0 leaves the table as it is)
+        let mut p = self.cwilcox(0, m, n)? / c;
+        if reached(p) {
+            return Ok(0);
+        }
         let half = m.checked_mul(n).unwrap_or(0) / 2;
-        let mut p = 0.0;
-        let mut q = 0;
-        // the sums there are, in steps so that a small quantile does not
-        // make them all
-        while q < half {
-            let to = (q + 63).min(half);
-            p = self.sum_to(to, m, n, c)?;
-            if reached(p) {
-                return Ok(self.cdf.partition_point(|&p| !reached(p)) as i32);
+        let mut q = 1;
+        // in steps, so that a small quantile does not make all the sums
+        while q <= half {
+            let to = half.min(q | 63);
+            self.sums_to(to as usize, m, n, c)?;
+            let sums = &self.cdf[q as usize..=to as usize];
+            // (one by one: a table made for a larger size and filled for a
+            // smaller one can hold counts below 0, so the sums may fall)
+            let at = sums.iter().position(|&p| reached(p));
+            p = self.cdf[to as usize];
+            q = at.map_or(to + 1, |i| q + i as i32);
+            self.filled = self.filled.max(q as usize + usize::from(at.is_some()));
+            if at.is_some() {
+                return Ok(q);
             }
-            q = to + 1;
         }
         loop {
             p += self.cwilcox(q, m, n)? / c;
-            // (GNU R does not stop when the whole sum is not enough, as when
-            // the number of choices is infinite)
+            // (when the whole sum is not enough, as for a table made for
+            // other sizes or too many choices for a double, GNU R counts on
+            // until its `int` overflows; this ends at the largest statistic)
             if reached(p) || q as i64 >= m as i64 * n as i64 || q == i32::MAX {
                 return Ok(q);
             }
@@ -316,5 +346,100 @@ mod tests {
         assert!((dwilcox(0.0, 3.0, 3.0, false) - 0.05).abs() < 1e-15);
         wilcox_free();
         assert!((dwilcox(0.0, 3.0, 3.0, false) - 0.05).abs() < 1e-15);
+    }
+
+    /// wilcox.c as it is written, but for `x` and the sizes, which are whole
+    /// and in range.
+    #[derive(Default)]
+    struct Literal {
+        w: Vec<f64>,
+        sigma: Vec<i32>,
+        m: i32,
+        n: i32,
+    }
+
+    impl Literal {
+        fn cwilcox(&mut self, k: i32, m: i32, n: i32) -> f64 {
+            let u = m * n;
+            if k < 0 || k > u {
+                return 0.0;
+            }
+            let k = if k > u / 2 { u - k } else { k };
+            let (i, j) = (m.min(n), m.max(n));
+            if k == 0 {
+                return 1.0;
+            }
+            if i > self.m || j > self.n {
+                *self = Literal { m: i, n: j, ..Default::default() };
+            }
+            for k in self.w.len() as i32..=k {
+                let of = |d: &i32| k % d == 0;
+                let sigma = (1..=i.min(k)).filter(of).sum::<i32>() - (j + 1..=(i + j).min(k)).filter(of).sum::<i32>();
+                self.sigma.push(sigma);
+                let mut s = 0.0;
+                for i in 0..k as usize {
+                    s += self.w[i] * self.sigma[k as usize - i] as f64;
+                }
+                self.w.push(if k == 0 { 1.0 } else { s / k as f64 });
+            }
+            self.w[k as usize]
+        }
+
+        fn pwilcox(&mut self, q: f64, m: i32, n: i32) -> f64 {
+            let (c, u) = (choose((m + n) as f64, n as f64), (m * n) as f64);
+            let (q, lower) = if q <= u / 2.0 { (q as i32, true) } else { ((u - q) as i32 - 1, false) };
+            let p = (0..=q).fold(0.0, |p, i| p + self.cwilcox(i, m, n) / c);
+            r_dt_val(p, lower, false)
+        }
+
+        fn qwilcox(&mut self, x: f64, m: i32, n: i32) -> f64 {
+            let c = choose((m + n) as f64, n as f64);
+            let (mut p, mut q) = (0.0, 0);
+            loop {
+                p += self.cwilcox(q, m, n) / c;
+                // (the end of the sum: see `Table::first`)
+                if q == m * n {
+                    return if x <= 0.5 { q as f64 } else { 0.0 };
+                }
+                if x <= 0.5 && p >= x - 10.0 * DBL_EPSILON {
+                    return q as f64;
+                }
+                if x > 0.5 && p > 1.0 - x + 10.0 * DBL_EPSILON {
+                    return (m * n - q) as f64;
+                }
+                q += 1;
+            }
+        }
+    }
+
+    /// Sizes that change from call to call share the table as in GNU R.
+    #[test]
+    fn mixed_sizes_share_the_table_as_wilcox_c_does() {
+        let mut seed = 1u64;
+        let mut unif = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for round in 0..3000 {
+            wilcox_free();
+            let mut c = Literal::default();
+            let largest = [4.0, 12.0, 25.0][round % 3];
+            for call in 0..8 {
+                let (m, n) = (1.0 + (unif() * largest).floor(), 1.0 + (unif() * largest).floor());
+                let (mi, ni) = (m as i32, n as i32);
+                let (x, p) = ((unif() * m * n).floor(), unif().max(1e-9));
+                let (got, want) = match (unif() * 3.0) as i32 {
+                    0 => (dwilcox(x, m, n, false), c.cwilcox(x as i32, mi, ni) / choose(m + n, n)),
+                    1 => (pwilcox(x, m, n, true, false), c.pwilcox(x, mi, ni)),
+                    _ => (qwilcox(p, m, n, true, false), c.qwilcox(p, mi, ni)),
+                };
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "round {round}, call {call}: x {x}, p {p}, m {m}, n {n}: {got} {want}"
+                );
+            }
+        }
+        wilcox_free();
     }
 }
