@@ -147,7 +147,11 @@ fn elements_read_and_stored_in_place_count_every_evaluation() {
     for src in ["x[i]", "x[2]"] {
         bad.push((src, n(read, src), n(general, src)));
     }
-    bad.push(("x[[2]]", n(read, "x[[2]]"), n(read, "x[[i]]")));
+    // (a class with no methods: `[[` the general way)
+    let classed = "i <- 2; j <- 1; x <- c(1, 2, 3); class(x) <- 'nomethods'";
+    for src in ["x[[i]]", "x[[2]]"] {
+        bad.push((src, n(read, src), n(classed, src)));
+    }
     // the inner call, its list and its index in place of the variable
     bad.push(("l[[1]][[2]]", n(read, "l[[1]][[2]]"), n(read, "x[[i]]") + 2));
     bad.push(("l[[1]][[i]]", n(read, "l[[1]][[i]]"), n(read, "x[[i]]") + 2));

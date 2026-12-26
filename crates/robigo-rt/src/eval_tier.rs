@@ -244,15 +244,10 @@ fn holds(cx: &Cx, n: &Names, rho: Sexp) -> bool {
     n.calls.iter().all(|&f| crate::native_jit::base_guard_ok(cx, f, rho))
         && n.reads.iter().all(|&s| {
             // SAFETY: an immortal symbol and the activation's environment.
-            let v = match unsafe { cx.var_lookup_raw(s, rho) } {
-                RawBinding::Scalar(_) => return true,
-                RawBinding::Value(v) | RawBinding::Forced(v) => v,
-                _ => return false,
-            };
-            // SAFETY: a live value; a forced promise's is its CAR.
-            unsafe {
-                let v = if v.typ() == PROMSXP && v.promise_tag() == 0 { v.car() } else { v };
-                v != cx.unbound().sexp() && plain(Ref::from_sexp(v, cx))
+            match unsafe { cx.var_lookup_raw(s, rho) } {
+                RawBinding::Scalar(_) => true,
+                // SAFETY: a live value.
+                b => crate::bcassign::forced_value(cx, b).is_some_and(|v| plain(unsafe { Ref::from_sexp(v, cx) })),
             }
         })
         && n.writes.iter().all(|&s| {

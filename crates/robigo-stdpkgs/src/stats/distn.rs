@@ -217,6 +217,7 @@ fn math3_1(
 }
 
 /// The kernel: `f` stops the call with the error it returns.
+#[inline(always)]
 fn math3_1_try(
     cx: &mut Cx,
     s: Scope<'_>,
@@ -226,104 +227,7 @@ fn math3_1_try(
     si: Root<'_>,
     f: impl Fn(f64, f64, f64, bool) -> Result<f64, String>,
 ) -> RResult<Sexp> {
-    crate::util::safepoint(cx)?;
-    if !is_numeric(cx, sa) || !is_numeric(cx, sb) || !is_numeric(cx, sc) {
-        return Err(cx.error(R_MSG_NONNUM_MATH));
-    }
-    let na = xlength(cx, sa)?;
-    let nb = xlength(cx, sb)?;
-    let nc = xlength(cx, sc)?;
-    if na == 0 || nb == 0 || nc == 0 {
-        let sy = alloc_real(cx, s, 0)?;
-        if na == 0 {
-            shallow_duplicate_attrib(cx, sy, sa)?;
-        }
-        return Ok(sexp(cx, sy));
-    }
-    let n = na.max(nb).max(nc);
-    let sa = if sa.bind(cx).sexptype() != REALSXP { coerce_vec(cx, s, sa, REALSXP)? } else { sa };
-    let sb = if sb.bind(cx).sexptype() != REALSXP { coerce_vec(cx, s, sb, REALSXP)? } else { sb };
-    let sc = if sc.bind(cx).sexptype() != REALSXP { coerce_vec(cx, s, sc, REALSXP)? } else { sc };
-    let a_fb = fallback_real_vec(cx, sa)?;
-    let b_fb = fallback_real_vec(cx, sb)?;
-    let c_fb = fallback_real_vec(cx, sc)?;
-    let i1 = as_integer(cx, si)? != 0;
-
-    let out = s.out(cx);
-    let sy = out.root();
-    let mut naflag = false;
-    let filled = {
-        let mut r = cx.alloc_rooted::<f64>(n)?;
-        let rcx = r.cx();
-        let a = borrow_real_slice(rcx, sa, a_fb.as_deref());
-        let b = borrow_real_slice(rcx, sb, b_fb.as_deref());
-        let c = borrow_real_slice(rcx, sc, c_fb.as_deref());
-        let y = r.as_mut_slice();
-        let filled = (|| {
-            if na == n && nb == 1 && nc == 1 {
-                let (b0, c0) = (b[0], c[0]);
-                if b0.is_nan() || c0.is_nan() {
-                    fill_nan_from_a(y, &a[..n], is_na_real(b0) || is_na_real(c0));
-                } else {
-                    for (yi, &ai) in y.iter_mut().zip(&a[..n]) {
-                        if ai.is_nan() {
-                            *yi = if is_na_real(ai) { NA_REAL } else { f64::NAN };
-                        } else {
-                            let v = f(ai, b0, c0, i1)?;
-                            *yi = v;
-                            if v.is_nan() {
-                                naflag = true;
-                            }
-                        }
-                    }
-                }
-            } else {
-                let (mut ia, mut ib, mut ic) = (0usize, 0usize, 0usize);
-                for yi in y.iter_mut() {
-                    let (ai, bi, ci) = (a[ia], b[ib], c[ic]);
-                    if let Some(na_val) = na_or_nan3(ai, bi, ci) {
-                        *yi = na_val;
-                    } else {
-                        let v = f(ai, bi, ci, i1)?;
-                        *yi = v;
-                        if v.is_nan() {
-                            naflag = true;
-                        }
-                    }
-                    ia += 1;
-                    if ia == na {
-                        ia = 0;
-                    }
-                    ib += 1;
-                    if ib == nb {
-                        ib = 0;
-                    }
-                    ic += 1;
-                    if ic == nc {
-                        ic = 0;
-                    }
-                }
-            }
-            Ok(())
-        })();
-        if filled.is_ok() {
-            out.set(rcx, r.finish());
-        }
-        filled
-    };
-    flush_nmath(cx)?;
-    filled.map_err(|e: String| cx.error(&e))?;
-    if naflag {
-        cx.warning(R_MSG_NA)?;
-    }
-    if n == na {
-        shallow_duplicate_attrib(cx, sy, sa)?;
-    } else if n == nb {
-        shallow_duplicate_attrib(cx, sy, sb)?;
-    } else if n == nc {
-        shallow_duplicate_attrib(cx, sy, sc)?;
-    }
-    Ok(sexp(cx, sy))
+    math3_try(cx, s, sa, sb, sc, |cx| Ok(as_integer(cx, si)? != 0), f)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -340,17 +244,16 @@ fn math3_2(
     math3_2_try(cx, s, sa, sb, sc, si, sj, |x, a, b, i, j| Ok(f(x, a, b, i, j)))
 }
 
-/// The kernel: `f` stops the call with the error it returns.
-#[allow(clippy::too_many_arguments)]
-fn math3_2_try(
+/// The loop of [`math3_1_try`] and [`math3_2_try`]. `flags` converts the
+/// flags once, after the vectors, as distn.c does (a conversion can warn).
+fn math3_try<F: Copy>(
     cx: &mut Cx,
     s: Scope<'_>,
     sa: Root<'_>,
     sb: Root<'_>,
     sc: Root<'_>,
-    si: Root<'_>,
-    sj: Root<'_>,
-    f: impl Fn(f64, f64, f64, bool, bool) -> Result<f64, String>,
+    flags: impl FnOnce(&mut Cx) -> RResult<F>,
+    f: impl Fn(f64, f64, f64, F) -> Result<f64, String>,
 ) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     if !is_numeric(cx, sa) || !is_numeric(cx, sb) || !is_numeric(cx, sc) {
@@ -373,8 +276,7 @@ fn math3_2_try(
     let a_fb = fallback_real_vec(cx, sa)?;
     let b_fb = fallback_real_vec(cx, sb)?;
     let c_fb = fallback_real_vec(cx, sc)?;
-    let i1 = as_integer(cx, si)? != 0;
-    let i2 = as_integer(cx, sj)? != 0;
+    let flags = flags(cx)?;
 
     let out = s.out(cx);
     let sy = out.root();
@@ -396,7 +298,7 @@ fn math3_2_try(
                         if ai.is_nan() {
                             *yi = if is_na_real(ai) { NA_REAL } else { f64::NAN };
                         } else {
-                            let v = f(ai, b0, c0, i1, i2)?;
+                            let v = f(ai, b0, c0, flags)?;
                             *yi = v;
                             if v.is_nan() {
                                 naflag = true;
@@ -411,7 +313,7 @@ fn math3_2_try(
                     if let Some(na_val) = na_or_nan3(ai, bi, ci) {
                         *yi = na_val;
                     } else {
-                        let v = f(ai, bi, ci, i1, i2)?;
+                        let v = f(ai, bi, ci, flags)?;
                         *yi = v;
                         if v.is_nan() {
                             naflag = true;
@@ -451,6 +353,23 @@ fn math3_2_try(
         shallow_duplicate_attrib(cx, sy, sc)?;
     }
     Ok(sexp(cx, sy))
+}
+
+/// The kernel: `f` stops the call with the error it returns.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn math3_2_try(
+    cx: &mut Cx,
+    s: Scope<'_>,
+    sa: Root<'_>,
+    sb: Root<'_>,
+    sc: Root<'_>,
+    si: Root<'_>,
+    sj: Root<'_>,
+    f: impl Fn(f64, f64, f64, bool, bool) -> Result<f64, String>,
+) -> RResult<Sexp> {
+    let flags = |cx: &mut Cx| Ok((as_integer(cx, si)? != 0, as_integer(cx, sj)? != 0));
+    math3_try(cx, s, sa, sb, sc, flags, |x, a, b, (i, j)| f(x, a, b, i, j))
 }
 
 #[allow(clippy::too_many_arguments)]
