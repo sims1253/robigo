@@ -41,38 +41,41 @@ const MIN_LEFT: usize = 256;
 pub struct State {
     /// `Eval` back-edges since the start.
     ticks: std::cell::Cell<u32>,
+    /// The back-edge the last look is at.
+    at: std::cell::Cell<usize>,
     /// Loops whose code can never qualify, by (stamp, pc): direct-mapped.
     rejected: std::cell::Cell<[(u64, u32); 8]>,
 }
 
-/// The back-edge at `pc` to `target` in `Eval` code: where the code goes on,
-/// and whether the loop was looked at (the code may have moved).
-// (one test and one call in the VM loop: anything more shapes the loop's code)
+/// Counts the back-edge at `pc`; whether to look at the loop, which then waits
+/// in [`State::at`] for [`back_edge`].
+// (a test and a return in the VM loop: a call there shapes the loop's code)
 #[inline(always)]
-pub fn back_edge(cx: &mut Cx, act: &Act, target: usize, pc: usize) -> RResult<(usize, bool)> {
-    if tick(cx) {
-        return Ok((look(cx, act, target, pc)?, true));
+pub fn tick(cx: &Cx, pc: usize) -> bool {
+    let st = &prims::state(cx).eval_tier;
+    let n = st.ticks.get().wrapping_add(1);
+    st.ticks.set(n);
+    let look = n & (PERIOD - 1) == 0;
+    if look {
+        st.at.set(pc);
     }
-    Ok((target, false))
+    look
 }
 
+/// The look at the back-edge [`tick`] stopped `act` at: where the code goes on.
 #[cold]
 #[inline(never)]
 #[allow(unsafe_code)]
-fn look(cx: &mut Cx, act: &Act, target: usize, pc: usize) -> RResult<usize> {
-    // SAFETY: the activation's rooted code.
-    let v = unsafe { View::of(act.obj(R_CODE)) };
+pub fn back_edge(cx: &mut Cx, act: &Act) -> RResult<usize> {
+    let pc = prims::state(cx).eval_tier.at.get();
+    // SAFETY: the activation's rooted code, of which `pc` is an instruction.
+    let (v, target) = unsafe {
+        let v = View::of(act.obj(R_CODE));
+        let target = v.at(pc).target();
+        (v, target)
+    };
     crate::vm::pp_point(cx, act, &v, pc);
     Ok(enter(cx, act, target)?.unwrap_or(target))
-}
-
-/// Counts a back-edge; whether to look at the loop ([`enter`]).
-#[inline(always)]
-fn tick(cx: &Cx) -> bool {
-    let t = &prims::state(cx).eval_tier.ticks;
-    let n = t.get().wrapping_add(1);
-    t.set(n);
-    n & (PERIOD - 1) == 0
 }
 
 /// Why a loop stays where it is.

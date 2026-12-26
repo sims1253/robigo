@@ -1387,6 +1387,14 @@ fn loop_context(cx: &mut Cx, act: &mut Act, start: usize) -> Result<Flow, Left> 
         // R_FIRST), so the root reads the environment throughout. It is
         // not tied to `act`'s borrow, which `run` needs mutably.
         let env = unsafe { Root::from_raw(act.slot(R_ENV)) };
-        cx.with_context(ctxt::LOOP, nil, env, base, None, |cx, _id| vm::run(cx, act, start))
+        cx.with_context(ctxt::LOOP, nil, env, base, None, |cx, _id| {
+            let mut pc = start;
+            loop {
+                match vm::run(cx, act, pc)? {
+                    Flow::BackEdge => pc = crate::eval_tier::back_edge(cx, act)?,
+                    flow => return Ok(flow),
+                }
+            }
+        })
     })
 }

@@ -994,8 +994,13 @@ pub(crate) unsafe fn run_protected(
     // SAFETY: `plan` is a live assignment plan constant of this isolate (caller's contract).
     let store = unsafe {
         match if super_ { None } else { can_fast_subassign(cx, plan) } {
-            Some(K_DOLLAR) if try_dollar_fast(cx, act, dst, rhs, plan) => Store::Done,
-            None | Some(K_DOLLAR) => Store::No,
+            None => Store::No,
+            Some(K_DOLLAR) => {
+                if try_dollar_fast(cx, act, dst, rhs, plan) {
+                    return Ok(());
+                }
+                Store::No
+            }
             Some(_) => try_simple_subassign_fast(cx, act, dst, rhs, plan),
         }
     };

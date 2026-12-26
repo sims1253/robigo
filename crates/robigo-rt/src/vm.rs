@@ -67,6 +67,10 @@ pub enum Flow {
     Ret,
     RegionEnd,
     Return,
+    /// At a back-edge of an `Eval` loop, to be looked at
+    /// ([`crate::eval_tier::back_edge`]). Only the loop's own region run sees
+    /// it (`call.rs`'s `loop_context`): `Eval` code's loops all have one.
+    BackEdge,
 }
 
 impl Act {
@@ -1192,10 +1196,10 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                         let (next_pc, ticked) = crate::eval::bc_tick_backjmp(cx, act, i.target(), pc - 1, i.c)?;
                         moved |= ticked;
                         next_pc
+                    } else if crate::eval_tier::tick(cx, pc - 1) {
+                        return Ok(Flow::BackEdge);
                     } else {
-                        let (next_pc, ticked) = crate::eval_tier::back_edge(cx, act, i.target(), pc - 1)?;
-                        moved |= ticked;
-                        next_pc
+                        i.target()
                     };
                     if moved {
                         reload!();
