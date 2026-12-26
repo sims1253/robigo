@@ -28,6 +28,61 @@ struct LibDeflate {
     free_compressor: unsafe extern "C" fn(*mut c_void),
 }
 
+struct LibDeflateComp {
+    lib: &'static LibDeflate,
+    ptr: *mut c_void,
+}
+
+impl LibDeflateComp {
+    fn new(lib: &'static LibDeflate) -> Option<Self> {
+        // SAFETY: `lib.alloc_compressor` matches `<libdeflate.h>` and returns a
+        // newly allocated compressor or NULL on OOM.
+        #[allow(unsafe_code)]
+        let ptr = unsafe { (lib.alloc_compressor)(6) };
+        if ptr.is_null() { None } else { Some(Self { lib, ptr }) }
+    }
+
+    fn zlib_compress(&mut self, from: &[u8]) -> Result<Vec<u8>, String> {
+        // SAFETY: `self.ptr` is a live compressor allocated by `self.lib`,
+        // exclusively borrowed via `&mut self`, and `from`/`buf` are valid slices.
+        #[allow(unsafe_code)]
+        unsafe {
+            let bound = (self.lib.zlib_compress_bound)(self.ptr, from.len());
+            let mut buf = vec![0u8; bound];
+            let res = (self.lib.zlib_compress)(
+                self.ptr,
+                from.as_ptr().cast(),
+                from.len(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+            );
+            if res == 0 {
+                Err("internal libdeflate error in memCompress".to_string())
+            } else {
+                buf.truncate(res);
+                Ok(buf)
+            }
+        }
+    }
+}
+
+impl Drop for LibDeflateComp {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` was allocated by `self.lib.alloc_compressor` and
+        // is freed once on drop.
+        #[allow(unsafe_code)]
+        unsafe {
+            (self.lib.free_compressor)(self.ptr);
+        }
+    }
+}
+
+/// Per-isolate reusable libdeflate level-6 compressor for `memCompress("gzip")`
+/// (stored as an isolate extension, never in `thread_local!` or mutable `static`).
+#[derive(Default)]
+struct MemDeflateCache(std::cell::Cell<Option<LibDeflateComp>>);
+robigo_rtcore::impl_rebuilt_ext!(MemDeflateCache);
+
 #[cfg(unix)]
 static LIBDEFLATE: OnceLock<Option<LibDeflate>> = OnceLock::new();
 
@@ -411,6 +466,34 @@ pub fn do_memcompress(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
         out.set(cx, args.get(cx, 0));
         return Ok(());
     }
+    if ty == 2
+        && let Some(ld) = libdeflate()
+    {
+        if cx.ext::<MemDeflateCache>().is_none() {
+            cx.set_ext(MemDeflateCache::default());
+        }
+        let comp = cx.ext::<MemDeflateCache>().and_then(|c| c.0.take()).or_else(|| LibDeflateComp::new(ld));
+        let Some(mut comp) = comp else {
+            return Err(cx.error("allocation error in memCompress with libdeflate"));
+        };
+        let res = {
+            let rv = args.get(cx, 0).as_vector::<u8>().expect("raw checked above");
+            let owned;
+            let from: &[u8] = match rv.as_slice() {
+                Some(s) => s,
+                None => {
+                    owned = (0..rv.len()).map(|i| rv.get(i)).collect::<Vec<u8>>();
+                    &owned
+                }
+            };
+            comp.zlib_compress(from)
+        };
+        if let Some(c) = cx.ext::<MemDeflateCache>() {
+            c.0.set(Some(comp));
+        }
+        let res = res.map_err(|m| cx.error(&m))?;
+        return cx.build(out, |cx| Ok(cx.alloc_copy(&res)?.finish().into()));
+    }
     let res: Vec<u8> = {
         let rv = args.get(cx, 0).as_vector::<u8>().expect("raw checked above");
         let owned;
@@ -423,39 +506,9 @@ pub fn do_memcompress(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
         };
         match ty {
             2 => {
-                // gzip -> zlib format in R's memCompress (libdeflate level 6 when available, matching GNU R 4.6.2)
-                if let Some(ld) = libdeflate() {
-                    // SAFETY: `ld` symbols match `<libdeflate.h>`; compressor is allocated and freed in this block.
-                    #[allow(unsafe_code)]
-                    unsafe {
-                        let comp = (ld.alloc_compressor)(6);
-                        if comp.is_null() {
-                            Err("allocation error in memCompress with libdeflate".to_string())
-                        } else {
-                            let bound = (ld.zlib_compress_bound)(comp, from.len());
-                            let mut buf = vec![0u8; bound];
-                            let res = (ld.zlib_compress)(
-                                comp,
-                                from.as_ptr().cast(),
-                                from.len(),
-                                buf.as_mut_ptr().cast(),
-                                buf.len(),
-                            );
-                            (ld.free_compressor)(comp);
-                            if res == 0 {
-                                Err("internal libdeflate error in memCompress".to_string())
-                            } else {
-                                buf.truncate(res);
-                                Ok(buf)
-                            }
-                        }
-                    }
-                } else {
-                    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-                    enc.write_all(from)
-                        .and_then(|()| enc.finish())
-                        .map_err(|_| "internal error in memCompress".to_string())
-                }
+                // fallback when libdeflate is unavailable
+                let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+                enc.write_all(from).and_then(|()| enc.finish()).map_err(|_| "internal error in memCompress".to_string())
             }
             3 => {
                 // bzip2 (level 9)
@@ -582,20 +635,30 @@ pub fn do_memdecompress(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
                     format!("internal error {code} in memDecompress(type = \"bzip2\")")
                 })
             }
-            4 => {
+            4 => 'xz: {
                 // R: connections.c:do_memDecompress (case 4: xz / legacy lzma)
-                let mut outlen = from.len().saturating_mul(3).max(64);
+                // Keep a single streaming decoder across buffer doublings instead of
+                // restarting LZMA2 from byte 0 on every growth.
+                let mut stream = match if subtype == 1 {
+                    liblzma::stream::Stream::new_lzma_decoder(536_870_912)
+                } else {
+                    liblzma::stream::Stream::new_stream_decoder(536_870_912, liblzma::stream::CONCATENATED)
+                } {
+                    Ok(s) => s,
+                    Err(e) => break 'xz Err(format!("cannot initialize lzma decoder, error {}", e as i32)),
+                };
+                let mut buf = vec![0u8; from.len().saturating_mul(3).max(64)];
                 loop {
-                    let mut stream = match if subtype == 1 {
-                        liblzma::stream::Stream::new_lzma_decoder(536_870_912)
-                    } else {
-                        liblzma::stream::Stream::new_stream_decoder(536_870_912, liblzma::stream::CONCATENATED)
-                    } {
-                        Ok(s) => s,
-                        Err(e) => break Err(format!("cannot initialize lzma decoder, error {}", e as i32)),
-                    };
-                    let mut buf = vec![0u8; outlen];
-                    let res = stream.process(from, &mut buf, liblzma::stream::Action::Finish);
+                    let in_pos = stream.total_in() as usize;
+                    let out_pos = stream.total_out() as usize;
+                    if out_pos == buf.len() {
+                        let new_len = buf.len().saturating_mul(2).max(buf.len().saturating_add(64));
+                        if buf.try_reserve(new_len - buf.len()).is_err() {
+                            break Err("cannot allocate memory for xz decompression".to_string());
+                        }
+                        buf.resize(new_len, 0);
+                    }
+                    let res = stream.process(&from[in_pos..], &mut buf[out_pos..], liblzma::stream::Action::Finish);
                     let consumed = stream.total_in() as usize;
                     let produced = stream.total_out() as usize;
                     if consumed < from.len() {
@@ -603,8 +666,20 @@ pub fn do_memdecompress(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
                             // R: connections.c:7382: grow output buffer on LZMA_OK or
                             // LZMA_BUF_ERROR (mapped to Status::MemNeeded by liblzma-rs).
                             Ok(liblzma::stream::Status::Ok | liblzma::stream::Status::MemNeeded) => {
-                                outlen = outlen.saturating_mul(2);
-                                continue;
+                                if produced == buf.len() {
+                                    let new_len = buf.len().saturating_mul(2).max(buf.len().saturating_add(64));
+                                    if buf.try_reserve(new_len - buf.len()).is_err() {
+                                        break Err("cannot allocate memory for xz decompression".to_string());
+                                    }
+                                    buf.resize(new_len, 0);
+                                } else {
+                                    // Decoder made no forward progress with spare output space:
+                                    // avoid an infinite loop on malformed input.
+                                    break Err(format!(
+                                        "internal error 10 in memDecompress(type = \"xz\") at {}",
+                                        from.len() - consumed
+                                    ));
+                                }
                             }
                             Ok(liblzma::stream::Status::StreamEnd) => {
                                 // LZMA_STREAM_END = 1
@@ -636,6 +711,16 @@ pub fn do_memdecompress(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
                                 ));
                             }
                         }
+                    } else if matches!(res, Ok(liblzma::stream::Status::Ok | liblzma::stream::Status::MemNeeded))
+                        && produced == buf.len()
+                    {
+                        // All input consumed into decoder's internal buffer, but output filled
+                        // `buf` completely: double `buf` and drain remaining decompressed bytes.
+                        let new_len = buf.len().saturating_mul(2).max(buf.len().saturating_add(64));
+                        if buf.try_reserve(new_len - buf.len()).is_err() {
+                            break Err("cannot allocate memory for xz decompression".to_string());
+                        }
+                        buf.resize(new_len, 0);
                     } else {
                         buf.truncate(produced);
                         break Ok(buf);

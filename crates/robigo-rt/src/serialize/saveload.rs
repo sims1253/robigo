@@ -282,7 +282,7 @@ pub fn do_save_to_conn(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
                 }
                 Ok(l)
             })?;
-            let mut t = head;
+            let t = s.root(cx, head.bind(cx));
             for j in 0..len {
                 cx.scope(|cx, s| {
                     let tag = robigo_rtbuiltins::text::install_tr_char(cx, s, list, j)?;
@@ -312,8 +312,7 @@ pub fn do_save_to_conn(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
                     }
                     Ok(())
                 })?;
-                let next = t.bind(cx).as_cons().unwrap().cdr();
-                t = s.root(cx, next);
+                t.replace_with(cx, |cx| Ok(t.bind(cx).as_cons().unwrap().cdr()))?;
             }
             super::serialize_to_conn(cx, n, head, fmt, version, None)
         })
@@ -390,16 +389,18 @@ fn restore_to_env(cx: &mut Cx, ans: Root<'_>, aenv: Root<'_>, out: Out<'_>) -> R
         Ok(v.finish().into())
     })?;
     cx.scope(|cx, s| {
-        let mut cell = ans;
+        let cell = s.root(cx, ans.bind(cx));
+        let tag = s.root(cx, cx.nil());
+        let car = s.root(cx, cx.nil());
         for _ in 0..cells {
-            let c = cell.bind(cx).as_cons().unwrap();
-            let (tag, car, next) = (s.root(cx, c.tag()), s.root(cx, c.car()), s.root(cx, c.cdr()));
+            tag.replace_with(cx, |cx| Ok(cell.bind(cx).as_cons().unwrap().tag()))?;
+            car.replace_with(cx, |cx| Ok(cell.bind(cx).as_cons().unwrap().car()))?;
+            cell.replace_with(cx, |cx| Ok(cell.bind(cx).as_cons().unwrap().cdr()))?;
             cx.define_var(tag, car, aenv)?;
             if old_style_s4(car.bind(cx)) {
                 let name = tag.bind(cx).as_sym().unwrap().name(cx).bytes().to_vec();
                 old_style(cx, &name)?;
             }
-            cell = next;
         }
         Ok(())
     })

@@ -505,10 +505,22 @@ impl<F: SysFile> Stream<F> {
         }
     }
 
+    /// Borrow already-buffered unread bytes without issuing a syscall.
+    #[inline]
+    pub(crate) fn buffered_avail(&self) -> &[u8] {
+        if self.read_ptr < self.read_end { &self.buf[self.read_ptr..self.read_end] } else { &[] }
+    }
+
     #[inline]
     pub(crate) fn consume(&mut self, n: usize) {
         debug_assert!(self.read_ptr + n <= self.read_end);
         self.read_ptr += n;
+    }
+
+    #[inline]
+    pub(crate) fn unconsume(&mut self, n: usize) {
+        debug_assert!(self.read_ptr >= self.read_base + n);
+        self.read_ptr -= n;
     }
 
     // glibc: libio/genops.c:_IO_default_xsputn

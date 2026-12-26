@@ -222,6 +222,7 @@ struct Local<'a> {
     warnings: Vec<&'static str>,
     scratch: Vec<u8>,
     stop_sep: [bool; 256],
+    stop_ws: [bool; 256],
 }
 
 /// `strchr(quoteset, c)`: C converts `c` to a char, and the terminator
@@ -394,47 +395,171 @@ impl Local<'_> {
             if self.sepchar == 0 {
                 // skip all space or tabs
                 strip = false;
-                let mut c = self.scanchar(false, con)?;
-                while blank(c) {
-                    c = self.scanchar(false, con)?;
+                // Bulk fast path for plain unquoted whitespace-delimited items.
+                // Preserves exact `self.save` semantics so `pushBackLength()` after
+                // `scan(con, nmax = ...)` matches GNU R 4.6.2.
+                let mut fast_started = false;
+                if self.save != 0
+                    && let Ok(sb) = u8::try_from(self.save)
+                    && !self.stop_ws[sb as usize]
+                    && !(matches!(ty, Ty::Str | Ty::Nil) && in_set(&self.quoteset, self.save))
+                {
+                    buf.push(sb);
+                    self.save = 0;
+                    fast_started = true;
                 }
-                if c == nl || c == cr || c == R_EOF {
-                    filled = c;
-                    break 'done;
-                }
-                if matches!(ty, Ty::Str | Ty::Nil) && in_set(&self.quoteset, c) {
-                    let quote = c;
-                    loop {
-                        c = self.scanchar(true, con)?;
-                        if c == R_EOF || c == quote {
-                            break;
+                if self.save == 0 {
+                    'ws_fast: loop {
+                        let Some((avail, is_text_ff)) = con.peek_avail() else {
+                            break 'ws_fast;
+                        };
+                        if avail.is_empty() {
+                            if !fast_started {
+                                filled = R_EOF;
+                                break 'done;
+                            }
+                            break 'ws_fast;
                         }
-                        if c == b'\\' as c_int {
-                            c = self.scanchar(true, con)?;
-                            if c == R_EOF {
+                        let stop = &self.stop_ws;
+                        let mut i = 0usize;
+                        if !fast_started {
+                            while i < avail.len()
+                                && (avail[i] == b' ' || avail[i] == b'\t')
+                                && Some(avail[i] as c_int) != self.comchar
+                            {
+                                i += 1;
+                            }
+                            if i == avail.len() {
+                                con.consume(i);
+                                continue 'ws_fast;
+                            }
+                            let b0 = avail[i];
+                            if b0 == b'\n' && Some(b'\n' as c_int) != self.comchar {
+                                con.consume(i + 1);
+                                filled = nl;
+                                break 'done;
+                            }
+                            if stop[b0 as usize]
+                                || (is_text_ff && b0 == 0xFF)
+                                || (matches!(ty, Ty::Str | Ty::Nil) && in_set(&self.quoteset, b0 as c_int))
+                            {
+                                if i > 0 {
+                                    con.consume(i);
+                                }
+                                break 'ws_fast;
+                            }
+                            fast_started = true;
+                        }
+                        let mut j = i;
+                        while j < avail.len() {
+                            let b = avail[j];
+                            if stop[b as usize] || (is_text_ff && b == 0xFF) {
                                 break;
                             }
-                            if c != quote {
-                                buf.push(b'\\');
+                            j += 1;
+                        }
+                        if j > i {
+                            buf.extend_from_slice(&avail[i..j]);
+                        }
+                        if j == avail.len() {
+                            con.consume(j);
+                            continue 'ws_fast;
+                        }
+                        let term = avail[j];
+                        if term == b'\n' && Some(b'\n' as c_int) != self.comchar {
+                            con.consume(j + 1);
+                            filled = nl;
+                            break 'done;
+                        }
+                        if (term == b' ' || term == b'\t') && Some(term as c_int) != self.comchar {
+                            let mut k = j + 1;
+                            while k < avail.len()
+                                && (avail[k] == b' ' || avail[k] == b'\t')
+                                && Some(avail[k] as c_int) != self.comchar
+                            {
+                                k += 1;
                             }
+                            if k < avail.len() {
+                                let next = avail[k];
+                                if next == b'\n' && Some(b'\n' as c_int) != self.comchar {
+                                    con.consume(k + 1);
+                                    filled = nl;
+                                    break 'done;
+                                }
+                                if !stop[next as usize] && !(is_text_ff && next == 0xFF) {
+                                    con.consume(k + 1);
+                                    self.save = next as c_int;
+                                    break 'done;
+                                }
+                            }
+                            con.consume(k);
+                            let mut c = self.scanchar(false, con)?;
+                            while blank(c) {
+                                c = self.scanchar(false, con)?;
+                            }
+                            if c == nl || c == cr || c == R_EOF {
+                                filled = c;
+                            } else {
+                                self.save = c;
+                            }
+                            break 'done;
                         }
-                        buf.push(c as u8);
-                    }
-                    if c == R_EOF {
-                        self.warn(con, "EOF within quoted string")?;
-                    }
-                    c = self.scanchar(false, con)?;
-                    mm = buf.len();
-                } else {
-                    // not a quoted string
-                    loop {
-                        buf.push(c as u8);
-                        c = self.scanchar(false, con)?;
-                        if rspace(c) || c == R_EOF {
-                            break;
-                        }
+                        con.consume(j);
+                        break 'ws_fast;
                     }
                 }
+                let mut c = if fast_started {
+                    let mut c = self.scanchar(false, con)?;
+                    while !rspace(c) && c != R_EOF {
+                        buf.push(c as u8);
+                        c = self.scanchar(false, con)?;
+                    }
+                    c
+                } else {
+                    let mut c = self.scanchar(false, con)?;
+                    while blank(c) {
+                        c = self.scanchar(false, con)?;
+                    }
+                    if c == nl || c == cr || c == R_EOF {
+                        filled = c;
+                        break 'done;
+                    }
+                    if matches!(ty, Ty::Str | Ty::Nil) && in_set(&self.quoteset, c) {
+                        let quote = c;
+                        loop {
+                            c = self.scanchar(true, con)?;
+                            if c == R_EOF || c == quote {
+                                break;
+                            }
+                            if c == b'\\' as c_int {
+                                c = self.scanchar(true, con)?;
+                                if c == R_EOF {
+                                    break;
+                                }
+                                if c != quote {
+                                    buf.push(b'\\');
+                                }
+                            }
+                            buf.push(c as u8);
+                        }
+                        if c == R_EOF {
+                            self.warn(con, "EOF within quoted string")?;
+                        }
+                        c = self.scanchar(false, con)?;
+                        mm = buf.len();
+                        c
+                    } else {
+                        // not a quoted string
+                        loop {
+                            buf.push(c as u8);
+                            c = self.scanchar(false, con)?;
+                            if rspace(c) || c == R_EOF {
+                                break;
+                            }
+                        }
+                        c
+                    }
+                };
                 while blank(c) {
                     c = self.scanchar(false, con)?;
                 }
@@ -1023,6 +1148,20 @@ pub fn do_scan(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
     for &q in &quoteset {
         stop_sep[q as usize] = true;
     }
+    let mut stop_ws = [false; 256];
+    stop_ws[0] = true;
+    stop_ws[b' ' as usize] = true;
+    stop_ws[b'\t' as usize] = true;
+    stop_ws[b'\n' as usize] = true;
+    stop_ws[b'\r' as usize] = true;
+    if let Some(cc) = comchar
+        && let Ok(b) = u8::try_from(cc)
+    {
+        stop_ws[b as usize] = true;
+    }
+    if escapes != 0 {
+        stop_ws[b'\\' as usize] = true;
+    }
     let mut d = Local {
         na_strings: &na_strings,
         sepchar,
@@ -1039,6 +1178,7 @@ pub fn do_scan(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
         warnings: Vec::new(),
         scratch: Vec::with_capacity(64),
         stop_sep,
+        stop_ws,
     };
     let p = Params {
         nskip,

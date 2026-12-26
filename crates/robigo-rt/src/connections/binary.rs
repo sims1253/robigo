@@ -531,19 +531,39 @@ fn write_bin(
     }
     let typ = object.bind(cx).sexptype();
     if typ == STRSXP {
-        let string = |cx: &Cx, i: usize| {
-            let v = object.bind(cx).as_vector::<Char<'_>>().expect("a character vector");
-            let mut s = translate_char0(cx, v.get(i), use_bytes).into_owned();
-            s.push(0);
-            s
-        };
+        const CHUNK: usize = 32 * 1024;
         let len = object.bind(cx).len().unwrap_or(0);
-        let Some(n) = ncon else { return Ok(Some((0..len).flat_map(|i| string(cx, i)).collect())) };
+        let Some(n) = ncon else {
+            let v = object.bind(cx).as_vector::<Char<'_>>().expect("a character vector");
+            let mut out = Vec::with_capacity(len.saturating_mul(8));
+            for i in 0..len {
+                let s = translate_char0(cx, v.get(i), use_bytes);
+                out.extend_from_slice(&s);
+                out.push(0);
+            }
+            return Ok(Some(out));
+        };
+        let mut buf = Vec::with_capacity(CHUNK);
         for i in 0..len {
-            let s = string(cx, i);
-            if write_bytes(cx, n, &s)? == 0 {
+            {
+                let v = object.bind(cx).as_vector::<Char<'_>>().expect("a character vector");
+                let s = translate_char0(cx, v.get(i), use_bytes);
+                buf.extend_from_slice(&s);
+                buf.push(0);
+            }
+            if buf.len() >= CHUNK {
+                let nw = write_bytes(cx, n, &buf)?;
+                if nw < buf.len() {
+                    cx.warning("problem writing to connection")?;
+                    return Ok(None);
+                }
+                buf.clear();
+            }
+        }
+        if !buf.is_empty() {
+            let nw = write_bytes(cx, n, &buf)?;
+            if nw < buf.len() {
                 cx.warning("problem writing to connection")?;
-                break;
             }
         }
         return Ok(None);
@@ -696,54 +716,89 @@ pub fn do_writechar(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
         return Err(cx.error("cannot open the connection"));
     }
     let r = (|| -> RResult<Option<Vec<u8>>> {
+        const CHUNK: usize = 32 * 1024;
         if !wasopen && !flags(cx, ncon)?.canwrite {
             return Err(cx.error("cannot write to this connection"));
         }
-        let mut raw_out = if is_raw { Some(Vec::new()) } else { None };
+        let mut buf = Vec::with_capacity(if is_raw { n.saturating_mul(8) } else { CHUNK });
         let utf8_loc = cx.locale().utf8;
+        let obj = args.root(0);
         for (i, &req_i32) in nchars_vals.iter().enumerate() {
             let req = req_i32 as usize;
-            let bytes: Vec<u8> = {
-                let sv = args.get(cx, 0).as_vector::<Char<'_>>().expect("checked");
-                translate_char0(cx, sv.get(i), use_bytes).into_owned()
+            let pad_zeros: Option<usize> = {
+                let sv = obj.bind(cx).as_vector::<Char<'_>>().expect("checked");
+                let cow = translate_char0(cx, sv.get(i), use_bytes);
+                let bytes: &[u8] = cow.as_ref();
+                if !utf8_loc || bytes.is_ascii() {
+                    if req > bytes.len() {
+                        Some(req - bytes.len())
+                    } else {
+                        buf.extend_from_slice(&bytes[..req]);
+                        None
+                    }
+                } else {
+                    let s: std::borrow::Cow<'_, str> = match std::str::from_utf8(bytes) {
+                        Ok(valid) => std::borrow::Cow::Borrowed(valid),
+                        Err(_) => String::from_utf8_lossy(bytes),
+                    };
+                    let mut char_count = 0usize;
+                    let mut byte_end = None;
+                    for (idx, _) in s.char_indices() {
+                        if char_count == req {
+                            byte_end = Some(idx);
+                            break;
+                        }
+                        char_count += 1;
+                    }
+                    if let Some(end) = byte_end {
+                        buf.extend_from_slice(&s.as_bytes()[..end]);
+                        None
+                    } else if req > char_count {
+                        Some(req - char_count)
+                    } else {
+                        buf.extend_from_slice(bytes);
+                        None
+                    }
+                }
             };
-            let mut piece = Vec::new();
-            if !utf8_loc {
-                if req > bytes.len() {
-                    cx.warning("writeChar: more characters requested than are in the string - will zero-pad")?;
-                    piece.extend_from_slice(&bytes);
-                    piece.resize(req, 0);
-                } else {
-                    piece.extend_from_slice(&bytes[..req]);
+            if let Some(pad) = pad_zeros {
+                if !is_raw && !buf.is_empty() {
+                    let nw = write_bytes(cx, ncon, &buf)?;
+                    if nw < buf.len() {
+                        cx.warning("problem writing to connection")?;
+                        return Ok(None);
+                    }
+                    buf.clear();
                 }
-            } else {
-                let s = String::from_utf8_lossy(&bytes);
-                let char_count = s.chars().count();
-                if req > char_count {
-                    cx.warning("writeChar: more characters requested than are in the string - will zero-pad")?;
-                    piece.extend_from_slice(&bytes);
-                    piece.resize(bytes.len() + (req - char_count), 0);
-                } else if req < char_count {
-                    let byte_end = s.char_indices().nth(req).map_or(s.len(), |(idx, _)| idx);
-                    piece.extend_from_slice(&s.as_bytes()[..byte_end]);
-                } else {
-                    piece.extend_from_slice(&bytes);
-                }
+                cx.warning("writeChar: more characters requested than are in the string - will zero-pad")?;
+                let sv = obj.bind(cx).as_vector::<Char<'_>>().expect("checked");
+                let cow = translate_char0(cx, sv.get(i), use_bytes);
+                buf.extend_from_slice(cow.as_ref());
+                buf.resize(buf.len() + pad, 0);
             }
             if let Some(ref sep) = sep_bytes {
-                piece.extend_from_slice(sep);
+                buf.extend_from_slice(sep);
             }
-            if let Some(ref mut acc) = raw_out {
-                acc.extend_from_slice(&piece);
-            } else if !piece.is_empty() {
-                let nw = write_bytes(cx, ncon, &piece)?;
-                if nw == 0 {
+            if !is_raw && buf.len() >= CHUNK {
+                let nw = write_bytes(cx, ncon, &buf)?;
+                if nw < buf.len() {
                     cx.warning("problem writing to connection")?;
-                    break;
+                    return Ok(None);
                 }
+                buf.clear();
             }
         }
-        Ok(raw_out)
+        if is_raw {
+            Ok(Some(buf))
+        } else {
+            if !buf.is_empty() {
+                let nw = write_bytes(cx, ncon, &buf)?;
+                if nw < buf.len() {
+                    cx.warning("problem writing to connection")?;
+                }
+            }
+            Ok(None)
+        }
     })();
     if !wasopen {
         if let Some(w) = with_conn(cx, ncon, close_conn)? {
