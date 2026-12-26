@@ -730,8 +730,13 @@ def cmd_run(a):
         resolved.append(e)
     jobs = max(1, int(getattr(a, "jobs", 1) or 1))
     if jobs > 1 and len(resolved) > 1:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(jobs, len(resolved))) as pool:
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(jobs, len(resolved)))
+        try:
             results = list(pool.map(_eval_pkg, resolved))
+        except BaseException:
+            pool.shutdown(wait=True, cancel_futures=True)
+            raise
+        pool.shutdown(wait=True)
     else:
         results = [_eval_pkg(e) for e in resolved]
     ok, bad = [], []

@@ -1504,7 +1504,7 @@ jobs:
           cran_log="$RUNNER_TEMP/cran-gate.log"
           dist_log="$RUNNER_TEMP/dist-test.log"
           (
-            MAKEFLAGS="-j$(nproc)" ROBIGO="$PWD/dist/robigo" \
+            MAKEFLAGS="-j2" ROBIGO="$PWD/dist/robigo" \
               python3 scripts/cran-gate.py run --jobs "$(nproc)"
           ) > "$cran_log" 2>&1 &
           cran_pid=$!
