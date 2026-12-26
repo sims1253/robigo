@@ -1170,9 +1170,14 @@ jobs:
           git config --global --add safe.directory '*'
           base_sha=$(git rev-parse HEAD^1)
           echo "base_sha=$base_sha" >> "$GITHUB_OUTPUT"
-          if [ -n "$(git diff --name-only HEAD^1 -- rust-toolchain.toml .github/ci-image/)" ]; then
+          if [ -n "$(git diff --name-only HEAD^1 -- rust-toolchain.toml .github/ci-image/ scripts/rt-startup.py scripts/scratch.py)" ]; then
             echo "run_id=" >> "$GITHUB_OUTPUT"
-            echo "PR changes toolchain/CI image inputs; building HEAD^1 from source in the PR image" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "PR changes toolchain/CI image/packing-script inputs; building HEAD^1 from source in the PR image" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if ! git show -q "$base_sha":crates/robigo-cli/Cargo.toml | grep -q robigo-rtapi; then
+            echo "run_id=" >> "$GITHUB_OUTPUT"
+            echo "HEAD^1 is pre-flip; building HEAD^1 from source" | tee -a "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           run_id=""
@@ -1218,6 +1223,7 @@ jobs:
         id: reuse
         env:
           BASE_SHA: ${{ steps.lookup.outputs.base_sha }}
+          RUN_ID: ${{ steps.lookup.outputs.run_id }}
         run: |
           if [ -f dist/robigo ] && [ -f dist/rt-trees.tar ]; then
             chmod +x dist/robigo
@@ -1227,6 +1233,9 @@ jobs:
             echo "Reusing main's prebuilt robigo + rt-trees.tar for $BASE_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
           else
             rm -rf dist
+            if [ -n "$RUN_ID" ]; then
+              echo "::warning::download of main's robigo artifact (run $RUN_ID) failed or was incomplete; building HEAD^1 from source" | tee -a "$GITHUB_STEP_SUMMARY"
+            fi
             echo "hit=false" >> "$GITHUB_OUTPUT"
           fi
       # Restore rlapack before checking out HEAD^1 so the action exists even on
