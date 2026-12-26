@@ -1078,8 +1078,9 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
     /// into that shell all the same ([`Cx::restore_env`]): its kind is
     /// then not GNU R's.
     fn peek_env_hashed(&mut self, cx: &mut Cx) -> bool {
-        let key = self.inp.abs_pos();
-        if let Some(h) = self.env_hashed.as_mut().and_then(|m| m.remove(&key)) {
+        if let Some(m) = self.env_hashed.as_mut()
+            && let Some(h) = m.remove(&self.inp.abs_pos())
+        {
             return h;
         }
         let m = self.inp.mark();

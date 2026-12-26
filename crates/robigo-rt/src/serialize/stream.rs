@@ -991,13 +991,11 @@ impl InStream {
     // R: serialize.c:InInteger
     #[inline(always)]
     pub fn integer(&mut self, cx: &mut Cx) -> InResult<i32> {
-        let fmt = self.fmt;
-        if matches!(fmt, Format::Xdr | Format::Binary) && self.pos + 4 <= self.data.len() {
+        if self.fmt == Format::Xdr && self.pos + 4 <= self.data.len() {
             let p = self.pos;
             self.pos = p + 4;
             let b = &self.data[p..p + 4];
-            let v = i32::from_ne_bytes([b[0], b[1], b[2], b[3]]);
-            return Ok(if fmt == Format::Xdr { i32::from_be(v) } else { v });
+            return Ok(i32::from_be_bytes([b[0], b[1], b[2], b[3]]));
         }
         self.integer_slow(cx)
     }
@@ -1016,6 +1014,12 @@ impl InStream {
                 scan_int(w).ok_or_else(|| "read error".into())
             }
             Format::Binary => {
+                if self.pos + 4 <= self.data.len() {
+                    let p = self.pos;
+                    self.pos = p + 4;
+                    let b = &self.data[p..p + 4];
+                    return Ok(i32::from_ne_bytes([b[0], b[1], b[2], b[3]]));
+                }
                 let b = self.in_bytes(cx, 4)?;
                 Ok(i32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
             }
