@@ -12,9 +12,15 @@
 # (scripts/check-exports.py, #1275).
 set -euo pipefail
 cd "$(dirname "$0")/.."
-python3 scripts/check-sexp-safety.py
-python3 scripts/check-address-keys.py
-python3 scripts/check-start-inputs.py
-python3 scripts/check-exports.py
+# Run the four independent Python static checks concurrently before clippy.
+python3 scripts/check-sexp-safety.py & p1=$!
+python3 scripts/check-address-keys.py & p2=$!
+python3 scripts/check-start-inputs.py & p3=$!
+python3 scripts/check-exports.py & p4=$!
+rc=0
+for p in "$p1" "$p2" "$p3" "$p4"; do
+  wait "$p" || rc=1
+done
+[ "$rc" -eq 0 ]
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings

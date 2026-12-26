@@ -17,6 +17,9 @@ cd "$(dirname "$0")/.." || exit 2
 CHECKS=(
   "cargo fmt --check"
   "scripts/lint.sh"
+  # Longest suites first so the parallel pool starts them immediately.
+  "python3 scripts/test-scratch.py"
+  "python3 scripts/test-rt-bc-mutate.py"
   "python3 scripts/test_corpus.py"
   "python3 scripts/test-oracle-diff.py"
   # no tests/rt script changed after its recording (.Rsha), in a second
@@ -29,8 +32,6 @@ CHECKS=(
   "python3 scripts/test-wall13.py"
   "python3 scripts/test-pgo-build.py"
   "python3 scripts/test-prune-target.py"
-  "python3 scripts/test-scratch.py"
-  "python3 scripts/test-rt-bc-mutate.py"
   "python3 scripts/test-heap-image-mutate.py"
   "python3 scripts/test-readme-claims.py"
   "python3 scripts/test-script-modes.py"
