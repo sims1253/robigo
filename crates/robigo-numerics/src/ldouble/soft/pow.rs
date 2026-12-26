@@ -49,12 +49,6 @@ pub(super) const fn ld(m: u64, e2: i32) -> LDouble {
         (m >> 56) as u8,
         se as u8,
         (se >> 8) as u8,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
     ])
 }
 

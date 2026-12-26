@@ -51,7 +51,7 @@ fn split(x: &LDouble) -> (u16, u64) {
 
 #[inline]
 fn join(se: u16, m: u64) -> LDouble {
-    let mut b = [0u8; 16];
+    let mut b = [0u8; 10];
     b[..8].copy_from_slice(&m.to_le_bytes());
     b[8..10].copy_from_slice(&se.to_le_bytes());
     LDouble(b)
@@ -795,4 +795,29 @@ pub fn add_each(acc: &mut [LDouble], xs: &[f64]) {
     for (a, &x) in acc.iter_mut().zip(xs) {
         *a = add(a, &m64(x));
     }
+}
+
+#[inline]
+pub fn add_f64(a: &LDouble, b: f64) -> LDouble {
+    add(a, &m64(b))
+}
+
+#[inline]
+pub fn sub_f64(a: &LDouble, b: f64) -> LDouble {
+    sub(a, &m64(b))
+}
+
+#[inline]
+pub fn mul_f64(a: &LDouble, b: f64) -> LDouble {
+    mul(a, &m64(b))
+}
+
+#[inline]
+pub fn div_f64(a: &LDouble, b: f64) -> LDouble {
+    div(a, &m64(b))
+}
+
+#[inline]
+pub fn cmp_f64(a: &LDouble, b: f64) -> i32 {
+    cmp(a, &from_f64(b))
 }

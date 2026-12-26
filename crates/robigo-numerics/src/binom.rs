@@ -48,13 +48,13 @@ pub fn bd0_462(x: f64, np: f64) -> f64 {
         let d = x - np;
         let mut v = d / (x + np);
         if d != 0.0 && v == 0.0 {
-            let x_ = ldexp(x, -2);
-            let n_ = ldexp(np, -2);
+            let x_ = x * 0.25;
+            let n_ = np * 0.25;
             v = (x_ - n_) / (x_ + n_);
         }
-        let mut s = ldexp(d, -1) * v;
-        if ldexp(s, 1).abs() < DBL_MIN {
-            return ldexp(s, 1);
+        let mut s = (d * 0.5) * v;
+        if (s * 2.0).abs() < DBL_MIN {
+            return s * 2.0;
         }
         let mut ej = x * v;
         v *= v;
@@ -63,7 +63,7 @@ pub fn bd0_462(x: f64, np: f64) -> f64 {
             let s_ = s;
             s += ej / ((j << 1) + 1) as f64;
             if s == s_ {
-                return ldexp(s, 1);
+                return s * 2.0;
             }
         }
         mathlib_warning(format!(

@@ -29,12 +29,12 @@ mod imp {
             /// the result returned in st(0). The output pointer is in a
             /// callee-saved register so that it survives the call.
             pub fn $name(x: &LDouble) -> LDouble {
-                let mut out = LDouble([0; 16]);
-                let xp = x as *const LDouble as *const u8;
-                let op = out.0.as_mut_ptr();
+                let mut out = std::mem::MaybeUninit::<[u8; 10]>::uninit();
+                let xp = x.0.as_ptr();
+                let op = out.as_mut_ptr().cast::<u8>();
                 // SAFETY: the C function of type `long double (long double)`,
                 // called with the stack aligned for it (no `nostack`), its
-                // argument in place and its result popped into `out`.
+                // argument in place and its result popped into all 10 bytes of `out`.
                 unsafe {
                     asm!(
                         "sub rsp, 32",
@@ -48,8 +48,8 @@ mod imp {
                         f = sym $c,
                         clobber_abi("C"),
                     );
+                    LDouble(out.assume_init())
                 }
-                out
             }
         };
     }

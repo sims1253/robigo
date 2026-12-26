@@ -1179,9 +1179,10 @@ fn i_bessel(x: f64, alpha: f64, nb: i32, ize: i32, bo: &mut [f64], ncalc: &mut i
                         let mut cc = bb;
                         bb = aa;
                         if nend > 100 && aa > 1e200 {
-                            cc = ldexp(cc, -900);
-                            bb = ldexp(bb, -900);
-                            sum = ldexp(sum, -900);
+                            const POW2_M900: f64 = f64::from_bits(((1023 - 900) as u64) << 52);
+                            cc *= POW2_M900;
+                            bb *= POW2_M900;
+                            sum *= POW2_M900;
                         }
                         aa = en * bb / x + cc;
                         em -= 1.0;

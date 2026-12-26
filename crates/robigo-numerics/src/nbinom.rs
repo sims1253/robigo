@@ -30,7 +30,7 @@ pub fn dnbinom(x: f64, size: f64, prob: f64, give_log: bool) -> f64 {
     }
     let size = if !size.is_finite() { DBL_MAX } else { size };
     if x < 1e-10 * size {
-        let xx2s = if x < DBL_MAX.sqrt() { ldexp(x * (x - 1.0), -1) / size } else { x * (ldexp(x, -1) / size) };
+        let xx2s = if x < DBL_MAX.sqrt() { (x * (x - 1.0) * 0.5) / size } else { x * ((x * 0.5) / size) };
         r_d_exp(size * prob.ln() + x * (size.ln() + log1p(-prob)) - lgamma1p(x) + log1p(xx2s), give_log)
     } else {
         let p = if give_log {
@@ -77,7 +77,7 @@ pub fn dnbinom_mu_462(x: f64, size: f64, mu: f64, give_log: bool) -> f64 {
     }
     if x < 1e-10 * size {
         let p = if size < mu { (size / (1.0 + size / mu)).ln() } else { (mu / (1.0 + mu / size)).ln() };
-        let xx2s = if x < DBL_MAX.sqrt() { ldexp(x * (x - 1.0), -1) / size } else { x * (ldexp(x, -1) / size) };
+        let xx2s = if x < DBL_MAX.sqrt() { (x * (x - 1.0) * 0.5) / size } else { x * ((x * 0.5) / size) };
         r_d_exp(x * p - mu - lgamma1p(x) + log1p(xx2s), give_log)
     } else {
         let p = if give_log {

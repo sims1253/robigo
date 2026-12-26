@@ -128,6 +128,7 @@ pub struct Rng {
     pub seed: [u32; 628],
     kt_arr_buf: Vec<u32>,
     pub(crate) poisson: Option<crate::rand::PoissonTable>,
+    pub(crate) hyper: Option<Box<crate::hyper::RhyperCache>>,
 }
 
 impl Default for Rng {
@@ -140,6 +141,7 @@ impl Default for Rng {
             seed: [0; 628],
             kt_arr_buf: vec![0; QUALITY],
             poisson: None,
+            hyper: None,
         }
     }
 }
