@@ -198,26 +198,29 @@ mod imp {
     /// `s = init; for x in xs: s += x` with `s` kept on the FPU stack, as
     /// GNU R's C loops do (`fadd m64` loads each double exactly).
     ///
-    /// Loop control is unrolled 4x strictly in-order (zero reassociation) so
+    /// Loop control is unrolled 8x strictly in-order (zero reassociation) so
     /// the x87 rounding sequence is bit-for-bit identical to the 1-at-a-time
-    /// loop while cutting counter/branch instructions by 4x (`#515`).
+    /// loop while cutting counter/branch instructions by 8x (`#515`).
     pub fn sum_from(init: &LDouble, xs: &[f64]) -> LDouble {
         let mut out = MaybeUninit::<[u8; 10]>::uninit();
         x87!(
             "fld tbyte ptr [{i}]",
-            "cmp {n}, 4",
+            "sub {n}, 8",
             "jb 4f",
             "2:",
             "fadd qword ptr [{p}]",
             "fadd qword ptr [{p} + 8]",
             "fadd qword ptr [{p} + 16]",
             "fadd qword ptr [{p} + 24]",
-            "add {p}, 32",
-            "sub {n}, 4",
-            "cmp {n}, 4",
+            "fadd qword ptr [{p} + 32]",
+            "fadd qword ptr [{p} + 40]",
+            "fadd qword ptr [{p} + 48]",
+            "fadd qword ptr [{p} + 56]",
+            "add {p}, 64",
+            "sub {n}, 8",
             "jae 2b",
             "4:",
-            "test {n}, {n}",
+            "add {n}, 8",
             "jz 3f",
             "5:",
             "fadd qword ptr [{p}]",
@@ -612,49 +615,44 @@ mod imp {
     /// Compare: returns -1, 0, 1, or 2 for unordered.
     #[inline]
     pub fn cmp(a: &LDouble, b: &LDouble) -> i32 {
-        let res: i32;
+        let sw: u16;
         x87!(
             "fld tbyte ptr [{b}]",
             "fld tbyte ptr [{a}]",
-            "fucomip st(0), st(1)",
-            "fstp st(0)",
-            "mov {r:e}, 1",
-            "mov {t:e}, -1",
-            "cmovb {r:e}, {t:e}",
-            "mov {t:e}, 0",
-            "cmove {r:e}, {t:e}",
-            "mov {t:e}, 2",
-            "cmovp {r:e}, {t:e}",
+            "fucompp",
+            "fnstsw ax",
             a = in(reg) a.0.as_ptr(),
             b = in(reg) b.0.as_ptr(),
-            r = out(reg) res,
-            t = out(reg) _,
+            out("ax") sw,
         );
-        res
+        // C3=bit 14 (0x4000), C2=bit 10 (0x0400), C0=bit 8 (0x0100)
+        match sw & 0x4500 {
+            0x0000 => 1,  // a > b
+            0x0100 => -1, // a < b
+            0x4000 => 0,  // a == b
+            _ => 2,       // unordered (NaN)
+        }
     }
 
     /// Compare `LDouble` against `f64`: returns -1, 0, 1, or 2 for unordered.
     #[inline]
     pub fn cmp_f64(a: &LDouble, b: f64) -> i32 {
-        let res: i32;
+        let sw: u16;
         x87!(
             "fld qword ptr [{b}]",
             "fld tbyte ptr [{a}]",
-            "fucomip st(0), st(1)",
-            "fstp st(0)",
-            "mov {r:e}, 1",
-            "mov {t:e}, -1",
-            "cmovb {r:e}, {t:e}",
-            "mov {t:e}, 0",
-            "cmove {r:e}, {t:e}",
-            "mov {t:e}, 2",
-            "cmovp {r:e}, {t:e}",
+            "fucompp",
+            "fnstsw ax",
             a = in(reg) a.0.as_ptr(),
             b = in(reg) &b,
-            r = out(reg) res,
-            t = out(reg) _,
+            out("ax") sw,
         );
-        res
+        match sw & 0x4500 {
+            0x0000 => 1,  // a > b
+            0x0100 => -1, // a < b
+            0x4000 => 0,  // a == b
+            _ => 2,       // unordered (NaN)
+        }
     }
 
     // -----------------------------------------------------------------
@@ -1419,6 +1417,32 @@ impl LDouble {
         imp::cmp(self, self) == 2
     }
 
+    /// Convert to `f64`, clamping finite values with `|self| > f64::MAX` to
+    /// `±Inf` (GNU R's `summary.c:rsum` / `rprod` overflow clamp).
+    #[inline]
+    pub fn to_f64_clamped(self) -> f64 {
+        // Biased exponent of f64::MAX is 16383 + 1023 = 0x43fe. Any value
+        // with exponent < 0x43fe has |self| < 2^1023 < f64::MAX (and is
+        // finite and non-NaN), so no clamp check is needed.
+        let exp = u16::from_le_bytes([self.0[8], self.0[9]]) & 0x7fff;
+        if exp < 0x43fe {
+            return self.to_f64();
+        }
+        self.to_f64_clamped_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn to_f64_clamped_slow(self) -> f64 {
+        if self.cmp_f64(f64::MAX) == 1 {
+            f64::INFINITY
+        } else if self.cmp_f64(-f64::MAX) == -1 {
+            f64::NEG_INFINITY
+        } else {
+            self.to_f64()
+        }
+    }
+
     /// Compare: -1, 0, 1, or 2 for unordered.
     #[inline]
     pub(crate) fn cmp_code(&self, other: &LDouble) -> i32 {
@@ -1872,6 +1896,47 @@ mod tests {
                 t += LDouble::from(x) - m;
             }
             assert_eq!(bits(m.sum_dev(xs)), bits(t), "sum_dev n={n}");
+        }
+    }
+
+    #[test]
+    fn to_f64_clamped_boundaries() {
+        let ref_clamped = |x: LDouble| {
+            if x > LDouble::from_f64(f64::MAX) {
+                f64::INFINITY
+            } else if x < LDouble::from_f64(-f64::MAX) {
+                f64::NEG_INFINITY
+            } else {
+                x.to_f64()
+            }
+        };
+        // Just above f64::MAX (within 0.5 ulp, where to_f64() rounds back down
+        // to f64::MAX while to_f64_clamped() must return +/-Inf).
+        let eps_hi = LDouble::from_f64(f64::from_bits(0x7c80_0000_0000_0000)); // 2^969 = 0.25 * ulp(f64::MAX)
+        let just_over = LDouble::from_f64(f64::MAX) + eps_hi;
+        let just_under = LDouble::from_f64(-f64::MAX) - eps_hi;
+        let cases = [
+            LDouble::ZERO,
+            LDouble::from_f64(-0.0),
+            LDouble::from_f64(1.5),
+            LDouble::from_f64(-1.5),
+            LDouble::from_f64(f64::MIN_POSITIVE),
+            LDouble::from_f64(f64::MAX),
+            LDouble::from_f64(-f64::MAX),
+            just_over,
+            just_under,
+            LDouble::from_f64(f64::MAX) * 2.0,
+            LDouble::from_f64(-f64::MAX) * 2.0,
+            LDouble::from_f64(f64::INFINITY),
+            LDouble::from_f64(f64::NEG_INFINITY),
+            LDouble::from_f64(f64::NAN),
+            LDouble::from_f64(f64::from_bits(0x7ff0_0000_0000_07a2)), // NA_REAL
+        ];
+        assert_eq!(just_over.to_f64(), f64::MAX);
+        assert_eq!(just_over.to_f64_clamped(), f64::INFINITY);
+        assert_eq!(just_under.to_f64_clamped(), f64::NEG_INFINITY);
+        for x in cases {
+            assert_eq!(x.to_f64_clamped().to_bits(), ref_clamped(x).to_bits());
         }
     }
 }
