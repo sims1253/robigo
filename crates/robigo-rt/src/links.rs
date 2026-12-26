@@ -372,6 +372,8 @@ impl Linked {
     #[inline(always)]
     pub fn release(mut self) {
         self.drop_links();
+        // (`held` is `Held::Done` now, which owns nothing: this skips only
+        // `Drop`'s second look at it)
         std::mem::forget(self);
     }
 

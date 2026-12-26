@@ -658,6 +658,14 @@ pub(crate) fn sort_vector_in_place(cx: &mut Cx, x: Root<'_>, decreasing: bool) -
     if is_alt {
         return Err(not_yet(cx, "sortVector on ALTREP"));
     }
+    if matches!(ty, LGLSXP | INTSXP | REALSXP | STRSXP) {
+        // (written through `DATAPTR`: a wrapper forgets its order)
+        // SAFETY: a live standard vector.
+        unsafe { sx.clear_sorted_meta() };
+    }
+    if ty == STRSXP {
+        cx.invalidate_name_cache(sx);
+    }
     match ty {
         LGLSXP | INTSXP => {
             // SAFETY: live standard LGLSXP/INTSXP of length `n`.
@@ -805,6 +813,9 @@ fn copy_vector_impl(cx: &mut Cx, dst: Root<'_>, src: Root<'_>, byrow: Option<(us
                 let sv = src_std.bind(cx).as_vector::<Char<'_>>().unwrap();
                 (0..nt).map(|i| sv.get(i).as_ref().sexp()).collect()
             };
+            // SAFETY: a live standard vector.
+            unsafe { ds.clear_sorted_meta() };
+            cx.invalidate_name_cache(ds);
             // SAFETY: live standard STRSXP of length `ns`; no safepoints in loop.
             let ddata = unsafe { ds.std_data().cast::<Sexp>() };
             for k in 0..ns {
@@ -828,6 +839,13 @@ fn copy_vector_impl(cx: &mut Cx, dst: Root<'_>, src: Root<'_>, byrow: Option<(us
     } else {
         dst.bind(cx).sexp()
     };
+    if matches!(dt, LGLSXP | INTSXP | REALSXP | STRSXP) {
+        // SAFETY: a live standard vector.
+        unsafe { ds.clear_sorted_meta() };
+    }
+    if dt == STRSXP {
+        cx.invalidate_name_cache(ds);
+    }
     match dt {
         LGLSXP => {
             let vals: Vec<i32> = {

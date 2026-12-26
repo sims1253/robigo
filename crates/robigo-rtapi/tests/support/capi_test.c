@@ -1681,3 +1681,11 @@ SEXP rt_ge_set_raw_short_names(SEXP x, SEXP short_names)
     UNPROTECT(1);
     return x;
 }
+
+/* (Defn.h's, in no installed header) */
+extern void Rf_sortVector(SEXP, Rboolean);
+SEXP rt_sort_vector_call(SEXP x, SEXP decreasing)
+{
+    Rf_sortVector(x, (Rboolean) asLogical(decreasing));
+    return x;
+}

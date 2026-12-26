@@ -24,3 +24,5 @@ print(anyNA(wrapped())); print(anyNA(compiler::cmpfun(wrapped)()))
 x <- s(c("b", "a", "c")); x[1] <- "z"; chk(x); x[[2]] <- "y"; chk(x)
 x <- s(c(3, 1, 2)) * -1; chk(x); x <- -s(c(3, 1, 2)); chk(x)
 x <- s(c(3, 1, 2)); y <- x; y[1] <- 10; chk(x); chk(y)
+# the loop variable, one vector for every step
+for (i in c(1, NA)) { if (!is.na(i)) .Internal(wrap_meta(i, 1L, 1L)); print(anyNA(i)) }

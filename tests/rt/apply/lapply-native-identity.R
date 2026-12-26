@@ -20,3 +20,8 @@ print(same(function(x) if (x > 10) x else x + 1L))
 print(same(function(x) { y <- x; y }))
 print(same(function(x) as.integer(x)))
 print(same(function(x) x, x = seq(0.5, 1000, by = 0.5)))
+# a logical constant is the shared R_TrueValue, R_FalseValue or
+# R_LogicalNAValue
+print(same(function(x) TRUE)[2])
+print(same(function(x) if (x > 10) NA else FALSE)[2])
+print(same(function(x) { y <- FALSE; y })[2])

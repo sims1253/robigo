@@ -311,7 +311,8 @@ fn rest_vector(cx: &mut Cx, act: &Act, r: &Rest, out: robigo_rtcore::Out<'_>) ->
                     LGLSXP | INTSXP => 4,
                     REALSXP => 8,
                     CPLXSXP => 16,
-                    _ => 1,
+                    RAWSXP => 1,
+                    _ => unreachable!("robigo: `plain` admits atomic vectors only"),
                 };
                 std::ptr::copy_nonoverlapping(seq.std_data().add(r.next * size), v.std_data(), r.left * size);
             }

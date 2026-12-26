@@ -669,7 +669,7 @@ impl Sexp {
 
     /// Record `wrap_meta` sortedness and `no_na` metadata on a non-ALTREP,
     /// non-immortal, non-frozen standard atomic vector (`LGLSXP`, `INTSXP`,
-    /// `REALSXP`, or `STRSXP`).
+    /// `REALSXP`, or `STRSXP`) of two elements or more.
     ///
     /// # Safety
     /// `self` must be a live standard vector.
@@ -680,6 +680,11 @@ impl Sexp {
         // from all other `extra::vector` and `TYPE_BLIND` bits.
         unsafe {
             if !self.may_carry_wrap_meta() || (self.flags() & (flags::IMMORTAL | flags::FROZEN)) != 0 {
+                return;
+            }
+            // (nothing to gain for one element, and the code that writes a
+            // variable's scalar anew in place need not reset it)
+            if self.std_len() < 2 {
                 return;
             }
             let code = srt.map_or(0, Sortedness::code);

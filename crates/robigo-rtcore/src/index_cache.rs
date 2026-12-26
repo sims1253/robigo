@@ -421,7 +421,7 @@ impl Cx {
     }
 
     #[inline(always)]
-    pub(crate) fn invalidate_name_cache(&self, x: Sexp) {
+    pub fn invalidate_name_cache(&self, x: Sexp) {
         let iso = self.iso();
         if iso.has_name_cache.get() {
             self.invalidate_name_cache_cold(x);

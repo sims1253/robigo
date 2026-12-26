@@ -1710,6 +1710,55 @@ unsafe fn native_reachable(v: &View) -> Vec<bool> {
     reachable
 }
 
+/// Whether every reachable `GetVar` of a frame slot reads a variable that is
+/// an argument or assigned on every path there: otherwise the read may find
+/// the variable of an enclosing frame, or none.
+///
+/// # Safety
+/// `v` views a live code object, unmoved during the scan, whose reachable
+/// `GetVar` and `SetVar` name slots `<= nslots`.
+unsafe fn slots_assigned(v: &View, nargs: usize, nslots: usize) -> bool {
+    if nslots > 64 {
+        return false;
+    }
+    let args = (1u64 << nargs) - 1;
+    // the slots assigned on every path to an instruction found so far
+    let mut at: Vec<Option<u64>> = vec![None; v.nins];
+    at[0] = Some(args);
+    let mut work = vec![0usize];
+    while let Some(pc) = work.pop() {
+        // SAFETY: `pc < v.nins`.
+        let ins = unsafe { v.at(pc) };
+        let mut set = at[pc].expect("robigo: a visited instruction");
+        if ins.op == Op::SetVar && ins.f != 0 {
+            set |= 1 << (ins.f - 1);
+        }
+        let mut go = |tgt: usize| {
+            if tgt < v.nins {
+                let new = at[tgt].map_or(set, |old| old & set);
+                if at[tgt] != Some(new) {
+                    at[tgt] = Some(new);
+                    work.push(tgt);
+                }
+            }
+        };
+        match ins.op {
+            Op::Jmp | Op::BackJmp => go(ins.target()),
+            Op::BrFalse | Op::AndOr1 => {
+                go(pc + 1);
+                go(ins.target());
+            }
+            Op::Ret | Op::Return => {}
+            _ => go(pc + 1),
+        }
+    }
+    (0..v.nins).all(|pc| {
+        // SAFETY: `pc < v.nins`.
+        let ins = unsafe { v.at(pc) };
+        ins.op != Op::GetVar || ins.f == 0 || at[pc].is_none_or(|set| set & (1 << (ins.f - 1)) != 0)
+    })
+}
+
 /// Quick static structural scan: true iff `fun`/`code` has 1..=MAX_ARGS
 /// non-dots formals, only ops Tier 1 closures support, and at least one
 /// `Op::Call` or `Op::BackJmp`. Runs BEFORE `ensure_engine` so ineligible
@@ -2540,6 +2589,12 @@ unsafe fn analyze_closure(
         return Err(RejectReason::NoLoopOrRec);
     }
 
+    // SAFETY: the code object is live and unmoved during analysis; the first
+    // pass checked the slots.
+    if !unsafe { slots_assigned(&v, nargs, nslots) } {
+        return Err(RejectReason::UnsupportedType);
+    }
+
     // Second pass: fixed-point type inference over registers, locals, and return type.
     // For self-recursive calls, iterate assuming `ret_ty` starts as `arg_types[0]` (or inferred from base case).
     let mut ret_ty: Option<JType> = None;
@@ -2920,8 +2975,9 @@ unsafe fn analyze_closure(
                 let fresh_result = !ret_regs.is_empty() && ret_regs.iter().all(|&r| !reg_may_be_input[r]);
                 // Which registers and variables may hold an object that
                 // outlives the call: a free variable's value or what a call
-                // returned, wherever it is copied to. (A scalar constant is a
-                // new object each time: bcEval's LDCONST unboxes it.)
+                // returned, wherever it is copied to. (bcEval's LDCONST unboxes
+                // a scalar constant: a number is a new object each time, a
+                // logical the shared `R_TrueValue` and the like.)
                 let mut reg_kept = vec![false; v.nregs];
                 let mut slot_kept = vec![false; nslots];
                 loop {
@@ -2936,6 +2992,10 @@ unsafe fn analyze_closure(
                         let (a, b) = (ins.a as usize, ins.b as usize);
                         match ins.op {
                             Op::Call => mark(&mut reg_kept[a], true),
+                            // SAFETY: a live constant of the code.
+                            Op::LdConst | Op::LdScalar if unsafe { v.k(ins.e).typ() } == LGLSXP => {
+                                mark(&mut reg_kept[a], true);
+                            }
                             Op::GetVar => {
                                 let kept = ins.f == 0 || slot_kept[ins.f as usize - 1];
                                 mark(&mut reg_kept[a], kept);
