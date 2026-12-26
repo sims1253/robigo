@@ -950,7 +950,9 @@ pub(crate) unsafe fn install<'a>(
     core.late.boundary = t.list(t.late_boundary).map(obj).collect();
     core.late.fetched = t.list(t.late_fetched).map(obj).collect();
     core.path_snapshot = t.path.map(|p| t.list(p).map(|a| tr(a) as usize).collect());
-    core.precious = t.list(t.precious).map(obj).collect();
+    for a in t.list(t.precious) {
+        core.precious.insert(obj(a));
+    }
     core.arena_nodes = s[5] as usize;
     core.boundary_done = s[1] != 0;
     // the image's ordinary objects load young: unmarked, their barrier not
@@ -1313,12 +1315,13 @@ impl Core {
             for x in sh.all() {
                 w.reach(self, x)?;
             }
+            let precious_keys: Vec<Sexp> = self.precious.keys().collect();
             for &x in root_vals
                 .iter()
                 .chain(&frozen)
                 .chain(&logged)
                 .chain(pins.iter().map(|p| &p.0))
-                .chain(&self.precious)
+                .chain(&precious_keys)
                 .chain(&self.late.boundary)
                 .chain(&installed)
                 .chain(&weak_refs)
@@ -1718,7 +1721,17 @@ impl Core {
             |xs: &[Sexp]| -> Vec<u64> { xs.iter().filter(|x| map.contains_key(&x.addr())).map(|&x| to(x)).collect() };
         tw.words(&root_vals.iter().map(|&r| to(r)).collect::<Vec<_>>());
         tw.words(&kept(&logged));
-        tw.words(&kept(&self.precious));
+        let mut precious_words: Vec<u64> = Vec::new();
+        for (x, count) in self.precious.iter() {
+            if map.contains_key(&x.addr()) {
+                let w = to(x);
+                for _ in 0..count {
+                    precious_words.push(w);
+                }
+            }
+        }
+        precious_words.sort_unstable();
+        tw.words(&precious_words);
         tw.word(pins.len() as u64);
         for &(p, c) in &pins {
             tw.raw(&[to(p), c as u64]);

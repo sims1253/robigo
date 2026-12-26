@@ -1148,9 +1148,12 @@ impl Residues {
     }
 
     fn push(&self, r: Residue) {
-        // SAFETY: a shared access that ends with this call; nothing it calls
-        // reaches the list (a collection runs with no `&EnvState` in use).
-        unsafe { (*self.list.get()).push(r) }
+        // SAFETY: `r.frame` is a live slot frame whose header marks residue
+        // presence before inserting; the list borrow ends with this call.
+        unsafe {
+            r.frame.set_extra(r.frame.extra() | layout::HAS_RESIDUES);
+            (*self.list.get()).push(r);
+        }
     }
 
     fn find(
@@ -1159,6 +1162,11 @@ impl Residues {
         index: u32,
         ghost: impl FnOnce(&Residue) -> Result<Sexp, NeedGc>,
     ) -> Result<Sexp, NeedGc> {
+        // SAFETY: `frame` is a live slot frame; no entry exists for it unless
+        // `HAS_RESIDUES` is set.
+        if unsafe { frame.extra() } & layout::HAS_RESIDUES == 0 {
+            return Ok(Sexp::NULL);
+        }
         // SAFETY: as in `push`; `ghost` makes a promise from the entry's
         // words without reaching the list.
         let v = unsafe { &mut *self.list.get() };
@@ -1187,6 +1195,10 @@ impl Residues {
     /// null for a retired argument not yet made a promise (`find` makes
     /// it); None without one.
     pub(crate) fn promise_of(&self, frame: Sexp, index: u32) -> Option<Sexp> {
+        // SAFETY: `frame` is a live slot frame.
+        if unsafe { frame.extra() } & layout::HAS_RESIDUES == 0 {
+            return None;
+        }
         // SAFETY: as in `push`; read only.
         let v = unsafe { &*self.list.get() };
         v.iter().find(|r| r.frame == frame && r.index == index && r.target.is_null()).map(|r| r.promise)
@@ -1195,6 +1207,10 @@ impl Residues {
     /// A retired argument's promise completed with `val` (its environment
     /// already released by the force).
     fn complete(&self, frame: Sexp, index: u32, val: Sexp) {
+        // SAFETY: `frame` is a live slot frame.
+        if unsafe { frame.extra() } & layout::HAS_RESIDUES == 0 {
+            return;
+        }
         // SAFETY: as in `push`; `val` is live.
         let v = unsafe { &mut *self.list.get() };
         if let Some(r) = v
@@ -1209,6 +1225,10 @@ impl Residues {
     }
 
     fn keep_env(&self, frame: Sexp, index: u32, env: Sexp) {
+        // SAFETY: `frame` is a live slot frame.
+        if unsafe { frame.extra() } & layout::HAS_RESIDUES == 0 {
+            return;
+        }
         // SAFETY: as in `push`.
         let v = unsafe { &mut *self.list.get() };
         if let Some(r) = v
@@ -1276,6 +1296,10 @@ impl Residues {
     }
 
     pub(super) fn remove_alias(&self, method: Sexp, index: u32) -> Option<(Sexp, u32)> {
+        // SAFETY: `method` is a live slot frame.
+        if self.aliases.get() == 0 || unsafe { method.extra() } & layout::HAS_RESIDUES == 0 {
+            return None;
+        }
         // SAFETY: as in `push`.
         let v = unsafe { &mut *self.list.get() };
         let at = v.iter().rposition(|r| r.frame == method && r.index == index && !r.target.is_null())?;
@@ -1285,6 +1309,9 @@ impl Residues {
     }
 
     pub(super) fn targeted(&self, target: Sexp, tindex: u32) -> bool {
+        if self.aliases.get() == 0 {
+            return false;
+        }
         // SAFETY: as in `push`; read only.
         let v = unsafe { &*self.list.get() };
         v.iter().any(|r| r.target == target && r.tindex == tindex)
@@ -1294,6 +1321,9 @@ impl Residues {
     /// alias (the method's frame and slot) to `each`, which must not reach
     /// the list.
     pub(super) fn take_targeting(&self, target: Sexp, tindex: u32, mut each: impl FnMut(Sexp, u32)) {
+        if self.aliases.get() == 0 {
+            return;
+        }
         // SAFETY: as in `push`; `each` does not reach the list.
         let v = unsafe { &mut *self.list.get() };
         for r in v.extract_if(.., |r| r.target == target && r.tindex == tindex) {
@@ -1303,6 +1333,9 @@ impl Residues {
     }
 
     pub(super) fn alias_of(&self, method: Sexp) -> Option<(u32, Sexp, u32)> {
+        if self.aliases.get() == 0 {
+            return None;
+        }
         // SAFETY: as in `push`; read only.
         let v = unsafe { &*self.list.get() };
         v.iter().rev().find(|r| r.frame == method && !r.target.is_null()).map(|r| (r.index, r.target, r.tindex))
@@ -1480,6 +1513,25 @@ impl Cx {
     #[inline]
     pub fn end_call(&mut self, frame: Root<'_>, normal: bool) {
         let f = frame.bind(self).sexp();
+        // SAFETY: a rooted slot frame; a header bit read/write.
+        let ex = unsafe { f.extra() };
+        if ex & layout::HAS_RESIDUES == 0 {
+            // SAFETY: as above.
+            unsafe { f.set_extra(ex & !layout::CALL_LIVE) };
+        } else {
+            self.end_call_with_residues(frame, normal);
+        }
+        #[cfg(debug_assertions)]
+        {
+            let f = frame.bind(self).sexp();
+            assert!(!self.iso().envs().residues.any_alias_of(f), "robigo: an alias outlived its method's call");
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn end_call_with_residues(&mut self, frame: Root<'_>, normal: bool) {
+        let f = frame.bind(self).sexp();
         let iso = self.iso();
         // SAFETY: a rooted environment; the entries' objects are rooted by
         // the list until taken, and nothing below collects.
@@ -1509,11 +1561,9 @@ impl Cx {
         if aliases {
             self.end_aliases(frame.bind(self).sexp());
         }
-        #[cfg(debug_assertions)]
-        {
-            let f = frame.bind(self).sexp();
-            assert!(!self.iso().envs().residues.any_alias_of(f), "robigo: an alias outlived its method's call");
-        }
+        let f = frame.bind(self).sexp();
+        // SAFETY: all residues and aliases of `f` have been removed above.
+        unsafe { f.set_extra(f.extra() & !layout::HAS_RESIDUES) };
     }
 }
 

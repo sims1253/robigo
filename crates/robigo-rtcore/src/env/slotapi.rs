@@ -406,18 +406,40 @@ impl Cx {
             out.set(self, nil);
             return Ok(());
         }
-        // every slot an object first (each may allocate and collect)
+        // every bound slot an object first (each may allocate and collect);
+        // scan inline slots then overflow once in O(N) instead of rebuilding
+        // and sorting `frame::bindings` per pending slot.
+        // SAFETY: `env` is a rooted slot frame.
+        let cap = unsafe { layout::capacity(env.bind(self).sexp()) };
+        for index in 0..cap {
+            let r = env.bind(self).sexp();
+            let sl = SlotRef { owner: r, index };
+            // SAFETY: `r` is a rooted slot frame and `index < cap`.
+            let k = unsafe { sl.kind() };
+            if !matches!(k, UNBOUND | VALUE | ACTIVE | CELL) {
+                self.ensure_object(sl)?;
+            }
+        }
+        let mut idx = 0usize;
         loop {
             let iso = self.iso();
             let r = env.bind(self).sexp();
-            // SAFETY: a rooted slot frame, read without running code.
-            let pending =
-                unsafe { frame::bindings(r, iso.nil).into_iter().find(|s| !matches!(s.kind(), VALUE | ACTIVE | CELL)) };
-            match pending {
-                Some(s) => {
-                    self.ensure_object(s)?;
-                }
-                None => break,
+            // SAFETY: `r` is a rooted slot frame.
+            let b = unsafe { layout::get(r, layout::OFF_OVERFLOW) };
+            if b == iso.nil {
+                break;
+            }
+            // SAFETY: `b` is a live overflow block of `r`.
+            let n = unsafe { layout::counter(b) as usize };
+            if idx >= n {
+                break;
+            }
+            let sl = SlotRef { owner: b, index: idx };
+            idx += 1;
+            // SAFETY: `b` is a live overflow block and `sl.index < n`.
+            let k = unsafe { sl.kind() };
+            if !matches!(k, UNBOUND | VALUE | ACTIVE | CELL) {
+                self.ensure_object(sl)?;
             }
         }
         self.build(out, |cx| {

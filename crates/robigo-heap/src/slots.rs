@@ -79,7 +79,7 @@ pub const META_STAMP: u64 = 0xFFFF_FFFF;
 /// is still running ([`crate::extra::env::CALL_LIVE`], in the environment's
 /// `extra` map, so none overlaps another; it was 1 << 4 here, which is
 /// `extra::SEEN_BY_C`).
-pub use crate::extra::env::CALL_LIVE;
+pub use crate::extra::env::{CALL_LIVE, HAS_RESIDUES};
 
 #[inline]
 pub const fn frame_cells(capacity: usize) -> usize {

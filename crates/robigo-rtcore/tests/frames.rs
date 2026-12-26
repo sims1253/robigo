@@ -1394,3 +1394,96 @@ fn growable_locked_binding_saturates_refcnt_on_every_read_path() {
         cx.unlock_binding(bx, base).unwrap();
     });
 }
+
+#[test]
+fn large_slot_frame_shape_snapshot_and_lock_environment() {
+    let mut iso = iso();
+    let cx = iso.cx();
+    cx.scope(|cx, s| {
+        let g = s.root(cx, cx.global_env());
+        let names: Vec<String> = (0..128).map(|i| format!("arg_{i}")).collect();
+        let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let sh = shape(cx, s, &name_refs);
+
+        let expr = s.root(cx, cx.alloc_copy(&[42i32]).unwrap().finish());
+        let args: Vec<SlotInit<'_>> = (0..128)
+            .map(|i| {
+                if i % 3 == 0 {
+                    SlotInit::Default(expr)
+                } else if i % 3 == 1 {
+                    SlotInit::Delayed { expr, value: None, bytecode: false }
+                } else {
+                    SlotInit::Value(expr)
+                }
+            })
+            .collect();
+
+        let fo = s.out(cx);
+        let f = fo.root();
+        cx.new_closure_frame(sh, g, g, &args, fo).unwrap();
+        // Add overflow bindings too (including an unboxed scalar).
+        for j in 0..16 {
+            let ov = sym(cx, s, &format!("ov_{j}"));
+            cx.define_scalar(ov, robigo_rtcore::Scalar::Int(j), f).unwrap();
+        }
+        // Snapshot materializes every delayed/scalar slot in inline + overflow.
+        let snap_out = s.out(cx);
+        let snap = snap_out.root();
+        cx.frame_snapshot(f, snap_out).unwrap();
+        let mut count = 0usize;
+        let mut cur = snap.bind(cx);
+        while let Some(p) = cur.as_cons() {
+            count += 1;
+            cur = p.cdr();
+        }
+        assert_eq!(count, 128 + 16, "frame_snapshot must include all inline + overflow bindings");
+
+        // Also verify lock_environment on a fresh large delayed slot frame.
+        let fo2 = s.out(cx);
+        let f2 = fo2.root();
+        cx.new_closure_frame(sh, g, g, &args, fo2).unwrap();
+        cx.lock_environment(f2, true).unwrap();
+        for name in &names {
+            let sy = sym(cx, s, name);
+            assert!(cx.binding_is_locked(sy, f2).unwrap());
+        }
+    });
+}
+
+#[test]
+fn ls_baseenv_and_builtin_symbols_filter_before_sort() {
+    let mut iso = iso();
+    let cx = iso.cx();
+    cx.scope(|cx, s| {
+        let base = s.root(cx, cx.base_env());
+        let v = s.root(cx, cx.alloc_copy(&[1i32]).unwrap().finish());
+        let kept_a = sym(cx, s, "robigo_base_a");
+        let kept_dot = sym(cx, s, ".robigo_base_dot");
+        cx.define_var(kept_a, v, base).unwrap();
+        cx.define_var(kept_dot, v, base).unwrap();
+
+        // Intern 2,000 unrelated symbols that are NOT bound in baseenv().
+        for i in 0..2000 {
+            let _ = cx.install(format!("robigo_extra_sym_{i}").as_bytes()).unwrap();
+        }
+        let ls_no_dots = s.out(cx);
+        let r1 = ls_no_dots.root();
+        cx.ls_internal(base, false, ls_no_dots).unwrap();
+        let v1 = r1.bind(cx).as_vector::<robigo_rtcore::Char<'_>>().unwrap();
+        let names1: Vec<String> =
+            (0..v1.len()).map(|i| String::from_utf8_lossy(v1.get(i).bytes()).into_owned()).collect();
+        assert!(names1.contains(&String::from("robigo_base_a")));
+        assert!(!names1.contains(&String::from(".robigo_base_dot")));
+        assert!(!names1.iter().any(|n| n.starts_with("robigo_extra_sym_")));
+
+        let ls_all = s.out(cx);
+        let r2 = ls_all.root();
+        cx.ls_internal(base, true, ls_all).unwrap();
+        let v2 = r2.bind(cx).as_vector::<robigo_rtcore::Char<'_>>().unwrap();
+        let names2: Vec<String> =
+            (0..v2.len()).map(|i| String::from_utf8_lossy(v2.get(i).bytes()).into_owned()).collect();
+        assert!(names2.contains(&String::from("robigo_base_a")));
+        assert!(names2.contains(&String::from(".robigo_base_dot")));
+        assert!(!names2.iter().any(|n| n.starts_with("robigo_extra_sym_")));
+    });
+}

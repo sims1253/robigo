@@ -583,3 +583,46 @@ fn deep_duplicate_does_not_trace_nested_children() {
         assert!(!dup_child.rtrace(), "deep duplicate must not propagate RTRACE to nested children");
     });
 }
+
+#[test]
+fn minor_gc_decrements_debug_and_rtrace_counts_when_young_objects_die() {
+    let mut iso = OwnedIsolate::new();
+    let cx = iso.cx();
+    // Run initial major GC so subsequent safepoints can run as minor GCs.
+    cx.collect();
+    cx.scope(|cx, s| {
+        // Keep one live traced vector and one ephemeral young traced vector.
+        let kept = s.root(cx, cx.alloc_copy(&[1i32, 2, 3]).unwrap().finish());
+        cx.set_rtrace(kept.bind(cx), true);
+        assert!(cx.any_rtrace());
+
+        {
+            let tmp = cx.alloc_copy(&[4i32, 5, 6]).unwrap().finish();
+            cx.set_rtrace(tmp.into(), true);
+            // `tmp` is unrooted after this inner block.
+        }
+        // Allocate enough young garbage (~20 MiB, > GNU R's 6 MiB initial v_size)
+        // to trigger minor GC(s) (or major under ROBIGO_GC_MOVE=1).
+        for _ in 0..350_000 {
+            let _ = cx.alloc_copy(&[0i32; 16]);
+            cx.safepoint(robigo_heap::Safepoint::PollAlloc).unwrap();
+        }
+        // `kept` is still alive and traced.
+        assert!(cx.any_rtrace(), "kept traced object must keep any_rtrace() true");
+        cx.set_rtrace(kept.bind(cx), false);
+        assert!(!cx.any_rtrace(), "once tmp was collected and kept untraced, any_rtrace() must be false");
+
+        // Also test a young debugged closure (with both rdebug and rstep) collected by minor GC.
+        {
+            let clo = cx.closure(cx.nil(), cx.nil(), cx.global_env()).unwrap();
+            cx.set_rdebug(clo, true);
+            cx.set_rstep(clo, true);
+            assert!(cx.any_debug());
+        }
+        for _ in 0..350_000 {
+            let _ = cx.alloc_copy(&[0i32; 16]);
+            cx.safepoint(robigo_heap::Safepoint::PollAlloc).unwrap();
+        }
+        assert!(!cx.any_debug(), "minor-collected debug/step closure must clear any_debug() without explicit gc()");
+    });
+}
