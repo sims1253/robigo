@@ -617,6 +617,8 @@ pub struct RtState {
     pub syms: Syms,
     #[persist(rebuild = "Vec::new()")]
     pub defs: Vec<PrimDef>,
+    #[persist(rebuild = "0")]
+    pub eval_prim: usize,
     pub objs: Vec<Global>,
     pub names: Vec<Sexp>,
     #[persist(rebuild = "BySym::default()")]

@@ -257,15 +257,25 @@ fn eval_keep_vis(cx: &mut Cx, call: Root<'_>, env: Root<'_>) -> RResult<()> {
     r
 }
 
+fn eval_call_keep_vis(cx: &mut Cx, call: Root<'_>, env: Root<'_>) -> RResult<()> {
+    let vis = cx.visible();
+    let r = cx.scope(|cx, s| {
+        let o = s.out(cx);
+        crate::apply::eval_call(cx, call, env, o)
+    });
+    cx.set_visible(vis);
+    r
+}
+
 fn base_quote<'s>(cx: &mut Cx, s: Scope<'s>, call: Option<Root<'_>>) -> RResult<Root<'s>> {
-    let dc = sym(cx, s, b"::")?;
-    let base = sym(cx, s, b"base")?;
-    let quote = sym(cx, s, b"quote")?;
     let o = s.out(cx);
     let r = o.root();
     cx.build(o, |cx| {
         let nil = cx.nil();
-        let qfun = cx.lcons(dc.bind(cx), cx.cons(base.bind(cx), cx.cons(quote.bind(cx), nil)?)?)?;
+        let dc = cx.sym(RSym::DoubleColon).as_ref();
+        let base = cx.sym(RSym::Base).as_ref();
+        let quote = cx.sym(RSym::Quote).as_ref();
+        let qfun = cx.lcons(dc, cx.cons(base, cx.cons(quote, nil)?)?)?;
         let c = call.map_or(nil, |c| c.bind(cx));
         cx.lcons(qfun, cx.cons(c, nil)?)
     })?;
@@ -405,7 +415,7 @@ pub fn warning_condition_hook(cx: &mut Cx, call: Option<Root<'_>>, c: &robigo_rt
         let env = o.root();
         cx.build(o, |cx| cx.new_env(ns.bind(cx), false, 0))?;
         cx.define_var(cond_sym, cond, env)?;
-        eval_keep_vis(cx, expr, env)
+        eval_call_keep_vis(cx, expr, env)
     })
 }
 
@@ -502,7 +512,7 @@ fn signal_condition_c(cx: &mut Cx, cond: Root<'_>, call: Option<Root<'_>>, exit_
                         })?;
                         let g = s.root(cx, cx.global_env());
                         let o = s.out(cx);
-                        crate::eval(cx, hcall, g, o)
+                        crate::apply::eval_call(cx, hcall, g, o)
                     })();
                     if let Err(e) = r {
                         return Some(e);
@@ -560,7 +570,7 @@ fn signal_error(cx: &mut Cx, call: Option<Root<'_>>, msg: &[u8]) -> Option<RErro
                     })?;
                     let base = s.root(cx, cx.base_env());
                     let o = s.out(cx);
-                    crate::eval(cx, hcall, base, o)
+                    crate::apply::eval_call(cx, hcall, base, o)
                 })();
                 match r {
                     Ok(()) => Some(Some(None)),
@@ -1307,7 +1317,7 @@ pub fn warning_hook(cx: &mut Cx, call: Option<Root<'_>>, msg: &[u8]) -> RResult<
     let msg = robigo_rtcore::c_str_bytes(msg);
     let hooked = cx.scope(|cx, s| -> RResult<bool> {
         let hooksym = sym(cx, s, b".signalSimpleWarning")?;
-        let quote = sym(cx, s, b"quote")?;
+        let quote = s.root(cx, cx.sym(RSym::Quote).as_ref());
         if !base_bound(cx, hooksym) || !base_bound(cx, quote) {
             return Ok(false);
         }
@@ -1322,7 +1332,7 @@ pub fn warning_hook(cx: &mut Cx, call: Option<Root<'_>>, msg: &[u8]) -> RResult<
             cx.lcons(hooksym.bind(cx), a)
         })?;
         let base = s.root(cx, cx.base_env());
-        eval_keep_vis(cx, hcall, base)?;
+        eval_call_keep_vis(cx, hcall, base)?;
         Ok(true)
     })?;
     if hooked {
@@ -1765,8 +1775,8 @@ pub fn do_reset_cond_hands(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Ro
 fn find_condition_handler<'g>(cx: &'g Cx, cond: Ref<'g>) -> Option<Ref<'g>> {
     let classes = robigo_rtbuiltins::attrib::get_value(cond, b"class")?;
     let classes = classes.as_vector::<Char<'_>>().filter(|_| classes.sexptype() == STRSXP)?;
-    let names: Vec<&[u8]> = (0..classes.len()).map(|i| classes.get(i).bytes()).collect();
-    find_handler(cx, |c| names.contains(&c))
+    let n = classes.len();
+    find_handler(cx, |c| (0..n).any(|i| classes.get(i).bytes() == c))
 }
 
 // R: errors.c:do_signalCondition
@@ -1799,7 +1809,7 @@ pub fn do_signal_condition(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Ro
                 })?;
                 let g = s.root(cx, cx.global_env());
                 let o = s.out(cx);
-                crate::eval(cx, hcall, g, o)?;
+                crate::apply::eval_call(cx, hcall, g, o)?;
             } else {
                 let ec = (ecall.bind(cx).sexptype() != NILSXP).then_some(ecall);
                 return Err(goto_exiting_handler(cx, cond, ec, entry));
@@ -2029,7 +2039,7 @@ pub fn eval_trycatch_callback(cx: &mut Cx, addr: Root<'_>, conds: Root<'_>, fin:
         let g = s.root(cx, cx.global_env());
         // evalKeepVis
         let vis = cx.visible();
-        let r = crate::eval(cx, call, g, out);
+        let r = crate::apply::eval_call(cx, call, g, out);
         cx.set_visible(vis);
         r
     })
@@ -2135,7 +2145,7 @@ fn signal_interrupt(cx: &mut Cx) -> RResult<()> {
                 let a = cx.cons(cond.bind(cx), cx.nil())?;
                 cx.lcons(h.bind(cx), a)
             })?;
-            eval_keep_vis(cx, hcall, g)?;
+            eval_call_keep_vis(cx, hcall, g)?;
         }
         cx.set_handler_stack(oldstack);
         let h = get_option1(cx, s, b"interrupt")?;
@@ -2143,7 +2153,7 @@ fn signal_interrupt(cx: &mut Cx) -> RResult<()> {
             let o = s.out(cx);
             let call = o.root();
             cx.build(o, |cx| cx.lcons(h.bind(cx), cx.nil()))?;
-            eval_keep_vis(cx, call, g)?;
+            eval_call_keep_vis(cx, call, g)?;
         }
         Ok(())
     })

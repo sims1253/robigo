@@ -200,6 +200,7 @@ pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
     }
     let cond = conditions::CondState::new(cx);
     let defs = prims::base_defs();
+    let eval_prim = defs.iter().position(|d| d.internal() && d.name == "eval").expect("robigo: eval in the table");
     // (a later name for the same symbol replaces the earlier)
     let mut by_sym = prims::BySym::default();
     let (objs, names) = prims::make_prims(cx, &defs, 0, &mut by_sym, prims::Policy::Replace);
@@ -214,6 +215,7 @@ pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
         jit_cache: Default::default(),
         syms,
         defs,
+        eval_prim,
         objs,
         names,
         by_sym,
@@ -368,6 +370,7 @@ fn take_state(cx: &mut Cx, more: usize) -> prims::RtState {
         jit_cache: std::cell::RefCell::new(st.jit_cache.borrow_mut().take()),
         syms: st.syms,
         defs,
+        eval_prim: st.eval_prim,
         objs,
         names,
         // (define_builtins, the only caller, puts its own updated table here)
@@ -461,6 +464,7 @@ pub fn restore_after_load(
     let mut st =
         restored.take_tagged::<prims::RtState>()?.ok_or(robigo_rtcore::PersistError::Invalid("missing rt::RtState"))?;
     st.defs = prims::base_defs();
+    st.eval_prim = st.defs.iter().position(|d| d.internal() && d.name == "eval").expect("robigo: eval in the table");
     st.compiler.set(jit::Compiler::from_env());
     st.jit_stats = jit::Stats::from_env();
     st.witness = witness::Witness::from_env();

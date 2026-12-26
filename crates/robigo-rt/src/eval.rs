@@ -245,6 +245,13 @@ fn eval_in(cx: &mut Cx, e: Root<'_>, rho: Root<'_>, profile: Profile, promise: b
         } else {
             out
         };
+        if profile == Profile::Eval && try_mark_oneshot(cx, e) {
+            return if promise {
+                cx.with_pp_excess(1, |cx| crate::apply::eval_call(cx, e, rho, out))
+            } else {
+                crate::apply::eval_call(cx, e, rho, out)
+            };
+        }
         return cx.scope(|cx, s| {
             let code = expr_code(cx, e, rho, profile)?;
             // SAFETY: a fresh or cached code object.
@@ -334,6 +341,42 @@ fn eval_in(cx: &mut Cx, e: Root<'_>, rho: Root<'_>, profile: Profile, promise: b
     }
     cx.set_eval_depth(depthsave);
     r
+}
+
+/// Whether an uncached `Eval`-profile `LANGSXP` should run directly through
+/// `apply::eval_call` on its first evaluation instead of compiling a throwaway
+/// `Code` object (keeping compiled language specials such as loops, `{`,
+/// `function`, `if`, assignments and `.Internal` on the compiled path, and
+/// marking `aux` with `R_UnboundValue` so any expression evaluated more than
+/// once compiles and caches on its second evaluation).
+#[inline]
+fn try_mark_oneshot(cx: &Cx, e: Root<'_>) -> bool {
+    let r = e.bind(cx);
+    if r.sexptype() != LANGSXP {
+        return false;
+    }
+    let x = r.sexp();
+    // SAFETY: `x` is a live rooted LANGSXP of `cx`'s isolate, its `car` and
+    // `aux` are live node fields, and `cx.unbound()` is immortal.
+    unsafe {
+        if x.aux() != cx.nil().sexp() {
+            return false;
+        }
+        let head = x.car();
+        let st = prims::state(cx);
+        let ok = match head.typ() {
+            SYMSXP => match st.by_sym.get(head) {
+                Some(off) => !matches!(st.defs[off].kind, prims::Kind::Special(sp) if sp != prims::Special::Quote),
+                None => true,
+            },
+            SPECIALSXP => !matches!(prims::def(cx, head).kind, prims::Kind::Special(sp) if sp != prims::Special::Quote),
+            _ => true,
+        };
+        if ok {
+            x.set_aux(cx.unbound().sexp());
+        }
+        ok
+    }
 }
 
 fn symbol_fast(cx: &Cx, sym: Sexp, rho: Sexp, out: &Out<'_>) -> bool {
@@ -1386,8 +1429,7 @@ pub fn do_eval(cx: &mut Cx, call: Root<'_>, args: robigo_rtcore::Args<'_>, rho: 
         let gcall = s.root(cx, cx.global_context().call());
         let op = {
             let st = prims::state(cx);
-            let i = st.defs.iter().position(|d| d.internal() && d.name == "eval").expect("robigo: eval in the table");
-            s.root(cx, st.objs[i].bind(cx))
+            s.root(cx, st.objs[st.eval_prim].bind(cx))
         };
         // (the record's args are evalList's list, whose cells count no
         // references, CONS_NR: the expression's references stay its
