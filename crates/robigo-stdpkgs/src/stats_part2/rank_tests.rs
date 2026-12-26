@@ -156,21 +156,18 @@ fn mahonian_half(nu: usize, cap: usize) -> Vec<f64> {
     prev
 }
 
-// R: stats/src/kendall.c:pKendall
-pub fn p_kendall(cx: &mut Cx, s: Scope<'_>, q: Root<'_>, sn: Root<'_>) -> RResult<Sexp> {
-    crate::util::safepoint(cx)?;
-    let qv = coerce_real_vec(cx, s, q)?;
-    let n = as_int(cx, sn)?;
+// R: stats/src/kendall.c:pkendall
+fn pkendall_slice(qv: &[f64], n: i32) -> Vec<f64> {
     let nu = n.max(0) as usize;
-    let denom = robigo_numerics::gammafn((n + 1) as f64);
+    let denom = robigo_numerics::gammafn(n as f64 + 1.0);
     let u_n = if nu >= 2 { nu * (nu - 1) / 2 } else { 0 };
-    let max_k = (n as i64 * (n as i64 - 1) / 2) as f64;
+    let max_k = u_n as f64;
 
     let mut max_qf: Option<usize> = None;
-    for &qi in &qv {
+    for &qi in qv {
         let qf = (qi + 1e-7).floor();
         if qf >= 0.0 && qf <= max_k {
-            let k = qf as usize;
+            let k = (qf as usize).min(u_n);
             max_qf = Some(max_qf.map_or(k, |cur| cur.max(k)));
         }
     }
@@ -203,9 +200,19 @@ pub fn p_kendall(cx: &mut Cx, s: Scope<'_>, q: Root<'_>, sn: Root<'_>) -> RResul
         } else if qf.is_nan() {
             pv[i] = 0.0 / denom;
         } else {
-            pv[i] = cdf[qf as usize] / denom;
+            let k = (qf as usize).min(u_n);
+            pv[i] = cdf[k] / denom;
         }
     }
+    pv
+}
+
+// R: stats/src/kendall.c:pKendall
+pub fn p_kendall(cx: &mut Cx, s: Scope<'_>, q: Root<'_>, sn: Root<'_>) -> RResult<Sexp> {
+    crate::util::safepoint(cx)?;
+    let qv = coerce_real_vec(cx, s, q)?;
+    let n = as_int(cx, sn)?;
+    let pv = pkendall_slice(&qv, n);
     alloc_real_vec(cx, &pv)
 }
 
@@ -461,7 +468,7 @@ pub fn swilk(cx: &mut Cx, s: Scope<'_>, x: Root<'_>) -> RResult<Sexp> {
 
 #[cfg(test)]
 mod kendall_tests {
-    use super::mahonian_half;
+    use super::{mahonian_half, pkendall_slice};
 
     fn ckendall_ref(k: i32, n: usize, w: &mut [Option<Vec<f64>>]) -> f64 {
         let ni = n as i32;
@@ -510,6 +517,35 @@ mod kendall_tests {
             let fact = robigo_numerics::gammafn((n + 1) as f64);
             let rel = (total - fact).abs() / fact;
             assert!(rel < 1e-13, "sum mismatch at n={n}: rel={rel}");
+        }
+    }
+
+    #[test]
+    fn pkendall_small_and_negative_n_never_panics() {
+        let qs = [-1.0, 0.0, 0.5, 1.0, 2.0, 3.0, 4.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+
+        // GNU R 4.6.2: n = 0 => [0, 0, 0, 1, 1, 1, 1, 0, 1, 0]
+        assert_eq!(pkendall_slice(&qs, 0), vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0]);
+        // GNU R 4.6.2: n = 1 => [0, 1, 1, 1, 1, 1, 1, 0, 1, 0]
+        assert_eq!(pkendall_slice(&qs, 1), vec![0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0]);
+        // GNU R 4.6.2: n = 2 => [0, 0.5, 0.5, 1, 1, 1, 1, 0, 1, 0]
+        assert_eq!(pkendall_slice(&qs, 2), vec![0.0, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0]);
+
+        // Negative n (including NA_integer_ = i32::MIN): GNU R segfaults/OOMs,
+        // robigo must never panic OOB.
+        for &n in &[-2, -1, i32::MIN] {
+            let out = pkendall_slice(&qs, n);
+            assert_eq!(out.len(), qs.len());
+            assert_eq!(out[0], 0.0);
+            assert!(out[1].is_nan());
+            assert!(out[2].is_nan());
+            assert_eq!(out[3], 1.0);
+            assert_eq!(out[4], 1.0);
+            assert_eq!(out[5], 1.0);
+            assert_eq!(out[6], 1.0);
+            assert!(out[7].is_nan());
+            assert_eq!(out[8], 1.0);
+            assert_eq!(out[9], 0.0);
         }
     }
 }
