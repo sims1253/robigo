@@ -35,6 +35,8 @@ use robigo_rtcore::{Cx, Lookup, RResult, RawBinding, Ref, Root, Sexp, View as V}
 const PERIOD: u32 = 256;
 /// The fewest iterations left that pay for a compile.
 const MIN_LEFT: usize = 256;
+// (a shorter rest ends within a period: `enter` sets the next look by it)
+const _: () = assert!(MIN_LEFT <= PERIOD as usize);
 
 /// The state of an isolate's looks.
 #[derive(Default)]
@@ -264,6 +266,8 @@ struct Rest {
     reg: Reg,
     next: usize,
     left: usize,
+    /// Whether byte code can take the elements ([`rest_vector`]).
+    plain: bool,
 }
 
 /// Reads `for_prep`'s registers from `a` ([`crate::compile::FOR_STATE`]).
@@ -272,19 +276,18 @@ fn rest(cx: &Cx, act: &Act, a: Reg) -> Option<Rest> {
     let real = |r: Reg| act.get(r).as_real().map(|x| x as usize);
     let (i, n) = (real(a + 1)?, real(a + 2)?);
     let compact = act.get(a + 5).as_object().filter(|&s| s != cx.nil().sexp());
-    let r = match compact {
+    let (reg, next, left) = match compact {
         Some(s) if act.obj(a) != s => {
             // SAFETY: the compact sequence `for_prep` keeps there.
             let len = unsafe { robigo_rtcore::altrep::own::own_len(s) };
             let next = real(a + 6)? + i;
-            Rest { reg: a + 5, next, left: len.checked_sub(next)? }
+            (a + 5, next, len.checked_sub(next)?)
         }
-        _ => Rest { reg: a, next: i, left: n.checked_sub(i)? },
+        _ => (a, i, n.checked_sub(i)?),
     };
     // SAFETY: a register's object is live.
-    let x = unsafe { Ref::from_sexp(act.obj(r.reg), cx) };
-    let ok = plain(x) && (r.reg == a + 5 || !x.is_altrep());
-    ok.then_some(r)
+    let x = unsafe { Ref::from_sexp(act.obj(reg), cx) };
+    Some(Rest { reg, next, left, plain: plain(x) && (reg == a + 5 || !x.is_altrep()) })
 }
 
 /// The elements `r` says are left, as a vector of their own.
@@ -362,12 +365,15 @@ fn enter(cx: &mut Cx, act: &Act, head: usize) -> RResult<Option<usize>> {
     }
     let rest = if first.op == Op::ForStep {
         match rest(cx, act, first.a) {
-            Some(r) if r.left >= MIN_LEFT => Some(r),
-            _ => {
-                // look again at the next back-edge, likely an outer loop's
-                st.eval_tier.ticks.set(PERIOD - 1);
+            Some(r) if r.left < MIN_LEFT => {
+                // too few left, and never more: look again at the first
+                // back-edge after the loop's own `left`, likely an outer
+                // loop's
+                st.eval_tier.ticks.set(PERIOD - 1 - r.left as u32);
                 return Ok(None);
             }
+            Some(r) if r.plain => Some(r),
+            _ => return Ok(None),
         }
     } else {
         None

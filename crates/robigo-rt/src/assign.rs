@@ -415,6 +415,8 @@ unsafe fn applydefine_element(cx: &mut Cx, act: &Act, dst: Reg, rhs: Reg, call: 
 #[inline(never)]
 pub unsafe fn applydefine(cx: &mut Cx, act: &Act, dst: Reg, rhs: Reg, call: Sexp, code: u16) -> RResult<()> {
     // SAFETY: the caller's contract.
+    // (2 is `<<-`, as compile.rs encodes it: its target is in an enclosing
+    // frame, not this one)
     let store = if code == 2 { Store::No } else { unsafe { applydefine_element(cx, act, dst, rhs, call) } };
     if store == Store::Done {
         cx.set_visible(false);

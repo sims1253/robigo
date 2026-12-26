@@ -389,6 +389,10 @@ pub(crate) fn element<'o>(cx: &mut Cx, x: Root<'_>, i: usize, out: Out<'o>) -> R
             let e = v.get(i);
             cx.build_scalar(out, e)?;
         }
+        V::Cplx(v) if i < v.len() => {
+            let e = v.get(i);
+            cx.build_scalar(out, e)?;
+        }
         V::List(v) if i < v.len() => out.set(cx, v.get(i)),
         V::Str(v) if i < v.len() => cx.build(out, |cx| {
             let V::Str(v) = x.bind(cx).view() else { unreachable!() };

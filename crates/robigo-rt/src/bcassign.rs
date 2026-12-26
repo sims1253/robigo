@@ -821,6 +821,7 @@ pub(crate) unsafe fn store_element(
             }
             Elt::Int(v) | Elt::Lgl(v) => *(x.std_data() as *mut i32).add(k) = v,
             Elt::Str(c) => cx.set_str_elt_raw(x, k, c),
+            // (only a list `fits` it, and then with an object to store)
             Elt::Other => x.set_elt(k, slot.as_object().unwrap()),
         }
         finish_fast(act, dst, rhs);
