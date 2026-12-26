@@ -89,7 +89,10 @@ host_dependent = ["builtins/TestBuiltin_extract_replace/2d3f74f6c25fd37a"]
 description = "GNU R 4.6.2's own regression tests (tests/*.R), as `make check` runs them"
 mode = "echo"
 default_packages = "datasets,utils,grDevices,graphics,stats,methods"
-timeout = 600
+# All 57 non-hanging cases finish in <=15s (slowest passing case: utf8 at ~9s
+# even in VM tier); reg-large was moved to host_dependent (#1227). Keeping 600s
+# caused unratcheted hanging cases (reg-tests-1a) to burn 10m on every CI run.
+timeout = 60
 support = "support"
 # Need the network, a build tree, or are driven by Makefile rules.
 exclude = ["internet.R", "internet2.R", "libcurl.R", "download.file.R", "CRANtools.R", "demos.R", "demos2.R",
