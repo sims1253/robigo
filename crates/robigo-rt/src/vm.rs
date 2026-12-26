@@ -447,7 +447,7 @@ pub unsafe fn exec_from_pc(
 /// excess where GNU R's AST runs code there (robigo_rtcore's ppacct). Byte
 /// code keeps the excess its activation started with.
 #[inline(always)]
-fn pp_point(cx: &Cx, act: &Act, v: &View, pc: usize) {
+pub(crate) fn pp_point(cx: &Cx, act: &Act, v: &View, pc: usize) {
     if v.profile == Profile::Eval {
         // SAFETY: `pc` is an instruction of the live `Eval` code.
         cx.set_pp_excess(act.e0 + unsafe { v.ppk(pc) });
@@ -1192,14 +1192,10 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                         let (next_pc, ticked) = crate::eval::bc_tick_backjmp(cx, act, i.target(), pc - 1, i.c)?;
                         moved |= ticked;
                         next_pc
-                    } else if crate::eval_tier::tick(cx) {
-                        moved = true;
-                        // (the safepoint above may have moved the code)
-                        reload!();
-                        pp_point(cx, act, &v, pc - 1);
-                        crate::eval_tier::enter(cx, act, i.target())?.unwrap_or(i.target())
                     } else {
-                        i.target()
+                        let (next_pc, ticked) = crate::eval_tier::back_edge(cx, act, i.target(), pc - 1)?;
+                        moved |= ticked;
+                        next_pc
                     };
                     if moved {
                         reload!();

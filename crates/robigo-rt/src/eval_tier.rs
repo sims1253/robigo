@@ -45,9 +45,30 @@ pub struct State {
     rejected: std::cell::Cell<[(u64, u32); 8]>,
 }
 
+/// The back-edge at `pc` to `target` in `Eval` code: where the code goes on,
+/// and whether the loop was looked at (the code may have moved).
+// (one test and one call in the VM loop: anything more shapes the loop's code)
+#[inline(always)]
+pub fn back_edge(cx: &mut Cx, act: &Act, target: usize, pc: usize) -> RResult<(usize, bool)> {
+    if tick(cx) {
+        return Ok((look(cx, act, target, pc)?, true));
+    }
+    Ok((target, false))
+}
+
+#[cold]
+#[inline(never)]
+#[allow(unsafe_code)]
+fn look(cx: &mut Cx, act: &Act, target: usize, pc: usize) -> RResult<usize> {
+    // SAFETY: the activation's rooted code.
+    let v = unsafe { View::of(act.obj(R_CODE)) };
+    crate::vm::pp_point(cx, act, &v, pc);
+    Ok(enter(cx, act, target)?.unwrap_or(target))
+}
+
 /// Counts a back-edge; whether to look at the loop ([`enter`]).
 #[inline(always)]
-pub fn tick(cx: &Cx) -> bool {
+fn tick(cx: &Cx) -> bool {
     let t = &prims::state(cx).eval_tier.ticks;
     let n = t.get().wrapping_add(1);
     t.set(n);
@@ -313,7 +334,7 @@ fn rest_vector(cx: &mut Cx, act: &Act, r: &Rest, out: robigo_rtcore::Out<'_>) ->
 #[cold]
 #[inline(never)]
 #[allow(unsafe_code)]
-pub fn enter(cx: &mut Cx, act: &Act, head: usize) -> RResult<Option<usize>> {
+fn enter(cx: &mut Cx, act: &Act, head: usize) -> RResult<Option<usize>> {
     let st = prims::state(cx);
     // SAFETY: the activation's rooted code.
     let (v, stamp) = unsafe { (View::of(act.obj(R_CODE)), crate::code::stamp(act.obj(R_CODE))) };
