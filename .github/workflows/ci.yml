@@ -1245,6 +1245,10 @@ jobs:
     timeout-minutes: 30
     env:
       ROBIGO_CONF_BIN: ${{ github.workspace }}/dist/robigo
+      # Reuse the R_HOME database tree built for dist/robigo and unpacked from
+      # dist/rt-trees.tar below instead of rebuilding it inside robigo-cli tests
+      # (e.g. autogc.rs spent ~66s rebuilding a duplicate tree).
+      ROBIGO_RT_PREBUILT_TREE: "1"
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
@@ -1259,8 +1263,8 @@ jobs:
       - run: |
           chmod +x dist/robigo
           tar -xf dist/rt-trees.tar
-      # GNU R 4.6.2's pinned sources: robigo-rt binds base's R code from
-      # them (crates/robigo-rt/src/base.rs). The tarball is cached;
+      # GNU R 4.6.2's pinned sources: embedding tests compile GNU R's
+      # tests/Embedding C hosts against them. The tarball is cached;
       # scripts/r-src.sh checks its sha256 and extracts it.
       - uses: actions/cache/restore@v6
         id: rsrc462
@@ -1275,23 +1279,38 @@ jobs:
           path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
           key: r-4.6.2-tarball
       - uses: ./.github/actions/rlapack-cache
-      # robigo-rt boots rdb by default, from a database tree written for one
-      # binary: the binary `cargo test --workspace` spawns (built by the same
-      # command, so with the workspace's features), then its test tree
-      # (scripts/rt-test-tree.sh: its own, never the checkout's). The tests'
-      # helper (ensure_db_tree, crates/robigo-rtapi/tests/common/db_tree.rs)
-      # runs the same script and finds it fresh; without this step it would
-      # build it itself.
-      - name: base's database tree for the tests' robigo-rt (scripts/rt-test-tree.sh)
+      # Build the non-rt workspace crates plus robigo-cli and robigo-heap.
+      # The other 7 RT_CRATES (robigo-rtapi, robigo-rt, robigo-rtbuiltins,
+      # robigo-rtcore, robigo-stdpkgs, robigo-session, robigo-heap-derive) are
+      # already compiled and tested in `rt-crate-modes` and `rt` whenever this
+      # job runs (`heavy=true` implies `rt=true`), so excluding them here avoids
+      # rebuilding a second quick `robigo-rt` database tree (~80s) and running
+      # their entire test suites a second time (~135s + ~120s compile).
+      - name: Build test binaries (non-rt crates + robigo-cli + robigo-heap)
         run: |
-          cargo test --locked --profile quick --workspace --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/quick-tests.jsonl"
-          scripts/rt-test-tree.sh --profile quick
+          cargo test --locked --profile quick --workspace \
+            --exclude robigo-heap-derive \
+            --exclude robigo-rt \
+            --exclude robigo-rtapi \
+            --exclude robigo-rtbuiltins \
+            --exclude robigo-rtcore \
+            --exclude robigo-session \
+            --exclude robigo-stdpkgs \
+            --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/quick-tests.jsonl"
       - name: Unit tests, parser oracle, conformance (all tiers)
         # The conformance results go to the progress page with the corpora
         # (scripts/history.py records the open gaps from them).
         env:
           ROBIGO_CONF_RESULTS: ${{ github.workspace }}/.robigo/conformance-results/conformance.json
-        run: cargo test --locked --profile quick --workspace
+        run: |
+          ROBIGO_CONF_JOBS="$(nproc)" cargo test --locked --profile quick --workspace \
+            --exclude robigo-heap-derive \
+            --exclude robigo-rt \
+            --exclude robigo-rtapi \
+            --exclude robigo-rtbuiltins \
+            --exclude robigo-rtcore \
+            --exclude robigo-session \
+            --exclude robigo-stdpkgs
       - uses: actions/upload-artifact@v7
         if: always()
         with:
