@@ -656,9 +656,10 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-  # the crates' tests (quick profile) and the conformance (release) with
-  # `-C debug-assertions=on` (heap's debug_assert!s seeing compiled code:
-  # how H found compile.rs's `@<-` inline bug), a build of its own
+  # The conformance suite (release) with `-C debug-assertions=on` (heap's
+  # debug_assert!s seeing compiled code: how H found compile.rs's `@<-` inline
+  # bug), a build of its own; quick crate tests run in parallel in
+  # rt-debug-assertions-crates below.
   rt-debug-assertions:
     needs: select
     if: ${{ needs.select.outputs.rt == 'true' }}

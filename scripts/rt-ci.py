@@ -4,10 +4,13 @@
     scripts/rt-ci.py            # the rt crates' tests, the conformance and its
                                 # modes: every step (the crates' tests in the quick profile)
     scripts/rt-ci.py --shard NAME  # one CI job's steps (SHARDS); CI runs each in parallel
-    scripts/rt-ci.py --shard debug-assertions  # the crates' tests and the conformance with
-                                # debug assertions on (a build of their own, in
+    scripts/rt-ci.py --shard debug-assertions  # the conformance (release) with
+                                # debug assertions on (a build of its own, in
                                 # the target directory + "-debug-assertions";
                                 # the plain run above does not include it)
+    scripts/rt-ci.py --shard debug-assertions-crates  # the crates' tests (quick
+                                # profile) with debug assertions on, split from
+                                # debug-assertions so both build in parallel
     scripts/rt-ci.py --shard release-crate-tests  # the crates' tests on the full release
                                 # profile, as main's push runs do (not in the plain run)
     scripts/rt-ci.py --keep-going  # (with any of the above) every step, even after one
