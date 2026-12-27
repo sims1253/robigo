@@ -1476,6 +1476,60 @@ class FixedLayout(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ivr.loop_count(bad)
 
+    def test_rt_bars_sharding_partitions_rows_and_rss_cleanly(self):
+        """--shard K/N partitions all bars, guards, and RSS programs disjointly
+        with complete coverage, and spreads heavy rows (fib, binarytrees)."""
+        bars = (
+            f'[gnur]\nversion = "{perf.pins()["rt"]}"\nsource = "x"\nrss_method = "{perf.RSS_METHOD}"\n'
+            '[gnur.instr]\nplain = 1000.0\ns3 = 1000.0\n[gnur.rss]\n"a.R" = 50000\n"b.R" = 50000\n"c.R" = 50000\n'
+            '[today]\nsource = "x"\n[today.instr]\nfib = 1000.0\nbinarytrees = 1000.0\n'
+            '[[bar]]\nrow = "plain"\nagainst = "gnur"\nmax = 0.6\n'
+            '[[bar]]\nrow = "s3"\nagainst = "gnur"\nmax = 1.0\n'
+            '[[bar]]\nrow = "fib"\nagainst = "today"\nmax = 1.0\n'
+            '[[bar]]\nrow = "binarytrees"\nagainst = "today"\nmax = 1.0\n'
+            '[[guard]]\nrow = "guard-subset-dbl"\n'
+            '[[guard]]\nrow = "grow-dbl"\n'
+            '[[rss]]\nprogram = "a.R"\nagainst = ["gnur"]\n'
+            '[[rss]]\nprogram = "b.R"\nagainst = ["gnur"]\n'
+            '[[rss]]\nprogram = "c.R"\nagainst = ["gnur"]\n'
+        )
+        seen_rows, seen_rss = [], []
+        per_shard_rows = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            bpath = str(Path(tmp, "bars.toml"))
+            Path(bpath).write_text(bars)
+            trees = fake_trees(tmp, "new")
+            for k in (1, 2, 3):
+                spec_str = f"{k}/3"
+                got_rows, got_rss = [], []
+
+                def instr(binary, rows, *_, **__):
+                    got_rows.extend(rows)
+                    return {r: 500.0 for r in rows}
+
+                def rss(binary, files, *_, **__):
+                    got_rss.extend(files)
+                    return {f: 30000 for f in files}
+
+                a = SimpleNamespace(bars=bpath, robigo_rt="new-bin", main=None, jobs=1, runs=1,
+                                    out=os.path.join(tmp, f"out-{k}.json"), gnur=None, cycles=False, boot="rdb",
+                                    trees=trees, main_trees=None, shard=spec_str)
+                with patch.object(perf, "rt_instr", instr), patch.object(perf, "rt_rss", rss), \
+                        patch.object(perf, "binary_identity", lambda *_: {}), \
+                        patch.object(perf, "report_identity", lambda *_, **__: None), \
+                        patch.object(perf, "cpu_signature", lambda: ("cpu", "0" * 16)), \
+                        redirect_stdout(io.StringIO()):
+                    self.assertEqual(perf.cmd_rt_bars(a), 0)
+                per_shard_rows[k] = set(got_rows)
+                seen_rows.extend(got_rows)
+                seen_rss.extend(got_rss)
+        self.assertEqual(sorted(seen_rows), ["binarytrees", "fib", "grow-dbl", "guard-subset-dbl", "plain", "s3"])
+        self.assertEqual(sorted(seen_rss), ["a.R", "b.R", "c.R"])
+        # fib and binarytrees land on distinct shards
+        fib_shard = next(k for k, s in per_shard_rows.items() if "fib" in s)
+        bt_shard = next(k for k, s in per_shard_rows.items() if "binarytrees" in s)
+        self.assertNotEqual(fib_shard, bt_shard)
+
 
 if __name__ == "__main__":
     unittest.main()
