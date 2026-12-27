@@ -194,8 +194,9 @@ class RtCi(unittest.TestCase):
                           rt.jit_sweep_step()[0],
                           rt.witness_step(rt.conformance_command())[0]])
         self.assertEqual([t for t, s in where.items() if s == "gctorture"],
-                         ["conformance under gctorture (E3)",
-                          f"conformance under ROBIGO_GC_MOVE={rt.GC_MOVE_YOUNG} with gctorture, the boot heap frozen (E3)"])
+                         ["conformance under gctorture (E3)"])
+        self.assertEqual([t for t, s in where.items() if s == "gctorture-move"],
+                         [f"conformance under ROBIGO_GC_MOVE={rt.GC_MOVE_YOUNG} with gctorture, the boot heap frozen (E3)"])
         self.assertEqual([t for t, s in where.items() if s == "builtin-diff"],
                          ["builtin differential and its planted divergences (A4, scripts/builtin-diff.py ci)"])
         self.assertEqual([t for t, s in where.items() if s == "feature-builds"],
@@ -1255,14 +1256,14 @@ class RtCi(unittest.TestCase):
                    if ("ROBIGO_GCTORTURE" in e or "ROBIGO_RETRY_TORTURE" in e) and "ROBIGO_REQUIRE_RETRY_TORTURE" not in e}
         self.assertEqual(budgeted, torture - {rt.start_torture_step()[0]})
         shards = {rt.shard_of(t) for t in budgeted}
-        self.assertEqual(shards, {"crate-torture", "gctorture", "feature-builds"})
+        self.assertEqual(shards, {"crate-torture", "gctorture", "gctorture-move", "feature-builds"})
         for s in shards:
             self.assertFalse(any("ROBIGO_TORTURE_BUDGET" in e for _, e, _ in rt.full_torture(rt.shard_steps(crates, s))))
         for plan in (rt.full_move_steps(), rt.boot_move_steps(), rt.freeze_check_steps()):
             self.assertFalse(any("ROBIGO_TORTURE_BUDGET" in e for _, e, _ in plan))
         yml = (HERE.parent / ".github" / "workflows" / "nightly.yml").read_text()
         self.assertIn("run: python3 scripts/rt-ci.py --shard ${{ matrix.shard }} --full-torture", yml)
-        self.assertIn("shard: [crate-torture, gctorture, feature-builds]", yml)
+        self.assertIn("shard: [crate-torture, gctorture, gctorture-move, feature-builds]", yml)
 
     def test_the_boot_move_run_moves_the_boot_objects_over_what_fits(self):
         # --boot-move: the nightly's slice with the freeze off under the

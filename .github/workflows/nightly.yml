@@ -164,7 +164,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [crate-torture, gctorture, feature-builds]
+        shard: [crate-torture, gctorture, gctorture-move, feature-builds]
     steps:
       - uses: actions/checkout@v7
         with:

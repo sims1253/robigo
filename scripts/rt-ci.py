@@ -1183,8 +1183,9 @@ def steps(crates):
 #                 with ROBIGO_GC_MOVE=1)
 #   start-torture the tortured start (ROBIGO_GC_MOVE=1 and gctorture from
 #                 creation, with R_ENABLE_JIT=3)
-#   gctorture     the two long conformance runs under gctorture: plain, and
-#                 with GC_MOVE=young:16 (a conformance build only)
+#   gctorture     plain E3 conformance under gctorture (a conformance build only)
+#   gctorture-move  conformance under ROBIGO_GC_MOVE=young:16 with gctorture,
+#                 the boot heap frozen (split from gctorture so both run in parallel)
 #   feature-builds  retry-torture's conformance, then, in its build
 #                 (CHECK_FEATURES), the poison-dead steps
 #   no-jit        the build without the native JIT (NO_JIT), its tree and
@@ -1203,7 +1204,7 @@ def steps(crates):
 #                 merge); a plain local run does not build it either
 # The R_HOME tree (seconds) is made in every shard; every other step is in
 # exactly one (scripts/test-rt-ci.py checks both).
-SHARDS = ("modes", "crate-modes", "jit", "crate-torture", "start-torture", "gctorture", "feature-builds", "no-jit", "builtin-diff", "debug-assertions", "release-crate-tests")
+SHARDS = ("modes", "crate-modes", "jit", "crate-torture", "start-torture", "gctorture", "gctorture-move", "feature-builds", "no-jit", "builtin-diff", "debug-assertions", "release-crate-tests")
 # the shards whose steps are their own, not a part of a plain run's
 OWN_STEPS = ("debug-assertions", "release-crate-tests")
 
@@ -1251,10 +1252,10 @@ BUDGETS = {  # shard: (budget, measured minutes, where measured)
     # only quick and start-torture builds only release; no-jit split from feature-builds)
     "crate-torture": (59, 49.0, "2026-12-24, split from run 50814874143 / 51633346244: crates' two gctorture steps 41.63 + quick build and quick test db tree ~7.4"),
     "start-torture": (38, 31.0, "2026-12-24, split from run 50596367769 / 51633346244: tortured start 24.56 + release build and db tree ~6.4"),
-    # gctorture's conformance steps run about 1,542 cases (tests/rt 913 +
-    # ratcheted tests/r 629, before .requires exclusions) against about 723
-    # (560 + 163) on 2026-11-23, when 21.53 was measured
-    "gctorture": (63, 52.0, "2026-12-08/09, a lower bound: run 48166416962 completed in 51.8 (slowest of 30 runs; mean 39.7 against the old 26), and job 147898428924 (#1224, home-db tree 2.47) was cancelled at 52 with E3 conformance 22.5 + build 4.0 + home-db tree 2.47 done and young:16 22 minutes in: ceil(52 * 1.2) = 63"),
+    # (2026-12-26: split gctorture into plain E3 and GC_MOVE=young:16 so main's
+    # longest ~30m job runs in two ~16.5m parallel shards; slow-class ~28m each)
+    "gctorture": (34, 28.0, "2026-12-26, split from gctorture (52.0 min slow-class / 30.5 min main run 51897036272): release build, db tree, and plain E3 conformance under gctorture; ceil(28.0 * 1.2) = 34"),
+    "gctorture-move": (34, 28.0, "2026-12-26, split from gctorture (52.0 min slow-class / 30.5 min main run 51897036272): release build, db tree, and ROBIGO_GC_MOVE=young:16 conformance under gctorture; ceil(28.0 * 1.2) = 34"),
     # re-set 2026-12-09 from the slowest completed job of 30 runs (2026-12-08/09,
     # job wall time: about a minute over the shard's own total; the 30-run
     # mean was above 83% of the old budget, so the rule's 1.2 no longer held)
@@ -1349,8 +1350,10 @@ def shard_of(title):
     """The shard a step of `steps` runs in, or None for every shard."""
     if title.startswith("the R_HOME tree"):
         return None
-    if title.startswith("conformance under gctorture") or title.startswith("conformance under ROBIGO_GC_MOVE"):
+    if title.startswith("conformance under gctorture"):
         return "gctorture"
+    if title.startswith("conformance under ROBIGO_GC_MOVE"):
+        return "gctorture-move"
     if title.startswith("the start tortured"):
         return "start-torture"
     if (title.startswith("gctorture (collect at every allocation)")
@@ -1408,7 +1411,7 @@ def shard_steps(crates, shard):
 # `builtin-diff` is excluded: `scripts/builtin-diff.py ci` builds the plain
 # `robigo-rt` binary (without test dev-dependencies) and writes its database
 # tree itself, so building `conformance` here was duplicate work.
-TREE_SHARDS = ("jit", "start-torture", "gctorture")
+TREE_SHARDS = ("jit", "start-torture", "gctorture", "gctorture-move")
 
 
 # the environment that decides what cargo builds (the modes' variables are
