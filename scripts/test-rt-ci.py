@@ -235,7 +235,7 @@ class RtCi(unittest.TestCase):
         self.assertEqual(rel[0][0], "the R_HOME tree (scripts/rt-home.sh)")
         plain = " ".join(t for t, _, _ in rt.steps(crates))
         self.assertNotIn("release profile", plain)
-        self.assertEqual(set(rt.OWN_STEPS), {"debug-assertions", "release-crate-tests"})
+        self.assertEqual(set(rt.OWN_STEPS), {"debug-assertions", "debug-assertions-crates", "release-crate-tests"})
 
     def test_the_quick_binary_runs_eval_depth_limit_at_8_mib_without_a_build_of_its_own(self):
         # #1035: the quick robigo-rt the crates' tests built runs the
@@ -294,8 +294,8 @@ class RtCi(unittest.TestCase):
                 for i in runs:
                     self.assertEqual(steps[i][1].get("ROBIGO_RT_HOME_DB"), "1", f"{shard}: {steps[i][0]}")
                 # the binary that writes the tree is built before it (quick in
-                # crate-modes and crate-torture, release elsewhere)
-                profile_flag = "--profile" if shard in ("crate-modes", "crate-torture") else "--release"
+                # crate-modes, crate-torture and debug-assertions-crates, release elsewhere)
+                profile_flag = "--profile" if shard in ("crate-modes", "crate-torture", "debug-assertions-crates") else "--release"
                 built = [i for i, (_, _, c) in enumerate(steps) if "--no-run" in c and profile_flag in c]
                 self.assertTrue(built and built[0] < tree[0], shard)
 
@@ -703,7 +703,7 @@ class RtCi(unittest.TestCase):
         crate = ["cargo", "test", "-p", "x", "--", "--skip", rt.CONFORMANCE]
         late = rt.builds_first([("run", {}, crate), ("late build", {}, ["cargo", "test", "-p", "x", "--no-run"])])
         self.assertEqual([t for t, _e, _c in late], ["late build", "run"])
-        da = [t for t, _e, _c in plans["debug-assertions"]]
+        da = [t for t, _e, _c in plans["debug-assertions-crates"]]
         self.assertIn("the crates' tests with debug assertions (-C debug-assertions=on, quick profile): "
                       "its tests built (--no-run)", da)
         self.assertEqual(sum("built" in t for t, _e, c in plans["release-crate-tests"] if "--no-run" in c), 1)
@@ -1194,21 +1194,26 @@ class RtCi(unittest.TestCase):
 
     def test_the_debug_assertions_shard_builds_apart(self):
         # its own build (RUSTFLAGS) in its own target directory, never in the
-        # plain run, and the conformance and the crates' tests both on it
+        # plain run, split across release conformance (debug-assertions) and
+        # quick crate tests (debug-assertions-crates)
         from unittest import mock
         with mock.patch.object(rt, "target_dir", return_value="/t/target"):
-            steps = rt.shard_steps(["robigo-rt"], "debug-assertions")
-        self.assertEqual([t for t, _, _ in steps][0], "the R_HOME tree (scripts/rt-home.sh)")
-        # every step, the R_HOME tree included (rt-home.sh builds robigo-heap
-        # for cairo.so headers when Cairo is installed), builds with the flag into the shard's target
-        for _, e, _ in steps:
-            self.assertEqual(e["RUSTFLAGS"], "-C debug-assertions=on")
-            self.assertEqual(e["CARGO_TARGET_DIR"], "/t/target-debug-assertions")
-        built = [(e, c) for _, e, c in steps[1:] if c[:2] == ["cargo", "test"] and "--no-run" not in c]
-        self.assertEqual(len(built), 2)
-        self.assertEqual(built[0][1][:5], ["cargo", "test", "--profile", "quick", "--locked"])
-        self.assertEqual(built[1][1][:4], ["cargo", "test", "--release", "--locked"])
-        self.assertIn(rt.CONFORMANCE, built[1][1])
+            rel_steps = rt.shard_steps(["robigo-rt"], "debug-assertions")
+            crate_steps = rt.shard_steps(["robigo-rt"], "debug-assertions-crates")
+        for steps in (rel_steps, crate_steps):
+            self.assertEqual([t for t, _, _ in steps][0], "the R_HOME tree (scripts/rt-home.sh)")
+            # every step, the R_HOME tree included (rt-home.sh builds robigo-heap
+            # for cairo.so headers when Cairo is installed), builds with the flag into the shard's target
+            for _, e, _ in steps:
+                self.assertEqual(e["RUSTFLAGS"], "-C debug-assertions=on")
+                self.assertEqual(e["CARGO_TARGET_DIR"], "/t/target-debug-assertions")
+        rel_runs = [(e, c) for _, e, c in rel_steps[1:] if c[:2] == ["cargo", "test"] and "--no-run" not in c]
+        self.assertEqual(len(rel_runs), 1)
+        self.assertEqual(rel_runs[0][1][:4], ["cargo", "test", "--release", "--locked"])
+        self.assertIn(rt.CONFORMANCE, rel_runs[0][1])
+        crate_runs = [(e, c) for _, e, c in crate_steps[1:] if c[:2] == ["cargo", "test"] and "--no-run" not in c]
+        self.assertEqual(len(crate_runs), 1)
+        self.assertEqual(crate_runs[0][1][:5], ["cargo", "test", "--profile", "quick", "--locked"])
         self.assertNotIn("debug assertions", " ".join(t for t, _, _ in rt.steps(["robigo-rt"])))
 
     def test_the_freeze_off_is_tested_under_the_default_boot(self):
