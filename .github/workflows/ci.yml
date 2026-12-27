@@ -680,9 +680,10 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-  # the crates' tests (quick profile) and the conformance (release) with
-  # `-C debug-assertions=on` (heap's debug_assert!s seeing compiled code:
-  # how H found compile.rs's `@<-` inline bug), a build of its own
+  # The conformance suite (release) with `-C debug-assertions=on` (heap's
+  # debug_assert!s seeing compiled code: how H found compile.rs's `@<-` inline
+  # bug), a build of its own; quick crate tests run in parallel in
+  # rt-debug-assertions-crates below.
   rt-debug-assertions:
     needs: select
     if: ${{ needs.select.outputs.rt == 'true' }}
@@ -692,7 +693,7 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 48
+    timeout-minutes: 24
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
@@ -724,6 +725,47 @@ jobs:
         if: always()
         with:
           name: rt-case-times-debug-assertions
+          path: ${{ runner.temp }}/rt-case-times
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # Quick-profile crate tests under `-C debug-assertions=on`, split from
+  # rt-debug-assertions so release conformance and quick crate tests build
+  # and run in parallel (~7.5m wall time instead of ~15m).
+  rt-debug-assertions-crates:
+    needs: select
+    if: ${{ needs.select.outputs.rt == 'true' }}
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ needs.select.outputs.image_rust }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    timeout-minutes: 24
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: rt-debug-assertions-crates
+          workspaces: ". -> target-debug-assertions"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/cache/restore@v6
+        id: rsrc462
+        with:
+          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
+          key: r-4.6.2-tarball
+      - name: GNU R 4.6.2 sources
+        run: scripts/r-src.sh
+      - uses: ./.github/actions/rlapack-cache
+      - name: rt-ci.py, shard debug-assertions-crates
+        env:
+          RT_CI_TIMES_DIR: ${{ runner.temp }}/rt-case-times
+        run: python3 scripts/rt-ci.py --shard debug-assertions-crates
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: rt-case-times-debug-assertions-crates
           path: ${{ runner.temp }}/rt-case-times
           if-no-files-found: ignore
           retention-days: 14
@@ -2276,7 +2318,7 @@ jobs:
   check:
     name: Check
     if: ${{ always() }}
-    needs: [select, lint, miri, rdb-data, builtin-diff-data, rt, rt-crate-modes, rt-jit, rt-crate-torture, rt-start-torture, rt-gctorture, rt-gctorture-move, rt-feature-builds, rt-no-jit, rt-builtin-diff, rt-debug-assertions, rt-release-crate-tests, rt-arm, rt-wasm-build, rt-wasm, build, perf-base, release-tests, test, corpora, fuzz, cran, package-gate, perf, perf-rt, perf-rt-starts]
+    needs: [select, lint, miri, rdb-data, builtin-diff-data, rt, rt-crate-modes, rt-jit, rt-crate-torture, rt-start-torture, rt-gctorture, rt-gctorture-move, rt-feature-builds, rt-no-jit, rt-builtin-diff, rt-debug-assertions, rt-debug-assertions-crates, rt-release-crate-tests, rt-arm, rt-wasm-build, rt-wasm, build, perf-base, release-tests, test, corpora, fuzz, cran, package-gate, perf, perf-rt, perf-rt-starts]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

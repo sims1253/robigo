@@ -10,7 +10,8 @@
 # `-f suite=full` (Linux runners) runs what CI's x86_64 jobs check instead,
 # in one job in CI's platform (Debian trixie, set up as
 # .github/actions/setup sets it up): scripts/rt-ci.py's every step to the
-# end (--keep-going), its debug-assertions and release-crate-tests shards,
+# end (--keep-going), its debug-assertions, debug-assertions-crates, and
+# release-crate-tests shards,
 # the workspace's tests and the corpora (default tier and the VM's), each
 # part run even after another fails. Its artifact `platform-report-<runner>`
 # has each part's log, the corpora's results and scripts/platform-report.py's
@@ -43,8 +44,8 @@ on:
         options: [crates, dist, full]
         default: crates
       parts:
-        description: "(full) the parts to run: rt rt-debug-assertions rt-release-crate-tests workspace corpora corpora-vm"
-        default: rt rt-debug-assertions rt-release-crate-tests workspace corpora corpora-vm
+        description: "(full) the parts to run: rt rt-debug-assertions rt-debug-assertions-crates rt-release-crate-tests workspace corpora corpora-vm"
+        default: rt rt-debug-assertions rt-debug-assertions-crates rt-release-crate-tests workspace corpora corpora-vm
   pull_request:
     paths:
       - .github/workflows/platforms.yml
@@ -377,6 +378,7 @@ jobs:
           }
           part rt python3 scripts/rt-ci.py --keep-going
           part rt-debug-assertions python3 scripts/rt-ci.py --shard debug-assertions --keep-going
+          part rt-debug-assertions-crates python3 scripts/rt-ci.py --shard debug-assertions-crates --keep-going
           part rt-release-crate-tests python3 scripts/rt-ci.py --shard release-crate-tests --keep-going
           # ci.yml's test job: every crate's tests, the parser oracle, the
           # conformance of each tier (its binary's tree first)

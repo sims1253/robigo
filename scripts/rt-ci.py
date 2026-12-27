@@ -4,10 +4,13 @@
     scripts/rt-ci.py            # the rt crates' tests, the conformance and its
                                 # modes: every step (the crates' tests in the quick profile)
     scripts/rt-ci.py --shard NAME  # one CI job's steps (SHARDS); CI runs each in parallel
-    scripts/rt-ci.py --shard debug-assertions  # the crates' tests and the conformance with
-                                # debug assertions on (a build of their own, in
+    scripts/rt-ci.py --shard debug-assertions  # the conformance (release) with
+                                # debug assertions on (a build of its own, in
                                 # the target directory + "-debug-assertions";
                                 # the plain run above does not include it)
+    scripts/rt-ci.py --shard debug-assertions-crates  # the crates' tests (quick
+                                # profile) with debug assertions on, split from
+                                # debug-assertions so both build in parallel
     scripts/rt-ci.py --shard release-crate-tests  # the crates' tests on the full release
                                 # profile, as main's push runs do (not in the plain run)
     scripts/rt-ci.py --keep-going  # (with any of the above) every step, even after one
@@ -1192,21 +1195,23 @@ def steps(crates):
 #                 its conformance
 #   builtin-diff  A4's builtin differential with its planted divergences
 #                 (their own build), against builtin-diff-data's GNU R records
-#   debug-assertions  the crates' tests (quick) and the conformance (release)
-#                 with `-C debug-assertions=on` (heap's
-#                 debug_assert!s see compiled code; not opt-level 0, where
-#                 conditions/eval-depth-limit.R fails only because debug C
-#                 frames are larger), in a target of its own; only in its
-#                 own job: a plain local run does not build it
+#   debug-assertions  the conformance (release) with `-C debug-assertions=on`
+#                 (heap's debug_assert!s see compiled code; not opt-level 0,
+#                 where conditions/eval-depth-limit.R fails only because debug
+#                 C frames are larger), in a target of its own; only in its own
+#                 job: a plain local run does not build it
+#   debug-assertions-crates  the crates' tests (quick profile) with
+#                 `-C debug-assertions=on`, split from debug-assertions so the
+#                 release conformance and quick crate-test builds run in parallel
 #   release-crate-tests  the crates' tests on the full release profile, the
 #                 code users get (main's push runs only, so a codegen-dependent
 #                 failure of a crate test shows within one main run of its
 #                 merge); a plain local run does not build it either
 # The R_HOME tree (seconds) is made in every shard; every other step is in
 # exactly one (scripts/test-rt-ci.py checks both).
-SHARDS = ("modes", "crate-modes", "jit", "crate-torture", "start-torture", "gctorture", "gctorture-move", "feature-builds", "no-jit", "builtin-diff", "debug-assertions", "release-crate-tests")
+SHARDS = ("modes", "crate-modes", "jit", "crate-torture", "start-torture", "gctorture", "gctorture-move", "feature-builds", "no-jit", "builtin-diff", "debug-assertions", "debug-assertions-crates", "release-crate-tests")
 # the shards whose steps are their own, not a part of a plain run's
-OWN_STEPS = ("debug-assertions", "release-crate-tests")
+OWN_STEPS = ("debug-assertions", "debug-assertions-crates", "release-crate-tests")
 
 # Each shard's budget, in minutes: its steps' total in a CI run plus about
 # 20%, rounded up. Its job's timeout-minutes is twice the budget, but no
@@ -1268,10 +1273,10 @@ BUDGETS = {  # shard: (budget, measured minutes, where measured)
     # job wall time: about a minute over the shard's own total; the 30-run
     # mean was above 83% of the old budget, so the rule's 1.2 no longer held)
     "builtin-diff": (20, 16.4, "2026-12-08, run 48091635584 (slowest completed of 30 runs; mean 13.1 against the old 12): ceil(16.4 * 1.2) = 20"),
-    # re-set 2026-12-09 from the slowest completed job of 30 runs (2026-12-08/09,
-    # job wall time: about a minute over the shard's own total; the 30-run
-    # mean was above 83% of the old budget, so the rule's 1.2 no longer held)
-    "debug-assertions": (24, 19.9, "2026-12-08, run 48161994610 (slowest completed of 30 runs; mean 14.7 against the old 5, its timeout the 20-minute floor): ceil(19.9 * 1.2) = 24"),
+    # (2026-12-26: split into release conformance and quick crate tests so the
+    # two builds and test runs execute in parallel instead of serially in ~15m)
+    "debug-assertions": (12, 10.0, "2026-12-26, split from debug-assertions (19.9 min slow-class / 6.3 min PR median): release build, db tree, and conformance with -C debug-assertions=on; ceil(10.0 * 1.2) = 12"),
+    "debug-assertions-crates": (12, 10.0, "2026-12-26, split from debug-assertions (19.9 min slow-class / 7.4 min PR median): quick build, quick test db tree, and crate tests with -C debug-assertions=on; ceil(10.0 * 1.2) = 12"),
     # one integration test binary per rt crate since 2026-12-09 (from 90
     # LTO-linked release test binaries to 40; main's runs hit the 34-minute
     # timeout: docs/ledger/g4/2026-12-08-release-crate-tests.md)
@@ -1308,25 +1313,38 @@ def target_dir():
     return metadata()["target_directory"]
 
 
-def debug_assertions_steps(crates):
-    """The debug-assertions shard: the R_HOME tree, the crates' tests (quick
-    profile) and the conformance (release), all with debug assertions on, in
-    a target directory of its own (the normal build stays as it is). The
-    R_HOME step builds robigo-heap for its headers, so it gets the same
-    flags and target: nothing in this shard builds into the normal one."""
-    pkgs = [x for c in crates for x in ("-p", c)]
-    env = {"RUSTFLAGS": "-C debug-assertions=on", "CARGO_TARGET_DIR": target_dir() + "-debug-assertions"}
+def _debug_assertions_env():
+    return {"RUSTFLAGS": "-C debug-assertions=on", "CARGO_TARGET_DIR": target_dir() + "-debug-assertions"}
+
+
+def debug_assertions_steps(_crates):
+    """The debug-assertions shard: the R_HOME tree and the conformance
+    (release), with debug assertions on, in a target directory of its own
+    (the normal build stays as it is). The R_HOME step builds robigo-heap for
+    its headers, so it gets the same flags and target: nothing in this shard
+    builds into the normal one."""
+    env = _debug_assertions_env()
     test = ["cargo", "test", "--release", "--locked"]
     return every_cpu([
         ("the R_HOME tree (scripts/rt-home.sh)", env, ["scripts/rt-home.sh"]),
-        # the conformance's build (with the flag) first: its release binary
-        # writes the database tree the crates' tests read
         ("the release binary and the conformance with debug assertions, built (cargo test --release --no-run)", env,
          [*test, "-p", "robigo-rtapi", "--test", "conformance", "--no-run"]),
         db_tree(rt_binary(env["CARGO_TARGET_DIR"]), env),
+        ("conformance with debug assertions (-C debug-assertions=on)", env, conformance_command()),
+    ])
+
+
+def debug_assertions_crates_steps(crates):
+    """The debug-assertions-crates shard: the R_HOME tree and the crates'
+    tests (quick profile) with debug assertions on, in the debug-assertions
+    target directory. Split from debug-assertions so release conformance and
+    quick crate tests build and run in parallel."""
+    pkgs = [x for c in crates for x in ("-p", c)]
+    env = _debug_assertions_env()
+    return every_cpu([
+        ("the R_HOME tree (scripts/rt-home.sh)", env, ["scripts/rt-home.sh"]),
         ("the crates' tests with debug assertions (-C debug-assertions=on, quick profile)", {**env, **TREE_RUNS},
          [*CRATE_TEST, *pkgs, "--", "--skip", CONFORMANCE]),
-        ("conformance with debug assertions (-C debug-assertions=on)", env, conformance_command()),
     ])
 
 
@@ -1387,6 +1405,16 @@ def shard_steps(crates, shard):
     release-crate-tests: their own, which `steps` does not have)."""
     if shard == "debug-assertions":
         return builds_first(debug_assertions_steps(crates))
+    if shard == "debug-assertions-crates":
+        plan = builds_first(debug_assertions_crates_steps(crates))
+        build_idx = next((i for i, (_, _, c) in enumerate(plan) if c[:2] == ["cargo", "test"] and "--no-run" in c), None)
+        if build_idx is None:
+            raise SystemExit("rt-ci: shard debug-assertions-crates has no quick --no-run build to warm the quick test tree after")
+        plan.insert(build_idx + 1,
+                    ("base's database tree for the crates' tests (scripts/rt-test-tree.sh --profile quick)",
+                     _debug_assertions_env(),
+                     ["scripts/rt-test-tree.sh", "--profile", "quick"]))
+        return plan
     if shard == "release-crate-tests":
         return builds_first(release_crate_tests_steps(crates))
     shared = (RELEASE_BUILD_TITLE, db_tree("")[0])
