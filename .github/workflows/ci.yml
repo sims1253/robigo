@@ -1096,8 +1096,11 @@ jobs:
           # never refresh after a dependency bump
           key: ${{ hashFiles('Cargo.lock') }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Build only the artifacts this job ships and checks (`robigo`, `libR.so`,
+      # and `parse-batch`), skipping the unused duplicate thin-LTO link of
+      # `robigo-rt` (tested by the `rt*` jobs) and dev-only `robigo-conformance`.
       - name: Build
-        run: cargo build --release --locked --workspace
+        run: cargo build --release --locked -p robigo-cli -p robigo-libr -p robigo-syntax
       # GNU R 4.6.2's pinned sources: build .robigo/rt-home and .robigo/rt-home-db
       # using the flipped release `robigo` binary and pack them into dist/rt-trees.tar
       # so downstream jobs unpack them once in ~0.2s.
@@ -1116,7 +1119,10 @@ jobs:
       - uses: ./.github/actions/rlapack-cache
         with:
           save: "true"
-      - name: R_HOME trees for robigo
+      # Run ratchet markers and parse-corpus checks concurrently with
+      # rt-startup.py --pack-trees (~63s), hiding their latency off the
+      # critical path of all 14 downstream jobs.
+      - name: R_HOME trees, ratchet markers, and parse corpus ratchet (parallel)
         run: |
           mkdir -p .robigo/bin dist
           target=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
@@ -1124,12 +1130,31 @@ jobs:
           cp "$target/release/robigo" dist/robigo
           cp "$target/release/librobigo_libr.so" dist/libR.so
           python3 scripts/check-exports.py --binary dist/libR.so --target libr --stats
-          python3 scripts/rt-startup.py --robigo-rt dist/robigo --pack-trees dist/rt-trees.tar
-      - name: Ratchet markers
-        run: python3 scripts/ratchet.py check | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Parse corpus ratchet
-        run: |
-          python3 scripts/parse-corpus.py check fastr gnur-tests gnur-examples | tee -a "$GITHUB_STEP_SUMMARY"
+          trees_log="$RUNNER_TEMP/build-trees.log"
+          ratchet_log="$RUNNER_TEMP/build-ratchet.log"
+          parse_log="$RUNNER_TEMP/build-parse.log"
+          python3 scripts/rt-startup.py --robigo-rt dist/robigo --pack-trees dist/rt-trees.tar > "$trees_log" 2>&1 &
+          trees_pid=$!
+          python3 scripts/ratchet.py check > "$ratchet_log" 2>&1 &
+          ratchet_pid=$!
+          python3 scripts/parse-corpus.py check fastr gnur-tests gnur-examples > "$parse_log" 2>&1 &
+          parse_pid=$!
+          trees_rc=0; ratchet_rc=0; parse_rc=0
+          wait "$trees_pid" || trees_rc=$?
+          wait "$ratchet_pid" || ratchet_rc=$?
+          wait "$parse_pid" || parse_rc=$?
+          echo "::group::R_HOME trees for robigo (exit $trees_rc)"
+          cat "$trees_log"
+          echo "::endgroup::"
+          echo "::group::Ratchet markers (exit $ratchet_rc)"
+          cat "$ratchet_log"
+          cat "$ratchet_log" >> "$GITHUB_STEP_SUMMARY"
+          echo "::endgroup::"
+          echo "::group::Parse corpus ratchet (exit $parse_rc)"
+          cat "$parse_log"
+          cat "$parse_log" >> "$GITHUB_STEP_SUMMARY"
+          echo "::endgroup::"
+          [ "$trees_rc" -eq 0 ] && [ "$ratchet_rc" -eq 0 ] && [ "$parse_rc" -eq 0 ]
       # names.c builtins missing or of the wrong kind, and new "not
       # implemented yet" refusals, against the baseline (with its controls)
       - name: Builtin coverage drift
