@@ -1159,15 +1159,23 @@ PLANT_FEATURE = "robigo-rtbuiltins/diff-plant"
 
 
 def cmd_ci(a):
-    """rt-ci.py's step: every row against the release binary the steps before
-    built, then the plant check with a build of robigo-rt with the plants."""
+    """rt-ci.py's step: every row against the release binary (either a prebuilt
+    binary supplied via --robigo-rt / ROBIGO_BUILTIN_DIFF_RT, or built here),
+    then the plant check with a quick build of robigo-rt with the plants."""
     target = cargo_target()
     work = os.path.join(ROOT, ".robigo", "builtin-diff")
     os.makedirs(work, exist_ok=True)
-    rel = os.path.join(target, "release", "robigo-rt")
-    build = ["cargo", "build", "--release", "--locked", "-p", "robigo-rtapi", "--bin", "robigo-rt"]
-    if subprocess.run(build, cwd=ROOT).returncode != 0:
-        return 1
+    prebuilt = getattr(a, "robigo_rt", None) or os.environ.get("ROBIGO_BUILTIN_DIFF_RT")
+    if prebuilt:
+        if not (os.path.isfile(prebuilt) and os.access(prebuilt, os.X_OK)):
+            print(f"builtin-diff: prebuilt robigo-rt '{prebuilt}' is not an executable file", file=sys.stderr)
+            return 1
+        rel = prebuilt
+    else:
+        rel = os.path.join(target, "release", "robigo-rt")
+        build = ["cargo", "build", "--release", "--locked", "-p", "robigo-rtapi", "--bin", "robigo-rt"]
+        if subprocess.run(build, cwd=ROOT).returncode != 0:
+            return 1
     base = os.path.join(work, "robigo-rt")
     shutil.copy2(rel, base)
     a.robigo_rt, a.only, a.show, a.update, a.regen_known, a.keep, a.timing = base, None, 5, False, False, False, True
