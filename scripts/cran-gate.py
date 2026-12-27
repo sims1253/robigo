@@ -715,6 +715,10 @@ def _eval_pkg(e):
         return ("timeout", ex)
     except SystemExit as ex:
         return ("exit", ex)
+    except Exception as ex:
+        # A fetch that exhausted retries (e.g. dropped CRAN connection) or a
+        # corrupt tarball: attribute to this package and still report the rest.
+        return ("exit", ex)
 
 
 def cmd_run(a):
@@ -728,19 +732,10 @@ def cmd_run(a):
             # an unlisted package: the tarball's root is no tests directory
             die(f"{e.name}: pass --tests")
         resolved.append(e)
-    jobs = max(1, int(getattr(a, "jobs", 1) or 1))
-    if jobs > 1 and len(resolved) > 1:
-        pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(jobs, len(resolved)))
-        try:
-            results = list(pool.map(_eval_pkg, resolved))
-        except BaseException:
-            pool.shutdown(wait=True, cancel_futures=True)
-            raise
-        pool.shutdown(wait=True)
-    else:
-        results = [_eval_pkg(e) for e in resolved]
     ok, bad = [], []
-    for e, (kind, payload) in zip(resolved, results):
+
+    def report_one(e, result):
+        kind, payload = result
         name, version = e.name, e.version
         want = exp.get(name)
         if kind == "timeout":
@@ -750,22 +745,22 @@ def cmd_run(a):
             print(f"{name} {version}: TIMEOUT ({outcome})")
             if a.diff:
                 print(ex.output)
-            continue
+            return
         if kind == "exit":
             ex = payload
-            # an install that failed, or a test run that exited nonzero
+            # an install that failed, a test run that exited nonzero, or a fetch error
             # the headline alone, without the colon that led to its tail
             why = str(ex).removeprefix("cran-gate: ").split("\n", 1)[0].rstrip(":")
             bad.append((name, why))
             print(f"{name} {version}: FAIL ({why})")
             if a.diff:
                 print(ex)
-            continue
+            return
         got = payload
         if want is None:
             show(name, got, "  (not recorded)")
             bad.append((name, "not recorded"))
-            continue
+            return
         # the same version, counts per file and in total, and the same
         # expectations fail, but for the known differences
         mine = known.get(name, [])
@@ -786,6 +781,21 @@ def cmd_run(a):
                 print(f"  note: {note}")
             if not a.diff and len(diff) > 10:
                 print(f"  ... {len(diff) - 10} more (--diff)")
+
+    jobs = max(1, int(getattr(a, "jobs", 1) or 1))
+    if jobs > 1 and len(resolved) > 1:
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(jobs, len(resolved)))
+        try:
+            results = list(pool.map(_eval_pkg, resolved))
+        except BaseException:
+            pool.shutdown(wait=True, cancel_futures=True)
+            raise
+        pool.shutdown(wait=True)
+        for e, result in zip(resolved, results):
+            report_one(e, result)
+    else:
+        for e in resolved:
+            report_one(e, _eval_pkg(e))
     print(f"\n{len(ok)}/{len(ok) + len(bad)} package(s) match GNU R"
           + (f"; failing: {', '.join(n for n, _ in bad)}" if bad else ""))
     if bad:

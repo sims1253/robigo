@@ -1493,14 +1493,15 @@ jobs:
           path: |
             ~/.cache/robigo-cran/src
             ~/.cache/robigo-packages/src
-          key: cran-src-${{ hashFiles('tests/cran/packages.tsv', 'scripts/dist-test.py') }}
+          key: cran-src-${{ hashFiles('tests/cran/packages.tsv', 'tests/packages/sources.tsv', 'tests/packages/rproject.toml', 'scripts/dist-test.py') }}
           restore-keys: cran-src-
       # Run the CRAN gate (packages in parallel) concurrently with the release
       # tarball check (`dist.sh` + `dist-test.py`, ~58s): both read
       # `.robigo/rt-home-db` read-only and write into disjoint cache/temp paths.
       - name: Run the CRAN gate and release tarball check (parallel)
         run: |
-          python3 scripts/test-cran-gate.py
+          unit_rc=0
+          python3 scripts/test-cran-gate.py || unit_rc=$?
           cran_log="$RUNNER_TEMP/cran-gate.log"
           dist_log="$RUNNER_TEMP/dist-test.log"
           (
@@ -1523,14 +1524,14 @@ jobs:
           echo "::group::Release tarball installs packages without GNU R (exit $dist_rc)"
           cat "$dist_log"
           echo "::endgroup::"
-          [ "$cran_rc" -eq 0 ] && [ "$dist_rc" -eq 0 ]
+          [ "$unit_rc" -eq 0 ] && [ "$cran_rc" -eq 0 ] && [ "$dist_rc" -eq 0 ]
       - uses: actions/cache/save@v6
-        if: github.ref == 'refs/heads/main' && steps.cran-src.outputs.cache-hit != 'true'
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.cran-src.outputs.cache-hit != 'true' }}
         with:
           path: |
             ~/.cache/robigo-cran/src
             ~/.cache/robigo-packages/src
-          key: cran-src-${{ hashFiles('tests/cran/packages.tsv', 'scripts/dist-test.py') }}
+          key: cran-src-${{ hashFiles('tests/cran/packages.tsv', 'tests/packages/sources.tsv', 'tests/packages/rproject.toml', 'scripts/dist-test.py') }}
 
   # Main only. The package suite's per-commit tier (scripts/package-suite.py,
   # docs/verification.md "Top CRAN packages"), against GNU R 4.6.2's
