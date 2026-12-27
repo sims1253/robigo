@@ -9,6 +9,7 @@ exit.
     python3 scripts/test-scratch.py
 """
 
+import concurrent.futures
 import importlib.util
 import os
 import signal
@@ -297,7 +298,7 @@ class Module(unittest.TestCase):
         # an earlier fork hook sends SIGHUP to the child
         code, out, err = run_py("import os, signal, sys, threading, time\n"
                                 "os.register_at_fork(after_in_child=lambda: os.kill(os.getpid(), signal.SIGHUP))\n"
-                                "import scratch\nreal, st = os.mkdir, {}\n"
+                                "import scratch\nscratch.STOP_SECONDS = 1\nreal, st = os.mkdir, {}\n"
                                 "def fork():\n    pid = os.fork()\n"
                                 "    if pid == 0:\n        os._exit(0) if False else sys.exit(0)\n"
                                 "    st['code'] = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])\n"
@@ -537,5 +538,59 @@ class Tools(unittest.TestCase):
             """)
 
 
+def _run_parallel():
+    loader = unittest.defaultTestLoader
+    cases = []
+    for cls in (Module, Tools):
+        for name in loader.getTestCaseNames(cls):
+            cases.append(cls(name))
+    workers = min(8, os.cpu_count() or 4, len(cases))
+    t0 = time.monotonic()
+
+    def run_one(case):
+        res = unittest.TestResult()
+        case.run(res)
+        return case, res
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        results = list(pool.map(run_one, cases))
+    dt = time.monotonic() - t0
+    failures, errors, skipped = [], [], 0
+    marks = []
+    for _case, res in results:
+        if res.errors:
+            marks.append("E")
+            errors.extend(res.errors)
+        elif res.failures:
+            marks.append("F")
+            failures.extend(res.failures)
+        elif res.skipped:
+            marks.append("s")
+            skipped += len(res.skipped)
+        else:
+            marks.append(".")
+    print("".join(marks), file=sys.stderr)
+    for kind, items in (("ERROR", errors), ("FAIL", failures)):
+        for test, tb in items:
+            print("=" * 70, file=sys.stderr)
+            print(f"{kind}: {test}", file=sys.stderr)
+            print("-" * 70, file=sys.stderr)
+            print(tb, file=sys.stderr)
+    print("-" * 70, file=sys.stderr)
+    print(f"Ran {len(results)} tests in {dt:.3f}s\n", file=sys.stderr)
+    if failures or errors:
+        parts = []
+        if failures:
+            parts.append(f"failures={len(failures)}")
+        if errors:
+            parts.append(f"errors={len(errors)}")
+        print(f"FAILED ({', '.join(parts)})", file=sys.stderr)
+        sys.exit(1)
+    print("OK" + (f" (skipped={skipped})" if skipped else ""), file=sys.stderr)
+
+
 if __name__ == "__main__":
-    unittest.main()
+    if len(sys.argv) == 1:
+        _run_parallel()
+    else:
+        unittest.main()
