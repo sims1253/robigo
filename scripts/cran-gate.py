@@ -59,6 +59,7 @@ import collections
 import concurrent.futures
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -283,21 +284,33 @@ def fetch(name, version):
                 try:
                     with urllib.request.urlopen(url, timeout=120) as r, open(tmp_src, "wb") as f:
                         shutil.copyfileobj(r, f)
+                    # Validate the full tarball before publishing into the cached src/ dir.
+                    with tarfile.open(tmp_src) as t:
+                        t.getmembers()
                     os.replace(tmp_src, src)
                     break
-                except OSError:
+                except (OSError, http.client.HTTPException, tarfile.TarError):
                     if os.path.exists(tmp_src):
                         os.remove(tmp_src)
                     if attempt == 3:
                         raise
                     time.sleep(5 * attempt)
+                except BaseException:
+                    if os.path.exists(tmp_src):
+                        os.remove(tmp_src)
+                    raise
         stamp = os.path.join(build, ".version")
         have = open(stamp).read().strip() if os.path.exists(stamp) else None
         if have != version:
             shutil.rmtree(build, ignore_errors=True)
             os.makedirs(build, exist_ok=True)
-            with tarfile.open(src) as t:
-                t.extractall(build)
+            try:
+                with tarfile.open(src) as t:
+                    t.extractall(build)
+            except (tarfile.TarError, EOFError):
+                if os.path.exists(src):
+                    os.remove(src)
+                raise
             open(stamp, "w").write(version)
     return src, os.path.join(build, name)
 
@@ -718,7 +731,8 @@ def _eval_pkg(e):
     except Exception as ex:
         # A fetch that exhausted retries (e.g. dropped CRAN connection) or a
         # corrupt tarball: attribute to this package and still report the rest.
-        return ("exit", ex)
+        # Include the class name so infra errors stay distinct from die() text.
+        return ("exit", Exception(f"{type(ex).__name__}: {ex}"))
 
 
 def cmd_run(a):

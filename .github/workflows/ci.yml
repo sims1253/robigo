@@ -1527,6 +1527,7 @@ jobs:
           [ "$unit_rc" -eq 0 ] && [ "$cran_rc" -eq 0 ] && [ "$dist_rc" -eq 0 ]
       - uses: actions/cache/save@v6
         if: ${{ !cancelled() && github.ref == 'refs/heads/main' && steps.cran-src.outputs.cache-hit != 'true' }}
+        continue-on-error: true
         with:
           path: |
             ~/.cache/robigo-cran/src
