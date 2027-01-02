@@ -1719,7 +1719,13 @@ fn eventloop_symbols_and_handlers_roundtrip() {
     booted(|| {
         let mut s = Session::new(Profile::Eval);
         assert_eq!(s.val(".Call(\"rt_eventloop_roundtrip_test\")"), Val::Lgl(vec![1]));
-        assert_eq!(s.err(".Call(\"rt_eventloop_add_bad_fd\", 4096L)"), "file descriptor is too large for select()");
-        assert_eq!(s.err(".Call(\"rt_eventloop_select_bad_n\", 4096L)"), "file descriptor is too large for select()");
+        assert_eq!(
+            s.err(".Call(\"rt_eventloop_add_bad_fd\", .Call(\"rt_eventloop_fd_setsize\"))"),
+            "file descriptor is too large for select()"
+        );
+        assert_eq!(
+            s.err(".Call(\"rt_eventloop_select_bad_n\", .Call(\"rt_eventloop_fd_setsize\") + 1L)"),
+            "file descriptor is too large for select()"
+        );
     });
 }

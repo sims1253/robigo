@@ -39,7 +39,8 @@ extern void R_chk_free(void *);
 extern int R_interrupts_pending;
 extern int R_interrupts_suspended;
 
-/* R: unix/sys-std.c (the handlers' list and the polled events) */
+/* R: include/R_ext/eventloop.h (the activity constants) */
+#define XActivity 1
 #define StdinActivity 2
 static InputHandler BasicInputHandler = {StdinActivity, -1, NULL, NULL, 0, NULL};
 InputHandler *R_InputHandlers = &BasicInputHandler;
@@ -102,7 +103,8 @@ int removeInputHandler(InputHandler **handlers, InputHandler *it)
 
     if (*handlers == it) {
         *handlers = (*handlers)->next;
-        R_chk_free(it);
+        if (it != &BasicInputHandler)
+            R_chk_free(it);
         return (1);
     }
 
@@ -111,7 +113,8 @@ int removeInputHandler(InputHandler **handlers, InputHandler *it)
     while (tmp) {
         if (tmp->next == it) {
             tmp->next = it->next;
-            R_chk_free(it);
+            if (it != &BasicInputHandler)
+                R_chk_free(it);
             return (1);
         }
         tmp = tmp->next;
@@ -161,7 +164,8 @@ static double currentTime(void)
 int R_SelectEx(int n, fd_set *readfds, fd_set *writefds, fd_set *exceptfds, struct timeval *timeout,
                void (*intr)(void))
 {
-    if (n >= FD_SETSIZE)
+    /* n is maxfd + 1, so n == FD_SETSIZE (maxfd == FD_SETSIZE - 1) is valid. */
+    if (n > FD_SETSIZE)
         Rf_error("file descriptor is too large for select()");
 
     if (timeout != NULL && timeout->tv_sec == 0 && timeout->tv_usec == 0)
@@ -219,8 +223,10 @@ static int setSelectMask(InputHandler *handlers, fd_set *readMask)
     }
 
     while (tmp) {
-        FD_SET(tmp->fileDescriptor, readMask);
-        maxfd = maxfd < tmp->fileDescriptor ? tmp->fileDescriptor : maxfd;
+        if (tmp->fileDescriptor >= 0 && tmp->fileDescriptor < FD_SETSIZE) {
+            FD_SET(tmp->fileDescriptor, readMask);
+            maxfd = maxfd < tmp->fileDescriptor ? tmp->fileDescriptor : maxfd;
+        }
         tmp = tmp->next;
     }
 
@@ -242,8 +248,11 @@ static fd_set *R_checkActivityEx(int usec, int ignore_stdin, void (*intr)(void))
     tv.tv_sec = usec / 1000000;
     tv.tv_usec = usec % 1000000;
     maxfd = setSelectMask(R_InputHandlers, &readMask);
-    if (ignore_stdin)
-        FD_CLR(fileno(stdin), &readMask);
+    if (ignore_stdin) {
+        int stdin_fd = fileno(stdin);
+        if (stdin_fd >= 0 && stdin_fd < FD_SETSIZE)
+            FD_CLR(stdin_fd, &readMask);
+    }
     if (R_SelectEx(maxfd + 1, &readMask, NULL, NULL, (usec >= 0) ? &tv : NULL, intr) > 0)
         return (&readMask);
     else
@@ -268,7 +277,8 @@ void R_runHandlers(InputHandler *handlers, fd_set *readMask)
             /* Do this way as the handler function might call
                removeInputHandlers */
             next = tmp->next;
-            if (FD_ISSET(tmp->fileDescriptor, readMask) && tmp->handler != NULL)
+            if (tmp->fileDescriptor >= 0 && tmp->fileDescriptor < FD_SETSIZE &&
+                FD_ISSET(tmp->fileDescriptor, readMask) && tmp->handler != NULL)
                 tmp->handler((void *)tmp->userData);
             tmp = next;
         }
@@ -283,11 +293,13 @@ InputHandler *getSelectedHandler(InputHandler *handlers, fd_set *readMask)
         tmp = handlers->next;
 
     while (tmp) {
-        if (FD_ISSET(tmp->fileDescriptor, readMask))
+        if (tmp->fileDescriptor >= 0 && tmp->fileDescriptor < FD_SETSIZE &&
+            FD_ISSET(tmp->fileDescriptor, readMask))
             return tmp;
         tmp = tmp->next;
     }
-    if (handlers && FD_ISSET(handlers->fileDescriptor, readMask))
+    if (handlers && handlers->fileDescriptor >= 0 && handlers->fileDescriptor < FD_SETSIZE &&
+        FD_ISSET(handlers->fileDescriptor, readMask))
         return handlers;
 
     return NULL;

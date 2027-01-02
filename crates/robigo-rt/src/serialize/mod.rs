@@ -681,7 +681,7 @@ fn bz_decompress_buf(src: &[u8], outlen: usize) -> Result<Vec<u8>, i32> {
                 let in1 = strm.total_in() as usize;
                 let out1 = strm.total_out() as usize;
                 if in1 == in0 && out1 == out0 {
-                    return Err(if out1 == outlen && in1 < src.len() {
+                    return Err(if out1 == outlen {
                         -8 // BZ_OUTBUFF_FULL
                     } else {
                         -7 // BZ_UNEXPECTED_EOF
@@ -721,6 +721,21 @@ fn compress2(cx: &mut Cx, data: &[u8]) -> RResult<Vec<u8>> {
     compress2_bytes(data).map_err(|code| cx.error(&format!("internal error {code} in R_compress2")))
 }
 
+/// Raw zlib buffer decompression mirroring `zlib`'s `uncompress()` as used by
+/// `R_decompress2` and `R_decompress3`'s type `'1'` branches (returning zlib's
+/// `ReturnCode` values, e.g. `Z_DATA_ERROR = -3`, `Z_BUF_ERROR = -5`).
+fn uncompress1_zlib(src: &[u8], outlen: usize) -> Result<Vec<u8>, i32> {
+    let mut out = vec![0u8; outlen];
+    let (decoded, rc) = zlib_rs::decompress_slice(&mut out, src, zlib_rs::InflateConfig::default());
+    if rc == zlib_rs::ReturnCode::Ok {
+        let len = decoded.len();
+        out.truncate(len);
+        Ok(out)
+    } else {
+        Err(rc as i32)
+    }
+}
+
 /// `R_decompress2(in, &err)`: decode 4-byte BE length + type byte (`'2'`
 /// bzip2, `'1'` zlib, `'0'` uncompressed).
 // R: connections.c:R_decompress2
@@ -737,12 +752,13 @@ fn decompress2(cx: &mut Cx, data: &[u8]) -> RResult<Option<Vec<u8>>> {
                 Ok(None)
             }
         },
-        b'1' => {
-            let mut with_len = Vec::with_capacity(4 + data.len() - 5);
-            with_len.extend_from_slice(&data[..4]);
-            with_len.extend_from_slice(&data[5..]);
-            decompress1(cx, &with_len)
-        }
+        b'1' => match uncompress1_zlib(&data[5..], outlen) {
+            Ok(buf) => Ok(Some(buf)),
+            Err(code) => {
+                cx.warning(&format!("internal error {code} in R_decompress1"))?;
+                Ok(None)
+            }
+        },
         b'0' => Ok(data[5..].get(..outlen).map(<[u8]>::to_vec)),
         _ => {
             cx.warning("unknown type in R_decompress2")?;
@@ -806,12 +822,13 @@ fn decompress3(cx: &mut Cx, data: &[u8]) -> RResult<Option<Vec<u8>>> {
                 _ => Ok(None),
             }
         }
-        b'1' => {
-            let mut with_len = Vec::with_capacity(4 + data.len() - 5);
-            with_len.extend_from_slice(&data[..4]);
-            with_len.extend_from_slice(&data[5..]);
-            decompress1(cx, &with_len)
-        }
+        b'1' => match uncompress1_zlib(&data[5..], outlen) {
+            Ok(buf) => Ok(Some(buf)),
+            Err(code) => {
+                cx.warning(&format!("internal error {code} in R_decompress1"))?;
+                Ok(None)
+            }
+        },
         b'2' => match bz_decompress_buf(&data[5..], outlen) {
             Ok(buf) => Ok(Some(buf)),
             Err(code) => {
@@ -819,7 +836,7 @@ fn decompress3(cx: &mut Cx, data: &[u8]) -> RResult<Option<Vec<u8>>> {
                 Ok(None)
             }
         },
-        b'0' => Ok(Some(data[5..].to_vec())),
+        b'0' => Ok(data[5..].get(..outlen).map(<[u8]>::to_vec)),
         _ => {
             cx.warning("unknown type in R_decompress3")?;
             Ok(None)
@@ -1291,6 +1308,11 @@ mod bzip2_lazyload_tests {
             z2.extend_from_slice(&z[4..]);
             assert_eq!(decompress2(cx, &z2).unwrap(), Some(payload.clone()));
 
+            // Type '0' truncates to header outlen (matching GNU R R_decompress2 / R_decompress3)
+            assert_eq!(decompress2(cx, b"\x00\x00\x00\x030abcdef").unwrap(), Some(b"abc".to_vec()));
+            assert_eq!(decompress3(cx, b"\x00\x00\x00\x030abcdef").unwrap(), Some(b"abc".to_vec()));
+            assert_eq!(decompress3(cx, b"\x00\x00\x00\x050abc").unwrap(), None);
+
             // Type '2' inside decompress3 (used by lazy-load compress = 3 with bzip2 entries)
             assert_eq!(decompress3(cx, &bz).unwrap(), Some(payload));
         });
@@ -1312,7 +1334,7 @@ mod bzip2_lazyload_tests {
             assert_eq!(warns, vec!["internal error -5 in R_decompress2"]);
         });
 
-        // Truncated bzip2 stream in R_decompress2 (BZ_UNEXPECTED_EOF = -7)
+        // Truncated bzip2 stream mid-block in R_decompress2 (BZ_UNEXPECTED_EOF = -7)
         let payload = vec![b'Z'; 4096];
         let mut truncated = compress2_bytes(&payload).unwrap();
         truncated.truncate(12);
@@ -1322,6 +1344,15 @@ mod bzip2_lazyload_tests {
             assert_eq!(warns, vec!["internal error -7 in R_decompress2"]);
         });
 
+        // Truncated bzip2 footer whose decoded output fills outlen returns BZ_OUTBUFF_FULL (-8)
+        let mut truncated_footer = compress2_bytes(&payload).unwrap();
+        truncated_footer.pop();
+        with_rt(|cx| {
+            let (v, warns) = capture_warning(cx, |cx| decompress2(cx, &truncated_footer));
+            assert!(v.is_none());
+            assert_eq!(warns, vec!["internal error -8 in R_decompress2"]);
+        });
+
         // Undersized output length header (BZ_OUTBUFF_FULL = -8)
         let mut undersized = compress2_bytes(&payload).unwrap();
         undersized[..4].copy_from_slice(&10u32.to_be_bytes());
@@ -1329,6 +1360,54 @@ mod bzip2_lazyload_tests {
             let (v, warns) = capture_warning(cx, |cx| decompress2(cx, &undersized));
             assert!(v.is_none());
             assert_eq!(warns, vec!["internal error -8 in R_decompress2"]);
+        });
+
+        // Corrupt type '1' (zlib) in R_decompress2 and R_decompress3 emits exact GNU R warning
+        // without "with libdeflate" suffix (Z_DATA_ERROR = -3)
+        with_rt(|cx| {
+            let (v, warns) = capture_warning(cx, |cx| decompress2(cx, b"\x00\x00\x00\x041nope"));
+            assert!(v.is_none());
+            assert_eq!(warns, vec!["internal error -3 in R_decompress1"]);
+        });
+        with_rt(|cx| {
+            let (v, warns) = capture_warning(cx, |cx| decompress3(cx, b"\x00\x00\x00\x041nope"));
+            assert!(v.is_none());
+            assert_eq!(warns, vec!["internal error -3 in R_decompress1"]);
+        });
+
+        // Undersized type '1' (zlib) buffer returns Z_BUF_ERROR (-5)
+        let z = compress1(&payload);
+        let mut z_short = Vec::with_capacity(z.len() + 1);
+        z_short.extend_from_slice(&10u32.to_be_bytes());
+        z_short.push(b'1');
+        z_short.extend_from_slice(&z[4..]);
+        with_rt(|cx| {
+            let (v, warns) = capture_warning(cx, |cx| decompress2(cx, &z_short));
+            assert!(v.is_none());
+            assert_eq!(warns, vec!["internal error -5 in R_decompress1"]);
+        });
+
+        // Truncated type '1' (zlib) Adler-32 trailer after output fills outlen returns Z_BUF_ERROR (-5)
+        // (matching GNU zlib's uncompress(): avail_out == 0 && left == 0).
+        let mut z_trunc_trailer = Vec::with_capacity(z.len() + 1);
+        z_trunc_trailer.extend_from_slice(&z[..4]);
+        z_trunc_trailer.push(b'1');
+        z_trunc_trailer.extend_from_slice(&z[4..z.len() - 2]);
+        with_rt(|cx| {
+            let (v, warns) = capture_warning(cx, |cx| decompress2(cx, &z_trunc_trailer));
+            assert!(v.is_none());
+            assert_eq!(warns, vec!["internal error -5 in R_decompress1"]);
+        });
+
+        // Truncated type '1' (zlib) stream mid-block with spare output space returns Z_DATA_ERROR (-3).
+        let mut z_trunc_mid = Vec::with_capacity(z.len() + 1);
+        z_trunc_mid.extend_from_slice(&z[..4]);
+        z_trunc_mid.push(b'1');
+        z_trunc_mid.extend_from_slice(&z[4..4 + (z.len() - 4) / 2]);
+        with_rt(|cx| {
+            let (v, warns) = capture_warning(cx, |cx| decompress2(cx, &z_trunc_mid));
+            assert!(v.is_none());
+            assert_eq!(warns, vec!["internal error -3 in R_decompress1"]);
         });
 
         // Bad magic in R_decompress3 type '2' also warns "internal error -5 in R_decompress2"

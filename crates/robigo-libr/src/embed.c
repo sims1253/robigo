@@ -940,7 +940,34 @@ void *R_GlobalContext = NULL;
  * is present in the linked `libR.so` / `libR.dylib`, so any `embed.c` symbol
  * missing from this keep list fails CI immediately rather than silently
  * disappearing at load time. */
+/* Keep-alive declarations only for eventloop.c symbols (defined in
+ * robigo-rtapi) so macOS ld64 -dead_strip cannot strip them from libR.dylib. */
+typedef struct _robigo_InputHandler robigo_InputHandler;
+extern robigo_InputHandler *R_InputHandlers;
+extern void (*Rg_PolledEvents)(void);
+extern robigo_InputHandler *addInputHandler(robigo_InputHandler *, int, void (*)(void *), int);
+extern int removeInputHandler(robigo_InputHandler **, robigo_InputHandler *);
+extern robigo_InputHandler *getInputHandler(robigo_InputHandler *, int);
+extern int R_SelectEx(int, void *, void *, void *, void *, void (*)(void));
+extern void *R_checkActivity(int, int);
+extern void R_runHandlers(robigo_InputHandler *, void *);
+extern robigo_InputHandler *getSelectedHandler(robigo_InputHandler *, void *);
+extern void R_setStartTime(void);
+
 static const void *const robigo_libr_embed_exports[] = {
+    (const void *)addInputHandler,
+    (const void *)removeInputHandler,
+    (const void *)getInputHandler,
+    (const void *)R_SelectEx,
+    (const void *)R_checkActivity,
+    (const void *)R_runHandlers,
+    (const void *)getSelectedHandler,
+    (const void *)R_setStartTime,
+    (const void *)&R_InputHandlers,
+    (const void *)&R_PolledEvents,
+    (const void *)&R_wait_usec,
+    (const void *)&Rg_PolledEvents,
+    (const void *)&Rg_wait_usec,
     (const void *)R_Suicide,
     (const void *)R_WriteConsole,
     (const void *)R_WriteConsoleEx,

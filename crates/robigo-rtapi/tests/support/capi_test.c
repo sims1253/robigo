@@ -1820,6 +1820,33 @@ SEXP rt_eventloop_roundtrip_test(void)
         error("getInputHandler still found removed handler");
     }
 
+    /* R_SelectEx accepts n == FD_SETSIZE (maxfd + 1); zero timeout with NULL sets. */
+    struct timeval tv0 = {0, 0};
+    if (R_SelectEx(FD_SETSIZE, NULL, NULL, NULL, &tv0, NULL) < 0)
+        error("R_SelectEx(FD_SETSIZE, ...) failed unexpectedly");
+
+    /* Negative fd handler is skipped safely (no FD_SET/FD_CLR/FD_ISSET UB). */
+    InputHandler *neg = addInputHandler(R_InputHandlers, -1, el_test_handler, XActivity);
+    if (neg == NULL)
+        error("addInputHandler(-1) returned NULL");
+    (void)R_checkActivity(0, 1);
+    fd_set empty;
+    FD_ZERO(&empty);
+    R_runHandlers(R_InputHandlers, &empty);
+    if (getSelectedHandler(R_InputHandlers, &empty) != NULL)
+        error("getSelectedHandler matched empty mask");
+    if (removeInputHandler(&R_InputHandlers, neg) != 1)
+        error("removeInputHandler(neg) did not return 1");
+
+    /* removeInputHandler must not free static BasicInputHandler. */
+    InputHandler *saved_head = R_InputHandlers;
+    InputHandler *saved_next = saved_head ? saved_head->next : NULL;
+    InputHandler *dummy_head = saved_head;
+    if (dummy_head != NULL && removeInputHandler(&dummy_head, saved_head) == 1) {
+        saved_head->next = saved_next;
+        R_InputHandlers = saved_head;
+    }
+
     close(fds[0]);
     close(fds[1]);
     return ScalarLogical(TRUE);
@@ -1837,4 +1864,9 @@ SEXP rt_eventloop_select_bad_n(SEXP n_sxp)
     int n = asInteger(n_sxp);
     R_SelectEx(n, NULL, NULL, NULL, NULL, NULL);
     return R_NilValue;
+}
+
+SEXP rt_eventloop_fd_setsize(void)
+{
+    return ScalarInteger(FD_SETSIZE);
 }
