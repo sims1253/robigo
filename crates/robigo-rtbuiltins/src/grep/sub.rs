@@ -560,18 +560,13 @@ fn perl_sub(
     rep: &mut Report,
 ) -> Result<Option<(Vec<u8>, usize)>, Fail> {
     let s = subject.as_bytes();
-    let use_utf8 = matches!(subject, Subject::Utf8(_));
+    let use_utf8 = subject.is_utf8();
     let ns = s.len();
     let literal_rep = !srep.contains(&b'\\');
     let maxrep = buffer_init(srep.len(), ns, if literal_rep { 0 } else { count_subs(srep) }, global)?;
     let mut u = Vec::new();
     let (mut offset, mut nmatch, mut notbol, mut last_end) = (0usize, 0usize, false, None::<usize>);
     let rc = loop {
-        if use_utf8 && offset < ns && s[offset] & 0xc0 == 0x80 {
-            // after a match ending inside a character (`\C`): GNU R goes on
-            // with PCRE2_NO_UTF_CHECK, which PCRE2 leaves undefined
-            return Err(Fail::NotYet("a PCRE match from inside a UTF-8 character (gsub after '\\C')".into()));
-        }
         match pm.match_at(subject, offset, notbol) {
             Ok(true) => {}
             Ok(false) => break Ok(()),
@@ -598,9 +593,13 @@ fn perl_sub(
             break Ok(());
         }
         if eo == so {
-            // advance by a char
-            let used = if use_utf8 { utf8clen(s[offset]) } else { 1 };
-            let pos = (offset + used).min(ns);
+            // advance by a char (R: grep.c:2353-2364)
+            let mut pos = (offset + if use_utf8 { utf8clen(s[offset]) } else { 1 }).min(ns);
+            if use_utf8 {
+                while pos < ns && s[pos] & 0xc0 == 0x80 {
+                    pos += 1;
+                }
+            }
             u.extend_from_slice(&s[offset..pos]);
             offset = pos;
         }
