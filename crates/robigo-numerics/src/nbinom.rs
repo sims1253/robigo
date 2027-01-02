@@ -2,7 +2,7 @@
 //! pnbinom.c (pnbinom, pnbinom_mu), qnbinom.c, qnbinom_mu.c.
 
 use super::beta::pbeta;
-use super::binom::{dbinom_raw_462, discrete_quantile};
+use super::binom::{dbinom_raw, discrete_quantile};
 use super::pgamma::{dpois_raw, lgamma1p, ppois, qpois};
 use super::toms708::bratio;
 use super::*;
@@ -38,7 +38,7 @@ pub fn dnbinom(x: f64, size: f64, prob: f64, give_log: bool) -> f64 {
         } else {
             size / (size + x)
         };
-        let ans = dbinom_raw_462(size, x + size, prob, 1.0 - prob, give_log);
+        let ans = dbinom_raw(size, x + size, prob, 1.0 - prob, give_log);
         if give_log { p + ans } else { p * ans }
     }
 }
@@ -85,7 +85,7 @@ pub fn dnbinom_mu_462(x: f64, size: f64, mu: f64, give_log: bool) -> f64 {
         } else {
             size / (size + x)
         };
-        let ans = super::binom::dbinom_raw_462(size, x + size, size / (size + mu), mu / (size + mu), give_log);
+        let ans = dbinom_raw(size, x + size, size / (size + mu), mu / (size + mu), give_log);
         if give_log { p + ans } else { p * ans }
     }
 }

@@ -598,9 +598,13 @@ mod tests {
         chk!(bad, dbeta(0.3, 50.0, 80.0, false), 1.2667585451569421);
         chk!(bad, dbeta(0.3, 50.0, 80.0, true), 0.2364613110838647);
         chk!(bad, dbeta(0.001, 2.5, 10000.0, false), 10.758754475772236);
+        chk!(bad, dbeta(0.5, 10.0, 3.0, false), 0.32226562499999933);
+        chk!(bad, dbeta(0.5, 10.0, 3.0, true), -1.1323791511389292);
         chk!(bad, dbeta(0.5, f64::INFINITY, f64::INFINITY, false), f64::INFINITY);
         chk!(bad, dbeta(0.2, 0.0, 3.0, false), 0.0);
         assert!(bad.is_empty(), "{} mismatches:\n{}", bad.len(), bad.join("\n"));
+        // Issue #1415 exact bits (GNU R 4.6.2)
+        assert_eq!(dbeta(0.5, 10.0, 3.0, false).to_bits(), 0x3fd4_9fff_ffff_fff4);
     }
 
     #[test]

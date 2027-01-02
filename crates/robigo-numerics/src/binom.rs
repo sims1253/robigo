@@ -13,38 +13,6 @@ pub fn bd0(x: f64, np: f64) -> f64 {
         return ML_NAN;
     }
     if (x - np).abs() < 0.1 * (x + np) {
-        let mut v = (x - np) / (x + np);
-        let mut s = (x - np) * v;
-        if s.abs() < DBL_MIN {
-            return s;
-        }
-        let mut ej = 2.0 * x * v;
-        v *= v;
-        for j in 1..1000 {
-            ej *= v;
-            let s_ = s;
-            s += ej / ((j << 1) + 1) as f64;
-            if s == s_ {
-                return s;
-            }
-        }
-        mathlib_warning(format!(
-            "bd0({}, {}): T.series failed to converge in 1000 it.; s={}, ej/(2j+1)={}\n",
-            fmt_g(x),
-            fmt_g(np),
-            fmt_g(s),
-            fmt_g(ej / ((1000 << 1) + 1) as f64)
-        ));
-    }
-    x * (x / np).ln() + np - x
-}
-
-/// R 4.6.2: nmath/bd0.c:bd0 -- x * log(x/np) + np - x, computed stably
-pub fn bd0_462(x: f64, np: f64) -> f64 {
-    if !x.is_finite() || !np.is_finite() || np == 0.0 {
-        return ML_NAN;
-    }
-    if (x - np).abs() < 0.1 * (x + np) {
         let d = x - np;
         let mut v = d / (x + np);
         if d != 0.0 && v == 0.0 {
@@ -171,44 +139,7 @@ pub fn pow1p(x: f64, y: f64) -> f64 {
 }
 
 /// R: nmath/dbinom.c:dbinom_raw
-pub fn dbinom_raw(x: f64, n: f64, p: f64, q: f64, give_log: bool) -> f64 {
-    if p == 0.0 {
-        return if x == 0.0 { r_d__1(give_log) } else { r_d__0(give_log) };
-    }
-    if q == 0.0 {
-        return if x == n { r_d__1(give_log) } else { r_d__0(give_log) };
-    }
-    if x == 0.0 {
-        if n == 0.0 {
-            return r_d__1(give_log);
-        }
-        return if p > q {
-            if give_log { n * q.ln() } else { q.powf(n) }
-        } else if give_log {
-            n * log1p(-p)
-        } else {
-            pow1p(-p, n)
-        };
-    }
-    if x == n {
-        return if p > q {
-            if give_log { n * log1p(-q) } else { pow1p(-q, n) }
-        } else if give_log {
-            n * p.ln()
-        } else {
-            p.powf(n)
-        };
-    }
-    if x < 0.0 || x > n {
-        return r_d__0(give_log);
-    }
-    let lc = stirlerr(n) - stirlerr(x) - stirlerr(n - x) - bd0(x, n * p) - bd0(n - x, n * q);
-    let lf = M_LN_2PI + x.ln() + log1p(-x / n);
-    r_d_exp(lc - 0.5 * lf, give_log)
-}
-
-/// R 4.6.2: nmath/dbinom.c:dbinom_raw
-pub fn dbinom_raw_462(x: f64, mut n: f64, p: f64, q: f64, give_log: bool) -> f64 {
+pub fn dbinom_raw(x: f64, mut n: f64, p: f64, q: f64, give_log: bool) -> f64 {
     if p == 0.0 {
         return if x == 0.0 { r_d__1(give_log) } else { r_d__0(give_log) };
     }
@@ -246,7 +177,7 @@ pub fn dbinom_raw_462(x: f64, mut n: f64, p: f64, q: f64, give_log: bool) -> f64
             n = DBL_MAX;
         }
     }
-    let lc = stirlerr(n) - stirlerr(x) - stirlerr(n - x) - bd0_462(x, n * p) - bd0_462(n - x, n * q);
+    let lc = stirlerr(n) - stirlerr(x) - stirlerr(n - x) - bd0(x, n * p) - bd0(n - x, n * q);
     let lf = M_LN_2PI + x.ln() + log1p(-x / n);
     r_d_exp(lc - 0.5 * lf, give_log)
 }
@@ -267,7 +198,7 @@ pub fn dbinom(x: f64, n: f64, p: f64, give_log: bool) -> f64 {
     }
     let n = r_forceint(n);
     let x = r_forceint(x);
-    dbinom_raw_462(x, n, p, 1.0 - p, give_log)
+    dbinom_raw(x, n, p, 1.0 - p, give_log)
 }
 
 /// R: nmath/pbinom.c:pbinom
@@ -456,10 +387,13 @@ mod tests {
 
     #[test]
     fn binom_values() {
-        // GNU R 4.5.0, sprintf("%.17g", ...)
+        // GNU R 4.6.2, sprintf("%.17g", ...)
         assert_eq!(dbinom(3.0, 10.0, 0.3, false), 0.26682793199999993);
         assert_eq!(dbinom(500.0, 1000.0, 0.5, false), 0.025225018178360804);
         assert_eq!(frexp(10.0), (0.625, 4));
         assert_eq!(frexp(f64::from_bits(1)), (0.5, -1073));
+        // GNU R 4.6.2 bd0(): x > np branch and x + np overflow avoidance (#1415).
+        assert_eq!(bd0(3.5, 2.4).to_bits(), 0x3fcc_3a52_1eb6_b010);
+        assert_eq!(bd0(1e308, 1.01e308).to_bits(), 0x7efc_f8b4_8a16_7571);
     }
 }

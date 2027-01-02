@@ -495,3 +495,68 @@ fn reentrant_parallel_scope_falls_back_sequentially() {
     assert_eq!(outer_calls.load(Ordering::Relaxed), 4);
     assert_eq!(inner_calls.load(Ordering::Relaxed), 4);
 }
+
+#[test]
+fn r_pow_small_integer_exponents_match_gnur_462() {
+    let _g = CFG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Issue #1415: GNU R 4.6.2 R_pow uses x*x*x and x*x*x*x for -11 <= x <= 11.
+    let (v4, l4) = elem::r_pow_lost(0.1, 4.0);
+    assert!(!l4);
+    assert_eq!(v4.to_bits(), (0.1_f64 * 0.1 * 0.1 * 0.1).to_bits());
+    assert_eq!(v4.to_bits(), 0x3f1a_36e2_eb1c_432f);
+
+    let (v3, l3) = elem::r_pow_lost(0.3, 3.0);
+    assert!(!l3);
+    assert_eq!(v3.to_bits(), (0.3_f64 * 0.3 * 0.3).to_bits());
+    assert_eq!(v3.to_bits(), 0x3f9b_a5e3_53f7_ced9);
+
+    let xs = [
+        -12.1,
+        (-11.0_f64).next_down(),
+        -11.0,
+        -7.3,
+        -0.3,
+        -0.1,
+        -0.0,
+        0.0,
+        0.1,
+        0.3,
+        3.7,
+        11.0,
+        11.0_f64.next_up(),
+        12.1,
+        NA_REAL,
+    ];
+    for &x in &xs {
+        for &y in &[3.0, 4.0] {
+            let (got, lost) = elem::r_pow_lost(x, y);
+            assert!(!lost);
+            if x.is_nan() {
+                assert!(got.is_nan());
+                assert_eq!(got.to_bits(), x.to_bits() | (1u64 << 51), "quieted NA/NaN payload for {x:?}^{y}");
+            } else if x == 0.0 {
+                assert_eq!(got.to_bits(), 0.0_f64.to_bits(), "(-0.0)^{y} must be +0.0");
+            } else if (-11.0..=11.0).contains(&x) {
+                let want = if y == 4.0 { x * x * x * x } else { x * x * x };
+                assert_eq!(got.to_bits(), want.to_bits(), "{x}^{y}");
+            } else {
+                assert_eq!(got.to_bits(), x.powf(y).to_bits(), "{x}^{y}");
+            }
+        }
+    }
+
+    // Vectorized real_pow matches scalar r_pow_lost for scalar-right y = 3, 4 and equal-length.
+    robigo_kernels::configure(Config { threads: 2, par_min: Some(1) });
+    for &y in &[3.0, 4.0] {
+        let mut out_scalar_r = vec![0.0; xs.len()];
+        let (lost, cancelled) = elem::real_pow(&xs, &[y], &mut out_scalar_r, None);
+        assert_eq!(lost, 0);
+        assert!(!cancelled);
+        let ys = vec![y; xs.len()];
+        let mut out_eq = vec![0.0; xs.len()];
+        elem::real_pow(&xs, &ys, &mut out_eq, None);
+        let expected: Vec<f64> = xs.iter().map(|&x| elem::r_pow_lost(x, y).0).collect();
+        assert_bits_eq(&out_scalar_r, &expected, &format!("real_pow scalar_r y={y}"));
+        assert_bits_eq(&out_eq, &expected, &format!("real_pow eq y={y}"));
+    }
+}
