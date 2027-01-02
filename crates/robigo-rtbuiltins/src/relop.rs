@@ -197,10 +197,56 @@ fn finish_relop(
             Ty::Cplx if !matches!(op, RelOp::Eq | RelOp::Ne) => {
                 return Err(cx.error_call(Some(call), "invalid comparison with complex values"));
             }
-            Ty::Str => match string_relop(cx, op, cx_x.bind(cx), cx_y.bind(cx)) {
-                Ok(v) => vals = Some(v),
-                Err(e) => return Err(e.raise(cx, call)),
-            },
+            Ty::Str => {
+                let res = cx.scope(|cx, s| {
+                    let (x_need, x_snap, y_need, y_snap) = {
+                        let xv = cx_x.bind(cx);
+                        let yv = cx_y.bind(cx);
+                        let xt = xv.sexptype();
+                        let yt = yv.sexptype();
+                        let xn = !xv.needs_rooted_altrep() && matches!(xt, REALSXP | CPLXSXP);
+                        let yn = !yv.needs_rooted_altrep() && matches!(yt, REALSXP | CPLXSXP);
+                        (xn, xt == REALSXP && !attrib::has_attrib(xv), yn, yt == REALSXP && !attrib::has_attrib(yv))
+                    };
+                    let (sx, sy) = if (x_need || y_need) && cx.decimal_mark_warning(&cx.out_dec()).is_some() {
+                        let snap = (cx.out_dec(), cx.scipen());
+                        let sx = if x_need {
+                            s.capture(cx, |cx, o| {
+                                crate::coerce::vector::atomic_to_strings_mode(
+                                    cx,
+                                    cx_x,
+                                    false,
+                                    x_snap.then_some(snap),
+                                    o,
+                                )
+                            })?
+                        } else {
+                            cx_x
+                        };
+                        let sy = if y_need {
+                            s.capture(cx, |cx, o| {
+                                crate::coerce::vector::atomic_to_strings_mode(
+                                    cx,
+                                    cx_y,
+                                    false,
+                                    y_snap.then_some(snap),
+                                    o,
+                                )
+                            })?
+                        } else {
+                            cx_y
+                        };
+                        (sx, sy)
+                    } else {
+                        (cx_x, cx_y)
+                    };
+                    Ok(string_relop(cx, op, sx.bind(cx), sy.bind(cx)))
+                })?;
+                match res {
+                    Ok(v) => vals = Some(v),
+                    Err(e) => return Err(e.raise(cx, call)),
+                }
+            }
             _ => {}
         }
     }

@@ -44,41 +44,47 @@ pub(crate) const NWARN: usize = 5;
 
 #[derive(Debug)]
 pub(crate) enum Fail {
-    Error(String),
+    Error(Vec<u8>),
     NotYet(String),
+}
+
+impl Fail {
+    pub(crate) fn error(msg: impl Into<Vec<u8>>) -> Self {
+        Self::Error(msg.into())
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct Report {
-    warnings: Vec<String>,
+    warnings: Vec<Vec<u8>>,
     nwarn: usize,
 }
 
 impl Report {
     #[cfg(test)]
-    pub(crate) fn warnings(&self) -> &[String] {
+    pub(crate) fn warnings(&self) -> &[Vec<u8>] {
         &self.warnings
     }
 
-    pub(crate) fn warn(&mut self, msg: impl Into<String>) {
+    pub(crate) fn warn(&mut self, msg: impl Into<Vec<u8>>) {
         self.warnings.push(msg.into());
     }
 
-    pub(crate) fn warn_capped(&mut self, msg: impl FnOnce() -> String) {
+    pub(crate) fn warn_capped<M: Into<Vec<u8>>>(&mut self, msg: impl FnOnce() -> M) {
         if self.nwarn < NWARN {
-            self.warnings.push(msg());
+            self.warnings.push(msg().into());
         }
         self.nwarn += 1;
     }
 
     pub(crate) fn finish<T>(self, cx: &mut Cx, call: Root<'_>, r: Result<T, Fail>) -> Result<T, RError> {
         for w in &self.warnings {
-            // (Cx::warning drops one trailing newline, as errors.c:warning)
-            cx.warning(w)?;
+            // (Cx::warning_bytes drops one trailing newline, as errors.c:warning)
+            cx.warning_bytes(w)?;
         }
         match r {
             Ok(t) => Ok(t),
-            Err(Fail::Error(m)) => Err(cx.error(&m)),
+            Err(Fail::Error(m)) => Err(cx.error_bytes(&m)),
             Err(Fail::NotYet(what)) => Err(not_yet(cx, Some(call), &what)),
         }
     }
@@ -275,10 +281,10 @@ pub(crate) fn tr_native<'a>(c: Char<'a>, loc: Locale, rep: &mut Report) -> Optio
 }
 
 // R: sysutils.c:translateChar
-pub(crate) fn tr_char(c: Char<'_>, loc: Locale) -> String {
+pub(crate) fn tr_char(c: Char<'_>, loc: Locale) -> Vec<u8> {
     match robigo_text::translate_char(text(c), ctype(loc)) {
-        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
-        Err(_) => String::from_utf8_lossy(c.bytes()).into_owned(),
+        Ok(b) => b.into_owned(),
+        Err(_) => c.bytes().to_vec(),
     }
 }
 
@@ -372,18 +378,18 @@ pub(crate) fn pattern<'a>(
     } else if use_utf8 {
         tr_utf8(c, loc, rep)
             .filter(|b| utf8_valid(b))
-            .ok_or_else(|| Fail::Error(format!("{} is invalid UTF-8", what())))
+            .ok_or_else(|| Fail::error(format!("{} is invalid UTF-8", what())))
     } else {
         tr_native(c, loc, rep)
             .filter(|b| !loc.utf8 || mbcs_valid(b))
-            .ok_or_else(|| Fail::Error(format!("{} is invalid in this locale", what())))
+            .ok_or_else(|| Fail::error(format!("{} is invalid in this locale", what())))
     }
 }
 
 // ---- TRE ------------------------------------------------------------------
 
 // R: grep.c:reg_report
-pub(crate) fn tre_fail(e: tre::Error, pat: Option<&str>, rep: &mut Report) -> Fail {
+pub(crate) fn tre_fail(e: tre::Error, pat: Option<&[u8]>, rep: &mut Report) -> Fail {
     match e {
         tre::Error::Status(s) => {
             let errbuf = s.message();
@@ -393,9 +399,15 @@ pub(crate) fn tre_fail(e: tre::Error, pat: Option<&str>, rep: &mut Report) -> Fa
                     // description is truncated out from the message, so give
                     // also a warning
                     rep.warn(format!("TRE pattern compilation error '{errbuf}'"));
-                    Fail::Error(format!("invalid regular expression '{pat}', reason '{errbuf}'"))
+                    let mut msg = Vec::with_capacity(pat.len() + errbuf.len() + 40);
+                    msg.extend_from_slice(b"invalid regular expression '");
+                    msg.extend_from_slice(pat);
+                    msg.extend_from_slice(b"', reason '");
+                    msg.extend_from_slice(errbuf.as_bytes());
+                    msg.push(b'\'');
+                    Fail::Error(msg)
                 }
-                None => Fail::Error(format!("invalid regular expression, reason '{errbuf}'")),
+                None => Fail::error(format!("invalid regular expression, reason '{errbuf}'")),
             }
         }
         e => exec_fail(e),
@@ -451,7 +463,7 @@ pub(crate) fn wide_input(c: Char<'_>, i: usize, loc: Locale, rep: &mut Report) -
 pub(crate) fn exec_fail(e: tre::Error) -> Fail {
     match e {
         tre::Error::Unsupported(what) => Fail::NotYet(format!("'{what}'")),
-        e => Fail::Error(e.message()),
+        e => Fail::error(e.message()),
     }
 }
 
@@ -834,11 +846,14 @@ pub(crate) fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 // ---- PCRE -----------------------------------------------------------------
 
 /// A compiled pattern, as the builtins with `perl = TRUE` use it.
-pub(crate) struct Pcre(pcre2::Regex);
+pub(crate) struct Pcre {
+    re: pcre2::Regex,
+    use_jit: bool,
+}
 
 #[derive(Default)]
 struct PcreCache {
-    entries: std::cell::RefCell<Vec<(Vec<u8>, bool, bool, std::rc::Rc<Pcre>)>>,
+    entries: std::cell::RefCell<Vec<(Vec<u8>, bool, bool, bool, std::rc::Rc<Pcre>)>>,
     stack_size: OnceCell<usize>,
     context: OnceCell<pcre2::MatchContext>,
 }
@@ -877,27 +892,28 @@ impl Pcre {
         loc: Locale,
         rep: &mut Report,
     ) -> Result<std::rc::Rc<Pcre>, Fail> {
+        let use_jit = cx.pcre_use_jit();
         let cache = PcreCache::get(cx);
         {
             let mut entries = cache.entries.borrow_mut();
-            if let Some(pos) =
-                entries.iter().position(|(p, u, c, _)| *u == use_utf8 && *c == caseless && p.as_slice() == pattern)
-            {
+            if let Some(pos) = entries.iter().position(|(p, u, c, j, _)| {
+                *u == use_utf8 && *c == caseless && *j == use_jit && p.as_slice() == pattern
+            }) {
                 let item = entries.remove(pos);
-                let rc = std::rc::Rc::clone(&item.3);
+                let rc = std::rc::Rc::clone(&item.4);
                 entries.push(item);
                 return Ok(rc);
             }
         }
         let warn_before = rep.warnings.len();
-        let compiled = std::rc::Rc::new(Self::prepare(cache, pattern, use_utf8, caseless, loc, rep)?);
+        let compiled = std::rc::Rc::new(Self::prepare(cache, pattern, use_utf8, caseless, use_jit, loc, rep)?);
         // Only cache clean compilations (no warnings).
         if rep.warnings.len() == warn_before {
             let mut entries = cache.entries.borrow_mut();
             if entries.len() >= PCRE_CACHE_CAP {
                 entries.remove(0);
             }
-            entries.push((pattern.to_vec(), use_utf8, caseless, std::rc::Rc::clone(&compiled)));
+            entries.push((pattern.to_vec(), use_utf8, caseless, use_jit, std::rc::Rc::clone(&compiled)));
         }
         Ok(compiled)
     }
@@ -909,7 +925,9 @@ impl Pcre {
     }
 
     pub(crate) fn check_jit_stack_warning(cx: &Cx, rep: &mut Report) {
-        PcreCache::get(cx).stack_size(rep);
+        if cx.pcre_use_jit() {
+            PcreCache::get(cx).stack_size(rep);
+        }
     }
 
     // R: grep.c:R_pcre2_prepare
@@ -918,35 +936,49 @@ impl Pcre {
         pattern: &[u8],
         use_utf8: bool,
         caseless: bool,
+        use_jit: bool,
         loc: Locale,
         rep: &mut Report,
     ) -> Result<Pcre, Fail> {
         let mut re = pcre2::Regex::new(pattern, use_utf8, caseless).map_err(|(e, off)| {
-            rep.warn(format!(
-                "PCRE pattern compilation error\n\t'{}'\n\tat '{}'\n",
-                e.message(),
-                pcre_native(&pattern[off..], use_utf8, loc)
-            ));
-            Fail::Error(format!("invalid regular expression '{}'", pcre_native(pattern, use_utf8, loc)))
+            let msg = e.message();
+            let tail = pcre_native(&pattern[off..], use_utf8, loc);
+            let mut w = Vec::with_capacity(msg.len() + tail.len() + 48);
+            w.extend_from_slice(b"PCRE pattern compilation error\n\t'");
+            w.extend_from_slice(msg.as_bytes());
+            w.extend_from_slice(b"'\n\tat '");
+            w.extend_from_slice(&tail);
+            w.extend_from_slice(b"'\n");
+            rep.warn(w);
+
+            let full = pcre_native(pattern, use_utf8, loc);
+            let mut err = Vec::with_capacity(full.len() + 32);
+            err.extend_from_slice(b"invalid regular expression '");
+            err.extend_from_slice(&full);
+            err.push(b'\'');
+            Fail::Error(err)
         })?;
-        match re.jit_compile() {
-            Ok(()) => {
-                cache.context.get_or_init(|| pcre2::MatchContext::new(cache.stack_size(rep)));
+        if use_jit {
+            match re.jit_compile() {
+                Ok(()) => {
+                    cache.context.get_or_init(|| pcre2::MatchContext::new(cache.stack_size(rep)));
+                }
+                Err(e) if e.is_jit_unsupported() => {}
+                Err(e) => rep.warn(format!("PCRE JIT compilation error\n\t'{}'", e.message())),
             }
-            Err(e) if e.is_jit_unsupported() => {}
-            Err(e) => rep.warn(format!("PCRE JIT compilation error\n\t'{}'", e.message())),
         }
-        Ok(Pcre(re))
+        Ok(Pcre { re, use_jit })
     }
 
     pub(crate) fn capture_names(&self) -> Vec<String> {
-        self.0.capture_names()
+        self.re.capture_names()
     }
 
     /// The matcher for one builtin call's strings: make it once, outside the
     /// loop over them.
     pub(crate) fn matcher<'a>(&'a self, cx: &'a Cx) -> pcre2::Matcher<'a> {
-        self.0.matcher(PcreCache::get(cx).context.get())
+        let ctx = if self.use_jit { PcreCache::get(cx).context.get() } else { None };
+        self.re.matcher(ctx)
     }
 }
 
@@ -960,21 +992,23 @@ pub(crate) fn pcre_exec_error(e: pcre2::Error, i: usize) -> String {
 }
 
 /// grep.c's `to_native(str, use_UTF8)`: `reEnc(str, CE_UTF8, CE_NATIVE, 1)`
-/// for UTF-8 (what the native encoding lacks as `<xx>`).
+/// for UTF-8 (what the native encoding lacks as `<xx>`), or the original bytes
+/// verbatim otherwise.
 // R: grep.c:to_native
-fn pcre_native(s: &[u8], use_utf8: bool, loc: Locale) -> String {
+fn pcre_native(s: &[u8], use_utf8: bool, loc: Locale) -> Cow<'_, [u8]> {
     if use_utf8 && !loc.utf8 {
-        let mut out = String::new();
+        let mut out = Vec::with_capacity(s.len());
         for &b in s {
             if b < 0x80 {
-                out.push(b as char);
+                out.push(b);
             } else {
-                out.push_str(&format!("<{b:02x}>"));
+                use std::io::Write;
+                let _ = write!(out, "<{b:02x}>");
             }
         }
-        out
+        Cow::Owned(out)
     } else {
-        String::from_utf8_lossy(s).into_owned()
+        Cow::Borrowed(s)
     }
 }
 
@@ -1016,6 +1050,32 @@ mod tests {
             assert!(!std::ptr::eq(first, second));
         }
         assert_eq!(outer.get(1), Some((0, 3)));
+        drop(outer);
+        // Flipping `PCRE_use_JIT` produces a separate cache entry and skips JIT context setup.
+        a.set_pcre_use_jit(false);
+        let no_jit = Pcre::prepare_cached(a, b"(a+)", false, false, a.locale(), &mut rep).unwrap();
+        assert!(!std::rc::Rc::ptr_eq(&re, &no_jit));
+        assert!(!no_jit.use_jit);
+        a.set_pcre_use_jit(true);
+        let jit_again = Pcre::prepare_cached(a, b"(a+)", false, false, a.locale(), &mut rep).unwrap();
+        assert!(std::rc::Rc::ptr_eq(&re, &jit_again));
+    }
+
+    #[test]
+    fn pcre_compile_error_preserves_raw_bytes() {
+        use super::{Fail, Pcre, Report};
+        use robigo_rtcore::OwnedIsolate;
+
+        let mut iso = OwnedIsolate::new();
+        let cx = iso.cx();
+        Pcre::ensure_cache(cx);
+        let mut rep = Report::default();
+        let err = Pcre::prepare_cached(cx, b"\xe9(", false, false, cx.locale(), &mut rep).err().unwrap();
+        match err {
+            Fail::Error(bytes) => assert_eq!(bytes, b"invalid regular expression '\xe9('"),
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert_eq!(rep.warnings().len(), 1);
     }
 
     #[test]

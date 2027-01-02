@@ -13,7 +13,9 @@
 //! robigo ALTREP classes yet (docs/g3.md §8), so the strings are made at
 //! once: the same values, only `.Internal(inspect())` tells.
 use crate::attrib::{self, Attr, Attrs};
-use crate::coerce::{complex_string_scipen, int_string, lgl_string, raw_string, real_string_scipen};
+use crate::coerce::{
+    complex_string_scipen, decimal_mark_warns_for_elem, int_string, lgl_string, raw_string, real_string_scipen,
+};
 use crate::util::{is_vector_atomic, type_to_char, type2char};
 use robigo_rtcore::RSym;
 use robigo_rtcore::types::*;
@@ -1007,27 +1009,145 @@ pub fn to_strings_fills(v: Ref<'_>) -> bool {
     matches!(v.sexptype(), LGLSXP | INTSXP | REALSXP | CPLXSXP | RAWSXP) && !v.needs_rooted_altrep()
 }
 
+/// Cold streaming path for `coerceToString` / `deferred_string` expansion
+/// of `REALSXP` / `CPLXSXP` when `OutDec` triggers `decimal_mark_warning`.
+///
+/// When `snapshot` is `Some((dec, scipen))` (deferred-string coercion of an
+/// attribute-free `REALSXP`), every non-NA element warns and formats using the
+/// coercion-time snapshot `(dec, scipen)`, matching `altclasses.c:717-735`.
+/// Otherwise (eager `coerceToString` of attributed `REALSXP` or `CPLXSXP`),
+/// `OutDec` is re-read once per element (and shared by the real & imaginary
+/// parts of a complex element, matching `coerce.c:342-350` / `printutils.c:353-381`).
+// R: coerce.c:coerceToString, printutils.c:StringFromReal, coerce.c:StringFromComplex
+#[cold]
+#[inline(never)]
+fn atomic_to_strings_streaming(
+    cx: &mut Cx,
+    v: Root<'_>,
+    n: usize,
+    snapshot: Option<(robigo_rtcore::OutDec, i32)>,
+    out: Out<'_>,
+) -> RResult<()> {
+    let ty = v.bind(cx).sexptype();
+    let res = out.root();
+    cx.build(out, |cx| Ok(cx.alloc_vector::<Char<'_>>(n)?.finish().into()))?;
+    let mut buf = Vec::with_capacity(32);
+    for i in 0..n {
+        cx.scope(|cx, s| {
+            buf.clear();
+            let ok = match ty {
+                REALSXP => {
+                    let x = v.bind(cx).as_vector::<f64>().unwrap().get(i);
+                    if robigo_text::is_na(x) {
+                        false
+                    } else if let Some((dec, scipen)) = snapshot {
+                        if let Some(m) = cx.decimal_mark_warning(&dec) {
+                            cx.warning(m)?;
+                        }
+                        real_string_scipen(&mut buf, x, &dec, scipen)
+                    } else {
+                        let dec = cx.out_dec();
+                        if let Some(m) = cx.decimal_mark_warning(&dec) {
+                            cx.warning(m)?;
+                        }
+                        let dec = cx.out_dec();
+                        real_string_scipen(&mut buf, x, &dec, cx.scipen())
+                    }
+                }
+                CPLXSXP => {
+                    let z = v.bind(cx).as_vector::<Rcomplex>().unwrap().get(i);
+                    if robigo_text::is_na(z.r) || robigo_text::is_na(z.i) {
+                        false
+                    } else {
+                        // R: coerce.c:349, printutils.c:371-376 — `formatComplex`
+                        // reads `scipen` before `EncodeComplex`, and `EncodeComplex`
+                        // receives one `OutDec` per complex element for both
+                        // `EncodeReal0` calls.
+                        let dec = cx.out_dec();
+                        let scipen = cx.scipen();
+                        if let Some(m) = cx.decimal_mark_warning(&dec) {
+                            cx.warning(m)?;
+                            cx.warning(m)?;
+                        }
+                        complex_string_scipen(&mut buf, z, &dec, scipen)
+                    }
+                }
+                _ => unreachable!("robigo: streaming OutDec path is only for REALSXP/CPLXSXP"),
+            };
+            let ch = s.capture(cx, |cx, o| {
+                cx.build(o, |cx| {
+                    let c = if ok { cx.mk_char(&buf, Encoding::Native)? } else { cx.na_string() };
+                    Ok(c.into())
+                })
+            })?;
+            cx.owned_list(res)?.set(i, ch);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 /// `coerceToString(v)` of a vector [`to_strings_fills`] takes: a CHARSXP
 /// per element (`StringFromLogical`, `StringFromInteger`, ...) made with
 /// GNU R's collections between elements ([`Cx::fill_strings`]; the loop
 /// only makes CHARSXPs from the elements' text, so it rides on
 /// tests/rt/strings/paste-collect.R by fill.rs's rule), then, with
 /// `keep_attrs`, `SHALLOW_DUPLICATE_ATTRIB(ans, v)` (as [`coerce`]'s own
-/// path, which [`Attrs::apply`] does). No element raises or warns.
+/// path, which [`Attrs::apply`] does). When `OutDec` triggers
+/// `decimal_mark_warning`, `REALSXP` and `CPLXSXP` stream element-by-element
+/// under `&mut Cx` so warnings match GNU R's `EncodeRealDrop0`/`EncodeComplex`.
 // R: coerce.c:coerceToString
 pub fn atomic_to_strings(cx: &mut Cx, v: Root<'_>, keep_attrs: bool, out: Out<'_>) -> RResult<()> {
-    let n = v.bind(cx).len().unwrap_or(0);
+    atomic_to_strings_mode(cx, v, keep_attrs, None, out)
+}
+
+/// Like [`atomic_to_strings`], with an optional coercion-time `(OutDec, scipen)`
+/// snapshot for attribute-free `REALSXP` vectors coerced lazily via GNU R's
+/// `deferred_string` (`coerce.c:1295-1301`, `altclasses.c:717-735`).
+pub fn atomic_to_strings_mode(
+    cx: &mut Cx,
+    v: Root<'_>,
+    keep_attrs: bool,
+    snapshot: Option<(robigo_rtcore::OutDec, i32)>,
+    out: Out<'_>,
+) -> RResult<()> {
+    let (ty, n) = {
+        let r = v.bind(cx);
+        (r.sexptype(), r.len().unwrap_or(0))
+    };
     let res = out.root();
-    cx.fill_strings(out, n, |cx, fill| {
-        let v = v.bind(cx);
-        let mut buf = Vec::new();
-        for i in fill.start()..n {
-            if fill.put(i, string_elt(cx, v, i, &mut buf))? {
-                return Ok(Ok(()));
+    let check_dec = snapshot.map_or_else(|| cx.out_dec(), |(d, _)| d);
+    if matches!(ty, REALSXP | CPLXSXP) && n > 0 && cx.decimal_mark_warning(&check_dec).is_some() {
+        atomic_to_strings_streaming(cx, v, n, snapshot, out)?;
+    } else {
+        cx.fill_strings(out, n, |cx, fill| {
+            let v = v.bind(cx);
+            let mut buf = Vec::new();
+            if let Some((dec, scipen)) = snapshot
+                && ty == REALSXP
+            {
+                let rv = v.as_vector::<f64>().expect("robigo: REALSXP");
+                for i in fill.start()..n {
+                    buf.clear();
+                    let ch = if real_string_scipen(&mut buf, rv.get(i), &dec, scipen) {
+                        cx.mk_char(&buf, Encoding::Native)
+                    } else {
+                        Ok(cx.na_string())
+                    };
+                    if fill.put(i, ch)? {
+                        return Ok(Ok(()));
+                    }
+                }
+            } else {
+                for i in fill.start()..n {
+                    if fill.put(i, string_elt(cx, v, i, &mut buf))? {
+                        return Ok(Ok(()));
+                    }
+                }
             }
-        }
-        Ok(Ok(()))
-    })?;
+            Ok(Ok(()))
+        })?;
+    }
     if keep_attrs && attrib::has_attrib(v.bind(cx)) {
         cx.scope(|cx, s| {
             let (object, s4) = {
@@ -1154,11 +1274,22 @@ fn atomic<'g>(cx: &'g Cx, v: Ref<'g>, ty: u8, a: &Attrs<'g>) -> Result<Result<(R
         (_, STRSXP) => {
             let mut r = cx.alloc_vector::<Char<'g>>(n)?;
             let mut buf = Vec::new();
+            let mut dec_warns = 0usize;
+            let dec_warn = cx.decimal_mark_warning(&cx.out_dec());
             for i in 0..n {
+                if dec_warn.is_some() {
+                    dec_warns += decimal_mark_warns_for_elem(v, i);
+                }
                 r.set(i, string_elt(cx, v, i, &mut buf)?);
             }
             a.apply(cx, &mut r)?;
-            r.finish().into()
+            let mut w = Warns::new();
+            if let Some(m) = dec_warn {
+                for _ in 0..dec_warns {
+                    w.push_message(m.to_owned());
+                }
+            }
+            return Ok(Ok((r.finish().into(), w)));
         }
         _ => unreachable!("robigo: an atomic coercion between distinct types"),
     };
@@ -1289,6 +1420,11 @@ fn coerce_to_symbol<'g>(cx: &'g Cx, v: Ref<'g>) -> Result<Coerced<'g>, NeedGc> {
         return fail(format!("invalid data of mode '{}' (too short)", type_to_char(v)));
     }
     let mut w = Warns::new();
+    if let Some(m) = cx.decimal_mark_warning(&cx.out_dec()) {
+        for _ in 0..decimal_mark_warns_for_elem(v, 0) {
+            w.push_message(m.to_owned());
+        }
+    }
     let s = string_elt(cx, v, 0, &mut Vec::new())?;
     // installTrChar(ans) (of NA_STRING: the symbol `NA`)
     let (name, untranslated) = match crate::text::install_tr_name(crate::coerce::text(s), cx.locale()) {
@@ -1561,4 +1697,46 @@ pub fn do_as_character_factor(
             Err(m) => Built::fail(Diag::error(m)),
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use robigo_rtcore::{Hooks, OwnedIsolate};
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    struct WarnLog(RefCell<Vec<String>>);
+    robigo_rtcore::impl_rebuilt_ext!(WarnLog);
+
+    fn reset_outdec_on_warn(cx: &mut Cx, _call: Option<Root<'_>>, msg: &[u8]) -> RResult<()> {
+        cx.ext::<WarnLog>().expect("WarnLog installed").0.borrow_mut().push(String::from_utf8_lossy(msg).into_owned());
+        cx.set_out_dec(b".");
+        Ok(())
+    }
+
+    #[test]
+    fn complex_outdec_keeps_one_mark_per_element_when_handler_mutates() {
+        let mut iso = OwnedIsolate::new();
+        let cx = iso.cx();
+        cx.set_ext(WarnLog::default());
+        cx.install_hooks(Hooks { warning: reset_outdec_on_warn, ..Hooks::default() });
+        cx.set_out_dec(b".1.");
+        cx.scope(|cx, s| {
+            let z = s
+                .capture(cx, |cx, o| {
+                    cx.build(o, |cx| {
+                        Ok(cx.alloc_copy(&[Rcomplex { r: 1.5, i: 2.5 }, Rcomplex { r: 3.5, i: 4.5 }])?.finish().into())
+                    })
+                })
+                .unwrap();
+            let out = s.capture(cx, |cx, o| atomic_to_strings(cx, z, false, o)).unwrap();
+            let sv = out.bind(cx).as_vector::<Char<'_>>().unwrap();
+            // Element 0 keeps `.1.` for both real & imag (2 warnings); element 1
+            // observes the mutated `.` (0 warnings).
+            assert_eq!(sv.get(0).bytes(), b"1.1.5+2.1.5i");
+            assert_eq!(sv.get(1).bytes(), b"3.5+4.5i");
+        });
+        assert_eq!(cx.ext::<WarnLog>().unwrap().0.borrow().len(), 2);
+    }
 }

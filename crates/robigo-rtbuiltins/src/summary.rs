@@ -718,9 +718,15 @@ fn minmax<S: SummarySource>(cx: &mut Cx, call: Root<'_>, items: S, narm: bool, m
         crate::coerce::int_string(&mut b, v).then_some((b, Encoding::Native))
     };
     let dec = cx.out_dec();
-    let real_str = |v: f64| -> Option<(Vec<u8>, Encoding)> {
+    let dec_warn = cx.decimal_mark_warning(&dec);
+    let mut dec_warns = 0usize;
+    let mut real_str = |v: f64| -> Option<(Vec<u8>, Encoding)> {
         let mut b = Vec::new();
-        crate::coerce::real_string_scipen(&mut b, v, &dec, cx.scipen()).then_some((b, Encoding::Native))
+        let ok = crate::coerce::real_string_scipen(&mut b, v, &dec, cx.scipen());
+        if ok && dec_warn.is_some() {
+            dec_warns += 1;
+        }
+        ok.then_some((b, Encoding::Native))
     };
     for i in 0..items.len() {
         let a = items.get(cx, i);
@@ -872,6 +878,11 @@ fn minmax<S: SummarySource>(cx: &mut Cx, call: Root<'_>, items: S, narm: bool, m
         }
         if empty && updated {
             empty = false;
+        }
+    }
+    if let Some(m) = dec_warn {
+        for _ in 0..dec_warns {
+            cx.warning(m)?;
         }
     }
     if let Some(e) = collate_err {

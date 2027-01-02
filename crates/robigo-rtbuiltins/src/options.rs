@@ -68,7 +68,7 @@ fn init_list(cx: &Cx) -> [(&'static str, Init); 31] {
         ("matprod", Init::Str(b"default")),
         // R_PCRE_study: -2 (HAVE_PCRE2), FALSE
         ("PCRE_study", Init::Lgl(0)),
-        ("PCRE_use_JIT", Init::Lgl(1)),
+        ("PCRE_use_JIT", Init::Lgl(cx.pcre_use_jit() as i32)),
         ("PCRE_limit_recursion", Init::Lgl(i32::MIN)),
         ("max.contour.segments", Init::Int(25000)),
         ("warnPartialMatchDollar", Init::Lgl(0)),
@@ -677,9 +677,10 @@ fn check_option<'s>(
         // R: options.c:647-662
         b"prompt" | b"continue" => {
             let dec = cx.out_dec();
-            let bytes = {
+            let (bytes, dec_warns) = {
                 let x = argi.bind(cx);
                 let mut buf = Vec::new();
+                let mut dec_warns = 0usize;
                 let ok = match x.sexptype() {
                     STRSXP => x
                         .as_vector::<Char<'_>>()
@@ -729,20 +730,33 @@ fn check_option<'s>(
                         .as_vector::<f64>()
                         .filter(|v| !v.is_empty())
                         .filter(|v| crate::coerce::real_string_scipen(&mut buf, v.get(0), &dec, cx.scipen()))
-                        .map(|_| Ok(())),
+                        .map(|_| {
+                            dec_warns = 1;
+                            Ok(())
+                        }),
                     CPLXSXP => x
                         .as_vector::<robigo_rtcore::Rcomplex>()
                         .filter(|v| !v.is_empty())
                         .filter(|v| crate::coerce::complex_string_scipen(&mut buf, v.get(0), &dec, cx.scipen()))
-                        .map(|_| Ok(())),
+                        .map(|_| {
+                            dec_warns = 2;
+                            Ok(())
+                        }),
                     _ => None,
                 };
                 match ok {
-                    Some(Ok(())) => buf,
+                    Some(Ok(())) => (buf, dec_warns),
                     Some(Err(_)) => return Err(cx.error("translating strings with \"bytes\" encoding is not allowed")),
                     None => return Err(invalid(cx)),
                 }
             };
+            if dec_warns > 0
+                && let Some(m) = cx.decimal_mark_warning(&dec)
+            {
+                for _ in 0..dec_warns {
+                    cx.warning(m)?;
+                }
+            }
             let o = s.out(cx);
             let r = o.root();
             cx.build(o, |cx| {
@@ -781,8 +795,9 @@ fn check_option<'s>(
         b"PCRE_use_JIT" => {
             // R: options.c:do_options (PCRE_use_JIT)
             let v = as_logical(cx, argi.bind(cx));
-            let flag = i32::from(v > 0);
-            s.root(cx, cx.logical_value(flag))
+            let on = v > 0;
+            cx.set_pcre_use_jit(on);
+            s.root(cx, cx.logical_value(i32::from(on)))
         }
         b"PCRE_limit_recursion" => {
             // R: options.c:do_options (PCRE_limit_recursion)

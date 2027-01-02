@@ -413,6 +413,9 @@ fn string_answer(
             }
         });
     }
+    if !all_str && n > 0 && cx.decimal_mark_warning(&cx.out_dec()).is_some() {
+        return string_answer_streaming(cx, call, input, n, out);
+    }
     cx.fill_strings(out, n, |cx, fill| {
         let start = fill.start();
         let mut k = 0usize;
@@ -451,6 +454,114 @@ fn string_answer(
             }
         }
     })
+}
+
+/// Cold streaming path for `StringAnswer` when `OutDec` triggers
+/// `decimal_mark_warning`: walks leaves in input order (matching
+/// `bind.c:236-259`) with O(depth) roots so earlier real/complex leaves emit
+/// their warnings before any later leaf errors, and bare `REALSXP` leaves
+/// snapshot `(OutDec, scipen)` at leaf coercion time.
+// R: bind.c:StringAnswer
+#[cold]
+#[inline(never)]
+fn string_answer_streaming(cx: &mut Cx, call: Root<'_>, input: BindInput<'_>, n: usize, out: Out<'_>) -> RResult<()> {
+    let res = out.root();
+    cx.build(out, |cx| Ok(cx.alloc_vector::<Char<'_>>(n)?.finish().into()))?;
+    let mut k = 0usize;
+    let mut buf = Vec::new();
+    match input {
+        BindInput::C(args) => {
+            for i in 0..args.len() {
+                if !is_c_option(cx, args, i) {
+                    string_answer_node(cx, call, args.root(i), res, &mut k, &mut buf)?;
+                }
+            }
+            Ok(())
+        }
+        BindInput::Unlist(x) => string_answer_node(cx, call, x, res, &mut k, &mut buf),
+    }
+}
+
+fn string_answer_node(
+    cx: &mut Cx,
+    call: Root<'_>,
+    node: Root<'_>,
+    res: Root<'_>,
+    k: &mut usize,
+    buf: &mut Vec<u8>,
+) -> RResult<()> {
+    cx.check_c_stack()?;
+    let ty = node.bind(cx).sexptype();
+    match ty {
+        NILSXP => Ok(()),
+        LISTSXP => cx.scope(|cx, s| {
+            let cur = s.root(cx, node.bind(cx));
+            let elt = s.out(cx).root();
+            while cur.bind(cx).as_cons().is_some() {
+                elt.replace_with(cx, |cx| Ok(cur.bind(cx).as_cons().unwrap().car()))?;
+                cur.replace_with(cx, |cx| Ok(cur.bind(cx).as_cons().unwrap().cdr()))?;
+                string_answer_node(cx, call, elt, res, k, buf)?;
+            }
+            Ok(())
+        }),
+        VECSXP | EXPRSXP => {
+            let len = node.bind(cx).len().unwrap_or(0);
+            cx.scope(|cx, s| {
+                let elt = s.out(cx).root();
+                for i in 0..len {
+                    elt.replace_with(cx, |cx| {
+                        Ok(match node.bind(cx).view() {
+                            View::List(l) | View::Expr(l) => l.get(i),
+                            _ => unreachable!("robigo: VECSXP/EXPRSXP"),
+                        })
+                    })?;
+                    string_answer_node(cx, call, elt, res, k, buf)?;
+                }
+                Ok(())
+            })
+        }
+        _ => {
+            let (is_atomic, is_pkg_altrep, has_attr, len) = {
+                let lv = node.bind(cx);
+                (
+                    crate::util::is_vector_atomic(lv),
+                    lv.needs_rooted_altrep(),
+                    attrib::has_attrib(lv),
+                    lv.len().unwrap_or(0),
+                )
+            };
+            if !is_atomic {
+                let msg = format!("type '{}' is unimplemented in 'StringAnswer'", type_to_char(node.bind(cx)));
+                return Err(cx.error_call(Some(call), &msg));
+            }
+            if len == 0 {
+                return Ok(());
+            }
+            if !is_pkg_altrep && matches!(ty, REALSXP | CPLXSXP) {
+                cx.scope(|cx, t| {
+                    let snap = (ty == REALSXP && !has_attr).then(|| (cx.out_dec(), cx.scipen()));
+                    let coerced =
+                        t.capture(cx, |cx, o| crate::coerce::vector::atomic_to_strings_mode(cx, node, false, snap, o))?;
+                    for i in 0..len {
+                        let ch = t.root(cx, coerced.bind(cx).as_vector::<Char<'_>>().unwrap().get(i).as_ref());
+                        cx.owned_list(res)?.set(*k + i, ch);
+                    }
+                    Ok(())
+                })?;
+            } else {
+                for i in 0..len {
+                    cx.scope(|cx, t| {
+                        let ch =
+                            t.capture(cx, |cx, o| cx.build(o, |cx| Ok(string_elt(cx, node.bind(cx), i, buf)?.into())))?;
+                        cx.owned_list(res)?.set(*k + i, ch);
+                        Ok(())
+                    })?;
+                }
+            }
+            *k += len;
+            Ok(())
+        }
+    }
 }
 
 /// A scalar of element `i` of an atomic vector (16–32 bytes, never `LARGE`).
@@ -933,4 +1044,54 @@ pub fn do_unlist(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out
     // lists under it) through INTEGER, REAL, ...
     cx.materialize_nested(x, if recurse { None } else { Some(1) })?;
     cx.scope(|cx, s| bind_result(cx, s, call, BindInput::Unlist(x), recurse, usenames, out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use robigo_rtcore::{Hooks, OwnedIsolate};
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    struct WarnLog(RefCell<Vec<String>>);
+    robigo_rtcore::impl_rebuilt_ext!(WarnLog);
+
+    fn record_warn(cx: &mut Cx, _call: Option<Root<'_>>, msg: &[u8]) -> RResult<()> {
+        cx.ext::<WarnLog>().expect("WarnLog installed").0.borrow_mut().push(String::from_utf8_lossy(msg).into_owned());
+        Ok(())
+    }
+
+    #[test]
+    fn string_answer_warns_earlier_real_before_later_type_error() {
+        let mut iso = OwnedIsolate::new();
+        let cx = iso.cx();
+        cx.set_ext(WarnLog::default());
+        cx.install_hooks(Hooks { warning: record_warn, ..Hooks::default() });
+        cx.set_out_dec(b".1.");
+        cx.scope(|cx, s| {
+            let num = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&[1.5f64])?.finish().into()))).unwrap();
+            let sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"a")?.into()))).unwrap();
+            let list = s
+                .capture(cx, |cx, o| {
+                    cx.build(o, |cx| {
+                        let mut l = cx.alloc_vector::<Ref<'_>>(2)?;
+                        l.set(0, num.bind(cx));
+                        l.set(1, sym.bind(cx));
+                        Ok(l.finish().into())
+                    })
+                })
+                .unwrap();
+            let nil = s.root(cx, cx.nil());
+            let out = s.out(cx);
+            let e = string_answer(cx, nil, BindInput::Unlist(list), 2, false, out).unwrap_err();
+            let (msg, _, _) = cx.exit_objects(&e);
+            let text = String::from_utf8(msg.as_vector::<Char<'_>>().unwrap().get(0).bytes().to_vec()).unwrap();
+            assert_eq!(text, "type 'symbol' is unimplemented in 'StringAnswer'");
+            cx.resolve_exit(e, None);
+        });
+        let log = cx.ext::<WarnLog>().unwrap();
+        let ws = log.0.borrow();
+        assert_eq!(ws.len(), 1, "expected 1 warning before error, got {ws:?}");
+        assert!(ws[0].contains("more than one character wide"), "{}", ws[0]);
+    }
 }

@@ -37,10 +37,6 @@ pub fn do_paste<const CODE: u8>(
     if !matches!(x.bind(cx).sexptype(), VECSXP | EXPRSXP) {
         return Err(cx.error("invalid first argument"));
     }
-    // `list(...)`'s elements are read as the builtin's arguments are
-    // (`list` leaves one of robigo's compact sequences as it is, and nested
-    // lists such as `lapply(.BY, as.character)` may hold `DeferredString`s)
-    cx.materialize_nested(x, None)?;
     let Some(nx) = x.bind(cx).std_vector().map(|v| v.len()) else {
         return Err(not_yet(cx, Some(call), "paste() of a package ALTREP list"));
     };
@@ -83,6 +79,13 @@ pub fn do_paste<const CODE: u8>(
     }
     cx.scope(|cx, s| {
         let mut elts: Vec<Option<Root<'_>>> = Vec::with_capacity(nx);
+        // Coercion-time `(OutDec, scipen)` snapshots for bare `REALSXP`
+        // arguments (matching `coerceVector`'s `deferred_string` snapshot in
+        // `paste.c:156`), allocated lazily only when `OutDec` warns or an S3
+        // `as.character` method / warning handler mutates `OutDec` or `scipen`.
+        let mut deferred_snaps: Option<Vec<Option<(robigo_rtcore::OutDec, i32)>>> = None;
+        let mut any_bare_real = false;
+        let (init_dec, init_scipen) = (cx.out_dec(), cx.scipen());
         // GNU R stores an object's as.character() value back into the list
         // (SET_VECTOR_ELT(x, j, ...)), whose link keeps a later method from
         // writing it in place; robigo leaves the argument as it is and links
@@ -96,20 +99,38 @@ pub fn do_paste<const CODE: u8>(
                 (xj.sexptype() == STRSXP, xj.is_object())
             };
             let len = if is_str {
-                match elt(cx, x, j).std_vector() {
-                    Some(v) => v.len(),
-                    None => return Err(not_yet(cx, Some(call), "paste() of a package ALTREP character vector")),
+                let xj = elt(cx, x, j);
+                if xj.own_class() == Some(robigo_rtcore::altrep::own::OwnClass::DeferredString) && !xj.own_is_expanded()
+                {
+                    let xj_r = s.root(cx, xj);
+                    cx.altrep_length(xj_r)?
+                } else {
+                    match xj.std_vector() {
+                        Some(v) => v.len(),
+                        None => return Err(not_yet(cx, Some(call), "paste() of a package ALTREP character vector")),
+                    }
                 }
             } else if is_obj {
+                let (prev_dec, prev_scipen) = (cx.out_dec(), cx.scipen());
                 let xj = s.root(cx, elt(cx, x, j));
                 let r = as_character(cx, s, xj, env)?;
-                let len = match r.bind(cx).std_vector() {
-                    Some(v) if v.sexptype() == STRSXP => v.len(),
-                    Some(_) => return Err(non_string(cx, def.name)),
-                    None if r.bind(cx).sexptype() == STRSXP => {
-                        return Err(not_yet(cx, Some(call), "paste() of a package ALTREP character vector"));
+                if any_bare_real && (*cx.out_dec() != *prev_dec || cx.scipen() != prev_scipen) {
+                    backfill_bare_real_snaps(cx, x, &elts, j, nx, (prev_dec, prev_scipen), &mut deferred_snaps);
+                }
+                let rv = r.bind(cx);
+                let len = if rv.own_class() == Some(robigo_rtcore::altrep::own::OwnClass::DeferredString)
+                    && !rv.own_is_expanded()
+                {
+                    cx.altrep_length(r)?
+                } else {
+                    match rv.std_vector() {
+                        Some(v) if v.sexptype() == STRSXP => v.len(),
+                        Some(_) => return Err(non_string(cx, def.name)),
+                        None if rv.sexptype() == STRSXP => {
+                            return Err(not_yet(cx, Some(call), "paste() of a package ALTREP character vector"));
+                        }
+                        None => return Err(non_string(cx, def.name)),
                     }
-                    None => return Err(non_string(cx, def.name)),
                 };
                 let h = match held {
                     Some(h) => h,
@@ -125,12 +146,72 @@ pub fn do_paste<const CODE: u8>(
                 elts.push(Some(r));
                 len
             } else {
-                match Strings::check_and_len(cx, elt(cx, x, j)) {
-                    Ok(n) => n,
-                    Err(e @ (Uncoercible::Type(_) | Uncoercible::Env | Uncoercible::Deparse(_))) => {
-                        return Err(cx.error(&e.message()));
+                let (ty, is_pkg_altrep) = {
+                    let xj = elt(cx, x, j);
+                    (xj.sexptype(), xj.needs_rooted_altrep())
+                };
+                if !is_pkg_altrep && matches!(ty, REALSXP | CPLXSXP) {
+                    let has_attr = crate::attrib::has_attrib(elt(cx, x, j));
+                    if ty == CPLXSXP || has_attr {
+                        if cx.decimal_mark_warning(&cx.out_dec()).is_some() {
+                            let (prev_dec, prev_scipen) = (cx.out_dec(), cx.scipen());
+                            let xj = s.root(cx, elt(cx, x, j));
+                            let r =
+                                s.capture(cx, |cx, o| crate::coerce::vector::atomic_to_strings(cx, xj, false, o))?;
+                            if any_bare_real && (*cx.out_dec() != *prev_dec || cx.scipen() != prev_scipen) {
+                                backfill_bare_real_snaps(
+                                    cx,
+                                    x,
+                                    &elts,
+                                    j,
+                                    nx,
+                                    (prev_dec, prev_scipen),
+                                    &mut deferred_snaps,
+                                );
+                            }
+                            let len = r.bind(cx).len().unwrap_or(0);
+                            let h = match held {
+                                Some(h) => h,
+                                None => {
+                                    let h = s.capture(cx, |cx, o| {
+                                        cx.build(o, |cx| Ok(cx.alloc_vector::<Ref<'_>>(nx)?.finish().into()))
+                                    })?;
+                                    held = Some(h);
+                                    h
+                                }
+                            };
+                            cx.owned_list(h)?.set(j, r);
+                            elts.push(Some(r));
+                            len
+                        } else {
+                            elt(cx, x, j).len().unwrap_or(0)
+                        }
+                    } else {
+                        any_bare_real = true;
+                        let cur_dec = cx.out_dec();
+                        let cur_scipen = cx.scipen();
+                        if deferred_snaps.is_some()
+                            || *cur_dec != *init_dec
+                            || cur_scipen != init_scipen
+                            || cx.decimal_mark_warning(&cur_dec).is_some()
+                        {
+                            let snaps = deferred_snaps.get_or_insert_with(|| vec![None; nx]);
+                            snaps[j] = Some((cur_dec, cur_scipen));
+                        }
+                        elt(cx, x, j).len().unwrap_or(0)
                     }
-                    Err(Uncoercible::NotYet(what)) => return Err(not_yet(cx, Some(call), what)),
+                } else {
+                    if matches!(ty, VECSXP | EXPRSXP | LISTSXP | LANGSXP) {
+                        let xj = s.root(cx, elt(cx, x, j));
+                        cx.materialize_nested(xj, None)?;
+                    }
+                    match Strings::check_and_len(cx, elt(cx, x, j)) {
+                        Ok(n) => n,
+                        Err(e @ (Uncoercible::Type(_) | Uncoercible::Env | Uncoercible::Deparse(_))) => {
+                            return Err(cx.error(&e.message()));
+                        }
+                        Err(Uncoercible::NotYet(what)) => return Err(not_yet(cx, Some(call), what)),
+                    }
                 }
             };
             if elts.len() == j {
@@ -144,6 +225,37 @@ pub fn do_paste<const CODE: u8>(
         }
         if (recycle0 && has0) || maxlen == 0 {
             return zero(cx, do_collapse, out);
+        }
+        // R: paste.c:do_paste — expand deferred strings and bare REALSXP
+        // snapshots only after zero-length/`recycle0` bailout and first-loop
+        // eager coercions, and materialize CompactSeqs for slice fast paths.
+        for (j, slot) in elts.iter_mut().enumerate() {
+            if let Some(snap) = deferred_snaps.as_ref().and_then(|v| v[j]) {
+                let xj = s.root(cx, elt(cx, x, j));
+                let r =
+                    s.capture(cx, |cx, o| crate::coerce::vector::atomic_to_strings_mode(cx, xj, false, Some(snap), o))?;
+                let h = match held {
+                    Some(h) => h,
+                    None => {
+                        let h = s.capture(cx, |cx, o| {
+                            cx.build(o, |cx| Ok(cx.alloc_vector::<Ref<'_>>(nx)?.finish().into()))
+                        })?;
+                        held = Some(h);
+                        h
+                    }
+                };
+                cx.owned_list(h)?.set(j, r);
+                *slot = Some(r);
+            } else {
+                let needs_mat = {
+                    let cur = slot.map_or_else(|| elt(cx, x, j), |r| r.bind(cx));
+                    cur.own_class().is_some() && !cur.own_is_expanded()
+                };
+                if needs_mat {
+                    let r = slot.unwrap_or_else(|| s.root(cx, elt(cx, x, j)));
+                    cx.materialize(r)?;
+                }
+            }
         }
         let too_long = || Diag::error("result would exceed 2^31-1 bytes");
         if do_collapse {
@@ -247,11 +359,9 @@ pub fn do_filepath(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, o
     if !matches!(x.bind(cx).sexptype(), VECSXP | EXPRSXP) {
         return Err(cx.error("invalid first argument"));
     }
-    // `list(...)`'s elements are read as the builtin's arguments are
-    // (`list` leaves one of robigo's compact sequences as it is, and nested
-    // lists such as `lapply(.BY, as.character)` may hold `DeferredString`s)
-    cx.materialize_nested(x, None)?;
-    let nx = x.bind(cx).len().unwrap_or(0);
+    let Some(nx) = x.bind(cx).std_vector().map(|v| v.len()) else {
+        return Err(not_yet(cx, Some(call), "file.path() of a package ALTREP list"));
+    };
     let empty = |cx: &mut Cx, out: Out<'_>| cx.build(out, |cx| Ok(cx.alloc_vector::<Char<'_>>(0)?.finish().into()));
     if nx == 0 {
         return empty(cx, out);
@@ -268,6 +378,9 @@ pub fn do_filepath(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, o
         // whose link keeps a later method from writing it in place;
         // robigo links the values from a list of its own, as do_paste does
         let mut elts: Vec<Option<Root<'_>>> = Vec::with_capacity(nx);
+        let mut deferred_snaps: Option<Vec<Option<(robigo_rtcore::OutDec, i32)>>> = None;
+        let mut any_bare_real = false;
+        let (init_dec, init_scipen) = (cx.out_dec(), cx.scipen());
         let mut held: Option<Root<'_>> = None;
         let mut maxlen = 0usize;
         for j in 0..nx {
@@ -276,14 +389,42 @@ pub fn do_filepath(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, o
                 (xj.sexptype() == STRSXP, xj.is_object())
             };
             let len = if is_str {
+                let xj = elt(cx, x, j);
                 elts.push(None);
-                elt(cx, x, j).len().unwrap_or(0)
+                if xj.own_class() == Some(robigo_rtcore::altrep::own::OwnClass::DeferredString) && !xj.own_is_expanded()
+                {
+                    let xj_r = s.root(cx, xj);
+                    cx.altrep_length(xj_r)?
+                } else {
+                    match xj.std_vector() {
+                        Some(v) => v.len(),
+                        None => {
+                            return Err(not_yet(cx, Some(call), "file.path() of a package ALTREP character vector"));
+                        }
+                    }
+                }
             } else if is_obj {
+                let (prev_dec, prev_scipen) = (cx.out_dec(), cx.scipen());
                 let xj = s.root(cx, elt(cx, x, j));
                 let r = as_character(cx, s, xj, env)?;
-                if r.bind(cx).sexptype() != STRSXP {
-                    return Err(non_string(cx, "file.path"));
+                if any_bare_real && (*cx.out_dec() != *prev_dec || cx.scipen() != prev_scipen) {
+                    backfill_bare_real_snaps(cx, x, &elts, j, nx, (prev_dec, prev_scipen), &mut deferred_snaps);
                 }
+                let rv = r.bind(cx);
+                let len = if rv.own_class() == Some(robigo_rtcore::altrep::own::OwnClass::DeferredString)
+                    && !rv.own_is_expanded()
+                {
+                    cx.altrep_length(r)?
+                } else {
+                    match rv.std_vector() {
+                        Some(v) if v.sexptype() == STRSXP => v.len(),
+                        Some(_) => return Err(non_string(cx, "file.path")),
+                        None if rv.sexptype() == STRSXP => {
+                            return Err(not_yet(cx, Some(call), "file.path() of a package ALTREP character vector"));
+                        }
+                        None => return Err(non_string(cx, "file.path")),
+                    }
+                };
                 let h = match held {
                     Some(h) => h,
                     None => {
@@ -296,22 +437,113 @@ pub fn do_filepath(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, o
                 };
                 cx.owned_list(h)?.set(j, r);
                 elts.push(Some(r));
-                r.bind(cx).len().unwrap_or(0)
+                len
             } else {
-                let n = match Strings::check_and_len(cx, elt(cx, x, j)) {
-                    Ok(n) => n,
-                    Err(e @ (Uncoercible::Type(_) | Uncoercible::Env | Uncoercible::Deparse(_))) => {
-                        return Err(cx.error(&e.message()));
-                    }
-                    Err(Uncoercible::NotYet(what)) => return Err(not_yet(cx, Some(call), what)),
+                let (ty, is_pkg_altrep) = {
+                    let xj = elt(cx, x, j);
+                    (xj.sexptype(), xj.needs_rooted_altrep())
                 };
-                elts.push(None);
-                n
+                if !is_pkg_altrep && matches!(ty, REALSXP | CPLXSXP) {
+                    let has_attr = crate::attrib::has_attrib(elt(cx, x, j));
+                    if ty == CPLXSXP || has_attr {
+                        if cx.decimal_mark_warning(&cx.out_dec()).is_some() {
+                            let (prev_dec, prev_scipen) = (cx.out_dec(), cx.scipen());
+                            let xj = s.root(cx, elt(cx, x, j));
+                            let r =
+                                s.capture(cx, |cx, o| crate::coerce::vector::atomic_to_strings(cx, xj, false, o))?;
+                            if any_bare_real && (*cx.out_dec() != *prev_dec || cx.scipen() != prev_scipen) {
+                                backfill_bare_real_snaps(
+                                    cx,
+                                    x,
+                                    &elts,
+                                    j,
+                                    nx,
+                                    (prev_dec, prev_scipen),
+                                    &mut deferred_snaps,
+                                );
+                            }
+                            let h = match held {
+                                Some(h) => h,
+                                None => {
+                                    let h = s.capture(cx, |cx, o| {
+                                        cx.build(o, |cx| Ok(cx.alloc_vector::<Ref<'_>>(nx)?.finish().into()))
+                                    })?;
+                                    held = Some(h);
+                                    h
+                                }
+                            };
+                            cx.owned_list(h)?.set(j, r);
+                            elts.push(Some(r));
+                            r.bind(cx).len().unwrap_or(0)
+                        } else {
+                            elts.push(None);
+                            elt(cx, x, j).len().unwrap_or(0)
+                        }
+                    } else {
+                        any_bare_real = true;
+                        let cur_dec = cx.out_dec();
+                        let cur_scipen = cx.scipen();
+                        if deferred_snaps.is_some()
+                            || *cur_dec != *init_dec
+                            || cur_scipen != init_scipen
+                            || cx.decimal_mark_warning(&cur_dec).is_some()
+                        {
+                            let snaps = deferred_snaps.get_or_insert_with(|| vec![None; nx]);
+                            snaps[j] = Some((cur_dec, cur_scipen));
+                        }
+                        elts.push(None);
+                        elt(cx, x, j).len().unwrap_or(0)
+                    }
+                } else {
+                    if matches!(ty, VECSXP | EXPRSXP | LISTSXP | LANGSXP) {
+                        let xj = s.root(cx, elt(cx, x, j));
+                        cx.materialize_nested(xj, None)?;
+                    }
+                    let n = match Strings::check_and_len(cx, elt(cx, x, j)) {
+                        Ok(n) => n,
+                        Err(e @ (Uncoercible::Type(_) | Uncoercible::Env | Uncoercible::Deparse(_))) => {
+                            return Err(cx.error(&e.message()));
+                        }
+                        Err(Uncoercible::NotYet(what)) => return Err(not_yet(cx, Some(call), what)),
+                    };
+                    elts.push(None);
+                    n
+                }
             };
             if len == 0 {
                 return empty(cx, out);
             }
             maxlen = maxlen.max(len);
+        }
+        // R: paste.c:do_filepath — expand deferred strings and bare REALSXP
+        // snapshots only after confirming every argument is non-empty.
+        for (j, slot) in elts.iter_mut().enumerate() {
+            if let Some(snap) = deferred_snaps.as_ref().and_then(|v| v[j]) {
+                let xj = s.root(cx, elt(cx, x, j));
+                let r =
+                    s.capture(cx, |cx, o| crate::coerce::vector::atomic_to_strings_mode(cx, xj, false, Some(snap), o))?;
+                let h = match held {
+                    Some(h) => h,
+                    None => {
+                        let h = s.capture(cx, |cx, o| {
+                            cx.build(o, |cx| Ok(cx.alloc_vector::<Ref<'_>>(nx)?.finish().into()))
+                        })?;
+                        held = Some(h);
+                        h
+                    }
+                };
+                cx.owned_list(h)?.set(j, r);
+                *slot = Some(r);
+            } else {
+                let needs_mat = {
+                    let cur = slot.map_or_else(|| elt(cx, x, j), |r| r.bind(cx));
+                    cur.own_class().is_some() && !cur.own_is_expanded()
+                };
+                if needs_mat {
+                    let r = slot.unwrap_or_else(|| s.root(cx, elt(cx, x, j)));
+                    cx.materialize(r)?;
+                }
+            }
         }
         let loc = cx.locale();
         let utf8_locale = loc.utf8;
@@ -384,11 +616,37 @@ fn elt<'g>(cx: &'g Cx, x: Root<'_>, j: usize) -> Ref<'g> {
 
 fn as_character<'s>(cx: &mut Cx, s: robigo_rtcore::Scope<'s>, xj: Root<'_>, env: Root<'_>) -> RResult<Root<'s>> {
     let call = s.capture(cx, |cx, out| cx.build(out, |cx| cx.lang2(cx.sym(RSym::AsCharacter).into(), xj.bind(cx))))?;
-    let r = s.capture(cx, |cx, out| cx.eval(call, env, out))?;
-    if r.bind(cx).own_class().is_some() {
-        cx.materialize(r)?;
+    s.capture(cx, |cx, out| cx.eval(call, env, out))
+}
+
+/// Record `(dec, scipen)` for every earlier bare `REALSXP` argument `k < upto`
+/// that has not yet captured a snapshot, preserving GNU R's first-loop
+/// `deferred_string` snapshot when a later S3 `as.character` method or warning
+/// handler mutates `options(OutDec = ...)` / `options(scipen = ...)`.
+#[cold]
+#[inline(never)]
+fn backfill_bare_real_snaps(
+    cx: &Cx,
+    x: Root<'_>,
+    elts: &[Option<Root<'_>>],
+    upto: usize,
+    nx: usize,
+    snap: (robigo_rtcore::OutDec, i32),
+    deferred_snaps: &mut Option<Vec<Option<(robigo_rtcore::OutDec, i32)>>>,
+) {
+    let snaps = deferred_snaps.get_or_insert_with(|| vec![None; nx]);
+    for (k, slot) in elts.iter().enumerate().take(upto) {
+        if slot.is_none() && snaps[k].is_none() {
+            let xk = elt(cx, x, k);
+            if !xk.is_object()
+                && !xk.needs_rooted_altrep()
+                && xk.sexptype() == REALSXP
+                && !crate::attrib::has_attrib(xk)
+            {
+                snaps[k] = Some(snap);
+            }
+        }
     }
-    Ok(r)
 }
 
 fn first<'g>(cx: &'g Cx, r: Root<'_>) -> Char<'g> {
@@ -777,4 +1035,203 @@ fn collapse_pieces<'g>(cx: &'g Cx, p: Pieces, collapse: Char<'_>) -> Result<Resu
     let mut v = cx.alloc_vector::<Char<'_>>(1)?;
     v.set(0, cx.mk_char(&buf, mark(enc))?);
     Ok(Ok(v.finish().into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use robigo_rtcore::{Hooks, Lgl, OwnedIsolate, Rcomplex};
+    use std::cell::RefCell;
+
+    struct WarnLog {
+        warns: RefCell<Vec<String>>,
+        reset_outdec: bool,
+    }
+    robigo_rtcore::impl_rebuilt_ext!(WarnLog);
+
+    fn record_warning(cx: &mut Cx, _call: Option<Root<'_>>, msg: &[u8]) -> RResult<()> {
+        let reset = {
+            let log = cx.ext::<WarnLog>().expect("WarnLog installed");
+            log.warns.borrow_mut().push(String::from_utf8_lossy(msg).into_owned());
+            log.reset_outdec
+        };
+        if reset {
+            cx.set_out_dec(b".");
+        }
+        Ok(())
+    }
+
+    fn eval_mutating_outdec(cx: &mut Cx, _expr: Root<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+        cx.set_out_dec(b",");
+        cx.build(out, |cx| cx.mk_string(b"x", Encoding::Native))
+    }
+
+    fn setup(iso: &mut OwnedIsolate, reset_on_warn: bool) {
+        let cx = iso.cx();
+        cx.set_ext(WarnLog { warns: RefCell::new(Vec::new()), reset_outdec: reset_on_warn });
+        cx.install_hooks(Hooks { warning: record_warning, ..Hooks::default() });
+    }
+
+    #[test]
+    fn paste0_deferred_string_recycle0_emits_no_warnings() {
+        let mut iso = OwnedIsolate::new();
+        setup(&mut iso, false);
+        let cx = iso.cx();
+        cx.set_out_dec(b".1.");
+        cx.scope(|cx, s| {
+            let r = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&[1.5f64])?.finish().into()))).unwrap();
+            let ds = s.capture(cx, |cx, o| cx.new_deferred_string(r, o)).unwrap();
+            let empty =
+                s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_vector::<Char<'_>>(0)?.finish().into()))).unwrap();
+            let list = s
+                .capture(cx, |cx, o| {
+                    cx.build(o, |cx| {
+                        let mut l = cx.alloc_vector::<Ref<'_>>(2)?;
+                        l.set(0, ds.bind(cx));
+                        l.set(1, empty.bind(cx));
+                        Ok(l.finish().into())
+                    })
+                })
+                .unwrap();
+            let nil = s.root(cx, cx.nil());
+            let t = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&[Lgl::TRUE])?.finish().into()))).unwrap();
+            let args = s.args(cx, &[list.bind(cx), nil.bind(cx), t.bind(cx)], None);
+            let out = s.capture(cx, |cx, o| do_paste::<1>(cx, nil, args, nil, o)).unwrap();
+            assert_eq!(out.bind(cx).len(), Some(0));
+            assert!(!ds.bind(cx).own_is_expanded());
+        });
+        assert!(cx.ext::<WarnLog>().unwrap().warns.borrow().is_empty());
+    }
+
+    #[test]
+    fn filepath_deferred_string_empty_emits_no_warnings() {
+        let mut iso = OwnedIsolate::new();
+        setup(&mut iso, false);
+        let cx = iso.cx();
+        cx.set_out_dec(b".1.");
+        cx.scope(|cx, s| {
+            let r = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&[1.5f64])?.finish().into()))).unwrap();
+            let ds = s.capture(cx, |cx, o| cx.new_deferred_string(r, o)).unwrap();
+            let empty =
+                s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_vector::<Char<'_>>(0)?.finish().into()))).unwrap();
+            let list = s
+                .capture(cx, |cx, o| {
+                    cx.build(o, |cx| {
+                        let mut l = cx.alloc_vector::<Ref<'_>>(2)?;
+                        l.set(0, ds.bind(cx));
+                        l.set(1, empty.bind(cx));
+                        Ok(l.finish().into())
+                    })
+                })
+                .unwrap();
+            let sep = s.capture(cx, |cx, o| cx.build(o, |cx| cx.mk_string(b"/", Encoding::Native))).unwrap();
+            let nil = s.root(cx, cx.nil());
+            let args = s.args(cx, &[list.bind(cx), sep.bind(cx)], None);
+            let out = s.capture(cx, |cx, o| do_filepath(cx, nil, args, nil, o)).unwrap();
+            assert_eq!(out.bind(cx).len(), Some(0));
+            assert!(!ds.bind(cx).own_is_expanded());
+        });
+        assert!(cx.ext::<WarnLog>().unwrap().warns.borrow().is_empty());
+    }
+
+    #[test]
+    fn paste0_warns_eager_complex_before_deferred_string() {
+        let mut iso = OwnedIsolate::new();
+        setup(&mut iso, false);
+        let cx = iso.cx();
+        cx.scope(|cx, s| {
+            cx.set_out_dec(b"");
+            let r = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&[1.5f64])?.finish().into()))).unwrap();
+            let ds = s.capture(cx, |cx, o| cx.new_deferred_string(r, o)).unwrap();
+            cx.set_out_dec(b".1.");
+            let z = s
+                .capture(cx, |cx, o| {
+                    cx.build(o, |cx| Ok(cx.alloc_copy(&[Rcomplex { r: 1.5, i: 2.5 }])?.finish().into()))
+                })
+                .unwrap();
+            let list = s
+                .capture(cx, |cx, o| {
+                    cx.build(o, |cx| {
+                        let mut l = cx.alloc_vector::<Ref<'_>>(2)?;
+                        l.set(0, ds.bind(cx));
+                        l.set(1, z.bind(cx));
+                        Ok(l.finish().into())
+                    })
+                })
+                .unwrap();
+            let nil = s.root(cx, cx.nil());
+            let f = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&[Lgl::FALSE])?.finish().into()))).unwrap();
+            let args = s.args(cx, &[list.bind(cx), nil.bind(cx), f.bind(cx)], None);
+            let out = s.capture(cx, |cx, o| do_paste::<1>(cx, nil, args, nil, o)).unwrap();
+            let got = out.bind(cx).as_vector::<Char<'_>>().unwrap().get(0).bytes().to_vec();
+            assert_eq!(got, b"151.1.5+2.1.5i");
+        });
+        let log = cx.ext::<WarnLog>().unwrap();
+        let ws = log.warns.borrow();
+        assert_eq!(ws.len(), 3, "got {ws:?}");
+        assert!(ws[0].contains("more than"), "{}", ws[0]);
+        assert!(ws[1].contains("more than"), "{}", ws[1]);
+        assert!(ws[2].contains("less than"), "{}", ws[2]);
+    }
+
+    #[test]
+    fn paste0_bare_real_keeps_snapshot_outdec_on_warning_mutation() {
+        let mut iso = OwnedIsolate::new();
+        setup(&mut iso, true);
+        let cx = iso.cx();
+        cx.set_out_dec(b".1.");
+        cx.scope(|cx, s| {
+            let r =
+                s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&[1.5f64, 2.5f64])?.finish().into()))).unwrap();
+            let list = s
+                .capture(cx, |cx, o| {
+                    cx.build(o, |cx| {
+                        let mut l = cx.alloc_vector::<Ref<'_>>(1)?;
+                        l.set(0, r.bind(cx));
+                        Ok(l.finish().into())
+                    })
+                })
+                .unwrap();
+            let nil = s.root(cx, cx.nil());
+            let f = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&[Lgl::FALSE])?.finish().into()))).unwrap();
+            let args = s.args(cx, &[list.bind(cx), nil.bind(cx), f.bind(cx)], None);
+            let out = s.capture(cx, |cx, o| do_paste::<1>(cx, nil, args, nil, o)).unwrap();
+            let sv = out.bind(cx).as_vector::<Char<'_>>().unwrap();
+            assert_eq!(sv.get(0).bytes(), b"1.1.5");
+            assert_eq!(sv.get(1).bytes(), b"2.1.5");
+        });
+        assert_eq!(cx.ext::<WarnLog>().unwrap().warns.borrow().len(), 2);
+    }
+
+    #[test]
+    fn paste_bare_real_keeps_non_warning_outdec_when_s3_method_mutates() {
+        let mut iso = OwnedIsolate::new();
+        let cx = iso.cx();
+        cx.install_hooks(Hooks { eval: eval_mutating_outdec, ..Hooks::default() });
+        cx.set_out_dec(b".");
+        cx.scope(|cx, s| {
+            let r = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&[1.5f64])?.finish().into()))).unwrap();
+            let obj = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&[1.0f64])?.finish().into()))).unwrap();
+            let cls = s.capture(cx, |cx, o| cx.build(o, |cx| cx.mk_string(b"c", Encoding::Native))).unwrap();
+            crate::attrib::set::set_attrib(cx, obj, b"class", cls).unwrap();
+            let list = s
+                .capture(cx, |cx, o| {
+                    cx.build(o, |cx| {
+                        let mut l = cx.alloc_vector::<Ref<'_>>(2)?;
+                        l.set(0, r.bind(cx));
+                        l.set(1, obj.bind(cx));
+                        Ok(l.finish().into())
+                    })
+                })
+                .unwrap();
+            let sep = s.capture(cx, |cx, o| cx.build(o, |cx| cx.mk_string(b" ", Encoding::Native))).unwrap();
+            let nil = s.root(cx, cx.nil());
+            let f = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&[Lgl::FALSE])?.finish().into()))).unwrap();
+            let args = s.args(cx, &[list.bind(cx), sep.bind(cx), nil.bind(cx), f.bind(cx)], None);
+            let out = s.capture(cx, |cx, o| do_paste::<0>(cx, nil, args, nil, o)).unwrap();
+            let sv = out.bind(cx).as_vector::<Char<'_>>().unwrap();
+            assert_eq!(sv.get(0).bytes(), b"1.5 x");
+            assert_eq!(&*cx.out_dec(), b",");
+        });
+    }
 }

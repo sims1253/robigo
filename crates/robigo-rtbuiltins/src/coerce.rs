@@ -86,6 +86,19 @@ pub fn complex_string_scipen(out: &mut Vec<u8>, x: robigo_rtcore::Rcomplex, dec:
     true
 }
 
+/// Number of `EncodeReal0` / `EncodeRealDrop0` decimal-mark warnings GNU R's
+/// `StringFromReal` / `StringFromComplex` emit for element `i` of atomic `v`.
+pub fn decimal_mark_warns_for_elem(v: Ref<'_>, i: usize) -> usize {
+    match v.view() {
+        View::Real(x) => usize::from(!robigo_text::is_na(x.get(i))),
+        View::Cplx(x) => {
+            let z = x.get(i);
+            if robigo_text::is_na(z.r) || robigo_text::is_na(z.i) { 0 } else { 2 }
+        }
+        _ => 0,
+    }
+}
+
 // R: coerce.c:StringFromRaw
 pub fn raw_string(out: &mut Vec<u8>, x: u8) {
     const HEX: &[u8; 16] = b"0123456789abcdef";

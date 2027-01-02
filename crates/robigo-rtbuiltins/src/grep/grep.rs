@@ -252,8 +252,7 @@ fn matches(cx: &Cx, p0: Char<'_>, xs: &[Char<'_>], o: Opts, rep: &mut Report) ->
         } else {
             let cflags = tre::REG_NOSUB | tre::REG_EXTENDED | if igcase { tre::REG_ICASE } else { 0 };
             Matcher::Tre(
-                Regex::new_bytes(&spat, cflags, crate::text::ctype(loc))
-                    .map_err(|e| tre_fail(e, Some(&String::from_utf8_lossy(&spat)), rep))?,
+                Regex::new_bytes(&spat, cflags, crate::text::ctype(loc)).map_err(|e| tre_fail(e, Some(&spat), rep))?,
             )
         }
     };

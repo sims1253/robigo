@@ -236,8 +236,7 @@ fn substitute(
             re = Pcre::prepare_cached(cx, &spat, use_utf8, igcase, loc, rep)?;
             Matcher::Perl(re.matcher(cx), srep.into_owned())
         } else {
-            let re = Regex::new_bytes(&spat, cflags, ctype(loc))
-                .map_err(|e| tre_fail(e, Some(&String::from_utf8_lossy(&spat)), rep))?;
+            let re = Regex::new_bytes(&spat, cflags, ctype(loc)).map_err(|e| tre_fail(e, Some(&spat), rep))?;
             Matcher::TreBytes(re, srep.into_owned())
         }
     };
@@ -261,7 +260,7 @@ fn substitute(
         }
         let made: Option<Elt> = if let Matcher::TreWide(re, wrep, ascii_patrep) = &m {
             let Some(ws) = wtrans(xi, loc, rep) else {
-                return Err(Fail::Error(format!("input string {} is invalid", i + 1)));
+                return Err(Fail::error(format!("input string {} is invalid", i + 1)));
             };
             let ascii_texti = xi.is_ascii();
             tre_sub(re, &ws, wrep, global, i, false, rep, &mut tre_scratch)?.map(|(mut buf, offset)| {
@@ -275,12 +274,12 @@ fn substitute(
             } else if use_utf8 {
                 tr_utf8(xi, loc, rep)
                     .and_then(Input::utf8)
-                    .ok_or_else(|| Fail::Error(format!("input string {} is invalid UTF-8", i + 1)))?
+                    .ok_or_else(|| Fail::error(format!("input string {} is invalid UTF-8", i + 1)))?
             } else {
                 tr_native(xi, loc, rep)
                     .filter(|b| !loc.utf8 || mbcs_valid(b))
                     .map(Input::Bytes)
-                    .ok_or_else(|| Fail::Error(format!("input string {} is invalid in this locale", i + 1)))?
+                    .ok_or_else(|| Fail::error(format!("input string {} is invalid in this locale", i + 1)))?
             };
             let done = match &mut m {
                 Matcher::Fixed(spat, srep, check_buf_init) => {
@@ -697,6 +696,6 @@ mod tests {
         assert_eq!(fixed_result_len(100, 1, 7, 10).unwrap(), 160);
         // 500M occurrences expanding by +5 bytes each -> > INT_MAX
         let err = fixed_result_len(500_000_000, 1, 6, 500_000_000).unwrap_err();
-        assert!(matches!(err, Fail::Error(m) if m == "result string is too long"));
+        assert!(matches!(err, Fail::Error(m) if m == b"result string is too long"));
     }
 }

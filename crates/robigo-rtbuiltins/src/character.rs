@@ -271,26 +271,44 @@ pub fn do_nchar(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out:
         ty != NcharType::Width
     };
     let loc = cx.locale();
-    // allocVector(INTSXP, len), then the counts into it: an element GNU R
-    // cannot count ends the attempt with its error, raised after it
-    cx.build_with(out, |cx| {
-        let v = Strings::of(cx, x.bind(cx)).expect("robigo: checked");
-        let mut r = cx.alloc_vector::<i32>(v.len())?;
-        for (i, slot) in r.as_mut_slice().iter_mut().enumerate() {
-            let res = match v.get_ascii(i) {
-                Some((s, ascii)) => r_nchar_with_ascii(Some(s), Some(ascii), ty, allow_na, keep_na, loc),
-                None => r_nchar_with_ascii(None, None, ty, allow_na, keep_na, loc),
-            };
-            match res {
-                // PLANT(A4, value): one more for the first of three strings
-                Nchar::Count(n) => *slot = n + (cfg!(feature = "diff-plant") && v.len() == 3 && i == 0) as i32,
-                e => return Ok(Built::fail(Diag::error(nchar_error(e, ty, i)))),
+    // R: character.c:do_nchar coerces non-character inputs to STRSXP before
+    // measuring; when `OutDec` warns, coerce REALSXP/CPLXSXP eagerly under
+    // `&mut Cx` so `EncodeRealDrop0`/`EncodeComplex` warnings fire here.
+    cx.scope(|cx, s| {
+        let (ty_x, is_pkg_altrep) = {
+            let r = x.bind(cx);
+            (r.sexptype(), r.needs_rooted_altrep())
+        };
+        let sx = if !is_pkg_altrep
+            && matches!(ty_x, REALSXP | CPLXSXP)
+            && cx.decimal_mark_warning(&cx.out_dec()).is_some()
+        {
+            let snap = (ty_x == REALSXP && !attrib::has_attrib(x.bind(cx))).then(|| (cx.out_dec(), cx.scipen()));
+            s.capture(cx, |cx, o| crate::coerce::vector::atomic_to_strings_mode(cx, x, false, snap, o))?
+        } else {
+            x
+        };
+        // allocVector(INTSXP, len), then the counts into it: an element GNU R
+        // cannot count ends the attempt with its error, raised after it
+        cx.build_with(out, |cx| {
+            let v = Strings::of(cx, sx.bind(cx)).expect("robigo: checked");
+            let mut r = cx.alloc_vector::<i32>(v.len())?;
+            for (i, slot) in r.as_mut_slice().iter_mut().enumerate() {
+                let res = match v.get_ascii(i) {
+                    Some((s, ascii)) => r_nchar_with_ascii(Some(s), Some(ascii), ty, allow_na, keep_na, loc),
+                    None => r_nchar_with_ascii(None, None, ty, allow_na, keep_na, loc),
+                };
+                match res {
+                    // PLANT(A4, value): one more for the first of three strings
+                    Nchar::Count(n) => *slot = n + (cfg!(feature = "diff-plant") && v.len() == 3 && i == 0) as i32,
+                    e => return Ok(Built::fail(Diag::error(nchar_error(e, ty, i)))),
+                }
             }
-        }
-        let mut a = Attrs::new();
-        names_dim_dimnames(cx, &mut a, x.bind(cx))?;
-        a.apply(cx, &mut r)?;
-        Ok(Built::done(r.finish()))
+            let mut a = Attrs::new();
+            names_dim_dimnames(cx, &mut a, x.bind(cx))?;
+            a.apply(cx, &mut r)?;
+            Ok(Built::done(r.finish()))
+        })
     })
 }
 
@@ -2400,4 +2418,43 @@ pub fn do_strtrim(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
     })?;
     shallow_duplicate_attrib(cx, res, x)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use robigo_rtcore::{Hooks, OwnedIsolate};
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    struct WarnLog(RefCell<Vec<String>>);
+    robigo_rtcore::impl_rebuilt_ext!(WarnLog);
+
+    fn reset_outdec_on_warn(cx: &mut Cx, _call: Option<Root<'_>>, msg: &[u8]) -> RResult<()> {
+        cx.ext::<WarnLog>().expect("WarnLog installed").0.borrow_mut().push(String::from_utf8_lossy(msg).into_owned());
+        cx.set_out_dec(b".");
+        Ok(())
+    }
+
+    #[test]
+    fn nchar_bare_real_keeps_snapshot_outdec_when_handler_mutates() {
+        let mut iso = OwnedIsolate::new();
+        let cx = iso.cx();
+        cx.set_ext(WarnLog::default());
+        cx.install_hooks(Hooks { warning: reset_outdec_on_warn, ..Hooks::default() });
+        cx.set_out_dec(b".1.");
+        cx.scope(|cx, s| {
+            let x =
+                s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&[1.5f64, 2.5f64])?.finish().into()))).unwrap();
+            let ty = s.capture(cx, |cx, o| cx.build(o, |cx| cx.mk_string(b"chars", Encoding::Native))).unwrap();
+            let allow_na =
+                s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&[Lgl::FALSE])?.finish().into()))).unwrap();
+            let nil = s.root(cx, cx.nil());
+            let args = s.args(cx, &[x.bind(cx), ty.bind(cx), allow_na.bind(cx)], None);
+            let out = s.capture(cx, |cx, o| do_nchar(cx, nil, args, nil, o)).unwrap();
+            let iv = out.bind(cx).as_vector::<i32>().unwrap();
+            assert_eq!(iv.as_slice().unwrap(), &[5, 5]);
+        });
+        assert_eq!(cx.ext::<WarnLog>().unwrap().0.borrow().len(), 2);
+    }
 }

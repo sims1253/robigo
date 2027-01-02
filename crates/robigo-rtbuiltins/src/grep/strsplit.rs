@@ -491,7 +491,7 @@ fn split_wide(
     scratch: &mut tre::ExecScratch,
 ) -> Result<(), Fail> {
     let Some(wsplit) = wtrans(this, m.loc, rep) else {
-        return Err(Fail::Error(format!("'split' string {} is invalid", itok + 1)));
+        return Err(Fail::error(format!("'split' string {} is invalid", itok + 1)));
     };
     let re = Regex::new(&wsplit, tre::REG_EXTENDED, crate::text::ctype(m.loc))
         .map_err(|e| tre_fail(e, Some(&tr_char(this, m.loc)), rep))?;
@@ -556,7 +556,7 @@ fn split_bytes(
     } else {
         tre_comp_native(&split, tre::REG_EXTENDED, m.loc)
     };
-    let re = compiled.map_err(|e| tre_fail(e, Some(&String::from_utf8_lossy(&split)), rep))?;
+    let re = compiled.map_err(|e| tre_fail(e, Some(&split), rep))?;
     for i in elts {
         let xi = xs[i];
         if xi == cx.na_string() {
