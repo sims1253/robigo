@@ -13,7 +13,7 @@ import os
 import sys
 
 # Skipped when `select` reports heavy=false: the change cannot affect the binary.
-HEAVY = {"build", "release-tests", "test", "corpora", "fuzz", "cran", "package-gate", "perf", "perf-rt", "perf-rt-starts"}
+HEAVY = {"build", "test", "corpora", "cran", "package-gate", "perf", "perf-rt"}
 
 
 # Never run on a pull request: main's pushes and a manual dispatch only (the
@@ -27,15 +27,15 @@ def allowed_skip(job, sel, pull_request):
         return True
     if sel.get("stacked") == "true" and job in HEAVY:
         # a stacked pull request (select's `stacked`) skips every job in HEAVY:
-        # only select, lint and rt (with rdb-data) run there
+        # only select, lint and rt (with oracle-data) run there
         return True
     if job in HEAVY:
         return sel.get("heavy") == "false"
-    if job in ("rt", "rt-crate-modes", "rt-jit", "rt-crate-torture", "rt-start-torture", "rt-gctorture", "rt-gctorture-move", "rt-feature-builds", "rt-no-jit", "rt-builtin-diff",
-               "rt-debug-assertions", "rt-debug-assertions-crates", "rt-release-crate-tests", "rt-arm", "rt-wasm-build", "rt-wasm", "rdb-data", "builtin-diff-data"):
-        # G3's runtime crates (with L1's rdb data and A4's GNU R records for
-        # their tests): skipped only when nothing but docs changed. (Its M1
-        # bars, perf-rt and perf-rt-starts, gate on heavy now: see HEAVY.)
+    if job in ("rt", "rt-crate-modes", "rt-crate-torture", "rt-start-torture", "rt-gctorture", "rt-gctorture-move", "rt-feature-builds", "rt-no-jit", "rt-builtin-diff",
+               "rt-debug-assertions", "rt-release-crate-tests", "rt-arm", "rt-wasm", "oracle-data"):
+        # G3's runtime crates (with L1's rdb data and A4's GNU R records in
+        # oracle-data): skipped only when nothing but docs changed. (Its M1
+        # bars and starts, perf-rt, gate on heavy now: see HEAVY.)
         return sel.get("rt") == "false"
     if job == "perf-base":
         # perf's base build: pull requests with the heavy jobs only

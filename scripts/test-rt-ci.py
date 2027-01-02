@@ -185,14 +185,14 @@ class RtCi(unittest.TestCase):
         self.assertEqual([t for t, s in where.items() if s == "start-torture"],
                          [rt.start_torture_step()[0]])
         self.assertEqual(where["ROBIGO_MATERIALIZE=1 (every argument slot materialized)"], "crate-modes")
-        self.assertEqual([t for t, s in where.items() if s == "jit"],
-                         ["hostile byte code through the translator (scripts/rt-bc-mutate.py, #976)",
-                          "conformance under the rdb boot with ROBIGO_BC_CROSSCHECK=1 (base.rdb's closures against the "
-                          "from-source compiler's)",
-                          rt.always_compiler_step(rt.conformance_command())[0],
-                          rt.cmp_dispatch_step()[0],
-                          rt.jit_sweep_step()[0],
-                          rt.witness_step(rt.conformance_command())[0]])
+        for t in ("hostile byte code through the translator (scripts/rt-bc-mutate.py, #976)",
+                  "conformance under the rdb boot with ROBIGO_BC_CROSSCHECK=1 (base.rdb's closures against the "
+                  "from-source compiler's)",
+                  rt.always_compiler_step(rt.conformance_command())[0],
+                  rt.cmp_dispatch_step()[0],
+                  rt.jit_sweep_step()[0],
+                  rt.witness_step(rt.conformance_command())[0]):
+            self.assertEqual(where[t], "modes", t)
         self.assertEqual([t for t, s in where.items() if s == "gctorture"],
                          ["conformance under gctorture (E3)"])
         self.assertEqual([t for t, s in where.items() if s == "gctorture-move"],
@@ -235,7 +235,7 @@ class RtCi(unittest.TestCase):
         self.assertEqual(rel[0][0], "the R_HOME tree (scripts/rt-home.sh)")
         plain = " ".join(t for t, _, _ in rt.steps(crates))
         self.assertNotIn("release profile", plain)
-        self.assertEqual(set(rt.OWN_STEPS), {"debug-assertions", "debug-assertions-crates", "release-crate-tests"})
+        self.assertEqual(set(rt.OWN_STEPS), {"debug-assertions", "release-crate-tests"})
 
     def test_the_quick_binary_runs_eval_depth_limit_at_8_mib_without_a_build_of_its_own(self):
         # #1035: the quick robigo-rt the crates' tests built runs the
@@ -294,8 +294,8 @@ class RtCi(unittest.TestCase):
                 for i in runs:
                     self.assertEqual(steps[i][1].get("ROBIGO_RT_HOME_DB"), "1", f"{shard}: {steps[i][0]}")
                 # the binary that writes the tree is built before it (quick in
-                # crate-modes, crate-torture and debug-assertions-crates, release elsewhere)
-                profile_flag = "--profile" if shard in ("crate-modes", "crate-torture", "debug-assertions-crates") else "--release"
+                # crate-modes and crate-torture, release elsewhere)
+                profile_flag = "--profile" if shard in ("crate-modes", "crate-torture") else "--release"
                 built = [i for i, (_, _, c) in enumerate(steps) if "--no-run" in c and profile_flag in c]
                 self.assertTrue(built and built[0] < tree[0], shard)
 
@@ -315,7 +315,7 @@ class RtCi(unittest.TestCase):
         self.assertEqual(len(rdb), 4)
         tree = titles.index("base's database tree, written by this robigo-rt (scripts/rt-home-db.sh)")
         self.assertTrue(all(tree < i for i in rdb))
-        self.assertEqual({rt.shard_of(titles[i]) for i in rdb}, {"modes", "jit"})
+        self.assertEqual({rt.shard_of(titles[i]) for i in rdb}, {"modes"})
         # (ROBIGO_CONF_TIMEOUTS: the default-timeout steps' allowances, set apart)
         self.assertEqual(sorted(sorted(k for k in steps[i][1] if k != "ROBIGO_CONF_TIMEOUTS") for i in rdb),
                          [["ROBIGO_BC_CROSSCHECK", "ROBIGO_BC_CROSSCHECK_REPORT", "ROBIGO_CONF_JOBS", "ROBIGO_RT_BOOT"],
@@ -703,7 +703,7 @@ class RtCi(unittest.TestCase):
         crate = ["cargo", "test", "-p", "x", "--", "--skip", rt.CONFORMANCE]
         late = rt.builds_first([("run", {}, crate), ("late build", {}, ["cargo", "test", "-p", "x", "--no-run"])])
         self.assertEqual([t for t, _e, _c in late], ["late build", "run"])
-        da = [t for t, _e, _c in plans["debug-assertions-crates"]]
+        da = [t for t, _e, _c in plans["debug-assertions"]]
         self.assertIn("the crates' tests with debug assertions (-C debug-assertions=on, quick profile): "
                       "its tests built (--no-run)", da)
         self.assertEqual(sum("built" in t for t, _e, c in plans["release-crate-tests"] if "--no-run" in c), 1)
@@ -1194,26 +1194,21 @@ class RtCi(unittest.TestCase):
 
     def test_the_debug_assertions_shard_builds_apart(self):
         # its own build (RUSTFLAGS) in its own target directory, never in the
-        # plain run, split across release conformance (debug-assertions) and
-        # quick crate tests (debug-assertions-crates)
+        # plain run, and the conformance and the crates' tests both on it
         from unittest import mock
         with mock.patch.object(rt, "target_dir", return_value="/t/target"):
-            rel_steps = rt.shard_steps(["robigo-rt"], "debug-assertions")
-            crate_steps = rt.shard_steps(["robigo-rt"], "debug-assertions-crates")
-        for steps in (rel_steps, crate_steps):
-            self.assertEqual([t for t, _, _ in steps][0], "the R_HOME tree (scripts/rt-home.sh)")
-            # every step, the R_HOME tree included (rt-home.sh builds robigo-heap
-            # for cairo.so headers when Cairo is installed), builds with the flag into the shard's target
-            for _, e, _ in steps:
-                self.assertEqual(e["RUSTFLAGS"], "-C debug-assertions=on")
-                self.assertEqual(e["CARGO_TARGET_DIR"], "/t/target-debug-assertions")
-        rel_runs = [(e, c) for _, e, c in rel_steps[1:] if c[:2] == ["cargo", "test"] and "--no-run" not in c]
-        self.assertEqual(len(rel_runs), 1)
-        self.assertEqual(rel_runs[0][1][:4], ["cargo", "test", "--release", "--locked"])
-        self.assertIn(rt.CONFORMANCE, rel_runs[0][1])
-        crate_runs = [(e, c) for _, e, c in crate_steps[1:] if c[:2] == ["cargo", "test"] and "--no-run" not in c]
-        self.assertEqual(len(crate_runs), 1)
-        self.assertEqual(crate_runs[0][1][:5], ["cargo", "test", "--profile", "quick", "--locked"])
+            steps = rt.shard_steps(["robigo-rt"], "debug-assertions")
+        self.assertEqual([t for t, _, _ in steps][0], "the R_HOME tree (scripts/rt-home.sh)")
+        # every step, the R_HOME tree included (rt-home.sh builds robigo-heap
+        # for cairo.so headers when Cairo is installed), builds with the flag into the shard's target
+        for _, e, _ in steps:
+            self.assertEqual(e["RUSTFLAGS"], "-C debug-assertions=on")
+            self.assertEqual(e["CARGO_TARGET_DIR"], "/t/target-debug-assertions")
+        built = [(e, c) for _, e, c in steps[1:] if c[:2] == ["cargo", "test"] and "--no-run" not in c]
+        self.assertEqual(len(built), 2)
+        self.assertEqual(built[0][1][:5], ["cargo", "test", "--profile", "quick", "--locked"])
+        self.assertEqual(built[1][1][:4], ["cargo", "test", "--release", "--locked"])
+        self.assertIn(rt.CONFORMANCE, built[1][1])
         self.assertNotIn("debug assertions", " ".join(t for t, _, _ in rt.steps(["robigo-rt"])))
 
     def test_the_freeze_off_is_tested_under_the_default_boot(self):
@@ -1476,8 +1471,8 @@ class RtCi(unittest.TestCase):
         self.assertEqual(e["ROBIGO_CONF_REQUIRE"], str(HERE.parent / rt.ALWAYS_REQUIRED))
         self.assertEqual(c, rt.conformance_command())
         self.assertIn("ROBIGO_CONF_JOBS", e)
-        self.assertEqual(rt.shard_of(t), "jit")
-        self.assertIn(t, [s[0] for s in rt.shard_steps(crates, "jit")])
+        self.assertEqual(rt.shard_of(t), "modes")
+        self.assertIn(t, [s[0] for s in rt.shard_steps(crates, "modes")])
         tree = titles.index("base's database tree, written by this robigo-rt (scripts/rt-home-db.sh)")
         self.assertLess(tree, always[0])
         # it requires every compile case by id, and only those (a case added
@@ -2281,7 +2276,7 @@ class CmpDispatch(unittest.TestCase):
         self.assertEqual(len(mine), 1)
         title, env, cmd = mine[0]
         self.assertEqual(cmd[2:], ["--robigo-rt", rt.rt_binary()])
-        self.assertIn(title, [s[0] for s in rt.shard_steps(crates, "jit")])
+        self.assertIn(title, [s[0] for s in rt.shard_steps(crates, "modes")])
         tree = [s[0] for s in steps].index("base's database tree, written by this robigo-rt (scripts/rt-home-db.sh)")
         self.assertLess(tree, steps.index(mine[0]))
         self.assertEqual(rt.CMP_DISPATCH, os.path.relpath(self.cd.TABLE, self.cd.ROOT))
@@ -2319,7 +2314,7 @@ class JitSweep(unittest.TestCase):
         cls.js = importlib.util.module_from_spec(spec_)
         spec_.loader.exec_module(cls.js)
 
-    def test_rt_ci_runs_it_in_the_jit_shard_after_the_tree(self):
+    def test_rt_ci_runs_it_in_the_modes_shard_after_the_tree(self):
         crates = ["robigo-rt", "robigo-rtapi"]
         steps = rt.steps(crates)
         mine = [s for s in steps if s[2][:2] == ["python3", "scripts/rt-jit-sweep.py"]]
@@ -2327,7 +2322,7 @@ class JitSweep(unittest.TestCase):
         title, env, cmd = mine[0]
         self.assertEqual(cmd[2:], ["--robigo-rt", rt.rt_binary()])
         self.assertEqual(env, {})
-        self.assertIn(title, [s[0] for s in rt.shard_steps(crates, "jit")])
+        self.assertIn(title, [s[0] for s in rt.shard_steps(crates, "modes")])
         tree = [s[0] for s in steps].index("base's database tree, written by this robigo-rt (scripts/rt-home-db.sh)")
         self.assertLess(tree, steps.index(mine[0]))
 

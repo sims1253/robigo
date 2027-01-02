@@ -3,11 +3,7 @@
 # `kind ...` (registered as the wrong kind), `gap MESSAGE` (a refusal in the
 # sources). Regenerate with --update; never edit by hand.
 missing Sys.which
-missing bcprofcounts
-missing bcprofstart
-missing bcprofstop
 missing curlGetHeaders
-missing file.choose
 missing load
 missing mkjunction
 missing mmap_file
@@ -17,7 +13,6 @@ missing shell.exec
 missing tryWrap
 missing tzone_name
 missing unz
-missing vhash
 gap robigo: '$<-' with '...' as its object is not implemented yet
 gap robigo: '@<-' with '...' as its object is not implemented yet
 gap robigo: 'LAPACK' is not implemented yet

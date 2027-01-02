@@ -336,6 +336,7 @@ pub static BUILTINS: &[Builtin] = &[
     row("make.unique", unique::do_make_unique, 0, 11, 2, FUNCALL, Pure),
     row("pmatch", unique::do_pmatch, 0, 11, 4, FUNCALL, Pure),
     row("match.call", unique::do_matchcall, 0, 11, 4, FUNCALL, Env),
+    row("vhash", unique::do_vhash, 0, 11, -1, FUNCALL, Pure),
     row("identical", identical::do_identical, 0, 11, 8, FUNCALL, Pure),
     // options.c, errors.c, sysutils.c, platform.c
     row("options", options::do_options, 0, 211, -1, FUNCALL, Env),
@@ -367,6 +368,7 @@ pub static BUILTINS: &[Builtin] = &[
     row("mkjunction", sysutils::do_mkjunction, 0, 11, 2, FUNCALL, External),
     // platform.c
     row("file.access", platform::do_fileaccess, 0, 11, 2, FUNCALL, External),
+    row("file.choose", platform::do_filechoose, 0, 11, 1, FUNCALL, External),
     row("file.copy", platform::do_filecopy, 0, 11, 6, FUNCALL, External),
     row("file.link", platform::do_filelink, 0, 11, 2, FUNCALL, External),
     row("file.show", platform::do_fileshow, 0, 111, 5, FUNCALL, External),
@@ -657,6 +659,9 @@ pub static BUILTINS: &[Builtin] = &[
     row("is.builtin.internal", bytecode::do_is_builtin_internal, 0, 11, 1, FUNCALL, Pure),
     row("disassemble", bytecode::do_disassemble, 0, 11, 1, FUNCALL, Pure),
     row("bcVersion", bytecode::do_bcversion, 0, 11, 0, FUNCALL, Pure),
+    row("bcprofcounts", bytecode::do_bcprofcounts, 0, 11, 0, FUNCALL, Pure),
+    row("bcprofstart", bytecode::do_bcprofstart, 0, 11, 0, FUNCALL, Pure),
+    row("bcprofstop", bytecode::do_bcprofstop, 0, 11, 0, FUNCALL, Pure),
     row("growconst", bytecode::do_growconst, 0, 11, 1, FUNCALL, Pure),
     // (writes its buffer in place, whoever else holds it)
     row("putconst", bytecode::do_putconst, 0, 11, 3, FUNCALL, Env),

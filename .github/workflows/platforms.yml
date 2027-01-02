@@ -10,8 +10,7 @@
 # `-f suite=full` (Linux runners) runs what CI's x86_64 jobs check instead,
 # in one job in CI's platform (Debian trixie, set up as
 # .github/actions/setup sets it up): scripts/rt-ci.py's every step to the
-# end (--keep-going), its debug-assertions, debug-assertions-crates, and
-# release-crate-tests shards,
+# end (--keep-going), its debug-assertions and release-crate-tests shards,
 # the workspace's tests and the corpora (default tier and the VM's), each
 # part run even after another fails. Its artifact `platform-report-<runner>`
 # has each part's log, the corpora's results and scripts/platform-report.py's
@@ -44,8 +43,8 @@ on:
         options: [crates, dist, full]
         default: crates
       parts:
-        description: "(full) the parts to run: rt rt-debug-assertions rt-debug-assertions-crates rt-release-crate-tests workspace corpora corpora-vm"
-        default: rt rt-debug-assertions rt-debug-assertions-crates rt-release-crate-tests workspace corpora corpora-vm
+        description: "(full) the parts to run: rt rt-debug-assertions rt-release-crate-tests workspace corpora corpora-vm"
+        default: rt rt-debug-assertions rt-release-crate-tests workspace corpora corpora-vm
   pull_request:
     paths:
       - .github/workflows/platforms.yml
@@ -310,29 +309,10 @@ jobs:
       # Off x86_64, Debian's system liblapack3 was built with FMA contraction
       # on (changing the last bit of matrix results); build the oracle-matching
       # reference LAPACK 3.12.1 with -ffp-contract=off and export ROBIGO_LAPACK.
-      - name: Reference LAPACK 3.12.1 cache key
-        id: lapack
-        run: |
-          if [ "$(uname -m)" != "x86_64" ]; then
-            stamp=$( { cat scripts/lapack-build.sh; gfortran --version | head -1; } | sha256sum | cut -c1-16 )
-            echo "key=lapack-1-$(uname -m)-$stamp" >> "$GITHUB_OUTPUT"
-          fi
-      - uses: actions/cache/restore@v6
-        if: steps.lapack.outputs.key != ''
-        id: lapack-cache
+      - uses: ./.github/actions/ref-lapack
         with:
-          path: .robigo/lapack
-          key: ${{ steps.lapack.outputs.key }}
-      - name: Build reference LAPACK 3.12.1
-        if: steps.lapack.outputs.key != ''
-        run: |
-          ROBIGO_LAPACK=$(scripts/lapack-build.sh)
-          echo "ROBIGO_LAPACK=$ROBIGO_LAPACK" >> "$GITHUB_ENV"
-      - uses: actions/cache/save@v6
-        if: steps.lapack.outputs.key != '' && steps.lapack-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
-        with:
-          path: .robigo/lapack
-          key: ${{ steps.lapack.outputs.key }}
+          save: "true"
+          when-non-x86: "true"
       # A4's GNU R records (ci.yml's builtin-diff-data, from the oracle
       # image, which is x86_64 only): main's cache entry for this tree's key
       - name: The builtin differential records' cache key
@@ -367,7 +347,6 @@ jobs:
           }
           part rt python3 scripts/rt-ci.py --keep-going
           part rt-debug-assertions python3 scripts/rt-ci.py --shard debug-assertions --keep-going
-          part rt-debug-assertions-crates python3 scripts/rt-ci.py --shard debug-assertions-crates --keep-going
           part rt-release-crate-tests python3 scripts/rt-ci.py --shard release-crate-tests --keep-going
           # ci.yml's test job: every crate's tests, the parser oracle, the
           # conformance of each tier (its binary's tree first)

@@ -656,20 +656,13 @@ fn pcre_gregexpr(
     rep: &mut Report,
 ) -> Result<Hits, Fail> {
     let s = subject.as_bytes();
-    let use_utf8 = matches!(subject, Subject::Utf8(_));
+    let use_utf8 = subject.is_utf8();
     let slen = s.len();
     let mut pos = Positions::new(s, use_utf8);
     let mut start = 0;
     let (mut st, mut ml) = (Vec::new(), Vec::new());
     let mut caps: Vec<(Vec<i32>, Vec<i32>)> = vec![(Vec::new(), Vec::new()); cc];
     loop {
-        if use_utf8 && start < slen && s[start] & 0xc0 == 0x80 {
-            // GNU R matches from inside a character with PCRE2_NO_UTF_CHECK,
-            // which PCRE2 leaves undefined
-            return Err(Fail::NotYet(
-                "a PCRE match from inside a UTF-8 character (gregexpr after an empty match)".into(),
-            ));
-        }
         match pm.match_at(subject, start, false) {
             Ok(true) => {
                 let (m, l) = pos.extract(pm.get(0));

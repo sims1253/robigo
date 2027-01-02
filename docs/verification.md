@@ -400,10 +400,9 @@ with the `rt` pin's recordings and ratchets into
 `tests/corpora/NAME/passing-rt/`. `--runtime rt` (an alias kept for
 tooling; both values run G3) runs the `robigo-rt` binary and ranks what
 blocks the failing cases (the first stub, "not implemented yet" or unbound
-function each one hit). The `passing/` directories beside each
-`passing-rt/` are the old runtime's historical markers against 4.5.0:
-nothing adds to them, `scripts/ratchet.py check` still checks that each
-names a case, and they are never deleted (§ The ratchets).
+function each one hit). The historical 4.5.0 `passing/` directories beside
+each `passing-rt/` were removed in `#1348` (preserved in git history before
+`db3596268`; § The ratchets).
 
 **What changed between versions.** `scripts/oracle-diff.py` lists the
 cases whose recorded output differs between two versions (default 4.5.0
@@ -703,8 +702,8 @@ the M7 flip it ran the old runtime on GNU R 4.5.0's PPM binaries; G3 is
 source compatible with GNU R's C API, not binary compatible (per-isolate
 TLS `robigo_cg`, `docs/g3.md` §11), so robigo loads only what it built
 itself. The 4.5.0 ratchets (`tests/packages/passing/`, `smoke/passing/`,
-`own-passing/`) are kept as history; the active ratchets are `passing-rt/`
-and `smoke/passing-rt/`. The user's own packages (`--own`) are a second
+`own-passing/`) were removed in `#1348` (git history before `db3596268`);
+the active ratchets are `passing-rt/` and `smoke/passing-rt/`. The user's own packages (`--own`) are a second
 group (#488) with a lock of their own (`own-rv.lock`, the own packages
 pinned by commit in `own-pins.tsv`), built from source the same way and
 ratcheted in `own-passing-rt/`; they run nightly only.
@@ -1217,13 +1216,10 @@ from path globs to groups; the first rule matching a file wins).
   conflict; the single `passing.txt` lists they replaced conflicted on
   every addition. A marker that names no script or case fails the run
   (the old lists let a dangling entry do nothing, silently).
-- `tests/r/passing/` and `tests/corpora/*/passing/` are the historical
-  record of the old runtime against GNU R 4.5.0. Nothing gates on them or
-  adds to them any more, but `scripts/ratchet.py check` still requires each
-  marker to name a case, and they are never deleted. The same holds for the
-  package suite's historical 4.5.0 `tests/packages/passing/`,
-  `smoke/passing/` and `own-passing/`, which are counted, not checked
-  against the 4.6.2 recordings (§ Top CRAN packages).
+- `tests/r/passing/` and `tests/corpora/*/passing/` were the historical
+  record of the old runtime against GNU R 4.5.0; they (along with
+  `tests/packages/passing/`, `smoke/passing/` and `own-passing/`) were
+  removed in `#1348` and remain in git history before `db3596268`.
 - A failing ratcheted case is a regression and fails CI. Never remove a
   marker to make a run pass; fix the regression.
 - New passes are added with `--update` (locally) or `scripts/corpus.py

@@ -424,6 +424,24 @@ pub fn do_bcversion(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     cx.build_scalar(out, VERSION)
 }
 
+// R: eval.c:do_bcprofcounts
+pub fn do_bcprofcounts(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, _out: Out<'_>) -> RResult<()> {
+    crate::row!("bcprofcounts", true).check_arity(cx, call, args)?;
+    Err(cx.error("byte code profiling is not supported in this build"))
+}
+
+// R: eval.c:do_bcprofstart
+pub fn do_bcprofstart(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, _out: Out<'_>) -> RResult<()> {
+    crate::row!("bcprofstart", true).check_arity(cx, call, args)?;
+    Err(cx.error("byte code profiling is not supported in this build"))
+}
+
+// R: eval.c:do_bcprofstop
+pub fn do_bcprofstop(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, _out: Out<'_>) -> RResult<()> {
+    crate::row!("bcprofstop", true).check_arity(cx, call, args)?;
+    Err(cx.error("byte code profiling is not supported in this build"))
+}
+
 fn const_buf(cx: &mut Cx, x: Root<'_>) -> RResult<usize> {
     match x.bind(cx).sexptype() {
         VECSXP => Ok(x.bind(cx).len().unwrap_or(0)),
@@ -501,6 +519,7 @@ pub fn do_getconst(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use robigo_rtcore::{Char, OwnedIsolate};
 
     #[test]
     fn the_table_is_eval_cs_enum() {
@@ -511,5 +530,40 @@ mod tests {
         assert_eq!(argc(3), Some(2)); // BRIFNOT label, call
         assert_eq!(argc(OPCOUNT as i32), None);
         assert_eq!(argc(-1), None);
+    }
+
+    #[test]
+    fn bcprof_internals_report_unsupported_and_check_arity() {
+        let mut iso = OwnedIsolate::new();
+        let cx = iso.cx();
+        cx.scope(|cx, s| {
+            let env = s.root(cx, cx.global_env());
+            for name in ["bcprofcounts", "bcprofstart", "bcprofstop"] {
+                let b = crate::registry::lookup(name, true).unwrap();
+                assert_eq!(b.eval, 11, "{name}");
+                assert_eq!(b.arity, 0, "{name}");
+                assert_eq!(b.visibility(), crate::registry::Visibility::On, "{name}");
+
+                let call = s.root(cx, cx.nil());
+                let args0 = s.args(cx, &[], None);
+                let out0 = s.out(cx);
+                let err = b.invoke(cx, call, args0, env, out0).unwrap_err();
+                let mo = s.out(cx);
+                let mr = mo.root();
+                cx.resolve_exit(err, Some(mo));
+                let msg = String::from_utf8_lossy(mr.bind(cx).as_vector::<Char<'_>>().unwrap().get(0).bytes());
+                assert_eq!(msg, "byte code profiling is not supported in this build", "{name}");
+
+                let one = s.capture(cx, |cx, o| cx.build_scalar(o, 1i32)).unwrap();
+                let args1 = s.args(cx, &[one.bind(cx)], None);
+                let out1 = s.out(cx);
+                let err1 = b.invoke(cx, call, args1, env, out1).unwrap_err();
+                let mo1 = s.out(cx);
+                let mr1 = mo1.root();
+                cx.resolve_exit(err1, Some(mo1));
+                let msg1 = String::from_utf8_lossy(mr1.bind(cx).as_vector::<Char<'_>>().unwrap().get(0).bytes());
+                assert_eq!(msg1, format!("1 argument passed to .Internal({name}) which requires 0"));
+            }
+        });
     }
 }

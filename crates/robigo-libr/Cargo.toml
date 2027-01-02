@@ -17,7 +17,7 @@ publish = false
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
-libc = "0.2"
+libc = { workspace = true }
 robigo-rt = { path = "../robigo-rt" }
 robigo-rtapi = { path = "../robigo-rtapi" }
 robigo-rtbuiltins = { path = "../robigo-rtbuiltins" }
@@ -25,7 +25,7 @@ robigo-rtcore = { path = "../robigo-rtcore" }
 robigo-session = { path = "../robigo-session" }
 
 [build-dependencies]
-cc = "1"
+cc = { workspace = true }
 
 [lints]
 workspace = true

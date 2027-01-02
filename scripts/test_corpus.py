@@ -336,6 +336,32 @@ class PinTests(unittest.TestCase):
         self.assertIn("./.github/actions/r-src", ci)
 
 
+class RefLapackActionTests(unittest.TestCase):
+    """The reference LAPACK 3.12.1 cache/build block lives once in
+    .github/actions/ref-lapack/action.yml and is shared by ci, platforms,
+    and nightly."""
+
+    def test_ref_lapack_action_is_shared(self):
+        action = Path(corpus.ROOT, ".github", "actions", "ref-lapack", "action.yml").read_text()
+        self.assertIn("key=lapack-1-$(uname -m)-$stamp", action)
+        self.assertIn("path: .robigo/lapack", action)
+        self.assertIn("scripts/lapack-build.sh", action)
+        self.assertIn("when-non-x86", action)
+        self.assertIn("save:", action)
+        for wf in ("ci.yml", "platforms.yml", "nightly.yml"):
+            text = Path(corpus.ROOT, ".github", "workflows", wf).read_text()
+            self.assertIn("./.github/actions/ref-lapack", text, wf)
+            self.assertNotIn("lapack-1-$(uname -m)-", text, wf)
+            self.assertNotIn("scripts/lapack-build.sh", text, wf)
+        platforms = Path(corpus.ROOT, ".github", "workflows", "platforms.yml").read_text()
+        self.assertIn('when-non-x86: "true"', platforms)
+        self.assertIn('save: "true"', platforms)
+        ci = Path(corpus.ROOT, ".github", "workflows", "ci.yml").read_text()
+        self.assertIn("./.github/actions/ref-lapack\n        with:\n          save: \"true\"", ci)
+        nightly = Path(corpus.ROOT, ".github", "workflows", "nightly.yml").read_text()
+        self.assertNotIn("./.github/actions/ref-lapack\n        with:", nightly)
+
+
 class RatchetTests(unittest.TestCase):
     """The ratchet is one marker file per case: additions never touch a
     shared file, and a marker that names no case fails loudly."""

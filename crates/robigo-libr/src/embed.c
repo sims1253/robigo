@@ -329,11 +329,11 @@ uintptr_t robigo_libr_fe_busy(void *which)
 }
 
 /* R: unix/sys-unix.c:R_ProcessEvents (its time limits are the runtime's) */
-static void nop(void);
 extern void (*R_PolledEvents)(void);
+extern int robigo_rtapi_polled_events_is_set(void);
 int robigo_libr_fe_has_process_events(void)
 {
-    return ptr_R_ProcessEvents != NULL || (R_PolledEvents != NULL && R_PolledEvents != nop);
+    return ptr_R_ProcessEvents != NULL || robigo_rtapi_polled_events_is_set();
 }
 uintptr_t robigo_libr_fe_process_events(void *unused)
 {
@@ -380,12 +380,12 @@ uintptr_t robigo_libr_fe_read_console(void *data)
  * name, or NULL: interactive, the event loop Rstd_ReadConsole runs while it
  * waits (input handlers beyond stdin's, R_PolledEvents with R_wait_usec or
  * Rg_wait_usec). ptr_R_ReadConsole itself is honoured directly by the REPL. */
-int robigo_libr_input_handlers_beyond_stdin(void);
+extern int robigo_rtapi_input_handlers_beyond_stdin(void);
 extern int R_wait_usec, Rg_wait_usec;
 const char *robigo_libr_fe_reader_bypass(void)
 {
     if (R_Interactive) {
-        if (robigo_libr_input_handlers_beyond_stdin())
+        if (robigo_rtapi_input_handlers_beyond_stdin())
             return "R_InputHandlers";
         if (R_wait_usec > 0 || Rg_wait_usec > 0)
             return "R_wait_usec";
@@ -924,328 +924,6 @@ void R_common_command_line(int *pac, char **argv, Rstart Rp)
     *pac = newac;
 }
 
-/* ---- R_ext/eventloop.h: input handlers (unix/sys-std.c) ---- */
-
-#include <signal.h>
-#include <setjmp.h>
-#ifndef _WIN32
-#include <sys/select.h>
-#include <sys/time.h>
-#else
-#ifndef FD_SETSIZE
-#define FD_SETSIZE 64
-#endif
-typedef struct {
-    unsigned int fd_count;
-    uintptr_t fd_array[FD_SETSIZE];
-} robigo_win_fd_set;
-struct robigo_win_timeval {
-    long tv_sec;
-    long tv_usec;
-};
-#endif
-
-typedef void (*InputHandlerProc)(void *userData);
-typedef struct _InputHandler {
-    int activity;
-    int fileDescriptor;
-    InputHandlerProc handler;
-    struct _InputHandler *next;
-    int active;
-    void *userData;
-} InputHandler;
-
-extern void Rf_error(const char *, ...);
-extern void Rf_onintr(void);
-extern void *R_chk_calloc(size_t, size_t);
-extern void R_chk_free(void *);
-extern int R_interrupts_pending;
-extern int R_interrupts_suspended;
-
-/* R: unix/sys-std.c (the handlers' list and the polled events) */
-#define StdinActivity 2
-static InputHandler BasicInputHandler = {StdinActivity, -1, NULL, NULL, 0, NULL};
-InputHandler *R_InputHandlers = &BasicInputHandler;
-
-static void nop(void) {}
-void (*R_PolledEvents)(void) = nop;
-int R_wait_usec = 0; /* 0 means no timeout */
-void (*Rg_PolledEvents)(void) = nop;
-int Rg_wait_usec = 0;
-
-/* R: unix/sys-std.c:addInputHandler */
-InputHandler *addInputHandler(InputHandler *handlers, int fd, InputHandlerProc handler, int activity)
-{
-    InputHandler *input, *tmp;
-    /* (GNU R allocates the node first, so its error leaks the node: the
-     * check comes first here, with the same error) */
-    if (fd >= FD_SETSIZE)
-        Rf_error("file descriptor is too large for select()");
-    input = R_chk_calloc(1, sizeof(InputHandler));
-
-    input->activity = activity;
-    input->fileDescriptor = fd;
-    input->handler = handler;
-
-    tmp = handlers;
-
-    if (handlers == NULL) {
-        R_InputHandlers = input;
-        return (input);
-    }
-
-    /* Go to the end of the list to append the new one.  */
-    while (tmp->next != NULL)
-        tmp = tmp->next;
-    tmp->next = input;
-
-    return (input);
-}
-
-/* R: unix/sys-std.c:removeInputHandler */
-int removeInputHandler(InputHandler **handlers, InputHandler *it)
-{
-    InputHandler *tmp;
-
-    if (it == NULL) return (0);
-
-    if (*handlers == it) {
-        *handlers = (*handlers)->next;
-        R_chk_free(it);
-        return (1);
-    }
-
-    tmp = *handlers;
-
-    while (tmp) {
-        if (tmp->next == it) {
-            tmp->next = it->next;
-            R_chk_free(it);
-            return (1);
-        }
-        tmp = tmp->next;
-    }
-
-    return (0);
-}
-
-/* Whether R_InputHandlers holds a handler other than stdin's (lib.rs's
- * reader check: robigo's reader does not run them). */
-int robigo_libr_input_handlers_beyond_stdin(void)
-{
-    for (InputHandler *h = R_InputHandlers; h != NULL; h = h->next)
-        if (h != &BasicInputHandler)
-            return 1;
-    return 0;
-}
-
-/* R: unix/sys-std.c:getInputHandler */
-InputHandler *getInputHandler(InputHandler *handlers, int fd)
-{
-    InputHandler *tmp;
-    tmp = handlers;
-
-    while (tmp != NULL) {
-        if (tmp->fileDescriptor == fd)
-            return (tmp);
-        tmp = tmp->next;
-    }
-
-    return (tmp);
-}
-
-#ifndef _WIN32
-static sigjmp_buf seljmpbuf;
-static void (*oldSigintHandler)(int) = SIG_DFL;
-typedef void (*sel_intr_handler_t)(void);
-
-__attribute__((noreturn)) static void handleSelectInterrupt(int dummy)
-{
-    (void)dummy;
-    signal(SIGINT, oldSigintHandler);
-    siglongjmp(seljmpbuf, 1);
-}
-
-/* R: main/times.c:currentTime (wall-clock seconds) */
-static double currentTime(void)
-{
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    return (double)tv.tv_sec + 1e-6 * (double)tv.tv_usec;
-}
-
-/* R_SelectEx: select() that a SIGINT breaks out of, calling `intr`
- * (onintr by default) and retrying with what is left of the timeout.
- * R: unix/sys-std.c:R_SelectEx */
-int R_SelectEx(int n, fd_set *readfds, fd_set *writefds, fd_set *exceptfds, struct timeval *timeout,
-               void (*intr)(void))
-{
-    if (n >= FD_SETSIZE)
-        Rf_error("file descriptor is too large for select()");
-
-    if (timeout != NULL && timeout->tv_sec == 0 && timeout->tv_usec == 0)
-        return select(n, readfds, writefds, exceptfds, timeout);
-    else {
-        volatile sel_intr_handler_t myintr = intr != NULL ? intr : Rf_onintr;
-        volatile int old_interrupts_suspended = R_interrupts_suspended;
-        volatile double base_time = currentTime();
-        struct timeval tm;
-        if (timeout != NULL)
-            tm = *timeout;
-    retry:
-        if (sigsetjmp(seljmpbuf, 1)) {
-            myintr();
-
-            if (timeout != NULL) {
-                double new_time = currentTime();
-                double elapsed = new_time - base_time;
-                base_time = new_time;
-                time_t elapsed_sec = (time_t)elapsed;
-                if (tm.tv_sec > elapsed_sec)
-                    tm.tv_sec -= elapsed_sec;
-                else
-                    tm.tv_sec = 0;
-                *timeout = tm;
-            }
-
-            goto retry;
-        } else {
-            int val;
-            R_interrupts_suspended = 0;
-            if (R_interrupts_pending)
-                myintr();
-            oldSigintHandler = signal(SIGINT, handleSelectInterrupt);
-            val = select(n, readfds, writefds, exceptfds, timeout);
-            signal(SIGINT, oldSigintHandler);
-            R_interrupts_suspended = old_interrupts_suspended;
-            return val;
-        }
-    }
-}
-
-/* R: unix/sys-std.c:setSelectMask */
-static int setSelectMask(InputHandler *handlers, fd_set *readMask)
-{
-    int maxfd = -1;
-    InputHandler *tmp = handlers;
-    FD_ZERO(readMask);
-
-    /* If we are dealing with BasicInputHandler always put stdin */
-    if (handlers == &BasicInputHandler) {
-        handlers->fileDescriptor = fileno(stdin);
-        if (handlers->fileDescriptor >= FD_SETSIZE)
-            Rf_error("file descriptor is too large for select()");
-    }
-
-    while (tmp) {
-        FD_SET(tmp->fileDescriptor, readMask);
-        maxfd = maxfd < tmp->fileDescriptor ? tmp->fileDescriptor : maxfd;
-        tmp = tmp->next;
-    }
-
-    return (maxfd);
-}
-
-/* R: unix/sys-std.c:R_checkActivityEx, R_checkActivity */
-static fd_set *R_checkActivityEx(int usec, int ignore_stdin, void (*intr)(void))
-{
-    int maxfd;
-    struct timeval tv;
-    static fd_set readMask;
-
-    if (R_interrupts_pending) {
-        if (intr != NULL) intr();
-        else Rf_onintr();
-    }
-
-    tv.tv_sec = usec / 1000000;
-    tv.tv_usec = usec % 1000000;
-    maxfd = setSelectMask(R_InputHandlers, &readMask);
-    if (ignore_stdin)
-        FD_CLR(fileno(stdin), &readMask);
-    if (R_SelectEx(maxfd + 1, &readMask, NULL, NULL, (usec >= 0) ? &tv : NULL, intr) > 0)
-        return (&readMask);
-    else
-        return (NULL);
-}
-
-fd_set *R_checkActivity(int usec, int ignore_stdin)
-{
-    return R_checkActivityEx(usec, ignore_stdin, NULL);
-}
-
-/* R: unix/sys-std.c:R_runHandlers */
-void R_runHandlers(InputHandler *handlers, fd_set *readMask)
-{
-    InputHandler *tmp = handlers, *next;
-
-    if (readMask == NULL) {
-        Rg_PolledEvents();
-        R_PolledEvents();
-    } else
-        while (tmp) {
-            /* Do this way as the handler function might call
-               removeInputHandlers */
-            next = tmp->next;
-            if (FD_ISSET(tmp->fileDescriptor, readMask) && tmp->handler != NULL)
-                tmp->handler((void *)tmp->userData);
-            tmp = next;
-        }
-}
-
-/* R: unix/sys-std.c:getSelectedHandler */
-InputHandler *getSelectedHandler(InputHandler *handlers, fd_set *readMask)
-{
-    InputHandler *tmp = handlers;
-
-    if (handlers == &BasicInputHandler && handlers->next)
-        tmp = handlers->next;
-
-    while (tmp) {
-        if (FD_ISSET(tmp->fileDescriptor, readMask))
-            return tmp;
-        tmp = tmp->next;
-    }
-    if (handlers && FD_ISSET(handlers->fileDescriptor, readMask))
-        return handlers;
-
-    return NULL;
-}
-#else
-int R_SelectEx(int n, robigo_win_fd_set *readfds, robigo_win_fd_set *writefds, robigo_win_fd_set *exceptfds,
-               struct robigo_win_timeval *timeout, void (*intr)(void))
-{
-    (void)n; (void)readfds; (void)writefds; (void)exceptfds; (void)timeout; (void)intr;
-    Rf_error("R_SelectEx is not supported on Windows");
-    return -1;
-}
-
-robigo_win_fd_set *R_checkActivity(int usec, int ignore_stdin)
-{
-    (void)usec; (void)ignore_stdin;
-    return NULL;
-}
-
-void R_runHandlers(InputHandler *handlers, robigo_win_fd_set *readMask)
-{
-    (void)handlers;
-    if (readMask == NULL) {
-        Rg_PolledEvents();
-        R_PolledEvents();
-    }
-}
-
-InputHandler *getSelectedHandler(InputHandler *handlers, robigo_win_fd_set *readMask)
-{
-    (void)handlers; (void)readMask;
-    return NULL;
-}
-#endif
-
-/* R: unix/sys-unix.c:R_setStartTime (robigo-rtcore's TimeLimits::new records
- * the isolate's start time when setup_Rmainloop creates it). */
-void R_setStartTime(void) {}
-
 /* ---- Defn.h's R_GlobalContext ---- */
 
 /* GNU R's current RCNTXT. robigo's contexts are not RCNTXTs (it has no
@@ -1262,7 +940,34 @@ void *R_GlobalContext = NULL;
  * is present in the linked `libR.so` / `libR.dylib`, so any `embed.c` symbol
  * missing from this keep list fails CI immediately rather than silently
  * disappearing at load time. */
+/* Keep-alive declarations only for eventloop.c symbols (defined in
+ * robigo-rtapi) so macOS ld64 -dead_strip cannot strip them from libR.dylib. */
+typedef struct _robigo_InputHandler robigo_InputHandler;
+extern robigo_InputHandler *R_InputHandlers;
+extern void (*Rg_PolledEvents)(void);
+extern robigo_InputHandler *addInputHandler(robigo_InputHandler *, int, void (*)(void *), int);
+extern int removeInputHandler(robigo_InputHandler **, robigo_InputHandler *);
+extern robigo_InputHandler *getInputHandler(robigo_InputHandler *, int);
+extern int R_SelectEx(int, void *, void *, void *, void *, void (*)(void));
+extern void *R_checkActivity(int, int);
+extern void R_runHandlers(robigo_InputHandler *, void *);
+extern robigo_InputHandler *getSelectedHandler(robigo_InputHandler *, void *);
+extern void R_setStartTime(void);
+
 static const void *const robigo_libr_embed_exports[] = {
+    (const void *)addInputHandler,
+    (const void *)removeInputHandler,
+    (const void *)getInputHandler,
+    (const void *)R_SelectEx,
+    (const void *)R_checkActivity,
+    (const void *)R_runHandlers,
+    (const void *)getSelectedHandler,
+    (const void *)R_setStartTime,
+    (const void *)&R_InputHandlers,
+    (const void *)&R_PolledEvents,
+    (const void *)&R_wait_usec,
+    (const void *)&Rg_PolledEvents,
+    (const void *)&Rg_wait_usec,
     (const void *)R_Suicide,
     (const void *)R_WriteConsole,
     (const void *)R_WriteConsoleEx,
@@ -1283,14 +988,6 @@ static const void *const robigo_libr_embed_exports[] = {
     (const void *)R_RestoreGlobalEnv,
     (const void *)R_setupHistory,
     (const void *)R_common_command_line,
-    (const void *)addInputHandler,
-    (const void *)removeInputHandler,
-    (const void *)getInputHandler,
-    (const void *)R_SelectEx,
-    (const void *)R_checkActivity,
-    (const void *)R_runHandlers,
-    (const void *)getSelectedHandler,
-    (const void *)R_setStartTime,
     (const void *)&R_Interactive,
     (const void *)&R_NoEcho,
     (const void *)&R_Consolefile,
@@ -1323,11 +1020,6 @@ static const void *const robigo_libr_embed_exports[] = {
     (const void *)&ptr_R_ProcessEvents,
     (const void *)&R_timeout_handler,
     (const void *)&R_timeout_val,
-    (const void *)&R_InputHandlers,
-    (const void *)&R_PolledEvents,
-    (const void *)&R_wait_usec,
-    (const void *)&Rg_PolledEvents,
-    (const void *)&Rg_wait_usec,
     (const void *)&R_GlobalContext,
     (const void *)&R_GlobalEnv,
     (const void *)&R_EmptyEnv,

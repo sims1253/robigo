@@ -3,27 +3,7 @@
 mod db_tree;
 
 fn run_rt_env(expr: &str, extra_env: &[(&str, &str)]) -> (String, String, Option<i32>) {
-    let home = db_tree::home_in(&std::env::temp_dir(), "robigo-grid-test");
-    let mut cmd = db_tree::rt_command();
-    db_tree::without_modes(&mut cmd);
-    cmd.args(["--vanilla", "--no-echo", "-e", expr])
-        .current_dir(&home)
-        .env("HOME", &home)
-        .env("TMPDIR", &home)
-        .env("ROBIGO_RT_BOOT", "rdb")
-        .env("LC_ALL", "C.UTF-8")
-        .env_remove("R_DEFAULT_PACKAGES")
-        .env_remove("R_HOME");
-    for &(k, v) in extra_env {
-        cmd.env(k, v);
-    }
-    let out = cmd.output().expect("spawn robigo-rt");
-    let _ = std::fs::remove_dir_all(&home);
-    (
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-        out.status.code(),
-    )
+    db_tree::run_rt_env("robigo-grid-test", expr, extra_env)
 }
 
 fn run_rt(expr: &str) -> (String, String, Option<i32>) {

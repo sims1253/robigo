@@ -574,7 +574,7 @@ throughout, and robigo must not regress on the benchmark and memory bars.
 |---|---|---|
 | G0 | Gate on stdout, stderr and exact status, as bytes, in all tiers | **done** |
 | G1 | VM by default; the AST interpreter for bootstrap, `eval` and deopt; `Eval` share tracked | **done** |
-| G2 | New core, from scratch: header'd thin objects (S4 bit, encoding bits), storage variants (owned, compact, foreign, ALTREP), interned CHARSXPs, cons cells, mark-region GC (§5.5), source-compatible C API (`docs/core.md`) | **done (folded into G3)** — realized directly in `robigo-heap` + `robigo-rtapi` under G3 (without the old bridge) |
+| G2 | New core, from scratch: header'd thin objects (S4 bit, encoding bits), storage variants (owned, compact, foreign, ALTREP), interned CHARSXPs, cons cells, mark-region GC (§5.5), source-compatible C API (historical G2 spec in git history at `0bdfb148a`) | **done (folded into G3)** — realized directly in `robigo-heap` + `robigo-rtapi` under G3 (without the old bridge) |
 | G3 | Rebuild the runtime on the core (GNU R 4.6.2): evaluator (`Eval`/`Bc` VM), Tier 1 Cranelift JIT, builtins, zero GNU R base `.so`s, sticky-mark generational GC, boot-heap freeze (`docs/g3.md`) | **done (2026-12-07, M0–M8; `docs/ledger/g3/2026-12-07-m8-exit.md`)** — 93/93 benchmarks faster than GNU R 4.6.2 (2.65× geomean), 0 base `.so`s (all 9 native base packages incl. `methods`/S4 in pure Rust), `1:2e8` in O(1) memory, byte strings round-trip, `66,491` validated ratchet markers. ~25 remaining `robigo-rt` bug/hardening issues and 2 C-boundary perf items run as G3 polish alongside G4 |
 | G4 | **Real packages:** build & test major CRAN packages from source on GNU R 4.6.2 (`Rcpp`, `rlang`, `vctrs`, `data.table`, plus `dplyr`, `testthat`); revive `smoke`/`package-gate`/`packages.yml` on R 4.6.2 source builds; parallelism parity (`nanonext`, `mirai`, `mori`, `future`: ALTREP serialization hooks + fork-safe GC) | flagship packages build from source and pass their test suites as a ratchet (`tests/cran/packages.tsv` / `tests/packages/`); package-suite aggregate time below GNU R's with bounded memory |
 | G5 | **Numeric policy and portability (F7, F8):** wire `NumericPolicy` (`exact`/`fast`) from `robigo-numerics` through `robigo-rt`, `robigo-rtbuiltins`, and JIT cache keys (per-isolate state from F8 already landed in G3); feature-gate Cranelift & x87 cleanly for `wasm32` (VM top tier) | `wasm32` (JIT off) and `aarch64` pass the full conformance suite byte-for-byte in CI; fast mode passes a tolerance suite |
@@ -589,11 +589,10 @@ source against robigo's headers through GNU R's own install code
 Makeconf), as users reinstall after an R major-version upgrade. The object
 layout is therefore robigo's, chosen for speed; robigo's headers map GNU R's
 macros onto it. Binary repositories are out of scope; a robigo binary cache
-can come later (`docs/core.md` §1, §8).
+can come later (historical G2 spec §1, §8 in git history at `0bdfb148a`).
 
-With G3 complete, active focus moves to G4 (CRAN source builds and
-parallelism parity) alongside G3 polish (remaining hardening bugs and the
-two C-boundary hotspots), followed by G5–G8.
+G3–G8 have since landed on `main`; see `docs/workstreams.md` for the closed
+track summaries and exit records.
 
 ## 6. Decisions to revisit
 

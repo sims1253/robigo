@@ -2379,3 +2379,38 @@ fn shared_logical_scalars_survive_moving_gc() {
         );
     }
 }
+
+#[test]
+fn eventloop_symbols_and_handlers_roundtrip() {
+    for sym in [
+        "R_InputHandlers",
+        "R_PolledEvents",
+        "R_wait_usec",
+        "Rg_PolledEvents",
+        "Rg_wait_usec",
+        "addInputHandler",
+        "removeInputHandler",
+        "getInputHandler",
+        "R_SelectEx",
+        "R_checkActivity",
+        "R_runHandlers",
+        "getSelectedHandler",
+        "R_setStartTime",
+    ] {
+        let name = std::ffi::CString::new(sym).unwrap();
+        let p = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+        assert!(!p.is_null(), "eventloop symbol {sym} is not exported");
+    }
+    booted(|| {
+        let mut s = Session::new(Profile::Eval);
+        assert_eq!(s.val(".Call(\"rt_eventloop_roundtrip_test\")"), Val::Lgl(vec![1]));
+        assert_eq!(
+            s.err(".Call(\"rt_eventloop_add_bad_fd\", .Call(\"rt_eventloop_fd_setsize\"))"),
+            "file descriptor is too large for select()"
+        );
+        assert_eq!(
+            s.err(".Call(\"rt_eventloop_select_bad_n\", .Call(\"rt_eventloop_fd_setsize\") + 1L)"),
+            "file descriptor is too large for select()"
+        );
+    });
+}

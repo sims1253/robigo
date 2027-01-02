@@ -9,11 +9,15 @@
 #include <Rinternals.h>
 #include <R_ext/Altrep.h>
 #include <R_ext/GraphicsEngine.h>
+#define HAVE_SYS_SELECT_H
+#define USE_BASE_R_SUPPORT
+#include <R_ext/eventloop.h>
 #include <setjmp.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 /* a log the tests read back (rt_log_take) */
 static __thread char logbuf[4096];
@@ -1700,4 +1704,189 @@ SEXP rt_logical_identity(SEXP x)
     INTEGER(ans)[2] = NO_REFERENCES(x) ? 1 : 0;
     UNPROTECT(1);
     return ans;
+}
+
+/* ---- eventloop.c (R_ext/eventloop.h) --------------------------------- */
+
+extern void (*Rg_PolledEvents)(void);
+extern int Rg_wait_usec;
+extern void R_setStartTime(void);
+
+static int el_handler_calls = 0;
+static void *el_handler_last_data = NULL;
+static int el_polled_calls = 0;
+static int el_g_polled_calls = 0;
+
+static void el_test_handler(void *data)
+{
+    el_handler_calls++;
+    el_handler_last_data = data;
+}
+
+static void el_test_polled(void)
+{
+    el_polled_calls++;
+}
+
+static void el_test_g_polled(void)
+{
+    el_g_polled_calls++;
+}
+
+SEXP rt_eventloop_roundtrip_test(void)
+{
+    if (R_InputHandlers == NULL)
+        error("R_InputHandlers is NULL");
+
+    /* Check data symbols resolve and are writable. */
+    int old_wait = R_wait_usec;
+    int old_gwait = Rg_wait_usec;
+    R_wait_usec = 1234;
+    Rg_wait_usec = 5678;
+    if (R_wait_usec != 1234 || Rg_wait_usec != 5678)
+        error("wait_usec globals not writable");
+    R_wait_usec = old_wait;
+    Rg_wait_usec = old_gwait;
+
+    /* R_setStartTime should be callable cleanly. */
+    R_setStartTime();
+
+    /* removeInputHandler(NULL) returns 0. */
+    if (removeInputHandler(&R_InputHandlers, NULL) != 0)
+        error("removeInputHandler(NULL) returned non-zero");
+
+    /* Pipe-backed add/get/checkActivity/getSelectedHandler/runHandlers/remove round-trip. */
+    int fds[2];
+    if (pipe(fds) != 0)
+        error("pipe() failed");
+
+    el_handler_calls = 0;
+    el_handler_last_data = NULL;
+    int sentinel = 0x1234;
+
+    InputHandler *h = addInputHandler(R_InputHandlers, fds[0], el_test_handler, 77);
+    if (h == NULL) {
+        close(fds[0]);
+        close(fds[1]);
+        error("addInputHandler returned NULL");
+    }
+    h->userData = &sentinel;
+
+    if (getInputHandler(R_InputHandlers, fds[0]) != h) {
+        removeInputHandler(&R_InputHandlers, h);
+        close(fds[0]);
+        close(fds[1]);
+        error("getInputHandler did not find registered handler");
+    }
+
+    char byte = 'x';
+    if (write(fds[1], &byte, 1) != 1) {
+        removeInputHandler(&R_InputHandlers, h);
+        close(fds[0]);
+        close(fds[1]);
+        error("write() to pipe failed");
+    }
+
+    fd_set *mask = R_checkActivity(100000, 1);
+    if (mask == NULL) {
+        removeInputHandler(&R_InputHandlers, h);
+        close(fds[0]);
+        close(fds[1]);
+        error("R_checkActivity returned NULL for readable pipe");
+    }
+
+    InputHandler *sel = getSelectedHandler(R_InputHandlers, mask);
+    if (sel != h) {
+        removeInputHandler(&R_InputHandlers, h);
+        close(fds[0]);
+        close(fds[1]);
+        error("getSelectedHandler returned unexpected handler");
+    }
+
+    R_runHandlers(R_InputHandlers, mask);
+    if (el_handler_calls != 1 || el_handler_last_data != &sentinel) {
+        removeInputHandler(&R_InputHandlers, h);
+        close(fds[0]);
+        close(fds[1]);
+        error("R_runHandlers did not invoke handler with userData (calls=%d)", el_handler_calls);
+    }
+
+    /* R_runHandlers(..., NULL) invokes Rg_PolledEvents and R_PolledEvents. */
+    void (*old_polled)(void) = R_PolledEvents;
+    void (*old_gpolled)(void) = Rg_PolledEvents;
+    el_polled_calls = 0;
+    el_g_polled_calls = 0;
+    R_PolledEvents = el_test_polled;
+    Rg_PolledEvents = el_test_g_polled;
+    R_runHandlers(R_InputHandlers, NULL);
+    R_PolledEvents = old_polled;
+    Rg_PolledEvents = old_gpolled;
+    if (el_polled_calls != 1 || el_g_polled_calls != 1) {
+        removeInputHandler(&R_InputHandlers, h);
+        close(fds[0]);
+        close(fds[1]);
+        error("R_runHandlers(NULL) did not invoke polled events (R=%d, Rg=%d)",
+              el_polled_calls, el_g_polled_calls);
+    }
+
+    if (removeInputHandler(&R_InputHandlers, h) != 1) {
+        close(fds[0]);
+        close(fds[1]);
+        error("removeInputHandler did not return 1");
+    }
+    if (getInputHandler(R_InputHandlers, fds[0]) != NULL) {
+        close(fds[0]);
+        close(fds[1]);
+        error("getInputHandler still found removed handler");
+    }
+
+    /* R_SelectEx accepts n == FD_SETSIZE (maxfd + 1); zero timeout with NULL sets. */
+    struct timeval tv0 = {0, 0};
+    if (R_SelectEx(FD_SETSIZE, NULL, NULL, NULL, &tv0, NULL) < 0)
+        error("R_SelectEx(FD_SETSIZE, ...) failed unexpectedly");
+
+    /* Negative fd handler is skipped safely (no FD_SET/FD_CLR/FD_ISSET UB). */
+    InputHandler *neg = addInputHandler(R_InputHandlers, -1, el_test_handler, XActivity);
+    if (neg == NULL)
+        error("addInputHandler(-1) returned NULL");
+    (void)R_checkActivity(0, 1);
+    fd_set empty;
+    FD_ZERO(&empty);
+    R_runHandlers(R_InputHandlers, &empty);
+    if (getSelectedHandler(R_InputHandlers, &empty) != NULL)
+        error("getSelectedHandler matched empty mask");
+    if (removeInputHandler(&R_InputHandlers, neg) != 1)
+        error("removeInputHandler(neg) did not return 1");
+
+    /* removeInputHandler must not free static BasicInputHandler. */
+    InputHandler *saved_head = R_InputHandlers;
+    InputHandler *saved_next = saved_head ? saved_head->next : NULL;
+    InputHandler *dummy_head = saved_head;
+    if (dummy_head != NULL && removeInputHandler(&dummy_head, saved_head) == 1) {
+        saved_head->next = saved_next;
+        R_InputHandlers = saved_head;
+    }
+
+    close(fds[0]);
+    close(fds[1]);
+    return ScalarLogical(TRUE);
+}
+
+SEXP rt_eventloop_add_bad_fd(SEXP fd_sxp)
+{
+    int fd = asInteger(fd_sxp);
+    addInputHandler(R_InputHandlers, fd, el_test_handler, 1);
+    return R_NilValue;
+}
+
+SEXP rt_eventloop_select_bad_n(SEXP n_sxp)
+{
+    int n = asInteger(n_sxp);
+    R_SelectEx(n, NULL, NULL, NULL, NULL, NULL);
+    return R_NilValue;
+}
+
+SEXP rt_eventloop_fd_setsize(void)
+{
+    return ScalarInteger(FD_SETSIZE);
 }
