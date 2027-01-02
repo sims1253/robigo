@@ -542,7 +542,7 @@ pub(crate) fn not_slot(x: Num) -> Slot {
 ///
 /// # Safety
 /// If `x` is a `Tag::Object`, its `Sexp` is a live object of `cx`'s isolate.
-#[inline(always)]
+#[inline]
 pub(crate) unsafe fn istest_slot(cx: &Cx, x: Slot, kind: u16) -> bool {
     match kind {
         ISTEST_NULL => x.as_object() == Some(cx.nil().sexp()),
@@ -582,6 +582,16 @@ pub(crate) unsafe fn istest_slot(cx: &Cx, x: Slot, kind: u16) -> bool {
         // SAFETY: caller's contract on live `Tag::Object`.
         _ => x.as_object().is_some_and(|o| unsafe { o.is_object() }),
     }
+}
+
+#[inline(never)]
+fn exec_is_test(cx: &mut Cx, act: &Act, i: Ins, pc: usize) {
+    // SAFETY: register `i.b` holds a live slot of this activation.
+    let ans = unsafe { istest_slot(cx, act.get(i.b), i.g) };
+    // SAFETY: an unboxed shared logical (R: eval.c:DO_ISTEST / DO_ISTYPE).
+    unsafe { act.set(i.a, Slot::logical(ans as i32)) };
+    clear_operands(act, &i, pc);
+    cx.set_visible(true);
 }
 
 #[cold]
@@ -1049,14 +1059,7 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                         reload!();
                     }
                 },
-                Op::IsTest => {
-                    // SAFETY: register `i.b` holds a live slot of this activation.
-                    let ans = unsafe { istest_slot(cx, act.get(i.b), i.g) };
-                    // SAFETY: an unboxed shared logical (R: eval.c:DO_ISTEST / DO_ISTYPE).
-                    unsafe { act.set(i.a, Slot::logical(ans as i32)) };
-                    clear_operands(act, &i, pc);
-                    cx.set_visible(true);
-                }
+                Op::IsTest => exec_is_test(cx, act, i, pc),
                 // SAFETY: registers of the running activation: their objects are live, rooted.
                 Op::Logic => match (unsafe { num(cx, act.get(i.b)) }, unsafe { num(cx, act.get(i.c)) }) {
                     (Some(x), Some(y)) => {

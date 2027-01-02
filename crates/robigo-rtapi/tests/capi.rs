@@ -2176,6 +2176,179 @@ fn check_shared_logical_semantics() {
             Val::Int(vec![0, 1, 0]),
             "{p:?} lap widen not lgl"
         );
+
+        // 4. Hot loop reading & updating a pre-initialized logical flag (Mandelbrot/fannkuch
+        //    pattern): shared entry stays shared, fresh entry stays fresh, and conditional
+        //    writes preserve entry provenance when no write fires.
+        s.val(
+            r#"
+            loop_flag_shared <- compiler::cmpfun(function(n) {
+                notDone <- TRUE
+                z <- 0L
+                while (notDone && z < n) {
+                    if (z == 50L) notDone <- FALSE
+                    z <- z + 1L
+                }
+                notDone
+            })
+            loop_flag_entry <- compiler::cmpfun(function(n, init, flip_at) {
+                flg <- init
+                z <- 0L
+                while (flg && z < n) {
+                    if (z == flip_at) flg <- FALSE
+                    z <- z + 1L
+                }
+                flg
+            })
+            lf_sh_done <- loop_flag_shared(100L)
+            lf_sh_keep <- loop_flag_shared(20L)
+            lf_fr_keep <- loop_flag_entry(200L, f_and(TRUE, TRUE), 999L)
+            lf_fr_flip <- loop_flag_entry(200L, f_and(TRUE, TRUE), 50L)
+            "#,
+        );
+        if p == Profile::Bc {
+            assert_eq!(
+                s.val(".Call(\"rt_logical_identity\", lf_sh_done)"),
+                Val::Int(vec![0, 1, 0]),
+                "{p:?} loop flag shared done"
+            );
+            assert_eq!(
+                s.val(".Call(\"rt_logical_identity\", lf_sh_keep)"),
+                Val::Int(vec![1, 1, 0]),
+                "{p:?} loop flag shared keep"
+            );
+            assert_eq!(
+                s.val(".Call(\"rt_logical_identity\", lf_fr_flip)"),
+                Val::Int(vec![0, 1, 0]),
+                "{p:?} loop flag fresh flip to shared FALSE"
+            );
+        } else {
+            assert_eq!(
+                s.val(".Call(\"rt_logical_identity\", lf_sh_done)[1L]"),
+                Val::Int(vec![-1]),
+                "{p:?} loop flag eval done"
+            );
+            assert_eq!(
+                s.val(".Call(\"rt_logical_identity\", lf_sh_keep)[1L]"),
+                Val::Int(vec![-1]),
+                "{p:?} loop flag eval keep"
+            );
+            assert_eq!(
+                s.val(".Call(\"rt_logical_identity\", lf_fr_flip)[1L]"),
+                Val::Int(vec![-1]),
+                "{p:?} loop flag eval flip"
+            );
+        }
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", lf_fr_keep)[1L]"),
+            Val::Int(vec![-1]),
+            "{p:?} loop flag fresh keep"
+        );
+
+        // 5. Hot loop subsetting `MatLgl` with vs without `dimnames`, and named `VecLgl`:
+        //    `m[i, j]` on dim-only is shared, `m[i, j]` with `dimnames` is fresh (`MatrixSubset`),
+        //    `m[i]` (1D `[`) is fresh, `m[[i, j]]` and `m[[i]]` and `v_named[[i]]` are shared.
+        s.val(
+            r#"
+            m_plain <- matrix(c(TRUE, FALSE, TRUE, FALSE), 2L, 2L)
+            m_dn <- matrix(c(TRUE, FALSE, TRUE, FALSE), 2L, 2L,
+                           dimnames = list(c("r1", "r2"), c("c1", "c2")))
+            v_named <- c(a = TRUE, b = FALSE)
+            loop_mat_sub1_2d <- compiler::cmpfun(function(m, n) {
+                r <- FALSE
+                for (i in seq_len(n)) r <- m[1L, 1L]
+                r
+            })
+            loop_mat_sub2_2d <- compiler::cmpfun(function(m, n) {
+                r <- FALSE
+                for (i in seq_len(n)) r <- m[[1L, 1L]]
+                r
+            })
+            loop_mat_sub1_1d <- compiler::cmpfun(function(m, n) {
+                r <- FALSE
+                for (i in seq_len(n)) r <- m[1L]
+                r
+            })
+            loop_mat_sub2_1d <- compiler::cmpfun(function(m, n) {
+                r <- FALSE
+                for (i in seq_len(n)) r <- m[[1L]]
+                r
+            })
+            loop_vnamed_sub2 <- compiler::cmpfun(function(v, n) {
+                r <- FALSE
+                for (i in seq_len(n)) r <- v[[1L]]
+                r
+            })
+            # Exercise the SAME compiled loop on plain then dimnames (and back) to verify
+            # `VF_DIMNAMES` is part of the cache key and entry guard.
+            lm_plain_2d <- loop_mat_sub1_2d(m_plain, 200L)
+            lm_dn_2d <- loop_mat_sub1_2d(m_dn, 200L)
+            lm_plain_2d_again <- loop_mat_sub1_2d(m_plain, 200L)
+            lm_dn_sub2_2d <- loop_mat_sub2_2d(m_dn, 200L)
+            lm_plain_1d <- loop_mat_sub1_1d(m_plain, 200L)
+            lm_dn_1d <- loop_mat_sub1_1d(m_dn, 200L)
+            lm_dn_sub2_1d <- loop_mat_sub2_1d(m_dn, 200L)
+            lv_named_sub2 <- loop_vnamed_sub2(v_named, 200L)
+            "#,
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", lm_plain_2d)"),
+            Val::Int(vec![1, 1, 0]),
+            "{p:?} loop MatLgl plain [1,1]"
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", lm_dn_2d)[1L]"),
+            Val::Int(vec![-1]),
+            "{p:?} loop MatLgl dimnames [1,1]"
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", lm_plain_2d_again)"),
+            Val::Int(vec![1, 1, 0]),
+            "{p:?} loop MatLgl plain [1,1] after dimnames"
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", lm_plain_1d)[1L]"),
+            Val::Int(vec![-1]),
+            "{p:?} loop MatLgl plain [1]"
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", lm_dn_1d)[1L]"),
+            Val::Int(vec![-1]),
+            "{p:?} loop MatLgl dimnames [1]"
+        );
+        if p == Profile::Bc {
+            assert_eq!(
+                s.val(".Call(\"rt_logical_identity\", lm_dn_sub2_2d)"),
+                Val::Int(vec![1, 1, 0]),
+                "{p:?} loop MatLgl dimnames [[1,1]]"
+            );
+            assert_eq!(
+                s.val(".Call(\"rt_logical_identity\", lm_dn_sub2_1d)"),
+                Val::Int(vec![1, 1, 0]),
+                "{p:?} loop MatLgl dimnames [[1]]"
+            );
+            assert_eq!(
+                s.val(".Call(\"rt_logical_identity\", lv_named_sub2)"),
+                Val::Int(vec![1, 1, 0]),
+                "{p:?} loop named VecLgl [[1]]"
+            );
+        } else {
+            assert_eq!(
+                s.val(".Call(\"rt_logical_identity\", lm_dn_sub2_2d)[1L]"),
+                Val::Int(vec![-1]),
+                "{p:?} loop MatLgl dimnames [[1,1]]"
+            );
+            assert_eq!(
+                s.val(".Call(\"rt_logical_identity\", lm_dn_sub2_1d)[1L]"),
+                Val::Int(vec![-1]),
+                "{p:?} loop MatLgl dimnames [[1]]"
+            );
+            assert_eq!(
+                s.val(".Call(\"rt_logical_identity\", lv_named_sub2)[1L]"),
+                Val::Int(vec![-1]),
+                "{p:?} loop named VecLgl [[1]]"
+            );
+        }
     }
 }
 
