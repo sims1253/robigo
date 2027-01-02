@@ -329,20 +329,30 @@ fn has_active_finalizer(cx: &Cx) -> bool {
 #[allow(unsafe_code)]
 unsafe fn is_canonical_const(cx: &Cx, sym: Sexp, v: Sexp) -> bool {
     // SAFETY: `sym` is an immortal symbol and `v` is a live object of this isolate.
-    // Check `v.typ()` before calling `v.std_len()` (`std_len` requires a non-ALTREP vector).
+    // Check `v.typ()` FIRST (before `attrib_raw()` or `std_len()`): for `CHARSXP`
+    // the attrib slot holds the string hash rather than a `Sexp`, and `std_len`
+    // requires a non-ALTREP vector.
     unsafe {
-        if v.is_object() || Ref::from_sexp(v, cx).is_s4() || v.is_altrep() || v.attrib_raw().typ() != NILSXP {
+        let name = Ref::from_sexp(sym, cx).as_sym().map(|s| s.name_bytes());
+        let want_typ = match name {
+            Some(b"T" | b"F") => LGLSXP,
+            Some(b"pi") => REALSXP,
+            _ => return false,
+        };
+        if v.typ() != want_typ
+            || v.is_object()
+            || Ref::from_sexp(v, cx).is_s4()
+            || v.is_altrep()
+            || v.attrib_raw() != cx.nil().sexp()
+            || v.std_len() != 1
+        {
             return false;
         }
-        match Ref::from_sexp(sym, cx).as_sym().map(|s| s.name_bytes()) {
-            Some(b"T") => v.typ() == LGLSXP && v.std_len() == 1 && *(v.std_data() as *const i32) == 1,
-            Some(b"F") => v.typ() == LGLSXP && v.std_len() == 1 && *(v.std_data() as *const i32) == 0,
-            Some(b"pi") => {
-                v.typ() == REALSXP
-                    && v.std_len() == 1
-                    && (*(v.std_data() as *const f64)).to_bits() == std::f64::consts::PI.to_bits()
-            }
-            _ => false,
+        match name {
+            Some(b"T") => *(v.std_data() as *const i32) == 1,
+            Some(b"F") => *(v.std_data() as *const i32) == 0,
+            Some(b"pi") => (*(v.std_data() as *const f64)).to_bits() == std::f64::consts::PI.to_bits(),
+            _ => unreachable!(),
         }
     }
 }

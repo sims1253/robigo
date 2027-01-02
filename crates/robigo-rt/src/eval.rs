@@ -597,7 +597,7 @@ pub fn bc_tick_backjmp(
     tgt: usize,
     backjmp_pc: usize,
     loop_bit: u16,
-) -> RResult<(usize, bool)> {
+) -> RResult<Option<usize>> {
     let c = cx.bc_evalcount().get() + 1;
     cx.bc_evalcount().set(c);
     // Single-branch mask with zero shifts (avoids pinning `rcx` in `vm::run`):
@@ -607,9 +607,9 @@ pub fn bc_tick_backjmp(
     // `c` stays in `1..=1024` and `(c & mask) == 0` always hits at `c == 1024`.
     let mask = if (act.backjmp_hot() & loop_bit) != 0 { 0 } else { act.backjmp_mask() as i32 };
     if (c & mask) == 0 {
-        return Ok((bc_tick_backjmp_slow(cx, act, c, tgt, backjmp_pc, loop_bit)?, true));
+        return Ok(Some(bc_tick_backjmp_slow(cx, act, c, tgt, backjmp_pc, loop_bit)?));
     }
-    Ok((tgt, false))
+    Ok(None)
 }
 
 #[cold]

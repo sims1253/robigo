@@ -318,6 +318,11 @@ fn materialize_env() -> bool {
     std::env::var_os("ROBIGO_MATERIALIZE").is_some_and(|v| !v.is_empty() && v != "0")
 }
 
+#[cfg(feature = "jit")]
+fn native_jit_cfg() -> robigo_rt::native_jit::Config {
+    robigo_rt::native_jit::Config::from_env()
+}
+
 #[test]
 fn eval_tier_as_eval_preserves_ast_na_nan_order() {
     // 1. Native-loop path under Profile::AsEval: both eval_tier (256) and
@@ -344,7 +349,7 @@ fn eval_tier_as_eval_preserves_ast_na_nan_order() {
         "#;
         assert_eq!(r.val(src), Val::Lgl(vec![1, 1, 1, 1]), "native_jit AS_EVAL loop");
         #[cfg(feature = "jit")]
-        if !materialize_env() {
+        if !materialize_env() && native_jit_cfg().loops {
             assert!(
                 robigo_rt::native_jit::stats(r.cx()).loops_compiled > 0,
                 "expected native_jit::loops to compile the Profile::AsEval loop"
@@ -526,7 +531,7 @@ fn native_closure_ldconst_numeric_preserves_shared_identity_in_lapply() {
     );
     assert_eq!(r.val("jitstate(f)"), s("nojit"));
     #[cfg(feature = "jit")]
-    if !materialize_env() {
+    if !materialize_env() && native_jit_cfg().closures {
         assert!(
             robigo_rt::native_jit::stats(r.cx()).closures_compiled >= 1,
             "expected native_jit to compile the Eval LdConst closure"
@@ -621,7 +626,7 @@ fn eval_tier_guards_rebound_const_names_t_and_pi() {
     };
     assert!((pi_sum - 600.0 * std::f64::consts::PI).abs() < 1e-9, "got {pi_sum}");
     #[cfg(feature = "jit")]
-    if !materialize_env() {
+    if !materialize_env() && native_jit_cfg().loops {
         assert_eq!(
             robigo_rt::eval_tier_compile_count(r.cx()) - c0,
             2,
@@ -688,7 +693,7 @@ fn eval_tier_base_rebind_const_names_invalidates_cached_fold() {
     assert!((pi_sum - 600.0 * std::f64::consts::PI).abs() < 1e-9, "got {pi_sum}");
     assert_eq!(r.val(".Internal(eval(ex_t_val, e, NULL))"), Val::Lgl(vec![1]));
     #[cfg(feature = "jit")]
-    if !materialize_env() {
+    if !materialize_env() && native_jit_cfg().loops {
         assert_eq!(
             robigo_rt::eval_tier_compile_count(r.cx()) - c0,
             4,
@@ -727,8 +732,36 @@ fn eval_tier_base_rebind_const_names_invalidates_cached_fold() {
     assert_eq!(r.val(".Internal(eval(ex_f, e, NULL))"), real(600.0), "base-rebound F must not use folded FALSE");
     assert_eq!(r.val(".Internal(eval(ex_pi, e, NULL))"), real(1800.0), "base-rebound pi must not use folded base pi");
 
-    // 2. Rebind base `T` to non-vectors (`NULL`, a closure `function() 1`):
-    //    `is_canonical_const` must check `v.typ()` before `v.std_len()` (no UB/crash).
+    // 2. Rebind base `T` to a character vector (`"hello"`), a raw `CHARSXP`
+    //    (whose attrib slot holds a string hash, NOT a `Sexp`), `NULL`, and a
+    //    closure (`function() 1`): `is_canonical_const` must check `v.typ()`
+    //    before touching `attrib_raw()` or `std_len()` (no UB/crash).
+    r.val(".Internal(assign('T', 'hello', baseenv(), FALSE))");
+    assert_eq!(
+        r.val(".Internal(eval(ex_t_val, e, NULL))"),
+        s("hello"),
+        "base-rebound string T must not use folded TRUE"
+    );
+
+    {
+        let cx = r.cx();
+        cx.scope(|cx, s| {
+            let base = s.root(cx, cx.base_env());
+            let sym_t = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"T")?.into()))).unwrap();
+            let val_char = s
+                .capture(cx, |cx, o| {
+                    cx.build(o, |cx| Ok(cx.mk_char(b"hello", robigo_rtcore::Encoding::Native)?.as_ref()))
+                })
+                .unwrap();
+            cx.define_var(sym_t, val_char, base).unwrap();
+        });
+    }
+    assert_eq!(
+        r.val("ch_t <- .Internal(eval(ex_t_val, e, NULL)); .Internal(typeof(ch_t))"),
+        s("char"),
+        "base-rebound CHARSXP T must not dereference attrib hash or use folded TRUE"
+    );
+
     r.val(".Internal(assign('T', NULL, baseenv(), FALSE))");
     assert_eq!(r.val(".Internal(eval(ex_t_val, e, NULL))"), Val::Null, "base-rebound NULL T must not use folded TRUE");
 
@@ -774,7 +807,7 @@ fn native_ast_apply_closure_preserves_ast_na_nan_order() {
     assert_eq!(r.val("jitstate(f1)"), s("nojit"));
     assert_eq!(r.val("jitstate(f2)"), s("nojit"));
     #[cfg(feature = "jit")]
-    if !materialize_env() {
+    if !materialize_env() && native_jit_cfg().closures {
         assert!(
             robigo_rt::native_jit::stats(r.cx()).closures_compiled >= 4,
             "expected native_jit to compile all 4 AST apply closures"

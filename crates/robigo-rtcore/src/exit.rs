@@ -275,9 +275,27 @@ impl Cx {
             let _guard = RestoreBcNil { iso: self.iso_ptr(), active, fin };
             return f(self);
         }
-        // an activation begun while the outer one is at an expression (a
-        // callback of the builtin it calls): the expression is rooted
-        // meanwhile, so a moving collection updates it.
+        // SAFETY: `expr` is the live non-nil `bc_expr` of this isolate, traced
+        // until rooted inside `bc_activation_rooted`.
+        unsafe { self.bc_activation_rooted(active, expr, fin, f) }
+    }
+
+    /// Cold path of [`Self::bc_activation`]: an activation begun while the outer
+    /// one is at an expression (a callback of the builtin it calls), so the
+    /// expression is rooted across the call. Kept out of line so `vm::exec`
+    /// keeps a lean C stack frame (`eval-depth-limit.R`).
+    ///
+    /// # Safety
+    /// `expr` is a live `Sexp` of this isolate.
+    #[cold]
+    #[inline(never)]
+    unsafe fn bc_activation_rooted<R>(
+        &mut self,
+        active: bool,
+        expr: Sexp,
+        fin: bool,
+        f: impl FnOnce(&mut Cx) -> R,
+    ) -> R {
         struct RestoreBcRoot<'s> {
             iso: std::ptr::NonNull<crate::isolate::Isolate>,
             active: bool,
