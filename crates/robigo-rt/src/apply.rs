@@ -395,9 +395,9 @@ pub(crate) fn element<'o>(cx: &mut Cx, x: Root<'_>, i: usize, out: Out<'o>) -> R
         }
         V::List(v) if i < v.len() => out.set(cx, v.get(i)),
         V::Str(v) if i < v.len() => cx.build(out, |cx| {
-            let V::Str(v) = x.bind(cx).view() else { unreachable!() };
             let mut u = cx.alloc_vector::<robigo_rtcore::Char<'_>>(1)?;
-            u.set(0, v.get(i));
+            let V::Str(s) = x.bind(cx).view() else { unreachable!() };
+            u.set(0, s.get(i));
             Ok(u.finish().into())
         })?,
         _ => return Ok(Some(out)),
@@ -680,4 +680,119 @@ pub(crate) fn apply_resolved(cx: &mut Cx, call: Root<'_>, fr: Root<'_>, rho: Roo
             _ => Err(cx.error("attempt to apply non-function")),
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use robigo_rtcore::{Encoding, OwnedIsolate};
+
+    #[test]
+    fn element_and_lapply_strsxp_survive_moving_gc_retry() {
+        let mut iso =
+            OwnedIsolate::with_options(robigo_rtcore::Options { vsize: Some(1_048_576), ..Default::default() });
+        let cx = iso.cx();
+        crate::install_with(cx, None);
+        crate::set_compiler(cx, crate::jit::Compiler::V2);
+        // SAFETY: no C code holds raw SEXPs across this unit test.
+        unsafe { cx.set_gc_move(true) };
+
+        let expected: [&[u8]; 4] = [b"alpha", b"beta", b"gamma", b"delta"];
+
+        // 1. Direct `element()` on a fresh nursery STRSXP under moving GC:
+        //    pin `max_vsize` to the current vector heap size, fill all but
+        //    <= 1,024 cells with unrooted garbage, allocate `x` in the nursery,
+        //    and loop `element()` until `alloc_vector::<Char>(1)` returns
+        //    `Err(NeedGc)`, triggers a moving GC that relocates `x`, and
+        //    retries `cx.build` before `u.set(0, s.get(i))`.
+        cx.scope(|cx, s| {
+            let v_limit = cx.heap_report().v_size;
+            assert!(cx.set_max_vsize(Some(v_limit * 8)));
+
+            let scratch_r = s.out(cx).root();
+            let prefill_epoch = cx.gc_move_epoch();
+            for _ in 0..2_000usize {
+                let rep = cx.heap_report();
+                if rep.v_size.saturating_sub(rep.vecrecs_in_use) <= 1_024 || cx.gc_move_epoch() > prefill_epoch {
+                    break;
+                }
+                let o = scratch_r.reset(cx);
+                cx.build(o, |cx| Ok(cx.alloc_vector::<f64>(1_000)?.finish().into())).unwrap();
+            }
+            // Release the last throwaway vector so the NeedGc collection frees it.
+            let _ = scratch_r.reset(cx);
+
+            let x = s
+                .capture(cx, |cx, o| {
+                    cx.build(o, |cx| {
+                        let mut v = cx.alloc_vector::<robigo_rtcore::Char<'_>>(expected.len())?;
+                        for (i, bytes) in expected.iter().enumerate() {
+                            let c = cx.mk_char(bytes, Encoding::Native)?;
+                            v.set(i, c);
+                        }
+                        Ok(v.finish().into())
+                    })
+                })
+                .unwrap();
+
+            let out_r = s.out(cx).root();
+            let epoch_before = cx.gc_move_epoch();
+            let x_addr_before = x.bind(cx).sexp();
+            let mut moved = false;
+            let mut x_relocated = false;
+            let mut after_move = 0usize;
+            for k in 0..4_000usize {
+                let i = k % expected.len();
+                let out = out_r.reset(cx);
+                let left = element(cx, x, i, out).unwrap();
+                assert!(left.is_none(), "expected direct element fast path for STRSXP[{i}]");
+                let got = out_r.bind(cx).as_vector::<robigo_rtcore::Char<'_>>().unwrap();
+                assert_eq!(got.len(), 1);
+                assert_eq!(got.get(0).bytes(), expected[i]);
+                if !moved && cx.gc_move_epoch() > epoch_before {
+                    moved = true;
+                    x_relocated = x.bind(cx).sexp() != x_addr_before;
+                } else if moved {
+                    after_move += 1;
+                    if after_move >= 16 {
+                        break;
+                    }
+                }
+            }
+            assert!(cx.set_max_vsize(None));
+            assert!(moved, "expected moving GC to run during element() NeedGc retry");
+            assert!(x_relocated, "expected nursery STRSXP x to relocate during moving GC");
+        });
+
+        // 2. End-to-end `lapply(x, function(e) e)` over a STRSXP
+        //    under moving GC + gctorture(1, 0).
+        cx.scope(|cx, s| {
+            let src = "lapply <- function(X, FUN, ...) .Internal(lapply(X, FUN)); \
+                       x <- c('alpha', 'beta', 'gamma', 'delta'); \
+                       lapply(x, function(e) e)";
+            let ex = s.capture(cx, |cx, o| crate::lower::parse(cx, src, o)).unwrap();
+            let n = ex.bind(cx).as_vector::<Ref<'_>>().unwrap().len();
+            let g = s.root(cx, cx.global_env());
+            let base = s.root(cx, cx.base_env());
+            cx.gc_torture(1, 0);
+            let mut last = None;
+            for i in 0..n {
+                let e = s.root(cx, ex.bind(cx).as_vector::<Ref<'_>>().unwrap().get(i));
+                let out = s.out(cx);
+                let out_r = out.root();
+                let ok = cx.toplevel(g, base, |cx| crate::eval::eval(cx, e, g, out)).unwrap();
+                assert!(ok, "lapply over STRSXP failed under moving GC torture");
+                last = Some(out_r);
+            }
+            cx.gc_torture(0, 0);
+            let res = last.unwrap();
+            let list = res.bind(cx).as_vector::<Ref<'_>>().unwrap();
+            assert_eq!(list.len(), expected.len());
+            for (i, want) in expected.iter().enumerate() {
+                let elt = list.get(i).as_vector::<robigo_rtcore::Char<'_>>().unwrap();
+                assert_eq!(elt.len(), 1);
+                assert_eq!(elt.get(0).bytes(), *want);
+            }
+        });
+    }
 }

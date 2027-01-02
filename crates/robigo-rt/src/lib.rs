@@ -668,6 +668,13 @@ pub fn torture_after_start_check() -> Result<(), String> {
 /// is not read again: a profile or `.First` may have changed it). The
 /// embedder calls it where the program under test starts (robigo-rt:
 /// beside `Cx::arm_fail_alloc`); with nothing held it changes nothing.
+pub fn arm_torture_after_start(cx: &mut Cx) {
+    if prims::state(cx).retry_held.replace(false) {
+        cx.arm_retry_torture();
+    }
+    cx.arm_torture_after_start();
+}
+
 #[doc(hidden)]
 pub fn eval_tier_compile_count(cx: &Cx) -> u64 {
     eval_tier::compile_count(cx)
@@ -676,11 +683,4 @@ pub fn eval_tier_compile_count(cx: &Cx) -> u64 {
 #[doc(hidden)]
 pub fn eval_tier_cached_reads_sym(cx: &Cx, name: &[u8]) -> bool {
     eval_tier::cached_reads_sym(cx, name)
-}
-
-pub fn arm_torture_after_start(cx: &mut Cx) {
-    if prims::state(cx).retry_held.replace(false) {
-        cx.arm_retry_torture();
-    }
-    cx.arm_torture_after_start();
 }
