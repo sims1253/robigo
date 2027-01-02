@@ -155,6 +155,12 @@ fn retry_torture_from_env() -> bool {
 }
 
 pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
+    // `Profile::AsEval` is an internal profile for `eval_tier` loop takeovers
+    // (run via `vm::exec_as_eval`); forcing it isolate-wide runs as `Eval`.
+    let forced = match forced {
+        Some(Profile::AsEval) => Some(Profile::Eval),
+        other => other,
+    };
     // the parser's reads of the environment (`_R_USE_PIPEBIND_`) through
     // robigo-inputs, which records them (robigo-syntax, published, does not
     // depend on it); the first isolate's install sets it for the process
@@ -662,6 +668,16 @@ pub fn torture_after_start_check() -> Result<(), String> {
 /// is not read again: a profile or `.First` may have changed it). The
 /// embedder calls it where the program under test starts (robigo-rt:
 /// beside `Cx::arm_fail_alloc`); with nothing held it changes nothing.
+#[doc(hidden)]
+pub fn eval_tier_compile_count(cx: &Cx) -> u64 {
+    eval_tier::compile_count(cx)
+}
+
+#[doc(hidden)]
+pub fn eval_tier_cached_reads_sym(cx: &Cx, name: &[u8]) -> bool {
+    eval_tier::cached_reads_sym(cx, name)
+}
+
 pub fn arm_torture_after_start(cx: &mut Cx) {
     if prims::state(cx).retry_held.replace(false) {
         cx.arm_retry_torture();

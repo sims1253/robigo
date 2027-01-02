@@ -3171,7 +3171,9 @@ pub unsafe fn cached(cx: &Cx, x: Sexp, profile: Profile) -> Option<Sexp> {
         if is_code_object(x, profile) {
             return cx.code_is_current(stamp(x), profile == Profile::Eval, false).then_some(x);
         }
-        if is_code_object(x, other(profile)) {
+        if let Some(alt) = other(profile)
+            && is_code_object(x, alt)
+        {
             let o = *(x.std_data() as *const Sexp).add(OTHER);
             if is_code(cx, o, profile) {
                 return Some(o);
@@ -3187,9 +3189,11 @@ pub unsafe fn cache_on(e: Sexp, code: Sexp) {
     // SAFETY: the caller's contract; traced words, stores with the barrier.
     unsafe {
         let p = View::of(code).profile;
-        debug_assert_ne!(p, Profile::AsEval, "robigo: AsEval code must not be cached on an expression");
+        let Some(alt) = other(p) else {
+            return;
+        };
         let x = e.aux();
-        if is_code_object(x, other(p)) {
+        if is_code_object(x, alt) {
             x.set_elt(OTHER, code);
         } else {
             if is_code_object(x, p) {
@@ -3202,11 +3206,12 @@ pub unsafe fn cache_on(e: Sexp, code: Sexp) {
     }
 }
 
-fn other(p: Profile) -> Profile {
+#[inline(always)]
+fn other(p: Profile) -> Option<Profile> {
     match p {
-        Profile::Eval => Profile::Bc,
-        Profile::Bc => Profile::Eval,
-        Profile::AsEval => unreachable!("robigo: AsEval code is never cached on an expression"),
+        Profile::Eval => Some(Profile::Bc),
+        Profile::Bc => Some(Profile::Eval),
+        Profile::AsEval => None,
     }
 }
 

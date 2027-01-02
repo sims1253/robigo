@@ -66,15 +66,41 @@ pub struct State {
     compiles: std::cell::Cell<u64>,
 }
 
-#[cfg(test)]
 pub(crate) fn compile_count(cx: &Cx) -> u64 {
     prims::state(cx).eval_tier.compiles.get()
 }
 
+/// Whether any cached `eval_tier` code object reads `name` via `Op::GetVar`
+/// (diagnostic for tests verifying constant folding of `T`/`F`/`pi`).
+#[allow(unsafe_code)]
+pub(crate) fn cached_reads_sym(cx: &Cx, name: &[u8]) -> bool {
+    let c = prims::state(cx).eval_tier.compiled.borrow();
+    for entry in c.iter().flatten() {
+        let code = entry.code.bind(cx).sexp();
+        // SAFETY: `code` is a live rooted code object held by `Global`.
+        unsafe {
+            let v = View::of(code);
+            for pc in 0..v.nins {
+                let ins = v.at(pc);
+                if ins.op == Op::GetVar
+                    && Ref::from_sexp(v.k(ins.e), cx).as_sym().is_some_and(|s| s.name_bytes() == name)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Counts the back-edge at `pc`; whether to look at the loop, which then waits
 /// in [`State::at`] for [`back_edge`].
-// (a test and a return in the VM loop: a call there shapes the loop's code)
-#[inline(always)]
+///
+/// Kept `#[cold]` and `#[inline(never)]` so `prims::state(cx)` and its panic
+/// edge stay out of `vm::run`'s frame and register allocation (only `Eval`
+/// loops hit this branch; `Bc` and `AsEval` loops never call it).
+#[cold]
+#[inline(never)]
 pub fn tick(cx: &Cx, pc: usize) -> bool {
     let st = &prims::state(cx).eval_tier;
     let n = st.ticks.get().wrapping_add(1);
@@ -184,6 +210,7 @@ fn add(v: &mut Vec<Sexp>, s: Sexp) {
 fn plain(x: Ref<'_>) -> bool {
     matches!(x.sexptype(), NILSXP | LGLSXP | INTSXP | REALSXP | CPLXSXP | STRSXP | RAWSXP)
         && !x.is_object()
+        && !x.is_s4()
         && !x.needs_rooted_altrep()
 }
 
@@ -302,15 +329,18 @@ fn has_active_finalizer(cx: &Cx) -> bool {
 #[allow(unsafe_code)]
 unsafe fn is_canonical_const(cx: &Cx, sym: Sexp, v: Sexp) -> bool {
     // SAFETY: `sym` is an immortal symbol and `v` is a live object of this isolate.
+    // Check `v.typ()` before calling `v.std_len()` (`std_len` requires a non-ALTREP vector).
     unsafe {
-        if v.is_object() || v.attrib_raw() != cx.nil().sexp() || v.is_altrep() || v.std_len() != 1 {
+        if v.is_object() || Ref::from_sexp(v, cx).is_s4() || v.is_altrep() || v.attrib_raw().typ() != NILSXP {
             return false;
         }
         match Ref::from_sexp(sym, cx).as_sym().map(|s| s.name_bytes()) {
-            Some(b"T") => v.typ() == LGLSXP && *(v.std_data() as *const i32) == 1,
-            Some(b"F") => v.typ() == LGLSXP && *(v.std_data() as *const i32) == 0,
+            Some(b"T") => v.typ() == LGLSXP && v.std_len() == 1 && *(v.std_data() as *const i32) == 1,
+            Some(b"F") => v.typ() == LGLSXP && v.std_len() == 1 && *(v.std_data() as *const i32) == 0,
             Some(b"pi") => {
-                v.typ() == REALSXP && (*(v.std_data() as *const f64)).to_bits() == std::f64::consts::PI.to_bits()
+                v.typ() == REALSXP
+                    && v.std_len() == 1
+                    && (*(v.std_data() as *const f64)).to_bits() == std::f64::consts::PI.to_bits()
             }
             _ => false,
         }
@@ -959,5 +989,31 @@ mod tests {
         prims::state(cx).routing_baseline.set(saved_base);
         assert_eq!(eval_src(cx, ".Internal(eval(ex3, e, NULL))").unwrap(), 180300.0);
         assert_eq!(compile_count(cx), c2 + 1, "transient handoff must not permanently poison rejected table");
+    }
+
+    #[test]
+    fn forced_as_eval_profile_and_expr_code_do_not_panic() {
+        // 1. Public `install_with(cx, Some(Profile::AsEval))` followed by
+        //    evaluating `1 + 1` must succeed without hitting `code::other`'s
+        //    `AsEval` branch.
+        let mut iso = OwnedIsolate::new();
+        let cx = iso.cx();
+        crate::install_with(cx, Some(crate::Profile::AsEval));
+        assert_eq!(eval_src(cx, "1 + 1").unwrap(), 2.0);
+        assert_eq!(eval_src(cx, "f <- function(x) x + 1; f(1)").unwrap(), 2.0);
+
+        // 2. Direct public `eval::expr_code(cx, e, rho, Profile::AsEval)` must
+        //    compile and return without caching on `e` or panicking.
+        cx.scope(|cx, s| {
+            let ex = s.capture(cx, |cx, o| crate::lower::parse(cx, "1 + 1", o)).unwrap();
+            let e = s.root(cx, ex.bind(cx).as_vector::<Ref<'_>>().unwrap().get(0));
+            let g = s.root(cx, cx.global_env());
+            let code = crate::eval::expr_code(cx, e, g, crate::Profile::AsEval).unwrap();
+            // SAFETY: fresh code object and rooted `LANGSXP`.
+            unsafe {
+                assert_eq!(View::of(code).profile, crate::Profile::AsEval);
+                assert_eq!(e.bind(cx).sexp().aux(), cx.nil().sexp(), "AsEval code must not be cached on AST");
+            }
+        });
     }
 }

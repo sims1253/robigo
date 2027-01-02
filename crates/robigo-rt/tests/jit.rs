@@ -585,8 +585,9 @@ fn eval_tier_preserves_exact_eval_depth_under_tight_expressions_limit() {
 fn eval_tier_guards_rebound_const_names_t_and_pi() {
     let mut r = Session::jit();
     // Seed `T` and `pi` in `baseenv()` (which `Session::jit()` leaves empty
-    // since it runs without base R's R scripts) so Bc constant-folding folds
-    // `cenv::CONST_NAMES` into the cached eval_tier loop.
+    // since it runs without base R's R scripts) and parent `e` by
+    // `.BaseNamespaceEnv` (`base_namespace()`) so `cenv::is_base_var` actually
+    // constant-folds `cenv::CONST_NAMES` into the cached `eval_tier` loop.
     {
         let cx = r.cx();
         cx.scope(|cx, s| {
@@ -606,11 +607,12 @@ fn eval_tier_guards_rebound_const_names_t_and_pi() {
     }
     r.val(
         "
-        e <- new.env()
+        e <- .Internal(new.env(TRUE, .BaseNamespaceEnv, 29L))
         ex_t <- quote({ s <- 0; for (i in 1:600) { if (T) s <- s + 1 else s <- s + 2 }; s })
         ex_pi <- quote({ s <- 0; for (i in 1:600) s <- s + pi; s })
         ",
     );
+    let c0 = robigo_rt::eval_tier_compile_count(r.cx());
     // Warm the eval_tier cache with base's `T` and `pi`.
     assert_eq!(r.val(".Internal(eval(ex_t, e, NULL))"), real(600.0));
     let pi_sum = match r.val(".Internal(eval(ex_pi, e, NULL))") {
@@ -618,6 +620,16 @@ fn eval_tier_guards_rebound_const_names_t_and_pi() {
         other => panic!("expected real, got {other:?}"),
     };
     assert!((pi_sum - 600.0 * std::f64::consts::PI).abs() < 1e-9, "got {pi_sum}");
+    #[cfg(feature = "jit")]
+    if !materialize_env() {
+        assert_eq!(
+            robigo_rt::eval_tier_compile_count(r.cx()) - c0,
+            2,
+            "expected eval_tier takeover for both ex_t and ex_pi"
+        );
+        assert!(!robigo_rt::eval_tier_cached_reads_sym(r.cx(), b"T"), "expected T to be constant-folded");
+        assert!(!robigo_rt::eval_tier_cached_reads_sym(r.cx(), b"pi"), "expected pi to be constant-folded");
+    }
 
     // Now shadow/rebind `T` and `pi` in `e` and re-run the same expressions:
     // eval_tier's `holds()` must detect the rebinding and decline takeover
@@ -654,14 +666,18 @@ fn eval_tier_base_rebind_const_names_invalidates_cached_fold() {
             cx.define_var(sym_pi, val_pi, base).unwrap();
         });
     }
+    // Parent `e` by `.BaseNamespaceEnv` (`base_namespace()`), NOT `globalenv()`,
+    // because `cenv.rs` skips unguarded constant folding on the global search path.
     r.val(
         "
-        e <- new.env()
+        e <- .Internal(new.env(TRUE, .BaseNamespaceEnv, 29L))
         ex_t <- quote({ s <- 0; for (i in 1:600) { if (T) s <- s + 1 else s <- s + 2 }; s })
         ex_f <- quote({ s <- 0; for (i in 1:600) { if (F) s <- s + 1 else s <- s + 2 }; s })
         ex_pi <- quote({ s <- 0; for (i in 1:600) s <- s + pi; s })
+        ex_t_val <- quote({ x <- FALSE; for (i in 1:600) x <- T; x })
         ",
     );
+    let c0 = robigo_rt::eval_tier_compile_count(r.cx());
     // Warm the eval_tier cache with base's canonical `T`, `F`, and `pi`.
     assert_eq!(r.val(".Internal(eval(ex_t, e, NULL))"), real(600.0));
     assert_eq!(r.val(".Internal(eval(ex_f, e, NULL))"), real(1200.0));
@@ -670,10 +686,21 @@ fn eval_tier_base_rebind_const_names_invalidates_cached_fold() {
         other => panic!("expected real, got {other:?}"),
     };
     assert!((pi_sum - 600.0 * std::f64::consts::PI).abs() < 1e-9, "got {pi_sum}");
+    assert_eq!(r.val(".Internal(eval(ex_t_val, e, NULL))"), Val::Lgl(vec![1]));
+    #[cfg(feature = "jit")]
+    if !materialize_env() {
+        assert_eq!(
+            robigo_rt::eval_tier_compile_count(r.cx()) - c0,
+            4,
+            "expected eval_tier takeover for ex_t, ex_f, ex_pi, and ex_t_val"
+        );
+        assert!(!robigo_rt::eval_tier_cached_reads_sym(r.cx(), b"T"), "expected T to be constant-folded");
+        assert!(!robigo_rt::eval_tier_cached_reads_sym(r.cx(), b"F"), "expected F to be constant-folded");
+        assert!(!robigo_rt::eval_tier_cached_reads_sym(r.cx(), b"pi"), "expected pi to be constant-folded");
+    }
 
-    // Now rebind `T`, `F`, and `pi` directly inside `baseenv()` (equivalent to
-    // `unlockBinding(..., baseenv()); assign(..., baseenv())`): eval_tier's
-    // `holds()` must verify canonical base values, not just `v == base_v`!
+    // 1. Rebind `T`, `F`, and `pi` directly inside `baseenv()` to different
+    //    scalars: `holds()` must verify canonical base values, not just `v == base_v`!
     {
         let cx = r.cx();
         cx.scope(|cx, s| {
@@ -699,6 +726,27 @@ fn eval_tier_base_rebind_const_names_invalidates_cached_fold() {
     assert_eq!(r.val(".Internal(eval(ex_t, e, NULL))"), real(1200.0), "base-rebound T must not use folded TRUE");
     assert_eq!(r.val(".Internal(eval(ex_f, e, NULL))"), real(600.0), "base-rebound F must not use folded FALSE");
     assert_eq!(r.val(".Internal(eval(ex_pi, e, NULL))"), real(1800.0), "base-rebound pi must not use folded base pi");
+
+    // 2. Rebind base `T` to non-vectors (`NULL`, a closure `function() 1`):
+    //    `is_canonical_const` must check `v.typ()` before `v.std_len()` (no UB/crash).
+    r.val(".Internal(assign('T', NULL, baseenv(), FALSE))");
+    assert_eq!(r.val(".Internal(eval(ex_t_val, e, NULL))"), Val::Null, "base-rebound NULL T must not use folded TRUE");
+
+    r.val(".Internal(assign('T', function() 1, baseenv(), FALSE))");
+    assert_eq!(
+        r.val("fn_t <- .Internal(eval(ex_t_val, e, NULL)); fn_t()"),
+        real(1.0),
+        "base-rebound closure T must not use folded TRUE"
+    );
+
+    // 3. Rebind base `T` to an S4 logical without a class attribute:
+    //    `is_canonical_const` must reject `is_s4()` so `isS4(x)` observes `TRUE`.
+    r.val(".Internal(assign('T', .Internal(setS4Object(TRUE, TRUE, 0L)), baseenv(), FALSE))");
+    assert_eq!(
+        r.val("s4_t <- .Internal(eval(ex_t_val, e, NULL)); isS4(s4_t)"),
+        Val::Lgl(vec![1]),
+        "base-rebound S4 logical T must preserve S4 bit and not use folded TRUE"
+    );
 }
 
 #[test]
