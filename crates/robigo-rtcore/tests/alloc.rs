@@ -97,6 +97,36 @@ fn alloc_rooted_collects_before_a_large_request() {
     });
 }
 
+#[cfg(not(miri))]
+#[test]
+fn coerce_compact_to_real_collects_before_large_expanded_request() {
+    let mut iso = OwnedIsolate::new();
+    let cx = iso.cx();
+    cx.scope(|cx, s| {
+        let seq = s.capture(cx, |cx, o| cx.compact_intrange(1, 1 << 18, o)).unwrap();
+        cx.materialize(seq).unwrap();
+        // Inject NA_INTEGER into the expanded data2 to verify NA_INTEGER -> NA_REAL.
+        // SAFETY: `seq` is a materialized length-(1<<18) `CompactIntseq`.
+        unsafe {
+            let d2 = robigo_rtcore::altrep::own::expanded(seq.bind(cx).sexp()).unwrap();
+            *(d2.std_data() as *mut i32).add(5) = robigo_heap::NA_INTEGER;
+        }
+        make_due(cx);
+        let (rooted, large) = (by_kind(cx, Safepoint::Rooted), cx.gc_stats().large_while_due);
+        let coerced = s.capture(cx, |cx, o| cx.coerce_compact_to_real(seq, o)).unwrap();
+        assert_eq!(by_kind(cx, Safepoint::Rooted), rooted + 1);
+        assert_eq!(cx.gc_stats().large_while_due, large, "large expanded coerce_compact_to_real must not overshoot");
+        let r = coerced.bind(cx);
+        assert!(r.own_is_expanded());
+        let v = r.as_vector::<f64>().unwrap();
+        let sl = v.as_slice().unwrap();
+        assert_eq!(sl.len(), 1 << 18);
+        assert_eq!(sl[0], 1.0);
+        assert_eq!(sl[5].to_bits(), robigo_heap::NA_REAL.to_bits());
+        assert_eq!(sl[(1 << 18) - 1], (1 << 18) as f64);
+    });
+}
+
 /// The same request under `&Cx` while due is counted. Under
 /// `ROBIGO_GC_STATS=check` (the gctorture pass of `scripts/rt-ci.py`) it
 /// panics where it is made instead, which is that check's point, so this

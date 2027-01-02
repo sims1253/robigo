@@ -2037,13 +2037,20 @@ impl Core {
         if size <= MAX_MEDIUM { self.alloc_object(t, n, size, cells) } else { self.alloc_large(t, n, size, cells) }
     }
 
-    /// Trigger minor sweep (`GC_DUE`, L7) once newly allocated young large
+    /// Trigger minor sweep (`GC_DUE`, L7) when the node heap is lightly
+    /// occupied (`nodes_in_use <= n_size / 4`) and newly allocated young large
     /// chunks reach `max(16 MiB, 2 * tenured_large_bytes)`.
+    ///
+    /// Gating on low node-heap occupancy prevents repeated extra minor sweeps
+    /// on node-heavy workloads (where normal `n_trigger`/`v_trigger` cadence
+    /// already governs GC) while still reclaiming transient large-vector churn
+    /// promptly.
     #[inline]
     fn young_large_due(&self, extra_bytes: usize) -> bool {
         const YOUNG_LARGE_TRIGGER_MIN: usize = 16 << 20;
-        self.heap.young_large_bytes.saturating_add(extra_bytes)
-            >= YOUNG_LARGE_TRIGGER_MIN.max(self.heap.tenured_large_bytes.saturating_mul(2))
+        self.sizes.nodes_in_use <= self.sizes.n_size / 4
+            && self.heap.young_large_bytes.saturating_add(extra_bytes)
+                >= YOUNG_LARGE_TRIGGER_MIN.max(self.heap.tenured_large_bytes.saturating_mul(2))
     }
 
     #[inline(never)]
@@ -2488,6 +2495,9 @@ impl Core {
             x
         };
         self.count(bytes, cells);
+        if !self.due && bytes > MAX_MEDIUM && self.young_large_due(0) {
+            self.set_due();
+        }
         self.maybe_report_profmem(bytes);
         Ok(x)
     }
@@ -6155,6 +6165,30 @@ mod tests {
         assert_eq!(c.heap.young_large_bytes, 0);
         assert_eq!(c.heap.tenured_large_bytes, 0);
 
+        // Verify node-occupancy gate: when `nodes_in_use > n_size / 4`,
+        // `young_large_due` must stay silent.
+        let saved_n_size = c.sizes.n_size;
+        c.sizes.n_size = c.sizes.nodes_in_use.saturating_mul(3);
+        let _hi1 = c.alloc_vector(REALSXP, 1_000_000).unwrap();
+        let _hi2 = c.alloc_vector(REALSXP, 1_000_000).unwrap();
+        let _hi3 = c.alloc_vector(REALSXP, 1_000_000).unwrap();
+        assert!(!c.gc_due(), "young_large_due must stay gated off when nodes_in_use > n_size / 4");
+        c.sizes.n_size = saved_n_size;
+        // SAFETY: empty roots.
+        unsafe { c.collect(&mut roots) };
+        assert_eq!(c.heap.young_large_bytes, 0);
+
+        // Verify `alloc_rooted` also arms `GC_DUE` after counting a large
+        // allocation that crosses `young_large_due(0)` (e.g. first >= 16 MiB
+        // allocation when `young_large_bytes` was 0 so pre-alloc trigger did not fire).
+        // SAFETY: empty roots.
+        let _rooted_big = unsafe { c.alloc_rooted(REALSXP, 2_500_000, &mut roots) }.unwrap();
+        assert!(c.heap.young_large_bytes >= (16 << 20));
+        assert!(c.gc_due(), "alloc_rooted crossing young_large_due(0) must set GC_DUE");
+        // SAFETY: empty roots.
+        unsafe { c.collect(&mut roots) };
+        assert_eq!(c.heap.young_large_bytes, 0);
+
         // Verify moving GC (`evacuate` + `retire_large`) preserves large accounting.
         // SAFETY: enabling the debug mover has no preconditions here.
         unsafe { c.set_gc_move(true) };
@@ -6232,6 +6266,9 @@ mod tests {
         );
         let page = crate::os::page_size();
         if page > 0 && page.max(DATA_OFF.next_multiple_of(page)) < BLOCK {
+            // Immediately after a sweep into an empty pool, the LIFO hot suffix
+            // of length `EMPTY_POOL_HOT_BLOCKS` stays warm (best-effort across
+            // subsequent pop/retain cycles) and the older cold prefix is advised.
             let cold = pool_len - crate::heap::EMPTY_POOL_HOT_BLOCKS;
             assert!(c.heap.empty_pool[..cold].iter().all(|&(_, adv)| adv), "cold prefix must be advised");
             assert!(c.heap.empty_pool[cold..].iter().all(|&(_, adv)| !adv), "hot suffix must stay warm");

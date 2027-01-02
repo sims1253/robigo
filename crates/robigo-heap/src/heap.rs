@@ -355,7 +355,10 @@ pub struct Heap {
 
 pub const LARGE_CACHE_MAX_BYTES: usize = 8 << 20;
 pub const LARGE_CACHE_MAX_CHUNK: usize = 2 << 20;
-/// Empty small/medium blocks kept warm (unadvised) in `empty_pool` (`1 MiB`).
+/// Best-effort LIFO suffix of empty small/medium blocks kept warm (unadvised)
+/// in `empty_pool` (`1 MiB`). Subsequent pops or major-sweep `retain` passes
+/// may leave previously advised blocks within the top `EMPTY_POOL_HOT_BLOCKS`
+/// slots; they simply re-fault lazily when reused.
 pub const EMPTY_POOL_HOT_BLOCKS: usize = 16;
 
 impl Default for Heap {
@@ -435,9 +438,10 @@ impl Heap {
         self.large_cache_bytes = 0;
     }
 
-    /// Release physical pages for excess empty blocks beyond
-    /// [`EMPTY_POOL_HOT_BLOCKS`], advising each cold block once while keeping
-    /// the entire `Block` header (`[0, header_end)`) untouched.
+    /// Release physical pages for excess empty blocks beyond the best-effort
+    /// LIFO warm suffix of [`EMPTY_POOL_HOT_BLOCKS`], advising each cold block
+    /// once while keeping the entire `Block` header (`[0, header_end)`)
+    /// untouched.
     pub fn advise_empty_pool(&mut self) {
         let len = self.empty_pool.len();
         if len <= EMPTY_POOL_HOT_BLOCKS {

@@ -931,7 +931,26 @@ impl Cx {
         let (n, n1, inc) = x.compact_info();
         let info: Ref<'g> = self.alloc_copy(&[n as f64, n1, inc])?.finish().into();
         let exp: Sexp = if x.own_is_expanded() {
-            let e: Ref<'g> = self.alloc_with(n, |i| n1 + inc * i as f64)?.finish().into();
+            let e: Ref<'g> = match x.view() {
+                crate::View::Int(iv) => {
+                    if let Some(src) = iv.as_slice() {
+                        self.alloc_with(n, |i| {
+                            let s = src[i];
+                            if s == robigo_heap::NA_INTEGER { robigo_heap::NA_REAL } else { s as f64 }
+                        })?
+                        .finish()
+                        .into()
+                    } else {
+                        self.alloc_with(n, |i| {
+                            let s = iv.get(i);
+                            if s == robigo_heap::NA_INTEGER { robigo_heap::NA_REAL } else { s as f64 }
+                        })?
+                        .finish()
+                        .into()
+                    }
+                }
+                _ => self.alloc_with(n, |i| n1 + inc * i as f64)?.finish().into(),
+            };
             e.sexp()
         } else {
             self.nil().sexp()
@@ -947,6 +966,65 @@ impl Cx {
             crate::env::chain::mark_not_mutable(y);
             Ok(Some(Ref::from_sexp(y, self)))
         }
+    }
+
+    /// Rooted `compact_intseq_Coerce` to `CompactRealseq`.
+    ///
+    /// When `x` is unexpanded (e.g., `as.double(1:1e7)`), returns an
+    /// **unexpanded** `CompactRealseq` in O(1) without allocating `8*n` bytes.
+    /// When `x` was already expanded, allocates the `REALSXP` expansion via
+    /// [`Cx::alloc_rooted`] so due collections run before large (`> MAX_MEDIUM`)
+    /// allocations (avoiding `large_while_due` overshoot), roots `x` across GC,
+    /// and converts `x`'s expanded `INTSXP` elements (`NA_INTEGER -> NA_REAL`).
+    // R: coerce.c:coerceVector, altclasses.c:compact_intseq_Coerce
+    pub fn coerce_compact_to_real(&mut self, x: Root<'_>, out: Out<'_>) -> RResult<()> {
+        let (expanded, n, n1, inc) = {
+            let r = x.bind(self);
+            let (n, n1, inc) = r.compact_info();
+            (r.own_is_expanded(), n, n1, inc)
+        };
+        if !expanded {
+            return self.new_compact(OwnClass::CompactRealseq, n, n1, inc, out);
+        }
+        self.scope(|cx, s| {
+            let o = s.out(cx);
+            let v = o.root();
+            let mut e = cx.alloc_rooted::<f64>(n)?;
+            let c = e.cx();
+            match x.bind(c).view() {
+                crate::View::Int(iv) => {
+                    if let Some(src) = iv.as_slice() {
+                        for (d, &val) in e.as_mut_slice().iter_mut().zip(src.iter()) {
+                            *d = if val == robigo_heap::NA_INTEGER { robigo_heap::NA_REAL } else { val as f64 };
+                        }
+                    } else {
+                        for (i, d) in e.as_mut_slice().iter_mut().enumerate() {
+                            let val = iv.get(i);
+                            *d = if val == robigo_heap::NA_INTEGER { robigo_heap::NA_REAL } else { val as f64 };
+                        }
+                    }
+                }
+                _ => {
+                    for (i, d) in e.as_mut_slice().iter_mut().enumerate() {
+                        *d = n1 + inc * i as f64;
+                    }
+                }
+            }
+            o.set(c, e.finish());
+            cx.build(out, |cx| {
+                let info: Ref<'_> = cx.alloc_copy(&[n as f64, n1, inc])?.finish().into();
+                let class = cx.own_class_object(OwnClass::CompactRealseq);
+                // SAFETY: fresh `info`, rooted `v` (`data2`), and the immortal
+                // class object of this heap; flags are set before any GC.
+                unsafe {
+                    let y = cx.alloc_node_raw(REALSXP, info.sexp(), v.bind(cx).sexp(), class)?;
+                    y.set_flag(robigo_heap::flags::ALTREP, true);
+                    mark_own(y, OwnClass::CompactRealseq);
+                    crate::env::chain::mark_not_mutable(y);
+                    Ok(Ref::from_sexp(y, cx))
+                }
+            })
+        })
     }
 
     /// Always-lazy `compact_intseq_Coerce` to `CompactRealseq` (for `as.double` /

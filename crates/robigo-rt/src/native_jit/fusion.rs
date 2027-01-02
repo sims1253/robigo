@@ -47,6 +47,7 @@ use robigo_heap::{Sexp, flags};
 use robigo_rtbuiltins::kernel::arith::{DIVOP, MINUSOP, NA_INTEGER, NA_REAL, PLUSOP, TIMESOP};
 use robigo_rtcore::{Cx, RResult, RawBinding, Scalar, Slot, Tag};
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use super::FUSION_MIN_LEN;
 /// Cumulative element volume required at a `(stamp, start_pc)` site before
@@ -132,17 +133,22 @@ pub(crate) struct CompiledFusion {
     end_pc: usize,
     out_reg: Reg,
     root_node: u16,
-    inputs: Vec<FusionInput>,
-    input_kinds: Vec<InputKind>,
-    nodes: Vec<FusedNode>,
-    base_guards: Vec<Sexp>,
-    cleared_regs: Vec<Reg>,
+    inputs: Box<[FusionInput]>,
+    input_kinds: Box<[InputKind]>,
+    nodes: Box<[FusedNode]>,
+    base_guards: Box<[Sexp]>,
+    cleared_regs: Box<[Reg]>,
     tick_count: i32,
+    /// True when `all_ops_produce_real` holds regardless of runtime input
+    /// types and integer-NA presence (skipping the per-call DAG walk).
+    all_ops_produce_real: bool,
+    /// True when every compiled input has `InputKind::RealOrScalar`.
+    all_plain_real: bool,
     pub(crate) watched: u64,
 }
 
 pub(crate) enum FusedEntry {
-    Compiled(CompiledFusion),
+    Compiled(Rc<CompiledFusion>),
     Rejected,
 }
 
@@ -200,6 +206,18 @@ impl OperandVal {
             OperandVal::Scalar { .. } | OperandVal::VecReal(_) => InputKind::RealOrScalar,
             OperandVal::CompactSeq { .. } => InputKind::CompactSeq,
             OperandVal::VecInt32(_) => InputKind::DenseInt32,
+        }
+    }
+
+    /// Whether this non-real operand may contain `NA_INTEGER` at runtime.
+    /// Used to reject integer/integer `DIVOP` fusion, where `int_divide` must
+    /// return unquieted signaling `NA_REAL` while hardware `fdiv` quiets it.
+    #[inline]
+    fn may_be_int_na(self) -> bool {
+        match self {
+            OperandVal::Scalar { val, is_real: false } => val.is_nan(),
+            OperandVal::VecInt32(_) => true,
+            OperandVal::Scalar { is_real: true, .. } | OperandVal::VecReal(_) | OperandVal::CompactSeq { .. } => false,
         }
     }
 }
@@ -287,21 +305,41 @@ unsafe fn classify_sexp(x: Sexp) -> Option<OperandVal> {
 
 /// Verify that every arithmetic/math op in `nodes` and the final `root_node`
 /// evaluates to `REALSXP` under R's type rules (so no `INTSXP`-producing op or
-/// 32-bit integer overflow can be miscompiled as `f64`).
-fn all_ops_produce_real(nodes: &[FusedNode], root_node: u16, input_is_real: &[bool]) -> bool {
+/// 32-bit integer overflow can be miscompiled as `f64`), and that no integer
+/// `DIVOP` (`int / int`, which calls `int_divide`) can receive `NA_INTEGER`
+/// (which must yield unquieted signaling `NA_REAL`, whereas hardware `fdiv`
+/// quiets it).
+///
+/// Monotone in `(input_is_real[k], !input_may_be_int_na[k])`: passing
+/// `([false; n], [true; n])` checks the worst case across all runtime types,
+/// and passing `([true; n], [false; n])` is guaranteed to hold whenever any
+/// valid compilation succeeded.
+fn all_ops_produce_real(
+    nodes: &[FusedNode],
+    root_node: u16,
+    input_is_real: &[bool],
+    input_may_be_int_na: &[bool],
+) -> bool {
     let mut is_real = [false; 256];
+    let mut may_be_int_na = [false; 256];
     if nodes.len() > is_real.len() || (root_node as usize) >= nodes.len() {
         return false;
     }
     for (ni, &node) in nodes.iter().enumerate() {
-        let r = match node {
-            FusedNode::Input(ii) => input_is_real[ii as usize],
-            FusedNode::Const { is_real, .. } => is_real,
+        let (r, na) = match node {
+            FusedNode::Input(ii) => (input_is_real[ii as usize], input_may_be_int_na[ii as usize]),
+            FusedNode::Const { val, is_real } => (is_real, !is_real && val.is_nan()),
             FusedNode::Bin { op, lhs, rhs } => {
                 if op == DIVOP {
-                    true
+                    if !is_real[lhs as usize]
+                        && !is_real[rhs as usize]
+                        && (may_be_int_na[lhs as usize] || may_be_int_na[rhs as usize])
+                    {
+                        return false;
+                    }
+                    (true, false)
                 } else if is_real[lhs as usize] || is_real[rhs as usize] {
-                    true
+                    (true, false)
                 } else {
                     return false;
                 }
@@ -310,11 +348,12 @@ fn all_ops_produce_real(nodes: &[FusedNode], root_node: u16, input_is_real: &[bo
                 if !is_real[arg as usize] {
                     return false;
                 }
-                is_real[arg as usize]
+                (true, false)
             }
-            FusedNode::Trunc(_) | FusedNode::Sqrt(_) => true,
+            FusedNode::Trunc(_) | FusedNode::Sqrt(_) => (true, false),
         };
         is_real[ni] = r;
+        may_be_int_na[ni] = na;
     }
     is_real[root_node as usize]
 }
@@ -439,7 +478,7 @@ pub(crate) fn try_fuse_vec(cx: &mut Cx, act: &mut Act, start_pc: usize) -> RResu
 
     // Fast path: already compiled for `(stamp, start_pc)` and guards valid.
     let cur_watched = cx.watched_changes();
-    let need_compile = match cx.ext::<super::Engine>() {
+    let compiled_cf = match cx.ext::<super::Engine>() {
         Some(eng) => {
             let inner = eng.inner.borrow();
             match inner.fused_vecs.get(&(stamp, start_pc)) {
@@ -447,14 +486,16 @@ pub(crate) fn try_fuse_vec(cx: &mut Cx, act: &mut Act, start_pc: usize) -> RResu
                     st.native_hot.reject(hot_key);
                     return Ok(None);
                 }
-                Some(FusedEntry::Compiled(cf)) => cf.watched != cur_watched,
-                None => true,
+                Some(FusedEntry::Compiled(cf)) if cf.watched == cur_watched => Some(Rc::clone(cf)),
+                _ => None,
             }
         }
-        None => true,
+        None => None,
     };
 
-    if need_compile {
+    let cf = if let Some(cf) = compiled_cf {
+        cf
+    } else {
         if !cfg.eager {
             let delta = (vec_len as u64).min(FUSION_COMPILE_WORK as u64) as u32;
             let work = st.native_hot.bump_by(hot_key, delta);
@@ -487,11 +528,12 @@ pub(crate) fn try_fuse_vec(cx: &mut Cx, act: &mut Act, start_pc: usize) -> RResu
             &plan.inputs,
             &plan.nodes,
             plan.root_node,
+            false,
             None,
             vec_len,
             is_slot_frame,
             &mut pre_scalars,
-            &mut pre_kinds,
+            Some(&mut pre_kinds),
             &mut pre_is_vec,
         ) {
             st.native_hot.reject(hot_key);
@@ -524,22 +566,26 @@ pub(crate) fn try_fuse_vec(cx: &mut Cx, act: &mut Act, start_pc: usize) -> RResu
                             plan.nodes.len()
                         );
                     }
-                    inner.fused_vecs.insert((stamp, start_pc), FusedEntry::Compiled(cf));
-                    true
+                    let cf = Rc::new(cf);
+                    inner.fused_vecs.insert((stamp, start_pc), FusedEntry::Compiled(Rc::clone(&cf)));
+                    Some(cf)
                 }
                 None => {
                     inner.fused_vecs.insert((stamp, start_pc), FusedEntry::Rejected);
-                    false
+                    None
                 }
             }
         };
-        if !compiled {
-            crate::prims::state(cx).native_hot.reject(hot_key);
-            return Ok(None);
+        match compiled {
+            Some(cf) => cf,
+            None => {
+                crate::prims::state(cx).native_hot.reject(hot_key);
+                return Ok(None);
+            }
         }
-    }
+    };
 
-    run_compiled_fusion(cx, act, v, stamp, start_pc, vec_len, is_slot_frame)
+    run_compiled_fusion(cx, act, v, stamp, start_pc, vec_len, is_slot_frame, cf)
 }
 
 /// Count branch/jump targets in `v` that fall within `(start_pc + 1)..scan_end`.
@@ -1290,7 +1336,10 @@ fn compile_fusion(
                                 Some(prev) => fb.ins().bor(prev, neg),
                                 None => neg,
                             });
-                            *dst = fb.ins().sqrt(a);
+                            let is_nan = fb.ins().fcmp(FloatCC::Unordered, a, a);
+                            let is_nan_f = fb.ins().bitcast(types::F64X2, MemFlagsData::new(), is_nan);
+                            let sq = fb.ins().sqrt(a);
+                            *dst = fb.ins().bitselect(is_nan_f, a, sq);
                         }
                     }
                     FusedNode::Trunc(_) => unreachable!(),
@@ -1446,7 +1495,13 @@ fn compile_fusion(
                             Some(prev) => fb.ins().bor(prev, neg),
                             None => neg,
                         });
-                        (fb.ins().sqrt(a0), fb.ins().sqrt(a1))
+                        let nan0 = fb.ins().fcmp(FloatCC::Unordered, a0, a0);
+                        let nan1 = fb.ins().fcmp(FloatCC::Unordered, a1, a1);
+                        let nan0_f = fb.ins().bitcast(types::F64X2, MemFlagsData::new(), nan0);
+                        let nan1_f = fb.ins().bitcast(types::F64X2, MemFlagsData::new(), nan1);
+                        let sq0 = fb.ins().sqrt(a0);
+                        let sq1 = fb.ins().sqrt(a1);
+                        (fb.ins().bitselect(nan0_f, a0, sq0), fb.ins().bitselect(nan1_f, a1, sq1))
                     }
                     FusedNode::Trunc(_) => unreachable!(),
                 };
@@ -1588,7 +1643,9 @@ fn compile_fusion(
                     let ok_blk = fb.create_block();
                     fb.ins().brif(neg, exit_bail, &[], ok_blk, &[]);
                     fb.switch_to_block(ok_blk);
-                    fb.ins().sqrt(a)
+                    let is_nan = fb.ins().fcmp(FloatCC::Unordered, a, a);
+                    let sq = fb.ins().sqrt(a);
+                    fb.ins().select(is_nan, a, sq)
                 }
             };
             vals.push(val);
@@ -1671,6 +1728,12 @@ fn compile_fusion(
 
     inner.register_compiled_fn(code_bytes, meta_idx);
 
+    let worst_real = [false; MAX_FUSED_INPUTS];
+    let worst_int_na = [true; MAX_FUSED_INPUTS];
+    let n_in = plan.inputs.len();
+    let always_real = all_ops_produce_real(&plan.nodes, plan.root_node, &worst_real[..n_in], &worst_int_na[..n_in]);
+    let all_plain_real = input_kinds.iter().all(|&k| k == InputKind::RealOrScalar);
+
     Some(CompiledFusion {
         gen_id,
         code_ptr,
@@ -1678,21 +1741,24 @@ fn compile_fusion(
         end_pc: plan.end_pc,
         out_reg: plan.out_reg,
         root_node: plan.root_node,
-        inputs: plan.inputs.clone(),
-        input_kinds: input_kinds.to_vec(),
-        nodes: plan.nodes.clone(),
-        base_guards: plan.base_guards.clone(),
-        cleared_regs: plan.cleared_regs.clone(),
+        inputs: plan.inputs.clone().into_boxed_slice(),
+        input_kinds: input_kinds.to_vec().into_boxed_slice(),
+        nodes: plan.nodes.clone().into_boxed_slice(),
+        base_guards: plan.base_guards.clone().into_boxed_slice(),
+        cleared_regs: plan.cleared_regs.clone().into_boxed_slice(),
         tick_count: plan.tick_count,
+        all_ops_produce_real: always_real,
+        all_plain_real,
         watched: cx.watched_changes(),
     })
 }
 
 /// Validate base-builtin guards and all inputs for a fusion plan or compiled
-/// kernel, populating `scalar_buf`, `input_kinds`, and `input_is_vec`. Returns
-/// `false` if any guard fails, any operand is unforced/active/attributed/wrong
-/// type or length, `expected_kinds` differs, or any op in `nodes` would
-/// produce `INTSXP` instead of `REALSXP`.
+/// kernel, populating `scalar_buf`, `out_kinds` (when provided), and
+/// `input_is_vec`. Returns `false` if any guard fails, any operand is
+/// unforced/active/attributed/wrong type or length, `expected_kinds` differs,
+/// or any op in `nodes` would produce `INTSXP` (or `int / int` with potential
+/// `NA_INTEGER`) instead of hardware-exact `REALSXP`.
 #[allow(clippy::too_many_arguments)]
 fn validate_fusion_operands(
     cx: &Cx,
@@ -1702,11 +1768,12 @@ fn validate_fusion_operands(
     inputs: &[FusionInput],
     nodes: &[FusedNode],
     root_node: u16,
+    always_real: bool,
     expected_kinds: Option<&[InputKind]>,
     vec_len: usize,
     is_slot_frame: bool,
     scalar_buf: &mut [AlignedScalar; MAX_FUSED_INPUTS],
-    input_kinds: &mut [InputKind; MAX_FUSED_INPUTS],
+    mut out_kinds: Option<&mut [InputKind; MAX_FUSED_INPUTS]>,
     input_is_vec: &mut [bool; MAX_FUSED_INPUTS],
 ) -> bool {
     let rho = act.rho();
@@ -1716,6 +1783,8 @@ fn validate_fusion_operands(
         }
     }
     let mut input_is_real = [false; MAX_FUSED_INPUTS];
+    let mut input_may_be_int_na = [false; MAX_FUSED_INPUTS];
+    let mut all_inputs_real = true;
     for (k, &inp) in inputs.iter().enumerate() {
         let oval = match inp {
             FusionInput::EntryReg(r) => {
@@ -1777,8 +1846,15 @@ fn validate_fusion_operands(
         {
             return false;
         }
-        input_kinds[k] = kind;
-        input_is_real[k] = oval.is_real();
+        if let Some(ref mut kinds) = out_kinds {
+            kinds[k] = kind;
+        }
+        let is_r = oval.is_real();
+        all_inputs_real &= is_r;
+        if !always_real {
+            input_is_real[k] = is_r;
+            input_may_be_int_na[k] = oval.may_be_int_na();
+        }
         match oval {
             OperandVal::Scalar { val, .. } => {
                 scalar_buf[k] = AlignedScalar([val, val, val, val]);
@@ -1799,12 +1875,17 @@ fn validate_fusion_operands(
             }
         }
     }
-    all_ops_produce_real(nodes, root_node, &input_is_real[..inputs.len()])
+    if always_real || (expected_kinds.is_some() && all_inputs_real) {
+        true
+    } else {
+        all_ops_produce_real(nodes, root_node, &input_is_real[..inputs.len()], &input_may_be_int_na[..inputs.len()])
+    }
 }
 
 /// Validate guards & operands, allocate one output `REALSXP`, run the fused
 /// kernel, and commit `act[out_reg]` on success (or discard and return `None`
 /// on domain-error NaN / poll bail).
+#[allow(clippy::too_many_arguments)]
 fn run_compiled_fusion(
     cx: &mut Cx,
     act: &mut Act,
@@ -1813,62 +1894,26 @@ fn run_compiled_fusion(
     start_pc: usize,
     vec_len: usize,
     is_slot_frame: bool,
+    cf: Rc<CompiledFusion>,
 ) -> RResult<Option<usize>> {
-    let Some(eng) = cx.ext::<super::Engine>() else {
-        return Ok(None);
-    };
-    let (
-        gen_id,
-        code_ptr,
-        meta_idx,
-        end_pc,
-        out_reg,
-        root_node,
-        inputs,
-        expected_kinds,
-        nodes,
-        base_guards,
-        cleared_regs,
-        tick_count,
-    ) = {
-        let inner = eng.inner.borrow();
-        let Some(FusedEntry::Compiled(cf)) = inner.fused_vecs.get(&(stamp, start_pc)) else {
-            return Ok(None);
-        };
-        (
-            cf.gen_id,
-            cf.code_ptr,
-            cf.meta_idx,
-            cf.end_pc,
-            cf.out_reg,
-            cf.root_node,
-            cf.inputs.clone(),
-            cf.input_kinds.clone(),
-            cf.nodes.clone(),
-            cf.base_guards.clone(),
-            cf.cleared_regs.clone(),
-            cf.tick_count,
-        )
-    };
-
     // Validate all inputs BEFORE allocating the output vector (if any binding
     // is unforced, active, attributed, wrong kind/type, or wrong length, bail cleanly).
     let mut scalar_buf = [AlignedScalar([0.0f64; 4]); MAX_FUSED_INPUTS];
-    let mut input_kinds = [InputKind::RealOrScalar; MAX_FUSED_INPUTS];
     let mut input_is_vec = [false; MAX_FUSED_INPUTS];
     if !validate_fusion_operands(
         cx,
         act,
         v,
-        &base_guards,
-        &inputs,
-        &nodes,
-        root_node,
-        Some(&expected_kinds),
+        &cf.base_guards,
+        &cf.inputs,
+        &cf.nodes,
+        cf.root_node,
+        cf.all_ops_produce_real,
+        Some(&cf.input_kinds),
         vec_len,
         is_slot_frame,
         &mut scalar_buf,
-        &mut input_kinds,
+        None,
         &mut input_is_vec,
     ) {
         return Ok(None);
@@ -1890,13 +1935,13 @@ fn run_compiled_fusion(
     let shape_post = v_post.shape;
     let mut ptrs: [*const f64; MAX_FUSED_INPUTS] = [std::ptr::null(); MAX_FUSED_INPUTS];
     let mut strides: [usize; MAX_FUSED_INPUTS] = [0; MAX_FUSED_INPUTS];
-    for (k, &inp) in inputs.iter().enumerate() {
+    for (k, &inp) in cf.inputs.iter().enumerate() {
         if !input_is_vec[k] {
             ptrs[k] = scalar_buf[k].0.as_ptr();
             strides[k] = 0;
             continue;
         }
-        if input_kinds[k] == InputKind::CompactSeq {
+        if !cf.all_plain_real && cf.input_kinds[k] == InputKind::CompactSeq {
             // `scalar_buf[k]` holds `[first, inc, 0.0, 0.0]`; `strides[k] = 8`
             // keeps `is_all_vec` true when all inputs are vectors/sequences.
             ptrs[k] = scalar_buf[k].0.as_ptr();
@@ -1947,18 +1992,14 @@ fn run_compiled_fusion(
                 sexp
             }
         };
-        match input_kinds[k] {
-            InputKind::RealOrScalar => {
-                // SAFETY: `data_sexp` is plain non-ALTREP `REALSXP` of length `vec_len`.
-                ptrs[k] = unsafe { data_sexp.std_data() as *const f64 };
-                strides[k] = 8;
-            }
-            InputKind::DenseInt32 => {
-                // SAFETY: `data_sexp` is plain non-ALTREP `INTSXP` of length `vec_len`.
-                ptrs[k] = unsafe { data_sexp.std_data() as *const f64 };
-                strides[k] = 4;
-            }
-            InputKind::CompactSeq => unreachable!(),
+        if cf.all_plain_real || cf.input_kinds[k] == InputKind::RealOrScalar {
+            // SAFETY: `data_sexp` is plain non-ALTREP `REALSXP` of length `vec_len`.
+            ptrs[k] = unsafe { data_sexp.std_data() as *const f64 };
+            strides[k] = 8;
+        } else {
+            // SAFETY: `data_sexp` is plain non-ALTREP `INTSXP` of length `vec_len`.
+            ptrs[k] = unsafe { data_sexp.std_data() as *const f64 };
+            strides[k] = 4;
         }
     }
 
@@ -1983,20 +2024,20 @@ fn run_compiled_fusion(
         let head = &crate::prims::state(cx_ref).active_native;
         let active_frame = crate::framestate::ActiveNativeFrame {
             prev: head.get(),
-            meta_idx,
+            meta_idx: cf.meta_idx,
             kind: crate::framestate::NativeCodeKind::Loop,
             code_stamp: stamp,
-            entry_pc: code_ptr as usize,
+            entry_pc: cf.code_ptr as usize,
             initial_depth: 0,
             depth_budget_ptr: std::ptr::null(),
             deopt_pc_ptr: std::ptr::addr_of!(jctx.deopt_pc),
         };
         // SAFETY: `active_frame` lives on this stack frame for the duration of `_guard`.
         let _guard = unsafe { crate::framestate::ActiveNativeGuard::push(head, &active_frame) };
-        // SAFETY: `code_ptr` is finalized Cranelift code matching `FusedFn`,
+        // SAFETY: `cf.code_ptr` is finalized Cranelift code matching `FusedFn`,
         // `out_ptr` has `vec_len` writable `f64`s, and every `ptrs[k]` is live
-        // for `vec_len` (when `strides[k] == 8`) or `1` (`strides[k] == 0`).
-        let rc = unsafe { code_ptr(&mut jctx, out_ptr, ptrs.as_ptr(), strides.as_ptr(), vec_len) };
+        // for `vec_len` (when `strides[k] != 0`) or `1` (`strides[k] == 0`).
+        let rc = unsafe { (cf.code_ptr)(&mut jctx, out_ptr, ptrs.as_ptr(), strides.as_ptr(), vec_len) };
         if cx_ref.prof_due() {
             crate::prof::serve_native_prof_due(cx_ref);
         }
@@ -2005,8 +2046,8 @@ fn run_compiled_fusion(
 
     if let Some(eng) = cx.ext::<super::Engine>() {
         let mut inner = eng.inner.borrow_mut();
-        if gen_id != inner.active_gen_id() {
-            inner.touch_gen(gen_id);
+        if cf.gen_id != inner.active_gen_id() {
+            inner.touch_gen(cf.gen_id);
         }
         if !bailed {
             inner.stats.fused_entries += 1;
@@ -2020,13 +2061,13 @@ fn run_compiled_fusion(
     }
 
     // Commit result and clear dead intermediate registers.
-    for &r in &cleared_regs {
-        act.kill(r, end_pc as u32);
+    for &r in &cf.cleared_regs {
+        act.kill(r, cf.end_pc as u32);
     }
     // SAFETY: `out_sexp` is freshly allocated and live for this isolate.
-    unsafe { act.set(out_reg, Slot::object(out_sexp)) };
+    unsafe { act.set(cf.out_reg, Slot::object(out_sexp)) };
     cx.set_visible(true);
     let cur_cnt = cx.bc_evalcount().get();
-    cx.bc_evalcount().set((cur_cnt + tick_count).min(1023));
-    Ok(Some(end_pc + 1))
+    cx.bc_evalcount().set((cur_cnt + cf.tick_count).min(1023));
+    Ok(Some(cf.end_pc + 1))
 }

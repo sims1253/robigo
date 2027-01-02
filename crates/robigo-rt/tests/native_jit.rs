@@ -2097,6 +2097,186 @@ fn single_expression_fusion_handles_compact_seq_unmaterialized_and_materialized(
 }
 
 #[test]
+fn single_expression_fusion_preserves_signaling_na_real_in_divop_and_sqrt() {
+    let mut jit = jit_session(eager_verify_cfg());
+    let mut vm = jit_session(Config::disabled());
+
+    let assert_bits_eq = |jv: &Val, vv: &Val, label: &str| match (jv, vv) {
+        (Val::Real(ja), Val::Real(va)) => {
+            assert_eq!(ja.len(), va.len(), "{label}: length mismatch");
+            for (idx, (a, b)) in ja.iter().zip(va.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "{label}: bit mismatch at {idx}: jit={a} ({:#x}) vs vm={b} ({:#x})",
+                    a.to_bits(),
+                    b.to_bits()
+                );
+            }
+        }
+        _ => panic!("{label}: expected Real vectors, got jit={jv:?}, vm={vv:?}"),
+    };
+
+    let setup = |sess: &mut Session| {
+        let cx = sess.cx();
+        cx.scope(|cx, s| {
+            let g = s.root(cx, cx.global_env());
+            // Unmaterialized CompactIntseqs (len 101 -> hits 4x/2x SIMD + scalar tail).
+            for name in [b"cs_asc".as_slice(), b"cs_asc2".as_slice()] {
+                let sym = s.root(cx, cx.install(name).unwrap().as_ref());
+                let val = s.capture(cx, |cx, o| cx.compact_intrange(1, 101, o)).unwrap();
+                cx.define_var(sym, val, g).unwrap();
+            }
+
+            // Materialized CompactIntseq with NA_INTEGER and non-negative elements
+            // (so sqrt does not bail on `< 0.0`).
+            let sym_mat = s.root(cx, cx.install(b"cs_mat_int").unwrap().as_ref());
+            let val_mat = s.capture(cx, |cx, o| cx.compact_intrange(1, 101, o)).unwrap();
+            cx.materialize(val_mat).unwrap();
+            // SAFETY: `val_mat` is a materialized length-101 `CompactIntseq`.
+            unsafe {
+                let d2 = robigo_rtcore::altrep::own::expanded(val_mat.bind(cx).sexp()).unwrap();
+                let pi = d2.std_data() as *mut i32;
+                *pi.add(0) = 16;
+                *pi.add(5) = robigo_heap::NA_INTEGER;
+                *pi.add(99) = robigo_heap::NA_INTEGER;
+                *pi.add(100) = 25;
+            }
+            cx.define_var(sym_mat, val_mat, g).unwrap();
+
+            // Plain REALSXP of odd length 101 with signaling NA_REAL, NaN, and normal values
+            // across SIMD lanes (0, 5, 6, 7) AND scalar tail (97, 98, 99, 100).
+            let sym_rv = s.root(cx, cx.install(b"v_real_na").unwrap().as_ref());
+            let val_rv = s
+                .capture(cx, |cx, o| {
+                    cx.build(o, |cx| {
+                        let mut v = cx.alloc_vector::<f64>(101)?;
+                        for (i, slot) in v.as_mut_slice().iter_mut().enumerate() {
+                            *slot = match i {
+                                0 | 7 | 98 => robigo_heap::NA_REAL,
+                                1 | 99 => 4.0,
+                                2 | 6 | 100 => f64::NAN,
+                                _ => (i as f64) + 1.0,
+                            };
+                        }
+                        Ok(v.finish().into())
+                    })
+                })
+                .unwrap();
+            cx.define_var(sym_rv, val_rv, g).unwrap();
+        });
+        sess.run(
+            r#"
+            f_div_na <- function(x) abs(x / NA_integer_)
+            f_div_dyn <- function(x, d) abs(x / d)
+            f_div_2l <- function(x) abs(x / 2L)
+            f_div_compact_2l <- function(x) abs(x / 2L)
+            f_abs_sqrt <- function(x) abs(sqrt(x))
+            f_abs_sqrt_int_fused <- function(x) abs(sqrt(+x))
+            f_abs_sqrt_real_fused <- function(x) abs(sqrt(+x))
+            f_sqrt_add <- function(x, s) sqrt(+x) + s
+            "#,
+        )
+        .unwrap();
+    };
+    setup(&mut jit);
+    setup(&mut vm);
+
+    // 1. NA-free unmaterialized `CompactIntseq / non-NA` stays fused (and unmaterialized)!
+    let before_div = native_jit::stats(jit.cx()).fused_entries;
+    let jv = jit.val("f_div_compact_2l(cs_asc)");
+    let vv = vm.val("f_div_compact_2l(cs_asc)");
+    assert_bits_eq(&jv, &vv, "div_compact_2l_fused");
+    let st = native_jit::stats(jit.cx());
+    assert!(
+        st.fused_entries > before_div,
+        "NA-free CompactIntseq / 2L should stay fused (before={before_div}, st={st:?})"
+    );
+
+    // Dynamic divisor: `2L` runs fused on unmaterialized `cs_asc`, `NA_integer_` bails
+    // cleanly to VM (preserving signaling NA_REAL bits), and `3L` on fresh unmaterialized
+    // `cs_asc2` runs fused again!
+    let before_dyn2 = native_jit::stats(jit.cx()).fused_entries;
+    let jv2 = jit.val("f_div_dyn(cs_asc, 2L)");
+    let vv2 = vm.val("f_div_dyn(cs_asc, 2L)");
+    assert_bits_eq(&jv2, &vv2, "div_dyn_2l");
+    assert!(native_jit::stats(jit.cx()).fused_entries > before_dyn2, "div_dyn_2l should fuse");
+
+    let jv_na = jit.val("f_div_dyn(cs_asc, NA_integer_)");
+    let vv_na = vm.val("f_div_dyn(cs_asc, NA_integer_)");
+    assert_bits_eq(&jv_na, &vv_na, "div_dyn_na_int");
+    assert_eq!(
+        jit.val("is.na(f_div_dyn(cs_asc, NA_integer_))"),
+        vm.val("is.na(f_div_dyn(cs_asc, NA_integer_))"),
+        "div_dyn_na_int: is.na"
+    );
+    assert_eq!(
+        jit.val("is.nan(f_div_dyn(cs_asc, NA_integer_))"),
+        vm.val("is.nan(f_div_dyn(cs_asc, NA_integer_))"),
+        "div_dyn_na_int: is.nan"
+    );
+
+    let before_dyn3 = native_jit::stats(jit.cx()).fused_entries;
+    let jv3 = jit.val("f_div_dyn(cs_asc2, 3L)");
+    let vv3 = vm.val("f_div_dyn(cs_asc2, 3L)");
+    assert_bits_eq(&jv3, &vv3, "div_dyn_3l_refused");
+    assert!(
+        native_jit::stats(jit.cx()).fused_entries > before_dyn3,
+        "dynamic CompactIntseq / non-NA should run fused again after NA_integer_ bail"
+    );
+
+    // 2. DIVOP with integer operands that can carry NA:
+    //    `abs(cs_asc2 / NA_integer_)`, `abs(v_real_na / NA_integer_)`, and `abs(cs_mat_int / 2L)`.
+    for (label, expr) in [
+        ("div_compact_na_int", "f_div_na(cs_asc2)"),
+        ("div_real_na_int", "f_div_na(v_real_na)"),
+        ("div_mat_int_2l", "f_div_2l(cs_mat_int)"),
+    ] {
+        let jv = jit.val(expr);
+        let vv = vm.val(expr);
+        assert_bits_eq(&jv, &vv, label);
+        assert_eq!(jit.val(&format!("is.na({expr})")), vm.val(&format!("is.na({expr})")), "{label}: is.na");
+        assert_eq!(jit.val(&format!("is.nan({expr})")), vm.val(&format!("is.nan({expr})")), "{label}: is.nan");
+    }
+
+    // 3. Sqrt preserving signaling NA_REAL and NaN bit-for-bit across all 3 emitters:
+    //    - scalar DenseInt32: `abs(sqrt(+cs_mat_int))` (and unfused `abs(sqrt(cs_mat_int))`)
+    //    - 4x SIMD + scalar tail: `abs(sqrt(+v_real_na))` (and unfused `abs(sqrt(v_real_na))`)
+    //    - 2x SIMD + scalar tail: `sqrt(+v_real_na) + s`
+    for (label, expr) in
+        [("abs_sqrt_mat_int_plain", "f_abs_sqrt(cs_mat_int)"), ("abs_sqrt_real_na_nan_plain", "f_abs_sqrt(v_real_na)")]
+    {
+        let jv = jit.val(expr);
+        let vv = vm.val(expr);
+        assert_bits_eq(&jv, &vv, label);
+        assert_eq!(jit.val(&format!("is.na({expr})")), vm.val(&format!("is.na({expr})")), "{label}: is.na");
+        assert_eq!(jit.val(&format!("is.nan({expr})")), vm.val(&format!("is.nan({expr})")), "{label}: is.nan");
+    }
+    for (label, expr, check_signaling_na_indices) in [
+        ("abs_sqrt_mat_int_fused", "f_abs_sqrt_int_fused(cs_mat_int)", [5usize, 99].as_slice()),
+        ("abs_sqrt_real_na_nan_fused", "f_abs_sqrt_real_fused(v_real_na)", [0usize, 7, 98].as_slice()),
+        ("sqrt_add_real_na_nan_fused", "f_sqrt_add(v_real_na, 0.0)", [].as_slice()),
+    ] {
+        let before = native_jit::stats(jit.cx()).fused_entries;
+        let jv = jit.val(expr);
+        let vv = vm.val(expr);
+        assert_bits_eq(&jv, &vv, label);
+        assert!(native_jit::stats(jit.cx()).fused_entries > before, "{label}: expected fused kernel to run");
+        if let Val::Real(ref ja) = jv {
+            for &idx in check_signaling_na_indices {
+                assert_eq!(
+                    ja[idx].to_bits(),
+                    robigo_heap::NA_REAL.to_bits(),
+                    "{label}: index {idx} lost signaling NA_REAL bits"
+                );
+            }
+        }
+        assert_eq!(jit.val(&format!("is.na({expr})")), vm.val(&format!("is.na({expr})")), "{label}: is.na");
+        assert_eq!(jit.val(&format!("is.nan({expr})")), vm.val(&format!("is.nan({expr})")), "{label}: is.nan");
+    }
+}
+
+#[test]
 fn scalar_builtins_in_local_callees_use_the_current_function() {
     let mut jit = jit_session(eager_verify_cfg());
     let mut vm = jit_session(Config::disabled());
