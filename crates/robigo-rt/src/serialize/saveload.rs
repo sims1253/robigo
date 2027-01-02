@@ -406,6 +406,11 @@ fn restore_to_env(cx: &mut Cx, ans: Root<'_>, aenv: Root<'_>, out: Out<'_>) -> R
     })
 }
 
+/// `isValidString(x)`: a non-empty character vector.
+fn valid_string(x: Ref<'_>) -> bool {
+    x.as_vector::<Char<'_>>().is_some_and(|v| !v.is_empty())
+}
+
 /// `isValidStringF(x)`: a character vector whose first string is not
 /// empty (NA's "NA" is not).
 fn valid_string_f(x: Ref<'_>) -> bool {
@@ -439,6 +444,61 @@ fn default_save_version() -> i32 {
     })
 }
 
+// R: saveload.c:R_SaveToFileV (formats 2 and 3; version 1 refused before open)
+fn r_save_to_file_v(cx: &mut Cx, obj: Root<'_>, mut fp: std::fs::File, ascii: bool, version: i32) -> RResult<()> {
+    let (magic, fmt) = match (ascii, version == 2) {
+        (true, true) => (b"RDA2\n", Format::Ascii),
+        (true, false) => (b"RDA3\n", Format::Ascii),
+        (false, true) => (b"RDX2\n", Format::Xdr),
+        (false, false) => (b"RDX3\n", Format::Xdr),
+    };
+    let bytes = write::serialize(cx, obj, super::stream::OutStream::new(fmt, version), None)?;
+    use std::io::Write;
+    if fp.write_all(magic).and_then(|_| fp.write_all(&bytes)).is_err() {
+        return Err(cx.error("write failed"));
+    }
+    Ok(())
+}
+
+// R: saveload.c:R_LoadFromFile, R_ReadMagic
+fn r_load_from_file(cx: &mut Cx, mut fp: std::fs::File, out: Out<'_>) -> RResult<()> {
+    let mut data = Vec::new();
+    use std::io::Read;
+    let _ = fp.read_to_end(&mut data);
+    drop(fp);
+    if data.len() < 5 {
+        return Err(cx.error(if data.is_empty() {
+            "restore file may be empty -- no data loaded"
+        } else {
+            "bad restore file magic number (file may be corrupted) -- no data loaded"
+        }));
+    }
+    let fmt = match &data[..5] {
+        b"RDA2\n" | b"RDA3\n" => Format::Ascii,
+        b"RDB2\n" | b"RDB3\n" => Format::Binary,
+        b"RDX2\n" | b"RDX3\n" => Format::Xdr,
+        b"RDA1\n" | b"RDB1\n" | b"RDX1\n" => {
+            return Err(cx.error("robigo: load.from.file() of a version 1 file is not implemented yet"));
+        }
+        m if m.starts_with(b"RD") => {
+            return Err(cx.error("restore file may be from a newer version of R -- no data loaded"));
+        }
+        m => {
+            // the digits of a version 1.0-1.3 file's number
+            let d = |b: u8| (b as i32 - b'0' as i32) % 10;
+            let num = d(m[3]) + 10 * d(m[2]) + 100 * d(m[1]) + 1000 * d(m[0]);
+            if matches!(num, 1971 | 1972 | 1975 | 1976 | 1977) {
+                return Err(cx.error("robigo: load.from.file() of a file from R before 1.4.0 is not implemented yet"));
+            }
+            return Err(cx.error("bad restore file magic number (file may be corrupted) -- no data loaded"));
+        }
+    };
+    data.drain(..5);
+    let mut st = super::stream::InStream::file(data);
+    st.fmt = fmt;
+    read::unserialize(cx, st, None, out)
+}
+
 // R: saveload.c:do_savefile, R_SaveToFileV
 pub fn do_savefile(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "save.to.file", 4, true)?;
@@ -467,20 +527,10 @@ pub fn do_savefile(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
         return Err(cx.error("robigo: save.to.file(version = 1) is not implemented yet"));
     }
     let path = rc_name(cx, args.root(1))?;
-    let Some(Ok(mut fp)) = path.map(robigo_inputs::create) else {
+    let Some(Ok(fp)) = path.map(robigo_inputs::create) else {
         return Err(cx.error("unable to open 'file'"));
     };
-    let (magic, fmt) = match (ascii, version == 2) {
-        (true, true) => (b"RDA2\n", Format::Ascii),
-        (true, false) => (b"RDA3\n", Format::Ascii),
-        (false, true) => (b"RDX2\n", Format::Xdr),
-        (false, false) => (b"RDX3\n", Format::Xdr),
-    };
-    let bytes = write::serialize(cx, args.root(0), super::stream::OutStream::new(fmt, version), None)?;
-    use std::io::Write;
-    if fp.write_all(magic).and_then(|_| fp.write_all(&bytes)).is_err() {
-        return Err(cx.error("write failed"));
-    }
+    r_save_to_file_v(cx, args.root(0), fp, ascii, version)?;
     out.set(cx, cx.nil());
     Ok(())
 }
@@ -498,44 +548,509 @@ pub fn do_loadfile(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
         // R: saveload.c:do_loadfile opens with R_fopen(fn, "rb"), which
         // succeeds on a directory on Unix; the subsequent fread returns 0,
         // so R_ReadMagic sees 0 bytes ("restore file may be empty").
-        let Some(Ok(mut fp)) = path.map(robigo_inputs::open) else {
+        let Some(Ok(fp)) = path.map(robigo_inputs::open) else {
             return Err(cx.error("unable to open 'file'"));
         };
-        let mut data = Vec::new();
-        use std::io::Read;
-        let _ = fp.read_to_end(&mut data);
-        if data.len() < 5 {
-            return Err(cx.error(if data.is_empty() {
-                "restore file may be empty -- no data loaded"
-            } else {
-                "bad restore file magic number (file may be corrupted) -- no data loaded"
-            }));
-        }
-        let fmt = match &data[..5] {
-            b"RDA2\n" | b"RDA3\n" => Format::Ascii,
-            b"RDB2\n" | b"RDB3\n" => Format::Binary,
-            b"RDX2\n" | b"RDX3\n" => Format::Xdr,
-            b"RDA1\n" | b"RDB1\n" | b"RDX1\n" => {
-                return Err(cx.error("robigo: load.from.file() of a version 1 file is not implemented yet"));
-            }
-            m if m.starts_with(b"RD") => {
-                return Err(cx.error("restore file may be from a newer version of R -- no data loaded"));
-            }
-            m => {
-                // the digits of a version 1.0-1.3 file's number
-                let d = |b: u8| (b as i32 - b'0' as i32) % 10;
-                let num = d(m[3]) + 10 * d(m[2]) + 100 * d(m[1]) + 1000 * d(m[0]);
-                if matches!(num, 1971 | 1972 | 1975 | 1976 | 1977) {
-                    return Err(
-                        cx.error("robigo: load.from.file() of a file from R before 1.4.0 is not implemented yet")
-                    );
-                }
-                return Err(cx.error("bad restore file magic number (file may be corrupted) -- no data loaded"));
-            }
-        };
-        data.drain(..5);
-        let mut st = super::stream::InStream::file(data);
-        st.fmt = fmt;
-        read::unserialize(cx, st, None, out)
+        r_load_from_file(cx, fp, out)
     })
+}
+
+// R: saveload.c:do_save
+pub fn do_save(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::prims::check_arity(cx, call, args.len(), "save", 6, true)?;
+    let list = args.root(0);
+    if list.bind(cx).sexptype() != STRSXP {
+        return Err(cx.error("first argument must be a character vector"));
+    }
+    if !valid_string_f(args.get(cx, 1)) {
+        return Err(cx.error("'file' must be non-empty string"));
+    }
+    if args.get(cx, 2).sexptype() != LGLSXP {
+        return Err(cx.error("'ascii' must be logical"));
+    }
+    let version = if args.get(cx, 3).sexptype() == NILSXP {
+        default_save_version()
+    } else {
+        robigo_rtbuiltins::coerce::vector::as_integer_warn(cx, args.root(3))?
+    };
+    if version == i32::MIN || version <= 0 {
+        return Err(cx.error("invalid 'version' argument"));
+    }
+    let source = args.root(4);
+    if !matches!(source.bind(cx).sexptype(), NILSXP | ENVSXP) {
+        return Err(cx.error("invalid 'environment' argument"));
+    }
+    let ep = robigo_rtbuiltins::util::as_logical_n(cx, args.get(cx, 5)).0;
+    if ep == i32::MIN {
+        return Err(cx.error("invalid 'eval.promises' argument"));
+    }
+    // INTEGER(CADDR(args))[0] (NA is not 0)
+    let ascii = match args.get(cx, 2).view() {
+        robigo_rtcore::View::Lgl(v) if !v.is_empty() => v.get(0).0 != 0,
+        _ => return Err(cx.error("robigo: save.to.file() with an empty 'ascii' is not implemented yet")),
+    };
+    // (refused before the open, which would empty the file)
+    if version == 1 {
+        return Err(cx.error("robigo: save.to.file(version = 1) is not implemented yet"));
+    }
+    let file = args.root(1);
+    let path = rc_name(cx, file)?;
+    let fp = match path.map(robigo_inputs::create) {
+        Some(Ok(fp)) => fp,
+        Some(Err(e)) => {
+            let cfile =
+                String::from_utf8_lossy(file.bind(cx).as_vector::<Char<'_>>().unwrap().get(0).bytes()).into_owned();
+            return Err(cx.error(&format!("cannot open file '{cfile}': {}", connections::strerror(&e))));
+        }
+        None => {
+            let cfile =
+                String::from_utf8_lossy(file.bind(cx).as_vector::<Char<'_>>().unwrap().get(0).bytes()).into_owned();
+            let ok_err = std::io::Error::from_raw_os_error(0);
+            return Err(cx.error(&format!("cannot open file '{cfile}': {}", connections::strerror(&ok_err))));
+        }
+    };
+    // `fp` is an RAII `std::fs::File`, so any error below closes it cleanly
+    // (matching GNU R's `cntxt.cend = &saveload_cleanup`).
+    cx.scope(|cx, s| {
+        let len = list.bind(cx).len().unwrap_or(0);
+        let o = s.out(cx);
+        let head = o.root();
+        cx.build(o, |cx| {
+            let mut l = cx.nil();
+            for _ in 0..len {
+                l = cx.cons(cx.nil(), l)?;
+            }
+            Ok(l)
+        })?;
+        let t = s.root(cx, head.bind(cx));
+        for j in 0..len {
+            cx.scope(|cx, s| {
+                let tag = robigo_rtbuiltins::text::install_tr_char(cx, s, list, j)?;
+                let cell = s.root(cx, t.bind(cx));
+                cx.set_tag(cell, tag);
+                let vo = s.out(cx);
+                let v = vo.root();
+                cx.find_var(tag, source, vo)?;
+                if v.bind(cx).sexp() == cx.unbound().sexp() {
+                    let name = cx.encode_sym_name(tag.bind(cx).as_sym().unwrap());
+                    return Err(cx.error(&format!("object '{name}' not found")));
+                }
+                if ep != 0 && v.bind(cx).sexptype() == PROMSXP {
+                    let fo = s.out(cx);
+                    let fv = fo.root();
+                    crate::eval::eval(cx, v, source, fo)?;
+                    cx.set_car(cell, fv);
+                } else {
+                    cx.set_car(cell, v);
+                }
+                Ok(())
+            })?;
+            t.replace_with(cx, |cx| Ok(t.bind(cx).as_cons().unwrap().cdr()))?;
+        }
+        r_save_to_file_v(cx, head, fp, ascii, version)
+    })?;
+    out.set(cx, cx.nil());
+    Ok(())
+}
+
+// R: saveload.c:do_load, R_LoadSavedData
+pub fn do_load(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::prims::check_arity(cx, call, args.len(), "load", 2, true)?;
+    let fname = args.root(0);
+    if !valid_string(fname.bind(cx)) {
+        return Err(cx.error("first argument must be a file name"));
+    }
+    let aenv = args.root(1);
+    match aenv.bind(cx).sexptype() {
+        NILSXP => return Err(cx.error("use of NULL environment is defunct")),
+        ENVSXP => {}
+        _ => return Err(cx.error("invalid 'envir' argument")),
+    }
+    let path = rc_name(cx, fname)?;
+    let Some(Ok(fp)) = path.map(robigo_inputs::open) else {
+        return Err(cx.error("unable to open file"));
+    };
+    // `fp` is closed inside `r_load_from_file` (and on any error via Drop,
+    // matching GNU R's `cntxt.cend = &saveload_cleanup`).
+    cx.scope(|cx, s| {
+        let o = s.out(cx);
+        let ans = o.root();
+        r_load_from_file(cx, fp, o)?;
+        restore_to_env(cx, ans, aenv, out)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use robigo_rtcore::{OwnedIsolate, Ref, View};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn test_temp_dir_and_pid() -> (PathBuf, u32) {
+        #[cfg(target_os = "wasi")]
+        {
+            (PathBuf::from("/tmp"), 0u32)
+        }
+        #[cfg(not(target_os = "wasi"))]
+        {
+            (std::env::temp_dir(), std::process::id())
+        }
+    }
+
+    struct TempFile(PathBuf);
+
+    impl TempFile {
+        fn new(tag: &str) -> Self {
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let (dir, pid) = test_temp_dir_and_pid();
+            let p = dir.join(format!("robigo_saveload_test_{pid}_{n}_{tag}.RData"));
+            let _ = std::fs::remove_file(&p);
+            TempFile(p)
+        }
+
+        fn r_str(&self) -> String {
+            self.0.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"")
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn new_iso() -> OwnedIsolate {
+        let mut iso = OwnedIsolate::new();
+        crate::install(iso.cx());
+        iso
+    }
+
+    fn eval_str(iso: &mut OwnedIsolate, src: &str) -> Result<(String, bool), String> {
+        let cx = iso.cx();
+        cx.scope(|cx, s| {
+            let ex = s.out(cx);
+            let exr = ex.root();
+            if let Err(e) = crate::lower::parse(cx, src, ex) {
+                let (v, _, _) = cx.exit_objects(&e);
+                let msg = match v.as_vector::<robigo_rtcore::Char<'_>>() {
+                    Some(sv) if sv.len() == 1 => String::from_utf8_lossy(sv.get(0).bytes()).into_owned(),
+                    _ => format!("<parse exit {:?}>", cx.exit_info(&e)),
+                };
+                cx.resolve_exit(e, None);
+                return Err(msg);
+            }
+            let n = exr.bind(cx).as_vector::<Ref<'_>>().unwrap().len();
+            let g = s.root(cx, cx.global_env());
+            let base = s.root(cx, cx.base_env());
+            let mut last_desc = String::new();
+            let mut vis = true;
+            for i in 0..n {
+                let e = s.root(cx, exr.bind(cx).as_vector::<Ref<'_>>().unwrap().get(i));
+                let out = s.out(cx);
+                let v = out.root();
+                let mut err_msg = None;
+                let done = cx
+                    .toplevel(g, base, |cx| match crate::eval(cx, e, g, out) {
+                        Ok(()) => {
+                            vis = cx.visible();
+                            Ok(())
+                        }
+                        Err(err) => {
+                            let (ev, _, _) = cx.exit_objects(&err);
+                            err_msg = Some(match ev.as_vector::<robigo_rtcore::Char<'_>>() {
+                                Some(sv) if sv.len() == 1 => String::from_utf8_lossy(sv.get(0).bytes()).into_owned(),
+                                _ => format!("<exit {:?}>", cx.exit_info(&err)),
+                            });
+                            Err(err)
+                        }
+                    })
+                    .expect("an exit that passed the top level");
+                if !done {
+                    return Err(err_msg.unwrap_or_default());
+                }
+                last_desc = match v.bind(cx).view() {
+                    View::Null => "NULL".to_string(),
+                    View::Str(sv) => (0..sv.len())
+                        .map(|j| String::from_utf8_lossy(sv.get(j).bytes()).into_owned())
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    View::Int(iv) => (0..iv.len()).map(|j| iv.get(j).to_string()).collect::<Vec<_>>().join(","),
+                    View::Real(rv) => (0..rv.len()).map(|j| rv.get(j).to_string()).collect::<Vec<_>>().join(","),
+                    View::Lgl(lv) => (0..lv.len()).map(|j| lv.get(j).0.to_string()).collect::<Vec<_>>().join(","),
+                    _ => format!("type:{}", v.bind(cx).sexptype()),
+                };
+            }
+            Ok((last_desc, vis))
+        })
+    }
+
+    #[test]
+    fn save_load_roundtrip_binary_and_ascii_v2_v3() {
+        let mut iso = new_iso();
+        eval_str(
+            &mut iso,
+            r#"
+            src <- .Internal(new.env(TRUE, emptyenv(), 29L))
+            src$a <- 42L
+            src$b <- c(1.5, 2.5)
+            src$s <- c("hello", "world")
+            src$n <- NULL
+            "#,
+        )
+        .unwrap();
+
+        let cases: &[(&str, &str, &[u8; 5])] = &[
+            ("FALSE", "NULL", b"RDX3\n"),
+            ("FALSE", "3L", b"RDX3\n"),
+            ("FALSE", "2L", b"RDX2\n"),
+            ("TRUE", "3L", b"RDA3\n"),
+            ("TRUE", "2L", b"RDA2\n"),
+        ];
+
+        for (idx, &(ascii, ver, expected_magic)) in cases.iter().enumerate() {
+            let f = TempFile::new(&format!("rt_{idx}"));
+            let fp = f.r_str();
+            let (save_res, save_vis) = eval_str(
+                &mut iso,
+                &format!(r#".Internal(save(c("a", "b", "s", "n"), "{fp}", {ascii}, {ver}, src, TRUE))"#),
+            )
+            .unwrap();
+            assert_eq!(save_res, "NULL");
+            assert!(!save_vis, "save() must be invisible (eval = 111)");
+
+            let raw = std::fs::read(&f.0).unwrap();
+            assert_eq!(&raw[..5], expected_magic, "magic mismatch for ascii={ascii} ver={ver}");
+
+            eval_str(&mut iso, "dst <- .Internal(new.env(TRUE, emptyenv(), 29L))").unwrap();
+            let (loaded, load_vis) = eval_str(&mut iso, &format!(r#".Internal(load("{fp}", dst))"#)).unwrap();
+            assert_eq!(loaded, "a,b,s,n");
+            assert!(!load_vis, "load() must be invisible (eval = 111)");
+            assert_eq!(eval_str(&mut iso, "dst$a").unwrap().0, "42");
+            assert_eq!(eval_str(&mut iso, "dst$b").unwrap().0, "1.5,2.5");
+            assert_eq!(eval_str(&mut iso, "dst$s").unwrap().0, "hello,world");
+            assert_eq!(eval_str(&mut iso, "dst$n").unwrap().0, "NULL");
+        }
+    }
+
+    #[test]
+    fn save_load_eval_promises_true_and_false() {
+        let mut iso = new_iso();
+        let f_true = TempFile::new("prom_true");
+        let f_false = TempFile::new("prom_false");
+        let fp_t = f_true.r_str();
+        let fp_f = f_false.r_str();
+
+        // eval.promises = TRUE evaluates the promise and saves the value.
+        eval_str(
+            &mut iso,
+            r#"
+            hits <- 0L
+            e1 <- .Internal(new.env(TRUE, globalenv(), 29L))
+            .Internal(delayedAssign("p", quote({ hits <<- hits + 1L; 99L }), e1, e1))
+            "#,
+        )
+        .unwrap();
+        assert_eq!(eval_str(&mut iso, "hits").unwrap().0, "0");
+        eval_str(&mut iso, &format!(r#".Internal(save("p", "{fp_t}", FALSE, 3L, e1, TRUE))"#)).unwrap();
+        assert_eq!(eval_str(&mut iso, "hits").unwrap().0, "1");
+
+        eval_str(&mut iso, "d1 <- .Internal(new.env(TRUE, emptyenv(), 29L))").unwrap();
+        eval_str(&mut iso, &format!(r#".Internal(load("{fp_t}", d1))"#)).unwrap();
+        assert_eq!(eval_str(&mut iso, "d1$p").unwrap().0, "99");
+        assert_eq!(eval_str(&mut iso, "hits").unwrap().0, "1");
+
+        // eval.promises = FALSE does NOT evaluate the promise during save.
+        eval_str(
+            &mut iso,
+            r#"
+            e2 <- .Internal(new.env(TRUE, globalenv(), 29L))
+            .Internal(delayedAssign("boom", quote(.Internal(stop(TRUE, "evaluated!"))), e2, e2))
+            "#,
+        )
+        .unwrap();
+        eval_str(&mut iso, &format!(r#".Internal(save("boom", "{fp_f}", FALSE, 3L, e2, FALSE))"#)).unwrap();
+
+        eval_str(&mut iso, "d2 <- .Internal(new.env(TRUE, globalenv(), 29L))").unwrap();
+        eval_str(&mut iso, &format!(r#".Internal(load("{fp_f}", d2))"#)).unwrap();
+        let err = eval_str(&mut iso, "d2$boom").unwrap_err();
+        assert!(err.contains("evaluated!"), "expected restored promise to evaluate on access, got: {err}");
+    }
+
+    #[test]
+    fn save_arg_validation_order_before_opening_file() {
+        let mut iso = new_iso();
+        let f = TempFile::new("never_created");
+        let fp = f.r_str();
+        eval_str(&mut iso, "e <- .Internal(new.env(TRUE, emptyenv(), 29L)); e$x <- 1L").unwrap();
+
+        let bad_cases = [
+            (
+                format!(r#".Internal(save(1L, "{fp}", FALSE, NULL, e, TRUE))"#),
+                "first argument must be a character vector",
+            ),
+            (r#".Internal(save("x", "", FALSE, NULL, e, TRUE))"#.to_string(), "'file' must be non-empty string"),
+            (
+                r#".Internal(save("x", .Internal(vector("character", 0L)), FALSE, NULL, e, TRUE))"#.to_string(),
+                "'file' must be non-empty string",
+            ),
+            (format!(r#".Internal(save("x", "{fp}", 1L, NULL, e, TRUE))"#), "'ascii' must be logical"),
+            (format!(r#".Internal(save("x", "{fp}", FALSE, 0L, e, TRUE))"#), "invalid 'version' argument"),
+            (format!(r#".Internal(save("x", "{fp}", FALSE, -2L, e, TRUE))"#), "invalid 'version' argument"),
+            (format!(r#".Internal(save("x", "{fp}", FALSE, NA_integer_, e, TRUE))"#), "invalid 'version' argument"),
+            (format!(r#".Internal(save("x", "{fp}", FALSE, NULL, 123L, TRUE))"#), "invalid 'environment' argument"),
+            (format!(r#".Internal(save("x", "{fp}", FALSE, NULL, e, NA))"#), "invalid 'eval.promises' argument"),
+        ];
+        for (code, expected) in bad_cases {
+            let err = eval_str(&mut iso, &code).unwrap_err();
+            assert_eq!(err, expected, "for `{code}`");
+            assert!(!f.0.exists(), "file must not be created when arg validation fails for `{code}`");
+        }
+
+        // Empty list with NULL environment succeeds and round-trips to character(0).
+        let f_empty = TempFile::new("empty_null_env");
+        let fp_e = f_empty.r_str();
+        eval_str(
+            &mut iso,
+            &format!(r#".Internal(save(.Internal(vector("character", 0L)), "{fp_e}", FALSE, NULL, NULL, TRUE))"#),
+        )
+        .unwrap();
+        eval_str(&mut iso, "d <- .Internal(new.env(TRUE, emptyenv(), 29L))").unwrap();
+        assert_eq!(eval_str(&mut iso, &format!(r#".Internal(load("{fp_e}", d))"#)).unwrap().0, "");
+
+        // Non-empty list with NULL environment errors on findVar.
+        let f_null = TempFile::new("null_env_err");
+        let fp_n = f_null.r_str();
+        let err =
+            eval_str(&mut iso, &format!(r#".Internal(save("x", "{fp_n}", FALSE, NULL, NULL, TRUE))"#)).unwrap_err();
+        assert_eq!(err, "use of NULL environment is defunct");
+
+        // Missing object in env.
+        let f_miss = TempFile::new("missing_obj");
+        let fp_m = f_miss.r_str();
+        let err = eval_str(&mut iso, &format!(r#".Internal(save("no_such_obj", "{fp_m}", FALSE, NULL, e, TRUE))"#))
+            .unwrap_err();
+        assert_eq!(err, "object 'no_such_obj' not found");
+
+        // Unopenable path formats filename + strerror.
+        let bad_path = test_temp_dir_and_pid().0.join("robigo_nonexistent_dir_xyz/file.RData");
+        let bp = bad_path.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+        let err = eval_str(&mut iso, &format!(r#".Internal(save("x", "{bp}", FALSE, NULL, e, TRUE))"#)).unwrap_err();
+        assert!(err.starts_with(&format!("cannot open file '{bp}': ")), "got: {err}");
+    }
+
+    #[test]
+    fn load_arg_validation_and_error_messages() {
+        let mut iso = new_iso();
+        eval_str(&mut iso, "e <- .Internal(new.env(TRUE, emptyenv(), 29L))").unwrap();
+
+        assert_eq!(eval_str(&mut iso, ".Internal(load(123L, e))").unwrap_err(), "first argument must be a file name");
+        assert_eq!(
+            eval_str(&mut iso, r#".Internal(load(.Internal(vector("character", 0L)), e))"#).unwrap_err(),
+            "first argument must be a file name"
+        );
+        // Environment validation happens BEFORE opening the file.
+        assert_eq!(
+            eval_str(&mut iso, r#".Internal(load("/definitely/does/not/exist.RData", NULL))"#).unwrap_err(),
+            "use of NULL environment is defunct"
+        );
+        assert_eq!(
+            eval_str(&mut iso, r#".Internal(load("/definitely/does/not/exist.RData", 123L))"#).unwrap_err(),
+            "invalid 'envir' argument"
+        );
+        // Missing file, empty string, and NA_character_ all report bare "unable to open file".
+        assert_eq!(
+            eval_str(&mut iso, r#".Internal(load("/definitely/does/not/exist.RData", e))"#).unwrap_err(),
+            "unable to open file"
+        );
+        assert_eq!(eval_str(&mut iso, r#".Internal(load("", e))"#).unwrap_err(), "unable to open file");
+        assert_eq!(eval_str(&mut iso, r#".Internal(load(NA_character_, e))"#).unwrap_err(), "unable to open file");
+
+        // Empty, corrupt, and newer-version files.
+        let f_empty = TempFile::new("empty");
+        std::fs::write(&f_empty.0, b"").unwrap();
+        assert_eq!(
+            eval_str(&mut iso, &format!(r#".Internal(load("{}", e))"#, f_empty.r_str())).unwrap_err(),
+            "restore file may be empty -- no data loaded"
+        );
+
+        let f_bad = TempFile::new("corrupt");
+        std::fs::write(&f_bad.0, b"NOTRDdata").unwrap();
+        assert_eq!(
+            eval_str(&mut iso, &format!(r#".Internal(load("{}", e))"#, f_bad.r_str())).unwrap_err(),
+            "bad restore file magic number (file may be corrupted) -- no data loaded"
+        );
+
+        let f_new = TempFile::new("toonew");
+        std::fs::write(&f_new.0, b"RDX9\n").unwrap();
+        assert_eq!(
+            eval_str(&mut iso, &format!(r#".Internal(load("{}", e))"#, f_new.r_str())).unwrap_err(),
+            "restore file may be from a newer version of R -- no data loaded"
+        );
+    }
+
+    #[test]
+    fn load_old_style_s4_warns_with_nil_call() {
+        let mut iso = new_iso();
+        let f = TempFile::new("old_s4");
+        let fp = f.r_str();
+        eval_str(
+            &mut iso,
+            &format!(
+                r#"
+                src <- .Internal(new.env(TRUE, emptyenv(), 29L))
+                cls <- "OldS4"
+                attr(cls, "package") <- "mypkg"
+                obj <- 1L
+                class(obj) <- cls
+                src$obj <- obj
+                .Internal(save("obj", "{fp}", FALSE, 3L, src, TRUE))
+                dst <- .Internal(new.env(TRUE, emptyenv(), 29L))
+                "#
+            ),
+        )
+        .unwrap();
+
+        let (res, _) = eval_str(
+            &mut iso,
+            &format!(
+                r#"
+                seen_msg <- ""
+                seen_call_null <- FALSE
+                .Internal(assign(".signalSimpleWarning", function(msg, call) {{
+                    seen_msg <<- msg
+                    seen_call_null <<- is.null(call)
+                }}, baseenv(), FALSE))
+                .Internal(load("{fp}", dst))
+                .Internal(paste0(list(seen_msg, "|", seen_call_null), NULL, FALSE))
+                "#
+            ),
+        )
+        .unwrap();
+        assert_eq!(res, "'obj' looks like a pre-2.4.0 S4 object: please recreate it|TRUE");
+    }
+
+    #[test]
+    fn load_reads_named_vecsxp_saved_with_save_to_file() {
+        let mut iso = new_iso();
+        let f = TempFile::new("vecsxp");
+        let fp = f.r_str();
+        eval_str(
+            &mut iso,
+            &format!(
+                r#"
+                x <- list(alpha = 10L, beta = "hi")
+                .Internal(save.to.file(x, "{fp}", FALSE, 3L))
+                dst <- .Internal(new.env(TRUE, emptyenv(), 29L))
+                "#
+            ),
+        )
+        .unwrap();
+        let (names, vis) = eval_str(&mut iso, &format!(r#".Internal(load("{fp}", dst))"#)).unwrap();
+        assert_eq!(names, "alpha,beta");
+        assert!(!vis);
+        assert_eq!(eval_str(&mut iso, "dst$alpha").unwrap().0, "10");
+        assert_eq!(eval_str(&mut iso, "dst$beta").unwrap().0, "hi");
+    }
 }
