@@ -12,7 +12,19 @@ const R_GE_LINEAR_GRADIENT_PATTERN: c_int = 1;
 const R_GE_RADIAL_GRADIENT_PATTERN: c_int = 2;
 const R_GE_TILING_PATTERN: c_int = 3;
 
+const GLYPH_INFO_GLYPHS: usize = 0;
+const GLYPH_INFO_FONTS: usize = 1;
+
+const GLYPH_ID: usize = 0;
+const GLYPH_X: usize = 1;
+const GLYPH_Y: usize = 2;
+const GLYPH_FONT: usize = 3;
+const GLYPH_SIZE: usize = 4;
+const GLYPH_COLOUR: usize = 5;
+const GLYPH_ROTATION: usize = 6;
+
 const GLYPH_FONT_PSNAME: usize = 5;
+const GLYPH_FONT_VAR: usize = 6;
 
 // R: colors.c:Rg_set_col_ptrs
 #[unsafe(no_mangle)]
@@ -334,6 +346,56 @@ entry! {
         }
     }
 
+    // R: engine.c:R_GE_glyphInfoGlyphs
+    [1] fn R_GE_glyphInfoGlyphs(glyph_info: Sexp) -> Sexp => |cx, _s| {
+        glyph_vector_elt(cx, glyph_info, GLYPH_INFO_GLYPHS)
+    }
+
+    // R: engine.c:R_GE_glyphInfoFonts
+    [1] fn R_GE_glyphInfoFonts(glyph_info: Sexp) -> Sexp => |cx, _s| {
+        glyph_vector_elt(cx, glyph_info, GLYPH_INFO_FONTS)
+    }
+
+    // R: engine.c:R_GE_glyphID
+    [1] fn R_GE_glyphID(glyphs: Sexp) -> Sexp => |cx, _s| {
+        glyph_vector_elt(cx, glyphs, GLYPH_ID)
+    }
+
+    // R: engine.c:R_GE_glyphX
+    [1] fn R_GE_glyphX(glyphs: Sexp) -> Sexp => |cx, _s| {
+        glyph_vector_elt(cx, glyphs, GLYPH_X)
+    }
+
+    // R: engine.c:R_GE_glyphY
+    [1] fn R_GE_glyphY(glyphs: Sexp) -> Sexp => |cx, _s| {
+        glyph_vector_elt(cx, glyphs, GLYPH_Y)
+    }
+
+    // R: engine.c:R_GE_glyphFont
+    [1] fn R_GE_glyphFont(glyphs: Sexp) -> Sexp => |cx, _s| {
+        glyph_vector_elt(cx, glyphs, GLYPH_FONT)
+    }
+
+    // R: engine.c:R_GE_glyphSize
+    [1] fn R_GE_glyphSize(glyphs: Sexp) -> Sexp => |cx, _s| {
+        glyph_vector_elt(cx, glyphs, GLYPH_SIZE)
+    }
+
+    // R: engine.c:R_GE_glyphColour
+    [1] fn R_GE_glyphColour(glyphs: Sexp) -> Sexp => |cx, _s| {
+        glyph_vector_elt(cx, glyphs, GLYPH_COLOUR)
+    }
+
+    // R: engine.c:R_GE_glyphRotation
+    [1] fn R_GE_glyphRotation(glyphs: Sexp) -> Sexp => |cx, _s| {
+        glyph_vector_elt(cx, glyphs, GLYPH_ROTATION)
+    }
+
+    // R: engine.c:R_GE_hasGlyphRotation
+    [1] fn R_GE_hasGlyphRotation(glyphs: Sexp) -> c_int => |cx, _s| {
+        Ok(c_int::from(glyphs.bind(cx).len().unwrap_or(0) > GLYPH_ROTATION))
+    }
+
     // R: engine.c:R_GE_glyphFontFile
     [1] fn R_GE_glyphFontFile(glyph_font: Sexp) -> *const c_char => |cx, _s| {
         glyph_font_str(cx, glyph_font, 0, "file")
@@ -375,6 +437,52 @@ entry! {
         Ok(n as c_int)
     }
 
+    // R: engine.c:R_GE_glyphFontVarAxis
+    [2] fn R_GE_glyphFontVarAxis(glyph_font: Sexp, index: c_int) -> *const c_char => |cx, s| {
+        let fv_root = match glyph_vector_elt_ref(glyph_font.bind(cx), GLYPH_FONT_VAR) {
+            Ok(fv) => s.root(cx, fv),
+            Err(msg) => return Err(cx.error(&msg)),
+        };
+        let n = fv_root.bind(cx).len().unwrap_or(0) as c_int;
+        if index < 0 || index >= n {
+            return Err(cx.error("Index out of bounds"));
+        }
+        let names = s.capture(cx, |cx, o| {
+            cx.build(o, |cx| {
+                Ok(robigo_rtbuiltins::attrib::get_attrib(cx, fv_root.bind(cx), b"names")?
+                    .unwrap_or_else(|| cx.nil()))
+            })
+        })?;
+        let names_r = names.bind(cx);
+        let Some(sv) = names_r.as_vector::<robigo_rtcore::Char<'_>>() else {
+            let ty = crate::errors::r_type_to_char(names_r);
+            return Err(cx.error(&format!("STRING_ELT() can only be applied to a 'character', not a '{ty}'")));
+        };
+        let idx = index as usize;
+        let names_len = sv.len();
+        if idx >= names_len {
+            return Err(cx.error(&format!("attempt access index {idx}/{names_len} in STRING_ELT")));
+        }
+        Ok(sv.get(idx).bytes().as_ptr().cast::<c_char>())
+    }
+
+    // R: engine.c:R_GE_glyphFontVarValue
+    [2] fn R_GE_glyphFontVarValue(glyph_font: Sexp, index: c_int) -> c_double => |cx, _s| {
+        let fv = match glyph_vector_elt_ref(glyph_font.bind(cx), GLYPH_FONT_VAR) {
+            Ok(fv) => fv,
+            Err(msg) => return Err(cx.error(&msg)),
+        };
+        let n = fv.len().unwrap_or(0) as c_int;
+        if index < 0 || index >= n {
+            return Err(cx.error("Index out of bounds"));
+        }
+        let Some(rv) = fv.as_vector::<f64>() else {
+            let ty = crate::errors::r_type_to_char(fv);
+            return Err(cx.error(&format!("REAL() can only be applied to a 'numeric', not a '{ty}'")));
+        };
+        Ok(rv.get(index as usize))
+    }
+
     // R: engine.c:R_GE_glyphFontVarFormatted
     [2] fn R_GE_glyphFontVarFormatted(glyph_font: Sexp, index: c_int) -> *const c_char => |cx, s| {
         let Some(fv) = glyph_font
@@ -403,6 +511,25 @@ entry! {
             Some(ptr) => Ok(ptr),
             None => Err(cx.error("Index out of bounds")),
         }
+    }
+}
+
+fn glyph_vector_elt_ref<'g>(r: Ref<'g>, idx: usize) -> Result<Ref<'g>, String> {
+    let Some(lv) = r.as_vector::<Ref<'_>>() else {
+        let ty = crate::errors::r_type_to_char(r);
+        return Err(format!("VECTOR_ELT() can only be applied to a 'list', not a '{ty}'"));
+    };
+    let n = lv.len();
+    if idx >= n {
+        return Err(format!("attempt access index {idx}/{n} in VECTOR_ELT"));
+    }
+    Ok(lv.get(idx))
+}
+
+fn glyph_vector_elt(cx: &mut Cx, x: Root<'_>, idx: usize) -> RResult<Sexp> {
+    match glyph_vector_elt_ref(x.bind(cx), idx) {
+        Ok(elt) => Ok(elt.sexp()),
+        Err(msg) => Err(cx.error(&msg)),
     }
 }
 

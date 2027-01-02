@@ -817,24 +817,27 @@ exports! {
     (entry 4), true => do_X11 do_saveplot;
     // graphics/: pure-Rust GNU R 4.6.2 Graphics Engine
     (leaf), false => robigo_rtapi_baseRegisterIndex Rg_set_col_ptrs Rf_NoDevices Rf_NumDevices Rf_curDevice
-        Rf_nextDevice Rf_prevDevice GEgetDevice GEfreeDD R_GE_checkVersionOrDie GEdirtyDevice GErecording
+        Rf_nextDevice Rf_prevDevice GEgetDevice GEdeviceNumber GEsystemState GEfreeDD
+        R_CheckDeviceAvailableBool R_GE_getVersion R_GE_checkVersionOrDie GEdirtyDevice GErecording
         GEMode GENewPage GESetClip GECircle GELine GERect GEPolygon GEPolyline GEPath GERaster GECap
         GEStrWidth GEStrHeight GEText GESymbol R_GE_rasterInterpolate
         GEExpressionWidth GEExpressionHeight GEMathText GEExpressionMetric GEStrMetric GEGlyph GEdeviceDirty;
     (entry 0), true => R_CheckDeviceAvailable GEcreateDD GEcurrentDevice;
-    (entry 1), true => GEcreateDevDesc Rf_selectDevice Rf_killDevice GEkillDevice Rf_NewFrameConfirm
-        GEunregisterSystem GEinitDisplayList GEcopyDisplayList GE_LENDget GE_LJOINget GE_LTYget GEstring_to_pch
-        Rf_col2name R_GE_str2col R_GE_patternType R_GE_linearGradientX1 R_GE_linearGradientY1
-        R_GE_linearGradientX2 R_GE_linearGradientY2 R_GE_linearGradientNumStops R_GE_linearGradientExtend
-        R_GE_radialGradientCX1 R_GE_radialGradientCY1 R_GE_radialGradientR1 R_GE_radialGradientCX2
-        R_GE_radialGradientCY2 R_GE_radialGradientR2 R_GE_radialGradientNumStops R_GE_radialGradientExtend
-        R_GE_tilingPatternFunction R_GE_tilingPatternX R_GE_tilingPatternY R_GE_tilingPatternWidth
-        R_GE_tilingPatternHeight R_GE_tilingPatternExtend R_GE_clipPathFillRule R_GE_maskType
+    (entry 1), true => GEcreateDevDesc GEdestroyDevDesc GEaddDevice Rf_selectDevice Rf_killDevice GEkillDevice
+        Rf_NewFrameConfirm GEunregisterSystem GEinitDisplayList GEcopyDisplayList GE_LENDget GE_LJOINget
+        GE_LTYget GEstring_to_pch Rf_col2name R_GE_str2col R_GE_patternType R_GE_linearGradientX1
+        R_GE_linearGradientY1 R_GE_linearGradientX2 R_GE_linearGradientY2 R_GE_linearGradientNumStops
+        R_GE_linearGradientExtend R_GE_radialGradientCX1 R_GE_radialGradientCY1 R_GE_radialGradientR1
+        R_GE_radialGradientCX2 R_GE_radialGradientCY2 R_GE_radialGradientR2 R_GE_radialGradientNumStops
+        R_GE_radialGradientExtend R_GE_tilingPatternFunction R_GE_tilingPatternX R_GE_tilingPatternY
+        R_GE_tilingPatternWidth R_GE_tilingPatternHeight R_GE_tilingPatternExtend R_GE_clipPathFillRule
+        R_GE_maskType R_GE_glyphInfoGlyphs R_GE_glyphInfoFonts R_GE_glyphID R_GE_glyphX R_GE_glyphY
+        R_GE_glyphFont R_GE_glyphSize R_GE_glyphColour R_GE_glyphRotation R_GE_hasGlyphRotation
         R_GE_glyphFontFile R_GE_glyphFontIndex R_GE_glyphFontFamily R_GE_glyphFontWeight
         R_GE_glyphFontStyle R_GE_glyphFontPSname R_GE_glyphFontNumVar;
-    (entry 2), true => GEregisterSystem GE_LENDpar GE_LJOINpar GE_LTYpar R_GE_linearGradientStop
+    (entry 2), true => GEaddDevice2 GEregisterSystem GE_LENDpar GE_LJOINpar GE_LTYpar R_GE_linearGradientStop
         R_GE_linearGradientColour R_GE_radialGradientStop R_GE_radialGradientColour
-        Rf_RGBpar R_GE_glyphFontVarFormatted;
+        Rf_RGBpar R_GE_glyphFontVarAxis R_GE_glyphFontVarValue R_GE_glyphFontVarFormatted;
     (entry 3), true => GEaddDevice2f GErecordGraphicOperation Rf_eval_with_gd Rf_RGBpar3 Rf_GPretty;
     (entry 4), true => do_getGraphicsEvent do_getGraphicsEventEnv do_setGraphicsEventEnv
         do_getSnapshot do_playSnapshot Rf_CreateAtVector do_contourLines;

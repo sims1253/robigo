@@ -8,6 +8,7 @@
 #include <R.h>
 #include <Rinternals.h>
 #include <R_ext/Altrep.h>
+#include <R_ext/GraphicsEngine.h>
 #include <setjmp.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1209,4 +1210,362 @@ SEXP rt_copy_vector_call(SEXP dst, SEXP src)
 {
     Rf_copyVector(dst, src);
     return dst;
+}
+
+/* ---- C1: GEaddDevice[2[f]], GEdestroyDevDesc, device limits, glyph C-API ---- */
+
+static __thread char ge_init_seen_dev[128];
+static __thread char ge_init_seen_fp[128];
+static __thread char ge_activate_seen_dev[128];
+static __thread char ge_activate_seen_fp[128];
+static __thread int ge_save_state_count;
+static __thread int ge_finalise_count;
+static __thread int ge_close_count;
+static __thread int ge_deactivate_count;
+static __thread int ge_sys_marker_val;
+
+static void capture_dot_device(char *dev_buf, size_t dev_sz, char *fp_buf, size_t fp_sz)
+{
+    dev_buf[0] = '\0';
+    fp_buf[0] = '\0';
+    SEXP d = Rf_findVarInFrame(R_BaseEnv, install(".Device"));
+    if (d != R_UnboundValue && TYPEOF(d) == STRSXP && LENGTH(d) > 0) {
+        snprintf(dev_buf, dev_sz, "%s", CHAR(STRING_ELT(d, 0)));
+        SEXP fp = getAttrib(d, install("filepath"));
+        if (fp != R_NilValue && TYPEOF(fp) == STRSXP && LENGTH(fp) > 0) {
+            snprintf(fp_buf, fp_sz, "%s", CHAR(STRING_ELT(fp, 0)));
+        }
+    }
+}
+
+static SEXP mock_ge_system_cb(GEevent event, pGEDevDesc dd, SEXP data)
+{
+    (void) data;
+    if (event == GE_InitState) {
+        capture_dot_device(ge_init_seen_dev, sizeof(ge_init_seen_dev), ge_init_seen_fp, sizeof(ge_init_seen_fp));
+        for (int i = 0; i < MAX_GRAPHICS_SYSTEMS; i++) {
+            if (dd->gesd[i] != NULL && dd->gesd[i]->callback == mock_ge_system_cb) {
+                dd->gesd[i]->systemSpecific = &ge_sys_marker_val;
+            }
+        }
+    } else if (event == GE_SaveState) {
+        ge_save_state_count++;
+    } else if (event == GE_FinaliseState) {
+        ge_finalise_count++;
+        for (int i = 0; i < MAX_GRAPHICS_SYSTEMS; i++) {
+            if (dd->gesd[i] != NULL && dd->gesd[i]->callback == mock_ge_system_cb) {
+                dd->gesd[i]->systemSpecific = NULL;
+            }
+        }
+    }
+    return R_NilValue;
+}
+
+static void mock_dev_activate(pDevDesc dd)
+{
+    (void) dd;
+    capture_dot_device(
+        ge_activate_seen_dev, sizeof(ge_activate_seen_dev), ge_activate_seen_fp, sizeof(ge_activate_seen_fp));
+}
+
+static void mock_dev_deactivate(pDevDesc dd)
+{
+    (void) dd;
+    ge_deactivate_count++;
+}
+
+static void mock_dev_close(pDevDesc dd)
+{
+    ge_close_count++;
+    if (dd && dd->deviceSpecific != NULL) {
+        free(dd->deviceSpecific);
+        dd->deviceSpecific = NULL;
+    }
+}
+
+static pGEDevDesc make_mock_device(int with_specific)
+{
+    pDevDesc dd = GEcreateDD();
+    dd->activate = mock_dev_activate;
+    dd->deactivate = mock_dev_deactivate;
+    dd->close = mock_dev_close;
+    dd->displayListOn = TRUE;
+    if (with_specific) {
+        int *p = (int *) calloc(1, sizeof(int));
+        *p = 42;
+        dd->deviceSpecific = p;
+    }
+    return GEcreateDevDesc(dd);
+}
+
+SEXP rt_ge_version(void)
+{
+    return ScalarInteger(R_GE_getVersion());
+}
+
+SEXP rt_ge_device_lifecycle_test(void)
+{
+    int sys_idx = -1;
+    GEregisterSystem(mock_ge_system_cb, &sys_idx);
+    if (sys_idx < 0 || sys_idx >= MAX_GRAPHICS_SYSTEMS)
+        error("bad sys_idx: %d", sys_idx);
+
+    ge_save_state_count = 0;
+    ge_finalise_count = 0;
+    ge_close_count = 0;
+    ge_deactivate_count = 0;
+    ge_sys_marker_val = 0x123456;
+
+    /* 1. GEaddDevice2 sets .Device BEFORE GE_InitState and dev->activate, and calls GEinitDisplayList */
+    pGEDevDesc gdd1 = make_mock_device(1);
+    GEaddDevice2(gdd1, "mock_svg");
+
+    if (strcmp(ge_init_seen_dev, "mock_svg") != 0)
+        error("GE_InitState saw .Device='%s', expected 'mock_svg'", ge_init_seen_dev);
+    if (strcmp(ge_activate_seen_dev, "mock_svg") != 0)
+        error("activate saw .Device='%s', expected 'mock_svg'", ge_activate_seen_dev);
+    if (ge_save_state_count != 1)
+        error("GEaddDevice2 save_state_count=%d, expected 1", ge_save_state_count);
+
+    int devnum1 = GEdeviceNumber(gdd1);
+    if (devnum1 != curDevice() || devnum1 != 1)
+        error("GEdeviceNumber(gdd1)=%d, curDevice=%d", devnum1, curDevice());
+    if (GEdeviceNumber(NULL) != 0)
+        error("GEdeviceNumber(NULL) != 0");
+    if (GEgetDevice(devnum1) != gdd1)
+        error("GEgetDevice mismatch");
+
+    /* GEsystemState valid + bounds/null safety */
+    if (GEsystemState(gdd1, sys_idx) != &ge_sys_marker_val)
+        error("GEsystemState returned wrong pointer");
+    if (GEsystemState(NULL, 0) != NULL)
+        error("GEsystemState(NULL, 0) != NULL");
+    if (GEsystemState(gdd1, -1) != NULL)
+        error("GEsystemState(gdd1, -1) != NULL");
+    if (GEsystemState(gdd1, MAX_GRAPHICS_SYSTEMS) != NULL)
+        error("GEsystemState(gdd1, MAX_GRAPHICS_SYSTEMS) != NULL");
+    int unused_sys = (sys_idx + 1 < MAX_GRAPHICS_SYSTEMS) ? sys_idx + 1 : 0;
+    if (unused_sys != sys_idx && GEsystemState(gdd1, unused_sys) != NULL)
+        error("GEsystemState on unregistered slot != NULL");
+
+    /* 2. GEaddDevice2f sets .Device + filepath attribute BEFORE GE_InitState and dev->activate */
+    pGEDevDesc gdd2 = make_mock_device(1);
+    GEaddDevice2f(gdd2, "mock_pdf", "/tmp/c1_test.pdf");
+    if (strcmp(ge_init_seen_dev, "mock_pdf") != 0 || strcmp(ge_init_seen_fp, "/tmp/c1_test.pdf") != 0)
+        error("GEaddDevice2f GE_InitState saw '%s' / '%s'", ge_init_seen_dev, ge_init_seen_fp);
+    if (strcmp(ge_activate_seen_dev, "mock_pdf") != 0 || strcmp(ge_activate_seen_fp, "/tmp/c1_test.pdf") != 0)
+        error("GEaddDevice2f activate saw '%s' / '%s'", ge_activate_seen_dev, ge_activate_seen_fp);
+    if (ge_deactivate_count != 1)
+        error("expected old device deactivated once, got %d", ge_deactivate_count);
+    if (ge_save_state_count != 2)
+        error("GEaddDevice2f save_state_count=%d, expected 2", ge_save_state_count);
+
+    /* 3. GEaddDevice2 with NULL name maps to "" */
+    pGEDevDesc gdd3 = make_mock_device(1);
+    GEaddDevice2(gdd3, NULL);
+    if (strcmp(ge_init_seen_dev, "") != 0 || strcmp(ge_activate_seen_dev, "") != 0)
+        error("GEaddDevice2(NULL) saw '%s' / '%s'", ge_init_seen_dev, ge_activate_seen_dev);
+
+    /* 4. GEaddDevice reads existing .Device, does NOT overwrite it, does NOT call GEinitDisplayList */
+    Rf_defineVar(install(".Device"), mkString("preset_direct"), R_BaseEnv);
+    int save_before = ge_save_state_count;
+    pGEDevDesc gdd4 = make_mock_device(1);
+    GEaddDevice(gdd4);
+    if (strcmp(ge_init_seen_dev, "preset_direct") != 0 || strcmp(ge_activate_seen_dev, "preset_direct") != 0)
+        error("GEaddDevice saw '%s' / '%s'", ge_init_seen_dev, ge_activate_seen_dev);
+    if (ge_save_state_count != save_before)
+        error("GEaddDevice unexpectedly called GEinitDisplayList");
+    int devnum4 = GEdeviceNumber(gdd4);
+    if (devnum4 != 4)
+        error("expected devnum4 == 4, got %d", devnum4);
+    SEXP devs = Rf_findVarInFrame(R_BaseEnv, install(".Devices"));
+    SEXP dev4_entry = Rf_elt(devs, 4);
+    if (TYPEOF(dev4_entry) != STRSXP || strcmp(CHAR(STRING_ELT(dev4_entry, 0)), "preset_direct") != 0)
+        error(".Devices[[5]] did not record preset_direct");
+
+    /* 5. GEdestroyDevDesc: null-safe, calls GE_FinaliseState, does NOT call dev->close or touch device table */
+    GEdestroyDevDesc(NULL);
+    int num_before = NumDevices();
+    int cur_before = curDevice();
+    int close_before = ge_close_count;
+    int fin_before = ge_finalise_count;
+
+    pGEDevDesc standalone = make_mock_device(0);
+    GESystemDesc *sd = (GESystemDesc *) calloc(1, sizeof(GESystemDesc));
+    sd->callback = mock_ge_system_cb;
+    sd->systemSpecific = &ge_sys_marker_val;
+    standalone->gesd[0] = sd;
+    GEdestroyDevDesc(standalone);
+
+    if (ge_finalise_count != fin_before + 1)
+        error("GEdestroyDevDesc did not call GE_FinaliseState");
+    if (ge_close_count != close_before)
+        error("GEdestroyDevDesc must NOT call dev->close");
+    if (NumDevices() != num_before || curDevice() != cur_before)
+        error("GEdestroyDevDesc mutated device table");
+
+    /* Clean up open mock devices and unregister system */
+    GEkillDevice(gdd4);
+    GEkillDevice(gdd3);
+    GEkillDevice(gdd2);
+    GEkillDevice(gdd1);
+    GEunregisterSystem(sys_idx);
+
+    if (NumDevices() != 1 || curDevice() != 0)
+        error("devices not cleaned up: NumDevices=%d curDevice=%d", NumDevices(), curDevice());
+    if (ge_close_count != 4)
+        error("expected 4 close calls, got %d", ge_close_count);
+
+    return ScalarLogical(TRUE);
+}
+
+SEXP rt_ge_add_null_device(SEXP mode)
+{
+    int m = asInteger(mode);
+    if (m == 0)
+        GEaddDevice(NULL);
+    else if (m == 1)
+        GEaddDevice2(NULL, "null_test");
+    else
+        GEaddDevice2f(NULL, "null_test", "/tmp/x");
+    return R_NilValue;
+}
+
+static void call_check_available(void *data)
+{
+    (void) data;
+    R_CheckDeviceAvailable();
+}
+
+static void call_add_overflow_device(void *data)
+{
+    (void) data;
+    pGEDevDesc gdd = make_mock_device(1);
+    GEaddDevice2(gdd, "slot63_overflow");
+}
+
+SEXP rt_ge_slot63_lifecycle_test(void)
+{
+    ge_close_count = 0;
+    if (NumDevices() != 1)
+        error("expected clean start with NumDevices == 1, got %d", NumDevices());
+    if (!R_CheckDeviceAvailableBool())
+        error("expected R_CheckDeviceAvailableBool() == TRUE at start");
+
+    pGEDevDesc devs[62];
+    for (int i = 0; i < 62; i++) {
+        if (!R_CheckDeviceAvailableBool())
+            error("expected available at i=%d (NumDevices=%d)", i, NumDevices());
+        R_CheckDeviceAvailable();
+        devs[i] = make_mock_device(1);
+        char name[32];
+        snprintf(name, sizeof(name), "dev_%d", i + 1);
+        GEaddDevice2(devs[i], name);
+    }
+
+    /* Now 62 real devices + null device => NumDevices == 63 == R_MaxDevices - 1 */
+    if (NumDevices() != 63)
+        error("expected NumDevices == 63, got %d", NumDevices());
+    if (R_CheckDeviceAvailableBool())
+        error("expected R_CheckDeviceAvailableBool() == FALSE at 62 real devices (NumDevices == 63)");
+    if (R_ToplevelExec(call_check_available, NULL))
+        error("expected R_CheckDeviceAvailable() to error at NumDevices == 63");
+
+    /* Skipping R_CheckDeviceAvailable: slot 63 is allocated, then killed (dev->close runs) and errors */
+    int close_before = ge_close_count;
+    if (R_ToplevelExec(call_add_overflow_device, NULL))
+        error("expected GEaddDevice2 into slot 63 to error");
+    if (ge_close_count != close_before + 1)
+        error("expected slot 63 overflow device's close hook to run (before=%d, after=%d)", close_before, ge_close_count);
+    if (NumDevices() != 63)
+        error("expected NumDevices restored to 63 after slot 63 overflow, got %d", NumDevices());
+    if (curDevice() != 1)
+        error("expected curDevice restored to 1 after slot 63 overflow, got %d", curDevice());
+
+    char cur_dev_name[128], cur_dev_fp[128];
+    capture_dot_device(cur_dev_name, sizeof(cur_dev_name), cur_dev_fp, sizeof(cur_dev_fp));
+    if (strcmp(cur_dev_name, "dev_1") != 0)
+        error("expected .Device restored to 'dev_1', got '%s'", cur_dev_name);
+
+    /* Close all 62 devices */
+    for (int i = 61; i >= 0; i--) {
+        GEkillDevice(devs[i]);
+    }
+    if (NumDevices() != 1 || !R_CheckDeviceAvailableBool())
+        error("expected clean teardown after closing 62 devices");
+
+    return ScalarLogical(TRUE);
+}
+
+SEXP rt_ge_glyph_accessors_test(SEXP glyph_info, SEXP glyphs_no_rot, SEXP glyph_font)
+{
+    SEXP glyphs = R_GE_glyphInfoGlyphs(glyph_info);
+    SEXP fonts = R_GE_glyphInfoFonts(glyph_info);
+    if (glyphs != VECTOR_ELT(glyph_info, 0))
+        error("R_GE_glyphInfoGlyphs mismatch");
+    if (fonts != VECTOR_ELT(glyph_info, 1))
+        error("R_GE_glyphInfoFonts mismatch");
+
+    if (R_GE_glyphID(glyphs) != VECTOR_ELT(glyphs, 0))
+        error("R_GE_glyphID mismatch");
+    if (R_GE_glyphX(glyphs) != VECTOR_ELT(glyphs, 1))
+        error("R_GE_glyphX mismatch");
+    if (R_GE_glyphY(glyphs) != VECTOR_ELT(glyphs, 2))
+        error("R_GE_glyphY mismatch");
+    if (R_GE_glyphFont(glyphs) != VECTOR_ELT(glyphs, 3))
+        error("R_GE_glyphFont mismatch");
+    if (R_GE_glyphSize(glyphs) != VECTOR_ELT(glyphs, 4))
+        error("R_GE_glyphSize mismatch");
+    if (R_GE_glyphColour(glyphs) != VECTOR_ELT(glyphs, 5))
+        error("R_GE_glyphColour mismatch");
+    if (R_GE_glyphRotation(glyphs) != VECTOR_ELT(glyphs, 6))
+        error("R_GE_glyphRotation mismatch");
+
+    if (R_GE_hasGlyphRotation(glyphs) != TRUE)
+        error("expected R_GE_hasGlyphRotation(glyphs) == TRUE");
+    if (R_GE_hasGlyphRotation(glyphs_no_rot) != FALSE)
+        error("expected R_GE_hasGlyphRotation(glyphs_no_rot) == FALSE");
+
+    if (R_GE_glyphFontNumVar(glyph_font) != 2)
+        error("expected 2 font vars, got %d", R_GE_glyphFontNumVar(glyph_font));
+    if (strcmp(R_GE_glyphFontVarAxis(glyph_font, 0), "wght") != 0)
+        error("axis 0 mismatch");
+    if (strcmp(R_GE_glyphFontVarAxis(glyph_font, 1), "wdth") != 0)
+        error("axis 1 mismatch");
+    if (R_GE_glyphFontVarValue(glyph_font, 0) != 700.0)
+        error("value 0 mismatch");
+    if (R_GE_glyphFontVarValue(glyph_font, 1) != 100.5)
+        error("value 1 mismatch");
+
+    return ScalarLogical(TRUE);
+}
+
+SEXP rt_ge_glyph_font_var_axis(SEXP glyph_font, SEXP idx)
+{
+    return mkString(R_GE_glyphFontVarAxis(glyph_font, asInteger(idx)));
+}
+
+SEXP rt_ge_glyph_font_var_value(SEXP glyph_font, SEXP idx)
+{
+    return ScalarReal(R_GE_glyphFontVarValue(glyph_font, asInteger(idx)));
+}
+
+SEXP rt_ge_glyph_id_call(SEXP glyphs)
+{
+    return R_GE_glyphID(glyphs);
+}
+
+SEXP rt_ge_glyph_rotation_call(SEXP glyphs)
+{
+    return R_GE_glyphRotation(glyphs);
+}
+
+/* Bypass R's names<- padding to test R_GE_glyphFontVarAxis bounds check on short names. */
+SEXP rt_ge_set_raw_short_names(SEXP x, SEXP short_names)
+{
+    SEXP attr = PROTECT(CONS(short_names, R_NilValue));
+    SET_TAG(attr, R_NamesSymbol);
+    SET_ATTRIB(x, attr);
+    UNPROTECT(1);
+    return x;
 }

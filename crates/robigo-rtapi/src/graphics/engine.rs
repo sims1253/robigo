@@ -340,6 +340,12 @@ const LINE_TYPES: &[(&str, c_int)] = &[
 
 // ---- Drawing primitives (plain extern "C" to preserve C scan segment) -------
 
+// R: engine.c:R_GE_getVersion
+#[unsafe(no_mangle)]
+pub extern "C" fn R_GE_getVersion() -> c_int {
+    R_GE_VERSION
+}
+
 // R: engine.c:R_GE_checkVersionOrDie
 #[unsafe(no_mangle)]
 pub extern "C" fn R_GE_checkVersionOrDie(version: c_int) {
