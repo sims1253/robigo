@@ -275,12 +275,19 @@ pub fn do_nchar(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out:
     // measuring; when `OutDec` warns, coerce REALSXP/CPLXSXP eagerly under
     // `&mut Cx` so `EncodeRealDrop0`/`EncodeComplex` warnings fire here.
     cx.scope(|cx, s| {
-        let sx =
-            if matches!(x.bind(cx).sexptype(), REALSXP | CPLXSXP) && cx.decimal_mark_warning(&cx.out_dec()).is_some() {
-                s.capture(cx, |cx, o| crate::coerce::vector::atomic_to_strings(cx, x, false, o))?
-            } else {
-                x
-            };
+        let (ty_x, is_pkg_altrep, has_attr) = {
+            let r = x.bind(cx);
+            (r.sexptype(), r.needs_rooted_altrep(), attrib::has_attrib(r))
+        };
+        let sx = if !is_pkg_altrep
+            && matches!(ty_x, REALSXP | CPLXSXP)
+            && cx.decimal_mark_warning(&cx.out_dec()).is_some()
+        {
+            let snap = (ty_x == REALSXP && !has_attr).then(|| (cx.out_dec(), cx.scipen()));
+            s.capture(cx, |cx, o| crate::coerce::vector::atomic_to_strings_mode(cx, x, false, snap, o))?
+        } else {
+            x
+        };
         // allocVector(INTSXP, len), then the counts into it: an element GNU R
         // cannot count ends the attempt with its error, raised after it
         cx.build_with(out, |cx| {
@@ -2411,4 +2418,43 @@ pub fn do_strtrim(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
     })?;
     shallow_duplicate_attrib(cx, res, x)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use robigo_rtcore::{Hooks, OwnedIsolate};
+    use std::cell::RefCell;
+
+    thread_local! {
+        static WARNS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn reset_outdec_on_warn(cx: &mut Cx, _call: Option<Root<'_>>, msg: &[u8]) -> RResult<()> {
+        WARNS.with(|w| w.borrow_mut().push(String::from_utf8_lossy(msg).into_owned()));
+        cx.set_out_dec(b".");
+        Ok(())
+    }
+
+    #[test]
+    fn nchar_bare_real_keeps_snapshot_outdec_when_handler_mutates() {
+        WARNS.with(|w| w.borrow_mut().clear());
+        let mut iso = OwnedIsolate::new();
+        let cx = iso.cx();
+        cx.install_hooks(Hooks { warning: reset_outdec_on_warn, ..Hooks::default() });
+        cx.set_out_dec(b".1.");
+        cx.scope(|cx, s| {
+            let x =
+                s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&[1.5f64, 2.5f64])?.finish().into()))).unwrap();
+            let ty = s.capture(cx, |cx, o| cx.build(o, |cx| cx.mk_string(b"chars", Encoding::Native))).unwrap();
+            let allow_na =
+                s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&[Lgl::FALSE])?.finish().into()))).unwrap();
+            let nil = s.root(cx, cx.nil());
+            let args = s.args(cx, &[x.bind(cx), ty.bind(cx), allow_na.bind(cx)], None);
+            let out = s.capture(cx, |cx, o| do_nchar(cx, nil, args, nil, o)).unwrap();
+            let iv = out.bind(cx).as_vector::<i32>().unwrap();
+            assert_eq!(iv.as_slice().unwrap(), &[5, 5]);
+        });
+        WARNS.with(|w| assert_eq!(w.borrow().len(), 2));
+    }
 }

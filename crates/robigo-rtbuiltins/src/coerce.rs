@@ -77,23 +77,12 @@ pub fn lgl_string(x: i32) -> Option<&'static [u8]> {
 
 // R: coerce.c:StringFromComplex
 pub fn complex_string_scipen(out: &mut Vec<u8>, x: robigo_rtcore::Rcomplex, dec: &[u8], scipen: i32) -> bool {
-    complex_string_scipen_parts(out, x, dec, dec, scipen)
-}
-
-// R: coerce.c:StringFromComplex, printutils.c:EncodeComplex
-pub fn complex_string_scipen_parts(
-    out: &mut Vec<u8>,
-    x: robigo_rtcore::Rcomplex,
-    dec_r: &[u8],
-    dec_i: &[u8],
-    scipen: i32,
-) -> bool {
     let pp = PrintParams { digits: 15, scipen, ..PrintParams::DEFAULT };
     let (fr, fi) = num::format_complex(&[(x.r, x.i)], 0, &pp);
     if robigo_text::is_na(x.r) || robigo_text::is_na(x.i) {
         return false;
     }
-    num::encode_complex_parts(out, (x.r, x.i), fr, fi, dec_r, dec_i, &pp);
+    num::encode_complex(out, (x.r, x.i), fr, fi, dec, &pp);
     true
 }
 
