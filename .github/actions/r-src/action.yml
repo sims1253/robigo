@@ -1,0 +1,30 @@
+# GNU R 4.6.2's pinned sources: robigo-rt binds base's R code from them
+# (crates/robigo-rt/src/base.rs). Restores the cached tarball
+# (~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz), optionally verifies and
+# extracts it with scripts/r-src.sh, and on main when save=true saves the
+# tarball after a cache miss.
+name: r-src
+description: Restore, verify, and extract the pinned GNU R 4.6.2 sources
+inputs:
+  save:
+    description: save the tarball on main when missed (set on producer jobs)
+    default: "false"
+  extract:
+    description: run scripts/r-src.sh to verify and extract (false restores only the tarball)
+    default: "true"
+runs:
+  using: composite
+  steps:
+    - id: restore
+      uses: actions/cache/restore@v6
+      with:
+        path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
+        key: r-4.6.2-tarball
+    - if: inputs.extract == 'true'
+      shell: bash
+      run: scripts/r-src.sh
+    - if: inputs.save == 'true' && steps.restore.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+      uses: actions/cache/save@v6
+      with:
+        path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
+        key: r-4.6.2-tarball

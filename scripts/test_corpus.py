@@ -326,11 +326,14 @@ class PinTests(unittest.TestCase):
     def test_ci_names_the_pinned_oracles(self):
         import re
         ci = Path(corpus.ROOT, ".github", "workflows", "ci.yml").read_text()
+        r_src = Path(corpus.ROOT, ".github", "actions", "r-src", "action.yml").read_text()
         pins = corpus.pins()
         rt = pins["rt"]
         # the rt oracle image (scripts/ci-image.sh's output) and its sources
         self.assertEqual(set(re.findall(r"image_oracle_(\w+)", ci)), {rt.replace(".", "_")})
-        self.assertEqual(set(re.findall(r"r-(\d+\.\d+\.\d+)-tarball", ci)), {rt})
+        self.assertEqual(set(re.findall(r"r-(\d+\.\d+\.\d+)-tarball", r_src)), {rt})
+        self.assertEqual(set(re.findall(r"R-(\d+\.\d+\.\d+)\.tar\.gz", r_src)), {rt})
+        self.assertIn("./.github/actions/r-src", ci)
 
 
 class RatchetTests(unittest.TestCase):

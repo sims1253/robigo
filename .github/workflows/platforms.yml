@@ -4,7 +4,7 @@
 #
 #   gh workflow run platforms.yml --ref <branch> -f runner=macos-15
 #   gh workflow run platforms.yml --ref <branch> -f runner=ubuntu-24.04-arm \
-#     -f packages="robigo-runtime" -f conformance=tests/r/strings
+#     -f packages="robigo-rt" -f conformance=tests/r/strings
 #   gh run watch && gh run view --log-failed
 #
 # `-f suite=full` (Linux runners) runs what CI's x86_64 jobs check instead,
@@ -155,10 +155,6 @@ jobs:
         with:
           key: platforms-macos-dist
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/cache/restore@v6
-        with:
-          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
-          key: r-4.6.2-tarball
       - name: Runtime crate unit tests (heap, inputs, rtcore, rtbuiltins)
         run: cargo test --locked --profile quick -p robigo-heap -p robigo-inputs -p robigo-rtcore -p robigo-rtbuiltins --lib
       - name: Build release robigo binary and libR.dylib
@@ -181,8 +177,7 @@ jobs:
               exit 1
             fi
           done
-      - name: GNU R 4.6.2 sources
-        run: scripts/r-src.sh
+      - uses: ./.github/actions/r-src
       - name: Build standalone macOS tarball (scripts/dist.sh)
         run: |
           target=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
@@ -262,10 +257,9 @@ jobs:
             -p robigo-heap -p robigo-inputs -p robigo-rtcore --lib
           cargo test --locked --profile quick --target x86_64-pc-windows-gnu \
             -p robigo-rtapi --lib
-      - uses: actions/cache/restore@v6
+      - uses: ./.github/actions/r-src
         with:
-          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
-          key: r-4.6.2-tarball
+          extract: "false"
       - name: Build relocatable Windows x86_64 release archive (scripts/windows-dist.sh)
         shell: msys2 {0}
         run: |
@@ -312,12 +306,7 @@ jobs:
         with:
           key: platforms-full
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/cache/restore@v6
-        with:
-          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
-          key: r-4.6.2-tarball
-      - name: GNU R 4.6.2 sources
-        run: scripts/r-src.sh
+      - uses: ./.github/actions/r-src
       # Off x86_64, Debian's system liblapack3 was built with FMA contraction
       # on (changing the last bit of matrix results); build the oracle-matching
       # reference LAPACK 3.12.1 with -ffp-contract=off and export ROBIGO_LAPACK.
