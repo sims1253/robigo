@@ -6,7 +6,7 @@
     scripts/perf.py run [--metric instr|time|both|cache] [--runtime robigo|gnur|both]
                         [--suite S] [--filter RE] [--jobs N] [--out FILE]
                         [--measure-startup]
-    scripts/perf.py startup [--metric instr|time|both] [--runtime robigo|gnur|both]
+    scripts/perf.py startup [--metric instr|time|both|cache] [--runtime robigo|gnur|both]
                             [--packages utils,stats] [--robigo BIN] [--out FILE]
     scripts/perf.py compare BASE.json NEW.json [--threshold PCT]
     scripts/perf.py recheck BASE.json NEW.json [--robigo BIN]   # compare, re-measuring what is slower
@@ -470,8 +470,11 @@ def cmd_run(a):
         if isinstance(oracle_doc, dict) and isinstance(oracle_doc.get("startup"), dict):
             for pk in pks:
                 gn_s = extract_startup_entry(oracle_doc["startup"], "gnur", pk)
-                if gn_s is not None and "gnur" not in startup.setdefault(pk, {}):
-                    startup[pk]["gnur"] = gn_s
+                cur_gn = extract_startup_entry(startup, "gnur", pk)
+                cur_failed = cur_gn is None or "error" in cur_gn or cur_gn.get("status", 0) != 0
+                gn_ok = gn_s is not None and "error" not in gn_s and gn_s.get("status", 0) == 0
+                if gn_ok and cur_failed:
+                    startup.setdefault(pk, {})["gnur"] = gn_s
         doc["startup"] = startup
     if a.filter or a.suite or getattr(a, "shard", None):
         # A narrowed run (pull requests, scripts/perf-select.py, --shard): the
@@ -484,6 +487,15 @@ def cmd_run(a):
             old = json.load(f)
         for k, v in old.get("results", {}).items():
             doc["results"].setdefault(k, {}).update({rt: x for rt, x in v.items() if rt not in doc["results"][k]})
+        old_startup = old.get("startup")
+        if isinstance(old_startup, dict) and old_startup:
+            merged_startup = doc.setdefault("startup", {})
+            for pk, v in old_startup.items():
+                if isinstance(v, dict) and isinstance(merged_startup.get(pk), dict):
+                    for rt, x in v.items():
+                        merged_startup[pk].setdefault(rt, x)
+                else:
+                    merged_startup.setdefault(pk, v)
     with open(out, "w") as f:
         json.dump(doc, f, indent=1, sort_keys=True)
     report(doc, False)
@@ -1594,7 +1606,7 @@ def main():
                    help="also measure `--vanilla -e 1` startup baselines with matching R_DEFAULT_PACKAGES")
     p.add_argument("--quiet", action="store_true")
     p = sub.add_parser("startup", help="measure `--vanilla -e 1` startup baseline(s) for steady-state reporting")
-    p.add_argument("--metric", choices=["instr", "time", "both"], default="instr")
+    p.add_argument("--metric", choices=["instr", "time", "both", "cache"], default="instr")
     p.add_argument("--runtime", choices=["robigo", "gnur", "both"], default="both")
     p.add_argument("--packages", action="append",
                    help="R_DEFAULT_PACKAGES value (repeatable; default: utils,stats)")

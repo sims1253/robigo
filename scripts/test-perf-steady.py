@@ -99,7 +99,7 @@ class ReportSteadyStateTests(unittest.TestCase):
                 }
             },
             "results": {
-                # compute-dominated: ro=100M/250M=20%? No, ro start=50M/250M=20.0%, gn start=100M/1000M=10.0%
+                # compute-dominated: ro start=50M/250M=20.0%, gn start=100M/1000M=10.0%
                 # steady: ro=200M, gn=900M => 200/900 = 0.2222; e2e: 250/1000 = 0.25
                 "robigo/compute": {
                     "robigo": {"instr": 250_000_000, "status": 0},
@@ -281,6 +281,91 @@ class MeasureStartupTests(unittest.TestCase):
             doc = json.loads(out_path.read_text())
             self.assertEqual(doc["startup"]["utils,stats"]["robigo"]["instr"], 10)
             self.assertEqual(doc["startup"]["utils,stats"]["gnur"]["instr"], 55)
+
+    def test_cmd_run_inherits_gnur_startup_from_oracle_when_local_failed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            oracle_path = Path(tmp) / "oracle.json"
+            oracle_path.write_text(json.dumps({
+                "startup": {"utils,stats": {"gnur": {"instr": 55, "status": 0}}},
+                "results": {"robigo/case": {"gnur": {"instr": 200, "status": 0, "out": ""}}},
+            }))
+            for label, local_gn in (
+                ("error", {"error": "Rscript not found", "default_packages": "utils,stats"}),
+                ("nonzero", {"instr": 99, "status": 1, "default_packages": "utils,stats"}),
+            ):
+                with self.subTest(label=label):
+                    out_path = Path(tmp) / f"perf-{label}.json"
+                    args = SimpleNamespace(
+                        suite=None, filter=None, robigo="binary", runtime="both",
+                        jobs=1, metric="instr", runs=1, timeout=1,
+                        quiet=True, out=str(out_path), merge=False, oracle=str(oracle_path),
+                        measure_startup=True,
+                    )
+                    local_startup = {
+                        "utils,stats": {
+                            "robigo": {"instr": 10, "status": 0},
+                            "gnur": local_gn,
+                        }
+                    }
+                    with patch.object(perf, "programs", return_value=[("robigo/case", "robigo", "1", "utils,stats")]), \
+                         patch.object(perf, "robigo_path", return_value="binary"), \
+                         patch.object(perf, "run_one", return_value={"instr": 100, "out": "", "status": 0}), \
+                         patch.object(perf, "measure_startup_baselines", return_value=local_startup), \
+                         redirect_stdout(io.StringIO()), \
+                         patch("sys.stderr", io.StringIO()):
+                        perf.cmd_run(args)
+                    doc = json.loads(out_path.read_text())
+                    self.assertEqual(doc["startup"]["utils,stats"]["robigo"]["instr"], 10)
+                    self.assertEqual(doc["startup"]["utils,stats"]["gnur"], {"instr": 55, "status": 0})
+
+    def test_cmd_run_merge_preserves_startup_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "perf.json"
+            out_path.write_text(json.dumps({
+                "metric": "instr",
+                "results": {
+                    "robigo/case": {"gnur": {"instr": 200, "status": 0, "out": ""}},
+                },
+                "startup": {
+                    "utils,stats": {
+                        "robigo": {"instr": 11, "status": 0},
+                        "gnur": {"instr": 55, "status": 0},
+                    },
+                    "base": {
+                        "gnur": {"instr": 44, "status": 0},
+                    },
+                },
+            }))
+            args = SimpleNamespace(
+                suite=None, filter=None, robigo="binary", runtime="robigo",
+                jobs=1, metric="instr", runs=1, timeout=1,
+                quiet=True, out=str(out_path), merge=True, oracle=None,
+                measure_startup=True,
+            )
+            with patch.object(perf, "programs", return_value=[("robigo/case", "robigo", "1", "utils,stats")]), \
+                 patch.object(perf, "robigo_path", return_value="binary"), \
+                 patch.object(perf, "run_one", return_value={"instr": 100, "out": "", "status": 0}), \
+                 patch.object(perf, "measure_startup_baselines", return_value={"utils,stats": {"robigo": {"instr": 10, "status": 0}}}), \
+                 redirect_stdout(io.StringIO()), \
+                 patch("sys.stderr", io.StringIO()):
+                perf.cmd_run(args)
+            doc = json.loads(out_path.read_text())
+            self.assertEqual(doc["startup"]["utils,stats"]["robigo"]["instr"], 10)
+            self.assertEqual(doc["startup"]["utils,stats"]["gnur"]["instr"], 55)
+            self.assertEqual(doc["startup"]["base"]["gnur"]["instr"], 44)
+
+            # Without --measure-startup, --merge still preserves prior startup entries.
+            args_no_measure = SimpleNamespace(**{**vars(args), "measure_startup": False})
+            with patch.object(perf, "programs", return_value=[("robigo/case", "robigo", "1", "utils,stats")]), \
+                 patch.object(perf, "robigo_path", return_value="binary"), \
+                 patch.object(perf, "run_one", return_value={"instr": 90, "out": "", "status": 0}), \
+                 redirect_stdout(io.StringIO()), \
+                 patch("sys.stderr", io.StringIO()):
+                perf.cmd_run(args_no_measure)
+            doc2 = json.loads(out_path.read_text())
+            self.assertEqual(doc2["startup"]["utils,stats"]["robigo"]["instr"], 10)
+            self.assertEqual(doc2["startup"]["utils,stats"]["gnur"]["instr"], 55)
+            self.assertEqual(doc2["startup"]["base"]["gnur"]["instr"], 44)
 
 
 if __name__ == "__main__":
