@@ -98,6 +98,46 @@ paths = [
 mode = "light"
 
 [[rules]]
+name = "non-ci-workflows"
+# Non-CI workflow definitions that neither ci.yml nor scripts/test-rt-ci.py
+# inspect. ci.yml and packages.yml stay in `package-gate-inputs` above, and
+# nightly.yml / platforms.yml fall through to `gates-and-infra` (full CI) so
+# `rt` runs scripts/test-rt-ci.py's invariants against them.
+paths = [
+  ".github/workflows/agent-context.yml",
+  ".github/workflows/pr-delta.yml",
+  ".github/workflows/publish.yml",
+]
+mode = "light"
+
+[[rules]]
+name = "lint-only-tests"
+# Python test suites run exclusively by scripts/lint-job.sh (the `lint` job,
+# which runs on every pull request including light runs) and never imported by
+# heavy or rt jobs.
+paths = [
+  "scripts/test-scratch.py",
+  "scripts/test-rt-bc-mutate.py",
+  "scripts/test_corpus.py",
+  "scripts/test-oracle-diff.py",
+  "scripts/test-check-sexp-safety.py",
+  "scripts/test-check-address-keys.py",
+  "scripts/test-check-start-inputs.py",
+  "scripts/test-check-exports.py",
+  "scripts/test-wall13.py",
+  "scripts/test-pgo-build.py",
+  "scripts/test-prune-target.py",
+  "scripts/test-heap-image-mutate.py",
+  "scripts/test-readme-claims.py",
+  "scripts/test-script-modes.py",
+  "scripts/test-platform-report.py",
+  "scripts/test-wasi-conformance.py",
+  "scripts/test-publish-crates.py",
+  "scripts/test-dist.py",
+]
+mode = "light"
+
+[[rules]]
 name = "gates-and-infra"
 # Gate scripts, benchmarks and CI: conservative, run every heavy job (a
 # script may be used by a gate).
@@ -108,3 +148,40 @@ paths = [
 ]
 mode = "full"
 runtime = false
+
+[perf]
+# On a pull request (when mode = "full" and not stacked), `perf-base`, `perf`,
+# and `perf-rt` run only when the PR carries any label below OR touches any
+# path matching `paths` / `planned` (or on fail-safe fallback). `main` pushes
+# and `workflow_dispatch` always run perf. ci.yml keeps bare `pull_request:`
+# (without `labeled`, avoiding spurious concurrency cancellations from bot
+# labels like `size:*`), so adding `perf` takes effect on the next push or
+# manual `workflow_dispatch`.
+labels = ["perf"]
+paths = [
+  "crates/robigo-rt/src/native_jit/**",
+  "crates/robigo-rt/src/vm.rs",
+  "crates/robigo-heap/**",
+  "benchmarks/**",
+  "scripts/perf*",
+  "scripts/test-perf*",
+  "scripts/rss.py",
+  "scripts/test-rss.py",
+  "scripts/rt-startup.py",
+  "scripts/test-rt-startup.py",
+  "scripts/wall-check.py",
+  "scripts/idiom-vs-r.py",
+  "scripts/gnur-stock.sh",
+  "scripts/callgrind-diff.py",
+  "scripts/test-callgrind-diff.py",
+  "scripts/history.py",
+  "scripts/test-history.py",
+  ".github/ci-image/oracle*",
+  ".github/workflows/ci.yml",
+  "scripts/ci-select.py",
+  "scripts/ci-selection.toml",
+  "scripts/test-ci-select.py",
+]
+planned = [
+  "crates/robigo-rt/src/vm/**",
+]
