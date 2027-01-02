@@ -875,7 +875,11 @@ fn opt_tier_logic_with_real_operands_deopts_safely_under_verify() {
     assert_eq!(got, expected);
 
     let materialize = std::env::var("ROBIGO_MATERIALIZE").is_ok_and(|v| !v.is_empty() && v != "0");
-    if !materialize {
+    // Under `ROBIGO_GCTORTURE=1`, allocations leave a safepoint pending on
+    // entry to `opt_tier::try_call_contextual`, which retries in the VM before
+    // compiling the second specialized version.
+    let gc_torture = std::env::var("ROBIGO_GCTORTURE").is_ok_and(|v| !v.is_empty() && v != "0");
+    if !materialize && !gc_torture {
         let opt_versions = robigo_rt::prims::state(jit.cx()).feedback.total_opt_versions();
         assert!(opt_versions >= 2, "expected >= 2 specialized opt-tier versions (Real and Lgl), got {opt_versions}");
         let st = native_jit::stats(jit.cx());
