@@ -25,7 +25,7 @@ flate2.workspace = true
 zlib-rs = { version = "0.6", default-features = false, features = ["std", "rust-allocator"] }
 bzip2 = "0.6"
 liblzma = "0.4"
-libc = "0.2"
+libc = { workspace = true }
 memchr.workspace = true
 # Tier 1 native JIT on the IR (docs/g3.md §9.2, M6): the `jit` feature.
 cranelift-codegen = { workspace = true, optional = true }
@@ -36,7 +36,7 @@ cranelift-native = { workspace = true, optional = true }
 
 [build-dependencies]
 # libdeflate's decompressor (this crate's vendor/libdeflate), build.rs
-cc = "1"
+cc = { workspace = true }
 
 [dev-dependencies]
 # Activate `test-support` fault-injection hooks only when building tests.
