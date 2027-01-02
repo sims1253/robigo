@@ -1595,6 +1595,36 @@ fn rscript_default_packages_overrides_env_and_attaches_requested() {
     assert!(out_s.contains("\"package:utils\""), "missing package:utils in {out_s:?}");
     assert!(!out_s.contains("package:stats"), "unexpected package:stats in {out_s:?}");
     assert!(!out_s.contains("package:methods"), "unexpected package:methods in {out_s:?}");
+
+    // Under FrontEnd::R, --default-packages= is NOT recognized (GNU R only
+    // handles it in Rscript.c): warns unknown option and leaves packages unchanged.
+    let (out, err, status) = run_env(
+        &dir,
+        &["--r-front", "--default-packages=NULL", "--vanilla", "-e", "print(search())"],
+        None,
+        &[("R_DEFAULT_PACKAGES", "utils")],
+    );
+    let out_s = String::from_utf8_lossy(&out);
+    let err_s = String::from_utf8_lossy(&err);
+    assert_eq!(status, 0, "stdout={out_s:?}\nstderr={err_s:?}");
+    assert!(err_s.is_empty(), "stderr={err_s:?}");
+    assert!(out_s.contains("WARNING: unknown option '--default-packages=NULL'\n"), "{out_s:?}");
+    assert!(out_s.contains("\"package:utils\""), "R front end must ignore --default-packages=NULL: {out_s:?}");
+}
+
+#[test]
+fn rscript_dash_runs_stdin_with_trailing_args() {
+    let dir = std::env::temp_dir().join(format!("robigo-rt-rscript-dash-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("stdin.R");
+    std::fs::write(&script, b"cat(paste(commandArgs(TRUE), collapse = ','), '\\n', sep = '')\n").unwrap();
+    let (out, err, status) = run(&dir, &["--rscript-front", "--vanilla", "-", "--foo", "bar"], Some("stdin.R"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let out_s = String::from_utf8_lossy(&out);
+    let err_s = String::from_utf8_lossy(&err);
+    assert_eq!(status, 0, "stdout={out_s:?}\nstderr={err_s:?}");
+    assert_eq!(out_s, "--foo,bar\n");
+    assert!(err_s.is_empty(), "stderr={err_s:?}");
 }
 
 const EXPECTED_RSCRIPT_USAGE: &str = concat!(

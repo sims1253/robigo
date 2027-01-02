@@ -157,7 +157,7 @@ fn usage(name: &str, front: FrontEnd) -> String {
              \x20 -s, --no-echo, --slave    Run as quietly as possible\n\
              \x20 --interactive             Force an interactive session\n\
              \x20 --no-readline             Don't use readline for command-line editing\n\
-             \x20 -f FILE, --file=FILE      Take input from FILE ('-' for stdin)\n\
+             \x20 -f FILE, --file=FILE      Take input from FILE\n\
              \x20 -e EXPR                   Execute EXPR and exit\n\
              \x20 --default-packages=LIST   Comma-separated packages to attach on startup, or 'NULL'\n\
              \x20 --args                    Pass remaining arguments to commandArgs()\n\
@@ -1260,6 +1260,7 @@ fn run(
     let mut file = None;
     // -f FILE or --file=FILE: None for stdin (`-f -`)
     let mut r_file: Option<Option<std::ffi::OsString>> = None;
+    let mut rscript_stdin = false;
     let (mut quiet, mut no_echo) = (false, false);
     let mut save_action: Option<robigo_rt::repl::SaveAction> = None;
     // --verbose before the script: R's R_Verbose, or Rscript's own
@@ -1369,7 +1370,8 @@ fn run(
                 no_echo = true;
                 quiet = true;
             }
-            _ if b.starts_with(b"--default-packages=") => {
+            _ if !r_front && b.starts_with(b"--default-packages=") => {
+                // R: unix/Rscript.c:main (R itself does not accept --default-packages=)
                 default_packages = Some(b[b"--default-packages=".len()..].to_vec());
             }
             _ if matches!(
@@ -1386,6 +1388,14 @@ fn run(
             // R: the rest are commandArgs()'s, whatever the mode (an
             // Rscript's FILE ends the options before it)
             b"--args" => break,
+            // R: unix/Rscript.c:main breaks the option loop on bare `-` and
+            // passes `--no-echo --no-restore --file=- [--args ...]` to R.
+            b"-" if rscript_front && exprs.is_empty() && file.is_none() && r_file.is_none() => {
+                r_file = Some(None);
+                rscript_stdin = true;
+                save_action.get_or_insert(robigo_rt::repl::SaveAction::NoSave);
+                break;
+            }
             _ if (r_front || r_file.is_some() || (rscript_front && exprs.is_empty() && file.is_none()))
                 && b.starts_with(b"-") =>
             {
@@ -1428,7 +1438,7 @@ fn run(
         interactive = dap_mode.is_none() && (force_interactive || robigo_inputs::is_terminal(0));
         r_file = Some(None);
     }
-    let r_mode = r_front || r_file.is_some();
+    let r_mode = r_front || (!rscript_stdin && r_file.is_some());
     // Rscript runs R with --no-echo; R -f echoes unless told not to
     let echo = r_mode && !no_echo;
     let mut stdin = false;
