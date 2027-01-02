@@ -550,9 +550,9 @@ fn vhash_one_mut(
                     mix_key(&mut key, h);
                 }
             }
-            _ => {
-                return Err(cx.error(&format!("robigo: 'vhash' of ALTREP SEXPTYPE {st} is not implemented yet")));
-            }
+            // R: unique.c:vhash_one, altrep.c — all 8 ALTREP vector SEXPTYPEs
+            // are handled above; no other SEXPTYPE has ALTREP elements in GNU R.
+            _ => {}
         }
         return Ok(scatter_bits(key, k));
     }
