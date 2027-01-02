@@ -39,8 +39,9 @@ impl Drop for TempDir {
 fn run_rt_with_pkgs(cache: &Path, default_pkgs: Option<&str>, args: &[&str], env: &[(&str, &str)]) -> Output {
     let mut cmd = db_tree::command_for(&rt_bin());
     db_tree::without_modes(&mut cmd);
+    // db_tree::command_for already strips USER_VARS (R_HOME,
+    // R_DEFAULT_PACKAGES, R_ENVIRON*, R_PROFILE*).
     for v in [
-        "R_HOME",
         "R_SHARE_DIR",
         "R_INCLUDE_DIR",
         "R_DOC_DIR",
@@ -52,12 +53,7 @@ fn run_rt_with_pkgs(cache: &Path, default_pkgs: Option<&str>, args: &[&str], env
         "ROBIGO_START_IMAGE_DEBUG",
         "ROBIGO_START_IMAGE_WRITE_TREE",
         "ROBIGO_GC_MOVE",
-        "R_DEFAULT_PACKAGES",
         "R_ENABLE_JIT",
-        "R_ENVIRON",
-        "R_ENVIRON_USER",
-        "R_PROFILE",
-        "R_PROFILE_USER",
         "PAGER",
         "LANG",
         "LANGUAGE",

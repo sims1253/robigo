@@ -3,26 +3,7 @@
 mod db_tree;
 
 fn run_rt(expr: &str) -> (String, String, Option<i32>) {
-    let home = db_tree::home_in(&std::env::temp_dir(), "robigo-gfx-test");
-    let mut cmd = db_tree::rt_command();
-    db_tree::without_modes(&mut cmd);
-    let out = cmd
-        .args(["--vanilla", "--no-echo", "-e", expr])
-        .current_dir(&home)
-        .env("HOME", &home)
-        .env("TMPDIR", &home)
-        .env("ROBIGO_RT_BOOT", "rdb")
-        .env("LC_ALL", "C.UTF-8")
-        .env_remove("R_DEFAULT_PACKAGES")
-        .env_remove("R_HOME")
-        .output()
-        .expect("spawn robigo-rt");
-    let _ = std::fs::remove_dir_all(&home);
-    (
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-        out.status.code(),
-    )
+    db_tree::run_rt("robigo-gfx-test", expr)
 }
 
 #[test]
