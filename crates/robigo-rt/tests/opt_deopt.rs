@@ -6,9 +6,12 @@ use common::*;
 use robigo_rt::Profile;
 use robigo_rt::native_jit::deopt::MaterializedSlot;
 use robigo_rt::native_jit::opt_ir::{
-    DeoptState, FrameSnapshot, OptFunction, OptOp, OptSlotValue, OptTerm, OptType, ValueId, VerifyError,
+    BlockId, DeoptId, DeoptState, EffectKind, FrameSnapshot, OptFunction, OptInst, OptOp, OptSlotValue, OptTerm,
+    OptType, RefinementError, TypeExpectation, ValueId, VerifyError, check_refinement,
 };
-use robigo_rt::native_jit::opt_tier::{OptArgInput, compile_opt_closure_for_test, execute_opt_closure};
+use robigo_rt::native_jit::opt_tier::{
+    OptArgInput, compile_opt_closure_for_test, execute_opt_closure, lower_opt_closure_for_test,
+};
 use robigo_rt::native_jit::{self, Config};
 use robigo_rtcore::{Slot, ctxt};
 use std::ptr::NonNull;
@@ -445,5 +448,504 @@ fn contextual_dispatch_specializes_defaults_named_strings_and_effects() {
         );
         let st = native_jit::stats(jit.cx());
         assert!(st.closure_entries >= 100, "expected >= 100 native closure entries, got {st:?}");
+    }
+}
+
+fn lower_real_closure(s: &mut Session, fun_name: &str, arg_types: &[OptType]) -> OptFunction {
+    s.cx().scope(|cx, sc| {
+        let g = sc.root(cx, cx.global_env());
+        let fsym = cx.install_rooted(sc, fun_name.as_bytes()).unwrap();
+        let fun_out = sc.out(cx);
+        let fun_root = fun_out.root();
+        cx.find_var(fsym, g, fun_out).unwrap();
+        let fun_sexp = fun_root.bind(cx).sexp();
+        // SAFETY: `fun_sexp` is a rooted `CLOSXP` already compiled to `Profile::Bc`.
+        let code_sexp = unsafe { fun_sexp.aux() };
+        // SAFETY: `fun_sexp` and `code_sexp` are live rooted objects.
+        unsafe { lower_opt_closure_for_test(cx, fun_sexp, code_sexp, arg_types, None) }
+            .expect("lowering real closure to OptFunction must succeed")
+    })
+}
+
+#[test]
+fn opt_ir_mutation_tests_on_real_lowered_effectful_closure() {
+    let mut s = Session::new(Profile::Bc);
+    native_jit::set_config(s.cx(), Config::disabled());
+    s.val(
+        r#"
+        hits <- 0L
+        log_sum <- 0L
+        f <- function(x) {
+            a <- invisible(x) + 1L
+            b <- invisible(a) + 2L
+            hits <<- hits + b
+            c <- invisible(b) + 3L
+            log_sum <<- log_sum + c
+            if (c > 10L) c + 100L else c - 1L
+        }
+        f(5L)
+        "#,
+    );
+
+    let before = lower_real_closure(&mut s, "f", &[OptType::Int]);
+    assert_eq!(before.verify(), Ok(()));
+
+    let mut after = before.clone();
+    after.optimize();
+    assert_eq!(after.verify(), Ok(()));
+    assert_eq!(check_refinement(&before, &after), Ok(()));
+
+    // Confirm real optimization eliminated duplicate `GuardBase` ops while keeping
+    // the required guards (first guard AND guards after `WriteSuperVar`).
+    let guards_before: usize =
+        before.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i.op, OptOp::GuardBase { .. })).count();
+    let guards_after: usize =
+        after.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i.op, OptOp::GuardBase { .. })).count();
+    assert!(
+        guards_after < guards_before && guards_after >= 2,
+        "expected optimize() to remove redundant GuardBase while keeping required ones: before={guards_before}, after={guards_after}"
+    );
+
+    // Mutant 1: Drop the first required `GuardBase` in entry block -> Rejected!
+    let mut drop_first_guard = after.clone();
+    let g0_idx = drop_first_guard.blocks[0]
+        .insts
+        .iter()
+        .position(|i| matches!(i.op, OptOp::GuardBase { .. }))
+        .expect("entry block has GuardBase");
+    let g0_id = drop_first_guard.blocks[0].insts[g0_idx].id;
+    drop_first_guard.blocks[0].insts.remove(g0_idx);
+    assert_eq!(
+        check_refinement(&before, &drop_first_guard),
+        Err(RefinementError::RemovedRequiredGuard { blk: BlockId(0), inst: g0_id })
+    );
+
+    // Mutant 2: Drop a `GuardBase` that follows a `WriteSuperVar` -> Rejected!
+    let mut drop_post_super_guard = after.clone();
+    let first_sup_idx = drop_post_super_guard.blocks[0]
+        .insts
+        .iter()
+        .position(|i| matches!(i.op, OptOp::WriteSuperVar { .. }))
+        .expect("entry block has WriteSuperVar");
+    let post_g_rel = drop_post_super_guard.blocks[0].insts[first_sup_idx + 1..]
+        .iter()
+        .position(|i| matches!(i.op, OptOp::GuardBase { .. }))
+        .expect("GuardBase after WriteSuperVar must survive optimize()");
+    let post_g_idx = first_sup_idx + 1 + post_g_rel;
+    let post_g_id = drop_post_super_guard.blocks[0].insts[post_g_idx].id;
+    drop_post_super_guard.blocks[0].insts.remove(post_g_idx);
+    assert_eq!(
+        check_refinement(&before, &drop_post_super_guard),
+        Err(RefinementError::RemovedRequiredGuard { blk: BlockId(0), inst: post_g_id })
+    );
+
+    // Mutant 3: Drop a required `GuardType` -> Rejected!
+    let mut with_gt = before.clone();
+    let p0 = with_gt.blocks[0].insts.iter().find(|i| matches!(i.op, OptOp::Param(0))).expect("Param(0)").id;
+    let d0 = DeoptId(0);
+    let gt_id = with_gt.alloc_val();
+    with_gt.blocks[0].insts.insert(
+        1,
+        OptInst {
+            id: gt_id,
+            ty: OptType::Void,
+            vm_pc: 0,
+            frame_depth: 0,
+            op: OptOp::GuardType { val: p0, expected: OptType::Int, deopt: d0 },
+        },
+    );
+    assert_eq!(with_gt.verify(), Ok(()));
+    let mut after_without_gt = with_gt.clone();
+    after_without_gt.optimize();
+    after_without_gt.blocks[0].insts.retain(|i| i.id != gt_id);
+    assert_eq!(
+        check_refinement(&with_gt, &after_without_gt),
+        Err(RefinementError::RemovedRequiredGuard { blk: BlockId(0), inst: gt_id })
+    );
+
+    // Mutant 4a: Swap two `WriteSuperVar` instructions where the second depends
+    // on a value computed after the first -> SSA dominance fails `after.verify()`,
+    // so `check_refinement()` rejects with `InvalidAfter(NonDominatingUse)`.
+    let sup_indices: Vec<usize> = after.blocks[0]
+        .insts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, inst)| matches!(inst.op, OptOp::WriteSuperVar { .. }).then_some(i))
+        .collect();
+    assert!(sup_indices.len() >= 2, "expected >= 2 WriteSuperVar in entry block");
+    let mut swapped_fx = after.clone();
+    swapped_fx.blocks[0].insts.swap(sup_indices[0], sup_indices[1]);
+    let res = check_refinement(&before, &swapped_fx);
+    assert!(
+        matches!(res, Err(RefinementError::InvalidAfter(VerifyError::NonDominatingUse { .. }))),
+        "swapping dependent WriteSuperVar effects must fail verify() with NonDominatingUse, got {res:?}"
+    );
+
+    // Mutant 4b: Swap the target symbols of the two `WriteSuperVar` effects so
+    // SSA and `verify()` stay valid -> `check_refinement()` specifically rejects
+    // with `EffectOrderMismatch`.
+    let mut swapped_syms = after.clone();
+    let sym0 = match swapped_syms.blocks[0].insts[sup_indices[0]].op {
+        OptOp::WriteSuperVar { sym, .. } => sym,
+        _ => unreachable!(),
+    };
+    let sym1 = match swapped_syms.blocks[0].insts[sup_indices[1]].op {
+        OptOp::WriteSuperVar { sym, .. } => sym,
+        _ => unreachable!(),
+    };
+    assert_ne!(sym0, sym1);
+    if let OptOp::WriteSuperVar { ref mut sym, .. } = swapped_syms.blocks[0].insts[sup_indices[0]].op {
+        *sym = sym1;
+    }
+    if let OptOp::WriteSuperVar { ref mut sym, .. } = swapped_syms.blocks[0].insts[sup_indices[1]].op {
+        *sym = sym0;
+    }
+    assert_eq!(swapped_syms.verify(), Ok(()));
+    assert_eq!(
+        check_refinement(&before, &swapped_syms),
+        Err(RefinementError::EffectOrderMismatch {
+            blk: BlockId(0),
+            before_inst: Some(after.blocks[0].insts[sup_indices[0]].id),
+            after_inst: Some(swapped_syms.blocks[0].insts[sup_indices[0]].id),
+        })
+    );
+
+    // Mutant 5: Drop an effectful `WriteSuperVar` -> Rejected!
+    let next_eff_id =
+        after.blocks[0].insts[sup_indices[1] + 1..].iter().find(|i| i.op.effect() != EffectKind::Pure).map(|i| i.id);
+    let mut dropped_fx = after.clone();
+    let dropped_id = dropped_fx.blocks[0].insts[sup_indices[1]].id;
+    dropped_fx.blocks[0].insts.remove(sup_indices[1]);
+    assert_eq!(
+        check_refinement(&before, &dropped_fx),
+        Err(RefinementError::EffectOrderMismatch {
+            blk: BlockId(0),
+            before_inst: Some(dropped_id),
+            after_inst: next_eff_id,
+        })
+    );
+
+    // Mutant 6: Lower a post-effect `DeoptState` resume PC -> Rejected by both `verify()` and `check_refinement()`!
+    let mut lowered_pc = after.clone();
+    let (eff_pc, post_deopt) = match lowered_pc.blocks[0].insts[sup_indices[0]].op {
+        OptOp::WriteSuperVar { post_deopt, .. } => (lowered_pc.blocks[0].insts[sup_indices[0]].vm_pc, post_deopt),
+        _ => unreachable!(),
+    };
+    lowered_pc.deopts[post_deopt.0 as usize].frames[0].vm_pc = eff_pc;
+    assert_eq!(
+        lowered_pc.verify(),
+        Err(VerifyError::EffectReplayViolation {
+            deopt: post_deopt,
+            frame_depth: 0,
+            effect_pc: eff_pc,
+            resume_pc: eff_pc,
+        })
+    );
+    let res = check_refinement(&before, &lowered_pc);
+    assert!(
+        matches!(res, Err(RefinementError::InvalidAfter(VerifyError::EffectReplayViolation { .. }))),
+        "expected InvalidAfter(EffectReplayViolation), got {res:?}"
+    );
+
+    // Mutant 7: Alter a `DeoptState` while staying `verify()`-valid -> Rejected by `check_refinement()`!
+    let mut altered_deopt = after.clone();
+    altered_deopt.deopts[0].visible = if altered_deopt.deopts[0].visible == 1 { 2 } else { 1 };
+    assert_eq!(altered_deopt.verify(), Ok(()));
+    assert_eq!(
+        check_refinement(&before, &altered_deopt),
+        Err(RefinementError::DeoptStateMismatch { deopt: DeoptId(0) })
+    );
+
+    // Mutant 8: Corrupt an operand type (`Arith` lhs -> Void) -> Rejected by `verify()`!
+    let mut bad_op_ty = after.clone();
+    let arith_idx = bad_op_ty.blocks[0]
+        .insts
+        .iter()
+        .position(|i| matches!(i.op, OptOp::Arith { .. }))
+        .expect("entry block has Arith");
+    let guard_before_arith = bad_op_ty.blocks[0].insts[..arith_idx]
+        .iter()
+        .find(|i| i.ty == OptType::Void)
+        .expect("Void guard before Arith")
+        .id;
+    if let OptOp::Arith { ref mut lhs, .. } = bad_op_ty.blocks[0].insts[arith_idx].op {
+        *lhs = guard_before_arith;
+    }
+    let res = bad_op_ty.verify();
+    assert!(
+        matches!(
+            res,
+            Err(VerifyError::TypeMismatch {
+                role: "lhs",
+                expected: TypeExpectation::UnboxedScalar,
+                actual: OptType::Void,
+                ..
+            })
+        ),
+        "expected lhs UnboxedScalar TypeMismatch, got {res:?}"
+    );
+
+    // Mutant 9: Corrupt a result type (`Arith` Int -> Real) -> Rejected by `verify()`!
+    let mut bad_res_ty = after.clone();
+    let res_arith_idx = bad_res_ty.blocks[0]
+        .insts
+        .iter()
+        .position(|i| matches!(i.op, OptOp::Arith { .. }))
+        .expect("entry block has Arith");
+    let arith_id = bad_res_ty.blocks[0].insts[res_arith_idx].id;
+    bad_res_ty.blocks[0].insts[res_arith_idx].ty = OptType::Real;
+    let res = bad_res_ty.verify();
+    assert!(
+        matches!(
+            res,
+            Err(VerifyError::TypeMismatch {
+                inst: Some(got),
+                role: "result",
+                expected: TypeExpectation::Exact(OptType::Int),
+                actual: OptType::Real,
+                ..
+            }) if got == arith_id
+        ),
+        "expected result Exact(Int) TypeMismatch for {arith_id:?}, got {res:?}"
+    );
+
+    // Mutant 10: Corrupt `ret_ty` vs `Return` value -> Rejected by `verify()`!
+    let mut bad_ret_ty = after.clone();
+    bad_ret_ty.ret_ty = OptType::Real;
+    let res = bad_ret_ty.verify();
+    assert!(
+        matches!(
+            res,
+            Err(VerifyError::TypeMismatch {
+                inst: None,
+                role: "return",
+                expected: TypeExpectation::Exact(OptType::Real),
+                actual: OptType::Int,
+                ..
+            })
+        ),
+        "expected return Exact(Real) TypeMismatch, got {res:?}"
+    );
+
+    // Mutant 11: Reference an undefined value -> Rejected by `verify()`!
+    let mut undef = after.clone();
+    let undef_arith_idx =
+        undef.blocks[0].insts.iter().position(|i| matches!(i.op, OptOp::Arith { .. })).expect("entry block has Arith");
+    if let OptOp::Arith { ref mut rhs, .. } = undef.blocks[0].insts[undef_arith_idx].op {
+        *rhs = ValueId(9999);
+    }
+    assert_eq!(undef.verify(), Err(VerifyError::UndefinedValue { blk: BlockId(0), val: ValueId(9999) }));
+
+    // Mutant 12: Mutate a surviving pure `ConstInt` payload -> Rejected by `check_refinement()`!
+    let mut bad_const = after.clone();
+    let c_idx = bad_const.blocks[0]
+        .insts
+        .iter()
+        .position(|i| matches!(i.op, OptOp::ConstInt(_)))
+        .expect("ConstInt in entry block");
+    let c_id = bad_const.blocks[0].insts[c_idx].id;
+    if let OptOp::ConstInt(ref mut v) = bad_const.blocks[0].insts[c_idx].op {
+        *v += 1;
+    }
+    assert_eq!(bad_const.verify(), Ok(()));
+    assert_eq!(
+        check_refinement(&before, &bad_const),
+        Err(RefinementError::InstructionMismatch { blk: BlockId(0), inst: c_id })
+    );
+
+    // Mutant 13: Mutate a `Return` terminator to return a different valid Int -> Rejected by `check_refinement()`!
+    let mut bad_term = after.clone();
+    let ret_bi =
+        bad_term.blocks.iter().position(|b| matches!(b.term, OptTerm::Return { .. })).expect("has Return block");
+    bad_term.blocks[ret_bi].term = OptTerm::Return { val: p0, visible: 1 };
+    assert_eq!(bad_term.verify(), Ok(()));
+    assert_eq!(
+        check_refinement(&before, &bad_term),
+        Err(RefinementError::TerminatorMismatch { blk: BlockId(ret_bi as u32) })
+    );
+}
+
+#[test]
+fn opt_ir_mutation_tests_on_real_lowered_inlined_multi_frame_closure() {
+    let mut s = Session::new(Profile::Bc);
+    native_jit::set_config(s.cx(), Config::disabled());
+    s.val(
+        r#"
+        trace_val <- 0L
+        leaf <- function(b) {
+            trace_val <<- trace_val + 1L
+            invisible(b) + 5L
+        }
+        outer <- function(x) {
+            u <- invisible(x) + 1L
+            r <- leaf(u)
+            r + u
+        }
+        outer(3L)
+        "#,
+    );
+
+    let before = lower_real_closure(&mut s, "outer", &[OptType::Int]);
+    assert_eq!(before.verify(), Ok(()));
+    assert!(!before.inlined_callees.is_empty(), "expected leaf() to be inlined into outer()");
+
+    let mut after = before.clone();
+    after.optimize();
+    assert_eq!(after.verify(), Ok(()));
+    assert_eq!(check_refinement(&before, &after), Ok(()));
+
+    // Mutant A: Missing outer `dst_reg` in a real multi-frame DeoptState -> Rejected!
+    let mf_deopt_idx =
+        after.deopts.iter().position(|ds| ds.frames.len() >= 2).expect("inlined closure has multi-frame DeoptState");
+    let mut bad_outer_dst = after.clone();
+    bad_outer_dst.deopts[mf_deopt_idx].frames[0].dst_reg = None;
+    assert_eq!(
+        bad_outer_dst.verify(),
+        Err(VerifyError::MissingOuterDstReg { deopt: DeoptId(mf_deopt_idx as u32), frame_idx: 0 })
+    );
+
+    // Mutant B: Lower inner-frame resume PC after inlined `WriteSuperVar` -> Rejected!
+    let mut bad_inner_replay = after.clone();
+    let (inner_depth, inner_pc, inner_post) = bad_inner_replay.blocks[0]
+        .insts
+        .iter()
+        .find_map(|inst| match inst.op {
+            OptOp::WriteSuperVar { post_deopt, .. } if inst.frame_depth > 0 => {
+                Some((inst.frame_depth, inst.vm_pc, post_deopt))
+            }
+            _ => None,
+        })
+        .expect("inlined leaf has WriteSuperVar at depth > 0");
+    let inner_frame = bad_inner_replay.deopts[inner_post.0 as usize]
+        .frames
+        .iter_mut()
+        .find(|fr| fr.depth == inner_depth)
+        .expect("inner frame in post_deopt");
+    inner_frame.vm_pc = inner_pc;
+    assert_eq!(
+        bad_inner_replay.verify(),
+        Err(VerifyError::EffectReplayViolation {
+            deopt: inner_post,
+            frame_depth: inner_depth,
+            effect_pc: inner_pc,
+            resume_pc: inner_pc,
+        })
+    );
+
+    // Mutant C: Drop required `GuardBase` inside inlined callee after its `WriteSuperVar` -> Rejected!
+    let mut drop_inlined_guard = after.clone();
+    let sup_idx = drop_inlined_guard.blocks[0]
+        .insts
+        .iter()
+        .position(|i| matches!(i.op, OptOp::WriteSuperVar { .. }) && i.frame_depth > 0)
+        .expect("inlined WriteSuperVar");
+    let g_rel = drop_inlined_guard.blocks[0].insts[sup_idx + 1..]
+        .iter()
+        .position(|i| matches!(i.op, OptOp::GuardBase { .. }))
+        .expect("GuardBase after inlined WriteSuperVar");
+    let g_id = drop_inlined_guard.blocks[0].insts[sup_idx + 1 + g_rel].id;
+    drop_inlined_guard.blocks[0].insts.remove(sup_idx + 1 + g_rel);
+    assert_eq!(
+        check_refinement(&before, &drop_inlined_guard),
+        Err(RefinementError::RemovedRequiredGuard { blk: BlockId(0), inst: g_id })
+    );
+}
+
+#[test]
+fn opt_tier_logic_with_real_operands_deopts_safely_under_verify() {
+    // Include `<<-` so Tier 1 rejects `f` and routes it through `opt_tier`,
+    // and include a native-returning branch so `(Real, Real)` actually compiles
+    // in `opt_tier` and deopts at `x & y` (without replaying `hits <<- ...`),
+    // while `(Lgl, Lgl)` specializes `OptOp::Logic` natively!
+    let prog = r#"
+        hits <- 0L
+        f <- function(x, y) {
+            hits <<- hits + 1L
+            if (x < 0) FALSE else (x & y)
+        }
+        c(f(-1.0, 2.0), f(1.5, 2.0), f(0.0, 2.0), f(TRUE, FALSE), hits)
+    "#;
+    let mut vm = Session::new(Profile::Bc);
+    native_jit::set_config(vm.cx(), Config::disabled());
+    let expected = vm.val(prog);
+
+    let mut jit = Session::new(Profile::Bc);
+    native_jit::set_config(jit.cx(), Config { eager: true, verify: true, ..Config::default() });
+    let got = jit.val(prog);
+    assert_eq!(got, expected);
+
+    let materialize = std::env::var("ROBIGO_MATERIALIZE").is_ok_and(|v| !v.is_empty() && v != "0");
+    if !materialize {
+        let opt_versions = robigo_rt::prims::state(jit.cx()).feedback.total_opt_versions();
+        assert!(opt_versions >= 2, "expected >= 2 specialized opt-tier versions (Real and Lgl), got {opt_versions}");
+        let st = native_jit::stats(jit.cx());
+        assert!(st.closure_entries >= 4, "expected >= 4 native opt-tier closure entries, got {st:?}");
+    }
+
+    // Also compile & execute the `(Real, Real)` lowering directly under `verify: true`
+    // to confirm lowering `Op::Logic` on `Real` emits a verified deopt and matches VM.
+    let mut direct = Session::new(Profile::Bc);
+    native_jit::set_config(direct.cx(), Config { eager: true, verify: true, ..Config::default() });
+    direct.val("f <- function(x, y) x & y; f(TRUE, TRUE)");
+    let (v_real, _, did_deopt) = run_opt_invocation(
+        &mut direct,
+        "f",
+        "f(1.5, 2.0)",
+        &[(OptType::Real, 1.5f64.to_bits(), None), (OptType::Real, 2.0f64.to_bits(), None)],
+        None,
+    );
+    assert!(did_deopt, "Real operands to Op::Logic must deopt safely");
+    assert_eq!(v_real, lgl(true));
+}
+
+#[test]
+fn inlined_callee_returning_null_deopts_safely_under_verify() {
+    let setup = r#"
+        fnull <- function() NULL
+        outer <- function(x) {
+            z <- fnull()
+            if (is.null(z)) x + 1L else 0L
+        }
+    "#;
+
+    let mut vm = Session::new(Profile::Bc);
+    native_jit::set_config(vm.cx(), Config::disabled());
+    vm.val(setup);
+    let expected = vm.val("outer(41L)");
+    assert_eq!(expected, int(42));
+
+    // Confirm `fnull` is genuinely inlined and the lowered IR passes `verify()`
+    // (including `TypeExpectation::DeoptMaterializable`) and `check_refinement()`.
+    let mut s_ir = Session::new(Profile::Bc);
+    native_jit::set_config(s_ir.cx(), Config::disabled());
+    s_ir.val(setup);
+    s_ir.val("outer(1L)");
+    let before = lower_real_closure(&mut s_ir, "outer", &[OptType::Int]);
+    assert!(!before.inlined_callees.is_empty(), "expected fnull() to be inlined into outer()");
+    assert_eq!(before.verify(), Ok(()));
+    let mut after = before.clone();
+    after.optimize();
+    assert_eq!(check_refinement(&before, &after), Ok(()));
+
+    // Execute naturally and with forced deopt at every step under `verify: true`.
+    let mut probe = Session::new(Profile::Bc);
+    native_jit::set_config(probe.cx(), Config { eager: true, verify: true, ..Config::default() });
+    probe.val(setup);
+    probe.val("outer(1L)");
+    let (v0, total_steps, deopted0) =
+        run_opt_invocation(&mut probe, "outer", "outer(41L)", &[(OptType::Int, 41u32 as u64, None)], None);
+    assert!(deopted0, "expected deopt after inlined NULL-returning callee");
+    assert_eq!(v0, expected);
+    assert!(total_steps >= 2, "expected >= 2 eligible deopt steps, got {total_steps}");
+
+    for step in 0..total_steps {
+        let mut s = Session::new(Profile::Bc);
+        native_jit::set_config(s.cx(), Config { eager: true, verify: true, ..Config::default() });
+        s.val(setup);
+        s.val("outer(1L)");
+        let (got, _, did_deopt) =
+            run_opt_invocation(&mut s, "outer", "outer(41L)", &[(OptType::Int, 41u32 as u64, None)], Some(step));
+        assert!(did_deopt, "step {step} must trigger deopt");
+        assert_eq!(got, expected, "inlined NULL return mismatch at forced-deopt step {step}");
     }
 }

@@ -4,8 +4,8 @@ use super::abi::{JType, STATUS_DEOPT, STATUS_OK, VIS_FALSE, VIS_KEEP, VIS_TRUE};
 use super::closures::MAX_ARGS;
 use super::deopt::{DeoptFrame, MaterializedSlot, materialize_and_resume};
 use super::opt_ir::{
-    BlockId, DeoptId, DeoptState, FrameSnapshot, InlinedCalleeMeta, OptFunction, OptOp, OptSlotValue, OptTerm, OptType,
-    ValueId,
+    BlockId, DeoptId, DeoptState, FrameSnapshot, InlinedCalleeMeta, LOGIC_AND, LOGIC_OR, OptFunction, OptOp,
+    OptSlotValue, OptTerm, OptType, ValueId, arith_result_ty, check_refinement,
 };
 use super::{Engine, EngineInner, RejectReason, ensure_engine, jit_now};
 use crate::code::View;
@@ -446,11 +446,7 @@ impl<'a> Lowerer<'a> {
                         self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(pre_deopt);
                         return Ok(());
                     };
-                    let res_ty = if tb == OptType::Real || tc == OptType::Real || op == DIVOP {
-                        OptType::Real
-                    } else {
-                        OptType::Int
-                    };
+                    let res_ty = arith_result_ty(op, tb, tc);
                     let vid = self.opt_fn.push_inst(
                         cur_blk,
                         res_ty,
@@ -561,13 +557,18 @@ impl<'a> Lowerer<'a> {
                 }
                 Op::Logic => {
                     let op = ins.g as u8;
+                    if !matches!(op, LOGIC_AND | LOGIC_OR) {
+                        let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                        self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
+                        return Ok(());
+                    }
                     let (Some((sv_b, tb)), Some((sv_c, tc))) = (cur.regs[ins.b as usize], cur.regs[ins.c as usize])
                     else {
                         let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
                         self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
                         return Ok(());
                     };
-                    if !tb.is_unboxed_scalar() || !tc.is_unboxed_scalar() {
+                    if !tb.is_int_or_lgl() || !tc.is_int_or_lgl() {
                         let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
                         self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
                         return Ok(());
@@ -860,7 +861,12 @@ impl<'a> Lowerer<'a> {
                                 cur.regs[ins.b as usize] = None;
                                 cur.fun_regs[ins.b as usize] = None;
                             }
-                            cur.regs[ins.a as usize] = Some((OptSlotValue::Val(ret_val), ret_ty));
+                            let ret_sv = if ret_ty == OptType::Nil {
+                                OptSlotValue::ConstNil
+                            } else {
+                                OptSlotValue::Val(ret_val)
+                            };
+                            cur.regs[ins.a as usize] = Some((ret_sv, ret_ty));
                             cur.fun_regs[ins.a as usize] = None;
                             cur_blk = next_blk;
                             pc += 1;
@@ -1128,18 +1134,65 @@ enum InlineOutcome {
     AlwaysDeopts,
 }
 
+struct LoweredOptClosure {
+    opt_fn: OptFunction,
+    guard_syms: Vec<Sexp>,
+    eligible_deopt_steps: usize,
+}
+
+/// Verify `opt_fn` before optimization, run `optimize()`, verify again, and
+/// under `debug_assertions` or `cfg.verify` assert `check_refinement`.
+fn check_opt_ir_invariants(opt_fn: &mut OptFunction, cfg: super::Config) -> Result<(), RejectReason> {
+    let check_ir = cfg!(debug_assertions) || cfg.verify;
+    if let Err(e) = opt_fn.verify() {
+        if check_ir {
+            panic!("robigo-opt-ir: pre-opt verification failed: {e:?}");
+        }
+        return Err(RejectReason::CodegenFailed);
+    }
+    let before_opt = check_ir.then(|| opt_fn.clone());
+    opt_fn.optimize();
+    if let Err(e) = opt_fn.verify() {
+        if check_ir {
+            panic!("robigo-opt-ir: post-opt verification failed: {e:?}");
+        }
+        return Err(RejectReason::CodegenFailed);
+    }
+    if let Some(ref before) = before_opt
+        && let Err(e) = check_refinement(before, opt_fn)
+    {
+        panic!("robigo-opt-ir: optimization refinement check failed: {e:?}");
+    }
+    Ok(())
+}
+
+/// Lower a closure to pre-optimization [`OptFunction`] IR for testing.
+///
 /// # Safety
 /// `fun` and `code` must be live objects of `cx`'s isolate.
 #[cold]
-pub unsafe fn compile_opt_closure_for_test(
+pub unsafe fn lower_opt_closure_for_test(
     cx: &mut Cx,
     fun: Sexp,
     code: Sexp,
-    call: Option<Sexp>,
     arg_types: &[OptType],
     force_deopt_step: Option<usize>,
-) -> Result<CompiledOptClosure, RejectReason> {
-    let t_analyze = jit_now();
+) -> Result<OptFunction, RejectReason> {
+    // SAFETY: caller guarantees `fun` and `code` are live objects of `cx`'s isolate.
+    let lowered = unsafe { lower_opt_closure_inner(cx, fun, code, arg_types, force_deopt_step)? };
+    Ok(lowered.opt_fn)
+}
+
+/// # Safety
+/// `fun` and `code` must be live objects of `cx`'s isolate.
+#[cold]
+unsafe fn lower_opt_closure_inner(
+    cx: &mut Cx,
+    fun: Sexp,
+    code: Sexp,
+    arg_types: &[OptType],
+    force_deopt_step: Option<usize>,
+) -> Result<LoweredOptClosure, RejectReason> {
     // SAFETY: `code` is a live `Code` object.
     let v = unsafe { View::of(code) };
     if v.profile != Profile::Bc || v.nregs > 32 || v.nins > 256 || arg_types.len() > MAX_ARGS {
@@ -1204,37 +1257,50 @@ pub unsafe fn compile_opt_closure_for_test(
         lowerer.lower_region(entry_blk, fun, code, &[], &mut root_frame, 0, VIS_TRUE, None)?;
     }
 
-    let eligible_deopt_steps = lowerer.step_counter;
-    let guard_syms = lowerer.guard_syms;
-    let mut opt_fn = lowerer.opt_fn;
+    Ok(LoweredOptClosure {
+        opt_fn: lowerer.opt_fn,
+        guard_syms: lowerer.guard_syms,
+        eligible_deopt_steps: lowerer.step_counter,
+    })
+}
 
-    // Verify BEFORE optimization, optimize, and verify AFTER optimization!
-    if let Err(e) = opt_fn.verify() {
-        let cfg = crate::prims::state(cx).native_jit_cfg.get();
-        if cfg!(debug_assertions) || cfg.verify {
-            panic!("robigo-opt-ir: pre-opt verification failed: {e:?}");
-        }
-        return Err(RejectReason::CodegenFailed);
-    }
-    opt_fn.optimize();
-    if let Err(e) = opt_fn.verify() {
-        let cfg = crate::prims::state(cx).native_jit_cfg.get();
-        if cfg!(debug_assertions) || cfg.verify {
-            panic!("robigo-opt-ir: post-opt verification failed: {e:?}");
-        }
-        return Err(RejectReason::CodegenFailed);
-    }
+/// # Safety
+/// `fun` and `code` must be live objects of `cx`'s isolate.
+#[cold]
+pub unsafe fn compile_opt_closure_for_test(
+    cx: &mut Cx,
+    fun: Sexp,
+    code: Sexp,
+    call: Option<Sexp>,
+    arg_types: &[OptType],
+    force_deopt_step: Option<usize>,
+) -> Result<CompiledOptClosure, RejectReason> {
+    let t_analyze = jit_now();
+    // SAFETY: caller guarantees `fun` and `code` are live objects of `cx`'s isolate.
+    let mut lowered = unsafe { lower_opt_closure_inner(cx, fun, code, arg_types, force_deopt_step)? };
+
+    let cfg = crate::prims::state(cx).native_jit_cfg.get();
+    check_opt_ir_invariants(&mut lowered.opt_fn, cfg)?;
 
     let analyze_ns = t_analyze.elapsed().as_nanos() as u64;
     ensure_engine(cx);
-    let cfg = crate::prims::state(cx).native_jit_cfg.get();
     let eng = cx.ext::<Engine>().expect("robigo: native JIT engine");
     let mut inner = eng.inner.borrow_mut();
     inner.stats.analyze_ns += analyze_ns;
 
     // SAFETY: `fun`, `code`, `call` are live.
     let compiled = unsafe {
-        compile_opt_ir_to_cranelift(&mut inner, cx, fun, code, call, opt_fn, guard_syms, eligible_deopt_steps, cfg)
+        compile_opt_ir_to_cranelift(
+            &mut inner,
+            cx,
+            fun,
+            code,
+            call,
+            lowered.opt_fn,
+            lowered.guard_syms,
+            lowered.eligible_deopt_steps,
+            cfg,
+        )
     }
     .ok_or(RejectReason::CodegenFailed)?;
     inner.stats.closures_compiled += 1;
@@ -1617,26 +1683,30 @@ unsafe fn compile_opt_ir_to_cranelift(
                         let one = fb.ins().iconst(types::I32, 1);
                         let zero = fb.ins().iconst(types::I32, 0);
                         let na_c = fb.ins().iconst(types::I32, NA_INTEGER as i64);
-                        let res = if op == 1 {
-                            // `&`: FALSE & NA => FALSE
-                            let l_false = fb.ins().icmp_imm_s(IntCC::Equal, lv, 0);
-                            let r_false = fb.ins().icmp_imm_s(IntCC::Equal, rv, 0);
-                            let any_false = fb.ins().bor(l_false, r_false);
-                            let any_na = fb.ins().bor(l_na, r_na);
-                            let both_true = fb.ins().band(l_nz, r_nz);
-                            let t_or_f = fb.ins().select(both_true, one, zero);
-                            let non_false = fb.ins().select(any_na, na_c, t_or_f);
-                            fb.ins().select(any_false, zero, non_false)
-                        } else {
-                            // `|`: TRUE | NA => TRUE
-                            let not_l_na = fb.ins().bnot(l_na);
-                            let not_r_na = fb.ins().bnot(r_na);
-                            let l_true = fb.ins().band(l_nz, not_l_na);
-                            let r_true = fb.ins().band(r_nz, not_r_na);
-                            let any_true = fb.ins().bor(l_true, r_true);
-                            let any_na = fb.ins().bor(l_na, r_na);
-                            let non_true = fb.ins().select(any_na, na_c, zero);
-                            fb.ins().select(any_true, one, non_true)
+                        let res = match op {
+                            LOGIC_AND => {
+                                // `&`: FALSE & NA => FALSE
+                                let l_false = fb.ins().icmp_imm_s(IntCC::Equal, lv, 0);
+                                let r_false = fb.ins().icmp_imm_s(IntCC::Equal, rv, 0);
+                                let any_false = fb.ins().bor(l_false, r_false);
+                                let any_na = fb.ins().bor(l_na, r_na);
+                                let both_true = fb.ins().band(l_nz, r_nz);
+                                let t_or_f = fb.ins().select(both_true, one, zero);
+                                let non_false = fb.ins().select(any_na, na_c, t_or_f);
+                                fb.ins().select(any_false, zero, non_false)
+                            }
+                            LOGIC_OR => {
+                                // `|`: TRUE | NA => TRUE
+                                let not_l_na = fb.ins().bnot(l_na);
+                                let not_r_na = fb.ins().bnot(r_na);
+                                let l_true = fb.ins().band(l_nz, not_l_na);
+                                let r_true = fb.ins().band(r_nz, not_r_na);
+                                let any_true = fb.ins().bor(l_true, r_true);
+                                let any_na = fb.ins().bor(l_na, r_na);
+                                let non_true = fb.ins().select(any_na, na_c, zero);
+                                fb.ins().select(any_true, one, non_true)
+                            }
+                            _ => unreachable!(),
                         };
                         cvals.insert(inst.id, res);
                     }
@@ -2644,19 +2714,7 @@ unsafe fn compile_opt_closure_contextual(
         return Err(RejectReason::UnsupportedOp);
     }
 
-    if let Err(e) = opt_fn.verify() {
-        if cfg!(debug_assertions) || cfg.verify {
-            panic!("robigo-opt-ir: pre-opt verification failed: {e:?}");
-        }
-        return Err(RejectReason::CodegenFailed);
-    }
-    opt_fn.optimize();
-    if let Err(e) = opt_fn.verify() {
-        if cfg!(debug_assertions) || cfg.verify {
-            panic!("robigo-opt-ir: post-opt verification failed: {e:?}");
-        }
-        return Err(RejectReason::CodegenFailed);
-    }
+    check_opt_ir_invariants(&mut opt_fn, cfg)?;
 
     let analyze_ns = t_analyze.elapsed().as_nanos() as u64;
     ensure_engine(cx);
