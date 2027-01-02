@@ -258,12 +258,22 @@ mod avx2 {
                     i += 4;
                 }
                 if _mm256_movemask_pd(nan_acc) != 0 {
-                    // SAFETY: elements `0..i` were just written by `_mm256_storeu_pd`.
-                    let init_prefix = unsafe { core::slice::from_raw_parts_mut(op, i) };
-                    repair_eq($op, &xs[..i], &ys[..i], init_prefix, x_dest);
+                    // SAFETY: caller guarantees `xs.len() == ys.len() == out.len() == n`, `i <= n`,
+                    // and elements `0..i` were just written by `_mm256_storeu_pd`.
+                    let (xs_prefix, ys_prefix, init_prefix) = unsafe {
+                        (
+                            core::slice::from_raw_parts(xp, i),
+                            core::slice::from_raw_parts(yp, i),
+                            core::slice::from_raw_parts_mut(op, i),
+                        )
+                    };
+                    repair_eq($op, xs_prefix, ys_prefix, init_prefix, x_dest);
                 }
                 while i < n {
-                    out[i].write(scalar_op($op, xs[i], ys[i], x_dest));
+                    // SAFETY: caller guarantees `xs.len() == ys.len() == out.len() == n` and `i < n`.
+                    unsafe {
+                        op.add(i).write(scalar_op($op, *xp.add(i), *yp.add(i), x_dest));
+                    }
                     i += 1;
                 }
             }
@@ -302,7 +312,10 @@ mod avx2 {
                     i += 4;
                 }
                 while i < n {
-                    out[i].write(scalar_op($op, xs[i], ys[i], true));
+                    // SAFETY: caller guarantees `xs.len() == ys.len() == out.len() == n` and `i < n`.
+                    unsafe {
+                        op.add(i).write(scalar_op($op, *xp.add(i), *yp.add(i), true));
+                    }
                     i += 1;
                 }
             }
@@ -383,12 +396,19 @@ mod avx2 {
                     i += 4;
                 }
                 if need_check && _mm256_movemask_pd(nan_acc) != 0 {
-                    // SAFETY: elements `0..i` were just written by `_mm256_storeu_pd`.
-                    let init_prefix = unsafe { core::slice::from_raw_parts_mut(op, i) };
-                    repair_scalar_r($op, &xs[..i], s, init_prefix, x_dest);
+                    // SAFETY: caller guarantees `xs.len() == out.len() == n`, `i <= n`,
+                    // and elements `0..i` were just written by `_mm256_storeu_pd`.
+                    unsafe {
+                        let xs_prefix = core::slice::from_raw_parts(xp, i);
+                        let init_prefix = core::slice::from_raw_parts_mut(op, i);
+                        repair_scalar_r($op, xs_prefix, s, init_prefix, x_dest);
+                    }
                 }
                 while i < n {
-                    out[i].write(scalar_op($op, xs[i], s, x_dest));
+                    // SAFETY: caller guarantees `xs.len() == out.len() == n` and `i < n`.
+                    unsafe {
+                        op.add(i).write(scalar_op($op, *xp.add(i), s, x_dest));
+                    }
                     i += 1;
                 }
             }
@@ -472,12 +492,15 @@ mod avx2 {
                             i += 4;
                         }
                         if _mm256_movemask_pd(nan_acc) != 0 {
-                            // SAFETY: elements `0..i` were just written by `_mm256_storeu_pd`.
+                            // SAFETY: caller guarantees `ys.len() == out.len() == n`, `i <= n`,
+                            // and elements `0..i` were just written by `_mm256_storeu_pd`.
+                            let ys_prefix = core::slice::from_raw_parts(yp, i);
                             let init_prefix = core::slice::from_raw_parts_mut(op_p, i);
-                            repair_scalar_l(op, s, &ys[..i], init_prefix, x_dest);
+                            repair_scalar_l(op, s, ys_prefix, init_prefix, x_dest);
                         }
                         while i < n {
-                            out[i].write(scalar_op(op, s, ys[i], x_dest));
+                            // SAFETY: caller guarantees `ys.len() == out.len() == n` and `i < n`.
+                            op_p.add(i).write(scalar_op(op, s, *yp.add(i), x_dest));
                             i += 1;
                         }
                     }
@@ -497,7 +520,8 @@ mod avx2 {
                         i += 4;
                     }
                     while i < n {
-                        out[i].write(sub(s, ys[i]));
+                        // SAFETY: caller guarantees `ys.len() == out.len() == n` and `i < n`.
+                        op_p.add(i).write(sub(s, *yp.add(i)));
                         i += 1;
                     }
                 }
@@ -516,7 +540,8 @@ mod avx2 {
                         i += 4;
                     }
                     while i < n {
-                        out[i].write(div(s, ys[i]));
+                        // SAFETY: caller guarantees `ys.len() == out.len() == n` and `i < n`.
+                        op_p.add(i).write(div(s, *yp.add(i)));
                         i += 1;
                     }
                 }
@@ -535,8 +560,10 @@ mod avx2 {
                 let op = other.as_ptr();
                 let mut i = 0usize;
                 while i + 8 <= n {
-                    // SAFETY: `i + 8 <= n`; check NaN BEFORE overwriting `dst[i..i+8]` so
-                    // zero `orig` copy is needed and LLVM commutation can never lose payloads!
+                    // SAFETY: caller guarantees `dst.len() == other.len() == n`, `i + 8 <= n`, and
+                    // `&mut [f64]`/`&[f64]` ensure `dp` and `op` are disjoint, non-null, and aligned
+                    // (neither slice binding is touched again); check NaN BEFORE overwriting `dst[i..i+8]`
+                    // so zero `orig` copy is needed and LLVM commutation can never lose payloads!
                     unsafe {
                         let r0 = $intr(_mm256_loadu_pd(dp.add(i)), _mm256_loadu_pd(op.add(i)));
                         let r1 = $intr(_mm256_loadu_pd(dp.add(i + 4)), _mm256_loadu_pd(op.add(i + 4)));
@@ -546,25 +573,50 @@ mod avx2 {
                             _mm256_storeu_pd(dp.add(i), r0);
                             _mm256_storeu_pd(dp.add(i + 4), r1);
                         } else {
-                            repair_inplace_slice($op, &mut dst[i..i + 8], &other[i..i + 8], dst_is_x, x_dest);
+                            repair_inplace_slice(
+                                $op,
+                                core::slice::from_raw_parts_mut(dp.add(i), 8),
+                                core::slice::from_raw_parts(op.add(i), 8),
+                                dst_is_x,
+                                x_dest,
+                            );
                         }
                     }
                     i += 8;
                 }
                 if i + 4 <= n {
-                    // SAFETY: `i + 4 <= n`.
+                    // SAFETY: caller guarantees `dst.len() == other.len() == n`, `i + 4 <= n`, and
+                    // `&mut [f64]`/`&[f64]` ensure `dp` and `op` are disjoint, non-null, and aligned
+                    // (neither slice binding is touched again).
                     unsafe {
                         let r0 = $intr(_mm256_loadu_pd(dp.add(i)), _mm256_loadu_pd(op.add(i)));
                         if _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_UNORD_Q>(r0, r0)) == 0 {
                             _mm256_storeu_pd(dp.add(i), r0);
                         } else {
-                            repair_inplace_slice($op, &mut dst[i..i + 4], &other[i..i + 4], dst_is_x, x_dest);
+                            repair_inplace_slice(
+                                $op,
+                                core::slice::from_raw_parts_mut(dp.add(i), 4),
+                                core::slice::from_raw_parts(op.add(i), 4),
+                                dst_is_x,
+                                x_dest,
+                            );
                         }
                     }
                     i += 4;
                 }
                 if i < n {
-                    repair_inplace_slice($op, &mut dst[i..], &other[i..], dst_is_x, x_dest);
+                    // SAFETY: caller guarantees `dst.len() == other.len() == n`, `i < n`, and
+                    // `&mut [f64]`/`&[f64]` ensure `dp` and `op` are disjoint, non-null, and aligned
+                    // (neither slice binding is touched again).
+                    unsafe {
+                        repair_inplace_slice(
+                            $op,
+                            core::slice::from_raw_parts_mut(dp.add(i), n - i),
+                            core::slice::from_raw_parts(op.add(i), n - i),
+                            dst_is_x,
+                            x_dest,
+                        );
+                    }
                 }
             }
         };
@@ -620,7 +672,16 @@ mod avx2 {
                     }
                 }
                 if i < n {
-                    repair_inplace_slice($op, &mut dst[i..], &other[i..], dst_is_x, true);
+                    // SAFETY: caller guarantees `dst.len() == other.len() == n` and `i < n`.
+                    unsafe {
+                        repair_inplace_slice(
+                            $op,
+                            core::slice::from_raw_parts_mut(dp.add(i), n - i),
+                            core::slice::from_raw_parts(op.add(i), n - i),
+                            dst_is_x,
+                            true,
+                        );
+                    }
                 }
             }
         };
@@ -731,7 +792,10 @@ mod avx2 {
             }
         }
         if i < n {
-            repair_inplace_scalar_slice(op, &mut dst[i..], s, dst_is_x, x_dest);
+            // SAFETY: `dst.len() == n` and `i < n`.
+            unsafe {
+                repair_inplace_scalar_slice(op, core::slice::from_raw_parts_mut(dp.add(i), n - i), s, dst_is_x, x_dest);
+            }
         }
     }
 }
@@ -977,11 +1041,18 @@ mod tests {
             VecOp::Div => div(a, b),
         };
 
+        let tail_lens = [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 11, 12, 15, 16, 17];
+        // Also build a slice with NA/NaN/Inf near the end so scalar tails exercise special payloads.
+        let mut vals_rev = vals;
+        vals_rev.reverse();
+
         for op in [VecOp::Add, VecOp::Sub, VecOp::Mul, VecOp::Div] {
             for x_dest in [true, false] {
-                for &len in &[8usize, 9, 11, 12, 15, 16, 17, xs.len()] {
+                for len in tail_lens.iter().copied().chain([xs.len()]) {
                     let mut out = vec![0.0; len];
-                    if vec_binary_eq(op, &xs[..len], &ys[..len], &mut out, x_dest) {
+                    let handled = vec_binary_eq(op, &xs[..len], &ys[..len], &mut out, x_dest);
+                    assert_eq!(handled, avx2_binary_eligible(len), "binary_eq eligibility len={len}");
+                    if handled {
                         for i in 0..len {
                             let exp = ref_op(op, xs[i], ys[i], x_dest);
                             assert_eq!(
@@ -995,44 +1066,112 @@ mod tests {
                     for dst_is_x in [true, false] {
                         let mut dst = if dst_is_x { xs[..len].to_vec() } else { ys[..len].to_vec() };
                         let other = if dst_is_x { &ys[..len] } else { &xs[..len] };
-                        if vec_inplace_eq(op, &mut dst, other, dst_is_x, x_dest) {
+                        let handled = vec_inplace_eq(op, &mut dst, other, dst_is_x, x_dest);
+                        assert_eq!(handled, avx2_binary_eligible(len), "inplace_eq eligibility len={len}");
+                        if handled {
                             for i in 0..len {
                                 let exp = ref_op(op, xs[i], ys[i], x_dest);
                                 assert_eq!(
                                     dst[i].to_bits(),
                                     exp.to_bits(),
-                                    "inplace_eq mismatch op={op:?} dst_is_x={dst_is_x} x_dest={x_dest} i={i}"
+                                    "inplace_eq mismatch op={op:?} dst_is_x={dst_is_x} x_dest={x_dest} len={len} i={i}"
                                 );
+                            }
+                        }
+                    }
+
+                    // Tail-special case: ensure NA/NaN/Inf also appear in the last elements.
+                    if len <= vals.len() {
+                        let mut out_rev = vec![0.0; len];
+                        let rx = &vals_rev[vals.len() - len..];
+                        let ry = &vals[vals.len() - len..];
+                        let handled_rev = vec_binary_eq(op, rx, ry, &mut out_rev, x_dest);
+                        assert_eq!(handled_rev, avx2_binary_eligible(len), "binary_eq rev eligibility len={len}");
+                        if handled_rev {
+                            for i in 0..len {
+                                let exp = ref_op(op, rx[i], ry[i], x_dest);
+                                assert_eq!(
+                                    out_rev[i].to_bits(),
+                                    exp.to_bits(),
+                                    "binary_eq rev mismatch op={op:?} x_dest={x_dest} len={len} i={i}"
+                                );
+                            }
+                        }
+
+                        for dst_is_x in [true, false] {
+                            let mut dst = if dst_is_x { rx.to_vec() } else { ry.to_vec() };
+                            let other = if dst_is_x { ry } else { rx };
+                            let handled_ip_rev = vec_inplace_eq(op, &mut dst, other, dst_is_x, x_dest);
+                            assert_eq!(
+                                handled_ip_rev,
+                                avx2_binary_eligible(len),
+                                "inplace_eq rev eligibility len={len}"
+                            );
+                            if handled_ip_rev {
+                                for i in 0..len {
+                                    let exp = ref_op(op, rx[i], ry[i], x_dest);
+                                    assert_eq!(
+                                        dst[i].to_bits(),
+                                        exp.to_bits(),
+                                        "inplace_eq rev mismatch op={op:?} dst_is_x={dst_is_x} x_dest={x_dest} len={len} i={i}"
+                                    );
+                                }
                             }
                         }
                     }
                 }
 
                 for &s in &vals {
-                    let mut out_r = vec![0.0; vals.len()];
-                    if vec_binary_scalar_r(op, &vals, s, &mut out_r, x_dest) {
-                        for i in 0..vals.len() {
-                            let exp = ref_op(op, vals[i], s, x_dest);
-                            assert_eq!(out_r[i].to_bits(), exp.to_bits());
-                        }
-                    }
-                    let mut out_l = vec![0.0; vals.len()];
-                    if vec_binary_scalar_l(op, s, &vals, &mut out_l, x_dest) {
-                        for i in 0..vals.len() {
-                            let exp = ref_op(op, s, vals[i], x_dest);
-                            assert_eq!(out_l[i].to_bits(), exp.to_bits());
-                        }
-                    }
-                    for dst_is_x in [true, false] {
-                        let mut dst = vals.to_vec();
-                        if vec_inplace_scalar(op, &mut dst, s, dst_is_x, x_dest) {
-                            for i in 0..vals.len() {
-                                let exp = if dst_is_x {
-                                    ref_op(op, vals[i], s, x_dest)
-                                } else {
-                                    ref_op(op, s, vals[i], x_dest)
-                                };
-                                assert_eq!(dst[i].to_bits(), exp.to_bits());
+                    for &len in &tail_lens {
+                        for src in [&vals[..len], &vals_rev[vals.len() - len..]] {
+                            let mut out_r = vec![0.0; len];
+                            let handled_r = vec_binary_scalar_r(op, src, s, &mut out_r, x_dest);
+                            assert_eq!(handled_r, avx2_binary_eligible(len), "scalar_r eligibility len={len}");
+                            if handled_r {
+                                for i in 0..len {
+                                    let exp = ref_op(op, src[i], s, x_dest);
+                                    assert_eq!(
+                                        out_r[i].to_bits(),
+                                        exp.to_bits(),
+                                        "scalar_r mismatch op={op:?} x_dest={x_dest} s={s} len={len} i={i}"
+                                    );
+                                }
+                            }
+                            let mut out_l = vec![0.0; len];
+                            let handled_l = vec_binary_scalar_l(op, s, src, &mut out_l, x_dest);
+                            assert_eq!(handled_l, avx2_binary_eligible(len), "scalar_l eligibility len={len}");
+                            if handled_l {
+                                for i in 0..len {
+                                    let exp = ref_op(op, s, src[i], x_dest);
+                                    assert_eq!(
+                                        out_l[i].to_bits(),
+                                        exp.to_bits(),
+                                        "scalar_l mismatch op={op:?} x_dest={x_dest} s={s} len={len} i={i}"
+                                    );
+                                }
+                            }
+                            for dst_is_x in [true, false] {
+                                let mut dst = src.to_vec();
+                                let handled_ip = vec_inplace_scalar(op, &mut dst, s, dst_is_x, x_dest);
+                                assert_eq!(
+                                    handled_ip,
+                                    avx2_binary_eligible(len),
+                                    "inplace_scalar eligibility len={len}"
+                                );
+                                if handled_ip {
+                                    for i in 0..len {
+                                        let exp = if dst_is_x {
+                                            ref_op(op, src[i], s, x_dest)
+                                        } else {
+                                            ref_op(op, s, src[i], x_dest)
+                                        };
+                                        assert_eq!(
+                                            dst[i].to_bits(),
+                                            exp.to_bits(),
+                                            "inplace_scalar mismatch op={op:?} dst_is_x={dst_is_x} x_dest={x_dest} s={s} len={len} i={i}"
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
