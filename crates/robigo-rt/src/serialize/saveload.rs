@@ -688,13 +688,24 @@ mod tests {
 
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
+    fn test_temp_dir_and_pid() -> (PathBuf, u32) {
+        #[cfg(target_os = "wasi")]
+        {
+            (PathBuf::from("/tmp"), 0u32)
+        }
+        #[cfg(not(target_os = "wasi"))]
+        {
+            (std::env::temp_dir(), std::process::id())
+        }
+    }
+
     struct TempFile(PathBuf);
 
     impl TempFile {
         fn new(tag: &str) -> Self {
             let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let pid = std::process::id();
-            let p = std::env::temp_dir().join(format!("robigo_saveload_test_{pid}_{n}_{tag}.RData"));
+            let (dir, pid) = test_temp_dir_and_pid();
+            let p = dir.join(format!("robigo_saveload_test_{pid}_{n}_{tag}.RData"));
             let _ = std::fs::remove_file(&p);
             TempFile(p)
         }
@@ -923,7 +934,7 @@ mod tests {
         assert_eq!(err, "object 'no_such_obj' not found");
 
         // Unopenable path formats filename + strerror.
-        let bad_path = std::env::temp_dir().join("robigo_nonexistent_dir_xyz/file.RData");
+        let bad_path = test_temp_dir_and_pid().0.join("robigo_nonexistent_dir_xyz/file.RData");
         let bp = bad_path.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
         let err = eval_str(&mut iso, &format!(r#".Internal(save("x", "{bp}", FALSE, NULL, e, TRUE))"#)).unwrap_err();
         assert!(err.starts_with(&format!("cannot open file '{bp}': ")), "got: {err}");
