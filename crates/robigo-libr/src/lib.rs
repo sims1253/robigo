@@ -930,16 +930,14 @@ libr_exports! {
         Rf_endEmbeddedR R_ReplDLLinit R_ReplDLLdo1 Rf_jump_to_toplevel Rf_onintrNoResume
         R_SaveGlobalEnvToFile R_RestoreGlobalEnvFromFile R_dot_Last R_RunExitFinalizers
         R_CleanTempDir Rf_KillAllDevices run_Rmainloop robigo_cli_main
-        // embed.c (unix/system.c, unix/sys-std.c, unix/Rembedded.c, main/startup.c, eventloop.h)
+        // embed.c (unix/system.c, unix/sys-std.c, unix/Rembedded.c, main/startup.c)
         R_Suicide R_WriteConsole R_WriteConsoleEx R_ResetConsole R_CleanUp R_HomeDir
         fpu_setup Rf_CleanEd Rf_initEmbeddedR Rf_mainloop
         R_SizeFromEnv R_DefParamsEx R_DefParams R_SetParams
         R_GetSaveAction R_SetSaveAction R_SaveGlobalEnv R_RestoreGlobalEnv
-        R_setupHistory R_common_command_line
-        addInputHandler removeInputHandler getInputHandler
-        R_SelectEx R_checkActivity R_runHandlers getSelectedHandler R_setStartTime;
+        R_setupHistory R_common_command_line;
     data =>
-        // embed.c: Rinterface.h / Rembedded.h / eventloop.h / Defn.h globals
+        // embed.c: Rinterface.h / Rembedded.h / Defn.h globals
         R_Interactive R_NoEcho R_Consolefile R_Outputfile R_running_as_main_program
         R_SignalHandlers R_Home R_TempDir R_DirtyImage R_GUIType
         R_HistoryFile R_HistorySize R_RestoreHistory SaveAction RestoreAction
@@ -947,7 +945,6 @@ libr_exports! {
         ptr_R_ResetConsole ptr_R_FlushConsole ptr_R_ClearerrConsole ptr_R_Busy ptr_R_CleanUp
         ptr_R_ShowFiles ptr_R_ChooseFile ptr_R_EditFile ptr_R_EditFiles ptr_R_ProcessEvents
         R_timeout_handler R_timeout_val
-        R_InputHandlers R_PolledEvents R_wait_usec Rg_PolledEvents Rg_wait_usec
         R_GlobalContext
         // embed.c: fixed SEXP globals (ROBIGO_CAPI_SYMBOLS adds the 41 symbol shortcuts)
         R_GlobalEnv R_EmptyEnv R_BaseEnv R_BaseNamespace R_NamespaceRegistry
