@@ -733,3 +733,17 @@ fn a_return_in_an_index_ends_the_code_it_is_part_of_with_its_value() {
         }
     }
 }
+
+#[test]
+fn subset_scalar_traces_inner_bracket2_of_nested_list_element() {
+    let mut s = Session::new(Profile::Eval);
+    let (console, out, _err) = robigo_rtcore::Console::capture();
+    s.cx().replace_console(console);
+    s.val("x <- list(c(10, 20, 30))");
+    s.val(".Primitive('.primTrace')(.Primitive('[['))");
+    assert_eq!(s.val("x[[1L]][[2L]]"), real(20.0));
+    s.val(".Primitive('.primUntrace')(.Primitive('[['))");
+    let printed = String::from_utf8(out.take()).unwrap();
+    let trace_lines: Vec<&str> = printed.lines().filter(|l| l.starts_with("trace:")).collect();
+    assert_eq!(trace_lines.len(), 2, "expected both outer and inner `[[` calls to be traced, got output:\n{printed}");
+}

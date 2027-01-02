@@ -1328,6 +1328,24 @@ fn envir_binding_dot_and_any_duplicated_exports() {
     });
 }
 
+/// `Rf_sortVector` and `Rf_copyVector` write through the vector, so what
+/// `wrap_meta` (`sort`'s) recorded of its order and NAs ends.
+#[test]
+fn sort_and_copy_vector_end_the_recorded_order() {
+    booted(|| {
+        let mut s = Session::new(Profile::Eval);
+        for x in ["c(1, 2, 3)", "c(1L, 2L, 4L)", "c('a', 'b', 'c')"] {
+            s.val(&format!("x <- .Internal(wrap_meta({x}, 1L, 1L))"));
+            assert_eq!(s.val(".Internal(is.unsorted(x, FALSE))"), Val::Lgl(vec![0]), "{x}");
+            s.val(".Call('rt_sort_vector_call', x, TRUE)");
+            assert_eq!(s.val(".Internal(is.unsorted(x, FALSE))"), Val::Lgl(vec![1]), "{x} sorted down");
+            s.val(&format!("x <- .Internal(wrap_meta({x}, 1L, 1L))"));
+            s.val(".Call('rt_copy_vector_call', x, x[c(3L, NA, 1L)])");
+            assert_eq!(s.val("anyNA(x)"), Val::Lgl(vec![1]), "{x} copied over");
+        }
+    });
+}
+
 /// #1272: header-mutating C writers (`SET_OBJECT`, `SET_S4_OBJECT`,
 /// `UNSET_S4_OBJECT`, `SET_TYPEOF`) refuse mutating the process-shared
 /// immutable constants and leave no-op calls unwritten.

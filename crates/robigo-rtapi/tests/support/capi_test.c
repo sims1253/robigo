@@ -1686,6 +1686,14 @@ SEXP rt_ge_set_raw_short_names(SEXP x, SEXP short_names)
     return x;
 }
 
+/* (Defn.h's, in no installed header) */
+extern void Rf_sortVector(SEXP, Rboolean);
+SEXP rt_sort_vector_call(SEXP x, SEXP decreasing)
+{
+    Rf_sortVector(x, (Rboolean) asLogical(decreasing));
+    return x;
+}
+
 /* ---- eventloop.c (R_ext/eventloop.h) --------------------------------- */
 
 extern void (*Rg_PolledEvents)(void);

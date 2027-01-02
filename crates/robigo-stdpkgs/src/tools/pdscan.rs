@@ -1,7 +1,6 @@
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Char, Cx, Encoding, RResult, Root, Scope, Sexp};
 
-#[cold]
 fn scan_one(bytes: &[u8], enc: Encoding, out: &mut Vec<(Vec<u8>, Encoding)>) {
     let mut save = false;
     let mut q = 0u8;
@@ -26,7 +25,6 @@ fn scan_one(bytes: &[u8], enc: Encoding, out: &mut Vec<(Vec<u8>, Encoding)>) {
 }
 
 // R: tools/src/pdscan.c:package_dependencies_scan
-#[cold]
 pub fn package_dependencies_scan(cx: &mut Cx, s: Scope<'_>, x: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     if x.bind(cx).sexptype() != STRSXP {

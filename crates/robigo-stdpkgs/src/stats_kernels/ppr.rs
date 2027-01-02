@@ -82,7 +82,6 @@ impl Default for PprParams {
 }
 
 // R: ppr.f:setppr
-#[cold]
 pub fn setppr(params: &mut PprParams, span1: f64, alpha1: f64, optlevel: i32, ism: i32, df1: f64, gcvpen1: f64) {
     params.span = span1;
     params.lf = optlevel;
@@ -99,7 +98,6 @@ pub fn setppr(params: &mut PprParams, span1: f64, alpha1: f64, optlevel: i32, is
 }
 
 // R: ppr.f:setsmu
-#[cold]
 pub fn setsmu(params: &mut SupsmuParams, tr: i32) {
     params.ismethod = 0;
     params.trace = tr != 0;
@@ -109,7 +107,6 @@ pub fn setsmu(params: &mut SupsmuParams, tr: i32) {
 ///
 /// Returns `Err("br is too large")` if `pprder` hits the PR#13517 sanity check.
 // R: ppr.f:smart
-#[cold]
 #[allow(clippy::too_many_arguments)]
 pub fn smart<Cb: PprCallbacks>(
     m: usize,
@@ -1069,7 +1066,6 @@ fn fsort(mu: usize, n: usize, f: &mut [f64], t: &mut [f64], sp: &mut [f64]) {
 }
 
 // R: ppr.f:pppred
-#[cold]
 pub fn pppred(np: usize, x: &[f64], smod: &mut [f64], y: &mut [f64], sc: &mut [f64]) {
     let m = (smod[0] + 0.1) as usize;
     let p = (smod[1] + 0.1) as usize;
@@ -1143,7 +1139,6 @@ pub fn pppred(np: usize, x: &[f64], smod: &mut [f64], y: &mut [f64], sc: &mut [f
 }
 
 // R: ppr.f:supsmu
-#[cold]
 #[allow(clippy::too_many_arguments)]
 pub fn supsmu<Cb: PprCallbacks>(
     n: usize,

@@ -527,6 +527,7 @@ fn lookup_key_base(
         Engine::Forced(None) => 1,
         Engine::Forced(Some(robigo_rt::Profile::Eval)) => 2,
         Engine::Forced(Some(robigo_rt::Profile::Bc)) => 3,
+        Engine::Forced(Some(robigo_rt::Profile::AsEval)) => 4,
     };
     h.write_u64(eng_tag);
     h.write_u64(

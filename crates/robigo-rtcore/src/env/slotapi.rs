@@ -21,7 +21,7 @@ use robigo_heap::{NeedGc, Sexp, env};
 /// each with those before it, and past a few by a set, so that a function of
 /// thousands of formals is not quadratic in them.
 // address-key: symbols, which are immortal and do not move
-pub struct Seen<T>(Option<std::collections::HashSet<T>>);
+pub struct Seen<T>(Option<std::collections::HashSet<T, robigo_heap::BuildFx>>);
 
 impl<T: Copy + Eq + std::hash::Hash> Seen<T> {
     const FEW: usize = 32;
@@ -568,7 +568,7 @@ impl Cx {
     /// binding without calling its function (GNU R's `BINDING_VALUE` macro in
     /// `eval.c:STARTASSIGN`).
     // R: eval.c:BINDING_VALUE
-    #[inline]
+    #[inline(always)]
     pub fn var_loc_value_non_active(&self, cell: Root<'_>, out: Out<'_>) {
         let c = cell.bind(self);
         assert!(matches!(c.sexptype(), LISTSXP | SYMSXP), "robigo: not a binding cell");

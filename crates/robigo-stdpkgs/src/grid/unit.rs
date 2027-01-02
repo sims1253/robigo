@@ -1145,7 +1145,6 @@ fn convert_unit_name(cx: &mut Cx, unit: Root<'_>, index: usize) -> RResult<i32> 
 }
 
 // R: grid/src/unit.c:validUnits
-#[cold]
 pub(crate) fn valid_units_root<'s>(cx: &mut Cx, s: Scope<'s>, units: Root<'_>) -> RResult<Root<'s>> {
     let n = r_len(cx, units);
     if n == 0 {
@@ -1162,7 +1161,6 @@ pub(crate) fn valid_units_root<'s>(cx: &mut Cx, s: Scope<'s>, units: Root<'_>) -
     Ok(answer)
 }
 
-#[cold]
 pub fn valid_units(cx: &mut Cx, s: Scope<'_>, units: Root<'_>) -> RResult<Sexp> {
     Ok(valid_units_root(cx, s, units)?.bind(cx).sexp())
 }
@@ -1216,7 +1214,6 @@ fn valid_data<'s>(cx: &mut Cx, s: Scope<'s>, mut data: Root<'s>, val_units: Root
 }
 
 // R: grid/src/unit.c:constructUnits
-#[cold]
 pub fn construct_units(cx: &mut Cx, s: Scope<'_>, amount: Root<'_>, data: Root<'_>, unit: Root<'_>) -> RResult<Sexp> {
     let n_amount = r_len(cx, amount);
     let n_data = r_len(cx, data);
@@ -1253,7 +1250,6 @@ pub fn construct_units(cx: &mut Cx, s: Scope<'_>, amount: Root<'_>, data: Root<'
 }
 
 // R: grid/src/unit.c:asUnit
-#[cold]
 pub fn as_unit(cx: &mut Cx, s: Scope<'_>, simple_unit: Root<'_>) -> RResult<Sexp> {
     if inherits(cx, simple_unit, b"unit") {
         if !inherits(cx, simple_unit, b"unit_v2") {
@@ -1284,7 +1280,6 @@ pub fn as_unit(cx: &mut Cx, s: Scope<'_>, simple_unit: Root<'_>) -> RResult<Sexp
 }
 
 // R: grid/src/unit.c:conformingUnits
-#[cold]
 pub fn conforming_units(cx: &mut Cx, s: Scope<'_>, unit_list: Root<'_>) -> RResult<Sexp> {
     let n = r_len(cx, unit_list);
     let mut unit_type = -1i32;
@@ -1310,7 +1305,6 @@ pub fn conforming_units(cx: &mut Cx, s: Scope<'_>, unit_list: Root<'_>) -> RResu
 }
 
 // R: grid/src/unit.c:matchUnit
-#[cold]
 pub fn match_unit(cx: &mut Cx, s: Scope<'_>, units: Root<'_>, unit: Root<'_>) -> RResult<Sexp> {
     let n = unit_length(cx, s, units)?;
     let unit_int = int0(cx, unit);
@@ -1345,7 +1339,6 @@ fn all_absolute(cx: &mut Cx, s: Scope<'_>, units: Root<'_>) -> RResult<bool> {
 }
 
 // R: grid/src/unit.c:absoluteUnits
-#[cold]
 pub(crate) fn absolute_units_root<'s>(cx: &mut Cx, s: Scope<'s>, units: Root<'_>) -> RResult<Root<'s>> {
     if !inherits(cx, units, b"unit_v2") {
         return Err(cx.error("old version of unit class is no longer allowed"));
@@ -1419,7 +1412,6 @@ pub(crate) fn absolute_units_root<'s>(cx: &mut Cx, s: Scope<'s>, units: Root<'_>
     Ok(absolutes)
 }
 
-#[cold]
 pub fn absolute_units(cx: &mut Cx, s: Scope<'_>, units: Root<'_>) -> RResult<Sexp> {
     Ok(absolute_units_root(cx, s, units)?.bind(cx).sexp())
 }
@@ -1435,7 +1427,6 @@ fn mult_unit<'s>(cx: &mut Cx, s: Scope<'s>, u: Root<'_>, value: f64) -> RResult<
 }
 
 // R: grid/src/unit.c:multUnits
-#[cold]
 pub fn mult_units(cx: &mut Cx, s: Scope<'_>, units: Root<'_>, values: Root<'_>) -> RResult<Sexp> {
     let n_values = r_len(cx, values);
     let n = r_len(cx, units).max(n_values);
@@ -1539,7 +1530,6 @@ fn add_unit<'s>(cx: &mut Cx, s: Scope<'s>, u1: Root<'_>, u2: Root<'_>) -> RResul
 }
 
 // R: grid/src/unit.c:addUnits
-#[cold]
 pub fn add_units(cx: &mut Cx, s: Scope<'_>, u1: Root<'_>, u2: Root<'_>) -> RResult<Sexp> {
     let n = r_len(cx, u1).max(r_len(cx, u2));
     let added = alloc_list_vec(cx, s, n)?;
@@ -1554,14 +1544,12 @@ pub fn add_units(cx: &mut Cx, s: Scope<'_>, u1: Root<'_>, u2: Root<'_>) -> RResu
 }
 
 // R: grid/src/unit.c:flipUnits
-#[cold]
 pub fn flip_units(cx: &mut Cx, s: Scope<'_>, units: Root<'_>) -> RResult<Sexp> {
     let mone = scalar_real(cx, s, -1.0)?;
     mult_units(cx, s, units, mone)
 }
 
 // R: grid/src/unit.c:summaryUnits
-#[cold]
 pub fn summary_units(cx: &mut Cx, s: Scope<'_>, units: Root<'_>, op_type: Root<'_>) -> RResult<Sexp> {
     let m = r_len(cx, units);
     let mut n = 0usize;

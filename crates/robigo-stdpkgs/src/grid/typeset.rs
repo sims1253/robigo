@@ -121,7 +121,6 @@ fn render_glyphs(
 }
 
 // R: grid/src/typeset.c:L_glyph
-#[cold]
 pub fn l_glyph(
     cx: &mut Cx,
     s: Scope<'_>,

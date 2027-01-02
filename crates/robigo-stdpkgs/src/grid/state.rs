@@ -141,7 +141,6 @@ pub(crate) fn set_grid_state_element(cx: &mut Cx, dd: GeDevice, element_index: u
 }
 
 // R: grid/src/state.c:L_setGridState
-#[cold]
 pub fn l_set_grid_state(cx: &mut Cx, _s: Scope<'_>, element_index: Root<'_>, value: Root<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     let idx = int0(cx, element_index) as usize;

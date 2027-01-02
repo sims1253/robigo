@@ -21,7 +21,6 @@ struct UtilsState {
 }
 robigo_rtcore::impl_rebuilt_ext!(UtilsState);
 
-#[cold]
 fn ensure_utils_state(cx: &mut Cx) -> &UtilsState {
     if cx.ext::<UtilsState>().is_none() {
         cx.set_ext(UtilsState::default());
@@ -222,7 +221,6 @@ fn set_conn_mode(cx: &mut Cx, con: ConnHandle, mode: &[u8]) {
 }
 
 // R: io.c:menu
-#[cold]
 pub fn menu(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let choices_r = args[0].bind(cx);
     let Some(sv) = choices_r.as_vector::<Char<'_>>() else {
@@ -262,7 +260,6 @@ pub fn menu(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], _env: Root<'_>, out
 }
 
 // R: io.c:countfields
-#[cold]
 pub fn countfields(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let file_arg = args[0];
     let sep_arg = args[1];
@@ -457,7 +454,6 @@ pub fn countfields(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], _env: Root<'
 }
 
 // R: io.c:readtablehead
-#[cold]
 pub fn readtablehead(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let file_arg = args[0];
     let nlines_i = robigo_rtbuiltins::coerce::vector::as_integer_warn(cx, args[1])?;
@@ -784,7 +780,6 @@ fn ruleout_types(
 }
 
 // R: io.c:typeconvert
-#[cold]
 pub fn typeconvert(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let cvec = args[0];
     if cvec.bind(cx).sexptype() != STRSXP {
@@ -1215,7 +1210,6 @@ fn encode_element2_into(
 }
 
 // R: io.c:writetable
-#[cold]
 pub fn writetable(cx: &mut Cx, _call: Root<'_>, args: &[Root<'_>], _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     let x = args[0];
     let file_arg = args[1];

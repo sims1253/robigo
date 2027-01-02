@@ -334,7 +334,6 @@ pub(crate) fn gcontext_from_gpar<'s>(
 }
 
 // R: grid/src/gpar.c:L_setGPar
-#[cold]
 pub fn l_set_gpar(cx: &mut Cx, _s: Scope<'_>, gpars: Root<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     set_grid_state_element(cx, dd, GSS_GPAR, gpars);
@@ -342,7 +341,6 @@ pub fn l_set_gpar(cx: &mut Cx, _s: Scope<'_>, gpars: Root<'_>) -> RResult<Sexp> 
 }
 
 // R: grid/src/gpar.c:L_getGPar
-#[cold]
 pub fn l_get_gpar(cx: &mut Cx, s: Scope<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     Ok(grid_state_element(cx, s, dd, GSS_GPAR).bind(cx).sexp())
