@@ -79,7 +79,7 @@ fn run_inline(cx: &mut Cx, code: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResu
         // (an index of a loop that runs in place of `Eval` code:
         // `crate::eval_tier`)
         // SAFETY: as above.
-        unsafe { run_as_eval(cx, code, rho, slot) }
+        unsafe { run_as_eval(cx, code, rho, slot, depth) }
     };
     cx.set_eval_depth(depth);
     r.map(drop)
@@ -89,9 +89,15 @@ fn run_inline(cx: &mut Cx, code: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResu
 /// As for [`vm::exec_as_eval`].
 #[cold]
 #[inline(never)]
-unsafe fn run_as_eval(cx: &mut Cx, code: Root<'_>, rho: Root<'_>, out: std::ptr::NonNull<Slot>) -> RResult<bool> {
+unsafe fn run_as_eval(
+    cx: &mut Cx,
+    code: Root<'_>,
+    rho: Root<'_>,
+    out: std::ptr::NonNull<Slot>,
+    depth: i32,
+) -> RResult<bool> {
     // SAFETY: the caller's contract.
-    unsafe { vm::exec_as_eval(cx, code.bind(cx).sexp(), rho.bind(cx).sexp(), out) }
+    unsafe { vm::exec_as_eval(cx, code.bind(cx).sexp(), rho.bind(cx).sexp(), out, depth, None) }
 }
 
 /// `bcEval(e, rho)` of byte code `e` called by compiled code itself, with

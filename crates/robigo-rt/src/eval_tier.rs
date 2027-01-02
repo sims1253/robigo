@@ -17,12 +17,10 @@
 //! as a loop of its own. `error()` and `warning()` still report the
 //! function's call, as from the AST ([`crate::vm::exec_as_eval`]).
 //!
-//! R code that a warning or an interrupt runs in the middle of the loop
-//! could rebind an operator or give a variable a class, so a loop under a
-//! calling handler stays ([`crate::conditions::may_call_back`]).
-//!
-//! Not kept: a finalizer that does the same, at whichever collection runs
-//! it, is seen by byte code's rules.
+//! R code that a warning, an interrupt, a finalizer, or a front-end event
+//! runs in the middle of the loop could rebind an operator or give a variable
+//! a class, so a loop under a calling handler, `warning.expression`, active
+//! finalizers, or pending front-end events stays interpreted.
 
 use crate::code::View;
 use crate::ir::{Op, R_CODE, R_ENV, Reg};
@@ -37,6 +35,20 @@ const PERIOD: u32 = 256;
 const MIN_LEFT: usize = 256;
 // (a shorter rest ends within a period: `enter` sets the next look by it)
 const _: () = assert!(MIN_LEFT <= PERIOD as usize);
+/// Maximum elements / bytes copied by [`rest_vector`] for a non-compact
+/// standard sequence (compact sequences are O(1) and uncapped).
+const MAX_REST_ELEMS: usize = 65_536;
+const MAX_REST_BYTES: usize = 512 * 1024;
+/// Bounded direct-mapped cache of compiled `Eval` loop code objects (power of
+/// two), keyed by `(stamp, head)` so repeated `eval(ex, e)` runs reuse one
+/// code object and stamp without leaking `FeedbackVector` or JIT cache entries.
+const CACHE_SIZE: usize = 64;
+
+struct CacheEntry {
+    stamp: u64,
+    head: u32,
+    code: robigo_rtcore::Global,
+}
 
 /// The state of an isolate's looks.
 #[derive(Default)]
@@ -47,6 +59,16 @@ pub struct State {
     at: std::cell::Cell<usize>,
     /// Loops whose code can never qualify, by (stamp, pc): direct-mapped.
     rejected: std::cell::Cell<[(u64, u32); 8]>,
+    /// Compiled `Bc` code objects for taken-over `Eval` loops, rooted via
+    /// `Global` and evicted cleanly on collision.
+    compiled: std::cell::RefCell<Vec<Option<CacheEntry>>>,
+    /// Number of fresh loop compilations performed (diagnostic / tests).
+    compiles: std::cell::Cell<u64>,
+}
+
+#[cfg(test)]
+pub(crate) fn compile_count(cx: &Cx) -> u64 {
+    prims::state(cx).eval_tier.compiles.get()
 }
 
 /// Counts the back-edge at `pc`; whether to look at the loop, which then waits
@@ -149,6 +171,8 @@ struct Names {
     reads: Vec<Sexp>,
     writes: Vec<Sexp>,
     calls: Vec<Sexp>,
+    has_complex_assign: bool,
+    max_depth: i32,
 }
 
 fn add(v: &mut Vec<Sexp>, s: Sexp) {
@@ -158,19 +182,41 @@ fn add(v: &mut Vec<Sexp>, s: Sexp) {
 }
 
 fn plain(x: Ref<'_>) -> bool {
-    matches!(x.sexptype(), NILSXP | LGLSXP | INTSXP | REALSXP | CPLXSXP | STRSXP | RAWSXP) && !x.is_object()
+    matches!(x.sexptype(), NILSXP | LGLSXP | INTSXP | REALSXP | CPLXSXP | STRSXP | RAWSXP)
+        && !x.is_object()
+        && !x.needs_rooted_altrep()
+}
+
+/// Ordinary variable symbol: not missing, not `...`, not `..N` (`DDVAL`), and
+/// not `..*`.
+#[allow(unsafe_code)]
+fn is_plain_sym(cx: &Cx, e: Ref<'_>) -> bool {
+    e.sexptype() == SYMSXP
+        && e != cx.missing_arg()
+        && e.sexp() != prims::state(cx).syms.dots
+        // SAFETY: `e` is a live SYMSXP.
+        && unsafe { e.sexp().gp() } & robigo_rtcore::DDVAL == 0
+        && !e.as_sym().is_some_and(|s| s.name(cx).bytes().starts_with(b".."))
 }
 
 /// Collects `e`'s names; false when something in it is not allowed.
 fn scan<'g>(cx: &'g Cx, e: Ref<'g>, n: &mut Names) -> bool {
+    scan_at(cx, e, n, 0) && !n.writes.iter().any(|w| n.calls.contains(w))
+}
+
+fn scan_at<'g>(cx: &'g Cx, e: Ref<'g>, n: &mut Names, depth: i32) -> bool {
     match e.sexptype() {
         SYMSXP => {
             // (`...`, `..1` and the empty argument)
-            let ok = e != cx.missing_arg() && !e.as_sym().is_some_and(|s| s.name(cx).bytes().starts_with(b".."));
+            let ok = is_plain_sym(cx, e);
             add(&mut n.reads, e.sexp());
             ok
         }
         LANGSXP => {
+            let d = depth + 1;
+            if d > n.max_depth {
+                n.max_depth = d;
+            }
             let c = e.as_cons().expect("robigo: a call is a cons");
             let Some(f) = c.car().as_sym() else { return false };
             let mut args = Vec::new();
@@ -186,18 +232,18 @@ fn scan<'g>(cx: &'g Cx, e: Ref<'g>, n: &mut Names) -> bool {
             match (f.name(cx).bytes(), &args[..]) {
                 // (the byte code's calls are `<-`'s, which a warning shows)
                 (b"=", &[target, _]) if target.sexptype() != SYMSXP => false,
-                (b"<-" | b"=", &[target, value]) => scan(cx, value, n) && scan_target(cx, target, n),
-                (b"for", &[var, seq, body]) if var.sexptype() == SYMSXP => {
+                (b"<-" | b"=", &[target, value]) => scan_at(cx, value, n, d) && scan_target(cx, target, n, d),
+                (b"for", &[var, seq, body]) if is_plain_sym(cx, var) => {
                     add(&mut n.writes, var.sexp());
-                    scan(cx, seq, n) && scan(cx, body, n)
+                    scan_at(cx, seq, n, d) && scan_at(cx, body, n, d)
                 }
                 (b"while", &[_, _]) | (b"repeat", &[_]) | (b"if", &[_, _] | &[_, _, _]) => {
-                    args.iter().all(|&a| scan(cx, a, n))
+                    args.iter().all(|&a| scan_at(cx, a, n, d))
                 }
                 (b"break" | b"next", args) => args.is_empty(),
                 (b"for" | b"while" | b"repeat" | b"if", _) => false,
-                (b"[", &[x, ref idx @ ..]) => scan(cx, x, n) && scan_index(cx, idx, n),
-                (name, args) => allowed(name) && args.iter().all(|&a| scan(cx, a, n)),
+                (b"[", &[x, ref idx @ ..]) => scan_at(cx, x, n, d) && scan_index(cx, idx, n, d),
+                (name, args) => allowed(name) && args.iter().all(|&a| scan_at(cx, a, n, d)),
             }
         }
         _ => plain(e),
@@ -205,22 +251,25 @@ fn scan<'g>(cx: &'g Cx, e: Ref<'g>, n: &mut Names) -> bool {
 }
 
 /// The indices of `[`, which may be empty.
-fn scan_index<'g>(cx: &'g Cx, idx: &[Ref<'g>], n: &mut Names) -> bool {
-    idx.iter().all(|&a| a == cx.missing_arg() || scan(cx, a, n))
+fn scan_index<'g>(cx: &'g Cx, idx: &[Ref<'g>], n: &mut Names, depth: i32) -> bool {
+    idx.iter().all(|&a| a == cx.missing_arg() || scan_at(cx, a, n, depth))
 }
 
 /// The target of an assignment: `x`, `x[...]` or `x[[...]]`.
-fn scan_target<'g>(cx: &'g Cx, t: Ref<'g>, n: &mut Names) -> bool {
+fn scan_target<'g>(cx: &'g Cx, t: Ref<'g>, n: &mut Names, depth: i32) -> bool {
     if t.sexptype() == SYMSXP {
+        if !is_plain_sym(cx, t) {
+            return false;
+        }
         add(&mut n.writes, t.sexp());
         return true;
     }
     let Some(c) = t.as_cons().filter(|_| t.sexptype() == LANGSXP) else { return false };
     let Some(x) = c.cdr().as_cons() else { return false };
-    if !matches!(c.car().as_sym().map(|f| f.name(cx).bytes()), Some(b"[" | b"[[")) || x.car().sexptype() != SYMSXP {
+    if !matches!(c.car().as_sym().map(|f| f.name(cx).bytes()), Some(b"[" | b"[[")) || !is_plain_sym(cx, x.car()) {
         return false;
     }
-    if !scan(cx, t, n) {
+    if !scan_at(cx, t, n, depth) {
         return false;
     }
     // the assignment function, looked up too
@@ -228,13 +277,44 @@ fn scan_target<'g>(cx: &'g Cx, t: Ref<'g>, n: &mut Names) -> bool {
     let one = c.car().sexp() == syms.subset;
     add(&mut n.calls, if one { syms.subassign } else { syms.subassign2 });
     add(&mut n.writes, x.car().sexp());
+    n.has_complex_assign = true;
     true
+}
+
+/// Whether any weak reference in this isolate has a registered finalizer or
+/// pending finalizers are queued. (Internal DLL bookkeeping weak refs with a
+/// `NULL` finalizer never run callbacks and do not block takeover.)
+#[allow(unsafe_code)]
+fn has_active_finalizer(cx: &Cx) -> bool {
+    if cx.finalizers_pending() {
+        return true;
+    }
+    let nil = cx.nil().sexp();
+    cx.weak_refs_raw().into_iter().any(|w| {
+        // SAFETY: `w` is a live WEAKREFSXP from the isolate's weak-ref list;
+        // element 2 is `WEAKREF_FINALIZER`.
+        unsafe { *(w.std_data() as *const Sexp).add(2) != nil }
+    })
 }
 
 /// Whether the loop's functions are base's and its variables hold plain
 /// values, each written one bound in the frame `rho` and writable.
 #[allow(unsafe_code)]
 fn holds(cx: &Cx, n: &Names, rho: Sexp) -> bool {
+    if n.has_complex_assign {
+        // R: eval.c:applydefine binds `*tmp*` in `rho`, which errors if `rho`
+        // is locked or already has a non-unbound `*tmp*` binding.
+        // SAFETY: `rho` is the rooted activation environment.
+        if unsafe { rho.gp() } & robigo_heap::gp::env::FRAME_LOCK != 0 {
+            return false;
+        }
+        // SAFETY: immortal `*tmp*` symbol and rooted `rho`.
+        let (tmp, env) = unsafe { (Ref::from_sexp(prims::state(cx).syms.tmpval, cx), Ref::from_sexp(rho, cx)) };
+        let (Some(tmp), V::Env(env)) = (tmp.as_sym(), env.view()) else { return false };
+        if !matches!(cx.frame_binding(env, tmp), Lookup::Unbound) {
+            return false;
+        }
+    }
     n.calls.iter().all(|&f| crate::native_jit::base_guard_ok(cx, f, rho))
         && n.reads.iter().all(|&s| {
             // SAFETY: an immortal symbol and the activation's environment.
@@ -279,7 +359,40 @@ fn rest(cx: &Cx, act: &Act, a: Reg) -> Option<Rest> {
     };
     // SAFETY: a register's object is live.
     let x = unsafe { Ref::from_sexp(act.obj(reg), cx) };
-    Some(Rest { reg, next, left, plain: plain(x) && (reg == a + 5 || !x.is_altrep()) })
+    let compact_seq = reg == a + 5;
+    let elem_size = match x.sexptype() {
+        RAWSXP => 1,
+        LGLSXP | INTSXP => 4,
+        REALSXP | STRSXP => 8,
+        CPLXSXP => 16,
+        _ => 8,
+    };
+    let rest_ok =
+        compact_seq || (!x.is_altrep() && left <= MAX_REST_ELEMS && left.saturating_mul(elem_size) <= MAX_REST_BYTES);
+    Some(Rest { reg, next, left, plain: plain(x) && rest_ok })
+}
+
+/// Entry point `(start_pc, state_reg)` for a cached `for (var in NULL) body`
+/// bytecode object: skips the placeholder `LdConst(NULL)` (and an optional
+/// leading `BaseGuard` for `for`, already verified by [`holds`]) and starts
+/// directly at `Op::ForPrep` with `state_reg` seeded from [`rest_vector`].
+#[allow(unsafe_code)]
+fn for_entry(v: &View) -> Option<(usize, Reg)> {
+    // SAFETY: all indices checked against `v.nins`.
+    unsafe {
+        if v.nins >= 2 && v.at(0).op == Op::LdConst && v.at(1).op == Op::ForPrep && v.at(0).a == v.at(1).a {
+            Some((1, v.at(1).a))
+        } else if v.nins >= 3
+            && v.at(0).op == Op::BaseGuard
+            && v.at(1).op == Op::LdConst
+            && v.at(2).op == Op::ForPrep
+            && v.at(1).a == v.at(2).a
+        {
+            Some((2, v.at(2).a))
+        } else {
+            None
+        }
+    }
 }
 
 /// The elements `r` says are left, as a vector of their own.
@@ -370,6 +483,8 @@ fn enter(cx: &mut Cx, act: &Act, head: usize) -> RResult<Option<usize>> {
     } else {
         None
     };
+    let loop_depth = act.depth() + lp.d as i32;
+    let cslot = (stamp as usize ^ head) & (CACHE_SIZE - 1);
     let left = cx.scope(|cx, s| {
         // SAFETY: the loop's call, a constant of the rooted code.
         let call = s.root(cx, unsafe { Ref::from_sexp(v.k(lp.e), cx) });
@@ -377,38 +492,97 @@ fn enter(cx: &mut Cx, act: &Act, head: usize) -> RResult<Option<usize>> {
         if !scan(cx, call.bind(cx), &mut names) {
             return Ok(Err(No::Never));
         }
-        if !holds(cx, &names, act.rho()) || crate::conditions::may_call_back(cx)? {
+        if loop_depth + names.max_depth > cx.expressions()
+            || !holds(cx, &names, act.rho())
+            || cx.has_front_end_events()
+            || has_active_finalizer(cx)
+            || crate::conditions::may_call_back(cx)?
+        {
             return Ok(Err(No::Now));
         }
-        let call = match &rest {
-            None => call,
-            Some(r) => {
-                let seq = s.capture(cx, |cx, o| rest_vector(cx, act, r, o))?;
-                s.capture(cx, |cx, o| {
-                    cx.build(o, |cx| {
-                        // for (var in <the rest>) body
-                        let c = call.bind(cx).as_cons().unwrap();
-                        let var = c.cdr().as_cons().unwrap();
-                        let body = var.cdr().as_cons().unwrap().cdr().as_cons().unwrap().car();
-                        let tail = cx.cons(body, cx.nil())?;
-                        let tail = cx.cons(seq.bind(cx), tail)?;
-                        let tail = cx.cons(var.car(), tail)?;
-                        cx.lcons(c.car(), tail)
-                    })
-                })?
+        // SAFETY: `act.rho()` is the rooted activation environment.
+        let cur_shape = unsafe { cx.frame_shape_raw(act.rho()) }.unwrap_or(cx.nil().sexp());
+        let cached = {
+            let c = prims::state(cx).eval_tier.compiled.borrow();
+            c.get(cslot).and_then(|e| e.as_ref()).and_then(|e| {
+                if e.stamp == stamp && e.head == head as u32 {
+                    let code_ref = e.code.bind(cx);
+                    // SAFETY: `code_ref` is a live rooted code object.
+                    if unsafe { View::of(code_ref.sexp()).shape } == cur_shape {
+                        Some(s.root(cx, code_ref))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            })
+        };
+        let code = match cached {
+            Some(c) => c,
+            None => {
+                // For `for` loops, compile once with a `NULL` placeholder
+                // sequence so the compiled code object and stamp are reused
+                // across calls; [`rest_vector`] seeds `Op::ForPrep`'s register
+                // at run time.
+                let compile_call = if rest.is_some() {
+                    s.capture(cx, |cx, o| {
+                        cx.build(o, |cx| {
+                            let c = call.bind(cx).as_cons().unwrap();
+                            let var = c.cdr().as_cons().unwrap();
+                            let body = var.cdr().as_cons().unwrap().cdr().as_cons().unwrap().car();
+                            let tail = cx.cons(body, cx.nil())?;
+                            let tail = cx.cons(cx.nil(), tail)?;
+                            let tail = cx.cons(var.car(), tail)?;
+                            cx.lcons(c.car(), tail)
+                        })
+                    })?
+                } else {
+                    call
+                };
+                let rho: Root<'_> = act.root(R_ENV);
+                // Transient `compile_loop_pure` handoffs (warnings, options,
+                // depth, active bindings, dispatch) must not poison `rejected`.
+                let Some(raw_code) = crate::compile::compile_loop_pure(cx, compile_call, rho)? else {
+                    return Ok(Err(No::Now));
+                };
+                // SAFETY: the compile's fresh code, rooted at once.
+                let code = s.root(cx, unsafe { Ref::from_sexp(raw_code, cx) });
+                // SAFETY: `code` is a live rooted code object.
+                if rest.is_some() && for_entry(&unsafe { View::of(code.bind(cx).sexp()) }).is_none() {
+                    return Ok(Err(No::Now));
+                }
+                let global = cx.global(code.bind(cx));
+                let old = {
+                    let st = &prims::state(cx).eval_tier;
+                    st.compiles.set(st.compiles.get() + 1);
+                    let mut c = st.compiled.borrow_mut();
+                    if c.is_empty() {
+                        c.resize_with(CACHE_SIZE, || None);
+                    }
+                    c[cslot].replace(CacheEntry { stamp, head: head as u32, code: global })
+                };
+                if let Some(old) = old {
+                    cx.release_global(old.code);
+                }
+                code
             }
         };
-        let rho: Root<'_> = act.root(R_ENV);
-        let Some(code) = crate::compile::compile_loop_pure(cx, call, rho)? else { return Ok(Err(No::Never)) };
-        // SAFETY: the compile's fresh code, rooted at once; the rooted
-        // environment; an empty out slot of this scope.
+        let seq = match &rest {
+            None => None,
+            Some(r) => Some(s.capture(cx, |cx, o| rest_vector(cx, act, r, o))?),
+        };
+        // SAFETY: `code` and `seq` (if any) are rooted in `s`; `act.rho()` is
+        // rooted; `out` is an empty slot of this scope.
         unsafe {
-            let code = s.root(cx, Ref::from_sexp(code, cx));
-            let depth = cx.eval_depth();
+            let entry = seq.map(|seq| {
+                let (start_pc, state_reg) =
+                    for_entry(&View::of(code.bind(cx).sexp())).expect("robigo: cached for loop prologue verified");
+                (start_pc, state_reg, seq.bind(cx).sexp())
+            });
             let out = s.out(cx);
             let slot = std::ptr::NonNull::new(out.root().as_ptr() as *mut robigo_rtcore::Slot).unwrap();
-            crate::vm::exec_as_eval(cx, code.bind(cx).sexp(), act.rho(), slot)?;
-            cx.set_eval_depth(depth);
+            crate::vm::exec_as_eval(cx, code.bind(cx).sexp(), act.rho(), slot, loop_depth, entry)?;
         }
         Ok(Ok(()))
     })?;
@@ -423,5 +597,225 @@ fn enter(cx: &mut Cx, act: &Act, head: usize) -> RResult<Option<usize>> {
             }
             Ok(None)
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(unsafe_code)]
+mod tests {
+    use super::*;
+    use robigo_rtcore::{OwnedIsolate, Slot};
+
+    fn new_jit_isolate() -> OwnedIsolate {
+        let mut iso = OwnedIsolate::new();
+        let cx = iso.cx();
+        crate::install_with(cx, None);
+        crate::set_compiler(cx, crate::jit::Compiler::V2);
+        iso
+    }
+
+    fn eval_src(cx: &mut Cx, src: &str) -> Result<f64, String> {
+        cx.scope(|cx, s| {
+            let ex = s.capture(cx, |cx, o| crate::lower::parse(cx, src, o)).map_err(|e| format!("{e:?}"))?;
+            let n = ex.bind(cx).as_vector::<Ref<'_>>().unwrap().len();
+            let g = s.root(cx, cx.global_env());
+            let base = s.root(cx, cx.base_env());
+            let mut last = 0.0;
+            for i in 0..n {
+                let e = s.root(cx, ex.bind(cx).as_vector::<Ref<'_>>().unwrap().get(i));
+                let mut msg = None;
+                let out = s.out(cx);
+                let out_r = out.root();
+                let ok = cx
+                    .toplevel(g, base, |cx| match crate::eval::eval(cx, e, g, out) {
+                        Ok(()) => Ok(()),
+                        Err(e) => {
+                            msg = Some(format!("{e:?}"));
+                            Err(e)
+                        }
+                    })
+                    .expect("toplevel");
+                if !ok {
+                    return Err(msg.unwrap_or_default());
+                }
+                if let Some(x) = out_r.bind(cx).as_scalar::<f64>() {
+                    last = x;
+                } else if let Some(x) = out_r.bind(cx).as_scalar::<i32>() {
+                    last = x as f64;
+                }
+            }
+            Ok(last)
+        })
+    }
+
+    #[test]
+    fn plain_rejects_needs_rooted_altrep() {
+        let mut iso = new_jit_isolate();
+        let cx = iso.cx();
+        cx.scope(|cx, s| {
+            let seq = s.capture(cx, |cx, o| cx.compact_intrange(1, 5, o)).unwrap();
+            assert!(plain(seq.bind(cx)), "compact intseq is plain");
+            let ds = s.capture(cx, |cx, o| cx.new_deferred_string(seq, o)).unwrap();
+            assert!(ds.bind(cx).needs_rooted_altrep(), "deferred_string needs rooted altrep");
+            assert!(!plain(ds.bind(cx)), "plain() must reject needs_rooted_altrep objects");
+        });
+    }
+
+    #[test]
+    fn exec_as_eval_active_binding_reads_once_and_multistep_assign_does_not_panic() {
+        let mut iso = new_jit_isolate();
+        let cx = iso.cx();
+        // Verify active-binding read under `exec_as_eval` invokes the active
+        // function once (AST semantics), not twice (bytecode GETVAR semantics).
+        eval_src(
+            cx,
+            "
+            hits <- 0L
+            .Internal(makeActiveBinding(quote(act_v), function(v) { hits <<- hits + 1L; 7 }, globalenv()))
+            ",
+        )
+        .unwrap();
+        cx.scope(|cx, s| {
+            let ex = s.capture(cx, |cx, o| crate::lower::parse(cx, "act_v + 1", o)).unwrap();
+            let e = s.root(cx, ex.bind(cx).as_vector::<Ref<'_>>().unwrap().get(0));
+            let g = s.root(cx, cx.global_env());
+            let code = crate::compile::compile(cx, e, g, crate::Profile::Bc).unwrap();
+            // SAFETY: fresh code object from `compile`, rooted immediately.
+            let code = s.root(cx, unsafe { Ref::from_sexp(code, cx) });
+            let out = s.out(cx);
+            let res = out.root();
+            let slot = std::ptr::NonNull::new(out.root().as_ptr() as *mut Slot).unwrap();
+            let depth = cx.eval_depth();
+            // SAFETY: `code` and `g` are rooted in `s`; `slot` is an empty slot of `s`.
+            unsafe { crate::vm::exec_as_eval(cx, code.bind(cx).sexp(), g.bind(cx).sexp(), slot, depth, None) }.unwrap();
+            assert_eq!(res.bind(cx).as_scalar::<f64>(), Some(8.0));
+        });
+        assert_eq!(eval_src(cx, "hits").unwrap(), 1.0, "AS_EVAL must read active bindings once");
+
+        // Verify multi-step assignment `z[[1L]][[2L]] <- 99` under `exec_as_eval`
+        // does not panic in `bcassign::body_as_eval`.
+        eval_src(cx, "z <- .Primitive('list')(.Primitive('c')(1, 2))").unwrap();
+        cx.scope(|cx, s| {
+            let ex = s.capture(cx, |cx, o| crate::lower::parse(cx, "z[[1L]][[2L]] <- 99", o)).unwrap();
+            let e = s.root(cx, ex.bind(cx).as_vector::<Ref<'_>>().unwrap().get(0));
+            let g = s.root(cx, cx.global_env());
+            let code = crate::compile::compile(cx, e, g, crate::Profile::Bc).unwrap();
+            // SAFETY: fresh code object from `compile`, rooted immediately.
+            let code = s.root(cx, unsafe { Ref::from_sexp(code, cx) });
+            let out = s.out(cx);
+            let slot = std::ptr::NonNull::new(out.root().as_ptr() as *mut Slot).unwrap();
+            let depth = cx.eval_depth();
+            // SAFETY: `code` and `g` are rooted in `s`; `slot` is an empty slot of `s`.
+            unsafe { crate::vm::exec_as_eval(cx, code.bind(cx).sexp(), g.bind(cx).sexp(), slot, depth, None) }.unwrap();
+        });
+        assert_eq!(eval_src(cx, "z[[1L]][[2L]]").unwrap(), 99.0);
+    }
+
+    #[test]
+    fn eval_tier_caches_for_and_while_loops_and_caps_std_rest_vector() {
+        let mut iso = new_jit_isolate();
+        let cx = iso.cx();
+        // Repeated `eval(ex, e)` of a `for` loop and a `while` loop must reuse
+        // one cached code object per loop rather than recompiling every call.
+        eval_src(
+            cx,
+            "
+            e <- .Internal(new.env(TRUE, globalenv(), 29L))
+            ex_for <- quote({ s <- 0; for (i in 1:600) s <- s + i; s })
+            ex_while <- quote({ s <- 0; i <- 1L; while (i <= 600L) { s <- s + i; i <- i + 1L }; s })
+            ",
+        )
+        .unwrap();
+        let c0 = compile_count(cx);
+        for _ in 0..5 {
+            assert_eq!(eval_src(cx, ".Internal(eval(ex_for, e, NULL))").unwrap(), 180300.0);
+        }
+        let c1 = compile_count(cx);
+        assert_eq!(c1 - c0, 1, "repeated eval(ex_for, e) must reuse cached loop code");
+        for _ in 0..5 {
+            assert_eq!(eval_src(cx, ".Internal(eval(ex_while, e, NULL))").unwrap(), 180300.0);
+        }
+        let c2 = compile_count(cx);
+        assert_eq!(c2 - c1, 1, "repeated eval(ex_while, e) must reuse cached while-loop code");
+
+        // Huge non-compact standard vector (> MAX_REST_ELEMS) must NOT copy or
+        // trigger takeover; compact ALTREP sequence of the same length DOES.
+        cx.scope(|cx, s| {
+            let big = s
+                .capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_with(70_000, |i| (i + 1) as f64)?.finish().into())))
+                .unwrap();
+            let sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"big_std")?.into()))).unwrap();
+            let g = s.root(cx, cx.global_env());
+            cx.define_var(sym, big, g).unwrap();
+        });
+        let c3 = compile_count(cx);
+        assert_eq!(
+            eval_src(
+                cx,
+                ".Internal(eval(quote({ s <- 0; for (v in big_std) { s <- s + v; if (v >= 300) break }; s }), e, NULL))"
+            )
+            .unwrap(),
+            45150.0
+        );
+        assert_eq!(compile_count(cx), c3, "oversized non-compact rest_vector must decline takeover");
+
+        // Compact ALTREP sequence of 100,000 elements is O(1) and qualifies.
+        assert_eq!(
+            eval_src(cx, ".Internal(eval(quote({ s <- 0; for (v in 1:100000) s <- s + v; s }), e, NULL))").unwrap(),
+            5000050000.0
+        );
+        assert_eq!(compile_count(cx), c3 + 1, "compact ALTREP sequence must still take over in O(1)");
+    }
+
+    #[test]
+    fn eval_tier_guards_finalizers_and_transient_handoffs() {
+        let mut iso = new_jit_isolate();
+        let cx = iso.cx();
+        eval_src(
+            cx,
+            "
+            e <- .Internal(new.env(TRUE, globalenv(), 29L))
+            ",
+        )
+        .unwrap();
+
+        // 1. Active weak-ref finalizer -> decline with No::Now, then take over once finalized.
+        eval_src(
+            cx,
+            "
+            ex2 <- quote({ s <- 0; i <- 1L; while (i <= 600L) { s <- s + i; i <- i + 1L }; s })
+            k <- .Internal(new.env(TRUE, globalenv(), 29L))
+            .Internal(reg.finalizer(k, function(x) NULL, FALSE))
+            ",
+        )
+        .unwrap();
+        let c1 = compile_count(cx);
+        assert_eq!(eval_src(cx, ".Internal(eval(ex2, e, NULL))").unwrap(), 180300.0);
+        assert_eq!(compile_count(cx), c1, "active finalizer must prevent takeover");
+        // Drop key, collect, and run pending finalizer so no active finalizers remain.
+        eval_src(cx, "k <- NULL; .Internal(gc(FALSE, TRUE, TRUE))").unwrap();
+        crate::fin::run_pending_finalizers(cx);
+        assert_eq!(eval_src(cx, ".Internal(eval(ex2, e, NULL))").unwrap(), 180300.0);
+        assert_eq!(compile_count(cx), c1 + 1, "declining for active finalizer must not permanently reject loop");
+
+        // 2. Transient `compile_loop_pure` handoff (simulated via `routing_baseline`
+        // mismatch) must return No::Now, not No::Never.
+        eval_src(
+            cx,
+            "
+            ex3 <- quote({ s <- 0; i <- 1L; while (i <= 600L) { s <- s + i; i <- i + 1L }; s })
+            ",
+        )
+        .unwrap();
+        let c2 = compile_count(cx);
+        let saved_base = prims::state(cx).routing_baseline.get();
+        // Force `purity::entry` to return `Need::Handoff` transiently.
+        let fake = crate::purity::Baseline { changes: u64::MAX, defs: u64::MAX };
+        prims::state(cx).routing_baseline.set(Some(fake));
+        assert_eq!(eval_src(cx, ".Internal(eval(ex3, e, NULL))").unwrap(), 180300.0);
+        assert_eq!(compile_count(cx), c2, "transient compile_loop_pure handoff must not compile");
+        prims::state(cx).routing_baseline.set(saved_base);
+        assert_eq!(eval_src(cx, ".Internal(eval(ex3, e, NULL))").unwrap(), 180300.0);
+        assert_eq!(compile_count(cx), c2 + 1, "transient handoff must not permanently poison rejected table");
     }
 }

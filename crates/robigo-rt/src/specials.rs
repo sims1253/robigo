@@ -611,6 +611,9 @@ pub(crate) fn ev_promise<'s>(cx: &mut Cx, s: Scope<'s>, expr: Root<'_>, value: R
 /// # Safety
 /// `e` (a call) and `rho` are live objects of this isolate.
 unsafe fn list_element_expr(cx: &Cx, e: Sexp, rho: Sexp) -> Option<Sexp> {
+    if cx.any_fun_trace() {
+        return None;
+    }
     let nil = cx.nil().sexp();
     // SAFETY: the caller's contract; read in one `&Cx` interval.
     unsafe {

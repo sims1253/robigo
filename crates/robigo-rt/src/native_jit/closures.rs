@@ -2991,9 +2991,9 @@ unsafe fn analyze_closure(
                         let ins = unsafe { v.at(pc) };
                         let (a, b) = (ins.a as usize, ins.b as usize);
                         match ins.op {
-                            Op::Call => mark(&mut reg_kept[a], true),
+                            Op::Call | Op::LdConst => mark(&mut reg_kept[a], true),
                             // SAFETY: a live constant of the code.
-                            Op::LdConst | Op::LdScalar if unsafe { v.k(ins.e).typ() } == LGLSXP => {
+                            Op::LdScalar if unsafe { v.k(ins.e).typ() } == LGLSXP => {
                                 mark(&mut reg_kept[a], true);
                             }
                             Op::GetVar => {

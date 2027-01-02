@@ -312,3 +312,187 @@ fn compiled_complex_assignment_binds_no_tmp() {
     assert_eq!(r.val("h()"), Val::Real(vec![1.0, 7.0]));
     assert_eq!(r.val("y"), Val::Real(vec![1.0, 7.0]));
 }
+
+#[test]
+fn eval_tier_as_eval_preserves_ast_na_nan_order() {
+    for native_on in [false, true] {
+        let mut r = Session::jit();
+        if !native_on {
+            robigo_rt::native_jit::set_config(r.cx(), robigo_rt::native_jit::Config::disabled());
+        }
+        // In GNU R AST semantics, `NaN + NA_integer_` and `NaN * NA_integer_`
+        // return NA (not NaN), while `NA_integer_ + NaN` and `NA_integer_ * NaN`
+        // return NaN. Runs >= 600 iterations so both eval_tier (256) and
+        // native_jit::loops take over under AS_EVAL.
+        let src = r#"
+            e <- new.env()
+            .Internal(eval(quote({
+                a <- NaN
+                b <- NA_integer_
+                r1 <- 0
+                r2 <- 0
+                r3 <- 0
+                r4 <- 0
+                for (i in 1:600) {
+                    r1 <- a + b
+                    r2 <- b + a
+                    r3 <- a * b
+                    r4 <- b * a
+                }
+                c(is.na(r1) && !is.nan(r1), is.nan(r2), is.na(r3) && !is.nan(r3), is.nan(r4))
+            }), e, NULL))
+        "#;
+        assert_eq!(r.val(src), Val::Lgl(vec![1, 1, 1, 1]), "native_on={native_on}");
+    }
+}
+
+#[test]
+fn bcassign_elt_idx_and_eval_tier_guard_ddval() {
+    let mut r = Session::jit();
+    // Binding a variable literally named `..1` in the enclosing env must NOT
+    // fool `bcassign::elt_idx_expr`'s `length(..1) + 1L` fast path.
+    r.val("`..1` <- 1:10");
+    r.val(
+        "f <- function(...) {
+            x <- c(0, 0, 0, 0)
+            for (k in 1:2) x[length(..1) + 1L] <- 42
+            x
+        }",
+    );
+    assert_eq!(r.val("f(1:2)"), Val::Real(vec![0.0, 0.0, 42.0, 0.0]));
+    assert_eq!(r.val("jitstate(f)"), s("compiled"));
+
+    // `eval_tier` must reject `..1` as a `for` loop variable or assignment target
+    // (evaluated cleanly by `Eval` without takeover).
+    assert_eq!(
+        r.val(
+            "
+            e <- new.env()
+            .Internal(eval(quote({
+                s <- 0
+                for (..1 in 1:600) s <- s + 1
+                s
+            }), e, NULL))
+            "
+        ),
+        real(600.0)
+    );
+    assert_eq!(
+        r.val(
+            "
+            e <- new.env()
+            .Internal(eval(quote({
+                s <- 0
+                for (i in 1:600) { ..1 <- i; s <- s + i }
+                s
+            }), e, NULL))
+            "
+        ),
+        real(180300.0)
+    );
+}
+
+#[test]
+fn multistep_complex_assign_works_in_eval_and_bc() {
+    for p in [robigo_rt::Profile::Eval, robigo_rt::Profile::Bc] {
+        let mut r = Session::new(p);
+        assert_eq!(
+            r.val(
+                "
+                z <- list(c(1, 2, 3))
+                z[[1L]][[2L]] <- 99
+                z[[1L]]
+                "
+            ),
+            Val::Real(vec![1.0, 99.0, 3.0]),
+            "profile={p:?}"
+        );
+    }
+}
+
+#[test]
+fn eval_tier_respects_locked_env_and_tmp_binding_on_complex_subassign() {
+    let mut r = Session::jit();
+    // 1. Locked environment (`lockEnvironment(e, bindings = FALSE)`) with an
+    // existing unlocked binding `x`: AST `applydefine` tries to bind `*tmp*`
+    // and must error, NOT succeed via eval_tier bytecode takeover.
+    let err = r.err(
+        "
+        e <- new.env()
+        .Internal(eval(quote({ x <- c(0, 0); i <- 1L }), e, NULL))
+        .Internal(lockEnvironment(e, FALSE))
+        .Internal(eval(quote({ for (i in 1:600) x[1L] <- i }), e, NULL))
+        ",
+    );
+    assert!(err.contains("locked environment"), "expected locked environment error, got: {err}");
+
+    // 2. Existing locked `*tmp*` binding in `e`: `applydefine` must error.
+    let err_tmp = r.err(
+        "
+        e2 <- new.env()
+        .Internal(eval(quote({ x <- c(0, 0); i <- 1L; `*tmp*` <- 123 }), e2, NULL))
+        .Internal(lockBinding(quote(`*tmp*`), e2))
+        .Internal(eval(quote({ for (i in 1:600) x[1L] <- i }), e2, NULL))
+        ",
+    );
+    assert!(err_tmp.contains("`*tmp*`") && err_tmp.contains("locked"), "expected locked *tmp* error, got: {err_tmp}");
+
+    // 3. Existing active `*tmp*` binding in `e3`: `applydefine` must error.
+    let err_active = r.err(
+        "
+        e3 <- new.env()
+        .Internal(eval(quote({ x <- c(0, 0); i <- 1L }), e3, NULL))
+        .Internal(makeActiveBinding(quote(`*tmp*`), function(v) 123, e3))
+        .Internal(eval(quote({ for (i in 1:600) x[1L] <- i }), e3, NULL))
+        ",
+    );
+    assert!(
+        err_active.contains("`*tmp*`") && err_active.contains("active binding"),
+        "expected active *tmp* error, got: {err_active}"
+    );
+}
+
+#[test]
+fn native_closure_ldconst_numeric_preserves_shared_identity_in_lapply() {
+    let mut r = Session::jit();
+    // Uncompiled (`Profile::Eval`) closure returning a numeric literal uses
+    // `Op::LdConst`, which returns the shared constant-pool object on every
+    // call (unlike `Profile::Bc`'s `Op::LdScalar`, which boxes freshly).
+    r.val(
+        "
+        lapply <- function(X, FUN, ...) .Internal(lapply(X, FUN))
+        mk <- function() { if (FALSE) browser(); function(x) 7 }
+        f <- mk()
+        a <- lapply(1:2000, f)
+        ",
+    );
+    assert_eq!(r.val("jitstate(f)"), s("nojit"));
+    assert_eq!(r.val("tracemem(a[[1999L]]) == tracemem(a[[2000L]])"), Val::Lgl(vec![1]));
+}
+
+#[test]
+fn eval_tier_preserves_exact_eval_depth_under_tight_expressions_limit() {
+    let mut r = Session::jit();
+    // Deeply nested Eval loop under a tight `options(expressions = ...)` limit
+    // must still honor GNU R's expression depth check without stale depth drift.
+    let err = r.err(
+        "
+        .Internal(options(list(expressions = 25L)))
+        e <- new.env()
+        rec <- function(k) {
+            if (FALSE) browser()
+            if (k > 0L) rec(k - 1L)
+            else .Internal(eval(quote({
+                s <- 0
+                for (i in 1:600) s <- s + ((((((i + 1) + 1) + 1) + 1) + 1) + 1)
+                s
+            }), e, NULL))
+        }
+        rec(10L)
+        ",
+    );
+    assert!(
+        err.contains("evaluation nested too deeply"),
+        "expected depth overflow under tight expressions limit, got: {err}"
+    );
+}

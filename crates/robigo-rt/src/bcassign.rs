@@ -591,7 +591,13 @@ unsafe fn elt_idx_expr(cx: &Cx, expr: Sexp, rho: Sexp) -> Option<i64> {
             return None;
         }
         let (add, of) = (len.cdr(), len.car().cdr());
-        if add == nil || add.cdr() != nil || of == nil || of.cdr() != nil || of.tag() != nil || of.car().typ() != SYMSXP
+        if add == nil
+            || add.cdr() != nil
+            || of == nil
+            || of.cdr() != nil
+            || of.tag() != nil
+            || of.car().typ() != SYMSXP
+            || of.car().gp() & robigo_rtcore::DDVAL != 0
         {
             return None;
         }
@@ -1032,10 +1038,10 @@ pub(crate) unsafe fn run_protected(
         let rho = act.root(R_ENV);
         // INCLNK_stack_commit: the stack's values hold links meanwhile
         let old = links::commit(cx);
-        let r = if cx.in_byte_code() {
-            body(cx, s, plan, rho, saverhs, super_)
-        } else {
+        let r = if act.as_eval() {
             body_as_eval(cx, s, plan, rho, saverhs, super_)
+        } else {
+            body(cx, s, plan, rho, saverhs, super_)
         };
         links::release(cx, old);
         r?;
@@ -1061,7 +1067,9 @@ fn body_as_eval(
     super_: bool,
 ) -> RResult<()> {
     let setters = s.root(cx, field(cx, plan, P_SETTERS));
-    assert_eq!(setters.bind(cx).len(), Some(1), "robigo: eval_tier takes one-step targets only");
+    if setters.bind(cx).len() != Some(1) {
+        return body(cx, s, plan, rho, saverhs, super_);
+    }
     let step = s.root(cx, field(cx, setters, 0));
     let call = s.root(cx, field(cx, step, S_REPORT));
     let base = s.root(cx, cx.base_env());

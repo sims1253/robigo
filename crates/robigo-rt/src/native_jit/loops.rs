@@ -3651,6 +3651,10 @@ fn compile_loop(
     cfg: super::Config,
 ) -> Option<CompiledLoop> {
     let gen_id = inner.active_gen_id();
+    // Under `eval_tier::exec_as_eval` (`!cx.in_byte_code()`), mixed
+    // double/integer `+` and `*` follow GNU R's AST operand destination order
+    // (`y` is dest, so `NaN + NA_integer_` yields `NA` instead of `NaN`).
+    let bc_arith = cx.in_byte_code();
     // Compile any non-inlined pure scalar callees BEFORE touching `inner.cl_ctx`.
     let mut callee_func_ids: Vec<Option<FuncId>> = Vec::with_capacity(plan.callees.len());
     let mut callee_guards: Vec<CalleeGuard> = Vec::with_capacity(plan.callees.len());
@@ -4348,7 +4352,9 @@ fn compile_loop(
                                 // POWOP/MODOP/int-arith, which are covered above.
                                 ins_blks[rel]
                             };
-                            emit_arith(&mut fb, ctx_ptr, op, vb, tb, vc, tc, deopt, pow_ref, fmod_ref, floor_ref)
+                            emit_arith_mode(
+                                &mut fb, ctx_ptr, op, vb, tb, vc, tc, bc_arith, deopt, pow_ref, fmod_ref, floor_ref,
+                            )
                         };
                         write_reg(&mut fb, ins.a, res_ty, res);
                     }
@@ -6392,16 +6398,40 @@ pub(crate) fn emit_arith(
     fmod_ref: cranelift_codegen::ir::FuncRef,
     floor_ref: cranelift_codegen::ir::FuncRef,
 ) -> CValue {
+    emit_arith_mode(fb, ctx_ptr, op, a, ta, b, tb, true, deopt, pow_ref, fmod_ref, floor_ref)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_arith_mode(
+    fb: &mut FunctionBuilder,
+    ctx_ptr: CValue,
+    op: u8,
+    a: CValue,
+    ta: JType,
+    b: CValue,
+    tb: JType,
+    bc_arith: bool,
+    deopt: Block,
+    pow_ref: cranelift_codegen::ir::FuncRef,
+    fmod_ref: cranelift_codegen::ir::FuncRef,
+    floor_ref: cranelift_codegen::ir::FuncRef,
+) -> CValue {
     let real_path = ta == JType::Real || tb == JType::Real || op == DIVOP || op == POWOP;
     if real_path {
         let fa = if ta == JType::Real { a } else { emit_int_to_real(fb, a) };
         let fbv = if tb == JType::Real { b } else { emit_int_to_real(fb, b) };
+        // GNU R's AST scalar `+`/`*` on mixed double/integer makes `y` the
+        // destination (`NaN + NA_integer_` -> `NA`), whereas bytecode makes `x`.
+        let swap_nan = !bc_arith
+            && matches!(op, PLUSOP | TIMESOP)
+            && matches!((ta, tb), (JType::Real, JType::Int) | (JType::Int, JType::Real));
+        let (x, y) = if swap_nan { (fbv, fa) } else { (fa, fbv) };
         let x86_nan = |fb: &mut FunctionBuilder, r: CValue| {
-            if cfg!(target_arch = "x86_64") { r } else { emit_x86_nan(fb, r, fa, fbv) }
+            if cfg!(target_arch = "x86_64") { r } else { emit_x86_nan(fb, r, x, y) }
         };
         match op {
             PLUSOP => {
-                let r = fb.ins().fadd(fa, fbv);
+                let r = fb.ins().fadd(x, y);
                 x86_nan(fb, r)
             }
             MINUSOP => {
@@ -6409,7 +6439,7 @@ pub(crate) fn emit_arith(
                 x86_nan(fb, r)
             }
             TIMESOP => {
-                let r = fb.ins().fmul(fa, fbv);
+                let r = fb.ins().fmul(x, y);
                 x86_nan(fb, r)
             }
             DIVOP => {

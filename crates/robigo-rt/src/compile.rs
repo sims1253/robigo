@@ -1064,7 +1064,9 @@ fn compile_loop_routed(cx: &mut Cx, call: Root<'_>, rho: Root<'_>) -> RResult<Ro
         st.compile_warnings.clear();
         // SAFETY: rooted objects; nothing collects in this interval.
         unsafe {
-            crate::purity::entry(cx, st)?;
+            if st.compiler.get() != crate::jit::Compiler::V2 || st.routing_baseline.get().is_some() {
+                crate::purity::entry(cx, st)?;
+            }
             let mut cenv = Cenv::of_env(cx, env)?.routed();
             let locals = cenv.find_locals(cx, st, &[e])?;
             if !st.compile_warnings.is_empty() {
@@ -4805,7 +4807,7 @@ impl<'g> Comp<'g> {
                     prep.c = self.k(e);
                     self.emit(prep);
                     let ctx = self.loop_context(&[a[2].0])?;
-                    let lp = self.loop_begin(e, ctx);
+                    let lp = self.loop_begin(e, ctx, d);
                     let mut step = Ins::new(Op::ForStep);
                     step.a = state;
                     step.e = self.k(sym);
@@ -4849,7 +4851,7 @@ impl<'g> Comp<'g> {
                     }
                     let ctx = self.loop_context(&[a[0].0, a[1].0])?;
                     let top = self.top_loop(e, dst, d);
-                    let lp = self.loop_begin(e, ctx);
+                    let lp = self.loop_begin(e, ctx, d);
                     let r = self.alloc();
                     let resume = self.loop_resume(a[1].0, Some((e, r)), d);
                     self.expr_at(a[0].0, r, d + 1, self.pp + 2, Tail::No)?;
@@ -4879,7 +4881,7 @@ impl<'g> Comp<'g> {
                     }
                     let ctx = self.loop_context(&[a[0].0])?;
                     let top = self.top_loop(e, dst, d);
-                    let lp = self.loop_begin(e, ctx);
+                    let lp = self.loop_begin(e, ctx, d);
                     let resume = self.loop_resume(a[0].0, None, d);
                     if let Some(at) = resume {
                         // Mark `repeat` so resume_iteration skips the body
@@ -5634,7 +5636,7 @@ impl<'g> Comp<'g> {
         Ok(false)
     }
 
-    fn loop_begin(&mut self, e: Sexp, ctx: bool) -> Option<usize> {
+    fn loop_begin(&mut self, e: Sexp, ctx: bool, d: u16) -> Option<usize> {
         if !ctx {
             self.loops.push(LoopLabels {
                 start: self.pc(),
@@ -5650,6 +5652,9 @@ impl<'g> Comp<'g> {
         // registers from here on are the body's temporaries, dead when a
         // `break` or `next` jump lands at the loop's context
         i.a = self.next;
+        if self.profile == Profile::Eval {
+            i.d = d;
+        }
         let lp = self.emit(i);
         self.loops.push(LoopLabels {
             start: lp + 1,
