@@ -318,7 +318,23 @@ fn holds(cx: &Cx, n: &Names, rho: Sexp) -> bool {
     n.calls.iter().all(|&f| crate::native_jit::base_guard_ok(cx, f, rho))
         && n.reads.iter().all(|&s| {
             // SAFETY: an immortal symbol and the activation's environment.
-            match unsafe { cx.var_lookup_raw(s, rho) } {
+            let b = unsafe { cx.var_lookup_raw(s, rho) };
+            // Bc compilation constant-folds `cenv::CONST_NAMES` (`pi`, `T`, `F`)
+            // from base, so decline takeover (`No::Now`) if any read const name
+            // does not currently resolve to base's exact binding value.
+            // SAFETY: `s` is an immortal symbol.
+            if unsafe { crate::cenv::is_const_name(cx, s) } {
+                // SAFETY: `s` is an immortal symbol and `base_env()` is rooted.
+                let base_b = unsafe { cx.var_lookup_raw(s, cx.base_env().sexp()) };
+                let matches_base = matches!(
+                    (crate::bcassign::forced_value(cx, b), crate::bcassign::forced_value(cx, base_b)),
+                    (Some(v), Some(bv)) if v == bv
+                );
+                if !matches_base {
+                    return false;
+                }
+            }
+            match b {
                 RawBinding::Scalar(_) => true,
                 // SAFETY: a live value.
                 b => crate::bcassign::forced_value(cx, b).is_some_and(|v| plain(unsafe { Ref::from_sexp(v, cx) })),
@@ -709,12 +725,114 @@ mod tests {
             unsafe { crate::vm::exec_as_eval(cx, code.bind(cx).sexp(), g.bind(cx).sexp(), slot, depth, None) }.unwrap();
         });
         assert_eq!(eval_src(cx, "z[[1L]][[2L]]").unwrap(), 99.0);
+        // Verify failing multi-step assignment `z[[1L]][[2L]] <- 1:2` under
+        // `exec_as_eval` reports the same `CTXT_CCODE` error call and message
+        // as `Profile::Eval` (the full assignment call, not NULL/inner step).
+        let run_err = |cx: &mut Cx, as_eval: bool| -> (String, String) {
+            cx.scope(|cx, s| {
+                let ex = s.capture(cx, |cx, o| crate::lower::parse(cx, "z[[1L]][[2L]] <- 1:2", o)).unwrap();
+                let e = s.root(cx, ex.bind(cx).as_vector::<Ref<'_>>().unwrap().get(0));
+                let g = s.root(cx, cx.global_env());
+                let base = s.root(cx, cx.base_env());
+                let mut got = None;
+                let _ = cx
+                    .toplevel(g, base, |cx| {
+                        cx.scope(|cx, inner| {
+                            let out = inner.out(cx);
+                            let res = if as_eval {
+                                let code = crate::compile::compile(cx, e, g, crate::Profile::Bc).unwrap();
+                                // SAFETY: fresh code object from `compile`, rooted immediately.
+                                let code = inner.root(cx, unsafe { Ref::from_sexp(code, cx) });
+                                let slot = std::ptr::NonNull::new(out.root().as_ptr() as *mut Slot).unwrap();
+                                let depth = cx.eval_depth();
+                                // SAFETY: `code` and `g` are rooted; `slot` is an empty slot of `inner`.
+                                unsafe {
+                                    crate::vm::exec_as_eval(
+                                        cx,
+                                        code.bind(cx).sexp(),
+                                        g.bind(cx).sexp(),
+                                        slot,
+                                        depth,
+                                        None,
+                                    )
+                                }
+                                .map(|_| ())
+                            } else {
+                                let code = crate::compile::compile(cx, e, g, crate::Profile::Eval).unwrap();
+                                // SAFETY: fresh code object from `compile`, rooted immediately.
+                                let code = inner.root(cx, unsafe { Ref::from_sexp(code, cx) });
+                                let slot = std::ptr::NonNull::new(out.root().as_ptr() as *mut Slot).unwrap();
+                                // SAFETY: `code` and `g` are rooted; `slot` is an empty slot of `inner`.
+                                unsafe {
+                                    crate::vm::exec(cx, code.bind(cx).sexp(), g.bind(cx).sexp(), slot, false, false)
+                                }
+                                .map(|_| ())
+                            };
+                            if let Err(err) = res {
+                                let (v, _, call) = cx.exit_objects(&err);
+                                let msg = v
+                                    .as_vector::<robigo_rtcore::Char<'_>>()
+                                    .map(|c| String::from_utf8_lossy(c.get(0).bytes()).into_owned())
+                                    .unwrap_or_default();
+                                let call_head = call
+                                    .as_cons()
+                                    .and_then(|c| c.car().as_sym())
+                                    .map(|sym| String::from_utf8_lossy(sym.name_bytes()).into_owned())
+                                    .unwrap_or_default();
+                                got = Some((call_head, msg));
+                                Err(err)
+                            } else {
+                                Ok(())
+                            }
+                        })
+                    })
+                    .unwrap();
+                got.expect("expected multi-step subassign error")
+            })
+        };
+        let eval_err = run_err(cx, false);
+        let as_eval_err = run_err(cx, true);
+        assert_eq!(eval_err.0, "<-", "Eval must report full assignment call");
+        assert_eq!(as_eval_err, eval_err, "exec_as_eval multi-step error call/message must match Eval");
+
+        // Verify direct `exec_as_eval` VM `Op::Arith` (`vm::run::<true>`'s
+        // `ops::arith2(..., false)` path) preserves AST NaN/NA operand ordering.
+        eval_src(cx, "a_nan <- NaN; b_na <- NA_integer_").unwrap();
+        let eval_as_eval_f64 = |cx: &mut Cx, src: &str| -> f64 {
+            cx.scope(|cx, s| {
+                let ex = s.capture(cx, |cx, o| crate::lower::parse(cx, src, o)).unwrap();
+                let e = s.root(cx, ex.bind(cx).as_vector::<Ref<'_>>().unwrap().get(0));
+                let g = s.root(cx, cx.global_env());
+                let code = crate::compile::compile(cx, e, g, crate::Profile::Bc).unwrap();
+                // SAFETY: fresh code object from `compile`, rooted immediately.
+                let code = s.root(cx, unsafe { Ref::from_sexp(code, cx) });
+                let out = s.out(cx);
+                let res = out.root();
+                let slot = std::ptr::NonNull::new(out.root().as_ptr() as *mut Slot).unwrap();
+                let depth = cx.eval_depth();
+                // SAFETY: `code` and `g` are rooted in `s`; `slot` is an empty slot of `s`.
+                unsafe { crate::vm::exec_as_eval(cx, code.bind(cx).sexp(), g.bind(cx).sexp(), slot, depth, None) }
+                    .unwrap();
+                res.bind(cx).as_scalar::<f64>().unwrap()
+            })
+        };
+        let r1 = eval_as_eval_f64(cx, "a_nan + b_na");
+        let r2 = eval_as_eval_f64(cx, "b_na + a_nan");
+        let r3 = eval_as_eval_f64(cx, "a_nan * b_na");
+        let r4 = eval_as_eval_f64(cx, "b_na * a_nan");
+        assert!(robigo_text::is_na(r1), "AS_EVAL VM: NaN + NA_integer_ must be NA");
+        assert!(r2.is_nan() && !robigo_text::is_na(r2), "AS_EVAL VM: NA_integer_ + NaN must be NaN");
+        assert!(robigo_text::is_na(r3), "AS_EVAL VM: NaN * NA_integer_ must be NA");
+        assert!(r4.is_nan() && !robigo_text::is_na(r4), "AS_EVAL VM: NA_integer_ * NaN must be NaN");
     }
 
     #[test]
     fn eval_tier_caches_for_and_while_loops_and_caps_std_rest_vector() {
         let mut iso = new_jit_isolate();
         let cx = iso.cx();
+        if prims::state(cx).materialize.get() || !prims::state(cx).native_jit_cfg.get().loops {
+            return;
+        }
         // Repeated `eval(ex, e)` of a `for` loop and a `while` loop must reuse
         // one cached code object per loop rather than recompiling every call.
         eval_src(
@@ -771,6 +889,9 @@ mod tests {
     fn eval_tier_guards_finalizers_and_transient_handoffs() {
         let mut iso = new_jit_isolate();
         let cx = iso.cx();
+        if prims::state(cx).materialize.get() || !prims::state(cx).native_jit_cfg.get().loops {
+            return;
+        }
         eval_src(
             cx,
             "

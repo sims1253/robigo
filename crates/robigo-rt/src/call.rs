@@ -1138,12 +1138,19 @@ pub(crate) unsafe fn call_special(cx: &mut Cx, act: &Act, dst: Reg, fun: Sexp, c
 /// landing here ends the loop, a `next` restarts the region (a back-edge:
 /// its safepoint, and bcEval's poll in the `Bc` profile). Either way the
 /// region's temporaries, registers `regs..nregs`, are dead (D9).
-pub fn loop_region(cx: &mut Cx, act: &mut Act, start: usize, regs: Reg, nregs: Reg, profile: Profile) -> RResult<Flow> {
+pub fn loop_region<const AS_EVAL: bool>(
+    cx: &mut Cx,
+    act: &mut Act,
+    start: usize,
+    regs: Reg,
+    nregs: Reg,
+    profile: Profile,
+) -> RResult<Flow> {
     // R: eval.c:do_for, do_while, do_repeat: save RDEBUG(rho) on entry and
     // restore on exit (normal or break) in the Eval profile.
     let saved_dbg = if profile == Profile::Eval { act.root(R_ENV).bind(cx).rdebug() } else { false };
     let res = loop {
-        let r = loop_context(cx, act, start);
+        let r = loop_context::<AS_EVAL>(cx, act, start);
         let landed = match r {
             Ok(f) => break Ok(f),
             Err(Left::Exit(e)) => break Err(e),
@@ -1375,7 +1382,7 @@ fn reads_deferred_lazily(name: &str) -> bool {
 /// record would otherwise sit in `vm::run`'s frame, which every R call level
 /// keeps (X9).
 #[inline(never)]
-fn loop_context(cx: &mut Cx, act: &mut Act, start: usize) -> Result<Flow, Left> {
+fn loop_context<const AS_EVAL: bool>(cx: &mut Cx, act: &mut Act, start: usize) -> Result<Flow, Left> {
     cx.scope(|cx, s| {
         let nil = s.root(cx, cx.nil());
         let base = s.root(cx, cx.base_env());
@@ -1390,7 +1397,8 @@ fn loop_context(cx: &mut Cx, act: &mut Act, start: usize) -> Result<Flow, Left> 
         cx.with_context(ctxt::LOOP, nil, env, base, None, |cx, _id| {
             let mut pc = start;
             loop {
-                match vm::run(cx, act, pc)? {
+                let flow = if AS_EVAL { vm::run_as_eval(cx, act, pc)? } else { vm::run::<false>(cx, act, pc)? };
+                match flow {
                     Flow::BackEdge => pc = crate::eval_tier::back_edge(cx, act)?,
                     flow => return Ok(flow),
                 }

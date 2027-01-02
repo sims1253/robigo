@@ -67,6 +67,7 @@ pub(crate) struct LoopKey {
     callee_stamps: Vec<u64>,
     pub fast_flags: u8,
     pub policy: robigo_rtcore::NumericPolicy,
+    pub bc_arith: bool,
 }
 
 type LoopFn = unsafe extern "C" fn(*mut JitCtx, *mut u64, *mut u8, *mut VecDesc, *mut ForDesc, *mut u64);
@@ -338,7 +339,7 @@ fn enter_loop(
     // and hashing the full variable signature again is costly for short loops.
     let cached = cx.ext::<super::Engine>().and_then(|eng| {
         let inner = eng.inner.borrow();
-        let key = inner.loop_sites.get(&(stamp, head, end, cx.numeric_policy()))?;
+        let key = inner.loop_sites.get(&(stamp, head, end, cx.numeric_policy(), cx.in_byte_code()))?;
         match inner.loops.get(key) {
             Some(LoopEntry::Compiled(cl))
                 if cl.watched == cx.watched_changes()
@@ -464,6 +465,7 @@ fn enter_loop(
         var_types: plan.vars.iter().map(|vs| (vs.ty, vs.named)).collect(),
         fast_flags,
         policy: cx.numeric_policy(),
+        bc_arith: cx.in_byte_code(),
     };
 
     // Lazily initialize the Cranelift Engine in `Cx::ext` ONLY now!
@@ -511,7 +513,7 @@ fn enter_loop(
             }
             let cl = std::rc::Rc::new(c);
             inner.loops.insert(key.clone(), LoopEntry::Compiled(std::rc::Rc::clone(&cl)));
-            inner.loop_sites.insert((stamp, head, end, key.policy), key);
+            inner.loop_sites.insert((stamp, head, end, key.policy, key.bc_arith), key);
             Some(cl)
         } else {
             inner.loops.insert(key, LoopEntry::Rejected);
@@ -6402,7 +6404,7 @@ pub(crate) fn emit_arith(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn emit_arith_mode(
+pub(crate) fn emit_arith_mode(
     fb: &mut FunctionBuilder,
     ctx_ptr: CValue,
     op: u8,

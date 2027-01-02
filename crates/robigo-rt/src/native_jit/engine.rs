@@ -397,7 +397,7 @@ pub(crate) struct EngineInner {
     pub(crate) cl_ctx: cranelift_codegen::Context,
     pub(crate) next_fn: u64,
     pub(crate) loops: HashMap<loops::LoopKey, loops::LoopEntry>,
-    pub(crate) loop_sites: HashMap<(u64, usize, usize, robigo_rtcore::NumericPolicy), loops::LoopKey>,
+    pub(crate) loop_sites: HashMap<(u64, usize, usize, robigo_rtcore::NumericPolicy, bool), loops::LoopKey>,
     pub(crate) closures: crate::feedback::FastMap<closures::ClosureKey, closures::ClosureEntry>,
     pub(crate) opt_closures:
         crate::feedback::FastMap<super::opt_tier::OptClosureKey, std::rc::Rc<super::opt_tier::CompiledOptClosure>>,

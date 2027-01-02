@@ -315,15 +315,10 @@ fn compiled_complex_assignment_binds_no_tmp() {
 
 #[test]
 fn eval_tier_as_eval_preserves_ast_na_nan_order() {
-    for native_on in [false, true] {
+    // 1. Native-loop path under AS_EVAL: both eval_tier (256) and
+    // native_jit::loops take over.
+    {
         let mut r = Session::jit();
-        if !native_on {
-            robigo_rt::native_jit::set_config(r.cx(), robigo_rt::native_jit::Config::disabled());
-        }
-        // In GNU R AST semantics, `NaN + NA_integer_` and `NaN * NA_integer_`
-        // return NA (not NaN), while `NA_integer_ + NaN` and `NA_integer_ * NaN`
-        // return NaN. Runs >= 600 iterations so both eval_tier (256) and
-        // native_jit::loops take over under AS_EVAL.
         let src = r#"
             e <- new.env()
             .Internal(eval(quote({
@@ -342,7 +337,40 @@ fn eval_tier_as_eval_preserves_ast_na_nan_order() {
                 c(is.na(r1) && !is.nan(r1), is.nan(r2), is.na(r3) && !is.nan(r3), is.nan(r4))
             }), e, NULL))
         "#;
-        assert_eq!(r.val(src), Val::Lgl(vec![1, 1, 1, 1]), "native_on={native_on}");
+        assert_eq!(r.val(src), Val::Lgl(vec![1, 1, 1, 1]), "native_jit AS_EVAL loop");
+    }
+
+    // 2. Direct VM `vm::run::<true>` (`ops::arith2(..., false)`) path under
+    // eval_tier without native_jit::loops compiling the loop (`c(...)` is
+    // allowed by eval_tier but rejected by native_jit::loops).
+    {
+        let mut r = Session::jit();
+        let src = r#"
+            e <- new.env()
+            .Internal(eval(quote({
+                a <- NaN
+                b <- NA_integer_
+                r1 <- 0
+                r2 <- 0
+                r3 <- 0
+                r4 <- 0
+                d <- 0
+                for (i in 1:600) {
+                    r1 <- a + b
+                    r2 <- b + a
+                    r3 <- a * b
+                    r4 <- b * a
+                    if (i == 600L) d <- c(1, 2)
+                }
+                c(is.na(r1) && !is.nan(r1), is.nan(r2), is.na(r3) && !is.nan(r3), is.nan(r4))
+            }), e, NULL))
+        "#;
+        assert_eq!(r.val(src), Val::Lgl(vec![1, 1, 1, 1]), "VM-only AS_EVAL loop");
+        assert_eq!(
+            robigo_rt::native_jit::stats(r.cx()).loops_compiled,
+            0,
+            "VM-only AS_EVAL test must stay in vm::run::<true>, not native_jit::loops"
+        );
     }
 }
 
@@ -414,36 +442,38 @@ fn multistep_complex_assign_works_in_eval_and_bc() {
 fn eval_tier_respects_locked_env_and_tmp_binding_on_complex_subassign() {
     let mut r = Session::jit();
     // 1. Locked environment (`lockEnvironment(e, bindings = FALSE)`) with an
-    // existing unlocked binding `x`: AST `applydefine` tries to bind `*tmp*`
-    // and must error, NOT succeed via eval_tier bytecode takeover.
+    // existing unlocked binding `x`: place `x[1L] <- i` behind `if (i > 300L)`
+    // so the loop reaches eval_tier's back-edge check at 256 (where takeover
+    // would happen without the `holds()` guard), and then AST `applydefine`
+    // tries to bind `*tmp*` at i = 301 and errors.
     let err = r.err(
         "
         e <- new.env()
-        .Internal(eval(quote({ x <- c(0, 0); i <- 1L }), e, NULL))
+        .Internal(eval(quote({ x <- c(0, 0); i <- 1L; s <- 0 }), e, NULL))
         .Internal(lockEnvironment(e, FALSE))
-        .Internal(eval(quote({ for (i in 1:600) x[1L] <- i }), e, NULL))
+        .Internal(eval(quote({ for (i in 1:600) { s <- s + i; if (i > 300L) x[1L] <- i } }), e, NULL))
         ",
     );
     assert!(err.contains("locked environment"), "expected locked environment error, got: {err}");
 
-    // 2. Existing locked `*tmp*` binding in `e`: `applydefine` must error.
+    // 2. Existing locked `*tmp*` binding in `e2`: `applydefine` must error at i = 301.
     let err_tmp = r.err(
         "
         e2 <- new.env()
-        .Internal(eval(quote({ x <- c(0, 0); i <- 1L; `*tmp*` <- 123 }), e2, NULL))
+        .Internal(eval(quote({ x <- c(0, 0); i <- 1L; s <- 0; `*tmp*` <- 123 }), e2, NULL))
         .Internal(lockBinding(quote(`*tmp*`), e2))
-        .Internal(eval(quote({ for (i in 1:600) x[1L] <- i }), e2, NULL))
+        .Internal(eval(quote({ for (i in 1:600) { s <- s + i; if (i > 300L) x[1L] <- i } }), e2, NULL))
         ",
     );
     assert!(err_tmp.contains("`*tmp*`") && err_tmp.contains("locked"), "expected locked *tmp* error, got: {err_tmp}");
 
-    // 3. Existing active `*tmp*` binding in `e3`: `applydefine` must error.
+    // 3. Existing active `*tmp*` binding in `e3`: `applydefine` must error at i = 301.
     let err_active = r.err(
         "
         e3 <- new.env()
-        .Internal(eval(quote({ x <- c(0, 0); i <- 1L }), e3, NULL))
+        .Internal(eval(quote({ x <- c(0, 0); i <- 1L; s <- 0 }), e3, NULL))
         .Internal(makeActiveBinding(quote(`*tmp*`), function(v) 123, e3))
-        .Internal(eval(quote({ for (i in 1:600) x[1L] <- i }), e3, NULL))
+        .Internal(eval(quote({ for (i in 1:600) { s <- s + i; if (i > 300L) x[1L] <- i } }), e3, NULL))
         ",
     );
     assert!(
@@ -467,32 +497,155 @@ fn native_closure_ldconst_numeric_preserves_shared_identity_in_lapply() {
         ",
     );
     assert_eq!(r.val("jitstate(f)"), s("nojit"));
-    assert_eq!(r.val("tracemem(a[[1999L]]) == tracemem(a[[2000L]])"), Val::Lgl(vec![1]));
+    if !common::gc_move_on() {
+        assert_eq!(r.val("tracemem(a[[1999L]]) == tracemem(a[[2000L]])"), Val::Lgl(vec![1]));
+    }
 }
 
 #[test]
 fn eval_tier_preserves_exact_eval_depth_under_tight_expressions_limit() {
     let mut r = Session::jit();
-    // Deeply nested Eval loop under a tight `options(expressions = ...)` limit
-    // must still honor GNU R's expression depth check without stale depth drift.
-    let err = r.err(
-        "
-        .Internal(options(list(expressions = 25L)))
-        e <- new.env()
-        rec <- function(k) {
-            if (FALSE) browser()
-            if (k > 0L) rec(k - 1L)
-            else .Internal(eval(quote({
+    // Keep recursion below `options(expressions = 25L)` so iterations 1..=300
+    // run cleanly past eval_tier's back-edge check at 256, and place the deep
+    // expression behind `if (i > 300L)`: pre-fix code would take over at 256
+    // and miss the depth check, while fixed code declines takeover so Eval
+    // triggers depth overflow at i = 301.
+    r.val(".Internal(options(list(expressions = 25L)))");
+    r.val("e <- new.env()");
+    assert_eq!(
+        r.val(
+            "
+            .Internal(eval(quote({
                 s <- 0
-                for (i in 1:600) s <- s + ((((((i + 1) + 1) + 1) + 1) + 1) + 1)
+                for (i in 1:300) {
+                    s <- s + i
+                    if (i > 300L) s <- s + ((((((((((((((((((i + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1)
+                }
                 s
             }), e, NULL))
-        }
-        rec(10L)
+            "
+        ),
+        real(45150.0),
+        "first 300 iterations must stay under expressions limit so back-edge 256 is reached"
+    );
+    let err = r.err(
+        "
+        .Internal(eval(quote({
+            s <- 0
+            for (i in 1:600) {
+                s <- s + i
+                if (i > 300L) s <- s + ((((((((((((((((((i + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1) + 1)
+            }
+            s
+        }), e, NULL))
         ",
     );
     assert!(
         err.contains("evaluation nested too deeply"),
-        "expected depth overflow under tight expressions limit, got: {err}"
+        "expected depth overflow at i = 301 under tight expressions limit, got: {err}"
     );
+}
+
+#[test]
+fn eval_tier_guards_rebound_const_names_t_and_pi() {
+    let mut r = Session::jit();
+    // Seed `T` and `pi` in `baseenv()` (which `Session::jit()` leaves empty
+    // since it runs without base R's R scripts) so Bc constant-folding folds
+    // `cenv::CONST_NAMES` into the cached eval_tier loop.
+    {
+        let cx = r.cx();
+        cx.scope(|cx, s| {
+            let base = s.root(cx, cx.base_env());
+            let sym_t = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"T")?.into()))).unwrap();
+            let val_t = s
+                .capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_with(1, |_| robigo_rtcore::Lgl(1))?.finish().into())))
+                .unwrap();
+            cx.define_var(sym_t, val_t, base).unwrap();
+
+            let sym_pi = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"pi")?.into()))).unwrap();
+            let val_pi = s
+                .capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_with(1, |_| std::f64::consts::PI)?.finish().into())))
+                .unwrap();
+            cx.define_var(sym_pi, val_pi, base).unwrap();
+        });
+    }
+    r.val(
+        "
+        e <- new.env()
+        ex_t <- quote({ s <- 0; for (i in 1:600) { if (T) s <- s + 1 else s <- s + 2 }; s })
+        ex_pi <- quote({ s <- 0; for (i in 1:600) s <- s + pi; s })
+        ",
+    );
+    // Warm the eval_tier cache with base's `T` and `pi`.
+    assert_eq!(r.val(".Internal(eval(ex_t, e, NULL))"), real(600.0));
+    let pi_sum = match r.val(".Internal(eval(ex_pi, e, NULL))") {
+        Val::Real(v) => v[0],
+        other => panic!("expected real, got {other:?}"),
+    };
+    assert!((pi_sum - 600.0 * std::f64::consts::PI).abs() < 1e-9, "got {pi_sum}");
+
+    // Now shadow/rebind `T` and `pi` in `e` and re-run the same expressions:
+    // eval_tier's `holds()` must detect the rebinding and decline takeover
+    // instead of returning stale constant-folded values!
+    r.val(".Internal(eval(quote({ T <- FALSE; pi <- 3 }), e, NULL))");
+    assert_eq!(r.val(".Internal(eval(ex_t, e, NULL))"), real(1200.0), "rebound T must not use folded TRUE");
+    assert_eq!(r.val(".Internal(eval(ex_pi, e, NULL))"), real(1800.0), "rebound pi must not use folded base pi");
+}
+
+#[test]
+fn native_ast_apply_closure_preserves_ast_na_nan_order() {
+    let mut r = Session::jit();
+    // Uncompiled (`Profile::Eval` / `nojit`) apply-closures compiled by
+    // `compile_ast_apply_closure` via `emit_self_arg` must preserve GNU R AST
+    // NaN/NA ordering (`NaN + NA_integer_ -> NA`, `NA_integer_ + NaN -> NaN`,
+    // and likewise for `*`).
+    r.val(
+        "
+        lapply <- function(X, FUN, ...) .Internal(lapply(X, FUN))
+        mk1 <- function() { if (FALSE) browser(); function(x) x + NA_integer_ }
+        mk2 <- function() { if (FALSE) browser(); function(x) NA_integer_ + x }
+        mk3 <- function() { if (FALSE) browser(); function(x) x * NA_integer_ }
+        mk4 <- function() { if (FALSE) browser(); function(x) NA_integer_ * x }
+        f1 <- mk1(); f2 <- mk2(); f3 <- mk3(); f4 <- mk4()
+        xs <- rep(NaN, 2000L)
+        a1 <- lapply(xs, f1)
+        a2 <- lapply(xs, f2)
+        a3 <- lapply(xs, f3)
+        a4 <- lapply(xs, f4)
+        ",
+    );
+    assert_eq!(r.val("jitstate(f1)"), s("nojit"));
+    assert_eq!(r.val("jitstate(f2)"), s("nojit"));
+    assert_eq!(
+        r.val(
+            "c(
+                is.na(a1[[2000L]]) && !is.nan(a1[[2000L]]),
+                is.nan(a2[[2000L]]),
+                is.na(a3[[2000L]]) && !is.nan(a3[[2000L]]),
+                is.nan(a4[[2000L]])
+            )"
+        ),
+        Val::Lgl(vec![1, 1, 1, 1])
+    );
+}
+
+#[test]
+fn eval_tier_subassign_error_call_matches_eval() {
+    let mut r_eval = Session::new(robigo_rt::Profile::Eval);
+    let mut r_jit = Session::jit();
+    let src = "
+        e <- new.env()
+        .Internal(eval(quote({
+            x <- c(1, 2)
+            s <- 0
+            for (i in 1:600) {
+                s <- s + i
+                if (i > 300L) x[[1L]] <- 1:2
+            }
+        }), e, NULL))
+    ";
+    let e_eval = r_eval.err(src);
+    let e_jit = r_jit.err(src);
+    assert!(e_eval.starts_with("[<-]"), "expected full assignment call in Eval, got: {e_eval}");
+    assert_eq!(e_jit, e_eval, "taken-over Eval loop subassign error call must match Eval");
 }

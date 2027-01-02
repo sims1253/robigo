@@ -442,20 +442,26 @@ pub(crate) unsafe fn simple_subassign_head(cx: &Cx, plan: Sexp) -> Option<(Sexp,
     }
 }
 
+#[cold]
+#[inline(never)]
+fn forced_promise_value(cx: &Cx, v: Sexp) -> Option<Sexp> {
+    // SAFETY: a live PROMSXP read from a live frame in this `&Cx` interval.
+    match unsafe { Ref::from_sexp(v, cx) }.view() {
+        robigo_rtcore::View::Promise(pr) if !pr.is_unboxed() && pr.value() != cx.unbound() => Some(pr.value().sexp()),
+        _ => None,
+    }
+}
+
 /// The object a binding read holds without running anything: its value, or
 /// a forced promise's.
-#[inline]
+#[inline(always)]
 pub(crate) fn forced_value(cx: &Cx, b: robigo_rtcore::RawBinding) -> Option<Sexp> {
     let (robigo_rtcore::RawBinding::Value(v) | robigo_rtcore::RawBinding::Forced(v)) = b else { return None };
     // SAFETY: a live object read from a live frame in this `&Cx` interval.
     if unsafe { v.typ() } != PROMSXP {
         return Some(v);
     }
-    // SAFETY: as above.
-    match unsafe { Ref::from_sexp(v, cx) }.view() {
-        robigo_rtcore::View::Promise(pr) if !pr.is_unboxed() && pr.value() != cx.unbound() => Some(pr.value().sexp()),
-        _ => None,
-    }
+    forced_promise_value(cx, v)
 }
 
 /// Resolve a simple index AST expression (a local symbol or numeric literal)
@@ -811,11 +817,7 @@ pub(crate) unsafe fn store_element(
             return Store::No;
         }
         if k >= x.std_len() as usize {
-            let grown = cx.scope(|cx, s| {
-                let xr = s.root(cx, Ref::from_sexp(x, cx));
-                cx.grow_in_place(xr, k + 1)
-            });
-            if !grown {
+            if !grow_in_place_raw(cx, x, k + 1) {
                 return Store::No;
             }
         } else if !matches!(elt, Elt::Other) {
@@ -837,6 +839,20 @@ pub(crate) unsafe fn store_element(
         finish_fast(act, dst, rhs);
         Store::Done
     }
+}
+
+/// Out-of-line growth helper so `store_element`'s non-growing hot path does not
+/// carry `cx.scope` frame overhead.
+///
+/// # Safety
+/// `x` is a live, unshared standard vector of this isolate.
+#[inline(never)]
+unsafe fn grow_in_place_raw(cx: &mut Cx, x: Sexp, new_len: usize) -> bool {
+    cx.scope(|cx, s| {
+        // SAFETY: caller's contract.
+        let xr = s.root(cx, unsafe { Ref::from_sexp(x, cx) });
+        cx.grow_in_place(xr, new_len)
+    })
 }
 
 /// Whether a list held by its variable only may hold `v` as it is.
@@ -1002,26 +1018,50 @@ pub(crate) unsafe fn run_protected(
     plan: Sexp,
     super_: bool,
 ) -> RResult<()> {
-    // SAFETY: `plan` is a live assignment plan constant of this isolate (caller's contract).
-    let store = unsafe {
-        match if super_ { None } else { can_fast_subassign(cx, plan) } {
-            None => Store::No,
+    let mut box_retry = false;
+    if !super_ {
+        // SAFETY: `plan` is a live assignment plan constant of this isolate (caller's contract).
+        match unsafe { can_fast_subassign(cx, plan) } {
             Some(K_DOLLAR) => {
-                if try_dollar_fast(cx, act, dst, rhs, plan) {
+                // SAFETY: caller's contract.
+                if unsafe { try_dollar_fast(cx, act, dst, rhs, plan) } {
                     return Ok(());
                 }
-                Store::No
             }
-            Some(_) => try_simple_subassign_fast(cx, act, dst, rhs, plan),
+            Some(_) => {
+                // SAFETY: caller's contract.
+                match unsafe { try_simple_subassign_fast(cx, act, dst, rhs, plan) } {
+                    Store::Done => return Ok(()),
+                    Store::Box => box_retry = true,
+                    Store::No => {}
+                }
+            }
+            None => {}
         }
-    };
-    if store == Store::Done {
-        return Ok(());
     }
+    // SAFETY: caller's contract.
+    unsafe { run_slow(cx, act, dst, rhs, plan, super_, box_retry) }
+}
+
+/// Slow path of [`run_protected`], kept out of line so the `Store::Done` fast
+/// path pays no frame setup or register spills for `cx.scope` / `body`.
+///
+/// # Safety
+/// As for [`run_protected`].
+#[inline(never)]
+unsafe fn run_slow(
+    cx: &mut Cx,
+    act: &Act,
+    dst: Reg,
+    rhs: Reg,
+    plan: Sexp,
+    super_: bool,
+    box_retry: bool,
+) -> RResult<()> {
     cx.scope(|cx, s| {
         // SAFETY: a constant of the rooted code.
         let plan = s.root(cx, unsafe { Ref::from_sexp(plan, cx) });
-        if store == Store::Box {
+        if box_retry {
             crate::vm::boxed(cx, act, rhs)?;
             let p = plan.bind(cx).sexp();
             // SAFETY: the rooted plan.
@@ -1067,7 +1107,7 @@ fn body_as_eval(
     super_: bool,
 ) -> RResult<()> {
     let setters = s.root(cx, field(cx, plan, P_SETTERS));
-    if setters.bind(cx).len() != Some(1) {
+    if setters.bind(cx).len().is_none_or(|n| n == 0) {
         return body(cx, s, plan, rho, saverhs, super_);
     }
     let step = s.root(cx, field(cx, setters, 0));

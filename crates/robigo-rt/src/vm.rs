@@ -137,8 +137,8 @@ impl Act {
     /// R: eval.c:restore_bcEval_globals. Run on both normal and nonlocal
     /// exits, while the frame and every suspended caller are still live.
     #[inline]
-    fn execute(&mut self, cx: &mut Cx, pc: usize) -> RResult<Flow> {
-        let flow = run(cx, self, pc);
+    fn execute<const AS_EVAL: bool>(&mut self, cx: &mut Cx, pc: usize) -> RResult<Flow> {
+        let flow = if AS_EVAL { run_as_eval(cx, self, pc) } else { run::<false>(cx, self, pc) };
         let mark = self.caller_links;
         if mark != 0 {
             // SAFETY: `mark - 1` was returned by `commit_callers` for this
@@ -311,6 +311,8 @@ pub unsafe fn exec(cx: &mut Cx, code: Sexp, rho: Sexp, out: NonNull<Slot>, body:
 /// As for [`exec`]; if `for_entry` is `Some((start_pc, reg, seq))`, then
 /// `start_pc < View::of(code).nins`, `reg < View::of(code).nregs`, and `seq`
 /// is a live rooted object of this isolate.
+#[cold]
+#[inline(never)]
 pub(crate) unsafe fn exec_as_eval(
     cx: &mut Cx,
     code: Sexp,
@@ -392,7 +394,7 @@ unsafe fn exec_in<const AS_EVAL: bool>(
         }
         cx.safepoint(Safepoint::Entry)?;
         // R_BCIntActive: set by bcEval, cleared by eval
-        let flow = cx.bc_activation(!AS_EVAL && v.profile == Profile::Bc, |cx| act.execute(cx, start_pc))?;
+        let flow = cx.bc_activation(!AS_EVAL && v.profile == Profile::Bc, |cx| act.execute::<AS_EVAL>(cx, start_pc))?;
         if flow == Flow::Return && v.profile == Profile::Eval {
             // R: eval.c:do_return, findcontext's longjmp to the function's
             // record (the innermost now) restores R_PPStackTop
@@ -470,7 +472,7 @@ pub unsafe fn exec_from_pc(
             2 => cx.set_visible(false),
             _ => {}
         }
-        let flow = cx.bc_activation(v.profile == Profile::Bc, |cx| act.execute(cx, start_pc))?;
+        let flow = cx.bc_activation(v.profile == Profile::Bc, |cx| act.execute::<false>(cx, start_pc))?;
         debug_assert_ne!(flow, Flow::BackEdge, "robigo: `Eval` code resumed inside a loop");
         if flow == Flow::Return && v.profile == Profile::Eval {
             cx.pp_restore_innermost();
@@ -604,8 +606,14 @@ fn exec_set_srcref(cx: &mut Cx, act: &mut Act, v: &View, i: Ins) {
     }
 }
 
+#[cold]
+#[inline(never)]
+pub(crate) fn run_as_eval(cx: &mut Cx, act: &mut Act, pc: usize) -> RResult<Flow> {
+    run::<true>(cx, act, pc)
+}
+
 #[inline(always)]
-pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
+pub(crate) fn run<const AS_EVAL: bool>(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
     (|| {
         // SAFETY: the code register holds the activation's live code object.
         let mut v = unsafe { View::of(act.obj(R_CODE)) };
@@ -679,7 +687,7 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                         } else {
                             // SAFETY: the running code's constants (or rooted values): live, of this isolate.
                             unsafe {
-                                crate::eval::get_var(cx, act, i.a, sym, false, v.profile == Profile::Bc && !act.as_eval)
+                                crate::eval::get_var(cx, act, i.a, sym, false, v.profile == Profile::Bc && !AS_EVAL)
                             }?;
                         }
                         reload!();
@@ -694,7 +702,7 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                     cx.set_eval_depth(act.depth + i.d as i32);
                     pp_point(cx, act, &v, pc - 1);
                     // SAFETY: the running code's constants (or rooted values): live, of this isolate.
-                    unsafe { crate::eval::get_var(cx, act, i.a, sym, true, v.profile == Profile::Bc && !act.as_eval) }?;
+                    unsafe { crate::eval::get_var(cx, act, i.a, sym, true, v.profile == Profile::Bc && !AS_EVAL) }?;
                     reload!();
                 }
                 Op::SetVar | Op::SetVar2 => {
@@ -755,7 +763,7 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                     if !found {
                         // SAFETY: as above.
                         unsafe {
-                            crate::eval::get_var_missok(cx, act, i.a, sym, v.profile == Profile::Bc && !act.as_eval)
+                            crate::eval::get_var_missok(cx, act, i.a, sym, v.profile == Profile::Bc && !AS_EVAL)
                         }?;
                         reload!();
                     }
@@ -827,9 +835,7 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                     cx.set_eval_depth(act.depth + i.d as i32);
                     pp_point(cx, act, &v, pc - 1);
                     // SAFETY: the running code's constants (or rooted values): live, of this isolate.
-                    unsafe {
-                        crate::call::call(cx, act, i.a, i.b, call, i.c, v.profile == Profile::Bc && !act.as_eval)
-                    }?;
+                    unsafe { crate::call::call(cx, act, i.a, i.b, call, i.c, v.profile == Profile::Bc && !AS_EVAL) }?;
                     if i.fl & F_CLR_B != 0 && i.b != i.a {
                         act.kill(i.b, pc as u32 - 1);
                     }
@@ -921,7 +927,7 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                     // SAFETY: as above.
                     let (call, fun) = unsafe { (v.k(i.e), v.k(i.f)) };
                     cx.set_eval_depth(act.depth + i.d as i32);
-                    let bc_mode = v.profile == Profile::Bc && !act.as_eval;
+                    let bc_mode = v.profile == Profile::Bc && !AS_EVAL;
                     if bc_mode {
                         // the expression bcEval is at, for error() and
                         // warning() (R_getBCInterpreterExpression)
@@ -963,7 +969,7 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                     let (x, y) = (unsafe { num(cx, act.get(i.b)) }, unsafe { num(cx, act.get(i.c)) });
                     let fast = match (x, y) {
                         (Some(x), Some(y)) => {
-                            match ops::arith2(i.g as u8, x, y, v.profile == Profile::Bc && !act.as_eval) {
+                            match ops::arith2(i.g as u8, x, y, v.profile == Profile::Bc && !AS_EVAL) {
                                 (r, false) => Some(r),
                                 // an overflow's or a lost modulus's warning is the
                                 // builtin's to signal
@@ -1160,7 +1166,7 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                     // triggered moving GC.
                     // SAFETY: `act.obj(R_CODE)` is the rooted running code object.
                     let v = unsafe { View::of(act.obj(R_CODE)) };
-                    if v.profile == Profile::Bc && !act.as_eval && i.e != 0 {
+                    if v.profile == Profile::Bc && !AS_EVAL && i.e != 0 {
                         // Pass the `return(...)` expression through the standard
                         // bytecode error-context mechanism so `getCurrentCall`
                         // selects the enclosing function call (e.g. a promise's
@@ -1199,7 +1205,7 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                 Op::LoopEnd => return Ok(Flow::RegionEnd),
                 Op::Loop => {
                     let end = i.target();
-                    match crate::call::loop_region(cx, act, pc, i.a, v.nregs as Reg, v.profile)? {
+                    match crate::call::loop_region::<AS_EVAL>(cx, act, pc, i.a, v.nregs as Reg, v.profile)? {
                         Flow::Return => return Ok(Flow::Return),
                         _ => pc = end + 1,
                     }

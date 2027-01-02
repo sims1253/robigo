@@ -24,7 +24,9 @@ use super::abi::{
     JType, JitCtx, OFF_CTX_BC_EVALCOUNT, OFF_CTX_CX, OFF_CTX_DEPTH_BUDGET, OFF_CTX_POLL_PTR, OFF_CTX_STATUS,
     OFF_CTX_VISIBLE, STATUS_BAIL, STATUS_OK, VIS_FALSE, VIS_KEEP, VIS_TRUE,
 };
-use super::loops::{emit_arith, emit_int_to_real, emit_logic, emit_math1, emit_relop, emit_to_lgl, math1_supported};
+use super::loops::{
+    emit_arith, emit_arith_mode, emit_int_to_real, emit_logic, emit_math1, emit_relop, emit_to_lgl, math1_supported,
+};
 use super::scalar_builtin::ScalarBuiltin;
 use super::{CLOSURE_THRESHOLD, ensure_engine};
 use crate::code::View;
@@ -2136,8 +2138,18 @@ fn compile_ast_apply_closure(
             slot_vars.push(Some(var));
         }
 
-        let res =
-            emit_self_arg(&mut fb, ctx_ptr, expr, &slot_vars, bail_blk, pow_ref, fmod_ref, floor_ref, logbase_ref);
+        let res = emit_self_arg(
+            &mut fb,
+            ctx_ptr,
+            expr,
+            &slot_vars,
+            false,
+            bail_blk,
+            pow_ref,
+            fmod_ref,
+            floor_ref,
+            logbase_ref,
+        );
         let vis_t = fb.ins().iconst(types::I8, VIS_TRUE as i64);
         fb.ins().store(MemFlagsData::trusted(), vis_t, ctx_ptr, OFF_CTX_VISIBLE);
         let raw_ret = match ret_ty {
@@ -3520,6 +3532,7 @@ unsafe fn compile_closure_in_active_gen(
                             ctx_ptr,
                             ex,
                             &slot_vars,
+                            true,
                             bail_blk,
                             pow_ref,
                             fmod_ref,
@@ -3905,6 +3918,7 @@ fn emit_self_arg(
     ctx_ptr: CValue,
     ex: &SelfArgExpr,
     slot_vars: &[Option<Variable>],
+    bc_arith: bool,
     bail: Block,
     pow_ref: FuncRef,
     fmod_ref: FuncRef,
@@ -3918,14 +3932,18 @@ fn emit_self_arg(
         SelfArgExpr::Slot(idx, _) => fb.use_var(slot_vars[*idx].unwrap()),
         SelfArgExpr::Builtin(kind, a, b) => {
             let mut arg = |e: &SelfArgExpr| {
-                (emit_self_arg(fb, ctx_ptr, e, slot_vars, bail, pow_ref, fmod_ref, floor_ref, logbase_ref), e.ty())
+                (
+                    emit_self_arg(fb, ctx_ptr, e, slot_vars, bc_arith, bail, pow_ref, fmod_ref, floor_ref, logbase_ref),
+                    e.ty(),
+                )
             };
             let left = arg(a);
             let right = b.as_deref().map(arg);
             kind.emit(fb, ctx_ptr, logbase_ref, left, right, &mut |_| bail)
         }
         SelfArgExpr::Unary(op, inner) => {
-            let v = emit_self_arg(fb, ctx_ptr, inner, slot_vars, bail, pow_ref, fmod_ref, floor_ref, logbase_ref);
+            let v =
+                emit_self_arg(fb, ctx_ptr, inner, slot_vars, bc_arith, bail, pow_ref, fmod_ref, floor_ref, logbase_ref);
             let t = inner.ty();
             if *op == PLUSOP {
                 v
@@ -3939,13 +3957,15 @@ fn emit_self_arg(
             }
         }
         SelfArgExpr::Binary(op, a, b) => {
-            let va = emit_self_arg(fb, ctx_ptr, a, slot_vars, bail, pow_ref, fmod_ref, floor_ref, logbase_ref);
-            let vb = emit_self_arg(fb, ctx_ptr, b, slot_vars, bail, pow_ref, fmod_ref, floor_ref, logbase_ref);
+            let va =
+                emit_self_arg(fb, ctx_ptr, a, slot_vars, bc_arith, bail, pow_ref, fmod_ref, floor_ref, logbase_ref);
+            let vb =
+                emit_self_arg(fb, ctx_ptr, b, slot_vars, bc_arith, bail, pow_ref, fmod_ref, floor_ref, logbase_ref);
             let ta = a.ty();
             let tb = b.ty();
-            // Promote to real if needed by emit_arith.
+            // Promote to real if needed by emit_arith_mode.
             let _ = emit_int_to_real;
-            emit_arith(fb, ctx_ptr, *op, va, ta, vb, tb, bail, pow_ref, fmod_ref, floor_ref)
+            emit_arith_mode(fb, ctx_ptr, *op, va, ta, vb, tb, bc_arith, bail, pow_ref, fmod_ref, floor_ref)
         }
     }
 }
