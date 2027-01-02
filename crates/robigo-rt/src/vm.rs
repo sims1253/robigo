@@ -880,15 +880,35 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                     } else {
                         pp_point(cx, act, &v, pc - 1);
                     }
-                    let r = if i.c == crate::ir::SPECIAL_INTERNAL {
+                    let r = if i.c < crate::ir::SPECIAL_INTERNAL && i.fl & F_ISTEST == 0 {
                         // SAFETY: the running code's constants (or rooted values): live, of this isolate.
-                        unsafe { crate::call::call_special_internal(cx, act, i.a, fun, call) }
-                    } else if i.c == u16::MAX {
-                        // SAFETY: the running code's constants (or rooted values): live, of this isolate.
-                        unsafe { crate::call::call_builtin_list(cx, act, i.a, fun, call, v.profile == Profile::Bc) }
+                        unsafe {
+                            crate::call::call_builtin_regs(
+                                cx,
+                                act,
+                                i.a,
+                                fun,
+                                call,
+                                i.b,
+                                i.c as usize,
+                                i.fl & F_NAMES != 0,
+                            )
+                        }
                     } else {
                         // SAFETY: the running code's constants (or rooted values): live, of this isolate.
-                        unsafe { crate::call::call_builtin_regs(cx, act, i.a, fun, call, i.b, i.c as usize, i.fl) }
+                        unsafe {
+                            crate::call::call_builtin_slow(
+                                cx,
+                                act,
+                                i.a,
+                                fun,
+                                call,
+                                i.b,
+                                i.c,
+                                i.fl,
+                                v.profile == Profile::Bc,
+                            )
+                        }
                     };
                     if v.profile == Profile::Bc {
                         // SAFETY: R_NilValue.
@@ -1446,7 +1466,7 @@ fn math1_slow(cx: &mut Cx, act: &mut Act, v: &View, i: &Ins, pc: usize) -> RResu
         // SAFETY: a primitive constant of the code.
         let fun = unsafe { v.k(i.f) };
         // SAFETY: the running code's constants: live, of this isolate.
-        unsafe { crate::call::call_builtin_regs(cx, act, i.a, fun, call, i.b, i.c as usize, 0) }
+        unsafe { crate::call::call_builtin_regs(cx, act, i.a, fun, call, i.b, i.c as usize, false) }
     } else {
         // SAFETY: as above.
         unsafe {
@@ -1508,7 +1528,7 @@ fn slow_builtin(cx: &mut Cx, act: &mut Act, pc_after: &mut usize, n: usize) -> R
     cx.set_eval_depth(act.depth + i.d as i32);
     pp_point(cx, act, &v, pc);
     // SAFETY: the running code's constants (or rooted values): live, of this isolate.
-    unsafe { crate::call::call_builtin_regs(cx, act, i.a, fun, call, i.b, n, 0) }
+    unsafe { crate::call::call_builtin_regs(cx, act, i.a, fun, call, i.b, n, false) }
 }
 
 /// `R_binary` of `+ - * /` on a plain double vector shorter than

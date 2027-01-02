@@ -16,9 +16,9 @@
 #![allow(unsafe_code)]
 
 use super::abi::{
-    FOR_DESC_SIZE, ForDesc, JType, JitCtx, OFF_CTX_BC_EVALCOUNT, OFF_CTX_CX, OFF_CTX_DEOPT_PC, OFF_CTX_OP_LOST,
-    OFF_CTX_SLICE_OUT, OFF_CTX_STATUS, OFF_CTX_VISIBLE, OFF_FOR_ACTIVE, OFF_FOR_DATA, OFF_FOR_IDX, OFF_FOR_LEN,
-    OFF_FOR_START, OFF_FOR_STEP, OFF_FOR_STEPPED, OFF_VEC_DATA, OFF_VEC_LEN, OFF_VEC_START, OFF_VEC_STEP,
+    FOR_DESC_SIZE, ForDesc, JType, JitCtx, LglProv, OFF_CTX_BC_EVALCOUNT, OFF_CTX_CX, OFF_CTX_DEOPT_PC,
+    OFF_CTX_OP_LOST, OFF_CTX_SLICE_OUT, OFF_CTX_STATUS, OFF_CTX_VISIBLE, OFF_FOR_ACTIVE, OFF_FOR_DATA, OFF_FOR_IDX,
+    OFF_FOR_LEN, OFF_FOR_START, OFF_FOR_STEP, OFF_FOR_STEPPED, OFF_VEC_DATA, OFF_VEC_LEN, OFF_VEC_START, OFF_VEC_STEP,
     OFF_VEC_WRITABLE, STATUS_DEOPT, STATUS_OK, VEC_DESC_SIZE, VIS_FALSE, VIS_KEEP, VIS_TRUE, VecDesc,
 };
 use super::closures::{FreeScalarGuard, MAX_ARGS, MAX_NATIVE_DEPTH, SubCalleeGuard};
@@ -81,6 +81,9 @@ struct VarSpec {
     needs_entry: bool,
     named: bool,
     super_assign: bool,
+    /// When `ty == JType::Lgl && written`, true iff writes produce a fresh
+    /// `allocVector(LGLSXP, 1)` rather than GNU R's shared `ScalarLogical`.
+    lgl_fresh: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -115,6 +118,8 @@ enum DeoptReg {
     /// Unboxed scalar stored in `regs_out[vm_reg]` (plus `regs_out[nregs + vm_reg]`
     /// for `JType::Complex`) with type `ty`.
     Scalar(JType),
+    /// Unboxed fresh logical (`Slot::logical_fresh`) stored in `regs_out[vm_reg]`.
+    FreshLgl,
     VecVar(usize),
     Callee(usize),
     BaseFun(Sexp),
@@ -610,6 +615,7 @@ struct CalleePlan {
     nargs: usize,
     arg_types: [JType; MAX_ARGS],
     ret_ty: JType,
+    lgl_fresh: bool,
     self_sym: Option<Sexp>,
     guard_syms: Vec<Sexp>,
 }
@@ -663,8 +669,10 @@ struct LoopPlan {
     special_calls: HashMap<usize, LoopSpecialCall>,
     has_seq: bool,
     reg_types_before: Vec<Vec<Option<RegValKind>>>,
+    reg_lgl_prov_before: Vec<Vec<LglProv>>,
     edge_promotes: HashMap<(usize, usize), Vec<Reg>>,
     exit_reg_types: HashMap<usize, Vec<Option<RegValKind>>>,
+    exit_reg_lgl_prov: HashMap<usize, Vec<LglProv>>,
     reachable: Vec<bool>,
     /// Cold-exit boundary PCs in `head..=end`: reachable from `head` on paths
     /// that can never reach `end` again (e.g., `if (done) return(c(a, b))`).
@@ -1428,6 +1436,7 @@ fn analyze_loop(
             needs_entry,
             named: false,
             super_assign: false,
+            lgl_fresh: false,
         });
         var_map.insert((sym, slot), idx);
         Some(idx)
@@ -1915,6 +1924,7 @@ fn analyze_loop(
                     nargs: 0,
                     arg_types: [JType::Real; MAX_ARGS],
                     ret_ty: JType::Real,
+                    lgl_fresh: false,
                     self_sym: None,
                     guard_syms: Vec::new(),
                 });
@@ -2252,6 +2262,7 @@ fn analyze_loop(
         c.nargs = nargs;
         c.arg_types = arg_types;
         c.ret_ty = probe.ret_ty;
+        c.lgl_fresh = probe.lgl_fresh;
         c.self_sym = probe.self_sym;
         c.guard_syms = probe.guard_syms;
         calls.insert(call_pc, LoopCallInfo { callee_idx: ci, args: exprs });
@@ -3022,6 +3033,28 @@ fn analyze_loop(
     let reg_types_before: Vec<Vec<Option<RegValKind>>> =
         reg_in.into_iter().map(|opt| opt.unwrap_or_else(|| vec![None; v.nregs])).collect();
 
+    // SAFETY: `v` is a live verified `Profile::Bc` code object.
+    let (reg_lgl_prov_before, exit_reg_lgl_prov) = unsafe {
+        analyze_loop_lgl_prov(
+            v,
+            head,
+            end,
+            &mut vars,
+            &var_map,
+            &fors,
+            &for_map,
+            &subassigns,
+            &builtins,
+            &callees,
+            &calls,
+            &reg_types_before,
+            &exit_reg_types,
+            &reachable_final,
+            &cold_exit_final,
+        )
+    }
+    .ok_or(RejectReason::TypeInference)?;
+
     Ok(LoopPlan {
         head,
         end,
@@ -3042,11 +3075,415 @@ fn analyze_loop(
         special_calls,
         has_seq,
         reg_types_before,
+        reg_lgl_prov_before,
         edge_promotes,
         exit_reg_types,
+        exit_reg_lgl_prov,
         reachable: reachable_final,
         cold_exit: cold_exit_final,
     })
+}
+
+/// Forward dataflow over `head..=end` to determine GNU R logical provenance
+/// (`Shared` vs `Fresh`) for every `JType::Lgl` variable, list-subassign RHS,
+/// and deopt/exit register. Returns `None` if a written logical variable,
+/// `VecList` element write, or live logical register has `Unknown` provenance.
+///
+/// # Safety
+/// `v` is a live verified `Profile::Bc` code object.
+#[allow(clippy::too_many_arguments)]
+unsafe fn analyze_loop_lgl_prov(
+    v: &View,
+    head: usize,
+    end: usize,
+    vars: &mut [VarSpec],
+    // address-key: keys are immortal SYMSXP symbols scoped to non-allocating `analyze_loop`
+    var_map: &HashMap<(Sexp, u16), usize>,
+    fors: &[ForSpec],
+    for_map: &HashMap<Reg, usize>,
+    subassigns: &HashMap<usize, SubassignInfo>,
+    builtins: &HashMap<usize, LoopBuiltin>,
+    callees: &[CalleePlan],
+    calls: &HashMap<usize, LoopCallInfo>,
+    reg_types_before: &[Vec<Option<RegValKind>>],
+    exit_reg_types: &HashMap<usize, Vec<Option<RegValKind>>>,
+    reachable: &[bool],
+    cold_exit: &[bool],
+) -> Option<(Vec<Vec<LglProv>>, HashMap<usize, Vec<LglProv>>)> {
+    let len = end - head + 1;
+    let has_any_lgl = vars.iter().any(|vs| vs.ty == JType::Lgl)
+        || reg_types_before
+            .iter()
+            .any(|row| row.iter().any(|rk| rk.and_then(RegValKind::scalar_ty) == Some(JType::Lgl)))
+        || exit_reg_types
+            .values()
+            .any(|row| row.iter().any(|rk| rk.and_then(RegValKind::scalar_ty) == Some(JType::Lgl)));
+    if !has_any_lgl {
+        let reg_prov = vec![vec![LglProv::Shared; v.nregs]; len];
+        let exit_prov = exit_reg_types.keys().map(|&k| (k, vec![LglProv::Shared; v.nregs])).collect();
+        return Some((reg_prov, exit_prov));
+    }
+
+    let merge = |dst: &mut Option<LglProv>, src: LglProv| -> bool {
+        let next = match *dst {
+            None => src,
+            Some(prev) => prev.join(src),
+        };
+        if *dst != Some(next) {
+            *dst = Some(next);
+            true
+        } else {
+            false
+        }
+    };
+
+    let mut var_prov: Vec<Option<LglProv>> = vars
+        .iter()
+        .map(|vs| if vs.ty == JType::Lgl && vs.needs_entry { Some(LglProv::Unknown) } else { None })
+        .collect();
+    let mut reg_in: Vec<Option<Vec<Option<LglProv>>>> = vec![None; len];
+    let mut exit_in: HashMap<usize, Vec<Option<LglProv>>> = HashMap::new();
+    reg_in[0] = Some(vec![None; v.nregs]);
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for rel in 0..len {
+            if !reachable[rel] || cold_exit[rel] {
+                continue;
+            }
+            let Some(mut st) = reg_in[rel].clone() else {
+                continue;
+            };
+            let pc = head + rel;
+            // SAFETY: `pc <= end < v.nins`.
+            let ins = unsafe { v.at(pc) };
+            let rtypes = &reg_types_before[rel];
+
+            let clear_bc = |st: &mut Vec<Option<LglProv>>| {
+                if ins.fl & F_CLR_B != 0 && ins.b != ins.a {
+                    st[ins.b as usize] = None;
+                }
+                if ins.fl & F_CLR_C != 0 && ins.c != ins.a {
+                    st[ins.c as usize] = None;
+                }
+            };
+
+            let mut succs = [usize::MAX; 2];
+            let mut nsucc = 0usize;
+            match ins.op {
+                Op::LdScalar | Op::LdConst => {
+                    // SAFETY: valid constant pool index in `v`.
+                    let k = unsafe { v.k(ins.e) };
+                    // SAFETY: live constant in `v`.
+                    st[ins.a as usize] = if unsafe { k.typ() } == LGLSXP { Some(LglProv::Shared) } else { None };
+                    succs[0] = pc + 1;
+                    nsucc = 1;
+                }
+                Op::GetVar | Op::GetVarMissOk => {
+                    // SAFETY: symbol constant in `v`.
+                    let sym = unsafe { v.k(ins.e) };
+                    let p = var_map.get(&(sym, ins.f)).and_then(|&vi| {
+                        if vars[vi].ty == JType::Lgl { var_prov[vi].or(Some(LglProv::Unknown)) } else { None }
+                    });
+                    st[ins.a as usize] = p;
+                    succs[0] = pc + 1;
+                    nsucc = 1;
+                }
+                Op::SetVar | Op::SetVar2 => {
+                    // SAFETY: symbol constant in `v`.
+                    let sym = unsafe { v.k(ins.e) };
+                    let slot = if ins.op == Op::SetVar { ins.f } else { 0 };
+                    if let Some(&vi) = var_map.get(&(sym, slot))
+                        && vars[vi].ty == JType::Lgl
+                    {
+                        let p = st[ins.a as usize].unwrap_or(LglProv::Unknown);
+                        if merge(&mut var_prov[vi], p) {
+                            changed = true;
+                        }
+                    }
+                    succs[0] = pc + 1;
+                    nsucc = 1;
+                }
+                Op::ForStep => {
+                    if let Some(&fi) = for_map.get(&ins.a) {
+                        let fs = fors[fi];
+                        if fs.elem_ty == JType::Lgl {
+                            // R: eval.c:do_for allocates fresh LGLSXP(1).
+                            if merge(&mut var_prov[fs.var_idx], LglProv::Fresh) {
+                                changed = true;
+                            }
+                        }
+                    }
+                    succs[0] = pc + 1;
+                    succs[1] = ins.target();
+                    nsucc = 2;
+                }
+                Op::Relop => {
+                    let has_lgl = |rk: Option<RegValKind>| {
+                        matches!(
+                            rk,
+                            Some(RegValKind::Scalar(JType::Lgl) | RegValKind::WidenedScalar { has_lgl: true, .. })
+                        )
+                    };
+                    let p = if has_lgl(rtypes[ins.b as usize]) || has_lgl(rtypes[ins.c as usize]) {
+                        LglProv::Fresh
+                    } else {
+                        LglProv::Shared
+                    };
+                    st[ins.a as usize] = Some(p);
+                    clear_bc(&mut st);
+                    succs[0] = pc + 1;
+                    nsucc = 1;
+                }
+                Op::Not => {
+                    let p = match rtypes[ins.b as usize] {
+                        Some(RegValKind::Scalar(JType::Lgl)) => LglProv::Shared,
+                        Some(RegValKind::WidenedScalar { has_lgl: true, .. }) => LglProv::Unknown,
+                        _ => LglProv::Fresh,
+                    };
+                    st[ins.a as usize] = Some(p);
+                    clear_bc(&mut st);
+                    succs[0] = pc + 1;
+                    nsucc = 1;
+                }
+                Op::Logic => {
+                    st[ins.a as usize] = Some(LglProv::Fresh);
+                    clear_bc(&mut st);
+                    succs[0] = pc + 1;
+                    nsucc = 1;
+                }
+                Op::AndOr1 => {
+                    st[ins.a as usize] = Some(LglProv::Shared);
+                    succs[0] = pc + 1;
+                    succs[1] = ins.target();
+                    nsucc = 2;
+                }
+                Op::AndOr2 => {
+                    st[ins.a as usize] = Some(LglProv::Shared);
+                    if ins.fl & F_CLR_B != 0 && ins.b != ins.a {
+                        st[ins.b as usize] = None;
+                    }
+                    succs[0] = pc + 1;
+                    nsucc = 1;
+                }
+                Op::DfltSubset => {
+                    let p = match rtypes[ins.b as usize] {
+                        Some(RegValKind::VecVar(vi)) => match vars[vi].ty {
+                            JType::VecLgl | JType::MatLgl => Some(LglProv::Shared),
+                            JType::VecList => Some(LglProv::Unknown),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    for r in ins.b..ins.b + ins.c {
+                        st[r as usize] = None;
+                    }
+                    st[ins.a as usize] = p;
+                    succs[0] = pc + 1;
+                    nsucc = 1;
+                }
+                Op::BcAssign => {
+                    let p = st[ins.b as usize];
+                    st[ins.b as usize] = None;
+                    st[ins.a as usize] = p;
+                    succs[0] = pc + 1;
+                    nsucc = 1;
+                }
+                Op::CallBuiltin => {
+                    let p = match builtins.get(&pc).copied() {
+                        Some(LoopBuiltin::Scalar(
+                            ScalarBuiltin::IsNa
+                            | ScalarBuiltin::IsNan
+                            | ScalarBuiltin::IsFinite
+                            | ScalarBuiltin::IsInfinite,
+                        )) => Some(LglProv::Fresh),
+                        Some(LoopBuiltin::Scalar(ScalarBuiltin::AsLogical)) => {
+                            if rtypes[ins.b as usize].and_then(RegValKind::scalar_ty) == Some(JType::Lgl) {
+                                st[ins.b as usize].or(Some(LglProv::Unknown))
+                            } else {
+                                Some(LglProv::Fresh)
+                            }
+                        }
+                        _ => None,
+                    };
+                    for r in ins.b..ins.b + ins.c {
+                        st[r as usize] = None;
+                    }
+                    st[ins.a as usize] = p;
+                    succs[0] = pc + 1;
+                    nsucc = 1;
+                }
+                Op::Call => {
+                    let p = calls.get(&pc).and_then(|ci| {
+                        let cp = &callees[ci.callee_idx];
+                        if cp.ret_ty == JType::Lgl {
+                            Some(if cp.lgl_fresh { LglProv::Fresh } else { LglProv::Shared })
+                        } else {
+                            None
+                        }
+                    });
+                    if ins.fl & F_CLR_B != 0 && ins.b != ins.a {
+                        st[ins.b as usize] = None;
+                    }
+                    st[ins.a as usize] = p;
+                    succs[0] = pc + 1;
+                    nsucc = 1;
+                }
+                Op::Move => {
+                    st[ins.a as usize] = st[ins.b as usize];
+                    succs[0] = pc + 1;
+                    nsucc = 1;
+                }
+                Op::Clear => {
+                    st[ins.a as usize] = None;
+                    succs[0] = pc + 1;
+                    nsucc = 1;
+                }
+                Op::ClearRange => {
+                    for r in ins.a..ins.b {
+                        st[r as usize] = None;
+                    }
+                    succs[0] = pc + 1;
+                    nsucc = 1;
+                }
+                Op::Arith | Op::Arith1 => {
+                    st[ins.a as usize] = None;
+                    clear_bc(&mut st);
+                    succs[0] = pc + 1;
+                    nsucc = 1;
+                }
+                Op::Math1 => {
+                    for r in ins.b..ins.b + ins.c {
+                        st[r as usize] = None;
+                    }
+                    st[ins.a as usize] = None;
+                    succs[0] = pc + 1;
+                    nsucc = 1;
+                }
+                Op::GetFun | Op::ForPrep | Op::ForDone => {
+                    st[ins.a as usize] = None;
+                    succs[0] = pc + 1;
+                    nsucc = 1;
+                }
+                Op::BrFalse => {
+                    if ins.fl & F_CLR_B != 0 {
+                        st[ins.b as usize] = None;
+                    }
+                    succs[0] = pc + 1;
+                    succs[1] = ins.target();
+                    nsucc = 2;
+                }
+                Op::Jmp | Op::BackJmp => {
+                    succs[0] = ins.target();
+                    nsucc = 1;
+                }
+                Op::Return | Op::Ret => {}
+                _ => {
+                    succs[0] = pc + 1;
+                    nsucc = 1;
+                }
+            }
+
+            for &tgt in &succs[..nsucc] {
+                if tgt >= head && tgt <= end {
+                    let trel = tgt - head;
+                    match &mut reg_in[trel] {
+                        None => {
+                            reg_in[trel] = Some(st.clone());
+                            changed = true;
+                        }
+                        Some(ex) => {
+                            for k in 0..ex.len() {
+                                if let Some(p) = st[k]
+                                    && merge(&mut ex[k], p)
+                                {
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                } else if exit_reg_types.contains_key(&tgt) {
+                    match exit_in.get_mut(&tgt) {
+                        None => {
+                            exit_in.insert(tgt, st.clone());
+                            changed = true;
+                        }
+                        Some(ex) => {
+                            for k in 0..ex.len() {
+                                if let Some(p) = st[k]
+                                    && merge(&mut ex[k], p)
+                                {
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Validate written logical variables.
+    for (vi, vs) in vars.iter_mut().enumerate() {
+        if vs.written && vs.ty == JType::Lgl {
+            vs.lgl_fresh = var_prov[vi]?.is_fresh()?;
+        }
+    }
+
+    // Materialize dense provenance tables and reject any `Unknown` VecList logical store
+    // or live logical register at an exit / deopt boundary.
+    let reg_prov_before: Vec<Vec<LglProv>> = reg_in
+        .into_iter()
+        .map(|opt| {
+            opt.map_or_else(
+                || vec![LglProv::Shared; v.nregs],
+                |row| row.into_iter().map(|p| p.unwrap_or(LglProv::Unknown)).collect(),
+            )
+        })
+        .collect();
+
+    for (&pc, sa) in subassigns {
+        if vars[sa.target_var].ty == JType::VecList {
+            let rel = pc - head;
+            // SAFETY: `pc <= end < v.nins`.
+            let ins = unsafe { v.at(pc) };
+            if reg_types_before[rel][ins.b as usize].and_then(RegValKind::scalar_ty) == Some(JType::Lgl)
+                && reg_prov_before[rel][ins.b as usize].is_fresh().is_none()
+            {
+                return None;
+            }
+        }
+    }
+
+    let mut exit_prov: HashMap<usize, Vec<LglProv>> = HashMap::new();
+    for (&tgt, rtypes) in exit_reg_types {
+        let row: Vec<LglProv> = exit_in.get(&tgt).map_or_else(
+            || vec![LglProv::Unknown; v.nregs],
+            |r| r.iter().map(|p| p.unwrap_or(LglProv::Unknown)).collect(),
+        );
+        for (r, rk) in rtypes.iter().enumerate() {
+            if rk.and_then(RegValKind::scalar_ty) == Some(JType::Lgl) && row[r].is_fresh().is_none() {
+                return None;
+            }
+        }
+        exit_prov.insert(tgt, row);
+    }
+
+    // Reject if a cold-exit boundary inside `head..=end` has an `Unknown` live logical reg.
+    for rel in 0..len {
+        if cold_exit[rel] {
+            for (r, rk) in reg_types_before[rel].iter().enumerate() {
+                if rk.and_then(RegValKind::scalar_ty) == Some(JType::Lgl)
+                    && reg_prov_before[rel][r].is_fresh().is_none()
+                {
+                    return None;
+                }
+            }
+        }
+    }
+
+    Some((reg_prov_before, exit_prov))
 }
 
 fn arith_result_type(op: u8, a: JType, b: JType) -> JType {
@@ -3759,6 +4196,7 @@ fn compile_loop(
     let len = plan.end - plan.head + 1;
     let mut deopt_map: HashMap<usize, DeoptPoint> = HashMap::new();
     let mut seq_live_at_deopt = false;
+    let mut unknown_lgl_deopt = false;
 
     {
         let mut fb = FunctionBuilder::new(&mut inner.cl_ctx.func, &mut inner.builder_ctx);
@@ -5073,7 +5511,14 @@ fn compile_loop(
                                     JType::Int | JType::Lgl => fb.ins().uextend(types::I64, rhs),
                                     _ => unreachable!(),
                                 };
-                                let ty_c = fb.ins().iconst(types::I32, rhs_ty as i64);
+                                let ty_code = if rhs_ty == JType::Lgl
+                                    && plan.reg_lgl_prov_before[rel][ins.b as usize] == LglProv::Fresh
+                                {
+                                    3i64
+                                } else {
+                                    rhs_ty as i64
+                                };
+                                let ty_c = fb.ins().iconst(types::I32, ty_code);
                                 let call = fb.ins().call(list_set_ref, &[ctx_ptr, vd_ptr, idx1, raw, ty_c]);
                                 let fail = fb.inst_results(call)[0];
                                 let fail_b = fb.ins().icmp_imm_s(IntCC::NotEqual, fail, 0);
@@ -5682,81 +6127,94 @@ fn compile_loop(
             }
         };
 
-        let mut emit_spill_regs = |fb: &mut FunctionBuilder, rtypes: &[Option<RegValKind>]| -> Vec<(Reg, DeoptReg)> {
-            let mut live_regs = Vec::new();
-            let mut used_slice_out = false;
-            for (r, rk) in rtypes.iter().enumerate() {
-                if let Some(rk) = *rk {
-                    match rk {
-                        RegValKind::Scalar(JType::Complex) => {
-                            let re = fb.use_var(reg_f64[r]);
-                            let im = fb.use_var(reg_im_f64[r]);
-                            let off_re = (r * 8) as i32;
-                            let off_im = ((v.nregs + r) * 8) as i32;
-                            fb.ins().store(MemFlagsData::trusted(), re, regs_out_ptr, off_re);
-                            fb.ins().store(MemFlagsData::trusted(), im, regs_out_ptr, off_im);
-                            live_regs.push((r as Reg, DeoptReg::Scalar(JType::Complex)));
-                        }
-                        RegValKind::Scalar(t) | RegValKind::WidenedScalar { ty: t, .. } => {
-                            let val = read_reg(fb, r as Reg, t);
-                            let off = (r * 8) as i32;
-                            match t {
-                                JType::Real => {
-                                    fb.ins().store(MemFlagsData::trusted(), val, regs_out_ptr, off);
-                                }
-                                JType::Int | JType::Lgl => {
-                                    let ext = fb.ins().uextend(types::I64, val);
-                                    fb.ins().store(MemFlagsData::trusted(), ext, regs_out_ptr, off);
-                                }
-                                _ => unreachable!(),
+        let mut emit_spill_regs =
+            |fb: &mut FunctionBuilder, rtypes: &[Option<RegValKind>], rprovs: &[LglProv]| -> Vec<(Reg, DeoptReg)> {
+                let mut live_regs = Vec::new();
+                let mut used_slice_out = false;
+                for (r, rk) in rtypes.iter().enumerate() {
+                    if let Some(rk) = *rk {
+                        match rk {
+                            RegValKind::Scalar(JType::Complex) => {
+                                let re = fb.use_var(reg_f64[r]);
+                                let im = fb.use_var(reg_im_f64[r]);
+                                let off_re = (r * 8) as i32;
+                                let off_im = ((v.nregs + r) * 8) as i32;
+                                fb.ins().store(MemFlagsData::trusted(), re, regs_out_ptr, off_re);
+                                fb.ins().store(MemFlagsData::trusted(), im, regs_out_ptr, off_im);
+                                live_regs.push((r as Reg, DeoptReg::Scalar(JType::Complex)));
                             }
-                            live_regs.push((r as Reg, DeoptReg::Scalar(t)));
-                        }
-                        RegValKind::VecVar(vi) => {
-                            live_regs.push((r as Reg, DeoptReg::VecVar(vi)));
-                        }
-                        RegValKind::Callee(ci) => {
-                            live_regs.push((r as Reg, DeoptReg::Callee(ci)));
-                        }
-                        RegValKind::BaseBitw(_, sym) | RegValKind::BaseSeq(sym) => {
-                            live_regs.push((r as Reg, DeoptReg::BaseFun(sym)));
-                        }
-                        RegValKind::Nil => {
-                            live_regs.push((r as Reg, DeoptReg::Nil));
-                        }
-                        RegValKind::Seq => {
-                            if used_slice_out {
-                                seq_live_at_deopt = true;
-                            } else {
-                                used_slice_out = true;
-                                let s = fb.use_var(reg_seq_start[r]);
-                                let l = fb.use_var(reg_seq_len[r]);
-                                let st = fb.use_var(reg_seq_step[r]);
-                                fb.ins().store(MemFlagsData::trusted(), s, ctx_ptr, OFF_CTX_SLICE_OUT);
-                                fb.ins().store(MemFlagsData::trusted(), l, ctx_ptr, OFF_CTX_SLICE_OUT + 8);
-                                fb.ins().store(MemFlagsData::trusted(), st, ctx_ptr, OFF_CTX_SLICE_OUT + 16);
-                                live_regs.push((r as Reg, DeoptReg::Seq));
+                            RegValKind::Scalar(t) | RegValKind::WidenedScalar { ty: t, .. } => {
+                                let val = read_reg(fb, r as Reg, t);
+                                let off = (r * 8) as i32;
+                                match t {
+                                    JType::Real => {
+                                        fb.ins().store(MemFlagsData::trusted(), val, regs_out_ptr, off);
+                                    }
+                                    JType::Int | JType::Lgl => {
+                                        let ext = fb.ins().uextend(types::I64, val);
+                                        fb.ins().store(MemFlagsData::trusted(), ext, regs_out_ptr, off);
+                                    }
+                                    _ => unreachable!(),
+                                }
+                                let dreg = if t == JType::Lgl {
+                                    match rprovs[r] {
+                                        LglProv::Fresh => DeoptReg::FreshLgl,
+                                        LglProv::Shared => DeoptReg::Scalar(JType::Lgl),
+                                        LglProv::Unknown => {
+                                            unknown_lgl_deopt = true;
+                                            DeoptReg::Scalar(JType::Lgl)
+                                        }
+                                    }
+                                } else {
+                                    DeoptReg::Scalar(t)
+                                };
+                                live_regs.push((r as Reg, dreg));
                             }
-                        }
-                        RegValKind::Slice(vi) => {
-                            if used_slice_out {
-                                seq_live_at_deopt = true;
-                            } else {
-                                used_slice_out = true;
-                                let s = fb.use_var(reg_seq_start[r]);
-                                let l = fb.use_var(reg_seq_len[r]);
-                                let st = fb.use_var(reg_seq_step[r]);
-                                fb.ins().store(MemFlagsData::trusted(), s, ctx_ptr, OFF_CTX_SLICE_OUT);
-                                fb.ins().store(MemFlagsData::trusted(), l, ctx_ptr, OFF_CTX_SLICE_OUT + 8);
-                                fb.ins().store(MemFlagsData::trusted(), st, ctx_ptr, OFF_CTX_SLICE_OUT + 16);
-                                live_regs.push((r as Reg, DeoptReg::Slice(vi)));
+                            RegValKind::VecVar(vi) => {
+                                live_regs.push((r as Reg, DeoptReg::VecVar(vi)));
+                            }
+                            RegValKind::Callee(ci) => {
+                                live_regs.push((r as Reg, DeoptReg::Callee(ci)));
+                            }
+                            RegValKind::BaseBitw(_, sym) | RegValKind::BaseSeq(sym) => {
+                                live_regs.push((r as Reg, DeoptReg::BaseFun(sym)));
+                            }
+                            RegValKind::Nil => {
+                                live_regs.push((r as Reg, DeoptReg::Nil));
+                            }
+                            RegValKind::Seq => {
+                                if used_slice_out {
+                                    seq_live_at_deopt = true;
+                                } else {
+                                    used_slice_out = true;
+                                    let s = fb.use_var(reg_seq_start[r]);
+                                    let l = fb.use_var(reg_seq_len[r]);
+                                    let st = fb.use_var(reg_seq_step[r]);
+                                    fb.ins().store(MemFlagsData::trusted(), s, ctx_ptr, OFF_CTX_SLICE_OUT);
+                                    fb.ins().store(MemFlagsData::trusted(), l, ctx_ptr, OFF_CTX_SLICE_OUT + 8);
+                                    fb.ins().store(MemFlagsData::trusted(), st, ctx_ptr, OFF_CTX_SLICE_OUT + 16);
+                                    live_regs.push((r as Reg, DeoptReg::Seq));
+                                }
+                            }
+                            RegValKind::Slice(vi) => {
+                                if used_slice_out {
+                                    seq_live_at_deopt = true;
+                                } else {
+                                    used_slice_out = true;
+                                    let s = fb.use_var(reg_seq_start[r]);
+                                    let l = fb.use_var(reg_seq_len[r]);
+                                    let st = fb.use_var(reg_seq_step[r]);
+                                    fb.ins().store(MemFlagsData::trusted(), s, ctx_ptr, OFF_CTX_SLICE_OUT);
+                                    fb.ins().store(MemFlagsData::trusted(), l, ctx_ptr, OFF_CTX_SLICE_OUT + 8);
+                                    fb.ins().store(MemFlagsData::trusted(), st, ctx_ptr, OFF_CTX_SLICE_OUT + 16);
+                                    live_regs.push((r as Reg, DeoptReg::Slice(vi)));
+                                }
                             }
                         }
                     }
                 }
-            }
-            live_regs
-        };
+                live_regs
+            };
 
         // Shared epilogue block: spills locals/for-state ONCE per compiled loop
         // instead of duplicating 30-100 stores across every deopt/exit block.
@@ -5768,13 +6226,13 @@ fn compile_loop(
         // jumping to an external `Op::Return r`, or a cold-exit boundary inside `head..=end`).
         for (&tgt, &blk) in &exit_blks {
             fb.switch_to_block(blk);
-            let rtypes_opt = if tgt >= plan.head && tgt <= plan.end {
-                Some(&plan.reg_types_before[tgt - plan.head])
+            let rinfo_opt = if tgt >= plan.head && tgt <= plan.end {
+                Some((&plan.reg_types_before[tgt - plan.head], &plan.reg_lgl_prov_before[tgt - plan.head]))
             } else {
-                plan.exit_reg_types.get(&tgt)
+                plan.exit_reg_types.get(&tgt).and_then(|rt| plan.exit_reg_lgl_prov.get(&tgt).map(|rp| (rt, rp)))
             };
-            if let Some(rtypes) = rtypes_opt {
-                let live_regs = emit_spill_regs(&mut fb, rtypes);
+            if let Some((rtypes, rprovs)) = rinfo_opt {
+                let live_regs = emit_spill_regs(&mut fb, rtypes, rprovs);
                 if !live_regs.is_empty() {
                     deopt_map.insert(tgt, DeoptPoint { live_regs });
                 }
@@ -5788,7 +6246,8 @@ fn compile_loop(
         for (pc, blk) in deopt_blks {
             fb.switch_to_block(blk);
             let rtypes = &plan.reg_types_before[pc - plan.head];
-            let live_regs = emit_spill_regs(&mut fb, rtypes);
+            let rprovs = &plan.reg_lgl_prov_before[pc - plan.head];
+            let live_regs = emit_spill_regs(&mut fb, rtypes, rprovs);
             deopt_map.insert(pc, DeoptPoint { live_regs });
             let st_deopt = fb.ins().iconst(types::I8, STATUS_DEOPT as i64);
             let pc_c = fb.ins().iconst(types::I32, pc as i64);
@@ -5807,7 +6266,7 @@ fn compile_loop(
         fb.finalize(inner.active_gen.module.as_ref().unwrap().target_config());
     }
 
-    if seq_live_at_deopt {
+    if seq_live_at_deopt || unknown_lgl_deopt {
         return None;
     }
 
@@ -5851,6 +6310,7 @@ fn compile_loop(
             for &(reg_id, dreg) in &dp.live_regs {
                 let (jtype, loc) = match dreg {
                     DeoptReg::Scalar(ty) => (ty as u8, crate::framestate::ValueLoc::SpillSlot(reg_id)),
+                    DeoptReg::FreshLgl => (JType::Lgl as u8, crate::framestate::ValueLoc::SpillSlot(reg_id)),
                     DeoptReg::VecVar(vi) => (0xFF, crate::framestate::ValueLoc::FrameSlot(vi as u16)),
                     DeoptReg::Callee(ci) => (0xFF, crate::framestate::ValueLoc::VmReg(ci as u16)),
                     DeoptReg::BaseFun(_) => (0xFF, crate::framestate::ValueLoc::VmReg(reg_id)),
@@ -7106,6 +7566,9 @@ fn run_compiled_loop(
                         DeoptReg::Scalar(JType::Lgl) => {
                             act.set(r, Slot::logical(regs_out[r as usize] as u32 as i32));
                         }
+                        DeoptReg::FreshLgl => {
+                            act.set(r, Slot::logical_fresh(regs_out[r as usize] as u32 as i32));
+                        }
                         DeoptReg::Scalar(JType::Complex) => {
                             pending_complex.push((
                                 r,
@@ -7420,6 +7883,24 @@ fn commit_scalar(cx: &mut Cx, act: &Act, vs: VarSpec, raw: u64, raw_hi: u64) -> 
             let val_sexp = cx.retry_alloc(|cx| cx.alloc_vector_raw(CPLXSXP, 1))?;
             // SAFETY: freshly allocated length-1 `CPLXSXP`.
             unsafe { *(val_sexp.std_data() as *mut robigo_rtcore::Rcomplex) = z };
+            // SAFETY: `val_sexp` is freshly allocated and live.
+            let val_r = scope.root(cx, unsafe { Ref::from_sexp(val_sexp, cx) });
+            if vs.super_assign {
+                // SAFETY: `enclos` is the live enclosing env of `act.rho()`.
+                let enc_r = scope.root(cx, unsafe { Ref::from_sexp(robigo_heap::env::enclos(act.rho()), cx) });
+                cx.set_var(sym_r, val_r, enc_r)
+            } else {
+                cx.define_var(sym_r, val_r, act.root(crate::ir::R_ENV))
+            }
+        });
+    }
+    if vs.ty == JType::Lgl && vs.lgl_fresh {
+        return cx.scope(|cx, scope| -> RResult<()> {
+            // SAFETY: `vs.sym` is immortal.
+            let sym_r = scope.root(cx, unsafe { Ref::from_sexp(vs.sym, cx) });
+            let val_sexp = cx.retry_alloc(|cx| cx.alloc_vector_raw(LGLSXP, 1))?;
+            // SAFETY: freshly allocated length-1 `LGLSXP`.
+            unsafe { *(val_sexp.std_data() as *mut i32) = raw as u32 as i32 };
             // SAFETY: `val_sexp` is freshly allocated and live.
             let val_r = scope.root(cx, unsafe { Ref::from_sexp(val_sexp, cx) });
             if vs.super_assign {

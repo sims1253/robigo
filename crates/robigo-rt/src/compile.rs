@@ -2764,6 +2764,18 @@ impl<'g> Comp<'g> {
         if self.profile != Profile::Bc {
             return self.k(x);
         }
+        // LDCONST pushes a simple logical unboxed (BCNPUSH_LOGICAL), so its
+        // value is ScalarLogical's shared singleton, not the constant itself.
+        // Normalize before dedup (covering both `const_value` and `operand`)
+        // and route through `self.k` directly so an earlier fresh logical
+        // (e.g. `quote(TRUE)` via `self.k`) cannot be matched by `compute_identical`.
+        // R: eval.c:bcEval's LDCONST
+        // SAFETY: live constant; a plain scalar's payload is inline.
+        if unsafe { x.typ() == LGLSXP && plain_scalar_const(x).is_some() } {
+            // SAFETY: as above; `logical_value` returns an immortal singleton.
+            let shared = unsafe { self.cx.logical_value(*(x.inline_data() as *const i32)).sexp() };
+            return self.k(shared);
+        }
         self.kv_calls = self.kv_calls.saturating_add(1);
         if self.consts.len() > KV_HASH_THRESHOLD && self.kv_calls as usize > KV_HASH_THRESHOLD {
             return self.kv_hashed(x);
@@ -3101,18 +3113,9 @@ impl<'g> Comp<'g> {
     /// # Safety
     /// `v` is a live constant of the source or a fold.
     unsafe fn const_value(&mut self, v: Sexp, dst: Reg, d: u16, tail: Tail) {
-        // LDCONST pushes a simple logical unboxed (BCNPUSH_LOGICAL), so its
-        // value is ScalarLogical's shared one, not the constant itself.
-        // Pass through `kv` so `Do_putconst` dedup is preserved.
-        // R: eval.c:bcEval's LDCONST
-        // SAFETY: the caller's contract; a plain scalar's payload is inline.
-        let v = unsafe {
-            if self.profile == Profile::Bc && v.typ() == LGLSXP && plain_scalar_const(v).is_some() {
-                self.cx.logical_value(*(v.inline_data() as *const i32)).sexp()
-            } else {
-                v
-            }
-        };
+        // Under `Bc`, `kv` normalizes plain unattributed scalar LGLSXP
+        // constants to `ScalarLogical`'s shared singleton (eval.c:bcEval's
+        // LDCONST / BCNPUSH_LOGICAL).
         let k = self.kv(v);
         let v = self.consts[usize::from(k) - FIRST_CONST];
         // SAFETY: the caller's contract.

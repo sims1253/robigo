@@ -757,7 +757,7 @@ pub fn atomic_to_list_fill(cx: &mut Cx, v: Root<'_>, ty: u8, out: Out<'_>) -> RR
     cx.fill_list(out, kind, n, |cx, fill| {
         let vv = v.bind(cx);
         for i in fill.start()..n {
-            if fill.put(i, scalar_elt(cx, vv, i))? {
+            if fill.put(i, scalar_elt(cx, vv, i, true))? {
                 return Ok(Ok(()));
             }
         }
@@ -803,7 +803,7 @@ pub fn atomic_to_pairlist_fill(cx: &mut Cx, v: Root<'_>, out: Out<'_>) -> RResul
         let vv = v.bind(cx);
         let nm = attrib::names(vv).and_then(|nm| nm.as_vector::<Char<'_>>());
         for i in fill.start()..n {
-            let e = match scalar_elt(cx, vv, i) {
+            let e = match scalar_elt(cx, vv, i, false) {
                 Ok(e) => e,
                 Err(err) => {
                     fill.put(i, Err(err))?;
@@ -1155,10 +1155,13 @@ fn atomic<'g>(cx: &'g Cx, v: Ref<'g>, ty: u8, a: &Attrs<'g>) -> Result<Result<(R
     Ok(Ok((r, w)))
 }
 
-fn scalar_elt<'g>(cx: &'g Cx, v: Ref<'g>, i: usize) -> Result<Ref<'g>, NeedGc> {
+fn scalar_elt<'g>(cx: &'g Cx, v: Ref<'g>, i: usize, shared_lgl: bool) -> Result<Ref<'g>, NeedGc> {
     Ok(match v.view() {
-        // ScalarLogical: the shared value
-        View::Lgl(x) => cx.logical_value(x.get(i).0),
+        // coerceToVectorList / coerceToExpression use ScalarLogical (shared);
+        // coerceToPairList allocates a fresh LGLSXP(1).
+        // R: coerce.c:coerceToVectorList, coerceToPairList
+        View::Lgl(x) if shared_lgl => cx.logical_value(x.get(i).0),
+        View::Lgl(x) => cx.alloc_copy(&[x.get(i)])?.finish().into(),
         View::Int(x) => cx.alloc_copy(&[x.get(i)])?.finish().into(),
         View::Real(x) => cx.alloc_copy(&[x.get(i)])?.finish().into(),
         View::Cplx(x) => cx.alloc_copy(&[x.get(i)])?.finish().into(),
@@ -1185,7 +1188,7 @@ fn atomic_to_list<'g>(cx: &'g Cx, v: Ref<'g>, ty: u8) -> Result<Ref<'g>, NeedGc>
     let n = v.len().unwrap_or(0);
     let mut r = if ty == EXPRSXP { cx.alloc_expression(n)? } else { cx.alloc_vector::<Ref<'g>>(n)? };
     for i in 0..n {
-        r.set(i, scalar_elt(cx, v, i)?);
+        r.set(i, scalar_elt(cx, v, i, true)?);
     }
     if ty == VECSXP {
         names_only(cx, attrib::names(v))?.apply(cx, &mut r)?;
@@ -1246,7 +1249,7 @@ fn atomic_to_pairlist<'g>(cx: &'g Cx, v: Ref<'g>) -> Result<Coerced<'g>, NeedGc>
     };
     let mut head = cx.nil();
     for i in (0..n).rev() {
-        let e = scalar_elt(cx, v, i)?;
+        let e = scalar_elt(cx, v, i, false)?;
         head = match tags.get(i).copied().flatten() {
             Some(t) => cx.cons_tagged(e, head, t)?,
             None => cx.cons(e, head)?,

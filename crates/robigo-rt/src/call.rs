@@ -535,14 +535,13 @@ pub fn apply_hook(
 // ---- builtins -----------------------------------------------------------------
 
 /// A builtin `fun` (or a builtin `.Internal`) called with the `n` evaluated
-/// arguments in registers `base..` (their names after them if `fl` has
-/// [`F_NAMES`]), for `call`: GNU R's `eval` BUILTINSXP case after
-/// `evalList`; with [`F_ISTEST`], byte code's `ISNULL` ... `ISOBJECT`,
-/// whose value is the shared logical.
+/// arguments in registers `base..` (their names after them if `names`), for
+/// `call`: GNU R's `eval` BUILTINSXP case after `evalList`.
 ///
 /// # Safety
 /// `fun` is a live BUILTINSXP and `call` a live call of `cx`'s isolate
 /// (constants of `act`'s code, or rooted).
+#[allow(clippy::too_many_arguments)]
 pub unsafe fn call_builtin_regs(
     cx: &mut Cx,
     act: &Act,
@@ -551,9 +550,8 @@ pub unsafe fn call_builtin_regs(
     call: Sexp,
     base: Reg,
     n: usize,
-    fl: u8,
+    names: bool,
 ) -> RResult<()> {
-    let names = fl & F_NAMES != 0;
     // the call and the function in the scratch registers before anything
     // can collect (boxing may)
     // SAFETY: constants of the rooted code.
@@ -579,10 +577,44 @@ pub unsafe fn call_builtin_regs(
     for r in base..base + if names { 2 * n } else { n } as Reg {
         act.kill(r, u32::MAX);
     }
-    if fl & F_ISTEST != 0 && r.is_ok() {
-        istest_value(act, dst);
-    }
     r
+}
+
+/// Cold `Op::CallBuiltin` / `Op::Internal` forms outlined off the hot
+/// [`call_builtin_regs`] path: special `.Internal`, list-argument calls, and
+/// byte code's `F_ISTEST` (`ISNULL` ... `ISOBJECT`) opcodes whose result is
+/// the shared logical.
+///
+/// # Safety
+/// As for [`call_builtin_regs`].
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn call_builtin_slow(
+    cx: &mut Cx,
+    act: &Act,
+    dst: Reg,
+    fun: Sexp,
+    call: Sexp,
+    base: Reg,
+    c: u16,
+    fl: u8,
+    bc: bool,
+) -> RResult<()> {
+    if c == crate::ir::SPECIAL_INTERNAL {
+        // SAFETY: caller's contract.
+        unsafe { call_special_internal(cx, act, dst, fun, call) }
+    } else if c == u16::MAX {
+        // SAFETY: caller's contract.
+        unsafe { call_builtin_list(cx, act, dst, fun, call, bc) }
+    } else {
+        // SAFETY: caller's contract.
+        let r = unsafe { call_builtin_regs(cx, act, dst, fun, call, base, c as usize, fl & F_NAMES != 0) };
+        if fl & F_ISTEST != 0 && r.is_ok() {
+            istest_value(act, dst);
+        }
+        r
+    }
 }
 
 /// The value of byte code's `is.*` opcode in register `dst`: the shared
@@ -594,7 +626,7 @@ pub unsafe fn call_builtin_regs(
 fn istest_value(act: &Act, dst: Reg) {
     let x = act.obj(dst);
     // SAFETY: the builtin's value, live in its register: an `is.*` test's
-    // is a logical of length 1.
+    // result is a logical of length 1.
     let v = unsafe {
         debug_assert!(x.typ() == LGLSXP && !x.is_altrep() && x.std_len() == 1, "robigo: an is.* test's value");
         *(x.std_data() as *const i32)

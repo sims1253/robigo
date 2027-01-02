@@ -21,7 +21,7 @@
 #![allow(unsafe_code)]
 
 use super::abi::{
-    JType, JitCtx, OFF_CTX_BC_EVALCOUNT, OFF_CTX_CX, OFF_CTX_DEPTH_BUDGET, OFF_CTX_POLL_PTR, OFF_CTX_STATUS,
+    JType, JitCtx, LglProv, OFF_CTX_BC_EVALCOUNT, OFF_CTX_CX, OFF_CTX_DEPTH_BUDGET, OFF_CTX_POLL_PTR, OFF_CTX_STATUS,
     OFF_CTX_VISIBLE, STATUS_BAIL, STATUS_OK, VIS_FALSE, VIS_KEEP, VIS_TRUE,
 };
 use super::loops::{emit_arith, emit_int_to_real, emit_logic, emit_math1, emit_relop, emit_to_lgl, math1_supported};
@@ -178,6 +178,9 @@ pub(crate) struct CompiledClosure {
     pub(crate) meta_idx: u32,
     pub(crate) code_stamp: u64,
     pub(crate) ret_ty: JType,
+    /// When `ret_ty == JType::Lgl`, true iff the return value is a fresh
+    /// `allocVector(LGLSXP, 1)` rather than GNU R's shared `ScalarLogical`.
+    pub(crate) lgl_fresh: bool,
     /// If self-recursive, the symbol that must still resolve to `fun` in `fun`'s enclosure.
     pub(crate) self_sym: Option<Sexp>,
     /// Operator symbols lowered in recursive argument expressions (`+`, `-`, `*`, `/`, `(`)
@@ -209,6 +212,7 @@ pub(crate) struct PureCallee {
 
 pub(crate) struct PureCalleeProbe {
     pub(crate) ret_ty: JType,
+    pub(crate) lgl_fresh: bool,
     pub(crate) self_sym: Option<Sexp>,
     pub(crate) guard_syms: Vec<Sexp>,
     pub(crate) free_scalars: Vec<FreeScalarGuard>,
@@ -228,6 +232,7 @@ pub(crate) unsafe fn probe_pure_callee(
     let plan = unsafe { analyze_closure(cx, fun, code, nargs, arg_types, false, 0) }.ok()?;
     Some(PureCalleeProbe {
         ret_ty: plan.ret_ty,
+        lgl_fresh: plan.lgl_fresh,
         self_sym: plan.self_sym,
         guard_syms: plan.guard_syms,
         free_scalars: plan.free_scalars,
@@ -275,6 +280,7 @@ pub(crate) unsafe fn can_inline_leaf_into_loop(
     }
     Some(PureCalleeProbe {
         ret_ty: plan.ret_ty,
+        lgl_fresh: plan.lgl_fresh,
         self_sym: plan.self_sym,
         guard_syms: plan.guard_syms,
         free_scalars: plan.free_scalars,
@@ -1215,7 +1221,7 @@ unsafe fn try_call_hot(
     // fetch and `ActiveNativeGuard::push` below may allocate, run a safepoint,
     // or trigger compilation.
     let eng = cx.ext::<super::Engine>().expect("robigo: native JIT engine");
-    let (gen_id, code_ptr, meta_idx, ret_ty, self_sym, guards_ok) = {
+    let (gen_id, code_ptr, meta_idx, ret_ty, lgl_fresh, self_sym, guards_ok) = {
         let inner = eng.inner.borrow();
         let Some(ClosureEntry::Compiled(cc)) = inner.closures.get(&key) else {
             return Ok(false);
@@ -1224,7 +1230,7 @@ unsafe fn try_call_hot(
         let cloenv = unsafe { fun.tag() };
         // SAFETY: `cloenv` is live.
         let ok = unsafe { closure_guards_ok(cx, cloenv, &cc.guard_syms, &cc.free_scalars, &cc.sub_callees) };
-        (cc.gen_id, cc.code_ptr, cc.meta_idx, cc.ret_ty, cc.self_sym, ok)
+        (cc.gen_id, cc.code_ptr, cc.meta_idx, cc.ret_ty, cc.lgl_fresh, cc.self_sym, ok)
     };
     if !guards_ok {
         return Ok(false);
@@ -1305,7 +1311,10 @@ unsafe fn try_call_hot(
     let slot = match ret_ty {
         JType::Real => Slot::real(f64::from_bits(raw_res)),
         JType::Int => Slot::int(raw_res as u32 as i32),
-        JType::Lgl => Slot::logical(raw_res as u32 as i32),
+        JType::Lgl => {
+            let v = raw_res as u32 as i32;
+            if lgl_fresh { Slot::logical_fresh(v) } else { Slot::logical(v) }
+        }
         _ => return Ok(false),
     };
     // SAFETY: unboxed scalar slot into caller's empty `out_slot`.
@@ -1318,6 +1327,7 @@ pub(crate) struct ResolvedApplyClosure {
     pub(crate) meta_idx: u32,
     pub(crate) code_stamp: u64,
     pub(crate) ret_ty: JType,
+    pub(crate) lgl_fresh: bool,
     pub(crate) fresh_result: bool,
     pub(crate) eval_ticks: i32,
 }
@@ -1534,7 +1544,18 @@ pub(crate) unsafe fn resolve_apply_closure(
     }
 
     let eng = cx.ext::<super::Engine>().expect("robigo: native JIT engine");
-    let (code_ptr, meta_idx, code_stamp, ret_ty, fresh_result, eval_ticks, eval_depth_req, self_sym, guards_ok) = {
+    let (
+        code_ptr,
+        meta_idx,
+        code_stamp,
+        ret_ty,
+        lgl_fresh,
+        fresh_result,
+        eval_ticks,
+        eval_depth_req,
+        self_sym,
+        guards_ok,
+    ) = {
         let inner = eng.inner.borrow();
         let Some(ClosureEntry::Compiled(cc)) = inner.closures.get(&key) else {
             return None;
@@ -1548,6 +1569,7 @@ pub(crate) unsafe fn resolve_apply_closure(
             cc.meta_idx,
             cc.code_stamp,
             cc.ret_ty,
+            cc.lgl_fresh,
             cc.fresh_result,
             cc.eval_ticks,
             cc.eval_depth_req,
@@ -1564,7 +1586,7 @@ pub(crate) unsafe fn resolve_apply_closure(
             return None;
         }
     }
-    Some(ResolvedApplyClosure { code_ptr, meta_idx, code_stamp, ret_ty, fresh_result, eval_ticks })
+    Some(ResolvedApplyClosure { code_ptr, meta_idx, code_stamp, ret_ty, lgl_fresh, fresh_result, eval_ticks })
 }
 
 pub(crate) fn record_apply_stats(cx: &Cx, entries: u64, bails: u64) {
@@ -1593,7 +1615,7 @@ pub(crate) unsafe fn try_call_apply_scalars(
     arg_types: &[JType; MAX_ARGS],
     arg_vals: &[u64; MAX_ARGS],
     require_fresh: bool,
-) -> Option<(JType, u64, i32)> {
+) -> Option<(JType, u64, i32, bool)> {
     // SAFETY: caller guarantees `fun` is live and `1 <= nargs <= MAX_ARGS`.
     let resolved = unsafe { resolve_apply_closure(cx, fun, nargs, arg_types) }?;
     if !matches!(resolved.ret_ty, JType::Real | JType::Int | JType::Lgl) {
@@ -1655,7 +1677,7 @@ pub(crate) unsafe fn try_call_apply_scalars(
         VIS_FALSE => cx.set_visible(false),
         _ => {}
     }
-    Some((resolved.ret_ty, raw_res, resolved.eval_ticks))
+    Some((resolved.ret_ty, raw_res, resolved.eval_ticks, resolved.lgl_fresh))
 }
 
 /// PCs reachable after checking base bindings on entry. A BaseGuard can
@@ -1771,15 +1793,19 @@ unsafe fn code_can_ever_be_native(cx: &Cx, fun: Sexp, code: Sexp) -> bool {
     has_call_or_loop
 }
 
-pub(super) unsafe fn eval_pure_scalar_arg(cx: &Cx, expr: Sexp, rho: Sexp) -> Option<(JType, u64)> {
+pub(super) unsafe fn eval_pure_scalar_arg_with_prov(cx: &Cx, expr: Sexp, rho: Sexp) -> Option<(JType, u64, bool)> {
     // SAFETY: `expr` and `rho` are live; nothing collects.
     unsafe {
         if crate::code::plain_scalar(expr) {
             let d = expr.inline_data();
             return match expr.typ() {
-                REALSXP => Some((JType::Real, (*(d as *const f64)).to_bits())),
-                INTSXP => Some((JType::Int, (*(d as *const i32)) as u32 as u64)),
-                LGLSXP => Some((JType::Lgl, (*(d as *const i32)) as u32 as u64)),
+                REALSXP => Some((JType::Real, (*(d as *const f64)).to_bits(), false)),
+                INTSXP => Some((JType::Int, (*(d as *const i32)) as u32 as u64, false)),
+                LGLSXP => {
+                    let v = *(d as *const i32);
+                    let fresh = expr != cx.logical_value(v).sexp();
+                    Some((JType::Lgl, v as u32 as u64, fresh))
+                }
                 _ => None,
             };
         }
@@ -1788,15 +1814,20 @@ pub(super) unsafe fn eval_pure_scalar_arg(cx: &Cx, expr: Sexp, rho: Sexp) -> Opt
             LANGSXP => crate::code::cached(cx, expr.aux(), Profile::Bc).and_then(|c| crate::early::run(cx, c, rho))?,
             _ => return None,
         };
-        slot_to_jtype_raw(cx, slot)
+        slot_to_jtype_raw_with_prov(cx, slot)
     }
 }
 
-unsafe fn slot_to_jtype_raw(_cx: &Cx, s: Slot) -> Option<(JType, u64)> {
+pub(super) unsafe fn eval_pure_scalar_arg(cx: &Cx, expr: Sexp, rho: Sexp) -> Option<(JType, u64)> {
+    // SAFETY: caller's contract.
+    unsafe { eval_pure_scalar_arg_with_prov(cx, expr, rho) }.map(|(ty, raw, _)| (ty, raw))
+}
+
+unsafe fn slot_to_jtype_raw_with_prov(cx: &Cx, s: Slot) -> Option<(JType, u64, bool)> {
     match s.tag() {
-        Tag::Real => Some((JType::Real, s.as_real()?.to_bits())),
-        Tag::Int => Some((JType::Int, s.as_int()? as u32 as u64)),
-        Tag::Logical => Some((JType::Lgl, s.as_int()? as u32 as u64)),
+        Tag::Real => Some((JType::Real, s.as_real()?.to_bits(), false)),
+        Tag::Int => Some((JType::Int, s.as_int()? as u32 as u64, false)),
+        Tag::Logical => Some((JType::Lgl, s.as_int()? as u32 as u64, s.is_fresh_logical())),
         Tag::Object => {
             let x = s.as_object()?;
             // SAFETY: live object of this isolate.
@@ -1806,9 +1837,13 @@ unsafe fn slot_to_jtype_raw(_cx: &Cx, s: Slot) -> Option<(JType, u64)> {
                 }
                 let d = x.inline_data();
                 match x.typ() {
-                    REALSXP => Some((JType::Real, (*(d as *const f64)).to_bits())),
-                    INTSXP => Some((JType::Int, (*(d as *const i32)) as u32 as u64)),
-                    LGLSXP => Some((JType::Lgl, (*(d as *const i32)) as u32 as u64)),
+                    REALSXP => Some((JType::Real, (*(d as *const f64)).to_bits(), false)),
+                    INTSXP => Some((JType::Int, (*(d as *const i32)) as u32 as u64, false)),
+                    LGLSXP => {
+                        let v = *(d as *const i32);
+                        let fresh = x != cx.logical_value(v).sexp();
+                        Some((JType::Lgl, v as u32 as u64, fresh))
+                    }
                     _ => None,
                 }
             }
@@ -1862,6 +1897,7 @@ struct SubCallPlan {
     nargs: usize,
     arg_types: [JType; MAX_ARGS],
     ret_ty: JType,
+    lgl_fresh: bool,
     args: Vec<SelfArgExpr>,
 }
 
@@ -1871,6 +1907,7 @@ struct ClosurePlan {
     nslots: usize,
     slot_types: Vec<Option<JType>>,
     ret_ty: JType,
+    lgl_fresh: bool,
     self_sym: Option<Sexp>,
     guard_syms: Vec<Sexp>,
     free_scalars: Vec<FreeScalarGuard>,
@@ -1978,9 +2015,19 @@ pub(super) unsafe fn probe_eval_leaf(
         return None;
     }
     let ret_ty = kind.result(arg_types[0], b.map(|_| arg_types[1]));
+    if ret_ty == JType::Lgl && kind == ScalarBuiltin::AsLogical && arg_types[0] == JType::Lgl {
+        return None;
+    }
     Some((
         EvalLeaf { kind, ticks, depth },
-        PureCalleeProbe { ret_ty, guard_syms, self_sym: None, free_scalars: Vec::new(), sub_callees: Vec::new() },
+        PureCalleeProbe {
+            ret_ty,
+            lgl_fresh: ret_ty == JType::Lgl,
+            guard_syms,
+            self_sym: None,
+            free_scalars: Vec::new(),
+            sub_callees: Vec::new(),
+        },
     ))
 }
 
@@ -2134,6 +2181,7 @@ fn compile_ast_apply_closure(
         meta_idx,
         code_stamp: stamp,
         ret_ty,
+        lgl_fresh: ret_ty == JType::Lgl,
         self_sym: None,
         guard_syms,
         free_scalars: Vec::new(),
@@ -2382,6 +2430,7 @@ unsafe fn analyze_closure(
                                 nargs,
                                 arg_types: promoted,
                                 ret_ty: cplan.ret_ty,
+                                lgl_fresh: cplan.lgl_fresh,
                                 args: exprs,
                             },
                         );
@@ -2434,6 +2483,7 @@ unsafe fn analyze_closure(
                             nargs: cnargs,
                             arg_types: c_arg_types,
                             ret_ty: cplan.ret_ty,
+                            lgl_fresh: cplan.lgl_fresh,
                             args: exprs,
                         },
                     );
@@ -2894,12 +2944,29 @@ unsafe fn analyze_closure(
                         opt.map_or_else(|| vec![None; v.nregs], |s| s.into_iter().map(|x| x.map(|p| p.0)).collect())
                     })
                     .collect();
+                let lgl_fresh = if rt == JType::Lgl {
+                    // SAFETY: `v` is a live verified `Profile::Bc` code object.
+                    unsafe {
+                        compute_closure_lgl_fresh(
+                            &v,
+                            nargs,
+                            nslots,
+                            &reg_types_before,
+                            &builtins,
+                            &sub_calls,
+                            &reachable,
+                        )?
+                    }
+                } else {
+                    false
+                };
                 return Some(ClosurePlan {
                     builtins,
                     nargs,
                     nslots,
                     slot_types,
                     ret_ty: rt,
+                    lgl_fresh,
                     self_sym,
                     guard_syms,
                     free_scalars,
@@ -2921,6 +2988,255 @@ unsafe fn analyze_closure(
         None
     })();
     infer.ok_or(RejectReason::TypeInference)
+}
+
+/// Forward dataflow over a `Profile::Bc` closure's CFG to determine whether a
+/// `JType::Lgl` return value is always GNU R's shared `ScalarLogical` (`Some(false)`)
+/// or always a fresh `allocVector(LGLSXP, 1)` (`Some(true)`). Returns `None` if
+/// provenance is dynamic or mixed across return paths (e.g. forwarding a logical
+/// formal parameter), causing `analyze_closure` to fall back to the VM.
+///
+/// # Safety
+/// `v` is a live verified `Profile::Bc` code object.
+unsafe fn compute_closure_lgl_fresh(
+    v: &View,
+    nargs: usize,
+    nslots: usize,
+    reg_types_before: &[Vec<Option<JType>>],
+    builtins: &[Option<ScalarBuiltin>],
+    sub_calls: &HashMap<usize, SubCallPlan>,
+    reachable: &[bool],
+) -> Option<bool> {
+    let mut reg_in: Vec<Option<Vec<Option<LglProv>>>> = vec![None; v.nins];
+    let mut slot_prov: Vec<Option<LglProv>> = vec![None; nslots];
+    for p in slot_prov.iter_mut().take(nargs) {
+        *p = Some(LglProv::Unknown);
+    }
+    let mut ret_prov: Option<LglProv> = None;
+
+    let merge_prov = |dst: &mut Option<LglProv>, src: LglProv| -> bool {
+        let next = match *dst {
+            None => src,
+            Some(prev) => prev.join(src),
+        };
+        if *dst != Some(next) {
+            *dst = Some(next);
+            true
+        } else {
+            false
+        }
+    };
+
+    reg_in[0] = Some(vec![None; v.nregs]);
+    let mut changed_global = true;
+    while changed_global {
+        changed_global = false;
+        for pc in 0..v.nins {
+            if !reachable[pc] {
+                continue;
+            }
+            let Some(mut st) = reg_in[pc].clone() else {
+                continue;
+            };
+            // SAFETY: `pc < v.nins`.
+            let ins = unsafe { v.at(pc) };
+            let rtypes = &reg_types_before[pc];
+
+            let clear_bc = |st: &mut Vec<Option<LglProv>>| {
+                if ins.fl & F_CLR_B != 0 && ins.b != ins.a {
+                    st[ins.b as usize] = None;
+                }
+                if ins.fl & F_CLR_C != 0 && ins.c != ins.a {
+                    st[ins.c as usize] = None;
+                }
+            };
+
+            let mut succs = [usize::MAX; 2];
+            let mut nsucc = 0usize;
+            match ins.op {
+                Op::LdScalar | Op::LdConst => {
+                    // SAFETY: valid constant pool index in `v`.
+                    let k = unsafe { v.k(ins.e) };
+                    // SAFETY: `k` is a live constant in `v`.
+                    st[ins.a as usize] = if unsafe { k.typ() } == LGLSXP { Some(LglProv::Shared) } else { None };
+                    succs[0] = pc + 1;
+                    nsucc = 1;
+                }
+                Op::GetVar => {
+                    st[ins.a as usize] =
+                        if ins.f == 0 { Some(LglProv::Unknown) } else { slot_prov[ins.f as usize - 1] };
+                    succs[0] = pc + 1;
+                    nsucc = 1;
+                }
+                Op::SetVar => {
+                    if let Some(p) = st[ins.a as usize]
+                        && merge_prov(&mut slot_prov[ins.f as usize - 1], p)
+                    {
+                        changed_global = true;
+                    }
+                    succs[0] = pc + 1;
+                    nsucc = 1;
+                }
+                Op::Call => {
+                    let p = if let Some(sc) = sub_calls.get(&pc) {
+                        if sc.ret_ty == JType::Lgl {
+                            Some(if sc.lgl_fresh { LglProv::Fresh } else { LglProv::Shared })
+                        } else {
+                            None
+                        }
+                    } else {
+                        ret_prov
+                    };
+                    st[ins.a as usize] = p;
+                    if ins.fl & F_CLR_B != 0 && ins.b != ins.a {
+                        st[ins.b as usize] = None;
+                    }
+                    succs[0] = pc + 1;
+                    nsucc = 1;
+                }
+                Op::Relop => {
+                    let tb = rtypes[ins.b as usize];
+                    let tc = rtypes[ins.c as usize];
+                    let p =
+                        if tb == Some(JType::Lgl) || tc == Some(JType::Lgl) { LglProv::Fresh } else { LglProv::Shared };
+                    st[ins.a as usize] = Some(p);
+                    clear_bc(&mut st);
+                    succs[0] = pc + 1;
+                    nsucc = 1;
+                }
+                Op::Not => {
+                    let tb = rtypes[ins.b as usize];
+                    let p = if tb == Some(JType::Lgl) { LglProv::Shared } else { LglProv::Fresh };
+                    st[ins.a as usize] = Some(p);
+                    clear_bc(&mut st);
+                    succs[0] = pc + 1;
+                    nsucc = 1;
+                }
+                Op::Logic => {
+                    st[ins.a as usize] = Some(LglProv::Fresh);
+                    clear_bc(&mut st);
+                    succs[0] = pc + 1;
+                    nsucc = 1;
+                }
+                Op::AndOr1 => {
+                    st[ins.a as usize] = Some(LglProv::Shared);
+                    succs[0] = pc + 1;
+                    succs[1] = ins.target();
+                    nsucc = 2;
+                }
+                Op::AndOr2 => {
+                    st[ins.a as usize] = Some(LglProv::Shared);
+                    if ins.fl & F_CLR_B != 0 && ins.b != ins.a {
+                        st[ins.b as usize] = None;
+                    }
+                    succs[0] = pc + 1;
+                    nsucc = 1;
+                }
+                Op::CallBuiltin => {
+                    let kind = builtins[pc].expect("analyzed builtin");
+                    let p = match kind {
+                        ScalarBuiltin::IsNa
+                        | ScalarBuiltin::IsNan
+                        | ScalarBuiltin::IsFinite
+                        | ScalarBuiltin::IsInfinite => Some(LglProv::Fresh),
+                        ScalarBuiltin::AsLogical => {
+                            if rtypes[ins.b as usize] == Some(JType::Lgl) {
+                                st[ins.b as usize].or(Some(LglProv::Unknown))
+                            } else {
+                                Some(LglProv::Fresh)
+                            }
+                        }
+                        _ => None,
+                    };
+                    st[ins.b as usize..(ins.b + ins.c) as usize].fill(None);
+                    st[ins.a as usize] = p;
+                    succs[0] = pc + 1;
+                    nsucc = 1;
+                }
+                Op::Move => {
+                    st[ins.a as usize] = st[ins.b as usize];
+                    succs[0] = pc + 1;
+                    nsucc = 1;
+                }
+                Op::Clear => {
+                    st[ins.a as usize] = None;
+                    succs[0] = pc + 1;
+                    nsucc = 1;
+                }
+                Op::ClearRange => {
+                    for r in ins.a..ins.b {
+                        st[r as usize] = None;
+                    }
+                    succs[0] = pc + 1;
+                    nsucc = 1;
+                }
+                Op::Arith | Op::Arith1 => {
+                    st[ins.a as usize] = None;
+                    clear_bc(&mut st);
+                    succs[0] = pc + 1;
+                    nsucc = 1;
+                }
+                Op::Math1 => {
+                    for r in ins.b..ins.b + ins.c {
+                        st[r as usize] = None;
+                    }
+                    st[ins.a as usize] = None;
+                    succs[0] = pc + 1;
+                    nsucc = 1;
+                }
+                Op::GetFun => {
+                    st[ins.a as usize] = None;
+                    succs[0] = pc + 1;
+                    nsucc = 1;
+                }
+                Op::BrFalse => {
+                    if ins.fl & F_CLR_B != 0 {
+                        st[ins.b as usize] = None;
+                    }
+                    succs[0] = pc + 1;
+                    succs[1] = ins.target();
+                    nsucc = 2;
+                }
+                Op::Jmp | Op::BackJmp => {
+                    succs[0] = ins.target();
+                    nsucc = 1;
+                }
+                Op::Ret | Op::Return => {
+                    let p = st[ins.b as usize].unwrap_or(LglProv::Unknown);
+                    if merge_prov(&mut ret_prov, p) {
+                        changed_global = true;
+                    }
+                }
+                _ => {
+                    succs[0] = pc + 1;
+                    nsucc = 1;
+                }
+            }
+
+            for &tgt in &succs[..nsucc] {
+                if tgt >= v.nins {
+                    continue;
+                }
+                match &mut reg_in[tgt] {
+                    None => {
+                        reg_in[tgt] = Some(st.clone());
+                        changed_global = true;
+                    }
+                    Some(ex) => {
+                        for k in 0..ex.len() {
+                            if let Some(p) = st[k]
+                                && merge_prov(&mut ex[k], p)
+                            {
+                                changed_global = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    ret_prov?.is_fresh()
 }
 
 unsafe fn parse_self_arg_expr(
@@ -3753,6 +4069,7 @@ unsafe fn compile_closure_in_active_gen(
         meta_idx,
         code_stamp,
         ret_ty: plan.ret_ty,
+        lgl_fresh: plan.lgl_fresh,
         self_sym: plan.self_sym,
         guard_syms: plan.guard_syms.clone(),
         free_scalars: plan.free_scalars.clone(),

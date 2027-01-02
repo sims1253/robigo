@@ -334,7 +334,10 @@ pub fn do_options(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, o
                     if let Err(m) = find(cx, l.bind(cx), &tb) {
                         return Err(cx.error(&m));
                     }
-                    values[i].replace_with(cx, |cx| Ok(find(cx, l.bind(cx), &tb).unwrap().unwrap_or(cx.nil())))?;
+                    // R: options.c:do_options (`duplicate(CAR(FindTaggedItem(...)))`)
+                    oldr.replace_with(cx, |cx| Ok(find(cx, l.bind(cx), &tb).unwrap().unwrap_or(cx.nil())))?;
+                    let dst = values[i].reset(cx);
+                    cx.duplicate(oldr, dst)?;
                     names[i] = tb;
                     visible = true;
                 }

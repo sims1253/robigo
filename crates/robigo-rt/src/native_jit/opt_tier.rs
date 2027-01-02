@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 
-use super::abi::{JType, STATUS_DEOPT, STATUS_OK, VIS_FALSE, VIS_KEEP, VIS_TRUE};
+use super::abi::{JType, LglProv, STATUS_DEOPT, STATUS_OK, VIS_FALSE, VIS_KEEP, VIS_TRUE};
 use super::closures::MAX_ARGS;
 use super::deopt::{DeoptFrame, MaterializedSlot, materialize_and_resume};
 use super::opt_ir::{
@@ -155,6 +155,7 @@ struct Lowerer<'a> {
     force_deopt_step: Option<usize>,
     step_counter: usize,
     committed_ret_ty: Option<OptType>,
+    committed_ret_lgl_fresh: Option<bool>,
 }
 
 impl<'a> Lowerer<'a> {
@@ -199,6 +200,11 @@ impl<'a> Lowerer<'a> {
             }
             OptSlotValue::ConstLgl(l) => {
                 Some(self.opt_fn.push_inst(blk, OptType::Lgl, vm_pc, depth, OptOp::ConstLgl(l)))
+            }
+            OptSlotValue::ConstLglFresh(l) => {
+                let vid = self.opt_fn.push_inst(blk, OptType::Lgl, vm_pc, depth, OptOp::ConstLgl(l));
+                self.opt_fn.set_lgl_prov(vid, LglProv::Fresh);
+                Some(vid)
             }
             OptSlotValue::ConstNil => Some(self.opt_fn.push_inst(blk, OptType::Nil, vm_pc, depth, OptOp::ConstNil)),
             OptSlotValue::ConstStr(idx) => {
@@ -318,6 +324,9 @@ impl<'a> Lowerer<'a> {
                                 cur.depth,
                                 OptOp::ReadFreeScalar { sym, expected, deopt: pre_deopt },
                             );
+                            if expected == OptType::Lgl {
+                                self.opt_fn.set_lgl_prov(vid, LglProv::Unknown);
+                            }
                             cur.regs[ins.a as usize] = Some((OptSlotValue::Val(vid), expected));
                             cur.fun_regs[ins.a as usize] = None;
                             pc += 1;
@@ -370,6 +379,11 @@ impl<'a> Lowerer<'a> {
                         self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
                         return Ok(());
                     };
+                    if ty == OptType::Lgl && self.opt_fn.lgl_prov(val) == LglProv::Unknown {
+                        let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                        self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
+                        return Ok(());
+                    }
                     // Record local definition order on first assignment.
                     if slot >= cur.nargs && !cur.local_def_order.contains(&slot) {
                         cur.local_def_order.push(slot);
@@ -404,6 +418,11 @@ impl<'a> Lowerer<'a> {
                         self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
                         return Ok(());
                     };
+                    if ty == OptType::Lgl && self.opt_fn.lgl_prov(val) == LglProv::Unknown {
+                        let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                        self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
+                        return Ok(());
+                    }
                     // Pre-deopt resumes AT `vm_pc` (before store commits);
                     // Post-deopt resumes STRICTLY PAST `vm_pc` (`vm_pc + 1`, never replaying store!).
                     let pre_deopt = self.capture_deopt(outer_frames, cur, vm_pc, visible);
@@ -503,7 +522,8 @@ impl<'a> Lowerer<'a> {
                         let eq = s1 == s2;
                         let res = if op == EQOP { eq } else { !eq };
                         clear_bc(cur);
-                        cur.regs[ins.a as usize] = Some((OptSlotValue::ConstLgl(i32::from(res)), OptType::Lgl));
+                        // R: relop.c:string_relop allocates a fresh LGLSXP(1).
+                        cur.regs[ins.a as usize] = Some((OptSlotValue::ConstLglFresh(i32::from(res)), OptType::Lgl));
                         cur.fun_regs[ins.a as usize] = None;
                         pc += 1;
                         continue;
@@ -528,6 +548,10 @@ impl<'a> Lowerer<'a> {
                     };
                     let vid =
                         self.opt_fn.push_inst(cur_blk, OptType::Lgl, vm_pc, cur.depth, OptOp::Relop { op, lhs, rhs });
+                    // R: eval.c:FastRelop2 (`ScalarLogical`) for numeric-numeric;
+                    // relop.c:do_relop_dflt (`allocVector`) when either operand is logical.
+                    let prov = if tb == OptType::Lgl || tc == OptType::Lgl { LglProv::Fresh } else { LglProv::Shared };
+                    self.opt_fn.set_lgl_prov(vid, prov);
                     clear_bc(cur);
                     cur.regs[ins.a as usize] = Some((OptSlotValue::Val(vid), OptType::Lgl));
                     cur.fun_regs[ins.a as usize] = None;
@@ -550,6 +574,9 @@ impl<'a> Lowerer<'a> {
                         return Ok(());
                     };
                     let vid = self.opt_fn.push_inst(cur_blk, OptType::Lgl, vm_pc, cur.depth, OptOp::Not(val));
+                    // R: logic.c:lnot (`ScalarLogical`) for Lgl, lunary (`allocVector`) for numeric.
+                    let prov = if tb == OptType::Lgl { LglProv::Shared } else { LglProv::Fresh };
+                    self.opt_fn.set_lgl_prov(vid, prov);
                     clear_bc(cur);
                     cur.regs[ins.a as usize] = Some((OptSlotValue::Val(vid), OptType::Lgl));
                     cur.fun_regs[ins.a as usize] = None;
@@ -585,6 +612,8 @@ impl<'a> Lowerer<'a> {
                     };
                     let vid =
                         self.opt_fn.push_inst(cur_blk, OptType::Lgl, vm_pc, cur.depth, OptOp::Logic { op, lhs, rhs });
+                    // R: logic.c:lbinary allocates a fresh LGLSXP(1).
+                    self.opt_fn.set_lgl_prov(vid, LglProv::Fresh);
                     clear_bc(cur);
                     cur.regs[ins.a as usize] = Some((OptSlotValue::Val(vid), OptType::Lgl));
                     cur.fun_regs[ins.a as usize] = None;
@@ -620,7 +649,7 @@ impl<'a> Lowerer<'a> {
                         return Ok(());
                     }
                     // Dead-branch elimination when condition folded to a compile-time constant!
-                    if let OptSlotValue::ConstLgl(c) = sv_b
+                    if let OptSlotValue::ConstLgl(c) | OptSlotValue::ConstLglFresh(c) = sv_b
                         && c != NA_INTEGER
                     {
                         if ins.fl & F_CLR_B != 0 {
@@ -805,6 +834,9 @@ impl<'a> Lowerer<'a> {
                                                             deopt: pre_deopt,
                                                         },
                                                     );
+                                                    if ty == OptType::Lgl {
+                                                        self.opt_fn.set_lgl_prov(vid, LglProv::Unknown);
+                                                    }
                                                     (OptSlotValue::Val(vid), ty)
                                                 })
                                             }
@@ -964,6 +996,22 @@ impl<'a> Lowerer<'a> {
                         let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
                         self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
                         return Ok(());
+                    }
+                    if ty == OptType::Lgl {
+                        let Some(is_fresh) = self.opt_fn.lgl_prov(val).is_fresh() else {
+                            let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                            self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
+                            return Ok(());
+                        };
+                        if let Some(prev_f) = self.committed_ret_lgl_fresh
+                            && prev_f != is_fresh
+                        {
+                            let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
+                            self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
+                            return Ok(());
+                        }
+                        self.committed_ret_lgl_fresh = Some(is_fresh);
+                        self.opt_fn.ret_lgl_fresh = is_fresh;
                     }
                     self.committed_ret_ty = Some(ty);
                     self.opt_fn.ret_ty = ty;
@@ -1232,6 +1280,9 @@ unsafe fn lower_opt_closure_inner(
     for (k, &ty) in arg_types.iter().enumerate() {
         if ty.is_unboxed_scalar() {
             let pid = opt_fn.push_inst(entry_blk, ty, 0, 0, OptOp::Param(k as u16));
+            if ty == OptType::Lgl {
+                opt_fn.set_lgl_prov(pid, LglProv::Unknown);
+            }
             root_slots[k] = Some((OptSlotValue::Val(pid), ty));
         } else {
             // Delayed / non-scalar formal: stays `None` (captured as `DelayedArg(k)` on deopt!).
@@ -1250,8 +1301,15 @@ unsafe fn lower_opt_closure_inner(
         fun_regs: vec![None; v.nregs],
     };
 
-    let mut lowerer =
-        Lowerer { cx, opt_fn, guard_syms: Vec::new(), force_deopt_step, step_counter: 0, committed_ret_ty: None };
+    let mut lowerer = Lowerer {
+        cx,
+        opt_fn,
+        guard_syms: Vec::new(),
+        force_deopt_step,
+        step_counter: 0,
+        committed_ret_ty: None,
+        committed_ret_lgl_fresh: None,
+    };
     // SAFETY: `fun` and `code` are live.
     unsafe {
         lowerer.lower_region(entry_blk, fun, code, &[], &mut root_frame, 0, VIS_TRUE, None)?;
@@ -1545,7 +1603,12 @@ unsafe fn compile_opt_ir_to_cranelift(
                         let sym_c = fb.ins().iconst(types::I64, sym.addr() as i64);
                         let vty = val_types[&val];
                         let raw_v = to_raw64(&mut fb, cvals[&val], vty);
-                        let jtype_c = fb.ins().iconst(types::I32, vty.to_jtype_byte() as i64);
+                        let jtype_byte = if vty == OptType::Lgl && opt_fn.lgl_prov(val) == LglProv::Fresh {
+                            3i64
+                        } else {
+                            vty.to_jtype_byte() as i64
+                        };
+                        let jtype_c = fb.ins().iconst(types::I32, jtype_byte);
                         let call_ins = fb.ins().call(super_assign_ref, &[cx_val, enclos_c, sym_c, raw_v, jtype_c]);
                         let ok = fb.inst_results(call_ins)[0];
                         fb.ins().brif(ok, cont_blk, &[], db, &[]);
@@ -1857,7 +1920,9 @@ unsafe fn compile_opt_ir_to_cranelift(
                                 (JType::Real as u8, crate::framestate::ValueLoc::ConstReal(d))
                             }
                             OptSlotValue::ConstInt(i) => (JType::Int as u8, crate::framestate::ValueLoc::ConstInt(i)),
-                            OptSlotValue::ConstLgl(l) => (JType::Lgl as u8, crate::framestate::ValueLoc::ConstLgl(l)),
+                            OptSlotValue::ConstLgl(l) | OptSlotValue::ConstLglFresh(l) => {
+                                (JType::Lgl as u8, crate::framestate::ValueLoc::ConstLgl(l))
+                            }
                             OptSlotValue::ConstNil => (0xFF, crate::framestate::ValueLoc::ConstNil),
                             OptSlotValue::DelayedArg(k) => (0xFF, crate::framestate::ValueLoc::FrameSlot(k)),
                             OptSlotValue::Missing
@@ -1917,6 +1982,7 @@ unsafe fn compile_opt_ir_to_cranelift(
 
 fn resolve_opt_slot(
     sv: OptSlotValue,
+    opt_fn: &OptFunction,
     val_types: &HashMap<ValueId, OptType>,
     spill_map: &HashMap<ValueId, usize>,
     spill_buf: &[u64],
@@ -1928,13 +1994,18 @@ fn resolve_opt_slot(
             match val_types.get(&vid).copied()? {
                 OptType::Real => Some(Slot::real(f64::from_bits(raw))),
                 OptType::Int => Some(Slot::int(raw as u32 as i32)),
-                OptType::Lgl => Some(Slot::logical(raw as u32 as i32)),
+                OptType::Lgl => match opt_fn.lgl_prov(vid) {
+                    LglProv::Shared => Some(Slot::logical(raw as u32 as i32)),
+                    LglProv::Fresh => Some(Slot::logical_fresh(raw as u32 as i32)),
+                    LglProv::Unknown => None,
+                },
                 _ => None,
             }
         }
         OptSlotValue::ConstReal(d) => Some(Slot::real(d)),
         OptSlotValue::ConstInt(i) => Some(Slot::int(i)),
         OptSlotValue::ConstLgl(l) => Some(Slot::logical(l)),
+        OptSlotValue::ConstLglFresh(l) => Some(Slot::logical_fresh(l)),
         OptSlotValue::ConstNil => None,
         OptSlotValue::DelayedArg(_)
         | OptSlotValue::Missing
@@ -2119,7 +2190,10 @@ pub unsafe fn execute_opt_closure(
         let slot = match compiled.opt_fn.ret_ty {
             OptType::Real => Slot::real(f64::from_bits(raw_res)),
             OptType::Int => Slot::int(raw_res as u32 as i32),
-            OptType::Lgl => Slot::logical(raw_res as u32 as i32),
+            OptType::Lgl => {
+                let v = raw_res as u32 as i32;
+                if compiled.opt_fn.ret_lgl_fresh { Slot::logical_fresh(v) } else { Slot::logical(v) }
+            }
             OptType::Str => {
                 let Some(text) = compiled.opt_fn.const_strings.get(raw_res as usize) else {
                     return Err(cx.error("robigo: opt-tier string constant index out of range"));
@@ -2219,7 +2293,9 @@ unsafe fn materialize_opt_deopt(
                         MaterializedSlot::Value(unsafe { Slot::object(nil) })
                     }
                     other => {
-                        if let Some(sl) = resolve_opt_slot(other, &val_types, &compiled.spill_map, spill_buf) {
+                        if let Some(sl) =
+                            resolve_opt_slot(other, &compiled.opt_fn, &val_types, &compiled.spill_map, spill_buf)
+                        {
                             MaterializedSlot::Value(sl)
                         } else if let Some(str_idx) =
                             resolve_opt_str_idx(other, &val_types, &compiled.spill_map, spill_buf)
@@ -2237,7 +2313,8 @@ unsafe fn materialize_opt_deopt(
                     }
                 };
                 formals.push(ms);
-            } else if let Some(sl) = resolve_opt_slot(sv, &val_types, &compiled.spill_map, spill_buf) {
+            } else if let Some(sl) = resolve_opt_slot(sv, &compiled.opt_fn, &val_types, &compiled.spill_map, spill_buf)
+            {
                 locals.push((slot_idx as usize, sl));
             } else if let Some(str_idx) = resolve_opt_str_idx(sv, &val_types, &compiled.spill_map, spill_buf) {
                 str_locals.push((slot_idx as usize, str_idx));
@@ -2250,7 +2327,7 @@ unsafe fn materialize_opt_deopt(
         let mut regs: Vec<(Reg, Slot)> = Vec::with_capacity(fs.regs.len());
         let mut str_regs: Vec<(Reg, u32)> = Vec::new();
         for &(r, sv) in &fs.regs {
-            if let Some(sl) = resolve_opt_slot(sv, &val_types, &compiled.spill_map, spill_buf) {
+            if let Some(sl) = resolve_opt_slot(sv, &compiled.opt_fn, &val_types, &compiled.spill_map, spill_buf) {
                 regs.push((r, sl));
             } else if let Some(str_idx) = resolve_opt_str_idx(sv, &val_types, &compiled.spill_map, spill_buf) {
                 str_regs.push((r, str_idx));
@@ -2473,7 +2550,7 @@ fn mix_const_hash(mut h: u32, formal_idx: usize, tag: u8, bytes: &[u8]) -> u32 {
 #[derive(Clone, Copy)]
 enum ResolvedArg {
     Empty,
-    Scalar { ty: OptType, raw_bits: u64, expr: Sexp },
+    Scalar { ty: OptType, raw_bits: u64, expr: Sexp, lgl_fresh: bool },
     ConstStr { charsxp: Sexp, expr: Sexp, obj: Sexp },
     DefaultReal { val: f64, default_expr: Sexp },
     DefaultInt { val: i32, default_expr: Sexp },
@@ -2487,14 +2564,15 @@ enum ResolvedArg {
 #[inline]
 unsafe fn eval_pure_opt_arg(cx: &Cx, expr: Sexp, rho: Sexp) -> Option<ResolvedArg> {
     // SAFETY: `expr` and `rho` are live.
-    if let Some((jty, raw_bits)) = unsafe { super::closures::eval_pure_scalar_arg(cx, expr, rho) } {
+    if let Some((jty, raw_bits, lgl_fresh)) = unsafe { super::closures::eval_pure_scalar_arg_with_prov(cx, expr, rho) }
+    {
         let ty = match jty {
             JType::Real => OptType::Real,
             JType::Int => OptType::Int,
             JType::Lgl => OptType::Lgl,
             _ => return None,
         };
-        return Some(ResolvedArg::Scalar { ty, raw_bits, expr });
+        return Some(ResolvedArg::Scalar { ty, raw_bits, expr, lgl_fresh });
     }
     // Check length-1 ASCII string literal or local symbol bound to one.
     // SAFETY: `expr` is live.
@@ -2652,6 +2730,9 @@ unsafe fn compile_opt_closure_contextual(
         match *a {
             ResolvedArg::Scalar { ty, .. } => {
                 let pid = opt_fn.push_inst(entry_blk, ty, 0, 0, OptOp::Param(k as u16));
+                if ty == OptType::Lgl {
+                    opt_fn.set_lgl_prov(pid, LglProv::Unknown);
+                }
                 root_slots[k] = Some((OptSlotValue::Val(pid), ty));
             }
             ResolvedArg::ConstStr { charsxp, .. } | ResolvedArg::DefaultStr { charsxp, .. } => {
@@ -2670,7 +2751,8 @@ unsafe fn compile_opt_closure_contextual(
                 root_slots[k] = Some((OptSlotValue::ConstInt(val), OptType::Int));
             }
             ResolvedArg::DefaultLgl { val, .. } => {
-                root_slots[k] = Some((OptSlotValue::ConstLgl(val), OptType::Lgl));
+                // Formal default literals evaluate via AST `eval()` -> fresh LGLSXP(1).
+                root_slots[k] = Some((OptSlotValue::ConstLglFresh(val), OptType::Lgl));
             }
             ResolvedArg::DefaultNil { .. } => {
                 root_slots[k] = Some((OptSlotValue::ConstNil, OptType::Nil));
@@ -2698,6 +2780,7 @@ unsafe fn compile_opt_closure_contextual(
         force_deopt_step: cfg.force_deopt_step,
         step_counter: 0,
         committed_ret_ty: None,
+        committed_ret_lgl_fresh: None,
     };
     // SAFETY: `fun` and `code` are live.
     unsafe {
@@ -2738,11 +2821,14 @@ fn build_arg_inputs(resolved: &[ResolvedArg], nil: Sexp) -> [OptArgInput; MAX_AR
     let mut out = [default_inp; MAX_ARGS];
     for (k, a) in resolved.iter().enumerate().take(MAX_ARGS) {
         out[k] = match *a {
-            ResolvedArg::Scalar { ty, raw_bits, expr } => {
+            ResolvedArg::Scalar { ty, raw_bits, expr, lgl_fresh } => {
                 let sl = match ty {
                     OptType::Real => Slot::real(f64::from_bits(raw_bits)),
                     OptType::Int => Slot::int(raw_bits as u32 as i32),
-                    OptType::Lgl => Slot::logical(raw_bits as u32 as i32),
+                    OptType::Lgl => {
+                        let v = raw_bits as u32 as i32;
+                        if lgl_fresh { Slot::logical_fresh(v) } else { Slot::logical(v) }
+                    }
                     // SAFETY: `nil` is immortal `R_NilValue`.
                     _ => unsafe { Slot::object(nil) },
                 };
@@ -2996,6 +3082,7 @@ pub(crate) unsafe fn try_call_contextual(
         meta_idx: u32,
         code_stamp: u64,
         ret_ty: OptType,
+        ret_lgl_fresh: bool,
         spill_len: usize,
     }
 
@@ -3025,6 +3112,7 @@ pub(crate) unsafe fn try_call_contextual(
                         meta_idx: oc.meta_idx,
                         code_stamp: oc.opt_fn.code_stamp,
                         ret_ty: oc.opt_fn.ret_ty,
+                        ret_lgl_fresh: oc.opt_fn.ret_lgl_fresh,
                         spill_len: oc.spill_len,
                     });
                 } else {
@@ -3085,7 +3173,10 @@ pub(crate) unsafe fn try_call_contextual(
             let slot = match fe.ret_ty {
                 OptType::Real => Slot::real(f64::from_bits(raw_res)),
                 OptType::Int => Slot::int(raw_res as u32 as i32),
-                OptType::Lgl => Slot::logical(raw_res as u32 as i32),
+                OptType::Lgl => {
+                    let v = raw_res as u32 as i32;
+                    if fe.ret_lgl_fresh { Slot::logical_fresh(v) } else { Slot::logical(v) }
+                }
                 OptType::Str => {
                     let s_owned: Option<String> = {
                         let eng = cx.ext::<Engine>().expect("robigo: native JIT engine");

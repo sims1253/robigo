@@ -105,6 +105,7 @@ pub enum OptSlotValue {
     ConstReal(f64),
     ConstInt(i32),
     ConstLgl(i32),
+    ConstLglFresh(i32),
     ConstNil,
     ConstStr(u32),
     DelayedArg(u16),
@@ -324,6 +325,11 @@ pub struct OptFunction {
     pub nslots: u16,
     pub arg_types: Vec<OptType>,
     pub ret_ty: OptType,
+    /// When `ret_ty == OptType::Lgl`, true iff the return value is a fresh
+    /// `allocVector(LGLSXP, 1)` rather than GNU R's shared `ScalarLogical`.
+    pub ret_lgl_fresh: bool,
+    /// Per-`ValueId` static logical provenance (indexed by `ValueId.0`).
+    pub(crate) val_lgl_prov: Vec<super::abi::LglProv>,
     pub blocks: Vec<OptBlock>,
     pub deopts: Vec<DeoptState>,
     pub inlined_callees: Vec<InlinedCalleeMeta>,
@@ -405,6 +411,8 @@ impl OptFunction {
             nslots,
             arg_types,
             ret_ty,
+            ret_lgl_fresh: false,
+            val_lgl_prov: Vec::new(),
             blocks: Vec::new(),
             deopts: Vec::new(),
             inlined_callees: Vec::new(),
@@ -447,7 +455,23 @@ impl OptFunction {
     pub fn push_inst(&mut self, blk: BlockId, ty: OptType, vm_pc: u32, frame_depth: u16, op: OptOp) -> ValueId {
         let id = self.alloc_val();
         self.blocks[blk.0 as usize].insts.push(OptInst { id, ty, vm_pc, frame_depth, op });
+        if self.val_lgl_prov.len() <= id.0 as usize {
+            self.val_lgl_prov.resize(id.0 as usize + 1, super::abi::LglProv::Shared);
+        }
         id
+    }
+
+    #[inline]
+    pub(crate) fn set_lgl_prov(&mut self, id: ValueId, prov: super::abi::LglProv) {
+        if self.val_lgl_prov.len() <= id.0 as usize {
+            self.val_lgl_prov.resize(id.0 as usize + 1, super::abi::LglProv::Shared);
+        }
+        self.val_lgl_prov[id.0 as usize] = prov;
+    }
+
+    #[inline]
+    pub(crate) fn lgl_prov(&self, id: ValueId) -> super::abi::LglProv {
+        self.val_lgl_prov.get(id.0 as usize).copied().unwrap_or(super::abi::LglProv::Shared)
     }
 
     fn compute_dominators(&self) -> Vec<HashSet<usize>> {
@@ -1035,6 +1059,7 @@ fn slot_value_eq(a: OptSlotValue, b: OptSlotValue) -> bool {
         (OptSlotValue::ConstReal(x), OptSlotValue::ConstReal(y)) => x.to_bits() == y.to_bits(),
         (OptSlotValue::ConstInt(x), OptSlotValue::ConstInt(y)) => x == y,
         (OptSlotValue::ConstLgl(x), OptSlotValue::ConstLgl(y)) => x == y,
+        (OptSlotValue::ConstLglFresh(x), OptSlotValue::ConstLglFresh(y)) => x == y,
         (OptSlotValue::ConstNil, OptSlotValue::ConstNil) => true,
         (OptSlotValue::ConstStr(x), OptSlotValue::ConstStr(y)) => x == y,
         (OptSlotValue::DelayedArg(x), OptSlotValue::DelayedArg(y)) => x == y,

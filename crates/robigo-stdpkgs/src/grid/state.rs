@@ -2,7 +2,7 @@ use super::gpar::{gcontext_from_gpar, init_gpar};
 use super::grid::{get_device, get_device_size};
 use super::util::{
     alloc_list_vec, alloc_real, call_grid_fn, get_grid_var, int0, is_null, lgl0, mk_string, r_len, real0, scalar_int,
-    scalar_logical, scalar_real, set_lgl_elt, set_real_elt, set_vec_elt, shared_logical, vec_elt,
+    scalar_logical, scalar_real, set_real_elt, set_vec_elt, shared_logical, vec_elt,
 };
 use super::viewport::init_vp;
 use crate::ge::{
@@ -170,8 +170,8 @@ fn init_other_state(cx: &mut Cx, s: Scope<'_>, dd: GeDevice) -> RResult<()> {
     set_real_elt(cx, prevloc, 1, robigo_heap::NA_REAL);
     let nil = s.root(cx, cx.nil());
     set_grid_state_element(cx, dd, GSS_CURRGROB, nil);
-    let recording = grid_state_element(cx, s, dd, GSS_ENGINERECORDING);
-    set_lgl_elt(cx, recording, 0, 0);
+    let recording = shared_logical(cx, s, false)?;
+    set_grid_state_element(cx, dd, GSS_ENGINERECORDING, recording);
     ge_host(cx).release_device_resources(cx, dd, false)?;
     Ok(())
 }
