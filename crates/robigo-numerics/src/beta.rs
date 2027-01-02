@@ -563,7 +563,9 @@ mod tests {
         chk!(bad, pbeta(0.5, 0.8, 0.3, true, false), 0.23939033139820723);
         chk!(bad, pbeta(0.95, 0.15, 0.3, true, false), 0.85503298486998158);
         chk!(bad, pbeta(0.25, 0.15, 0.3, true, false), 0.587562183674216);
-        chk!(bad, pbeta(0.1, 60.0, 70.0, true, false), 2.780119219781367e-26);
+        // GNU R 4.6.2 shifted this by 1 ULP from R 4.5.0 (2.780119219781367e-26)
+        // because toms708.c:bfrac changed evaluation order when adding rescale.
+        chk!(bad, pbeta(0.1, 60.0, 70.0, true, false), 2.7801192197813664e-26);
         chk!(bad, pbeta(0.1, 60.0, 70.0, true, true), -58.844718606248726);
         chk!(bad, pbeta(0.01, 600.0, 700.0, true, true), -1877.3012171146995);
         chk!(bad, pbeta(9.99988867182683e-321, 1e-05, 0.5, true, false), 0.99995077031517055);
@@ -584,6 +586,9 @@ mod tests {
         chk!(bad, pbinom(5.0, 1000.0, 0.02, true, true), -9.6564858145930668);
         chk!(bad, pbinom(990.0, 1000.0, 0.98, false, true), -5.36429683331424);
         assert!(bad.is_empty(), "{} mismatches:\n{}", bad.len(), bad.join("\n"));
+        // Issue #1415 exact bits (GNU R 4.6.2)
+        assert_eq!(pbeta(0.1 / 21.0, 3.0, 200.0, true, false).to_bits(), 0x3fb2_af80_be76_0ab0);
+        assert_eq!(pbeta(0.115, 15.25, 100.0, true, false).to_bits(), 0x3fd3_b653_2065_1a5e);
     }
 
     #[test]
@@ -641,6 +646,8 @@ mod tests {
         chk!(bad, qbeta(0.4, 1.5, 1.5, true, false), 0.42113190309999204);
         chk!(bad, qbeta(0.025, 15.5, 4.25, true, false), 0.58427989406334424);
         assert!(bad.is_empty(), "{} mismatches:\n{}", bad.len(), bad.join("\n"));
+        // Issue #1415 exact bits (GNU R 4.6.2)
+        assert_eq!(qbeta(0.1 / 21.0, 3.0, 200.0, true, false).to_bits(), 0x3f5b_08c3_393c_b8cd);
     }
 
     // Warning texts as GNU R 4.5.0 emits them.

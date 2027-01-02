@@ -10,9 +10,10 @@
 //! `Command::new` of the binary; a test whose every spawn names
 //! `ROBIGO_RT_BOOT=stage0` needs neither.
 //!
-//! Included with `#[path = "common/db_tree.rs"] mod db_tree;`: the test
-//! binaries that use it do not need `common`'s C API session, which has it
-//! as `common::db_tree` (its booted children start from such a tree).
+//! Included with `#[path = "common/db_tree.rs"] mod db_tree;` (and from
+//! `robigo-cli`'s `tests/common/mod.rs`): the test binaries that use it do
+//! not need `common`'s C API session, which has it as `common::db_tree`
+//! (its booted children start from such a tree).
 #![allow(dead_code)]
 
 use std::collections::HashMap;
@@ -93,9 +94,18 @@ pub fn command_for(bin: &Path) -> Command {
 }
 
 pub fn command_in(bin: &Path, checkout: &Path) -> Command {
-    let home = private_home();
     let mut cmd = Command::new(bin);
-    cmd.env("ROBIGO_RT_CHECKOUT", checkout).env("HOME", home);
+    isolate(&mut cmd);
+    cmd.env("ROBIGO_RT_CHECKOUT", checkout);
+    cmd
+}
+
+/// Set a private `HOME`, strip [`USER_VARS`], and preserve
+/// `ROBIGO_RESEARCH_CACHE` pointing at the caller's cache so GNU R's sources
+/// stay reachable when neither `ROBIGO_RSRC` nor `ROBIGO_RESEARCH_CACHE` is
+/// already set.
+pub fn isolate(cmd: &mut Command) {
+    cmd.env("HOME", private_home());
     for v in USER_VARS {
         cmd.env_remove(v);
     }
@@ -108,7 +118,6 @@ pub fn command_in(bin: &Path, checkout: &Path) -> Command {
             cmd.env("ROBIGO_RESEARCH_CACHE", Path::new(&h).join(".cache/robigo-research"));
         }
     }
-    cmd
 }
 
 /// This test process's `HOME`: a new, empty directory of its own, mode
@@ -132,7 +141,7 @@ pub fn private_home() -> &'static Path {
                 _ => s,
             })
             .unwrap_or_else(|| "test".into());
-        home_in(&std::env::temp_dir(), &format!("robigo-rt-test-home-{name}"))
+        home_in(&std::env::temp_dir(), &format!("robigo-test-home-{name}"))
     })
 }
 
@@ -153,13 +162,18 @@ pub fn unique_dir(parent: &Path, prefix: &str) -> PathBuf {
 }
 
 pub fn try_unique_dir(parent: &Path, prefix: &str) -> std::io::Result<PathBuf> {
+    #[cfg(unix)]
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     let parent = std::path::absolute(parent)?;
     let pid = std::process::id();
     for n in 0u32.. {
         let d = parent.join(format!("{prefix}-{pid}-{n}"));
-        match std::fs::DirBuilder::new().mode(0o700).create(&d) {
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        builder.mode(0o700);
+        match builder.create(&d) {
             Ok(()) => {
+                #[cfg(unix)]
                 std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700))?;
                 return Ok(d);
             }
@@ -180,7 +194,52 @@ pub fn shell_word(s: &str) -> String {
 }
 
 pub fn rt_command() -> Command {
-    command_for(Path::new(env!("CARGO_BIN_EXE_robigo-rt")))
+    match option_env!("CARGO_BIN_EXE_robigo-rt") {
+        Some(bin) => command_for(Path::new(bin)),
+        None => panic!("CARGO_BIN_EXE_robigo-rt is only set for robigo-rtapi integration tests"),
+    }
+}
+
+/// Run a `robigo-rt` command configured with `without_modes`, a private
+/// `HOME`/`TMPDIR`/cwd at `home`, `ROBIGO_RT_BOOT=rdb`, `LC_ALL=C.UTF-8`,
+/// and `extra_env`, returning `(stdout, stderr, exit_code)`.
+pub fn run_rt_in(
+    mut cmd: Command,
+    home: &Path,
+    expr: &str,
+    extra_env: &[(&str, &str)],
+) -> (String, String, Option<i32>) {
+    without_modes(&mut cmd);
+    cmd.args(["--vanilla", "--no-echo", "-e", expr])
+        .current_dir(home)
+        .env("HOME", home)
+        .env("TMPDIR", home)
+        .env("ROBIGO_RT_BOOT", "rdb")
+        .env("LC_ALL", "C.UTF-8")
+        .env_remove("R_DEFAULT_PACKAGES")
+        .env_remove("R_HOME")
+        .envs(extra_env.iter().copied());
+    let out = cmd.output().expect("spawn robigo-rt");
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+        out.status.code(),
+    )
+}
+
+pub fn run_rt_env(prefix: &str, expr: &str, extra_env: &[(&str, &str)]) -> (String, String, Option<i32>) {
+    let home = home_in(&std::env::temp_dir(), prefix);
+    let r = run_rt_in(rt_command(), &home, expr, extra_env);
+    let _ = std::fs::remove_dir_all(&home);
+    r
+}
+
+pub fn run_rt(prefix: &str, expr: &str) -> (String, String, Option<i32>) {
+    run_rt_env(prefix, expr, &[])
+}
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
 }
 
 /// The checkout-shaped directory of `bin`'s test tree
@@ -195,9 +254,20 @@ pub fn rt_command() -> Command {
 /// script's stderr and the command to run; no test skips or runs on another
 /// boot instead.
 pub fn ensure_db_tree(bin: &Path) -> PathBuf {
+    if std::env::var_os("ROBIGO_RT_PREBUILT_TREE").is_some_and(|v| v == "1") {
+        let dir = std::env::var_os("ROBIGO_RT_CHECKOUT").map(PathBuf::from).unwrap_or_else(repo_root);
+        let base_rdb = dir.join(".robigo/rt-home-db/library/base/R/base.rdb");
+        assert!(
+            base_rdb.is_file(),
+            "ROBIGO_RT_PREBUILT_TREE=1: missing prebuilt database tree at {}",
+            base_rdb.display()
+        );
+        return dir;
+    }
     static DONE: Mutex<Option<HashMap<PathBuf, Result<PathBuf, String>>>> = Mutex::new(None);
+    let key = bin.canonicalize().unwrap_or_else(|_| bin.to_path_buf());
     let mut done = DONE.lock().unwrap_or_else(|e| e.into_inner());
-    let r = done.get_or_insert_with(HashMap::new).entry(bin.to_path_buf()).or_insert_with(|| make(bin));
+    let r = done.get_or_insert_with(HashMap::new).entry(key.clone()).or_insert_with(|| make(&key));
     match r {
         Ok(dir) => dir.clone(),
         Err(e) => panic!("{e}"),
@@ -211,7 +281,7 @@ pub fn cc_is_path(v: &std::ffi::OsStr) -> bool {
 }
 
 fn make(bin: &Path) -> Result<PathBuf, String> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = repo_root();
     let script = "scripts/rt-test-tree.sh";
     let mut cmd = Command::new(root.join(script));
     cmd.arg("--robigo-rt").arg(bin).current_dir(&root);

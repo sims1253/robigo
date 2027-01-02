@@ -279,6 +279,7 @@ EXPORTS
     R_InitFileOutPStream
     R_InitInPStream
     R_InitOutPStream
+    R_InputHandlers DATA
     R_IsNA
     R_IsNaN
     R_IsNamespaceEnv
@@ -309,6 +310,7 @@ EXPORTS
     R_ParseEvalString
     R_ParseString
     R_ParseVector
+    R_PolledEvents DATA
     R_PosInf DATA
     R_PreserveInMSet
     R_PreserveObject
@@ -537,6 +539,7 @@ EXPORTS
     R_unLockBinding
     R_unif_index
     R_useDynamicSymbols
+    R_wait_usec DATA
     R_withCallingErrorHandler
     Rconn_fgetc
     Rconn_printf
@@ -915,7 +918,9 @@ EXPORTS
     Rf_wtransChar
     Rf_xlength
     Rf_xlengthgets
+    Rg_PolledEvents DATA
     Rg_set_col_ptrs
+    Rg_wait_usec DATA
     Ri18n_iswctype
     Ri18n_wctype
     Ri18n_wcwidth

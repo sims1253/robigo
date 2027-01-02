@@ -6097,7 +6097,11 @@ mod tests {
     #[cfg(not(miri))]
     #[test]
     fn young_large_and_tenured_large_accounting_and_trigger() {
-        let mut c = Core::new();
+        // Use a 128 MiB vector heap so the default 64 MiB `R_VSIZE` trigger
+        // does not fire before `young_large_bytes` reaches `2 * tenured`
+        // (~28 MB tenured + ~64 MB young = ~92 MB total).
+        let mut c =
+            Core::with_heap_sizes(crate::heapsize::HeapSizeOverrides { vsize: Some(128 << 20), ..Default::default() });
         c.set_torture(false);
         c.set_freeze_enabled(false);
         let mut roots: Vec<Sexp> = Vec::new();
@@ -6118,6 +6122,8 @@ mod tests {
         let _v2 = c.alloc_vector(REALSXP, 1_000_000).unwrap();
         let _v3 = c.alloc_vector(REALSXP, 1_000_000).unwrap();
         assert!(c.gc_due(), "young_large_bytes >= 16 MiB must set GC_DUE");
+        assert!(!c.sizes.due(0), "v_trigger/n_trigger must not have fired");
+        assert!(c.young_large_due(0), "young_large_due must be the trigger");
 
         // Keep v1 rooted across minor GC #1: v2/v3 die, v1 becomes age 1 (still young).
         roots.push(v1);
@@ -6131,6 +6137,8 @@ mod tests {
         let _ = c.alloc_vector(REALSXP, 1_000_000).unwrap();
         let _ = c.alloc_vector(REALSXP, 1_000_000).unwrap();
         assert!(c.gc_due());
+        assert!(!c.sizes.due(0));
+        assert!(c.young_large_due(0));
         // SAFETY: `roots` holds live `v1`.
         assert!(unsafe { c.safepoint(Safepoint::PollAlloc, &mut roots) });
         assert_eq!(c.stats.minor_collections, 2);
@@ -6152,11 +6160,21 @@ mod tests {
         }
         assert!(!c.gc_due(), "young_large_bytes={} < 2 * tenured={}", c.heap.young_large_bytes, tenured * 2);
 
-        // Allocate until crossing 2 * tenured_large_bytes: must trigger GC_DUE.
-        while c.heap.young_large_bytes < tenured * 2 {
+        // Allocate until crossing 2 * tenured_large_bytes: must trigger GC_DUE
+        // via young_large_due rather than v_trigger. Stop as soon as GC_DUE is
+        // armed so no subsequent LARGE &Cx allocation runs while due.
+        while !c.gc_due() && c.heap.young_large_bytes < tenured * 2 {
             let _ = c.alloc_vector(REALSXP, 1_000_000).unwrap();
         }
+        assert!(
+            c.heap.young_large_bytes >= tenured * 2,
+            "GC_DUE fired early at young_large_bytes={} < 2 * tenured={}",
+            c.heap.young_large_bytes,
+            tenured * 2
+        );
         assert!(c.gc_due(), "crossing 2 * tenured_large_bytes must set GC_DUE");
+        assert!(!c.sizes.due(0), "v_trigger/n_trigger must not have fired before young_large_due");
+        assert!(c.young_large_due(0), "young_large_due must be armed at 2 * tenured_large_bytes");
 
         // Dropping all roots + major GC zeroes both counters.
         roots.clear();

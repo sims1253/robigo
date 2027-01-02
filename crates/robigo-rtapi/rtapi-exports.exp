@@ -278,6 +278,7 @@ _R_InitFileInPStream
 _R_InitFileOutPStream
 _R_InitInPStream
 _R_InitOutPStream
+_R_InputHandlers
 _R_IsNA
 _R_IsNaN
 _R_IsNamespaceEnv
@@ -308,6 +309,7 @@ _R_ParentEnv
 _R_ParseEvalString
 _R_ParseString
 _R_ParseVector
+_R_PolledEvents
 _R_PosInf
 _R_PreserveInMSet
 _R_PreserveObject
@@ -536,6 +538,7 @@ _R_typhash
 _R_unLockBinding
 _R_unif_index
 _R_useDynamicSymbols
+_R_wait_usec
 _R_withCallingErrorHandler
 _Rconn_fgetc
 _Rconn_printf
@@ -914,7 +917,9 @@ _Rf_warningcall_immediate
 _Rf_wtransChar
 _Rf_xlength
 _Rf_xlengthgets
+_Rg_PolledEvents
 _Rg_set_col_ptrs
+_Rg_wait_usec
 _Ri18n_iswctype
 _Ri18n_wctype
 _Ri18n_wcwidth

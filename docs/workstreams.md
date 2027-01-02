@@ -12,10 +12,12 @@ G3 is done (`docs/ledger/g3/2026-12-07-m8-exit.md`, `main` at
 `rlib/`) is deleted. The tracks below are G3's polish and the G4–G8
 goalposts (`docs/design.md` §5.6).
 
-Ledgers, closed tracks' briefs, council transcripts and one-off scripts from
-before 2026-12-24 were removed from the tree. Paths that code and docs still
-cite (`docs/ledger/…`, `docs/briefs/…`, `docs/*-council.md`, `experiments/…`,
-`scripts/code-cache-census.py`) are in git history: `git show 0bdfb148a:PATH`.
+Ledgers, closed tracks' briefs, council transcripts, the G2 spec, and one-off
+scripts from before 2026-12-24 were removed from the tree. Paths that code and
+docs still cite (`docs/ledger/…`, `docs/briefs/…`, `docs/*-council.md`,
+`experiments/…`, `scripts/code-cache-census.py`) are in git history:
+`git show 0bdfb148a:PATH`. Historical GNU R 4.5.0 `passing/` ratchet markers
+were removed in `#1348` (preserved in git history before `db3596268`).
 
 ## Protocol
 
@@ -56,8 +58,7 @@ cite (`docs/ledger/…`, `docs/briefs/…`, `docs/*-council.md`, `experiments/�
      codegen with callgrind before the full `perf-rt`);
    - `crates/robigo-rtbuiltins/src/registry.rs` (the `names.c` table);
    - `crates/robigo-rtapi/src/{entry.rs,api.c,pkgs/mod.rs}`.
-7. **Never** remove ratchet markers (including the historical 4.5.0
-   `passing/` markers), weaken a test or the oracle, or hand-edit
+7. **Never** remove ratchet markers, weaken a test or the oracle, or hand-edit
    recorded GNU R output (re-record with `scripts/corpus.py record` /
    `scripts/oracle-run.sh 4.6.2 scripts/regen-expected.sh`).
 8. **Track every gap you find.** Something robigo does not support or
@@ -145,15 +146,16 @@ give the boundaries.
   `tests/corpora/*/passing-rt/`. `ROBIGO_CONF_UPDATE=1` and
   `scripts/corpus.py run ... --update` add markers;
   `scripts/ratchet.py check` validates them.
-- `passing/` (the old runtime against 4.5.0) is historical. Keep its
-  markers; add none.
+- `passing/` (the old runtime against 4.5.0) was removed in `#1348`;
+  historical markers remain in git history before `db3596268`.
 - `tests/parse/passing/<corpus>/` is the parser's ratchet.
 - Packages: `tests/cran/packages.tsv` is the per-PR source-install gate
   (`scripts/cran-gate.py`); `tests/packages/` holds the package-suite
   selection, pins and recordings (`scripts/package-suite.py`), run against
   GNU R 4.6.2 on libraries built from source (`scripts/pkglib.py`). Its
   active ratchets are `passing-rt/` and `smoke/passing-rt/`; the 4.5.0
-  `passing/`, `smoke/passing/` and `own-passing/` markers are history.
+  `passing/`, `smoke/passing/` and `own-passing/` markers were removed
+  in `#1348`.
 
 ### Machines and builds
 
@@ -182,7 +184,7 @@ starter brief, if any, is in `docs/briefs/`.
 |---|---|---|
 | `g3-polish` | closed | — |
 | `g4-packages` | closed | — |
-| `g5-portability` | open (WASI `#1326`–`#1328`, ARM 7-corpus `#1329`) | `docs/briefs/g5-portability.md` |
+| `g5-portability` | closed | — |
 | `g6-distribution` | closed | — |
 | `g7-repl-debug` | closed | — |
 | `g8-opt-tier` | closed | — |
@@ -202,27 +204,19 @@ starter brief, if any, is in `docs/briefs/`.
   sweep), and the source-built library store (`scripts/pkglib.py`) are
   active with ratcheted markers in `tests/packages/`.
 
-### g5-portability: numeric policy and platforms — open
+### g5-portability: numeric policy and platforms — closed
 
 - **Done:** opt-in `NumericPolicy` (`Exact`/`Fast`) and the fast-mode
   tolerance suite (`#1300`), bit-identical software 80-bit long double
-  (`#1256`), gating `rt-aarch64` CI (`#1302`), and WASI groundwork
-  (`jit` feature `#1228`, `robigo-rtcore` 32-bit `Ref`/`Loc` on wasm32
+  (`#1256`), gating `rt-aarch64` CI (`#1302`), nightly full 7-corpus ARM
+  sweep and coverage policy (`#1329`, `#1340`), and full WASI/wasm32
+  support: core groundwork (`jit` feature `#1228`, 32-bit `Ref`/`Loc`
   `#1250`, typed `Cx::call_c` `#1257`, `OsPal` and 32-bit `RconnC`
-  `#1301`).
-- **Remaining:**
-  - `#1326` (wasm32 1/3): WASI OS facilities and VM-only build through
-    `rtbuiltins`, `rt`, `stdpkgs`, `session`, and `inputs`.
-  - `#1327` (wasm32 2/3): WASI native boundary (32-bit `CSexp`,
-    exact-signature dispatch, `entry.rs`) and executable boot.
-  - `#1328` (wasm32 3/3): Wasmtime conformance CI lane.
-  - `#1329` (aarch64): recurring full 7-corpus ARM CI coverage policy.
-- **Owns:** `crates/robigo-numerics/`, WASI/platform plumbing across the
-  runtime crates (shared files per rule 6), and
-  `.github/workflows/platforms.yml`.
-- **Metric:** `passing-rt/` cases green on `aarch64` and `wasm32`;
-  recurring full 7-corpus coverage on `aarch64`; exact mode
-  bit-identical across platforms.
+  `#1301`), WASI OS facilities and VM-only build through `rtbuiltins`,
+  `rt`, `stdpkgs`, `session`, and `inputs` (`#1326`, `#1341`), 32-bit
+  `CSexp`, exact-signature dispatch, wasm32 entry boundary, and WASI
+  boot (`#1327`, `#1342`), and the Wasmtime conformance and corpora
+  ratchet CI lane (`#1328`, `#1343`).
 
 ### g6-distribution: robigo without GNU R — closed
 

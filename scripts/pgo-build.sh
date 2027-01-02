@@ -2,8 +2,9 @@
 # The Linux nightly binaries are profile-guided: about 13% fewer instructions
 # across the benchmarks (docs/ledger/pgo.md).
 #   scripts/pgo-build.sh profile [TARGET]   # writes .robigo/pgo/robigo.profdata
-#   scripts/pgo-build.sh use FILE [TARGET]  # builds with that profile
+#   scripts/pgo-build.sh use [--profile NAME] [--emit-relocs] FILE [TARGET]  # builds with that profile
 #   scripts/pgo-build.sh -p robigo-rtapi profile|use ...   # robigo-rt (G3; docs/g3.md §13)
+#   scripts/pgo-build.sh -p robigo-libr use ...            # libR.so (uses robigo-cli's profile)
 # `profile` runs the benchmark suite (scripts/perf.py) with the instrumented
 # binary booting from the R_HOME tree it writes (scripts/rt-home-db.sh, from
 # GNU R 4.6.2's sources): no GNU R is needed. The nightly profiles in
@@ -33,9 +34,46 @@ if [ "${1:-}" = -p ]; then
   shift 2
 fi
 case $pkg in
-  robigo-cli | robigo-rtapi) ;;
-  *) echo "pgo-build.sh: -p robigo-cli or -p robigo-rtapi" >&2; exit 2 ;;
+  robigo-cli | robigo-rtapi | robigo-libr) ;;
+  *) echo "pgo-build.sh: -p robigo-cli, robigo-rtapi, or robigo-libr" >&2; exit 2 ;;
 esac
+
+# Append rustc flags to CARGO_ENCODED_RUSTFLAGS (\x1f-separated), preserving
+# existing CARGO_ENCODED_RUSTFLAGS or splitting ambient RUSTFLAGS on whitespace
+# (Cargo precedence: CARGO_ENCODED_RUSTFLAGS wins when set, even if empty).
+# Disables incremental compilation so PGO flags apply cleanly and unsets
+# RUSTFLAGS so Cargo honors CARGO_ENCODED_RUSTFLAGS verbatim.
+append_encoded_rustflags() {
+  local sep=$'\x1f' encoded="" flag
+  local -a words=()
+  if [ "${CARGO_ENCODED_RUSTFLAGS+x}" = x ]; then
+    encoded=$CARGO_ENCODED_RUSTFLAGS
+  elif [ -n "${RUSTFLAGS:-}" ]; then
+    # Split RUSTFLAGS on ASCII whitespace without pathname expansion.
+    IFS=$' \t\n' read -r -d '' -a words < <(printf '%s\0' "$RUSTFLAGS") || true
+    if [ ${#words[@]} -gt 0 ]; then
+      for flag in "${words[@]}"; do
+        [ -z "$flag" ] && continue
+        if [ -n "$encoded" ]; then
+          encoded+="$sep$flag"
+        else
+          encoded="$flag"
+        fi
+      done
+    fi
+  fi
+  for flag in "$@"; do
+    if [ -n "$encoded" ]; then
+      encoded+="$sep$flag"
+    else
+      encoded="$flag"
+    fi
+  done
+  CARGO_ENCODED_RUSTFLAGS=$encoded
+  export CARGO_ENCODED_RUSTFLAGS
+  export CARGO_INCREMENTAL=0
+  unset RUSTFLAGS
+}
 
 # (the caller's `x=$(profdata_tool)` stops the script when this fails)
 profdata_tool() {
@@ -89,14 +127,23 @@ PY
 
 case "${1:-}" in
   profile)
+    if [ "$pkg" = robigo-libr ]; then
+      echo "pgo-build.sh: -p robigo-libr supports only 'use' (profile with robigo-cli)" >&2
+      exit 2
+    fi
     target=${2:-$host}
     profdata=$(profdata_tool)
     if [ "$pkg" = robigo-cli ]; then
       work=${PGO_DIR:-$PWD/.robigo/pgo}
       rm -rf "$work/raw" "$work/robigo.profdata"
       mkdir -p "$work/raw"
-      RUSTFLAGS="-Cprofile-generate=$work/raw" CARGO_TARGET_DIR="$work/target" \
+      # (more value-profile counters per site: the default four run out on
+      # indirect VM/builtin/ALTREP dispatch, and LLVM then says so on stderr)
+      (
+        export CARGO_TARGET_DIR="$work/target"
+        append_encoded_rustflags "-Cprofile-generate=$work/raw" "-Cllvm-args=-vp-counters-per-site=8"
         cargo build --release --locked -p robigo-cli --target "$target"
+      )
       scripts/rt-home-db.sh --robigo-rt "$work/target/$target/release/robigo" > /dev/null
       python3 scripts/perf.py fetch
       python3 scripts/perf.py run --metric time --runs 1 --runtime robigo --jobs "$(nproc)" --timeout 300 --quiet \
@@ -115,24 +162,89 @@ PY
       mkdir -p "$work/raw"
       # (more value-profile counters per site: the default four run out on
       # the evaluator's indirect calls, and LLVM then says so on stderr)
-      RUSTFLAGS="-Cprofile-generate=$work/raw -Cllvm-args=-vp-counters-per-site=8" CARGO_TARGET_DIR="$work/target" \
+      (
+        export CARGO_TARGET_DIR="$work/target"
+        append_encoded_rustflags "-Cprofile-generate=$work/raw" "-Cllvm-args=-vp-counters-per-site=8"
         cargo build --release --locked -p robigo-rtapi --bin robigo-rt --target "$target"
+      )
       train_rt "$work/target/$target/release/robigo-rt" "$work"
       "$profdata" merge -o "$work/robigo-rt.profdata" "$work"/raw/*.profraw
       echo "$work/robigo-rt.profdata"
     fi
     ;;
   use)
-    profile=${2:?usage: pgo-build.sh [-p robigo-cli|robigo-rtapi] use FILE [TARGET]}
-    target=${3:-$host}
-    if [ "$pkg" = robigo-cli ]; then
-      RUSTFLAGS="-Cprofile-use=$(realpath "$profile")" cargo build --release --locked -p robigo-cli --target "$target"
-    else
-      # (rustc's -Cprofile-use warns of no function the profile misses, so a
-      # stale profile still builds; regenerate it with the commit it ships)
-      RUSTFLAGS="-Cprofile-use=$(realpath "$profile")" \
-        cargo build --release --locked -p robigo-rtapi --bin robigo-rt --target "$target"
+    shift
+    cargo_profile=release
+    emit_relocs=0
+    positionals=()
+    usage_use="usage: pgo-build.sh [-p robigo-cli|robigo-rtapi|robigo-libr] use [--profile NAME] [--emit-relocs] FILE [TARGET]"
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --profile)
+          if [ $# -lt 2 ] || [ -z "$2" ]; then
+            echo "pgo-build.sh: --profile needs a profile name" >&2
+            exit 2
+          fi
+          cargo_profile=$2
+          shift 2
+          ;;
+        --profile=*)
+          cargo_profile=${1#--profile=}
+          if [ -z "$cargo_profile" ]; then
+            echo "pgo-build.sh: --profile needs a profile name" >&2
+            exit 2
+          fi
+          shift
+          ;;
+        --emit-relocs)
+          emit_relocs=1
+          shift
+          ;;
+        --)
+          shift
+          while [ $# -gt 0 ]; do
+            positionals+=("$1")
+            shift
+          done
+          ;;
+        -*)
+          echo "pgo-build.sh: unknown option for 'use': $1" >&2
+          echo "$usage_use" >&2
+          exit 2
+          ;;
+        *)
+          positionals+=("$1")
+          shift
+          ;;
+      esac
+    done
+    if [ ${#positionals[@]} -lt 1 ] || [ ${#positionals[@]} -gt 2 ]; then
+      echo "$usage_use" >&2
+      exit 2
     fi
+    profile=${positionals[0]}
+    target=${positionals[1]:-$host}
+    if [ "$cargo_profile" = release ]; then
+      cargo_profile_args=(--release)
+    else
+      cargo_profile_args=(--profile "$cargo_profile")
+    fi
+    pgo_flags=("-Cprofile-use=$(realpath -- "$profile")")
+    if [ "$emit_relocs" -eq 1 ]; then
+      pgo_flags+=("-Clink-arg=-Wl,--emit-relocs")
+    fi
+    (
+      append_encoded_rustflags "${pgo_flags[@]}"
+      if [ "$pkg" = robigo-cli ]; then
+        cargo build "${cargo_profile_args[@]}" --locked -p robigo-cli --target "$target"
+      elif [ "$pkg" = robigo-rtapi ]; then
+        # (rustc's -Cprofile-use warns of no function the profile misses, so a
+        # stale profile still builds; regenerate it with the commit it ships)
+        cargo build "${cargo_profile_args[@]}" --locked -p robigo-rtapi --bin robigo-rt --target "$target"
+      else
+        cargo build "${cargo_profile_args[@]}" --locked -p robigo-libr --lib --target "$target"
+      fi
+    )
     ;;
   *)
     # the header comment: line 2 up to the first line that is not a comment

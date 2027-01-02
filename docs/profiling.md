@@ -490,7 +490,7 @@ Differences are leads, not verdicts.
   generator (`--gen template` or `--gen bytes`; `--gen mix` and `--gen ast`
   invoke `rast.Parser`).
 - Seeds are `tests/r/**/*.R`, restricted to the active `tests/r/passing-rt/`
-  ratchet (falling back to `tests/r/passing/`).
+  ratchet.
 
 Remaining oracle porting: move `rcheck.require_oracle` to
 `scripts/oracle-versions`' `rt` pin (4.6.2) and add `ROBIGO_RT_COMPILER`

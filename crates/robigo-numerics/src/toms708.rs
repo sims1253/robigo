@@ -604,7 +604,9 @@ fn bfrac(a: f64, b: f64, x: f64, y: f64, lambda: f64, eps: f64, log_p: bool) -> 
     const SCALE_M20: f64 = 9.5367431640625e-7; // 2^-20 == ldexp(1.0, -20)
     loop {
         n += 1.0;
-        let mut w = n * (b - n) * x;
+        // R: toms708.c:bfrac -- preserve IEEE-754 evaluation order:
+        // (n * x) * (b - n) and (w / s) + (n + e * (c + n * yp1)).
+        let mut w = n * x * (b - n);
         let rescale = !w.is_finite();
         if rescale {
             w = n * x * ((b - n) * SCALE_M20);
@@ -613,7 +615,8 @@ fn bfrac(a: f64, b: f64, x: f64, y: f64, lambda: f64, eps: f64, log_p: bool) -> 
         let mut e = a / s;
         let alpha = p * (p + c0) * e * e * (w * x);
         e = (t + 1.0) / (c1 + t + t);
-        let beta = if rescale { w / s + (n + e * (c + n * yp1)) * SCALE_M20 } else { n + w / s + e * (c + n * yp1) };
+        let beta_term = n + e * (c + n * yp1);
+        let beta = w / s + if rescale { beta_term * SCALE_M20 } else { beta_term };
         p = t + 1.0;
         s += 2.0;
 

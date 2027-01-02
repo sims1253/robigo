@@ -16,17 +16,17 @@ categories = ["memory-management", "science"]
 
 [dependencies]
 robigo-inputs.workspace = true
-libc = "0.2"
+libc = { workspace = true }
 robigo-heap-derive = { path = "../robigo-heap-derive" }
 # the numeric policy a heap image is keyed on (`image::Spec`); on wasm also
 # GNU R's `fround`, for `R_getProcTime`'s `times()` branch (os.rs)
 robigo-numerics = { path = "../robigo-numerics" }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-libc = "0.2"
+libc = { workspace = true }
 
 [build-dependencies]
-cc = "1"
+cc = { workspace = true }
 
 [dev-dependencies]
 # Activate `test-support` (including `src/test_routines.c`) only when building

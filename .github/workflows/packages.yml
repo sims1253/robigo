@@ -248,7 +248,7 @@ jobs:
     # (4 jobs; docs/ledger/g4/2026-12-08-load-sweep.md), every one
     # installing 11.8 x 436/239 = 21.5 min, plus the tarballs on a cold cache
     # (104 s for 221, so 205 s for 436): 24.9 min, budget 30, timeout 60.
-    timeout-minutes: 60
+    timeout-minutes: 90
     runs-on: ubuntu-24.04
     container:
       image: ${{ needs.binary.outputs.image }}
@@ -258,6 +258,7 @@ jobs:
       options: --security-opt seccomp=unconfined
     env:
       ROBIGO_PKG_ORACLE: "1"
+      ROBIGO_PKGLIB_INSTALL_TIMEOUT: "1800"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -272,10 +273,9 @@ jobs:
       - run: |
           chmod +x dist/robigo
           tar -xf dist/rt-trees.tar
-      - uses: actions/cache@v6
+      - uses: ./.github/actions/package-cache
         with:
-          path: ~/.cache/robigo-packages/src
-          key: load-sweep-src-${{ hashFiles('tests/packages/sweep.tsv') }}
+          mode: restore
       - name: Install, load and rank
         run: |
           mkdir -p out
@@ -283,7 +283,7 @@ jobs:
             --out out/load-sweep.json | tee out/load-sweep.txt
           { echo '### Load sweep'; echo; echo '```'; cat out/load-sweep.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
-        if: ${{ !cancelled() }}
+        if: ${{ always() }}
         with:
           name: load-sweep
           path: out

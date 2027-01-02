@@ -600,12 +600,25 @@ unsafe extern "C" {
     fn Rconn_printf();
     fn robigo_rtapi_conn_vfprintf();
     fn GEXspline();
+    fn addInputHandler();
+    fn removeInputHandler();
+    fn getInputHandler();
+    fn R_SelectEx();
+    fn R_checkActivity();
+    fn R_runHandlers();
+    fn getSelectedHandler();
+    fn R_setStartTime();
     static ptr_do_dataentry: *const std::ffi::c_void;
     static ptr_do_dataviewer: *const std::ffi::c_void;
     static ptr_do_selectlist: *const std::ffi::c_void;
     static ptr_R_addhistory: *const std::ffi::c_void;
     static ptr_R_loadhistory: *const std::ffi::c_void;
     static ptr_R_savehistory: *const std::ffi::c_void;
+    static R_InputHandlers: *const std::ffi::c_void;
+    static R_PolledEvents: *const std::ffi::c_void;
+    static R_wait_usec: std::ffi::c_int;
+    static Rg_PolledEvents: *const std::ffi::c_void;
+    static Rg_wait_usec: std::ffi::c_int;
 }
 
 #[cfg(not(robigo_no_c))]
@@ -747,6 +760,9 @@ exports! {
     (entry 4), true => R_new_custom_connection;
     // source.c (gram.rs)
     (entry 2), true => parseError;
+    // eventloop.c (R_ext/eventloop.h, unix/sys-std.c, unix/sys-unix.c)
+    (c), false => removeInputHandler getInputHandler getSelectedHandler R_setStartTime;
+    (c), true => addInputHandler R_SelectEx R_checkActivity R_runHandlers;
     // the internet module, unzip, edit, Rprof (internet.rs): not implemented yet
     (entry 0), true => extR_HTTPDStop;
     (entry 1), true => Rdownload Rsockopen Rsocklisten Rsockclose Runzip do_Rprof do_Rprofmem;
@@ -954,6 +970,12 @@ data_exports! {
     ptr_R_addhistory => &raw const ptr_R_addhistory;
     ptr_R_loadhistory => &raw const ptr_R_loadhistory;
     ptr_R_savehistory => &raw const ptr_R_savehistory;
+    // R_ext/eventloop.h globals (eventloop.c)
+    R_InputHandlers => &raw const R_InputHandlers;
+    R_PolledEvents => &raw const R_PolledEvents;
+    R_wait_usec => &raw const R_wait_usec;
+    Rg_PolledEvents => &raw const Rg_PolledEvents;
+    Rg_wait_usec => &raw const Rg_wait_usec;
 }
 
 /// C thread-local globals exported by `robigo` / `robigo-rt` and `libR.so`:

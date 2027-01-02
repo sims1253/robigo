@@ -605,7 +605,9 @@ pub fn rt_checkpoint_hooks() -> robigo_rtcore::CheckpointHooks {
 }
 
 pub fn install_runtime_hooks(cx: &mut Cx, ref_eval: bool) {
-    cx.update_hooks(|b| b.with_eval(eval_hooks(ref_eval)).with_conditions(condition_hooks()));
+    cx.update_hooks(|b| {
+        b.with_eval(eval_hooks(ref_eval)).with_conditions(condition_hooks()).with_read_console(repl::read_console_hook)
+    });
     cx.set_gettext_hook(robigo_rtbuiltins::errors::gettext_hook);
     cx.set_checkpoint_hooks(Some(rt_checkpoint_hooks()));
 }

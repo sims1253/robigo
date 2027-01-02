@@ -883,25 +883,9 @@ jobs:
       - uses: ./.github/actions/rlapack-cache
         with:
           save: "true"
-      - name: Reference LAPACK 3.12.1 cache key
-        id: lapack
-        run: |
-          stamp=$( { cat scripts/lapack-build.sh; gfortran --version | head -1; } | sha256sum | cut -c1-16 )
-          echo "key=lapack-1-$(uname -m)-$stamp" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache/restore@v6
-        id: lapack-cache
+      - uses: ./.github/actions/ref-lapack
         with:
-          path: .robigo/lapack
-          key: ${{ steps.lapack.outputs.key }}
-      - name: Build reference LAPACK 3.12.1
-        run: |
-          ROBIGO_LAPACK=$(scripts/lapack-build.sh)
-          echo "ROBIGO_LAPACK=$ROBIGO_LAPACK" >> "$GITHUB_ENV"
-      - uses: actions/cache/save@v6
-        if: steps.lapack-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
-        with:
-          path: .robigo/lapack
-          key: ${{ steps.lapack.outputs.key }}
+          save: "true"
       - name: aarch64 crate tests (robigo-numerics, robigo-heap, robigo-rtcore)
         run: cargo test --profile quick --locked -p robigo-numerics -p robigo-heap -p robigo-rtcore
       - name: aarch64 byte-for-byte conformance (tests/rt + ratcheted tests/r)
@@ -1788,6 +1772,7 @@ jobs:
           python3 scripts/test-callgrind-diff.py
           python3 scripts/test-perf-select.py
           python3 scripts/test-perf-gnur.py
+          python3 scripts/test-perf-steady.py
           python3 scripts/test-history.py
           python3 scripts/perf-select.py --github-output | tee -a "$GITHUB_STEP_SUMMARY"
       # The base, HEAD^1, built by perf-base and measured here, on this

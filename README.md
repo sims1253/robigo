@@ -6,9 +6,11 @@ An experimental runtime for the R language, written in Rust. (*Rōbīgō* is
 Latin for rust.)
 
 robigo aims to run unmodified R code with GNU R's exact behaviour — same
-printed output, same messages — and then to make it fast: a specializing
-interpreter, vector fusion, and type information from
-[ry](https://github.com/sims1253/ry). See [docs/design.md](docs/design.md)
+printed output, same messages — and then to make it fast: a bytecode VM,
+a Tier 1 Cranelift JIT, a speculative optimizing tier, and guarded vector
+fusion (see [docs/ry-integration.md](docs/ry-integration.md) for why
+static type hints from [ry](https://github.com/sims1253/ry) are not used
+today). See [docs/design.md](docs/design.md)
 for the research behind it, the architecture and the roadmap, and
 [AGENTS.md](AGENTS.md) for the porting contract.
 
@@ -37,8 +39,9 @@ including `48/50` `methods`, `41` `gnur-tests`, `55` `capi`, `2,798` CRAN
 package test blocks and smoke scripts), **93/93**
 benchmarks faster than GNU R 4.6.2 (**2.65×** geometric mean), and startup at
 **−21.9%** instructions and **−13.0%** peak RSS. Execution runs on a single
-bytecode VM (`Eval` and `Bc` profiles matching GNU R's compiler) plus a Tier 1
-Cranelift JIT for hot loops and closures; `ROBIGO_JIT=0` disables native code
+bytecode VM (`Eval` and `Bc` profiles matching GNU R's compiler), a Tier 1
+Cranelift JIT for hot loops and closures, and a speculative optimizing tier
+with guarded vector fusion; `ROBIGO_JIT=0` disables native code
 and `ROBIGO_REF_EVAL=1` selects the naive AST reference evaluator for
 differential checks.
 

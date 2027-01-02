@@ -318,19 +318,7 @@ jobs:
           save-if: false
       - uses: ./.github/actions/r-src
       - uses: ./.github/actions/rlapack-cache
-      - name: Reference LAPACK 3.12.1 cache key
-        id: lapack
-        run: |
-          stamp=$( { cat scripts/lapack-build.sh; gfortran --version | head -1; } | sha256sum | cut -c1-16 )
-          echo "key=lapack-1-$(uname -m)-$stamp" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache/restore@v6
-        with:
-          path: .robigo/lapack
-          key: ${{ steps.lapack.outputs.key }}
-      - name: Build reference LAPACK 3.12.1
-        run: |
-          ROBIGO_LAPACK=$(scripts/lapack-build.sh)
-          echo "ROBIGO_LAPACK=$ROBIGO_LAPACK" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/ref-lapack
       - name: Build release robigo and pack R_HOME trees
         run: |
           cargo build --release --locked -p robigo-cli --bin robigo
@@ -436,7 +424,7 @@ jobs:
           ROBIGO_RELEASE: nightly-${{ needs.check.outputs.date }}-${{ needs.check.outputs.sha }}
         run: |
           scripts/pgo-build.sh use .robigo/profile/robigo.profdata ${{ matrix.target }}
-          cargo build --release --locked -p robigo-libr --target ${{ matrix.target }}
+          scripts/pgo-build.sh -p robigo-libr use .robigo/profile/robigo.profdata ${{ matrix.target }}
           python3 scripts/check-exports.py --binary "target/${{ matrix.target }}/release/librobigo_libr.so" --target libr --stats
       - uses: ./.github/actions/r-src
       - uses: ./.github/actions/rlapack-cache

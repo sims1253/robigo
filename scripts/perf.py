@@ -5,9 +5,14 @@
     scripts/perf.py fetch                         # external suites, pinned
     scripts/perf.py run [--metric instr|time|both|cache] [--runtime robigo|gnur|both]
                         [--suite S] [--filter RE] [--jobs N] [--out FILE]
+                        [--measure-startup]
+    scripts/perf.py startup [--metric instr|time|both|cache] [--runtime robigo|gnur|both]
+                            [--packages utils,stats] [--robigo BIN] [--out FILE]
     scripts/perf.py compare BASE.json NEW.json [--threshold PCT]
     scripts/perf.py recheck BASE.json NEW.json [--robigo BIN]   # compare, re-measuring what is slower
-    scripts/perf.py report FILE.json [--markdown]
+    scripts/perf.py report FILE.json [--markdown] [--steady-state]
+                           [--startup-json FILE | --robigo-startup N --gnur-startup N]
+                           [--startup-threshold PCT]
     scripts/perf.py rt-bars --robigo-rt BIN [--main BIN] [--gnur FILE] [--boot rdb] [--cycles] [--out FILE]
         # the M1 bars' rows and peak RSS, both binaries under one boot
     scripts/perf.py rt-starts --robigo-rt BIN [--main BIN] [--trees TAR --main-trees TAR] [--gnur FILE] [--out FILE]
@@ -122,6 +127,9 @@ from scratch import scratch_dir  # noqa: E402
 # The gate's threshold: a benchmark with more than this many percent more
 # instructions than main's fails (`compare`, `recheck`, `rt-bars`).
 THRESHOLD = 0.5
+# Benchmarks whose startup baseline exceeds this percentage of total
+# instructions are flagged as startup-dominated in steady-state reports.
+STARTUP_DOMINATED_PCT = 20.0
 # Peak RSS is not exact (rss.py's VmHWM moves by a few pages from run to run):
 # `rt-bars`' threshold for it, in percent.
 RSS_THRESHOLD = 2.0
@@ -410,9 +418,11 @@ def cmd_run(a):
             if not a.quiet:
                 show = r.get("error") or " ".join(f"{k}={r[k]}" for k in ("instr", "secs") if k in r)
                 print(f"{name:40} {rt:7} {show}", file=sys.stderr, flush=True)
+    oracle_doc = None
     if getattr(a, "oracle", None):
         with open(a.oracle) as f:
-            oracle_results = json.load(f).get("results", {})
+            oracle_doc = json.load(f)
+        oracle_results = oracle_doc.get("results", {})
         missing_out = [p for p in progs if p[0] in oracle_results and "gnur" in oracle_results[p[0]] and "out" not in oracle_results[p[0]]["gnur"]]
         if missing_out:
             print(f"Recording missing GNU R outputs for {len(missing_out)} baseline benchmark(s)...", file=sys.stderr)
@@ -454,6 +464,18 @@ def cmd_run(a):
     out = a.out or os.path.join(STATE, "perf", "latest.json")
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
     doc = {"metric": a.metric, "robigo": robigo, "results": results}
+    if getattr(a, "measure_startup", False):
+        pks = sorted({p[3] for p in progs}) or ["utils,stats"]
+        startup = measure_startup_baselines(pks, runtimes, robigo, a.metric, a.runs, valgrind, a.timeout, rt=use_rt)
+        if isinstance(oracle_doc, dict) and isinstance(oracle_doc.get("startup"), dict):
+            for pk in pks:
+                gn_s = extract_startup_entry(oracle_doc["startup"], "gnur", pk)
+                cur_gn = extract_startup_entry(startup, "gnur", pk)
+                cur_failed = cur_gn is None or "error" in cur_gn or cur_gn.get("status", 0) != 0
+                gn_ok = gn_s is not None and "error" not in gn_s and gn_s.get("status", 0) == 0
+                if gn_ok and cur_failed:
+                    startup.setdefault(pk, {})["gnur"] = gn_s
+        doc["startup"] = startup
     if a.filter or a.suite or getattr(a, "shard", None):
         # A narrowed run (pull requests, scripts/perf-select.py, --shard): the
         # gate then does not call the benchmarks left out "removed".
@@ -465,6 +487,15 @@ def cmd_run(a):
             old = json.load(f)
         for k, v in old.get("results", {}).items():
             doc["results"].setdefault(k, {}).update({rt: x for rt, x in v.items() if rt not in doc["results"][k]})
+        old_startup = old.get("startup")
+        if isinstance(old_startup, dict) and old_startup:
+            merged_startup = doc.setdefault("startup", {})
+            for pk, v in old_startup.items():
+                if isinstance(v, dict) and isinstance(merged_startup.get(pk), dict):
+                    for rt, x in v.items():
+                        merged_startup[pk].setdefault(rt, x)
+                else:
+                    merged_startup.setdefault(pk, v)
     with open(out, "w") as f:
         json.dump(doc, f, indent=1, sort_keys=True)
     report(doc, False)
@@ -482,7 +513,225 @@ def geomean(xs):
     return math.exp(sum(math.log(x) for x in xs) / len(xs)) if xs else float("nan")
 
 
-def report(doc, markdown):
+def startup_command(runtime, robigo):
+    """Command line for the `--vanilla -e 1` startup baseline."""
+    if runtime == "robigo":
+        return [robigo, "--vanilla", "-e", "1"]
+    r_bin = os.environ.get("RSCRIPT_BIN") or os.path.join(r_home(), "bin", "exec", "R")
+    return [r_bin, "--vanilla", "--no-echo", "--no-restore", "-e", "1"]
+
+
+def measure_startup_one(runtime, robigo, pk, metric, runs, valgrind, timeout, rt=False, checkout=None):
+    """Measure `--vanilla -e 1` startup with matching R_DEFAULT_PACKAGES."""
+    env = run_env(runtime, robigo, pk, rt=rt, checkout=checkout)
+    cmd = startup_command(runtime, robigo)
+    res = {"default_packages": pk}
+    with tempfile.TemporaryDirectory(prefix="robigo-startup-") as tmp:
+        status = None
+        if metric in ("time", "both"):
+            best = None
+            for _ in range(runs):
+                t = time.perf_counter()
+                try:
+                    p = subprocess.run(cmd, cwd=tmp, env=env, capture_output=True, timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    return {"error": "timeout", "default_packages": pk}
+                d = time.perf_counter() - t
+                best = d if best is None else min(best, d)
+                status = p.returncode
+            res["secs"] = round(best, 4)
+        if metric in ("instr", "both", "cache"):
+            cg = os.path.join(tmp, "cg.out")
+            sim = ["--cache-sim=yes", "--branch-sim=yes"] if metric == "cache" else []
+            try:
+                p = subprocess.run([valgrind, "--tool=callgrind", *sim, f"--callgrind-out-file={cg}"] + cmd,
+                                   cwd=tmp, env=env, capture_output=True, timeout=timeout * 60)
+            except subprocess.TimeoutExpired:
+                return {"error": "timeout", "default_packages": pk}
+            m = re.search(rb"refs:\s+([\d,]+)", p.stderr)
+            if not m:
+                return {"error": "valgrind: " + p.stderr[-300:].decode("utf-8", "replace"), "default_packages": pk}
+            res["instr"] = int(m.group(1).replace(b",", b""))
+            status = p.returncode
+        res["status"] = status
+    return res
+
+
+def measure_startup_baselines(package_sets, runtimes, robigo, metric, runs, valgrind, timeout, rt=False, checkout=None):
+    """Measure startup baselines for each package set and runtime."""
+    out = {}
+    for pk in sorted(set(package_sets)):
+        out[pk] = {}
+        for rt_name in runtimes:
+            out[pk][rt_name] = measure_startup_one(rt_name, robigo, pk, metric, runs, valgrind, timeout, rt=rt, checkout=checkout)
+    return out
+
+
+def suite_packages(c=None):
+    """{suite_name: default_packages} from benchmarks/benchmarks.toml."""
+    try:
+        c = conf() if c is None else c
+    except (OSError, ValueError):
+        return {}
+    return {sname: s.get("default_packages", "utils,stats") for sname, s in c.get("suites", {}).items()}
+
+
+def _unwrap_startup(startup):
+    if not isinstance(startup, dict):
+        return None
+    if isinstance(startup.get("startup"), dict):
+        return startup["startup"]
+    return startup
+
+
+def extract_startup_entry(startup, runtime, pk="utils,stats"):
+    """Return the raw startup dict for `runtime` and `pk`, if present."""
+    src = _unwrap_startup(startup)
+    if not src:
+        return None
+    if isinstance(src.get(pk), dict) and runtime in src[pk]:
+        entry = src[pk][runtime]
+        return entry if isinstance(entry, dict) else {"instr": entry, "status": 0}
+    if runtime in src:
+        entry = src[runtime]
+        return entry if isinstance(entry, dict) else {"instr": entry, "status": 0}
+    return None
+
+
+def extract_startup_instr(startup, runtime, pk="utils,stats"):
+    """Return startup instruction count for `runtime` and `pk`, or None."""
+    entry = extract_startup_entry(startup, runtime, pk)
+    if not isinstance(entry, dict):
+        return None
+    if "error" in entry or entry.get("status", 0) != 0:
+        return None
+    val = entry.get("instr")
+    return val if isinstance(val, (int, float)) and val >= 0 else None
+
+
+def steady_state_metrics(total_ro, total_gn, start_ro, start_gn, oracle_ok=True,
+                         threshold_pct=STARTUP_DOMINATED_PCT):
+    """Compute startup-excluded instruction counts, shares, and flags.
+
+    Returns a dict with ro_steady, gn_steady, steady_ratio, ro_start_pct,
+    gn_start_pct, startup_dominated, non_positive, and flags.
+    """
+    ro_steady = (total_ro - start_ro) if total_ro is not None and start_ro is not None else None
+    gn_steady = (total_gn - start_gn) if total_gn is not None and start_gn is not None else None
+    ro_start_pct = (100.0 * start_ro / total_ro) if total_ro and start_ro is not None else None
+    gn_start_pct = (100.0 * start_gn / total_gn) if total_gn and start_gn is not None else None
+    non_positive = ((ro_steady is not None and ro_steady <= 0) or
+                    (gn_steady is not None and gn_steady <= 0))
+    startup_dominated = ((ro_start_pct is not None and ro_start_pct > threshold_pct) or
+                         (gn_start_pct is not None and gn_start_pct > threshold_pct))
+    steady_ratio = None
+    if oracle_ok and ro_steady is not None and gn_steady is not None and ro_steady > 0 and gn_steady > 0:
+        steady_ratio = ro_steady / gn_steady
+    flags = []
+    if non_positive:
+        flags.append("startup>=total")
+    if startup_dominated:
+        flags.append(f"startup>{threshold_pct:g}%")
+    return {
+        "ro_steady": ro_steady,
+        "gn_steady": gn_steady,
+        "steady_ratio": steady_ratio,
+        "ro_start_pct": ro_start_pct,
+        "gn_start_pct": gn_start_pct,
+        "startup_dominated": startup_dominated,
+        "non_positive": non_positive,
+        "flags": flags,
+    }
+
+
+def _report_steady_state(doc, markdown, startup=None, robigo_startup=None, gnur_startup=None,
+                         startup_threshold=STARTUP_DOMINATED_PCT, suite_pkgs=None):
+    src = _unwrap_startup(startup if startup is not None else doc.get("startup"))
+    pkgs = suite_packages() if suite_pkgs is None else suite_pkgs
+    rows = []
+    for name, r in sorted(doc["results"].items()):
+        ro, gn = r.get("robigo", {}), r.get("gnur", {})
+        ro_i, gn_i = ro.get("instr"), gn.get("instr")
+        oracle_ok = "error" not in gn and gn.get("status", 0) == 0
+        e2e_ratio = (ro_i / gn_i) if ro_i and gn_i and oracle_ok else None
+        pk = pkgs.get(name.split("/", 1)[0], "utils,stats")
+        s_ro = robigo_startup if robigo_startup is not None else extract_startup_instr(src, "robigo", pk)
+        s_gn = gnur_startup if gnur_startup is not None else extract_startup_instr(src, "gnur", pk)
+        st = steady_state_metrics(ro_i, gn_i, s_ro, s_gn, oracle_ok=oracle_ok, threshold_pct=startup_threshold)
+        err = ro.get("error") or ("robigo failed" if ro.get("status", 0) != 0 else "") or ("wrong output" if r.get("wrong") else "")
+        if r.get("oracle_warning") or "error" in gn or gn.get("status", 0) != 0:
+            err = (err + "; " if err else "") + "GNU R measurement failed; ratio unavailable"
+        note = "; ".join([x for x in ([err] + st["flags"]) if x])
+        rows.append((name, ro_i, gn_i, e2e_ratio, st, err, note))
+
+    if markdown:
+        print("| benchmark | robigo instr | GNU R instr | e2e ratio | robigo steady | GNU R steady | steady ratio | ro start% | gn start% | |")
+        print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---|")
+    f = lambda x, fmt: "" if x is None else format(x, fmt)
+    for name, ro_i, gn_i, e2e_ratio, st, _err, note in rows:
+        ro_sp = f(st["ro_start_pct"], ".1f") + "%" if st["ro_start_pct"] is not None else ""
+        gn_sp = f(st["gn_start_pct"], ".1f") + "%" if st["gn_start_pct"] is not None else ""
+        cells = [
+            name,
+            f(ro_i, ","),
+            f(gn_i, ","),
+            f(e2e_ratio, ".2f"),
+            f(st["ro_steady"], ","),
+            f(st["gn_steady"], ","),
+            f(st["steady_ratio"], ".2f"),
+            ro_sp,
+            gn_sp,
+            note,
+        ]
+        print(("| " + " | ".join(cells) + " |") if markdown else
+              f"{cells[0]:40} {cells[1]:>14} {cells[2]:>14} {cells[3]:>6} "
+              f"{cells[4]:>14} {cells[5]:>14} {cells[6]:>6} {cells[7]:>8} {cells[8]:>8} {cells[9]}")
+
+    ok_e2e = [e2e for _, _, _, e2e, _, err, _ in rows if e2e is not None and not err]
+    ok_steady = [st["steady_ratio"] for _, _, _, _, st, err, _ in rows
+                 if st["steady_ratio"] is not None and not err]
+    ok_compute = [st["steady_ratio"] for _, _, _, _, st, err, _ in rows
+                  if st["steady_ratio"] is not None and not err and not st["startup_dominated"]]
+    if ok_e2e:
+        faster = sum(1 for x in ok_e2e if x < 1)
+        print(f"\nend-to-end instructions: robigo/GNU R geometric mean {geomean(ok_e2e):.3f} "
+              f"over {len(ok_e2e)} correct programs; faster on {faster}")
+    if ok_steady:
+        faster = sum(1 for x in ok_steady if x < 1)
+        print(f"steady-state instructions (startup-excluded): robigo/GNU R geometric mean {geomean(ok_steady):.3f} "
+              f"over {len(ok_steady)} correct programs; faster on {faster}")
+    if ok_compute:
+        faster = sum(1 for x in ok_compute if x < 1)
+        print(f"compute-dominated steady-state (startup <= {startup_threshold:g}%): robigo/GNU R geometric mean "
+              f"{geomean(ok_compute):.3f} over {len(ok_compute)} correct programs; faster on {faster}")
+    dominated = [name for name, _, _, _, st, err, _ in rows if st["startup_dominated"] and not err]
+    if dominated:
+        print(f"startup-dominated (>{startup_threshold:g}% of total, {len(dominated)}): " + ", ".join(dominated))
+    nonpos = [name for name, _, _, _, st, err, _ in rows if st["non_positive"] and not err]
+    if nonpos:
+        print(f"startup >= total ({len(nonpos)}, excluded from steady-state geomean): " + ", ".join(nonpos))
+    missing_base = [name for name, ro_i, gn_i, _, st, err, _ in rows
+                    if not err and (ro_i is not None and st["ro_steady"] is None or
+                                    gn_i is not None and st["gn_steady"] is None)]
+    if missing_base:
+        print(f"missing startup baseline ({len(missing_base)}): " + ", ".join(missing_base))
+    bad = [name for name, _, _, _, _, err, _ in rows if err]
+    if bad:
+        print(f"not counted ({len(bad)}): " + ", ".join(bad))
+
+
+def report(doc, markdown, steady_state=False, startup=None, robigo_startup=None, gnur_startup=None,
+           startup_threshold=STARTUP_DOMINATED_PCT, suite_pkgs=None):
+    if steady_state:
+        return _report_steady_state(
+            doc,
+            markdown,
+            startup=startup,
+            robigo_startup=robigo_startup,
+            gnur_startup=gnur_startup,
+            startup_threshold=startup_threshold,
+            suite_pkgs=suite_pkgs,
+        )
     rows = []
     for name, r in sorted(doc["results"].items()):
         ro, gn = r.get("robigo", {}), r.get("gnur", {})
@@ -515,9 +764,45 @@ def report(doc, markdown):
         print(f"not counted ({len(bad)}): " + ", ".join(bad))
 
 
+def cmd_startup(a):
+    use_rt = bool(getattr(a, "rt", False)) or is_rt_binary(a.robigo)
+    robigo = rt_robigo_path(a.robigo) if getattr(a, "rt", False) else robigo_path(a.robigo)
+    runtimes = ["robigo", "gnur"] if a.runtime == "both" else [a.runtime]
+    valgrind = valgrind_path()
+    if not os.path.exists(valgrind):
+        valgrind = "valgrind"
+    pks = list(a.packages) if a.packages else ["utils,stats"]
+    startup = measure_startup_baselines(pks, runtimes, robigo, a.metric, a.runs, valgrind, a.timeout, rt=use_rt)
+    doc = {"metric": a.metric, "robigo": robigo, "startup": startup}
+    if a.out:
+        os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
+        with open(a.out, "w") as f:
+            json.dump(doc, f, indent=1, sort_keys=True)
+    else:
+        print(json.dumps(doc, indent=1, sort_keys=True))
+    return 0
+
+
 def cmd_report(a):
     with open(a.file) as f:
-        report(json.load(f), a.markdown)
+        doc = json.load(f)
+    if getattr(a, "steady_state", False):
+        startup = None
+        if getattr(a, "startup_json", None):
+            with open(a.startup_json) as f:
+                startup = json.load(f)
+        has_doc_startup = bool(_unwrap_startup(startup if startup is not None else doc.get("startup")))
+        if not has_doc_startup and getattr(a, "robigo_startup", None) is None and getattr(a, "gnur_startup", None) is None:
+            print("perf.py report --steady-state: no startup baseline found; pass --startup-json FILE, "
+                  "--robigo-startup/--gnur-startup, or measure with `perf.py run --measure-startup` "
+                  "or `perf.py startup`", file=sys.stderr)
+            return 2
+        report(doc, a.markdown, steady_state=True, startup=startup,
+               robigo_startup=getattr(a, "robigo_startup", None),
+               gnur_startup=getattr(a, "gnur_startup", None),
+               startup_threshold=getattr(a, "startup_threshold", STARTUP_DOMINATED_PCT))
+        return 0
+    report(doc, a.markdown)
 
 
 def not_selected(doc, name):
@@ -1317,7 +1602,20 @@ def main():
     p.add_argument("--oracle", help="path to baseline perf.json providing GNU R oracle outputs and counts")
     p.add_argument("--out")
     p.add_argument("--merge", action="store_true", help="keep results of other runtimes from --out")
+    p.add_argument("--measure-startup", action="store_true",
+                   help="also measure `--vanilla -e 1` startup baselines with matching R_DEFAULT_PACKAGES")
     p.add_argument("--quiet", action="store_true")
+    p = sub.add_parser("startup", help="measure `--vanilla -e 1` startup baseline(s) for steady-state reporting")
+    p.add_argument("--metric", choices=["instr", "time", "both", "cache"], default="instr")
+    p.add_argument("--runtime", choices=["robigo", "gnur", "both"], default="both")
+    p.add_argument("--packages", action="append",
+                   help="R_DEFAULT_PACKAGES value (repeatable; default: utils,stats)")
+    p.add_argument("--runs", type=int, default=3)
+    p.add_argument("--timeout", type=int, default=120, help="seconds per run (x60 under callgrind)")
+    p.add_argument("--robigo")
+    p.add_argument("--rt", action="store_true",
+                   help="measure robigo-rt (uses .robigo/rt-home-db without setting R_HOME)")
+    p.add_argument("--out", help="write startup baseline JSON to FILE (default: stdout)")
     p = sub.add_parser("compare")
     p.add_argument("base")
     p.add_argument("new")
@@ -1334,6 +1632,13 @@ def main():
     p = sub.add_parser("report")
     p.add_argument("file")
     p.add_argument("--markdown", action="store_true")
+    p.add_argument("--steady-state", action="store_true",
+                   help="report startup-excluded steady-state instructions and ratios alongside end-to-end")
+    p.add_argument("--startup-json", help="JSON file with `--vanilla -e 1` startup baselines (`perf.py startup`)")
+    p.add_argument("--robigo-startup", type=int, help="override robigo startup instruction baseline")
+    p.add_argument("--gnur-startup", type=int, help="override GNU R startup instruction baseline")
+    p.add_argument("--startup-threshold", type=float, default=STARTUP_DOMINATED_PCT,
+                   help=f"flag benchmarks where startup exceeds this %% of total (default: {STARTUP_DOMINATED_PCT:g})")
     p = sub.add_parser("rt-bars", help="robigo-rt's M1 bars (benchmarks/rt/m1-bars.toml)")
     p.add_argument("--robigo-rt", required=True, help="the robigo-rt binary")
     p.add_argument("--main", help="main's robigo-rt (the merge's base), measured beside it")
@@ -1371,8 +1676,9 @@ def main():
     p.add_argument("--cold", action="store_true", help="measure peak RSS cold (scripts/rss.py --cold)")
     p.add_argument("--out", required=True)
     a = ap.parse_args()
-    fn = {"list": cmd_list, "fetch": cmd_fetch, "run": cmd_run, "compare": cmd_compare, "recheck": cmd_recheck,
-          "report": cmd_report, "rt-bars": cmd_rt_bars, "rt-starts": cmd_rt_starts,
+    fn = {"list": cmd_list, "fetch": cmd_fetch, "run": cmd_run, "startup": cmd_startup,
+          "compare": cmd_compare, "recheck": cmd_recheck, "report": cmd_report,
+          "rt-bars": cmd_rt_bars, "rt-starts": cmd_rt_starts,
           "rt-gnur": cmd_rt_gnur, "gnur-inputs": cmd_gnur_inputs}[a.cmd]
     sys.exit(fn(a) or 0)
 

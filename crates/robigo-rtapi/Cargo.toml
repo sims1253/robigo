@@ -18,7 +18,7 @@ autotests = false
 [dependencies]
 robigo-inputs.workspace = true
 flate2.workspace = true
-libc = "0.2"
+libc = { workspace = true }
 robigo-heap = { path = "../robigo-heap" }
 robigo-numerics = { path = "../robigo-numerics" }
 robigo-rt = { path = "../robigo-rt", default-features = false }
@@ -42,7 +42,7 @@ jit = ["robigo-rt/jit"]
 native-trace-dwarf = ["dep:addr2line"]
 
 [build-dependencies]
-cc = "1"
+cc = { workspace = true }
 
 [dev-dependencies]
 # Not an rt crate: robigo-cli's tests use it too, so a change to it runs
