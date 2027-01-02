@@ -315,7 +315,7 @@ fn compute_identical_inner(cx: &Cx, x: Ref<'_>, y: Ref<'_>, flags: u32) -> Resul
                 a.addr() == b.addr()
             }
         }
-        (View::Promise(_), _) => return Err(NotYet("identical() of promises (substitute)")),
+        (View::Promise(_), _) => return Err(NotYet(PROM_NOT_YET)),
         (View::Bytecode(a), View::Bytecode(b)) => {
             compute_identical(cx, a.code(), b.code(), flags)?
                 && compute_identical(cx, a.expr(), b.expr(), flags)?
@@ -347,24 +347,26 @@ fn as_flag(cx: &mut Cx, args: Args<'_>, i: usize, name: &str) -> RResult<bool> {
 }
 
 const ALT_NOT_YET: &str = "identical() of a package ALTREP vector";
+const PROM_NOT_YET: &str = "identical() of promises (substitute)";
 
-/// Slow path for [`do_identical`] when [`compute_identical`] hits a package
-/// ALTREP vector (at top level, in a list/pairlist, or in attributes).
-/// Preserves GNU R's early exits (`x == y`, type mismatch, length mismatch)
-/// and uses read-only `DATAPTR` for atomic vectors (`identical.c`).
+/// Full `R_compute_identical(x, y, flags)` with `&mut Cx`, handling package
+/// ALTREP vectors and `PROMSXP` substitution (`identical.c:350-360`).
+/// Fast-paths through the non-allocating [`compute_identical`] first so
+/// non-ALTREP, non-promise comparisons pay no rooting or allocation overhead.
 // R: identical.c:R_compute_identical
-#[cold]
-#[inline(never)]
-fn compute_identical_altrep(cx: &mut Cx, x: Root<'_>, y: Root<'_>, flags: u32) -> RResult<bool> {
-    compute_identical_altrep_inner(cx, x, y, flags & IDENT_KNOWN_FLAGS)
+pub fn compute_identical_eval(cx: &mut Cx, x: Root<'_>, y: Root<'_>, flags: u32) -> RResult<bool> {
+    compute_identical_eval_inner(cx, x, y, flags & IDENT_KNOWN_FLAGS)
 }
 
-fn compute_identical_altrep_inner(cx: &mut Cx, x: Root<'_>, y: Root<'_>, flags: u32) -> RResult<bool> {
+#[cold]
+#[inline(never)]
+fn compute_identical_eval_inner(cx: &mut Cx, x: Root<'_>, y: Root<'_>, flags: u32) -> RResult<bool> {
     match compute_identical_inner(cx, x.bind(cx), y.bind(cx), flags) {
         Ok(b) => return Ok(b),
-        Err(NotYet(what)) if what == ALT_NOT_YET => {}
+        Err(NotYet(what)) if what == ALT_NOT_YET || what == PROM_NOT_YET => {}
         Err(NotYet(what)) => return Err(crate::util::not_yet(cx, None, what)),
     }
+    cx.check_c_stack()?;
     let (xv, yv) = (x.bind(cx), y.bind(cx));
     if xv == yv {
         return Ok(true);
@@ -387,46 +389,50 @@ fn compute_identical_altrep_inner(cx: &mut Cx, x: Root<'_>, y: Root<'_>, flags: 
         };
         let ax = collect_attrs(x.bind(cx));
         let ay = collect_attrs(y.bind(cx));
-        if ax.len() != ay.len() {
-            return Ok(false);
-        }
         if !attr_as_set {
-            for ((tx, vx), (ty, vy)) in ax.iter().zip(&ay) {
-                if !seql(cx, tx.bind(cx).as_sym().unwrap().name(cx), ty.bind(cx).as_sym().unwrap().name(cx)) {
-                    return Ok(false);
-                }
+            let n = ax.len().min(ay.len());
+            for ((tx, vx), (ty, vy)) in ax[..n].iter().zip(&ay[..n]) {
                 let same = if tx.bind(cx).as_sym().unwrap().name_bytes() == b"row.names" {
                     match row_names_identical(cx, vx.bind(cx), vy.bind(cx), flags) {
                         Ok(b) => b,
-                        Err(NotYet(what)) if what == ALT_NOT_YET => compute_identical_altrep(cx, *vx, *vy, flags)?,
+                        Err(NotYet(what)) if what == ALT_NOT_YET || what == PROM_NOT_YET => {
+                            compute_identical_eval(cx, *vx, *vy, flags)?
+                        }
                         Err(NotYet(what)) => return Err(crate::util::not_yet(cx, None, what)),
                     }
                 } else {
-                    compute_identical_altrep(cx, *vx, *vy, flags)?
+                    compute_identical_eval(cx, *vx, *vy, flags)?
                 };
                 if !same {
+                    return Ok(false);
+                }
+                if !seql(cx, tx.bind(cx).as_sym().unwrap().name(cx), ty.bind(cx).as_sym().unwrap().name(cx)) {
                     return Ok(false);
                 }
             }
-        } else {
-            for (tx, vx) in &ax {
-                let tname = tx.bind(cx).as_sym().unwrap().name_bytes();
-                let Some((_, vy)) = ay.iter().find(|(ty, _)| ty.bind(cx).as_sym().unwrap().name_bytes() == tname)
-                else {
-                    return Ok(false);
-                };
-                let same = if tname == b"row.names" {
-                    match row_names_identical(cx, vx.bind(cx), vy.bind(cx), flags) {
-                        Ok(b) => b,
-                        Err(NotYet(what)) if what == ALT_NOT_YET => compute_identical_altrep(cx, *vx, *vy, flags)?,
-                        Err(NotYet(what)) => return Err(crate::util::not_yet(cx, None, what)),
+            return Ok(ax.len() == ay.len());
+        }
+        if ax.len() != ay.len() {
+            return Ok(false);
+        }
+        for (tx, vx) in &ax {
+            let tname = tx.bind(cx).as_sym().unwrap().name_bytes();
+            let Some((_, vy)) = ay.iter().find(|(ty, _)| ty.bind(cx).as_sym().unwrap().name_bytes() == tname) else {
+                return Ok(false);
+            };
+            let same = if tname == b"row.names" {
+                match row_names_identical(cx, vx.bind(cx), vy.bind(cx), flags) {
+                    Ok(b) => b,
+                    Err(NotYet(what)) if what == ALT_NOT_YET || what == PROM_NOT_YET => {
+                        compute_identical_eval(cx, *vx, *vy, flags)?
                     }
-                } else {
-                    compute_identical_altrep(cx, *vx, *vy, flags)?
-                };
-                if !same {
-                    return Ok(false);
+                    Err(NotYet(what)) => return Err(crate::util::not_yet(cx, None, what)),
                 }
+            } else {
+                compute_identical_eval(cx, *vx, *vy, flags)?
+            };
+            if !same {
+                return Ok(false);
             }
         }
         Ok(true)
@@ -455,7 +461,7 @@ fn compute_identical_altrep_inner(cx: &mut Cx, x: Root<'_>, y: Root<'_>, flags: 
                     } else {
                         s.root(cx, y.bind(cx).as_vector::<Ref<'_>>().unwrap().get(i))
                     };
-                    compute_identical_altrep(cx, ex, ey, flags)
+                    compute_identical_eval(cx, ex, ey, flags)
                 })?;
                 if !eq {
                     return Ok(false);
@@ -484,7 +490,7 @@ fn compute_identical_altrep_inner(cx: &mut Cx, x: Root<'_>, y: Root<'_>, flags: 
                         s.root(cx, d.tag()),
                     )
                 };
-                if !compute_identical_altrep(cx, pcar, qcar, flags)? {
+                if !compute_identical_eval(cx, pcar, qcar, flags)? {
                     return Ok(false);
                 }
                 let tags_eq = match (ptag.bind(cx).as_sym(), qtag.bind(cx).as_sym()) {
@@ -525,7 +531,7 @@ fn compute_identical_altrep_inner(cx: &mut Cx, x: Root<'_>, y: Root<'_>, flags: 
                         let (ay, _) = cx.deferred_string_arg_and_info(y.bind(cx)).unwrap();
                         let axr = s.root(cx, ax);
                         let ayr = s.root(cx, ay);
-                        compute_identical_altrep(cx, axr, ayr, 0)
+                        compute_identical_eval(cx, axr, ayr, 0)
                     })?;
                     if same_arg {
                         return Ok(true);
@@ -625,8 +631,8 @@ fn compute_identical_altrep_inner(cx: &mut Cx, x: Root<'_>, y: Root<'_>, flags: 
                 }
             };
             let env_eq = flags & IDENT_USE_CLOENV == 0 || a.env() == b.env();
-            Ok(compute_identical_altrep_inner(cx, fa, fb, flags)?
-                && compute_identical_altrep_inner(cx, ba, bb, body_flags)?
+            Ok(compute_identical_eval_inner(cx, fa, fb, flags)?
+                && compute_identical_eval_inner(cx, ba, bb, body_flags)?
                 && env_eq)
         }),
         BCODESXP => cx.scope(|cx, s| {
@@ -636,9 +642,9 @@ fn compute_identical_altrep_inner(cx: &mut Cx, x: Root<'_>, y: Root<'_>, flags: 
             let (ca, cb) = (s.root(cx, a.code()), s.root(cx, b.code()));
             let (ea, eb) = (s.root(cx, a.expr()), s.root(cx, b.expr()));
             let (ka, kb) = (s.root(cx, a.consts()), s.root(cx, b.consts()));
-            Ok(compute_identical_altrep(cx, ca, cb, flags)?
-                && compute_identical_altrep(cx, ea, eb, flags)?
-                && compute_identical_altrep(cx, ka, kb, flags)?)
+            Ok(compute_identical_eval(cx, ca, cb, flags)?
+                && compute_identical_eval(cx, ea, eb, flags)?
+                && compute_identical_eval(cx, ka, kb, flags)?)
         }),
         BUILTINSXP | SPECIALSXP => Ok(false),
         ENVSXP | SYMSXP | WEAKREFSXP => Ok(x.bind(cx) == y.bind(cx)),
@@ -648,7 +654,31 @@ fn compute_identical_altrep_inner(cx: &mut Cx, x: Root<'_>, y: Root<'_>, flags: 
             };
             Ok(if flags & IDENT_EXTPTR_AS_REF != 0 { x.bind(cx) == y.bind(cx) } else { a.addr() == b.addr() })
         }
-        PROMSXP => Err(crate::util::not_yet(cx, None, "identical() of promises (substitute)")),
+        PROMSXP => cx.scope(|cx, s| {
+            // R: identical.c:350-360
+            // Substitute `y` first, then `x`, matching GNU R's evaluation order.
+            let (y_expr, y_env) = {
+                let View::Promise(py) = y.bind(cx).view() else {
+                    return Ok(false);
+                };
+                let expr = s.root(cx, crate::bytecode::expr(cx, py.code()));
+                let env = py.env();
+                let env_root = (env.sexptype() != NILSXP).then(|| s.root(cx, env));
+                (expr, env_root)
+            };
+            let sy = s.capture(cx, |cx, o| crate::substitute::substitute_env(cx, y_expr, y_env, o))?;
+            let (x_expr, x_env) = {
+                let View::Promise(px) = x.bind(cx).view() else {
+                    return Ok(false);
+                };
+                let expr = s.root(cx, crate::bytecode::expr(cx, px.code()));
+                let env = px.env();
+                let env_root = (env.sexptype() != NILSXP).then(|| s.root(cx, env));
+                (expr, env_root)
+            };
+            let sx = s.capture(cx, |cx, o| crate::substitute::substitute_env(cx, x_expr, x_env, o))?;
+            compute_identical_eval(cx, sx, sy, flags)
+        }),
         _ => Ok(true),
     }
 }
@@ -684,11 +714,237 @@ pub fn do_identical(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>
     if nargs >= 9 && as_flag(cx, args, 8, "extptr.as.ref")? {
         flags |= IDENT_EXTPTR_AS_REF;
     }
-    let r = compute_identical(cx, args.get(cx, 0), args.get(cx, 1), flags);
-    let ans = match r {
-        Ok(b) => b,
-        Err(NotYet(what)) if what == ALT_NOT_YET => compute_identical_altrep(cx, args.root(0), args.root(1), flags)?,
-        Err(NotYet(what)) => return Err(crate::util::not_yet(cx, None, what)),
-    };
+    let ans = compute_identical_eval(cx, args.root(0), args.root(1), flags)?;
     cx.build_scalar(out, Lgl(ans as i32))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use robigo_rtcore::{Encoding, OwnedIsolate, Scope};
+
+    fn new_env<'s>(cx: &mut Cx, s: Scope<'s>) -> Root<'s> {
+        let base = s.root(cx, cx.base_env());
+        s.capture(cx, |cx, o| cx.build(o, |cx| cx.new_env(base.bind(cx), false, 0))).unwrap()
+    }
+
+    fn sym<'s>(cx: &mut Cx, s: Scope<'s>, name: &[u8]) -> Root<'s> {
+        s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(name)?.into()))).unwrap()
+    }
+
+    fn int_scalar<'s>(cx: &mut Cx, s: Scope<'s>, v: i32) -> Root<'s> {
+        s.capture(cx, |cx, o| cx.build_scalar(o, v)).unwrap()
+    }
+
+    fn call2<'s>(cx: &mut Cx, s: Scope<'s>, f: Root<'_>, a: Root<'_>, b: Root<'_>) -> Root<'s> {
+        s.capture(cx, |cx, o| {
+            cx.build(o, |cx| {
+                let tail = cx.cons(b.bind(cx), cx.nil())?;
+                let args = cx.cons(a.bind(cx), tail)?;
+                cx.lcons(f.bind(cx), args)
+            })
+        })
+        .unwrap()
+    }
+
+    fn mk_prom<'s>(cx: &mut Cx, s: Scope<'s>, expr: Root<'_>, env: Root<'_>) -> Root<'s> {
+        s.capture(cx, |cx, o| cx.build(o, |cx| cx.mk_promise(expr.bind(cx), env.bind(cx)))).unwrap()
+    }
+
+    fn is_unforced(cx: &Cx, p: Root<'_>) -> bool {
+        match p.bind(cx).view() {
+            View::Promise(pr) => !pr.is_unboxed() && pr.value() == cx.unbound(),
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn identical_unforced_promises_same_and_differing_envs() {
+        let mut iso = OwnedIsolate::new();
+        let cx = iso.cx();
+        cx.scope(|cx, s| {
+            let plus = sym(cx, s, b"+");
+            let a = sym(cx, s, b"a");
+            let b = sym(cx, s, b"b");
+            let one = int_scalar(cx, s, 1);
+            let ten = int_scalar(cx, s, 10);
+            let twenty = int_scalar(cx, s, 20);
+
+            let e1 = new_env(cx, s);
+            let e2 = new_env(cx, s);
+            let e3 = new_env(cx, s);
+            cx.define_var(a, ten, e1).unwrap();
+            cx.define_var(b, ten, e2).unwrap();
+            cx.define_var(a, twenty, e3).unwrap();
+
+            let expr_a = call2(cx, s, plus, a, one);
+            let expr_b = call2(cx, s, plus, b, one);
+
+            let e4 = new_env(cx, s);
+            let e5 = new_env(cx, s);
+            let p1 = mk_prom(cx, s, expr_a, e1);
+            let p2 = mk_prom(cx, s, expr_b, e2);
+            let p3 = mk_prom(cx, s, expr_a, e3);
+            let p4 = mk_prom(cx, s, expr_a, e4); // `a` unbound
+
+            // Same pointer short-circuits.
+            assert!(compute_identical_eval(cx, p1, p1, IDENT_USE_CLOENV).unwrap());
+            // Different exprs & envs that substitute to identical `10L + 1L`.
+            assert!(compute_identical_eval(cx, p1, p2, IDENT_USE_CLOENV).unwrap());
+            // Same expr, different env bindings (`10L + 1L` vs `20L + 1L`).
+            assert!(!compute_identical_eval(cx, p1, p3, IDENT_USE_CLOENV).unwrap());
+            // Bound vs unbound (`10L + 1L` vs `a + 1L`).
+            assert!(!compute_identical_eval(cx, p1, p4, IDENT_USE_CLOENV).unwrap());
+            // Unbound vs unbound (`a + 1L` vs `a + 1L`).
+            let p5 = mk_prom(cx, s, expr_a, e5);
+            assert!(compute_identical_eval(cx, p4, p5, IDENT_USE_CLOENV).unwrap());
+            // Promises were never forced.
+            for p in [p1, p2, p3, p4, p5] {
+                assert!(is_unforced(cx, p));
+            }
+        });
+    }
+
+    #[test]
+    fn identical_forced_and_nested_promises_and_non_promises() {
+        let mut iso = OwnedIsolate::new();
+        let cx = iso.cx();
+        cx.scope(|cx, s| {
+            let nil = s.root(cx, cx.nil());
+            let a = sym(cx, s, b"a");
+            let b = sym(cx, s, b"b");
+            let ten = int_scalar(cx, s, 10);
+
+            // Forced promises have PRENV == R_NilValue.
+            let pf1 = mk_prom(cx, s, a, nil);
+            let pf2 = mk_prom(cx, s, a, nil);
+            let pf3 = mk_prom(cx, s, b, nil);
+            assert!(compute_identical_eval(cx, pf1, pf2, IDENT_USE_CLOENV).unwrap());
+            assert!(!compute_identical_eval(cx, pf1, pf3, IDENT_USE_CLOENV).unwrap());
+
+            // Forced (`a` with PRENV=NULL -> symbol `a`) vs unforced (`a` with `a=10L` -> `10L`).
+            let e = new_env(cx, s);
+            let e_empty = new_env(cx, s);
+            cx.define_var(a, ten, e).unwrap();
+            let pu_bound = mk_prom(cx, s, a, e);
+            let pu_unbound = mk_prom(cx, s, a, e_empty);
+            assert!(!compute_identical_eval(cx, pf1, pu_bound, IDENT_USE_CLOENV).unwrap());
+            assert!(compute_identical_eval(cx, pf1, pu_unbound, IDENT_USE_CLOENV).unwrap());
+
+            // Nested promise: PRCODE is itself a PROMSXP.
+            let inner = mk_prom(cx, s, a, nil);
+            let outer = mk_prom(cx, s, inner, e);
+            assert!(compute_identical_eval(cx, outer, pu_bound, IDENT_USE_CLOENV).unwrap());
+
+            // Env binding is a PROMSXP: substitute unwraps PREXPR(binding) without forcing.
+            let e_prom = new_env(cx, s);
+            let e_inner = new_env(cx, s);
+            let inner_prom = mk_prom(cx, s, b, e_inner);
+            cx.define_var(a, inner_prom, e_prom).unwrap();
+            let p_via_prom = mk_prom(cx, s, a, e_prom);
+            let p_direct_b = mk_prom(cx, s, b, nil);
+            assert!(compute_identical_eval(cx, p_via_prom, p_direct_b, IDENT_USE_CLOENV).unwrap());
+            assert!(is_unforced(cx, inner_prom));
+
+            // Promise vs non-promise: returns false without substituting or forcing.
+            assert!(!compute_identical_eval(cx, pu_bound, ten, IDENT_USE_CLOENV).unwrap());
+            assert!(!compute_identical_eval(cx, ten, pu_bound, IDENT_USE_CLOENV).unwrap());
+            assert!(is_unforced(cx, pu_bound));
+        });
+    }
+
+    #[test]
+    fn identical_promises_in_global_env_and_containers_and_attributes() {
+        let mut iso = OwnedIsolate::new();
+        let cx = iso.cx();
+        cx.scope(|cx, s| {
+            let nil = s.root(cx, cx.nil());
+            let global = s.root(cx, cx.global_env());
+            let x_sym = sym(cx, s, b"g_normal");
+            let p_sym = sym(cx, s, b"g_prom");
+            let z_sym = sym(cx, s, b"z_target");
+            let ten = int_scalar(cx, s, 10);
+
+            cx.define_var(x_sym, ten, global).unwrap();
+            let g_prom = mk_prom(cx, s, z_sym, nil);
+            cx.define_var(p_sym, g_prom, global).unwrap();
+
+            // In R_GlobalEnv, normal bindings are NOT substituted (coerce.c:2827)...
+            let pg_normal = mk_prom(cx, s, x_sym, global);
+            let p_sym_nil = mk_prom(cx, s, x_sym, nil);
+            let p_ten_nil = mk_prom(cx, s, ten, nil);
+            assert!(compute_identical_eval(cx, pg_normal, p_sym_nil, IDENT_USE_CLOENV).unwrap());
+            assert!(!compute_identical_eval(cx, pg_normal, p_ten_nil, IDENT_USE_CLOENV).unwrap());
+
+            // ...while PROMSXP bindings in R_GlobalEnv ARE unwrapped (coerce.c:2819).
+            let pg_prom = mk_prom(cx, s, p_sym, global);
+            let p_z_nil = mk_prom(cx, s, z_sym, nil);
+            assert!(compute_identical_eval(cx, pg_prom, p_z_nil, IDENT_USE_CLOENV).unwrap());
+
+            // Promises inside a list (VECSXP) and inside a pairlist (LISTSXP).
+            let e1 = new_env(cx, s);
+            let e2 = new_env(cx, s);
+            let e3 = new_env(cx, s);
+            let k = sym(cx, s, b"k");
+            cx.define_var(k, ten, e1).unwrap();
+            cx.define_var(k, ten, e2).unwrap();
+            let pa = mk_prom(cx, s, k, e1);
+            let pb = mk_prom(cx, s, k, e2);
+            let pc = mk_prom(cx, s, k, e3);
+
+            let l1 = s
+                .capture(cx, |cx, o| {
+                    cx.build(o, |cx| {
+                        let mut v = cx.alloc_vector::<Ref<'_>>(1)?;
+                        v.set(0, pa.bind(cx));
+                        Ok(v.finish().into())
+                    })
+                })
+                .unwrap();
+            let l2 = s
+                .capture(cx, |cx, o| {
+                    cx.build(o, |cx| {
+                        let mut v = cx.alloc_vector::<Ref<'_>>(1)?;
+                        v.set(0, pb.bind(cx));
+                        Ok(v.finish().into())
+                    })
+                })
+                .unwrap();
+            let l3 = s
+                .capture(cx, |cx, o| {
+                    cx.build(o, |cx| {
+                        let mut v = cx.alloc_vector::<Ref<'_>>(1)?;
+                        v.set(0, pc.bind(cx));
+                        Ok(v.finish().into())
+                    })
+                })
+                .unwrap();
+            assert!(compute_identical_eval(cx, l1, l2, IDENT_USE_CLOENV).unwrap());
+            assert!(!compute_identical_eval(cx, l1, l3, IDENT_USE_CLOENV).unwrap());
+
+            // Attributes on promises are checked first.
+            let tag_a = sym(cx, s, b"tag");
+            let s1 = s.capture(cx, |cx, o| cx.build(o, |cx| cx.mk_string(b"x", Encoding::Native))).unwrap();
+            let s2 = s.capture(cx, |cx, o| cx.build(o, |cx| cx.mk_string(b"y", Encoding::Native))).unwrap();
+            cx.install_attrib(pa, tag_a, s1).unwrap();
+            cx.install_attrib(pb, tag_a, s2).unwrap();
+            assert!(!compute_identical_eval(cx, pa, pb, IDENT_USE_CLOENV).unwrap());
+
+            // BCODESXP inside PRCODE: PREXPR extracts consts[0].
+            let code_v = s.capture(cx, |cx, o| cx.build_scalar(o, 12i32)).unwrap();
+            let consts_v = s
+                .capture(cx, |cx, o| {
+                    cx.build(o, |cx| {
+                        let mut v = cx.alloc_vector::<Ref<'_>>(1)?;
+                        v.set(0, k.bind(cx));
+                        Ok(v.finish().into())
+                    })
+                })
+                .unwrap();
+            let bc = s.capture(cx, |cx, o| cx.build(o, |cx| cx.bytecode(code_v.bind(cx), consts_v.bind(cx)))).unwrap();
+            let p_bc = mk_prom(cx, s, bc, e1);
+            let p_ast = mk_prom(cx, s, k, e2);
+            assert!(compute_identical_eval(cx, p_bc, p_ast, IDENT_USE_CLOENV).unwrap());
+        });
+    }
 }

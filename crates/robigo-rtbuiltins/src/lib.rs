@@ -72,6 +72,7 @@ pub mod sprintf;
 pub mod subassign;
 pub mod subscript;
 pub mod subset;
+pub mod substitute;
 pub mod summary;
 pub mod sysinfo;
 pub mod sysutils;

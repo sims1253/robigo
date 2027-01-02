@@ -251,6 +251,97 @@ fn switch_selects_and_falls_through() {
 }
 
 #[test]
+fn switch_as_integer_coercions_and_warnings() {
+    for mut s in sessions() {
+        // Numeric, logical, raw, complex (real-only), NA, length-1 list
+        check(&mut s, "switch(2.9, 'a', 'b', 'c')", str1("b"));
+        check(&mut s, "switch(TRUE, 'a', 'b')", str1("a"));
+        let (v, vis) = s.run("switch(FALSE, 'a', 'b')").unwrap();
+        assert!(v == Val::Null && !vis);
+        let (v, vis) = s.run("switch(NA, 'a', 'b')").unwrap();
+        assert!(v == Val::Null && !vis);
+        let (v, vis) = s.run("switch(NA_real_, 'a', 'b')").unwrap();
+        assert!(v == Val::Null && !vis);
+        let (v, vis) = s.run("switch(NaN, 'a', 'b')").unwrap();
+        assert!(v == Val::Null && !vis);
+        let (v, vis) = s.run("switch(list(1), 'a', 'b')").unwrap();
+        assert!(v == Val::Null && !vis);
+        // Raw: asInteger converts RAW_ELT(x, 0) to int without error
+        check(&mut s, "switch(.Internal(charToRaw('\\002')), 'a', 'b', 'c')", str1("b"));
+        // Complex without imaginary part: no warning
+        check(&mut s, "switch(2+0i, 'a', 'b', 'c')", str1("b"));
+        // Complex with non-zero imaginary part: selects real part and warns
+        s.cx().clear_warnings();
+        check(&mut s, "switch(2+3i, 'a', 'b', 'c')", str1("b"));
+        assert_eq!(s.cx().collected_warnings().len(), 1);
+        // Factor: treated as integer with warning
+        s.val("f <- 2L; attr(f, 'levels') <- c('a', 'b'); attr(f, 'class') <- 'factor'");
+        s.cx().clear_warnings();
+        check(&mut s, "switch(f, 'first', 'second')", str1("second"));
+        assert_eq!(s.cx().collected_warnings().len(), 1);
+
+        // Verify exact warning texts via warn = 2L
+        s.val(".Internal(options(list(warn = 2L)))");
+        let w_imag = s.err("switch(2+1i, 'a', 'b')");
+        assert!(w_imag.contains("imaginary parts discarded in coercion"), "got: {w_imag}");
+        let w_range = s.err("switch(1e20, 'a', 'b')");
+        assert!(w_range.contains("NAs introduced by coercion to integer range"), "got: {w_range}");
+        let w_cplx_range = s.err("switch(1e20+0i, 'a', 'b')");
+        assert!(w_cplx_range.contains("NAs introduced by coercion to integer range"), "got: {w_cplx_range}");
+        let w_factor = s.err("switch(f, 'first', 'second')");
+        assert!(w_factor.contains("EXPR is a \"factor\", treated as integer."), "got: {w_factor}");
+        // Clean values must NOT warn under warn = 2L
+        check(&mut s, "switch(2+0i, 'a', 'b')", str1("b"));
+        check(&mut s, "switch(.Internal(charToRaw('\\001')), 'a', 'b')", str1("a"));
+        check(&mut s, "switch('b', a = 1, b = 2)", reals(&[2.0]));
+    }
+}
+
+#[test]
+fn identical_on_promises() {
+    for mut s in sessions() {
+        s.val(
+            "environment <- function(fun = NULL) .Internal(environment(fun))
+             id <- function(x, y) .Internal(identical(x, y, TRUE, TRUE, TRUE, TRUE, FALSE, TRUE, FALSE))
+             grab_dots <- function(...) .Internal(get('...', environment(), 'any', FALSE))
+             grab_forced <- function(...) { v <- ..1; .Internal(get('...', environment(), 'any', FALSE)) }",
+        );
+        // Unforced promises in `...` with side-effecting expressions: MUST NOT force!
+        check(
+            &mut s,
+            "d1 <- grab_dots(record('boom')); d2 <- grab_dots(record('boom')); id(d1, d2)",
+            Val::Lgl(vec![1]),
+        );
+        assert_eq!(log_take(), Vec::<String>::new());
+
+        // Differing unforced expressions
+        check(&mut s, "id(grab_dots(1 + 2), grab_dots(1 + 3))", Val::Lgl(vec![0]));
+
+        // Different local envs where bindings substitute identically vs differently
+        s.val(
+            "mk_a <- function(a) grab_dots(a + 1)
+             mk_b <- function(b) grab_dots(b + 1)",
+        );
+        check(&mut s, "id(mk_a(10), mk_b(10))", Val::Lgl(vec![1]));
+        check(&mut s, "id(mk_a(10), mk_b(20))", Val::Lgl(vec![0]));
+
+        // Forced vs unforced promises in `...`: forcing clears PRENV to NULL
+        s.val(
+            "mk_forced <- function(a) grab_forced(a + 1)
+             mk_unforced <- function(a) grab_dots(a + 1)",
+        );
+        check(&mut s, "id(mk_forced(10), mk_unforced(10))", Val::Lgl(vec![0]));
+        check(&mut s, "id(mk_forced(10), mk_forced(20))", Val::Lgl(vec![1]));
+        check(&mut s, "id(mk_unforced(10), mk_unforced(10))", Val::Lgl(vec![1]));
+        check(&mut s, "id(mk_unforced(10), mk_unforced(20))", Val::Lgl(vec![0]));
+
+        // Promise (inside DOTSXP) vs non-promise: returns FALSE without forcing
+        check(&mut s, "id(grab_dots(record('nope')), 1)", Val::Lgl(vec![0]));
+        assert_eq!(log_take(), Vec::<String>::new());
+    }
+}
+
+#[test]
 fn substitute_and_on_exit() {
     for mut s in sessions() {
         s.val("sf <- function(x, y) substitute(x + y)");
