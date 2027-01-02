@@ -9,7 +9,7 @@
 
 use crate::ldouble::LDouble;
 
-#[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu", not(feature = "soft-ldouble")))]
+#[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu", not(feature = "soft-ldouble"), not(miri)))]
 mod imp {
     use super::LDouble;
     use std::arch::asm;
@@ -59,7 +59,7 @@ mod imp {
     unary!(log1pl, c_log1pl);
 }
 
-#[cfg(any(not(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")), feature = "soft-ldouble"))]
+#[cfg(any(not(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")), feature = "soft-ldouble", miri))]
 mod imp {
     pub use crate::ldouble::soft::{expl, log1pl, logl};
 }
@@ -255,7 +255,13 @@ mod tests {
     /// exponents whose x87 `f2xm1`/`fyl2x` microcode differs across CPUs (e.g.
     /// kp = 200 on AMD Zen 3; kp = -79, -48, 176 on Intel Xeon 6975P-C). A
     /// wrongly-generated correctly-rounded table differs at 57 exponents.
-    #[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu", not(feature = "soft-ldouble")))]
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_os = "linux",
+        target_env = "gnu",
+        not(feature = "soft-ldouble"),
+        not(miri)
+    ))]
     #[test]
     fn the_pow10l_table_matches_live_x87_powl_within_microcode_ulp() {
         assert_eq!(POW10L_CPU_DEPENDENT.map(|c| c.0), [200]);
