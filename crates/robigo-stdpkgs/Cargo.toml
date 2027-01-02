@@ -3,6 +3,7 @@ name = "robigo-stdpkgs"
 description = "Safe, pure-Rust standard base-package implementations and numerical/statistical kernels (docs/g3.md)."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true

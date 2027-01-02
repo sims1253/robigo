@@ -381,7 +381,12 @@ def main():
         R, Rscript = os.path.join(prefix, "bin", "R"), os.path.join(prefix, "bin", "Rscript")
         r_home = os.path.realpath(os.path.join(prefix, "lib", "robigo"))
 
-        # 1. the front ends
+        # 1. the front ends and license attribution files
+        for lic in ("LICENSE", "LICENSE-LAPACK", "THIRD_PARTY_LICENSES.md"):
+            if os.path.isfile(os.path.join(prefix, lic)):
+                print(f"ok   {lic} present", flush=True)
+            else:
+                c.fail(f"{lic} present", f"missing in {prefix}")
         c.check("PATH's R is the prefix's", ["sh", "-c", "command -v R; command -v Rscript"],
                 lambda p: None if p.stdout.splitlines() == [R, Rscript] else f"got {p.stdout.splitlines()}")
         c.check("R RHOME", ["R", "RHOME"],
@@ -516,6 +521,7 @@ def main():
                 else "not config's error")
         c.check("R CMD LINK", ["R", "CMD", "LINK", "cc"],
                 lambda p: None if p.returncode != 0 and "is not implemented yet" in p.stderr
+                and "R CMD config --ldflags" in p.stderr
                 else "not an explicit error")
 
         # 1b. robigo's own R_LIBS_USER and R_LIBS_SITE (never GNU R's)

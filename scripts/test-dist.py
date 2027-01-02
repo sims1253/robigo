@@ -546,6 +546,29 @@ class DistTestHelpersTest(unittest.TestCase):
         self.assertIn("R_LIBS_SITE=\\${R_LIBS_SITE:-'/usr/local/lib/robigo/site-library:%S'}", rt_home)
         self.assertNotIn("/usr/local/lib/R/site-library", rt_home)
 
+    def test_r_cmd_link_message_explains_libtool_and_config_flags(self):
+        rt_home = (HERE / "rt-home.sh").read_text(encoding="utf8")
+        self.assertIn(
+            'WHY=GNU libtool front-end linking is not supported; use cc \\$(R CMD config --cppflags) ... \\$(R CMD config --ldflags)',
+            rt_home,
+        )
+        self.assertNotIn("robigo has no libR to link a front end against", rt_home)
+        out = self.d / "LINK"
+        p = configure(
+            RHOME / "notimpl.in",
+            out,
+            "CMD=LINK",
+            "WHY=GNU libtool front-end linking is not supported; use cc \\$(R CMD config --cppflags) ... \\$(R CMD config --ldflags)",
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        run = subprocess.run(["sh", str(out)], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 1)
+        self.assertEqual(run.stdout, "")
+        self.assertEqual(
+            run.stderr,
+            "robigo: 'R CMD LINK' is not implemented yet (GNU libtool front-end linking is not supported; use cc $(R CMD config --cppflags) ... $(R CMD config --ldflags))\n",
+        )
+
 
 DIST = HERE / "dist.sh"
 
@@ -598,6 +621,9 @@ class DistShTest(unittest.TestCase):
             names = t.getnames()
         self.assertIn("robigo-x/lib/robigo/.rt-home-db", names)
         self.assertIn("robigo-x/lib/robigo-cache", names)
+        self.assertIn("robigo-x/LICENSE", names)
+        self.assertIn("robigo-x/LICENSE-LAPACK", names)
+        self.assertIn("robigo-x/THIRD_PARTY_LICENSES.md", names)
         self.assertEqual(sorted(os.listdir(out.parent)), ["robigo-x.tar.gz"])
 
     def test_missing_libr_fails_cleanly(self):

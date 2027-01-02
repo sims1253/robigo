@@ -34,6 +34,8 @@ import zipfile
 REQUIRED_FILES = (
     "README.md",
     "LICENSE",
+    "LICENSE-LAPACK",
+    "THIRD_PARTY_LICENSES.md",
     "bin/R.dll",
     "bin/robigo.exe",
     "bin/R.exe",

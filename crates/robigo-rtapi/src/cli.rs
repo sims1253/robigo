@@ -99,23 +99,90 @@ const R_SH_USAGE: &str = concat!(
     "Report bugs at <https://bugs.R-project.org>.\n",
 );
 
+// R: unix/Rscript.c:usage
+const RSCRIPT_USAGE: &str = concat!(
+    "Usage: Rscript [options] file [args]\n",
+    "   or: Rscript [options] -e expr [-e expr2 ...] [args]\n",
+    "A binary front-end to R, for use in scripting applications.\n\n",
+    "Options:\n",
+    "  --help              Print usage and exit\n",
+    "  --version           Print version and exit\n",
+    "  --verbose           Print information on progress\n",
+    "  --default-packages=LIST  Attach these packages on startup;\n",
+    "                        a comma-separated LIST of package names, or 'NULL'\n",
+    "and options to R (in addition to --no-echo --no-restore), for example:\n",
+    "  --save              Do save workspace at the end of the session\n",
+    "  --no-environ        Don't read the site and user environment files\n",
+    "  --no-site-file      Don't read the site-wide Rprofile\n",
+    "  --no-init-file      Don't read the user R profile\n",
+    "  --restore           Do restore previously saved objects at startup\n",
+    "  --vanilla           Combine --no-save, --no-restore, --no-site-file,\n",
+    "                        --no-init-file and --no-environ\n",
+    "\nExpressions (one or more '-e <expr>') may be used *instead* of 'file'.\n",
+    "Any additional 'args' can be accessed from R via 'commandArgs(TRUE)'.\n",
+    "See also  ?Rscript  from within R.\n",
+);
+
 #[cold]
 #[inline(never)]
 fn usage(name: &str, front: FrontEnd) -> String {
     match front {
         FrontEnd::R => R_SH_USAGE.to_string(),
-        FrontEnd::Rscript => "Usage: Rscript [options] file [args]\n\
-         \x20  or: Rscript [options] -e expr [-e expr2 ...] [args]\n"
-            .to_string(),
+        FrontEnd::Rscript => RSCRIPT_USAGE.to_string(),
         FrontEnd::Robigo => format!(
-            "Usage: {name} [--vanilla] [options] file [args]\n\
-             \x20  or: {name} [--vanilla] [options] -e expr [-e expr2 ...] [args]\n\
-             \x20  or: {name} --quiet [options] -f file [--args args]\n\
+            "Usage: {name} [options]\n\
+             \x20  or: {name} [options] file [args]\n\
+             \x20  or: {name} [options] -e expr [-e expr2 ...] [args]\n\
+             \x20  or: {name} [options] -f file [--args args]\n\
              \x20  or: {name} parse [--check] file\n\
+             \x20  or: {name} CMD command [args]\n\
              \x20  or: {name} --list-builtins\n\
-             \x20  or: {name} CMD command [args]\n"
+             \n\
+             Options:\n\
+             \x20 -h, --help                Print this help message and exit\n\
+             \x20 --version                 Print version info and exit\n\
+             \x20 --numeric=exact|fast      Select numeric evaluation policy\n\
+             \x20 --dap[=HOST:PORT]         Run Debug Adapter Protocol server (stdio or TCP)\n\
+             \x20 --vanilla                 Combine --no-save, --no-restore, --no-site-file,\n\
+             \x20                           --no-init-file and --no-environ\n\
+             \x20 --save, --no-save         Do / don't save workspace at session end\n\
+             \x20 --no-environ              Don't read the site and user environment files\n\
+             \x20 --no-site-file            Don't read the site-wide Rprofile\n\
+             \x20 --no-init-file            Don't read the user R profile\n\
+             \x20 --restore                 Do restore previously saved objects and history\n\
+             \x20 --no-restore              Don't restore data or history\n\
+             \x20 --no-restore-data         Don't restore previously saved objects\n\
+             \x20 --no-restore-history      Don't restore the R history file\n\
+             \x20 -q, --quiet, --silent     Don't print startup message\n\
+             \x20 -s, --no-echo, --slave    Run as quietly as possible\n\
+             \x20 --interactive             Force an interactive session\n\
+             \x20 --no-readline             Don't use readline for command-line editing\n\
+             \x20 -f FILE, --file=FILE      Take input from FILE ('-' for stdin)\n\
+             \x20 -e EXPR                   Execute EXPR and exit\n\
+             \x20 --default-packages=LIST   Comma-separated packages to attach on startup, or 'NULL'\n\
+             \x20 --args                    Pass remaining arguments to commandArgs()\n\
+             \x20 --arch=NAME               Specify a sub-architecture\n\
+             \n\
+             Environment variables:\n\
+             \x20 ROBIGO_JIT                0 disables the Tier 1 Cranelift JIT (default: enabled)\n\
+             \x20 ROBIGO_NUMERIC            exact or fast (overridden by --numeric)\n\
+             \x20 ROBIGO_START_IMAGE        0, 1, or verify startup image caching\n"
         ),
     }
+}
+
+#[cold]
+#[inline(never)]
+fn parse_usage(name: &str) -> String {
+    format!(
+        "Usage: {name} parse [--check] [--] file\n\
+         \n\
+         Parse an R source file and print its syntax tree.\n\
+         \n\
+         Options:\n\
+         \x20 -h, --help  Print this help message and exit\n\
+         \x20 --check     Parse only; exit 0 on success, 1 on syntax error\n"
+    )
 }
 
 /// # Safety
@@ -202,6 +269,11 @@ pub unsafe fn run_main(meta: CliMeta) -> ! {
     // (as in R.sh.in) so `R -d --help` reports -d's missing argument instead of
     // printing usage, and --version is checked after r_sh_args validates options.
     if front == FrontEnd::Rscript {
+        if args.is_empty() {
+            // R: unix/Rscript.c:main (`if(argc_ <= 1) { usage(); exit(1); }`)
+            print!("{}", usage(meta.name, front));
+            std::process::exit(1);
+        }
         let opts_end = opts_end_index(&args);
         if has_top_level_flag(&args, opts_end, |b| b == b"--version") {
             if args.len() == 1 {
@@ -494,20 +566,23 @@ fn parse_cmd(name: &str, args: &[std::ffi::OsString]) -> i32 {
     for a in args {
         if !after_sep && a == "--" {
             after_sep = true;
+        } else if !after_sep && (a == "--help" || a == "-h") {
+            print!("{}", parse_usage(name));
+            return 0;
         } else if !after_sep && a == "--check" {
             check = true;
         } else if !after_sep && a.as_encoded_bytes().starts_with(b"-") && a.len() > 1 {
-            eprint!("{}", usage(name, FrontEnd::Robigo));
+            eprint!("{}", parse_usage(name));
             return 2;
         } else if path.is_none() {
             path = Some(a);
         } else {
-            eprint!("{}", usage(name, FrontEnd::Robigo));
+            eprint!("{}", parse_usage(name));
             return 2;
         }
     }
     let Some(path) = path else {
-        eprint!("{}", usage(name, FrontEnd::Robigo));
+        eprint!("{}", parse_usage(name));
         return 2;
     };
     // (as parse(file) reads it, through a text connection)
@@ -1197,6 +1272,7 @@ fn run(
         Tcp(String),
     }
     let mut dap_mode: Option<DapMode> = None;
+    let mut default_packages: Option<Vec<u8>> = None;
     let mut st = Startup { environ: true, site_file: true, init_file: true, restore: true };
     // the restore action as the options leave it, in their order (None:
     // the mode's, R's restore or Rscript's --no-restore, which Rscript puts
@@ -1227,7 +1303,7 @@ fn run(
                 Some(e) => exprs.push(e.as_encoded_bytes().to_vec()),
                 None => {
                     eprintln!("-e not followed by an expression");
-                    return 2;
+                    return if rscript_front { 1 } else { 2 };
                 }
             },
             // the R front end's `-f FILE` is `--file=FILE` for a FILE that
@@ -1293,7 +1369,9 @@ fn run(
                 no_echo = true;
                 quiet = true;
             }
-            _ if b.starts_with(b"--default-packages=") => {}
+            _ if b.starts_with(b"--default-packages=") => {
+                default_packages = Some(b[b"--default-packages=".len()..].to_vec());
+            }
             _ if matches!(
                 b,
                 b"--encoding" | b"--min-nsize" | b"--min-vsize" | b"--max-ppsize" | b"--max-connections"
@@ -1342,6 +1420,11 @@ fn run(
     // R: unix/system.c:Rf_initialize_R
     let mut interactive = false;
     if exprs.is_empty() && file.is_none() && r_file.is_none() {
+        if rscript_front {
+            // R: unix/Rscript.c:main
+            eprintln!("file name is missing");
+            return 1;
+        }
         interactive = dap_mode.is_none() && (force_interactive || robigo_inputs::is_terminal(0));
         r_file = Some(None);
     }
@@ -1372,6 +1455,14 @@ fn run(
     // Rscript runs R with --no-restore before the user's options (a FILE or
     // -e); R restores unless told not to
     st.restore = restore.unwrap_or(r_mode);
+    // R: unix/Rscript.c:main sets R_DEFAULT_PACKAGES before execv("R")
+    if let Some(ref dp) = default_packages {
+        // SAFETY: before the isolate, before any other thread exists.
+        #[allow(unsafe_code)]
+        unsafe {
+            robigo_inputs::set_var("R_DEFAULT_PACKAGES", &*os_from_bytes(dp))
+        };
+    }
     // Rf_initialize_R's site and user Renviron, after the options and
     // before any input is read, unless --no-environ
     if st.environ {
@@ -1473,6 +1564,9 @@ fn run(
             ("opt.interactive".into(), b(interactive)),
             ("opt.r-mode".into(), b(r_mode)),
         ];
+        if let Some(ref dp) = default_packages {
+            given.push(("opt.default-packages".into(), dp.clone()));
+        }
         for (k, v) in &given {
             robigo_inputs::given(k, v);
         }

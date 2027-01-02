@@ -3,6 +3,7 @@ name = "robigo-heap"
 description = "G3 memory manager: the fork of robigo-core's header'd SEXP heap that the rt crates build on (docs/g3.md)."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true

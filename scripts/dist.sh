@@ -116,7 +116,7 @@ ln -s robigo "$p/bin/Rscript"
 cp -a "$tree" "$p/lib/robigo"
 cp -a "$tree-cache" "$p/lib/robigo-cache"
 rm -rf "$p/lib/robigo-cache/start"
-cp README.md LICENSE "$p/"
+cp README.md LICENSE LICENSE-LAPACK THIRD_PARTY_LICENSES.md "$p/"
 if [ -n "$libr" ]; then
   mkdir -p "$p/lib/robigo/lib"
   cp "$libr" "$p/lib/robigo/lib/libR.$dylib_ext"

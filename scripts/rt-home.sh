@@ -512,7 +512,7 @@ fi
 # (SCRIPTS_S as they are, SCRIPTS_B configured), which bin/Rcmd runs; the
 # front ends (bin/R, bin/Rscript) run the robigo binary, which does what GNU
 # R's R script and Rscript do (crates/robigo-rtapi/src/cli.rs). LINK (GNU
-# libtool and libR) and javareconf (Java) say they are not implemented.
+# libtool front-end linking) and javareconf (Java) say they are not implemented.
 # bin/exec holds GNU R's binary; install.R globs it for sub-architectures,
 # so it exists, empty: one architecture.
 mkdir -p "$tmp/bin/exec"
@@ -541,7 +541,7 @@ fi
 python3 scripts/rhome/configure.py "$src/src/scripts/mkinstalldirs.in" "$tmp/bin/mkinstalldirs" R_SHELL=/bin/sh
 python3 scripts/rhome/configure.py "$src/src/scripts/rtags.in" "$tmp/bin/rtags" ECHO_C= ECHO_N=-n
 python3 scripts/rhome/configure.py scripts/rhome/notimpl.in "$tmp/bin/LINK" CMD=LINK \
-  "WHY=robigo has no libR to link a front end against"
+  'WHY=GNU libtool front-end linking is not supported; use cc \$(R CMD config --cppflags) ... \$(R CMD config --ldflags)'
 python3 scripts/rhome/configure.py scripts/rhome/notimpl.in "$tmp/bin/javareconf" CMD=javareconf \
   "WHY=robigo has no Java configuration"
 python3 scripts/rhome/configure.py scripts/rhome/launcher.in "$tmp/bin/R" NAME=R FRONT=--r-front \

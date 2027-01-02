@@ -3,6 +3,7 @@ name = "robigo-session"
 description = "Typed session configuration, hook assembly, environment preparation, and front-end lifecycle shared across robigo-rtapi, robigo-cli, and robigo-libr."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true

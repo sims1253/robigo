@@ -3,6 +3,7 @@ name = "robigo-rtapi"
 description = "G3's C API exports over robigo-rt, with no host table, and the robigo-rt binary (docs/g3.md §14.1)."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true

@@ -3,6 +3,7 @@ name = "robigo-syntax"
 description = "Lexer and parser for the R language, producing R-shaped syntax trees."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
