@@ -264,7 +264,7 @@ package_archive() {
   mkdir -p "$p/lib/robigo/lib"
   cp -f "$p/lib/libR.dll.a" "$p/lib/robigo/lib/libR.dll.a"
   stage_rhome_launchers "$p/lib/robigo/bin"
-  cp "$root/README.md" "$root/LICENSE" "$p/"
+  cp "$root/README.md" "$root/LICENSE" "$root/LICENSE-LAPACK" "$root/THIRD_PARTY_LICENSES.md" "$p/"
 
   # Smoke-test the staged prefix with R_HOME and checkout overrides unset before packing.
   "$p/bin/robigo.exe" --version

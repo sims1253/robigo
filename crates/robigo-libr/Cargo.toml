@@ -3,6 +3,7 @@ name = "robigo-libr"
 description = "libR.so: robigo's runtime as GNU R's shared library (cdylib), with GNU R's embedding API (Rembedded.h, Rinterface.h)."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true

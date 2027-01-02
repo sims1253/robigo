@@ -3,6 +3,7 @@ name = "robigo-rt"
 description = "G3's runtime: evaluator, contexts and the base loader (docs/g3.md)."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true

@@ -3,6 +3,7 @@ name = "robigo-heap-derive"
 description = "#[derive(Trace)] for robigo-heap: state that holds R objects shows every one to the collector (docs/g3.md §3)."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true

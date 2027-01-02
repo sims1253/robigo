@@ -1552,6 +1552,185 @@ cat("C_LOCALE_OK\n")
     assert!(out2_s.contains("C_LOCALE_OK"), "stdout={out2_s:?}\nstderr={err2_s:?}");
 }
 
+#[test]
+fn rscript_default_packages_overrides_env_and_attaches_requested() {
+    let dir = std::env::temp_dir();
+    // --default-packages=NULL overrides a non-NULL R_DEFAULT_PACKAGES.
+    let (out, err, status) = run_env(
+        &dir,
+        &["--rscript-front", "--vanilla", "--default-packages=NULL", "-e", "print(search())"],
+        None,
+        &[("R_DEFAULT_PACKAGES", "stats,utils,methods")],
+    );
+    let out_s = String::from_utf8_lossy(&out);
+    let err_s = String::from_utf8_lossy(&err);
+    assert_eq!(status, 0, "stdout={out_s:?}\nstderr={err_s:?}");
+    assert!(err_s.is_empty(), "stderr={err_s:?}");
+    assert!(
+        out_s.contains("\".GlobalEnv\"") && out_s.contains("\"Autoloads\"") && out_s.contains("\"package:base\""),
+        "{out_s:?}"
+    );
+    for absent in [
+        "package:stats",
+        "package:utils",
+        "package:methods",
+        "package:datasets",
+        "package:graphics",
+        "package:grDevices",
+    ] {
+        assert!(!out_s.contains(absent), "unexpected {absent} in {out_s:?}");
+    }
+
+    // --default-packages=utils attaches package:utils (not stats or methods).
+    let (out, err, status) = run_env(
+        &dir,
+        &["--rscript-front", "--vanilla", "--default-packages=utils", "-e", "print(search())"],
+        None,
+        &[("R_DEFAULT_PACKAGES", "NULL")],
+    );
+    let out_s = String::from_utf8_lossy(&out);
+    let err_s = String::from_utf8_lossy(&err);
+    assert_eq!(status, 0, "stdout={out_s:?}\nstderr={err_s:?}");
+    assert!(err_s.is_empty(), "stderr={err_s:?}");
+    assert!(out_s.contains("\"package:utils\""), "missing package:utils in {out_s:?}");
+    assert!(!out_s.contains("package:stats"), "unexpected package:stats in {out_s:?}");
+    assert!(!out_s.contains("package:methods"), "unexpected package:methods in {out_s:?}");
+
+    // Under FrontEnd::R, --default-packages= is NOT recognized (GNU R only
+    // handles it in Rscript.c): warns unknown option and leaves packages unchanged.
+    let (out, err, status) = run_env(
+        &dir,
+        &["--r-front", "--default-packages=NULL", "--vanilla", "-e", "print(search())"],
+        None,
+        &[("R_DEFAULT_PACKAGES", "utils")],
+    );
+    let out_s = String::from_utf8_lossy(&out);
+    let err_s = String::from_utf8_lossy(&err);
+    assert_eq!(status, 0, "stdout={out_s:?}\nstderr={err_s:?}");
+    assert!(err_s.is_empty(), "stderr={err_s:?}");
+    assert!(out_s.contains("WARNING: unknown option '--default-packages=NULL'\n"), "{out_s:?}");
+    assert!(out_s.contains("\"package:utils\""), "R front end must ignore --default-packages=NULL: {out_s:?}");
+}
+
+#[test]
+fn rscript_dash_runs_stdin_with_trailing_args() {
+    let dir = std::env::temp_dir().join(format!("robigo-rt-rscript-dash-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("stdin.R");
+    std::fs::write(&script, b"cat(paste(commandArgs(TRUE), collapse = ','), '\\n', sep = '')\n").unwrap();
+    let (out, err, status) = run(&dir, &["--rscript-front", "--vanilla", "-", "--foo", "bar"], Some("stdin.R"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let out_s = String::from_utf8_lossy(&out);
+    let err_s = String::from_utf8_lossy(&err);
+    assert_eq!(status, 0, "stdout={out_s:?}\nstderr={err_s:?}");
+    assert_eq!(out_s, "--foo,bar\n");
+    assert!(err_s.is_empty(), "stderr={err_s:?}");
+}
+
+const EXPECTED_RSCRIPT_USAGE: &str = concat!(
+    "Usage: Rscript [options] file [args]\n",
+    "   or: Rscript [options] -e expr [-e expr2 ...] [args]\n",
+    "A binary front-end to R, for use in scripting applications.\n\n",
+    "Options:\n",
+    "  --help              Print usage and exit\n",
+    "  --version           Print version and exit\n",
+    "  --verbose           Print information on progress\n",
+    "  --default-packages=LIST  Attach these packages on startup;\n",
+    "                        a comma-separated LIST of package names, or 'NULL'\n",
+    "and options to R (in addition to --no-echo --no-restore), for example:\n",
+    "  --save              Do save workspace at the end of the session\n",
+    "  --no-environ        Don't read the site and user environment files\n",
+    "  --no-site-file      Don't read the site-wide Rprofile\n",
+    "  --no-init-file      Don't read the user R profile\n",
+    "  --restore           Do restore previously saved objects at startup\n",
+    "  --vanilla           Combine --no-save, --no-restore, --no-site-file,\n",
+    "                        --no-init-file and --no-environ\n",
+    "\nExpressions (one or more '-e <expr>') may be used *instead* of 'file'.\n",
+    "Any additional 'args' can be accessed from R via 'commandArgs(TRUE)'.\n",
+    "See also  ?Rscript  from within R.\n",
+);
+
+#[test]
+fn rscript_missing_args_and_help_match_gnu_r() {
+    let dir = std::env::temp_dir();
+
+    // Bare Rscript prints full usage to stdout and exits 1 (R: unix/Rscript.c:main).
+    let (out, err, status) = run(&dir, &["--rscript-front"], None);
+    assert_eq!(status, 1);
+    assert_eq!(String::from_utf8_lossy(&out), EXPECTED_RSCRIPT_USAGE);
+    assert_eq!(String::from_utf8_lossy(&err), "");
+
+    // Rscript --help / -h prints full usage to stdout and exits 0.
+    for flag in ["--help", "-h"] {
+        let (out, err, status) = run(&dir, &["--rscript-front", flag], None);
+        assert_eq!(status, 0, "{flag}");
+        assert_eq!(String::from_utf8_lossy(&out), EXPECTED_RSCRIPT_USAGE, "{flag}");
+        assert_eq!(String::from_utf8_lossy(&err), "", "{flag}");
+    }
+
+    // Rscript with options but no script or -e reports missing file name and exits 1.
+    for args in [&["--rscript-front", "--vanilla"][..], &["--rscript-front", "--vanilla", "--args"][..]] {
+        let (out, err, status) = run(&dir, args, None);
+        assert_eq!(status, 1, "{args:?}");
+        assert_eq!(String::from_utf8_lossy(&out), "", "{args:?}");
+        assert_eq!(String::from_utf8_lossy(&err), "file name is missing\n", "{args:?}");
+    }
+
+    // Rscript -e without an expression matches Rscript.c exact message and exit 1.
+    for args in [&["--rscript-front", "-e"][..], &["--rscript-front", "--vanilla", "-e"][..]] {
+        let (out, err, status) = run(&dir, args, None);
+        assert_eq!(status, 1, "{args:?}");
+        assert_eq!(String::from_utf8_lossy(&out), "", "{args:?}");
+        assert_eq!(String::from_utf8_lossy(&err), "-e not followed by an expression\n", "{args:?}");
+    }
+}
+
+#[test]
+fn robigo_and_parse_help_exit_zero_with_usage() {
+    let dir = std::env::temp_dir();
+
+    let (out, err, status) = run(&dir, &["--help"], None);
+    let out_s = String::from_utf8_lossy(&out);
+    assert_eq!(status, 0, "stderr={}", String::from_utf8_lossy(&err));
+    assert!(err.is_empty(), "stderr={}", String::from_utf8_lossy(&err));
+    for needle in [
+        "Usage: robigo-rt [options]",
+        "parse [--check] file",
+        "CMD command [args]",
+        "--numeric=exact|fast",
+        "--dap[=HOST:PORT]",
+        "--default-packages=LIST",
+        "--vanilla",
+        "--save, --no-save",
+        "--no-environ",
+        "--no-site-file",
+        "--no-init-file",
+        "--restore",
+        "--no-restore-data",
+        "--no-restore-history",
+        "-q, --quiet, --silent",
+        "-s, --no-echo, --slave",
+        "--interactive",
+        "--no-readline",
+        "-f FILE, --file=FILE",
+        "--args",
+        "--arch=NAME",
+        "ROBIGO_JIT",
+        "ROBIGO_NUMERIC",
+        "ROBIGO_START_IMAGE",
+    ] {
+        assert!(out_s.contains(needle), "missing {needle:?} in robigo --help:\n{out_s}");
+    }
+
+    for flag in ["--help", "-h"] {
+        let (out, err, status) = run(&dir, &["parse", flag], None);
+        let out_s = String::from_utf8_lossy(&out);
+        assert_eq!(status, 0, "{flag}: stderr={}", String::from_utf8_lossy(&err));
+        assert!(err.is_empty(), "{flag}: stderr={}", String::from_utf8_lossy(&err));
+        assert!(out_s.starts_with("Usage: robigo-rt parse [--check] [--] file\n"), "{flag}: {out_s:?}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 #[allow(unsafe_code)]
