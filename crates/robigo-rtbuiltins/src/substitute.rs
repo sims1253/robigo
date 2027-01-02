@@ -75,6 +75,8 @@ fn substitute_list_env(cx: &mut Cx, el: Root<'_>, env: Option<Root<'_>>, out: Ou
                 }
             } else {
                 let sub = s.capture(cx, |cx, o| substitute_env(cx, car_r, env, o))?;
+                // R: coerce.c:2872: ENSURE_NAMEDMAX(h)
+                cx.mark_not_mutable(sub);
                 items.push((tag_r, sub, lang_cell));
             }
             cur = next_r;
@@ -83,13 +85,9 @@ fn substitute_list_env(cx: &mut Cx, el: Root<'_>, env: Option<Root<'_>>, out: Ou
             let mut acc = cx.nil();
             for (tag, val, lang) in items.iter().rev() {
                 let v = val.bind(cx);
-                let sym = tag.and_then(|t| t.bind(cx).as_sym());
-                acc = match (*lang, sym) {
-                    (true, Some(t)) => cx.lcons_tagged(v, acc, t)?,
-                    (true, None) => cx.lcons(v, acc)?,
-                    (false, Some(t)) => cx.cons_tagged(v, acc, t)?,
-                    (false, None) => cx.cons(v, acc)?,
-                };
+                let t = tag.map_or(cx.nil(), |t| t.bind(cx));
+                // R: coerce.c:2877: SET_TAG(h, TAG(el)) preserves arbitrary tags.
+                acc = if *lang { cx.lcons_with_tag(v, acc, t)? } else { cx.cons_with_tag(v, acc, t)? };
             }
             Ok(acc)
         })
@@ -121,8 +119,10 @@ pub fn substitute_env(cx: &mut Cx, lang: Root<'_>, env: Option<Root<'_>>, out: O
                     let v = r.bind(cx);
                     if v != cx.unbound() {
                         if v.sexptype() == PROMSXP {
-                            let unwrapped = unwrap_prexpr(cx, v);
-                            out.set(cx, unwrapped);
+                            let unwrapped = s.root(cx, unwrap_prexpr(cx, v));
+                            // R: coerce.c:2822: ENSURE_NAMEDMAX(t)
+                            cx.mark_not_mutable(unwrapped);
+                            out.set(cx, unwrapped.bind(cx));
                             return Ok(());
                         } else if v.sexptype() == DOTSXP {
                             return Err(cx.error("'...' used in an incorrect context"));
@@ -143,4 +143,49 @@ pub fn substitute_env(cx: &mut Cx, lang: Root<'_>, env: Option<Root<'_>>, out: O
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use robigo_rtcore::OwnedIsolate;
+
+    #[test]
+    fn substitute_env_preserves_non_symbol_tags_and_marks_not_mutable() {
+        let mut iso = OwnedIsolate::new();
+        let cx = iso.cx();
+        cx.scope(|cx, s| {
+            let f = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"f")?.into()))).unwrap();
+            let a = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"a")?.into()))).unwrap();
+            let tag_int = s.capture(cx, |cx, o| cx.build_scalar(o, 99i32)).unwrap();
+            let fresh_vec =
+                s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&[1i32, 2, 3])?.finish().into()))).unwrap();
+            assert!(!cx.shared(fresh_vec.bind(cx)));
+
+            let base = s.root(cx, cx.base_env());
+            let env = s.capture(cx, |cx, o| cx.build(o, |cx| cx.new_env(base.bind(cx), false, 0))).unwrap();
+            let nil = s.root(cx, cx.nil());
+            let prom =
+                s.capture(cx, |cx, o| cx.build(o, |cx| cx.mk_promise(fresh_vec.bind(cx), nil.bind(cx)))).unwrap();
+            cx.define_var(a, prom, env).unwrap();
+
+            // Build `f(a)` where the argument cell has a non-symbol tag (INTSXP 99L).
+            let call = s
+                .capture(cx, |cx, o| {
+                    cx.build(o, |cx| {
+                        let arg_cell = cx.cons_with_tag(a.bind(cx), cx.nil(), tag_int.bind(cx))?;
+                        cx.lcons(f.bind(cx), arg_cell)
+                    })
+                })
+                .unwrap();
+
+            let res = s.capture(cx, |cx, o| substitute_env(cx, call, Some(env), o)).unwrap();
+            let arg = res.bind(cx).as_cons().unwrap().cdr().as_cons().unwrap();
+            // Non-symbol tag preserved verbatim.
+            assert_eq!(arg.tag().as_ints(), Some(&[99i32][..]));
+            // Unwrapped promise expression marked not mutable (ENSURE_NAMEDMAX).
+            assert!(cx.shared(arg.car()));
+            assert!(cx.shared(fresh_vec.bind(cx)));
+        });
+    }
 }

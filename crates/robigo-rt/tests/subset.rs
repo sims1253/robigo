@@ -279,6 +279,46 @@ fn switch_as_integer_coercions_and_warnings() {
         s.cx().clear_warnings();
         check(&mut s, "switch(f, 'first', 'second')", str1("second"));
         assert_eq!(s.cx().collected_warnings().len(), 1);
+        // Non-integer with class "factor": GNU R `isFactor` requires `INTSXP`, so zero warning
+        // (attach the class attribute directly like C `SET_ATTRIB` / `copyAttributes`, since
+        // `class<-` itself rejects setting `"factor"` on non-integer vectors).
+        s.cx().scope(|cx, sc| {
+            let g = sc.root(cx, cx.global_env());
+            let f_str =
+                sc.capture(cx, |cx, o| cx.build(o, |cx| cx.mk_string(b"b", robigo_rtcore::Encoding::Native))).unwrap();
+            let cls_str = sc
+                .capture(cx, |cx, o| {
+                    cx.build(o, |cx| {
+                        let v = cx.mk_string(b"factor", robigo_rtcore::Encoding::Native)?;
+                        cx.cons_tagged(v, cx.nil(), cx.sym(robigo_rtcore::RSym::Class))
+                    })
+                })
+                .unwrap();
+            cx.set_attrib_list(f_str, cls_str);
+            cx.set_object_bit(f_str, true);
+            assert!(robigo_rtbuiltins::attrib::inherits(f_str.bind(cx), b"factor"));
+            let sym_str = sc.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"f_str")?.into()))).unwrap();
+            cx.define_var(sym_str, f_str, g).unwrap();
+
+            let f_real = sc.capture(cx, |cx, o| cx.build_scalar(o, 2.0f64)).unwrap();
+            let cls_real = sc
+                .capture(cx, |cx, o| {
+                    cx.build(o, |cx| {
+                        let v = cx.mk_string(b"factor", robigo_rtcore::Encoding::Native)?;
+                        cx.cons_tagged(v, cx.nil(), cx.sym(robigo_rtcore::RSym::Class))
+                    })
+                })
+                .unwrap();
+            cx.set_attrib_list(f_real, cls_real);
+            cx.set_object_bit(f_real, true);
+            assert!(robigo_rtbuiltins::attrib::inherits(f_real.bind(cx), b"factor"));
+            let sym_real = sc.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"f_real")?.into()))).unwrap();
+            cx.define_var(sym_real, f_real, g).unwrap();
+        });
+        s.cx().clear_warnings();
+        check(&mut s, "switch(f_str, a = 1, b = 2)", reals(&[2.0]));
+        check(&mut s, "switch(f_real, 'a', 'b')", str1("b"));
+        assert!(s.cx().collected_warnings().is_empty());
 
         // Verify exact warning texts via warn = 2L
         s.val(".Internal(options(list(warn = 2L)))");
@@ -294,6 +334,8 @@ fn switch_as_integer_coercions_and_warnings() {
         check(&mut s, "switch(2+0i, 'a', 'b')", str1("b"));
         check(&mut s, "switch(.Internal(charToRaw('\\001')), 'a', 'b')", str1("a"));
         check(&mut s, "switch('b', a = 1, b = 2)", reals(&[2.0]));
+        check(&mut s, "switch(f_str, a = 1, b = 2)", reals(&[2.0]));
+        check(&mut s, "switch(f_real, 'a', 'b')", str1("b"));
     }
 }
 

@@ -1356,7 +1356,7 @@ fn switch_in(cx: &mut Cx, call: Root<'_>, ac: Root<'_>, rho: Root<'_>, out: Out<
         if !robigo_rtbuiltins::attrib::is_vector(xv) || xv.len() != Some(1) {
             return Err(cx.error_call(Some(call), "EXPR must be a length 1 vector"));
         }
-        if robigo_rtbuiltins::attrib::inherits(xv, b"factor") {
+        if xv.sexptype() == INTSXP && robigo_rtbuiltins::attrib::inherits(xv, b"factor") {
             cx.warning_call(
                 Some(call),
                 "EXPR is a \"factor\", treated as integer.\n Consider using 'switch(as.character( * ), ...)' instead.",

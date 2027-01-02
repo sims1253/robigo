@@ -354,18 +354,25 @@ const PROM_NOT_YET: &str = "identical() of promises (substitute)";
 /// Fast-paths through the non-allocating [`compute_identical`] first so
 /// non-ALTREP, non-promise comparisons pay no rooting or allocation overhead.
 // R: identical.c:R_compute_identical
+#[inline]
 pub fn compute_identical_eval(cx: &mut Cx, x: Root<'_>, y: Root<'_>, flags: u32) -> RResult<bool> {
     compute_identical_eval_inner(cx, x, y, flags & IDENT_KNOWN_FLAGS)
 }
 
-#[cold]
-#[inline(never)]
+#[inline]
 fn compute_identical_eval_inner(cx: &mut Cx, x: Root<'_>, y: Root<'_>, flags: u32) -> RResult<bool> {
     match compute_identical_inner(cx, x.bind(cx), y.bind(cx), flags) {
-        Ok(b) => return Ok(b),
-        Err(NotYet(what)) if what == ALT_NOT_YET || what == PROM_NOT_YET => {}
-        Err(NotYet(what)) => return Err(crate::util::not_yet(cx, None, what)),
+        Ok(b) => Ok(b),
+        Err(NotYet(what)) if what == ALT_NOT_YET || what == PROM_NOT_YET => {
+            compute_identical_eval_slow(cx, x, y, flags)
+        }
+        Err(NotYet(what)) => Err(crate::util::not_yet(cx, None, what)),
     }
+}
+
+#[cold]
+#[inline(never)]
+fn compute_identical_eval_slow(cx: &mut Cx, x: Root<'_>, y: Root<'_>, flags: u32) -> RResult<bool> {
     cx.check_c_stack()?;
     let (xv, yv) = (x.bind(cx), y.bind(cx));
     if xv == yv {
