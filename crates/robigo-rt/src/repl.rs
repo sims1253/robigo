@@ -752,16 +752,8 @@ fn read_line_no_echo_tty(
             }
             Ok(_) => {
                 let b = byte[0];
-                if b == b'\n' {
-                    // Strip CR in CRLF (matching Rstd_ReadConsole).
-                    if line.last() == Some(&b'\r') {
-                        line.pop();
-                    }
-                    line.push(b'\n');
-                    break;
-                }
                 line.push(b);
-                if line.len() >= max_bytes {
+                if b == b'\n' || line.len() >= max_bytes {
                     break;
                 }
             }
@@ -985,7 +977,11 @@ pub(crate) fn read_console_hook(cx: &mut Cx, prompt: &[u8], len: usize, addtohis
         return Ok(line);
     }
     let interactive = robigo_rtbuiltins::sysutils::interactive(cx);
-    let shown = if cx.no_echo() { b"" } else { prompt };
+    // R: unix/sys-std.c:Rstd_ReadConsole — only the non-interactive branch
+    // suppresses an explicit prompt under R_NoEcho; interactive callers
+    // (e.g. file.choose) emit their prompt unconditionally.
+    let suppress = !interactive && cx.no_echo();
+    let shown = if suppress { b"" } else { prompt };
     let Some(mut line) = read_console_bytes(cx, shown, len)? else {
         return Ok(None);
     };
@@ -1141,6 +1137,55 @@ pub(crate) fn read_console_line(cx: &mut Cx, prompt: &[u8]) -> RResult<Option<Ve
         }
         None => (false, true, 0),
     };
+    let push_chunk = |chunk: &[u8], out: &mut Vec<u8>, skipping_leading: &mut bool| -> bool {
+        let ended = chunk.ends_with(b"\n");
+        let body = if ended { &chunk[..chunk.len() - 1] } else { chunk };
+        for &b in body {
+            if *skipping_leading {
+                if b == b' ' || b == b'\t' {
+                    continue;
+                }
+                *skipping_leading = false;
+            }
+            if out.len() < MAX_KEEP {
+                out.push(b);
+            }
+        }
+        ended
+    };
+    if !buffered && !eof && fd == 0 && cx.no_echo() && robigo_inputs::is_terminal(0) {
+        let mut out = Vec::new();
+        let mut skipping_leading = true;
+        let mut saw_any = false;
+        loop {
+            match read_line_no_echo_tty(fd, CONSOLE_BUFFER_SIZE, true, || cx.take_user_interrupt()) {
+                NoEchoRead::Line { bytes, hit_eof } => {
+                    saw_any = true;
+                    if hit_eof && let Some(shared) = cx.ext::<ConsoleStdin>() {
+                        shared.0.borrow_mut().eof = true;
+                    }
+                    let ended = push_chunk(&bytes, &mut out, &mut skipping_leading);
+                    if ended || hit_eof {
+                        break;
+                    }
+                }
+                NoEchoRead::Eof => {
+                    if let Some(shared) = cx.ext::<ConsoleStdin>() {
+                        shared.0.borrow_mut().eof = true;
+                    }
+                    break;
+                }
+                NoEchoRead::Interrupt => return Err(crate::conditions::onintr_no_resume(cx)),
+            }
+        }
+        if !saw_any {
+            return Ok(None);
+        }
+        while matches!(out.last(), Some(b'\r' | b' ' | b'\t')) {
+            out.pop();
+        }
+        return Ok(Some(out));
+    }
     if !buffered && !eof {
         match robigo_rtcore::clib::wait_readable_or(fd, || cx.take_user_interrupt()) {
             Ok(robigo_rtcore::clib::Ready::Interrupt) => {
@@ -1160,20 +1205,7 @@ pub(crate) fn read_console_line(cx: &mut Cx, prompt: &[u8]) -> RResult<Option<Ve
     let mut saw_any = false;
     while let Some(chunk) = r.fgets(CONSOLE_BUFFER_SIZE) {
         saw_any = true;
-        let ended = chunk.ends_with(b"\n");
-        let body = if ended { &chunk[..chunk.len() - 1] } else { &chunk[..] };
-        for &b in body {
-            if skipping_leading {
-                if b == b' ' || b == b'\t' {
-                    continue;
-                }
-                skipping_leading = false;
-            }
-            if out.len() < MAX_KEEP {
-                out.push(b);
-            }
-        }
-        if ended {
+        if push_chunk(&chunk, &mut out, &mut skipping_leading) {
             break;
         }
     }
@@ -2142,7 +2174,8 @@ mod tests {
             pty.write_master(b"cat('ok')\r\nXYZ");
             match read_line_no_echo_tty(pty.slave, CONSOLE_BUFFER_SIZE, true, || false) {
                 NoEchoRead::Line { bytes, hit_eof } => {
-                    assert_eq!(bytes, b"cat('ok')\n");
+                    // Raw bytes are preserved so non-interactive callers strip at most one CR before LF.
+                    assert_eq!(bytes, b"cat('ok')\r\n");
                     assert!(!hit_eof);
                 }
                 NoEchoRead::Eof => panic!("unexpected EOF"),
@@ -2152,6 +2185,22 @@ mod tests {
             let mut rest = [0u8; 8];
             let n = robigo_rtcore::clib::read_fd(pty.slave, &mut rest).unwrap();
             assert_eq!(&rest[..n], b"XYZ");
+
+            // Double CR before LF: callers strip at most one CR (R: sys-std.c:1004-1008).
+            pty.write_master(b"a\r\r\n");
+            match read_line_no_echo_tty(pty.slave, CONSOLE_BUFFER_SIZE, true, || false) {
+                NoEchoRead::Line { mut bytes, hit_eof } => {
+                    assert_eq!(bytes, b"a\r\r\n");
+                    assert!(!hit_eof);
+                    if bytes.ends_with(b"\r\n") {
+                        bytes.truncate(bytes.len() - 2);
+                        bytes.push(b'\n');
+                    }
+                    assert_eq!(bytes, b"a\r\n");
+                }
+                NoEchoRead::Eof => panic!("unexpected EOF"),
+                NoEchoRead::Interrupt => panic!("unexpected interrupt"),
+            }
         }
 
         #[test]

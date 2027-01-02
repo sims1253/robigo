@@ -1557,7 +1557,7 @@ cat("C_LOCALE_OK\n")
 #[allow(unsafe_code)]
 fn slave_pty_no_echo_no_ansi_and_preserves_write_ahead() {
     use std::io::Read;
-    use std::os::fd::FromRawFd;
+    use std::os::fd::{AsRawFd, FromRawFd};
     use std::time::{Duration, Instant};
 
     struct Pty {
@@ -1566,7 +1566,7 @@ fn slave_pty_no_echo_no_ansi_and_preserves_write_ahead() {
     }
 
     impl Pty {
-        fn open(raw_input: bool) -> Self {
+        fn open(raw_input: bool, keep_echo: bool) -> Self {
             let (mut master, mut slave) = (-1, -1);
             // SAFETY: valid out pointers; null name/termios/winsize are valid for POSIX openpty.
             let rc = unsafe {
@@ -1577,7 +1577,11 @@ fn slave_pty_no_echo_no_ansi_and_preserves_write_ahead() {
             let mut t: libc::termios = unsafe { std::mem::zeroed() };
             // SAFETY: valid mutable pointer.
             assert_eq!(unsafe { libc::tcgetattr(slave, &mut t) }, 0);
-            t.c_lflag &= !(libc::ECHO | libc::ECHONL);
+            if keep_echo {
+                t.c_lflag |= libc::ECHO | libc::ECHONL;
+            } else {
+                t.c_lflag &= !(libc::ECHO | libc::ECHONL);
+            }
             if raw_input {
                 t.c_lflag &= !libc::ICANON;
                 t.c_iflag &= !libc::ICRNL;
@@ -1594,8 +1598,17 @@ fn slave_pty_no_echo_no_ansi_and_preserves_write_ahead() {
             Self { master: unsafe { std::fs::File::from_raw_fd(master) }, slave_fd: slave }
         }
 
+        fn dup_slave_file(&self) -> std::fs::File {
+            // SAFETY: dup returns a fresh owned fd or -1 (checked immediately).
+            let fd = unsafe { libc::dup(self.slave_fd) };
+            assert!(fd >= 0, "dup failed: {}", std::io::Error::last_os_error());
+            // SAFETY: `fd` is a fresh owned fd returned by dup.
+            unsafe { std::fs::File::from_raw_fd(fd) }
+        }
+
         fn spawn(&mut self, args: &[&str]) -> std::process::Child {
             let mut cmd = db_tree::rt_command();
+            db_tree::without_modes(&mut cmd);
             cmd.args(args)
                 .env("LANGUAGE", "en")
                 .env("LC_ALL", "C.UTF-8")
@@ -1604,28 +1617,33 @@ fn slave_pty_no_echo_no_ansi_and_preserves_write_ahead() {
                 .env_remove("R_HOME")
                 .env_remove("ROBIGO_FAIL_ALLOC_AT")
                 .env_remove("ROBIGO_BOOT_VERBOSE");
-            if std::env::var_os("ROBIGO_GC_PIN_REPORT").is_some_and(|v| v == "1") {
-                cmd.env_remove("ROBIGO_GC_PIN_REPORT");
-            }
-            // SAFETY: dup returns fresh owned fds or -1 (checked).
-            let fd_in = unsafe { libc::dup(self.slave_fd) };
-            // SAFETY: dup returns fresh owned fds or -1 (checked).
-            let fd_out = unsafe { libc::dup(self.slave_fd) };
-            // SAFETY: dup returns fresh owned fds or -1 (checked).
-            let fd_err = unsafe { libc::dup(self.slave_fd) };
-            assert!(fd_in >= 0 && fd_out >= 0 && fd_err >= 0, "dup failed");
-            // SAFETY: fresh owned fds from dup above.
-            unsafe {
-                cmd.stdin(Stdio::from(std::fs::File::from_raw_fd(fd_in)))
-                    .stdout(Stdio::from(std::fs::File::from_raw_fd(fd_out)))
-                    .stderr(Stdio::from(std::fs::File::from_raw_fd(fd_err)));
-            }
+            // Wrap each dup immediately in `File` so any earlier fd closes on panic/error.
+            let f_in = self.dup_slave_file();
+            let f_out = self.dup_slave_file();
+            let f_err = self.dup_slave_file();
+            cmd.stdin(Stdio::from(f_in)).stdout(Stdio::from(f_out)).stderr(Stdio::from(f_err));
             let child = cmd.spawn().expect("spawn robigo-rt on pty");
             // Close parent's copy of slave fd so master sees EOF/EIO when child exits.
             // SAFETY: `self.slave_fd` is owned by `Pty`.
             unsafe { libc::close(self.slave_fd) };
             self.slave_fd = -1;
             child
+        }
+
+        fn wait_echo_off(&self, timeout: Duration) {
+            let deadline = Instant::now() + timeout;
+            loop {
+                // SAFETY: `termios` is plain C data initialized by tcgetattr.
+                let mut t: libc::termios = unsafe { std::mem::zeroed() };
+                // SAFETY: on Linux, tcgetattr on the pty master returns the slave's termios.
+                let rc = unsafe { libc::tcgetattr(self.master.as_raw_fd(), &mut t) };
+                assert_eq!(rc, 0, "tcgetattr(master) failed: {}", std::io::Error::last_os_error());
+                if (t.c_lflag & (libc::ECHO | libc::ECHONL)) == 0 {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for NoEchoGuard to clear ECHO|ECHONL");
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
 
         fn read_until(&mut self, buf: &mut Vec<u8>, needle: &[u8], timeout: Duration) {
@@ -1683,11 +1701,14 @@ fn slave_pty_no_echo_no_ansi_and_preserves_write_ahead() {
         }
     }
 
-    // 1. `--slave` on a PTY: no ANSI line-editor redraws, no prompt, no echo,
-    // and write-ahead byte `X` sent after `\n` remains unread in the kernel
-    // PTY buffer for raw reading on fd 0 (matching `cli::keypress()`).
-    let mut pty = Pty::open(true);
+    // 1. `--slave` on a PTY with ECHO|ECHONL initially ENABLED: wait until
+    // `NoEchoGuard` clears ECHO|ECHONL inside `read_line_no_echo_tty`, then
+    // send input + write-ahead byte `X`. Assert zero echo, zero ANSI redraws,
+    // zero prompt, and `X` left unread in the kernel PTY buffer for raw fd 0.
+    let mut pty = Pty::open(true, true);
     let mut child = pty.spawn(&["--vanilla", "--slave"]);
+    pty.wait_echo_off(Duration::from_secs(30));
+
     let payload = b"{ cat(\"BEFORE\\n\"); flush.console(); con <- file(\"/dev/stdin\", \"rb\"); b <- readBin(con, \"raw\", 1L); close(con); cat(\"GOT_RAW:\", rawToChar(b), \"\\n\", sep = \"\"); flush.console() }\nX";
     pty.master.write_all(payload).unwrap();
     pty.master.flush().unwrap();
@@ -1702,6 +1723,7 @@ fn slave_pty_no_echo_no_ansi_and_preserves_write_ahead() {
     assert!(!out_s.contains("> "), "unexpected prompt in --slave output: {out_s:?}");
     assert!(!out_s.contains("cat(\"BEFORE"), "input line was echoed in --slave output: {out_s:?}");
 
+    pty.wait_echo_off(Duration::from_secs(30));
     pty.master.write_all(b"q(\"no\")\n").unwrap();
     pty.master.flush().unwrap();
     pty.read_to_end(&mut out, Duration::from_secs(30));
@@ -1709,7 +1731,7 @@ fn slave_pty_no_echo_no_ansi_and_preserves_write_ahead() {
     assert_eq!(status.code(), Some(0), "exit status={status:?}, output={:?}", String::from_utf8_lossy(&out));
 
     // 2. Interactive mode (`!cx.no_echo()`) on a PTY still works cleanly.
-    let mut pty_i = Pty::open(false);
+    let mut pty_i = Pty::open(false, false);
     let mut child_i = pty_i.spawn(&["--vanilla", "--quiet"]);
     let mut out_i = Vec::new();
     pty_i.read_until(&mut out_i, b"> ", Duration::from_secs(30));
