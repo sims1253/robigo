@@ -216,7 +216,7 @@ pub fn do_compilepkgs(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
         load_compiler_namespace(cx)?;
     }
     prims::state(cx).compile_pkgs.set(new);
-    cx.build_scalar(out, robigo_rtcore::Lgl(old))
+    cx.scalar_logical(out, old)
 }
 
 pub use robigo_heap::gp::closure::{MAYBEJIT as MAYBEJIT_MASK, NOJIT as NOJIT_MASK};

@@ -196,10 +196,12 @@ fn run(
                     }
                 } else {
                     let Some(v) = op.scalar(x, next) else { break };
-                    if op.logical() {
-                        cx.build_scalar(out, Lgl(v))?;
-                    } else {
-                        cx.build_scalar(out, v)?;
+                    match op {
+                        // R: logic.c:do_logic3 (ScalarLogical)
+                        Op::Any | Op::All => cx.scalar_logical(out, v)?,
+                        // R: coerce.c:do_is (allocVector)
+                        Op::IsNull => cx.build_scalar(out, Lgl(v))?,
+                        _ => cx.build_scalar(out, v)?,
                     }
                 }
                 cx.owned_list(ans)?.set(next, slot);

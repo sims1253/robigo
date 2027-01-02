@@ -1826,7 +1826,10 @@ unsafe fn body_loop<const FUSED: bool, const RARE: bool>(
                 // SAFETY: a builtin constant of the code.
                 if unsafe { crate::prims::def(cx, v.k(i.f)) }.name == "is.null" {
                     cx.set_visible(true);
-                    Slot::logical((x.as_object() == Some(cx.nil().sexp())) as i32)
+                    let t = (x.as_object() == Some(cx.nil().sexp())) as i32;
+                    // byte code's ISNULL: the shared value; the builtin's
+                    // (do_is) a new vector
+                    if i.fl & F_ISTEST != 0 { Slot::logical(t) } else { Slot::logical_fresh(t) }
                 } else {
                     cx.set_visible(false);
                     x
@@ -1883,12 +1886,15 @@ unsafe fn body_loop<const FUSED: bool, const RARE: bool>(
             Op::Relop => {
                 let (x, y) = (r(i.b)?, r(i.c)?);
                 match relop_slots(cx, i.g as u8, x, y) {
+                    // the VM's sharing (vm::relop_slot): fresh for a logical operand
+                    Some(t) if lgl_operand(x) || lgl_operand(y) => Slot::logical_fresh(t),
                     Some(t) => Slot::logical(t),
                     None if matches!(i.g as u8, EQOP | NEOP) => {
                         let (a, b) = (x.as_object()?, y.as_object()?);
                         // SAFETY: registers' objects are live.
                         let e = unsafe { ops::str_eq(cx, Ref::from_sexp(a, cx), Ref::from_sexp(b, cx))? };
-                        Slot::logical(match e {
+                        // R: relop.c:string_relop's allocVector
+                        Slot::logical_fresh(match e {
                             None => ops::NA_LOGICAL,
                             Some(eq) => (eq == (i.g as u8 == EQOP)) as i32,
                         })
@@ -1898,10 +1904,13 @@ unsafe fn body_loop<const FUSED: bool, const RARE: bool>(
             }
             // SAFETY: `num` only reads: an inline run gives up before anything could
             // collect, so the frame's register objects (a local array) stay live.
-            Op::Not => Slot::logical(ops::not1(unsafe { num(cx, r(i.b)?) }?)),
-            // SAFETY: `num` only reads: an inline run gives up before anything could
-            // collect, so the frame's register objects (a local array) stay live.
-            Op::Logic => Slot::logical(ops::logic2(i.g, unsafe { num(cx, r(i.b)?) }?, unsafe { num(cx, r(i.c)?) }?)),
+            Op::Not => crate::vm::not_slot(unsafe { num(cx, r(i.b)?) }?),
+            Op::Logic => {
+                // SAFETY: `num` only reads: an inline run gives up before anything could
+                // collect, so the frame's register objects (a local array) stay live.
+                let (x, y) = unsafe { (num(cx, r(i.b)?)?, num(cx, r(i.c)?)?) };
+                Slot::logical_fresh(ops::logic2(i.g, x, y))
+            }
             Op::AndOr1 | Op::AndOr2 => {
                 // logical operands only (others are do_logic2's to check)
                 let x = match r(i.b)? {
@@ -2266,6 +2275,16 @@ fn relop_slots(cx: &Cx, op: u8, x: Slot, y: Slot) -> Option<i32> {
         return Some(relop::real(relop::RelOp::from_code(op), a, b));
     }
     relop_nums(cx, op, x, y)
+}
+
+/// Whether a relop operand is a logical, unboxed or a plain vector, as
+/// [`num`] reads it: GNU R's relop on it allocates its value
+/// ([`crate::vm::relop_slot`]).
+#[inline(always)]
+fn lgl_operand(x: Slot) -> bool {
+    // SAFETY: (read only for an object slot) the registers' objects are
+    // live while an inline run reads them.
+    x.tag() == Tag::Logical || x.as_object().is_some_and(|o| unsafe { o.typ() } == LGLSXP)
 }
 
 #[inline(always)]

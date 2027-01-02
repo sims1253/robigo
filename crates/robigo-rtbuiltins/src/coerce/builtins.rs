@@ -582,7 +582,7 @@ pub fn do_any_na(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out
         (args.root(xi), recursive)
     };
     let ans = any_na(cx, call, x_root, recursive, env)?;
-    cx.build_scalar(out, Lgl(ans as i32))
+    cx.scalar_logical(out, ans as i32)
 }
 
 // R: coerce.c:anyNA

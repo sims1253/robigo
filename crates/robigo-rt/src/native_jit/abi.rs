@@ -441,7 +441,7 @@ pub(crate) unsafe extern "C" fn jit_super_assign_scalar(
     let boxed = match jtype {
         0 => cx.alloc_with(1, |_| f64::from_bits(val_raw)).map(|v| v.finish().as_ref().sexp()),
         1 => cx.alloc_with(1, |_| val_raw as u32 as i32).map(|v| v.finish().as_ref().sexp()),
-        2 => cx.alloc_with(1, |_| robigo_rtcore::Lgl(val_raw as u32 as i32)).map(|v| v.finish().as_ref().sexp()),
+        2 => Ok(cx.logical_value(val_raw as u32 as i32).sexp()),
         _ => return 0,
     };
     let Ok(val_sexp) = boxed else {

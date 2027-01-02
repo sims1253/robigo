@@ -51,6 +51,9 @@ pub struct Slot {
     hi: u32,
 }
 
+/// [`Slot::logical_fresh`]'s mark: past an `i32`'s bits.
+const FRESH_LOGICAL: u64 = 1 << 32;
+
 impl Slot {
     pub const EMPTY: Slot = Slot::bits(Tag::Empty as u64, 0);
 
@@ -94,6 +97,20 @@ impl Slot {
     #[inline(always)]
     pub fn logical(v: i32) -> Slot {
         Slot::bits(Tag::Logical as u64, u64::from(v as u32))
+    }
+    /// An unboxed logical that GNU R makes as a new vector (`allocVector`,
+    /// `mkTrue`) rather than as the shared `R_TrueValue`/`R_FalseValue`/
+    /// `R_LogicalNAValue` (`ScalarLogical`): boxing it ([`Slot::is_fresh_logical`])
+    /// allocates. Bit 32 of the payload marks it; [`Slot::as_int`] reads the
+    /// low 32 bits, so the value reads the same.
+    #[inline(always)]
+    pub fn logical_fresh(v: i32) -> Slot {
+        Slot::bits(Tag::Logical as u64, u64::from(v as u32) | FRESH_LOGICAL)
+    }
+    /// Whether the slot holds a logical made by [`Slot::logical_fresh`].
+    #[inline(always)]
+    pub fn is_fresh_logical(self) -> bool {
+        self.tag == Tag::Logical as u64 && self.payload() & FRESH_LOGICAL != 0
     }
     #[inline(always)]
     #[cfg_attr(feature = "poison-dead", track_caller)]

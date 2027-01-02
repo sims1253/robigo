@@ -1,7 +1,7 @@
 use super::state::state;
 use flate2::read::GzDecoder;
 use robigo_rtcore::types::{NILSXP, STRSXP};
-use robigo_rtcore::{Char, Cx, Lgl, RResult, Ref, Sexp};
+use robigo_rtcore::{Char, Cx, RResult, Ref, Sexp};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -620,10 +620,9 @@ pub fn font_in_use_impl(
     };
     let pdf_flag = robigo_rtbuiltins::util::as_logical(cx, is_pdf.bind(cx)) != 0;
     let in_use = state(cx).is_font_in_use(pdf_flag, is_cid, &font_name);
-    let o = s.out(cx);
-    let r = o.root();
-    cx.build(o, |cx| Ok(cx.alloc_copy(&[Lgl(i32::from(in_use))])?.finish().into()))?;
-    Ok(r.bind(cx).sexp())
+    // ScalarLogical: the shared value
+    let _ = s;
+    Ok(cx.logical_value(i32::from(in_use)).sexp())
 }
 
 pub fn extract_fonts_arg_ref(r: Ref<'_>, call_name: &str) -> Result<Vec<String>, String> {

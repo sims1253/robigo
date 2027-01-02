@@ -640,6 +640,11 @@ pub fn do_duplicated<const CODE: i32>(
         let len = crate::coerce::xlength(inc);
         len > 0 && !(inc.sexptype() == LGLSXP && len == 1 && inc.as_vector::<Lgl>().is_some_and(|v| v.get(0).0 == 0))
     };
+    // Duplicated's one element: ScalarLogical(FALSE), the shared value
+    // R: unique.c:Duplicated
+    if CODE == 0 && !use_incomp && n == 1 {
+        return cx.scalar_logical(out, 0);
+    }
     // R: unique.c:any_duplicated / sorted_any_duplicated — O(1) for compact
     // sequences and O(n) linear scan (zero hash table) for sorted vectors.
     if CODE == 2 && !use_incomp {

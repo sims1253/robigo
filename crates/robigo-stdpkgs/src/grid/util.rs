@@ -246,6 +246,12 @@ pub(crate) fn inherits(cx: &Cx, x: Root<'_>, cls: &[u8]) -> bool {
     robigo_rtbuiltins::attrib::inherits(x.bind(cx), cls)
 }
 
+/// The shared logical `ScalarLogical(v)` returns (`R_TrueValue`, `R_FalseValue`).
+pub(crate) fn shared_logical<'s>(cx: &mut Cx, s: Scope<'s>, v: bool) -> RResult<Root<'s>> {
+    Ok(s.root(cx, cx.logical_value(v as i32)))
+}
+
+/// A new scalar logical (`allocVector(LGLSXP, 1)`, its element `v`).
 pub(crate) fn scalar_logical<'s>(cx: &mut Cx, s: Scope<'s>, v: bool) -> RResult<Root<'s>> {
     let val = Lgl(if v { 1 } else { 0 });
     s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&[val])?.finish().into())))

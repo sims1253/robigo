@@ -1694,3 +1694,210 @@ fn graphics_engine_glyph_accessors_and_var_bounds() {
         );
     });
 }
+
+/// C2-1: exact GNU R 4.6.2 per-site `ScalarLogical` (`R_FalseValue`,
+/// `R_TrueValue`, `R_LogicalNAValue`) vs fresh `allocVector(LGLSXP, 1)`
+/// semantics across `Profile::Eval` and `Profile::Bc`, with default boot-heap
+/// freeze enabled.
+fn check_shared_logical_semantics() {
+    for p in PROFILES {
+        let mut s = Session::new(p);
+        s.val("x_vec <- c(TRUE, NA)");
+        s.val(
+            r#"
+            f_and <- function(a, b) a & b
+            f_or <- function(a, b) a | b
+            f_not <- function(a) !a
+            f_eq <- function(a, b) a == b
+            f_gt <- function(a, b) a > b
+            f_miss <- function(a) missing(a)
+            f_l1 <- function() { y <- 3 > 0; y }
+            f_l2 <- function(a) { y <- a & TRUE; y }
+            f_attr_const <- compiler::cmpfun(function() c(a = TRUE))
+            "#,
+        );
+
+        // GNU R ScalarLogical sites: always shared singletons in both profiles.
+        for (expr, want_kind) in [
+            ("3 > 0", 1),
+            ("1L == 2L", 0),
+            ("NA_real_ < 1", 2),
+            ("1L < NA_integer_", 2),
+            ("!TRUE", 0),
+            ("!FALSE", 1),
+            ("!NA", 2),
+            ("TRUE && NA", 2),
+            ("FALSE || TRUE", 1),
+            ("NA && TRUE", 2),
+            ("any(TRUE)", 1),
+            ("all(FALSE)", 0),
+            ("all(logical(0))", 1),
+            ("any(NA)", 2),
+            ("identical(1, 1)", 1),
+            ("anyNA(1)", 0),
+            ("interactive()", 0),
+            ("is.unsorted(1:3)", 0),
+            ("1 %in% 1", 1),
+            ("withVisible(1)$visible", 1),
+            ("duplicated(1)", 0),
+            ("x_vec[1]", 1),
+            ("x_vec[2]", 2),
+            ("as.list(x_vec)[[2]]", 2),
+            ("c(list(), x_vec)[[1]]", 1),
+            ("do.call(\">\", list(3, 0))", 1),
+            ("f_l1()", 1),
+        ] {
+            let code = format!("v <- ({expr}); .Call(\"rt_logical_identity\", v)");
+            assert_eq!(s.val(&code), Val::Int(vec![want_kind, 1, 0]), "{p:?} shared expr={expr}");
+            assert_eq!(s.val(".Internal(refcnt(v))"), Val::Int(vec![u16::MAX as i32]), "{p:?} refcnt expr={expr}");
+        }
+
+        // GNU R allocVector / mkTrue fresh sites: `own` (`kind == -1`) in both profiles.
+        for expr in [
+            "parse(text = \"TRUE\")[[1]]",
+            "parse(text = \"FALSE\")[[1]]",
+            "parse(text = \"NA\")[[1]]",
+            "is.numeric(1)",
+            "is.vector(1)",
+            "getOption(\"keep.source\")",
+            "f_eq(TRUE, TRUE)",
+            "f_eq(\"a\", \"a\")",
+            "f_eq(NA, 1)",
+            "f_gt(1, NA)",
+            "f_gt(TRUE, FALSE)",
+            "f_not(0)",
+            "f_and(TRUE, TRUE)",
+            "f_or(NA, FALSE)",
+            "f_miss()",
+            "f_miss(1)",
+            "f_l2(TRUE)",
+            "f_attr_const()",
+        ] {
+            let code = format!("v <- ({expr}); .Call(\"rt_logical_identity\", v)[1L]");
+            assert_eq!(s.val(&code), Val::Int(vec![-1]), "{p:?} fresh expr={expr}");
+            assert_eq!(s.val("is.logical(v) && length(v) == 1L"), Val::Lgl(vec![1]), "{p:?} lgl1 expr={expr}");
+        }
+        assert_eq!(s.val("names(f_attr_const())"), Val::Str(vec!["a".into()]), "{p:?} attr const names");
+
+        // Profile-dependent GNU R semantics:
+        // - Parser literals (`TRUE`, `FALSE`, `NA`): fresh in Eval (`gram.y`),
+        //   shared in Bc (`eval.c:bcEval LDCONST` / `BCNPUSH_LOGICAL`).
+        // - `is.null`/`is.logical`/`is.character`: `do_is` (`allocVector`) in Eval,
+        //   `ISNULL`/`ISLOGICAL`/`ISCHARACTER` (`R_TrueValue`/`R_FalseValue`) in Bc.
+        // - `x_vec[[2]]`: `do_subset2_dflt` (`allocVector`) in Eval, `DO_FAST_VECELT` (shared) in Bc.
+        for (expr, bc_kind) in [
+            ("TRUE", 1),
+            ("FALSE", 0),
+            ("NA", 2),
+            ("1 < NA", 2),
+            ("is.null(NULL)", 1),
+            ("is.null(1)", 0),
+            ("is.logical(TRUE)", 1),
+            ("is.character(1)", 0),
+            ("x_vec[[2]]", 2),
+        ] {
+            let code = format!("v <- ({expr}); .Call(\"rt_logical_identity\", v)[1L]");
+            let want = if p == Profile::Bc { bc_kind } else { -1 };
+            assert_eq!(s.val(&code), Val::Int(vec![want]), "{p:?} profile-dep expr={expr}");
+        }
+
+        // Copy-on-modify (data.table test 1617): attaching an attribute to
+        // `x <- 3 > 0` duplicates and never mutates `R_TrueValue`.
+        s.val("x <- 3 > 0; attr(x, \"foo\") <- \"bar\"");
+        assert_eq!(s.val(".Call(\"rt_logical_identity\", x)[1L]"), Val::Int(vec![-1]), "{p:?}");
+        assert_eq!(s.val("attr(x, \"foo\")"), Val::Str(vec!["bar".into()]), "{p:?}");
+        assert_eq!(s.val("is.null(attributes(3 > 0))"), Val::Lgl(vec![1]), "{p:?}");
+        assert_eq!(s.val("is.null(attributes(TRUE))"), Val::Lgl(vec![1]), "{p:?}");
+        assert_eq!(s.val(".Call(\"rt_logical_identity\", 3 > 0)"), Val::Int(vec![1, 1, 0]), "{p:?}");
+
+        // `box_in_place` (on.exit forces boxing of unboxed Tag::Logical return)
+        // and `ensure_object` (slot frame local boxed on read / environment snapshot)
+        // preserve both shared and fresh logicals.
+        s.val(
+            r#"
+            f_onexit_shared <- function(a, b) { on.exit(NULL); a > b }
+            f_onexit_fresh <- function(a, b) { on.exit(NULL); a & b }
+            f_slot <- function(a, b) {
+                y_sh <- a > b
+                y_fr <- a & TRUE
+                e <- as.list(environment())
+                list(
+                    .Call("rt_logical_identity", y_sh),
+                    .Call("rt_logical_identity", e$y_sh),
+                    .Call("rt_logical_identity", y_fr)[1L],
+                    .Call("rt_logical_identity", e$y_fr)[1L]
+                )
+            }
+            "#,
+        );
+        assert_eq!(s.val(".Call(\"rt_logical_identity\", f_onexit_shared(3, 0))"), Val::Int(vec![1, 1, 0]), "{p:?}");
+        assert_eq!(s.val(".Call(\"rt_logical_identity\", f_onexit_shared(1, 2))"), Val::Int(vec![0, 1, 0]), "{p:?}");
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", f_onexit_shared(1, NA_real_))"),
+            Val::Int(vec![2, 1, 0]),
+            "{p:?}"
+        );
+        assert_eq!(s.val(".Call(\"rt_logical_identity\", f_onexit_shared(1, NA))[1L]"), Val::Int(vec![-1]), "{p:?}");
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", f_onexit_fresh(TRUE, TRUE))[1L]"),
+            Val::Int(vec![-1]),
+            "{p:?}"
+        );
+        assert_eq!(s.val("f_slot(3, 0)[[1L]]"), Val::Int(vec![1, 1, 0]), "{p:?}");
+        assert_eq!(s.val("f_slot(3, 0)[[2L]]"), Val::Int(vec![1, 1, 0]), "{p:?}");
+        assert_eq!(s.val("f_slot(3, 0)[[3L]]"), Val::Int(vec![-1]), "{p:?}");
+        assert_eq!(s.val("f_slot(3, 0)[[4L]]"), Val::Int(vec![-1]), "{p:?}");
+
+        // Hot loop and hot closure super-assign (`loops.rs` & `jit_super_assign_scalar`),
+        // interleaved with GC.
+        s.val(
+            r#"
+            out_t <- NULL; out_f <- NULL; out_na <- NULL
+            hot_loop <- function(n) {
+                for (i in seq_len(n)) {
+                    out_t <<- (i > 0L)
+                    out_f <<- (i < 0L)
+                    out_na <<- (i > NA_integer_)
+                }
+            }
+            hot_clo <- function(a, b) {
+                out_t <<- (a > b)
+                out_f <<- (a < b)
+                out_na <<- (a > NA_real_)
+                a > b
+            }
+            hot_loop(200L)
+            for (k in 1:60) r_clo <- hot_clo(3, 0)
+            invisible(gc())
+            "#,
+        );
+        assert_eq!(s.val(".Call(\"rt_logical_identity\", out_t)"), Val::Int(vec![1, 1, 0]), "{p:?}");
+        assert_eq!(s.val(".Call(\"rt_logical_identity\", out_f)"), Val::Int(vec![0, 1, 0]), "{p:?}");
+        assert_eq!(s.val(".Call(\"rt_logical_identity\", out_na)"), Val::Int(vec![2, 1, 0]), "{p:?}");
+        assert_eq!(s.val(".Call(\"rt_logical_identity\", r_clo)"), Val::Int(vec![1, 1, 0]), "{p:?}");
+    }
+}
+
+#[test]
+fn shared_logical_scalars_match_gnu_r_singletons() {
+    booted(check_shared_logical_semantics);
+}
+
+#[test]
+fn child_shared_logical_moving_gc() {
+    if !in_child() {
+        return;
+    }
+    booted(check_shared_logical_semantics);
+}
+
+#[test]
+fn shared_logical_scalars_survive_moving_gc() {
+    for (label, env) in [
+        ("moving-gc + default freeze", &[("ROBIGO_GC_MOVE", "1")][..]),
+        ("moving-gc + freeze=0", &[("ROBIGO_GC_MOVE", "1"), ("ROBIGO_GC_FREEZE", "0")][..]),
+    ] {
+        let (ok, err) = child_with("child_shared_logical_moving_gc", env);
+        assert!(ok, "{label} failed:\n{err}");
+    }
+}

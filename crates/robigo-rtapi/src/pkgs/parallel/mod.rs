@@ -25,7 +25,7 @@ mod fork {
         fn robigo_rtapi_parallel_mc_fds(_x: Sexp) -> Sexp => |cx, _s| { Err(cx.error(MSG)) }
         fn robigo_rtapi_parallel_mc_fork(_estranged: Sexp) -> Sexp => |cx, _s| { Err(cx.error(MSG)) }
         fn robigo_rtapi_parallel_mc_is_child() -> Sexp => |cx, _s| {
-            crate::memory::build(cx, _s, |cx| Ok(cx.alloc_copy(&[robigo_rtcore::Lgl(0)])?.finish().into()))
+            Ok(cx.logical_value(0).sexp())
         }
         fn robigo_rtapi_parallel_mc_kill(_pid: Sexp, _sig: Sexp) -> Sexp => |cx, _s| { Err(cx.error(MSG)) }
         fn robigo_rtapi_parallel_mc_master_fd() -> Sexp => |cx, _s| { Err(cx.error(MSG)) }

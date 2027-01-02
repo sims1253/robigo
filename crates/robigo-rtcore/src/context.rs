@@ -1605,11 +1605,21 @@ impl Cx {
         Ok(self.exit(crate::Exit { info, value: Some(slot), condition: None, call: None }))
     }
 
+    /// Box the unboxed scalar in slot `slot` (a double, integer or logical)
+    /// in place: a length-1 vector of its type, or for a non-fresh logical the
+    /// shared `ScalarLogical` singleton (as GNU R boxes a stack logical).
+    // R: eval.c:GETSTACK_PTR_TAG
     #[cold]
     #[inline(never)]
     fn box_in_place(&mut self, slot: Root<'_>) -> RResult<()> {
         // SAFETY: a slot of this isolate's stack.
         let s = unsafe { *slot.as_ptr() };
+        if s.tag() == Tag::Logical && !s.is_fresh_logical() {
+            let v = s.as_int().unwrap();
+            let out = slot.reset(self);
+            out.set(self, self.logical_value(v));
+            return Ok(());
+        }
         let x = self.retry_alloc(|cx| {
             // SAFETY: one call into the core, a fresh vector written at once.
             unsafe {

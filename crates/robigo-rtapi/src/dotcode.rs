@@ -785,7 +785,7 @@ fn do_isloaded(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
         SymType::Any
     };
     let found = crate::rdynload::find_symbol(cx, &sym, pkg.as_deref(), ty).is_some();
-    cx.build_scalar(out, Lgl(found as i32))
+    cx.scalar_logical(out, found as i32)
 }
 
 // R: dotcode.c:enctrim, naokfind

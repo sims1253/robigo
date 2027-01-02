@@ -57,7 +57,8 @@ fn summary_dispatch<'o>(
         let narm_sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"na.rm")?.into())))?;
         let narm_val = match narm_i {
             Some(i) => args.root(i),
-            None => s.capture(cx, |cx, o| cx.build_scalar(o, Lgl(0)))?,
+            // fixup_NaRm's ScalarLogical(FALSE): the shared value
+            None => s.root(cx, cx.logical_value(0)),
         };
         let mut vals = Vec::with_capacity(rest.len() + 1);
         let mut names = Vec::with_capacity(rest.len() + 1);
@@ -336,7 +337,8 @@ pub fn do_range(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out:
         let narm_sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"na.rm")?.into())))?;
         let narm_val = match narm_i {
             Some(i) => args.root(i),
-            None => s.capture(cx, |cx, o| cx.build_scalar(o, Lgl(0)))?,
+            // fixup_NaRm's ScalarLogical(FALSE): the shared value
+            None => s.root(cx, cx.logical_value(0)),
         };
         let mut vals = Vec::with_capacity(rest.len() + 1);
         let mut names = Vec::with_capacity(rest.len() + 1);
@@ -984,8 +986,9 @@ pub fn do_logic3<const CODE: i32>(
             None => has_na = true,
         }
     }
+    // the shared value (ScalarLogical)
     let ans = if has_na { NA_INTEGER } else { val as i32 };
-    cx.build_scalar(out, Lgl(ans))
+    cx.scalar_logical(out, ans)
 }
 
 // R: summary.c:do_pmin

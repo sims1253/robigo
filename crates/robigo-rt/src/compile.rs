@@ -3093,13 +3093,26 @@ impl<'g> Comp<'g> {
 
     /// A self-evaluating object `v` (`cmpConst`, `eval` of a constant):
     /// `eval`'s ENSURE_NAMEDMAX(e) does nothing under reference counting
-    /// (Defn.h:337-340); bcEval's LDCONST marks a constant that is not a
-    /// simple scalar not mutable (eval.c:7853), marked now (the mark is
-    /// permanent).
+    /// (Defn.h:337-340); bcEval's LDCONST pushes a simple scalar LGLSXP
+    /// unboxed (`BCNPUSH_LOGICAL`, so boxing yields `ScalarLogical`'s shared
+    /// singleton, eval.c:7846-7849) and marks any non-simple-scalar constant
+    /// not mutable (eval.c:7853), marked now (the mark is permanent).
     ///
     /// # Safety
     /// `v` is a live constant of the source or a fold.
     unsafe fn const_value(&mut self, v: Sexp, dst: Reg, d: u16, tail: Tail) {
+        // LDCONST pushes a simple logical unboxed (BCNPUSH_LOGICAL), so its
+        // value is ScalarLogical's shared one, not the constant itself.
+        // Pass through `kv` so `Do_putconst` dedup is preserved.
+        // R: eval.c:bcEval's LDCONST
+        // SAFETY: the caller's contract; a plain scalar's payload is inline.
+        let v = unsafe {
+            if self.profile == Profile::Bc && v.typ() == LGLSXP && plain_scalar_const(v).is_some() {
+                self.cx.logical_value(*(v.inline_data() as *const i32)).sexp()
+            } else {
+                v
+            }
+        };
         let k = self.kv(v);
         let v = self.consts[usize::from(k) - FIRST_CONST];
         // SAFETY: the caller's contract.
@@ -3390,7 +3403,14 @@ impl<'g> Comp<'g> {
                     let name = cenv::name(self.cx, f);
                     let named = a.iter().any(|&(_, t)| t != self.nil());
                     let first_kept = shape::Handler::of(name).goto(name, a.len(), true, named).kept(0);
-                    self.builtin_args_call(Op::CallBuiltin, prim, e, args, dst, d, first_kept, tags)?
+                    self.builtin_args_call(Op::CallBuiltin, prim, e, args, dst, d, first_kept, tags)?;
+                    // cmpIs's ISNULL ... ISOBJECT: the opcode's shared value
+                    // R: eval.c:DO_ISTEST, DO_ISTYPE
+                    if !getbuiltin && shape::Handler::of(name) == shape::Handler::Is {
+                        let last = self.ins.last_mut().expect("robigo: the builtin's instruction");
+                        debug_assert!(last.op == Op::CallBuiltin && last.c != u16::MAX);
+                        last.fl |= F_ISTEST;
+                    }
                 }
             }
         }

@@ -950,7 +950,9 @@ fn try_base_in<'s>(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, out: Out<'s>) -> 
         }
     };
 
-    cx.build(out, |cx| Ok(cx.alloc_copy(&[Lgl(if found { 1 } else { 0 })])?.finish().into()))?;
+    // `match(x, table, nomatch = 0L) > 0L` of a scalar: the relop's shared
+    // ScalarLogical value
+    cx.scalar_logical(out, found as i32)?;
     cx.set_visible(true);
     crate::eval::bc_tick(cx)?;
     Ok(None)
@@ -2452,7 +2454,8 @@ fn try_base_env_lookup<'s>(
         (val, extra)
     };
     match res {
-        LookupOut::Bool(b) => cx.build_scalar(out, Lgl(i32::from(b)))?,
+        // R: envir.c:do_get (ScalarLogical)
+        LookupOut::Bool(b) => cx.scalar_logical(out, i32::from(b))?,
         // SAFETY: `s` is a live object (no GC occurred).
         LookupOut::Sexp(s) => out.set(cx, unsafe { Ref::from_sexp(s, cx) }),
     }

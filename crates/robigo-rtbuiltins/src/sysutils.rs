@@ -50,7 +50,7 @@ pub fn bind_interactive(cx: &mut Cx, host: HostFlag) {
 pub fn do_interactive(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("interactive").check_arity(cx, call, args)?;
     let on = interactive(cx);
-    cx.build_scalar(out, Lgl(on as i32))
+    cx.scalar_logical(out, on as i32)
 }
 
 // R: sysutils.c:do_getenv
@@ -240,8 +240,9 @@ pub fn do_l10n_info(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
     crate::row!("l10n_info", true).check_arity(cx, call, args)?;
     let utf8 = cx.locale().utf8;
     cx.build(out, |cx| {
+        // ScalarLogical: the shared value
         fn lgl(cx: &Cx, b: bool) -> Result<Ref<'_>, robigo_rtcore::NeedGc> {
-            Ok(cx.alloc_copy(&[Lgl(b as i32)])?.finish().into())
+            Ok(cx.logical_value(b as i32))
         }
         #[cfg(windows)]
         let (mut ans, names) = {
@@ -1169,7 +1170,7 @@ pub fn do_read_renviron(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<
     if !res {
         cx.warning(&format!("file '{}' cannot be opened for reading", String::from_utf8_lossy(&fn_)))?;
     }
-    cx.build_scalar(out, Lgl(res as i32))
+    cx.scalar_logical(out, res as i32)
 }
 
 fn split_intern_lines(out: &[u8]) -> Vec<&[u8]> {

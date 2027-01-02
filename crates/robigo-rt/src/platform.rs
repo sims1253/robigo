@@ -327,8 +327,8 @@ pub fn do_dircreate(
         }
         return Err(cx.error("invalid 'path' argument"));
     }
-    let lgl =
-        |cx: &mut Cx, b: bool| cx.build(out, |cx| Ok(cx.alloc_copy(&[robigo_rtcore::Lgl(b as i32)])?.finish().into()));
+    // R: platform.c:do_dircreate (ScalarLogical)
+    let lgl = |cx: &mut Cx, b: bool| cx.scalar_logical(out, b as i32);
     if pv.as_vector::<Char<'_>>().unwrap().get(0) == cx.na_string() {
         return lgl(cx, false);
     }
@@ -1333,5 +1333,5 @@ pub fn do_capabilities_x11(
     out: robigo_rtcore::Out<'_>,
 ) -> RResult<()> {
     crate::prims::check_arity(cx, call, args.len(), "capabilitiesX11", 0, true)?;
-    cx.build(out, |cx| Ok(cx.alloc_copy(&[robigo_rtcore::Lgl(0)])?.finish().into()))
+    cx.scalar_logical(out, 0)
 }

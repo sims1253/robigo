@@ -2294,6 +2294,10 @@ impl<'g> Comp<'g> {
                 };
                 let (dst, x) = self.consume(t, 1)?;
                 self.builtin_on(i, name, call, dst, x, 1)?;
+                // the opcode's value is the shared logical, the builtin's a new one
+                let last = self.ins.last_mut().expect("robigo: the builtin's instruction");
+                debug_assert!(last.op == Op::CallBuiltin);
+                last.fl |= F_ISTEST;
             }
             SEQLEN | SEQALONG | COLON => {
                 let call = k(i.a[0]);
