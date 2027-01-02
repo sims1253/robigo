@@ -166,6 +166,9 @@ pub fn init_jit_enabled(cx: &mut Cx) -> RResult<()> {
     let fresh = matches!(loaded, Ok(None));
     if val != 0 {
         load_compiler_namespace(cx)?;
+        // Drop the idle gzip Decompress kept from loading compiler's .rds/.rdx
+        // files before checkCompilerOptions compiles/evaluates bytecode.
+        crate::connections::clear_gz_pool(cx);
         check_compiler_options(cx, val)?;
     }
     crate::purity::watch(cx, fresh)?;

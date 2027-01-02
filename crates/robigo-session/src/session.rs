@@ -389,6 +389,7 @@ pub fn bind_host(cx: &mut Cx, host: &HostBindings) {
 }
 
 pub fn arm_post_boundary(cx: &mut Cx) {
+    robigo_rt::connections::clear_gz_pool(cx);
     let late = robigo_heap::env_bool_default_on("ROBIGO_GC_LATE_FREEZE", "the late freeze on");
     if cx.frozen_count() == 0 {
         if late {

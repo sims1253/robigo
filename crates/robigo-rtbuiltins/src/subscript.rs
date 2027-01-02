@@ -658,7 +658,39 @@ fn negative_subscript_cx(cx: &mut Cx, s: Root<'_>, nx: usize) -> RResult<Vec<i64
 pub(crate) fn integer_subscript(ps: &[i32], nx: usize, stretch: &mut usize) -> Result<Vec<i64>, IntErr> {
     let canstretch = *stretch > 0;
     *stretch = 0;
-    let (mut isna, mut neg, mut max) = (false, false, 0i32);
+    if ps.len() <= 4 {
+        // Keep tiny slices on the un-presized collect path (MIN_NON_ZERO_CAP = 4, glibc 0x30 bin)
+        // to avoid extra zero-counting work and 0x20 bin contention.
+        let (mut isna, mut neg, mut max) = (false, false, 0i32);
+        for &ii in ps {
+            if ii < 0 {
+                if ii == NA_INTEGER {
+                    isna = true;
+                } else {
+                    neg = true;
+                }
+            } else if ii > max {
+                max = ii;
+            }
+        }
+        if max as usize > nx {
+            if canstretch {
+                *stretch = max as usize;
+            } else {
+                return Err(IntErr::OutOfBounds(max as f64));
+            }
+        }
+        return if neg {
+            if max == 0 && !isna {
+                Err(IntErr::Negative)
+            } else {
+                Err(IntErr::Msg("only 0's may be mixed with negative subscripts".into()))
+            }
+        } else {
+            Ok(ps.iter().filter(|&&i| i != 0).map(|&i| if i == NA_INTEGER { NA_IDX } else { i as i64 }).collect())
+        };
+    }
+    let (mut isna, mut neg, mut max, mut zeros) = (false, false, 0i32, 0usize);
     for &ii in ps {
         if ii < 0 {
             if ii == NA_INTEGER {
@@ -666,6 +698,8 @@ pub(crate) fn integer_subscript(ps: &[i32], nx: usize, stretch: &mut usize) -> R
             } else {
                 neg = true;
             }
+        } else if ii == 0 {
+            zeros += 1;
         } else if ii > max {
             max = ii;
         }
@@ -684,7 +718,13 @@ pub(crate) fn integer_subscript(ps: &[i32], nx: usize, stretch: &mut usize) -> R
             Err(IntErr::Msg("only 0's may be mixed with negative subscripts".into()))
         }
     } else {
-        Ok(ps.iter().filter(|&&i| i != 0).map(|&i| if i == NA_INTEGER { NA_IDX } else { i as i64 }).collect())
+        let mut out = Vec::with_capacity(ps.len() - zeros);
+        for &i in ps {
+            if i != 0 {
+                out.push(if i == NA_INTEGER { NA_IDX } else { i as i64 });
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -700,11 +740,49 @@ pub enum IntErr {
 fn real_subscript(ps: &[f64], nx: usize, stretch: &mut usize) -> Result<Vec<i64>, IntErr> {
     let canstretch = *stretch > 0;
     *stretch = 0;
-    let (mut min, mut max, mut isna) = (0f64, 0f64, false);
+    if ps.len() <= 4 {
+        // Keep tiny slices on the un-presized collect path (MIN_NON_ZERO_CAP = 4, glibc 0x30 bin)
+        // to avoid extra zero-counting work and 0x20 bin contention.
+        let (mut min, mut max, mut isna) = (0f64, 0f64, false);
+        for &ii in ps {
+            if ii.is_finite() {
+                min = min.min(ii);
+                max = max.max(ii);
+            } else {
+                isna = true;
+            }
+        }
+        if max >= nx as f64 + 1.0 {
+            if canstretch {
+                *stretch = max as usize;
+            } else {
+                // (R_xlen_t) max
+                return Err(IntErr::OutOfBounds(max.trunc()));
+            }
+        }
+        return if min <= -1.0 {
+            if max < 1.0 && !isna {
+                Err(IntErr::Negative)
+            } else {
+                Err(IntErr::Msg("only 0's may be mixed with negative subscripts".into()))
+            }
+        } else {
+            // the truncated positions; 0 dropped, non-finite NA
+            Ok(ps
+                .iter()
+                .filter(|&&ds| !ds.is_finite() || ds as i64 != 0)
+                .map(|&ds| if ds.is_finite() { ds as i64 } else { NA_IDX })
+                .collect())
+        };
+    }
+    let (mut min, mut max, mut isna, mut zeros) = (0f64, 0f64, false, 0usize);
     for &ii in ps {
         if ii.is_finite() {
             min = min.min(ii);
             max = max.max(ii);
+            if ii as i64 == 0 {
+                zeros += 1;
+            }
         } else {
             isna = true;
         }
@@ -725,11 +803,18 @@ fn real_subscript(ps: &[f64], nx: usize, stretch: &mut usize) -> Result<Vec<i64>
         }
     } else {
         // the truncated positions; 0 dropped, non-finite NA
-        Ok(ps
-            .iter()
-            .filter(|&&ds| !ds.is_finite() || ds as i64 != 0)
-            .map(|&ds| if ds.is_finite() { ds as i64 } else { NA_IDX })
-            .collect())
+        let mut out = Vec::with_capacity(ps.len() - zeros);
+        for &ds in ps {
+            if !ds.is_finite() {
+                out.push(NA_IDX);
+            } else {
+                let i = ds as i64;
+                if i != 0 {
+                    out.push(i);
+                }
+            }
+        }
+        Ok(out)
     }
 }
 

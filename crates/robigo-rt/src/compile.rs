@@ -1582,6 +1582,10 @@ unsafe fn translate_uncached(cx: &Cx, bc: Sexp, formals: Option<Sexp>, index: Op
 /// # Safety
 /// As [`translate_code`]'s.
 unsafe fn translate_uncached_in(cx: &Cx, bc: Sexp, formals: Option<Sexp>, index: Option<Sexp>) -> Result<Sexp, Need> {
+    // Drop any idle gzip Decompress (~47 KiB zlib-rs state) before allocating
+    // translation buffers so compilation peaks (e.g. inside loadNamespace("compiler")
+    // during rdb-jit/rdb-nocache startup) do not stack on top of it.
+    crate::connections::clear_gz_pool(cx);
     // SAFETY: the caller's contract.
     unsafe {
         let writing = crate::tcache::writer_begin(cx, bc);

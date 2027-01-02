@@ -61,6 +61,56 @@ struct SinkEntry {
 
 pub type RegisterConnFinalizer = fn(&mut Cx, i32, Root<'_>) -> RResult<()>;
 
+type GzDecompressPool = std::rc::Rc<Cell<Option<Decompress>>>;
+
+/// A [`Decompress`] borrowed from an isolate's [`GzDecompressPool`] (or
+/// standalone when `pool` is `None`). Returns the decompressor to the pool on
+/// drop so sequential gzip reads avoid repeating `zlib_rs::inflate::init`'s
+/// 32 KiB zero-init `memset`, while nested/reentrant readers safely allocate
+/// a fresh temporary when the slot is empty and never alias or panic.
+struct PooledDecompress {
+    inner: Option<Decompress>,
+    pool: Option<GzDecompressPool>,
+}
+
+impl PooledDecompress {
+    fn acquire(pool: Option<GzDecompressPool>) -> Self {
+        let d = match pool.as_ref().and_then(|p| p.take()) {
+            Some(mut d) => {
+                d.reset(false);
+                d
+            }
+            None => Decompress::new(false),
+        };
+        PooledDecompress { inner: Some(d), pool }
+    }
+}
+
+impl std::ops::Deref for PooledDecompress {
+    type Target = Decompress;
+
+    #[inline]
+    fn deref(&self) -> &Decompress {
+        self.inner.as_ref().expect("robigo: PooledDecompress live until drop")
+    }
+}
+
+impl std::ops::DerefMut for PooledDecompress {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Decompress {
+        self.inner.as_mut().expect("robigo: PooledDecompress live until drop")
+    }
+}
+
+impl Drop for PooledDecompress {
+    fn drop(&mut self) {
+        if let (Some(pool), Some(d)) = (self.pool.take(), self.inner.take()) {
+            let prev = pool.replace(Some(d));
+            drop(prev);
+        }
+    }
+}
+
 pub struct Connections {
     slots: RefCell<Vec<Option<Box<Conn>>>>,
     current_id: Cell<usize>,
@@ -74,6 +124,9 @@ pub struct Connections {
     /// received bytes via a `&Cx` sink and need their bound R variable synced
     /// when `&mut Cx` is available.
     dirty_outtext_mask: Cell<u128>,
+    /// Reusable raw-deflate decompressor for [`GzReader`], owned by this
+    /// isolate (`docs/g3.md §11`).
+    gz_decompress_pool: GzDecompressPool,
 }
 impl robigo_rtcore::Persist for Connections {
     #[cold]
@@ -157,7 +210,25 @@ impl Connections {
             error_con: Cell::new(2),
             error_con_pin: RefCell::new(None),
             dirty_outtext_mask: Cell::new(0),
+            gz_decompress_pool: std::rc::Rc::new(Cell::new(None)),
         }
+    }
+
+    fn gz_pool(&self) -> GzDecompressPool {
+        std::rc::Rc::clone(&self.gz_decompress_pool)
+    }
+
+    pub fn clear_gz_pool(&self) {
+        self.gz_decompress_pool.set(None);
+    }
+}
+
+/// Drop any cached [`Decompress`] in this isolate's gzip pool so idle
+/// zlib-rs inflate state (~47 KiB) is not retained after startup or batch
+/// `.rds` reads finish.
+pub fn clear_gz_pool(cx: &Cx) {
+    if let Some(t) = cx.ext::<Connections>() {
+        t.clear_gz_pool();
     }
 }
 
@@ -1251,7 +1322,7 @@ fn comp_type_from_file(name: &[u8]) -> u8 {
 const LZOP_UNSUPPORTED: &str = "this is a lzop-compressed file which this build of R does not support";
 
 // R: connections.c:gzfile_open
-fn gzfile_open(c: &mut Conn) -> OpenResult {
+fn gzfile_open(c: &mut Conn, gz_pool: Option<&GzDecompressPool>) -> OpenResult {
     let name = expand_file_name(&c.description).0;
     let shown = String::from_utf8_lossy(&name).into_owned();
     if is_dir(&name) {
@@ -1268,7 +1339,7 @@ fn gzfile_open(c: &mut Conn) -> OpenResult {
         }
     } else {
         match robigo_inputs::open(path_of(&name)) {
-            Ok(f) => GzIo::Read(GzReader::new(f, GzKind::File, true)),
+            Ok(f) => GzIo::Read(GzReader::new_pooled(f, GzKind::File, true, gz_pool.cloned())),
             Err(e) => return Err(format!("cannot open compressed file '{shown}', probable reason '{}'", strerror(&e))),
         }
     };
@@ -1387,17 +1458,28 @@ fn xzfile_open(c: &mut Conn) -> OpenResult {
 }
 
 // R: connections.c:gzcon_open
-fn gzcon_open(c: &mut Conn, allow_intr: bool, temp_dir: Option<&[u8]>, utf8locale: bool) -> Result<(), (String, bool)> {
+fn gzcon_open(
+    c: &mut Conn,
+    allow_intr: bool,
+    temp_dir: Option<&[u8]>,
+    utf8locale: bool,
+    gz_pool: Option<&GzDecompressPool>,
+) -> Result<(), (String, bool)> {
     let Imp::Gzcon(g) = &mut c.imp else { unreachable!() };
     if !g.inner.isopen() {
-        open_conn(&mut g.inner, allow_intr, temp_dir, utf8locale).map_err(|m| (m, false))?;
+        open_conn(&mut g.inner, allow_intr, temp_dir, utf8locale, gz_pool).map_err(|m| (m, false))?;
     }
     // (c.c's fields: the gzcon's private part stays borrowed)
     c.c.isopen = 1;
     c.c.canwrite = g.inner.c.canwrite;
     c.c.canread = (c.c.canwrite == 0) as c_int;
     if c.c.canread != 0 {
-        let r = GzReader::new(ConnReader { con: std::ptr::null_mut(), held: Vec::new() }, GzKind::Con, g.allow);
+        let r = GzReader::new_pooled(
+            ConnReader { con: std::ptr::null_mut(), held: Vec::new() },
+            GzKind::Con,
+            g.allow,
+            gz_pool.cloned(),
+        );
         g.io = Some(GzconIo::Read(r));
         let h = g.reading(|r| r.check_header()).expect("a reader");
         // what the read of the header held stays when the reader goes; a
@@ -1434,7 +1516,13 @@ fn gzcon_open(c: &mut Conn, allow_intr: bool, temp_dir: Option<&[u8]>, utf8local
 }
 
 /// `con->open(con)`: false with the warning GNU R gives.
-fn open_conn(c: &mut Conn, allow_intr: bool, temp_dir: Option<&[u8]>, utf8locale: bool) -> OpenResult {
+fn open_conn(
+    c: &mut Conn,
+    allow_intr: bool,
+    temp_dir: Option<&[u8]>,
+    utf8locale: bool,
+    gz_pool: Option<&GzDecompressPool>,
+) -> OpenResult {
     // R: connections.c:file_open/gzfile_open/text_open/etc.: reset con->save on open (#1094).
     c.c.save = crate::rconn::NO_SAVE;
     let r = match c.imp {
@@ -1449,10 +1537,10 @@ fn open_conn(c: &mut Conn, allow_intr: bool, temp_dir: Option<&[u8]>, utf8locale
         Imp::Sock(_) => sock::sock_open(c, allow_intr),
         Imp::ServSock(_) => return Ok(()),
         Imp::Url(_) => internet::url_open(c, allow_intr),
-        Imp::Gz(_) => gzfile_open(c),
+        Imp::Gz(_) => gzfile_open(c, gz_pool),
         Imp::Bz(_) => bzfile_open(c),
         Imp::Xz(_) => xzfile_open(c),
-        Imp::Gzcon(_) => match gzcon_open(c, allow_intr, temp_dir, utf8locale) {
+        Imp::Gzcon(_) => match gzcon_open(c, allow_intr, temp_dir, utf8locale, gz_pool) {
             Ok(()) => return Ok(()),
             Err((m, _)) => Err(m),
         },
@@ -2935,7 +3023,8 @@ pub fn c_open(cx: &mut Cx, con: *mut RconnC) -> RResult<bool> {
     let allow_intr = !cx.interrupts_suspended();
     let temp_dir = cx.temp_dir();
     let utf8locale = cx.locale().utf8;
-    match run_open(cx, n, |c| open_conn(c, allow_intr, temp_dir.as_deref(), utf8locale))? {
+    let gz_pool = table(cx).gz_pool();
+    match run_open(cx, n, |c| open_conn(c, allow_intr, temp_dir.as_deref(), utf8locale, Some(&gz_pool)))? {
         Ok(()) => Ok(true),
         Err(w) => {
             if let Some(msg) = w.strip_prefix(internet::REPRINTF_PREFIX) {
@@ -3192,17 +3281,7 @@ fn conn_seek_inner(cx: &mut Cx, n: i32, where_pos: f64, origin: i32, rw: i32) ->
                                     pos as f64,
                                 );
                             }
-                            let mut file = match r.src.try_clone() {
-                                Ok(f) => f,
-                                Err(_) => {
-                                    return SeekOut::WarnPos(
-                                        "seek on a gzfile connection returned an internal error".into(),
-                                        pos as f64,
-                                    );
-                                }
-                            };
-                            let _ = file.seek(std::io::SeekFrom::Start(0));
-                            *r = GzReader::new(file, GzKind::File, true);
+                            r.reset();
                         }
                         let mut skip = target.saturating_sub(r.out_pos);
                         let mut scratch = [0u8; 4096];
@@ -3770,7 +3849,7 @@ struct GzReader<R> {
     end: usize,
     src_eof: bool,
     ferror: bool,
-    inflate: Decompress,
+    inflate: PooledDecompress,
     crc: Crc,
     transparent: bool,
     allow: bool,
@@ -3794,7 +3873,12 @@ struct GzReader<R> {
 }
 
 impl<R: GzSrc> GzReader<R> {
+    #[cfg(test)]
     fn new(src: R, kind: GzKind, allow: bool) -> GzReader<R> {
+        Self::new_pooled(src, kind, allow, None)
+    }
+
+    fn new_pooled(src: R, kind: GzKind, allow: bool, pool: Option<GzDecompressPool>) -> GzReader<R> {
         GzReader {
             src,
             kind,
@@ -3803,7 +3887,7 @@ impl<R: GzSrc> GzReader<R> {
             end: 0,
             src_eof: false,
             ferror: false,
-            inflate: Decompress::new(false),
+            inflate: PooledDecompress::acquire(pool),
             crc: Crc::new(),
             transparent: false,
             allow,
@@ -3819,6 +3903,37 @@ impl<R: GzSrc> GzReader<R> {
             stale: false,
             out_pos: 0,
         }
+    }
+
+    /// Reset a `GzReader` after rewinding its source while reusing its
+    /// `Decompress` instance and scratch buffers in place.
+    fn reset(&mut self) {
+        self.pos = 0;
+        self.end = 0;
+        self.src_eof = false;
+        self.ferror = false;
+        self.inflate.reset(false);
+        self.crc = Crc::new();
+        self.transparent = false;
+        self.started = false;
+        self.z_err = Zerr::Ok;
+        self.obuf.clear();
+        self.opos = 0;
+        self.oend = 0;
+        self.ahead = None;
+        self.pending_src = None;
+        self.partial = None;
+        self.inflate_init = true;
+        self.stale = false;
+        self.out_pos = 0;
+    }
+
+    /// Rewind a `GzReader` onto a fresh source while reusing its `Decompress`
+    /// instance and scratch buffers in place.
+    #[cfg(test)]
+    fn reset_with_src(&mut self, src: R) {
+        self.src = src;
+        self.reset();
     }
 
     /// One read of the source into `buf[at..]`: `fread`'s count (a failed
@@ -5330,13 +5445,14 @@ pub fn open_with_mode(cx: &mut Cx, n: i32, mode: &str) -> RResult<bool> {
     let allow_intr = !cx.interrupts_suspended();
     let temp_dir = cx.temp_dir();
     let utf8locale = cx.locale().utf8;
+    let gz_pool = table(cx).gz_pool();
     let (old, id) = with_conn(cx, n, |c| {
         let old = c.mode();
         let id = c.id;
         c.set_mode(mode);
         (old, id)
     })?;
-    let r = run_open(cx, n, |c| open_conn(c, allow_intr, temp_dir.as_deref(), utf8locale))?;
+    let r = run_open(cx, n, |c| open_conn(c, allow_intr, temp_dir.as_deref(), utf8locale, Some(&gz_pool)))?;
     match r {
         // strcpy(con->mode, mode) after the open: an open that is left or
         // refused leaves `mode` set; one whose handler closed the
@@ -5474,7 +5590,10 @@ fn checked_open(cx: &mut Cx, ncon: usize) -> RResult<()> {
             let allow_intr = !cx.interrupts_suspended();
             let temp_dir = cx.temp_dir();
             let utf8locale = cx.locale().utf8;
-            let res = with_conn(cx, ncon as i32, |c| open_conn(c, allow_intr, temp_dir.as_deref(), utf8locale))?;
+            let gz_pool = table(cx).gz_pool();
+            let res = with_conn(cx, ncon as i32, |c| {
+                open_conn(c, allow_intr, temp_dir.as_deref(), utf8locale, Some(&gz_pool))
+            })?;
             if res.is_err() && allow_intr && robigo_rtcore::sigint_pending() {
                 if let Err(e) = cx.check_user_interrupt() {
                     let _ = con_destroy(cx, ncon);
@@ -5749,10 +5868,11 @@ fn switch_or_tee_stdout(cx: &mut Cx, icon: i32, close_on_exit: bool, tee: bool) 
             let allow_intr = !cx.interrupts_suspended();
             let temp_dir = cx.temp_dir();
             let utf8locale = cx.locale().utf8;
+            let gz_pool = table(cx).gz_pool();
             let (open_res, canwrite_after, iconv_err) = with_conn(cx, icon, |c| {
                 let saved_mode = c.mode();
                 c.set_mode("wt");
-                let r = open_conn(c, allow_intr, temp_dir.as_deref(), utf8locale);
+                let r = open_conn(c, allow_intr, temp_dir.as_deref(), utf8locale, Some(&gz_pool));
                 c.set_mode(&saved_mode);
                 let cw = c.canwrite();
                 let ie = c.iconv_err.take();
@@ -6261,7 +6381,8 @@ pub fn do_open(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out:
     let allow_intr = !cx.interrupts_suspended();
     let temp_dir = cx.temp_dir();
     let utf8locale = cx.locale().utf8;
-    let open_res = run_open(cx, i, |c| open_conn(c, allow_intr, temp_dir.as_deref(), utf8locale))?;
+    let gz_pool = table(cx).gz_pool();
+    let open_res = run_open(cx, i, |c| open_conn(c, allow_intr, temp_dir.as_deref(), utf8locale, Some(&gz_pool)))?;
     if open_res.is_ok()
         && let Some(m) = with_conn(cx, i, |c| c.iconv_err.take())?
     {
@@ -7069,7 +7190,8 @@ pub fn do_gzcon(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
         let allow_intr = !cx.interrupts_suspended();
         let temp_dir = cx.temp_dir();
         let utf8locale = cx.locale().utf8;
-        let r = with_conn(cx, icon, |c| gzcon_open(c, allow_intr, temp_dir.as_deref(), utf8locale))?;
+        let gz_pool = table(cx).gz_pool();
+        let r = with_conn(cx, icon, |c| gzcon_open(c, allow_intr, temp_dir.as_deref(), utf8locale, Some(&gz_pool)))?;
         finish_open(cx, icon)?;
         if let Err((w, true)) = r {
             cx.warning(&w)?;
@@ -7115,7 +7237,8 @@ pub fn open(cx: &mut Cx, n: i32) -> RResult<bool> {
     let allow_intr = !cx.interrupts_suspended();
     let temp_dir = cx.temp_dir();
     let utf8locale = cx.locale().utf8;
-    let r = run_open(cx, n, |c| open_conn(c, allow_intr, temp_dir.as_deref(), utf8locale))?;
+    let gz_pool = table(cx).gz_pool();
+    let r = run_open(cx, n, |c| open_conn(c, allow_intr, temp_dir.as_deref(), utf8locale, Some(&gz_pool)))?;
     match r {
         Ok(()) => Ok(true),
         Err(w) => {
@@ -7841,6 +7964,139 @@ mod gz_reader_tests {
         let mut r = GzReader::new(ThenNeg(gz(b"abc")[..10].to_vec(), false), GzKind::Con, true);
         assert!(matches!(r.check_header().unwrap(), super::Header::Ok));
         assert_eq!(r.read(&mut b).unwrap(), GzStep::Whole(u32::MAX as usize));
+    }
+
+    #[test]
+    fn pooled_decompress_handles_sequential_error_and_nested_reads() {
+        let pool: super::GzDecompressPool = std::rc::Rc::new(std::cell::Cell::new(None));
+        let drain = |r: &mut Reader| -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut buf = [0u8; 257];
+            loop {
+                match r.read(&mut buf).unwrap() {
+                    GzStep::Done(0) => break,
+                    GzStep::Done(n) => out.extend_from_slice(&buf[..n]),
+                    st => panic!("unexpected step: {st:?}"),
+                }
+            }
+            out
+        };
+        let pool_has_cached = |p: &super::GzDecompressPool| -> bool {
+            let v = p.take();
+            let has = v.is_some();
+            p.set(v);
+            has
+        };
+
+        let payload_a: Vec<u8> = (0..40_000u32).map(|i| ((i * 13 + 5) % 251) as u8).collect();
+        let payload_b: Vec<u8> = (0..25_000u32).map(|i| ((i * 31 + 17) % 241) as u8).collect();
+        let payload_c: Vec<u8> = b"concatenated-gzip-member-test-payload-0123456789".repeat(200);
+
+        // 1. First sequential read allocates and returns the decompressor to the pool on drop.
+        assert!(!pool_has_cached(&pool));
+        {
+            let mut r = GzReader::new_pooled(Cursor::new(gz(&payload_a)), GzKind::File, true, Some(pool.clone()));
+            assert!(!pool_has_cached(&pool));
+            assert_eq!(drain(&mut r), payload_a);
+        }
+        assert!(pool_has_cached(&pool), "dropping GzReader must return Decompress to pool");
+
+        // 2. Second sequential read checks out the cached decompressor (emptying the pool)
+        //    and resets EOF state cleanly, including across concatenated members.
+        {
+            let stream = [gz(&payload_c[..500]), gz(&payload_c[500..])].concat();
+            let mut r = GzReader::new_pooled(Cursor::new(stream), GzKind::File, true, Some(pool.clone()));
+            assert!(!pool_has_cached(&pool), "sequential GzReader must reuse pooled Decompress");
+            assert_eq!(r.inflate.total_in(), 0);
+            assert_eq!(r.inflate.total_out(), 0);
+            assert_eq!(drain(&mut r), payload_c);
+        }
+        assert!(pool_has_cached(&pool));
+
+        // 3. Corrupted stream hitting Zerr::DataError returns an errored decompressor;
+        //    subsequent reuse must reset error state cleanly.
+        {
+            let mut bad =
+                GzReader::new_pooled(Cursor::new(stored_then_bad(b"prefix")), GzKind::File, true, Some(pool.clone()));
+            assert!(!pool_has_cached(&pool));
+            let (_n, warns) = read(&mut bad, 1024);
+            assert!(
+                bad.z_err() == Zerr::DataError || warns.iter().any(|(_, z)| *z == Zerr::DataError),
+                "expected DataError on corrupted deflate stream"
+            );
+        }
+        assert!(pool_has_cached(&pool));
+        {
+            let mut r = GzReader::new_pooled(Cursor::new(gz(&payload_b)), GzKind::File, true, Some(pool.clone()));
+            assert!(!pool_has_cached(&pool));
+            assert_eq!(drain(&mut r), payload_b);
+        }
+        assert!(pool_has_cached(&pool));
+
+        // 4. Mid-stream abort (never reaching EOF) resets cleanly on reuse.
+        {
+            let mut partial = GzReader::new_pooled(Cursor::new(gz(&payload_a)), GzKind::File, true, Some(pool.clone()));
+            let mut head = [0u8; 64];
+            assert_eq!(partial.read(&mut head).unwrap(), GzStep::Done(64));
+            assert_eq!(&head, &payload_a[..64]);
+        }
+        assert!(pool_has_cached(&pool));
+        {
+            let mut r = GzReader::new_pooled(Cursor::new(gz(&payload_a)), GzKind::File, true, Some(pool.clone()));
+            assert_eq!(drain(&mut r), payload_a);
+        }
+        assert!(pool_has_cached(&pool));
+
+        // 5. Nested / reentrant readers sharing one pool: outer checks out the pooled
+        //    instance, inner allocates a fresh temporary without panicking or aliasing,
+        //    and interleaved reads produce byte-identical outputs for both.
+        {
+            let mut outer = GzReader::new_pooled(Cursor::new(gz(&payload_a)), GzKind::File, true, Some(pool.clone()));
+            assert!(!pool_has_cached(&pool));
+            let mut inner = GzReader::new_pooled(Cursor::new(gz(&payload_b)), GzKind::File, true, Some(pool.clone()));
+            assert!(!pool_has_cached(&pool));
+
+            let mut got_a = Vec::new();
+            let mut got_b = Vec::new();
+            let mut ba = [0u8; 509];
+            let mut bb = [0u8; 313];
+            let mut done_a = false;
+            let mut done_b = false;
+            while !done_a || !done_b {
+                if !done_a {
+                    match outer.read(&mut ba).unwrap() {
+                        GzStep::Done(0) => done_a = true,
+                        GzStep::Done(n) => got_a.extend_from_slice(&ba[..n]),
+                        st => panic!("outer unexpected step: {st:?}"),
+                    }
+                }
+                if !done_b {
+                    match inner.read(&mut bb).unwrap() {
+                        GzStep::Done(0) => done_b = true,
+                        GzStep::Done(n) => got_b.extend_from_slice(&bb[..n]),
+                        st => panic!("inner unexpected step: {st:?}"),
+                    }
+                }
+            }
+            assert_eq!(got_a, payload_a);
+            assert_eq!(got_b, payload_b);
+            drop(inner);
+            assert!(pool_has_cached(&pool), "inner drop returns its Decompress to pool");
+            // Backward reset_with_src reuses outer's Decompress in place.
+            outer.reset_with_src(Cursor::new(gz(&payload_c)));
+            assert_eq!(drain(&mut outer), payload_c);
+        }
+        assert!(pool_has_cached(&pool), "pool stays valid after nested drops");
+
+        // 6. Clearing the pool releases the cached Decompress; subsequent reads
+        //    allocate cleanly and repopulate it.
+        pool.set(None);
+        assert!(!pool_has_cached(&pool));
+        {
+            let mut r = GzReader::new_pooled(Cursor::new(gz(&payload_a)), GzKind::File, true, Some(pool.clone()));
+            assert_eq!(drain(&mut r), payload_a);
+        }
+        assert!(pool_has_cached(&pool));
     }
 }
 
