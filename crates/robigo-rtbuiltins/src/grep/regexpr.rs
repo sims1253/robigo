@@ -434,8 +434,7 @@ fn regexpr(cx: &Cx, p0: Char<'_>, xs: &[Char<'_>], o: Opts, rep: &mut Report) ->
         } else {
             let cflags = tre::REG_EXTENDED | if igcase { tre::REG_ICASE } else { 0 };
             Matcher::Tre(
-                Regex::new_bytes(&spat, cflags, crate::text::ctype(loc))
-                    .map_err(|e| tre_fail(e, Some(&String::from_utf8_lossy(&spat)), rep))?,
+                Regex::new_bytes(&spat, cflags, crate::text::ctype(loc)).map_err(|e| tre_fail(e, Some(&spat), rep))?,
             )
         }
     };
@@ -850,7 +849,7 @@ fn regexec(
         }
     }
     let regcomp_error = |e: tre::Error| match e {
-        tre::Error::Status(s) => Fail::Error(format!("regcomp error: '{}'", s.message())),
+        tre::Error::Status(s) => Fail::error(format!("regcomp error: '{}'", s.message())),
         e => super::exec_fail(e),
     };
     let ctype = crate::text::ctype(loc);
@@ -874,7 +873,7 @@ fn regexec(
             elts.push(GElt::Na);
             continue;
         }
-        let invalid = || Fail::Error(format!("input string {} is invalid in this locale", i + 1));
+        let invalid = || Fail::error(format!("input string {} is invalid in this locale", i + 1));
         let rc = if use_bytes {
             tre_exec_with(&re, Subj::Bytes(xi.bytes()), &mut pm, 0, &mut scratch)?
         } else if use_wc {

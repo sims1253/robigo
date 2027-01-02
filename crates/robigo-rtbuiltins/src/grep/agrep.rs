@@ -196,7 +196,7 @@ fn amatch_compile(
     sep: &str,
 ) -> Result<Regex, Fail> {
     let map_err = |e: tre::Error| match e {
-        tre::Error::Status(s) => Fail::Error(format!("regcomp error:{sep}'{}'", s.message())),
+        tre::Error::Status(s) => Fail::error(format!("regcomp error:{sep}'{}'", s.message())),
         other => exec_fail(other),
     };
     if let Some(w) = pat_wide {

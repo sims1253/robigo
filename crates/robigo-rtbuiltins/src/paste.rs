@@ -125,12 +125,37 @@ pub fn do_paste<const CODE: u8>(
                 elts.push(Some(r));
                 len
             } else {
-                match Strings::check_and_len(cx, elt(cx, x, j)) {
-                    Ok(n) => n,
-                    Err(e @ (Uncoercible::Type(_) | Uncoercible::Env | Uncoercible::Deparse(_))) => {
-                        return Err(cx.error(&e.message()));
+                let (ty, has_attr) = {
+                    let xj = elt(cx, x, j);
+                    (xj.sexptype(), crate::attrib::has_attrib(xj))
+                };
+                let eager_dec_warn =
+                    (ty == CPLXSXP || (ty == REALSXP && has_attr)) && cx.decimal_mark_warning(&cx.out_dec()).is_some();
+                if eager_dec_warn {
+                    let xj = s.root(cx, elt(cx, x, j));
+                    let r = s.capture(cx, |cx, o| crate::coerce::vector::atomic_to_strings(cx, xj, false, o))?;
+                    let len = r.bind(cx).len().unwrap_or(0);
+                    let h = match held {
+                        Some(h) => h,
+                        None => {
+                            let h = s.capture(cx, |cx, o| {
+                                cx.build(o, |cx| Ok(cx.alloc_vector::<Ref<'_>>(nx)?.finish().into()))
+                            })?;
+                            held = Some(h);
+                            h
+                        }
+                    };
+                    cx.owned_list(h)?.set(j, r);
+                    elts.push(Some(r));
+                    len
+                } else {
+                    match Strings::check_and_len(cx, elt(cx, x, j)) {
+                        Ok(n) => n,
+                        Err(e @ (Uncoercible::Type(_) | Uncoercible::Env | Uncoercible::Deparse(_))) => {
+                            return Err(cx.error(&e.message()));
+                        }
+                        Err(Uncoercible::NotYet(what)) => return Err(not_yet(cx, Some(call), what)),
                     }
-                    Err(Uncoercible::NotYet(what)) => return Err(not_yet(cx, Some(call), what)),
                 }
             };
             if elts.len() == j {
@@ -144,6 +169,30 @@ pub fn do_paste<const CODE: u8>(
         }
         if (recycle0 && has0) || maxlen == 0 {
             return zero(cx, do_collapse, out);
+        }
+        // R: paste.c:do_paste — bare REALSXP arguments are lazily coerced via
+        // `deferred_string` and expanded on element access; when `OutDec`
+        // warns, coerce them here under `&mut Cx` so every non-NA element
+        // emits `EncodeRealDrop0`'s decimal-mark warning against this call.
+        if cx.decimal_mark_warning(&cx.out_dec()).is_some() {
+            for (j, slot) in elts.iter_mut().enumerate() {
+                if slot.is_none() && elt(cx, x, j).sexptype() == REALSXP {
+                    let xj = s.root(cx, elt(cx, x, j));
+                    let r = s.capture(cx, |cx, o| crate::coerce::vector::atomic_to_strings(cx, xj, false, o))?;
+                    let h = match held {
+                        Some(h) => h,
+                        None => {
+                            let h = s.capture(cx, |cx, o| {
+                                cx.build(o, |cx| Ok(cx.alloc_vector::<Ref<'_>>(nx)?.finish().into()))
+                            })?;
+                            held = Some(h);
+                            h
+                        }
+                    };
+                    cx.owned_list(h)?.set(j, r);
+                    *slot = Some(r);
+                }
+            }
         }
         let too_long = || Diag::error("result would exceed 2^31-1 bytes");
         if do_collapse {
@@ -298,20 +347,62 @@ pub fn do_filepath(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, o
                 elts.push(Some(r));
                 r.bind(cx).len().unwrap_or(0)
             } else {
-                let n = match Strings::check_and_len(cx, elt(cx, x, j)) {
-                    Ok(n) => n,
-                    Err(e @ (Uncoercible::Type(_) | Uncoercible::Env | Uncoercible::Deparse(_))) => {
-                        return Err(cx.error(&e.message()));
-                    }
-                    Err(Uncoercible::NotYet(what)) => return Err(not_yet(cx, Some(call), what)),
+                let (ty, has_attr) = {
+                    let xj = elt(cx, x, j);
+                    (xj.sexptype(), crate::attrib::has_attrib(xj))
                 };
-                elts.push(None);
-                n
+                if (ty == CPLXSXP || (ty == REALSXP && has_attr)) && cx.decimal_mark_warning(&cx.out_dec()).is_some() {
+                    let xj = s.root(cx, elt(cx, x, j));
+                    let r = s.capture(cx, |cx, o| crate::coerce::vector::atomic_to_strings(cx, xj, false, o))?;
+                    let h = match held {
+                        Some(h) => h,
+                        None => {
+                            let h = s.capture(cx, |cx, o| {
+                                cx.build(o, |cx| Ok(cx.alloc_vector::<Ref<'_>>(nx)?.finish().into()))
+                            })?;
+                            held = Some(h);
+                            h
+                        }
+                    };
+                    cx.owned_list(h)?.set(j, r);
+                    elts.push(Some(r));
+                    r.bind(cx).len().unwrap_or(0)
+                } else {
+                    let n = match Strings::check_and_len(cx, elt(cx, x, j)) {
+                        Ok(n) => n,
+                        Err(e @ (Uncoercible::Type(_) | Uncoercible::Env | Uncoercible::Deparse(_))) => {
+                            return Err(cx.error(&e.message()));
+                        }
+                        Err(Uncoercible::NotYet(what)) => return Err(not_yet(cx, Some(call), what)),
+                    };
+                    elts.push(None);
+                    n
+                }
             };
             if len == 0 {
                 return empty(cx, out);
             }
             maxlen = maxlen.max(len);
+        }
+        if cx.decimal_mark_warning(&cx.out_dec()).is_some() {
+            for (j, slot) in elts.iter_mut().enumerate() {
+                if slot.is_none() && elt(cx, x, j).sexptype() == REALSXP {
+                    let xj = s.root(cx, elt(cx, x, j));
+                    let r = s.capture(cx, |cx, o| crate::coerce::vector::atomic_to_strings(cx, xj, false, o))?;
+                    let h = match held {
+                        Some(h) => h,
+                        None => {
+                            let h = s.capture(cx, |cx, o| {
+                                cx.build(o, |cx| Ok(cx.alloc_vector::<Ref<'_>>(nx)?.finish().into()))
+                            })?;
+                            held = Some(h);
+                            h
+                        }
+                    };
+                    cx.owned_list(h)?.set(j, r);
+                    *slot = Some(r);
+                }
+            }
         }
         let loc = cx.locale();
         let utf8_locale = loc.utf8;

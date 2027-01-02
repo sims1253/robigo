@@ -77,13 +77,37 @@ pub fn lgl_string(x: i32) -> Option<&'static [u8]> {
 
 // R: coerce.c:StringFromComplex
 pub fn complex_string_scipen(out: &mut Vec<u8>, x: robigo_rtcore::Rcomplex, dec: &[u8], scipen: i32) -> bool {
+    complex_string_scipen_parts(out, x, dec, dec, scipen)
+}
+
+// R: coerce.c:StringFromComplex, printutils.c:EncodeComplex
+pub fn complex_string_scipen_parts(
+    out: &mut Vec<u8>,
+    x: robigo_rtcore::Rcomplex,
+    dec_r: &[u8],
+    dec_i: &[u8],
+    scipen: i32,
+) -> bool {
     let pp = PrintParams { digits: 15, scipen, ..PrintParams::DEFAULT };
     let (fr, fi) = num::format_complex(&[(x.r, x.i)], 0, &pp);
     if robigo_text::is_na(x.r) || robigo_text::is_na(x.i) {
         return false;
     }
-    num::encode_complex(out, (x.r, x.i), fr, fi, dec, &pp);
+    num::encode_complex_parts(out, (x.r, x.i), fr, fi, dec_r, dec_i, &pp);
     true
+}
+
+/// Number of `EncodeReal0` / `EncodeRealDrop0` decimal-mark warnings GNU R's
+/// `StringFromReal` / `StringFromComplex` emit for element `i` of atomic `v`.
+pub fn decimal_mark_warns_for_elem(v: Ref<'_>, i: usize) -> usize {
+    match v.view() {
+        View::Real(x) => usize::from(!robigo_text::is_na(x.get(i))),
+        View::Cplx(x) => {
+            let z = x.get(i);
+            if robigo_text::is_na(z.r) || robigo_text::is_na(z.i) { 0 } else { 2 }
+        }
+        _ => 0,
+    }
 }
 
 // R: coerce.c:StringFromRaw

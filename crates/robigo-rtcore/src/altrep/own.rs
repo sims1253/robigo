@@ -692,6 +692,9 @@ impl Cx {
                     if robigo_text::is_na(v) {
                         return Ok(cx.na_string().as_ref().sexp());
                     }
+                    if let Some(m) = cx.decimal_mark_warning(&dec) {
+                        cx.warning(m)?;
+                    }
                     let mut buf = Vec::with_capacity(32);
                     format_real_scipen(&mut buf, v, &dec, scipen);
                     let enc = if buf.is_ascii() { crate::Encoding::Native } else { crate::Encoding::Utf8 };
@@ -731,7 +734,7 @@ impl Cx {
             let dec = deferred_info_outdec(info);
             (arg.needs_rooted_altrep(), arg.sexptype(), scipen, dec)
         };
-        if arg_rooted {
+        if arg_rooted || (arg_ty == REALSXP && self.decimal_mark_warning(&dec).is_some()) {
             let ans =
                 s.capture(self, |cx, o| cx.build(o, |cx| Ok(cx.alloc_vector::<crate::Char<'_>>(n)?.finish().into())))?;
             self.fill_deferred_string(x, n, ans)?;

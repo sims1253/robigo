@@ -383,6 +383,7 @@ pub struct Isolate {
     pub(crate) warn_partial_match_dollar: Cell<bool>,
     pub(crate) out_dec: Cell<OutDec>,
     pub(crate) scipen: Cell<i32>,
+    pub(crate) pcre_use_jit: Cell<bool>,
     #[persist(rebuild = "Cell::new(false)")]
     pub(crate) has_name_cache: Cell<bool>,
     #[persist(rebuild = "Cell::new(false)")]
@@ -1655,6 +1656,27 @@ impl Cx {
         self.iso().scipen.set(scipen);
     }
 
+    pub fn pcre_use_jit(&self) -> bool {
+        self.iso().pcre_use_jit.get()
+    }
+
+    pub fn set_pcre_use_jit(&mut self, on: bool) {
+        self.iso().pcre_use_jit.set(on);
+    }
+
+    /// `EncodeReal0` / `EncodeRealDrop0`'s decimal-mark width warning for `dec`
+    /// under this isolate's `LC_CTYPE` locale (`None` for `"."` or any 1-wide mark).
+    // R: printutils.c:EncodeReal0, EncodeRealDrop0
+    #[inline]
+    pub fn decimal_mark_warning(&self, dec: &[u8]) -> Option<&'static str> {
+        if dec == b"." {
+            return None;
+        }
+        let locale = if self.locale().utf8 { robigo_text::Locale::Utf8 } else { robigo_text::Locale::C };
+        let pp = robigo_text::PrintParams { locale, ..robigo_text::PrintParams::DEFAULT };
+        robigo_text::num::decimal_mark_warning(dec, &pp)
+    }
+
     #[inline(always)]
     pub fn no_inplace(&self) -> bool {
         self.iso().no_inplace.get()
@@ -2415,6 +2437,7 @@ impl OwnedIsolate {
             warn_partial_match_dollar: Cell::new(false),
             out_dec: Cell::new(OutDec::from_bytes(b".")),
             scipen: Cell::new(0),
+            pcre_use_jit: Cell::new(true),
             has_name_cache: Cell::new(false),
             has_attr_cache: Cell::new(false),
             index_cache: std::cell::RefCell::new(crate::index_cache::IndexCache::new()),

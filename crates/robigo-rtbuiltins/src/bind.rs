@@ -413,6 +413,9 @@ fn string_answer(
             }
         });
     }
+    if !all_str && n > 0 && cx.decimal_mark_warning(&cx.out_dec()).is_some() {
+        return string_answer_streaming(cx, call, input, n, out);
+    }
     cx.fill_strings(out, n, |cx, fill| {
         let start = fill.start();
         let mut k = 0usize;
@@ -450,6 +453,68 @@ fn string_answer(
                 Ok(Err(Diag::error_call(Some(call), format!("type '{t}' is unimplemented in '{who}'"))))
             }
         }
+    })
+}
+
+/// Cold streaming path for `StringAnswer` when `OutDec` triggers
+/// `decimal_mark_warning`: coerces `REALSXP`/`CPLXSXP` leaves via
+/// `atomic_to_strings` under `&mut Cx` so warnings match GNU R's
+/// `StringFromReal`/`StringFromComplex`.
+// R: bind.c:StringAnswer
+#[cold]
+#[inline(never)]
+fn string_answer_streaming(cx: &mut Cx, call: Root<'_>, input: BindInput<'_>, n: usize, out: Out<'_>) -> RResult<()> {
+    let res = out.root();
+    cx.build(out, |cx| Ok(cx.alloc_vector::<Char<'_>>(n)?.finish().into()))?;
+    cx.scope(|cx, s| {
+        let mut leaf_roots: Vec<Root<'_>> = Vec::new();
+        let collect_res = visit_top::<Fill>(cx, input, &mut |it| {
+            leaves(cx, it.value, &mut |leaf| {
+                if !crate::util::is_vector_atomic(leaf) {
+                    return Err(Fill::Type(type_to_char(leaf), "StringAnswer"));
+                }
+                leaf_roots.push(s.root(cx, leaf));
+                Ok(())
+            })
+        });
+        if let Err(Fill::Type(t, who)) = collect_res {
+            let msg = format!("type '{t}' is unimplemented in '{who}'");
+            return Err(cx.error_call(Some(call), &msg));
+        }
+        let mut k = 0usize;
+        let mut buf = Vec::new();
+        for leaf in leaf_roots {
+            let (ty, len) = {
+                let lv = leaf.bind(cx);
+                (lv.sexptype(), lv.len().unwrap_or(0))
+            };
+            if len == 0 {
+                continue;
+            }
+            if matches!(ty, REALSXP | CPLXSXP) {
+                cx.scope(|cx, t| {
+                    let coerced =
+                        t.capture(cx, |cx, o| crate::coerce::vector::atomic_to_strings(cx, leaf, false, o))?;
+                    for i in 0..len {
+                        let ch = t.root(cx, coerced.bind(cx).as_vector::<Char<'_>>().unwrap().get(i).as_ref());
+                        cx.owned_list(res)?.set(k + i, ch);
+                    }
+                    Ok(())
+                })?;
+            } else {
+                for i in 0..len {
+                    cx.scope(|cx, t| {
+                        let ch = t.capture(cx, |cx, o| {
+                            cx.build(o, |cx| Ok(string_elt(cx, leaf.bind(cx), i, &mut buf)?.into()))
+                        })?;
+                        cx.owned_list(res)?.set(k + i, ch);
+                        Ok(())
+                    })?;
+                }
+            }
+            k += len;
+        }
+        Ok(())
     })
 }
 

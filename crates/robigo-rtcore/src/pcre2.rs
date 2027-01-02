@@ -113,10 +113,13 @@ impl Regex {
 
     /// `pcre2_jit_compile`. After an error the pattern still matches, with
     /// PCRE2's interpreter.
+    // R: grep.c:450 — GNU R passes options = 0 (not PCRE2_JIT_COMPLETE),
+    // which leaves PCRE2 in interpreter mode where patterns like `(?R)?a`
+    // diagnose `nested recursion at the same subject position`.
     pub fn jit_compile(&mut self) -> Result<(), Error> {
         // SAFETY: `code` is a live compiled pattern, and `&mut self` says no
         // `Matcher` is using it.
-        let rc = unsafe { pcre2_jit_compile_8(self.code.as_ptr(), PCRE2_JIT_COMPLETE) };
+        let rc = unsafe { pcre2_jit_compile_8(self.code.as_ptr(), 0) };
         if rc == 0 { Ok(()) } else { Err(Error(rc)) }
     }
 
@@ -543,6 +546,15 @@ mod tests {
         let mut small = b.matcher(Some(&small_context));
         assert_eq!(small.match_at(Subject::Bytes(b"abb"), 0, false), Ok(true));
         assert_eq!(ma.match_at(Subject::Bytes(&deep), 0, false), Ok(true));
+    }
+
+    #[test]
+    fn nested_recursion_at_same_position_is_diagnosed() {
+        let re = compile(b"(?R)?a", false);
+        let context = MatchContext::new(STACK);
+        let mut m = re.matcher(Some(&context));
+        let err = m.match_at(Subject::Bytes(b"a"), 0, false).unwrap_err();
+        assert_eq!(err.message(), "nested recursion at the same subject position");
     }
 
     #[test]

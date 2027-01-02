@@ -271,26 +271,37 @@ pub fn do_nchar(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out:
         ty != NcharType::Width
     };
     let loc = cx.locale();
-    // allocVector(INTSXP, len), then the counts into it: an element GNU R
-    // cannot count ends the attempt with its error, raised after it
-    cx.build_with(out, |cx| {
-        let v = Strings::of(cx, x.bind(cx)).expect("robigo: checked");
-        let mut r = cx.alloc_vector::<i32>(v.len())?;
-        for (i, slot) in r.as_mut_slice().iter_mut().enumerate() {
-            let res = match v.get_ascii(i) {
-                Some((s, ascii)) => r_nchar_with_ascii(Some(s), Some(ascii), ty, allow_na, keep_na, loc),
-                None => r_nchar_with_ascii(None, None, ty, allow_na, keep_na, loc),
+    // R: character.c:do_nchar coerces non-character inputs to STRSXP before
+    // measuring; when `OutDec` warns, coerce REALSXP/CPLXSXP eagerly under
+    // `&mut Cx` so `EncodeRealDrop0`/`EncodeComplex` warnings fire here.
+    cx.scope(|cx, s| {
+        let sx =
+            if matches!(x.bind(cx).sexptype(), REALSXP | CPLXSXP) && cx.decimal_mark_warning(&cx.out_dec()).is_some() {
+                s.capture(cx, |cx, o| crate::coerce::vector::atomic_to_strings(cx, x, false, o))?
+            } else {
+                x
             };
-            match res {
-                // PLANT(A4, value): one more for the first of three strings
-                Nchar::Count(n) => *slot = n + (cfg!(feature = "diff-plant") && v.len() == 3 && i == 0) as i32,
-                e => return Ok(Built::fail(Diag::error(nchar_error(e, ty, i)))),
+        // allocVector(INTSXP, len), then the counts into it: an element GNU R
+        // cannot count ends the attempt with its error, raised after it
+        cx.build_with(out, |cx| {
+            let v = Strings::of(cx, sx.bind(cx)).expect("robigo: checked");
+            let mut r = cx.alloc_vector::<i32>(v.len())?;
+            for (i, slot) in r.as_mut_slice().iter_mut().enumerate() {
+                let res = match v.get_ascii(i) {
+                    Some((s, ascii)) => r_nchar_with_ascii(Some(s), Some(ascii), ty, allow_na, keep_na, loc),
+                    None => r_nchar_with_ascii(None, None, ty, allow_na, keep_na, loc),
+                };
+                match res {
+                    // PLANT(A4, value): one more for the first of three strings
+                    Nchar::Count(n) => *slot = n + (cfg!(feature = "diff-plant") && v.len() == 3 && i == 0) as i32,
+                    e => return Ok(Built::fail(Diag::error(nchar_error(e, ty, i)))),
+                }
             }
-        }
-        let mut a = Attrs::new();
-        names_dim_dimnames(cx, &mut a, x.bind(cx))?;
-        a.apply(cx, &mut r)?;
-        Ok(Built::done(r.finish()))
+            let mut a = Attrs::new();
+            names_dim_dimnames(cx, &mut a, x.bind(cx))?;
+            a.apply(cx, &mut r)?;
+            Ok(Built::done(r.finish()))
+        })
     })
 }
 

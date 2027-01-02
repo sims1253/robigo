@@ -197,10 +197,30 @@ fn finish_relop(
             Ty::Cplx if !matches!(op, RelOp::Eq | RelOp::Ne) => {
                 return Err(cx.error_call(Some(call), "invalid comparison with complex values"));
             }
-            Ty::Str => match string_relop(cx, op, cx_x.bind(cx), cx_y.bind(cx)) {
-                Ok(v) => vals = Some(v),
-                Err(e) => return Err(e.raise(cx, call)),
-            },
+            Ty::Str => {
+                let res = cx.scope(|cx, s| {
+                    let (sx, sy) = if cx.decimal_mark_warning(&cx.out_dec()).is_some() {
+                        let sx = if matches!(cx_x.bind(cx).sexptype(), REALSXP | CPLXSXP) {
+                            s.capture(cx, |cx, o| crate::coerce::vector::atomic_to_strings(cx, cx_x, false, o))?
+                        } else {
+                            cx_x
+                        };
+                        let sy = if matches!(cx_y.bind(cx).sexptype(), REALSXP | CPLXSXP) {
+                            s.capture(cx, |cx, o| crate::coerce::vector::atomic_to_strings(cx, cx_y, false, o))?
+                        } else {
+                            cx_y
+                        };
+                        (sx, sy)
+                    } else {
+                        (cx_x, cx_y)
+                    };
+                    Ok(string_relop(cx, op, sx.bind(cx), sy.bind(cx)))
+                })?;
+                match res {
+                    Ok(v) => vals = Some(v),
+                    Err(e) => return Err(e.raise(cx, call)),
+                }
+            }
             _ => {}
         }
     }
