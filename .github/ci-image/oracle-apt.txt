@@ -2,8 +2,7 @@
 # Debian's own r-base build dependencies that the configuration needs
 # (debian/control of r-base 4.6.2-2, without TeX, Java and X servers), and
 # what the harnesses call inside the image (scripts/corpus.py, R CMD SHLIB
-# for the capi corpus, R CMD INSTALL for cran-purer, and git + valgrind for
-# perf / perf-rt).
+# for the capi corpus, R CMD INSTALL for cran-purer).
 build-essential
 gfortran
 libblas-dev
@@ -35,5 +34,3 @@ ca-certificates
 xz-utils
 unzip
 zip
-git
-valgrind

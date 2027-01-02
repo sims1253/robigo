@@ -1610,8 +1610,11 @@ jobs:
       VALGRIND: valgrind
       PERF_SHARD: ${{ matrix.shard }}
     steps:
-      - name: Shard tag and valgrind version
+      - name: git and valgrind
         run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends git valgrind ca-certificates > /dev/null
           valgrind --version
           echo "SHARD_TAG=$(printf '%s' "$PERF_SHARD" | sed 's|/|of|g')" >> "$GITHUB_ENV"
       - uses: actions/checkout@v7
@@ -1815,7 +1818,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: valgrind
-        run: valgrind --version
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends valgrind > /dev/null
+          valgrind --version
       - uses: ./.github/actions/r-src
       - uses: actions/download-artifact@v8
         with:
