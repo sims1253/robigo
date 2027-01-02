@@ -436,7 +436,7 @@ jobs:
           ROBIGO_RELEASE: nightly-${{ needs.check.outputs.date }}-${{ needs.check.outputs.sha }}
         run: |
           scripts/pgo-build.sh use .robigo/profile/robigo.profdata ${{ matrix.target }}
-          cargo build --release --locked -p robigo-libr --target ${{ matrix.target }}
+          scripts/pgo-build.sh -p robigo-libr use .robigo/profile/robigo.profdata ${{ matrix.target }}
           python3 scripts/check-exports.py --binary "target/${{ matrix.target }}/release/librobigo_libr.so" --target libr --stats
       - uses: ./.github/actions/r-src
       - uses: ./.github/actions/rlapack-cache
