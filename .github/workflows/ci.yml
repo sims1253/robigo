@@ -277,12 +277,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       # names.c's columns: the rows' arity and kind come from GNU R's sources
-      - uses: actions/cache/restore@v6
-        with:
-          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
-          key: r-4.6.2-tarball
-      - name: GNU R 4.6.2 sources
-        run: scripts/r-src.sh
+      - uses: ./.github/actions/r-src
       - name: The records' cache key
         id: key
         run: |
@@ -342,23 +337,11 @@ jobs:
       - uses: ./.github/actions/setup
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: rt
+          shared-key: rt
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # GNU R 4.6.2's pinned sources: robigo-rt binds base's R code from
-      # them (crates/robigo-rt/src/base.rs). The tarball is cached;
-      # scripts/r-src.sh checks its sha256 and extracts it.
-      - uses: actions/cache/restore@v6
-        id: rsrc462
+      - uses: ./.github/actions/r-src
         with:
-          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
-          key: r-4.6.2-tarball
-      - name: GNU R 4.6.2 sources
-        run: scripts/r-src.sh
-      - uses: actions/cache/save@v6
-        if: github.ref == 'refs/heads/main' && steps.rsrc462.outputs.cache-hit != 'true'
-        with:
-          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
-          key: r-4.6.2-tarball
+          save: "true"
       - uses: ./.github/actions/rlapack-cache
       - name: rt-ci.py, shard modes
         env:
@@ -412,12 +395,7 @@ jobs:
         with:
           key: rt-crate-modes
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/cache/restore@v6
-        with:
-          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
-          key: r-4.6.2-tarball
-      - name: GNU R 4.6.2 sources
-        run: scripts/r-src.sh
+      - uses: ./.github/actions/r-src
       - uses: ./.github/actions/rlapack-cache
       - name: rt-ci.py, shard crate-modes
         env:
@@ -501,18 +479,10 @@ jobs:
       - uses: ./.github/actions/setup
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: rt
+          shared-key: rt
           # (rt saves this cache; two jobs saving one key would race)
           save-if: false
-      # GNU R 4.6.2's pinned sources: robigo-rt binds base's R code from
-      # them (crates/robigo-rt/src/base.rs). The tarball is cached;
-      # scripts/r-src.sh checks its sha256 and extracts it.
-      - uses: actions/cache/restore@v6
-        with:
-          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
-          key: r-4.6.2-tarball
-      - name: GNU R 4.6.2 sources
-        run: scripts/r-src.sh
+      - uses: ./.github/actions/r-src
       - uses: ./.github/actions/rlapack-cache
       - name: rt-ci.py, shard jit
         env:
@@ -547,19 +517,10 @@ jobs:
       - uses: ./.github/actions/setup
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: rt
+          shared-key: rt
           # (rt saves this cache; two jobs saving one key would race)
           save-if: false
-      # GNU R 4.6.2's pinned sources: robigo-rt binds base's R code from
-      # them (crates/robigo-rt/src/base.rs). The tarball is cached;
-      # scripts/r-src.sh checks its sha256 and extracts it.
-      - uses: actions/cache/restore@v6
-        id: rsrc462
-        with:
-          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
-          key: r-4.6.2-tarball
-      - name: GNU R 4.6.2 sources
-        run: scripts/r-src.sh
+      - uses: ./.github/actions/r-src
       - uses: ./.github/actions/rlapack-cache
       - name: rt-ci.py, shard crate-torture
         run: python3 scripts/rt-ci.py --shard crate-torture
@@ -581,14 +542,9 @@ jobs:
       - uses: ./.github/actions/setup
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: rt
+          shared-key: rt
           save-if: false
-      - uses: actions/cache/restore@v6
-        with:
-          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
-          key: r-4.6.2-tarball
-      - name: GNU R 4.6.2 sources
-        run: scripts/r-src.sh
+      - uses: ./.github/actions/r-src
       - uses: ./.github/actions/rlapack-cache
       - name: rt-ci.py, shard start-torture
         run: python3 scripts/rt-ci.py --shard start-torture
@@ -611,19 +567,10 @@ jobs:
       - uses: ./.github/actions/setup
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: rt
+          shared-key: rt
           # (rt saves this cache; two jobs saving one key would race)
           save-if: false
-      # GNU R 4.6.2's pinned sources: robigo-rt binds base's R code from
-      # them (crates/robigo-rt/src/base.rs). The tarball is cached;
-      # scripts/r-src.sh checks its sha256 and extracts it.
-      - uses: actions/cache/restore@v6
-        id: rsrc462
-        with:
-          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
-          key: r-4.6.2-tarball
-      - name: GNU R 4.6.2 sources
-        run: scripts/r-src.sh
+      - uses: ./.github/actions/r-src
       - uses: ./.github/actions/rlapack-cache
       - name: rt-ci.py, shard gctorture
         env:
@@ -657,16 +604,10 @@ jobs:
       - uses: ./.github/actions/setup
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: rt
+          shared-key: rt
           # (rt saves this cache; two jobs saving one key would race)
           save-if: false
-      - uses: actions/cache/restore@v6
-        id: rsrc462
-        with:
-          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
-          key: r-4.6.2-tarball
-      - name: GNU R 4.6.2 sources
-        run: scripts/r-src.sh
+      - uses: ./.github/actions/r-src
       - uses: ./.github/actions/rlapack-cache
       - name: rt-ci.py, shard gctorture-move
         env:
@@ -704,16 +645,7 @@ jobs:
           key: rt-debug-assertions
           workspaces: ". -> target-debug-assertions"
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # GNU R 4.6.2's pinned sources: robigo-rt binds base's R code from
-      # them (crates/robigo-rt/src/base.rs). The tarball is cached;
-      # scripts/r-src.sh checks its sha256 and extracts it.
-      - uses: actions/cache/restore@v6
-        id: rsrc462
-        with:
-          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
-          key: r-4.6.2-tarball
-      - name: GNU R 4.6.2 sources
-        run: scripts/r-src.sh
+      - uses: ./.github/actions/r-src
       - uses: ./.github/actions/rlapack-cache
       - name: rt-ci.py, shard debug-assertions
         env:
@@ -750,13 +682,7 @@ jobs:
           key: rt-debug-assertions-crates
           workspaces: ". -> target-debug-assertions"
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/cache/restore@v6
-        id: rsrc462
-        with:
-          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
-          key: r-4.6.2-tarball
-      - name: GNU R 4.6.2 sources
-        run: scripts/r-src.sh
+      - uses: ./.github/actions/r-src
       - uses: ./.github/actions/rlapack-cache
       - name: rt-ci.py, shard debug-assertions-crates
         env:
@@ -795,16 +721,7 @@ jobs:
           # of all 8 RT_CRATES' test dependencies on every main push.
           key: rt-release-crate-tests
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # GNU R 4.6.2's pinned sources: robigo-rt binds base's R code from
-      # them (crates/robigo-rt/src/base.rs). The tarball is cached;
-      # scripts/r-src.sh checks its sha256 and extracts it.
-      - uses: actions/cache/restore@v6
-        id: rsrc462
-        with:
-          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
-          key: r-4.6.2-tarball
-      - name: GNU R 4.6.2 sources
-        run: scripts/r-src.sh
+      - uses: ./.github/actions/r-src
       - uses: ./.github/actions/rlapack-cache
       - name: rt-ci.py, shard release-crate-tests
         run: python3 scripts/rt-ci.py --shard release-crate-tests
@@ -827,19 +744,10 @@ jobs:
       - uses: ./.github/actions/setup
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: rt
+          shared-key: rt
           # (rt saves this cache; two jobs saving one key would race)
           save-if: false
-      # GNU R 4.6.2's pinned sources: robigo-rt binds base's R code from
-      # them (crates/robigo-rt/src/base.rs). The tarball is cached;
-      # scripts/r-src.sh checks its sha256 and extracts it.
-      - uses: actions/cache/restore@v6
-        id: rsrc462
-        with:
-          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
-          key: r-4.6.2-tarball
-      - name: GNU R 4.6.2 sources
-        run: scripts/r-src.sh
+      - uses: ./.github/actions/r-src
       - uses: ./.github/actions/rlapack-cache
       - name: rt-ci.py, shard feature-builds
         env:
@@ -872,14 +780,9 @@ jobs:
       - uses: ./.github/actions/setup
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: rt
+          shared-key: rt
           save-if: false
-      - uses: actions/cache/restore@v6
-        with:
-          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
-          key: r-4.6.2-tarball
-      - name: GNU R 4.6.2 sources
-        run: scripts/r-src.sh
+      - uses: ./.github/actions/r-src
       - uses: ./.github/actions/rlapack-cache
       - name: rt-ci.py, shard no-jit
         env:
@@ -927,16 +830,7 @@ jobs:
         run: |
           chmod +x dist/robigo
           tar -xf dist/rt-trees.tar
-      # GNU R 4.6.2's pinned sources: robigo-rt binds base's R code from
-      # them (crates/robigo-rt/src/base.rs). The tarball is cached;
-      # scripts/r-src.sh checks its sha256 and extracts it.
-      - uses: actions/cache/restore@v6
-        id: rsrc462
-        with:
-          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
-          key: r-4.6.2-tarball
-      - name: GNU R 4.6.2 sources
-        run: scripts/r-src.sh
+      - uses: ./.github/actions/r-src
       - uses: ./.github/actions/rlapack-cache
       # A4's GNU R records (builtin-diff-data): rt-ci.py's builtin
       # differential step compares robigo-rt's with them
@@ -983,15 +877,9 @@ jobs:
       - uses: ./.github/actions/setup
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: rt-arm
+          shared-key: rt-arm
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/cache/restore@v6
-        id: rsrc462
-        with:
-          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
-          key: r-4.6.2-tarball
-      - name: GNU R 4.6.2 sources
-        run: scripts/r-src.sh
+      - uses: ./.github/actions/r-src
       - uses: ./.github/actions/rlapack-cache
         with:
           save: "true"
@@ -1193,15 +1081,8 @@ jobs:
       - name: Unpack prebuilt R_HOME database trees
         if: needs.build.result == 'success'
         run: tar -xf dist/rt-trees.tar
-      - uses: actions/cache/restore@v6
+      - uses: ./.github/actions/r-src
         if: needs.build.result == 'success'
-        id: rsrc462
-        with:
-          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
-          key: r-4.6.2-tarball
-      - name: GNU R 4.6.2 sources
-        if: needs.build.result == 'success'
-        run: scripts/r-src.sh
       - name: Wasmtime byte-for-byte conformance (tests/rt + ratcheted tests/r)
         if: needs.build.result == 'success'
         run: |
@@ -1252,18 +1133,9 @@ jobs:
       # GNU R 4.6.2's pinned sources: build .robigo/rt-home and .robigo/rt-home-db
       # using the flipped release `robigo` binary and pack them into dist/rt-trees.tar
       # so downstream jobs unpack them once in ~0.2s.
-      - uses: actions/cache/restore@v6
-        id: rsrc462
+      - uses: ./.github/actions/r-src
         with:
-          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
-          key: r-4.6.2-tarball
-      - name: GNU R 4.6.2 sources
-        run: scripts/r-src.sh
-      - uses: actions/cache/save@v6
-        if: github.ref == 'refs/heads/main' && steps.rsrc462.outputs.cache-hit != 'true'
-        with:
-          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
-          key: r-4.6.2-tarball
+          save: "true"
       - uses: ./.github/actions/rlapack-cache
         with:
           save: "true"
@@ -1348,11 +1220,6 @@ jobs:
             echo "PR changes toolchain/CI image/packing-script inputs; building HEAD^1 from source in the PR image" | tee -a "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          if ! git show -q "$base_sha":crates/robigo-cli/Cargo.toml | grep -q robigo-rtapi; then
-            echo "run_id=" >> "$GITHUB_OUTPUT"
-            echo "HEAD^1 is pre-flip; building HEAD^1 from source" | tee -a "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
           run_id=""
           if ! run_id=$(python3 - "$REPO" "$base_sha" <<'PY'
           import json, subprocess, sys
@@ -1411,9 +1278,11 @@ jobs:
             fi
             echo "hit=false" >> "$GITHUB_OUTPUT"
           fi
-      # Restore rlapack before checking out HEAD^1 so the action exists even on
-      # branches whose base predates .github/actions/rlapack-cache.
+      # Restore rlapack and GNU R 4.6.2 sources before checking out HEAD^1 so
+      # the actions exist even on branches whose base predates them.
       - uses: ./.github/actions/rlapack-cache
+        if: steps.reuse.outputs.hit != 'true'
+      - uses: ./.github/actions/r-src
         if: steps.reuse.outputs.hit != 'true'
       - name: The merge's base
         if: steps.reuse.outputs.hit != 'true'
@@ -1431,27 +1300,13 @@ jobs:
           shared-key: release
           key: ${{ hashFiles('Cargo.lock') }}
           save-if: false
-      - uses: actions/cache/restore@v6
-        if: steps.reuse.outputs.hit != 'true'
-        with:
-          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
-          key: r-4.6.2-tarball
-      - name: GNU R 4.6.2 sources
-        if: steps.reuse.outputs.hit != 'true'
-        run: scripts/r-src.sh
       - name: Build and pack trees for perf
         if: steps.reuse.outputs.hit != 'true'
         run: |
           mkdir -p dist
           target=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
-          if grep -q 'robigo-rtapi' crates/robigo-cli/Cargo.toml; then
-            cargo build --release --locked -p robigo-cli --bin robigo
-            cp "$target/release/robigo" dist/robigo
-          else
-            # Transition for M7 Flip PR: HEAD^1 is pre-flip, compare against HEAD^1's robigo-rt.
-            cargo build --release --locked -p robigo-rtapi --bin robigo-rt
-            cp "$target/release/robigo-rt" dist/robigo
-          fi
+          cargo build --release --locked -p robigo-cli --bin robigo
+          cp "$target/release/robigo" dist/robigo
           python3 "$RUNNER_TEMP/rt-startup.py" --robigo-rt dist/robigo --checkout . --pack-trees dist/rt-trees.tar
           git rev-parse HEAD > dist/BASELINE
       - uses: actions/upload-artifact@v7
@@ -1520,21 +1375,10 @@ jobs:
       - run: |
           chmod +x dist/robigo
           tar -xf dist/rt-trees.tar
-      # GNU R 4.6.2's pinned sources: embedding tests compile GNU R's
-      # tests/Embedding C hosts against them. The tarball is cached;
-      # scripts/r-src.sh checks its sha256 and extracts it.
-      - uses: actions/cache/restore@v6
-        id: rsrc462
+      # Embedding tests compile GNU R's tests/Embedding C hosts against R 4.6.2.
+      - uses: ./.github/actions/r-src
         with:
-          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
-          key: r-4.6.2-tarball
-      - name: GNU R 4.6.2 sources
-        run: scripts/r-src.sh
-      - uses: actions/cache/save@v6
-        if: github.ref == 'refs/heads/main' && steps.rsrc462.outputs.cache-hit != 'true'
-        with:
-          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
-          key: r-4.6.2-tarball
+          save: "true"
       - uses: ./.github/actions/rlapack-cache
       # Build the non-rt workspace crates plus robigo-cli and robigo-heap.
       # The other 7 RT_CRATES (robigo-rtapi, robigo-rt, robigo-rtbuiltins,
@@ -1647,12 +1491,7 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           rust: "false"
-      - uses: actions/cache/restore@v6
-        with:
-          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
-          key: r-4.6.2-tarball
-      - name: GNU R 4.6.2 sources
-        run: scripts/r-src.sh
+      - uses: ./.github/actions/r-src
       - uses: actions/download-artifact@v8
         with:
           name: robigo
@@ -2129,12 +1968,7 @@ jobs:
           apt-get update -qq
           apt-get install -y -qq --no-install-recommends valgrind > /dev/null
           valgrind --version
-      - uses: actions/cache/restore@v6
-        with:
-          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
-          key: r-4.6.2-tarball
-      - name: GNU R 4.6.2 sources
-        run: scripts/r-src.sh
+      - uses: ./.github/actions/r-src
       - uses: actions/download-artifact@v8
         with:
           name: robigo

@@ -118,14 +118,9 @@ jobs:
       - uses: ./.github/actions/setup
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: rt
+          shared-key: rt
           save-if: false
-      - uses: actions/cache/restore@v6
-        with:
-          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
-          key: r-4.6.2-tarball
-      - name: GNU R 4.6.2 sources
-        run: scripts/r-src.sh
+      - uses: ./.github/actions/r-src
       - uses: ./.github/actions/rlapack-cache
       - name: rt conformance, every collection moving everything (gctorture), the boot heap frozen
         env:
@@ -172,14 +167,9 @@ jobs:
       - uses: ./.github/actions/setup
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: rt
+          shared-key: rt
           save-if: false
-      - uses: actions/cache/restore@v6
-        with:
-          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
-          key: r-4.6.2-tarball
-      - name: GNU R 4.6.2 sources
-        run: scripts/r-src.sh
+      - uses: ./.github/actions/r-src
       - uses: ./.github/actions/rlapack-cache
       - name: rt-ci.py, shard ${{ matrix.shard }}, torture at every event
         env:
@@ -228,14 +218,9 @@ jobs:
       - uses: ./.github/actions/setup
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: rt
+          shared-key: rt
           save-if: false
-      - uses: actions/cache/restore@v6
-        with:
-          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
-          key: r-4.6.2-tarball
-      - name: GNU R 4.6.2 sources
-        run: scripts/r-src.sh
+      - uses: ./.github/actions/r-src
       - uses: ./.github/actions/rlapack-cache
       - name: rt conformance, every collection moving everything (gctorture), the boot heap's freeze off
         env:
@@ -285,14 +270,9 @@ jobs:
       - uses: ./.github/actions/setup
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: rt
+          shared-key: rt
           save-if: false
-      - uses: actions/cache/restore@v6
-        with:
-          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
-          key: r-4.6.2-tarball
-      - name: GNU R 4.6.2 sources
-        run: scripts/r-src.sh
+      - uses: ./.github/actions/r-src
       - uses: ./.github/actions/rlapack-cache
       - name: rt conformance under gctorture, the freeze checked at every collection (in full at every 16th)
         env:
@@ -334,14 +314,9 @@ jobs:
       - uses: ./.github/actions/setup
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: rt-arm
+          shared-key: rt-arm
           save-if: false
-      - uses: actions/cache/restore@v6
-        with:
-          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
-          key: r-4.6.2-tarball
-      - name: GNU R 4.6.2 sources
-        run: scripts/r-src.sh
+      - uses: ./.github/actions/r-src
       - uses: ./.github/actions/rlapack-cache
       - name: Reference LAPACK 3.12.1 cache key
         id: lapack
@@ -410,8 +385,7 @@ jobs:
           ref: ${{ needs.check.outputs.sha }}
       - uses: ./.github/actions/setup
       - run: rustup component add llvm-tools
-      - name: GNU R 4.6.2 sources
-        run: scripts/r-src.sh
+      - uses: ./.github/actions/r-src
       - uses: ./.github/actions/rlapack-cache
       - env:
           ROBIGO_RELEASE: nightly-${{ needs.check.outputs.date }}-${{ needs.check.outputs.sha }}
@@ -464,8 +438,7 @@ jobs:
           scripts/pgo-build.sh use .robigo/profile/robigo.profdata ${{ matrix.target }}
           cargo build --release --locked -p robigo-libr --target ${{ matrix.target }}
           python3 scripts/check-exports.py --binary "target/${{ matrix.target }}/release/librobigo_libr.so" --target libr --stats
-      - name: GNU R 4.6.2 sources
-        run: scripts/r-src.sh
+      - uses: ./.github/actions/r-src
       - uses: ./.github/actions/rlapack-cache
         with:
           save: "true"
@@ -548,8 +521,7 @@ jobs:
               exit 1
             fi
           done
-      - name: GNU R 4.6.2 sources
-        run: scripts/r-src.sh
+      - uses: ./.github/actions/r-src
       - name: The tarball (bin/robigo, bin/R, bin/Rscript, lib/robigo, lib/robigo-cache)
         run: |
           tb="dist/robigo-${{ matrix.target }}.tar.gz"
@@ -605,10 +577,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: nightly-windows-gnu
-      - uses: actions/cache/restore@v6
+      - uses: ./.github/actions/r-src
         with:
-          path: ~/.cache/robigo-research/rsrc/R-4.6.2.tar.gz
-          key: r-4.6.2-tarball
+          extract: "false"
       - name: Build relocatable Windows x86_64 release archive
         shell: msys2 {0}
         env:
