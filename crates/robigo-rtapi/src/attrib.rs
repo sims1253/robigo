@@ -571,10 +571,7 @@ entry! {
 
     // R: identical.c:R_compute_identical
     [3] fn R_compute_identical(x: Sexp, y: Sexp, flags: c_int) -> c_int => |cx, _s| {
-        match robigo_rtbuiltins::identical::compute_identical(cx, x.bind(cx), y.bind(cx), flags as u32) {
-            Ok(b) => Ok(b as c_int),
-            Err(e) => Err(not_yet(cx, e.0)),
-        }
+        Ok(robigo_rtbuiltins::identical::compute_identical_eval(cx, x, y, flags as u32)? as c_int)
     }
 
     // R: duplicate.c:copyVector

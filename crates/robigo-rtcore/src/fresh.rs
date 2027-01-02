@@ -223,13 +223,18 @@ impl Cx {
     }
 
     pub fn cons_tagged<'g>(&'g self, car: Ref<'g>, cdr: Ref<'g>, tag: Sym<'g>) -> Result<Ref<'g>, NeedGc> {
+        self.cons_with_tag(car, cdr, tag.as_ref())
+    }
+
+    /// Like [`cons_tagged`], preserving an arbitrary `TAG` object (GNU R's `SET_TAG`).
+    pub fn cons_with_tag<'g>(&'g self, car: Ref<'g>, cdr: Ref<'g>, tag: Ref<'g>) -> Result<Ref<'g>, NeedGc> {
         let iso = self.iso();
         iso.check_owns(car.sexp());
         iso.check_owns(cdr.sexp());
-        iso.check_owns(tag.as_ref().sexp());
+        iso.check_owns(tag.sexp());
         // SAFETY: `car`, `cdr` and `tag` are live objects of this heap, and
         // the allocation does not collect.
-        let x = unsafe { iso.core().alloc_node(LISTSXP, car.sexp(), cdr.sexp(), tag.as_ref().sexp()) }?;
+        let x = unsafe { iso.core().alloc_node(LISTSXP, car.sexp(), cdr.sexp(), tag.sexp()) }?;
         // SAFETY: fresh, of this heap.
         Ok(unsafe { Ref::from_sexp(x, self) })
     }
@@ -250,12 +255,17 @@ impl Cx {
     }
 
     pub fn lcons_tagged<'g>(&'g self, car: Ref<'g>, cdr: Ref<'g>, tag: Sym<'g>) -> Result<Ref<'g>, NeedGc> {
+        self.lcons_with_tag(car, cdr, tag.as_ref())
+    }
+
+    /// Like [`lcons_tagged`], preserving an arbitrary `TAG` object (GNU R's `SET_TAG`).
+    pub fn lcons_with_tag<'g>(&'g self, car: Ref<'g>, cdr: Ref<'g>, tag: Ref<'g>) -> Result<Ref<'g>, NeedGc> {
         let iso = self.iso();
         iso.check_owns(car.sexp());
         iso.check_owns(cdr.sexp());
-        iso.check_owns(tag.as_ref().sexp());
-        // SAFETY: as in `cons_tagged`.
-        let x = unsafe { iso.core().alloc_node(LANGSXP, car.sexp(), cdr.sexp(), tag.as_ref().sexp()) }?;
+        iso.check_owns(tag.sexp());
+        // SAFETY: as in `cons_with_tag`.
+        let x = unsafe { iso.core().alloc_node(LANGSXP, car.sexp(), cdr.sexp(), tag.sexp()) }?;
         // SAFETY: fresh, of this heap.
         Ok(unsafe { Ref::from_sexp(x, self) })
     }
