@@ -228,3 +228,43 @@ fn grid_survives_moving_gc_and_gctorture() {
     assert_eq!(status, Some(0), "stderr:\n{err}\nstdout:\n{out}");
     assert!(out.ends_with("OK\n"), "stderr:\n{err}\nstdout:\n{out}");
 }
+
+#[test]
+fn grid_gesetclip_clamping_and_multiline_strheight_ps_parity() {
+    let expr = r##"
+        library(grid)
+        tf <- tempfile(fileext = ".pdf")
+        pdf(file = tf, width = 10, height = 8, pointsize = 12, compress = FALSE)
+        d <- dev.cur()
+        on.exit({
+            if (dev.cur() == d) dev.off()
+            unlink(tf)
+        })
+
+        # 1. Multi-line stringHeight scales line spacing by gc->ps / dev->startps
+        h1_12 <- convertHeight(stringHeight("a"), "inches", valueOnly = TRUE)
+        h3_12 <- convertHeight(stringHeight("a\nb\nc"), "inches", valueOnly = TRUE)
+        pushViewport(viewport(gp = gpar(fontsize = 8.8)))
+        h1_88 <- convertHeight(stringHeight("a"), "inches", valueOnly = TRUE)
+        h3_88 <- convertHeight(stringHeight("a\nb\nc"), "inches", valueOnly = TRUE)
+        popViewport()
+        ratio <- (h3_88 - h1_88) / (h3_12 - h1_12)
+        stopifnot(is.finite(ratio), abs(ratio - (8.8 / 12.0)) < 1e-12)
+
+        # 2. GESetClip clamps clip="off" expanded (-0.5..1.5 NDC) rect to device bounds (0..720 x 0..576)
+        grid.newpage()
+        pushViewport(viewport(clip = "off"))
+        grid.rect()
+        grid.text("hello\nworld", x = 0.5, y = 0.5, gp = gpar(fontsize = 8.8))
+        popViewport()
+        dev.off()
+
+        pdf_txt <- paste(readLines(tf, warn = FALSE), collapse = "\n")
+        stopifnot(grepl("q 0.00 0.00 720.00 576.00 re W n", pdf_txt, fixed = TRUE, useBytes = TRUE))
+        stopifnot(!grepl("-360.00", pdf_txt, fixed = TRUE, useBytes = TRUE))
+        cat("OK\n")
+    "##;
+    let (out, err, status) = run_rt(expr);
+    assert_eq!(status, Some(0), "stderr:\n{err}\nstdout:\n{out}");
+    assert!(out.ends_with("OK\n"), "stderr:\n{err}\nstdout:\n{out}");
+}

@@ -7,6 +7,8 @@ use super::abi::{
 use super::devices::current_device_impl;
 use super::state::{graphics_state, sync_device_roots};
 use crate::entry;
+use crate::memory::{R_alloc, vmaxget, vmaxset};
+use crate::sysutils::Rf_reEnc;
 use robigo_rtcore::{Char, Cons, Cx, Encoding, Native6, RResult, Ref, Root, Sexp, View};
 use std::ffi::{CStr, CString, c_char, c_double, c_int, c_uint, c_void};
 
@@ -633,24 +635,217 @@ pub unsafe extern "C" fn GENewPage(gc: *const RGeGcontext, dd: *mut GEDevDesc) {
     }
 }
 
+const CE_NATIVE: c_int = 0;
+const CE_UTF8: c_int = 1;
+const CE_LATIN1: c_int = 2;
+const CE_SYMBOL: c_int = 5;
+const R_GE_DEVICE_CLIP: c_int = 14;
+
+// R: fmin2.c:fmin2
+#[inline]
+fn fmin2(x: f64, y: f64) -> f64 {
+    if x.is_nan() || y.is_nan() {
+        x + y
+    } else if x < y {
+        x
+    } else {
+        y
+    }
+}
+
+// R: fmax2.c:fmax2
+#[inline]
+fn fmax2(x: f64, y: f64) -> f64 {
+    if x.is_nan() || y.is_nan() {
+        x + y
+    } else if x < y {
+        y
+    } else {
+        x
+    }
+}
+
+// R: engine.c:getClipRect
+unsafe fn get_clip_rect(dd: *mut GEDevDesc) -> (f64, f64, f64, f64) {
+    // SAFETY: live GEDevDesc / DevDesc.
+    unsafe {
+        let dev = (*dd).dev;
+        let (cl, cr, cb, ct) = ((*dev).clip_left, (*dev).clip_right, (*dev).clip_bottom, (*dev).clip_top);
+        let (x1, x2) = if cl < cr { (cl, cr) } else { (cr, cl) };
+        let (y1, y2) = if cb < ct { (cb, ct) } else { (ct, cb) };
+        (x1, y1, x2, y2)
+    }
+}
+
+// R: engine.c:getClipRectToDevice
+unsafe fn get_clip_rect_to_device(dd: *mut GEDevDesc) -> (f64, f64, f64, f64) {
+    const FACTOR: f64 = 4.0;
+    // SAFETY: live GEDevDesc / DevDesc.
+    unsafe {
+        let dev = (*dd).dev;
+        let (left, right, bottom, top) = ((*dev).left, (*dev).right, (*dev).bottom, (*dev).top);
+        let (x1, x2) = if left < right { (left, right) } else { (right, left) };
+        let (y1, y2) = if bottom < top { (bottom, top) } else { (top, bottom) };
+        let dx = FACTOR * (x2 - x1);
+        let dy = FACTOR * (y2 - y1);
+        let d = if dx > dy { dx } else { dy };
+        (x1 - d, y1 - d, x2 + d, y2 + d)
+    }
+}
+
+// R: engine.c:clipRectCode
+unsafe fn clip_rect_code(x0: f64, y0: f64, x1: f64, y1: f64, to_device: bool, dd: *mut GEDevDesc) -> c_int {
+    // SAFETY: live GEDevDesc.
+    let (xmin, ymin, xmax, ymax) = unsafe { if to_device { get_clip_rect_to_device(dd) } else { get_clip_rect(dd) } };
+    if (x0 < xmin && x1 < xmin) || (x0 > xmax && x1 > xmax) || (y0 < ymin && y1 < ymin) || (y0 > ymax && y1 > ymax) {
+        0
+    } else if (x0 > xmin && x0 < xmax)
+        && (x1 > xmin && x1 < xmax)
+        && (y0 > ymin && y0 < ymax)
+        && (y1 > ymin && y1 < ymax)
+    {
+        1
+    } else {
+        2
+    }
+}
+
+// R: engine.c:clipTextCode
+#[allow(clippy::too_many_arguments)]
+unsafe fn clip_text_code(
+    x: f64,
+    y: f64,
+    str_ptr: *const c_char,
+    enc: c_int,
+    mut width: f64,
+    mut height: f64,
+    rot: f64,
+    hadj: f64,
+    gc: *const RGeGcontext,
+    to_device: bool,
+    dd: *mut GEDevDesc,
+) -> c_int {
+    let angle = rot.to_radians();
+    let theta1 = std::f64::consts::FRAC_PI_2 - angle;
+    // SAFETY: live GEDevDesc, valid string and gc.
+    unsafe {
+        if !width.is_finite() {
+            width = GEStrWidth(str_ptr, enc, gc, dd);
+        }
+        if !height.is_finite() {
+            height = GEStrHeight(str_ptr, enc, gc, dd);
+        }
+        let width_inches = fromDeviceWidth(width, GE_INCHES, dd);
+        let height_inches = fromDeviceHeight(height, GE_INCHES, dd);
+        let x_inches = fromDeviceX(x, GE_INCHES, dd);
+        let y_inches = fromDeviceY(y, GE_INCHES, dd);
+
+        let length = width_inches.hypot(height_inches);
+        let theta2 = angle + height_inches.atan2(width_inches);
+
+        let bx = x_inches - hadj * width_inches * angle.cos();
+        let by = y_inches - hadj * width_inches * angle.sin();
+        let x0 = bx + height_inches * theta1.cos();
+        let x1 = bx;
+        let x2 = bx + length * theta2.cos();
+        let x3 = bx + width_inches * angle.cos();
+        let y0 = by + height_inches * theta1.sin();
+        let y1 = by;
+        let y2 = by + length * theta2.sin();
+        let y3 = by + width_inches * angle.sin();
+        let left = fmin2(fmin2(x0, x1), fmin2(x2, x3));
+        let right = fmax2(fmax2(x0, x1), fmax2(x2, x3));
+        let bottom = fmin2(fmin2(y0, y1), fmin2(y2, y3));
+        let top = fmax2(fmax2(y0, y1), fmax2(y2, y3));
+        clip_rect_code(
+            toDeviceX(left, GE_INCHES, dd),
+            toDeviceY(bottom, GE_INCHES, dd),
+            toDeviceX(right, GE_INCHES, dd),
+            toDeviceY(top, GE_INCHES, dd),
+            to_device,
+            dd,
+        )
+    }
+}
+
+// R: engine.c:clipText
+#[allow(clippy::too_many_arguments)]
+unsafe fn clip_text(
+    x: f64,
+    y: f64,
+    str_ptr: *const c_char,
+    enc: c_int,
+    width: f64,
+    height: f64,
+    rot: f64,
+    hadj: f64,
+    gc: *const RGeGcontext,
+    to_device: bool,
+    dd: *mut GEDevDesc,
+) {
+    // SAFETY: live GEDevDesc / DevDesc.
+    unsafe {
+        let dev = (*dd).dev;
+        let text_fn =
+            if (*dev).has_text_utf8 == 1 && enc == CE_UTF8 { (*dev).text_utf8.or((*dev).text) } else { (*dev).text };
+        let Some(f) = text_fn else {
+            return;
+        };
+        if (*dev).device_version >= R_GE_DEVICE_CLIP && (*dev).device_clip != 0 {
+            f(x, y, str_ptr, rot, hadj, gc, dev);
+        } else {
+            let result = clip_text_code(x, y, str_ptr, enc, width, height, rot, hadj, gc, to_device, dd);
+            match result {
+                0 => {}
+                1 => f(x, y, str_ptr, rot, hadj, gc, dev),
+                2 if to_device => f(x, y, str_ptr, rot, hadj, gc, dev),
+                _ => {}
+            }
+        }
+    }
+}
+
 // R: engine.c:GESetClip
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn GESetClip(x1: c_double, y1: c_double, x2: c_double, y2: c_double, dd: *mut GEDevDesc) {
+pub unsafe extern "C" fn GESetClip(
+    mut x1: c_double,
+    mut y1: c_double,
+    mut x2: c_double,
+    mut y2: c_double,
+    dd: *mut GEDevDesc,
+) {
     if dd.is_null() {
         return;
     }
     // SAFETY: live GEDevDesc / DevDesc.
     unsafe {
         let dev = (*dd).dev;
-        if !dev.is_null() {
-            (*dev).clip_left = x1.min(x2);
-            (*dev).clip_right = x1.max(x2);
-            (*dev).clip_bottom = y1.min(y2);
-            (*dev).clip_top = y1.max(y2);
-            if let Some(f) = (*dev).clip {
-                f(x1, x2, y1, y2, dev);
-            }
+        if dev.is_null() {
+            return;
         }
+        let (dx1, dx2, dy1, dy2) = ((*dev).left, (*dev).right, (*dev).bottom, (*dev).top);
+        // Clip to device region, preserving device coordinate orientation.
+        if dx1 <= dx2 {
+            x1 = fmax2(x1, dx1);
+            x2 = fmin2(x2, dx2);
+        } else {
+            x1 = fmin2(x1, dx1);
+            x2 = fmax2(x2, dx2);
+        }
+        if dy1 <= dy2 {
+            y1 = fmax2(y1, dy1);
+            y2 = fmin2(y2, dy2);
+        } else {
+            y1 = fmin2(y1, dy1);
+            y2 = fmax2(y2, dy2);
+        }
+        if let Some(f) = (*dev).clip {
+            f(x1, x2, y1, y2, dev);
+        }
+        (*dev).clip_left = fmin2(x1, x2);
+        (*dev).clip_right = fmax2(x1, x2);
+        (*dev).clip_top = fmax2(y1, y2);
+        (*dev).clip_bottom = fmin2(y1, y2);
     }
 }
 
@@ -856,21 +1051,24 @@ pub unsafe extern "C" fn GECap(dd: *mut GEDevDesc) -> robigo_rtcore::CSexp {
     unsafe { robigo_rtcore::enter_leaf(|cx| cx.nil().sexp().to_c()) }
 }
 
-/// Copy `bytes` into a NUL-terminated stack buffer (no heap allocation / no `Drop`
-/// so a C device callback raising an R error via `longjmp` cannot leak or skip destructors).
+/// Copy `line` + trailing NUL into an `R_alloc`'d buffer (no Rust `Drop` types live across C callbacks).
 #[inline]
-fn copy_to_stack_cstr<const N: usize>(bytes: &[u8], buf: &mut [u8; N]) -> *const c_char {
-    let len = bytes.len().min(N - 1);
-    buf[..len].copy_from_slice(&bytes[..len]);
-    buf[len] = 0;
-    buf.as_ptr().cast()
+unsafe fn copy_line_nul(line: &[u8], sbuf: *mut u8) -> *const c_char {
+    // SAFETY: caller allocated at least `line.len() + 1` bytes at `sbuf` via `R_alloc`.
+    unsafe {
+        if !line.is_empty() {
+            std::ptr::copy_nonoverlapping(line.as_ptr(), sbuf, line.len());
+        }
+        *sbuf.add(line.len()) = 0;
+        sbuf.cast()
+    }
 }
 
 // R: engine.c:GEStrWidth
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn GEStrWidth(
     str_ptr: *const c_char,
-    _enc: c_int,
+    enc: c_int,
     gc: *const RGeGcontext,
     dd: *mut GEDevDesc,
 ) -> c_double {
@@ -884,35 +1082,58 @@ pub unsafe extern "C" fn GEStrWidth(
             return 0.0;
         }
         let s = CStr::from_ptr(str_ptr).to_bytes();
-        // Fast single-line path: pass `str_ptr` directly with zero copy or truncation.
-        if !s.contains(&b'\n') {
-            return if (*dev).has_text_utf8 != 0
-                && let Some(f) = (*dev).str_width_utf8
-            {
-                f(str_ptr, gc, dev)
-            } else if let Some(f) = (*dev).str_width {
-                f(str_ptr, gc, dev)
-            } else {
-                (s.len() as f64) * (*dev).cra[0] * if !gc.is_null() { (*gc).cex } else { 1.0 }
-            };
+        if s.is_empty() {
+            return 0.0;
         }
-        let mut max_w = 0.0f64;
-        let mut line_buf = [0u8; 4096];
-        for line in s.split(|&b| b == b'\n') {
-            let ptr = copy_to_stack_cstr(line, &mut line_buf);
-            let w = if (*dev).has_text_utf8 != 0
-                && let Some(f) = (*dev).str_width_utf8
-            {
+        let vmax = vmaxget();
+        let mut enc2 = if !gc.is_null() && (*gc).fontface == 5 { CE_SYMBOL } else { enc };
+        if enc2 != CE_SYMBOL {
+            enc2 = if (*dev).has_text_utf8 == 1 { CE_UTF8 } else { CE_NATIVE };
+        } else if (*dev).want_symbol_utf8 == 1 {
+            enc2 = CE_UTF8;
+        }
+        let use_utf8 = (*dev).has_text_utf8 == 1 && enc2 == CE_UTF8;
+        // Fast single-line path: pass `str_ptr` straight to `Rf_reEnc` without copying.
+        if !s.contains(&b'\n') {
+            let ptr = Rf_reEnc(str_ptr, enc, enc2, 2);
+            let w = if use_utf8 && let Some(f) = (*dev).str_width_utf8 {
                 f(ptr, gc, dev)
             } else if let Some(f) = (*dev).str_width {
                 f(ptr, gc, dev)
             } else {
-                (line.len() as f64) * (*dev).cra[0] * if !gc.is_null() { (*gc).cex } else { 1.0 }
+                let len = CStr::from_ptr(ptr).to_bytes().len();
+                (len as f64) * (*dev).cra[0] * if !gc.is_null() { (*gc).cex } else { 1.0 }
+            };
+            vmaxset(vmax);
+            return w;
+        }
+        let sbuf = R_alloc(s.len() + 1, 1).cast::<u8>();
+        let mut max_w = 0.0f64;
+        let mut start = 0usize;
+        loop {
+            let mut end = start;
+            while end < s.len() && s[end] != b'\n' {
+                end += 1;
+            }
+            let raw_ptr = copy_line_nul(&s[start..end], sbuf);
+            let ptr = Rf_reEnc(raw_ptr, enc, enc2, 2);
+            let w = if use_utf8 && let Some(f) = (*dev).str_width_utf8 {
+                f(ptr, gc, dev)
+            } else if let Some(f) = (*dev).str_width {
+                f(ptr, gc, dev)
+            } else {
+                let len = CStr::from_ptr(ptr).to_bytes().len();
+                (len as f64) * (*dev).cra[0] * if !gc.is_null() { (*gc).cex } else { 1.0 }
             };
             if w > max_w {
                 max_w = w;
             }
+            if end >= s.len() {
+                break;
+            }
+            start = end + 1;
         }
+        vmaxset(vmax);
         max_w
     }
 }
@@ -925,28 +1146,32 @@ pub unsafe extern "C" fn GEStrHeight(
     gc: *const RGeGcontext,
     dd: *mut GEDevDesc,
 ) -> c_double {
-    if dd.is_null() || str_ptr.is_null() {
+    if dd.is_null() || str_ptr.is_null() || gc.is_null() {
         return 0.0;
     }
-    // SAFETY: live GEDevDesc / DevDesc and NUL-terminated string.
+    // SAFETY: live GEDevDesc / DevDesc, valid `gc`, and NUL-terminated string.
     unsafe {
         let dev = (*dd).dev;
         if dev.is_null() {
             return 0.0;
         }
         let s = CStr::from_ptr(str_ptr).to_bytes();
-        let nlines = s.iter().filter(|&&b| b == b'\n').count() + 1;
-        let cex = if !gc.is_null() { (*gc).cex } else { 1.0 };
-        let lheight = if !gc.is_null() { (*gc).lineheight } else { 1.2 };
-        let ps = if !gc.is_null() && (*gc).ps > 0.0 { (*gc).ps } else { (*dev).startps.max(12.0) };
+        // Count the lines of text minus one (number of '\n').
+        let n = s.iter().filter(|&&b| b == b'\n').count();
+        // `cra` is based on the font pointsize at device creation; adjust by `gc->ps / dev->startps`.
+        let mut h = (n as f64) * (*gc).lineheight * (*gc).cex * (*dev).cra[1] * (*gc).ps / (*dev).startps;
+        // Add in the ascent of 'M', if font metric info is available.
         let mut asc = 0.0f64;
-        let mut desc = 0.0f64;
+        let mut dsc = 0.0f64;
         let mut wid = 0.0f64;
         if let Some(mi) = (*dev).metric_info {
-            mi(b'M' as c_int, gc, &mut asc, &mut desc, &mut wid, dev);
+            mi(b'M' as c_int, gc, &mut asc, &mut dsc, &mut wid, dev);
         }
-        let char_h = if asc > 0.0 { asc } else { (*dev).cra[1] * cex * (ps / (*dev).startps.max(1.0)) };
-        if nlines == 1 { char_h } else { char_h + ((nlines - 1) as f64) * (*dev).cra[1] * cex * lheight }
+        if asc == 0.0 && dsc == 0.0 && wid == 0.0 {
+            asc = (*gc).lineheight * (*gc).cex * (*dev).cra[1] * (*gc).ps / (*dev).startps;
+        }
+        h += asc;
+        h
     }
 }
 
@@ -993,9 +1218,11 @@ pub unsafe extern "C" fn GEStrMetric(
         let first_line = &s[..first_end];
         let mut out_asc = 0.0f64;
         if no_metric_info {
-            let mut line_buf = [0u8; 4096];
-            let ptr = copy_to_stack_cstr(first_line, &mut line_buf);
+            let vmax = vmaxget();
+            let sbuf = R_alloc(first_line.len() + 1, 1).cast::<u8>();
+            let ptr = copy_line_nul(first_line, sbuf);
             out_asc = GEStrHeight(ptr, enc, gc, dd);
+            vmaxset(vmax);
         } else if let Some(mi) = (*dev).metric_info {
             if let Ok(text) = std::str::from_utf8(first_line) {
                 for ch in text.chars() {
@@ -1179,89 +1406,187 @@ pub unsafe extern "C" fn GEText(
     x: c_double,
     y: c_double,
     str_ptr: *const c_char,
-    enc: c_int,
-    x_adjust: c_double,
-    y_adjust: c_double,
+    mut enc: c_int,
+    mut xc: c_double,
+    mut yc: c_double,
     rot: c_double,
     gc: *const RGeGcontext,
     dd: *mut GEDevDesc,
 ) {
-    if dd.is_null() || str_ptr.is_null() || !x.is_finite() || !y.is_finite() {
+    if dd.is_null() || str_ptr.is_null() || gc.is_null() || !x.is_finite() || !y.is_finite() {
         return;
     }
-    // SAFETY: live GEDevDesc / DevDesc and NUL-terminated string.
+    // SAFETY: live GEDevDesc / DevDesc, valid `gc`, and NUL-terminated string; no Drop types live across C callbacks.
     unsafe {
-        if !gc.is_null() && r_transparent((*gc).col) {
-            return;
-        }
         let dev = (*dd).dev;
         if dev.is_null() {
             return;
         }
-        let text_fn =
-            if (*dev).has_text_utf8 != 0 && (*dev).text_utf8.is_some() { (*dev).text_utf8 } else { (*dev).text };
-        let Some(f) = text_fn else {
-            return;
-        };
         let s = CStr::from_ptr(str_ptr).to_bytes();
-        let hadj = if x_adjust.is_finite() { x_adjust } else { 0.5 };
-        let vadj = if y_adjust.is_finite() { y_adjust } else { 0.5 };
-        let rad = rot * std::f64::consts::PI / 180.0;
-        let cos_r = rad.cos();
-        let sin_r = rad.sin();
-        let cex = if !gc.is_null() { (*gc).cex } else { 1.0 };
-        let lheight = if !gc.is_null() { (*gc).lineheight } else { 1.2 };
-        let line_step = (*dev).cra[1] * cex * lheight;
-        let total_h = GEStrHeight(str_ptr, enc, gc, dd);
-        // Fast single-line path: pass `str_ptr` directly with zero copy or truncation.
-        if !s.contains(&b'\n') {
-            let y_off = (1.0 - vadj) * total_h - line_step + (*dev).y_char_offset * line_step;
-            let lx = x - y_off * sin_r;
-            let ly = y + y_off * cos_r;
-            let dev_hadj = if (*dev).can_h_adj == 2 {
-                hadj
-            } else if (*dev).can_h_adj == 1 && (hadj == 0.0 || hadj == 0.5 || hadj == 1.0) {
-                hadj
-            } else {
-                0.0
-            };
-            let (adj_x, adj_y) = if dev_hadj == hadj {
-                (lx, ly)
-            } else {
-                let w = GEStrWidth(str_ptr, enc, gc, dd);
-                (lx - hadj * w * cos_r, ly - hadj * w * sin_r)
-            };
-            f(adj_x, adj_y, str_ptr, rot, dev_hadj, gc, dev);
+        if s.is_empty() {
             return;
         }
-        // Multi-line path: stack buffer has no `Drop` across C device callback `f(...)`.
-        let mut line_buf = [0u8; 4096];
-        for (idx, line) in s.split(|&b| b == b'\n').enumerate() {
-            let ptr = copy_to_stack_cstr(line, &mut line_buf);
-            let y_off = (1.0 - vadj) * total_h - ((idx + 1) as f64) * line_step + (*dev).y_char_offset * line_step;
-            let lx = x - y_off * sin_r;
-            let ly = y + y_off * cos_r;
-            let dev_hadj = if (*dev).can_h_adj == 2 {
-                hadj
-            } else if (*dev).can_h_adj == 1 && (hadj == 0.0 || hadj == 0.5 || hadj == 1.0) {
-                hadj
-            } else {
-                0.0
-            };
-            let adj_x = if dev_hadj == hadj {
-                lx
-            } else {
-                let w = GEStrWidth(ptr, enc, gc, dd);
-                lx - hadj * w * cos_r
-            };
-            let adj_y = if dev_hadj == hadj {
-                ly
-            } else {
-                let w = GEStrWidth(ptr, enc, gc, dd);
-                ly - hadj * w * sin_r
-            };
-            f(adj_x, adj_y, ptr, rot, dev_hadj, gc, dev);
+
+        let vmax = vmaxget();
+        let mut enc2 = if (*gc).fontface == 5 { CE_SYMBOL } else { enc };
+        if enc2 != CE_SYMBOL {
+            enc2 = if (*dev).has_text_utf8 == 1 { CE_UTF8 } else { CE_NATIVE };
+        } else if (*dev).want_symbol_utf8 == 1 {
+            enc2 = CE_UTF8;
+        } else if (*dev).want_symbol_utf8 == robigo_heap::NA_LOGICAL {
+            enc = CE_LATIN1;
+            enc2 = CE_UTF8;
         }
+
+        // Work in GE_INCHES, matching GNU R engine.c:GEText.
+        let x_in = fromDeviceX(x, GE_INCHES, dd);
+        let y_in = fromDeviceY(y, GE_INCHES, dd);
+
+        let n = s.iter().filter(|&&b| b == b'\n').count() + 1;
+        let sbuf = if n > 1 { R_alloc(s.len() + 1, 1).cast::<u8>() } else { std::ptr::null_mut() };
+        let rad = rot.to_radians();
+        let cos_rot = rad.cos();
+        let sin_rot = rad.sin();
+        let mut no_metric_info: c_int = -1;
+        let mut i = 0usize;
+        let mut start = 0usize;
+
+        loop {
+            let mut end = start;
+            while end < s.len() && s[end] != b'\n' {
+                end += 1;
+            }
+            let mut w = f64::NAN;
+            let mut h = f64::NAN;
+            let raw_ptr = if n == 1 { str_ptr } else { copy_line_nul(&s[start..end], sbuf) };
+            let line_ptr = Rf_reEnc(raw_ptr, enc, enc2, 2);
+            let line_bytes = CStr::from_ptr(line_ptr).to_bytes();
+
+            let (xoff, yoff) = if n > 1 {
+                // First determine location of THIS line.
+                if !xc.is_finite() {
+                    xc = 0.5;
+                }
+                if !yc.is_finite() {
+                    yc = 0.5;
+                }
+                let line_yoff = (1.0 - yc) * ((n - 1) as f64) - (i as f64);
+                let line_yoff = fromDeviceHeight(
+                    line_yoff * (*gc).lineheight * (*gc).cex * (*dev).cra[1] * (*gc).ps / (*dev).startps,
+                    GE_INCHES,
+                    dd,
+                );
+                (x_in - line_yoff * sin_rot, y_in + line_yoff * cos_rot)
+            } else {
+                (x_in, y_in)
+            };
+
+            // Now determine bottom-left for THIS line.
+            let (xleft, ybottom, hadj) = if xc != 0.0 || yc != 0.0 {
+                w = GEStrWidth(line_ptr, enc2, gc, dd);
+                let width = fromDeviceWidth(w, GE_INCHES, dd);
+                if !xc.is_finite() {
+                    xc = 0.5;
+                }
+                let height = if !yc.is_finite() {
+                    // "Exact" vertical centering: if font metric info is available AND
+                    // there is only one line, use metricInfo & yc = 0.5;
+                    // otherwise use GEStrHeight and dev->yCharOffset.
+                    let (mut mh, mut md, mut mw) = (0.0f64, 0.0f64, 0.0f64);
+                    if no_metric_info < 0 {
+                        if let Some(mi) = (*dev).metric_info {
+                            mi(b'M' as c_int, gc, &mut mh, &mut md, &mut mw, dev);
+                        }
+                        no_metric_info = i32::from(mh == 0.0 && md == 0.0 && mw == 0.0);
+                    }
+                    if n > 1 || no_metric_info != 0 {
+                        let sh = GEStrHeight(line_ptr, enc2, gc, dd);
+                        yc = (*dev).y_char_offset;
+                        fromDeviceHeight(sh, GE_INCHES, dd)
+                    } else {
+                        let mut max_height = 0.0f64;
+                        let mut max_depth = 0.0f64;
+                        let mut char_num = 0usize;
+                        let mi = (*dev).metric_info;
+                        let mut update = |code: c_int| {
+                            let (mut ch, mut cd, mut cw) = (0.0f64, 0.0f64, 0.0f64);
+                            if let Some(f) = mi {
+                                f(code, gc, &mut ch, &mut cd, &mut cw, dev);
+                            }
+                            let ch = fromDeviceHeight(ch, GE_INCHES, dd);
+                            let cd = fromDeviceHeight(cd, GE_INCHES, dd);
+                            if char_num == 0 {
+                                max_height = ch;
+                                max_depth = cd;
+                            } else {
+                                if ch > max_height {
+                                    max_height = ch;
+                                }
+                                if cd > max_depth {
+                                    max_depth = cd;
+                                }
+                            }
+                            char_num += 1;
+                        };
+                        // Symbol fonts are not encoded in MBCS ever.
+                        if enc2 != CE_SYMBOL && !line_bytes.is_ascii() && enc2 == CE_UTF8 {
+                            if let Ok(text) = std::str::from_utf8(line_bytes) {
+                                for ch in text.chars() {
+                                    update(-(ch as c_int));
+                                }
+                            } else {
+                                for &b in line_bytes {
+                                    update(b as c_int);
+                                }
+                            }
+                        } else if enc2 != CE_SYMBOL && !line_bytes.is_ascii() && enc2 == CE_NATIVE {
+                            if let Ok(text) = std::str::from_utf8(line_bytes) {
+                                for ch in text.chars() {
+                                    update(ch as c_int);
+                                }
+                            } else {
+                                for &b in line_bytes {
+                                    update(b as c_int);
+                                }
+                            }
+                        } else {
+                            for &b in line_bytes {
+                                update(b as c_int);
+                            }
+                        }
+                        yc = 0.5;
+                        max_height - max_depth
+                    }
+                } else {
+                    h = GEStrHeight(line_ptr, CE_NATIVE, gc, dd);
+                    fromDeviceHeight(h, GE_INCHES, dd)
+                };
+                let hadj = if (*dev).can_h_adj == 2 {
+                    xc
+                } else if (*dev).can_h_adj == 1 {
+                    let v = 0.5 * (2.0 * xc + 0.5).floor();
+                    v.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let xleft = xoff - (xc - hadj) * width * cos_rot + yc * height * sin_rot;
+                let ybottom = yoff - (xc - hadj) * width * sin_rot - yc * height * cos_rot;
+                (xleft, ybottom, hadj)
+            } else {
+                (xoff, yoff, 0.0)
+            };
+
+            // Convert GE_INCHES back to device coordinates.
+            let xleft = toDeviceX(xleft, GE_INCHES, dd);
+            let ybottom = toDeviceY(ybottom, GE_INCHES, dd);
+            clip_text(xleft, ybottom, line_ptr, enc2, w, h, rot, hadj, gc, (*dev).can_clip != 0, dd);
+            i += 1;
+            if end >= s.len() {
+                break;
+            }
+            start = end + 1;
+        }
+        vmaxset(vmax);
     }
 }
 
@@ -1285,10 +1610,10 @@ pub unsafe extern "C" fn GESymbol(
     // Character symbol (no heap allocations live across C callback)
     if !(0..32).contains(&pch) {
         let ch = if pch < 0 { char::from_u32((-pch) as u32).unwrap_or('?') } else { (pch as u8) as char };
-        let mut utf8 = [0u8; 8];
-        let s = ch.encode_utf8(&mut utf8);
-        let mut cbuf = [0u8; 16];
-        let ptr = copy_to_stack_cstr(s.as_bytes(), &mut cbuf);
+        let mut cbuf = [0u8; 8];
+        let len = ch.encode_utf8(&mut cbuf[..4]).len();
+        cbuf[len] = 0;
+        let ptr: *const c_char = cbuf.as_ptr().cast();
         // SAFETY: live GEDevDesc.
         unsafe { GEText(x, y, ptr, 1, 0.5, 0.5, 0.0, gc, dd) };
         return;
@@ -2618,5 +2943,882 @@ pub(crate) fn ge_unregister_system(cx: &mut Cx, register_index: c_int) {
     let mut systems = gs.systems.borrow_mut();
     if systems[idx].take().is_some() {
         gs.num_systems.set((gs.num_systems.get() - 1).max(0));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::abi::{DevDesc, GEDevDesc, RGeGcontext};
+    use super::{
+        CE_LATIN1, CE_NATIVE, CE_SYMBOL, CE_UTF8, GESetClip, GEStrHeight, GEStrWidth, GEText, Rf_reEnc, vmaxget,
+        vmaxset,
+    };
+    use std::cell::RefCell;
+    use std::ffi::{CStr, CString, c_char, c_double, c_int, c_void};
+
+    fn with_test_isolate_res<F: FnOnce()>(utf8_locale: bool, f: F) -> robigo_rtcore::RResult<()> {
+        let mut iso = robigo_rtcore::OwnedIsolate::new();
+        let cx = iso.cx();
+        robigo_rt::install(cx);
+        crate::install(cx);
+        let loc = cx.locale();
+        cx.set_locale(robigo_rtcore::Locale { utf8: utf8_locale, ..loc });
+        struct State<F> {
+            f: Option<F>,
+        }
+        unsafe extern "C" fn trampoline<F: FnOnce()>(p: *mut c_void) -> usize {
+            // SAFETY: `p` points to our stack-pinned `State<F>` for the duration of `call_c`.
+            let st = unsafe { &mut *p.cast::<State<F>>() };
+            if let Some(f) = st.f.take() {
+                f();
+            }
+            0
+        }
+        let mut state = State { f: Some(f) };
+        // SAFETY: `trampoline` installs a C scan segment + landing so `vmaxget`/`R_alloc`/`Rf_reEnc`/`vmaxset` work.
+        unsafe {
+            cx.call_c(trampoline::<F> as unsafe extern "C" fn(*mut c_void) -> usize, [(&raw mut state) as usize], 0)?;
+        }
+        Ok(())
+    }
+
+    fn with_test_isolate<F: FnOnce()>(utf8_locale: bool, f: F) {
+        with_test_isolate_res(utf8_locale, f).expect("test isolate call_c");
+    }
+
+    #[derive(Default)]
+    struct MockLog {
+        clips: Vec<(f64, f64, f64, f64)>,
+        texts: Vec<(f64, f64, String, f64, f64, bool)>,
+        widths: Vec<(Vec<u8>, bool)>,
+        metric_codes: Vec<c_int>,
+        metric_mode: MetricMode,
+    }
+
+    #[derive(Clone, Copy, Default)]
+    enum MetricMode {
+        #[default]
+        Standard,
+        None,
+    }
+
+    unsafe extern "C" fn mock_clip(x0: c_double, x1: c_double, y0: c_double, y1: c_double, dev: *mut DevDesc) {
+        // SAFETY: `device_specific` points to a live `RefCell<MockLog>` for the test's lifetime.
+        let log = unsafe { &*(*dev).device_specific.cast::<RefCell<MockLog>>() };
+        log.borrow_mut().clips.push((x0, x1, y0, y1));
+    }
+
+    unsafe extern "C" fn mock_str_width(
+        str_ptr: *const c_char,
+        _gc: *const RGeGcontext,
+        dev: *mut DevDesc,
+    ) -> c_double {
+        // SAFETY: `device_specific` points to a live `RefCell<MockLog>` and `str_ptr` is NUL-terminated.
+        let bytes = unsafe { CStr::from_ptr(str_ptr).to_bytes() };
+        // SAFETY: `device_specific` points to a live `RefCell<MockLog>`.
+        let log = unsafe { &*(*dev).device_specific.cast::<RefCell<MockLog>>() };
+        log.borrow_mut().widths.push((bytes.to_vec(), false));
+        (bytes.len() as f64) * 10.0
+    }
+
+    unsafe extern "C" fn mock_str_width_utf8(
+        str_ptr: *const c_char,
+        _gc: *const RGeGcontext,
+        dev: *mut DevDesc,
+    ) -> c_double {
+        // SAFETY: `device_specific` points to a live `RefCell<MockLog>` and `str_ptr` is NUL-terminated.
+        let bytes = unsafe { CStr::from_ptr(str_ptr).to_bytes() };
+        // SAFETY: `device_specific` points to a live `RefCell<MockLog>`.
+        let log = unsafe { &*(*dev).device_specific.cast::<RefCell<MockLog>>() };
+        log.borrow_mut().widths.push((bytes.to_vec(), true));
+        // Mirror PDF/PS UTF-8 width behavior: invalid UTF-8 measures as 0.0, valid UTF-8 as 10.0 per char.
+        match std::str::from_utf8(bytes) {
+            Ok(s) => (s.chars().count() as f64) * 10.0,
+            Err(_) => 0.0,
+        }
+    }
+
+    unsafe extern "C" fn mock_metric_info(
+        c: c_int,
+        _gc: *const RGeGcontext,
+        ascent: *mut c_double,
+        descent: *mut c_double,
+        width: *mut c_double,
+        dev: *mut DevDesc,
+    ) {
+        // SAFETY: `device_specific` points to a live `RefCell<MockLog>` and output pointers are valid.
+        unsafe {
+            let mut log = (*(*dev).device_specific.cast::<RefCell<MockLog>>()).borrow_mut();
+            log.metric_codes.push(c);
+            match log.metric_mode {
+                MetricMode::None => {
+                    *ascent = 0.0;
+                    *descent = 0.0;
+                    *width = 0.0;
+                }
+                MetricMode::Standard => match c {
+                    77 => {
+                        // 'M'
+                        *ascent = 6.3;
+                        *descent = 0.0;
+                        *width = 7.0;
+                    }
+                    65 => {
+                        // 'A'
+                        *ascent = 9.0;
+                        *descent = 0.0;
+                        *width = 7.0;
+                    }
+                    103 => {
+                        // 'g'
+                        *ascent = 5.0;
+                        *descent = 3.0;
+                        *width = 6.0;
+                    }
+                    -233 => {
+                        // 'é' (U+00E9) passed as negative code point in UTF-8 mode
+                        *ascent = 10.0;
+                        *descent = 1.0;
+                        *width = 6.0;
+                    }
+                    _ => {
+                        *ascent = 6.3;
+                        *descent = 0.0;
+                        *width = 7.0;
+                    }
+                },
+            }
+        }
+    }
+
+    unsafe extern "C" fn mock_text(
+        x: c_double,
+        y: c_double,
+        str_ptr: *const c_char,
+        rot: c_double,
+        hadj: c_double,
+        _gc: *const RGeGcontext,
+        dev: *mut DevDesc,
+    ) {
+        // SAFETY: `device_specific` points to a live `RefCell<MockLog>` and `str_ptr` is NUL-terminated.
+        unsafe {
+            let log = &*(*dev).device_specific.cast::<RefCell<MockLog>>();
+            let s = CStr::from_ptr(str_ptr).to_string_lossy().into_owned();
+            log.borrow_mut().texts.push((x, y, s, rot, hadj, false));
+        }
+    }
+
+    unsafe extern "C" fn mock_text_utf8(
+        x: c_double,
+        y: c_double,
+        str_ptr: *const c_char,
+        rot: c_double,
+        hadj: c_double,
+        _gc: *const RGeGcontext,
+        dev: *mut DevDesc,
+    ) {
+        // SAFETY: `device_specific` points to a live `RefCell<MockLog>` and `str_ptr` is NUL-terminated.
+        unsafe {
+            let log = &*(*dev).device_specific.cast::<RefCell<MockLog>>();
+            let s = CStr::from_ptr(str_ptr).to_string_lossy().into_owned();
+            log.borrow_mut().texts.push((x, y, s, rot, hadj, true));
+        }
+    }
+
+    fn make_mock_device(log: &RefCell<MockLog>, left: f64, right: f64, bottom: f64, top: f64) -> (DevDesc, GEDevDesc) {
+        // SAFETY: all-zeros is a valid baseline for `DevDesc` and `GEDevDesc`.
+        let mut dev: DevDesc = unsafe { std::mem::zeroed() };
+        dev.left = left;
+        dev.right = right;
+        dev.bottom = bottom;
+        dev.top = top;
+        dev.clip_left = left.min(right);
+        dev.clip_right = left.max(right);
+        dev.clip_bottom = bottom.min(top);
+        dev.clip_top = bottom.max(top);
+        dev.x_char_offset = 0.49;
+        dev.y_char_offset = 0.4;
+        dev.y_line_bias = 0.2;
+        dev.ipr = [1.0 / 72.0, 1.0 / 72.0];
+        dev.cra = [7.2, 14.4];
+        dev.can_clip = 1;
+        dev.can_h_adj = 2;
+        dev.startps = 12.0;
+        dev.has_text_utf8 = 1;
+        dev.device_version = 16;
+        dev.clip = Some(mock_clip);
+        dev.str_width = Some(mock_str_width);
+        dev.str_width_utf8 = Some(mock_str_width_utf8);
+        dev.metric_info = Some(mock_metric_info);
+        dev.text = Some(mock_text);
+        dev.text_utf8 = Some(mock_text_utf8);
+        dev.device_specific = (log as *const RefCell<MockLog>).cast::<c_void>().cast_mut();
+
+        // SAFETY: all-zeros is valid for `GEDevDesc` with `dev` wired up by caller.
+        let dd: GEDevDesc = unsafe { std::mem::zeroed() };
+        (dev, dd)
+    }
+
+    fn make_gc(ps: f64) -> RGeGcontext {
+        let mut gc = RGeGcontext::zeroed();
+        gc.ps = ps;
+        gc.cex = 1.0;
+        gc.lineheight = 1.2;
+        gc.fontface = 1;
+        gc
+    }
+
+    fn assert_close(actual: f64, expected: f64, label: &str) {
+        assert!((actual - expected).abs() < 1e-9, "{label}: expected {expected}, got {actual}");
+    }
+
+    #[test]
+    fn gesetclip_clamps_normal_and_inverted_devices() {
+        // Normal orientation: left < right, bottom < top (e.g. pdf)
+        let log = RefCell::new(MockLog::default());
+        let (mut dev, mut dd) = make_mock_device(&log, 0.0, 720.0, 0.0, 576.0);
+        dd.dev = &mut dev;
+        // SAFETY: valid mock device.
+        unsafe {
+            GESetClip(-360.0, -288.0, 1440.0, 1152.0, &mut dd);
+            assert_eq!(log.borrow().clips, vec![(0.0, 720.0, 0.0, 576.0)]);
+            assert_eq!(
+                ((*dd.dev).clip_left, (*dd.dev).clip_right, (*dd.dev).clip_bottom, (*dd.dev).clip_top),
+                (0.0, 720.0, 0.0, 576.0)
+            );
+
+            // Sub-rect inside normal device
+            log.borrow_mut().clips.clear();
+            GESetClip(100.0, 50.0, 600.0, 400.0, &mut dd);
+            assert_eq!(log.borrow().clips, vec![(100.0, 600.0, 50.0, 400.0)]);
+            assert_eq!(
+                ((*dd.dev).clip_left, (*dd.dev).clip_right, (*dd.dev).clip_bottom, (*dd.dev).clip_top),
+                (100.0, 600.0, 50.0, 400.0)
+            );
+        }
+
+        // Inverted-Y orientation: bottom=576 > top=0 (e.g. svglite / svg / cairo)
+        let log_inv_y = RefCell::new(MockLog::default());
+        let (mut dev_inv_y, mut dd_inv_y) = make_mock_device(&log_inv_y, 0.0, 720.0, 576.0, 0.0);
+        dd_inv_y.dev = &mut dev_inv_y;
+        // Expanded clip rect matching grid's `toDevice(-0.5, -0.5)` .. `toDevice(1.5, 1.5)`.
+        // SAFETY: valid mock device.
+        unsafe {
+            GESetClip(-360.0, 1152.0, 1440.0, -288.0, &mut dd_inv_y);
+            assert_eq!(log_inv_y.borrow().clips, vec![(0.0, 720.0, 576.0, 0.0)]);
+            assert_eq!(
+                (
+                    (*dd_inv_y.dev).clip_left,
+                    (*dd_inv_y.dev).clip_right,
+                    (*dd_inv_y.dev).clip_bottom,
+                    (*dd_inv_y.dev).clip_top,
+                ),
+                (0.0, 720.0, 0.0, 576.0)
+            );
+
+            // Sub-rect inside inverted-Y device
+            log_inv_y.borrow_mut().clips.clear();
+            GESetClip(50.0, 500.0, 650.0, 100.0, &mut dd_inv_y);
+            assert_eq!(log_inv_y.borrow().clips, vec![(50.0, 650.0, 500.0, 100.0)]);
+            assert_eq!(
+                (
+                    (*dd_inv_y.dev).clip_left,
+                    (*dd_inv_y.dev).clip_right,
+                    (*dd_inv_y.dev).clip_bottom,
+                    (*dd_inv_y.dev).clip_top,
+                ),
+                (50.0, 650.0, 100.0, 500.0)
+            );
+        }
+
+        // Inverted-X orientation: left=720 > right=0
+        let log_inv_x = RefCell::new(MockLog::default());
+        let (mut dev_inv_x, mut dd_inv_x) = make_mock_device(&log_inv_x, 720.0, 0.0, 0.0, 576.0);
+        dd_inv_x.dev = &mut dev_inv_x;
+        // SAFETY: valid mock device.
+        unsafe {
+            GESetClip(1080.0, -288.0, -360.0, 1152.0, &mut dd_inv_x);
+            assert_eq!(log_inv_x.borrow().clips, vec![(720.0, 0.0, 0.0, 576.0)]);
+            assert_eq!(
+                (
+                    (*dd_inv_x.dev).clip_left,
+                    (*dd_inv_x.dev).clip_right,
+                    (*dd_inv_x.dev).clip_bottom,
+                    (*dd_inv_x.dev).clip_top,
+                ),
+                (0.0, 720.0, 0.0, 576.0)
+            );
+        }
+    }
+
+    #[test]
+    fn gestrheight_single_and_multiline_with_ps_scaling() {
+        let log = RefCell::new(MockLog::default());
+        let (mut dev, mut dd) = make_mock_device(&log, 0.0, 720.0, 0.0, 576.0);
+        dd.dev = &mut dev;
+        let gc = make_gc(8.8);
+        let s1 = CString::new("hello").unwrap();
+        let s3 = CString::new("a\nb\nc").unwrap();
+
+        // With metricInfo('M') -> ascent = 6.3, ps = 8.8, startps = 12.0
+        // SAFETY: valid mock device and CStrings.
+        unsafe {
+            assert_close(GEStrHeight(s1.as_ptr(), CE_NATIVE, &gc, &mut dd), 6.3, "single-line metric");
+            let expected_3 = 2.0 * 1.2 * 1.0 * 14.4 * 8.8 / 12.0 + 6.3;
+            assert_close(GEStrHeight(s3.as_ptr(), CE_NATIVE, &gc, &mut dd), expected_3, "3-line ps!=startps");
+        }
+
+        // Without metricInfo (returns 0,0,0): fallback uses `lineheight * cex * cra[1] * ps / startps`.
+        log.borrow_mut().metric_mode = MetricMode::None;
+        let s2 = CString::new("a\nb").unwrap();
+        let step = 1.2 * 1.0 * 14.4 * 8.8 / 12.0;
+        // SAFETY: valid mock device and CStrings.
+        unsafe {
+            assert_close(GEStrHeight(s1.as_ptr(), CE_NATIVE, &gc, &mut dd), step, "single-line fallback");
+            assert_close(GEStrHeight(s2.as_ptr(), CE_NATIVE, &gc, &mut dd), 2.0 * step, "2-line fallback");
+        }
+
+        // GNU R edge cases: startps == 0.0 (0.0 / 0.0 -> NaN) and NaN ps -> NaN.
+        log.borrow_mut().metric_mode = MetricMode::Standard;
+        let gc_nan = make_gc(f64::NAN);
+        // SAFETY: valid mock device and CString.
+        unsafe {
+            (*dd.dev).startps = 0.0;
+            assert!(GEStrHeight(s1.as_ptr(), CE_NATIVE, &gc, &mut dd).is_nan());
+            (*dd.dev).startps = 12.0;
+            assert!(GEStrHeight(s1.as_ptr(), CE_NATIVE, &gc_nan, &mut dd).is_nan());
+        }
+    }
+
+    #[test]
+    fn getext_single_line_finite_yc_normal_and_inverted_y() {
+        with_test_isolate(true, || {
+            let s = CString::new("abcd").unwrap(); // width = 40.0, height = 6.3
+            let gc = make_gc(12.0);
+
+            // Normal-Y device (bottom=0, top=576)
+            let log = RefCell::new(MockLog::default());
+            let (mut dev, mut dd) = make_mock_device(&log, 0.0, 720.0, 0.0, 576.0);
+            dd.dev = &mut dev;
+            // SAFETY: valid mock device and CString inside test isolate.
+            unsafe {
+                let v0 = vmaxget();
+                GEText(200.0, 300.0, s.as_ptr(), CE_UTF8, 0.5, 0.0, 0.0, &gc, &mut dd);
+                GEText(200.0, 300.0, s.as_ptr(), CE_UTF8, 0.5, 0.5, 0.0, &gc, &mut dd);
+                GEText(200.0, 300.0, s.as_ptr(), CE_UTF8, 0.5, 1.0, 0.0, &gc, &mut dd);
+                (*dd.dev).can_h_adj = 0;
+                GEText(200.0, 300.0, s.as_ptr(), CE_UTF8, 0.5, 0.5, 0.0, &gc, &mut dd);
+                (*dd.dev).can_h_adj = 1;
+                GEText(200.0, 300.0, s.as_ptr(), CE_UTF8, 0.3, 0.0, 0.0, &gc, &mut dd);
+                assert_eq!(vmaxget(), v0, "GEText must restore vmax");
+            }
+            {
+                let texts = &log.borrow().texts;
+                assert_eq!(texts.len(), 5);
+                assert_close(texts[0].0, 200.0, "yc=0 x");
+                assert_close(texts[0].1, 300.0, "yc=0 y");
+                assert_close(texts[0].4, 0.5, "yc=0 hadj");
+                assert!(texts[0].5, "used text_utf8");
+
+                assert_close(texts[1].0, 200.0, "yc=0.5 x");
+                assert_close(texts[1].1, 300.0 - 0.5 * 6.3, "yc=0.5 y");
+
+                assert_close(texts[2].0, 200.0, "yc=1.0 x");
+                assert_close(texts[2].1, 300.0 - 6.3, "yc=1.0 y");
+
+                assert_close(texts[3].0, 200.0 - 0.5 * 40.0, "can_h_adj=0 x");
+                assert_close(texts[3].1, 300.0 - 0.5 * 6.3, "can_h_adj=0 y");
+                assert_close(texts[3].4, 0.0, "can_h_adj=0 hadj");
+
+                // can_h_adj=1 with xc=0.3 rounds hadj to 0.5 and offsets x by -(0.3 - 0.5)*40 = +8.0
+                assert_close(texts[4].0, 208.0, "can_h_adj=1 xc=0.3 x");
+                assert_close(texts[4].1, 300.0, "can_h_adj=1 xc=0.3 y");
+                assert_close(texts[4].4, 0.5, "can_h_adj=1 xc=0.3 hadj");
+            }
+
+            // Inverted-Y device (bottom=576, top=0, like svglite)
+            let log_inv = RefCell::new(MockLog::default());
+            let (mut dev_inv, mut dd_inv) = make_mock_device(&log_inv, 0.0, 720.0, 576.0, 0.0);
+            dd_inv.dev = &mut dev_inv;
+            // SAFETY: valid mock device and CString inside test isolate.
+            unsafe {
+                GEText(200.0, 300.0, s.as_ptr(), CE_UTF8, 0.5, 0.0, 0.0, &gc, &mut dd_inv);
+                GEText(200.0, 300.0, s.as_ptr(), CE_UTF8, 0.5, 0.5, 0.0, &gc, &mut dd_inv);
+                GEText(200.0, 300.0, s.as_ptr(), CE_UTF8, 0.5, 1.0, 0.0, &gc, &mut dd_inv);
+            }
+            let texts_inv = &log_inv.borrow().texts;
+            assert_close(texts_inv[0].1, 300.0, "inv yc=0 y");
+            assert_close(texts_inv[1].1, 300.0 + 0.5 * 6.3, "inv yc=0.5 y");
+            assert_close(texts_inv[2].1, 300.0 + 6.3, "inv yc=1.0 y");
+        });
+    }
+
+    #[test]
+    fn getext_single_line_nan_yc_exact_metric_centering_and_fallback() {
+        with_test_isolate(true, || {
+            let s = CString::new("Ag").unwrap(); // 'A': (9,0), 'g': (5,3) => maxHeight=9, maxDepth=3, h=6, yc=0.5
+            let gc = make_gc(12.0);
+
+            let log = RefCell::new(MockLog::default());
+            let (mut dev, mut dd) = make_mock_device(&log, 0.0, 720.0, 0.0, 576.0);
+            dd.dev = &mut dev;
+            // SAFETY: valid mock device and CString inside test isolate.
+            unsafe {
+                GEText(200.0, 300.0, s.as_ptr(), CE_UTF8, 0.5, f64::NAN, 0.0, &gc, &mut dd);
+            }
+            assert_close(log.borrow().texts[0].0, 200.0, "exact center x");
+            assert_close(log.borrow().texts[0].1, 300.0 - 0.5 * (9.0 - 3.0), "exact center normal y");
+
+            // Non-ASCII UTF-8 passes negative Unicode code points to metricInfo ('é' -> -233: asc=10, desc=1).
+            let s_utf8 = CString::new("é").unwrap();
+            log.borrow_mut().texts.clear();
+            log.borrow_mut().metric_codes.clear();
+            // SAFETY: valid mock device and CString inside test isolate.
+            unsafe {
+                GEText(200.0, 300.0, s_utf8.as_ptr(), CE_UTF8, 0.5, f64::NAN, 0.0, &gc, &mut dd);
+            }
+            assert!(log.borrow().metric_codes.contains(&-233));
+            assert_close(log.borrow().texts[0].1, 300.0 - 0.5 * (10.0 - 1.0), "utf8 exact center normal y");
+
+            // Inverted-Y exact centering
+            let log_inv = RefCell::new(MockLog::default());
+            let (mut dev_inv, mut dd_inv) = make_mock_device(&log_inv, 0.0, 720.0, 576.0, 0.0);
+            dd_inv.dev = &mut dev_inv;
+            // SAFETY: valid mock device and CString inside test isolate.
+            unsafe {
+                GEText(200.0, 300.0, s.as_ptr(), CE_UTF8, 0.5, f64::NAN, 0.0, &gc, &mut dd_inv);
+            }
+            assert_close(log_inv.borrow().texts[0].1, 300.0 + 0.5 * (9.0 - 3.0), "exact center inv y");
+
+            // Fallback when metricInfo returns (0, 0, 0): uses GEStrHeight and dev->yCharOffset (0.4).
+            log.borrow_mut().texts.clear();
+            log.borrow_mut().metric_mode = MetricMode::None;
+            // SAFETY: valid mock device and CString inside test isolate.
+            unsafe {
+                GEText(200.0, 300.0, s.as_ptr(), CE_UTF8, 0.5, f64::NAN, 0.0, &gc, &mut dd);
+            }
+            let fallback_h = 1.2 * 1.0 * 14.4 * 12.0 / 12.0;
+            assert_close(log.borrow().texts[0].1, 300.0 - 0.4 * fallback_h, "noMetricInfo yCharOffset fallback");
+        });
+    }
+
+    #[test]
+    fn getext_rotated_90_deg_normal_and_inverted_y() {
+        with_test_isolate(true, || {
+            let s = CString::new("abcd").unwrap(); // width = 40.0, height = 6.3
+            let gc = make_gc(12.0);
+
+            let log = RefCell::new(MockLog::default());
+            let (mut dev, mut dd) = make_mock_device(&log, 0.0, 720.0, 0.0, 576.0);
+            dd.dev = &mut dev;
+            // SAFETY: valid mock device and CString inside test isolate.
+            unsafe {
+                GEText(200.0, 300.0, s.as_ptr(), CE_UTF8, 0.5, 0.5, 90.0, &gc, &mut dd);
+                (*dd.dev).can_h_adj = 0;
+                GEText(200.0, 300.0, s.as_ptr(), CE_UTF8, 0.5, 0.5, 90.0, &gc, &mut dd);
+            }
+            {
+                let texts = &log.borrow().texts;
+                assert_close(texts[0].0, 200.0 + 0.5 * 6.3, "rot90 can_h_adj=2 x");
+                assert_close(texts[0].1, 300.0, "rot90 can_h_adj=2 y");
+                assert_close(texts[0].3, 90.0, "rot90 angle");
+                assert_close(texts[1].0, 200.0 + 0.5 * 6.3, "rot90 can_h_adj=0 x");
+                assert_close(texts[1].1, 300.0 - 0.5 * 40.0, "rot90 can_h_adj=0 normal y");
+            }
+
+            // Inverted-Y device: moving down in inches (-0.5*width) increases device Y (+20.0).
+            let log_inv = RefCell::new(MockLog::default());
+            let (mut dev_inv, mut dd_inv) = make_mock_device(&log_inv, 0.0, 720.0, 576.0, 0.0);
+            dev_inv.can_h_adj = 0;
+            dd_inv.dev = &mut dev_inv;
+            // SAFETY: valid mock device and CString inside test isolate.
+            unsafe {
+                GEText(200.0, 300.0, s.as_ptr(), CE_UTF8, 0.5, 0.5, 90.0, &gc, &mut dd_inv);
+            }
+            assert_close(log_inv.borrow().texts[0].0, 200.0 + 0.5 * 6.3, "rot90 inv x");
+            assert_close(log_inv.borrow().texts[0].1, 300.0 + 0.5 * 40.0, "rot90 inv y");
+        });
+    }
+
+    #[test]
+    fn getext_multiline_with_ps_ne_startps_normal_and_inverted_y() {
+        with_test_isolate(true, || {
+            let s = CString::new("aa\nbb\ncc").unwrap();
+            let gc = make_gc(8.8); // startps = 12.0
+            let step = 1.2 * 1.0 * 14.4 * 8.8 / 12.0; // 12.672
+            let asc = 6.3;
+
+            // Normal-Y
+            let log = RefCell::new(MockLog::default());
+            let (mut dev, mut dd) = make_mock_device(&log, 0.0, 720.0, 0.0, 576.0);
+            dd.dev = &mut dev;
+            // SAFETY: valid mock device and CString inside test isolate.
+            unsafe {
+                let v0 = vmaxget();
+                GEText(200.0, 300.0, s.as_ptr(), CE_UTF8, 0.5, 0.5, 0.0, &gc, &mut dd);
+                assert_eq!(vmaxget(), v0, "multi-line GEText must restore vmax");
+            }
+            {
+                let texts = &log.borrow().texts;
+                assert_eq!(texts.len(), 3);
+                assert_eq!(texts[0].2, "aa");
+                assert_eq!(texts[1].2, "bb");
+                assert_eq!(texts[2].2, "cc");
+                assert_close(texts[0].1, 300.0 + step - 0.5 * asc, "normal line 0 y");
+                assert_close(texts[1].1, 300.0 - 0.5 * asc, "normal line 1 y");
+                assert_close(texts[2].1, 300.0 - step - 0.5 * asc, "normal line 2 y");
+            }
+
+            // Inverted-Y (svglite)
+            let log_inv = RefCell::new(MockLog::default());
+            let (mut dev_inv, mut dd_inv) = make_mock_device(&log_inv, 0.0, 720.0, 576.0, 0.0);
+            dd_inv.dev = &mut dev_inv;
+            // SAFETY: valid mock device and CString inside test isolate.
+            unsafe {
+                GEText(200.0, 300.0, s.as_ptr(), CE_UTF8, 0.5, 0.5, 0.0, &gc, &mut dd_inv);
+            }
+            {
+                let texts = &log_inv.borrow().texts;
+                assert_eq!(texts.len(), 3);
+                assert_close(texts[0].1, 300.0 - step + 0.5 * asc, "inv line 0 y");
+                assert_close(texts[1].1, 300.0 + 0.5 * asc, "inv line 1 y");
+                assert_close(texts[2].1, 300.0 + step + 0.5 * asc, "inv line 2 y");
+            }
+
+            // Multi-line with NaN yc matches yc=0.5 per engine.c:1860-1861.
+            log_inv.borrow_mut().texts.clear();
+            // SAFETY: valid mock device and CString inside test isolate.
+            unsafe {
+                GEText(200.0, 300.0, s.as_ptr(), CE_UTF8, f64::NAN, f64::NAN, 0.0, &gc, &mut dd_inv);
+            }
+            {
+                let texts = &log_inv.borrow().texts;
+                assert_close(texts[0].1, 300.0 - step + 0.5 * asc, "inv NaN line 0 y");
+                assert_close(texts[1].1, 300.0 + 0.5 * asc, "inv NaN line 1 y");
+                assert_close(texts[2].1, 300.0 + step + 0.5 * asc, "inv NaN line 2 y");
+            }
+        });
+    }
+
+    #[test]
+    fn getext_empty_string_and_clipping() {
+        with_test_isolate(true, || {
+            let empty = CString::new("").unwrap();
+            let label = CString::new("hi").unwrap();
+            let gc = make_gc(12.0);
+            let log = RefCell::new(MockLog::default());
+            let (mut dev, mut dd) = make_mock_device(&log, 0.0, 720.0, 0.0, 576.0);
+            dd.dev = &mut dev;
+
+            // SAFETY: valid mock device and CStrings inside test isolate.
+            unsafe {
+                GEText(200.0, 300.0, empty.as_ptr(), CE_UTF8, 0.5, 0.5, 0.0, &gc, &mut dd);
+                // Way outside 4x device bounds with device_clip=0 -> clipped out.
+                GEText(50000.0, 300.0, label.as_ptr(), CE_UTF8, 0.5, 0.5, 0.0, &gc, &mut dd);
+            }
+            assert!(log.borrow().texts.is_empty());
+
+            // With device_clip=1 (R_GE_deviceClip=14), engine delegates clipping to device.
+            // SAFETY: valid mock device and CString inside test isolate.
+            unsafe {
+                (*dd.dev).device_clip = 1;
+                GEText(50000.0, 300.0, label.as_ptr(), CE_UTF8, 0.5, 0.5, 0.0, &gc, &mut dd);
+            }
+            assert_eq!(log.borrow().texts.len(), 1);
+            assert_close(log.borrow().texts[0].0, 50000.0, "device_clip passthrough x");
+        });
+    }
+
+    #[test]
+    fn gesetclip_nan_and_inf_propagation() {
+        // Normal-Y device: ±Inf clamps to device bounds, NaN propagates through fmin2/fmax2.
+        let log = RefCell::new(MockLog::default());
+        let (mut dev, mut dd) = make_mock_device(&log, 0.0, 720.0, 0.0, 576.0);
+        dd.dev = &mut dev;
+        // SAFETY: valid mock device.
+        unsafe {
+            GESetClip(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY, &mut dd);
+            assert_eq!(log.borrow().clips, vec![(0.0, 720.0, 0.0, 576.0)]);
+            assert_eq!(
+                ((*dd.dev).clip_left, (*dd.dev).clip_right, (*dd.dev).clip_bottom, (*dd.dev).clip_top),
+                (0.0, 720.0, 0.0, 576.0)
+            );
+
+            log.borrow_mut().clips.clear();
+            GESetClip(f64::NAN, 10.0, 500.0, f64::NAN, &mut dd);
+            let (cx0, cx1, cy0, cy1) = log.borrow().clips[0];
+            assert!(cx0.is_nan(), "x1 NaN must propagate");
+            assert_eq!(cx1, 500.0);
+            assert_eq!(cy0, 10.0);
+            assert!(cy1.is_nan(), "y2 NaN must propagate");
+            assert!((*dd.dev).clip_left.is_nan());
+            assert!((*dd.dev).clip_right.is_nan());
+            assert!((*dd.dev).clip_bottom.is_nan());
+            assert!((*dd.dev).clip_top.is_nan());
+        }
+
+        // Inverted-Y device: y1=+Inf clamps to bottom=576, y2=-Inf clamps to top=0, NaN propagates.
+        let log_inv = RefCell::new(MockLog::default());
+        let (mut dev_inv, mut dd_inv) = make_mock_device(&log_inv, 0.0, 720.0, 576.0, 0.0);
+        dd_inv.dev = &mut dev_inv;
+        // SAFETY: valid mock device.
+        unsafe {
+            GESetClip(f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, &mut dd_inv);
+            assert_eq!(log_inv.borrow().clips, vec![(0.0, 720.0, 576.0, 0.0)]);
+            assert_eq!(
+                ((*dd_inv.dev).clip_left, (*dd_inv.dev).clip_right, (*dd_inv.dev).clip_bottom, (*dd_inv.dev).clip_top,),
+                (0.0, 720.0, 0.0, 576.0)
+            );
+
+            log_inv.borrow_mut().clips.clear();
+            GESetClip(10.0, f64::NAN, 500.0, 100.0, &mut dd_inv);
+            let (cx0, cx1, cy0, cy1) = log_inv.borrow().clips[0];
+            assert_eq!((cx0, cx1, cy1), (10.0, 500.0, 100.0));
+            assert!(cy0.is_nan(), "inverted-Y y1 NaN must propagate");
+            assert!((*dd_inv.dev).clip_bottom.is_nan());
+            assert!((*dd_inv.dev).clip_top.is_nan());
+        }
+    }
+
+    #[test]
+    fn getext_and_gestrwidth_latin1_and_symbol_reencoding() {
+        with_test_isolate(true, || {
+            let log = RefCell::new(MockLog::default());
+            let (mut dev, mut dd) = make_mock_device(&log, 0.0, 720.0, 0.0, 576.0);
+            dd.dev = &mut dev;
+
+            // 1. CE_LATIN1 -> CE_UTF8 in GEStrWidth (single-line & multi-line) and GEText
+            let gc = make_gc(12.0);
+            let latin1_single = CString::new(b"caf\xE9".as_slice()).unwrap();
+            let latin1_multi = CString::new(b"a\ncaf\xE9".as_slice()).unwrap();
+            // SAFETY: valid mock device and CStrings inside test isolate.
+            unsafe {
+                let v0 = vmaxget();
+                let w1 = GEStrWidth(latin1_single.as_ptr(), CE_LATIN1, &gc, &mut dd);
+                assert_close(w1, 40.0, "latin1 single-line UTF-8 char width");
+                let w2 = GEStrWidth(latin1_multi.as_ptr(), CE_LATIN1, &gc, &mut dd);
+                assert_close(w2, 40.0, "latin1 multi-line UTF-8 max width");
+
+                (*dd.dev).can_h_adj = 0;
+                GEText(200.0, 300.0, latin1_single.as_ptr(), CE_LATIN1, 0.5, 0.0, 0.0, &gc, &mut dd);
+                assert_eq!(vmaxget(), v0, "vmax must be restored after re-encoded GEStrWidth/GEText");
+            }
+            {
+                let borrowed = log.borrow();
+                assert_eq!(borrowed.widths[0], ("café".as_bytes().to_vec(), true));
+                assert_eq!(borrowed.widths[1], (b"a".to_vec(), true));
+                assert_eq!(borrowed.widths[2], ("café".as_bytes().to_vec(), true));
+                assert_eq!(borrowed.texts.len(), 1);
+                assert_eq!(borrowed.texts[0].2, "café");
+                assert!(borrowed.texts[0].5, "latin1 converted to UTF-8 uses text_utf8");
+                // can_h_adj=0 shifts x by -0.5 * width(40) = -20
+                assert_close(borrowed.texts[0].0, 180.0, "latin1 GEText horizontal offset uses UTF-8 width");
+            }
+
+            // 2. CE_SYMBOL -> CE_UTF8 when want_symbol_utf8 == 1 (fontface == 5)
+            log.borrow_mut().texts.clear();
+            log.borrow_mut().widths.clear();
+            let mut gc_sym = make_gc(12.0);
+            gc_sym.fontface = 5;
+            let sym = CString::new("abp").unwrap(); // Adobe Symbol: α (U+03B1), β (U+03B2), π (U+03C0)
+            // SAFETY: valid mock device and CString inside test isolate.
+            unsafe {
+                (*dd.dev).want_symbol_utf8 = 1;
+                (*dd.dev).can_h_adj = 0;
+                let ws = GEStrWidth(sym.as_ptr(), CE_SYMBOL, &gc_sym, &mut dd);
+                assert_close(ws, 30.0, "symbol->UTF-8 width (3 Greek chars)");
+                GEText(200.0, 300.0, sym.as_ptr(), CE_SYMBOL, 0.5, 0.0, 0.0, &gc_sym, &mut dd);
+            }
+            {
+                let borrowed = log.borrow();
+                assert_eq!(borrowed.widths[0], ("αβπ".as_bytes().to_vec(), true));
+                // Nested GEStrWidth inside GEText must NOT double-convert "αβπ"
+                assert_eq!(borrowed.widths[1], ("αβπ".as_bytes().to_vec(), true));
+                assert_eq!(borrowed.texts.len(), 1);
+                assert_eq!(borrowed.texts[0].2, "αβπ");
+                assert!(borrowed.texts[0].5, "symbol with want_symbol_utf8=1 uses text_utf8");
+                assert_close(borrowed.texts[0].0, 185.0, "symbol GEText uses 3-char width (30)");
+            }
+
+            // 3. CE_SYMBOL with want_symbol_utf8 == 0 stays raw CE_SYMBOL via dev->str_width / dev->text
+            log.borrow_mut().texts.clear();
+            log.borrow_mut().widths.clear();
+            // SAFETY: valid mock device and CString inside test isolate.
+            unsafe {
+                (*dd.dev).want_symbol_utf8 = 0;
+                let ws_raw = GEStrWidth(sym.as_ptr(), CE_SYMBOL, &gc_sym, &mut dd);
+                assert_close(ws_raw, 30.0, "raw symbol width");
+                GEText(200.0, 300.0, sym.as_ptr(), CE_SYMBOL, 0.5, 0.0, 0.0, &gc_sym, &mut dd);
+            }
+            {
+                let borrowed = log.borrow();
+                assert_eq!(borrowed.widths[0], (b"abp".to_vec(), false));
+                assert_eq!(borrowed.texts.len(), 1);
+                assert_eq!(borrowed.texts[0].2, "abp");
+                assert!(!borrowed.texts[0].5, "raw symbol uses non-UTF8 text");
+            }
+
+            // 4. CE_SYMBOL with want_symbol_utf8 == NA_LOGICAL treats input as Latin-1 -> UTF-8 in GEText
+            log.borrow_mut().texts.clear();
+            let sym_latin1 = CString::new(b"\xE9".as_slice()).unwrap();
+            // SAFETY: valid mock device and CString inside test isolate.
+            unsafe {
+                (*dd.dev).want_symbol_utf8 = robigo_heap::NA_LOGICAL;
+                GEText(200.0, 300.0, sym_latin1.as_ptr(), CE_SYMBOL, 0.5, 0.0, 0.0, &gc_sym, &mut dd);
+            }
+            assert_eq!(log.borrow().texts.len(), 1);
+            assert_eq!(log.borrow().texts[0].2, "é");
+            assert!(log.borrow().texts[0].5);
+        });
+    }
+
+    #[test]
+    fn getext_trailing_newline_multiline_branches_and_long_lines() {
+        with_test_isolate(true, || {
+            let gc = make_gc(12.0);
+            let step = 1.2 * 1.0 * 14.4; // 17.28
+            let asc = 6.3;
+
+            let log = RefCell::new(MockLog::default());
+            let (mut dev, mut dd) = make_mock_device(&log, 0.0, 720.0, 0.0, 576.0);
+            dd.dev = &mut dev;
+
+            // 1. Trailing newline "a\n" draws 2 lines: "a" and ""
+            let trailing = CString::new("a\n").unwrap();
+            // SAFETY: valid mock device and CString inside test isolate.
+            unsafe {
+                GEText(200.0, 300.0, trailing.as_ptr(), CE_UTF8, 0.5, 0.5, 0.0, &gc, &mut dd);
+            }
+            {
+                let texts = &log.borrow().texts;
+                assert_eq!(texts.len(), 2);
+                assert_eq!(texts[0].2, "a");
+                assert_eq!(texts[1].2, "");
+                // n=2, yc=0.5 => yoff = +0.5*step for i=0, -0.5*step for i=1
+                assert_close(texts[0].1, 300.0 + 0.5 * step - 0.5 * asc, "trailing newline line 0");
+                assert_close(texts[1].1, 300.0 - 0.5 * step - 0.5 * asc, "trailing newline line 1");
+            }
+
+            // 2. Multi-line with xc=0, yc=0 (bottom-aligned, skips xc!=0 || yc!=0 adjustment) and yc=1 (top-aligned)
+            log.borrow_mut().texts.clear();
+            let two = CString::new("top\nbot").unwrap();
+            // SAFETY: valid mock device and CString inside test isolate.
+            unsafe {
+                GEText(200.0, 300.0, two.as_ptr(), CE_UTF8, 0.0, 0.0, 0.0, &gc, &mut dd);
+                GEText(200.0, 300.0, two.as_ptr(), CE_UTF8, 0.5, 1.0, 0.0, &gc, &mut dd);
+            }
+            {
+                let texts = &log.borrow().texts;
+                assert_eq!(texts.len(), 4);
+                // xc=0, yc=0: line 0 at y+step, line 1 at y, hadj=0
+                assert_close(texts[0].1, 300.0 + step, "multiline yc=0 line 0");
+                assert_close(texts[1].1, 300.0, "multiline yc=0 line 1");
+                assert_close(texts[0].4, 0.0, "multiline xc=0 yc=0 hadj");
+                // yc=1: line 0 yoff=0 -> y - asc; line 1 yoff=-step -> y - step - asc
+                assert_close(texts[2].1, 300.0 - asc, "multiline yc=1 line 0");
+                assert_close(texts[3].1, 300.0 - step - asc, "multiline yc=1 line 1");
+            }
+
+            // 3. Long lines (> 4096 bytes) must NOT truncate in GEStrWidth or GEText
+            log.borrow_mut().texts.clear();
+            let long_a = "x".repeat(5000);
+            let long_b = "y".repeat(5000);
+            let long_multi = CString::new(format!("{long_a}\n{long_b}")).unwrap();
+            // SAFETY: valid mock device and CString inside test isolate.
+            unsafe {
+                let v0 = vmaxget();
+                let w = GEStrWidth(long_multi.as_ptr(), CE_UTF8, &gc, &mut dd);
+                assert_close(w, 50_000.0, "5000-char line width without 4096-byte truncation");
+                (*dd.dev).device_clip = 1;
+                GEText(200.0, 300.0, long_multi.as_ptr(), CE_UTF8, 0.0, 0.0, 0.0, &gc, &mut dd);
+                assert_eq!(vmaxget(), v0, "vmax restored after 5000-byte multi-line R_alloc");
+            }
+            {
+                let texts = &log.borrow().texts;
+                assert_eq!(texts.len(), 2);
+                assert_eq!(texts[0].2.len(), 5000);
+                assert_eq!(texts[1].2.len(), 5000);
+                assert_eq!(texts[0].2, long_a);
+                assert_eq!(texts[1].2, long_b);
+            }
+        });
+    }
+
+    #[test]
+    fn getext_and_gestrwidth_c_locale_utf8_to_latin1_and_longjmp_safety() {
+        // 1. C/POSIX locale (!loc.utf8): CE_UTF8 -> CE_NATIVE substitutes non-ASCII bytes with '.',
+        //    and CE_NATIVE -> CE_UTF8 substitutes non-ASCII bytes with '.', matching sysutils.rs:Rf_reEnc.
+        with_test_isolate(false, || {
+            let log = RefCell::new(MockLog::default());
+            let (mut dev, mut dd) = make_mock_device(&log, 0.0, 720.0, 0.0, 576.0);
+            dd.dev = &mut dev;
+            let gc = make_gc(12.0);
+            let utf8_str = CString::new("café").unwrap(); // 2-byte UTF-8 'é' -> ".." with subst=2
+            let native_bytes = CString::new(b"caf\xE9".as_slice()).unwrap(); // 1 byte 0xE9 -> "." with subst=2
+
+            // SAFETY: valid mock device and CStrings inside C-locale test isolate.
+            unsafe {
+                // Non-UTF-8 device (has_text_utf8=0 -> enc2=CE_NATIVE): CE_UTF8 -> CE_NATIVE -> "caf.."
+                (*dd.dev).has_text_utf8 = 0;
+                let w = GEStrWidth(utf8_str.as_ptr(), CE_UTF8, &gc, &mut dd);
+                assert_close(w, 50.0, "C-locale CE_UTF8->CE_NATIVE width (5 bytes: caf..)");
+                GEText(200.0, 300.0, utf8_str.as_ptr(), CE_UTF8, 0.0, 0.0, 0.0, &gc, &mut dd);
+
+                // UTF-8 device (has_text_utf8=1 -> enc2=CE_UTF8): CE_NATIVE -> CE_UTF8 -> "caf."
+                (*dd.dev).has_text_utf8 = 1;
+                let w2 = GEStrWidth(native_bytes.as_ptr(), CE_NATIVE, &gc, &mut dd);
+                assert_close(w2, 40.0, "C-locale CE_NATIVE->CE_UTF8 width (4 chars: caf.)");
+                GEText(200.0, 300.0, native_bytes.as_ptr(), CE_NATIVE, 0.0, 0.0, 0.0, &gc, &mut dd);
+
+                // Direct Rf_reEnc CE_UTF8 -> CE_LATIN1 (subst=2): 'é' -> 0xE9, 3-byte '€' -> "..."
+                let vmax = vmaxget();
+                let mixed = CString::new("café€").unwrap();
+                let out_ptr = Rf_reEnc(mixed.as_ptr(), CE_UTF8, CE_LATIN1, 2);
+                assert_eq!(CStr::from_ptr(out_ptr).to_bytes(), b"caf\xE9...");
+                vmaxset(vmax);
+            }
+            let borrowed = log.borrow();
+            // widths[0] = direct GEStrWidth, widths[1] = GEText -> clip_text_code (xc=yc=0 -> w=NaN),
+            // widths[2] = direct GEStrWidth, widths[3] = GEText -> clip_text_code.
+            assert_eq!(borrowed.widths[0], (b"caf..".to_vec(), false));
+            assert_eq!(borrowed.widths[1], (b"caf..".to_vec(), false));
+            assert_eq!(borrowed.texts[0].2, "caf..");
+            assert!(!borrowed.texts[0].5);
+            assert_eq!(borrowed.widths[2], (b"caf.".to_vec(), true));
+            assert_eq!(borrowed.widths[3], (b"caf.".to_vec(), true));
+            assert_eq!(borrowed.texts[1].2, "caf.");
+            assert!(borrowed.texts[1].5);
+        });
+
+        // 2. Longjmp safety: a C device callback raising Rf_error inside multi-line re-encoded GEText
+        //    unwinds cleanly with zero Drop values on the GEText frame.
+        unsafe extern "C" fn mock_text_error(
+            _x: c_double,
+            _y: c_double,
+            _str_ptr: *const c_char,
+            _rot: c_double,
+            _hadj: c_double,
+            _gc: *const RGeGcontext,
+            _dev: *mut DevDesc,
+        ) {
+            // SAFETY: diverges via R error longjmp to `with_test_isolate_res`'s `call_c` landing.
+            unsafe { crate::errors::robigo_rtapi_error(c"mock device text error".as_ptr()) };
+        }
+        let log_err = RefCell::new(MockLog::default());
+        let (mut dev_err, mut dd_err) = make_mock_device(&log_err, 0.0, 720.0, 0.0, 576.0);
+        dev_err.text_utf8 = Some(mock_text_error);
+        dd_err.dev = &mut dev_err;
+        let gc_err = make_gc(12.0);
+        let multi_latin1 = CString::new(b"caf\xE9\nline2".as_slice()).unwrap();
+        let multi_ptr = multi_latin1.as_ptr();
+        let gc_ptr = &raw const gc_err;
+        let dd_ptr = &raw mut dd_err;
+        let res = with_test_isolate_res(true, move || {
+            // SAFETY: pointers outlive `with_test_isolate_res`; closure holds only Copy pointers across longjmp.
+            unsafe {
+                GEText(200.0, 300.0, multi_ptr, CE_LATIN1, 0.5, 0.5, 0.0, gc_ptr, dd_ptr);
+            }
+        });
+        assert!(res.is_err(), "device callback Rf_error must unwind cleanly through GEText");
     }
 }
