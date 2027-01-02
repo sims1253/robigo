@@ -24,11 +24,17 @@ pub const F_NAMES: u8 = 32;
 /// (`LdConst`), and its check at the loop's step or end (`BrFalse` over
 /// the `ErrorCall`) (`compile::bctrans`).
 pub const F_LINK: u8 = 64;
-/// `CallBuiltin` of an `is.*` test that GNU R's byte code runs as its own
-/// opcode (`ISNULL`, `ISLOGICAL`, ..., `ISOBJECT`: DO_ISTEST, DO_ISTYPE),
-/// whose value is the shared `R_TrueValue`/`R_FalseValue` where the
-/// builtin's (`do_is`) is a new vector.
-pub const F_ISTEST: u8 = 128;
+
+/// [`Op::IsTest`] discriminants matching GNU R byte code's `ISNULL` ... `ISOBJECT`
+/// (`DO_ISTEST` / `DO_ISTYPE`, returning the shared `R_TrueValue`/`R_FalseValue`).
+pub const ISTEST_NULL: u16 = 0;
+pub const ISTEST_LOGICAL: u16 = 1;
+pub const ISTEST_INTEGER: u16 = 2;
+pub const ISTEST_DOUBLE: u16 = 3;
+pub const ISTEST_COMPLEX: u16 = 4;
+pub const ISTEST_CHARACTER: u16 = 5;
+pub const ISTEST_SYMBOL: u16 = 6;
+pub const ISTEST_OBJECT: u16 = 7;
 
 /// `Op::Internal`'s `c` for a special `.Internal`: its arguments are the
 /// inner call's expressions, unevaluated (names.c's eval column Z = 0).
@@ -87,6 +93,11 @@ pub enum Op {
     Arith1,
     Relop,
     Not,
+    /// Byte code's dedicated `is.*` opcodes (`ISNULL` ... `ISOBJECT`, `g` in
+    /// `ISTEST_NULL..=ISTEST_OBJECT`): `a <- test(b)` as an unboxed shared
+    /// logical (`R_TrueValue`/`R_FalseValue`), setting `R_Visible = TRUE`.
+    // R: eval.c:DO_ISTEST, DO_ISTYPE
+    IsTest,
     Logic,
     /// `&&` (`c` = 1) / `||` (2), first operand: `a <- asLogical2(b)` with
     /// do_logic2's checks for the call `consts[e]`; jump to `(f, g)` when it

@@ -3404,15 +3404,32 @@ impl<'g> Comp<'g> {
                     // argument context)
                     let a = self.arglist(args);
                     let name = cenv::name(self.cx, f);
-                    let named = a.iter().any(|&(_, t)| t != self.nil());
-                    let first_kept = shape::Handler::of(name).goto(name, a.len(), true, named).kept(0);
-                    self.builtin_args_call(Op::CallBuiltin, prim, e, args, dst, d, first_kept, tags)?;
-                    // cmpIs's ISNULL ... ISOBJECT: the opcode's shared value
-                    // R: eval.c:DO_ISTEST, DO_ISTYPE
+                    // cmpIs's ISNULL ... ISOBJECT: dedicated opcode returning
+                    // the shared logical (R: eval.c:DO_ISTEST, DO_ISTYPE).
                     if !getbuiltin && shape::Handler::of(name) == shape::Handler::Is {
-                        let last = self.ins.last_mut().expect("robigo: the builtin's instruction");
-                        debug_assert!(last.op == Op::CallBuiltin && last.c != u16::MAX);
-                        last.fl |= F_ISTEST;
+                        let kind = match name {
+                            b"is.null" => ISTEST_NULL,
+                            b"is.logical" => ISTEST_LOGICAL,
+                            b"is.integer" => ISTEST_INTEGER,
+                            b"is.double" => ISTEST_DOUBLE,
+                            b"is.complex" => ISTEST_COMPLEX,
+                            b"is.character" => ISTEST_CHARACTER,
+                            b"is.symbol" | b"is.name" => ISTEST_SYMBOL,
+                            _ => ISTEST_OBJECT,
+                        };
+                        let r = self.alloc();
+                        self.arg_context(|c| c.expr(a[0].0, r, d + 1, Tail::No))?;
+                        let mut i = Ins::new(Op::IsTest);
+                        i.a = dst;
+                        i.b = r;
+                        i.g = kind;
+                        i.fl |= F_CLR_B;
+                        self.emit(i);
+                        self.free_to(r);
+                    } else {
+                        let named = a.iter().any(|&(_, t)| t != self.nil());
+                        let first_kept = shape::Handler::of(name).goto(name, a.len(), true, named).kept(0);
+                        self.builtin_args_call(Op::CallBuiltin, prim, e, args, dst, d, first_kept, tags)?;
                     }
                 }
             }

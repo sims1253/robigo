@@ -1386,19 +1386,32 @@ unsafe fn compile_opt_ir_to_cranelift(
     // Assign a stable spill slot to every `ValueId` referenced by any `DeoptState`.
     let mut spill_map: HashMap<ValueId, usize> = HashMap::new();
     let mut val_types: HashMap<ValueId, OptType> = HashMap::new();
+    let mut param_map: HashMap<ValueId, u16> = HashMap::new();
     for blk in &opt_fn.blocks {
         for inst in &blk.insts {
             val_types.insert(inst.id, inst.ty);
+            if let OptOp::Param(k) = inst.op {
+                param_map.insert(inst.id, k);
+            }
         }
     }
     for ds in &opt_fn.deopts {
         for frame in &ds.frames {
             for &(_, sv) in frame.slots.iter().chain(frame.regs.iter()) {
-                if let OptSlotValue::Val(vid) = sv
-                    && !spill_map.contains_key(&vid)
-                {
-                    let idx = spill_map.len();
-                    spill_map.insert(vid, idx);
+                if let OptSlotValue::Val(vid) = sv {
+                    // Reject compilation if any non-Param `LglProv::Unknown` value
+                    // (e.g. a free logical read) is live at a deopt point, so
+                    // `resolve_opt_slot` can reconstruct every live `Lgl` faithfully.
+                    if val_types.get(&vid) == Some(&OptType::Lgl)
+                        && opt_fn.lgl_prov(vid) == LglProv::Unknown
+                        && !param_map.contains_key(&vid)
+                    {
+                        return None;
+                    }
+                    if !spill_map.contains_key(&vid) {
+                        let idx = spill_map.len();
+                        spill_map.insert(vid, idx);
+                    }
                 }
             }
         }
@@ -1984,6 +1997,8 @@ fn resolve_opt_slot(
     sv: OptSlotValue,
     opt_fn: &OptFunction,
     val_types: &HashMap<ValueId, OptType>,
+    param_map: &HashMap<ValueId, u16>,
+    args: &[OptArgInput],
     spill_map: &HashMap<ValueId, usize>,
     spill_buf: &[u64],
 ) -> Option<Slot> {
@@ -1997,7 +2012,17 @@ fn resolve_opt_slot(
                 OptType::Lgl => match opt_fn.lgl_prov(vid) {
                     LglProv::Shared => Some(Slot::logical(raw as u32 as i32)),
                     LglProv::Fresh => Some(Slot::logical_fresh(raw as u32 as i32)),
-                    LglProv::Unknown => None,
+                    LglProv::Unknown => {
+                        let k = *param_map.get(&vid).expect("robigo: non-Param LglProv::Unknown reached opt deopt");
+                        match args.get(k as usize).map(|a| a.slot_state) {
+                            Some(MaterializedSlot::Forced { value, .. } | MaterializedSlot::Value(value)) => {
+                                Some(value)
+                            }
+                            other => {
+                                unreachable!("robigo: opt-tier Param({k}) has non-scalar slot_state {other:?} on deopt")
+                            }
+                        }
+                    }
                 },
                 _ => None,
             }
@@ -2252,9 +2277,13 @@ unsafe fn materialize_opt_deopt(
 ) -> RResult<()> {
     let ds = &compiled.opt_fn.deopts[deopt_id as usize];
     let mut val_types: HashMap<ValueId, OptType> = HashMap::new();
+    let mut param_map: HashMap<ValueId, u16> = HashMap::new();
     for blk in &compiled.opt_fn.blocks {
         for inst in &blk.insts {
             val_types.insert(inst.id, inst.ty);
+            if let OptOp::Param(k) = inst.op {
+                param_map.insert(inst.id, k);
+            }
         }
     }
     let nil = cx.nil().sexp();
@@ -2293,9 +2322,21 @@ unsafe fn materialize_opt_deopt(
                         MaterializedSlot::Value(unsafe { Slot::object(nil) })
                     }
                     other => {
-                        if let Some(sl) =
-                            resolve_opt_slot(other, &compiled.opt_fn, &val_types, &compiled.spill_map, spill_buf)
+                        if fs.depth == 0
+                            && let OptSlotValue::Val(vid) = other
+                            && param_map.get(&vid) == Some(&slot_idx)
                         {
+                            // Preserve original root `Forced { expr, value }` for `substitute()`.
+                            args[slot_idx as usize].slot_state
+                        } else if let Some(sl) = resolve_opt_slot(
+                            other,
+                            &compiled.opt_fn,
+                            &val_types,
+                            &param_map,
+                            args,
+                            &compiled.spill_map,
+                            spill_buf,
+                        ) {
                             MaterializedSlot::Value(sl)
                         } else if let Some(str_idx) =
                             resolve_opt_str_idx(other, &val_types, &compiled.spill_map, spill_buf)
@@ -2313,7 +2354,8 @@ unsafe fn materialize_opt_deopt(
                     }
                 };
                 formals.push(ms);
-            } else if let Some(sl) = resolve_opt_slot(sv, &compiled.opt_fn, &val_types, &compiled.spill_map, spill_buf)
+            } else if let Some(sl) =
+                resolve_opt_slot(sv, &compiled.opt_fn, &val_types, &param_map, args, &compiled.spill_map, spill_buf)
             {
                 locals.push((slot_idx as usize, sl));
             } else if let Some(str_idx) = resolve_opt_str_idx(sv, &val_types, &compiled.spill_map, spill_buf) {
@@ -2327,7 +2369,9 @@ unsafe fn materialize_opt_deopt(
         let mut regs: Vec<(Reg, Slot)> = Vec::with_capacity(fs.regs.len());
         let mut str_regs: Vec<(Reg, u32)> = Vec::new();
         for &(r, sv) in &fs.regs {
-            if let Some(sl) = resolve_opt_slot(sv, &compiled.opt_fn, &val_types, &compiled.spill_map, spill_buf) {
+            if let Some(sl) =
+                resolve_opt_slot(sv, &compiled.opt_fn, &val_types, &param_map, args, &compiled.spill_map, spill_buf)
+            {
                 regs.push((r, sl));
             } else if let Some(str_idx) = resolve_opt_str_idx(sv, &val_types, &compiled.spill_map, spill_buf) {
                 str_regs.push((r, str_idx));

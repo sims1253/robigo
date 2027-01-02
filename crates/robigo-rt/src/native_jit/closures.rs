@@ -2565,9 +2565,9 @@ unsafe fn analyze_closure(
     let mut ret_ty: Option<JType> = None;
     let infer = (|| -> Option<ClosurePlan> {
         for _pass in 0..2 {
-            // Each register slot holds `Option<(JType, bool /* widened */)>`.
-            let mut reg_in: Vec<Option<Vec<Option<(JType, bool)>>>> = vec![None; v.nins];
-            let mut reg_after: Vec<Option<Vec<Option<(JType, bool)>>>> = vec![None; v.nins];
+            // Each register slot holds `Option<ClosureRegTy>` (type + widened + whether any joined path was Lgl).
+            let mut reg_in: Vec<Option<Vec<Option<ClosureRegTy>>>> = vec![None; v.nins];
+            let mut reg_after: Vec<Option<Vec<Option<ClosureRegTy>>>> = vec![None; v.nins];
             reg_in[0] = Some(vec![None; v.nregs]);
             let mut work = vec![0usize];
             let mut in_work = vec![false; v.nins];
@@ -2583,10 +2583,10 @@ unsafe fn analyze_closure(
                 let ins = unsafe { v.at(pc) };
 
                 let push = |tgt: usize,
-                            st: &Vec<Option<(JType, bool)>>,
+                            st: &Vec<Option<ClosureRegTy>>,
                             work: &mut Vec<usize>,
                             in_work: &mut Vec<bool>,
-                            reg_in: &mut Vec<Option<Vec<Option<(JType, bool)>>>>|
+                            reg_in: &mut Vec<Option<Vec<Option<ClosureRegTy>>>>|
                  -> Option<()> {
                     if tgt >= v.nins {
                         return None;
@@ -2604,15 +2604,19 @@ unsafe fn analyze_closure(
                             for k in 0..ex.len() {
                                 if ex[k] != st[k] {
                                     match (ex[k], st[k]) {
-                                        (Some((t1, w1)), Some((t2, w2))) => {
-                                            let wt = if t1 == JType::Real || t2 == JType::Real {
+                                        (Some(r1), Some(r2)) => {
+                                            let wt = if r1.ty == JType::Real || r2.ty == JType::Real {
                                                 JType::Real
                                             } else {
                                                 JType::Int
                                             };
-                                            let w = w1 || w2 || t1 != t2;
-                                            if ex[k] != Some((wt, w)) {
-                                                ex[k] = Some((wt, w));
+                                            let joined = ClosureRegTy {
+                                                ty: wt,
+                                                widened: r1.widened || r2.widened || r1.ty != r2.ty,
+                                                has_lgl: r1.has_lgl || r2.has_lgl,
+                                            };
+                                            if ex[k] != Some(joined) {
+                                                ex[k] = Some(joined);
                                                 changed = true;
                                             }
                                         }
@@ -2633,7 +2637,7 @@ unsafe fn analyze_closure(
                     Some(())
                 };
 
-                let clear_bc = |st: &mut Vec<Option<(JType, bool)>>| {
+                let clear_bc = |st: &mut Vec<Option<ClosureRegTy>>| {
                     if ins.fl & F_CLR_B != 0 && ins.b != ins.a {
                         st[ins.b as usize] = None;
                     }
@@ -2656,22 +2660,23 @@ unsafe fn analyze_closure(
                                 LGLSXP => JType::Lgl,
                                 _ => return None,
                             };
-                            state[ins.a as usize] = Some((ty, false));
+                            state[ins.a as usize] = Some(ClosureRegTy::exact(ty));
                         }
                         reg_after[pc] = Some(state.clone());
                         push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                     }
                     Op::GetVar => {
                         let ty = if ins.f == 0 { free_var_reads.get(&pc)?.0 } else { slot_types[ins.f as usize - 1]? };
-                        state[ins.a as usize] = Some((ty, false));
+                        state[ins.a as usize] = Some(ClosureRegTy::exact(ty));
                         reg_after[pc] = Some(state.clone());
                         push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                     }
                     Op::SetVar => {
-                        let (ty, widened) = state[ins.a as usize]?;
-                        if widened {
+                        let rv = state[ins.a as usize]?;
+                        if rv.widened {
                             return None;
                         }
+                        let ty = rv.ty;
                         let slot = ins.f as usize - 1;
                         if let Some(prev) = slot_types[slot] {
                             if prev != ty {
@@ -2695,7 +2700,7 @@ unsafe fn analyze_closure(
                             // Self-recursive call: use inferred `ret_ty` (or `arg_types[0]` on pass 0).
                             ret_ty.or(found_ret).unwrap_or(arg_types[0])
                         };
-                        state[ins.a as usize] = Some((ct, false));
+                        state[ins.a as usize] = Some(ClosureRegTy::exact(ct));
                         if ins.fl & F_CLR_B != 0 && ins.b != ins.a {
                             state[ins.b as usize] = None;
                         }
@@ -2703,8 +2708,10 @@ unsafe fn analyze_closure(
                         push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                     }
                     Op::Arith => {
-                        let (tb, wb) = state[ins.b as usize]?;
-                        let (tc, wc) = state[ins.c as usize]?;
+                        let rb = state[ins.b as usize]?;
+                        let rc = state[ins.c as usize]?;
+                        let (tb, wb) = (rb.ty, rb.widened);
+                        let (tc, wc) = (rc.ty, rc.widened);
                         let op = ins.g as u8;
                         let r = if tb == JType::Real || tc == JType::Real || op == DIVOP || op == POWOP {
                             if (wb && tb == JType::Real && tc != JType::Real && !matches!(op, DIVOP | POWOP))
@@ -2716,25 +2723,27 @@ unsafe fn analyze_closure(
                         } else {
                             JType::Int
                         };
-                        state[ins.a as usize] = Some((r, false));
+                        state[ins.a as usize] = Some(ClosureRegTy::exact(r));
                         clear_bc(&mut state);
                         reg_after[pc] = Some(state.clone());
                         push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                     }
                     Op::Arith1 => {
-                        let (tb, wb) = state[ins.b as usize]?;
-                        let (rt, rw) = if tb == JType::Real { (JType::Real, wb) } else { (JType::Int, false) };
-                        state[ins.a as usize] = Some((rt, rw));
+                        let rb = state[ins.b as usize]?;
+                        let (rt, rw) =
+                            if rb.ty == JType::Real { (JType::Real, rb.widened) } else { (JType::Int, false) };
+                        state[ins.a as usize] = Some(ClosureRegTy { ty: rt, widened: rw, has_lgl: false });
                         clear_bc(&mut state);
                         reg_after[pc] = Some(state.clone());
                         push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                     }
                     Op::CallBuiltin => {
                         let kind = builtins[pc].expect("analyzed builtin");
-                        let (a, wa) = state[ins.b as usize]?;
+                        let ra = state[ins.b as usize]?;
+                        let (a, wa) = (ra.ty, ra.widened);
                         let b_pair = if ins.c == 2 { Some(state[ins.b as usize + 1]?) } else { None };
-                        let b = b_pair.map(|x| x.0);
-                        let wb = b_pair.is_some_and(|x| x.1);
+                        let b = b_pair.map(|x| x.ty);
+                        let wb = b_pair.is_some_and(|x| x.widened);
                         let res_ty = kind.result(a, b);
                         let res_w = match kind {
                             ScalarBuiltin::Abs if a == JType::Real && wa => true,
@@ -2749,7 +2758,8 @@ unsafe fn analyze_closure(
                             _ => false,
                         };
                         state[ins.b as usize..(ins.b + ins.c) as usize].fill(None);
-                        state[ins.a as usize] = Some((res_ty, res_w));
+                        state[ins.a as usize] =
+                            Some(ClosureRegTy { ty: res_ty, widened: res_w, has_lgl: matches!(res_ty, JType::Lgl) });
                         reg_after[pc] = Some(state.clone());
                         push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                     }
@@ -2761,35 +2771,35 @@ unsafe fn analyze_closure(
                         for r in ins.b..ins.b + ins.c {
                             state[r as usize] = None;
                         }
-                        state[ins.a as usize] = Some((JType::Real, false));
+                        state[ins.a as usize] = Some(ClosureRegTy::exact(JType::Real));
                         reg_after[pc] = Some(state.clone());
                         push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                     }
                     Op::Relop | Op::Logic => {
                         let _ = state[ins.b as usize]?;
                         let _ = state[ins.c as usize]?;
-                        state[ins.a as usize] = Some((JType::Lgl, false));
+                        state[ins.a as usize] = Some(ClosureRegTy::exact(JType::Lgl));
                         clear_bc(&mut state);
                         reg_after[pc] = Some(state.clone());
                         push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                     }
                     Op::Not => {
                         let _ = state[ins.b as usize]?;
-                        state[ins.a as usize] = Some((JType::Lgl, false));
+                        state[ins.a as usize] = Some(ClosureRegTy::exact(JType::Lgl));
                         clear_bc(&mut state);
                         reg_after[pc] = Some(state.clone());
                         push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                     }
                     Op::AndOr1 => {
                         let _ = state[ins.b as usize]?;
-                        state[ins.a as usize] = Some((JType::Lgl, false));
+                        state[ins.a as usize] = Some(ClosureRegTy::exact(JType::Lgl));
                         reg_after[pc] = Some(state.clone());
                         push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                         push(ins.target(), &state, &mut work, &mut in_work, &mut reg_in)?;
                     }
                     Op::AndOr2 => {
                         let _ = state[ins.b as usize]?;
-                        state[ins.a as usize] = Some((JType::Lgl, false));
+                        state[ins.a as usize] = Some(ClosureRegTy::exact(JType::Lgl));
                         if ins.fl & F_CLR_B != 0 && ins.b != ins.a {
                             state[ins.b as usize] = None;
                         }
@@ -2835,7 +2845,8 @@ unsafe fn analyze_closure(
                         push(pc + 1, &state, &mut work, &mut in_work, &mut reg_in)?;
                     }
                     Op::Ret | Op::Return => {
-                        let (rt, rw) = state[ins.b as usize]?;
+                        let rv = state[ins.b as usize]?;
+                        let (rt, rw) = (rv.ty, rv.widened);
                         if rw {
                             if rt != JType::Real {
                                 return None;
@@ -2893,9 +2904,10 @@ unsafe fn analyze_closure(
                         let mut proms = Vec::new();
                         let mut need_bail = false;
                         for r in 0..v.nregs {
-                            if let (Some((st, _)), Some((dt, true))) = (after[r], dst[r])
-                                && st != JType::Real
-                                && dt == JType::Real
+                            if let (Some(sr), Some(dr)) = (after[r], dst[r])
+                                && dr.widened
+                                && sr.ty != JType::Real
+                                && dr.ty == JType::Real
                             {
                                 if any_ret_widened {
                                     need_bail = true;
@@ -2938,28 +2950,18 @@ unsafe fn analyze_closure(
                     }
                 }
                 let fresh_result = !ret_regs.is_empty() && ret_regs.iter().all(|&r| !reg_may_be_input[r]);
-                let reg_types_before: Vec<Vec<Option<JType>>> = reg_in
-                    .into_iter()
-                    .map(|opt| {
-                        opt.map_or_else(|| vec![None; v.nregs], |s| s.into_iter().map(|x| x.map(|p| p.0)).collect())
-                    })
-                    .collect();
                 let lgl_fresh = if rt == JType::Lgl {
                     // SAFETY: `v` is a live verified `Profile::Bc` code object.
-                    unsafe {
-                        compute_closure_lgl_fresh(
-                            &v,
-                            nargs,
-                            nslots,
-                            &reg_types_before,
-                            &builtins,
-                            &sub_calls,
-                            &reachable,
-                        )?
-                    }
+                    unsafe { compute_closure_lgl_fresh(&v, nargs, nslots, &reg_in, &builtins, &sub_calls, &reachable)? }
                 } else {
                     false
                 };
+                let reg_types_before: Vec<Vec<Option<JType>>> = reg_in
+                    .into_iter()
+                    .map(|opt| {
+                        opt.map_or_else(|| vec![None; v.nregs], |s| s.into_iter().map(|x| x.map(|p| p.ty)).collect())
+                    })
+                    .collect();
                 return Some(ClosurePlan {
                     builtins,
                     nargs,
@@ -2990,11 +2992,31 @@ unsafe fn analyze_closure(
     infer.ok_or(RejectReason::TypeInference)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClosureRegTy {
+    ty: JType,
+    widened: bool,
+    has_lgl: bool,
+}
+
+impl ClosureRegTy {
+    #[inline]
+    const fn exact(ty: JType) -> Self {
+        Self { ty, widened: false, has_lgl: matches!(ty, JType::Lgl) }
+    }
+
+    #[inline]
+    const fn is_exact_lgl(self) -> bool {
+        !self.widened && matches!(self.ty, JType::Lgl)
+    }
+}
+
 /// Forward dataflow over a `Profile::Bc` closure's CFG to determine whether a
 /// `JType::Lgl` return value is always GNU R's shared `ScalarLogical` (`Some(false)`)
 /// or always a fresh `allocVector(LGLSXP, 1)` (`Some(true)`). Returns `None` if
 /// provenance is dynamic or mixed across return paths (e.g. forwarding a logical
-/// formal parameter), causing `analyze_closure` to fall back to the VM.
+/// formal parameter, or `Relop`/`Not`/`as.logical` on a widened `Lgl`/`Int`/`Real` join),
+/// causing `analyze_closure` to fall back to the VM.
 ///
 /// # Safety
 /// `v` is a live verified `Profile::Bc` code object.
@@ -3002,7 +3024,7 @@ unsafe fn compute_closure_lgl_fresh(
     v: &View,
     nargs: usize,
     nslots: usize,
-    reg_types_before: &[Vec<Option<JType>>],
+    reg_in_types: &[Option<Vec<Option<ClosureRegTy>>>],
     builtins: &[Option<ScalarBuiltin>],
     sub_calls: &HashMap<usize, SubCallPlan>,
     reachable: &[bool],
@@ -3038,9 +3060,11 @@ unsafe fn compute_closure_lgl_fresh(
             let Some(mut st) = reg_in[pc].clone() else {
                 continue;
             };
+            let Some(rtypes) = reg_in_types[pc].as_deref() else {
+                continue;
+            };
             // SAFETY: `pc < v.nins`.
             let ins = unsafe { v.at(pc) };
-            let rtypes = &reg_types_before[pc];
 
             let clear_bc = |st: &mut Vec<Option<LglProv>>| {
                 if ins.fl & F_CLR_B != 0 && ins.b != ins.a {
@@ -3095,18 +3119,33 @@ unsafe fn compute_closure_lgl_fresh(
                     nsucc = 1;
                 }
                 Op::Relop => {
-                    let tb = rtypes[ins.b as usize];
-                    let tc = rtypes[ins.c as usize];
-                    let p =
-                        if tb == Some(JType::Lgl) || tc == Some(JType::Lgl) { LglProv::Fresh } else { LglProv::Shared };
+                    let rb = rtypes[ins.b as usize];
+                    let rc = rtypes[ins.c as usize];
+                    let is_exact_lgl = |rt: Option<ClosureRegTy>| rt.is_some_and(ClosureRegTy::is_exact_lgl);
+                    let has_lgl = |rt: Option<ClosureRegTy>| rt.is_some_and(|x| x.has_lgl);
+                    let p = if is_exact_lgl(rb) || is_exact_lgl(rc) {
+                        LglProv::Fresh
+                    } else if has_lgl(rb) || has_lgl(rc) {
+                        // Widened join merges Lgl (`allocVector` -> Fresh) and Int/Real
+                        // (`ScalarLogical` -> Shared), so runtime provenance is dynamic.
+                        LglProv::Unknown
+                    } else {
+                        LglProv::Shared
+                    };
                     st[ins.a as usize] = Some(p);
                     clear_bc(&mut st);
                     succs[0] = pc + 1;
                     nsucc = 1;
                 }
                 Op::Not => {
-                    let tb = rtypes[ins.b as usize];
-                    let p = if tb == Some(JType::Lgl) { LglProv::Shared } else { LglProv::Fresh };
+                    let rb = rtypes[ins.b as usize];
+                    let p = if rb.is_some_and(ClosureRegTy::is_exact_lgl) {
+                        LglProv::Shared
+                    } else if rb.is_some_and(|x| x.has_lgl) {
+                        LglProv::Unknown
+                    } else {
+                        LglProv::Fresh
+                    };
                     st[ins.a as usize] = Some(p);
                     clear_bc(&mut st);
                     succs[0] = pc + 1;
@@ -3140,8 +3179,11 @@ unsafe fn compute_closure_lgl_fresh(
                         | ScalarBuiltin::IsFinite
                         | ScalarBuiltin::IsInfinite => Some(LglProv::Fresh),
                         ScalarBuiltin::AsLogical => {
-                            if rtypes[ins.b as usize] == Some(JType::Lgl) {
+                            let rb = rtypes[ins.b as usize];
+                            if rb.is_some_and(ClosureRegTy::is_exact_lgl) {
                                 st[ins.b as usize].or(Some(LglProv::Unknown))
+                            } else if rb.is_some_and(|x| x.has_lgl) {
+                                Some(LglProv::Unknown)
                             } else {
                                 Some(LglProv::Fresh)
                             }

@@ -2009,6 +2009,173 @@ fn check_shared_logical_semantics() {
             Val::Int(vec![2, 1, 0]),
             "{p:?} lap_not_l[90]"
         );
+
+        // Regression tests for JIT logical provenance edge cases:
+        // 1. Opt-tier deopt with live `LglProv::Unknown` root logical params
+        //    (both direct `BrFalse` NA deopt and inlined callee formal/register materialization).
+        s.val(
+            r#"
+            opt_if_na <- compiler::cmpfun(function(x) if (x) (1 > 0) else (1 < 0))
+            opt_branch_param <- compiler::cmpfun(function(c, a) if (c) a else (1 > 0))
+            opt_inner_lgl <- compiler::cmpfun(function(p, flg) if (flg) p else (1 > 0))
+            opt_outer_lgl <- compiler::cmpfun(function(c, a) opt_inner_lgl(a, c))
+            for (k in 1:80) {
+                opt_if_na(TRUE)
+                opt_if_na(FALSE)
+                opt_branch_param(FALSE, TRUE)
+                opt_outer_lgl(FALSE, TRUE)
+            }
+            "#,
+        );
+        assert!(s.err("opt_if_na(NA)").contains("missing value where TRUE/FALSE needed"), "{p:?} opt_if_na(NA)");
+        assert!(
+            s.err("opt_branch_param(NA, TRUE)").contains("missing value where TRUE/FALSE needed"),
+            "{p:?} opt_branch_param(NA, TRUE)"
+        );
+        assert!(
+            s.err("opt_outer_lgl(NA, TRUE)").contains("missing value where TRUE/FALSE needed"),
+            "{p:?} opt_outer_lgl(NA, TRUE)"
+        );
+        s.val("v_sh <- (3 > 0); v_fr <- f_and(TRUE, TRUE)");
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", opt_branch_param(TRUE, 3 > 0))"),
+            Val::Int(vec![1, 1, 0]),
+            "{p:?} opt_branch_param shared"
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", opt_branch_param(TRUE, v_fr))[1L]"),
+            Val::Int(vec![-1]),
+            "{p:?} opt_branch_param fresh"
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", opt_outer_lgl(TRUE, 3 > 0))"),
+            Val::Int(vec![1, 1, 0]),
+            "{p:?} opt_outer_lgl shared"
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", opt_outer_lgl(TRUE, f_and(TRUE, TRUE)))[1L]"),
+            Val::Int(vec![-1]),
+            "{p:?} opt_outer_lgl fresh"
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", opt_outer_lgl(TRUE, v_sh))"),
+            Val::Int(vec![1, 1, 0]),
+            "{p:?} opt_outer_lgl sym shared"
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", opt_outer_lgl(TRUE, v_fr))[1L]"),
+            Val::Int(vec![-1]),
+            "{p:?} opt_outer_lgl sym fresh"
+        );
+
+        // 2. Hot loop with `WidenedScalar { has_lgl: true }` fed into `Relop` and `!`:
+        //    numeric branch must stay shared (`Relop`) / fresh (`!`), logical branch fresh (`Relop`) / shared (`!`).
+        s.val(
+            r#"
+            loop_widen_relop <- compiler::cmpfun(function(n, pick_lgl) {
+                res <- FALSE
+                for (i in seq_len(n)) {
+                    res <- ((if (pick_lgl) (i > 0L) else i) == 1L)
+                }
+                res
+            })
+            loop_widen_not <- compiler::cmpfun(function(n, pick_lgl) {
+                res <- FALSE
+                for (i in seq_len(n)) {
+                    res <- !(if (pick_lgl) (i > 0L) else i)
+                }
+                res
+            })
+            lw_rel_num <- loop_widen_relop(200L, FALSE)
+            lw_rel_lgl <- loop_widen_relop(200L, TRUE)
+            lw_not_num <- loop_widen_not(200L, FALSE)
+            lw_not_lgl <- loop_widen_not(200L, TRUE)
+            "#,
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", lw_rel_num)"),
+            Val::Int(vec![0, 1, 0]),
+            "{p:?} loop widen rel num"
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", lw_rel_lgl)[1L]"),
+            Val::Int(vec![-1]),
+            "{p:?} loop widen rel lgl"
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", lw_not_num)[1L]"),
+            Val::Int(vec![-1]),
+            "{p:?} loop widen not num"
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", lw_not_lgl)"),
+            Val::Int(vec![0, 1, 0]),
+            "{p:?} loop widen not lgl"
+        );
+
+        // 3. Tier-1 closures & `lapply` with widened `Lgl`/`Int` join fed into `Relop` and `!`.
+        s.val(
+            r#"
+            clo_widen_relop <- compiler::cmpfun(function(n, pick_lgl) {
+                s <- 0L
+                for (i in seq_len(n)) s <- s + i
+                (if (pick_lgl) (s > 0L) else s) == 1L
+            })
+            clo_widen_not <- compiler::cmpfun(function(n, pick_lgl) {
+                s <- 0L
+                for (i in seq_len(n)) s <- s + i
+                !(if (pick_lgl) (s > 0L) else s)
+            })
+            for (k in 1:80) {
+                cw_rel_num <- clo_widen_relop(1L, FALSE)
+                cw_rel_lgl <- clo_widen_relop(1L, TRUE)
+                cw_not_num <- clo_widen_not(1L, FALSE)
+                cw_not_lgl <- clo_widen_not(1L, TRUE)
+            }
+            lap_widen_rel <- lapply(1:80, compiler::cmpfun(function(i) (if (i > 40L) (i > 0L) else i) == 1L))
+            lap_widen_not <- lapply(1:80, compiler::cmpfun(function(i) !(if (i > 40L) (i > 0L) else i)))
+            "#,
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", cw_rel_num)"),
+            Val::Int(vec![1, 1, 0]),
+            "{p:?} clo widen rel num"
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", cw_rel_lgl)[1L]"),
+            Val::Int(vec![-1]),
+            "{p:?} clo widen rel lgl"
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", cw_not_num)[1L]"),
+            Val::Int(vec![-1]),
+            "{p:?} clo widen not num"
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", cw_not_lgl)"),
+            Val::Int(vec![0, 1, 0]),
+            "{p:?} clo widen not lgl"
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", lap_widen_rel[[1L]])"),
+            Val::Int(vec![1, 1, 0]),
+            "{p:?} lap widen rel num"
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", lap_widen_rel[[80L]])[1L]"),
+            Val::Int(vec![-1]),
+            "{p:?} lap widen rel lgl"
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", lap_widen_not[[1L]])[1L]"),
+            Val::Int(vec![-1]),
+            "{p:?} lap widen not num"
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", lap_widen_not[[80L]])"),
+            Val::Int(vec![0, 1, 0]),
+            "{p:?} lap widen not lgl"
+        );
     }
 }
 

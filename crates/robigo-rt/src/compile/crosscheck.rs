@@ -92,6 +92,7 @@ fn kinds(op: Op) -> ([K; 6], bool) {
         Op::CallBuiltin | Op::Internal => ([W, Win, I, C, C, C0], false),
         Op::Arith | Op::Relop | Op::Logic => ([W, R, R, C, C, I], false),
         Op::Arith1 | Op::Not => ([W, R, X, C, C, I], false),
+        Op::IsTest => ([W, R, X, X, X, I], false),
         Op::AndOr1 => ([W, R, I, C, X, X], true),
         Op::AndOr2 => ([W, R, I, C, X, X], false),
         // b: the srcref constant, compared (cmp.R and the compile both

@@ -3220,14 +3220,17 @@ unsafe fn analyze_loop_lgl_prov(
                     nsucc = 2;
                 }
                 Op::Relop => {
-                    let has_lgl = |rk: Option<RegValKind>| {
-                        matches!(
-                            rk,
-                            Some(RegValKind::Scalar(JType::Lgl) | RegValKind::WidenedScalar { has_lgl: true, .. })
-                        )
-                    };
-                    let p = if has_lgl(rtypes[ins.b as usize]) || has_lgl(rtypes[ins.c as usize]) {
+                    let rb = rtypes[ins.b as usize];
+                    let rc = rtypes[ins.c as usize];
+                    let is_exact_lgl = |rk: Option<RegValKind>| matches!(rk, Some(RegValKind::Scalar(JType::Lgl)));
+                    let is_widened_lgl =
+                        |rk: Option<RegValKind>| matches!(rk, Some(RegValKind::WidenedScalar { has_lgl: true, .. }));
+                    let p = if is_exact_lgl(rb) || is_exact_lgl(rc) {
                         LglProv::Fresh
+                    } else if is_widened_lgl(rb) || is_widened_lgl(rc) {
+                        // Widened join merges Lgl (`allocVector` -> Fresh) and Int/Real
+                        // (`ScalarLogical` -> Shared), so runtime provenance is dynamic.
+                        LglProv::Unknown
                     } else {
                         LglProv::Shared
                     };
@@ -3298,13 +3301,11 @@ unsafe fn analyze_loop_lgl_prov(
                             | ScalarBuiltin::IsFinite
                             | ScalarBuiltin::IsInfinite,
                         )) => Some(LglProv::Fresh),
-                        Some(LoopBuiltin::Scalar(ScalarBuiltin::AsLogical)) => {
-                            if rtypes[ins.b as usize].and_then(RegValKind::scalar_ty) == Some(JType::Lgl) {
-                                st[ins.b as usize].or(Some(LglProv::Unknown))
-                            } else {
-                                Some(LglProv::Fresh)
-                            }
-                        }
+                        Some(LoopBuiltin::Scalar(ScalarBuiltin::AsLogical)) => match rtypes[ins.b as usize] {
+                            Some(RegValKind::Scalar(JType::Lgl)) => st[ins.b as usize].or(Some(LglProv::Unknown)),
+                            Some(RegValKind::WidenedScalar { has_lgl: true, .. }) => Some(LglProv::Unknown),
+                            _ => Some(LglProv::Fresh),
+                        },
                         _ => None,
                     };
                     for r in ins.b..ins.b + ins.c {

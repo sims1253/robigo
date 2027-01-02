@@ -309,6 +309,7 @@ unsafe fn qualifies(cx: &Cx, code: Sexp, op: Sexp) -> Option<usize> {
                 // `x$name`
                 Op::Dollar => !eval && v.k(i.c).typ() == SYMSXP,
                 Op::EvalConst => !eval,
+                Op::IsTest => !eval,
                 Op::CallBuiltin => {
                     !eval && i.c == 1 && i.fl & F_NAMES == 0 && {
                         let f = v.k(i.f);
@@ -1818,6 +1819,13 @@ unsafe fn body_loop<const FUSED: bool, const RARE: bool>(
             }
             // (a base guard's fallback: the call as GNU R's AST)
             Op::EvalConst => return None,
+            Op::IsTest => {
+                let x = r(i.b)?;
+                cx.set_visible(true);
+                // SAFETY: register `i.b` holds a live slot of this inline frame.
+                let t = unsafe { crate::vm::istest_slot(cx, x, i.g) } as i32;
+                Slot::logical(t)
+            }
             Op::CallBuiltin => {
                 if cx.safepoint_pending() {
                     return None;
@@ -1827,9 +1835,8 @@ unsafe fn body_loop<const FUSED: bool, const RARE: bool>(
                 if unsafe { crate::prims::def(cx, v.k(i.f)) }.name == "is.null" {
                     cx.set_visible(true);
                     let t = (x.as_object() == Some(cx.nil().sexp())) as i32;
-                    // byte code's ISNULL: the shared value; the builtin's
-                    // (do_is) a new vector
-                    if i.fl & F_ISTEST != 0 { Slot::logical(t) } else { Slot::logical_fresh(t) }
+                    // `do_is` builtin allocates a new logical vector.
+                    Slot::logical_fresh(t)
                 } else {
                     cx.set_visible(false);
                     x

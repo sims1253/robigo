@@ -2276,28 +2276,24 @@ impl<'g> Comp<'g> {
                 self.math1(call, Some(prim), dst, x, 1, kind);
             }
             ISNULL | ISLOGICAL | ISINTEGER | ISDOUBLE | ISCOMPLEX | ISCHARACTER | ISSYMBOL | ISOBJECT => {
-                // DO_ISTEST, DO_ISTYPE: the builtin's test, no dispatch; the
-                // call is the expression the code is at (the opcode has none)
-                let name: &[u8] = match i.op {
-                    ISNULL => b"is.null",
-                    ISLOGICAL => b"is.logical",
-                    ISINTEGER => b"is.integer",
-                    ISDOUBLE => b"is.double",
-                    ISCOMPLEX => b"is.complex",
-                    ISCHARACTER => b"is.character",
-                    ISSYMBOL => b"is.symbol",
-                    _ => b"is.object",
-                };
-                // SAFETY: the code's live constants.
-                let Some(call) = (unsafe { t.expr_at(self.cx, i.at) }) else {
-                    return self.untranslated(i, "byte code without its expressions index");
+                // DO_ISTEST, DO_ISTYPE: dedicated opcode returning the shared logical.
+                let kind = match i.op {
+                    ISNULL => ISTEST_NULL,
+                    ISLOGICAL => ISTEST_LOGICAL,
+                    ISINTEGER => ISTEST_INTEGER,
+                    ISDOUBLE => ISTEST_DOUBLE,
+                    ISCOMPLEX => ISTEST_COMPLEX,
+                    ISCHARACTER => ISTEST_CHARACTER,
+                    ISSYMBOL => ISTEST_SYMBOL,
+                    _ => ISTEST_OBJECT,
                 };
                 let (dst, x) = self.consume(t, 1)?;
-                self.builtin_on(i, name, call, dst, x, 1)?;
-                // the opcode's value is the shared logical, the builtin's a new one
-                let last = self.ins.last_mut().expect("robigo: the builtin's instruction");
-                debug_assert!(last.op == Op::CallBuiltin);
-                last.fl |= F_ISTEST;
+                let mut ins = Ins::new(Op::IsTest);
+                ins.a = dst;
+                ins.b = x;
+                ins.g = kind;
+                ins.fl |= F_CLR_B;
+                self.emit(ins);
             }
             SEQLEN | SEQALONG | COLON => {
                 let call = k(i.a[0]);

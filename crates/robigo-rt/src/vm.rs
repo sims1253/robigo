@@ -537,6 +537,53 @@ pub(crate) fn not_slot(x: Num) -> Slot {
     if matches!(x, Num::Lgl(_)) { Slot::logical(r) } else { Slot::logical_fresh(r) }
 }
 
+/// Byte code's dedicated `ISNULL` ... `ISOBJECT` test on a register slot
+/// without boxing or allocating (R: `eval.c:DO_ISTEST`, `DO_ISTYPE`).
+///
+/// # Safety
+/// If `x` is a `Tag::Object`, its `Sexp` is a live object of `cx`'s isolate.
+#[inline(always)]
+pub(crate) unsafe fn istest_slot(cx: &Cx, x: Slot, kind: u16) -> bool {
+    match kind {
+        ISTEST_NULL => x.as_object() == Some(cx.nil().sexp()),
+        ISTEST_LOGICAL => match x.tag() {
+            Tag::Logical => true,
+            // SAFETY: caller's contract on live `Tag::Object`.
+            Tag::Object => unsafe { x.as_object().unwrap_unchecked().typ() == LGLSXP },
+            _ => false,
+        },
+        ISTEST_INTEGER => match x.tag() {
+            Tag::Int => true,
+            Tag::Object => {
+                // SAFETY: caller's contract on live `Tag::Object`.
+                let obj = unsafe { x.as_object().unwrap_unchecked() };
+                // SAFETY: `obj` is live; `inherits` does not allocate.
+                unsafe {
+                    obj.typ() == INTSXP
+                        && (!obj.is_object()
+                            || !robigo_rtbuiltins::attrib::inherits(Ref::from_sexp(obj, cx), b"factor"))
+                }
+            }
+            _ => false,
+        },
+        ISTEST_DOUBLE => match x.tag() {
+            Tag::Real => true,
+            // SAFETY: caller's contract on live `Tag::Object`.
+            Tag::Object => unsafe { x.as_object().unwrap_unchecked().typ() == REALSXP },
+            _ => false,
+        },
+        // SAFETY: caller's contract on live `Tag::Object`.
+        ISTEST_COMPLEX => x.as_object().is_some_and(|o| unsafe { o.typ() == CPLXSXP }),
+        // SAFETY: caller's contract on live `Tag::Object`.
+        ISTEST_CHARACTER => x.as_object().is_some_and(|o| unsafe { o.typ() == STRSXP }),
+        // SAFETY: caller's contract on live `Tag::Object`.
+        ISTEST_SYMBOL => x.as_object().is_some_and(|o| unsafe { o.typ() == SYMSXP }),
+        // ISTEST_OBJECT
+        // SAFETY: caller's contract on live `Tag::Object`.
+        _ => x.as_object().is_some_and(|o| unsafe { o.is_object() }),
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn exec_set_srcref(cx: &mut Cx, act: &mut Act, v: &View, i: Ins) {
@@ -880,7 +927,13 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                     } else {
                         pp_point(cx, act, &v, pc - 1);
                     }
-                    let r = if i.c < crate::ir::SPECIAL_INTERNAL && i.fl & F_ISTEST == 0 {
+                    let r = if i.c == crate::ir::SPECIAL_INTERNAL {
+                        // SAFETY: the running code's constants (or rooted values): live, of this isolate.
+                        unsafe { crate::call::call_special_internal(cx, act, i.a, fun, call) }
+                    } else if i.c == u16::MAX {
+                        // SAFETY: the running code's constants (or rooted values): live, of this isolate.
+                        unsafe { crate::call::call_builtin_list(cx, act, i.a, fun, call, v.profile == Profile::Bc) }
+                    } else {
                         // SAFETY: the running code's constants (or rooted values): live, of this isolate.
                         unsafe {
                             crate::call::call_builtin_regs(
@@ -892,21 +945,6 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                                 i.b,
                                 i.c as usize,
                                 i.fl & F_NAMES != 0,
-                            )
-                        }
-                    } else {
-                        // SAFETY: the running code's constants (or rooted values): live, of this isolate.
-                        unsafe {
-                            crate::call::call_builtin_slow(
-                                cx,
-                                act,
-                                i.a,
-                                fun,
-                                call,
-                                i.b,
-                                i.c,
-                                i.fl,
-                                v.profile == Profile::Bc,
                             )
                         }
                     };
@@ -1011,6 +1049,14 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                         reload!();
                     }
                 },
+                Op::IsTest => {
+                    // SAFETY: register `i.b` holds a live slot of this activation.
+                    let ans = unsafe { istest_slot(cx, act.get(i.b), i.g) };
+                    // SAFETY: an unboxed shared logical (R: eval.c:DO_ISTEST / DO_ISTYPE).
+                    unsafe { act.set(i.a, Slot::logical(ans as i32)) };
+                    clear_operands(act, &i, pc);
+                    cx.set_visible(true);
+                }
                 // SAFETY: registers of the running activation: their objects are live, rooted.
                 Op::Logic => match (unsafe { num(cx, act.get(i.b)) }, unsafe { num(cx, act.get(i.c)) }) {
                     (Some(x), Some(y)) => {
