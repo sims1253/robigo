@@ -5,7 +5,7 @@ use super::closures::MAX_ARGS;
 use super::deopt::{DeoptFrame, MaterializedSlot, materialize_and_resume};
 use super::opt_ir::{
     BlockId, DeoptId, DeoptState, FrameSnapshot, InlinedCalleeMeta, OptFunction, OptOp, OptSlotValue, OptTerm, OptType,
-    ValueId,
+    ValueId, check_refinement,
 };
 use super::{Engine, EngineInner, RejectReason, ensure_engine, jit_now};
 use crate::code::View;
@@ -567,7 +567,7 @@ impl<'a> Lowerer<'a> {
                         self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
                         return Ok(());
                     };
-                    if !tb.is_unboxed_scalar() || !tc.is_unboxed_scalar() {
+                    if !matches!(tb, OptType::Int | OptType::Lgl) || !matches!(tc, OptType::Int | OptType::Lgl) {
                         let did = self.capture_deopt(outer_frames, cur, vm_pc, visible);
                         self.opt_fn.blocks[cur_blk.0 as usize].term = OptTerm::Deopt(did);
                         return Ok(());
@@ -1128,18 +1128,33 @@ enum InlineOutcome {
     AlwaysDeopts,
 }
 
+/// Lower a closure to pre-optimization [`OptFunction`] IR for testing.
+///
 /// # Safety
 /// `fun` and `code` must be live objects of `cx`'s isolate.
 #[cold]
-pub unsafe fn compile_opt_closure_for_test(
+pub unsafe fn lower_opt_closure_for_test(
     cx: &mut Cx,
     fun: Sexp,
     code: Sexp,
-    call: Option<Sexp>,
     arg_types: &[OptType],
     force_deopt_step: Option<usize>,
-) -> Result<CompiledOptClosure, RejectReason> {
-    let t_analyze = jit_now();
+) -> Result<OptFunction, RejectReason> {
+    // SAFETY: caller guarantees `fun` and `code` are live objects of `cx`'s isolate.
+    let (opt_fn, _, _) = unsafe { lower_opt_closure_inner(cx, fun, code, arg_types, force_deopt_step)? };
+    Ok(opt_fn)
+}
+
+/// # Safety
+/// `fun` and `code` must be live objects of `cx`'s isolate.
+#[cold]
+unsafe fn lower_opt_closure_inner(
+    cx: &mut Cx,
+    fun: Sexp,
+    code: Sexp,
+    arg_types: &[OptType],
+    force_deopt_step: Option<usize>,
+) -> Result<(OptFunction, Vec<Sexp>, usize), RejectReason> {
     // SAFETY: `code` is a live `Code` object.
     let v = unsafe { View::of(code) };
     if v.profile != Profile::Bc || v.nregs > 32 || v.nins > 256 || arg_types.len() > MAX_ARGS {
@@ -1204,30 +1219,51 @@ pub unsafe fn compile_opt_closure_for_test(
         lowerer.lower_region(entry_blk, fun, code, &[], &mut root_frame, 0, VIS_TRUE, None)?;
     }
 
-    let eligible_deopt_steps = lowerer.step_counter;
-    let guard_syms = lowerer.guard_syms;
-    let mut opt_fn = lowerer.opt_fn;
+    Ok((lowerer.opt_fn, lowerer.guard_syms, lowerer.step_counter))
+}
+
+/// # Safety
+/// `fun` and `code` must be live objects of `cx`'s isolate.
+#[cold]
+pub unsafe fn compile_opt_closure_for_test(
+    cx: &mut Cx,
+    fun: Sexp,
+    code: Sexp,
+    call: Option<Sexp>,
+    arg_types: &[OptType],
+    force_deopt_step: Option<usize>,
+) -> Result<CompiledOptClosure, RejectReason> {
+    let t_analyze = jit_now();
+    // SAFETY: caller guarantees `fun` and `code` are live objects of `cx`'s isolate.
+    let (mut opt_fn, guard_syms, eligible_deopt_steps) =
+        unsafe { lower_opt_closure_inner(cx, fun, code, arg_types, force_deopt_step)? };
+
+    let cfg = crate::prims::state(cx).native_jit_cfg.get();
+    let check_ir = cfg!(debug_assertions) || cfg.verify;
 
     // Verify BEFORE optimization, optimize, and verify AFTER optimization!
     if let Err(e) = opt_fn.verify() {
-        let cfg = crate::prims::state(cx).native_jit_cfg.get();
-        if cfg!(debug_assertions) || cfg.verify {
+        if check_ir {
             panic!("robigo-opt-ir: pre-opt verification failed: {e:?}");
         }
         return Err(RejectReason::CodegenFailed);
     }
+    let before_opt = check_ir.then(|| opt_fn.clone());
     opt_fn.optimize();
     if let Err(e) = opt_fn.verify() {
-        let cfg = crate::prims::state(cx).native_jit_cfg.get();
-        if cfg!(debug_assertions) || cfg.verify {
+        if check_ir {
             panic!("robigo-opt-ir: post-opt verification failed: {e:?}");
         }
         return Err(RejectReason::CodegenFailed);
     }
+    if let Some(ref before) = before_opt
+        && let Err(e) = check_refinement(before, &opt_fn)
+    {
+        panic!("robigo-opt-ir: optimization refinement check failed: {e:?}");
+    }
 
     let analyze_ns = t_analyze.elapsed().as_nanos() as u64;
     ensure_engine(cx);
-    let cfg = crate::prims::state(cx).native_jit_cfg.get();
     let eng = cx.ext::<Engine>().expect("robigo: native JIT engine");
     let mut inner = eng.inner.borrow_mut();
     inner.stats.analyze_ns += analyze_ns;
@@ -1893,6 +1929,10 @@ fn resolve_opt_str_idx(
 impl CompiledOptClosure {
     pub fn gen_id(&self) -> u64 {
         self.gen_id
+    }
+
+    pub fn opt_fn(&self) -> &OptFunction {
+        &self.opt_fn
     }
 
     /// # Safety
@@ -2644,18 +2684,25 @@ unsafe fn compile_opt_closure_contextual(
         return Err(RejectReason::UnsupportedOp);
     }
 
+    let check_ir = cfg!(debug_assertions) || cfg.verify;
     if let Err(e) = opt_fn.verify() {
-        if cfg!(debug_assertions) || cfg.verify {
+        if check_ir {
             panic!("robigo-opt-ir: pre-opt verification failed: {e:?}");
         }
         return Err(RejectReason::CodegenFailed);
     }
+    let before_opt = check_ir.then(|| opt_fn.clone());
     opt_fn.optimize();
     if let Err(e) = opt_fn.verify() {
-        if cfg!(debug_assertions) || cfg.verify {
+        if check_ir {
             panic!("robigo-opt-ir: post-opt verification failed: {e:?}");
         }
         return Err(RejectReason::CodegenFailed);
+    }
+    if let Some(ref before) = before_opt
+        && let Err(e) = check_refinement(before, &opt_fn)
+    {
+        panic!("robigo-opt-ir: optimization refinement check failed: {e:?}");
     }
 
     let analyze_ns = t_analyze.elapsed().as_nanos() as u64;
