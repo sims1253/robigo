@@ -158,6 +158,8 @@ mod tests {
         chk!(bad, pf(0.01, 3.0, 8.0, true, true), -6.5099714559516464);
         chk!(bad, pf(100.0, 1.0, 1.0, false, false), 0.06345103486110712);
         assert!(bad.is_empty(), "{} mismatches:\n{}", bad.len(), bad.join("\n"));
+        // Issue #1415 exact bits (GNU R 4.6.2)
+        assert_eq!(pf(1.0, 100.0, 3.0, true, false).to_bits(), 0x3fd9_5b1d_924e_fdb2);
     }
 
     #[test]
@@ -171,5 +173,7 @@ mod tests {
         chk!(bad, qf(0.999, 2.0, 3.0, true, false), 148.49999999999991);
         chk!(bad, qf(0.3, f64::INFINITY, f64::INFINITY, true, false), 1.0);
         assert!(bad.is_empty(), "{} mismatches:\n{}", bad.len(), bad.join("\n"));
+        // Issue #1415 exact bits (GNU R 4.6.2)
+        assert_eq!(qf(7.5 / 21.0, 30.5, 200.0, true, false).to_bits(), 0x3fec_5780_a40d_a535);
     }
 }
