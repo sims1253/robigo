@@ -1551,3 +1551,196 @@ cat("C_LOCALE_OK\n")
     assert_eq!(status2, 0, "stdout={out2_s:?}\nstderr={err2_s:?}");
     assert!(out2_s.contains("C_LOCALE_OK"), "stdout={out2_s:?}\nstderr={err2_s:?}");
 }
+
+#[cfg(unix)]
+#[test]
+#[allow(unsafe_code)]
+fn slave_pty_no_echo_no_ansi_and_preserves_write_ahead() {
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::time::{Duration, Instant};
+
+    struct Pty {
+        master: std::fs::File,
+        slave_fd: i32,
+    }
+
+    impl Pty {
+        fn open(raw_input: bool, keep_echo: bool) -> Self {
+            let (mut master, mut slave) = (-1, -1);
+            // SAFETY: valid out pointers; null name/termios/winsize are valid for POSIX openpty.
+            let rc = unsafe {
+                libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut())
+            };
+            assert_eq!(rc, 0, "openpty failed: {}", std::io::Error::last_os_error());
+            // SAFETY: `termios` is plain C data initialized by tcgetattr.
+            let mut t: libc::termios = unsafe { std::mem::zeroed() };
+            // SAFETY: valid mutable pointer.
+            assert_eq!(unsafe { libc::tcgetattr(slave, &mut t) }, 0);
+            if keep_echo {
+                t.c_lflag |= libc::ECHO | libc::ECHONL;
+            } else {
+                t.c_lflag &= !(libc::ECHO | libc::ECHONL);
+            }
+            if raw_input {
+                t.c_lflag &= !libc::ICANON;
+                t.c_iflag &= !libc::ICRNL;
+            }
+            // SAFETY: `t` was obtained from tcgetattr on `slave`.
+            assert_eq!(unsafe { libc::tcsetattr(slave, libc::TCSANOW, &t) }, 0);
+            // Set master non-blocking for bounded reads with timeout.
+            // SAFETY: valid master fd.
+            let flags = unsafe { libc::fcntl(master, libc::F_GETFL) };
+            assert!(flags >= 0);
+            // SAFETY: valid master fd.
+            assert_eq!(unsafe { libc::fcntl(master, libc::F_SETFL, flags | libc::O_NONBLOCK) }, 0);
+            // SAFETY: `master` is an owned open fd returned by openpty.
+            Self { master: unsafe { std::fs::File::from_raw_fd(master) }, slave_fd: slave }
+        }
+
+        fn dup_slave_file(&self) -> std::fs::File {
+            // SAFETY: dup returns a fresh owned fd or -1 (checked immediately).
+            let fd = unsafe { libc::dup(self.slave_fd) };
+            assert!(fd >= 0, "dup failed: {}", std::io::Error::last_os_error());
+            // SAFETY: `fd` is a fresh owned fd returned by dup.
+            unsafe { std::fs::File::from_raw_fd(fd) }
+        }
+
+        fn spawn(&mut self, args: &[&str]) -> std::process::Child {
+            let mut cmd = db_tree::rt_command();
+            db_tree::without_modes(&mut cmd);
+            cmd.args(args)
+                .env("LANGUAGE", "en")
+                .env("LC_ALL", "C.UTF-8")
+                .env("TZ", "UTC")
+                .env("R_DEFAULT_PACKAGES", "NULL")
+                .env_remove("R_HOME")
+                .env_remove("ROBIGO_FAIL_ALLOC_AT")
+                .env_remove("ROBIGO_BOOT_VERBOSE");
+            // Wrap each dup immediately in `File` so any earlier fd closes on panic/error.
+            let f_in = self.dup_slave_file();
+            let f_out = self.dup_slave_file();
+            let f_err = self.dup_slave_file();
+            cmd.stdin(Stdio::from(f_in)).stdout(Stdio::from(f_out)).stderr(Stdio::from(f_err));
+            let child = cmd.spawn().expect("spawn robigo-rt on pty");
+            // Close parent's copy of slave fd so master sees EOF/EIO when child exits.
+            // SAFETY: `self.slave_fd` is owned by `Pty`.
+            unsafe { libc::close(self.slave_fd) };
+            self.slave_fd = -1;
+            child
+        }
+
+        fn wait_echo_off(&self, timeout: Duration) {
+            let deadline = Instant::now() + timeout;
+            loop {
+                // SAFETY: `termios` is plain C data initialized by tcgetattr.
+                let mut t: libc::termios = unsafe { std::mem::zeroed() };
+                // SAFETY: on Linux, tcgetattr on the pty master returns the slave's termios.
+                let rc = unsafe { libc::tcgetattr(self.master.as_raw_fd(), &mut t) };
+                assert_eq!(rc, 0, "tcgetattr(master) failed: {}", std::io::Error::last_os_error());
+                if (t.c_lflag & (libc::ECHO | libc::ECHONL)) == 0 {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for NoEchoGuard to clear ECHO|ECHONL");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        fn read_until(&mut self, buf: &mut Vec<u8>, needle: &[u8], timeout: Duration) {
+            let deadline = Instant::now() + timeout;
+            let mut tmp = [0u8; 4096];
+            while !buf.windows(needle.len()).any(|w| w == needle) {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for {:?}; got {:?}",
+                    String::from_utf8_lossy(needle),
+                    String::from_utf8_lossy(buf)
+                );
+                match self.master.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.raw_os_error() == Some(libc::EIO) => break,
+                    Err(e) => panic!("pty master read error: {e}"),
+                }
+            }
+        }
+
+        fn read_to_end(&mut self, buf: &mut Vec<u8>, timeout: Duration) {
+            let deadline = Instant::now() + timeout;
+            let mut tmp = [0u8; 4096];
+            loop {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for pty EOF; got {:?}",
+                    String::from_utf8_lossy(buf)
+                );
+                match self.master.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.raw_os_error() == Some(libc::EIO) => break,
+                    Err(e) => panic!("pty master read error: {e}"),
+                }
+            }
+        }
+    }
+
+    impl Drop for Pty {
+        fn drop(&mut self) {
+            if self.slave_fd >= 0 {
+                // SAFETY: `self.slave_fd` is owned and not yet closed.
+                unsafe { libc::close(self.slave_fd) };
+            }
+        }
+    }
+
+    // 1. `--slave` on a PTY with ECHO|ECHONL initially ENABLED: wait until
+    // `NoEchoGuard` clears ECHO|ECHONL inside `read_line_no_echo_tty`, then
+    // send input + write-ahead byte `X`. Assert zero echo, zero ANSI redraws,
+    // zero prompt, and `X` left unread in the kernel PTY buffer for raw fd 0.
+    let mut pty = Pty::open(true, true);
+    let mut child = pty.spawn(&["--vanilla", "--slave"]);
+    pty.wait_echo_off(Duration::from_secs(30));
+
+    let payload = b"{ cat(\"BEFORE\\n\"); con <- file(\"/dev/stdin\", \"rb\"); b <- readBin(con, \"raw\", 1L); close(con); cat(\"GOT_RAW:\", rawToChar(b), \"\\n\", sep = \"\") }\nX";
+    pty.master.write_all(payload).unwrap();
+    pty.master.flush().unwrap();
+
+    let mut out = Vec::new();
+    pty.read_until(&mut out, b"GOT_RAW:X", Duration::from_secs(30));
+    let out_s = String::from_utf8_lossy(&out);
+    assert!(out_s.contains("BEFORE"), "missing BEFORE: {out_s:?}");
+    assert!(out_s.contains("GOT_RAW:X"), "write-ahead byte was swallowed: {out_s:?}");
+    assert!(!out.windows(3).any(|w| w == b"\x1b[K"), "unexpected ANSI redraw in --slave output: {out_s:?}");
+    assert!(!out_s.contains("\x1b["), "unexpected ANSI escape in --slave output: {out_s:?}");
+    assert!(!out_s.contains("> "), "unexpected prompt in --slave output: {out_s:?}");
+    assert!(!out_s.contains("cat(\"BEFORE"), "input line was echoed in --slave output: {out_s:?}");
+
+    pty.wait_echo_off(Duration::from_secs(30));
+    pty.master.write_all(b"q(\"no\")\n").unwrap();
+    pty.master.flush().unwrap();
+    pty.read_to_end(&mut out, Duration::from_secs(30));
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(0), "exit status={status:?}, output={:?}", String::from_utf8_lossy(&out));
+
+    // 2. Interactive mode (`!cx.no_echo()`) on a PTY still works cleanly.
+    let mut pty_i = Pty::open(false, false);
+    let mut child_i = pty_i.spawn(&["--vanilla", "--quiet"]);
+    let mut out_i = Vec::new();
+    pty_i.read_until(&mut out_i, b"> ", Duration::from_secs(30));
+    pty_i.master.write_all(b"cat(\"INT_OK\\n\")\n").unwrap();
+    pty_i.master.flush().unwrap();
+    pty_i.read_until(&mut out_i, b"INT_OK", Duration::from_secs(30));
+    pty_i.master.write_all(b"q(\"no\")\n").unwrap();
+    pty_i.master.flush().unwrap();
+    pty_i.read_to_end(&mut out_i, Duration::from_secs(30));
+    let status_i = child_i.wait().unwrap();
+    assert_eq!(status_i.code(), Some(0), "exit status={status_i:?}, output={:?}", String::from_utf8_lossy(&out_i));
+}
