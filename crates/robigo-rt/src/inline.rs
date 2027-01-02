@@ -1771,7 +1771,7 @@ unsafe fn body_loop<const FUSED: bool, const RARE: bool>(
                 if !ok {
                     pc = i.target();
                 } else if i.a != 0 {
-                    regs.set(i.a, Slot::int(cx.pp_top()));
+                    regs.set(i.a, Slot::int(cx.pp_net()));
                 }
                 continue;
             }
@@ -1874,7 +1874,7 @@ unsafe fn body_loop<const FUSED: bool, const RARE: bool>(
             }
             Op::PpCheck => {
                 // the protect stack is where its check site saved it
-                if r(i.b)?.as_int()? != cx.pp_top() {
+                if r(i.b)?.as_int()? != cx.pp_net() {
                     return None;
                 }
                 continue;

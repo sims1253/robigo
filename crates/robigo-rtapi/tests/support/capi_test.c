@@ -563,6 +563,65 @@ SEXP rt_over_unprotect(void)
     return R_NilValue;
 }
 
+SEXP rt_unprotect_n(SEXP n)
+{
+    UNPROTECT(asInteger(n));
+    return R_NilValue;
+}
+
+SEXP rt_unprotect_underflow_then_protect(void)
+{
+    /* Underflow by 1 (within logical evaluator top): R_PPStackTop must stay 0. */
+    UNPROTECT(1);
+    if (robigo_cg->R_PPStackTop != 0)
+        error("expected R_PPStackTop == 0 after underflow, got %d", robigo_cg->R_PPStackTop);
+
+    /* PROTECT_WITH_INDEX after underflow must store at slot 0 (ipx == 0 >= 0)
+     * and keep the object precisely GC-rooted (verified via weakref after
+     * clearing the C local and forcing R_gc()). */
+    PROTECT_INDEX ipx = -99;
+    SEXP key = R_MakeExternalPtr((void *) 0x1234, R_NilValue, R_NilValue);
+    PROTECT_WITH_INDEX(key, &ipx);
+    if (ipx != 0 || robigo_cg->R_PPStackTop != 1)
+        error("expected ipx == 0 and R_PPStackTop == 1, got ipx=%d top=%d", ipx, robigo_cg->R_PPStackTop);
+    SEXP wr = PROTECT(R_MakeWeakRef(key, ScalarInteger(123), R_NilValue, FALSE));
+    key = R_NilValue;
+    R_gc();
+    if (R_WeakRefKey(wr) == R_NilValue || R_ExternalPtrAddr(R_WeakRefKey(wr)) != (void *) 0x1234)
+        error("weakref key was not precisely rooted in R_PPStack[0] after underflow");
+
+    /* REPROTECT at ipx == 0 must succeed, and Rf_unprotect_ptr must find and remove it. */
+    SEXP y = ScalarInteger(42);
+    REPROTECT(y, ipx);
+    Rf_unprotect_ptr(y);
+    UNPROTECT(1); /* pop wr */
+    if (robigo_cg->R_PPStackTop != 0)
+        error("expected R_PPStackTop == 0 at exit, got %d", robigo_cg->R_PPStackTop);
+    return y;
+}
+
+SEXP rt_unprotect_underflow_then_error(void)
+{
+    UNPROTECT(1);
+    error("underflow boom");
+    return R_NilValue;
+}
+
+SEXP rt_unprotect_ptr_when_negative(void)
+{
+    UNPROTECT(1);
+    Rf_unprotect_ptr(R_NilValue);
+    return R_NilValue;
+}
+
+extern void R_signal_reprotect_error(PROTECT_INDEX i);
+
+SEXP rt_signal_reprotect_error(SEXP i)
+{
+    R_signal_reprotect_error(asInteger(i));
+    return R_NilValue;
+}
+
 SEXP rt_warn(void)
 {
     warning("a warning from C: %d", 3);

@@ -100,6 +100,7 @@ typedef struct {
     uintptr_t scantop;
     uintptr_t scanroutine;
     const void *scanchain;
+    int ppdeficit;
 } ROBIGO_CNTXT_EXT;
 
 #define ROBIGO_CNTXT_LANDING 1u

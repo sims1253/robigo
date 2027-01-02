@@ -131,16 +131,27 @@ crate::entry_internal! {
         Err(cx.error_condition_call(None, &cond))
     }
 
-    // R: memory.c:R_signal_unprotect_error
-    [0] fn robigo_rtapi_unprotect_error() -> () => |cx, _s| {
-        let n = cx.pp_top();
-        let what = if n == 1 { "item" } else { "items" };
-        Err(cx.error(&format!("unprotect(): only {n} protected {what}")))
+    // R: memory.c:unprotect, memory.c:R_signal_unprotect_error
+    [1] fn robigo_rtapi_unprotect_underflow(l: c_int) -> () => |cx, _s| {
+        let n = cx.pp_logical_top();
+        if n >= l {
+            // Keep R_PPStackTop >= 0 always so subsequent PROTECT /
+            // R_ProtectWithIndex / R_Reprotect / Rf_unprotect_ptr and
+            // precise GC tracing stay valid; record the evaluator-depth
+            // deficit separately.
+            let deficit = l - cx.pp_top();
+            cx.set_pp_top(0);
+            cx.set_pp_deficit(cx.pp_deficit() + deficit);
+            Ok(())
+        } else {
+            let what = if n == 1 { "item" } else { "items" };
+            Err(cx.error(&format!("unprotect(): only {n} protected {what}")))
+        }
     }
 
     // R: memory.c:R_signal_reprotect_error
     [1] fn robigo_rtapi_reprotect_error(i: c_int) -> () => |cx, _s| {
-        let n = cx.pp_top();
+        let n = cx.pp_logical_top();
         let what = if n == 1 { "item" } else { "items" };
         Err(cx.error(&format!("R_Reprotect: only {n} protected {what}, can't reprotect index {i}")))
     }

@@ -11,12 +11,11 @@
 //! only the strings read for them, and an error leaves the partial objects
 //! to the collector.
 //!
-//! An environment is registered in the reference table before its
-//! contents are read (its own closures refer to it), and robigo's hashed
-//! and unhashed environments have different shapes, so the reader looks
-//! ahead in the stream ([`Reader::peek_env_hashed`]: the enclosure is
-//! skipped syntactically, [`Reader::skip_item`]) to make the right shell,
-//! and robigo-rtcore's `restore_env` fills it (`env/restore.rs`).
+//! An environment is allocated as a blank unhashed shell and registered in
+//! the reference table before its contents are read (its own closures refer
+//! to it); once `(enclos, frame, table, attrib)` have been read,
+//! robigo-rtcore's `restore_env` (`env/restore.rs`) either keeps it unhashed
+//! or converts it in-place to a hashed environment when `table != R_NilValue`.
 #![allow(unsafe_code)]
 
 use super::stream::InStream;
@@ -24,37 +23,6 @@ use super::*;
 use robigo_heap::Sexp;
 use robigo_heap::types::*;
 use robigo_rtcore::{Cx, Out, RResult, Ref, Root, Scope};
-use std::collections::HashMap;
-
-type FxHashMap<K, V> = HashMap<K, V, robigo_heap::BuildFx>;
-
-pub(super) enum SkipErr {
-    /// A native stream's hooked object: what follows is the hook's to
-    /// read, by its own grammar, so nothing past it can be skipped.
-    Hooked,
-    Msg(String),
-}
-
-impl From<String> for SkipErr {
-    fn from(m: String) -> SkipErr {
-        SkipErr::Msg(m)
-    }
-}
-
-impl From<&str> for SkipErr {
-    fn from(m: &str) -> SkipErr {
-        SkipErr::Msg(m.into())
-    }
-}
-
-impl From<SkipErr> for String {
-    fn from(e: SkipErr) -> String {
-        match e {
-            SkipErr::Hooked => "a hooked object of a native stream".into(),
-            SkipErr::Msg(m) => m,
-        }
-    }
-}
 
 const INITIAL_REFREAD_TABLE_SIZE: usize = 128;
 const R_CODESET_MAX: i32 = 63;
@@ -181,12 +149,6 @@ pub(super) struct Reader<'h, 'r, const V: bool, const C: bool> {
     /// unmarked string is code where the translation can warn or fail
     /// ([`Reader::scan_char_body`]).
     scan_foreign: Option<bool>,
-    /// Memoized `peek_env_hashed` results keyed by absolute stream offset
-    /// right after each `ENVSXP`'s `locked` int, populated while `skip_flags`
-    /// traverses nested `ENVSXP`s so nested env chains are O(N) instead of O(N²).
-    /// Lazily boxed so `Reader` stays small and pays zero init/drop cost when
-    /// no `ENVSXP` is read (e.g. `base.rdb` lazy-load startup).
-    env_hashed: Option<Box<FxHashMap<usize, bool>>>,
 }
 
 /// The C stack [`record_runs_code`] requires there to be for the read it
@@ -361,7 +323,6 @@ fn unserialize_with<const V: bool, const C: bool>(
             scan_code: Vec::new(),
             scan_materialized: 0.0,
             scan_foreign: None,
-            env_hashed: None,
         };
         let res = (|| -> RResult<bool> {
             rd.in_format(cx)?;
@@ -455,7 +416,6 @@ pub(super) fn record_runs_code(cx: &mut Cx, data: Vec<u8>) -> RResult<bool> {
             scan_code: Vec::new(),
             scan_materialized: 0.0,
             scan_foreign: None,
-            env_hashed: None,
         };
         Ok(rd.scan_record(cx).unwrap_or(true))
     })
@@ -1023,15 +983,16 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         })
     }
 
-    /// An environment (`ENVSXP`): registered before its contents are read.
+    /// An environment (`ENVSXP`): allocated as a blank shell and registered
+    /// before its contents are read, then finalized as hashed or unhashed
+    /// once `table` is read (`Cx::restore_env`).
     // R: serialize.c:ReadItem_Recursive (ENVSXP)
     fn env(&mut self, cx: &mut Cx) -> RResult<Sexp> {
         let locked = self.int(cx)?;
-        let hashed = self.peek_env_hashed(cx);
         cx.scope(|cx, s| {
             let o = s.out(cx);
             let env = o.root();
-            cx.build(o, |cx| cx.new_env(cx.nil(), hashed, 0))?;
+            cx.build(o, |cx| cx.new_env(cx.nil(), false, 0))?;
             self.add_read_ref(cx, env)?;
             self.depth += 1;
             let mut parts = Vec::with_capacity(4);
@@ -1042,8 +1003,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
             }
             self.depth -= 1;
             let (enclos, frame, table, attrib) = (parts[0], parts[1], parts[2], parts[3]);
-            // (a hashed shell the look-ahead guessed for an unhashed
-            // environment takes FRAME's bindings into its table)
             cx.restore_env(env, frame, table)?;
             let a = attrib.bind(cx).sexp();
             // SAFETY: the rooted environment and attributes.
@@ -1067,38 +1026,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
             cx.set_enclos(env, enclos);
             Ok(env.bind(cx).sexp())
         })
-    }
-
-    /// Whether the environment whose contents follow is hashed: its
-    /// enclosure skipped, its FRAME R_NilValue and its HASHTAB not. An
-    /// enclosure that holds a native stream's hooked object cannot be
-    /// skipped (the hook reads what follows it, by its own grammar): the
-    /// look-ahead stops there, and the environment is taken as hashed, as
-    /// `new.env()` makes it and GNU R writes it. An unhashed one restores
-    /// into that shell all the same ([`Cx::restore_env`]): its kind is
-    /// then not GNU R's.
-    fn peek_env_hashed(&mut self, cx: &mut Cx) -> bool {
-        if let Some(m) = self.env_hashed.as_mut()
-            && let Some(h) = m.remove(&self.inp.abs_pos())
-        {
-            return h;
-        }
-        let m = self.inp.mark();
-        let r = (|| -> Result<bool, SkipErr> {
-            self.skip_item(cx)?;
-            let f = self.inp.integer(cx)?;
-            if f & 255 != NILVALUE_SXP {
-                return Ok(false);
-            }
-            let h = self.inp.integer(cx)?;
-            Ok(h & 255 != NILVALUE_SXP)
-        })();
-        self.inp.reset(m);
-        match r {
-            Ok(h) => h,
-            Err(SkipErr::Hooked) => true,
-            Err(SkipErr::Msg(_)) => false,
-        }
     }
 
     fn scan_record(&mut self, cx: &mut Cx) -> Result<bool, String> {
@@ -1159,7 +1086,7 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         Ok(plain.then_some(v))
     }
 
-    pub(super) fn skip_item(&mut self, cx: &mut Cx) -> Result<(), SkipErr> {
+    pub(super) fn skip_item(&mut self, cx: &mut Cx) -> Result<(), String> {
         let flags = self.inp.integer(cx)?;
         self.scan_nested(cx, READ_STACK_LEVEL, |rd, cx| rd.skip_flags(cx, flags))
     }
@@ -1169,8 +1096,8 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         &mut self,
         cx: &mut Cx,
         level: usize,
-        f: impl FnOnce(&mut Self, &mut Cx) -> Result<T, SkipErr>,
-    ) -> Result<T, SkipErr> {
+        f: impl FnOnce(&mut Self, &mut Cx) -> Result<T, String>,
+    ) -> Result<T, String> {
         if !self.scanning {
             return f(self, cx);
         }
@@ -1186,7 +1113,7 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         Ok(v)
     }
 
-    fn skip_flags(&mut self, cx: &mut Cx, mut flags: i32) -> Result<(), SkipErr> {
+    fn skip_flags(&mut self, cx: &mut Cx, mut flags: i32) -> Result<(), String> {
         loop {
             let (t, _, _, hasattr, hastag) = unpack(flags);
             match t {
@@ -1215,11 +1142,6 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                     self.runs_code |= !registered;
                     self.scan_refs.push(None);
                     return Ok(());
-                }
-                PERSISTSXP if !self.scanning && self.inp.native_has_hook() => {
-                    // what follows is the hook's to read (nanonext writes
-                    // its own bytes there): no grammar to skip it by
-                    return Err(SkipErr::Hooked);
                 }
                 PERSISTSXP | PACKAGESXP | NAMESPACESXP => {
                     self.runs_code |= self.scanning;
@@ -1259,32 +1181,7 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
                 // leave to cmp.R. makeLazyLoadDB writes every environment
                 // other than a namespace's or a package's as a persistent
                 // name, so a lazy-load record holds none.)
-                ENVSXP if self.scanning => return Err("an environment".into()),
-                ENVSXP => {
-                    self.inp.integer(cx)?;
-                    let key = self.inp.abs_pos();
-                    match self.skip_item(cx) {
-                        Ok(()) => {}
-                        Err(SkipErr::Hooked) => {
-                            self.env_hashed.get_or_insert_with(Default::default).insert(key, true);
-                            return Err(SkipErr::Hooked);
-                        }
-                        Err(e) => return Err(e),
-                    }
-                    let frame_flags = self.inp.integer(cx)?;
-                    let frame_nil = frame_flags & 255 == NILVALUE_SXP;
-                    if !frame_nil {
-                        self.skip_flags(cx, frame_flags)?;
-                    }
-                    let tab_flags = self.inp.integer(cx)?;
-                    let tab_nil = tab_flags & 255 == NILVALUE_SXP;
-                    if !tab_nil {
-                        self.skip_flags(cx, tab_flags)?;
-                    }
-                    self.env_hashed.get_or_insert_with(Default::default).insert(key, frame_nil && !tab_nil);
-                    self.skip_item(cx)?;
-                    return Ok(());
-                }
+                ENVSXP => return Err("an environment".into()),
                 LISTSXP | LANGSXP | CLOSXP | PROMSXP | DOTSXP => {
                     if hasattr {
                         self.skip_item(cx)?;
@@ -1373,7 +1270,7 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         }
     }
 
-    fn skip_vector_body(&mut self, cx: &mut Cx, t: u8, n: usize) -> Result<(), SkipErr> {
+    fn skip_vector_body(&mut self, cx: &mut Cx, t: u8, n: usize) -> Result<(), String> {
         match (t, self.inp.fmt) {
             // by GNU R's blocks: a C stream's reads are its InBytes calls,
             // which the reader then takes from the look-ahead's buffer
@@ -1474,8 +1371,8 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
     /// maybe load its package) and call its method, robigo-rt's reader
     /// raises an error; the fetch is cmp.R's to force.
     // R: serialize.c:ReadItem_Recursive (ALTREP_SXP), InRefIndex
-    fn scan_altrep(&mut self, cx: &mut Cx) -> Result<(), SkipErr> {
-        let refuse = || Err(SkipErr::from("an ALTREP object the reader does not read"));
+    fn scan_altrep(&mut self, cx: &mut Cx) -> Result<(), String> {
+        let refuse = || Err("an ALTREP object the reader does not read".to_string());
         let mut names: Vec<Vec<u8>> = Vec::with_capacity(2);
         let mut ty = None;
         for k in 0..3 {
@@ -1557,7 +1454,7 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         self.skip_item(cx)
     }
 
-    fn skip_length(&mut self, cx: &mut Cx) -> Result<usize, SkipErr> {
+    fn skip_length(&mut self, cx: &mut Cx) -> Result<usize, String> {
         let len = self.inp.integer(cx)?;
         #[cfg(target_pointer_width = "64")]
         if len == -1 {
@@ -1572,7 +1469,7 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
         usize::try_from(len).map_err(|_| "negative length".into())
     }
 
-    fn skip_string_vec(&mut self, cx: &mut Cx) -> Result<(), SkipErr> {
+    fn skip_string_vec(&mut self, cx: &mut Cx) -> Result<(), String> {
         self.inp.integer(cx)?;
         let n = self.inp.integer(cx)?;
         for _ in 0..n.max(0) {
@@ -1590,7 +1487,7 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
     /// The scan's answer whether bcEval runs the code
     /// ([`robigo_rtbuiltins::bytecode::encoded_runs`]); true for the skip.
     // R: serialize.c:ReadBC1, ReadBCConsts (the grammar)
-    fn skip_bc1(&mut self, cx: &mut Cx, reps: usize) -> Result<bool, SkipErr> {
+    fn skip_bc1(&mut self, cx: &mut Cx, reps: usize) -> Result<bool, String> {
         let runs = if self.scanning {
             self.scan_nested(cx, READ_STACK_LEVEL, |rd, cx| rd.scan_bc_code(cx))?
         } else {
@@ -1620,7 +1517,7 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
     /// takes a logical or double vector, which byte code GNU R writes never
     /// is: Err, as for the rest. Whether bcEval runs the code.
     // R: serialize.c:ReadBC1, eval.c:R_bcEncode
-    fn scan_bc_code(&mut self, cx: &mut Cx) -> Result<bool, SkipErr> {
+    fn scan_bc_code(&mut self, cx: &mut Cx) -> Result<bool, String> {
         let flags = self.inp.integer(cx)?;
         let (t, _, _, hasattr, _) = unpack(flags);
         if t == NILVALUE_SXP {
@@ -1650,13 +1547,13 @@ impl<'r, const V: bool, const C: bool> Reader<'_, 'r, V, C> {
     }
 
     // R: serialize.c:ReadBCLang (the grammar)
-    fn skip_bc_lang(&mut self, cx: &mut Cx, t: i32, reps: usize) -> Result<(), SkipErr> {
+    fn skip_bc_lang(&mut self, cx: &mut Cx, t: i32, reps: usize) -> Result<(), String> {
         self.scan_nested(cx, READ_BC_LANG_LEVEL, |rd, cx| rd.skip_bc_lang_cell(cx, t, reps))
     }
 
     // R: serialize.c:ReadBCLang (the grammar), memory.c:VECTOR_ELT,
     // SET_VECTOR_ELT (a shared cell's index)
-    fn skip_bc_lang_cell(&mut self, cx: &mut Cx, mut t: i32, reps: usize) -> Result<(), SkipErr> {
+    fn skip_bc_lang_cell(&mut self, cx: &mut Cx, mut t: i32, reps: usize) -> Result<(), String> {
         let rep_ok = |rd: &Self, i: i32| !rd.scanning || usize::try_from(i).is_ok_and(|i| i < reps);
         if t == BCREPREF {
             let i = self.inp.integer(cx)?;
@@ -2681,5 +2578,212 @@ mod tests {
                 assert_eq!(convert(f, t, &ascii).as_deref(), Some(&ascii[..]), "{f:?} to {t:?}");
             }
         }
+    }
+
+    /// A strictly sequential (non-seekable) `NativeIn` stream with an optional
+    /// persistent-object hook that reads inline bytes directly from the stream
+    /// (just like `nanonext` / `capi/serialize_pstream_env_guess_kind`).
+    struct SeqNativeIn {
+        buf: std::collections::VecDeque<u8>,
+        hook: bool,
+    }
+
+    impl super::super::stream::NativeIn for SeqNativeIn {
+        fn read(&mut self, cx: &mut Cx, buf: &mut [u8]) -> RResult<()> {
+            if self.buf.len() < buf.len() {
+                return Err(cx.error("unexpected EOF in sequential native stream"));
+            }
+            for b in buf.iter_mut() {
+                *b = self.buf.pop_front().unwrap();
+            }
+            Ok(())
+        }
+
+        fn read_char(&mut self, _cx: &mut Cx) -> RResult<Option<u8>> {
+            Ok(self.buf.pop_front())
+        }
+
+        fn set_format(&mut self, _fmt: Format) {}
+
+        fn has_hook(&self) -> bool {
+            self.hook
+        }
+
+        fn restore(&mut self, cx: &mut Cx, _x: Root<'_>, out: Out<'_>) -> RResult<()> {
+            // Read 4-byte BE length + payload directly from the stream.
+            let mut len_bytes = [0u8; 4];
+            self.read(cx, &mut len_bytes)?;
+            let n = u32::from_be_bytes(len_bytes) as usize;
+            let mut payload = vec![0u8; n];
+            self.read(cx, &mut payload)?;
+            cx.build(out, |cx| cx.mk_string(&payload, robigo_rtcore::Encoding::Utf8))
+        }
+    }
+
+    struct SeqNativeOut {
+        buf: Vec<u8>,
+        hook_target: Option<Sexp>,
+    }
+
+    impl super::super::stream::NativeOut for SeqNativeOut {
+        fn write(&mut self, _cx: &mut Cx, bytes: &[u8]) -> RResult<()> {
+            self.buf.extend_from_slice(bytes);
+            Ok(())
+        }
+
+        fn has_hook(&self) -> bool {
+            self.hook_target.is_some()
+        }
+
+        fn persist(&mut self, cx: &mut Cx, x: Root<'_>, out: Out<'_>) -> RResult<()> {
+            if self.hook_target == Some(x.bind(cx).sexp()) {
+                cx.build(out, |cx| cx.mk_string(b"hooked", robigo_rtcore::Encoding::Utf8))
+            } else {
+                out.set(cx, cx.nil());
+                Ok(())
+            }
+        }
+    }
+
+    struct PlainHookIn {
+        buf: std::collections::VecDeque<u8>,
+    }
+
+    impl super::super::stream::NativeIn for PlainHookIn {
+        fn read(&mut self, cx: &mut Cx, buf: &mut [u8]) -> RResult<()> {
+            if self.buf.len() < buf.len() {
+                return Err(cx.error("unexpected EOF in sequential native stream"));
+            }
+            for b in buf.iter_mut() {
+                *b = self.buf.pop_front().unwrap();
+            }
+            Ok(())
+        }
+
+        fn read_char(&mut self, _cx: &mut Cx) -> RResult<Option<u8>> {
+            Ok(self.buf.pop_front())
+        }
+
+        fn set_format(&mut self, _fmt: Format) {}
+
+        fn has_hook(&self) -> bool {
+            true
+        }
+
+        fn restore(&mut self, cx: &mut Cx, x: Root<'_>, out: Out<'_>) -> RResult<()> {
+            // Reconstruct a fresh environment holding the persistent name string.
+            cx.scope(|cx, s| {
+                let env = s.capture(cx, |cx, o| cx.build(o, |cx| cx.new_env(cx.global_env(), true, 0)))?;
+                let k = cx.install_rooted(s, b"restored")?;
+                cx.define_var(k, x, env)?;
+                out.set(cx, env.bind(cx));
+                Ok(())
+            })
+        }
+    }
+
+    #[test]
+    fn non_seekable_stream_deserializes_hashed_unhashed_cyclic_and_hooked_envs() {
+        let mut iso = robigo_rtcore::OwnedIsolate::new();
+        let cx = iso.cx();
+        crate::install(cx);
+        cx.scope(|cx, s| {
+            // 1. Hashed environment with self-reference (`e$self <- e`) and closure cycle.
+            let h_env = s.capture(cx, |cx, o| cx.build(o, |cx| cx.new_env(cx.global_env(), true, 0))).unwrap();
+            let sym_a = cx.install_rooted(s, b"a").unwrap();
+            let sym_self = cx.install_rooted(s, b"self").unwrap();
+            let sym_fn = cx.install_rooted(s, b"f").unwrap();
+            let val_42 = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&[42.0])?.finish().into()))).unwrap();
+            let clos_h =
+                s.capture(cx, |cx, o| cx.build(o, |cx| cx.closure(cx.nil(), sym_a.bind(cx), h_env.bind(cx)))).unwrap();
+            cx.define_var(sym_a, val_42, h_env).unwrap();
+            cx.define_var(sym_self, h_env, h_env).unwrap();
+            cx.define_var(sym_fn, clos_h, h_env).unwrap();
+
+            let h_bytes = serialize_bytes(cx, h_env, Format::Xdr, 3, None).unwrap();
+            let h_out = s.out(cx);
+            let h_res = h_out.root();
+            unserialize_native(cx, Box::new(SeqNativeIn { buf: h_bytes.into(), hook: false }), Format::Any, h_out)
+                .unwrap();
+            assert!(cx.env_is_hashed(h_res.bind(cx)), "hashed env stays hashed");
+            cx.collect();
+            assert!(cx.env_is_hashed(h_res.bind(cx)), "hashed env survives GC after blank-shell conversion");
+            let v_out = s.out(cx);
+            let v_r = v_out.root();
+            cx.find_var_in_frame3(h_res, sym_self, true, v_out).unwrap();
+            assert_eq!(v_r.bind(cx).sexp(), h_res.bind(cx).sexp(), "hashed self-cycle identity preserved");
+            let f_out = s.out(cx);
+            let f_r = f_out.root();
+            cx.find_var_in_frame3(h_res, sym_fn, true, f_out).unwrap();
+            // SAFETY: rooted closure.
+            assert_eq!(unsafe { f_r.bind(cx).sexp().tag() }, h_res.bind(cx).sexp(), "closure CLOENV cycle preserved");
+
+            // 2. Unhashed environment with self-reference, preserving kind and listing order.
+            let u_env = s.capture(cx, |cx, o| cx.build(o, |cx| cx.new_env(cx.global_env(), false, 0))).unwrap();
+            let sym_x = cx.install_rooted(s, b"x").unwrap();
+            let sym_y = cx.install_rooted(s, b"y").unwrap();
+            let sym_z = cx.install_rooted(s, b"z").unwrap();
+            let v1 = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&[1.0])?.finish().into()))).unwrap();
+            let v2 = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&[2.0])?.finish().into()))).unwrap();
+            cx.define_var(sym_x, v1, u_env).unwrap();
+            cx.define_var(sym_y, v2, u_env).unwrap();
+            cx.define_var(sym_z, u_env, u_env).unwrap();
+
+            let u_bytes = serialize_bytes(cx, u_env, Format::Xdr, 3, None).unwrap();
+            let u_out = s.out(cx);
+            let u_res = u_out.root();
+            unserialize_native(cx, Box::new(SeqNativeIn { buf: u_bytes.into(), hook: false }), Format::Any, u_out)
+                .unwrap();
+            assert!(!cx.env_is_hashed(u_res.bind(cx)), "unhashed env stays unhashed");
+            cx.collect();
+            let s_out = s.out(cx);
+            let s_r = s_out.root();
+            cx.find_var_in_frame3(u_res, sym_z, true, s_out).unwrap();
+            assert_eq!(s_r.bind(cx).sexp(), u_res.bind(cx).sexp(), "unhashed self-cycle identity preserved");
+            // FRAME() listing order is newest-first: z, y, x.
+            let snap_out = s.out(cx);
+            let snap_r = snap_out.root();
+            cx.frame_snapshot(u_res, snap_out).unwrap();
+            let mut names = Vec::new();
+            let mut cur = snap_r.bind(cx);
+            while cur != cx.nil() {
+                let c = cur.as_cons().unwrap();
+                names.push(c.tag().as_sym().unwrap().name_bytes().to_vec());
+                cur = c.cdr();
+            }
+            assert_eq!(names, vec![b"z".to_vec(), b"y".to_vec(), b"x".to_vec()]);
+
+            // 3. Unhashed env whose enclosure holds a hooked PERSISTSXP object on a
+            //    non-seekable NativeIn stream (the exact case `peek_env_hashed` got wrong!).
+            let hooked_obj = s.capture(cx, |cx, o| cx.build(o, |cx| cx.new_env(cx.global_env(), true, 0))).unwrap();
+            let parent_env = s.capture(cx, |cx, o| cx.build(o, |cx| cx.new_env(cx.global_env(), false, 0))).unwrap();
+            let sym_p = cx.install_rooted(s, b"p").unwrap();
+            cx.define_var(sym_p, hooked_obj, parent_env).unwrap();
+            let child_env = s.capture(cx, |cx, o| cx.build(o, |cx| cx.new_env(parent_env.bind(cx), false, 0))).unwrap();
+            cx.define_var(sym_x, v1, child_env).unwrap();
+            cx.define_var(sym_y, v2, child_env).unwrap();
+
+            let mut out_stream = SeqNativeOut { buf: Vec::new(), hook_target: Some(hooked_obj.bind(cx).sexp()) };
+            serialize_native(cx, child_env, Format::Xdr, 2, &mut out_stream).unwrap();
+
+            let c_out = s.out(cx);
+            let c_res = c_out.root();
+            unserialize_native(cx, Box::new(PlainHookIn { buf: out_stream.buf.into() }), Format::Any, c_out).unwrap();
+            assert!(
+                !cx.env_is_hashed(c_res.bind(cx)),
+                "unhashed env with hooked enclosure must stay unhashed without look-ahead"
+            );
+            let snap2_out = s.out(cx);
+            let snap2_r = snap2_out.root();
+            cx.frame_snapshot(c_res, snap2_out).unwrap();
+            let mut child_names = Vec::new();
+            let mut cur = snap2_r.bind(cx);
+            while cur != cx.nil() {
+                let c = cur.as_cons().unwrap();
+                child_names.push(c.tag().as_sym().unwrap().name_bytes().to_vec());
+                cur = c.cdr();
+            }
+            assert_eq!(child_names, vec![b"y".to_vec(), b"x".to_vec()]);
+        });
     }
 }

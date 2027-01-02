@@ -819,7 +819,7 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                     } else if i.a != 0 {
                         // a check site's `save` (eval's, after PROTECT(op))
                         // SAFETY: an unboxed value.
-                        unsafe { act.set(i.a, Slot::int(cx.pp_top())) };
+                        unsafe { act.set(i.a, Slot::int(cx.pp_net())) };
                     }
                 }
                 Op::GetFun => {
@@ -1303,7 +1303,7 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                 }
                 Op::PpCheck => {
                     let saved = act.get(i.b).as_int().unwrap();
-                    if cx.pp_top() != saved {
+                    if cx.pp_net() != saved {
                         // SAFETY: a primitive constant of the `Eval` code, and
                         // its instruction's offset.
                         unsafe { pp_imbalance(cx, act, v.k(i.e), v.ppk(pc - 1), saved) };
@@ -1311,7 +1311,7 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                 }
                 Op::PpRestore => cx.pp_restore_innermost(),
                 // SAFETY: an unboxed value.
-                Op::PpSave => unsafe { act.set(i.a, Slot::int(cx.pp_top())) },
+                Op::PpSave => unsafe { act.set(i.a, Slot::int(cx.pp_net())) },
                 Op::ErrorCall => return Err(exec_error_call(cx, act, &v, i)),
             }
         }

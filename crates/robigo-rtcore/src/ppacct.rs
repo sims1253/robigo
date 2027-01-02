@@ -65,16 +65,57 @@ impl Cx {
         f(self)
     }
 
+    /// Underflow deficit eaten into GNU R's evaluator protections by C code
+    /// calling `UNPROTECT(l)` past C's own `R_PPStackTop` (`>= 0`). Keeping
+    /// this separate from `R_PPStackTop` keeps `R_PPStackTop >= 0` always so
+    /// subsequent `PROTECT`/`R_ProtectWithIndex`/`R_Reprotect`/`Rf_unprotect_ptr`
+    /// and precise GC tracing never see a negative C top.
+    #[inline(always)]
+    pub fn pp_deficit(&self) -> i32 {
+        self.ctxs().pp_deficit.get()
+    }
+
+    #[inline(always)]
+    pub fn set_pp_deficit(&self, d: i32) {
+        self.ctxs().pp_deficit.set(d);
+    }
+
+    /// C's net protect-stack balance: `R_PPStackTop - pp_deficit` (signed).
+    #[inline(always)]
+    pub fn pp_net(&self) -> i32 {
+        self.pp_top() - self.pp_deficit()
+    }
+
+    /// Snapshot of `(R_PPStackTop, pp_deficit)` for top-level statement resets.
+    #[inline(always)]
+    pub fn pp_state(&self) -> (i32, i32) {
+        (self.pp_top(), self.pp_deficit())
+    }
+
+    /// Restore `(R_PPStackTop, pp_deficit)` captured by [`Cx::pp_state`].
+    #[inline(always)]
+    pub fn set_pp_state(&mut self, (top, deficit): (i32, i32)) {
+        self.set_pp_top(top);
+        self.set_pp_deficit(deficit);
+    }
+
+    /// GNU R's logical `R_PPStackTop`: the evaluator's depth plus its
+    /// excess plus C's net protections ([`Cx::pp_net`]).
+    #[inline(always)]
+    pub fn pp_logical_top(&self) -> i32 {
+        self.eval_depth() + self.pp_excess() + self.pp_net()
+    }
+
     #[inline]
     pub fn pp_save(&self, off: i32) -> PpSave {
-        let cpp = self.pp_top();
+        let cpp = self.pp_net();
         PpSave { save: self.eval_depth() + self.pp_excess() + off + cpp, cpp }
     }
 
     // R: eval.c:check_stack_balance
     #[inline]
     pub fn check_stack_balance(&self, name: &[u8], s: PpSave) {
-        let now = self.pp_top();
+        let now = self.pp_net();
         if now != s.cpp {
             self.stack_imbalance(name, s.save, s.save + (now - s.cpp));
         }
@@ -96,9 +137,12 @@ impl Cx {
     /// by returning there instead.
     // R: context.c:R_restore_globals
     pub fn pp_restore_innermost(&mut self) {
-        let top = self.ctxs().innermost_cstacktop();
+        let (top, deficit) = self.ctxs().innermost_pp_state();
         if self.pp_top() != top {
             self.set_pp_top(top);
+        }
+        if self.pp_deficit() != deficit {
+            self.set_pp_deficit(deficit);
         }
     }
 }

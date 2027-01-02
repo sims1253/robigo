@@ -176,7 +176,7 @@ struct robigo_rtapi_rust_hooks {
     void (*charsxp_error)(SEXP v);
     void (*extptr_error)(const char *fun, SEXP x);
     void (*protect_error)(void);
-    void (*unprotect_error)(void);
+    void (*unprotect_underflow)(int l);
     void (*reprotect_error)(PROTECT_INDEX i);
     void (*not_yet)(const char *what);
     void (*warning)(const char *msg);
@@ -259,7 +259,7 @@ static inline __attribute__((noreturn)) void robigo_rtapi_charsxp_error(SEXP v) 
 static inline __attribute__((noreturn)) void robigo_rtapi_extptr_error(const char *fun, SEXP x) { RTAPI_HOOK(extptr_error)(fun, x); __builtin_unreachable(); }
 static inline __attribute__((noreturn)) void robigo_rtapi_protect_error(void) { RTAPI_HOOK(protect_error)(); __builtin_unreachable(); }
 void Rf_begincontext(RCNTXT *, int, SEXP, SEXP, SEXP, SEXP, SEXP);
-static inline __attribute__((noreturn)) void robigo_rtapi_unprotect_error(void) { RTAPI_HOOK(unprotect_error)(); __builtin_unreachable(); }
+static inline void robigo_rtapi_unprotect_underflow(int l) { RTAPI_HOOK(unprotect_underflow)(l); }
 static inline __attribute__((noreturn)) void robigo_rtapi_reprotect_error(PROTECT_INDEX i) { RTAPI_HOOK(reprotect_error)(i); __builtin_unreachable(); }
 static inline __attribute__((noreturn)) void robigo_rtapi_not_yet(const char *what) { RTAPI_HOOK(not_yet)(what); __builtin_unreachable(); }
 
@@ -1669,10 +1669,10 @@ void Rf_unprotect(int l)
     struct robigo_cglobals *g = robigo_cg;
     if (__builtin_expect(g->isolate == NULL, 0))
         robigo_rtapi_no_isolate();
-    if (g->R_PPStackTop >= l)
+    if (__builtin_expect(g->R_PPStackTop >= l, 1))
         g->R_PPStackTop -= l;
     else
-        robigo_rtapi_unprotect_error();
+        robigo_rtapi_unprotect_underflow(l);
 }
 
 void R_ProtectWithIndex(SEXP s, PROTECT_INDEX *pi)

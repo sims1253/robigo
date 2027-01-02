@@ -920,7 +920,7 @@ fn accessor_errors_are_gnu_rs() {
             s.err(".Call(\"rt_integer_of\", \"a\")"),
             "INTEGER() can only be applied to a 'integer', not a 'character'"
         );
-        assert_eq!(s.err(".Call(\"rt_over_unprotect\")"), "unprotect(): only 0 protected items");
+        assert_eq!(s.err(".Call(\"rt_unprotect_n\", 100L)"), "unprotect(): only 2 protected items");
         assert_eq!(s.err(".Call(\"nope\")"), "C symbol name \"nope\" not in load table");
         assert_eq!(
             s.err(".Call(\"rt_noop3\", 1, 2, 3, PACKAGE = \"other\")"),
@@ -1074,6 +1074,67 @@ fn an_unbalanced_routine_gets_the_stack_imbalance_warning() {
         assert_eq!(
             s.stderr(),
             "Warning: stack imbalance in '.Call', 2 then 3\nWarning: stack imbalance in 'invisible', 1 then 2\n"
+        );
+    });
+}
+
+/// Logical `R_PPStackTop` in `Rf_unprotect` and `R_signal_reprotect_error`:
+/// - `UNPROTECT` within GNU R's logical top keeps `R_PPStackTop >= 0` while
+///   recording the deficit in `pp_deficit`, so `check_stack_balance` warns
+///   verbatim AND subsequent `PROTECT_WITH_INDEX` (`ipx >= 0`), precise GC
+///   rooting (weakref across `R_gc()`), `REPROTECT`, and `Rf_unprotect_ptr`
+///   all succeed.
+/// - Unwinding via `Rf_error` restores both `R_PPStackTop` and `pp_deficit`.
+/// - `UNPROTECT` exceeding the logical top still errors with GNU R's exact
+///   message naming the logical count.
+/// - `R_signal_reprotect_error` reports the logical count.
+#[test]
+fn logical_pp_top_handles_underflow_and_reports_logical_counts() {
+    booted(|| {
+        let mut s = Session::new(Profile::Eval);
+        s.stderr();
+        // Underflow by 1 (within logical top 3): returns NULL, keeps R_PPStackTop == 0,
+        // records pp_deficit == 1, and warns stack imbalance.
+        assert_eq!(s.val("invisible(.Call(\"rt_over_unprotect\"))"), Val::Null);
+        assert_eq!(s.cx().pp_top(), 0);
+        assert_eq!(s.cx().pp_deficit(), 1);
+        assert_eq!(
+            s.stderr(),
+            "Warning: stack imbalance in '.Call', 2 then 1\nWarning: stack imbalance in 'invisible', 1 then 0\n"
+        );
+        // With pp_deficit already 1: another underflow keeps R_PPStackTop == 0,
+        // PROTECT_WITH_INDEX returns ipx == 0, weakref key stays precisely GC-rooted
+        // across R_gc(), REPROTECT succeeds, and Rf_unprotect_ptr finds and removes it.
+        assert_eq!(s.val("invisible(.Call(\"rt_unprotect_underflow_then_protect\"))"), int(42));
+        assert_eq!(s.cx().pp_top(), 0);
+        assert_eq!(s.cx().pp_deficit(), 2);
+        assert_eq!(
+            s.stderr(),
+            "Warning: stack imbalance in '.Call', 1 then 0\nWarning: stack imbalance in 'invisible', 0 then -1\n"
+        );
+        // Reset (R_PPStackTop, pp_deficit) to (0, 0) as the top-level REPL loop does.
+        s.cx().set_pp_state((0, 0));
+        // Error after underflow caught by tryCatch restores both pp_top and pp_deficit to 0.
+        assert_eq!(
+            s.val("tryCatch(.Call(\"rt_unprotect_underflow_then_error\"), error = function(e) conditionMessage(e))"),
+            Val::Str(vec!["underflow boom".into()])
+        );
+        assert_eq!(s.cx().pp_top(), 0);
+        assert_eq!(s.cx().pp_deficit(), 0);
+        // Uncaught error after underflow also restores both pp_top and pp_deficit to 0.
+        assert_eq!(s.err(".Call(\"rt_unprotect_underflow_then_error\")"), "underflow boom");
+        assert_eq!(s.cx().pp_top(), 0);
+        assert_eq!(s.cx().pp_deficit(), 0);
+        // Rf_unprotect_ptr after underflow (R_PPStackTop == 0): errors cleanly and restores deficit.
+        assert_eq!(s.err(".Call(\"rt_unprotect_ptr_when_negative\")"), "unprotect_ptr: pointer not found");
+        assert_eq!(s.cx().pp_top(), 0);
+        assert_eq!(s.cx().pp_deficit(), 0);
+        // Underflow past logical top: errors with GNU R's exact message naming logical count.
+        assert_eq!(s.err(".Call(\"rt_unprotect_n\", 100L)"), "unprotect(): only 2 protected items");
+        // R_signal_reprotect_error reports logical count.
+        assert_eq!(
+            s.err(".Call(\"rt_signal_reprotect_error\", 7L)"),
+            "R_Reprotect: only 2 protected items, can't reprotect index 7"
         );
     });
 }

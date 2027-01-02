@@ -260,6 +260,17 @@ fn run_one_callback(
         // R: main.c:1956 — R_tryEval(e, rho, &errorOccurred)
         let done = crate::conditions::try_eval(cx, call_r, rho, false, out).unwrap_or(false);
 
+        // R: main.c:1960-1967 — clear the environment to reduce reference counts
+        let nil_r = s.root(cx, cx.nil());
+        let _ = cx.define_var(cb_sym, nil_r, rho);
+        let _ = cx.define_var(expr_sym, nil_r, rho);
+        let _ = cx.define_var(val_sym, nil_r, rho);
+        let _ = cx.define_var(succ_sym, nil_r, rho);
+        let _ = cx.define_var(vis_sym, nil_r, rho);
+        if use_data {
+            let _ = cx.define_var(data_sym, nil_r, rho);
+        }
+
         if done {
             let val = out_r.bind(cx);
             if val.sexptype() != LGLSXP {
@@ -270,4 +281,77 @@ fn run_one_callback(
             false
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use robigo_rtcore::OwnedIsolate;
+
+    fn eval_str<'s>(cx: &mut Cx, s: robigo_rtcore::Scope<'s>, code: &str) -> Root<'s> {
+        let exprs = s
+            .capture(cx, |cx, o| {
+                let (st, _) = crate::reader::parse_bytes(cx, code.as_bytes(), -1, o)?;
+                assert_eq!(st, crate::reader::ParseStatus::Ok);
+                Ok(())
+            })
+            .expect("parse");
+        let expr = s.root(cx, exprs.bind(cx).as_vector::<robigo_rtcore::Ref<'_>>().unwrap().get(0));
+        let rho = s.root(cx, cx.global_env());
+        s.capture(cx, |cx, o| crate::eval(cx, expr, rho, o)).expect("eval")
+    }
+
+    #[test]
+    fn toplevel_callback_preserves_refcnt_and_copy_on_modify() {
+        let mut iso = OwnedIsolate::new();
+        let cx = iso.cx();
+        crate::install(cx);
+        cx.scope(|cx, s| {
+            // Allocate `x <- c(1)` bound in `.GlobalEnv` with refcnt == 1.
+            let x_sym = cx.install_rooted(s, b"x").unwrap();
+            let x = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&[1.0])?.finish().into()))).unwrap();
+            let g = s.root(cx, cx.global_env());
+            cx.define_var(x_sym, x, g).unwrap();
+            #[allow(unsafe_code)]
+            let refcnt = |cx: &Cx, r: Root<'_>| {
+                // SAFETY: `r` is a rooted live object of this isolate.
+                unsafe { r.bind(cx).sexp().refcnt() }
+            };
+            assert_eq!(refcnt(cx, x), 1);
+
+            let nil = s.root(cx, cx.nil());
+            let use_data_false = s.capture(cx, |cx, o| cx.build_scalar(o, robigo_rtcore::Lgl(0))).unwrap();
+            let one = s.capture(cx, |cx, o| cx.build_scalar(o, 1i32)).unwrap();
+
+            // 1. Callback ignoring its args (`function(...) TRUE`) — reg-tests-1d case.
+            let cb1 = eval_str(cx, s, "function(...) TRUE");
+            let _ = s.capture(cx, |cx, o| add_task_callback(cx, cb1, nil, use_data_false, nil, o)).unwrap();
+            call_toplevel_handlers(cx, x_sym, x, true, true);
+            assert_eq!(refcnt(cx, x), 1, "refcnt(x) must stay 1 after function(...) TRUE callback");
+            let _ = s.capture(cx, |cx, o| remove_task_callback(cx, one, o)).unwrap();
+
+            // 2. Callback reading `v` (`function(e, v, ...) { v; TRUE }`).
+            let cb2 = eval_str(cx, s, "function(e, v, ...) { v; TRUE }");
+            let _ = s.capture(cx, |cx, o| add_task_callback(cx, cb2, nil, use_data_false, nil, o)).unwrap();
+            call_toplevel_handlers(cx, x_sym, x, true, true);
+            assert_eq!(refcnt(cx, x), 1, "refcnt(x) must stay 1 after callback reading value");
+            let _ = s.capture(cx, |cx, o| remove_task_callback(cx, one, o)).unwrap();
+
+            // 3. Callback mutating `v` (`function(e, v, ...) { v[1] <- 99; TRUE }`):
+            //    must copy-on-modify during callback (NOT mutate `x` in place) AND
+            //    restore refcnt(x) == 1 afterwards.
+            let cb3 = eval_str(cx, s, "function(e, v, ...) { v[1] <- 99; TRUE }");
+            let _ = s.capture(cx, |cx, o| add_task_callback(cx, cb3, nil, use_data_false, nil, o)).unwrap();
+            call_toplevel_handlers(cx, x_sym, x, true, true);
+            assert_eq!(x.bind(cx).as_scalar::<f64>(), Some(1.0), "callback must not mutate x in place");
+            assert_eq!(refcnt(cx, x), 1, "refcnt(x) must return to 1 after mutating callback");
+            let _ = s.capture(cx, |cx, o| remove_task_callback(cx, one, o)).unwrap();
+
+            // 4. Erroring callback must still clear `rho` so refcnt(x) returns to 1.
+            let cb4 = eval_str(cx, s, "function(e, v, ...) .Internal(stop(FALSE, 'boom'))");
+            let _ = s.capture(cx, |cx, o| add_task_callback(cx, cb4, nil, use_data_false, nil, o)).unwrap();
+            call_toplevel_handlers(cx, x_sym, x, true, true);
+            assert_eq!(refcnt(cx, x), 1, "refcnt(x) must return to 1 even after erroring callback");
+        });
+    }
 }

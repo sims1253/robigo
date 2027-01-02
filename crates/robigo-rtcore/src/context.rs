@@ -134,6 +134,7 @@ pub(crate) struct Ext {
     pub(crate) parkedcondition: Sexp,
     pub(crate) parkedcall: Sexp,
     pub(crate) scan: ScanState,
+    pub(crate) ppdeficit: c_int,
 }
 
 #[repr(C)]
@@ -201,6 +202,7 @@ fn rust_layout() -> Vec<usize> {
         scan + std::mem::offset_of!(ScanState, top),
         scan + std::mem::offset_of!(ScanState, routine),
         scan + std::mem::offset_of!(ScanState, chain),
+        ext + std::mem::offset_of!(Ext, ppdeficit),
     ]);
     v.push(size_of::<StackVal>());
     v.push(std::mem::offset_of!(StackVal, u));
@@ -239,7 +241,7 @@ const _: () = {
     assert!(size_of::<Rec>() == size_of::<usize>());
     assert!(size_of::<StackVal>() == 16);
     // (64-bit targets'; 32-bit ones' pointers are smaller)
-    assert!(!cfg!(target_pointer_width = "64") || size_of::<Ext>() == 96);
+    assert!(!cfg!(target_pointer_width = "64") || size_of::<Ext>() == 104);
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -311,6 +313,11 @@ impl Rec {
     pub(crate) fn scan(self) -> ScanState {
         // SAFETY: the invariant.
         unsafe { addr_of!((*self.ext()).scan).read() }
+    }
+
+    pub(crate) fn ppdeficit(self) -> c_int {
+        // SAFETY: the invariant.
+        unsafe { addr_of!((*self.ext()).ppdeficit).read() }
     }
 
     #[inline(always)]
@@ -531,6 +538,8 @@ pub(crate) struct Contexts {
     pub(crate) eval_depth: Cell<i32>,
     #[persist(rebuild = "Cell::new(0)")]
     pub(crate) pp_excess: Cell<i32>,
+    #[persist(rebuild = "Cell::new(0)")]
+    pub(crate) pp_deficit: Cell<i32>,
     pub(crate) expressions: Cell<i32>,
     pub(crate) expressions_keep: Cell<i32>,
     /// R_CStackStart, R_CStackLimit (usize::MAX: -1, none), R_CStackDir,
@@ -593,6 +602,7 @@ impl Contexts {
             && self.detached.borrow().is_empty()
             && self.eval_depth.get() == 0
             && self.pp_excess.get() == 0
+            && self.pp_deficit.get() == 0
             && self.early_frame.get() == self.nil
             && self.early_left.get() == 0
     }
@@ -659,6 +669,7 @@ impl Contexts {
             visible: Cell::new(true),
             eval_depth: Cell::new(0),
             pp_excess: Cell::new(0),
+            pp_deficit: Cell::new(0),
             expressions: Cell::new(5000),
             expressions_keep: Cell::new(5000),
             cstack_start: Cell::new(hi),
@@ -681,9 +692,10 @@ impl Contexts {
         }
     }
 
-    pub(crate) fn innermost_cstacktop(&self) -> i32 {
+    pub(crate) fn innermost_pp_state(&self) -> (i32, i32) {
         // SAFETY: R_GlobalContext is always a live record of the chain.
-        Rec(unsafe { NonNull::new_unchecked(self.global.get()) }).cstacktop()
+        let r = Rec(unsafe { NonNull::new_unchecked(self.global.get()) });
+        (r.cstacktop(), r.ppdeficit())
     }
 
     #[inline(always)]
@@ -839,6 +851,7 @@ fn blank_context(nil: Sexp) -> Context {
             parkedcondition: Sexp::NULL,
             parkedcall: Sexp::NULL,
             scan: ScanState::NONE,
+            ppdeficit: 0,
         },
     }
 }
@@ -1193,6 +1206,7 @@ impl Cx {
                 parkedcondition: Sexp::NULL,
                 parkedcall: Sexp::NULL,
                 scan,
+                ppdeficit: st.pp_deficit.get(),
             });
         }
         st.global.set(p);
@@ -1229,6 +1243,7 @@ impl Cx {
     pub(crate) fn restore_c_state(&mut self, c: Rec) {
         let g = self.cglobals();
         g.pptop.set(c.cstacktop());
+        self.ctxs().pp_deficit.set(c.ppdeficit());
         // SAFETY: the record's saved R_alloc stack top, R_VStack's word when
         // it was pushed: an object of this isolate or R_NilValue.
         g.vstack.set(unsafe { Sexp::from_ptr(c.vmax().cast()) });
