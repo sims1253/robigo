@@ -343,62 +343,179 @@ struct ListKeys<'g> {
     err: Cell<Option<NotYet>>,
 }
 
+// R: unique.c:scatter
+#[inline(always)]
+fn scatter_bits(key: u32, k: i32) -> u32 {
+    3141592653u32.wrapping_mul(key).wrapping_shr(32u32.wrapping_sub(k as u32))
+}
+
+// R: unique.c:shash
+#[inline(always)]
+fn shash_bytes(p: &[u8], k: i32) -> u32 {
+    // GNU R's loop: `while (*p++) k = 11 * k + (unsigned int) *p;`
+    let mut h: u32 = 0;
+    for idx in 0..p.len() {
+        if p[idx] == 0 {
+            break;
+        }
+        let next = p.get(idx + 1).copied().unwrap_or(0);
+        h = h.wrapping_mul(11).wrapping_add(next as u32);
+    }
+    scatter_bits(h, k)
+}
+
+#[inline(always)]
+fn cplx_hash_bits(z: Rcomplex, k: i32) -> u32 {
+    let (mut r, mut im) = (if z.r == 0.0 { 0.0 } else { z.r }, if z.i == 0.0 { 0.0 } else { z.i });
+    if robigo_text::is_na(r) || robigo_text::is_na(im) {
+        r = robigo_text::NA_REAL;
+        im = robigo_text::NA_REAL;
+    } else if r.is_nan() || im.is_nan() {
+        r = f64::NAN;
+        im = f64::NAN;
+    }
+    let (a, b) = (r.to_bits(), im.to_bits());
+    scatter_bits((a as u32) ^ ((a >> 32) as u32) ^ (b as u32) ^ ((b >> 32) as u32), k)
+}
+
+// R: unique.c:vhash_one
+fn vhash_one_impl(cx: &Cx, x: Ref<'_>, k: i32, use_utf8: bool, use_clo_env: bool, extptr_as_ref: bool) -> u32 {
+    if x.sexptype() == ENVSXP {
+        return scatter_bits(ptrhash(x), k);
+    }
+    let len = crate::coerce::xlength(x) as u32;
+    let mut key: u32 = (x.is_object() as u32) + 2 * (x.sexptype() as u32) + 100u32.wrapping_mul(len);
+    let mut mix = |h: u32| {
+        key ^= h;
+        key = key.wrapping_mul(97);
+    };
+    match x.view() {
+        View::Lgl(v) => {
+            for i in 0..v.len() {
+                let xi = v.get(i).0;
+                mix(if xi == NA_INTEGER { 2 } else { xi as u32 });
+            }
+        }
+        View::Int(v) => {
+            for i in 0..v.len() {
+                let xi = v.get(i);
+                mix(if xi == NA_INTEGER { 0 } else { scatter_bits(xi as u32, k) });
+            }
+        }
+        View::Real(v) => {
+            for i in 0..v.len() {
+                let b = real_key(v.get(i));
+                mix(scatter_bits((b as u32).wrapping_add((b >> 32) as u32), k));
+            }
+        }
+        View::Cplx(v) => {
+            for i in 0..v.len() {
+                mix(cplx_hash_bits(v.get(i), k));
+            }
+        }
+        View::Str(v) => {
+            for i in 0..v.len() {
+                let c = v.get(i);
+                let h = if use_utf8 {
+                    let bytes = utf8_bytes(cx, c);
+                    shash_bytes(&bytes, k)
+                } else {
+                    scatter_bits(ptrhash(c.as_ref()), k)
+                };
+                mix(h);
+            }
+        }
+        View::Raw(v) => {
+            for i in 0..v.len() {
+                mix(scatter_bits(v.get(i) as u32, k));
+            }
+        }
+        View::List(v) | View::Expr(v) => {
+            for i in 0..v.len() {
+                mix(vhash_one_impl(cx, v.get(i), k, use_utf8, use_clo_env, extptr_as_ref));
+            }
+        }
+        View::Lang(_) | View::Pairlist(_) => {
+            let mut c = x.as_cons();
+            while let Some(cell) = c {
+                mix(vhash_one_impl(cx, cell.car(), k, use_utf8, use_clo_env, extptr_as_ref));
+                c = cell.cdr().as_cons();
+            }
+        }
+        View::Closure(c) => {
+            mix(vhash_one_impl(cx, crate::bytecode::expr(cx, c.body()), k, use_utf8, use_clo_env, extptr_as_ref));
+            if use_clo_env {
+                mix(vhash_one_impl(cx, c.env(), k, use_utf8, use_clo_env, extptr_as_ref));
+            }
+        }
+        View::Sym(_) => {
+            key = key.wrapping_mul(ptrhash(x));
+            key = key.wrapping_mul(97);
+        }
+        View::Char(_) => {
+            if !use_utf8 {
+                key = key.wrapping_mul(ptrhash(x));
+            }
+            key = key.wrapping_mul(97);
+        }
+        View::ExtPtr(p) => {
+            let ptr_h = if extptr_as_ref {
+                ptrhash(x)
+            } else {
+                let z = p.addr() as usize as u64;
+                (z as u32) ^ ((z >> 32) as u32)
+            };
+            key ^= ptr_h;
+            key = key.wrapping_mul(97);
+        }
+        _ => {}
+    }
+    scatter_bits(key, k)
+}
+
+// R: unique.c:hash_identical
+fn hash_identical(cx: &Cx, x: Ref<'_>, k: i32, use_clo_env: bool) -> i32 {
+    // using 31 seems to work reasonably
+    let k = if k == 0 || k > 31 { 31 } else { k };
+    // Hash strings by UTF-8 content so hashing is deterministic across copies
+    // and GC moves (instead of raw uninterned CHARSXP pointer addresses).
+    let val = vhash_one_impl(cx, x, k, true, use_clo_env, true) as i32;
+    if val == NA_INTEGER {
+        0
+    } else if val < 0 {
+        -val
+    } else {
+        val
+    }
+}
+
+// R: unique.c:do_vhash
+pub fn do_vhash(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    // names.c arity is -1; GNU R never calls checkArity here and reads missing
+    // arguments as R_NilValue.
+    let n = args.len();
+    let x = (n >= 1).then(|| args.root(0));
+    let k = if n >= 2 && args.get(cx, 1).sexptype() != NILSXP {
+        crate::coerce::vector::as_integer_warn(cx, args.root(1))?
+    } else {
+        31
+    };
+    let use_clo_env = if n >= 3 && args.get(cx, 2).sexptype() != NILSXP {
+        crate::util::as_bool2(cx, call, args.root(2))?
+    } else {
+        true
+    };
+    let val = match x {
+        Some(xr) => hash_identical(cx, xr.bind(cx), k, use_clo_env),
+        None => hash_identical(cx, cx.nil(), k, use_clo_env),
+    };
+    cx.build_scalar(out, val)
+}
+
 impl ListKeys<'_> {
     // R: unique.c:vhash_one
     fn vhash_one(&self, x: Ref<'_>, t: &Table) -> u32 {
-        if x.sexptype() == ENVSXP {
-            return t.scatter(ptrhash(x)) as u32;
-        }
-        let len = crate::coerce::xlength(x) as u32;
-        let mut key: u32 = (x.is_object() as u32) + 2 * (x.sexptype() as u32) + 100u32.wrapping_mul(len);
-        let mut mix = |h: u32| {
-            key ^= h;
-            key = key.wrapping_mul(97);
-        };
-        // (a list's element is read by element, INTEGER_ELT and REAL_ELT:
-        // one of robigo's compact sequences stays as it is)
-        match x.view() {
-            View::Lgl(v) => {
-                let e = v.elements();
-                (0..e.len()).for_each(|i| mix(LglKeys(&e).hash(i, t) as u32))
-            }
-            View::Int(v) => {
-                let e = v.elements();
-                (0..e.len()).for_each(|i| mix(IntKeys(&e).hash(i, t) as u32))
-            }
-            View::Real(v) => {
-                let e = v.elements();
-                (0..e.len()).for_each(|i| mix(RealKeys(&e).hash(i, t) as u32))
-            }
-            View::Cplx(v) => (0..v.len()).for_each(|i| mix(CplxKeys(v.as_slice().unwrap()).hash(i, t) as u32)),
-            View::Str(v) => {
-                let k = StrKeys::new(self.cx, v.as_slice().unwrap(), self.use_utf8);
-                (0..v.len()).for_each(|i| mix(k.hash(i, t) as u32))
-            }
-            View::Raw(v) => (0..v.len()).for_each(|i| mix(t.scatter(v.get(i) as u32) as u32)),
-            View::List(v) | View::Expr(v) => (0..v.len()).for_each(|i| mix(self.vhash_one(v.get(i), t))),
-            View::Lang(_) | View::Pairlist(_) => {
-                let mut c = x.as_cons();
-                while let Some(cell) = c {
-                    mix(self.vhash_one(cell.car(), t));
-                    c = cell.cdr().as_cons();
-                }
-            }
-            View::Closure(c) => mix(self.vhash_one(c.body(), t)),
-            View::Sym(_) => {
-                key = key.wrapping_mul(ptrhash(x));
-                key = key.wrapping_mul(97);
-            }
-            View::ExtPtr(p) => {
-                key ^= {
-                    let z = p.addr() as usize as u64;
-                    (z as u32) ^ ((z >> 32) as u32)
-                };
-                key = key.wrapping_mul(97);
-            }
-            _ => {}
-        }
-        t.scatter(key) as u32
+        vhash_one_impl(self.cx, x, t.k as i32, self.use_utf8, false, false)
     }
 }
 
@@ -2443,4 +2560,179 @@ pub fn do_rowsum<const IS_DF: bool>(
             Ok(())
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use robigo_rtcore::{OwnedIsolate, Scope};
+
+    fn invoke_vhash(cx: &mut Cx, s: Scope<'_>, args: &[Root<'_>]) -> Result<i32, String> {
+        let b = crate::registry::lookup("vhash", true).unwrap();
+        let env = s.root(cx, cx.global_env());
+        let call = s.root(cx, cx.nil());
+        let refs: Vec<Ref<'_>> = args.iter().map(|r| r.bind(cx)).collect();
+        let a = s.args(cx, &refs, None);
+        let out = s.out(cx);
+        let res = out.root();
+        match b.invoke(cx, call, a, env, out) {
+            Ok(()) => {
+                let v = res.bind(cx).as_vector::<i32>().unwrap().get(0);
+                assert!(v >= 0 && v != NA_INTEGER, "vhash returned invalid value {v}");
+                Ok(v)
+            }
+            Err(e) => {
+                let mo = s.out(cx);
+                let mr = mo.root();
+                cx.resolve_exit(e, Some(mo));
+                Err(String::from_utf8_lossy(mr.bind(cx).as_vector::<Char<'_>>().unwrap().get(0).bytes()).into_owned())
+            }
+        }
+    }
+
+    fn mk_str<'s>(cx: &mut Cx, s: Scope<'s>, bytes: &[u8]) -> Root<'s> {
+        s.capture(cx, |cx, o| {
+            cx.build(o, |cx| {
+                let mut v = cx.alloc_vector::<Char<'_>>(1)?;
+                v.set(0, cx.mk_char(bytes, Encoding::Utf8)?);
+                Ok(v.finish().into())
+            })
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn vhash_registry_and_missing_args() {
+        let b = crate::registry::lookup("vhash", true).unwrap();
+        assert_eq!((b.eval, b.arity), (11, -1));
+        assert_eq!(b.visibility(), crate::registry::Visibility::On);
+
+        let mut iso = OwnedIsolate::new();
+        let cx = iso.cx();
+        cx.scope(|cx, s| {
+            let nil = s.root(cx, cx.nil());
+            let k31 = s.capture(cx, |cx, o| cx.build_scalar(o, 31i32)).unwrap();
+            let t = s.capture(cx, |cx, o| cx.build_scalar(o, Lgl(1))).unwrap();
+
+            let h0 = invoke_vhash(cx, s, &[]).unwrap();
+            let h1 = invoke_vhash(cx, s, &[nil]).unwrap();
+            let h3 = invoke_vhash(cx, s, &[nil, k31, t]).unwrap();
+            let h4 = invoke_vhash(cx, s, &[nil, k31, t, k31]).unwrap();
+            assert_eq!(h0, h1);
+            assert_eq!(h1, h3);
+            assert_eq!(h3, h4);
+        });
+    }
+
+    #[test]
+    fn vhash_k_clamping_and_special_values() {
+        let mut iso = OwnedIsolate::new();
+        let cx = iso.cx();
+        cx.scope(|cx, s| {
+            let x = s.capture(cx, |cx, o| cx.build_scalar(o, 42i32)).unwrap();
+            let k0 = s.capture(cx, |cx, o| cx.build_scalar(o, 0i32)).unwrap();
+            let k8 = s.capture(cx, |cx, o| cx.build_scalar(o, 8i32)).unwrap();
+            let k31 = s.capture(cx, |cx, o| cx.build_scalar(o, 31i32)).unwrap();
+            let k32 = s.capture(cx, |cx, o| cx.build_scalar(o, 32i32)).unwrap();
+            let k100 = s.capture(cx, |cx, o| cx.build_scalar(o, 100i32)).unwrap();
+            let kna = s.capture(cx, |cx, o| cx.build_scalar(o, NA_INTEGER)).unwrap();
+            let nil = s.root(cx, cx.nil());
+
+            let h31 = invoke_vhash(cx, s, &[x, k31]).unwrap();
+            assert_eq!(invoke_vhash(cx, s, &[x, nil]).unwrap(), h31);
+            assert_eq!(invoke_vhash(cx, s, &[x, k0]).unwrap(), h31);
+            assert_eq!(invoke_vhash(cx, s, &[x, k32]).unwrap(), h31);
+            assert_eq!(invoke_vhash(cx, s, &[x, k100]).unwrap(), h31);
+            assert!((0..256).contains(&invoke_vhash(cx, s, &[x, k8]).unwrap()));
+            let _ = invoke_vhash(cx, s, &[x, kna]).unwrap();
+
+            // Negative, positive, NA integers; +0.0 == -0.0; NA/NaN reals.
+            let pos = s.capture(cx, |cx, o| cx.build_scalar(o, 7i32)).unwrap();
+            let neg = s.capture(cx, |cx, o| cx.build_scalar(o, -7i32)).unwrap();
+            let ina = s.capture(cx, |cx, o| cx.build_scalar(o, NA_INTEGER)).unwrap();
+            assert_ne!(invoke_vhash(cx, s, &[pos]).unwrap(), invoke_vhash(cx, s, &[neg]).unwrap());
+            let _ = invoke_vhash(cx, s, &[ina]).unwrap();
+
+            let p0 = s.capture(cx, |cx, o| cx.build_scalar(o, 0.0f64)).unwrap();
+            let n0 = s.capture(cx, |cx, o| cx.build_scalar(o, -0.0f64)).unwrap();
+            assert_eq!(invoke_vhash(cx, s, &[p0]).unwrap(), invoke_vhash(cx, s, &[n0]).unwrap());
+            let rna = s.capture(cx, |cx, o| cx.build_scalar(o, robigo_text::NA_REAL)).unwrap();
+            let rnan = s.capture(cx, |cx, o| cx.build_scalar(o, f64::NAN)).unwrap();
+            assert_ne!(invoke_vhash(cx, s, &[rna]).unwrap(), invoke_vhash(cx, s, &[rnan]).unwrap());
+        });
+    }
+
+    #[test]
+    fn vhash_strings_are_content_stable_and_lists_work() {
+        let mut iso = OwnedIsolate::new();
+        let cx = iso.cx();
+        cx.scope(|cx, s| {
+            let a1 = mk_str(cx, s, b"a");
+            let a2 = mk_str(cx, s, b"a");
+            assert_eq!(invoke_vhash(cx, s, &[a1]).unwrap(), invoke_vhash(cx, s, &[a2]).unwrap());
+
+            let ab = mk_str(cx, s, b"ab");
+            let ac = mk_str(cx, s, b"ac");
+            let ab2 = mk_str(cx, s, b"ab");
+            assert_eq!(invoke_vhash(cx, s, &[ab]).unwrap(), invoke_vhash(cx, s, &[ab2]).unwrap());
+            assert_ne!(invoke_vhash(cx, s, &[ab]).unwrap(), invoke_vhash(cx, s, &[ac]).unwrap());
+
+            let l1 = s
+                .capture(cx, |cx, o| {
+                    cx.build(o, |cx| {
+                        let mut v = cx.alloc_vector::<Ref<'_>>(2)?;
+                        v.set(0, ab.bind(cx));
+                        v.set(1, cx.alloc_copy(&[1i32, 2])?.finish().into());
+                        Ok(v.finish().into())
+                    })
+                })
+                .unwrap();
+            let l2 = s
+                .capture(cx, |cx, o| {
+                    cx.build(o, |cx| {
+                        let mut v = cx.alloc_vector::<Ref<'_>>(2)?;
+                        v.set(0, ab2.bind(cx));
+                        v.set(1, cx.alloc_copy(&[1i32, 2])?.finish().into());
+                        Ok(v.finish().into())
+                    })
+                })
+                .unwrap();
+            assert_eq!(invoke_vhash(cx, s, &[l1]).unwrap(), invoke_vhash(cx, s, &[l2]).unwrap());
+        });
+    }
+
+    #[test]
+    fn vhash_honors_use_clo_env_and_validates_bool() {
+        let mut iso = OwnedIsolate::new();
+        let cx = iso.cx();
+        cx.scope(|cx, s| {
+            let nil = s.root(cx, cx.nil());
+            let body = s.capture(cx, |cx, o| cx.build_scalar(o, 1i32)).unwrap();
+            let e1 = s.capture(cx, |cx, o| cx.build(o, |cx| cx.new_env(cx.empty_env(), false, 0))).unwrap();
+            let e2 = s.capture(cx, |cx, o| cx.build(o, |cx| cx.new_env(cx.empty_env(), false, 0))).unwrap();
+            let f1 =
+                s.capture(cx, |cx, o| cx.build(o, |cx| cx.closure(nil.bind(cx), body.bind(cx), e1.bind(cx)))).unwrap();
+            let f2 =
+                s.capture(cx, |cx, o| cx.build(o, |cx| cx.closure(nil.bind(cx), body.bind(cx), e2.bind(cx)))).unwrap();
+            let k31 = s.capture(cx, |cx, o| cx.build_scalar(o, 31i32)).unwrap();
+            let l_false = s.capture(cx, |cx, o| cx.build_scalar(o, Lgl(0))).unwrap();
+            let l_true = s.capture(cx, |cx, o| cx.build_scalar(o, Lgl(1))).unwrap();
+            let l_na = s.capture(cx, |cx, o| cx.build_scalar(o, Lgl::NA)).unwrap();
+            let l_two =
+                s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&[Lgl(1), Lgl(0)])?.finish().into()))).unwrap();
+
+            assert_eq!(
+                invoke_vhash(cx, s, &[f1, k31, l_false]).unwrap(),
+                invoke_vhash(cx, s, &[f2, k31, l_false]).unwrap()
+            );
+            assert_ne!(
+                invoke_vhash(cx, s, &[f1, k31, l_true]).unwrap(),
+                invoke_vhash(cx, s, &[f2, k31, l_true]).unwrap()
+            );
+            assert_ne!(invoke_vhash(cx, s, &[f1]).unwrap(), invoke_vhash(cx, s, &[f2]).unwrap());
+
+            assert_eq!(invoke_vhash(cx, s, &[f1, k31, l_na]).unwrap_err(), "NA in coercion to boolean");
+            assert_eq!(invoke_vhash(cx, s, &[f1, k31, l_two]).unwrap_err(), "'length = 2' in coercion to 'logical(1)'");
+        });
+    }
 }

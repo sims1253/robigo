@@ -151,6 +151,41 @@ pub fn do_fileaccess(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>
     cx.build(out, |cx| Ok(cx.alloc_copy(&ans)?.finish().into()))
 }
 
+const CHOOSE_BUF_SIZE: usize = 1024;
+
+// R: platform.c:do_filechoose, unix/sys-std.c:Rstd_ChooseFile
+pub fn do_filechoose(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::row!("file.choose", true).check_arity(cx, call, args)?;
+    let _new = crate::util::as_logical(cx, args.get(cx, 0));
+    if !crate::sysutils::interactive(cx) {
+        return Err(cx.error("file choice cancelled"));
+    }
+    let Some(mut buf) = cx.read_console(b"Enter file name: ", CHOOSE_BUF_SIZE, 0)? else {
+        return Err(cx.error("file choice cancelled"));
+    };
+    if let Some(nul) = buf.iter().position(|&b| b == 0) {
+        buf.truncate(nul);
+    }
+    if buf.is_empty() {
+        return Err(cx.error("file choice cancelled"));
+    }
+    while buf.last().is_some_and(|&b| matches!(b, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r')) {
+        buf.pop();
+    }
+    if buf.is_empty() {
+        return Err(cx.error("file choice cancelled"));
+    }
+    if buf.len() >= CHOOSE_BUF_SIZE - 1 {
+        return Err(cx.error("file name too long"));
+    }
+    let expanded = r_expand_file_name(cx, &buf)?;
+    cx.build(out, |cx| {
+        let mut v = cx.alloc_vector::<Char<'_>>(1)?;
+        v.set(0, cx.mk_char(&expanded, Encoding::Native)?);
+        Ok(v.finish().into())
+    })
+}
+
 /// Set a file's atime and mtime from an R double timestamp (`ftime`), matching
 /// GNU R's 32-bit `int` cast (`platform.c:do_setFileTime`, `copyFileTime`).
 fn set_file_time_f64(path: &[u8], ftime: f64) -> bool {
@@ -1152,4 +1187,95 @@ pub fn do_esoftversion(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
         a.apply(cx, &mut ans)?;
         Ok(ans.finish().into())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use robigo_rtcore::{Hooks, OwnedIsolate, Scope};
+    use std::cell::RefCell;
+
+    thread_local! {
+        static NEXT_CONSOLE: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+        static LAST_PROMPT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn stub_read_console(_: &mut Cx, prompt: &[u8], _len: usize, _hist: i32) -> RResult<Option<Vec<u8>>> {
+        LAST_PROMPT.with(|p| *p.borrow_mut() = prompt.to_vec());
+        Ok(NEXT_CONSOLE.with(|c| c.borrow_mut().take()))
+    }
+
+    fn invoke_filechoose(cx: &mut Cx, s: Scope<'_>, args: &[Root<'_>]) -> Result<String, String> {
+        let b = crate::registry::lookup("file.choose", true).unwrap();
+        let env = s.root(cx, cx.global_env());
+        let call = s.root(cx, cx.nil());
+        let refs: Vec<robigo_rtcore::Ref<'_>> = args.iter().map(|r| r.bind(cx)).collect();
+        let a = s.args(cx, &refs, None);
+        let out = s.out(cx);
+        let res = out.root();
+        match b.invoke(cx, call, a, env, out) {
+            Ok(()) => {
+                let bytes = res.bind(cx).as_vector::<Char<'_>>().unwrap().get(0).bytes();
+                Ok(String::from_utf8_lossy(bytes).into_owned())
+            }
+            Err(e) => {
+                let mo = s.out(cx);
+                let mr = mo.root();
+                cx.resolve_exit(e, Some(mo));
+                Err(String::from_utf8_lossy(mr.bind(cx).as_vector::<Char<'_>>().unwrap().get(0).bytes()).into_owned())
+            }
+        }
+    }
+
+    #[test]
+    fn file_choose_handles_noninteractive_eof_length_and_arity() {
+        let b = crate::registry::lookup("file.choose", true).unwrap();
+        assert_eq!((b.eval, b.arity), (11, 1));
+        assert_eq!(b.visibility(), crate::registry::Visibility::On);
+
+        let mut iso = OwnedIsolate::new();
+        let cx = iso.cx();
+        cx.install_hooks(Hooks::builder().with_read_console(stub_read_console).build());
+
+        cx.scope(|cx, s| {
+            let f_false = s.capture(cx, |cx, o| cx.build_scalar(o, Lgl(0))).unwrap();
+            let f_true = s.capture(cx, |cx, o| cx.build_scalar(o, Lgl(1))).unwrap();
+            let f_na = s.capture(cx, |cx, o| cx.build_scalar(o, Lgl::NA)).unwrap();
+
+            // Arity checks
+            assert_eq!(
+                invoke_filechoose(cx, s, &[]).unwrap_err(),
+                "0 arguments passed to .Internal(file.choose) which requires 1"
+            );
+            assert_eq!(
+                invoke_filechoose(cx, s, &[f_false, f_true]).unwrap_err(),
+                "2 arguments passed to .Internal(file.choose) which requires 1"
+            );
+
+            // Non-interactive always cancels (even if console has input)
+            crate::sysutils::set_interactive(cx, false);
+            NEXT_CONSOLE.with(|c| *c.borrow_mut() = Some(b"/tmp/foo.R\n".to_vec()));
+            assert_eq!(invoke_filechoose(cx, s, &[f_false]).unwrap_err(), "file choice cancelled");
+
+            // Interactive EOF, empty, whitespace-only
+            crate::sysutils::set_interactive(cx, true);
+            NEXT_CONSOLE.with(|c| *c.borrow_mut() = None);
+            assert_eq!(invoke_filechoose(cx, s, &[f_false]).unwrap_err(), "file choice cancelled");
+            assert_eq!(LAST_PROMPT.with(|p| p.borrow().clone()), b"Enter file name: ");
+
+            NEXT_CONSOLE.with(|c| *c.borrow_mut() = Some(b"".to_vec()));
+            assert_eq!(invoke_filechoose(cx, s, &[f_true]).unwrap_err(), "file choice cancelled");
+
+            NEXT_CONSOLE.with(|c| *c.borrow_mut() = Some(b"  \t\x0b\x0c\r\n".to_vec()));
+            assert_eq!(invoke_filechoose(cx, s, &[f_na]).unwrap_err(), "file choice cancelled");
+
+            // Too long (>= 1023 bytes after trimming)
+            NEXT_CONSOLE.with(|c| *c.borrow_mut() = Some(vec![b'a'; 1023]));
+            assert_eq!(invoke_filechoose(cx, s, &[f_false]).unwrap_err(), "file name too long");
+
+            // Valid path trimmed
+            NEXT_CONSOLE.with(|c| *c.borrow_mut() = Some(b"/tmp/example.R \t\n".to_vec()));
+            assert_eq!(invoke_filechoose(cx, s, &[f_false]).unwrap(), "/tmp/example.R");
+        });
+    }
 }

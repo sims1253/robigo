@@ -815,6 +815,14 @@ unsafe fn read_console_raw(
     Ok(Read::Line(buf))
 }
 
+// R: unix/system.c:R_ReadConsole, unix/sys-std.c:Rstd_ReadConsole
+pub(crate) fn read_console_hook(cx: &mut Cx, prompt: &[u8], len: usize, addtohistory: i32) -> RResult<Option<Vec<u8>>> {
+    if let Some(line) = try_front_end_read_console(cx, prompt, len, addtohistory)? {
+        return Ok(line);
+    }
+    read_console_bytes(cx, prompt, len)
+}
+
 // R: unix/sys-std.c:Rstd_ReadConsole
 pub fn read_console_bytes(cx: &mut Cx, prompt: &[u8], len: usize) -> RResult<Option<Vec<u8>>> {
     cx.check_console_reader()?;

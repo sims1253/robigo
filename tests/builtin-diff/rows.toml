@@ -760,7 +760,7 @@ domain = { x = ["=.Internal(as.POSIXlt(c(0, 1e9 + 0.25, NA), \"UTC\"))", "=.Inte
 [uncovered]
 "External, the session's or random by design: its records differ per run (tests/rt covers it)" = [
   "Cstack_info", "Sys.localeconv", "Sys.readlink", "Sys.sleep", "Sys.umask", "capabilities",
-  "capabilitiesX11", "commandArgs", "date", "eSoftVersion", "file.access", "file.copy",
+  "capabilitiesX11", "commandArgs", "date", "eSoftVersion", "file.access", "file.choose", "file.copy",
   "file.link", "file.show", "file.symlink", "list.dirs", "proc.time", "readRenviron", "retracemem",
   "setFileTime", "setSessionTimeLimit", "setTimeLimit", "system", "tempdir", "tempfile",
   "tracemem", "unlink"
@@ -795,7 +795,7 @@ domain = { x = ["=.Internal(as.POSIXlt(c(0, 1e9 + 0.25, NA), \"UTC\"))", "=.Inte
   "as.character", "as.complex", "as.double", "as.function.default", "as.integer", "as.logical",
   "as.numeric", "as.raw", "as.vector", "asCharacterFactor", "asin", "asinh", "atan", "atan2",
   "atanh", "attr", "attr<-", "attributes", "attributes<-", "backsolve", "baseenv", "bcClose",
-  "bcVersion", "besselI", "besselJ", "besselK", "besselY", "beta", "bincode", "bitwiseAnd",
+  "bcVersion", "bcprofcounts", "bcprofstart", "bcprofstop", "besselI", "besselJ", "besselK", "besselY", "beta", "bincode", "bitwiseAnd",
   "bitwiseNot", "bitwiseOr", "bitwiseShiftL", "bitwiseShiftR", "bitwiseXor", "body", "bodyCode",
   "c", "ceiling", "charmatch", "choose", "class", "class<-", "colMeans", "colSums", "comment",
   "comment<-", "compareNumericVersion", "compilerVersion", "complex", "cos", "cosh", "cospi", "crc64", "cummax",
@@ -825,5 +825,5 @@ domain = { x = ["=.Internal(as.POSIXlt(c(0, 1e9 + 0.25, NA), \"UTC\"))", "=.Inte
   "setEncoding", "shortRowNames", "sign", "sin", "sinh", "sinpi", "sort", "sorted_fpass", "sprintf",
   "sqrt", "startsWith", "storage.mode<-", "strrep", "strsplit", "strtrim", "sub", "substr",
   "substr<-", "sum", "tan", "tanh", "tanpi", "trigamma", "trunc", "typeof", "unclass", "unique",
-  "unlist", "vector", "which", "which.max", "which.min", "wrap_meta", "|"
+  "unlist", "vector", "vhash", "which", "which.max", "which.min", "wrap_meta", "|"
 ]

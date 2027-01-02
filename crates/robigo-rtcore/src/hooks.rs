@@ -126,6 +126,8 @@ pub enum Dispatched<'o> {
     Default(Out<'o>),
 }
 
+pub type ReadConsoleFn = fn(&mut Cx, &[u8], usize, i32) -> RResult<Option<Vec<u8>>>;
+
 pub type GettextFn = fn(&Cx, &[u8], &[u8], Option<(&[u8], u64)>) -> Option<Vec<u8>>;
 
 pub(crate) fn noop_gettext(_: &Cx, _: &[u8], _: &[u8], _: Option<(&[u8], u64)>) -> Option<Vec<u8>> {
@@ -163,6 +165,7 @@ pub struct Hooks {
     /// `R_HOME/library/methods/libs/methods.so`) so `file.exists()` succeeds
     /// in `library.dynam()` even when no `.so` file is present on disk.
     pub is_builtin_dll: FindSymbolFn,
+    pub read_console: ReadConsoleFn,
     pub witness_closure: WitnessFn,
     pub witness_force: WitnessForceFn,
 }
@@ -263,6 +266,12 @@ impl HooksBuilder {
     }
 
     #[inline]
+    pub const fn with_read_console(mut self, read_console: ReadConsoleFn) -> Self {
+        self.hooks.read_console = read_console;
+        self
+    }
+
+    #[inline]
     pub const fn with_witness(mut self, layer: WitnessHooks) -> Self {
         self.hooks.eval = layer.eval;
         self.hooks.eval_bytecode = layer.eval_bytecode;
@@ -325,6 +334,7 @@ impl Default for Hooks {
             encode_string: |_, b, _| b.iter().flat_map(|&c| if c == 0 { b"\\0".to_vec() } else { vec![c] }).collect(),
             has_native_symbol: |_, _| false,
             is_builtin_dll: |_, _| false,
+            read_console: |_, _, _, _| Ok(None),
             witness_closure: |_, _| {},
             witness_force: |_, _, _| {},
         }
@@ -407,6 +417,11 @@ impl Cx {
     #[inline]
     pub fn is_builtin_dll(&self, path: &[u8]) -> bool {
         (self.iso().hooks.get().is_builtin_dll)(self, path)
+    }
+
+    #[inline]
+    pub fn read_console(&mut self, prompt: &[u8], len: usize, addtohistory: i32) -> RResult<Option<Vec<u8>>> {
+        (self.iso().hooks.get().read_console)(self, prompt, len, addtohistory)
     }
 
     pub fn hooks(&self) -> Hooks {
