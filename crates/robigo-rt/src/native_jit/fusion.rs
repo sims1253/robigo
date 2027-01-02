@@ -222,6 +222,36 @@ impl OperandVal {
     }
 }
 
+/// Return `true` when every element of an unmaterialized `CompactIntseq`
+/// `(len, first, inc)` fits strictly inside `[NA_INTEGER + 1, i32::MAX]` without
+/// wrapping in `i32` or hitting `NA_INTEGER`.
+#[inline]
+fn compact_intseq_no_na(len: usize, first: f64, inc: f64) -> bool {
+    if len == 0 {
+        return true;
+    }
+    let min_valid = (NA_INTEGER as i64) + 1;
+    let max_valid = i32::MAX as i64;
+    if !first.is_finite() || !inc.is_finite() || first.fract() != 0.0 || inc.fract() != 0.0 {
+        return false;
+    }
+    if first < min_valid as f64 || first > max_valid as f64 || inc < i32::MIN as f64 || inc > i32::MAX as f64 {
+        return false;
+    }
+    let n1 = first as i64;
+    let step = inc as i64;
+    let Ok(steps) = i64::try_from(len - 1) else {
+        return false;
+    };
+    let Some(span) = step.checked_mul(steps) else {
+        return false;
+    };
+    let Some(n2) = n1.checked_add(span) else {
+        return false;
+    };
+    (min_valid..=max_valid).contains(&n1) && (min_valid..=max_valid).contains(&n2)
+}
+
 /// Classify a live `Sexp` as a plain attribute-free `REALSXP` vector, an
 /// attribute-free `CompactSeq` (`INTSXP` or `REALSXP`, materialized or not),
 /// or a plain scalar (`REALSXP`/`INTSXP`/`LGLSXP`, len == 1).
@@ -275,6 +305,9 @@ unsafe fn classify_sexp(x: Sexp) -> Option<OperandVal> {
             }
             let (len, first, inc) = robigo_rtcore::altrep::own::compact_info(x);
             if len == 0 {
+                return None;
+            }
+            if !is_real && !compact_intseq_no_na(len, first, inc) {
                 return None;
             }
             if len == 1 {

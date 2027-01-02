@@ -2277,6 +2277,108 @@ fn single_expression_fusion_preserves_signaling_na_real_in_divop_and_sqrt() {
 }
 
 #[test]
+fn compact_intseq_overflow_is_rejected_from_fusion() {
+    use robigo_rtcore::altrep::own::OwnClass;
+
+    let mut jit = jit_session(eager_verify_cfg());
+    let mut vm = jit_session(Config::disabled());
+
+    let assert_bits_eq = |jv: &Val, vv: &Val, label: &str| match (jv, vv) {
+        (Val::Real(ja), Val::Real(va)) => {
+            assert_eq!(ja.len(), va.len(), "{label}: length mismatch");
+            for (i, (&j, &v)) in ja.iter().zip(va.iter()).enumerate() {
+                assert_eq!(
+                    j.to_bits(),
+                    v.to_bits(),
+                    "{label}: bit mismatch at {i}: jit={j:?} (0x{:016x}) vs vm={v:?} (0x{:016x})",
+                    j.to_bits(),
+                    v.to_bits()
+                );
+            }
+        }
+        _ => panic!("{label}: expected Real vectors, got jit={jv:?}, vm={vv:?}"),
+    };
+
+    let setup = |sess: &mut Session| {
+        let cx = sess.cx();
+        cx.scope(|cx, s| {
+            let g = s.root(cx, cx.global_env());
+            // Use fresh unmaterialized CompactIntseqs per case so a VM fallback
+            // materializing one case does not turn the next case into DenseInt32.
+            // Ascending wrap: index 0 = 2147483647, index 1 = NA_INTEGER (-2147483648).
+            // Descending wrap: index 0 = -2147483647, index 1 = NA_INTEGER (-2147483648).
+            for (name, first, inc) in [
+                (b"cs_wrap_hi_div".as_slice(), 2147483647.0, 1.0),
+                (b"cs_wrap_hi_add".as_slice(), 2147483647.0, 1.0),
+                (b"cs_wrap_lo_div".as_slice(), -2147483647.0, -1.0),
+                (b"cs_wrap_lo_add".as_slice(), -2147483647.0, -1.0),
+            ] {
+                let sym = s.root(cx, cx.install(name).unwrap().as_ref());
+                let val =
+                    s.capture(cx, |cx, o| cx.compact_unserialize(OwnClass::CompactIntseq, 64, first, inc, o)).unwrap();
+                assert!(!val.bind(cx).own_is_expanded());
+                cx.define_var(sym, val, g).unwrap();
+            }
+
+            // Valid NA-free unmaterialized CompactIntseq stays fused.
+            let sym_ok = s.root(cx, cx.install(b"cs_ok").unwrap().as_ref());
+            let val_ok = s.capture(cx, |cx, o| cx.compact_intrange(1, 100, o)).unwrap();
+            cx.define_var(sym_ok, val_ok, g).unwrap();
+        });
+        sess.run(
+            r#"
+            f_div_2l <- function(x) abs(x / 2L)
+            f_add_1 <- function(x) abs(x + 1.0)
+            f_div_ok <- function(x) abs(x / 2L)
+            "#,
+        )
+        .unwrap();
+    };
+    setup(&mut jit);
+    setup(&mut vm);
+
+    for (label, expr, expect_signaling_na) in [
+        ("wrap_hi_div_2l", "f_div_2l(cs_wrap_hi_div)", true),
+        ("wrap_hi_add_1", "f_add_1(cs_wrap_hi_add)", false),
+        ("wrap_lo_div_2l", "f_div_2l(cs_wrap_lo_div)", true),
+        ("wrap_lo_add_1", "f_add_1(cs_wrap_lo_add)", false),
+    ] {
+        let before = native_jit::stats(jit.cx()).fused_entries;
+        let jv = jit.val(expr);
+        let vv = vm.val(expr);
+        assert_bits_eq(&jv, &vv, label);
+        assert_eq!(
+            native_jit::stats(jit.cx()).fused_entries,
+            before,
+            "{label}: wrapping CompactIntseq must be rejected from fusion"
+        );
+        if let Val::Real(ref ja) = jv {
+            if expect_signaling_na {
+                assert_eq!(
+                    ja[1].to_bits(),
+                    robigo_heap::NA_REAL.to_bits(),
+                    "{label}: index 1 must preserve signaling NA_REAL bits"
+                );
+            } else {
+                // `x + 1.0` uses floating-point add (quiets NA_REAL while preserving
+                // its 0x7a2 payload), matching VM bit-for-bit via `assert_bits_eq`.
+                assert!(
+                    ja[1].is_nan() && (ja[1].to_bits() & 0xffff_ffff) == (robigo_heap::NA_REAL.to_bits() & 0xffff_ffff),
+                    "{label}: index 1 must be NA_REAL (got 0x{:016x})",
+                    ja[1].to_bits()
+                );
+            }
+        }
+        assert_eq!(jit.val(&format!("is.na({expr})")), vm.val(&format!("is.na({expr})")), "{label}: is.na");
+        assert_eq!(jit.val(&format!("is.nan({expr})")), vm.val(&format!("is.nan({expr})")), "{label}: is.nan");
+    }
+
+    let before_ok = native_jit::stats(jit.cx()).fused_entries;
+    assert_bits_eq(&jit.val("f_div_ok(cs_ok)"), &vm.val("f_div_ok(cs_ok)"), "ok_div_2l");
+    assert!(native_jit::stats(jit.cx()).fused_entries > before_ok, "valid NA-free CompactIntseq must stay fused");
+}
+
+#[test]
 fn scalar_builtins_in_local_callees_use_the_current_function() {
     let mut jit = jit_session(eager_verify_cfg());
     let mut vm = jit_session(Config::disabled());

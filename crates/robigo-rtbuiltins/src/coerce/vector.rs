@@ -645,7 +645,7 @@ pub fn coerce_vector_with(cx: &mut Cx, v: Root<'_>, ty: u8, keep_attrs: bool, ou
             && r.own_class() == Some(robigo_rtcore::altrep::own::OwnClass::CompactIntseq)
             && !attrib::has_attrib(r)
         {
-            cx.coerce_compact_to_real(v, out)?;
+            cx.coerce_compact_to_real_lazy(v, out)?;
         } else if ty == STRSXP && to_strings_fills(r) {
             atomic_to_strings(cx, v, keep_attrs, out)?;
         } else if ty == STRSXP && matches!(t, VECSXP | EXPRSXP | LISTSXP | LANGSXP) {

@@ -99,31 +99,41 @@ fn alloc_rooted_collects_before_a_large_request() {
 
 #[cfg(not(miri))]
 #[test]
-fn coerce_compact_to_real_collects_before_large_expanded_request() {
+fn coerce_compact_to_real_returns_unexpanded_realseq_ignoring_data2() {
     let mut iso = OwnedIsolate::new();
     let cx = iso.cx();
     cx.scope(|cx, s| {
         let seq = s.capture(cx, |cx, o| cx.compact_intrange(1, 1 << 18, o)).unwrap();
         cx.materialize(seq).unwrap();
-        // Inject NA_INTEGER into the expanded data2 to verify NA_INTEGER -> NA_REAL.
+        // Mutate expanded data2 to confirm compact_intseq_Coerce ignores it,
+        // matching GNU R 4.6.2 (COMPACT_INTSEQ_MUTABLE undefined).
         // SAFETY: `seq` is a materialized length-(1<<18) `CompactIntseq`.
         unsafe {
             let d2 = robigo_rtcore::altrep::own::expanded(seq.bind(cx).sexp()).unwrap();
             *(d2.std_data() as *mut i32).add(5) = robigo_heap::NA_INTEGER;
         }
         make_due(cx);
-        let (rooted, large) = (by_kind(cx, Safepoint::Rooted), cx.gc_stats().large_while_due);
-        let coerced = s.capture(cx, |cx, o| cx.coerce_compact_to_real(seq, o)).unwrap();
-        assert_eq!(by_kind(cx, Safepoint::Rooted), rooted + 1);
-        assert_eq!(cx.gc_stats().large_while_due, large, "large expanded coerce_compact_to_real must not overshoot");
+        let large = cx.gc_stats().large_while_due;
+        let coerced = s.capture(cx, |cx, o| cx.coerce_compact_to_real_lazy(seq, o)).unwrap();
+        assert_eq!(cx.gc_stats().large_while_due, large, "lazy compact_intseq_Coerce must not allocate large data2");
         let r = coerced.bind(cx);
-        assert!(r.own_is_expanded());
+        assert_eq!(r.own_class(), Some(robigo_rtcore::altrep::own::OwnClass::CompactRealseq));
+        assert!(!r.own_is_expanded(), "coerced CompactRealseq must stay unexpanded (data2 == NULL)");
         let v = r.as_vector::<f64>().unwrap();
-        let sl = v.as_slice().unwrap();
-        assert_eq!(sl.len(), 1 << 18);
-        assert_eq!(sl[0], 1.0);
-        assert_eq!(sl[5].to_bits(), robigo_heap::NA_REAL.to_bits());
-        assert_eq!(sl[(1 << 18) - 1], (1 << 18) as f64);
+        assert_eq!(v.dataptr_or_null(), None);
+        assert_eq!(v.len(), 1 << 18);
+        assert_eq!(v.get(0), 1.0);
+        assert_eq!(v.get(5), 6.0);
+        assert_eq!(v.get((1 << 18) - 1), (1 << 18) as f64);
+
+        // Also verify `&Cx` `coerce_compact` matches GNU R 4.6.2: ignores data2 and stays unexpanded.
+        let via_cx = cx.coerce_compact(seq.bind(cx), REALSXP).unwrap().unwrap();
+        assert_eq!(via_cx.own_class(), Some(robigo_rtcore::altrep::own::OwnClass::CompactRealseq));
+        assert!(!via_cx.own_is_expanded(), "coerce_compact must ignore data2 and stay unexpanded");
+        let vc = via_cx.as_vector::<f64>().unwrap();
+        assert_eq!(vc.dataptr_or_null(), None);
+        assert_eq!(vc.len(), 1 << 18);
+        assert_eq!(vc.get(5), 6.0);
     });
 }
 
