@@ -6,8 +6,8 @@ use common::*;
 use robigo_rt::Profile;
 use robigo_rt::native_jit::deopt::MaterializedSlot;
 use robigo_rt::native_jit::opt_ir::{
-    BlockId, DeoptId, DeoptState, FrameSnapshot, OptFunction, OptOp, OptSlotValue, OptTerm, OptType, RefinementError,
-    TypeExpectation, ValueId, VerifyError, check_refinement,
+    BlockId, DeoptId, DeoptState, EffectKind, FrameSnapshot, OptFunction, OptInst, OptOp, OptSlotValue, OptTerm,
+    OptType, RefinementError, TypeExpectation, ValueId, VerifyError, check_refinement,
 };
 use robigo_rt::native_jit::opt_tier::{
     OptArgInput, compile_opt_closure_for_test, execute_opt_closure, lower_opt_closure_for_test,
@@ -546,7 +546,7 @@ fn opt_ir_mutation_tests_on_real_lowered_effectful_closure() {
     let gt_id = with_gt.alloc_val();
     with_gt.blocks[0].insts.insert(
         1,
-        robigo_rt::native_jit::opt_ir::OptInst {
+        OptInst {
             id: gt_id,
             ty: OptType::Void,
             vm_pc: 0,
@@ -555,12 +555,17 @@ fn opt_ir_mutation_tests_on_real_lowered_effectful_closure() {
         },
     );
     assert_eq!(with_gt.verify(), Ok(()));
+    let mut after_without_gt = with_gt.clone();
+    after_without_gt.optimize();
+    after_without_gt.blocks[0].insts.retain(|i| i.id != gt_id);
     assert_eq!(
-        check_refinement(&with_gt, &after),
+        check_refinement(&with_gt, &after_without_gt),
         Err(RefinementError::RemovedRequiredGuard { blk: BlockId(0), inst: gt_id })
     );
 
-    // Mutant 4a: Swap two `WriteSuperVar` instructions -> Rejected!
+    // Mutant 4a: Swap two `WriteSuperVar` instructions where the second depends
+    // on a value computed after the first -> SSA dominance fails `after.verify()`,
+    // so `check_refinement()` rejects with `InvalidAfter(NonDominatingUse)`.
     let sup_indices: Vec<usize> = after.blocks[0]
         .insts
         .iter()
@@ -570,17 +575,15 @@ fn opt_ir_mutation_tests_on_real_lowered_effectful_closure() {
     assert!(sup_indices.len() >= 2, "expected >= 2 WriteSuperVar in entry block");
     let mut swapped_fx = after.clone();
     swapped_fx.blocks[0].insts.swap(sup_indices[0], sup_indices[1]);
+    let res = check_refinement(&before, &swapped_fx);
     assert!(
-        matches!(
-            check_refinement(&before, &swapped_fx),
-            Err(RefinementError::EffectOrderMismatch { .. } | RefinementError::InvalidAfter(_))
-        ),
-        "swapping two WriteSuperVar effects must be rejected, got {:?}",
-        check_refinement(&before, &swapped_fx)
+        matches!(res, Err(RefinementError::InvalidAfter(VerifyError::NonDominatingUse { .. }))),
+        "swapping dependent WriteSuperVar effects must fail verify() with NonDominatingUse, got {res:?}"
     );
 
     // Mutant 4b: Swap the target symbols of the two `WriteSuperVar` effects so
-    // `verify()` still passes -> `check_refinement()` specifically rejects with `EffectOrderMismatch`!
+    // SSA and `verify()` stay valid -> `check_refinement()` specifically rejects
+    // with `EffectOrderMismatch`.
     let mut swapped_syms = after.clone();
     let sym0 = match swapped_syms.blocks[0].insts[sup_indices[0]].op {
         OptOp::WriteSuperVar { sym, .. } => sym,
@@ -608,6 +611,8 @@ fn opt_ir_mutation_tests_on_real_lowered_effectful_closure() {
     );
 
     // Mutant 5: Drop an effectful `WriteSuperVar` -> Rejected!
+    let next_eff_id =
+        after.blocks[0].insts[sup_indices[1] + 1..].iter().find(|i| i.op.effect() != EffectKind::Pure).map(|i| i.id);
     let mut dropped_fx = after.clone();
     let dropped_id = dropped_fx.blocks[0].insts[sup_indices[1]].id;
     dropped_fx.blocks[0].insts.remove(sup_indices[1]);
@@ -616,10 +621,7 @@ fn opt_ir_mutation_tests_on_real_lowered_effectful_closure() {
         Err(RefinementError::EffectOrderMismatch {
             blk: BlockId(0),
             before_inst: Some(dropped_id),
-            after_inst: dropped_fx.blocks[0].insts[sup_indices[1]..]
-                .iter()
-                .find(|i| i.op.effect() != robigo_rt::native_jit::opt_ir::EffectKind::Pure)
-                .map(|i| i.id),
+            after_inst: next_eff_id,
         })
     );
 
@@ -639,10 +641,11 @@ fn opt_ir_mutation_tests_on_real_lowered_effectful_closure() {
             resume_pc: eff_pc,
         })
     );
-    assert!(matches!(
-        check_refinement(&before, &lowered_pc),
-        Err(RefinementError::InvalidAfter(VerifyError::EffectReplayViolation { .. }))
-    ));
+    let res = check_refinement(&before, &lowered_pc);
+    assert!(
+        matches!(res, Err(RefinementError::InvalidAfter(VerifyError::EffectReplayViolation { .. }))),
+        "expected InvalidAfter(EffectReplayViolation), got {res:?}"
+    );
 
     // Mutant 7: Alter a `DeoptState` while staying `verify()`-valid -> Rejected by `check_refinement()`!
     let mut altered_deopt = after.clone();
@@ -668,48 +671,67 @@ fn opt_ir_mutation_tests_on_real_lowered_effectful_closure() {
     if let OptOp::Arith { ref mut lhs, .. } = bad_op_ty.blocks[0].insts[arith_idx].op {
         *lhs = guard_before_arith;
     }
-    assert!(matches!(
-        bad_op_ty.verify(),
-        Err(VerifyError::TypeMismatch {
-            role: "lhs",
-            expected: TypeExpectation::UnboxedScalar,
-            actual: OptType::Void,
-            ..
-        })
-    ));
+    let res = bad_op_ty.verify();
+    assert!(
+        matches!(
+            res,
+            Err(VerifyError::TypeMismatch {
+                role: "lhs",
+                expected: TypeExpectation::UnboxedScalar,
+                actual: OptType::Void,
+                ..
+            })
+        ),
+        "expected lhs UnboxedScalar TypeMismatch, got {res:?}"
+    );
 
     // Mutant 9: Corrupt a result type (`Arith` Int -> Real) -> Rejected by `verify()`!
     let mut bad_res_ty = after.clone();
-    let arith_id = bad_res_ty.blocks[0].insts[arith_idx].id;
-    bad_res_ty.blocks[0].insts[arith_idx].ty = OptType::Real;
-    assert!(matches!(
-        bad_res_ty.verify(),
-        Err(VerifyError::TypeMismatch {
-            inst: Some(got),
-            role: "result",
-            expected: TypeExpectation::Exact(OptType::Int),
-            actual: OptType::Real,
-            ..
-        }) if got == arith_id
-    ));
+    let res_arith_idx = bad_res_ty.blocks[0]
+        .insts
+        .iter()
+        .position(|i| matches!(i.op, OptOp::Arith { .. }))
+        .expect("entry block has Arith");
+    let arith_id = bad_res_ty.blocks[0].insts[res_arith_idx].id;
+    bad_res_ty.blocks[0].insts[res_arith_idx].ty = OptType::Real;
+    let res = bad_res_ty.verify();
+    assert!(
+        matches!(
+            res,
+            Err(VerifyError::TypeMismatch {
+                inst: Some(got),
+                role: "result",
+                expected: TypeExpectation::Exact(OptType::Int),
+                actual: OptType::Real,
+                ..
+            }) if got == arith_id
+        ),
+        "expected result Exact(Int) TypeMismatch for {arith_id:?}, got {res:?}"
+    );
 
     // Mutant 10: Corrupt `ret_ty` vs `Return` value -> Rejected by `verify()`!
     let mut bad_ret_ty = after.clone();
     bad_ret_ty.ret_ty = OptType::Real;
-    assert!(matches!(
-        bad_ret_ty.verify(),
-        Err(VerifyError::TypeMismatch {
-            inst: None,
-            role: "return",
-            expected: TypeExpectation::Exact(OptType::Real),
-            actual: OptType::Int,
-            ..
-        })
-    ));
+    let res = bad_ret_ty.verify();
+    assert!(
+        matches!(
+            res,
+            Err(VerifyError::TypeMismatch {
+                inst: None,
+                role: "return",
+                expected: TypeExpectation::Exact(OptType::Real),
+                actual: OptType::Int,
+                ..
+            })
+        ),
+        "expected return Exact(Real) TypeMismatch, got {res:?}"
+    );
 
     // Mutant 11: Reference an undefined value -> Rejected by `verify()`!
     let mut undef = after.clone();
-    if let OptOp::Arith { ref mut rhs, .. } = undef.blocks[0].insts[arith_idx].op {
+    let undef_arith_idx =
+        undef.blocks[0].insts.iter().position(|i| matches!(i.op, OptOp::Arith { .. })).expect("entry block has Arith");
+    if let OptOp::Arith { ref mut rhs, .. } = undef.blocks[0].insts[undef_arith_idx].op {
         *rhs = ValueId(9999);
     }
     assert_eq!(undef.verify(), Err(VerifyError::UndefinedValue { blk: BlockId(0), val: ValueId(9999) }));
@@ -831,9 +853,17 @@ fn opt_ir_mutation_tests_on_real_lowered_inlined_multi_frame_closure() {
 
 #[test]
 fn opt_tier_logic_with_real_operands_deopts_safely_under_verify() {
+    // Include `<<-` so Tier 1 rejects `f` and routes it through `opt_tier`,
+    // and include a native-returning branch so `(Real, Real)` actually compiles
+    // in `opt_tier` and deopts at `x & y` (without replaying `hits <<- ...`),
+    // while `(Lgl, Lgl)` specializes `OptOp::Logic` natively!
     let prog = r#"
-        f <- function(x, y) x & y
-        c(f(1.5, 2.0), f(0.0, 2.0), f(TRUE, FALSE))
+        hits <- 0L
+        f <- function(x, y) {
+            hits <<- hits + 1L
+            if (x < 0) FALSE else (x & y)
+        }
+        c(f(-1.0, 2.0), f(1.5, 2.0), f(0.0, 2.0), f(TRUE, FALSE), hits)
     "#;
     let mut vm = Session::new(Profile::Bc);
     native_jit::set_config(vm.cx(), Config::disabled());
@@ -843,4 +873,79 @@ fn opt_tier_logic_with_real_operands_deopts_safely_under_verify() {
     native_jit::set_config(jit.cx(), Config { eager: true, verify: true, ..Config::default() });
     let got = jit.val(prog);
     assert_eq!(got, expected);
+
+    let materialize = std::env::var("ROBIGO_MATERIALIZE").is_ok_and(|v| !v.is_empty() && v != "0");
+    if !materialize {
+        let opt_versions = robigo_rt::prims::state(jit.cx()).feedback.total_opt_versions();
+        assert!(opt_versions >= 2, "expected >= 2 specialized opt-tier versions (Real and Lgl), got {opt_versions}");
+        let st = native_jit::stats(jit.cx());
+        assert!(st.closure_entries >= 4, "expected >= 4 native opt-tier closure entries, got {st:?}");
+    }
+
+    // Also compile & execute the `(Real, Real)` lowering directly under `verify: true`
+    // to confirm lowering `Op::Logic` on `Real` emits a verified deopt and matches VM.
+    let mut direct = Session::new(Profile::Bc);
+    native_jit::set_config(direct.cx(), Config { eager: true, verify: true, ..Config::default() });
+    direct.val("f <- function(x, y) x & y; f(TRUE, TRUE)");
+    let (v_real, _, did_deopt) = run_opt_invocation(
+        &mut direct,
+        "f",
+        "f(1.5, 2.0)",
+        &[(OptType::Real, 1.5f64.to_bits(), None), (OptType::Real, 2.0f64.to_bits(), None)],
+        None,
+    );
+    assert!(did_deopt, "Real operands to Op::Logic must deopt safely");
+    assert_eq!(v_real, lgl(true));
+}
+
+#[test]
+fn inlined_callee_returning_null_deopts_safely_under_verify() {
+    let setup = r#"
+        fnull <- function() NULL
+        outer <- function(x) {
+            z <- fnull()
+            if (is.null(z)) x + 1L else 0L
+        }
+    "#;
+
+    let mut vm = Session::new(Profile::Bc);
+    native_jit::set_config(vm.cx(), Config::disabled());
+    vm.val(setup);
+    let expected = vm.val("outer(41L)");
+    assert_eq!(expected, int(42));
+
+    // Confirm `fnull` is genuinely inlined and the lowered IR passes `verify()`
+    // (including `TypeExpectation::DeoptMaterializable`) and `check_refinement()`.
+    let mut s_ir = Session::new(Profile::Bc);
+    native_jit::set_config(s_ir.cx(), Config::disabled());
+    s_ir.val(setup);
+    s_ir.val("outer(1L)");
+    let before = lower_real_closure(&mut s_ir, "outer", &[OptType::Int]);
+    assert!(!before.inlined_callees.is_empty(), "expected fnull() to be inlined into outer()");
+    assert_eq!(before.verify(), Ok(()));
+    let mut after = before.clone();
+    after.optimize();
+    assert_eq!(check_refinement(&before, &after), Ok(()));
+
+    // Execute naturally and with forced deopt at every step under `verify: true`.
+    let mut probe = Session::new(Profile::Bc);
+    native_jit::set_config(probe.cx(), Config { eager: true, verify: true, ..Config::default() });
+    probe.val(setup);
+    probe.val("outer(1L)");
+    let (v0, total_steps, deopted0) =
+        run_opt_invocation(&mut probe, "outer", "outer(41L)", &[(OptType::Int, 41u32 as u64, None)], None);
+    assert!(deopted0, "expected deopt after inlined NULL-returning callee");
+    assert_eq!(v0, expected);
+    assert!(total_steps >= 2, "expected >= 2 eligible deopt steps, got {total_steps}");
+
+    for step in 0..total_steps {
+        let mut s = Session::new(Profile::Bc);
+        native_jit::set_config(s.cx(), Config { eager: true, verify: true, ..Config::default() });
+        s.val(setup);
+        s.val("outer(1L)");
+        let (got, _, did_deopt) =
+            run_opt_invocation(&mut s, "outer", "outer(41L)", &[(OptType::Int, 41u32 as u64, None)], Some(step));
+        assert!(did_deopt, "step {step} must trigger deopt");
+        assert_eq!(got, expected, "inlined NULL return mismatch at forced-deopt step {step}");
+    }
 }

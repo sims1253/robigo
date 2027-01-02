@@ -26,8 +26,14 @@
 //!    guard when a dominating identical guard survives with no intervening
 //!    invalidating effect.
 use robigo_heap::Sexp;
-use robigo_rtbuiltins::kernel::arith::DIVOP;
+use robigo_rtbuiltins::kernel::arith::{DIVOP, MINUSOP, PLUSOP, TIMESOP};
+use robigo_rtbuiltins::kernel::relop::{EQOP, GEOP, GTOP, LEOP, LTOP, NEOP};
 use std::collections::{HashMap, HashSet};
+
+/// Opcode discriminant for `OptOp::Logic` (`&`, matching `Inline::Logic(1)` / `Op::Logic`).
+pub const LOGIC_AND: u8 = 1;
+/// Opcode discriminant for `OptOp::Logic` (`|`, matching `Inline::Logic(2)` / `Op::Logic`).
+pub const LOGIC_OR: u8 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ValueId(pub u32);
@@ -56,6 +62,11 @@ impl OptType {
         matches!(self, OptType::Real | OptType::Int | OptType::Lgl)
     }
 
+    #[inline]
+    pub const fn is_int_or_lgl(self) -> bool {
+        matches!(self, OptType::Int | OptType::Lgl)
+    }
+
     /// Map to `native_jit::abi::JType` discriminant (or `0xFF` for boxed/nil/str).
     #[inline]
     pub const fn to_jtype_byte(self) -> u8 {
@@ -65,6 +76,16 @@ impl OptType {
             OptType::Lgl => super::abi::JType::Lgl as u8,
             OptType::Nil | OptType::Boxed | OptType::Void | OptType::Str => 0xFF,
         }
+    }
+}
+
+/// Result type of binary [`OptOp::Arith`] on two unboxed scalar operands.
+#[inline]
+pub const fn arith_result_ty(op: u8, lhs: OptType, rhs: OptType) -> OptType {
+    if matches!(lhs, OptType::Real) || matches!(rhs, OptType::Real) || op == DIVOP {
+        OptType::Real
+    } else {
+        OptType::Int
     }
 }
 
@@ -321,6 +342,8 @@ pub enum TypeExpectation {
     IntOrLgl,
     /// Any non-`Void` value type.
     NonVoid,
+    /// Value type that `materialize_opt_deopt` can reconstruct from a spill slot (`Real | Int | Lgl | Str`).
+    DeoptMaterializable,
     /// Returnable value type (`Real | Int | Lgl | Nil | Str`).
     Returnable,
 }
@@ -331,8 +354,9 @@ impl TypeExpectation {
         match self {
             TypeExpectation::Exact(t) => actual as u8 == t as u8,
             TypeExpectation::UnboxedScalar => actual.is_unboxed_scalar(),
-            TypeExpectation::IntOrLgl => matches!(actual, OptType::Int | OptType::Lgl),
+            TypeExpectation::IntOrLgl => actual.is_int_or_lgl(),
             TypeExpectation::NonVoid => !matches!(actual, OptType::Void),
+            TypeExpectation::DeoptMaterializable => actual.is_unboxed_scalar() || matches!(actual, OptType::Str),
             TypeExpectation::Returnable => actual.is_unboxed_scalar() || matches!(actual, OptType::Nil | OptType::Str),
         }
     }
@@ -349,6 +373,9 @@ pub enum VerifyError {
     InvalidDeoptId { blk: BlockId, deopt: DeoptId },
     EmptyDeoptFrames(DeoptId),
     MissingOuterDstReg { deopt: DeoptId, frame_idx: usize },
+    InvalidFrameMeta { deopt: DeoptId, frame_idx: usize },
+    UnknownFrameDepth { blk: BlockId, inst: ValueId, frame_depth: u16 },
+    InvalidOpcode { blk: BlockId, inst: ValueId, op_kind: &'static str, op: u8 },
     TypeMismatch { blk: BlockId, inst: Option<ValueId>, role: &'static str, expected: TypeExpectation, actual: OptType },
     InvalidParamIndex { blk: BlockId, inst: ValueId, index: u16, nargs: u16 },
     InvalidSlotIndex { blk: BlockId, inst: ValueId, slot: u16, nslots: u16 },
@@ -362,7 +389,6 @@ pub enum RefinementError {
     InvalidAfter(VerifyError),
     SignatureMismatch(&'static str),
     BlockCountMismatch { before: usize, after: usize },
-    BlockIdMismatch { index: usize, before: BlockId, after: BlockId },
     DeoptCountMismatch { before: usize, after: usize },
     DeoptStateMismatch { deopt: DeoptId },
     TerminatorMismatch { blk: BlockId },
@@ -529,6 +555,16 @@ impl OptFunction {
                 if fi + 1 < ds.frames.len() && frame.dst_reg.is_none() {
                     return Err(VerifyError::MissingOuterDstReg { deopt: did, frame_idx: fi });
                 }
+                let frame_meta_ok = if frame.depth == 0 {
+                    frame.code_stamp == self.code_stamp
+                } else {
+                    self.inlined_callees
+                        .iter()
+                        .any(|c| c.frame_depth == frame.depth && c.code_stamp == frame.code_stamp)
+                };
+                if !frame_meta_ok {
+                    return Err(VerifyError::InvalidFrameMeta { deopt: did, frame_idx: fi });
+                }
                 for &(_, sv) in frame.slots.iter().chain(frame.regs.iter()) {
                     if let OptSlotValue::ConstStr(idx) = sv
                         && (idx as usize) >= self.const_strings.len()
@@ -584,18 +620,27 @@ impl OptFunction {
                     for &(_, sv) in frame.slots.iter().chain(frame.regs.iter()) {
                         if let OptSlotValue::Val(v) = sv {
                             let ty = check_val(use_blk, use_idx, v)?;
-                            expect_ty(blk_id, inst, "deopt", TypeExpectation::NonVoid, ty)?;
+                            expect_ty(blk_id, inst, "deopt", TypeExpectation::DeoptMaterializable, ty)?;
                         }
                     }
                 }
                 Ok(())
             };
 
-        let frame_max_nslots = |frame_depth: u16| -> Option<u16> {
+        let frame_max_nslots = |blk: BlockId, inst: ValueId, frame_depth: u16| -> Result<u16, VerifyError> {
             if frame_depth == 0 {
-                Some(self.nslots)
+                Ok(self.nslots)
             } else {
-                self.inlined_callees.iter().filter(|c| c.frame_depth == frame_depth).map(|c| c.nslots).max()
+                // Multiple distinct callees may be inlined at the same depth;
+                // take the maximum `nslots` across callees at `frame_depth` so
+                // valid multi-callee IR is accepted while unknown depths and
+                // out-of-bounds slots are rejected.
+                self.inlined_callees
+                    .iter()
+                    .filter(|c| c.frame_depth == frame_depth)
+                    .map(|c| c.nslots)
+                    .max()
+                    .ok_or(VerifyError::UnknownFrameDepth { blk, inst, frame_depth })
             }
         };
 
@@ -603,6 +648,13 @@ impl OptFunction {
         for (bi, blk) in self.blocks.iter().enumerate() {
             let blk_id = BlockId(bi as u32);
             for (ii, inst) in blk.insts.iter().enumerate() {
+                if inst.frame_depth > 0 && !self.inlined_callees.iter().any(|c| c.frame_depth == inst.frame_depth) {
+                    return Err(VerifyError::UnknownFrameDepth {
+                        blk: blk_id,
+                        inst: inst.id,
+                        frame_depth: inst.frame_depth,
+                    });
+                }
                 let iid = Some(inst.id);
                 match inst.op {
                     OptOp::ConstReal(_) => {
@@ -636,9 +688,8 @@ impl OptFunction {
                         expect_ty(blk_id, iid, "result", TypeExpectation::Exact(arg_ty), inst.ty)?;
                     }
                     OptOp::ReadSlot(slot) => {
-                        if let Some(max_slots) = frame_max_nslots(inst.frame_depth)
-                            && slot >= max_slots
-                        {
+                        let max_slots = frame_max_nslots(blk_id, inst.id, inst.frame_depth)?;
+                        if slot >= max_slots {
                             return Err(VerifyError::InvalidSlotIndex {
                                 blk: blk_id,
                                 inst: inst.id,
@@ -649,25 +700,45 @@ impl OptFunction {
                         expect_ty(blk_id, iid, "result", TypeExpectation::NonVoid, inst.ty)?;
                     }
                     OptOp::Arith { op, lhs, rhs, deopt } => {
+                        if !matches!(op, PLUSOP | MINUSOP | TIMESOP | DIVOP) {
+                            return Err(VerifyError::InvalidOpcode {
+                                blk: blk_id,
+                                inst: inst.id,
+                                op_kind: "arith",
+                                op,
+                            });
+                        }
                         let lhs_ty = check_val(bi, ii, lhs)?;
                         let rhs_ty = check_val(bi, ii, rhs)?;
                         expect_ty(blk_id, iid, "lhs", TypeExpectation::UnboxedScalar, lhs_ty)?;
                         expect_ty(blk_id, iid, "rhs", TypeExpectation::UnboxedScalar, rhs_ty)?;
-                        let expected_res = if lhs_ty == OptType::Real || rhs_ty == OptType::Real || op == DIVOP {
-                            OptType::Real
-                        } else {
-                            OptType::Int
-                        };
+                        let expected_res = arith_result_ty(op, lhs_ty, rhs_ty);
                         expect_ty(blk_id, iid, "result", TypeExpectation::Exact(expected_res), inst.ty)?;
                         check_deopt(bi, ii, iid, deopt)?;
                     }
-                    OptOp::Arith1 { val, .. } => {
+                    OptOp::Arith1 { op, val } => {
+                        if !matches!(op, PLUSOP | MINUSOP) {
+                            return Err(VerifyError::InvalidOpcode {
+                                blk: blk_id,
+                                inst: inst.id,
+                                op_kind: "arith1",
+                                op,
+                            });
+                        }
                         let val_ty = check_val(bi, ii, val)?;
                         expect_ty(blk_id, iid, "val", TypeExpectation::UnboxedScalar, val_ty)?;
                         let expected_res = if val_ty == OptType::Real { OptType::Real } else { OptType::Int };
                         expect_ty(blk_id, iid, "result", TypeExpectation::Exact(expected_res), inst.ty)?;
                     }
-                    OptOp::Relop { lhs, rhs, .. } => {
+                    OptOp::Relop { op, lhs, rhs } => {
+                        if !matches!(op, EQOP | NEOP | LTOP | LEOP | GEOP | GTOP) {
+                            return Err(VerifyError::InvalidOpcode {
+                                blk: blk_id,
+                                inst: inst.id,
+                                op_kind: "relop",
+                                op,
+                            });
+                        }
                         let lhs_ty = check_val(bi, ii, lhs)?;
                         let rhs_ty = check_val(bi, ii, rhs)?;
                         expect_ty(blk_id, iid, "lhs", TypeExpectation::UnboxedScalar, lhs_ty)?;
@@ -679,7 +750,15 @@ impl OptFunction {
                         expect_ty(blk_id, iid, "val", TypeExpectation::UnboxedScalar, val_ty)?;
                         expect_ty(blk_id, iid, "result", TypeExpectation::Exact(OptType::Lgl), inst.ty)?;
                     }
-                    OptOp::Logic { lhs, rhs, .. } => {
+                    OptOp::Logic { op, lhs, rhs } => {
+                        if !matches!(op, LOGIC_AND | LOGIC_OR) {
+                            return Err(VerifyError::InvalidOpcode {
+                                blk: blk_id,
+                                inst: inst.id,
+                                op_kind: "logic",
+                                op,
+                            });
+                        }
                         let lhs_ty = check_val(bi, ii, lhs)?;
                         let rhs_ty = check_val(bi, ii, rhs)?;
                         expect_ty(blk_id, iid, "lhs", TypeExpectation::IntOrLgl, lhs_ty)?;
@@ -707,9 +786,18 @@ impl OptFunction {
                         check_deopt(bi, ii, iid, deopt)?;
                     }
                     OptOp::WriteSlot { slot, val, post_deopt } => {
-                        if let Some(max_slots) = frame_max_nslots(inst.frame_depth)
-                            && slot >= max_slots
+                        let mut max_slots = frame_max_nslots(blk_id, inst.id, inst.frame_depth)?;
+                        if inst.frame_depth > 0
+                            && let Some(ds) = self.deopts.get(post_deopt.0 as usize)
+                            && let Some(frame) = ds.frames.iter().find(|f| f.depth == inst.frame_depth)
+                            && let Some(callee) = self
+                                .inlined_callees
+                                .iter()
+                                .find(|c| c.frame_depth == frame.depth && c.code_stamp == frame.code_stamp)
                         {
+                            max_slots = callee.nslots;
+                        }
+                        if slot >= max_slots {
                             return Err(VerifyError::InvalidSlotIndex {
                                 blk: blk_id,
                                 inst: inst.id,
@@ -1088,15 +1176,13 @@ pub fn check_refinement(before: &OptFunction, after: &OptFunction) -> Result<(),
     {
         return Err(RefinementError::SignatureMismatch("inlined_callees"));
     }
+    if after.next_val < before.next_val {
+        return Err(RefinementError::SignatureMismatch("next_val"));
+    }
 
     let n = before.blocks.len();
     if n != after.blocks.len() {
         return Err(RefinementError::BlockCountMismatch { before: n, after: after.blocks.len() });
-    }
-    for (bi, (b, a)) in before.blocks.iter().zip(&after.blocks).enumerate() {
-        if b.id != a.id {
-            return Err(RefinementError::BlockIdMismatch { index: bi, before: b.id, after: a.id });
-        }
     }
 
     if before.deopts.len() != after.deopts.len() {
@@ -1217,11 +1303,15 @@ pub fn check_refinement(before: &OptFunction, after: &OptFunction) -> Result<(),
 
     // Per-block check: non-pure order + guard dominance, and surviving instruction identity.
     for (bi, (b_blk, a_blk)) in before.blocks.iter().zip(&after.blocks).enumerate() {
+        // address-key: GuardKey::Base holds immortal SYMSXP symbols (never moved by GC)
+        let Some(mut cur_guards) = avail_in[bi].clone() else {
+            // Unreachable block: never executed at runtime, so dead-block guard
+            // or instruction cleanup cannot change observable behavior.
+            continue;
+        };
         let before_np: Vec<&OptInst> = b_blk.insts.iter().filter(|i| i.op.effect() != EffectKind::Pure).collect();
         let after_np: Vec<&OptInst> = a_blk.insts.iter().filter(|i| i.op.effect() != EffectKind::Pure).collect();
 
-        // address-key: GuardKey::Base holds immortal SYMSXP symbols (never moved by GC)
-        let mut cur_guards: HashSet<GuardKey> = avail_in[bi].clone().unwrap_or_default();
         let mut ai = 0usize;
         for &b_inst in &before_np {
             if let Some(&a_inst) = after_np.get(ai)
@@ -1287,8 +1377,7 @@ pub fn check_refinement(before: &OptFunction, after: &OptFunction) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
-    use robigo_rtbuiltins::kernel::arith::{DIVOP, MINUSOP, PLUSOP};
-    use robigo_rtbuiltins::kernel::relop::GTOP;
+    use robigo_rtbuiltins::kernel::arith::POWOP;
     use robigo_rtcore::OwnedIsolate;
 
     fn mk_syms(iso: &mut OwnedIsolate) -> (Sexp, Sexp, Sexp) {
@@ -1309,7 +1398,7 @@ mod tests {
     }
 
     fn base_effectful_fn(sym_x: Sexp, sym_y: Sexp, sym_plus: Sexp) -> OptFunction {
-        let mut f = OptFunction::new(42, 1, 2, vec![OptType::Int], OptType::Int);
+        let mut f = OptFunction::new(1, 1, 2, vec![OptType::Int], OptType::Int);
         let b0 = f.add_block(OptTerm::Return { val: ValueId(0), visible: 1 });
         let p0 = f.push_inst(b0, OptType::Int, 0, 0, OptOp::Param(0));
         let c1 = f.push_inst(b0, OptType::Int, 1, 0, OptOp::ConstInt(1));
@@ -1438,6 +1527,117 @@ mod tests {
         });
         assert_eq!(m.verify(), Err(VerifyError::MissingOuterDstReg { deopt: DeoptId(0), frame_idx: 0 }));
 
+        // 9b. InvalidFrameMeta (root frame stamp mismatch, missing inlined callee, and stamp mismatch)
+        let mut m = base.clone();
+        m.deopts[0].frames[0].code_stamp = 99;
+        assert_eq!(m.verify(), Err(VerifyError::InvalidFrameMeta { deopt: DeoptId(0), frame_idx: 0 }));
+
+        let mut m = base.clone();
+        m.deopts[0].frames[0].dst_reg = Some(0);
+        m.deopts[0].frames.push(FrameSnapshot {
+            code_stamp: 200,
+            depth: 1,
+            vm_pc: 0,
+            dst_reg: None,
+            nargs: 0,
+            nslots: 2,
+            slots: vec![],
+            regs: vec![],
+        });
+        assert_eq!(m.verify(), Err(VerifyError::InvalidFrameMeta { deopt: DeoptId(0), frame_idx: 1 }));
+
+        m.inlined_callees.push(InlinedCalleeMeta {
+            frame_depth: 1,
+            parent_depth: 0,
+            code_stamp: 201,
+            call_vm_pc: 1,
+            call_const_idx: 0,
+            callee_sym: sym_x,
+            nargs: 0,
+            nslots: 2,
+        });
+        assert_eq!(m.verify(), Err(VerifyError::InvalidFrameMeta { deopt: DeoptId(0), frame_idx: 1 }));
+
+        m.inlined_callees[0].code_stamp = 200;
+        assert_eq!(m.verify(), Ok(()));
+
+        // 9c. UnknownFrameDepth & multi-callee slot bounds
+        let mut m = OptFunction::new(1, 1, 2, vec![OptType::Int], OptType::Int);
+        let b = m.add_block(OptTerm::Return { val: ValueId(0), visible: 1 });
+        let r = m.push_inst(b, OptType::Int, 0, 1, OptOp::ReadSlot(0));
+        m.blocks[0].term = OptTerm::Return { val: r, visible: 1 };
+        assert_eq!(m.verify(), Err(VerifyError::UnknownFrameDepth { blk: b, inst: r, frame_depth: 1 }));
+
+        let mut m = OptFunction::new(1, 1, 2, vec![OptType::Int], OptType::Int);
+        let b = m.add_block(OptTerm::Return { val: ValueId(0), visible: 1 });
+        let p = m.push_inst(b, OptType::Int, 0, 0, OptOp::Param(0));
+        let d_post = m.add_deopt(deopt(2, vec![(0, OptSlotValue::Val(p))]));
+        let w = m.push_inst(b, OptType::Void, 1, 1, OptOp::WriteSlot { slot: 0, val: p, post_deopt: d_post });
+        m.blocks[0].term = OptTerm::Return { val: p, visible: 1 };
+        assert_eq!(m.verify(), Err(VerifyError::UnknownFrameDepth { blk: b, inst: w, frame_depth: 1 }));
+
+        // Multi-callee slot bounds: two distinct callees at depth 1 (nslots 2 vs 4).
+        let mut mc = OptFunction::new(1, 1, 2, vec![OptType::Int], OptType::Int);
+        mc.inlined_callees.push(InlinedCalleeMeta {
+            frame_depth: 1,
+            parent_depth: 0,
+            code_stamp: 10,
+            call_vm_pc: 1,
+            call_const_idx: 0,
+            callee_sym: sym_x,
+            nargs: 0,
+            nslots: 2,
+        });
+        mc.inlined_callees.push(InlinedCalleeMeta {
+            frame_depth: 1,
+            parent_depth: 0,
+            code_stamp: 20,
+            call_vm_pc: 2,
+            call_const_idx: 1,
+            callee_sym: sym_y,
+            nargs: 0,
+            nslots: 4,
+        });
+        let b = mc.add_block(OptTerm::Return { val: ValueId(0), visible: 1 });
+        let r_ok = mc.push_inst(b, OptType::Int, 0, 1, OptOp::ReadSlot(3));
+        mc.blocks[0].term = OptTerm::Return { val: r_ok, visible: 1 };
+        assert_eq!(mc.verify(), Ok(()));
+
+        let mut mc_oob = mc.clone();
+        mc_oob.blocks[0].insts[0].op = OptOp::ReadSlot(4);
+        assert_eq!(mc_oob.verify(), Err(VerifyError::InvalidSlotIndex { blk: b, inst: r_ok, slot: 4, nslots: 4 }));
+
+        // WriteSlot uses exact callee's nslots when post_deopt identifies the depth-1 callee.
+        let mut mc_w = mc.clone();
+        let d_small = mc_w.add_deopt(DeoptState {
+            frames: vec![
+                FrameSnapshot {
+                    code_stamp: 1,
+                    depth: 0,
+                    vm_pc: 2,
+                    dst_reg: Some(0),
+                    nargs: 1,
+                    nslots: 2,
+                    slots: vec![],
+                    regs: vec![],
+                },
+                FrameSnapshot {
+                    code_stamp: 10,
+                    depth: 1,
+                    vm_pc: 2,
+                    dst_reg: None,
+                    nargs: 0,
+                    nslots: 2,
+                    slots: vec![],
+                    regs: vec![],
+                },
+            ],
+            visible: 1,
+        });
+        let w_oob =
+            mc_w.push_inst(b, OptType::Void, 1, 1, OptOp::WriteSlot { slot: 2, val: r_ok, post_deopt: d_small });
+        assert_eq!(mc_w.verify(), Err(VerifyError::InvalidSlotIndex { blk: b, inst: w_oob, slot: 2, nslots: 2 }));
+
         // 10. InvalidParamIndex
         let mut m = base.clone();
         m.blocks[0].insts[0].op = OptOp::Param(3);
@@ -1518,7 +1718,7 @@ mod tests {
         let u_real = f.push_inst(b0, OptType::Real, 6, 0, OptOp::Arith1 { op: MINUSOP, val: c_real });
         let cmp = f.push_inst(b0, OptType::Lgl, 7, 0, OptOp::Relop { op: GTOP, lhs: a_mix, rhs: a_div });
         let not_v = f.push_inst(b0, OptType::Lgl, 8, 0, OptOp::Not(u_real));
-        let log_v = f.push_inst(b0, OptType::Lgl, 9, 0, OptOp::Logic { op: 1, lhs: p_lgl, rhs: c_lgl });
+        let log_v = f.push_inst(b0, OptType::Lgl, 9, 0, OptOp::Logic { op: LOGIC_AND, lhs: p_lgl, rhs: c_lgl });
         let g_base = f.push_inst(b0, OptType::Void, 10, 0, OptOp::GuardBase { sym: sym_plus, deopt: d0 });
         let g_ty =
             f.push_inst(b0, OptType::Void, 11, 0, OptOp::GuardType { val: r_slot, expected: OptType::Int, deopt: d0 });
@@ -1645,7 +1845,7 @@ mod tests {
         ));
         // Logic rejects Real operands (codegen uses I32 icmp).
         assert!(matches!(
-            mutate_inst(log_v, &|i| i.op = OptOp::Logic { op: 1, lhs: p_real, rhs: c_lgl }),
+            mutate_inst(log_v, &|i| i.op = OptOp::Logic { op: LOGIC_AND, lhs: p_real, rhs: c_lgl }),
             Err(VerifyError::TypeMismatch {
                 role: "lhs",
                 expected: TypeExpectation::IntOrLgl,
@@ -1654,7 +1854,7 @@ mod tests {
             })
         ));
         assert!(matches!(
-            mutate_inst(log_v, &|i| i.op = OptOp::Logic { op: 1, lhs: p_lgl, rhs: p_real }),
+            mutate_inst(log_v, &|i| i.op = OptOp::Logic { op: LOGIC_OR, lhs: p_lgl, rhs: p_real }),
             Err(VerifyError::TypeMismatch {
                 role: "rhs",
                 expected: TypeExpectation::IntOrLgl,
@@ -1662,6 +1862,30 @@ mod tests {
                 ..
             })
         ));
+        // Logic accepts LOGIC_OR (2) as well as LOGIC_AND (1).
+        assert_eq!(mutate_inst(log_v, &|i| i.op = OptOp::Logic { op: LOGIC_OR, lhs: p_lgl, rhs: c_lgl }), Ok(()));
+
+        // Opcode discriminant corruptions:
+        assert_eq!(
+            mutate_inst(a_int, &|i| i.op = OptOp::Arith { op: POWOP, lhs: p_int, rhs: c_int, deopt: d0 }),
+            Err(VerifyError::InvalidOpcode { blk: b0, inst: a_int, op_kind: "arith", op: POWOP })
+        );
+        assert_eq!(
+            mutate_inst(u_int, &|i| i.op = OptOp::Arith1 { op: TIMESOP, val: p_lgl }),
+            Err(VerifyError::InvalidOpcode { blk: b0, inst: u_int, op_kind: "arith1", op: TIMESOP })
+        );
+        assert_eq!(
+            mutate_inst(cmp, &|i| i.op = OptOp::Relop { op: 0, lhs: a_mix, rhs: a_div }),
+            Err(VerifyError::InvalidOpcode { blk: b0, inst: cmp, op_kind: "relop", op: 0 })
+        );
+        assert_eq!(
+            mutate_inst(log_v, &|i| i.op = OptOp::Logic { op: 0, lhs: p_lgl, rhs: c_lgl }),
+            Err(VerifyError::InvalidOpcode { blk: b0, inst: log_v, op_kind: "logic", op: 0 })
+        );
+        assert_eq!(
+            mutate_inst(log_v, &|i| i.op = OptOp::Logic { op: 3, lhs: p_lgl, rhs: c_lgl }),
+            Err(VerifyError::InvalidOpcode { blk: b0, inst: log_v, op_kind: "logic", op: 3 })
+        );
         // GuardType rejects Void val or Void expected.
         assert!(matches!(
             mutate_inst(g_ty, &|i| i.op = OptOp::GuardType { val: g_base, expected: OptType::Int, deopt: d0 }),
@@ -1755,18 +1979,60 @@ mod tests {
             })
         ));
 
-        // DeoptState capturing a Void value is rejected.
+        // DeoptState capturing non-materializable values (Void, Nil, Boxed) is rejected,
+        // while Str is accepted.
         let mut bad_deopt_void = f.clone();
         bad_deopt_void.deopts[d_br.0 as usize].frames[0].regs.push((0, OptSlotValue::Val(g_base)));
-        assert!(matches!(
-            bad_deopt_void.verify(),
-            Err(VerifyError::TypeMismatch {
-                role: "deopt",
-                expected: TypeExpectation::NonVoid,
-                actual: OptType::Void,
-                ..
-            })
-        ));
+        let res = bad_deopt_void.verify();
+        assert!(
+            matches!(
+                res,
+                Err(VerifyError::TypeMismatch {
+                    role: "deopt",
+                    expected: TypeExpectation::DeoptMaterializable,
+                    actual: OptType::Void,
+                    ..
+                })
+            ),
+            "expected DeoptMaterializable mismatch for Void, got {res:?}"
+        );
+
+        let mut bad_deopt_nil = f.clone();
+        bad_deopt_nil.deopts[d_br.0 as usize].frames[0].regs.push((0, OptSlotValue::Val(c_nil)));
+        let res = bad_deopt_nil.verify();
+        assert!(
+            matches!(
+                res,
+                Err(VerifyError::TypeMismatch {
+                    role: "deopt",
+                    expected: TypeExpectation::DeoptMaterializable,
+                    actual: OptType::Nil,
+                    ..
+                })
+            ),
+            "expected DeoptMaterializable mismatch for Nil, got {res:?}"
+        );
+
+        let mut bad_deopt_boxed = f.clone();
+        let boxed_v = bad_deopt_boxed.push_inst(b0, OptType::Boxed, 17, 0, OptOp::ReadSlot(0));
+        bad_deopt_boxed.deopts[d_br.0 as usize].frames[0].regs.push((0, OptSlotValue::Val(boxed_v)));
+        let res = bad_deopt_boxed.verify();
+        assert!(
+            matches!(
+                res,
+                Err(VerifyError::TypeMismatch {
+                    role: "deopt",
+                    expected: TypeExpectation::DeoptMaterializable,
+                    actual: OptType::Boxed,
+                    ..
+                })
+            ),
+            "expected DeoptMaterializable mismatch for Boxed, got {res:?}"
+        );
+
+        let mut ok_deopt_str = f.clone();
+        ok_deopt_str.deopts[d_br.0 as usize].frames[0].regs.push((0, OptSlotValue::Val(c_str)));
+        assert_eq!(ok_deopt_str.verify(), Ok(()));
     }
 
     #[test]
@@ -1824,6 +2090,19 @@ mod tests {
         let mut gt_after = gt_before.clone();
         gt_after.blocks[0].insts.retain(|i| i.id != gt2);
         assert_eq!(check_refinement(&gt_before, &gt_after), Ok(()));
+
+        // Guard removal in an unreachable (dead) block is accepted.
+        let mut dead_before = OptFunction::new(1, 1, 1, vec![OptType::Int], OptType::Int);
+        let b0 = dead_before.add_block(OptTerm::Return { val: ValueId(0), visible: 1 });
+        let b1 = dead_before.add_block(OptTerm::Return { val: ValueId(0), visible: 1 });
+        let p0 = dead_before.push_inst(b0, OptType::Int, 0, 0, OptOp::Param(0));
+        let d0 = dead_before.add_deopt(deopt(1, vec![(0, OptSlotValue::Val(p0))]));
+        dead_before.blocks[0].term = OptTerm::Return { val: p0, visible: 1 };
+        let dead_g = dead_before.push_inst(b1, OptType::Void, 1, 0, OptOp::GuardBase { sym: sym_plus, deopt: d0 });
+        dead_before.blocks[1].term = OptTerm::Return { val: p0, visible: 1 };
+        let mut dead_after = dead_before.clone();
+        dead_after.blocks[1].insts.retain(|i| i.id != dead_g);
+        assert_eq!(check_refinement(&dead_before, &dead_after), Ok(()));
     }
 
     #[test]
@@ -1849,10 +2128,62 @@ mod tests {
             Err(RefinementError::InvalidAfter(VerifyError::EmptyFunction))
         );
 
-        // 2. SignatureMismatch
+        // 2. SignatureMismatch (all signature & metadata fields)
         let mut m = opt.clone();
         m.code_stamp = 999;
+        for ds in &mut m.deopts {
+            for fr in &mut ds.frames {
+                if fr.depth == 0 {
+                    fr.code_stamp = 999;
+                }
+            }
+        }
         assert_eq!(check_refinement(&before, &m), Err(RefinementError::SignatureMismatch("code_stamp")));
+
+        let mut m = opt.clone();
+        m.nargs += 1;
+        assert_eq!(check_refinement(&before, &m), Err(RefinementError::SignatureMismatch("nargs")));
+
+        let mut m = opt.clone();
+        m.nslots += 1;
+        assert_eq!(check_refinement(&before, &m), Err(RefinementError::SignatureMismatch("nslots")));
+
+        let mut m = opt.clone();
+        m.arg_types.push(OptType::Real);
+        assert_eq!(check_refinement(&before, &m), Err(RefinementError::SignatureMismatch("arg_types")));
+
+        let mut deopt_only = OptFunction::new(1, 1, 1, vec![OptType::Int], OptType::Int);
+        let db0 = deopt_only.add_block(OptTerm::Deopt(DeoptId(0)));
+        let dp0 = deopt_only.push_inst(db0, OptType::Int, 0, 0, OptOp::Param(0));
+        let dd0 = deopt_only.add_deopt(deopt(0, vec![(0, OptSlotValue::Val(dp0))]));
+        deopt_only.blocks[0].term = OptTerm::Deopt(dd0);
+        let mut deopt_only_bad_ret = deopt_only.clone();
+        deopt_only_bad_ret.ret_ty = OptType::Real;
+        assert_eq!(
+            check_refinement(&deopt_only, &deopt_only_bad_ret),
+            Err(RefinementError::SignatureMismatch("ret_ty"))
+        );
+
+        let mut m = opt.clone();
+        m.intern_const_str("extra");
+        assert_eq!(check_refinement(&before, &m), Err(RefinementError::SignatureMismatch("const_strings")));
+
+        let mut m = opt.clone();
+        m.inlined_callees.push(InlinedCalleeMeta {
+            frame_depth: 1,
+            parent_depth: 0,
+            code_stamp: 77,
+            call_vm_pc: 0,
+            call_const_idx: 0,
+            callee_sym: sym_x,
+            nargs: 0,
+            nslots: 1,
+        });
+        assert_eq!(check_refinement(&before, &m), Err(RefinementError::SignatureMismatch("inlined_callees")));
+
+        let mut m = opt.clone();
+        m.next_val = before.next_val - 1;
+        assert_eq!(check_refinement(&before, &m), Err(RefinementError::SignatureMismatch("next_val")));
 
         // 3. BlockCountMismatch
         let mut m = opt.clone();
