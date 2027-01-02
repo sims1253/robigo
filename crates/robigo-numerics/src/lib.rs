@@ -477,6 +477,7 @@ pub fn fsign(x: f64, y: f64) -> f64 {
 }
 
 /// R: main/arithmetic.c:R_pow
+// R: arithmetic.c:R_pow
 pub fn r_pow(x: f64, y: f64) -> f64 {
     if y == 2.0 {
         return x * x;
@@ -491,6 +492,14 @@ pub fn r_pow(x: f64, y: f64) -> f64 {
             return ML_POSINF;
         } else {
             return y;
+        }
+    }
+    if (-11.0..=11.0).contains(&x) {
+        if y == 4.0 {
+            return x * x * x * x;
+        }
+        if y == 3.0 {
+            return x * x * x;
         }
     }
     if x.is_finite() && y.is_finite() {
@@ -864,6 +873,32 @@ mod tests {
         assert_eq!(r_pow_di(10.0, 3), 1000.0);
         assert_eq!(r_pow_di(10.0, -2), 0.01);
         assert_eq!(r_pow_di(2.0, 0), 1.0);
+    }
+
+    // GNU R 4.6.2: src/main/arithmetic.c:R_pow fast paths for y == 3, 4 on |x| <= 11 (#1415).
+    #[test]
+    fn r_pow_small_integer_exponents_462() {
+        // Issue #1415 exact bits
+        assert_eq!(r_pow(0.1, 4.0).to_bits(), (0.1_f64 * 0.1 * 0.1 * 0.1).to_bits());
+        assert_eq!(r_pow(0.1, 4.0).to_bits(), 0x3f1a_36e2_eb1c_432f);
+        assert_eq!(r_pow(0.3, 3.0).to_bits(), (0.3_f64 * 0.3 * 0.3).to_bits());
+        assert_eq!(r_pow(0.3, 3.0).to_bits(), 0x3f9b_a5e3_53f7_ced9);
+
+        // Inclusive [-11, 11] bounds use left-associative multiplication.
+        for &x in &[-11.0, -7.3, -0.3, -0.1, 0.1, 0.3, 3.7, 11.0] {
+            assert_eq!(r_pow(x, 3.0).to_bits(), (x * x * x).to_bits(), "x={x}^3");
+            assert_eq!(r_pow(x, 4.0).to_bits(), (x * x * x * x).to_bits(), "x={x}^4");
+        }
+        // Outside [-11, 11] falls through to libm pow.
+        for &x in &[11.0_f64.next_up(), (-11.0_f64).next_down(), 12.1, -12.1] {
+            assert_eq!(r_pow(x, 3.0).to_bits(), x.powf(3.0).to_bits(), "x={x}^3");
+            assert_eq!(r_pow(x, 4.0).to_bits(), x.powf(4.0).to_bits(), "x={x}^4");
+        }
+        // x == 0.0 runs before the [-11, 11] fast path, so (-0.0)^3 is +0.0.
+        assert_eq!(r_pow(-0.0, 3.0).to_bits(), 0.0_f64.to_bits());
+        assert_eq!(r_pow(-0.0, 4.0).to_bits(), 0.0_f64.to_bits());
+        assert!(r_pow(f64::NAN, 3.0).is_nan());
+        assert!(r_pow(f64::NAN, 4.0).is_nan());
     }
 
     #[test]

@@ -1,21 +1,12 @@
 //! The F distribution: df.c, pf.c, qf.c.
 
 use super::beta::{pbeta, qbeta};
-use super::binom::{dbinom_raw, dbinom_raw_462};
+use super::binom::dbinom_raw;
 use super::pgamma::{dgamma, pchisq, qchisq};
 use super::*;
 
 /// R: nmath/df.c:df
 pub fn df(x: f64, m: f64, n: f64, give_log: bool) -> f64 {
-    df_with::<false>(x, m, n, give_log)
-}
-
-/// R 4.6.2: nmath/df.c:df (uses R 4.6.2 `dbinom_raw` / `bd0`).
-pub fn df_462(x: f64, m: f64, n: f64, give_log: bool) -> f64 {
-    df_with::<true>(x, m, n, give_log)
-}
-
-fn df_with<const R462: bool>(x: f64, m: f64, n: f64, give_log: bool) -> f64 {
     if x.is_nan() || m.is_nan() || n.is_nan() {
         return x + m + n;
     }
@@ -47,14 +38,13 @@ fn df_with<const R462: bool>(x: f64, m: f64, n: f64, give_log: bool) -> f64 {
     let mut f = 1.0 / (n + x * m);
     let q = n * f;
     let p = x * m * f;
-    let dbinom = if R462 { dbinom_raw_462 } else { dbinom_raw };
     let dens;
     if m >= 2.0 {
         f = m * q / 2.0;
-        dens = dbinom((m - 2.0) / 2.0, (m + n - 2.0) / 2.0, p, q, give_log);
+        dens = dbinom_raw((m - 2.0) / 2.0, (m + n - 2.0) / 2.0, p, q, give_log);
     } else {
         f = m * m * q / (2.0 * p * (m + n));
-        dens = dbinom(m / 2.0, (m + n) / 2.0, p, q, give_log);
+        dens = dbinom_raw(m / 2.0, (m + n) / 2.0, p, q, give_log);
     }
     if give_log { f.ln() + dens } else { f * dens }
 }
@@ -136,12 +126,14 @@ mod tests {
         }};
     }
 
-    // Reference values: GNU R 4.5.0, sprintf("%.17g", .Internal(df(...))) etc.
+    // Reference values: GNU R 4.6.2, sprintf("%.17g", df(...)) etc.
     #[test]
     fn df_values() {
         let mut bad: Vec<String> = Vec::new();
-        chk!(bad, df(1.5, 3.0, 7.0, false), 0.23397612413061702);
-        chk!(bad, df(1.5, 3.0, 7.0, true), -1.4525362024600623);
+        chk!(bad, df(1.5, 3.0, 7.0, false), 0.23397612413061691);
+        chk!(bad, df(1.5, 3.0, 7.0, true), -1.4525362024600628);
+        chk!(bad, df(2.0, 3.0, 8.0, false), 0.1472357276894242);
+        chk!(bad, df(2.0, 3.0, 8.0, true), -1.9157203868565353);
         chk!(bad, df(0.0, 2.0, 5.0, false), 1.0);
         chk!(bad, df(0.0, 1.0, 5.0, false), f64::INFINITY);
         chk!(bad, df(0.5, 1.0, 1.0, false), 0.30010543871903533);
@@ -150,6 +142,8 @@ mod tests {
         chk!(bad, df(1.0, f64::INFINITY, f64::INFINITY, false), f64::INFINITY);
         chk!(bad, df(3.0, 0.5, 2.5, true), -3.2418570643897198);
         assert!(bad.is_empty(), "{} mismatches:\n{}", bad.len(), bad.join("\n"));
+        // Issue #1415 exact bits
+        assert_eq!(df(2.0, 3.0, 8.0, false).to_bits(), 0x3fc2_d89e_cd9d_4a95);
     }
 
     #[test]

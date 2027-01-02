@@ -144,6 +144,7 @@ pub fn r_pow_lost(x: f64, y: f64) -> (f64, bool) {
     (r_pow_inner(x, y), x == f64::NEG_INFINITY && y.is_finite() && y == y.floor() && y >= 0.0 && fmod_warns(y, 2.0))
 }
 
+// R: arithmetic.c:R_pow
 #[inline]
 fn r_pow_inner(x: f64, y: f64) -> f64 {
     if y == 2.0 {
@@ -160,6 +161,14 @@ fn r_pow_inner(x: f64, y: f64) -> f64 {
         } else {
             y
         };
+    }
+    if (-11.0..=11.0).contains(&x) {
+        if y == 4.0 {
+            return x * x * x * x;
+        }
+        if y == 3.0 {
+            return x * x * x;
+        }
     }
     if x.is_finite() && y.is_finite() {
         return sse::libm2(x.powf(y), x, y);
