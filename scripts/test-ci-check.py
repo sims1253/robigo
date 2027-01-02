@@ -14,8 +14,8 @@ spec = importlib.util.spec_from_file_location("ci_check", HERE / "ci-check.py")
 chk = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(chk)
 
-JOBS = ["select", "lint", "miri", "rdb-data", "builtin-diff-data", "rt", "rt-crate-modes", "rt-jit", "rt-crate-torture", "rt-start-torture", "rt-gctorture", "rt-gctorture-move", "rt-feature-builds", "rt-no-jit", "rt-builtin-diff", "rt-debug-assertions", "rt-debug-assertions-crates", "rt-release-crate-tests", "rt-arm", "rt-wasm-build", "rt-wasm", "build", "perf-base", "release-tests", "test",
-        "corpora", "fuzz", "cran", "package-gate", "perf", "perf-rt", "perf-rt-starts"]
+JOBS = ["select", "lint", "miri", "oracle-data", "rt", "rt-crate-modes", "rt-crate-torture", "rt-start-torture", "rt-gctorture", "rt-gctorture-move", "rt-feature-builds", "rt-no-jit", "rt-builtin-diff", "rt-debug-assertions", "rt-release-crate-tests", "rt-arm", "rt-wasm", "build", "perf-base", "test",
+        "corpora", "cran", "package-gate", "perf", "perf-rt"]
 
 
 def needs(heavy="true", runtime="true", rt_sel="true", mode=None, **results):
@@ -76,17 +76,15 @@ class Rule(unittest.TestCase):
     def test_perf_rt_runs_with_heavy(self):
         # robigo-rt's M1 bars and startup checks reuse build and perf-base:
         # skipped only with heavy
-        for job in ("perf_rt", "perf_rt_starts"):
-            self.assertFalse(passes(needs(**{job: "skipped"})), job)
-            self.assertFalse(passes(needs(**{job: "failure"})), job)
+        self.assertFalse(passes(needs(perf_rt="skipped")))
+        self.assertFalse(passes(needs(perf_rt="failure")))
 
-    def test_rdb_data_and_builtin_diff_data_run_with_rt(self):
+    def test_oracle_data_runs_with_rt(self):
         # L1's rdb data and A4's GNU R records: skipped only with rt
-        for job in ("rdb_data", "builtin_diff_data"):
-            self.assertFalse(passes(needs("false", "false", "true", **{job: "skipped"}, **SKIP_HEAVY)), job)
-            self.assertFalse(passes(needs(**{job: "failure"})), job)
+        self.assertFalse(passes(needs("false", "false", "true", oracle_data="skipped", **SKIP_HEAVY)))
+        self.assertFalse(passes(needs(oracle_data="failure")))
         self.assertTrue(passes(needs("false", "false", "false", rt="skipped",
-                                    rdb_data="skipped", builtin_diff_data="skipped", **SKIP_HEAVY)))
+                                    oracle_data="skipped", **SKIP_HEAVY)))
 
     def test_rt_skipped_without_reason_fails(self):
         self.assertFalse(passes(needs(rt="skipped")))
@@ -126,16 +124,15 @@ class Rule(unittest.TestCase):
         # the rt job's parallel shards (scripts/rt-ci.py --shard): each is
         # required where rt is, may be skipped only where rt may (rt mode
         # false), and fails the check when it fails
-        for job in ("rt_crate_modes", "rt_jit", "rt_builtin_diff", "rt_debug_assertions", "rt_debug_assertions_crates", "rt_arm", "rt_wasm_build", "rt_wasm"):
+        for job in ("rt_crate_modes", "rt_builtin_diff", "rt_debug_assertions", "rt_arm", "rt_wasm"):
             self.assertFalse(passes(needs("false", "false", "true", **{job: "skipped"}, **SKIP_HEAVY)), job)
             self.assertFalse(passes(needs(**{job: "failure"})), job)
             self.assertFalse(passes(needs(**{job: "cancelled"})), job)
-        self.assertTrue(passes(needs("false", "false", "false", rt="skipped", rt_crate_modes="skipped", rt_jit="skipped", rt_crate_torture="skipped",
+        self.assertTrue(passes(needs("false", "false", "false", rt="skipped", rt_crate_modes="skipped", rt_crate_torture="skipped",
                                     rt_start_torture="skipped", rt_gctorture="skipped", rt_gctorture_move="skipped",
                                     rt_feature_builds="skipped", rt_no_jit="skipped", rt_builtin_diff="skipped", rt_debug_assertions="skipped",
-                                    rt_debug_assertions_crates="skipped",
-                                    rt_arm="skipped", rt_wasm_build="skipped", rt_wasm="skipped",
-                                    rdb_data="skipped", builtin_diff_data="skipped", **SKIP_HEAVY)))
+                                    rt_arm="skipped", rt_wasm="skipped",
+                                    oracle_data="skipped", **SKIP_HEAVY)))
 
     def test_cli(self):
         def run(n, *args):
@@ -143,16 +140,16 @@ class Rule(unittest.TestCase):
                                   text=True, env={**os.environ, "NEEDS": json.dumps(n)})
         p = run(needs(), "--pull-request")
         self.assertEqual(p.returncode, 0, p.stdout)
-        p = run(needs(fuzz="failure"), "--pull-request")
+        p = run(needs(test="failure"), "--pull-request")
         self.assertEqual(p.returncode, 1)
-        self.assertIn("not passed: fuzz", p.stdout)
+        self.assertIn("not passed: test", p.stdout)
 
     def test_stacked_pull_request_skips_all_but_select_lint_and_rt_and_fails(self):
         skip = SKIP_HEAVY
         n = needs("false", "false", "true", **skip)
         n["select"]["outputs"]["stacked"] = "true"
         self.assertTrue(passes(n))                  # every skip is explained...
-        for job in ("rt", "rt-crate-modes", "rt-jit", "rt-builtin-diff", "rt-debug-assertions", "rt-debug-assertions-crates", "rt-arm", "rt-wasm-build", "rt-wasm", "lint", "rdb-data"):      # ...but not these
+        for job in ("rt", "rt-crate-modes", "rt-builtin-diff", "rt-debug-assertions", "rt-arm", "rt-wasm", "lint", "oracle-data"):      # ...but not these
             m = needs("false", "false", "true", **{**skip, job.replace("-", "_"): "skipped"})
             m["select"]["outputs"]["stacked"] = "true"
             self.assertFalse(passes(m), job)

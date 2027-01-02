@@ -204,15 +204,16 @@ jobs:
   # same under gctorture; the verification modes add steps as they land.
   # Every pull request but a docs-only one runs it. One that touches only
   # those crates (`rt` mode) runs this instead of the heavy jobs.
-  # L1's byte-exactness bar's data (crates/robigo-rt/tests/rdb_roundtrip.rs):
-  # GNU R 4.6.2's own base, compiler and tools databases with GNU R's round
-  # trip of each record, made in the oracle image (scripts/rt-rdb-roundtrip.sh
-  # --data-only: its GNU R is the R on PATH) and cached per image and script,
-  # saved on main only, as every cache here; a pull request that misses
-  # makes them and hands them to the rt job as an artifact. The rt job
-  # restores them; a container job cannot run docker, and the Rust image has
-  # no GNU R 4.6.2.
-  rdb-data:
+  # Oracle data made in the GNU R 4.6.2 oracle image (combined into one job
+  # so the oracle container starts once):
+  # 1. L1's byte-exactness bar's data (crates/robigo-rt/tests/rdb_roundtrip.rs):
+  #    GNU R 4.6.2's own base, compiler and tools databases with GNU R's round
+  #    trip of each record (scripts/rt-rdb-roundtrip.sh --data-only), cached
+  #    per image and script (saved on main only; a PR miss uploads an artifact).
+  # 2. A4's GNU R side (scripts/builtin-diff.py): each row's cases, made and
+  #    run by GNU R 4.6.2 under a 2 GiB address-space cap, cached by
+  #    `builtin-diff.py key` (saved on main only; a PR miss uploads one tar).
+  oracle-data:
     needs: select
     if: ${{ needs.select.outputs.rt == 'true' }}
     runs-on: ubuntu-24.04
@@ -221,91 +222,72 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 15
+    # (measured: ~8 minutes cold for builtin-diff-data + ~1m for rdb-data)
+    timeout-minutes: 45
+    env:
+      ROBIGO_BUILTIN_DIFF_ORACLE: ${{ needs.select.outputs.image_oracle_4_6_2 }}
     outputs:
-      key: ${{ steps.key.outputs.key }}
+      rdb_key: ${{ steps.rdb-key.outputs.key }}
+      bdiff_key: ${{ steps.bdiff-key.outputs.key }}
     steps:
       - uses: actions/checkout@v7
-      - name: The data's cache key
-        id: key
+      - name: The rdb data's cache key
+        id: rdb-key
         env:
           IMAGE: ${{ needs.select.outputs.image_oracle_4_6_2 }}
         run: |
           image=$(printf '%s' "$IMAGE" | sha256sum | cut -c1-16)
           echo "key=rdb-oracle-1-$image-${{ hashFiles('scripts/rt-rdb-roundtrip.sh', 'scripts/lazyload-ck.R') }}" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v6
-        id: data
+        id: rdb-data
         with:
           path: .robigo/oracle-lib
-          key: ${{ steps.key.outputs.key }}
+          key: ${{ steps.rdb-key.outputs.key }}
           lookup-only: true
       - name: GNU R's databases and their round trip
-        if: steps.data.outputs.cache-hit != 'true'
+        if: steps.rdb-data.outputs.cache-hit != 'true'
         run: scripts/rt-rdb-roundtrip.sh --data-only .robigo/oracle-lib
       - uses: actions/cache/save@v6
-        if: steps.data.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+        if: steps.rdb-data.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
         with:
           path: .robigo/oracle-lib
-          key: ${{ steps.key.outputs.key }}
+          key: ${{ steps.rdb-key.outputs.key }}
       - uses: actions/upload-artifact@v7
-        if: steps.data.outputs.cache-hit != 'true' && github.ref != 'refs/heads/main'
+        if: steps.rdb-data.outputs.cache-hit != 'true' && github.ref != 'refs/heads/main'
         with:
           name: rdb-oracle-lib
           path: .robigo/oracle-lib
           retention-days: 1
-
-  # A4's GNU R side (scripts/builtin-diff.py): each row's cases, made and run
-  # by GNU R 4.6.2 in the oracle image, cached by a hash of everything they
-  # depend on (`builtin-diff.py key`), so the rt job compares robigo-rt's
-  # records with them. Each case runs under a 2 GiB address-space cap.
-  builtin-diff-data:
-    needs: select
-    if: ${{ needs.select.outputs.rt == 'true' }}
-    runs-on: ubuntu-24.04
-    container:
-      image: ${{ needs.select.outputs.image_oracle_4_6_2 }}
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-    # (measured: about 8 minutes cold here, most of it the External rows'
-    # one process per case, each batch run twice)
-    timeout-minutes: 40
-    env:
-      ROBIGO_BUILTIN_DIFF_ORACLE: ${{ needs.select.outputs.image_oracle_4_6_2 }}
-    outputs:
-      key: ${{ steps.key.outputs.key }}
-    steps:
-      - uses: actions/checkout@v7
       # names.c's columns: the rows' arity and kind come from GNU R's sources
       - uses: ./.github/actions/r-src
-      - name: The records' cache key
-        id: key
+      - name: The builtin-diff records' cache key
+        id: bdiff-key
         run: |
           k=$(python3 scripts/builtin-diff.py key)
           echo "key=builtin-diff-1-$k" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v6
-        id: data
+        id: bdiff-data
         with:
           path: .robigo/builtin-diff-data
-          key: ${{ steps.key.outputs.key }}
+          key: ${{ steps.bdiff-key.outputs.key }}
           lookup-only: true
       - name: GNU R's records for every row
-        if: steps.data.outputs.cache-hit != 'true'
+        if: steps.bdiff-data.outputs.cache-hit != 'true'
         run: python3 scripts/builtin-diff.py oracle --all --data .robigo/builtin-diff-data
       - uses: actions/cache/save@v6
-        if: steps.data.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+        if: steps.bdiff-data.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
         with:
           path: .robigo/builtin-diff-data
-          key: ${{ steps.key.outputs.key }}
+          key: ${{ steps.bdiff-key.outputs.key }}
       # One file, not the records themselves: the artifact client zips its
       # files on the fly, and with 76 rows' 84,770 records it stalled
       # ("Upload progress stalled", run 44263394134). The records are
       # compressed RDS already, so the tar is stored as it is.
       - name: Pack the records
-        if: steps.data.outputs.cache-hit != 'true' && github.ref != 'refs/heads/main'
+        if: steps.bdiff-data.outputs.cache-hit != 'true' && github.ref != 'refs/heads/main'
         run: tar -C .robigo -cf builtin-diff-data.tar builtin-diff-data
       - uses: actions/upload-artifact@v7
-        if: steps.data.outputs.cache-hit != 'true' && github.ref != 'refs/heads/main'
+        if: steps.bdiff-data.outputs.cache-hit != 'true' && github.ref != 'refs/heads/main'
         with:
           name: builtin-diff-data
           path: builtin-diff-data.tar
@@ -321,9 +303,11 @@ jobs:
   # end of its log, with a warning at 90% of the budget. `Check` needs all.
   #
   # rt: the release binary, boot_db, the conformance and its short modes,
-  # tcache/heap-image mutation, stress, overshoot, E9; then L4's lazyload.
+  # tcache/heap-image mutation, hostile bytecode, bytecode crosscheck, JIT
+  # compiler/routing checks (always, cmp-dispatch, jit-sweep, witness),
+  # stress, overshoot, E9; then L4's lazyload.
   rt:
-    needs: [select, rdb-data]
+    needs: [select, oracle-data]
     if: ${{ needs.select.outputs.rt == 'true' }}
     runs-on: ubuntu-24.04
     container:
@@ -331,7 +315,7 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 46
+    timeout-minutes: 70
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
@@ -362,8 +346,8 @@ jobs:
         id: rdb
         with:
           path: .robigo/oracle-lib
-          key: ${{ needs.rdb-data.outputs.key }}
-      # a pull request whose rdb-data missed main's cache made the data itself
+          key: ${{ needs.oracle-data.outputs.rdb_key }}
+      # a pull request whose oracle-data missed main's cache made the data itself
       - uses: actions/download-artifact@v8
         if: steps.rdb.outputs.cache-hit != 'true'
         with:
@@ -379,7 +363,7 @@ jobs:
   # they run under besides gctorture (no-inplace, materialize, quarantine, pin
   # report), eval-depth-limit (#1035), and L1/V3's rdb_roundtrip + rdb_crosscheck.
   rt-crate-modes:
-    needs: [select, rdb-data]
+    needs: [select, oracle-data]
     if: ${{ needs.select.outputs.rt == 'true' }}
     runs-on: ubuntu-24.04
     container:
@@ -412,7 +396,7 @@ jobs:
         id: rdb
         with:
           path: .robigo/oracle-lib
-          key: ${{ needs.rdb-data.outputs.key }}
+          key: ${{ needs.oracle-data.outputs.rdb_key }}
       - uses: actions/download-artifact@v8
         if: steps.rdb.outputs.cache-hit != 'true'
         with:
@@ -459,42 +443,6 @@ jobs:
         with:
           name: bc-crosscheck-base
           path: ${{ runner.temp }}/bc-crosscheck-base.txt
-          if-no-files-found: ignore
-          retention-days: 14
-
-  # hostile byte code, the byte-code crosscheck, and the JIT compiler/routing
-  # checks (always, cmp-dispatch, jit-sweep, witness)
-  rt-jit:
-    needs: select
-    if: ${{ needs.select.outputs.rt == 'true' }}
-    runs-on: ubuntu-24.04
-    container:
-      image: ${{ needs.select.outputs.image_rust }}
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 38
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: rt
-          # (rt saves this cache; two jobs saving one key would race)
-          save-if: false
-      - uses: ./.github/actions/r-src
-      - uses: ./.github/actions/rlapack-cache
-      - name: rt-ci.py, shard jit
-        env:
-          RT_CI_TIMES_DIR: ${{ runner.temp }}/rt-case-times
-        run: python3 scripts/rt-ci.py --shard jit
-      # each conformance case's wall time (rt-ci.py's TIMES_DIR), for the
-      # slow-case rule and the shards' balance; failed runs too
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: rt-case-times-jit
-          path: ${{ runner.temp }}/rt-case-times
           if-no-files-found: ignore
           retention-days: 14
 
@@ -621,10 +569,10 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-  # The conformance suite (release) with `-C debug-assertions=on` (heap's
-  # debug_assert!s seeing compiled code: how H found compile.rs's `@<-` inline
-  # bug), a build of its own; quick crate tests run in parallel in
-  # rt-debug-assertions-crates below.
+  # The crates' tests (quick) and the conformance suite (release) with
+  # `-C debug-assertions=on` (heap's debug_assert!s seeing compiled code: how
+  # H found compile.rs's `@<-` inline bug), sharing one target-debug-assertions
+  # build and cache.
   rt-debug-assertions:
     needs: select
     if: ${{ needs.select.outputs.rt == 'true' }}
@@ -634,7 +582,7 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 24
+    timeout-minutes: 48
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
@@ -657,41 +605,6 @@ jobs:
         if: always()
         with:
           name: rt-case-times-debug-assertions
-          path: ${{ runner.temp }}/rt-case-times
-          if-no-files-found: ignore
-          retention-days: 14
-
-  # Quick-profile crate tests under `-C debug-assertions=on`, split from
-  # rt-debug-assertions so release conformance and quick crate tests build
-  # and run in parallel (~7.5m wall time instead of ~15m).
-  rt-debug-assertions-crates:
-    needs: select
-    if: ${{ needs.select.outputs.rt == 'true' }}
-    runs-on: ubuntu-24.04
-    container:
-      image: ${{ needs.select.outputs.image_rust }}
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 24
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: rt-debug-assertions-crates
-          workspaces: ". -> target-debug-assertions"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: ./.github/actions/r-src
-      - uses: ./.github/actions/rlapack-cache
-      - name: rt-ci.py, shard debug-assertions-crates
-        env:
-          RT_CI_TIMES_DIR: ${{ runner.temp }}/rt-case-times
-        run: python3 scripts/rt-ci.py --shard debug-assertions-crates
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: rt-case-times-debug-assertions-crates
           path: ${{ runner.temp }}/rt-case-times
           if-no-files-found: ignore
           retention-days: 14
@@ -797,13 +710,13 @@ jobs:
           retention-days: 14
 
   # A4's builtin differential with its planted divergences
-  # (robigo-rtbuiltins/diff-plant), against builtin-diff-data's GNU R records.
+  # (robigo-rtbuiltins/diff-plant), against oracle-data's GNU R records.
   # Reuses `build`'s release `robigo` binary and packed R_HOME trees when
   # available (skipping the ~4m release build and ~1m db-tree build), falling
   # back to building from source when `build` is skipped (stacked PRs).
   rt-builtin-diff:
-    needs: [select, build, builtin-diff-data]
-    if: ${{ !cancelled() && needs.select.outputs.rt == 'true' && (needs.build.result == 'success' || needs.build.result == 'skipped') && needs.builtin-diff-data.result == 'success' }}
+    needs: [select, build, oracle-data]
+    if: ${{ !cancelled() && needs.select.outputs.rt == 'true' && (needs.build.result == 'success' || needs.build.result == 'skipped') && needs.oracle-data.result == 'success' }}
     runs-on: ubuntu-24.04
     container:
       image: ${{ needs.select.outputs.image_rust }}
@@ -832,19 +745,19 @@ jobs:
           tar -xf dist/rt-trees.tar
       - uses: ./.github/actions/r-src
       - uses: ./.github/actions/rlapack-cache
-      # A4's GNU R records (builtin-diff-data): rt-ci.py's builtin
+      # A4's GNU R records (oracle-data): rt-ci.py's builtin
       # differential step compares robigo-rt's with them
       - uses: actions/cache/restore@v6
         id: bdiff
         with:
           path: .robigo/builtin-diff-data
-          key: ${{ needs.builtin-diff-data.outputs.key }}
+          key: ${{ needs.oracle-data.outputs.bdiff_key }}
       - uses: actions/download-artifact@v8
         if: steps.bdiff.outputs.cache-hit != 'true'
         with:
           name: builtin-diff-data
           path: .robigo
-      # (builtin-diff-data hands the records over as one tar)
+      # (oracle-data hands the records over as one tar)
       - name: Unpack A4's GNU R records
         if: steps.bdiff.outputs.cache-hit != 'true'
         run: tar -C .robigo -xf .robigo/builtin-diff-data.tar && rm .robigo/builtin-diff-data.tar
@@ -902,22 +815,23 @@ jobs:
             python3 scripts/corpus.py run fastr --runtime rt --jobs "$(nproc)" \
               --filter 'TestBuiltin_(paste|substr|nchar|toupper|strsplit|lapply|sapply|vapply|mapply|ifelse|sum|prod|mean|matprod|crossprod|solve|svd|eigen|chol|qr)'
 
-  # G5 track W (#1328): split into `rt-wasm-build` (runs at T=0 without waiting
-  # on `build`: wasm32-wasip1 clippy across all 9 runtime crates, WASI closure
-  # check, Wasmtime crate unit tests, and precompiled VM-only `robigo.cwasm`)
-  # and `rt-wasm` (downloads `robigo.cwasm` and `build`'s prebuilt R_HOME trees
-  # to run Wasmtime byte-for-byte conformance and corpora ratchets).
-  rt-wasm-build:
-    name: rt-wasm32-build
-    needs: select
-    if: ${{ needs.select.outputs.rt == 'true' }}
+  # G5 track W (#1328): single `rt-wasm` job running wasm32-wasip1 clippy
+  # across all 9 runtime crates, WASI dependency closure check, Wasmtime crate
+  # unit tests, building VM-only `robigo.wasm`, AOT-compiling `robigo.cwasm` on
+  # the same runner CPU, and (when `build` succeeded) running Wasmtime
+  # byte-for-byte conformance and corpora ratchets against `build`'s prebuilt
+  # R_HOME trees.
+  rt-wasm:
+    name: rt-wasm32
+    needs: [select, build]
+    if: ${{ !cancelled() && needs.select.outputs.rt == 'true' && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
     runs-on: ubuntu-24.04
     container:
       image: ${{ needs.select.outputs.image_rust }}
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
@@ -1012,45 +926,6 @@ jobs:
           target=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
           mkdir -p .robigo/bin
           cp "$target/wasm32-wasip1/quick/robigo.wasm" .robigo/bin/robigo.wasm
-      - uses: actions/upload-artifact@v7
-        with:
-          name: robigo-wasm
-          # Ship portable robigo.wasm alongside wasmtime; rt-wasm AOT-compiles
-          # .cwasm on its own runner CPU (GitHub x86_64 runners mix CPU feature
-          # sets like AVX-512 BITALG, so cross-runner .cwasm can fail to load).
-          path: |
-            .robigo/bin/robigo.wasm
-            .robigo/wasmtime/wasmtime
-          retention-days: 1
-
-  rt-wasm:
-    name: rt-wasm32
-    needs: [select, build, rt-wasm-build]
-    if: ${{ !cancelled() && needs.select.outputs.rt == 'true' && (needs.build.result == 'success' || needs.build.result == 'skipped') && needs.rt-wasm-build.result == 'success' }}
-    runs-on: ubuntu-24.04
-    container:
-      image: ${{ needs.select.outputs.image_rust }}
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        if: needs.build.result == 'success'
-        with:
-          # Separate host-only cache for `robigo-cli --test conformance` so
-          # rt-wasm-build does not compile the host harness twice on PRs or
-          # evict it from the wasm32 cache on main.
-          key: rt-wasm-conformance
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Download robigo.wasm and Wasmtime
-        if: needs.build.result == 'success'
-        uses: actions/download-artifact@v8
-        with:
-          name: robigo-wasm
-          path: .robigo
       - name: Precompile robigo.wasm for this runner's CPU
         if: needs.build.result == 'success'
         run: |
@@ -1102,7 +977,7 @@ jobs:
       - uses: ./.github/actions/setup
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          # (release-tests restores it)
+          # (perf-base restores it on a cache miss)
           shared-key: release
           # shared-key drops the Cargo.lock hash from rust-cache's key, and
           # an exact-key hit skips the save: without it the entry would
@@ -1299,36 +1174,12 @@ jobs:
           path: dist
           retention-days: 7
 
-  # The conservative stack scan's tests depend on frame layout, which
-  # differs between profiles: the test job runs them under `quick`, this job
-  # under the profile that ships (docs/ledger/core.md 2026-11-11). A job of
-  # its own, off build's critical path: nothing waits for it.
-  release-tests:
-    needs: [select, build]
-    if: ${{ !cancelled() && !failure() && needs.select.outputs.heavy == 'true' }}
-    runs-on: ubuntu-24.04
-    container:
-      image: ${{ needs.select.outputs.image_rust }}
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          shared-key: release
-          key: ${{ hashFiles('Cargo.lock') }}
-          # build saves the release dependencies; the test harnesses are
-          # compiled here
-          save-if: false
-      - name: Heap tests (release)
-        run: cargo test --release --locked -p robigo-heap
-
   # Compiling the test harnesses took 85% of this step when it ran inside
   # build at release settings, and every job below waited for it. Here they
   # build in the quick profile, and conformance tests the release binary.
+  # Also runs the release-profile robigo-heap tests (frame layout differs
+  # between profiles) and mutation fuzzing + reducer checks (reusing the same
+  # checkout, image, dist/robigo, and unpacked rt-trees.tar).
   test:
     needs: [select, build]
     if: ${{ !cancelled() && !failure() && needs.select.outputs.heavy == 'true' }}
@@ -1338,7 +1189,7 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
-    timeout-minutes: 30
+    timeout-minutes: 40
     env:
       ROBIGO_CONF_BIN: ${{ github.workspace }}/dist/robigo
       # Reuse the R_HOME database tree built for dist/robigo and unpacked from
@@ -1440,6 +1291,34 @@ jobs:
           print(bins[0])
           ' "$RUNNER_TEMP/quick-tests.jsonl")
           ROBIGO_CONF_FILTER=tests/r/serialize/bytecode_ ROBIGO_JIT=0 "$conf_bin" --exact conformance --nocapture
+      # The conservative stack scan's tests depend on frame layout, which
+      # differs between profiles: above ran them under `quick`, here under the
+      # profile that ships.
+      - name: Heap tests (release)
+        run: cargo test --release --locked -p robigo-heap
+      # Mutated scripts and RDS files must never end the process
+      # (scripts/fuzz.py). A fixed seed keeps a pull request from failing on
+      # inputs its change has nothing to do with; main explores new ones.
+      - name: Parser and unserialize
+        env:
+          FUZZ_SEED: ${{ github.event_name == 'pull_request' && '0' || github.run_id }}
+        run: |
+          status=0
+          for target in parse rds; do
+            python3 scripts/fuzz.py "$target" --seconds 60 --jobs "$(nproc)" --robigo dist/robigo --seed "$FUZZ_SEED" \
+              | tee -a "$GITHUB_STEP_SUMMARY" || status=1
+          done
+          exit $status
+      # scripts/reduce.py and the parse-tree mutator and EMI it shares with
+      # fuzz-eval, against a robigo stand-in (GNU R 4.5.0 only, no binary)
+      - name: Reducer
+        run: python3 scripts/test-reduce.py
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: fuzz-findings
+          path: .robigo/fuzz
+          if-no-files-found: ignore
 
   corpora:
     name: corpora (${{ matrix.part.group }}, ${{ matrix.part.shard }}${{ matrix.tier && format(', {0}', matrix.tier) || '' }})
@@ -1449,16 +1328,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The six small corpora take ~2 minutes of work together, as much
-        # as one job's setup took for each of them alone, so they share a
-        # job, without lengthening the run (FastR's shards take longer).
-        # `group` names the job and the artifact.
+        # Shard corpora across 2 runners: shard 1/2 runs the six small corpora
+        # (uploading corpus-small-1of1) plus FastR shard 1/2 (corpus-fastr-1of2),
+        # and shard 2/2 runs FastR shard 2/2 (corpus-fastr-2of2).
         part:
-          - { group: small, corpora: gnur-tests gnur-examples gnur-demos r-intro cran-purer capi, shard: "1/1" }
-          - { group: fastr, corpora: fastr, shard: "1/4" }
-          - { group: fastr, corpora: fastr, shard: "2/4" }
-          - { group: fastr, corpora: fastr, shard: "3/4" }
-          - { group: fastr, corpora: fastr, shard: "4/4" }
+          - { group: small+fastr, shard: "1/2", run_small: true }
+          - { group: fastr, shard: "2/2", run_small: false }
         # `vm`: the same cases in the bytecode VM without the native JIT
         # (`ROBIGO_JIT=0`), against the same ratchet: `corpus.py run --tier
         # vm`. Main only; on a pull request the VM as the top tier runs in
@@ -1485,7 +1360,7 @@ jobs:
           tar -xf dist/rt-trees.tar
       - name: Run ${{ matrix.part.group }} (${{ matrix.part.shard }}${{ matrix.tier && format(', {0}', matrix.tier) || '' }})
         env:
-          CORPORA: ${{ matrix.part.corpora }}
+          RUN_SMALL: ${{ matrix.part.run_small }}
           SHARD: ${{ matrix.part.shard }}
           TIER: ${{ matrix.tier }}
         run: |
@@ -1495,66 +1370,39 @@ jobs:
           # --net-fixture: what cases fetch from the internet is served on
           # loopback (corpora.toml's net_fixture; the container is root)
           status=0
-          for corpus in $CORPORA; do
-            python3 scripts/corpus.py run "$corpus" --shard "$SHARD" "${tier[@]}" --net-fixture \
-              --robigo dist/robigo --jobs "$(nproc)" | tee -a "$GITHUB_STEP_SUMMARY" || status=1
-          done
+          if [ "$RUN_SMALL" = "true" ]; then
+            for corpus in gnur-tests gnur-examples gnur-demos r-intro cran-purer capi; do
+              python3 scripts/corpus.py run "$corpus" --shard 1/1 "${tier[@]}" --net-fixture \
+                --robigo dist/robigo --jobs "$(nproc)" | tee -a "$GITHUB_STEP_SUMMARY" || status=1
+            done
+            if [ -d .robigo/results ]; then
+              mv .robigo/results .robigo/results-small
+            fi
+          fi
+          python3 scripts/corpus.py run fastr --shard "$SHARD" "${tier[@]}" --net-fixture \
+            --robigo dist/robigo --jobs "$(nproc)" | tee -a "$GITHUB_STEP_SUMMARY" || status=1
           exit $status
       - name: Name the results
         if: always()
-        run: echo "RESULT_NAME=corpus-${{ matrix.part.group }}-${{ matrix.part.shard }}${{ matrix.tier && format('-{0}', matrix.tier) || '' }}" | sed 's#/#of#' >> "$GITHUB_ENV"
+        run: |
+          tier_suffix="${{ matrix.tier && format('-{0}', matrix.tier) || '' }}"
+          shard_tag=$(printf '%s' "${{ matrix.part.shard }}" | sed 's#/#of#')
+          echo "SMALL_RESULT_NAME=corpus-small-1of1${tier_suffix}" >> "$GITHUB_ENV"
+          echo "FASTR_RESULT_NAME=corpus-fastr-${shard_tag}${tier_suffix}" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v7
+        if: always() && matrix.part.run_small
+        with:
+          name: ${{ env.SMALL_RESULT_NAME }}
+          path: .robigo/results-small/
+          if-no-files-found: ignore
+          retention-days: 14
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: ${{ env.RESULT_NAME }}
+          name: ${{ env.FASTR_RESULT_NAME }}
           path: .robigo/results/
+          if-no-files-found: ignore
           retention-days: 14
-
-  # Mutated scripts and RDS files must never end the process
-  # (scripts/fuzz.py). A fixed seed keeps a pull request from failing on
-  # inputs its change has nothing to do with; main explores new ones.
-  fuzz:
-    needs: [select, build]
-    if: ${{ !cancelled() && !failure() && needs.select.outputs.heavy == 'true' }}
-    runs-on: ubuntu-24.04
-    # A run takes ~3 min: stop a hang long before GitHub's 6 h cap.
-    timeout-minutes: 20
-    container:
-      image: ${{ needs.select.outputs.image_base }}
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup
-        with:
-          rust: "false"
-      - uses: actions/download-artifact@v8
-        with:
-          name: robigo
-          path: dist
-      - run: |
-          chmod +x dist/robigo
-          tar -xf dist/rt-trees.tar
-      - name: Parser and unserialize
-        env:
-          FUZZ_SEED: ${{ github.event_name == 'pull_request' && '0' || github.run_id }}
-        run: |
-          status=0
-          for target in parse rds; do
-            python3 scripts/fuzz.py "$target" --seconds 60 --jobs "$(nproc)" --robigo dist/robigo --seed "$FUZZ_SEED" \
-              | tee -a "$GITHUB_STEP_SUMMARY" || status=1
-          done
-          exit $status
-      # scripts/reduce.py and the parse-tree mutator and EMI it shares with
-      # fuzz-eval, against a robigo stand-in (GNU R 4.5.0 only, no binary)
-      - name: Reducer
-        run: python3 scripts/test-reduce.py
-      - uses: actions/upload-artifact@v7
-        if: failure()
-        with:
-          name: fuzz-findings
-          path: .robigo/fuzz
 
   # CRAN packages with compiled code (tests/cran/packages.tsv), installed
   # from source with `robigo CMD INSTALL` against G3's R_HOME (.robigo/rt-home-db)
@@ -1722,10 +1570,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Shard pull-request perf 3 ways in parallel (~3x faster wall time,
+        # Shard pull-request perf 2 ways in parallel (~2x faster wall time,
         # including on GNU R cache misses); main runs 1/1 so perf-main and
         # progress keep one unified perf.json.
-        shard: ${{ fromJSON(github.event_name == 'pull_request' && '["1/3", "2/3", "3/3"]' || '["1/1"]') }}
+        shard: ${{ fromJSON(github.event_name == 'pull_request' && '["1/2", "2/2"]' || '["1/1"]') }}
     container:
       image: ${{ needs.select.outputs.image_oracle_4_6_2 }}
       credentials:
@@ -1882,7 +1730,7 @@ jobs:
             --base-checkout "$PWD/base-checkout" --checkout "$PWD/dist-checkout" | tee -a "$GITHUB_STEP_SUMMARY"
       # what an instruction count does not show (stalls, the kernel's time):
       # small programs timed against GNU R, each under a ceiling. Run once per
-      # run (shard 1/3 on pull requests, 1/1 on main) rather than 3x redundantly.
+      # run (shard 1/2 on pull requests, 1/1 on main) rather than 2x redundantly.
       - name: Wall time against GNU R
         if: startsWith(matrix.shard, '1/')
         run: |
@@ -1935,16 +1783,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Shard pull-request M1 bars 3 ways in parallel (~3x faster critical-path
-        # wall time; main runs 1/1 for one unified summary table).
-        shard: ${{ fromJSON(github.event_name == 'pull_request' && '["1/3", "2/3", "3/3"]' || '["1/1"]') }}
+        # Shard pull-request M1 bars 2 ways in parallel (shard 1/2 runs the
+        # unit/overlayfs tests + half the bars; shard 2/2 runs the other half +
+        # startup measurements). Main runs 1/1 for one unified summary table.
+        shard: ${{ fromJSON(github.event_name == 'pull_request' && '["1/2", "2/2"]' || '["1/1"]') }}
     container:
       image: ${{ needs.select.outputs.image_oracle_4_6_2 }}
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
       options: --security-opt seccomp=unconfined
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - name: valgrind
@@ -1982,8 +1831,7 @@ jobs:
           echo "CPU: $model, signature $sig; ${pkgs% }; oracle image $IMAGE" | tee -a "$GITHUB_STEP_SUMMARY"
           # rt-gnur-2: the rival is GNU R's literal default build (the lead's
           # F2, docs/ledger/g3/2026-11-17-a0b-stock-rival.md), not the image's;
-          # rt-gnur-3: churn.R starts with a full collection (m1-bars.toml);
-          # keep byte-identical with perf-rt-starts' restore key below
+          # rt-gnur-3: churn.R starts with a full collection (m1-bars.toml)
           echo "key=rt-gnur-3-$image-$sig-$(printf '%s' "$pkgs" | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
           echo "image=$image" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v6
@@ -2031,7 +1879,7 @@ jobs:
         env:
           PERF_RT_SHARD: ${{ matrix.shard }}
         run: |
-          if [ "$PERF_RT_SHARD" = "1/1" ] || [ "$PERF_RT_SHARD" = "1/3" ]; then
+          if [ "$PERF_RT_SHARD" = "1/1" ] || [ "$PERF_RT_SHARD" = "1/2" ]; then
             python3 scripts/test-perf-rt-bars.py
             # (the overlayfs tests must run here, on the container's layer)
             ROBIGO_TEST_OVERLAY=1 python3 scripts/test-rss.py
@@ -2045,66 +1893,14 @@ jobs:
           fi
           # (rt-bars' --boot: the rows' boot for both binaries, the default
           # boot's since the flip; each binary boots the trees packed for it
-          # by `build` / `perf-base`, as in `perf-rt-starts`)
+          # by `build` / `perf-base`, as in `Starts` below)
           python3 scripts/perf.py rt-bars --cold --shard "$PERF_RT_SHARD" --robigo-rt dist/robigo --trees dist/rt-trees.tar "${main_flag[@]}" \
             --gnur rt-gnur.json --boot rdb --cycles --jobs "$(nproc)" | tee -a "$GITHUB_STEP_SUMMARY"
-
-  # Startup measurements ([[startup]] of m1-bars.toml): runs in parallel with
-  # `perf-rt` on the same `build` and `perf-base` artifacts. Restores the
-  # cached `rt-gnur.json` for report-only GNU R numbers when present without
-  # rebuilding GNU R on a cache miss (`perf-rt` populates the cache).
-  perf-rt-starts:
-    needs: [select, build, perf-base]
-    if: ${{ !cancelled() && !failure() && needs.select.outputs.heavy == 'true' }}
-    runs-on: ubuntu-24.04
-    container:
-      image: ${{ needs.select.outputs.image_oracle_4_6_2 }}
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-      options: --security-opt seccomp=unconfined
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-      - name: valgrind
-        run: |
-          export DEBIAN_FRONTEND=noninteractive
-          apt-get update -qq
-          apt-get install -y -qq --no-install-recommends valgrind > /dev/null
-          valgrind --version
-      - uses: actions/download-artifact@v8
-        with:
-          name: robigo
-          path: dist
-      - uses: actions/download-artifact@v8
-        # pull requests only (matches perf-base / perf-rt): on a manual dispatch
-        # to a branch perf-base does not run, so the --main comparison is skipped
-        if: github.event_name == 'pull_request'
-        with:
-          name: robigo-base
-          path: base
-      - name: The runner's CPU
-        id: cpu
-        env:
-          IMAGE: ${{ needs.select.outputs.image_oracle_4_6_2 }}
-        run: |
-          chmod +x dist/robigo
-          if [ -f base/robigo ]; then chmod +x base/robigo; fi
-          sig=$(python3 -c 'import sys; sys.path.insert(0, "scripts"); import perf; print(perf.cpu_signature()[1])')
-          model=$(python3 -c 'import sys; sys.path.insert(0, "scripts"); import perf; print(perf.cpu_signature()[0])')
-          pkgs=$(dpkg-query -W -f '${Package}=${Version} ' libc6 valgrind)
-          image=$(printf '%s' "$IMAGE" | sha256sum | cut -c1-16)
-          echo "CPU: $model, signature $sig; ${pkgs% }; oracle image $IMAGE" | tee -a "$GITHUB_STEP_SUMMARY"
-          # Must stay byte-identical to perf-rt's key inputs (valgrind install,
-          # pkgs/image/sig above, and hashFiles below): any drift silently
-          # restores nothing and rt-starts runs without GNU R numbers.
-          echo "key=rt-gnur-3-$image-$sig-$(printf '%s' "$pkgs" | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache/restore@v6
-        id: gnur
-        with:
-          path: rt-gnur.json
-          key: ${{ steps.cpu.outputs.key }}-${{ hashFiles('benchmarks/rt/calls-rows.toml', 'benchmarks/rt/capi/*.c', 'benchmarks/rt/m1-bars.toml', 'benchmarks/rt/mem/*.R', 'benchmarks/suite/binarytrees.R', 'scripts/idiom-vs-r.py', 'scripts/rss.py', 'scripts/perf.py', 'scripts/perf_suite.py', 'scripts/rt-startup.py', 'scripts/gnur-stock.sh', 'scripts/r-src.sh') }}
+      # Startup measurements ([[startup]] of m1-bars.toml): run once per run
+      # (shard 2/2 on pull requests, 1/1 on main), reusing the same `build`,
+      # `perf-base`, and `rt-gnur.json` cache already restored above.
       - name: Starts
+        if: matrix.shard == '1/1' || matrix.shard == '2/2'
         run: |
           python3 scripts/test-rt-startup.py
           # the trees rt-starts unpacks, on the workspace's bind mount:
@@ -2137,7 +1933,7 @@ jobs:
   check:
     name: Check
     if: ${{ always() }}
-    needs: [select, lint, miri, rdb-data, builtin-diff-data, rt, rt-crate-modes, rt-jit, rt-crate-torture, rt-start-torture, rt-gctorture, rt-gctorture-move, rt-feature-builds, rt-no-jit, rt-builtin-diff, rt-debug-assertions, rt-debug-assertions-crates, rt-release-crate-tests, rt-arm, rt-wasm-build, rt-wasm, build, perf-base, release-tests, test, corpora, fuzz, cran, package-gate, perf, perf-rt, perf-rt-starts]
+    needs: [select, lint, miri, oracle-data, rt, rt-crate-modes, rt-crate-torture, rt-start-torture, rt-gctorture, rt-gctorture-move, rt-feature-builds, rt-no-jit, rt-builtin-diff, rt-debug-assertions, rt-release-crate-tests, rt-arm, rt-wasm, build, perf-base, test, corpora, cran, package-gate, perf, perf-rt]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
