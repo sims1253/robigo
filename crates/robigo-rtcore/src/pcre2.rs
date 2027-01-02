@@ -7,9 +7,11 @@
 //! vector. Each matcher owns its own offsets, including on re-entry.
 //!
 //! What makes the interface safe is [`Subject`]: PCRE2 skips its UTF-8 check
-//! of the subject (`PCRE2_NO_UTF_CHECK`, O(length) on every match) for
-//! [`Subject::Utf8`] and validated [`Subject::Utf8Bytes`] suffixes (matching
-//! GNU R's `grep.c:818,2329,2371,2826`), and checks anything else itself.
+//! of the subject (`PCRE2_NO_UTF_CHECK`, O(length) on every match) only for
+//! [`Subject::Utf8`], whose `&str` invariant guarantees the whole buffer is
+//! valid UTF-8 starting at a character boundary (including when matching from
+//! a mid-character `start` offset, matching GNU R's `grep.c:818,2329,2371,2826`),
+//! and checks anything else itself.
 #![allow(unsafe_code)]
 
 use pcre2_sys::*;
@@ -213,20 +215,10 @@ pub enum Subject<'a> {
     Bytes(&'a [u8]),
     /// Valid UTF-8, which PCRE2 need not check again (including when matched
     /// from an arbitrary byte offset inside a character, matching GNU R
-    /// `grep.c:2329,2371,2826`).
+    /// `grep.c:818,2329,2371,2826`). Because `&str` always begins on a valid
+    /// UTF-8 character boundary and ends with complete sequences, `BACKCHAR`,
+    /// `OP_REVERSE`, and `OP_VREVERSE` always stay within `[subject, end)`.
     Utf8(&'a str),
-    /// A byte slice from a UTF-8 subject starting at a possibly
-    /// non-character-boundary byte offset (e.g. from [`Subject::tail`],
-    /// matching GNU R's `strsplit` in `grep.c:818,863,893`).
-    Utf8Bytes(&'a [u8]),
-}
-
-/// Whether `b` is a byte suffix of a valid UTF-8 string (0..=3 leading
-/// continuation bytes `0x80..=0xBF` followed by valid UTF-8).
-#[inline]
-fn is_utf8_tail(b: &[u8]) -> bool {
-    let skip = b.iter().take(3).take_while(|&&c| c & 0xc0 == 0x80).count();
-    std::str::from_utf8(&b[skip..]).is_ok()
 }
 
 impl<'a> Subject<'a> {
@@ -234,25 +226,41 @@ impl<'a> Subject<'a> {
         match self {
             Subject::Bytes(b) => b,
             Subject::Utf8(s) => s.as_bytes(),
-            Subject::Utf8Bytes(b) => b,
         }
     }
 
     pub fn is_utf8(self) -> bool {
-        matches!(self, Subject::Utf8(_) | Subject::Utf8Bytes(_))
+        matches!(self, Subject::Utf8(_))
     }
 
-    /// The subject from byte `start` on, or `None` if `start` is past its end.
-    /// For [`Subject::Utf8`], a `start` inside a UTF-8 character yields
-    /// [`Subject::Utf8Bytes`], matching GNU R `grep.c:818,863,893`.
+    /// The subject from byte `start` on, or `None` if `start` is past its end
+    /// or inside a UTF-8 character.
     pub fn tail(self, start: usize) -> Option<Subject<'a>> {
         match self {
             Subject::Bytes(b) => b.get(start..).map(Subject::Bytes),
-            Subject::Utf8(s) => match s.get(start..) {
-                Some(t) => Some(Subject::Utf8(t)),
-                None => s.as_bytes().get(start..).map(Subject::Utf8Bytes),
-            },
-            Subject::Utf8Bytes(b) => b.get(start..).map(Subject::Utf8Bytes),
+            Subject::Utf8(s) => s.get(start..).map(Subject::Utf8),
+        }
+    }
+
+    /// A valid slice of `self` starting at or before byte `start`, paired with
+    /// the byte offset of `start` within that slice. When `self` is
+    /// [`Subject::Utf8`] and `start` falls inside a UTF-8 character, the slice
+    /// begins at that character's lead byte so byte 0 is always a valid UTF-8
+    /// boundary for `PCRE2_NO_UTF_CHECK` (`BACKCHAR`/`OP_VREVERSE` safety).
+    /// Returns `None` if `start` is past the end.
+    pub fn slice_from(self, start: usize) -> Option<(Subject<'a>, usize)> {
+        match self {
+            Subject::Bytes(b) => b.get(start..).map(|t| (Subject::Bytes(t), 0)),
+            Subject::Utf8(s) => {
+                if start > s.len() {
+                    return None;
+                }
+                let mut base = start;
+                while base > 0 && !s.is_char_boundary(base) {
+                    base -= 1;
+                }
+                Some((Subject::Utf8(&s[base..]), start - base))
+            }
         }
     }
 }
@@ -278,47 +286,19 @@ impl Matcher<'_> {
     /// `pcre2_match(re, subject, len, start, options, ...)`: whether it matched,
     /// with the offsets then in [`Matcher::get`]. A `start` past the end is
     /// PCRE2's error for it (`PCRE2_ERROR_BADOFFSET`). Passes
-    /// `PCRE2_NO_UTF_CHECK` for [`Subject::Utf8`] and valid UTF-8 tails in
-    /// [`Subject::Utf8Bytes`], matching GNU R `grep.c:818,2329,2371,2826`.
+    /// `PCRE2_NO_UTF_CHECK` for [`Subject::Utf8`], matching GNU R
+    /// `grep.c:818,2329,2371,2826`.
     #[inline]
     pub fn match_at(&mut self, subject: Subject<'_>, start: usize, notbol: bool) -> Result<bool, Error> {
         let mut options = if notbol { PCRE2_NOTBOL } else { 0 };
+        if matches!(subject, Subject::Utf8(_)) {
+            // R: grep.c:818,2329,2371,2826 — `s` is valid UTF-8, so byte 0 is
+            // never a continuation byte (bounding `BACKCHAR`/`OP_VREVERSE`/
+            // `OP_REVERSE` at `start_subject`) and no lead byte is truncated at
+            // `end_subject`.
+            options |= PCRE2_NO_UTF_CHECK;
+        }
         let bytes = subject.as_bytes();
-        let mut guarded: Vec<u8> = Vec::new();
-        let ptr = match subject {
-            Subject::Bytes(_) => input_ptr(bytes),
-            Subject::Utf8(_) => {
-                // R: grep.c:2329,2371,2826 — `s` is valid UTF-8, so byte 0 is
-                // never a continuation byte (bounding `BACKCHAR`) and no lead
-                // byte is truncated at `end_subject`.
-                options |= PCRE2_NO_UTF_CHECK;
-                input_ptr(bytes)
-            }
-            Subject::Utf8Bytes(b) => {
-                if is_utf8_tail(b) {
-                    options |= PCRE2_NO_UTF_CHECK;
-                    if b.first().is_some_and(|&c| c & 0xc0 == 0x80) {
-                        // Cold path (`strsplit` after `\C` landing mid-character):
-                        // PCRE2's `BACKCHAR` macro scans backwards while
-                        // `(*eptr & 0xc0) == 0x80`, assuming byte 0 is not a
-                        // continuation byte. Prepend a NUL guard byte and pass
-                        // `guard[1..]` so `start_subject` is still `b[0]`
-                        // (preserving `^`/`\A` and 0-based ovector offsets) while
-                        // any `BACKCHAR` step stops inside the live allocation at
-                        // `guard[0]`.
-                        guarded.reserve_exact(1 + b.len());
-                        guarded.push(0);
-                        guarded.extend_from_slice(b);
-                        // SAFETY: `guarded.len() == 1 + b.len() >= 2`.
-                        unsafe { guarded.as_ptr().add(1) }
-                    } else {
-                        input_ptr(b)
-                    }
-                } else {
-                    input_ptr(b)
-                }
-            }
-        };
         let context = self.context.map_or(ptr::null_mut(), |c| c.context.as_ptr());
         self.groups = 0;
         // SAFETY: the matcher borrows the compiled code and optional context
@@ -327,15 +307,21 @@ impl Matcher<'_> {
         // for this call even if another matcher exists. PCRE2 checks `start`
         // against the explicit byte length (`bytes.len()`) before reading the
         // subject (embedded NULs are data). `PCRE2_NO_UTF_CHECK` is set only
-        // when every lead byte in `bytes` has all its continuation bytes inside
-        // `bytes` and a non-continuation byte bounds `BACKCHAR` within the
-        // allocation. Match data can retain the subject pointer, but we only
-        // read the offsets, never use substring APIs or request
-        // `PCRE2_COPY_MATCHED_SUBJECT`.
+        // for `Subject::Utf8(&str)`, whose entire buffer is valid UTF-8
+        // starting on a character boundary. Match data can retain the subject
+        // pointer, but we only read the offsets, never use substring APIs or
+        // request `PCRE2_COPY_MATCHED_SUBJECT`.
         let rc = unsafe {
-            pcre2_match_8(self.re.code.as_ptr(), ptr, bytes.len(), start, options, self.data.as_ptr(), context)
+            pcre2_match_8(
+                self.re.code.as_ptr(),
+                input_ptr(bytes),
+                bytes.len(),
+                start,
+                options,
+                self.data.as_ptr(),
+                context,
+            )
         };
-        drop(guarded);
         match rc {
             PCRE2_ERROR_NOMATCH => Ok(false),
             _ if rc > 0 => {
@@ -397,16 +383,20 @@ mod tests {
         // not a `str`, so PCRE2 checks it
         let bad = Subject::Bytes(b"a\xff");
         assert!(m.match_at(bad, 0, false).is_err());
-        // truncated UTF-8 in Utf8Bytes is not a valid UTF-8 tail, so PCRE2 checks it
-        assert!(m.match_at(Subject::Utf8Bytes(b"\xf0"), 0, false).is_err());
         // past the end is still an error even with PCRE2_NO_UTF_CHECK
         let s = Subject::Utf8("\u{e9}a");
         assert!(m.match_at(s, 4, false).is_err());
         assert_eq!(m.get(0), None);
         assert_eq!(m.match_at(s, 2, false), Ok(true));
         assert_eq!(m.get(0), Some((2, 3)));
+        assert!(s.tail(1).is_none());
         assert!(s.tail(4).is_none());
         assert_eq!(s.tail(2).unwrap().as_bytes(), b"a");
+        assert!(s.slice_from(4).is_none());
+        let (mid, off) = s.slice_from(1).unwrap();
+        assert_eq!((mid.as_bytes(), off), ("\u{e9}a".as_bytes(), 1));
+        let (boundary, off) = s.slice_from(2).unwrap();
+        assert_eq!((boundary.as_bytes(), off), (b"a".as_slice(), 0));
         // a pattern can turn UTF mode on itself
         assert!(
             compile(b"(*UTF).", false).matcher(Some(&context)).match_at(Subject::Bytes(b"\xff"), 0, false).is_err()
@@ -417,6 +407,7 @@ mod tests {
     fn utf8_mid_character_offsets_and_tails_match_gnur() {
         let context = MatchContext::new(STACK);
         let s = Subject::Utf8("\u{e9}a"); // [0xC3, 0xA9, 0x61]
+        let s3 = Subject::Utf8("\u{20ac}a"); // [0xE2, 0x82, 0xAC, 0x61]
 
         // gregexpr("", "\u00e9a", perl = TRUE): empty matches at byte offsets 0, 1, 2
         let re_empty = compile(b"", true);
@@ -439,22 +430,41 @@ mod tests {
         assert_eq!(m.match_at(s, 2, true), Ok(true));
         assert_eq!(m.get(0), Some((2, 3)));
 
-        // strsplit("\u00e9a", "\\C", perl = TRUE): sliced Utf8Bytes tail at mid-character offset
-        let tail1 = s.tail(1).expect("mid-character tail");
-        assert!(matches!(tail1, Subject::Utf8Bytes(b) if b == [0xa9, b'a']));
+        // strsplit("\u00e9a", "\\C", perl = TRUE): slice_from keeps a valid UTF-8
+        // lead byte at byte 0 and passes the mid-character byte offset to PCRE2.
+        let (tail1, off1) = s.slice_from(1).expect("mid-character slice");
         assert!(tail1.is_utf8());
-        assert_eq!(m.match_at(tail1, 0, false), Ok(true));
-        assert_eq!(m.get(0), Some((0, 1)));
-        let tail2 = tail1.tail(1).expect("sub-tail");
-        assert_eq!(tail2.as_bytes(), b"a");
-        assert_eq!(m.match_at(tail2, 0, false), Ok(true));
+        assert_eq!((tail1.as_bytes(), off1), ("\u{e9}a".as_bytes(), 1));
+        assert_eq!(m.match_at(tail1, off1, false), Ok(true));
+        assert_eq!(m.get(0), Some((1, 2)));
+        let (tail2, off2) = s.slice_from(2).expect("char-boundary slice");
+        assert_eq!((tail2.as_bytes(), off2), (b"a".as_slice(), 0));
+        assert_eq!(m.match_at(tail2, off2, false), Ok(true));
         assert_eq!(m.get(0), Some((0, 1)));
 
-        // Backtracking on a Utf8Bytes tail starting at a continuation byte must not under-read
-        let re_bt = compile(b"(?:.*b)|\\C", true);
-        let mut m = re_bt.matcher(Some(&context));
-        assert_eq!(m.match_at(Subject::Utf8Bytes(&[0x82, 0xac, b'a']), 0, false), Ok(true));
-        assert_eq!(m.get(0), Some((0, 1)));
+        // Regression: variable-length lookbehind (OP_VREVERSE), fixed lookbehind
+        // (OP_REVERSE), and word boundaries (\b/\B) at mid-character offsets must
+        // stay within the valid UTF-8 buffer without underflowing or seeing a
+        // synthetic NUL byte.
+        for pat in [b"\\C(?<=.{0,3})|\\C".as_slice(), b"\\C(?<=.)|\\C", b"\\C\\b|\\C", b"\\C\\B|\\C"] {
+            let re = compile(pat, true);
+            let mut m = re.matcher(Some(&context));
+            for (subj, start) in [(s, 1usize), (s3, 1), (s3, 2)] {
+                let (tail, off) = subj.slice_from(start).unwrap();
+                assert_eq!(m.match_at(tail, off, false), Ok(true));
+                assert_eq!(m.get(0), Some((off, off + 1)));
+            }
+        }
+
+        // Same lookbehind / boundary assertions on JIT-compiled patterns (no `\C`)
+        for pat in [b"(?<=.{0,3})".as_slice(), b"(?<=.)", b"\\b", b"\\X"] {
+            let re = compile(pat, true);
+            let mut m = re.matcher(Some(&context));
+            for (subj, start) in [(s, 1usize), (s3, 1), (s3, 2)] {
+                let (tail, off) = subj.slice_from(start).unwrap();
+                assert!(m.match_at(tail, off, false).is_ok());
+            }
+        }
     }
 
     #[test]

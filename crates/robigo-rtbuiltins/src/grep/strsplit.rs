@@ -431,15 +431,21 @@ fn split_perl(
         let mut p = 0;
         // each match on the rest of the string, without PCRE2_NOTBOL
         while p < buf.len() {
-            let tail = subject.tail(p).expect("robigo: p < buf.len()");
-            let rest = tail.as_bytes();
-            match pm.match_at(tail, 0, false) {
+            // Keep byte 0 of UTF-8 slices on a character boundary so PCRE2's
+            // `PCRE2_NO_UTF_CHECK` (`BACKCHAR`/`OP_VREVERSE`) stays sound even
+            // when a prior `\C` match left `p` inside a multibyte character.
+            let (tail, offset) = subject.slice_from(p).expect("robigo: p < buf.len()");
+            let rest = &tail.as_bytes()[offset..];
+            match pm.match_at(tail, offset, false) {
                 Ok(true) => {
                     let (so, eo) = pm.get(0).expect("robigo: a match has offsets");
-                    if eo > 0 {
+                    debug_assert!(so >= offset && eo >= offset);
+                    let rel_so = so.saturating_sub(offset);
+                    let rel_eo = eo.saturating_sub(offset);
+                    if rel_eo > 0 {
                         // Match was non-empty.
-                        t.push(p..p + so);
-                        p += eo;
+                        t.push(p..p + rel_so);
+                        p += rel_eo;
                     } else {
                         // Match was empty: the next character.
                         // Only use_UTF8 input has been validated as UTF-8.
@@ -591,4 +597,67 @@ fn split_bytes(
         ans[i] = Some(Pieces::from_input(buf, t, enc));
     }
     Ok(())
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    use super::{Mode, Pcre, Report, split_perl, strings};
+    use robigo_rtcore::{Char, Encoding, OwnedIsolate};
+
+    fn run_split_perl(input: &str, split: &str) -> Vec<Vec<u8>> {
+        let mut iso = OwnedIsolate::new();
+        let cx = iso.cx();
+        Pcre::ensure_cache(cx);
+        let mode = Mode {
+            fixed: false,
+            perl: true,
+            use_bytes: false,
+            use_utf8: true,
+            have_bytes_input: false,
+            loc: cx.locale(),
+        };
+        cx.scope(|cx, s| {
+            let pair = s
+                .capture(cx, |cx, out| {
+                    cx.build(out, |cx| {
+                        let mut v = cx.alloc_vector::<Char<'_>>(2)?;
+                        let x_ch = cx.mk_char(input.as_bytes(), Encoding::Utf8)?;
+                        let tok_ch = cx.mk_char(split.as_bytes(), Encoding::Utf8)?;
+                        v.set(0, x_ch);
+                        v.set(1, tok_ch);
+                        Ok(v.finish().into())
+                    })
+                })
+                .unwrap();
+            let sv = strings(pair.bind(cx));
+            let xi = sv.get(0);
+            let tok = sv.get(1);
+            let xs = [xi];
+            let mut ans = vec![None];
+            let mut rep = Report::default();
+            split_perl(cx, &mode, tok, 0, &xs, 0..1, &mut ans, &mut rep).unwrap();
+            assert!(rep.warnings().is_empty(), "unexpected warnings: {:?}", rep.warnings());
+            let pieces = ans[0].as_ref().unwrap();
+            let bytes = pieces.bytes(xi);
+            pieces.ranges.iter().map(|r| bytes[r.clone()].to_vec()).collect()
+        })
+    }
+
+    #[test]
+    fn split_perl_mid_character_lookbehind_and_boundaries() {
+        // Basic mid-character split via `\C`
+        assert_eq!(run_split_perl("\u{e9}a", "\\C"), vec![b"".to_vec(), b"".to_vec(), b"".to_vec()]);
+        // Regression: OP_VREVERSE variable lookbehind after `\C` mid-character split
+        assert_eq!(run_split_perl("\u{e9}a", "\\C(?<=.{0,3})|\\C"), vec![b"".to_vec(), b"".to_vec(), b"".to_vec()]);
+        assert_eq!(
+            run_split_perl("\u{20ac}a", "\\C(?<=.{0,3})|\\C"),
+            vec![b"".to_vec(), b"".to_vec(), b"".to_vec(), b"".to_vec()]
+        );
+        // Fixed lookbehind (OP_REVERSE) and word boundaries (\b) after `\C`
+        assert_eq!(run_split_perl("\u{e9}a", "\\C(?<=.)|\\C"), vec![b"".to_vec(), b"".to_vec(), b"".to_vec()]);
+        assert_eq!(run_split_perl("\u{e9}a", "\\C\\b|\\C"), vec![b"".to_vec(), b"".to_vec(), b"".to_vec()]);
+        // Char-boundary `^` and empty splits remain unchanged
+        assert_eq!(run_split_perl("\u{e9}a", "^"), vec!["\u{e9}".as_bytes().to_vec(), b"a".to_vec()]);
+        assert_eq!(run_split_perl("\u{e9}a", ""), vec!["\u{e9}".as_bytes().to_vec(), b"a".to_vec()]);
+    }
 }

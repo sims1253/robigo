@@ -55,6 +55,11 @@ pub(crate) struct Report {
 }
 
 impl Report {
+    #[cfg(test)]
+    pub(crate) fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
     pub(crate) fn warn(&mut self, msg: impl Into<String>) {
         self.warnings.push(msg.into());
     }
