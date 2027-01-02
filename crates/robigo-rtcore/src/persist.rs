@@ -333,7 +333,8 @@ impl Cx {
         for (ext_box, vt) in exts.iter().zip(ext_metas.iter()) {
             let Some(tag) = vt.tag else { continue };
             let start = body_enc.bytes().len();
-            (vt.encode)(ext_box.as_ref(), &mut body_enc);
+            // SAFETY: `&mut Cx` guarantees no `ext_mut` reference is live.
+            (vt.encode)(unsafe { ext_box.as_ref() }, &mut body_enc);
             let end = body_enc.bytes().len();
             ext_spans.push((tag, start, end));
         }
@@ -478,13 +479,15 @@ pub fn diff_isolates(
     let mut map_a: HashMap<&'static str, (&dyn Any, &'static ExtVtable)> = HashMap::new();
     for (e, m) in exts_a.iter().zip(metas_a.iter()) {
         if let Some(tag) = m.tag {
-            map_a.insert(tag, (e.as_ref(), *m));
+            // SAFETY: shared `&Cx` guarantees no `ext_mut` reference is live.
+            map_a.insert(tag, (unsafe { e.as_ref() }, *m));
         }
     }
     let mut map_b: HashMap<&'static str, (&dyn Any, &'static ExtVtable)> = HashMap::new();
     for (e, m) in exts_b.iter().zip(metas_b.iter()) {
         if let Some(tag) = m.tag {
-            map_b.insert(tag, (e.as_ref(), *m));
+            // SAFETY: shared `&Cx` guarantees no `ext_mut` reference is live.
+            map_b.insert(tag, (unsafe { e.as_ref() }, *m));
         }
     }
     let mut all_tags: Vec<&'static str> = map_a.keys().chain(map_b.keys()).copied().collect();

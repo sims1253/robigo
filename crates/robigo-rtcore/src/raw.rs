@@ -34,6 +34,16 @@ impl Cx {
         unsafe { self.iso().ext_mut::<T>() }
     }
 
+    /// Return the extension of type `T`, installing `init()` first if absent.
+    /// Single table lookup on the already-installed fast path.
+    #[inline]
+    pub fn ext_or_init<T: crate::PersistExt>(&mut self, init: impl FnOnce() -> T) -> &T {
+        // SAFETY: `&mut Cx` ends every `&Cx` borrow, so no reference returned
+        // by `ext` or `ext_mut` is live, and the returned `&T` borrows `self`
+        // for the caller's lifetime.
+        unsafe { self.iso().ext_or_init(init) }
+    }
+
     /// Install the evaluator's per-isolate state (replacing any). It may hold
     /// objects only through roots of this isolate (`Global`s) or immortal
     /// ones (symbols), and is dropped with the isolate. Every extension type
@@ -42,7 +52,7 @@ impl Cx {
     pub fn set_ext<T: crate::PersistExt>(&mut self, v: T) {
         // SAFETY: `&mut Cx` ends every `&Cx` borrow, so no reference returned
         // by `ext` is live.
-        unsafe { self.iso().set_ext(Box::new(v)) }
+        let _ = unsafe { self.iso().set_ext(Box::new(v)) };
     }
 
     pub fn weak_refs_raw(&self) -> Vec<Sexp> {

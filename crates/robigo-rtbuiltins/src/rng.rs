@@ -16,10 +16,7 @@ const N01_DEFAULT: N01Kind = N01Kind::Inversion;
 const SAMPLE_DEFAULT: SampleKind = SampleKind::Rejection;
 
 fn state(cx: &mut Cx) -> &Rc<RefCell<Rng>> {
-    if cx.ext::<RngState>().is_none() {
-        cx.set_ext(RngState(Rc::default()));
-    }
-    &cx.ext::<RngState>().unwrap().0
+    &cx.ext_or_init(|| RngState(Rc::default())).0
 }
 
 pub fn with_rng<R>(cx: &mut Cx, f: impl FnOnce(&mut Rng) -> R) -> R {

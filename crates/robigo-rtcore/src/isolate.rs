@@ -164,16 +164,52 @@ pub enum FormalEntryState {
     Value,
 }
 
-const EXT_PLACES: usize = 64;
+const EXT_PLACES: usize = 256;
+const EXT_MASK: usize = EXT_PLACES - 1;
 
-type ExtTable = [Option<(std::any::TypeId, *const ())>; EXT_PLACES];
+/// Owned type-erased extension stored as a raw pointer (`Box::into_raw`) so
+/// cached `NonNull<()>` entries in `ext_table`/`ext_index` share a single
+/// `SharedReadWrite` provenance across `ext`, `ext_mut`, and persistence
+/// reads without `Box` retagging invalidating them under Stacked Borrows.
+pub(crate) struct ExtBox(NonNull<dyn std::any::Any>);
+
+impl ExtBox {
+    fn new<T: 'static>(v: Box<T>) -> Self {
+        let raw: *mut dyn std::any::Any = Box::into_raw(v);
+        // SAFETY: `Box::into_raw` always returns a non-null pointer.
+        ExtBox(unsafe { NonNull::new_unchecked(raw) })
+    }
+
+    #[inline(always)]
+    fn data_ptr(&self) -> NonNull<()> {
+        self.0.cast::<()>()
+    }
+
+    /// # Safety
+    /// No `&mut` reference to this extension (e.g. from [`Isolate::ext_mut`])
+    /// is live.
+    pub(crate) unsafe fn as_ref(&self) -> &dyn std::any::Any {
+        // SAFETY: owned until `Drop`, and caller guarantees no `&mut` borrow.
+        unsafe { self.0.as_ref() }
+    }
+}
+
+impl Drop for ExtBox {
+    fn drop(&mut self) {
+        // SAFETY: created by `Box::into_raw` in `ExtBox::new` and dropped once.
+        unsafe { drop(Box::from_raw(self.0.as_ptr())) };
+    }
+}
+
+type ExtEntry = Option<(std::any::TypeId, NonNull<()>)>;
+type ExtTable = [ExtEntry; EXT_PLACES];
 
 fn no_ext_table() -> UnsafeCell<ExtTable> {
     UnsafeCell::new([None; EXT_PLACES])
 }
 
-/// A type's place in `Isolate::ext_table`: the last bits of its id, which is
-/// a hash already (a constant where the type is known).
+/// A type's starting slot in `Isolate::ext_table`: the low bits of its id,
+/// which is a hash already (constant-folded where the type is known).
 #[inline(always)]
 fn ext_place(t: std::any::TypeId) -> usize {
     struct Last(u64);
@@ -192,7 +228,7 @@ fn ext_place(t: std::any::TypeId) -> usize {
     }
     let mut h = Last(0);
     std::hash::Hash::hash(&t, &mut h);
-    std::hash::Hasher::finish(&h) as usize % EXT_PLACES
+    std::hash::Hasher::finish(&h) as usize & EXT_MASK
 }
 
 #[derive(Persist)]
@@ -231,15 +267,18 @@ pub struct Isolate {
     /// holds no object except through roots of this isolate (`Global`s,
     /// immortal symbols): dropped with the isolate ([`Cx::ext`]).
     #[persist(rebuild = "UnsafeCell::new(Vec::new())")]
-    pub(crate) ext: UnsafeCell<Vec<Box<dyn std::any::Any>>>,
-    /// Each state's type and address, in `ext`'s order, set with it: `ext`'s
-    /// read compares types and casts, with no `Any::type_id` call (the
-    /// evaluator reads its state on every call).
+    pub(crate) ext: UnsafeCell<Vec<ExtBox>>,
+    /// Each state's type and address, in `ext`'s order, set with it: used by
+    /// `set_ext` to locate existing entries and as the overflow fallback if
+    /// all `EXT_PLACES` slots of `ext_table` fill up.
     #[persist(rebuild = "UnsafeCell::new(Vec::new())")]
-    ext_index: UnsafeCell<Vec<(std::any::TypeId, *const ())>>,
-    /// `ext_index` by [`ext_place`]: the first state of each place. Layers
-    /// past the evaluator's own are read on hot paths too, and finding one
-    /// by scanning cost a step per state before it.
+    ext_index: UnsafeCell<Vec<(std::any::TypeId, NonNull<()>)>>,
+    /// Open-addressed linear-probing table of `ext_index` keyed by
+    /// [`ext_place`]. Extensions are append-only (or replaced in place via
+    /// `set_ext`, never removed), so `None` terminates a probe chain with no
+    /// tombstones needed. At ~25–30 extensions in 256 slots (<12% load),
+    /// every registered extension resolves in 1–2 probes with zero fallback
+    /// scans regardless of `TypeId` hash distribution.
     #[persist(rebuild = "no_ext_table()")]
     ext_table: UnsafeCell<ExtTable>,
     #[persist(rebuild = "UnsafeCell::new(Vec::new())")]
@@ -651,19 +690,47 @@ impl Isolate {
         }
     }
 
-    /// The address of the extension of type `t`: from the table, or from the
-    /// list when another type has its place there.
+    /// The address of the extension of type `t`: looked up via open-addressed
+    /// linear probing in `ext_table`, falling back to `ext_index` only if all
+    /// `EXT_PLACES` slots are occupied by other types.
     ///
     /// # Safety
     /// No [`Isolate::set_ext`] is running.
     #[inline(always)]
-    unsafe fn ext_at(&self, t: std::any::TypeId) -> Option<*const ()> {
+    unsafe fn ext_at(&self, t: std::any::TypeId) -> Option<NonNull<()>> {
         // SAFETY: the caller's contract: nothing writes the table or the list.
         unsafe {
-            match (*self.ext_table.get())[ext_place(t)] {
-                Some((u, p)) if u == t => Some(p),
-                _ => (*self.ext_index.get()).iter().find(|e| e.0 == t).map(|e| e.1),
+            let table = &*self.ext_table.get();
+            let start = ext_place(t);
+            match table[start] {
+                Some((u, p)) if u == t => return Some(p),
+                None => return None,
+                Some(_) => {}
             }
+            self.ext_at_probe(t, start)
+        }
+    }
+
+    /// Linear-probe continuation for [`Isolate::ext_at`] when
+    /// `ext_table[start]` holds a different type.
+    ///
+    /// # Safety
+    /// No [`Isolate::set_ext`] is running.
+    #[inline]
+    unsafe fn ext_at_probe(&self, t: std::any::TypeId, start: usize) -> Option<NonNull<()>> {
+        // SAFETY: the caller's contract: nothing writes the table or the list.
+        unsafe {
+            let table = &*self.ext_table.get();
+            for step in 1..EXT_PLACES {
+                match table[(start + step) & EXT_MASK] {
+                    Some((u, p)) if u == t => return Some(p),
+                    None => return None,
+                    Some(_) => {}
+                }
+            }
+            // All `EXT_PLACES` slots are occupied by other types; check
+            // overflow entries stored only in `ext_index`.
+            (*self.ext_index.get()).iter().find(|e| e.0 == t).map(|e| e.1)
         }
     }
 
@@ -675,9 +742,9 @@ impl Isolate {
         // here, is live then (a suspended capability's `&Cx` ended with
         // `call_out`'s `&mut`). An entry's address is that of the boxed `T`
         // the list holds at its position (set together by `set_ext`, its
-        // type compared here); the values are boxed, so it stays valid while
-        // the list grows.
-        unsafe { self.ext_at(t).map(|p| &*(p as *const T)) }
+        // type compared here); the values are heap-boxed via `ExtBox`, so
+        // their addresses stay valid while the list grows.
+        unsafe { self.ext_at(t).map(|p| p.cast::<T>().as_ref()) }
     }
 
     /// # Safety
@@ -686,20 +753,47 @@ impl Isolate {
     pub(crate) unsafe fn ext_mut<T: 'static>(&self) -> Option<&mut T> {
         let t = std::any::TypeId::of::<T>();
         // SAFETY: caller's contract (`&mut Cx` ends every `&Cx` borrow).
-        unsafe { self.ext_at(t).map(|p| &mut *(p as *mut T)) }
+        unsafe { self.ext_at(t).map(|p| p.cast::<T>().as_mut()) }
+    }
+
+    /// Return the extension of type `T`, installing `init()` first if absent.
+    /// Single table lookup on the already-installed fast path.
+    ///
+    /// # Safety
+    /// No reference returned by [`Isolate::ext`] or [`Isolate::ext_mut`] is
+    /// live.
+    #[inline]
+    pub(crate) unsafe fn ext_or_init<T: crate::PersistExt>(&self, init: impl FnOnce() -> T) -> &T {
+        let t = std::any::TypeId::of::<T>();
+        // SAFETY: caller's contract.
+        if let Some(p) = unsafe { self.ext_at(t) } {
+            // SAFETY: `p` is the boxed `T` stored in `self.ext`; caller's
+            // `&mut Cx` borrow keeps no `set_ext` running while `&T` is live.
+            return unsafe { p.cast::<T>().as_ref() };
+        }
+        #[cold]
+        #[inline(never)]
+        unsafe fn init_slow<T: crate::PersistExt>(iso: &Isolate, init: impl FnOnce() -> T) -> NonNull<T> {
+            // SAFETY: caller's contract.
+            unsafe { iso.set_ext(Box::new(init())) }
+        }
+        // SAFETY: caller's contract; `init_slow` installs `Box<T>` and returns
+        // its live address in `self.ext`.
+        unsafe { init_slow(self, init).as_ref() }
     }
 
     /// # Safety
-    /// No reference returned by [`Isolate::ext`] is live.
-    pub(crate) unsafe fn set_ext<T: crate::PersistExt>(&self, v: Box<T>) {
+    /// No reference returned by [`Isolate::ext`] or [`Isolate::ext_mut`] is
+    /// live.
+    pub(crate) unsafe fn set_ext<T: crate::PersistExt>(&self, v: Box<T>) -> NonNull<T> {
         let t = std::any::TypeId::of::<T>();
         let vt = crate::persist::vtable_of::<T>();
-        // The new box in (replacing the state of its type, or added), its
-        // address taken from where it is stored (a pointer taken before the
-        // box moved would not be valid for it: moving a box reborrows its
-        // contents), the index updated, and only then the old box dropped:
-        // a destructor that panics leaves the index describing the boxes the
-        // list holds.
+        let boxed = ExtBox::new(v);
+        let p = boxed.data_ptr();
+        // The new box in (replacing the state of its type, or added), the
+        // index and probe table updated, and only then the old box dropped:
+        // a destructor that panics leaves the index and table describing the
+        // boxes the list holds.
         // SAFETY: the caller's contract.
         let old = unsafe {
             let list = &mut *self.ext.get();
@@ -707,14 +801,12 @@ impl Isolate {
             let meta = &mut *self.ext_meta.get();
             let at = index.iter().position(|e| e.0 == t);
             let old = match at {
-                Some(i) => Some(std::mem::replace(&mut list[i], v as Box<dyn std::any::Any>)),
+                Some(i) => Some(std::mem::replace(&mut list[i], boxed)),
                 None => {
-                    list.push(v as Box<dyn std::any::Any>);
+                    list.push(boxed);
                     None
                 }
             };
-            let i = at.unwrap_or(list.len() - 1);
-            let p = &*list[i] as *const dyn std::any::Any as *const ();
             match at {
                 Some(i) => {
                     index[i].1 = p;
@@ -725,14 +817,24 @@ impl Isolate {
                     meta.push(vt);
                 }
             }
-            // (its place in the table, unless another type took it first)
-            let place = &mut (*self.ext_table.get())[ext_place(t)];
-            if place.is_none_or(|(u, _)| u == t) {
-                *place = Some((t, p));
+            // Linear-probe into `ext_table`: replace an existing entry for `t`
+            // or claim the first empty slot in its probe chain. Extensions are
+            // append-only (never removed), so stopping at `None` is exact; if
+            // all `EXT_PLACES` slots are full of other types, `t` overflows to
+            // `ext_index`.
+            let table = &mut *self.ext_table.get();
+            let start = ext_place(t);
+            for step in 0..EXT_PLACES {
+                let slot = &mut table[(start + step) & EXT_MASK];
+                if slot.is_none_or(|(u, _)| u == t) {
+                    *slot = Some((t, p));
+                    break;
+                }
             }
             old
         };
         drop(old);
+        p.cast::<T>()
     }
 
     pub(crate) fn warnings_len(&self) -> usize {
@@ -2620,5 +2722,185 @@ impl Drop for OwnedIsolate {
         // inside a callback of one that was: those have ended.
         drop(unsafe { Box::from_raw(self.cx.iso.as_ptr()) });
         // (the registration is dropped after this, with the fields)
+    }
+}
+
+#[cfg(test)]
+mod ext_table_tests {
+    use super::*;
+    use std::any::TypeId;
+
+    struct ExtSlot<const N: usize>(usize);
+    impl<const N: usize> crate::PersistExt for ExtSlot<N> {}
+
+    struct ExtOps {
+        id: TypeId,
+        place: usize,
+        set: fn(&mut Cx, usize),
+        get: fn(&Cx) -> Option<usize>,
+        get_mut: fn(&mut Cx) -> Option<&mut usize>,
+    }
+
+    fn ops_for<const N: usize>() -> ExtOps {
+        ExtOps {
+            id: TypeId::of::<ExtSlot<N>>(),
+            place: ext_place(TypeId::of::<ExtSlot<N>>()),
+            set: |cx, v| cx.set_ext(ExtSlot::<N>(v)),
+            get: |cx| cx.ext::<ExtSlot<N>>().map(|e| e.0),
+            get_mut: |cx| cx.ext_mut::<ExtSlot<N>>().map(|e| &mut e.0),
+        }
+    }
+
+    fn all_ext_ops() -> Vec<ExtOps> {
+        macro_rules! push16 {
+            ($vec:ident, $base:expr) => {
+                $vec.push(ops_for::<{ $base }>());
+                $vec.push(ops_for::<{ $base + 1 }>());
+                $vec.push(ops_for::<{ $base + 2 }>());
+                $vec.push(ops_for::<{ $base + 3 }>());
+                $vec.push(ops_for::<{ $base + 4 }>());
+                $vec.push(ops_for::<{ $base + 5 }>());
+                $vec.push(ops_for::<{ $base + 6 }>());
+                $vec.push(ops_for::<{ $base + 7 }>());
+                $vec.push(ops_for::<{ $base + 8 }>());
+                $vec.push(ops_for::<{ $base + 9 }>());
+                $vec.push(ops_for::<{ $base + 10 }>());
+                $vec.push(ops_for::<{ $base + 11 }>());
+                $vec.push(ops_for::<{ $base + 12 }>());
+                $vec.push(ops_for::<{ $base + 13 }>());
+                $vec.push(ops_for::<{ $base + 14 }>());
+                $vec.push(ops_for::<{ $base + 15 }>());
+            };
+        }
+        let mut v = Vec::with_capacity(EXT_PLACES + 16);
+        push16!(v, 0);
+        push16!(v, 16);
+        push16!(v, 32);
+        push16!(v, 48);
+        push16!(v, 64);
+        push16!(v, 80);
+        push16!(v, 96);
+        push16!(v, 112);
+        push16!(v, 128);
+        push16!(v, 144);
+        push16!(v, 160);
+        push16!(v, 176);
+        push16!(v, 192);
+        push16!(v, 208);
+        push16!(v, 224);
+        push16!(v, 240);
+        push16!(v, 256);
+        v
+    }
+
+    #[test]
+    fn ext_table_resolves_collisions_via_linear_probing_without_index_fallback() {
+        let ops = all_ext_ops();
+        // Pigeonhole principle: > EXT_PLACES distinct types guarantees a hash collision.
+        let mut seen = [usize::MAX; EXT_PLACES];
+        let mut pair = None;
+        for (i, op) in ops.iter().enumerate() {
+            if seen[op.place] != usize::MAX {
+                pair = Some((seen[op.place], i));
+                break;
+            }
+            seen[op.place] = i;
+        }
+        let (ai, bi) = pair.expect("pigeonhole collision in EXT_PLACES");
+        let a = &ops[ai];
+        let b = &ops[bi];
+        assert_eq!(a.place, b.place);
+
+        let mut iso = OwnedIsolate::new();
+        let cx = iso.cx();
+        (a.set)(cx, 11);
+        (b.set)(cx, 22);
+
+        // Verify linear probing placed `a` at `home` and `b` at `(home + 1) & EXT_MASK`.
+        let home = a.place;
+        let next = (home + 1) & EXT_MASK;
+        // SAFETY: no `set_ext` running while inspecting `ext_table`.
+        unsafe {
+            let table = &*cx.iso().ext_table.get();
+            assert_eq!(table[home].map(|e| e.0), Some(a.id));
+            assert_eq!(table[next].map(|e| e.0), Some(b.id));
+        }
+
+        // Temporarily drain `ext_index` to prove lookups resolve purely via
+        // `ext_table` linear probing with zero fallback scan.
+        // SAFETY: `&mut Cx` guarantees exclusive access to `ext_index`.
+        let saved_index = unsafe { std::mem::take(&mut *cx.iso().ext_index.get()) };
+        assert_eq!((a.get)(cx), Some(11));
+        assert_eq!((b.get)(cx), Some(22));
+        // SAFETY: restore `ext_index` before further `set_ext` calls.
+        unsafe { *cx.iso().ext_index.get() = saved_index };
+
+        // Mutate and replace the collided extension in place.
+        *(b.get_mut)(cx).unwrap() = 220;
+        assert_eq!((b.get)(cx), Some(220));
+        (b.set)(cx, 222);
+        assert_eq!((b.get)(cx), Some(222));
+        // SAFETY: no `set_ext` running while inspecting `ext_table`.
+        unsafe {
+            let table = &*cx.iso().ext_table.get();
+            assert_eq!(table[home].map(|e| e.0), Some(a.id));
+            assert_eq!(table[next].map(|e| e.0), Some(b.id));
+            let occupied = table.iter().filter(|s| s.is_some()).count();
+            assert_eq!(occupied, 2, "replacing a collided entry must update its probed slot in place");
+        }
+    }
+
+    #[test]
+    fn ext_table_probe_wraps_around_and_handles_overflow_past_capacity() {
+        let ops = all_ext_ops();
+        assert!(ops.len() > EXT_PLACES);
+
+        let mut iso = OwnedIsolate::new();
+        let cx = iso.cx();
+
+        for (i, op) in ops.iter().enumerate() {
+            (op.set)(cx, 1000 + i);
+        }
+
+        // Filling all EXT_PLACES slots exercises linear-probe wrap-around from
+        // `EXT_PLACES - 1` to `0`, and extra types overflow cleanly into `ext_index`.
+        // SAFETY: no `set_ext` running while inspecting `ext_table`.
+        unsafe {
+            let table = &*cx.iso().ext_table.get();
+            assert!(table.iter().all(Option::is_some), "all ext_table slots should be filled");
+        }
+        for (i, op) in ops.iter().enumerate() {
+            assert_eq!((op.get)(cx), Some(1000 + i), "lookup failed for slot {i}");
+        }
+
+        // Replacing both table-resident and overflow entries updates them cleanly.
+        (ops[0].set)(cx, 9000);
+        (ops[EXT_PLACES - 1].set)(cx, 9255);
+        (ops[ops.len() - 1].set)(cx, 9999);
+        assert_eq!((ops[0].get)(cx), Some(9000));
+        assert_eq!((ops[EXT_PLACES - 1].get)(cx), Some(9255));
+        assert_eq!((ops[ops.len() - 1].get)(cx), Some(9999));
+    }
+
+    #[test]
+    fn ext_or_init_initializes_once_and_reuses_entry() {
+        let mut iso = OwnedIsolate::new();
+        let cx = iso.cx();
+        let mut calls = 0usize;
+        let v1 = cx
+            .ext_or_init(|| {
+                calls += 1;
+                ExtSlot::<0>(42)
+            })
+            .0;
+        let v2 = cx
+            .ext_or_init(|| {
+                calls += 1;
+                ExtSlot::<0>(99)
+            })
+            .0;
+        assert_eq!(v1, 42);
+        assert_eq!(v2, 42);
+        assert_eq!(calls, 1);
     }
 }
