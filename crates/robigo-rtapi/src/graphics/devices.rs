@@ -86,13 +86,19 @@ fn rebuild_devices_var(cx: &mut Cx) -> RResult<()> {
     let snapshot: Vec<(String, Option<String>)> = {
         let gs = graphics_state(cx);
         let devs = gs.devices.borrow();
-        let max_idx = devs.iter().enumerate().rev().find(|(_, s)| s.is_some()).map(|(i, _)| i).unwrap_or(0);
+        let max_idx = devs
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, s)| s.as_ref().is_some_and(|s| s.active))
+            .map(|(i, _)| i)
+            .unwrap_or(0);
         let mut out = Vec::with_capacity(max_idx + 1);
         out.push(("null device".to_string(), None));
         for slot in devs.iter().skip(1).take(max_idx) {
             match slot {
-                Some(s) => out.push((s.name.clone(), s.filepath.clone())),
-                None => out.push((String::new(), None)),
+                Some(s) if s.active => out.push((s.name.clone(), s.filepath.clone())),
+                _ => out.push((String::new(), None)),
             }
         }
         out
@@ -170,12 +176,12 @@ pub(crate) fn next_device_impl(cx: &Cx, from: c_int) -> c_int {
     let devs = gs.devices.borrow();
     let start = from.clamp(0, (R_MAX_DEVICES - 1) as c_int) as usize;
     for (i, slot) in devs.iter().enumerate().skip(start + 1) {
-        if slot.is_some() {
+        if slot.as_ref().is_some_and(|s| s.active) {
             return i as c_int;
         }
     }
     for (i, slot) in devs.iter().enumerate().skip(1) {
-        if slot.is_some() {
+        if slot.as_ref().is_some_and(|s| s.active) {
             return i as c_int;
         }
     }
@@ -191,12 +197,12 @@ pub(crate) fn prev_device_impl(cx: &Cx, from: c_int) -> c_int {
     let devs = gs.devices.borrow();
     let start = from.clamp(0, R_MAX_DEVICES as c_int) as usize;
     for i in (1..start).rev() {
-        if devs[i].is_some() {
+        if devs[i].as_ref().is_some_and(|s| s.active) {
             return i as c_int;
         }
     }
     for i in (1..R_MAX_DEVICES).rev() {
-        if devs[i].is_some() {
+        if devs[i].as_ref().is_some_and(|s| s.active) {
             return i as c_int;
         }
     }
@@ -248,7 +254,7 @@ pub(crate) fn current_device_impl(cx: &mut Cx) -> RResult<*mut GEDevDesc> {
         }
     }
     let idx = graphics_state(cx).current_device.get() as usize;
-    let dd = graphics_state(cx).devices.borrow().get(idx).and_then(|s| s.as_ref()).map(|s| s.dd);
+    let dd = graphics_state(cx).devices.borrow().get(idx).and_then(|s| s.as_ref()).filter(|s| s.active).map(|s| s.dd);
     match dd {
         Some(p) => Ok(p),
         None => Err(cx.error("no active or default device")),
@@ -260,7 +266,7 @@ pub(crate) fn select_device_impl(cx: &mut Cx, dev_num: c_int) -> RResult<c_int> 
     let valid = if dev_num == 0 {
         true
     } else if dev_num > 0 && (dev_num as usize) < R_MAX_DEVICES {
-        graphics_state(cx).devices.borrow()[dev_num as usize].is_some()
+        graphics_state(cx).devices.borrow()[dev_num as usize].as_ref().is_some_and(|s| s.active)
     } else {
         false
     };
@@ -270,6 +276,7 @@ pub(crate) fn select_device_impl(cx: &mut Cx, dev_num: c_int) -> RResult<c_int> 
             // SAFETY: live GEDevDesc in active slot.
             let old_dev = graphics_state(cx).devices.borrow()[old_idx as usize]
                 .as_ref()
+                .filter(|s| s.active)
                 .map(|s| unsafe { (*s.dd).dev })
                 .unwrap_or(std::ptr::null_mut());
             if !old_dev.is_null() {
@@ -346,35 +353,52 @@ pub(crate) fn remove_device_impl(cx: &mut Cx, dev_num: c_int, find_next: bool) -
     if dev_num <= 0 || (dev_num as usize) >= R_MAX_DEVICES {
         return Ok(());
     }
-    let slot_opt = graphics_state(cx).devices.borrow_mut()[dev_num as usize].take();
-    let Some(slot) = slot_opt else {
-        return Ok(());
+    let gdd = {
+        let gs = graphics_state(cx);
+        let mut devs = gs.devices.borrow_mut();
+        let Some(slot) = devs[dev_num as usize].as_mut() else {
+            return Ok(());
+        };
+        if !slot.active {
+            return Ok(());
+        }
+        // R: devices.c:removeDevice — mark inactive immediately so it cannot be
+        // selected or closed again, while keeping `devices[dev_num]` populated
+        // until after `dev->close` and `GEdestroyDevDesc` finish.
+        slot.active = false;
+        slot.dd
     };
-    let gdd = slot.dd;
     let gs = graphics_state(cx);
     gs.num_devices.set((gs.num_devices.get() - 1).max(1));
 
-    if find_next {
-        rebuild_devices_var(cx)?;
-        if dev_num == graphics_state(cx).current_device.get() {
-            let next = next_device_impl(cx, dev_num);
-            graphics_state(cx).current_device.set(next);
-            sync_current_device_var(cx, next)?;
-            if next > 0 {
-                // SAFETY: live GEDevDesc in active slot.
-                let next_dev = graphics_state(cx).devices.borrow()[next as usize]
-                    .as_ref()
-                    .map(|s| unsafe { (*s.dd).dev })
-                    .unwrap_or(std::ptr::null_mut());
-                if !next_dev.is_null() {
-                    // SAFETY: live DevDesc.
-                    call_dev_void(cx, unsafe { (*next_dev).activate }, next_dev)?;
+    let res: RResult<()> = (|| {
+        if find_next {
+            rebuild_devices_var(cx)?;
+            if dev_num == graphics_state(cx).current_device.get() {
+                let next = next_device_impl(cx, dev_num);
+                graphics_state(cx).current_device.set(next);
+                sync_current_device_var(cx, next)?;
+                if next > 0 {
+                    // SAFETY: live GEDevDesc in active slot.
+                    let next_dev = graphics_state(cx).devices.borrow()[next as usize]
+                        .as_ref()
+                        .filter(|s| s.active)
+                        .map(|s| unsafe { (*s.dd).dev })
+                        .unwrap_or(std::ptr::null_mut());
+                    if !next_dev.is_null() {
+                        // SAFETY: live DevDesc.
+                        call_dev_void(cx, unsafe { (*next_dev).activate }, next_dev)?;
+                    }
                 }
             }
         }
-    }
+        Ok(())
+    })();
 
     // R: devices.c:removeDevice — close device, then finalise graphics systems & free.
+    // Slot stays populated during `dev->close` and `unregister_device_systems` so
+    // `GEdeviceNumber`/`GEgetDevice` see it and reentrant `GEaddDevice` cannot
+    // reuse `dev_num` prematurely; clear slot and release roots unconditionally after.
     if !gdd.is_null() {
         // SAFETY: live GEDevDesc.
         let dev = unsafe { (*gdd).dev };
@@ -390,8 +414,11 @@ pub(crate) fn remove_device_impl(cx: &mut Cx, dev_num: c_int, find_next: bool) -
             libc::free(gdd.cast());
         }
     }
-    slot.release_roots(cx);
-    Ok(())
+    let slot = graphics_state(cx).devices.borrow_mut()[dev_num as usize].take();
+    if let Some(slot) = slot {
+        slot.release_roots(cx);
+    }
+    res
 }
 
 /// `KillAllDevices()`: shut down all open graphics devices at session exit
@@ -431,6 +458,7 @@ pub(crate) fn add_device_core(cx: &mut Cx, gdd: *mut GEDevDesc) -> RResult<()> {
         // SAFETY: live GEDevDesc in active slot.
         let old_dev = graphics_state(cx).devices.borrow()[old_idx as usize]
             .as_ref()
+            .filter(|s| s.active)
             .map(|s| unsafe { (*s.dd).dev })
             .unwrap_or(std::ptr::null_mut());
         if !old_dev.is_null() {
@@ -455,6 +483,7 @@ pub(crate) fn add_device_core(cx: &mut Cx, gdd: *mut GEDevDesc) -> RResult<()> {
         let gs = graphics_state(cx);
         gs.devices.borrow_mut()[idx] = Some(DeviceSlot {
             dd: gdd,
+            active: true,
             name,
             filepath,
             display_list_root: None,
@@ -762,6 +791,7 @@ entry! {
             // SAFETY: live GEDevDesc in active slot.
             let locked = graphics_state(cx).devices.borrow()[dev_num as usize]
                 .as_ref()
+                .filter(|s| s.active)
                 .is_some_and(|s| !s.dd.is_null() && unsafe { (*s.dd).lock != 0 });
             if locked {
                 cx.warning("can't shut down a locked device")?;
@@ -816,6 +846,7 @@ entry! {
         }
         let gdd = graphics_state(cx).devices.borrow()[devnum as usize]
             .as_ref()
+            .filter(|s| s.active)
             .map_or(std::ptr::null_mut(), |s| s.dd);
         if gdd.is_null() {
             return Err(cx.error("graphics device is not active"));
@@ -839,6 +870,7 @@ entry! {
         }
         let gdd = graphics_state(cx).devices.borrow()[devnum as usize]
             .as_ref()
+            .filter(|s| s.active)
             .map_or(std::ptr::null_mut(), |s| s.dd);
         if gdd.is_null() {
             return Err(cx.error("graphics device is not active"));

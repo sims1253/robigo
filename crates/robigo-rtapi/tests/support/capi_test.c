@@ -1223,6 +1223,14 @@ static __thread int ge_finalise_count;
 static __thread int ge_close_count;
 static __thread int ge_deactivate_count;
 static __thread int ge_sys_marker_val;
+static __thread pGEDevDesc ge_closing_gdd;
+static __thread int ge_closing_expected_num;
+static __thread int ge_close_saw_num;
+static __thread pGEDevDesc ge_close_saw_gdd;
+static __thread int ge_fin_saw_num;
+static __thread pGEDevDesc ge_fin_saw_gdd;
+static __thread pGEDevDesc ge_reentrant_gdd;
+static __thread int ge_reentrant_num;
 
 static void capture_dot_device(char *dev_buf, size_t dev_sz, char *fp_buf, size_t fp_sz)
 {
@@ -1252,6 +1260,10 @@ static SEXP mock_ge_system_cb(GEevent event, pGEDevDesc dd, SEXP data)
         ge_save_state_count++;
     } else if (event == GE_FinaliseState) {
         ge_finalise_count++;
+        if (ge_closing_gdd != NULL && dd == ge_closing_gdd) {
+            ge_fin_saw_num = GEdeviceNumber(dd);
+            ge_fin_saw_gdd = GEgetDevice(ge_closing_expected_num);
+        }
         for (int i = 0; i < MAX_GRAPHICS_SYSTEMS; i++) {
             if (dd->gesd[i] != NULL && dd->gesd[i]->callback == mock_ge_system_cb) {
                 dd->gesd[i]->systemSpecific = NULL;
@@ -1292,6 +1304,10 @@ static pGEDevDesc make_mock_device(int with_specific)
     dd->displayListOn = TRUE;
     if (with_specific) {
         int *p = (int *) calloc(1, sizeof(int));
+        if (p == NULL) {
+            GEfreeDD(dd);
+            Rf_error("out of memory");
+        }
         *p = 42;
         dd->deviceSpecific = p;
     }
@@ -1392,6 +1408,10 @@ SEXP rt_ge_device_lifecycle_test(void)
 
     pGEDevDesc standalone = make_mock_device(0);
     GESystemDesc *sd = (GESystemDesc *) calloc(1, sizeof(GESystemDesc));
+    if (sd == NULL) {
+        GEdestroyDevDesc(standalone);
+        Rf_error("out of memory");
+    }
     sd->callback = mock_ge_system_cb;
     sd->systemSpecific = &ge_sys_marker_val;
     standalone->gesd[0] = sd;
@@ -1558,6 +1578,98 @@ SEXP rt_ge_glyph_id_call(SEXP glyphs)
 SEXP rt_ge_glyph_rotation_call(SEXP glyphs)
 {
     return R_GE_glyphRotation(glyphs);
+}
+
+static void close_check_dev_close(pDevDesc dd)
+{
+    ge_close_count++;
+    if (ge_closing_gdd != NULL) {
+        ge_close_saw_num = GEdeviceNumber(ge_closing_gdd);
+        ge_close_saw_gdd = GEgetDevice(ge_closing_expected_num);
+        /* Reentrant kill of a closing device must be a safe no-op. */
+        GEkillDevice(ge_closing_gdd);
+        /* Reentrant GEaddDevice2 must NOT reuse the closing slot prematurely. */
+        ge_reentrant_gdd = make_mock_device(1);
+        GEaddDevice2(ge_reentrant_gdd, "reentrant_in_close");
+        ge_reentrant_num = GEdeviceNumber(ge_reentrant_gdd);
+    }
+    if (dd && dd->deviceSpecific != NULL) {
+        free(dd->deviceSpecific);
+        dd->deviceSpecific = NULL;
+    }
+}
+
+SEXP rt_ge_close_slot_reserved_test(void)
+{
+    int sys_idx = -1;
+    GEregisterSystem(mock_ge_system_cb, &sys_idx);
+    if (sys_idx < 0 || sys_idx >= MAX_GRAPHICS_SYSTEMS)
+        error("bad sys_idx: %d", sys_idx);
+
+    ge_close_count = 0;
+    ge_finalise_count = 0;
+    ge_closing_gdd = NULL;
+    ge_closing_expected_num = 0;
+    ge_close_saw_num = -1;
+    ge_close_saw_gdd = NULL;
+    ge_fin_saw_num = -1;
+    ge_fin_saw_gdd = NULL;
+    ge_reentrant_gdd = NULL;
+    ge_reentrant_num = -1;
+
+    pGEDevDesc gdd1 = make_mock_device(1);
+    gdd1->dev->close = close_check_dev_close;
+    GEaddDevice2(gdd1, "closing_dev");
+
+    int devnum1 = GEdeviceNumber(gdd1);
+    if (devnum1 != 1)
+        error("expected devnum1 == 1, got %d", devnum1);
+
+    ge_closing_gdd = gdd1;
+    ge_closing_expected_num = devnum1;
+    GEkillDevice(gdd1);
+    ge_closing_gdd = NULL;
+
+    if (ge_close_count != 1)
+        error("expected close_count == 1 (reentrant kill must not double-close), got %d", ge_close_count);
+    if (ge_close_saw_num != devnum1)
+        error("GEdeviceNumber inside dev->close returned %d, expected %d", ge_close_saw_num, devnum1);
+    if (ge_close_saw_gdd != gdd1)
+        error("GEgetDevice(%d) inside dev->close did not return gdd1", devnum1);
+    if (ge_fin_saw_num != devnum1)
+        error("GEdeviceNumber inside GE_FinaliseState returned %d, expected %d", ge_fin_saw_num, devnum1);
+    if (ge_fin_saw_gdd != gdd1)
+        error("GEgetDevice(%d) inside GE_FinaliseState did not return gdd1", devnum1);
+    if (ge_reentrant_num == devnum1 || ge_reentrant_num != 2)
+        error("reentrant GEaddDevice2 reused closing slot or wrong slot: got %d, expected 2", ge_reentrant_num);
+    if (GEdeviceNumber(gdd1) != 0)
+        error("GEdeviceNumber(gdd1) after close returned %d, expected 0", GEdeviceNumber(gdd1));
+    if (GEgetDevice(devnum1) != NULL)
+        error("GEgetDevice(%d) after close was not NULL", devnum1);
+    if (curDevice() != ge_reentrant_num || NumDevices() != 2)
+        error("unexpected state after close: curDevice=%d NumDevices=%d", curDevice(), NumDevices());
+
+    GEkillDevice(ge_reentrant_gdd);
+    ge_reentrant_gdd = NULL;
+    GEunregisterSystem(sys_idx);
+
+    if (NumDevices() != 1 || curDevice() != 0)
+        error("expected clean teardown, got NumDevices=%d curDevice=%d", NumDevices(), curDevice());
+
+    return ScalarLogical(TRUE);
+}
+
+SEXP rt_ge_has_glyph_rotation_call(SEXP glyphs)
+{
+    return ScalarLogical(R_GE_hasGlyphRotation(glyphs));
+}
+
+SEXP rt_ge_glyph_id_weakref_test(SEXP key, SEXP val)
+{
+    SEXP wr = PROTECT(R_MakeWeakRef(key, val, R_NilValue, FALSE));
+    SEXP got = R_GE_glyphID(wr);
+    UNPROTECT(1);
+    return got;
 }
 
 /* Bypass R's names<- padding to test R_GE_glyphFontVarAxis bounds check on short names. */

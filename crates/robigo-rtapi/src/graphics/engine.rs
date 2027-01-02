@@ -1937,7 +1937,7 @@ pub(crate) fn register_system_impl(cx: &mut Cx, cb: GEcallback, system_register_
     let open_dds: Vec<*mut GEDevDesc> = {
         let gs = graphics_state(cx);
         let devs = gs.devices.borrow();
-        devs.iter().skip(1).flatten().map(|s| s.dd).collect()
+        devs.iter().skip(1).flatten().filter(|s| s.active).map(|s| s.dd).collect()
     };
     let nil = cx.nil().sexp();
     for dd in open_dds {
@@ -1979,7 +1979,7 @@ pub(crate) fn unregister_system_impl(cx: &mut Cx, register_index: c_int) -> RRes
     let open_dds: Vec<*mut GEDevDesc> = {
         let gs = graphics_state(cx);
         let devs = gs.devices.borrow();
-        devs.iter().skip(1).flatten().map(|s| s.dd).collect()
+        devs.iter().skip(1).flatten().filter(|s| s.active).map(|s| s.dd).collect()
     };
     let nil = cx.nil().sexp();
     for dd in open_dds {
@@ -2536,7 +2536,7 @@ pub(crate) fn ge_register_system(
     let open_dds: Vec<*mut GEDevDesc> = {
         let gs = graphics_state(cx);
         let devs = gs.devices.borrow();
-        devs.iter().skip(1).flatten().map(|s| s.dd).collect()
+        devs.iter().skip(1).flatten().filter(|s| s.active).map(|s| s.dd).collect()
     };
     let nil = cx.nil().sexp();
     let mut initialized: Vec<*mut GEDevDesc> = Vec::with_capacity(open_dds.len());
@@ -2593,7 +2593,7 @@ pub(crate) fn ge_unregister_system(cx: &mut Cx, register_index: c_int) {
     let open_dds: Vec<*mut GEDevDesc> = {
         let gs = graphics_state(cx);
         let devs = gs.devices.borrow();
-        devs.iter().skip(1).flatten().map(|s| s.dd).collect()
+        devs.iter().skip(1).flatten().filter(|s| s.active).map(|s| s.dd).collect()
     };
     let nil = cx.nil().sexp();
     for dd in open_dds {

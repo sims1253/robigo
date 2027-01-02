@@ -5,7 +5,8 @@
 use super::abi::R_TRANWHITE;
 use super::state::{FnCol2Name, FnRgbPar3, FnSavePalette, FnStr2Col, graphics_state};
 use crate::entry;
-use robigo_rtcore::{Cx, Native6, RResult, Ref, Root, Sexp};
+use robigo_heap::types::{EXPRSXP, NILSXP, REALSXP, STRSXP, VECSXP, WEAKREFSXP};
+use robigo_rtcore::{Cx, Native6, RResult, Ref, Root, Scope, Sexp};
 use std::ffi::{c_char, c_double, c_int, c_uint};
 
 const R_GE_LINEAR_GRADIENT_PATTERN: c_int = 1;
@@ -347,53 +348,53 @@ entry! {
     }
 
     // R: engine.c:R_GE_glyphInfoGlyphs
-    [1] fn R_GE_glyphInfoGlyphs(glyph_info: Sexp) -> Sexp => |cx, _s| {
-        glyph_vector_elt(cx, glyph_info, GLYPH_INFO_GLYPHS)
+    [1] fn R_GE_glyphInfoGlyphs(glyph_info: Sexp) -> Sexp => |cx, s| {
+        glyph_vector_elt(cx, s, glyph_info, GLYPH_INFO_GLYPHS)
     }
 
     // R: engine.c:R_GE_glyphInfoFonts
-    [1] fn R_GE_glyphInfoFonts(glyph_info: Sexp) -> Sexp => |cx, _s| {
-        glyph_vector_elt(cx, glyph_info, GLYPH_INFO_FONTS)
+    [1] fn R_GE_glyphInfoFonts(glyph_info: Sexp) -> Sexp => |cx, s| {
+        glyph_vector_elt(cx, s, glyph_info, GLYPH_INFO_FONTS)
     }
 
     // R: engine.c:R_GE_glyphID
-    [1] fn R_GE_glyphID(glyphs: Sexp) -> Sexp => |cx, _s| {
-        glyph_vector_elt(cx, glyphs, GLYPH_ID)
+    [1] fn R_GE_glyphID(glyphs: Sexp) -> Sexp => |cx, s| {
+        glyph_vector_elt(cx, s, glyphs, GLYPH_ID)
     }
 
     // R: engine.c:R_GE_glyphX
-    [1] fn R_GE_glyphX(glyphs: Sexp) -> Sexp => |cx, _s| {
-        glyph_vector_elt(cx, glyphs, GLYPH_X)
+    [1] fn R_GE_glyphX(glyphs: Sexp) -> Sexp => |cx, s| {
+        glyph_vector_elt(cx, s, glyphs, GLYPH_X)
     }
 
     // R: engine.c:R_GE_glyphY
-    [1] fn R_GE_glyphY(glyphs: Sexp) -> Sexp => |cx, _s| {
-        glyph_vector_elt(cx, glyphs, GLYPH_Y)
+    [1] fn R_GE_glyphY(glyphs: Sexp) -> Sexp => |cx, s| {
+        glyph_vector_elt(cx, s, glyphs, GLYPH_Y)
     }
 
     // R: engine.c:R_GE_glyphFont
-    [1] fn R_GE_glyphFont(glyphs: Sexp) -> Sexp => |cx, _s| {
-        glyph_vector_elt(cx, glyphs, GLYPH_FONT)
+    [1] fn R_GE_glyphFont(glyphs: Sexp) -> Sexp => |cx, s| {
+        glyph_vector_elt(cx, s, glyphs, GLYPH_FONT)
     }
 
     // R: engine.c:R_GE_glyphSize
-    [1] fn R_GE_glyphSize(glyphs: Sexp) -> Sexp => |cx, _s| {
-        glyph_vector_elt(cx, glyphs, GLYPH_SIZE)
+    [1] fn R_GE_glyphSize(glyphs: Sexp) -> Sexp => |cx, s| {
+        glyph_vector_elt(cx, s, glyphs, GLYPH_SIZE)
     }
 
     // R: engine.c:R_GE_glyphColour
-    [1] fn R_GE_glyphColour(glyphs: Sexp) -> Sexp => |cx, _s| {
-        glyph_vector_elt(cx, glyphs, GLYPH_COLOUR)
+    [1] fn R_GE_glyphColour(glyphs: Sexp) -> Sexp => |cx, s| {
+        glyph_vector_elt(cx, s, glyphs, GLYPH_COLOUR)
     }
 
     // R: engine.c:R_GE_glyphRotation
-    [1] fn R_GE_glyphRotation(glyphs: Sexp) -> Sexp => |cx, _s| {
-        glyph_vector_elt(cx, glyphs, GLYPH_ROTATION)
+    [1] fn R_GE_glyphRotation(glyphs: Sexp) -> Sexp => |cx, s| {
+        glyph_vector_elt(cx, s, glyphs, GLYPH_ROTATION)
     }
 
     // R: engine.c:R_GE_hasGlyphRotation
     [1] fn R_GE_hasGlyphRotation(glyphs: Sexp) -> c_int => |cx, _s| {
-        Ok(c_int::from(glyphs.bind(cx).len().unwrap_or(0) > GLYPH_ROTATION))
+        Ok(c_int::from(r_length(cx, glyphs)? > GLYPH_ROTATION as c_int))
     }
 
     // R: engine.c:R_GE_glyphFontFile
@@ -427,23 +428,15 @@ entry! {
     }
 
     // R: engine.c:R_GE_glyphFontNumVar
-    [1] fn R_GE_glyphFontNumVar(glyph_font: Sexp) -> c_int => |cx, _s| {
-        let n = glyph_font
-            .bind(cx)
-            .as_vector::<Ref<'_>>()
-            .and_then(|lv| (6 < lv.len()).then(|| lv.get(6)))
-            .and_then(|v| v.len())
-            .unwrap_or(0);
-        Ok(n as c_int)
+    [1] fn R_GE_glyphFontNumVar(glyph_font: Sexp) -> c_int => |cx, s| {
+        let fv = glyph_vector_elt_root(cx, s, glyph_font, GLYPH_FONT_VAR)?;
+        r_length(cx, fv)
     }
 
     // R: engine.c:R_GE_glyphFontVarAxis
     [2] fn R_GE_glyphFontVarAxis(glyph_font: Sexp, index: c_int) -> *const c_char => |cx, s| {
-        let fv_root = match glyph_vector_elt_ref(glyph_font.bind(cx), GLYPH_FONT_VAR) {
-            Ok(fv) => s.root(cx, fv),
-            Err(msg) => return Err(cx.error(&msg)),
-        };
-        let n = fv_root.bind(cx).len().unwrap_or(0) as c_int;
+        let fv_root = glyph_vector_elt_root(cx, s, glyph_font, GLYPH_FONT_VAR)?;
+        let n = r_length(cx, fv_root)?;
         if index < 0 || index >= n {
             return Err(cx.error("Index out of bounds"));
         }
@@ -453,84 +446,129 @@ entry! {
                     .unwrap_or_else(|| cx.nil()))
             })
         })?;
-        let names_r = names.bind(cx);
-        let Some(sv) = names_r.as_vector::<robigo_rtcore::Char<'_>>() else {
-            let ty = crate::errors::r_type_to_char(names_r);
-            return Err(cx.error(&format!("STRING_ELT() can only be applied to a 'character', not a '{ty}'")));
-        };
-        let idx = index as usize;
-        let names_len = sv.len();
-        if idx >= names_len {
-            return Err(cx.error(&format!("attempt access index {idx}/{names_len} in STRING_ELT")));
-        }
-        Ok(sv.get(idx).bytes().as_ptr().cast::<c_char>())
+        glyph_string_elt_cstr(cx, s, names, index as usize)
     }
 
     // R: engine.c:R_GE_glyphFontVarValue
-    [2] fn R_GE_glyphFontVarValue(glyph_font: Sexp, index: c_int) -> c_double => |cx, _s| {
-        let fv = match glyph_vector_elt_ref(glyph_font.bind(cx), GLYPH_FONT_VAR) {
-            Ok(fv) => fv,
-            Err(msg) => return Err(cx.error(&msg)),
-        };
-        let n = fv.len().unwrap_or(0) as c_int;
+    [2] fn R_GE_glyphFontVarValue(glyph_font: Sexp, index: c_int) -> c_double => |cx, s| {
+        let fv_root = glyph_vector_elt_root(cx, s, glyph_font, GLYPH_FONT_VAR)?;
+        let n = r_length(cx, fv_root)?;
         if index < 0 || index >= n {
             return Err(cx.error("Index out of bounds"));
         }
-        let Some(rv) = fv.as_vector::<f64>() else {
-            let ty = crate::errors::r_type_to_char(fv);
-            return Err(cx.error(&format!("REAL() can only be applied to a 'numeric', not a '{ty}'")));
-        };
-        Ok(rv.get(index as usize))
+        let fv = fv_root.bind(cx);
+        if let Some(rv) = fv.as_vector::<f64>() {
+            return Ok(rv.get(index as usize));
+        }
+        if fv.sexptype() == REALSXP && fv.is_altrep() {
+            return cx.altreal_elt(fv_root, index as usize);
+        }
+        let ty = crate::errors::r_type_to_char(fv);
+        Err(cx.error(&format!("REAL() can only be applied to a 'numeric', not a '{ty}'")))
     }
 
     // R: engine.c:R_GE_glyphFontVarFormatted
     [2] fn R_GE_glyphFontVarFormatted(glyph_font: Sexp, index: c_int) -> *const c_char => |cx, s| {
-        let Some(fv) = glyph_font
-            .bind(cx)
-            .as_vector::<Ref<'_>>()
-            .and_then(|lv| (6 < lv.len()).then(|| lv.get(6)))
-        else {
-            return Err(cx.error("Index out of bounds"));
-        };
-        let n = fv.len().unwrap_or(0) as c_int;
+        let fv_root = glyph_vector_elt_root(cx, s, glyph_font, GLYPH_FONT_VAR)?;
+        let n = r_length(cx, fv_root)?;
         if index < 0 || index >= n {
             return Err(cx.error("Index out of bounds"));
         }
-        let fv_root = s.root(cx, fv);
         let attr = s.capture(cx, |cx, o| {
             cx.build(o, |cx| {
                 Ok(robigo_rtbuiltins::attrib::get_attrib(cx, fv_root.bind(cx), b"formatted")?
                     .unwrap_or_else(|| cx.nil()))
             })
         })?;
-        let p = attr
-            .bind(cx)
-            .as_vector::<robigo_rtcore::Char<'_>>()
-            .and_then(|sv| ((index as usize) < sv.len()).then(|| sv.get(index as usize).bytes().as_ptr().cast::<c_char>()));
-        match p {
-            Some(ptr) => Ok(ptr),
-            None => Err(cx.error("Index out of bounds")),
-        }
+        glyph_string_elt_cstr(cx, s, attr, index as usize)
     }
 }
 
-fn glyph_vector_elt_ref<'g>(r: Ref<'g>, idx: usize) -> Result<Ref<'g>, String> {
-    let Some(lv) = r.as_vector::<Ref<'_>>() else {
+// R: memory.c:LENGTH, memory.c:CHK2
+fn r_length(cx: &mut Cx, x: Root<'_>) -> RResult<c_int> {
+    let r = x.bind(cx);
+    let t = r.sexptype();
+    if t == NILSXP {
+        return Ok(0);
+    }
+    if robigo_heap::is_vector_type(t) {
+        let n = match r.len() {
+            Some(n) => n,
+            None => cx.altrep_length(x)?,
+        };
+        return Ok(n as c_int);
+    }
+    let ty = crate::errors::r_type_to_char(r);
+    Err(cx.error(&format!("LENGTH or similar applied to {ty} object")))
+}
+
+// R: memory.c:VECTOR_ELT
+fn glyph_vector_elt_root<'s>(cx: &mut Cx, s: Scope<'s>, x: Root<'_>, idx: usize) -> RResult<Root<'s>> {
+    let r = x.bind(cx);
+    let t = r.sexptype();
+    if !matches!(t, VECSXP | EXPRSXP | WEAKREFSXP) {
         let ty = crate::errors::r_type_to_char(r);
-        return Err(format!("VECTOR_ELT() can only be applied to a 'list', not a '{ty}'"));
-    };
-    let n = lv.len();
-    if idx >= n {
-        return Err(format!("attempt access index {idx}/{n} in VECTOR_ELT"));
+        return Err(cx.error(&format!("VECTOR_ELT() can only be applied to a 'list', not a '{ty}'")));
     }
-    Ok(lv.get(idx))
+    if r.is_altrep() {
+        let n = cx.altrep_length(x)?;
+        if idx >= n {
+            return Err(cx.error(&format!("attempt access index {idx}/{n} in VECTOR_ELT")));
+        }
+        return s.capture(cx, |cx, o| cx.altlist_elt(x, idx, o));
+    }
+    if let Some(lv) = r.as_vector::<Ref<'_>>() {
+        let n = lv.len();
+        if idx >= n {
+            return Err(cx.error(&format!("attempt access index {idx}/{n} in VECTOR_ELT")));
+        }
+        return Ok(s.root(cx, lv.get(idx)));
+    }
+    // `WEAKREFSXP`: standard 4-element SEXP vector (`[key, value, finalizer, next]`).
+    let sx = r.sexp();
+    // SAFETY: `sx` is a live non-ALTREP WEAKREFSXP of this isolate, whose payload is
+    // `std_len()` live `Sexp` words (same layout as `VECSXP`/`EXPRSXP`).
+    let elt = unsafe {
+        let n = sx.std_len() as usize;
+        if idx >= n {
+            return Err(cx.error(&format!("attempt access index {idx}/{n} in VECTOR_ELT")));
+        }
+        let p = (sx.std_data() as *const Sexp).add(idx).read();
+        Ref::from_sexp(p, cx)
+    };
+    Ok(s.root(cx, elt))
 }
 
-fn glyph_vector_elt(cx: &mut Cx, x: Root<'_>, idx: usize) -> RResult<Sexp> {
-    match glyph_vector_elt_ref(x.bind(cx), idx) {
-        Ok(elt) => Ok(elt.sexp()),
-        Err(msg) => Err(cx.error(&msg)),
+fn glyph_vector_elt(cx: &mut Cx, s: Scope<'_>, x: Root<'_>, idx: usize) -> RResult<Sexp> {
+    let elt = glyph_vector_elt_root(cx, s, x, idx)?;
+    Ok(elt.bind(cx).sexp())
+}
+
+// R: memory.c:STRING_ELT, memory.c:R_CHAR
+fn glyph_string_elt_cstr(cx: &mut Cx, s: Scope<'_>, x: Root<'_>, idx: usize) -> RResult<*const c_char> {
+    let r = x.bind(cx);
+    if r.sexptype() != STRSXP {
+        let ty = crate::errors::r_type_to_char(r);
+        return Err(cx.error(&format!("STRING_ELT() can only be applied to a 'character vector', not a '{ty}'")));
     }
+    if let Some(sv) = r.as_vector::<robigo_rtcore::Char<'_>>() {
+        let n = sv.len();
+        if idx >= n {
+            return Err(cx.error(&format!("attempt access index {idx}/{n} in STRING_ELT")));
+        }
+        return Ok(sv.get(idx).bytes().as_ptr().cast::<c_char>());
+    }
+    let n = cx.altrep_length(x)?;
+    if idx >= n {
+        return Err(cx.error(&format!("attempt access index {idx}/{n} in STRING_ELT")));
+    }
+    let ch = s.capture(cx, |cx, o| cx.altstring_elt_root(x, idx, o))?;
+    let ch_r = ch.bind(cx);
+    let Some(c) = ch_r.as_char() else {
+        let ty = crate::errors::r_type_to_char(ch_r);
+        return Err(cx.error(&format!("CHAR() can only be applied to a 'CHARSXP', not a '{ty}'")));
+    };
+    Ok(c.bytes().as_ptr().cast::<c_char>())
 }
 
 fn glyph_font_str(cx: &mut Cx, glyph_font: Root<'_>, slot: usize, label: &str) -> RResult<*const c_char> {

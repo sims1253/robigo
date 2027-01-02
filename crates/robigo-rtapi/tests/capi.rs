@@ -1579,6 +1579,7 @@ fn graphics_engine_capi_hooks_and_device_lifecycle() {
         let mut s = Session::new(Profile::Eval);
         assert_eq!(s.val(".Call(\"rt_ge_version\")"), int(17));
         assert_eq!(s.val(".Call(\"rt_ge_device_lifecycle_test\")"), Val::Lgl(vec![1]));
+        assert_eq!(s.val(".Call(\"rt_ge_close_slot_reserved_test\")"), Val::Lgl(vec![1]));
 
         // Null GEDevDesc must error cleanly without corrupting .Device
         s.val("assign(\".Device\", \"keep_me\", envir = baseenv())");
@@ -1640,16 +1641,56 @@ fn graphics_engine_glyph_accessors_and_var_bounds() {
 
         // Missing or short names attribute on fontVar must error cleanly (no panic)
         s.val("gf_no_names <- glyph_font; gf_no_names[[7]] <- c(700.0, 100.5)");
-        assert!(s.err(".Call(\"rt_ge_glyph_font_var_axis\", gf_no_names, 0L)").contains("STRING_ELT"));
+        assert_eq!(
+            s.err(".Call(\"rt_ge_glyph_font_var_axis\", gf_no_names, 0L)"),
+            "STRING_ELT() can only be applied to a 'character vector', not a 'NULL'"
+        );
         s.val("gf_short_names <- glyph_font; gf_short_names[[7]] <- .Call(\"rt_ge_set_raw_short_names\", c(700.0, 100.5), \"wght\")");
-        assert!(s.err(".Call(\"rt_ge_glyph_font_var_axis\", gf_short_names, 1L)").contains("STRING_ELT"));
+        assert_eq!(
+            s.err(".Call(\"rt_ge_glyph_font_var_axis\", gf_short_names, 1L)"),
+            "attempt access index 1/1 in STRING_ELT"
+        );
 
         // Wrong type (INTSXP instead of REALSXP) on fontVar must error cleanly (no panic)
         s.val("gf_int_var <- glyph_font; gf_int_var[[7]] <- c(wght = 700L)");
-        assert!(s.err(".Call(\"rt_ge_glyph_font_var_value\", gf_int_var, 0L)").contains("REAL()"));
+        assert_eq!(
+            s.err(".Call(\"rt_ge_glyph_font_var_value\", gf_int_var, 0L)"),
+            "REAL() can only be applied to a 'numeric', not a 'integer'"
+        );
 
-        // Type and bounds checks on glyph SEXP accessors
-        assert!(s.err(".Call(\"rt_ge_glyph_id_call\", 1L)").contains("VECTOR_ELT()"));
-        assert!(s.err(".Call(\"rt_ge_glyph_rotation_call\", glyphs_no_rot)").contains("VECTOR_ELT"));
+        // LENGTH error parity (GNU R memory.c:LENGTH / CHK2)
+        assert_eq!(s.val(".Call(\"rt_ge_has_glyph_rotation_call\", NULL)"), Val::Lgl(vec![0]));
+        assert_eq!(
+            s.err(".Call(\"rt_ge_has_glyph_rotation_call\", quote(a))"),
+            "LENGTH or similar applied to symbol object"
+        );
+        assert_eq!(
+            s.err(".Call(\"rt_ge_has_glyph_rotation_call\", pairlist(1, 2, 3, 4, 5, 6, 7, 8))"),
+            "LENGTH or similar applied to pairlist object"
+        );
+        s.val("gf_sym_var <- glyph_font; gf_sym_var[[7]] <- quote(a)");
+        assert_eq!(
+            s.err(".Call(\"rt_ge_glyph_font_var_axis\", gf_sym_var, 0L)"),
+            "LENGTH or similar applied to symbol object"
+        );
+        assert_eq!(
+            s.err(".Call(\"rt_ge_glyph_font_var_value\", gf_sym_var, 0L)"),
+            "LENGTH or similar applied to symbol object"
+        );
+
+        // Type, EXPRSXP/WEAKREFSXP acceptance, and bounds checks on glyph SEXP accessors
+        assert_eq!(
+            s.err(".Call(\"rt_ge_glyph_id_call\", 1L)"),
+            "VECTOR_ELT() can only be applied to a 'list', not a 'integer'"
+        );
+        assert_eq!(
+            s.err(".Call(\"rt_ge_glyph_rotation_call\", glyphs_no_rot)"),
+            "attempt access index 6/6 in VECTOR_ELT"
+        );
+        assert_eq!(s.val(".Call(\"rt_ge_glyph_id_call\", expression(10L, 20L))"), int(10));
+        assert_eq!(
+            s.val("e <- new.env(parent = emptyenv()); identical(.Call(\"rt_ge_glyph_id_weakref_test\", e, 42L), e)"),
+            Val::Lgl(vec![1])
+        );
     });
 }

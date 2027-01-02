@@ -18,6 +18,10 @@ pub type FnSavePalette = unsafe extern "C" fn(c_int) -> CSexp;
 /// stay rooted across GC and under `ROBIGO_GC_MOVE=1`).
 pub struct DeviceSlot {
     pub dd: *mut GEDevDesc,
+    /// `true` once opened; cleared to `false` at the start of `remove_device_impl`
+    /// while the slot stays occupied during `dev->close` and `GEdestroyDevDesc`
+    /// (R: `devices.c:active[]`).
+    pub active: bool,
     pub name: String,
     pub filepath: Option<String>,
     pub display_list_root: Option<Global>,
