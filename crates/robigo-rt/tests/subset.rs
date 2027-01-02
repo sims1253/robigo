@@ -401,6 +401,31 @@ fn substitute_and_on_exit() {
         );
         s.val("oe2()");
         assert_eq!(log_take(), vec!["0", "1", "2"]);
+
+        // GNU R `do_substitute` (`coerce.c:2920-2923`) wraps `CONS(expr, R_NilValue)`
+        // and calls `substituteList`, so `substitute(...)` splices `...` and returns `CAR`.
+        s.val("sdots <- function(...) substitute(...)");
+        check(&mut s, "sdots(1)", real(1.0));
+        check(&mut s, "sdots(a = 10, b = 20)", real(10.0));
+        check(&mut s, "sdots()", Val::Null);
+        // At top level (`R_GlobalEnv`), `substitute(...)` yields the `...` symbol.
+        assert_eq!(s.val("substitute(...)"), Val::Other(1)); // SYMSXP
+        // Unbound `...` placeholder (`coerce.c:2861`): `LCONS(R_DotsSymbol, R_NilValue)`
+        // drops any tag (`SET_TAG` at `coerce.c:2877` is in the `else` branch).
+        check(&mut s, "is.null(names(substitute(f(x = ...), list())))", Val::Lgl(vec![1]));
+        // Direct `substitute_sexp` (`coerce.c:2825-2826`) on bare `...` when `...` is bound
+        // to a `DOTSXP` raises `"'...' used in an incorrect context"`.
+        s.val("environment <- function(fun = NULL) .Internal(environment(fun))");
+        s.val("dots_env <- (function(...) environment())(1)");
+        let dots_err = s.cx().scope(|cx, sc| {
+            let g = sc.root(cx, cx.global_env());
+            let sym_env = sc.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"dots_env")?.into()))).unwrap();
+            let env = sc.capture(cx, |cx, o| cx.find_var_in_frame3(g, sym_env, true, o)).unwrap();
+            let dots = sc.root(cx, cx.sym(robigo_rtcore::RSym::Dots).as_ref());
+            let out = sc.out(cx);
+            robigo_rt::substitute_sexp(cx, dots, env, out)
+        });
+        assert!(dots_err.is_err(), "GNU R coerce.c:2825 errors on Rf_substitute(R_DotsSymbol, env_with_dots)");
     }
 }
 

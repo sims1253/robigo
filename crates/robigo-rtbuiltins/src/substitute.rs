@@ -188,4 +188,52 @@ mod tests {
             assert!(cx.shared(fresh_vec.bind(cx)));
         });
     }
+
+    #[test]
+    fn substitute_env_matches_gnur_dots_tags_and_pairlists() {
+        let mut iso = OwnedIsolate::new();
+        let cx = iso.cx();
+        cx.scope(|cx, s| {
+            let f = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"f")?.into()))).unwrap();
+            let x = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"x")?.into()))).unwrap();
+            let dots = s.root(cx, cx.sym(RSym::Dots).as_ref());
+            let one = s.capture(cx, |cx, o| cx.build_scalar(o, 1i32)).unwrap();
+
+            let empty = s.root(cx, cx.empty_env());
+            let env = s.capture(cx, |cx, o| cx.build(o, |cx| cx.new_env(empty.bind(cx), false, 0))).unwrap();
+            cx.define_var(x, one, env).unwrap();
+
+            // R: coerce.c:2861: unbound `...` (and `rho == R_NilValue`) produces
+            // `LCONS(R_DotsSymbol, R_NilValue)` with TAG == R_NilValue (`SET_TAG`
+            // on line 2877 is inside the `else` branch).
+            let call_tagged_dots = s
+                .capture(cx, |cx, o| {
+                    cx.build(o, |cx| {
+                        let arg_cell = cx.cons_with_tag(dots.bind(cx), cx.nil(), x.bind(cx))?;
+                        cx.lcons(f.bind(cx), arg_cell)
+                    })
+                })
+                .unwrap();
+            for sub_env in [Some(empty), None] {
+                let res = s.capture(cx, |cx, o| substitute_env(cx, call_tagged_dots, sub_env, o)).unwrap();
+                let arg = res.bind(cx).as_cons().unwrap().cdr().as_cons().unwrap();
+                assert_eq!(arg.as_ref().sexptype(), LANGSXP);
+                assert_eq!(arg.car(), cx.sym(RSym::Dots).as_ref());
+                assert_eq!(arg.tag().sexptype(), NILSXP);
+            }
+
+            // R: coerce.c:2811-2835: `substitute()` switches on PROMSXP, SYMSXP,
+            // LANGSXP, and `default: return (lang)`. Plain LISTSXP pairlists are
+            // returned unchanged without substituting elements inside them.
+            let pl =
+                s.capture(cx, |cx, o| cx.build(o, |cx| cx.cons_with_tag(x.bind(cx), cx.nil(), x.bind(cx)))).unwrap();
+            let pl_res = s.capture(cx, |cx, o| substitute_env(cx, pl, Some(env), o)).unwrap();
+            assert_eq!(pl_res.bind(cx), pl.bind(cx));
+            assert_eq!(pl_res.bind(cx).as_cons().unwrap().car(), x.bind(cx));
+
+            // Unbound bare `...` symbol returns `...` unchanged.
+            let dots_res = s.capture(cx, |cx, o| substitute_env(cx, dots, Some(empty), o)).unwrap();
+            assert_eq!(dots_res.bind(cx), cx.sym(RSym::Dots).as_ref());
+        });
+    }
 }
