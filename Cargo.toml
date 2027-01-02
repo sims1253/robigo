@@ -117,6 +117,27 @@ codegen-units = 16
 # at least this (tests/r/math/complex-nan-payloads.R).
 [profile.dev]
 opt-level = 1
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+# Shipping distribution profile: full cross-crate fat LTO across robigo's
+# runtime stack + stripped symbols. Keep cranelift-codegen at 16 CGUs to stay
+# within the 4-8 GiB RAM budget. MUST stay panic = "unwind" because
+# catch_unwind is pervasive at the C boundary (trycatch.rs, rtcore).
+[profile.dist]
+inherits = "release"
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+incremental = false
+strip = "symbols"
+panic = "unwind"
+
+[profile.dist.package.cranelift-codegen]
+codegen-units = 16
 
 # For iterating: a one-file rebuild takes seconds instead of minutes, and the
 # binary is about 30% slower than `release`. Never measure performance with
