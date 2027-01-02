@@ -55,6 +55,8 @@ icu_locale_core = { version = "~2.4.0", default-features = false }
 # configuration for every crate that reads them
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 memchr = "2"
+libc = "0.2"
+cc = "1"
 # Cranelift codegen stack for robigo-rt's Tier 1 JIT.
 # Disable default `unwind` (`gimli`) and `timing` features on cranelift-codegen
 # to cut binary size and startup RSS.
@@ -125,6 +127,9 @@ lto = "off"
 codegen-units = 256
 incremental = true
 
+# Needed despite [profile.quick]'s codegen-units = 256: package overrides
+# from `inherits = "release"` take precedence over the child profile's global
+# setting, so without this cranelift-codegen would stay at 16 codegen units.
 [profile.quick.package.cranelift-codegen]
 codegen-units = 256
 

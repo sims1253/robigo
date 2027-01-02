@@ -9,7 +9,7 @@ authors.workspace = true
 publish = false
 
 [dependencies]
-libc = "0.2"
+libc = { workspace = true }
 
 [lints]
 workspace = true

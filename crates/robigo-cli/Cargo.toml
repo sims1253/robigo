@@ -31,7 +31,7 @@ jit = ["robigo-rt/jit", "robigo-rtapi/jit"]
 robigo-conformance = { path = "../robigo-conformance" }
 
 [target.'cfg(unix)'.dev-dependencies]
-libc = "0.2"
+libc = { workspace = true }
 
 # tests/embedding.rs (Linux only: scripts/libr.sh links an ELF libR.so,
 # with a soname, a version script and a section layout) links it from

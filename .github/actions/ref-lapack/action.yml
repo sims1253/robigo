@@ -1,0 +1,42 @@
+# Oracle-matching reference LAPACK 3.12.1 (.robigo/lapack), built with
+# -ffp-contract=off by scripts/lapack-build.sh and exported as ROBIGO_LAPACK.
+# Off x86_64, Debian's system liblapack3 enables FMA contraction, changing the
+# last bit of matrix results.
+name: ref-lapack
+description: Restore, build, and optionally save reference LAPACK 3.12.1
+inputs:
+  save:
+    description: save .robigo/lapack on main when missed (set on producer jobs)
+    default: "false"
+  when-non-x86:
+    description: only run when uname -m is not x86_64
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - id: lapack
+      shell: bash
+      env:
+        WHEN_NON_X86: ${{ inputs.when-non-x86 }}
+      run: |
+        if [ "$WHEN_NON_X86" = "true" ] && [ "$(uname -m)" = "x86_64" ]; then
+          exit 0
+        fi
+        stamp=$( { cat scripts/lapack-build.sh; gfortran --version | head -1; } | sha256sum | cut -c1-16 )
+        echo "key=lapack-1-$(uname -m)-$stamp" >> "$GITHUB_OUTPUT"
+    - id: lapack-cache
+      if: steps.lapack.outputs.key != ''
+      uses: actions/cache/restore@v6
+      with:
+        path: .robigo/lapack
+        key: ${{ steps.lapack.outputs.key }}
+    - if: steps.lapack.outputs.key != ''
+      shell: bash
+      run: |
+        ROBIGO_LAPACK=$(scripts/lapack-build.sh)
+        echo "ROBIGO_LAPACK=$ROBIGO_LAPACK" >> "$GITHUB_ENV"
+    - if: inputs.save == 'true' && steps.lapack.outputs.key != '' && steps.lapack-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+      uses: actions/cache/save@v6
+      with:
+        path: .robigo/lapack
+        key: ${{ steps.lapack.outputs.key }}
