@@ -2782,6 +2782,18 @@ impl<'g> Comp<'g> {
         if !self.profile.is_bc_compiled() {
             return self.k(x);
         }
+        // LDCONST pushes a simple logical unboxed (BCNPUSH_LOGICAL), so its
+        // value is ScalarLogical's shared singleton, not the constant itself.
+        // Normalize before dedup (covering both `const_value` and `operand`)
+        // and route through `self.k` directly so an earlier fresh logical
+        // (e.g. `quote(TRUE)` via `self.k`) cannot be matched by `compute_identical`.
+        // R: eval.c:bcEval's LDCONST
+        // SAFETY: live constant; a plain scalar's payload is inline.
+        if unsafe { x.typ() == LGLSXP && plain_scalar_const(x).is_some() } {
+            // SAFETY: as above; `logical_value` returns an immortal singleton.
+            let shared = unsafe { self.cx.logical_value(*(x.inline_data() as *const i32)).sexp() };
+            return self.k(shared);
+        }
         self.kv_calls = self.kv_calls.saturating_add(1);
         if self.consts.len() > KV_HASH_THRESHOLD && self.kv_calls as usize > KV_HASH_THRESHOLD {
             return self.kv_hashed(x);
@@ -3111,13 +3123,17 @@ impl<'g> Comp<'g> {
 
     /// A self-evaluating object `v` (`cmpConst`, `eval` of a constant):
     /// `eval`'s ENSURE_NAMEDMAX(e) does nothing under reference counting
-    /// (Defn.h:337-340); bcEval's LDCONST marks a constant that is not a
-    /// simple scalar not mutable (eval.c:7853), marked now (the mark is
-    /// permanent).
+    /// (Defn.h:337-340); bcEval's LDCONST pushes a simple scalar LGLSXP
+    /// unboxed (`BCNPUSH_LOGICAL`, so boxing yields `ScalarLogical`'s shared
+    /// singleton, eval.c:7846-7849) and marks any non-simple-scalar constant
+    /// not mutable (eval.c:7853), marked now (the mark is permanent).
     ///
     /// # Safety
     /// `v` is a live constant of the source or a fold.
     unsafe fn const_value(&mut self, v: Sexp, dst: Reg, d: u16, tail: Tail) {
+        // Under `Bc`, `kv` normalizes plain unattributed scalar LGLSXP
+        // constants to `ScalarLogical`'s shared singleton (eval.c:bcEval's
+        // LDCONST / BCNPUSH_LOGICAL).
         let k = self.kv(v);
         let v = self.consts[usize::from(k) - FIRST_CONST];
         // SAFETY: the caller's contract.
@@ -3406,9 +3422,33 @@ impl<'g> Comp<'g> {
                     // argument context)
                     let a = self.arglist(args);
                     let name = cenv::name(self.cx, f);
-                    let named = a.iter().any(|&(_, t)| t != self.nil());
-                    let first_kept = shape::Handler::of(name).goto(name, a.len(), true, named).kept(0);
-                    self.builtin_args_call(Op::CallBuiltin, prim, e, args, dst, d, first_kept, tags)?
+                    // cmpIs's ISNULL ... ISOBJECT: dedicated opcode returning
+                    // the shared logical (R: eval.c:DO_ISTEST, DO_ISTYPE).
+                    if !getbuiltin && shape::Handler::of(name) == shape::Handler::Is {
+                        let kind = match name {
+                            b"is.null" => ISTEST_NULL,
+                            b"is.logical" => ISTEST_LOGICAL,
+                            b"is.integer" => ISTEST_INTEGER,
+                            b"is.double" => ISTEST_DOUBLE,
+                            b"is.complex" => ISTEST_COMPLEX,
+                            b"is.character" => ISTEST_CHARACTER,
+                            b"is.symbol" | b"is.name" => ISTEST_SYMBOL,
+                            _ => ISTEST_OBJECT,
+                        };
+                        let r = self.alloc();
+                        self.arg_context(|c| c.expr(a[0].0, r, d + 1, Tail::No))?;
+                        let mut i = Ins::new(Op::IsTest);
+                        i.a = dst;
+                        i.b = r;
+                        i.g = kind;
+                        i.fl |= F_CLR_B;
+                        self.emit(i);
+                        self.free_to(r);
+                    } else {
+                        let named = a.iter().any(|&(_, t)| t != self.nil());
+                        let first_kept = shape::Handler::of(name).goto(name, a.len(), true, named).kept(0);
+                        self.builtin_args_call(Op::CallBuiltin, prim, e, args, dst, d, first_kept, tags)?;
+                    }
                 }
             }
         }

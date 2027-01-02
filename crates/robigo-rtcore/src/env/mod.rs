@@ -1757,6 +1757,17 @@ impl Cx {
         match unsafe { s.kind() } {
             VALUE | ACTIVE | CELL => return Ok(s),
             ALIAS => return self.alias_object(s),
+            LGL => {
+                // R: memory.c:R_expand_binding_value (ScalarLogical)
+                let iso = self.iso();
+                // SAFETY: a bound LGL slot; `logical_value` does not allocate
+                // or collect, so `s` remains valid.
+                unsafe {
+                    let obj = self.logical_value(s.val_bits() as u32 as i32).sexp();
+                    install_object(iso, s, obj);
+                }
+                return Ok(s);
+            }
             _ => {}
         }
         let index = s.index;
@@ -1777,8 +1788,8 @@ impl Cx {
                             *(x.std_data() as *mut f64) = f64::from_bits(s.val_bits());
                             Ok(x)
                         }
-                        INT | LGL => {
-                            let x = c.alloc_vector(if s.kind() == INT { INTSXP } else { LGLSXP }, 1)?;
+                        INT => {
+                            let x = c.alloc_vector(INTSXP, 1)?;
                             *(x.std_data() as *mut i32) = s.val_bits() as u32 as i32;
                             Ok(x)
                         }

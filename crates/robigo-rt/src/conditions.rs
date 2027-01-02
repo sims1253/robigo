@@ -1953,7 +1953,8 @@ pub fn do_interrupts_suspended(
         }
         cx.set_interrupts_suspended(v != 0);
     }
-    cx.build_scalar(out, robigo_rtcore::Lgl(orig as i32))
+    // R: errors.c:do_interruptsSuspended (ScalarLogical)
+    cx.scalar_logical(out, orig as i32)
 }
 
 // ---- embedders (A1) ---------------------------------------------------------------
@@ -2030,7 +2031,8 @@ pub fn eval_trycatch_callback(cx: &mut Cx, addr: Root<'_>, conds: Root<'_>, fin:
         let o = s.out(cx);
         let call = o.root();
         cx.build(o, |cx| {
-            let fin = cx.alloc_with(1, |_| robigo_rtcore::Lgl(fin as i32))?.finish().as_ref();
+            // `finally != NULL ? R_TrueValue : R_FalseValue`
+            let fin = cx.logical_value(fin as i32);
             let a = cx.cons(fin, cx.nil())?;
             let a = cx.cons(conds.bind(cx), a)?;
             let a = cx.cons(addr.bind(cx), a)?;

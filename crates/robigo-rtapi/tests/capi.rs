@@ -811,6 +811,11 @@ fn child(name: &str) -> (bool, String) {
 }
 
 fn child_with(name: &str, env: &[(&str, &str)]) -> (bool, String) {
+    let (ok, _out, err) = child_with_output(name, env);
+    (ok, err)
+}
+
+fn child_with_output(name: &str, env: &[(&str, &str)]) -> (bool, String, String) {
     // (libtest's name for it: with this file's module path in tests/all.rs)
     let module = module_path!().split_once("::").map_or("", |(_, m)| m);
     let name = if module.is_empty() { name.to_owned() } else { format!("{module}::{name}") };
@@ -820,7 +825,11 @@ fn child_with(name: &str, env: &[(&str, &str)]) -> (bool, String) {
         .envs(env.iter().copied())
         .output()
         .unwrap();
-    (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
 }
 
 fn in_child() -> bool {
@@ -1711,6 +1720,682 @@ fn graphics_engine_glyph_accessors_and_var_bounds() {
             Val::Lgl(vec![1])
         );
     });
+}
+
+/// C2-1: exact GNU R 4.6.2 per-site `ScalarLogical` (`R_FalseValue`,
+/// `R_TrueValue`, `R_LogicalNAValue`) vs fresh `allocVector(LGLSXP, 1)`
+/// semantics across `Profile::Eval` and `Profile::Bc`, with default boot-heap
+/// freeze enabled.
+fn check_shared_logical_semantics() {
+    for p in PROFILES {
+        let mut s = Session::new(p);
+        s.val("x_vec <- c(TRUE, NA)");
+        s.val(
+            r#"
+            f_and <- function(a, b) a & b
+            f_or <- function(a, b) a | b
+            f_not <- function(a) !a
+            f_eq <- function(a, b) a == b
+            f_gt <- function(a, b) a > b
+            f_miss <- function(a) missing(a)
+            f_l1 <- function() { y <- 3 > 0; y }
+            f_l2 <- function(a) { y <- a & TRUE; y }
+            f_attr_const <- compiler::cmpfun(function() c(a = TRUE))
+            "#,
+        );
+
+        // GNU R ScalarLogical sites: always shared singletons in both profiles.
+        for (expr, want_kind) in [
+            ("3 > 0", 1),
+            ("1L == 2L", 0),
+            ("NA_real_ < 1", 2),
+            ("1L < NA_integer_", 2),
+            ("!TRUE", 0),
+            ("!FALSE", 1),
+            ("!NA", 2),
+            ("TRUE && NA", 2),
+            ("FALSE || TRUE", 1),
+            ("NA && TRUE", 2),
+            ("any(TRUE)", 1),
+            ("all(FALSE)", 0),
+            ("all(logical(0))", 1),
+            ("any(NA)", 2),
+            ("identical(1, 1)", 1),
+            ("anyNA(1)", 0),
+            ("interactive()", 0),
+            ("is.unsorted(1:3)", 0),
+            ("1 %in% 1", 1),
+            ("withVisible(1)$visible", 1),
+            ("duplicated(1)", 0),
+            ("x_vec[1]", 1),
+            ("x_vec[2]", 2),
+            ("as.list(x_vec)[[2]]", 2),
+            ("c(list(), x_vec)[[1]]", 1),
+            ("do.call(\">\", list(3, 0))", 1),
+            ("f_l1()", 1),
+        ] {
+            let code = format!("v <- ({expr}); .Call(\"rt_logical_identity\", v)");
+            assert_eq!(s.val(&code), Val::Int(vec![want_kind, 1, 0]), "{p:?} shared expr={expr}");
+            assert_eq!(s.val(".Internal(refcnt(v))"), Val::Int(vec![u16::MAX as i32]), "{p:?} refcnt expr={expr}");
+        }
+
+        // GNU R allocVector / mkTrue fresh sites: `own` (`kind == -1`) in both profiles.
+        for expr in [
+            "parse(text = \"TRUE\")[[1]]",
+            "parse(text = \"FALSE\")[[1]]",
+            "parse(text = \"NA\")[[1]]",
+            "is.numeric(1)",
+            "is.vector(1)",
+            "getOption(\"keep.source\")",
+            "options(\"keep.source\")[[1L]]",
+            "as.pairlist(x_vec)[[1L]]",
+            "as.pairlist(x_vec)[[2L]]",
+            "f_eq(TRUE, TRUE)",
+            "f_eq(\"a\", \"a\")",
+            "f_eq(NA, 1)",
+            "f_gt(1, NA)",
+            "f_gt(TRUE, FALSE)",
+            "f_not(0)",
+            "f_and(TRUE, TRUE)",
+            "f_or(NA, FALSE)",
+            "f_miss()",
+            "f_miss(1)",
+            "f_l2(TRUE)",
+            "f_attr_const()",
+        ] {
+            let code = format!("v <- ({expr}); .Call(\"rt_logical_identity\", v)[1L]");
+            assert_eq!(s.val(&code), Val::Int(vec![-1]), "{p:?} fresh expr={expr}");
+            assert_eq!(s.val("is.logical(v) && length(v) == 1L"), Val::Lgl(vec![1]), "{p:?} lgl1 expr={expr}");
+        }
+        assert_eq!(s.val("names(f_attr_const())"), Val::Str(vec!["a".into()]), "{p:?} attr const names");
+
+        // `unique.rs`: `duplicated(1, nmax = ...)` still validates `nmax` before the n == 1 fast path.
+        assert!(s.err("duplicated(1, nmax = 0L)").contains("'nmax' must be positive"), "{p:?} duplicated nmax=0");
+        assert!(s.err("duplicated(1, nmax = -1L)").contains("'nmax' must be positive"), "{p:?} duplicated nmax=-1");
+
+        // `compile.rs`: `operand` in `x & TRUE` must not seed a fresh logical
+        // into `kv` that a subsequent `const_value(TRUE)` deduplicates onto;
+        // nor must `quote(TRUE)` shadow a subsequent `TRUE` in `Bc`.
+        s.val(
+            r#"
+            f_kv_op_src <- function(x) { x & TRUE; TRUE }
+            f_kv_op <- compiler::cmpfun(function(x) { x & TRUE; TRUE })
+            f_kv_qt_src <- function() { quote(TRUE); TRUE }
+            f_kv_qt <- compiler::cmpfun(function() { quote(TRUE); TRUE })
+            f_qt_only <- compiler::cmpfun(function() quote(TRUE))
+            "#,
+        );
+        if p == Profile::Bc {
+            assert_eq!(
+                s.val(".Call(\"rt_logical_identity\", f_kv_op_src(TRUE))"),
+                Val::Int(vec![1, 1, 0]),
+                "{p:?} kv operand src"
+            );
+            assert_eq!(
+                s.val(".Call(\"rt_logical_identity\", f_kv_op(TRUE))"),
+                Val::Int(vec![1, 1, 0]),
+                "{p:?} kv operand bc"
+            );
+            assert_eq!(
+                s.val(".Call(\"rt_logical_identity\", f_kv_qt_src())"),
+                Val::Int(vec![1, 1, 0]),
+                "{p:?} kv quote src"
+            );
+            assert_eq!(
+                s.val(".Call(\"rt_logical_identity\", f_kv_qt())"),
+                Val::Int(vec![1, 1, 0]),
+                "{p:?} kv quote bc"
+            );
+        } else {
+            assert_eq!(
+                s.val(".Call(\"rt_logical_identity\", f_kv_op_src(TRUE))[1L]"),
+                Val::Int(vec![-1]),
+                "{p:?} kv operand src"
+            );
+            assert_eq!(
+                s.val(".Call(\"rt_logical_identity\", f_kv_op(TRUE))[1L]"),
+                Val::Int(vec![-1]),
+                "{p:?} kv operand bc"
+            );
+            assert_eq!(
+                s.val(".Call(\"rt_logical_identity\", f_kv_qt_src())[1L]"),
+                Val::Int(vec![-1]),
+                "{p:?} kv quote src"
+            );
+            assert_eq!(s.val(".Call(\"rt_logical_identity\", f_kv_qt())[1L]"), Val::Int(vec![-1]), "{p:?} kv quote bc");
+        }
+        assert_eq!(s.val(".Call(\"rt_logical_identity\", f_qt_only())[1L]"), Val::Int(vec![-1]), "{p:?} quote fresh");
+
+        // Profile-dependent GNU R semantics:
+        // - Parser literals (`TRUE`, `FALSE`, `NA`): fresh in Eval (`gram.y`),
+        //   shared in Bc (`eval.c:bcEval LDCONST` / `BCNPUSH_LOGICAL`).
+        // - `is.null`/`is.logical`/`is.character`: `do_is` (`allocVector`) in Eval,
+        //   `ISNULL`/`ISLOGICAL`/`ISCHARACTER` (`R_TrueValue`/`R_FalseValue`) in Bc.
+        // - `x_vec[[2]]`: `do_subset2_dflt` (`allocVector`) in Eval, `DO_FAST_VECELT` (shared) in Bc.
+        for (expr, bc_kind) in [
+            ("TRUE", 1),
+            ("FALSE", 0),
+            ("NA", 2),
+            ("1 < NA", 2),
+            ("is.null(NULL)", 1),
+            ("is.null(1)", 0),
+            ("is.logical(TRUE)", 1),
+            ("is.character(1)", 0),
+            ("x_vec[[2]]", 2),
+        ] {
+            let code = format!("v <- ({expr}); .Call(\"rt_logical_identity\", v)[1L]");
+            let want = if p == Profile::Bc { bc_kind } else { -1 };
+            assert_eq!(s.val(&code), Val::Int(vec![want]), "{p:?} profile-dep expr={expr}");
+        }
+
+        // Copy-on-modify (data.table test 1617): attaching an attribute to
+        // `x <- 3 > 0` duplicates and never mutates `R_TrueValue`.
+        s.val("x <- 3 > 0; attr(x, \"foo\") <- \"bar\"");
+        assert_eq!(s.val(".Call(\"rt_logical_identity\", x)[1L]"), Val::Int(vec![-1]), "{p:?}");
+        assert_eq!(s.val("attr(x, \"foo\")"), Val::Str(vec!["bar".into()]), "{p:?}");
+        assert_eq!(s.val("is.null(attributes(3 > 0))"), Val::Lgl(vec![1]), "{p:?}");
+        assert_eq!(s.val("is.null(attributes(TRUE))"), Val::Lgl(vec![1]), "{p:?}");
+        assert_eq!(s.val(".Call(\"rt_logical_identity\", 3 > 0)"), Val::Int(vec![1, 1, 0]), "{p:?}");
+
+        // `box_in_place` (on.exit forces boxing of unboxed Tag::Logical return)
+        // and `ensure_object` (slot frame local boxed on read / environment snapshot)
+        // preserve both shared and fresh logicals.
+        s.val(
+            r#"
+            f_onexit_shared <- function(a, b) { on.exit(NULL); a > b }
+            f_onexit_fresh <- function(a, b) { on.exit(NULL); a & b }
+            f_slot <- function(a, b) {
+                y_sh <- a > b
+                y_fr <- a & TRUE
+                e <- as.list(environment())
+                list(
+                    .Call("rt_logical_identity", y_sh),
+                    .Call("rt_logical_identity", e$y_sh),
+                    .Call("rt_logical_identity", y_fr)[1L],
+                    .Call("rt_logical_identity", e$y_fr)[1L]
+                )
+            }
+            "#,
+        );
+        assert_eq!(s.val(".Call(\"rt_logical_identity\", f_onexit_shared(3, 0))"), Val::Int(vec![1, 1, 0]), "{p:?}");
+        assert_eq!(s.val(".Call(\"rt_logical_identity\", f_onexit_shared(1, 2))"), Val::Int(vec![0, 1, 0]), "{p:?}");
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", f_onexit_shared(1, NA_real_))"),
+            Val::Int(vec![2, 1, 0]),
+            "{p:?}"
+        );
+        assert_eq!(s.val(".Call(\"rt_logical_identity\", f_onexit_shared(1, NA))[1L]"), Val::Int(vec![-1]), "{p:?}");
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", f_onexit_fresh(TRUE, TRUE))[1L]"),
+            Val::Int(vec![-1]),
+            "{p:?}"
+        );
+        assert_eq!(s.val("f_slot(3, 0)[[1L]]"), Val::Int(vec![1, 1, 0]), "{p:?}");
+        assert_eq!(s.val("f_slot(3, 0)[[2L]]"), Val::Int(vec![1, 1, 0]), "{p:?}");
+        assert_eq!(s.val("f_slot(3, 0)[[3L]]"), Val::Int(vec![-1]), "{p:?}");
+        assert_eq!(s.val("f_slot(3, 0)[[4L]]"), Val::Int(vec![-1]), "{p:?}");
+
+        // Hot loop, hot closure (Tier-1 & OptTier), and `lapply` paths:
+        // preserve fresh vs shared logicals after JIT compilation, interleaved with GC.
+        s.val(
+            r#"
+            out_t <- NULL; out_f <- NULL; out_na <- NULL
+            out_fr <- NULL; out_not_n <- NULL; out_not_l <- NULL
+            hot_loop <- function(n) {
+                y_sh <- FALSE
+                y_fr <- FALSE
+                lst_sh <- vector("list", n)
+                lst_fr <- vector("list", n)
+                for (i in seq_len(n)) {
+                    y_sh <- (i > 0L)
+                    y_fr <- (i & 1L)
+                    out_t <<- (i > 0L)
+                    out_f <<- (i < 0L)
+                    out_na <<- (i > NA_integer_)
+                    out_fr <<- (i & 1L)
+                    lst_sh[[i]] <- (i > 100L)
+                    lst_fr[[i]] <- (i & 1L)
+                }
+                list(y_sh = y_sh, y_fr = y_fr, lst_sh = lst_sh, lst_fr = lst_fr)
+            }
+            hot_clo_gt <- compiler::cmpfun(function(a, b) a > b)
+            hot_clo_and <- compiler::cmpfun(function(a, b) a & b)
+            hot_clo_not <- compiler::cmpfun(function(a) !a)
+            hot_clo_str <- compiler::cmpfun(function(a) a == "ok")
+            hot_clo <- compiler::cmpfun(function(a, b) {
+                out_t <<- (a > b)
+                out_f <<- (a < b)
+                out_na <<- (a > NA_real_)
+                out_fr <<- (a & b)
+                out_not_n <<- (!a)
+                out_not_l <<- (!(a > b))
+                a > b
+            })
+            hl <- hot_loop(200L)
+            for (k in 1:80) {
+                r_clo <- hot_clo(3, 0)
+                r_gt_num <- hot_clo_gt(3, 0)
+                r_gt_lgl <- hot_clo_gt(TRUE, FALSE)
+                r_and <- hot_clo_and(TRUE, TRUE)
+                r_not_l <- hot_clo_not(TRUE)
+                r_not_n <- hot_clo_not(0)
+                r_str <- hot_clo_str("ok")
+            }
+            lap_gt <- lapply(1:80, compiler::cmpfun(function(x) x > 40L))
+            lap_and <- lapply(1:80, compiler::cmpfun(function(x) x & 1L))
+            lap_not_n <- lapply(1:80, compiler::cmpfun(function(x) !x))
+            lap_not_l <- lapply(rep(c(TRUE, FALSE, NA), 30L), compiler::cmpfun(function(x) !x))
+            invisible(gc())
+            "#,
+        );
+        assert_eq!(s.val(".Call(\"rt_logical_identity\", out_t)"), Val::Int(vec![1, 1, 0]), "{p:?} out_t");
+        assert_eq!(s.val(".Call(\"rt_logical_identity\", out_f)"), Val::Int(vec![0, 1, 0]), "{p:?} out_f");
+        assert_eq!(s.val(".Call(\"rt_logical_identity\", out_na)"), Val::Int(vec![2, 1, 0]), "{p:?} out_na");
+        assert_eq!(s.val(".Call(\"rt_logical_identity\", out_fr)[1L]"), Val::Int(vec![-1]), "{p:?} out_fr");
+        assert_eq!(s.val(".Call(\"rt_logical_identity\", out_not_n)[1L]"), Val::Int(vec![-1]), "{p:?} out_not_n");
+        assert_eq!(s.val(".Call(\"rt_logical_identity\", out_not_l)"), Val::Int(vec![0, 1, 0]), "{p:?} out_not_l");
+        assert_eq!(s.val(".Call(\"rt_logical_identity\", hl$y_sh)"), Val::Int(vec![1, 1, 0]), "{p:?} hl$y_sh");
+        assert_eq!(s.val(".Call(\"rt_logical_identity\", hl$y_fr)[1L]"), Val::Int(vec![-1]), "{p:?} hl$y_fr");
+        assert_eq!(s.val(".Call(\"rt_logical_identity\", hl$lst_sh[[200L]])"), Val::Int(vec![1, 1, 0]), "{p:?} lst_sh");
+        assert_eq!(s.val(".Call(\"rt_logical_identity\", hl$lst_fr[[200L]])[1L]"), Val::Int(vec![-1]), "{p:?} lst_fr");
+        assert_eq!(s.val(".Call(\"rt_logical_identity\", r_clo)"), Val::Int(vec![1, 1, 0]), "{p:?} r_clo");
+        assert_eq!(s.val(".Call(\"rt_logical_identity\", r_gt_num)"), Val::Int(vec![1, 1, 0]), "{p:?} r_gt_num");
+        assert_eq!(s.val(".Call(\"rt_logical_identity\", r_gt_lgl)[1L]"), Val::Int(vec![-1]), "{p:?} r_gt_lgl");
+        assert_eq!(s.val(".Call(\"rt_logical_identity\", r_and)[1L]"), Val::Int(vec![-1]), "{p:?} r_and");
+        assert_eq!(s.val(".Call(\"rt_logical_identity\", r_not_l)"), Val::Int(vec![0, 1, 0]), "{p:?} r_not_l");
+        assert_eq!(s.val(".Call(\"rt_logical_identity\", r_not_n)[1L]"), Val::Int(vec![-1]), "{p:?} r_not_n");
+        assert_eq!(s.val(".Call(\"rt_logical_identity\", r_str)[1L]"), Val::Int(vec![-1]), "{p:?} r_str");
+        assert_eq!(s.val(".Call(\"rt_logical_identity\", lap_gt[[1L]])"), Val::Int(vec![0, 1, 0]), "{p:?} lap_gt[1]");
+        assert_eq!(s.val(".Call(\"rt_logical_identity\", lap_gt[[80L]])"), Val::Int(vec![1, 1, 0]), "{p:?} lap_gt[80]");
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", lap_and[[80L]])[1L]"),
+            Val::Int(vec![-1]),
+            "{p:?} lap_and[80]"
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", lap_not_n[[80L]])[1L]"),
+            Val::Int(vec![-1]),
+            "{p:?} lap_not_n[80]"
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", lap_not_l[[88L]])"),
+            Val::Int(vec![0, 1, 0]),
+            "{p:?} lap_not_l[88]"
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", lap_not_l[[90L]])"),
+            Val::Int(vec![2, 1, 0]),
+            "{p:?} lap_not_l[90]"
+        );
+
+        // Regression tests for JIT logical provenance edge cases:
+        // 1. Opt-tier deopt with live `LglProv::Unknown` root logical params
+        //    (both direct `BrFalse` NA deopt and inlined callee formal/register materialization).
+        s.val(
+            r#"
+            opt_if_na <- compiler::cmpfun(function(x) if (x) (1 > 0) else (1 < 0))
+            opt_branch_param <- compiler::cmpfun(function(c, a) if (c) a else (1 > 0))
+            opt_inner_lgl <- compiler::cmpfun(function(p, flg) if (flg) p else (1 > 0))
+            opt_outer_lgl <- compiler::cmpfun(function(c, a) opt_inner_lgl(a, c))
+            for (k in 1:80) {
+                opt_if_na(TRUE)
+                opt_if_na(FALSE)
+                opt_branch_param(FALSE, TRUE)
+                opt_outer_lgl(FALSE, TRUE)
+            }
+            "#,
+        );
+        assert!(s.err("opt_if_na(NA)").contains("missing value where TRUE/FALSE needed"), "{p:?} opt_if_na(NA)");
+        assert!(
+            s.err("opt_branch_param(NA, TRUE)").contains("missing value where TRUE/FALSE needed"),
+            "{p:?} opt_branch_param(NA, TRUE)"
+        );
+        assert!(
+            s.err("opt_outer_lgl(NA, TRUE)").contains("missing value where TRUE/FALSE needed"),
+            "{p:?} opt_outer_lgl(NA, TRUE)"
+        );
+        s.val("v_sh <- (3 > 0); v_fr <- f_and(TRUE, TRUE)");
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", opt_branch_param(TRUE, 3 > 0))"),
+            Val::Int(vec![1, 1, 0]),
+            "{p:?} opt_branch_param shared"
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", opt_branch_param(TRUE, v_fr))[1L]"),
+            Val::Int(vec![-1]),
+            "{p:?} opt_branch_param fresh"
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", opt_outer_lgl(TRUE, 3 > 0))"),
+            Val::Int(vec![1, 1, 0]),
+            "{p:?} opt_outer_lgl shared"
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", opt_outer_lgl(TRUE, f_and(TRUE, TRUE)))[1L]"),
+            Val::Int(vec![-1]),
+            "{p:?} opt_outer_lgl fresh"
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", opt_outer_lgl(TRUE, v_sh))"),
+            Val::Int(vec![1, 1, 0]),
+            "{p:?} opt_outer_lgl sym shared"
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", opt_outer_lgl(TRUE, v_fr))[1L]"),
+            Val::Int(vec![-1]),
+            "{p:?} opt_outer_lgl sym fresh"
+        );
+
+        // 2. Hot loop with `WidenedScalar { has_lgl: true }` fed into `Relop` and `!`:
+        //    numeric branch must stay shared (`Relop`) / fresh (`!`), logical branch fresh (`Relop`) / shared (`!`).
+        s.val(
+            r#"
+            loop_widen_relop <- compiler::cmpfun(function(n, pick_lgl) {
+                res <- FALSE
+                for (i in seq_len(n)) {
+                    res <- ((if (pick_lgl) (i > 0L) else i) == 1L)
+                }
+                res
+            })
+            loop_widen_not <- compiler::cmpfun(function(n, pick_lgl) {
+                res <- FALSE
+                for (i in seq_len(n)) {
+                    res <- !(if (pick_lgl) (i > 0L) else i)
+                }
+                res
+            })
+            lw_rel_num <- loop_widen_relop(200L, FALSE)
+            lw_rel_lgl <- loop_widen_relop(200L, TRUE)
+            lw_not_num <- loop_widen_not(200L, FALSE)
+            lw_not_lgl <- loop_widen_not(200L, TRUE)
+            "#,
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", lw_rel_num)"),
+            Val::Int(vec![0, 1, 0]),
+            "{p:?} loop widen rel num"
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", lw_rel_lgl)[1L]"),
+            Val::Int(vec![-1]),
+            "{p:?} loop widen rel lgl"
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", lw_not_num)[1L]"),
+            Val::Int(vec![-1]),
+            "{p:?} loop widen not num"
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", lw_not_lgl)"),
+            Val::Int(vec![0, 1, 0]),
+            "{p:?} loop widen not lgl"
+        );
+
+        // 3. Tier-1 closures & `lapply` with widened `Lgl`/`Int` join fed into `Relop` and `!`.
+        s.val(
+            r#"
+            clo_widen_relop <- compiler::cmpfun(function(n, pick_lgl) {
+                s <- 0L
+                for (i in seq_len(n)) s <- s + i
+                (if (pick_lgl) (s > 0L) else s) == 1L
+            })
+            clo_widen_not <- compiler::cmpfun(function(n, pick_lgl) {
+                s <- 0L
+                for (i in seq_len(n)) s <- s + i
+                !(if (pick_lgl) (s > 0L) else s)
+            })
+            for (k in 1:80) {
+                cw_rel_num <- clo_widen_relop(1L, FALSE)
+                cw_rel_lgl <- clo_widen_relop(1L, TRUE)
+                cw_not_num <- clo_widen_not(1L, FALSE)
+                cw_not_lgl <- clo_widen_not(1L, TRUE)
+            }
+            lap_widen_rel <- lapply(1:80, compiler::cmpfun(function(i) (if (i > 40L) (i > 0L) else i) == 1L))
+            lap_widen_not <- lapply(1:80, compiler::cmpfun(function(i) !(if (i > 40L) (i > 0L) else i)))
+            "#,
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", cw_rel_num)"),
+            Val::Int(vec![1, 1, 0]),
+            "{p:?} clo widen rel num"
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", cw_rel_lgl)[1L]"),
+            Val::Int(vec![-1]),
+            "{p:?} clo widen rel lgl"
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", cw_not_num)[1L]"),
+            Val::Int(vec![-1]),
+            "{p:?} clo widen not num"
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", cw_not_lgl)"),
+            Val::Int(vec![0, 1, 0]),
+            "{p:?} clo widen not lgl"
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", lap_widen_rel[[1L]])"),
+            Val::Int(vec![1, 1, 0]),
+            "{p:?} lap widen rel num"
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", lap_widen_rel[[80L]])[1L]"),
+            Val::Int(vec![-1]),
+            "{p:?} lap widen rel lgl"
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", lap_widen_not[[1L]])[1L]"),
+            Val::Int(vec![-1]),
+            "{p:?} lap widen not num"
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", lap_widen_not[[80L]])"),
+            Val::Int(vec![0, 1, 0]),
+            "{p:?} lap widen not lgl"
+        );
+
+        // 4. Hot loop reading & updating a pre-initialized logical flag (Mandelbrot/fannkuch
+        //    pattern): shared entry stays shared, fresh entry stays fresh, and conditional
+        //    writes preserve entry provenance when no write fires.
+        s.val(
+            r#"
+            loop_flag_shared <- compiler::cmpfun(function(n) {
+                notDone <- TRUE
+                z <- 0L
+                while (notDone && z < n) {
+                    if (z == 50L) notDone <- FALSE
+                    z <- z + 1L
+                }
+                notDone
+            })
+            loop_flag_entry <- compiler::cmpfun(function(n, init, flip_at) {
+                flg <- init
+                z <- 0L
+                while (flg && z < n) {
+                    if (z == flip_at) flg <- FALSE
+                    z <- z + 1L
+                }
+                flg
+            })
+            lf_sh_done <- loop_flag_shared(100L)
+            lf_sh_keep <- loop_flag_shared(20L)
+            lf_fr_keep <- loop_flag_entry(200L, f_and(TRUE, TRUE), 999L)
+            lf_fr_flip <- loop_flag_entry(200L, f_and(TRUE, TRUE), 50L)
+            "#,
+        );
+        if p == Profile::Bc {
+            assert_eq!(
+                s.val(".Call(\"rt_logical_identity\", lf_sh_done)"),
+                Val::Int(vec![0, 1, 0]),
+                "{p:?} loop flag shared done"
+            );
+            assert_eq!(
+                s.val(".Call(\"rt_logical_identity\", lf_sh_keep)"),
+                Val::Int(vec![1, 1, 0]),
+                "{p:?} loop flag shared keep"
+            );
+            assert_eq!(
+                s.val(".Call(\"rt_logical_identity\", lf_fr_flip)"),
+                Val::Int(vec![0, 1, 0]),
+                "{p:?} loop flag fresh flip to shared FALSE"
+            );
+        } else {
+            assert_eq!(
+                s.val(".Call(\"rt_logical_identity\", lf_sh_done)[1L]"),
+                Val::Int(vec![-1]),
+                "{p:?} loop flag eval done"
+            );
+            assert_eq!(
+                s.val(".Call(\"rt_logical_identity\", lf_sh_keep)[1L]"),
+                Val::Int(vec![-1]),
+                "{p:?} loop flag eval keep"
+            );
+            assert_eq!(
+                s.val(".Call(\"rt_logical_identity\", lf_fr_flip)[1L]"),
+                Val::Int(vec![-1]),
+                "{p:?} loop flag eval flip"
+            );
+        }
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", lf_fr_keep)[1L]"),
+            Val::Int(vec![-1]),
+            "{p:?} loop flag fresh keep"
+        );
+
+        // 5. Hot loop subsetting `MatLgl` with vs without `dimnames`, and named `VecLgl`:
+        //    `m[i, j]` on dim-only is shared, `m[i, j]` with `dimnames` is fresh (`MatrixSubset`),
+        //    `m[i]` (1D `[`) is fresh, `m[[i, j]]` and `m[[i]]` and `v_named[[i]]` are shared.
+        s.val(
+            r#"
+            m_plain <- matrix(c(TRUE, FALSE, TRUE, FALSE), 2L, 2L)
+            m_dn <- matrix(c(TRUE, FALSE, TRUE, FALSE), 2L, 2L,
+                           dimnames = list(c("r1", "r2"), c("c1", "c2")))
+            v_named <- c(a = TRUE, b = FALSE)
+            loop_mat_sub1_2d <- compiler::cmpfun(function(m, n) {
+                r <- FALSE
+                for (i in seq_len(n)) r <- m[1L, 1L]
+                r
+            })
+            loop_mat_sub2_2d <- compiler::cmpfun(function(m, n) {
+                r <- FALSE
+                for (i in seq_len(n)) r <- m[[1L, 1L]]
+                r
+            })
+            loop_mat_sub1_1d <- compiler::cmpfun(function(m, n) {
+                r <- FALSE
+                for (i in seq_len(n)) r <- m[1L]
+                r
+            })
+            loop_mat_sub2_1d <- compiler::cmpfun(function(m, n) {
+                r <- FALSE
+                for (i in seq_len(n)) r <- m[[1L]]
+                r
+            })
+            loop_vnamed_sub2 <- compiler::cmpfun(function(v, n) {
+                r <- FALSE
+                for (i in seq_len(n)) r <- v[[1L]]
+                r
+            })
+            # Exercise the SAME compiled loop on plain then dimnames (and back) to verify
+            # `VF_DIMNAMES` is part of the cache key and entry guard.
+            lm_plain_2d <- loop_mat_sub1_2d(m_plain, 200L)
+            lm_dn_2d <- loop_mat_sub1_2d(m_dn, 200L)
+            lm_plain_2d_again <- loop_mat_sub1_2d(m_plain, 200L)
+            lm_dn_sub2_2d <- loop_mat_sub2_2d(m_dn, 200L)
+            lm_plain_1d <- loop_mat_sub1_1d(m_plain, 200L)
+            lm_dn_1d <- loop_mat_sub1_1d(m_dn, 200L)
+            lm_dn_sub2_1d <- loop_mat_sub2_1d(m_dn, 200L)
+            lv_named_sub2 <- loop_vnamed_sub2(v_named, 200L)
+            "#,
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", lm_plain_2d)"),
+            Val::Int(vec![1, 1, 0]),
+            "{p:?} loop MatLgl plain [1,1]"
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", lm_dn_2d)[1L]"),
+            Val::Int(vec![-1]),
+            "{p:?} loop MatLgl dimnames [1,1]"
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", lm_plain_2d_again)"),
+            Val::Int(vec![1, 1, 0]),
+            "{p:?} loop MatLgl plain [1,1] after dimnames"
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", lm_plain_1d)[1L]"),
+            Val::Int(vec![-1]),
+            "{p:?} loop MatLgl plain [1]"
+        );
+        assert_eq!(
+            s.val(".Call(\"rt_logical_identity\", lm_dn_1d)[1L]"),
+            Val::Int(vec![-1]),
+            "{p:?} loop MatLgl dimnames [1]"
+        );
+        if p == Profile::Bc {
+            assert_eq!(
+                s.val(".Call(\"rt_logical_identity\", lm_dn_sub2_2d)"),
+                Val::Int(vec![1, 1, 0]),
+                "{p:?} loop MatLgl dimnames [[1,1]]"
+            );
+            assert_eq!(
+                s.val(".Call(\"rt_logical_identity\", lm_dn_sub2_1d)"),
+                Val::Int(vec![1, 1, 0]),
+                "{p:?} loop MatLgl dimnames [[1]]"
+            );
+            assert_eq!(
+                s.val(".Call(\"rt_logical_identity\", lv_named_sub2)"),
+                Val::Int(vec![1, 1, 0]),
+                "{p:?} loop named VecLgl [[1]]"
+            );
+        } else {
+            assert_eq!(
+                s.val(".Call(\"rt_logical_identity\", lm_dn_sub2_2d)[1L]"),
+                Val::Int(vec![-1]),
+                "{p:?} loop MatLgl dimnames [[1,1]]"
+            );
+            assert_eq!(
+                s.val(".Call(\"rt_logical_identity\", lm_dn_sub2_1d)[1L]"),
+                Val::Int(vec![-1]),
+                "{p:?} loop MatLgl dimnames [[1]]"
+            );
+            assert_eq!(
+                s.val(".Call(\"rt_logical_identity\", lv_named_sub2)[1L]"),
+                Val::Int(vec![-1]),
+                "{p:?} loop named VecLgl [[1]]"
+            );
+        }
+    }
+}
+
+#[test]
+fn shared_logical_scalars_match_gnu_r_singletons() {
+    booted(check_shared_logical_semantics);
+}
+
+#[test]
+fn child_shared_logical_moving_gc() {
+    if !in_child() {
+        return;
+    }
+    booted(check_shared_logical_semantics);
+}
+
+#[test]
+fn shared_logical_scalars_survive_moving_gc() {
+    for (label, env) in [
+        ("moving-gc + default freeze", &[("ROBIGO_GC_MOVE", "1")][..]),
+        ("moving-gc + freeze=0", &[("ROBIGO_GC_MOVE", "1"), ("ROBIGO_GC_FREEZE", "0")][..]),
+    ] {
+        let (ok, out, err) = child_with_output("child_shared_logical_moving_gc", env);
+        assert!(ok, "{label} failed:\nstdout:\n{out}\nstderr:\n{err}");
+        assert!(
+            out.contains("child_shared_logical_moving_gc ... ok") && out.contains("1 passed; 0 failed"),
+            "{label} child filter did not execute the expected test:\nstdout:\n{out}\nstderr:\n{err}"
+        );
+    }
 }
 
 #[test]

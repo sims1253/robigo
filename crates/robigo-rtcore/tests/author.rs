@@ -264,3 +264,61 @@ fn an_embedded_nul_is_gnu_rs_error() {
         assert_eq!(r.bind(cx).as_scalar::<Char<'_>>().unwrap().bytes(), b"ab");
     });
 }
+
+#[test]
+fn scalar_logical_uses_shared_singletons_and_build_scalar_stays_fresh() {
+    let mut iso = OwnedIsolate::new();
+    let cx = iso.cx();
+    cx.scope(|cx, s| {
+        for (input, expected) in [(0, 0), (1, 1), (42, 1), (-7, 1), (robigo_heap::NA_LOGICAL, robigo_heap::NA_LOGICAL)]
+        {
+            let r = s.capture(cx, |cx, o| cx.scalar_logical(o, input)).unwrap();
+            assert_eq!(r.bind(cx), cx.logical_value(expected));
+            assert_eq!(r.bind(cx).refcnt(), u16::MAX);
+            assert!(r.bind(cx).maybe_shared());
+
+            // `build_scalar(..., Lgl(_))` matches GNU R's `allocVector(LGLSXP, 1)` (fresh).
+            let fresh = s.capture(cx, |cx, o| cx.build_scalar(o, Lgl(input))).unwrap();
+            assert_ne!(fresh.bind(cx), cx.logical_value(expected));
+            assert_eq!(fresh.bind(cx).refcnt(), 0);
+            assert!(!fresh.bind(cx).maybe_shared());
+            assert_eq!(fresh.bind(cx).as_scalar::<Lgl>(), Some(Lgl(input)));
+        }
+        // Integer and real scalars stay freshly allocated (unshared).
+        let i = s.capture(cx, |cx, o| cx.build_scalar(o, 1i32)).unwrap();
+        let d = s.capture(cx, |cx, o| cx.build_scalar(o, 1.0f64)).unwrap();
+        assert_eq!(i.bind(cx).refcnt(), 0);
+        assert_eq!(d.bind(cx).refcnt(), 0);
+
+        // `Slot::logical` vs `Slot::logical_fresh` preserve the low 32-bit value.
+        for v in [0, 1, robigo_heap::NA_LOGICAL] {
+            let sh = robigo_rtcore::Slot::logical(v);
+            let fr = robigo_rtcore::Slot::logical_fresh(v);
+            assert!(!sh.is_fresh_logical());
+            assert!(fr.is_fresh_logical());
+            assert_eq!(sh.as_int(), Some(v));
+            assert_eq!(fr.as_int(), Some(v));
+        }
+
+        // Copy-on-modify via `unique_mut` duplicates instead of mutating R_TrueValue.
+        let t = s.capture(cx, |cx, o| cx.scalar_logical(o, 1)).unwrap();
+        {
+            let mut u = cx.unique_mut::<Lgl>(t).unwrap();
+            u.as_mut_slice()[0] = Lgl::FALSE;
+        }
+        assert_ne!(t.bind(cx), cx.logical_value(1));
+        assert_eq!(t.bind(cx).as_scalar::<Lgl>(), Some(Lgl::FALSE));
+        assert_eq!(cx.logical_value(1).as_scalar::<Lgl>(), Some(Lgl::TRUE));
+
+        // Shared singletons survive GC (including moving GC under ROBIGO_GC_MOVE=1).
+        let held = s.capture(cx, |cx, o| cx.scalar_logical(o, robigo_heap::NA_LOGICAL)).unwrap();
+        let before = cx.gc_stats().collections;
+        cx.gc_torture(1, 0);
+        let _ = cx.alloc_vector::<f64>(1);
+        cx.safepoint(robigo_rtcore::Safepoint::Return).unwrap();
+        cx.gc_torture(0, 0);
+        assert!(cx.gc_stats().collections > before);
+        assert_eq!(held.bind(cx), cx.logical_value(robigo_heap::NA_LOGICAL));
+        assert_eq!(held.bind(cx).as_scalar::<Lgl>(), Some(Lgl::NA));
+    });
+}

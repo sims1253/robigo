@@ -911,8 +911,8 @@ pub fn do_aregexec(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, 
                     let mut a = Attrs::new();
                     a.install(Attr { tag: ml_sym, value: ml.finish().into() });
                     if use_bytes {
-                        let ub = cx.alloc_copy(&[Lgl(1)])?;
-                        a.install(Attr { tag: ub_sym, value: ub.finish().into() });
+                        // ScalarLogical(true): the shared value
+                        a.install(Attr { tag: ub_sym, value: cx.logical_value(1) });
                     }
                     a.apply(cx, &mut v)?;
                     v.finish().into()

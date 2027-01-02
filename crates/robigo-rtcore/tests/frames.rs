@@ -399,6 +399,19 @@ fn unboxed_scalars_expand_once() {
         assert_eq!(real(a.bind(cx)), 2.5);
         assert_eq!(get_in(cx, s, "i", f).bind(cx).as_vector::<i32>().unwrap().get(0), 3);
         assert_eq!(get_in(cx, s, "l", f).bind(cx).as_vector::<Lgl>().unwrap().get(0), Lgl::TRUE);
+        assert_eq!(get_in(cx, s, "l", f).bind(cx), cx.logical_value(1));
+        assert_eq!(get_in(cx, s, "l", f).bind(cx).refcnt(), u16::MAX);
+        // unboxed LGL FALSE / NA in slot frame box to shared singletons via ensure_object
+        cx.define_scalar(l, Scalar::Lgl(Lgl::FALSE), f).unwrap();
+        assert!(matches!(binding(cx, f, "l").unwrap().get(cx), BindingValue::Deferred));
+        let fl = get_in(cx, s, "l", f);
+        assert_eq!(fl.bind(cx), cx.logical_value(0));
+        assert_eq!(fl.bind(cx).refcnt(), u16::MAX);
+        cx.define_scalar(l, Scalar::Lgl(Lgl::NA), f).unwrap();
+        assert!(matches!(binding(cx, f, "l").unwrap().get(cx), BindingValue::Deferred));
+        let na = get_in(cx, s, "l", f);
+        assert_eq!(na.bind(cx), cx.logical_value(robigo_heap::NA_LOGICAL));
+        assert_eq!(na.bind(cx).refcnt(), u16::MAX);
         // the slot is reused unboxed by the next store
         cx.define_scalar(n, Scalar::Real(7.0), f).unwrap();
         assert!(matches!(binding(cx, f, "n").unwrap().get(cx), BindingValue::Deferred));
@@ -409,10 +422,23 @@ fn unboxed_scalars_expand_once() {
         let r = cx.define_scalar(i, Scalar::Int(5), f);
         assert_eq!(msg(cx, r), "cannot change value of locked binding for 'i'");
         assert!(get_in(cx, s, "i", f).bind(cx).maybe_shared());
-        // a hashed frame takes it boxed
+        // a hashed frame takes it boxed; logical scalars use shared singletons
         let g = s.root(cx, cx.global_env());
         cx.define_scalar(n, Scalar::Real(1.5), g).unwrap();
         assert_eq!(real(get_in(cx, s, "n", g).bind(cx)), 1.5);
+        for (val, expected) in [(Lgl::TRUE, 1), (Lgl::FALSE, 0), (Lgl::NA, robigo_heap::NA_LOGICAL)] {
+            cx.define_scalar(l, Scalar::Lgl(val), g).unwrap();
+            let got = get_in(cx, s, "l", g);
+            assert_eq!(got.bind(cx), cx.logical_value(expected));
+            assert_eq!(got.bind(cx).refcnt(), u16::MAX);
+            let before = cx.gc_stats().collections;
+            cx.gc_torture(1, 0);
+            let _ = cx.alloc_vector::<f64>(1);
+            cx.safepoint(robigo_rtcore::Safepoint::Return).unwrap();
+            cx.gc_torture(0, 0);
+            assert!(cx.gc_stats().collections > before);
+            assert_eq!(got.bind(cx), cx.logical_value(expected));
+        }
     });
 }
 

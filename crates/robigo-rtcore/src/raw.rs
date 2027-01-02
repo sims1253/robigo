@@ -459,6 +459,7 @@ impl Cx {
     /// `R_LogicalNAValue` (`ScalarLogical(x)` returns one, allocating
     /// nothing): never mutable (their count is saturated, so every write
     /// duplicates first).
+    #[inline(always)]
     pub fn logical_value(&self, x: i32) -> crate::Ref<'_> {
         let i = if x == robigo_heap::NA_LOGICAL { 2 } else { (x != 0) as usize };
         // SAFETY: rooted by the C API's state, and never freed.

@@ -6,7 +6,7 @@ use crate::graphics::devices::{
 use crate::graphics::engine::init_display_list_impl;
 use crate::graphics::state::graphics_state;
 use robigo_heap::{NA_INTEGER, NA_LOGICAL};
-use robigo_rtcore::{CSexp, Char, Encoding, Lgl, Native6, RSym, Ref, Sexp};
+use robigo_rtcore::{CSexp, Char, Encoding, Native6, RSym, Ref, Sexp};
 use robigo_stdpkgs::grdevices::colors::in_col2name_str;
 use std::ffi::{c_double, c_int};
 
@@ -67,12 +67,7 @@ pub(super) extern "C" fn devcontrol(args: CSexp) -> CSexp {
             }
             init_display_list_impl(cx, gdd)?;
             (*gdd).display_list_on = if flag != 0 { 1 } else { 0 };
-            cx.scope(|cx, s| {
-                let o = s.out(cx);
-                let r = o.root();
-                cx.build(o, |cx| Ok(cx.alloc_copy(&[Lgl(flag)])?.finish().into()))?;
-                Ok(r.bind(cx).sexp())
-            })
+            Ok(cx.logical_value(flag).sexp())
         })
     }
 }
@@ -84,12 +79,7 @@ pub(super) extern "C" fn devdisplaylist(_args: CSexp) -> CSexp {
         run_native(|cx| {
             let gdd = current_device_impl(cx)?;
             let on = (*gdd).display_list_on;
-            cx.scope(|cx, s| {
-                let o = s.out(cx);
-                let r = o.root();
-                cx.build(o, |cx| Ok(cx.alloc_copy(&[Lgl(on)])?.finish().into()))?;
-                Ok(r.bind(cx).sexp())
-            })
+            Ok(cx.logical_value(on).sexp())
         })
     }
 }

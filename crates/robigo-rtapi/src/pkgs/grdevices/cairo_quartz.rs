@@ -1,6 +1,6 @@
 use super::run_native;
 use super::state::state;
-use robigo_rtcore::{CSexp, Char, Cx, Encoding, Lgl, Native6, RResult, Ref, Ret6, Sexp};
+use robigo_rtcore::{CSexp, Char, Cx, Encoding, Native6, RResult, Ref, Ret6, Sexp};
 use std::ffi::{c_int, c_void};
 
 fn has_cairo_dll() -> bool {
@@ -116,12 +116,7 @@ pub(super) extern "C" fn cairo_props(which: CSexp) -> CSexp {
                 .0;
             if w == 1 || w == 2 {
                 let flag = i32::from(has_cairo_dll());
-                cx.scope(|cx, s| {
-                    let o = s.out(cx);
-                    let r = o.root();
-                    cx.build(o, |cx| Ok(cx.alloc_copy(&[Lgl(flag)])?.finish().into()))?;
-                    Ok(r.bind(cx).sexp())
-                })
+                Ok(cx.logical_value(flag).sexp())
             } else {
                 Ok(cx.nil().sexp())
             }
@@ -143,14 +138,5 @@ pub(super) extern "C" fn quartz(_args: CSexp) -> CSexp {
 // R: devQuartz.c:makeQuartzDefault (!HAVE_AQUA)
 pub(super) extern "C" fn make_quartz_default() -> CSexp {
     // SAFETY: called via `.Call` on the isolate's thread.
-    unsafe {
-        run_native(|cx| {
-            cx.scope(|cx, s| {
-                let o = s.out(cx);
-                let r = o.root();
-                cx.build(o, |cx| Ok(cx.alloc_copy(&[Lgl(0)])?.finish().into()))?;
-                Ok(r.bind(cx).sexp())
-            })
-        })
-    }
+    unsafe { run_native(|cx| Ok(cx.logical_value(0).sexp())) }
 }

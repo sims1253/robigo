@@ -1,6 +1,6 @@
 use crate::util::{as_logical, check1arg, match_args};
 use robigo_rtcore::types::*;
-use robigo_rtcore::{Args, Char, Cx, Encoding, Lgl, Out, RResult, Ref, Root};
+use robigo_rtcore::{Args, Char, Cx, Encoding, Out, RResult, Ref, Root};
 
 #[cold]
 #[inline(never)]
@@ -63,7 +63,7 @@ pub fn do_debug<const CODE: i32>(
                 out.set(cx, cx.nil());
                 Ok(())
             }
-            2 => cx.build_scalar(out, Lgl(f.rdebug() as i32)),
+            2 => cx.scalar_logical(out, f.rdebug() as i32),
             3 => {
                 cx.set_rstep(f, true);
                 out.set(cx, cx.nil());
@@ -132,7 +132,7 @@ pub fn do_trace_on_off<const CODE: i32>(
             return Err(cx.error(&format!("Value for '{label}' must be TRUE or FALSE")));
         }
     }
-    cx.build_scalar(out, Lgl(prev as i32))
+    cx.scalar_logical(out, prev as i32)
 }
 
 #[cold]

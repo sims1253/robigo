@@ -58,6 +58,7 @@ tests/rt/capi/ppacct-toplevel.R
 tests/rt/capi/protect-overflow-gctorture.R
 tests/rt/capi/protect-overflow.R
 tests/rt/capi/r-alloc.R
+tests/rt/capi/shared-logicals.R
 tests/rt/capi/suspended-body-write.R
 tests/rt/capi/trycatch.R
 tests/rt/capi/unbound-store.R

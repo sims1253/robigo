@@ -298,6 +298,11 @@ unsafe fn check<const FROM_CACHE: bool>(b: &Built, scratch: Option<&CfgScratch>)
                     return bad(at, "an operator code out of range");
                 }
             }
+            Op::IsTest => {
+                if !(reg(i.a) && reg(i.b) && i.g <= crate::ir::ISTEST_OBJECT) {
+                    return bad(at, "an operand out of range");
+                }
+            }
             Op::AndOr1 => {
                 has_jumps = true;
                 if !(reg(i.a) && reg(i.b) && k(i.e) && tgt(i.target())) {
@@ -780,6 +785,7 @@ unsafe fn ins_typed_ok<const CHECKED: bool, const FROM_CACHE: bool>(b: &Built, i
                 })
         }
         Op::Arith | Op::Arith1 | Op::Relop | Op::Not | Op::Logic => is_builtin(i.f) && op_code_ok(i),
+        Op::IsTest => i.g <= crate::ir::ISTEST_OBJECT,
         Op::Math1 => i.f == 0 || is_builtin(i.f),
         Op::SpecialFn => {
             if i.a == crate::ir::NO_REG {
@@ -1183,7 +1189,7 @@ fn check_cfg_pp_structured(b: &Built, sc: &mut CfgScratchBuf, has_jumps: bool) -
                     clob |= range_mask(ins.b, ins.c as usize * wmul);
                 }
             }
-            Op::Dollar | Op::ComplexAssign | Op::BcAssign | Op::BcAssignTop | Op::Arith1 | Op::Not => {
+            Op::Dollar | Op::ComplexAssign | Op::BcAssign | Op::BcAssignTop | Op::Arith1 | Op::Not | Op::IsTest => {
                 clob = rbit(ins.a) | rbit(ins.b);
             }
             Op::Arith | Op::Relop | Op::Logic => {
@@ -1471,7 +1477,7 @@ fn check_cfg_structured(b: &Built, sc: &mut CfgScratchBuf, nloops: usize) -> boo
                     clob = rbit(ins.b);
                 }
             }
-            Op::Dollar | Op::ComplexAssign | Op::BcAssign | Op::BcAssignTop | Op::Arith1 | Op::Not => {
+            Op::Dollar | Op::ComplexAssign | Op::BcAssign | Op::BcAssignTop | Op::Arith1 | Op::Not | Op::IsTest => {
                 if all_mask != 0 {
                     clob = rbit(ins.a) | rbit(ins.b);
                 }
@@ -2005,7 +2011,7 @@ fn check_cfg_with(
                         clobber_hit(st_clobbered, i.b);
                         clobber_hit(st_clobbered, i.b + 1);
                     }
-                    Op::Arith1 | Op::Not => {
+                    Op::Arith1 | Op::Not | Op::IsTest => {
                         clobber_hit(st_clobbered, i.a);
                         clobber_hit(st_clobbered, i.b);
                     }
@@ -2450,7 +2456,7 @@ fn check_cfg_pp_fast(b: &Built, sc: &mut CfgScratchBuf, min_r: u16, max_r: u16) 
                         Op::Arith | Op::Relop | Op::Logic => {
                             st &= !(mask_of(i.a) | mask_of(i.b) | mask_of(i.b + 1));
                         }
-                        Op::Arith1 | Op::Not => {
+                        Op::Arith1 | Op::Not | Op::IsTest => {
                             st &= !(mask_of(i.a) | mask_of(i.b));
                         }
                         Op::DfltSubset => {

@@ -959,6 +959,19 @@ pub fn do_duplicated<const CODE: i32>(
     if !attrib::is_vector(x.bind(cx)) {
         return Err(cx.error(&format!("{name}() applies only to vectors")));
     }
+    // Parse and validate `nmax` before the `n == 1` fast path so invalid
+    // `nmax` still errors on length-1 input (R: unique.c:do_duplicated).
+    let mut nmax = None;
+    if CODE <= 1 {
+        let (v, w) = as_integer(cx, args.get(cx, 3)).map_err(|m| cx.error_bytes(&m))?;
+        crate::coerce::vector::coercion_warning(cx, w)?;
+        if v != NA_INTEGER {
+            if v <= 0 {
+                return Err(cx.error("'nmax' must be positive"));
+            }
+            nmax = Some(v as usize);
+        }
+    }
     if x.bind(cx).needs_rooted_altrep() || incomp.bind(cx).needs_rooted_altrep() {
         return Err(not_yet(cx, Some(call), &format!("{name}() of a package ALTREP vector")));
     }
@@ -967,6 +980,11 @@ pub fn do_duplicated<const CODE: i32>(
         let len = crate::coerce::xlength(inc);
         len > 0 && !(inc.sexptype() == LGLSXP && len == 1 && inc.as_vector::<Lgl>().is_some_and(|v| v.get(0).0 == 0))
     };
+    // Duplicated's one element: ScalarLogical(FALSE), the shared value
+    // R: unique.c:Duplicated
+    if CODE == 0 && !use_incomp && n == 1 {
+        return cx.scalar_logical(out, 0);
+    }
     // R: unique.c:any_duplicated / sorted_any_duplicated — O(1) for compact
     // sequences and O(n) linear scan (zero hash table) for sorted vectors.
     if CODE == 2 && !use_incomp {
@@ -993,17 +1011,6 @@ pub fn do_duplicated<const CODE: i32>(
     }
     if incomp.bind(cx).is_altrep() {
         cx.materialize(incomp)?;
-    }
-    let mut nmax = None;
-    if CODE <= 1 {
-        let (v, w) = as_integer(cx, args.get(cx, 3)).map_err(|m| cx.error_bytes(&m))?;
-        crate::coerce::vector::coercion_warning(cx, w)?;
-        if v != NA_INTEGER {
-            if v <= 0 {
-                return Err(cx.error("'nmax' must be positive"));
-            }
-            nmax = Some(v as usize);
-        }
     }
     let run_dup = |cx: &mut Cx, inc_root: Option<Root<'_>>, out: Out<'_>| -> RResult<()> {
         cx.build_with(out, |cx| {

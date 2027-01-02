@@ -336,7 +336,8 @@ pub fn do_get_reg_ns<const CODE: i32>(
             }
             Ok(())
         } else {
-            cx.build_scalar(out, robigo_rtcore::Lgl(!unbound as i32))
+            // R: envir.c:do_getRegNS (ScalarLogical)
+            cx.scalar_logical(out, !unbound as i32)
         }
     })
 }

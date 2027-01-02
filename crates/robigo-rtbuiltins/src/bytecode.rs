@@ -404,7 +404,8 @@ pub fn do_is_builtin_internal(
         Some(eval) => eval % 10 == 1,
         None => cx.internal(sym).sexptype() == BUILTINSXP,
     };
-    cx.build_scalar(out, robigo_rtcore::Lgl(b as i32))
+    // R: eval.c:do_is_builtin_internal (R_TrueValue / R_FalseValue)
+    cx.scalar_logical(out, b as i32)
 }
 
 // R: eval.c:do_disassemble

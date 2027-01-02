@@ -255,7 +255,7 @@ fn run_apply_batch<C, W>(
 ) -> RResult<usize>
 where
     C: FnOnce(&super::closures::ResolvedApplyClosure) -> bool,
-    W: FnOnce(&mut Cx, robigo_rtcore::Scope<'_>, super::abi::JType, &[u64]) -> RResult<()>,
+    W: FnOnce(&mut Cx, robigo_rtcore::Scope<'_>, super::abi::JType, bool, &[u64]) -> RResult<()>,
 {
     use super::abi::{JitCtx, STATUS_OK, VIS_FALSE, VIS_KEEP, VIS_TRUE};
     use super::closures::MAX_NATIVE_DEPTH;
@@ -339,7 +339,7 @@ where
         if done > 0 {
             cx.bc_evalcount().set(last_bc_evalcount);
             cx.evalcount().set(cx.evalcount().get() + (done as i32) * ticks_per_elem);
-            write_results(cx, s, resolved.ret_ty, &buf[..done])?;
+            write_results(cx, s, resolved.ret_ty, resolved.lgl_fresh, &buf[..done])?;
             cx.set_plain_shared(ind, 0, (start + done) as i32)?;
             match last_visible {
                 VIS_TRUE => cx.set_visible(true),
@@ -382,7 +382,7 @@ pub(super) fn batch_vapply(
             LGLSXP => resolved.ret_ty == JType::Lgl,
             _ => false,
         },
-        |cx, _s, ret_ty, results| {
+        |cx, _s, ret_ty, _lgl_fresh, results| {
             let done = results.len();
             match (common_type, ret_ty) {
                 (REALSXP, JType::Real) => {
@@ -443,14 +443,15 @@ pub(super) fn batch_lapply(
         start,
         n,
         |resolved| resolved.fresh_result && matches!(resolved.ret_ty, JType::Real | JType::Int | JType::Lgl),
-        |cx, s, ret_ty, results| {
+        |cx, s, ret_ty, lgl_fresh, results| {
             let elem_root = s.out(cx).root();
             for (k, &bits) in results.iter().enumerate() {
                 let o = elem_root.reset(cx);
                 match ret_ty {
                     JType::Real => cx.build_scalar(o, f64::from_bits(bits))?,
                     JType::Int => cx.build_scalar(o, bits as u32 as i32)?,
-                    JType::Lgl => cx.build_scalar(o, robigo_rtcore::Lgl(bits as u32 as i32))?,
+                    JType::Lgl if lgl_fresh => cx.build_scalar(o, robigo_rtcore::Lgl(bits as u32 as i32))?,
+                    JType::Lgl => cx.scalar_logical(o, bits as u32 as i32)?,
                     _ => unreachable!(),
                 }
                 cx.owned_list(ans)?.set(start + k, elem_root);
@@ -522,7 +523,7 @@ pub(super) fn try_apply_native_closure<'o>(
 
     let fresh_args = fresh_elements(nf, x.bind(cx));
     // SAFETY: `fun_sexp` is rooted, `1 <= nf <= MAX_ARGS`.
-    let Some((ret_ty, raw_res, eval_ticks)) =
+    let Some((ret_ty, raw_res, eval_ticks, lgl_fresh)) =
         (unsafe { super::closures::try_call_apply_scalars(cx, fun_sexp, nf, &arg_types, &arg_vals, fresh_args) })
     else {
         return Ok(Some(out));
@@ -534,7 +535,8 @@ pub(super) fn try_apply_native_closure<'o>(
     match ret_ty {
         JType::Real => cx.build_scalar(out, f64::from_bits(raw_res))?,
         JType::Int => cx.build_scalar(out, raw_res as u32 as i32)?,
-        JType::Lgl => cx.build_scalar(out, robigo_rtcore::Lgl(raw_res as u32 as i32))?,
+        JType::Lgl if lgl_fresh => cx.build_scalar(out, robigo_rtcore::Lgl(raw_res as u32 as i32))?,
+        JType::Lgl => cx.scalar_logical(out, raw_res as u32 as i32)?,
         _ => unreachable!("try_call_apply_scalars only returns scalar JTypes"),
     }
     Ok(None)

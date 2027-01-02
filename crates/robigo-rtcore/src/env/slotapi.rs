@@ -364,27 +364,31 @@ impl Cx {
         }
         // boxed, through defineVar
         self.scope(|cx, sc| {
-            let b = cx.retry_alloc(|cx| {
-                // SAFETY: one call into the core.
-                let c = unsafe { cx.iso().core() };
-                let (t, x) = match value {
-                    Scalar::Real(_) => (REALSXP, c.alloc_vector(REALSXP, 1)?),
-                    Scalar::Int(_) => (INTSXP, c.alloc_vector(INTSXP, 1)?),
-                    Scalar::Lgl(_) => (LGLSXP, c.alloc_vector(LGLSXP, 1)?),
-                };
-                // SAFETY: a fresh vector of one element of its type.
-                unsafe {
-                    match (t, value) {
-                        (REALSXP, Scalar::Real(v)) => *(x.std_data() as *mut f64) = v,
-                        (_, Scalar::Int(v)) => *(x.std_data() as *mut i32) = v,
-                        (_, Scalar::Lgl(v)) => *(x.std_data() as *mut i32) = v.0,
-                        _ => unreachable!(),
-                    }
+            let v = match value {
+                Scalar::Lgl(l) => sc.root(cx, cx.logical_value(l.0)),
+                Scalar::Real(_) | Scalar::Int(_) => {
+                    let b = cx.retry_alloc(|cx| {
+                        // SAFETY: one call into the core.
+                        let c = unsafe { cx.iso().core() };
+                        let (t, x) = match value {
+                            Scalar::Real(_) => (REALSXP, c.alloc_vector(REALSXP, 1)?),
+                            Scalar::Int(_) => (INTSXP, c.alloc_vector(INTSXP, 1)?),
+                            Scalar::Lgl(_) => unreachable!(),
+                        };
+                        // SAFETY: a fresh vector of one element of its type.
+                        unsafe {
+                            match (t, value) {
+                                (REALSXP, Scalar::Real(v)) => *(x.std_data() as *mut f64) = v,
+                                (_, Scalar::Int(v)) => *(x.std_data() as *mut i32) = v,
+                                _ => unreachable!(),
+                            }
+                        }
+                        Ok(x)
+                    })?;
+                    // SAFETY: fresh, nothing collected since.
+                    sc.root(cx, unsafe { Ref::from_sexp(b, cx) })
                 }
-                Ok(x)
-            })?;
-            // SAFETY: fresh, nothing collected since.
-            let v = sc.root(cx, unsafe { Ref::from_sexp(b, cx) });
+            };
             cx.define_var(sym, v, rho)
         })
     }

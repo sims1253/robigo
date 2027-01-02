@@ -708,7 +708,19 @@ fn subset_scalar<'o, const SUB2: bool>(
     cx.scope(|cx, s| {
         // SAFETY: live, found in this interval.
         let x = s.root(cx, unsafe { Ref::from_sexp(v, cx) });
-        let left = crate::apply::element(cx, x, i, out)?;
+        let left = if !SUB2
+            && !x.bind(cx).is_altrep()
+            && let robigo_rtcore::View::Lgl(lv) = x.bind(cx).view()
+            && i < lv.len()
+        {
+            // R: subset.c:do_subset_dflt returns ScalarLogical for `[`,
+            // whereas `[[` (`SUB2`) allocates a fresh LGLSXP(1).
+            let e = lv.get(i).0;
+            cx.scalar_logical(out, e)?;
+            None
+        } else {
+            crate::apply::element(cx, x, i, out)?
+        };
         if left.is_none() {
             cx.evalcount().set(cx.evalcount().get() + ticks);
         }

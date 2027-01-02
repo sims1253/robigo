@@ -1686,6 +1686,26 @@ SEXP rt_ge_set_raw_short_names(SEXP x, SEXP short_names)
     return x;
 }
 
+/* C2-1: identity & sharing check against R_FalseValue / R_TrueValue / R_LogicalNAValue.
+ * Returns c(kind, MAYBE_SHARED(x), NO_REFERENCES(x)) where kind is:
+ *   0 = R_FalseValue, 1 = R_TrueValue, 2 = R_LogicalNAValue, -1 = other. */
+SEXP rt_logical_identity(SEXP x)
+{
+    int kind = -1;
+    if (x == ScalarLogical(FALSE))
+        kind = 0;
+    else if (x == ScalarLogical(TRUE))
+        kind = 1;
+    else if (x == ScalarLogical(NA_LOGICAL))
+        kind = 2;
+    SEXP ans = PROTECT(allocVector(INTSXP, 3));
+    INTEGER(ans)[0] = kind;
+    INTEGER(ans)[1] = MAYBE_SHARED(x) ? 1 : 0;
+    INTEGER(ans)[2] = NO_REFERENCES(x) ? 1 : 0;
+    UNPROTECT(1);
+    return ans;
+}
+
 /* (Defn.h's, in no installed header) */
 extern void Rf_sortVector(SEXP, Rboolean);
 SEXP rt_sort_vector_call(SEXP x, SEXP decreasing)

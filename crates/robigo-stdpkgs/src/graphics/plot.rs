@@ -2442,7 +2442,8 @@ pub fn c_identify(cx: &mut Cx, call: Root<'_>, op: Root<'_>, args: Root<'_>, _rh
         if g_recording(cx, call, dd) {
             let r_x = mk_real_root(cx, s, &xv)?;
             let r_y = mk_real_root(cx, s, &yv)?;
-            let r_draw = mk_lgl_root(cx, s, &[Lgl(plot_flag)])?;
+            // R: plot.c:C_identify (ScalarLogical(plot_flag))
+            let r_draw = s.root(cx, cx.logical_value(plot_flag));
             let saveans = mk_pairlist(cx, s, &[name, r_ind, r_pos, r_x, r_y, offset_arg, l_arg, r_draw])?;
             ge_host(cx).record_graphic_op(cx, op, saveans, dd)?;
         }

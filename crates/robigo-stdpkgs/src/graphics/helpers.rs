@@ -136,12 +136,9 @@ pub(crate) fn mk_int_vec(cx: &mut Cx, vals: &[i32]) -> RResult<Sexp> {
     cx.scope(|cx, s| Ok(mk_int_root(cx, s, vals)?.bind(cx).sexp()))
 }
 
-pub(crate) fn mk_lgl_vec(cx: &mut Cx, vals: &[Lgl]) -> RResult<Sexp> {
-    cx.scope(|cx, s| Ok(mk_lgl_root(cx, s, vals)?.bind(cx).sexp()))
-}
-
+/// GNU R's `ScalarLogical(val)`: the shared `R_TrueValue`/`R_FalseValue`/`R_LogicalNAValue`.
 pub(crate) fn mk_lgl_scalar(cx: &mut Cx, val: i32) -> RResult<Sexp> {
-    mk_lgl_vec(cx, &[Lgl(val)])
+    Ok(cx.logical_value(val).sexp())
 }
 
 pub(crate) fn mk_string_root<'s>(cx: &mut Cx, s: robigo_rtcore::Scope<'s>, s_bytes: &[u8]) -> RResult<Root<'s>> {

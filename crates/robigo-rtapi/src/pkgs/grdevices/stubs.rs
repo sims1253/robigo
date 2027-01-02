@@ -1,7 +1,7 @@
 use super::run_native;
 use crate::graphics::devices::current_device_impl;
 use robigo_heap::NA_LOGICAL;
-use robigo_rtcore::{CSexp, Lgl, Ref};
+use robigo_rtcore::{CSexp, Ref};
 
 #[inline]
 unsafe fn cdr(args: CSexp) -> CSexp {
@@ -96,12 +96,7 @@ pub(super) extern "C" fn dev_ask_new_page(_call: CSexp, _op: CSexp, args: CSexp,
                 cx.set_visible(true);
                 crate::support::sync_visible_to_c(cx);
             }
-            cx.scope(|cx, s| {
-                let o = s.out(cx);
-                let r = o.root();
-                cx.build(o, |cx| Ok(cx.alloc_copy(&[Lgl(old_ask)])?.finish().into()))?;
-                Ok(r.bind(cx).sexp())
-            })
+            Ok(cx.logical_value(old_ask).sexp())
         })
     }
 }

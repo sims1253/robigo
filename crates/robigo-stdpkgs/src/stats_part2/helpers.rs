@@ -111,12 +111,6 @@ pub(crate) fn alloc_int_root<'s>(cx: &mut Cx, s: Scope<'s>, vals: &[i32]) -> RRe
     s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(vals)?.finish().into())))
 }
 
-pub(crate) fn alloc_lgl_root<'s>(cx: &mut Cx, s: Scope<'s>, vals: &[i32]) -> RResult<Root<'s>> {
-    s.capture(cx, |cx, o| {
-        cx.build(o, |cx| Ok(cx.alloc_with(vals.len(), |i| robigo_rtcore::Lgl(vals[i]))?.finish().into()))
-    })
-}
-
 pub(crate) fn alloc_real_matrix<'s>(
     cx: &mut Cx,
     s: Scope<'s>,

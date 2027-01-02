@@ -7,7 +7,7 @@
 //! compared as the sequences they stand for).
 use crate::attrib::{Attr, attrs};
 use robigo_rtcore::types::*;
-use robigo_rtcore::{Args, Char, Cx, Lgl, Out, RResult, Ref, Root, View};
+use robigo_rtcore::{Args, Char, Cx, Out, RResult, Ref, Root, View};
 
 pub const IDENT_NUM_AS_BITS: u32 = 1;
 pub const IDENT_NA_AS_BITS: u32 = 2;
@@ -722,7 +722,7 @@ pub fn do_identical(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>
         flags |= IDENT_EXTPTR_AS_REF;
     }
     let ans = compute_identical_eval(cx, args.root(0), args.root(1), flags)?;
-    cx.build_scalar(out, Lgl(ans as i32))
+    cx.scalar_logical(out, ans as i32)
 }
 
 #[cfg(test)]

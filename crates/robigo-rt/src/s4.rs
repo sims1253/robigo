@@ -438,7 +438,7 @@ pub fn do_s4on(cx: &mut Cx, _call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
             })?;
         }
     }
-    cx.build_scalar(out, Lgl(old as i32))
+    cx.scalar_logical(out, old as i32)
 }
 
 // R: attrib.c:R_getS4DataSlot

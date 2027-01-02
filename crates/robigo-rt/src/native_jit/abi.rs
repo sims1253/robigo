@@ -296,11 +296,51 @@ pub(crate) unsafe extern "C" fn jit_logbase(ctx: *mut JitCtx, a: f64, b: f64) ->
     res
 }
 
+/// Static provenance of an unboxed `Lgl` scalar in native JIT code.
+///
+/// GNU R's `ScalarLogical` returns one of three shared singletons
+/// (`R_FalseValue`, `R_TrueValue`, `R_LogicalNAValue`), whereas ops like
+/// `&`/`|`, `!numeric`, `lgl == x`, `is.na`, and `missing()` allocate a fresh
+/// `LGLSXP(1)`. Tracking provenance statically lets compiled code materialize
+/// the exact GNU R representation on return, deopt, list-set, and `<<-`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LglProv {
+    /// Guaranteed GNU R shared singleton (`ScalarLogical`).
+    Shared,
+    /// Guaranteed fresh `allocVector(LGLSXP, 1)`.
+    Fresh,
+    /// Dynamic / mixed (e.g. forwarded formal parameter, free var, or merge of
+    /// `Shared` and `Fresh`): safe to consume by value, must not escape as a
+    /// synthesized `Sexp` / `Slot`.
+    Unknown,
+}
+
+impl LglProv {
+    #[inline]
+    pub(crate) const fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Shared, Self::Shared) => Self::Shared,
+            (Self::Fresh, Self::Fresh) => Self::Fresh,
+            _ => Self::Unknown,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn is_fresh(self) -> Option<bool> {
+        match self {
+            Self::Shared => Some(false),
+            Self::Fresh => Some(true),
+            Self::Unknown => None,
+        }
+    }
+}
+
 /// Non-collecting fast path for `VECSXP` list element subassignment `l[[idx1]] <- scalar`.
 ///
 /// Allocates a length-1 atomic vector via `Cx::alloc_vector_raw` (which NEVER triggers GC;
-/// it returns `Err(NeedGc)` if the nursery is full or GC is due), optionally grows `l` in
-/// place within its `truelen` capacity (`vd.start`), and writes the element via
+/// it returns `Err(NeedGc)` if the nursery is full or GC is due) — or uses `Cx::logical_value`
+/// for shared logicals (`ty == 2`; `ty == 3` allocates a fresh `LGLSXP(1)`), optionally grows
+/// `l` in place within its `truelen` capacity (`vd.start`), and writes the element via
 /// `Sexp::set_elt` (maintaining GC write barriers and refcnts).
 ///
 /// Returns `0` on success; returns `1` (with zero observable mutation) when deopt to the
@@ -321,26 +361,38 @@ pub(crate) unsafe extern "C" fn jit_list_set_scalar(
     if desc.writable == 0 || idx1 < 1 || idx1 > desc.start {
         return 1;
     }
-    let stype = match ty {
-        0 => REALSXP,
-        1 => INTSXP,
-        2 => LGLSXP,
-        _ => return 1,
-    };
     // SAFETY: `ctx.cx` points to the live `&Cx` on the caller's stack.
     let cx: &Cx = unsafe { *((*ctx).cx as *const &Cx) };
     // Allocate BEFORE mutating `sx` so `Err(NeedGc)` leaves zero observable effect.
-    let Ok(val_sexp) = cx.alloc_vector_raw(stype, 1) else {
-        return 1;
-    };
-    // SAFETY: `val_sexp` is a freshly allocated length-1 standard atomic vector.
-    unsafe {
-        match stype {
-            REALSXP => *(val_sexp.std_data() as *mut f64) = f64::from_bits(raw),
-            INTSXP | LGLSXP => *(val_sexp.std_data() as *mut i32) = raw as u32 as i32,
-            _ => unreachable!(),
+    // `ty`: 0 = Real, 1 = Int, 2 = shared Lgl (`ScalarLogical`), 3 = fresh Lgl.
+    let val_sexp = match ty {
+        0 => {
+            let Ok(s) = cx.alloc_vector_raw(REALSXP, 1) else {
+                return 1;
+            };
+            // SAFETY: freshly allocated length-1 REALSXP.
+            unsafe { *(s.std_data() as *mut f64) = f64::from_bits(raw) };
+            s
         }
-    }
+        1 => {
+            let Ok(s) = cx.alloc_vector_raw(INTSXP, 1) else {
+                return 1;
+            };
+            // SAFETY: freshly allocated length-1 INTSXP.
+            unsafe { *(s.std_data() as *mut i32) = raw as u32 as i32 };
+            s
+        }
+        2 => cx.logical_value(raw as u32 as i32).sexp(),
+        3 => {
+            let Ok(s) = cx.alloc_vector_raw(LGLSXP, 1) else {
+                return 1;
+            };
+            // SAFETY: freshly allocated length-1 LGLSXP.
+            unsafe { *(s.std_data() as *mut i32) = raw as u32 as i32 };
+            s
+        }
+        _ => return 1,
+    };
     // SAFETY: `desc.step` is a live unshared `VECSXP` of this isolate, and
     // `alloc_vector_raw` never triggers GC so the pointer cannot have moved.
     let sx = unsafe { Sexp::from_ptr(desc.step as usize as *mut u8) };
@@ -438,10 +490,12 @@ pub(crate) unsafe extern "C" fn jit_super_assign_scalar(
     let Some(target) = (unsafe { cx.set_var_target_raw(sym, enclos) }) else {
         return 0;
     };
+    // `jtype`: 0 = Real, 1 = Int, 2 = shared Lgl (`ScalarLogical`), 3 = fresh Lgl.
     let boxed = match jtype {
         0 => cx.alloc_with(1, |_| f64::from_bits(val_raw)).map(|v| v.finish().as_ref().sexp()),
         1 => cx.alloc_with(1, |_| val_raw as u32 as i32).map(|v| v.finish().as_ref().sexp()),
-        2 => cx.alloc_with(1, |_| robigo_rtcore::Lgl(val_raw as u32 as i32)).map(|v| v.finish().as_ref().sexp()),
+        2 => Ok(cx.logical_value(val_raw as u32 as i32).sexp()),
+        3 => cx.alloc_with(1, |_| robigo_rtcore::Lgl(val_raw as u32 as i32)).map(|v| v.finish().as_ref().sexp()),
         _ => return 0,
     };
     let Ok(val_sexp) = boxed else {

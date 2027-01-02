@@ -146,8 +146,25 @@ impl Cx {
         }
     }
 
+    /// A new scalar result in one call (GNU R's `ScalarReal(x)`,
+    /// `ScalarInteger`, `ScalarRaw`, `ScalarComplex`): `cx.build_scalar(out,
+    /// 1.5)`. For a logical it allocates a fresh vector, matching GNU R's
+    /// `allocVector(LGLSXP, 1)`; a C function that returns `ScalarLogical(x)`
+    /// returns the shared singleton via [`Cx::scalar_logical`].
     pub fn build_scalar<T: crate::Plain>(&mut self, out: Out<'_>, x: T) -> RResult<()> {
         self.build(out, |cx| Ok(cx.alloc_copy(&[x])?.finish().into()))
+    }
+
+    /// GNU R's `ScalarLogical(x)` as a result: the shared `R_TrueValue`,
+    /// `R_FalseValue` or (`NA_LOGICAL`) `R_LogicalNAValue`
+    /// ([`Cx::logical_value`]), allocating nothing. Use only where the GNU R C
+    /// function being ported calls `ScalarLogical`; a fresh `allocVector(LGLSXP, 1)`
+    /// uses [`Cx::build_scalar`].
+    // R: Rinlinedfuns.h:ScalarLogical
+    #[inline]
+    pub fn scalar_logical(&self, out: Out<'_>, x: i32) -> RResult<()> {
+        out.set(self, self.logical_value(x));
+        Ok(())
     }
 
     /// A raw allocation step under `&Cx` (a node, a symbol: what is not a
