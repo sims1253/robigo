@@ -616,7 +616,9 @@ unsafe fn plan_ok<const FROM_CACHE: bool>(p: Sexp) -> bool {
     };
     let is_code_any = |x: Sexp| -> bool {
         // SAFETY: caller's contract (`x` is live).
-        unsafe { is_code_object(x, Profile::Bc) || is_code_object(x, Profile::Eval) }
+        unsafe {
+            is_code_object(x, Profile::Bc) || is_code_object(x, Profile::Eval) || is_code_object(x, Profile::AsEval)
+        }
     };
     // SAFETY: caller's contract (`p` is live).
     unsafe {
@@ -738,7 +740,9 @@ unsafe fn ins_typed_ok<const CHECKED: bool, const FROM_CACHE: bool>(b: &Built, i
     let call = |x: u16, n: usize| -> bool { k(x).is_some_and(|c| call_sexp(c, n)) };
     let is_code_any = |x: Sexp| -> bool {
         // SAFETY: the caller's contract (`x` is live).
-        unsafe { is_code_object(x, Profile::Bc) || is_code_object(x, Profile::Eval) }
+        unsafe {
+            is_code_object(x, Profile::Bc) || is_code_object(x, Profile::Eval) || is_code_object(x, Profile::AsEval)
+        }
     };
     // BcAssign's plan: VECSXP[3] = {symbol, steps, steps}
     let plan = |x: u16| -> bool {
@@ -3173,7 +3177,9 @@ pub unsafe fn cached(cx: &Cx, x: Sexp, profile: Profile) -> Option<Sexp> {
         if is_code_object(x, profile) {
             return cx.code_is_current(stamp(x), profile == Profile::Eval, false).then_some(x);
         }
-        if is_code_object(x, other(profile)) {
+        if let Some(alt) = other(profile)
+            && is_code_object(x, alt)
+        {
             let o = *(x.std_data() as *const Sexp).add(OTHER);
             if is_code(cx, o, profile) {
                 return Some(o);
@@ -3189,8 +3195,11 @@ pub unsafe fn cache_on(e: Sexp, code: Sexp) {
     // SAFETY: the caller's contract; traced words, stores with the barrier.
     unsafe {
         let p = View::of(code).profile;
+        let Some(alt) = other(p) else {
+            return;
+        };
         let x = e.aux();
-        if is_code_object(x, other(p)) {
+        if is_code_object(x, alt) {
             x.set_elt(OTHER, code);
         } else {
             if is_code_object(x, p) {
@@ -3203,10 +3212,12 @@ pub unsafe fn cache_on(e: Sexp, code: Sexp) {
     }
 }
 
-fn other(p: Profile) -> Profile {
+#[inline(always)]
+fn other(p: Profile) -> Option<Profile> {
     match p {
-        Profile::Eval => Profile::Bc,
-        Profile::Bc => Profile::Eval,
+        Profile::Eval => Some(Profile::Bc),
+        Profile::Bc => Some(Profile::Eval),
+        Profile::AsEval => None,
     }
 }
 

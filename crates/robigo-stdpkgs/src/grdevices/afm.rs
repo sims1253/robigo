@@ -600,7 +600,6 @@ pub fn default_papersize(cx: &mut Cx) -> String {
     "a4".to_owned()
 }
 
-#[cold]
 pub fn font_in_use_impl(
     cx: &mut Cx,
     s: robigo_rtcore::Scope<'_>,

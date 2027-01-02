@@ -1299,6 +1299,7 @@ unsafe fn run(
         // (the verdict's bound, for this shape: code::reshape starts a
         // copy's verdict again)
         debug_assert!(nslots <= MAX_SLOTS);
+        debug_assert_ne!(v.profile, Profile::AsEval, "robigo: inline::enter only runs Bc or Eval closure code");
         let bc = v.profile == Profile::Bc;
         // (byte code's `eval` raises the depth for its BCODESXP; an `Eval`
         // body's own evaluations raise it, as their instructions say)
@@ -1334,7 +1335,7 @@ unsafe fn run(
         if method || (*header(code)).inline_formals & NEEDS_RARE != 0 {
             return body_rare(cx, &mut fr, nest).ok_or(if fr.never { Unmatched } else { Run });
         }
-        body::<false>(cx, &v, &mut fr, nest).ok_or(Run)
+        body::<false>(cx, &v, &mut fr, nest, bc).ok_or(Run)
     }
 }
 
@@ -1492,16 +1493,16 @@ unsafe fn match_named(
 /// ([`candidate`]): at most [`MAX_REGS`] registers, which its instructions'
 /// operands index.
 #[inline(always)]
-unsafe fn body<const RARE: bool>(cx: &mut Cx, v: &View, fr: &mut Frame<'_>, nest: u32) -> Option<Slot> {
+unsafe fn body<const RARE: bool>(cx: &mut Cx, v: &View, fr: &mut Frame<'_>, nest: u32, bc: bool) -> Option<Slot> {
     // SAFETY: the frame's live code; nothing moves during the run.
     let (kinds, steps) = unsafe { program(cx, fr.code, v.nins) };
     // (the loop without a table tests nothing per instruction)
     // SAFETY: the caller's contract.
     unsafe {
         if kinds.is_null() {
-            body_loop::<false, RARE>(cx, v, fr, nest, kinds, steps)
+            body_loop::<false, RARE>(cx, v, fr, nest, bc, kinds, steps)
         } else {
-            body_loop::<true, RARE>(cx, v, fr, nest, kinds, steps)
+            body_loop::<true, RARE>(cx, v, fr, nest, bc, kinds, steps)
         }
     }
 }
@@ -1518,7 +1519,8 @@ unsafe fn body_rare(cx: &mut Cx, fr: &mut Frame<'_>, nest: u32) -> Option<Slot> 
     // caller's would keep that one in memory on the common path.)
     unsafe {
         let v = View::of(fr.code);
-        body::<true>(cx, &v, fr, nest)
+        debug_assert_ne!(v.profile, Profile::AsEval, "robigo: inline::body_rare only runs Bc or Eval closure code");
+        body::<true>(cx, &v, fr, nest, v.profile == Profile::Bc)
     }
 }
 
@@ -1599,6 +1601,7 @@ unsafe fn body_loop<const FUSED: bool, const RARE: bool>(
     v: &View,
     fr: &mut Frame<'_>,
     nest: u32,
+    bc: bool,
     kinds: *const u8,
     steps: *const Fused,
 ) -> Option<Slot> {
@@ -1624,7 +1627,7 @@ unsafe fn body_loop<const FUSED: bool, const RARE: bool>(
                 // SAFETY: as for the instructions the step stands for; the
                 // step's own entry, in the code's table (a RAWSXP's
                 // writable payload).
-                match unsafe { fused(cx, v, fr, &mut regs, s, steps.add(k as usize - 1) as *mut Fused, pc, nest) } {
+                match unsafe { fused(cx, v, fr, &mut regs, s, steps.add(k as usize - 1) as *mut Fused, pc, nest, bc) } {
                     Step::Next(p) => {
                         pc = p;
                         continue;
@@ -1790,7 +1793,7 @@ unsafe fn body_loop<const FUSED: bool, const RARE: bool>(
                     return None;
                 }
                 let f = r(i.b)?.as_object()?;
-                if v.profile == Profile::Eval {
+                if !bc {
                     // SAFETY: a register's object is live.
                     match unsafe { f.typ() } {
                         // SAFETY: a live builtin; the call a constant of the
@@ -1886,7 +1889,7 @@ unsafe fn body_loop<const FUSED: bool, const RARE: bool>(
                 }
                 continue;
             }
-            Op::Arith => arith_slots(cx, i.g as u8, r(i.b)?, r(i.c)?, v.profile == Profile::Bc)?,
+            Op::Arith => arith_slots(cx, i.g as u8, r(i.b)?, r(i.c)?, bc)?,
             // SAFETY: `num` only reads: an inline run gives up before anything could
             // collect, so the frame's register objects (a local array) stay live.
             Op::Arith1 => num_slot(ops::arith1(i.g as u8, unsafe { num(cx, r(i.b)?) }?)),
@@ -2346,6 +2349,7 @@ unsafe fn fused(
     at: *mut Fused,
     pc: usize,
     nest: u32,
+    bc: bool,
 ) -> Step {
     match s.kind {
         F_CMP_BR => {
@@ -2372,7 +2376,6 @@ unsafe fn fused(
             // Arith (its R_Visible after the value), then Ret of it
             // SAFETY: registers of the code the step stands for.
             let (x, y) = unsafe { (regs.get(s.a as u16), regs.get(s.b as u16)) };
-            let bc = v.profile == Profile::Bc;
             if let (Some(a), Some(b)) = (x.as_real(), y.as_real()) {
                 // (see arith_slots)
                 return match ops::arith2(s.g, ops::Num::Real(a), ops::Num::Real(b), bc) {

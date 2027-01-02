@@ -420,6 +420,13 @@ impl Cx {
         unsafe { self.iso().core().stats.collections }
     }
 
+    /// Forgets the name lookups cached for `x`, whose strings are about to be
+    /// written through its data.
+    pub fn forget_name_cache(&self, x: Ref<'_>) {
+        self.iso().check_owns(x.sexp());
+        self.invalidate_name_cache(x.sexp());
+    }
+
     #[inline(always)]
     pub(crate) fn invalidate_name_cache(&self, x: Sexp) {
         let iso = self.iso();

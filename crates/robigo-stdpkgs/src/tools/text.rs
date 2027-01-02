@@ -19,7 +19,6 @@ fn next_char_len(cx: &mut Cx, s: &[u8], idx: usize, utf8: bool) -> RResult<usize
 }
 
 // R: tools/src/text.c:delim_match
-#[cold]
 pub fn delim_match(cx: &mut Cx, s: Scope<'_>, x: Root<'_>, delims: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     if x.bind(cx).sexptype() != STRSXP || delims.bind(cx).sexptype() != STRSXP || delims.bind(cx).len() != Some(2) {
@@ -125,7 +124,6 @@ pub fn delim_match(cx: &mut Cx, s: Scope<'_>, x: Root<'_>, delims: Root<'_>) -> 
 }
 
 // R: tools/src/text.c:check_nonASCII
-#[cold]
 pub fn check_non_ascii(cx: &mut Cx, _s: Scope<'_>, text: Root<'_>, ignore_quotes: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     if text.bind(cx).sexptype() != STRSXP {
@@ -173,7 +171,6 @@ pub fn check_non_ascii(cx: &mut Cx, _s: Scope<'_>, text: Root<'_>, ignore_quotes
 }
 
 // R: tools/src/text.c:check_nonASCII2
-#[cold]
 pub fn check_non_ascii2(cx: &mut Cx, s: Scope<'_>, text: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     if text.bind(cx).sexptype() != STRSXP {
@@ -195,7 +192,6 @@ pub fn check_non_ascii2(cx: &mut Cx, s: Scope<'_>, text: Root<'_>) -> RResult<Se
 }
 
 // R: tools/src/text.c:doTabExpand
-#[cold]
 pub fn do_tab_expand(cx: &mut Cx, s: Scope<'_>, strings: Root<'_>, starts: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let n = {
@@ -275,7 +271,6 @@ pub fn do_tab_expand(cx: &mut Cx, s: Scope<'_>, strings: Root<'_>, starts: Root<
 }
 
 // R: tools/src/text.c:splitString
-#[cold]
 pub fn split_string(cx: &mut Cx, s: Scope<'_>, string: Root<'_>, delims: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     if string.bind(cx).sexptype() != STRSXP || string.bind(cx).len() != Some(1) {
@@ -327,7 +322,6 @@ pub fn split_string(cx: &mut Cx, s: Scope<'_>, string: Root<'_>, delims: Root<'_
 }
 
 // R: tools/src/text.c:nonASCII
-#[cold]
 pub fn non_ascii(cx: &mut Cx, s: Scope<'_>, text: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     if text.bind(cx).sexptype() != STRSXP {

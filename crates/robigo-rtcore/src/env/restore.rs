@@ -190,7 +190,8 @@ impl Cx {
         let cells = unsafe { binding_cells(f, nil) };
         let n = cells.len();
         let dup = {
-            let mut seen: std::collections::HashSet<Ref<'_>> = std::collections::HashSet::with_capacity(n);
+            let mut seen: std::collections::HashSet<Ref<'_>, robigo_heap::BuildFx> =
+                std::collections::HashSet::with_capacity_and_hasher(n, Default::default());
             // SAFETY: the cells are live binding cells (checked); their tags
             // are live symbols for this shared borrow of `self`.
             !cells.iter().all(|c| seen.insert(unsafe { Ref::from_sexp(c.tag(), self) }))
@@ -265,7 +266,8 @@ impl Cx {
             ));
         }
         let dup = {
-            let mut seen: std::collections::HashSet<Ref<'_>> = std::collections::HashSet::with_capacity(n);
+            let mut seen: std::collections::HashSet<Ref<'_>, robigo_heap::BuildFx> =
+                std::collections::HashSet::with_capacity_and_hasher(n, Default::default());
             // SAFETY: the cells are live binding cells (checked); their tags
             // are live symbols for this shared borrow of `self`.
             !cells.iter().all(|c| seen.insert(unsafe { Ref::from_sexp(c.tag(), self) }))

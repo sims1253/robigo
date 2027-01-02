@@ -60,6 +60,7 @@ pub mod dispatch;
 pub mod dispatch_log;
 mod early;
 pub mod eval;
+pub(crate) mod eval_tier;
 pub mod feedback;
 pub mod fin;
 pub mod fold;
@@ -154,6 +155,12 @@ fn retry_torture_from_env() -> bool {
 }
 
 pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
+    // `Profile::AsEval` is an internal profile for `eval_tier` loop takeovers
+    // (run via `vm::exec_as_eval`); forcing it isolate-wide runs as `Eval`.
+    let forced = match forced {
+        Some(Profile::AsEval) => Some(Profile::Eval),
+        other => other,
+    };
     // the parser's reads of the environment (`_R_USE_PIPEBIND_`) through
     // robigo-inputs, which records them (robigo-syntax, published, does not
     // depend on it); the first isolate's install sets it for the process
@@ -243,6 +250,7 @@ pub fn install_with(cx: &mut Cx, forced: Option<Profile>) {
         console_input: std::cell::Cell::new(std::ptr::null_mut()),
         crosscheck_deferred: Default::default(),
         part_host: Default::default(),
+        eval_tier: Default::default(),
         native_jit_cfg: std::cell::Cell::new(native_jit_cfg),
         native_hot: Default::default(),
         feedback: feedback::FeedbackVector::new(),
@@ -404,6 +412,7 @@ fn take_state(cx: &mut Cx, more: usize) -> prims::RtState {
         // (another isolate's globals: the new state defers its own)
         crosscheck_deferred: Default::default(),
         part_host: Default::default(),
+        eval_tier: Default::default(),
         native_jit_cfg: st.native_jit_cfg.clone(),
         native_hot: Default::default(),
         // (`Cx::native_hot_bloom` lives on `Contexts` outside `RtState`;
@@ -666,4 +675,14 @@ pub fn arm_torture_after_start(cx: &mut Cx) {
         cx.arm_retry_torture();
     }
     cx.arm_torture_after_start();
+}
+
+#[doc(hidden)]
+pub fn eval_tier_compile_count(cx: &Cx) -> u64 {
+    eval_tier::compile_count(cx)
+}
+
+#[doc(hidden)]
+pub fn eval_tier_cached_reads_sym(cx: &Cx, name: &[u8]) -> bool {
+    eval_tier::cached_reads_sym(cx, name)
 }

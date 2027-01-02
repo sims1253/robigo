@@ -12,7 +12,6 @@ struct Md5Ctx {
 }
 
 impl Md5Ctx {
-    #[cold]
     fn new() -> Self {
         Self { state: [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476], total: 0, buf: [0u8; 64], buflen: 0 }
     }
@@ -202,7 +201,6 @@ fn md5_reader(mut f: File) -> std::io::Result<[u8; 16]> {
 }
 
 // R: tools/src/Rmd5.c:Rmd5
-#[cold]
 pub fn r_md5(cx: &mut Cx, s: Scope<'_>, files: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     if files.bind(cx).sexptype() == RAWSXP {

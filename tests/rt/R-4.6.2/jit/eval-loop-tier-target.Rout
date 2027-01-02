@@ -1,0 +1,12 @@
+NAs introduced by coercion | x[if (i == n) seq_len(s) else 1L] <- 1L 
+unimplemented complex operation | x[{     if (i == n)          z%%z     1L }] <- 1L 
+unimplemented type 'raw' in 'asReal'
+ | x[{     if (i == n)          r:r     1L }] <- 1L 
+NAs introduced by coercion | x[[as.integer(if (i == n) "z" else "1")]] <- 1L 
+NAs introduced by coercion | y[as.integer(if (i == n) "z" else "1")] <- 2L 
+NAs introduced by coercion | x[1L, if (i == n) seq_len("a") else 1L] <- 2 
+NAs introduced by coercion | x[if (i == 2000) seq_len(s) else 1L] <- 1L 
+NAs introduced by coercion | NULL 
+NAs introduced by coercion | NULL 
+NAs introduced by coercion | f(2000) 
+[1] 1999    2    3

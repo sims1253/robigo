@@ -648,7 +648,7 @@ fn attempt_routed_rounds(
 /// profile's code. `expr` and `rho` are read through their roots on every
 /// attempt (a collection may have moved them).
 pub fn compile(cx: &mut Cx, expr: Root<'_>, rho: Root<'_>, profile: Profile) -> RResult<Sexp> {
-    if profile == Profile::Bc {
+    if profile.is_bc_compiled() {
         if let Some(s) = &prims::state(cx).jit_stats {
             s.promise_codes.set(s.promise_codes.get() + 1);
         }
@@ -660,7 +660,7 @@ pub fn compile(cx: &mut Cx, expr: Root<'_>, rho: Root<'_>, profile: Profile) -> 
             unsafe {
                 let cenv = Cenv::of_promise(cx, env)?;
                 let st = prims::state(cx);
-                let mut c = Comp::new(cx, st, Profile::Bc, Some(cenv));
+                let mut c = Comp::new(cx, st, profile, Some(cenv));
                 // R: cmp.R:make.promiseContext
                 c.ret_jmp = true;
                 let b = c.root(e)?;
@@ -1057,14 +1057,16 @@ fn compile_closure_routed_inner(
 }
 
 // R: eval.c:R_compileExpr; cmp.R:tryCompile, compile
-fn compile_loop_routed(cx: &mut Cx, call: Root<'_>, rho: Root<'_>) -> RResult<Routed> {
+fn compile_loop_routed(cx: &mut Cx, call: Root<'_>, rho: Root<'_>, profile: Profile) -> RResult<Routed> {
     attempt_routed(cx, |cx| {
         let (e, env) = (call.bind(cx).sexp(), rho.bind(cx).sexp());
         let st = prims::state(cx);
         st.compile_warnings.clear();
         // SAFETY: rooted objects; nothing collects in this interval.
         unsafe {
-            crate::purity::entry(cx, st)?;
+            if st.compiler.get() != crate::jit::Compiler::V2 || st.routing_baseline.get().is_some() {
+                crate::purity::entry(cx, st)?;
+            }
             let mut cenv = Cenv::of_env(cx, env)?.routed();
             let locals = cenv.find_locals(cx, st, &[e])?;
             if !st.compile_warnings.is_empty() {
@@ -1075,14 +1077,30 @@ fn compile_loop_routed(cx: &mut Cx, call: Root<'_>, rho: Root<'_>) -> RResult<Ro
                 return Err(Need::Handoff(crate::purity::Reason::Browser));
             }
             crate::purity::scan(cx, &[e])?;
-            let mut c = Comp::new(cx, st, Profile::Bc, Some(cenv));
+            let mut c = Comp::new(cx, st, profile, Some(cenv));
             c.top_loop = true;
             let b = c.root(e)?;
             if !st.compile_warnings.is_empty() {
                 return Err(Need::Handoff(crate::purity::Reason::Warning));
             }
-            Ok(c.build(b, e, None)?)
+            let code = c.build(b, e, None)?;
+            // (a loop of a closure's `Eval` code, crate::eval_tier: the
+            // frame's variables are read and written in its slots)
+            if let Some(shape) = cx.frame_shape_raw(env) {
+                index_codes(cx, code, &c.arg_codes, Some(shape));
+            }
+            Ok(code)
         }
+    })
+}
+
+/// The loop `call` compiled as [`compile_top_loop`] compiles one, in
+/// `rho`, stamped [`Profile::AsEval`]; None where that would hand it to
+/// cmp.R (nothing is seen of it).
+pub(crate) fn compile_loop_pure(cx: &mut Cx, call: Root<'_>, rho: Root<'_>) -> RResult<Option<Sexp>> {
+    Ok(match compile_loop_routed(cx, call, rho, Profile::AsEval)? {
+        Routed::Code(code) => Some(code),
+        Routed::Handoff(_) => None,
     })
 }
 
@@ -1956,7 +1974,7 @@ pub fn compile_top_loop(cx: &mut Cx, call: Root<'_>, rho: Root<'_>) -> RResult<O
         // GNU R's own path (ROBIGO_RT_COMPILER=always)
         crate::jit::Compiler::Always => crate::jit::compile_top_loop(cx, call, rho),
         crate::jit::Compiler::Auto => match crate::jit::routed(cx, |cx| {
-            let r = compile_loop_routed(cx, call, rho)?;
+            let r = compile_loop_routed(cx, call, rho, Profile::Bc)?;
             match r {
                 Routed::Code(code) if crate::witness::enabled(cx) => cx.scope(|cx, s| {
                     // SAFETY: the compile's fresh code object, rooted at once.
@@ -2514,7 +2532,7 @@ enum Known {
 
 impl<'g> Comp<'g> {
     fn new(cx: &'g Cx, st: &'g RtState, profile: Profile, bc: Option<Cenv<'g>>) -> Comp<'g> {
-        debug_assert_eq!(bc.is_some(), profile == Profile::Bc);
+        debug_assert_eq!(bc.is_some(), profile.is_bc_compiled());
         let b = st.scratch.take();
         Comp {
             cx,
@@ -2688,8 +2706,8 @@ impl<'g> Comp<'g> {
     /// The compiled code. Under the `Bc` profile no instruction is an
     /// evaluation point: bcEval counts and nests once per code object.
     fn finish(&mut self) -> Built {
-        fold_vis_into_ret(&mut self.ins, self.profile == Profile::Bc);
-        if self.profile == Profile::Bc {
+        fold_vis_into_ret(&mut self.ins, self.profile.is_bc_compiled());
+        if self.profile.is_bc_compiled() {
             for i in &mut self.ins {
                 i.fl &= !(F_TICK | F_DEPTH);
                 i.d = 0;
@@ -2761,7 +2779,7 @@ impl<'g> Comp<'g> {
     /// 16)`: 0 and -0 are one); else a new one.
     // R: cmp.R:make.codeBuf putconst; eval.c:do_putconst
     fn kv(&mut self, x: Sexp) -> u16 {
-        if self.profile != Profile::Bc {
+        if !self.profile.is_bc_compiled() {
             return self.k(x);
         }
         // LDCONST pushes a simple logical unboxed (BCNPUSH_LOGICAL), so its
@@ -2936,7 +2954,7 @@ impl<'g> Comp<'g> {
     }
 
     fn at_depth(&mut self, mut i: Ins, d: u16, constant: bool) -> Ins {
-        if self.profile == Profile::Bc {
+        if self.profile.is_bc_compiled() {
             // bcEval neither counts nor nests `eval` per operation: its code
             // object's entry does (`vm::exec`)
             return i;
@@ -3119,7 +3137,7 @@ impl<'g> Comp<'g> {
         let k = self.kv(v);
         let v = self.consts[usize::from(k) - FIRST_CONST];
         // SAFETY: the caller's contract.
-        if self.profile == Profile::Bc && unsafe { plain_scalar_const(v) }.is_none() {
+        if self.profile.is_bc_compiled() && unsafe { plain_scalar_const(v) }.is_none() {
             // SAFETY: a live object; REFCNT is a header field.
             unsafe { mark_not_mutable(v) };
         }
@@ -4419,7 +4437,8 @@ impl<'g> Comp<'g> {
             return Err(Need::Fail);
         }
         let cenv = self.bc.take().expect("robigo: argument code outside the Bc profile");
-        let mut sub = Comp::new(self.cx, self.st, Profile::Bc, Some(cenv));
+        let sub_profile = if own { self.profile } else { Profile::Bc };
+        let mut sub = Comp::new(self.cx, self.st, sub_profile, Some(cenv));
         sub.no_r_code = self.no_r_code;
         // R: cmp.R:make.promiseContext ("cntxt$needRETURNJMP <- TRUE")
         sub.ret_jmp = promise || self.ret_jmp;
@@ -4830,7 +4849,7 @@ impl<'g> Comp<'g> {
                     prep.c = self.k(e);
                     self.emit(prep);
                     let ctx = self.loop_context(&[a[2].0])?;
-                    let lp = self.loop_begin(e, ctx);
+                    let lp = self.loop_begin(e, ctx, d);
                     let mut step = Ins::new(Op::ForStep);
                     step.a = state;
                     step.e = self.k(sym);
@@ -4874,7 +4893,7 @@ impl<'g> Comp<'g> {
                     }
                     let ctx = self.loop_context(&[a[0].0, a[1].0])?;
                     let top = self.top_loop(e, dst, d);
-                    let lp = self.loop_begin(e, ctx);
+                    let lp = self.loop_begin(e, ctx, d);
                     let r = self.alloc();
                     let resume = self.loop_resume(a[1].0, Some((e, r)), d);
                     self.expr_at(a[0].0, r, d + 1, self.pp + 2, Tail::No)?;
@@ -4904,7 +4923,7 @@ impl<'g> Comp<'g> {
                     }
                     let ctx = self.loop_context(&[a[0].0])?;
                     let top = self.top_loop(e, dst, d);
-                    let lp = self.loop_begin(e, ctx);
+                    let lp = self.loop_begin(e, ctx, d);
                     let resume = self.loop_resume(a[0].0, None, d);
                     if let Some(at) = resume {
                         // Mark `repeat` so resume_iteration skips the body
@@ -4974,7 +4993,7 @@ impl<'g> Comp<'g> {
                     // (make.nonTailCallContext), so it is visible as bcEval
                     // leaves it at RETURN
                     let r = self.alloc();
-                    let ctx = if self.profile == Profile::Bc { Tail::Ret } else { Tail::Yes };
+                    let ctx = if self.profile.is_bc_compiled() { Tail::Ret } else { Tail::Yes };
                     if n == 1 && a[0].0 == self.cx.missing_arg().sexp() {
                         // R: cmp.R:setInlineHandler("return"): of
                         // `dots.or.missing(e)`, cmpSpecial: the special
@@ -5659,7 +5678,7 @@ impl<'g> Comp<'g> {
         Ok(false)
     }
 
-    fn loop_begin(&mut self, e: Sexp, ctx: bool) -> Option<usize> {
+    fn loop_begin(&mut self, e: Sexp, ctx: bool, d: u16) -> Option<usize> {
         if !ctx {
             self.loops.push(LoopLabels {
                 start: self.pc(),
@@ -5675,6 +5694,9 @@ impl<'g> Comp<'g> {
         // registers from here on are the body's temporaries, dead when a
         // `break` or `next` jump lands at the loop's context
         i.a = self.next;
+        if self.profile == Profile::Eval {
+            i.d = d;
+        }
         let lp = self.emit(i);
         self.loops.push(LoopLabels {
             start: lp + 1,

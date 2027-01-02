@@ -235,6 +235,8 @@ static RT_PRIMS: &[PrimDef] = &[
     builtin("loadInfoFromConn2", crate::serialize::saveload::do_load_info_from_conn2, Inline::None, 11, 1),
     builtin("save.to.file", crate::serialize::saveload::do_savefile, Inline::None, 11, 4),
     builtin("load.from.file", crate::serialize::saveload::do_loadfile, Inline::None, 11, 1),
+    builtin("save", crate::serialize::saveload::do_save, Inline::None, 111, 6),
+    builtin("load", crate::serialize::saveload::do_load, Inline::None, 111, 2),
     // connections.c (L1)
     builtin("close", crate::connections::do_close, Inline::None, 111, 2),
     builtin("open", crate::connections::do_open, Inline::None, 111, 3),
@@ -294,6 +296,7 @@ static RT_PRIMS: &[PrimDef] = &[
     builtin("socketTimeout", crate::connections::sock::do_socktimeout, Inline::None, 11, 2),
     builtin("curlVersion", crate::connections::internet::do_curl_version, Inline::None, 11, 0),
     builtin("curlDownload", crate::connections::internet::do_curldownload, Inline::None, 11, 6),
+    builtin("curlGetHeaders", crate::connections::internet::do_curl_get_headers, Inline::None, 11, 5),
     builtin("readBin", crate::connections::binary::do_readbin, Inline::None, 11, 6),
     builtin("writeBin", crate::connections::binary::do_writebin, Inline::None, 211, 5),
     builtin("readDCF", crate::connections::readers::do_readdcf, Inline::None, 11, 3),
@@ -707,6 +710,9 @@ pub struct RtState {
     /// restores the outer one holds it without the isolate's borrow.
     #[persist(rebuild = "Default::default()")]
     pub(crate) part_host: std::rc::Rc<std::cell::Cell<Option<robigo_rtcore::ContextId>>>,
+    /// Hot loops of `Eval` code ([`crate::eval_tier`]).
+    #[persist(rebuild = "Default::default()")]
+    pub(crate) eval_tier: crate::eval_tier::State,
     #[persist(rebuild = "std::cell::Cell::new(crate::native_jit::Config::from_env())")]
     pub native_jit_cfg: std::cell::Cell<crate::native_jit::Config>,
     /// Inline hotness counter table for Tier 1 loops & closures (zero startup alloc).

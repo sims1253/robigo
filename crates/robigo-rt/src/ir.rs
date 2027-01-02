@@ -376,6 +376,20 @@ impl Ins {
 pub enum Profile {
     Eval = 0,
     Bc = 1,
+    /// `Bc`-compiled code run in place of `Eval` code ([`crate::eval_tier`]):
+    /// executes compiled bytecode instructions (and Tier 1 native loops) while
+    /// preserving `Eval` semantics (`R_BCIntActive == 0`, AST arithmetic NaN/NA
+    /// order, single active-binding reads, AST error/warning context).
+    AsEval = 2,
+}
+
+impl Profile {
+    /// Whether this code object was compiled as bytecode (`Bc` or `AsEval`),
+    /// as opposed to `Eval` AST code.
+    #[inline(always)]
+    pub const fn is_bc_compiled(self) -> bool {
+        !matches!(self, Profile::Eval)
+    }
 }
 
 /// A code object's header, the first bytes of its instruction blob.

@@ -37,11 +37,11 @@ on:
 # A manual dispatch has a group of its own.
 #
 # Main-only jobs (since 2026-12-23): miri, package-gate, rt-crate-torture,
-# rt-start-torture, rt-gctorture, rt-feature-builds, rt-no-jit, and the
-# corpora's `vm` tier run on main's pushes and on a manual dispatch, not on
-# pull requests. They were more than
-# half of a pull request's runner minutes and its longest jobs, and were the
-# only failure in 3 of the 170 runs before
+# rt-start-torture, rt-gctorture, rt-gctorture-move, rt-feature-builds,
+# rt-no-jit, rt-release-crate-tests, rt-arm, rt-wasm, and the corpora's `vm`
+# tier run on main's pushes and on a manual dispatch, not on pull requests.
+# They were more than half of a pull request's runner minutes and its longest
+# jobs, and were the only failure in 3 of the 170 runs before
 # (docs/ledger/test-infra.md, 2026-12-23). rt-release-crate-tests was already
 # main-only (2026-11-21's shard split), and is listed with them in
 # scripts/ci-check.py's MAIN_ONLY. What it costs: a failure only they
@@ -50,6 +50,11 @@ on:
 # these jobs, run them before the merge: `gh workflow run ci.yml --ref BRANCH`
 # runs every job. scripts/ci-check.py's MAIN_ONLY is the list `Check` accepts
 # as skipped on a pull request.
+#
+# Perf jobs (`perf-base`, `perf`, `perf-rt`): always run on main pushes and
+# manual dispatches; on pull requests they run when `select` sets `perf=true`
+# (the PR has label `perf`, touches JIT/VM/heap/benchmarks/perf-infra paths
+# listed in `scripts/ci-selection.toml`, or falls back fail-safe).
 concurrency:
   group: ci-${{ github.event_name == 'push' && 'main' || github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -94,6 +99,7 @@ jobs:
       heavy: ${{ steps.sel.outputs.heavy }}
       mode: ${{ steps.sel.outputs.mode }}
       rt: ${{ steps.sel.outputs.rt }}
+      perf: ${{ steps.sel.outputs.perf }}
       stacked: ${{ steps.sel.outputs.stacked }}
       image_base: ${{ steps.image.outputs.base }}
       image_rust: ${{ steps.image.outputs.rust }}
@@ -108,6 +114,8 @@ jobs:
           fetch-depth: 2
       - name: Select jobs
         id: sel
+        env:
+          PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
         run: |
           python3 scripts/test-ci-select.py
           python3 scripts/ci-select.py --github-output | tee -a "$GITHUB_STEP_SUMMARY"
@@ -776,11 +784,11 @@ jobs:
   # G5 track A: robigo-rt built and tested natively on aarch64 Linux
   # (Debian trixie + reference LAPACK 3.12.1 built with -ffp-contract=off),
   # gated on crate tests, full byte-for-byte rt_conformance (tests/rt +
-  # ratcheted tests/r), and corpora ratchets.
+  # ratcheted tests/r), and corpora ratchets. Main only.
   rt-arm:
     name: rt-aarch64
     needs: select
-    if: ${{ needs.select.outputs.rt == 'true' }}
+    if: ${{ needs.select.outputs.rt == 'true' && github.event_name != 'pull_request' }}
     runs-on: ubuntu-24.04-arm
     container: debian:trixie
     timeout-minutes: 90
@@ -820,11 +828,11 @@ jobs:
   # unit tests, building VM-only `robigo.wasm`, AOT-compiling `robigo.cwasm` on
   # the same runner CPU, and (when `build` succeeded) running Wasmtime
   # byte-for-byte conformance and corpora ratchets against `build`'s prebuilt
-  # R_HOME trees.
+  # R_HOME trees. Main only.
   rt-wasm:
     name: rt-wasm32
     needs: [select, build]
-    if: ${{ !cancelled() && needs.select.outputs.rt == 'true' && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    if: ${{ !cancelled() && needs.select.outputs.rt == 'true' && github.event_name != 'pull_request' && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
     runs-on: ubuntu-24.04
     container:
       image: ${{ needs.select.outputs.image_rust }}
@@ -1052,7 +1060,7 @@ jobs:
   # building HEAD^1 from source (~6.5m) if main's artifact is absent or expired.
   perf-base:
     needs: select
-    if: ${{ needs.select.outputs.heavy == 'true' && github.event_name == 'pull_request' }}
+    if: ${{ needs.select.outputs.heavy == 'true' && needs.select.outputs.perf == 'true' && github.event_name == 'pull_request' }}
     runs-on: ubuntu-24.04
     container:
       image: ${{ needs.select.outputs.image_rust }}
@@ -1203,7 +1211,8 @@ jobs:
         with:
           key: quick
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/download-artifact@v8
+      - id: download-robigo
+        uses: actions/download-artifact@v8
         with:
           name: robigo
           path: dist
@@ -1291,6 +1300,13 @@ jobs:
           print(bins[0])
           ' "$RUNNER_TEMP/quick-tests.jsonl")
           ROBIGO_CONF_FILTER=tests/r/serialize/bytecode_ ROBIGO_JIT=0 "$conf_bin" --exact conformance --nocapture
+      # Restore `build`'s release cache before building the release heap tests
+      # so `Cargo.lock` changes do not cold-recompile release dependencies.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: release
+          key: ${{ hashFiles('Cargo.lock') }}
+          save-if: false
       # The conservative stack scan's tests depend on frame layout, which
       # differs between profiles: above ran them under `quick`, here under the
       # profile that ships.
@@ -1299,7 +1315,11 @@ jobs:
       # Mutated scripts and RDS files must never end the process
       # (scripts/fuzz.py). A fixed seed keeps a pull request from failing on
       # inputs its change has nothing to do with; main explores new ones.
+      # `!cancelled()` keeps fuzz diagnostics running even when an earlier test
+      # step failed (once `dist/robigo` was downloaded), matching the former
+      # standalone `fuzz` job.
       - name: Parser and unserialize
+        if: ${{ !cancelled() && steps.download-robigo.outcome == 'success' }}
         env:
           FUZZ_SEED: ${{ github.event_name == 'pull_request' && '0' || github.run_id }}
         run: |
@@ -1312,6 +1332,7 @@ jobs:
       # scripts/reduce.py and the parse-tree mutator and EMI it shares with
       # fuzz-eval, against a robigo stand-in (GNU R 4.5.0 only, no binary)
       - name: Reducer
+        if: ${{ !cancelled() && steps.download-robigo.outcome == 'success' }}
         run: python3 scripts/test-reduce.py
       - uses: actions/upload-artifact@v7
         if: failure()
@@ -1336,8 +1357,8 @@ jobs:
           - { group: fastr, shard: "2/2", run_small: false }
         # `vm`: the same cases in the bytecode VM without the native JIT
         # (`ROBIGO_JIT=0`), against the same ratchet: `corpus.py run --tier
-        # vm`. Main only; on a pull request the VM as the top tier runs in
-        # rt-wasm32 (its conformance and a corpus slice).
+        # vm`. Main only; on a pull request `test` still runs the bytecode VM
+        # fixtures under `ROBIGO_JIT=0`.
         tier: ${{ fromJSON(github.event_name == 'pull_request' && '[""]' || '["", "vm"]') }}
     container:
       image: ${{ needs.select.outputs.image_rust }}
@@ -1565,7 +1586,7 @@ jobs:
   perf:
     name: perf${{ github.event_name == 'pull_request' && format(' ({0})', matrix.shard) || '' }}
     needs: [select, build, perf-base]
-    if: ${{ !cancelled() && !failure() && needs.select.outputs.heavy == 'true' }}
+    if: ${{ !cancelled() && !failure() && needs.select.outputs.heavy == 'true' && needs.select.outputs.perf == 'true' }}
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -1778,7 +1799,7 @@ jobs:
   perf-rt:
     name: perf-rt${{ github.event_name == 'pull_request' && format(' ({0})', matrix.shard) || '' }}
     needs: [select, build, perf-base]
-    if: ${{ !cancelled() && !failure() && needs.select.outputs.heavy == 'true' }}
+    if: ${{ !cancelled() && !failure() && needs.select.outputs.heavy == 'true' && needs.select.outputs.perf == 'true' }}
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false

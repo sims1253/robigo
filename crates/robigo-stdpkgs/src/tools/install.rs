@@ -7,7 +7,6 @@ use std::path::Path;
 
 const R_PATH_MAX: usize = 4096;
 
-#[cold]
 #[cfg_attr(not(unix), allow(clippy::only_used_in_recursion))]
 fn chmod_one(cx: &mut Cx, name: &[u8], grpwrt: bool) -> RResult<()> {
     if name == b"." || name == b".." {
@@ -56,7 +55,6 @@ fn chmod_one(cx: &mut Cx, name: &[u8], grpwrt: bool) -> RResult<()> {
 }
 
 // R: tools/src/install.c:dirchmod
-#[cold]
 pub fn dirchmod(cx: &mut Cx, _s: Scope<'_>, dr: Root<'_>, gwsxp: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     if dr.bind(cx).sexptype() != STRSXP {
@@ -82,7 +80,6 @@ pub fn dirchmod(cx: &mut Cx, _s: Scope<'_>, dr: Root<'_>, gwsxp: Root<'_>) -> RR
 }
 
 // R: tools/src/install.c:codeFilesAppend
-#[cold]
 pub fn code_files_append(cx: &mut Cx, s: Scope<'_>, f1: Root<'_>, f2: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     if f1.bind(cx).sexptype() != STRSXP {

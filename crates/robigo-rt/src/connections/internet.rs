@@ -1,12 +1,14 @@
-//! `url()`, `libcurlVersion()` (`curlVersion`), and `download.file(method = "libcurl")`
-//! (`curlDownload`): GNU R's `src/main/connections.c:do_url` and
-//! `src/modules/internet/libcurl.c`, over the system's `libcurl` loaded
+//! `url()`, `libcurlVersion()` (`curlVersion`), `curlGetHeaders()`, and
+//! `download.file(method = "libcurl")` (`curlDownload`): GNU R's
+//! `src/main/connections.c:do_url`, `src/main/internet.c:do_curlGetHeaders`,
+//! and `src/modules/internet/libcurl.c`, over the system's `libcurl` loaded
 //! lazily with `dlopen` (no link-time dependency, no thread-locals).
 use super::{
-    Conn, FileConn, Imp, NA_INTEGER, OpenResult, checked_open, expand_file_name, next_connection, publish, strerror,
+    Conn, FileConn, Imp, NA_INTEGER, OpenResult, checked_open, expand_file_name, next_connection, publish,
+    r_expand_file_name, strerror,
 };
 use robigo_rtbuiltins::attrib::{Attr, Attrs};
-use robigo_rtbuiltins::coerce::vector::as_integer;
+use robigo_rtbuiltins::coerce::vector::{as_integer, as_integer_warn};
 use robigo_rtbuiltins::options::get_option;
 use robigo_rtbuiltins::util::as_logical;
 use robigo_rtcore::types::*;
@@ -20,6 +22,8 @@ type CurlM = c_void;
 
 // curl.h constants
 const CURLOPT_URL: c_int = 10002;
+const CURLOPT_ERRORBUFFER: c_int = 10010;
+const CURLOPT_NOBODY: c_int = 44;
 const CURLOPT_FAILONERROR: c_int = 45;
 const CURLOPT_PIPEWAIT: c_int = 237;
 const CURLOPT_CAINFO: c_int = 10065;
@@ -30,10 +34,17 @@ const CURLOPT_FOLLOWLOCATION: c_int = 52;
 const CURLOPT_MAXREDIRS: c_int = 68;
 const CURLOPT_VERBOSE: c_int = 41;
 const CURLOPT_COOKIEFILE: c_int = 10031;
+const CURLOPT_NETRC: c_int = 51;
+const CURLOPT_NETRC_FILE: c_int = 10118;
+const CURLOPT_SSLVERSION: c_int = 32;
+const CURLOPT_SSL_VERIFYPEER: c_int = 64;
+const CURLOPT_SSL_VERIFYHOST: c_int = 81;
 const CURLOPT_TCP_KEEPALIVE: c_int = 213;
 const CURLOPT_HTTPHEADER: c_int = 10023;
 const CURLOPT_WRITEDATA: c_int = 10001;
 const CURLOPT_WRITEFUNCTION: c_int = 20011;
+const CURLOPT_HEADERDATA: c_int = 10029;
+const CURLOPT_HEADERFUNCTION: c_int = 20079;
 const CURLOPT_PRIVATE: c_int = 10103;
 const CURLOPT_NOPROGRESS: c_int = 43;
 const CURLOPT_XFERINFOFUNCTION: c_int = 20219;
@@ -41,6 +52,12 @@ const CURLOPT_XFERINFODATA: c_int = 10057;
 const CURLOPT_TIMEOUT: c_int = 13;
 const CURLOPT_PREREQFUNCTION: c_int = 20312;
 const CURLOPT_PREREQDATA: c_int = 10313;
+const CURL_NETRC_OPTIONAL: c_long = 1;
+const CURL_SSLVERSION_TLSV1_0: c_long = 4;
+const CURL_SSLVERSION_TLSV1_1: c_long = 5;
+const CURL_SSLVERSION_TLSV1_2: c_long = 6;
+const CURL_SSLVERSION_TLSV1_3: c_long = 7;
+const CURL_ERROR_SIZE: usize = 256;
 const CURLINFO_EFFECTIVE_URL: c_int = 0x100001;
 const CURLINFO_RESPONSE_CODE: c_int = 0x200002;
 const CURLINFO_PRIVATE: c_int = 0x100015;
@@ -48,8 +65,10 @@ const CURLINFO_CONTENT_TYPE: c_int = 0x100012;
 const CURLINFO_SIZE_DOWNLOAD_T: c_int = 0x600008;
 const CURLINFO_CONTENT_LENGTH_DOWNLOAD_T: c_int = 0x60000f;
 const CURLMOPT_MAX_HOST_CONNECTIONS: c_int = 7;
+const CURLE_OK: c_int = 0;
 const CURLE_OPERATION_TIMEDOUT: c_int = 28;
 const CURLE_ABORTED_BY_CALLBACK: c_int = 42;
+const CURLE_SSL_CACERT_BADFILE: c_int = 77;
 #[cfg(unix)]
 const CURL_GLOBAL_DEFAULT: c_long = 3;
 const CURLVERSION_NOW: c_int = 11;
@@ -86,6 +105,7 @@ struct CurlVersionInfo {
 struct Lib {
     easy_init: unsafe extern "C" fn() -> *mut Curl,
     easy_setopt: unsafe extern "C" fn(*mut Curl, c_int, ...) -> c_int,
+    easy_perform: unsafe extern "C" fn(*mut Curl) -> c_int,
     easy_getinfo: unsafe extern "C" fn(*mut Curl, c_int, ...) -> c_int,
     easy_cleanup: unsafe extern "C" fn(*mut Curl),
     easy_strerror: unsafe extern "C" fn(c_int) -> *const c_char,
@@ -148,6 +168,7 @@ fn lib() -> Option<&'static Lib> {
         Some(Lib {
             easy_init: sym!("curl_easy_init"),
             easy_setopt: sym!("curl_easy_setopt"),
+            easy_perform: sym!("curl_easy_perform"),
             easy_getinfo: sym!("curl_easy_getinfo"),
             easy_cleanup: sym!("curl_easy_cleanup"),
             easy_strerror: sym!("curl_easy_strerror"),
@@ -299,6 +320,7 @@ pub(crate) struct UrlConn {
     pub(crate) user_agent: Option<CString>,
     pub(crate) timeout: c_int,
     pub(crate) verbose: bool,
+    pub(crate) netrc: Option<CString>,
     stream: Option<CurlStream>,
 }
 
@@ -414,7 +436,14 @@ fn now() -> f64 {
     .unwrap_or(0.0)
 }
 
-fn read_options(cx: &mut Cx) -> RResult<(Option<CString>, c_int, bool)> {
+struct CurlOptions {
+    user_agent: Option<CString>,
+    timeout: c_int,
+    verbose: bool,
+    netrc: Option<CString>,
+}
+
+fn read_options(cx: &mut Cx) -> RResult<CurlOptions> {
     cx.scope(|cx, s| {
         let ua_opt = get_option(cx, s, b"HTTPUserAgent")?;
         let user_agent = match ua_opt.bind(cx).as_vector::<Char<'_>>() {
@@ -428,7 +457,20 @@ fn read_options(cx: &mut Cx) -> RResult<(Option<CString>, c_int, bool)> {
         let timeout = as_integer(cx, to_opt.bind(cx)).map_err(|m| cx.error_bytes(&m))?.0;
         let info_opt = get_option(cx, s, b"internet.info")?;
         let verbosity = as_integer(cx, info_opt.bind(cx)).map_err(|m| cx.error_bytes(&m))?.0;
-        Ok((user_agent, timeout, verbosity != NA_INTEGER && verbosity < 2))
+        let netrc_opt = get_option(cx, s, b"netrc")?;
+        let netrc = match netrc_opt.bind(cx).as_vector::<Char<'_>>() {
+            Some(sv) if sv.len() == 1 => {
+                let raw =
+                    robigo_rtbuiltins::text::to_native_fp(robigo_rtbuiltins::coerce::text(sv.get(0)), cx.locale())
+                        .map(|b| b.into_owned())
+                        .map_err(|m| cx.error(&m))?;
+                let expanded = r_expand_file_name(cx, &raw)?;
+                let nul = expanded.iter().position(|&b| b == 0).unwrap_or(expanded.len());
+                CString::new(&expanded[..nul]).ok()
+            }
+            _ => None,
+        };
+        Ok(CurlOptions { user_agent, timeout, verbose: verbosity != NA_INTEGER && verbosity < 2, netrc })
     })
 }
 
@@ -532,13 +574,58 @@ unsafe extern "C" fn rcv_data(ptr: *const u8, size: usize, nmemb: usize, buf: *m
 }
 
 #[allow(unsafe_code)]
-unsafe fn curl_common(l: &Lib, hnd: *mut Curl, user_agent: &Option<CString>, timeout: c_int, verbose: bool) {
+unsafe extern "C" fn rcv_headers(ptr: *const u8, size: usize, nmemb: usize, userp: *mut c_void) -> usize {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `userp` points to a live `RefCell<Vec<Vec<u8>>>` owned by
+        // `do_curl_get_headers` with no active Rust borrow while libcurl runs,
+        // and libcurl passes `size * nmemb` valid bytes at `ptr`.
+        unsafe {
+            let result = size.saturating_mul(nmemb);
+            let cell = &*(userp as *const std::cell::RefCell<Vec<Vec<u8>>>);
+            let mut headers = cell.borrow_mut();
+            // R: libcurl.c:rcvHeaders caps at 500 header lines of up to 2048 bytes each
+            if headers.len() >= 500 {
+                return result;
+            }
+            let res = result.min(2048);
+            let raw = if res == 0 { &[] } else { std::slice::from_raw_parts(ptr, res) };
+            // Matches C `strncpy` + `mkChar`: stops at first NUL byte if any.
+            let nul = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+            headers.push(raw[..nul].to_vec());
+            result
+        }
+    }))
+    .unwrap_or(0)
+}
+
+#[allow(unsafe_code)]
+unsafe extern "C" fn rcv_body(_ptr: *const u8, size: usize, nmemb: usize, _userp: *mut c_void) -> usize {
+    // R: libcurl.c:rcvBody: discard spurious ftp 'body' otherwise written to stdout
+    size.saturating_mul(nmemb)
+}
+
+#[allow(unsafe_code)]
+unsafe fn curl_common(
+    l: &Lib,
+    hnd: *mut Curl,
+    redirect: bool,
+    verify: bool,
+    user_agent: &Option<CString>,
+    timeout: c_int,
+    verbose: bool,
+    netrc: Option<&CString>,
+) {
     // SAFETY: `hnd` is a live easy handle; libcurl copies string options.
     unsafe {
-        if let Some(c) =
-            robigo_inputs::var("CURL_CA_BUNDLE").ok().filter(|s| !s.is_empty()).and_then(|s| CString::new(s).ok())
-        {
-            (l.easy_setopt)(hnd, CURLOPT_CAINFO, c.as_ptr());
+        if verify {
+            if let Some(c) =
+                robigo_inputs::var("CURL_CA_BUNDLE").ok().filter(|s| !s.is_empty()).and_then(|s| CString::new(s).ok())
+            {
+                (l.easy_setopt)(hnd, CURLOPT_CAINFO, c.as_ptr());
+            }
+        } else {
+            (l.easy_setopt)(hnd, CURLOPT_SSL_VERIFYHOST, 0 as c_long);
+            (l.easy_setopt)(hnd, CURLOPT_SSL_VERIFYPEER, 0 as c_long);
         }
         match user_agent {
             Some(ua) => {
@@ -557,12 +644,18 @@ unsafe fn curl_common(l: &Lib, hnd: *mut Curl, user_agent: &Option<CString>, tim
         let timeout_ms: c_long = if timeout == NA_INTEGER { 0 } else { 1000 * timeout as c_long };
         (l.easy_setopt)(hnd, CURLOPT_CONNECTTIMEOUT_MS, timeout_ms);
         (l.easy_setopt)(hnd, CURLOPT_TIMEOUT_MS, timeout_ms);
-        (l.easy_setopt)(hnd, CURLOPT_FOLLOWLOCATION, 1 as c_long);
-        (l.easy_setopt)(hnd, CURLOPT_MAXREDIRS, 20 as c_long);
+        if redirect {
+            (l.easy_setopt)(hnd, CURLOPT_FOLLOWLOCATION, 1 as c_long);
+            (l.easy_setopt)(hnd, CURLOPT_MAXREDIRS, 20 as c_long);
+        }
         if verbose {
             (l.easy_setopt)(hnd, CURLOPT_VERBOSE, 1 as c_long);
         }
         (l.easy_setopt)(hnd, CURLOPT_COOKIEFILE, c"".as_ptr());
+        if let Some(p) = netrc {
+            (l.easy_setopt)(hnd, CURLOPT_NETRC, CURL_NETRC_OPTIONAL);
+            (l.easy_setopt)(hnd, CURLOPT_NETRC_FILE, p.as_ptr());
+        }
     }
 }
 
@@ -644,7 +737,7 @@ pub(crate) fn url_open(c: &mut Conn, allow_intr: bool) -> OpenResult {
         let h = stream.hnd;
         (l.easy_setopt)(h, CURLOPT_URL, curl_url.as_ptr());
         (l.easy_setopt)(h, CURLOPT_FAILONERROR, 1 as c_long);
-        curl_common(l, h, &u.user_agent, u.timeout, u.verbose);
+        curl_common(l, h, true, true, &u.user_agent, u.timeout, u.verbose, u.netrc.as_ref());
         (l.easy_setopt)(h, CURLOPT_NOPROGRESS, 1 as c_long);
         (l.easy_setopt)(h, CURLOPT_TCP_KEEPALIVE, 1 as c_long);
         if !stream.headers.is_null() {
@@ -748,14 +841,21 @@ pub fn do_url(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: 
     if !meth {
         return Err(cx.error("the 'internal' method of url() is defunct for http:// and ftp:// URLs"));
     }
-    let (user_agent, timeout, verbose) = read_options(cx)?;
+    let opts = read_options(cx)?;
     let ncon = next_connection(cx)?;
     let mode = if open.is_empty() { "r" } else { &open };
     let mut con = Conn::new(
         "url-libcurl",
         &url_bytes,
         mode,
-        Imp::Url(UrlConn { headers, user_agent, timeout, verbose, stream: None }),
+        Imp::Url(UrlConn {
+            headers,
+            user_agent: opts.user_agent,
+            timeout: opts.timeout,
+            verbose: opts.verbose,
+            netrc: opts.netrc,
+            stream: None,
+        }),
     );
     con.set_canread(true);
     con.set_canwrite(false);
@@ -816,6 +916,158 @@ pub fn do_curl_version(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
         attrs.install(Attr { tag: cx.install(b"ssl_version")?, value: ssl_v });
         attrs.install(Attr { tag: cx.install(b"libssh_version")?, value: ssh_v });
         attrs.install(Attr { tag: cx.install(b"protocols")?, value: prot_v.finish().into() });
+        attrs.apply(cx, &mut ans)?;
+        Ok(ans.finish().into())
+    })
+}
+
+struct EasyHandle {
+    l: &'static Lib,
+    hnd: *mut Curl,
+}
+
+impl Drop for EasyHandle {
+    fn drop(&mut self) {
+        // SAFETY: `self.hnd` is a live easy handle owned by `EasyHandle`.
+        #[allow(unsafe_code)]
+        unsafe {
+            if !self.hnd.is_null() {
+                (self.l.easy_cleanup)(self.hnd);
+            }
+        }
+    }
+}
+
+// R: main/internet.c:do_curlGetHeaders, modules/internet/libcurl.c:in_do_curlGetHeaders
+pub fn do_curl_get_headers(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
+    crate::prims::check_arity(cx, call, args.len(), "curlGetHeaders", 5, true)?;
+    let Some(l) = lib() else {
+        return Err(cx.error("internet routines cannot be loaded"));
+    };
+    if args.get(cx, 0).sexptype() != STRSXP || args.get(cx, 0).len() != Some(1) {
+        return Err(cx.error("invalid url argument"));
+    }
+    let url_bytes = robigo_rtbuiltins::text::native_elt(cx, args.root(0), 0)?;
+    let url_nul = url_bytes.iter().position(|&b| b == 0).unwrap_or(url_bytes.len());
+    let url_c = CString::new(&url_bytes[..url_nul]).expect("no interior NUL");
+
+    let redirect = as_logical(cx, args.get(cx, 1));
+    if redirect == NA_INTEGER {
+        return Err(cx.error("invalid redirect argument"));
+    }
+    let verify = as_logical(cx, args.get(cx, 2));
+    if verify == NA_INTEGER {
+        return Err(cx.error("invalid verify argument"));
+    }
+    let timeout = as_integer_warn(cx, args.root(3))?;
+    if timeout == NA_INTEGER {
+        return Err(cx.error("invalid timeout argument"));
+    }
+    let s_tls = args.root(4);
+    let tls_ok = s_tls.bind(cx).as_vector::<Char<'_>>().is_some_and(|v| v.len() == 1 && v.get(0) != cx.na_string());
+    if !tls_ok {
+        return Err(cx.error("invalid TLS argument"));
+    }
+    let tls_bytes = robigo_rtbuiltins::text::native_elt(cx, s_tls, 0)?;
+    let tls_nul = tls_bytes.iter().position(|&b| b == 0).unwrap_or(tls_bytes.len());
+    let tls = &tls_bytes[..tls_nul];
+
+    let opts = read_options(cx)?;
+
+    // Declared BEFORE `easy` so reverse drop order always runs `curl_easy_cleanup`
+    // before `headers_buf` or `errbuf` is freed.
+    let headers_buf: Box<std::cell::RefCell<Vec<Vec<u8>>>> = Box::new(std::cell::RefCell::new(Vec::new()));
+    let mut errbuf = Box::new([0u8; CURL_ERROR_SIZE]);
+
+    // SAFETY: `l` is loaded; `easy` owns the handle and drops BEFORE
+    // `headers_buf` and `errbuf`.
+    #[allow(unsafe_code)]
+    let http_code: c_long = unsafe {
+        let hnd = (l.easy_init)();
+        if hnd.is_null() {
+            return Err(cx.error("could not create curl handle"));
+        }
+        let easy = EasyHandle { l, hnd };
+        (l.easy_setopt)(easy.hnd, CURLOPT_URL, url_c.as_ptr());
+        (l.easy_setopt)(easy.hnd, CURLOPT_NOPROGRESS, 1 as c_long);
+        (l.easy_setopt)(easy.hnd, CURLOPT_NOBODY, 1 as c_long);
+        (l.easy_setopt)(
+            easy.hnd,
+            CURLOPT_HEADERFUNCTION,
+            rcv_headers as unsafe extern "C" fn(*const u8, usize, usize, *mut c_void) -> usize,
+        );
+        (l.easy_setopt)(
+            easy.hnd,
+            CURLOPT_HEADERDATA,
+            (&*headers_buf as *const std::cell::RefCell<Vec<Vec<u8>>>).cast_mut().cast::<c_void>(),
+        );
+        (l.easy_setopt)(
+            easy.hnd,
+            CURLOPT_WRITEFUNCTION,
+            rcv_body as unsafe extern "C" fn(*const u8, usize, usize, *mut c_void) -> usize,
+        );
+        curl_common(
+            l,
+            easy.hnd,
+            redirect != 0,
+            verify != 0,
+            &opts.user_agent,
+            opts.timeout,
+            opts.verbose,
+            opts.netrc.as_ref(),
+        );
+        if timeout > 0 {
+            (l.easy_setopt)(easy.hnd, CURLOPT_TIMEOUT, timeout as c_long);
+        }
+        if !tls.is_empty() {
+            let d = (l.version_info)(CURLVERSION_NOW) as *const CurlVersionInfo;
+            let ver_num = if d.is_null() { 0 } else { (*d).version_num };
+            if ver_num < 0x07_22_00 {
+                let major = (ver_num >> 16) & 0xff;
+                let minor = (ver_num >> 8) & 0xff;
+                return Err(cx.error(&format!("TLS argument is unsupported in this libcurl version {major}.{minor}")));
+            }
+            let tls_ver = match tls {
+                b"1.0" => CURL_SSLVERSION_TLSV1_0,
+                b"1.1" => CURL_SSLVERSION_TLSV1_1,
+                b"1.2" => CURL_SSLVERSION_TLSV1_2,
+                b"1.3" if ver_num >= 0x07_34_00 => CURL_SSLVERSION_TLSV1_3,
+                _ => return Err(cx.error("invalid TLS argument")),
+            };
+            (l.easy_setopt)(easy.hnd, CURLOPT_SSLVERSION, tls_ver);
+        }
+        errbuf[0] = 0;
+        (l.easy_setopt)(easy.hnd, CURLOPT_ERRORBUFFER, errbuf.as_mut_ptr().cast::<c_char>());
+        let ret = (l.easy_perform)(easy.hnd);
+        if ret != CURLE_OK {
+            if errbuf[0] != 0 {
+                let msg = CStr::from_bytes_until_nul(&errbuf[..])
+                    .map(|c| c.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| String::from_utf8_lossy(&errbuf[..]).into_owned());
+                return Err(cx.error(&format!("libcurl error code {ret}:\n\t{msg}\n")));
+            } else if ret == CURLE_SSL_CACERT_BADFILE {
+                return Err(
+                    cx.error(&format!("libcurl error code {ret}:\n\tunable to access SSL/TLS CA certificates\n"))
+                );
+            } else {
+                return Err(cx.error(&format!("libcurl error code {ret}\n")));
+            }
+        }
+        let mut code: c_long = 0;
+        (l.easy_getinfo)(easy.hnd, CURLINFO_RESPONSE_CODE, &mut code as *mut c_long);
+        drop(easy);
+        code
+    };
+
+    let headers = headers_buf.into_inner();
+    cx.build(out, |cx| {
+        let mut ans = cx.alloc_vector::<Char<'_>>(headers.len())?;
+        for (i, line) in headers.iter().enumerate() {
+            ans.set(i, cx.mk_char(line, Encoding::Native)?);
+        }
+        let status = cx.alloc_copy(&[http_code as i32])?.finish().into();
+        let mut attrs = Attrs::new();
+        attrs.install(Attr { tag: cx.install(b"status")?, value: status });
         attrs.apply(cx, &mut ans)?;
         Ok(ans.finish().into())
     })
@@ -926,8 +1178,8 @@ pub fn do_curldownload(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
         #[cfg(not(windows))]
         return Err(cx.error("robigo: download.file(method = \"libcurl\") needs the system's libcurl (libcurl.so.4)"));
     };
-    let (user_agent, timeout, verbose) = read_options(cx)?;
-    let timeout_secs = if timeout == NA_INTEGER { 0 } else { timeout };
+    let opts = read_options(cx)?;
+    let timeout_secs = if opts.timeout == NA_INTEGER { 0 } else { opts.timeout };
     let mode_c = CString::new(mode_str.as_str()).unwrap_or_default();
     let paths: Vec<CString> =
         raw_files.iter().map(|f| CString::new(expand_file_name(f).0).unwrap_or_default()).collect();
@@ -1004,7 +1256,7 @@ pub fn do_curldownload(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
             (l.easy_setopt)(h, CURLOPT_URL, url.as_ptr());
             (l.easy_setopt)(h, CURLOPT_FAILONERROR, 1 as c_long);
             (l.easy_setopt)(h, CURLOPT_PIPEWAIT, 1 as c_long);
-            curl_common(l, h, &user_agent, timeout, verbose);
+            curl_common(l, h, true, true, &opts.user_agent, opts.timeout, opts.verbose, opts.netrc.as_ref());
             (l.easy_setopt)(h, CURLOPT_TCP_KEEPALIVE, 1 as c_long);
             (l.easy_setopt)(h, CURLOPT_HTTPHEADER, d.headers);
             let file = &d.paths[k];
@@ -1246,5 +1498,216 @@ pub fn do_curldownload(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'
         } else {
             cx.build_scalar(out, 0i32)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lib;
+    use robigo_rtcore::{OwnedIsolate, Ref, View};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    fn new_iso() -> OwnedIsolate {
+        let mut iso = OwnedIsolate::new();
+        crate::install(iso.cx());
+        iso
+    }
+
+    fn eval_str(iso: &mut OwnedIsolate, src: &str) -> Result<(Vec<String>, Option<i32>, bool), String> {
+        let cx = iso.cx();
+        cx.scope(|cx, s| {
+            let ex = s.out(cx);
+            let exr = ex.root();
+            if let Err(e) = crate::lower::parse(cx, src, ex) {
+                let (v, _, _) = cx.exit_objects(&e);
+                let msg = match v.as_vector::<robigo_rtcore::Char<'_>>() {
+                    Some(sv) if sv.len() == 1 => String::from_utf8_lossy(sv.get(0).bytes()).into_owned(),
+                    _ => format!("<parse exit {:?}>", cx.exit_info(&e)),
+                };
+                cx.resolve_exit(e, None);
+                return Err(msg);
+            }
+            let n = exr.bind(cx).as_vector::<Ref<'_>>().unwrap().len();
+            let g = s.root(cx, cx.global_env());
+            let base = s.root(cx, cx.base_env());
+            let mut out_strs = Vec::new();
+            let mut out_status = None;
+            let mut out_vis = true;
+            for i in 0..n {
+                let e = s.root(cx, exr.bind(cx).as_vector::<Ref<'_>>().unwrap().get(i));
+                let out = s.out(cx);
+                let v = out.root();
+                let mut err_msg = None;
+                let done = cx
+                    .toplevel(g, base, |cx| match crate::eval(cx, e, g, out) {
+                        Ok(()) => {
+                            out_vis = cx.visible();
+                            Ok(())
+                        }
+                        Err(err) => {
+                            let (ev, _, _) = cx.exit_objects(&err);
+                            err_msg = Some(match ev.as_vector::<robigo_rtcore::Char<'_>>() {
+                                Some(sv) if sv.len() == 1 => String::from_utf8_lossy(sv.get(0).bytes()).into_owned(),
+                                _ => format!("<exit {:?}>", cx.exit_info(&err)),
+                            });
+                            Err(err)
+                        }
+                    })
+                    .expect("an exit that passed the top level");
+                if !done {
+                    return Err(err_msg.unwrap_or_default());
+                }
+                out_strs = match v.bind(cx).view() {
+                    View::Str(sv) => {
+                        (0..sv.len()).map(|j| String::from_utf8_lossy(sv.get(j).bytes()).into_owned()).collect()
+                    }
+                    _ => Vec::new(),
+                };
+                out_status =
+                    robigo_rtbuiltins::attrib::get_value(v.bind(cx), b"status").and_then(|st| match st.view() {
+                        View::Int(iv) if !iv.is_empty() => Some(iv.get(0)),
+                        _ => None,
+                    });
+            }
+            Ok((out_strs, out_status, out_vis))
+        })
+    }
+
+    #[test]
+    fn curl_get_headers_arg_validation() {
+        let mut iso = new_iso();
+        if lib().is_none() {
+            let err = eval_str(&mut iso, r#".Internal(curlGetHeaders("http://127.0.0.1/", TRUE, TRUE, 0L, ""))"#)
+                .unwrap_err();
+            assert_eq!(err, "internet routines cannot be loaded");
+            return;
+        }
+        let cases = [
+            (r#".Internal(curlGetHeaders(123L, TRUE, TRUE, 0L, ""))"#, "invalid url argument"),
+            (
+                r#".Internal(curlGetHeaders(.Internal(vector("character", 0L)), TRUE, TRUE, 0L, ""))"#,
+                "invalid url argument",
+            ),
+            (r#".Internal(curlGetHeaders(c("a", "b"), TRUE, TRUE, 0L, ""))"#, "invalid url argument"),
+            (r#".Internal(curlGetHeaders("http://127.0.0.1/", NA, TRUE, 0L, ""))"#, "invalid redirect argument"),
+            (
+                r#".Internal(curlGetHeaders("http://127.0.0.1/", .Internal(vector("logical", 0L)), TRUE, 0L, ""))"#,
+                "invalid redirect argument",
+            ),
+            (r#".Internal(curlGetHeaders("http://127.0.0.1/", TRUE, NA, 0L, ""))"#, "invalid verify argument"),
+            (
+                r#".Internal(curlGetHeaders("http://127.0.0.1/", TRUE, TRUE, NA_integer_, ""))"#,
+                "invalid timeout argument",
+            ),
+            (
+                r#".Internal(curlGetHeaders("http://127.0.0.1/", TRUE, TRUE, 0L, NA_character_))"#,
+                "invalid TLS argument",
+            ),
+            (r#".Internal(curlGetHeaders("http://127.0.0.1/", TRUE, TRUE, 0L, 123L))"#, "invalid TLS argument"),
+            (
+                r#".Internal(curlGetHeaders("http://127.0.0.1/", TRUE, TRUE, 0L, .Internal(vector("character", 0L))))"#,
+                "invalid TLS argument",
+            ),
+            (r#".Internal(curlGetHeaders("http://127.0.0.1/", TRUE, TRUE, 0L, "9.9"))"#, "invalid TLS argument"),
+        ];
+        for (code, expected) in cases {
+            let err = eval_str(&mut iso, code).unwrap_err();
+            assert_eq!(err, expected, "for `{code}`");
+        }
+    }
+
+    #[test]
+    fn curl_get_headers_loopback_head_and_status() {
+        if lib().is_none() {
+            return;
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = [0u8; 2048];
+            let n = stream.read(&mut req).unwrap_or(0);
+            let req_str = String::from_utf8_lossy(&req[..n]).into_owned();
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Robigo-Test: hello\r\nContent-Length: 42\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            req_str
+        });
+
+        let mut iso = new_iso();
+        let code = format!(r#".Internal(curlGetHeaders("http://{addr}/ping", TRUE, TRUE, 5L, ""))"#);
+        let (headers, status, vis) = eval_str(&mut iso, &code).unwrap();
+        let req_str = server.join().unwrap();
+
+        assert!(vis, "curlGetHeaders() must be visible (eval = 11)");
+        assert!(req_str.starts_with("HEAD /ping "), "expected HEAD request (CURLOPT_NOBODY), got: {req_str}");
+        assert_eq!(status, Some(200));
+        assert!(headers.iter().any(|h| h == "HTTP/1.1 200 OK\r\n"), "headers: {headers:?}");
+        assert!(headers.iter().any(|h| h == "X-Robigo-Test: hello\r\n"), "headers: {headers:?}");
+    }
+
+    #[test]
+    fn curl_get_headers_loopback_redirect_handling() {
+        if lib().is_none() {
+            return;
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Serve 3 connections: 1 for redirect=FALSE (/start), 2 for redirect=TRUE (/start -> /final).
+        let server = thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let mut req = [0u8; 2048];
+                let n = stream.read(&mut req).unwrap_or(0);
+                let first_line = String::from_utf8_lossy(&req[..n]).lines().next().unwrap_or("").to_string();
+                let resp = if first_line.contains(" /start ") {
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://{addr}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                } else {
+                    "HTTP/1.1 200 OK\r\nX-Final: yes\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                };
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let mut iso = new_iso();
+        // redirect = FALSE stops at 302.
+        let (h_no, st_no, _) =
+            eval_str(&mut iso, &format!(r#".Internal(curlGetHeaders("http://{addr}/start", FALSE, TRUE, 5L, ""))"#))
+                .unwrap();
+        assert_eq!(st_no, Some(302));
+        assert!(h_no.iter().any(|h| h == "HTTP/1.1 302 Found\r\n"), "h_no: {h_no:?}");
+        assert!(!h_no.iter().any(|h| h == "X-Final: yes\r\n"), "h_no: {h_no:?}");
+
+        // redirect = TRUE follows 302 -> 200 and collects both sets of headers.
+        let (h_yes, st_yes, _) =
+            eval_str(&mut iso, &format!(r#".Internal(curlGetHeaders("http://{addr}/start", TRUE, TRUE, 5L, ""))"#))
+                .unwrap();
+        assert_eq!(st_yes, Some(200));
+        assert!(h_yes.iter().any(|h| h == "HTTP/1.1 302 Found\r\n"), "h_yes: {h_yes:?}");
+        assert!(h_yes.iter().any(|h| h == "HTTP/1.1 200 OK\r\n"), "h_yes: {h_yes:?}");
+        assert!(h_yes.iter().any(|h| h == "X-Final: yes\r\n"), "h_yes: {h_yes:?}");
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn curl_get_headers_error_formatting() {
+        if lib().is_none() {
+            return;
+        }
+        // Bind then drop to obtain an unbound loopback port.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let mut iso = new_iso();
+        let err = eval_str(&mut iso, &format!(r#".Internal(curlGetHeaders("http://{addr}/", FALSE, FALSE, 2L, ""))"#))
+            .unwrap_err();
+        assert!(err.starts_with("libcurl error code "), "unexpected error: {err}");
     }
 }
