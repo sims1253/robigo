@@ -241,7 +241,6 @@ impl LoessWs {
 
 // R: stats/src/loessc.c:loess_raw
 #[allow(clippy::too_many_arguments)]
-#[cold]
 pub fn loess_raw_impl(
     cx: &mut Cx,
     y: &[f64],
@@ -335,7 +334,6 @@ pub fn loess_raw_impl(
 
 // R: stats/src/loessc.c:loess_dfit
 #[allow(clippy::too_many_arguments)]
-#[cold]
 pub fn loess_dfit_impl(
     cx: &mut Cx,
     y: &[f64],
@@ -364,7 +362,6 @@ pub fn loess_dfit_impl(
 
 // R: stats/src/loessc.c:loess_dfitse
 #[allow(clippy::too_many_arguments)]
-#[cold]
 pub fn loess_dfitse_impl(
     cx: &mut Cx,
     y: &[f64],
@@ -404,7 +401,6 @@ pub fn loess_dfitse_impl(
 
 // R: stats/src/loessc.c:loess_ifit
 #[allow(clippy::too_many_arguments)]
-#[cold]
 pub fn loess_ifit_impl(
     cx: &mut Cx,
     parameter: &[i32],
@@ -427,7 +423,6 @@ pub fn loess_ifit_impl(
 
 // R: stats/src/loessc.c:loess_ise
 #[allow(clippy::too_many_arguments)]
-#[cold]
 pub fn loess_ise_impl(
     cx: &mut Cx,
     y: &[f64],
@@ -530,7 +525,6 @@ impl PortCallbacks for CxPortCallbacks<'_> {
 }
 
 // R: stats/src/port.c:port_ivset
-#[cold]
 pub fn port_ivset(cx: &mut Cx, _s: Scope<'_>, kind: Root<'_>, iv: Root<'_>, v: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let alg = as_int(cx, kind)?;
@@ -609,7 +603,6 @@ fn check_gv(
 
 // R: stats/src/port.c:port_nlminb
 #[allow(clippy::too_many_arguments)]
-#[cold]
 pub fn port_nlminb(
     cx: &mut Cx,
     s: Scope<'_>,
@@ -828,7 +821,6 @@ fn make_lang2<'s>(cx: &mut Cx, s: Scope<'s>, f: Root<'_>, arg: Root<'_>) -> RRes
 
 // R: stats/src/port.c:port_nlsb
 #[allow(clippy::too_many_arguments)]
-#[cold]
 pub fn port_nlsb(
     cx: &mut Cx,
     s: Scope<'_>,

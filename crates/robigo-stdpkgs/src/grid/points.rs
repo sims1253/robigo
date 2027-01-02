@@ -715,13 +715,11 @@ fn grid_points(
 }
 
 // R: grid/src/grid.c:L_points
-#[cold]
 pub fn l_points(cx: &mut Cx, s: Scope<'_>, x: Root<'_>, y: Root<'_>, pch: Root<'_>, size: Root<'_>) -> RResult<Sexp> {
     grid_points(cx, s, x, y, pch, size, true, false)
 }
 
 // R: grid/src/grid.c:L_pointsPoints
-#[cold]
 pub fn l_points_points(
     cx: &mut Cx,
     s: Scope<'_>,

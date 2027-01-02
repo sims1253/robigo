@@ -10,7 +10,6 @@ use robigo_numerics::linpack::{Qrsl, dqrsl};
 /// - `sigma`: `n x q` column-major output leave-one-out residual standard deviations.
 /// - `tol`: tolerance for snapping `hat[i]` to `1.0`.
 // R: lminfl.f:lminfl
-#[cold]
 #[allow(clippy::too_many_arguments)]
 pub fn lminfl(
     x: &mut [f64],

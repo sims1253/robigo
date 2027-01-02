@@ -38,6 +38,15 @@ pub fn set_attrib(cx: &mut Cx, x: Root<'_>, name: &[u8], val: Root<'_>) -> RResu
     })
 }
 
+/// [`set_attrib`] for one of R's own symbols: no lookup by name.
+// R: attrib.c:setAttrib
+fn set_attrib_known(cx: &mut Cx, x: Root<'_>, name: RSym, val: Root<'_>) -> RResult<()> {
+    cx.scope(|cx, s| {
+        let sym = s.root(cx, cx.sym(name));
+        set_attrib_sym(cx, x, sym, val)
+    })
+}
+
 // R: attrib.c:setAttrib
 pub fn set_attrib_sym(cx: &mut Cx, x: Root<'_>, name: Root<'_>, val: Root<'_>) -> RResult<()> {
     if val.bind(cx).sexptype() == NILSXP {
@@ -825,7 +834,7 @@ pub fn do_classgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>,
         if obj.bind(cx).is_s4() {
             cx.set_s4_bit(obj, false);
         }
-        set_attrib(cx, obj, b"class", value)?;
+        set_attrib_known(cx, obj, RSym::Class, value)?;
         out.set(cx, obj.bind(cx));
         Ok(())
     })
@@ -899,7 +908,7 @@ fn set_class<'s>(cx: &mut Cx, s: Scope<'s>, call: Root<'_>, obj: Root<'s>, value
         return Err(not_yet(cx, Some(call), "'class<-' with an environment robigo cannot list"));
     };
     if len == 0 {
-        set_attrib(cx, obj, b"class", value)?;
+        set_attrib_known(cx, obj, RSym::Class, value)?;
         if obj.bind(cx).is_s4() {
             unset_s4(cx, obj, value)?;
         }
@@ -937,7 +946,7 @@ fn set_class<'s>(cx: &mut Cx, s: Scope<'s>, call: Root<'_>, obj: Root<'s>, value
         }
         let second_array = n == 2 && value.bind(cx).as_vector::<Char<'_>>().unwrap().get(1).bytes() == b"array";
         if n == 1 || second_array {
-            set_attrib(cx, obj, b"class", nil)?;
+            set_attrib_known(cx, obj, RSym::Class, nil)?;
             if obj.bind(cx).is_s4() {
                 unset_s4(cx, obj, value)?;
             }
@@ -945,14 +954,14 @@ fn set_class<'s>(cx: &mut Cx, s: Scope<'s>, call: Root<'_>, obj: Root<'s>, value
         }
     }
     if n > 1 {
-        set_attrib(cx, obj, b"class", value)?;
+        set_attrib_known(cx, obj, RSym::Class, value)?;
         if obj.bind(cx).is_s4() {
             unset_s4(cx, obj, value)?;
         }
         return Ok(obj);
     }
     if let Some(&(_, ty, can_change)) = CLASS_TABLE.iter().find(|(c, _, _)| *c == &first[..]) {
-        set_attrib(cx, obj, b"class", nil)?;
+        set_attrib_known(cx, obj, RSym::Class, nil)?;
         if obj.bind(cx).is_s4() {
             unset_s4(cx, obj, value)?;
         }
@@ -975,7 +984,7 @@ fn set_class<'s>(cx: &mut Cx, s: Scope<'s>, call: Root<'_>, obj: Root<'s>, value
     }
     match &first[..] {
         b"numeric" => {
-            set_attrib(cx, obj, b"class", nil)?;
+            set_attrib_known(cx, obj, RSym::Class, nil)?;
             if obj.bind(cx).is_s4() {
                 unset_s4(cx, obj, value)?;
             }
@@ -991,14 +1000,14 @@ fn set_class<'s>(cx: &mut Cx, s: Scope<'s>, call: Root<'_>, obj: Root<'s>, value
             if ndim == 0 {
                 return Err(cx.error("cannot set class to \"array\" unless the dimension attribute has length > 0"));
             }
-            set_attrib(cx, obj, b"class", nil)?;
+            set_attrib_known(cx, obj, RSym::Class, nil)?;
             if obj.bind(cx).is_s4() {
                 cx.set_s4_bit(obj, false);
             }
             Ok(obj)
         }
         _ => {
-            set_attrib(cx, obj, b"class", value)?;
+            set_attrib_known(cx, obj, RSym::Class, value)?;
             Ok(obj)
         }
     }
@@ -1066,9 +1075,9 @@ pub fn do_namesgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, 
             s.root(cx, v)
         };
         if names.bind(cx).sexptype() == NILSXP && one_dimensional(x.bind(cx)) {
-            set_attrib(cx, x, b"dimnames", names)?;
+            set_attrib_known(cx, x, RSym::DimNames, names)?;
         } else {
-            set_attrib(cx, x, b"names", names)?;
+            set_attrib_known(cx, x, RSym::Names, names)?;
         }
         out.set(cx, x.bind(cx));
         Ok(())
@@ -1117,9 +1126,9 @@ pub fn do_dimgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, ou
     }
     cx.scope(|cx, s| {
         let x = writable(cx, s, call, x0, Copy::Setter)?;
-        set_attrib(cx, x, b"dim", val)?;
+        set_attrib_known(cx, x, RSym::Dim, val)?;
         let nil = s.root(cx, cx.nil());
-        set_attrib(cx, x, b"names", nil)?;
+        set_attrib_known(cx, x, RSym::Names, nil)?;
         out.set(cx, x.bind(cx));
         Ok(())
     })
@@ -1135,7 +1144,7 @@ pub fn do_dimnamesgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_
         let x = writable(cx, s, call, args.root(0), Copy::Setter)?;
         // the list's components are coerced and checked as vectors
         cx.materialize_nested(args.root(1), Some(1))?;
-        set_attrib(cx, x, b"dimnames", args.root(1))?;
+        set_attrib_known(cx, x, RSym::DimNames, args.root(1))?;
         out.set(cx, x.bind(cx));
         Ok(())
     })
@@ -1156,7 +1165,7 @@ pub fn do_levelsgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>,
     }
     cx.scope(|cx, s| {
         let x = writable(cx, s, call, args.root(0), Copy::SetterDeep)?;
-        set_attrib(cx, x, b"levels", val)?;
+        set_attrib_known(cx, x, RSym::Levels, val)?;
         out.set(cx, x.bind(cx));
         Ok(())
     })
@@ -1176,7 +1185,7 @@ pub fn do_commentgets(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_
     cx.scope(|cx, s| {
         let x = writable(cx, s, call, args.root(0), Copy::SharedDeep)?;
         let value = generic_length_zero(cx, s, args.root(1))?;
-        set_attrib(cx, x, b"comment", value)?;
+        set_attrib_known(cx, x, RSym::Comment, value)?;
         out.set(cx, x.bind(cx));
         Ok(())
     })

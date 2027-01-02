@@ -346,3 +346,19 @@ pub fn report_at_exit(cx: &Cx) {
         }
     }
 }
+
+#[allow(unsafe_code)]
+pub(crate) fn base_guard_ok(cx: &Cx, sym: Sexp, rho: Sexp) -> bool {
+    // SAFETY: `sym` is immortal, `rho` is rooted, `base_env` is immortal.
+    unsafe {
+        let base = cx.base_env().sexp();
+        if let (Some(f), robigo_rtcore::RawBinding::Value(b)) =
+            (cx.fun_lookup_raw(sym, rho), cx.var_lookup_raw(sym, base))
+        {
+            let b = if b.typ() == robigo_heap::types::PROMSXP && b.promise_tag() == 0 { b.car() } else { b };
+            b != cx.unbound().sexp() && f == b
+        } else {
+            false
+        }
+    }
+}

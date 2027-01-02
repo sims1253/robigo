@@ -3,7 +3,6 @@ use robigo_rtcore::types::*;
 use robigo_rtcore::{Char, Cx, Encoding, RResult, Root, Scope, Sexp};
 
 // R: tools/src/http.c:startHTTPD
-#[cold]
 pub fn start_httpd(cx: &mut Cx, _s: Scope<'_>, s_ip: Root<'_>, s_port: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let ip_ref = s_ip.bind(cx);
@@ -18,14 +17,12 @@ pub fn start_httpd(cx: &mut Cx, _s: Scope<'_>, s_ip: Root<'_>, s_port: Root<'_>)
 }
 
 // R: tools/src/http.c:stopHTTPD
-#[cold]
 pub fn stop_httpd(cx: &mut Cx, _s: Scope<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     Err(not_yet(cx, "the help server (extR_HTTPDStop)"))
 }
 
 // R: tools/src/http.c:remove_dot_segments
-#[cold]
 fn remove_dot_segments(input: &[u8]) -> Vec<u8> {
     let buf = input;
     let mut pos = 0usize;
@@ -92,7 +89,6 @@ fn remove_dot_segments(input: &[u8]) -> Vec<u8> {
 }
 
 // R: tools/src/http.c:remove_dot_segments_wrapper
-#[cold]
 pub fn remove_dot_segments_wrapper(cx: &mut Cx, s: Scope<'_>, x: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     if x.bind(cx).sexptype() != STRSXP {

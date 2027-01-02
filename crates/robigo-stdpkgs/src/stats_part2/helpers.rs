@@ -16,7 +16,6 @@ pub(crate) fn as_lgl(cx: &Cx, x: Root<'_>) -> i32 {
     robigo_rtbuiltins::util::as_logical(cx, x.bind(cx))
 }
 
-#[cold]
 pub(crate) fn nrows(cx: &mut Cx, x: Root<'_>) -> RResult<i32> {
     let r = x.bind(cx);
     let t = r.sexptype();
@@ -38,7 +37,6 @@ pub(crate) fn nrows(cx: &mut Cx, x: Root<'_>) -> RResult<i32> {
     Err(cx.error("object is not a matrix"))
 }
 
-#[cold]
 pub(crate) fn ncols(cx: &mut Cx, x: Root<'_>) -> RResult<i32> {
     let r = x.bind(cx);
     let t = r.sexptype();
@@ -54,7 +52,6 @@ pub(crate) fn ncols(cx: &mut Cx, x: Root<'_>) -> RResult<i32> {
     Err(cx.error("object is not a matrix"))
 }
 
-#[cold]
 pub(crate) fn read_real_vec(cx: &mut Cx, x: Root<'_>) -> RResult<Vec<f64>> {
     let r = x.bind(cx);
     if r.sexptype() != REALSXP {
@@ -66,7 +63,6 @@ pub(crate) fn read_real_vec(cx: &mut Cx, x: Root<'_>) -> RResult<Vec<f64>> {
     Ok(crate::util::copy_vec(v))
 }
 
-#[cold]
 pub(crate) fn read_int_vec(cx: &mut Cx, x: Root<'_>) -> RResult<Vec<i32>> {
     let r = x.bind(cx);
     let t = r.sexptype();
@@ -87,7 +83,6 @@ pub(crate) fn read_int_vec(cx: &mut Cx, x: Root<'_>) -> RResult<Vec<i32>> {
     Err(cx.error("INTEGER() can only be applied to a 'integer', not a non-integer"))
 }
 
-#[cold]
 pub(crate) fn coerce_real_vec(cx: &mut Cx, s: Scope<'_>, x: Root<'_>) -> RResult<Vec<f64>> {
     let o = s.out(cx);
     let r = o.root();
@@ -95,7 +90,6 @@ pub(crate) fn coerce_real_vec(cx: &mut Cx, s: Scope<'_>, x: Root<'_>) -> RResult
     read_real_vec(cx, r)
 }
 
-#[cold]
 pub(crate) fn coerce_int_vec(cx: &mut Cx, s: Scope<'_>, x: Root<'_>) -> RResult<Vec<i32>> {
     let o = s.out(cx);
     let r = o.root();
@@ -103,31 +97,26 @@ pub(crate) fn coerce_int_vec(cx: &mut Cx, s: Scope<'_>, x: Root<'_>) -> RResult<
     read_int_vec(cx, r)
 }
 
-#[cold]
 pub(crate) fn alloc_real_vec(cx: &mut Cx, vals: &[f64]) -> RResult<Sexp> {
     let mut v = cx.alloc_rooted::<f64>(vals.len())?;
     v.as_mut_slice().copy_from_slice(vals);
     Ok(v.finish().as_ref().sexp())
 }
 
-#[cold]
 pub(crate) fn alloc_real_root<'s>(cx: &mut Cx, s: Scope<'s>, vals: &[f64]) -> RResult<Root<'s>> {
     s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(vals)?.finish().into())))
 }
 
-#[cold]
 pub(crate) fn alloc_int_root<'s>(cx: &mut Cx, s: Scope<'s>, vals: &[i32]) -> RResult<Root<'s>> {
     s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(vals)?.finish().into())))
 }
 
-#[cold]
 pub(crate) fn alloc_lgl_root<'s>(cx: &mut Cx, s: Scope<'s>, vals: &[i32]) -> RResult<Root<'s>> {
     s.capture(cx, |cx, o| {
         cx.build(o, |cx| Ok(cx.alloc_with(vals.len(), |i| robigo_rtcore::Lgl(vals[i]))?.finish().into()))
     })
 }
 
-#[cold]
 pub(crate) fn alloc_real_matrix<'s>(
     cx: &mut Cx,
     s: Scope<'s>,
@@ -141,7 +130,6 @@ pub(crate) fn alloc_real_matrix<'s>(
     Ok(mat)
 }
 
-#[cold]
 pub(crate) fn alloc_int_matrix<'s>(
     cx: &mut Cx,
     s: Scope<'s>,
@@ -155,7 +143,6 @@ pub(crate) fn alloc_int_matrix<'s>(
     Ok(mat)
 }
 
-#[cold]
 pub(crate) fn alloc_str_root<'s>(cx: &mut Cx, s: Scope<'s>, strs: &[&[u8]]) -> RResult<Root<'s>> {
     s.capture(cx, |cx, o| {
         cx.build(o, |cx| {
@@ -169,13 +156,11 @@ pub(crate) fn alloc_str_root<'s>(cx: &mut Cx, s: Scope<'s>, strs: &[&[u8]]) -> R
     })
 }
 
-#[cold]
 pub(crate) fn set_names(cx: &mut Cx, s: Scope<'_>, x: Root<'_>, names: &[&[u8]]) -> RResult<()> {
     let nms = alloc_str_root(cx, s, names)?;
     robigo_rtbuiltins::attrib::set_attrib(cx, x, b"names", nms)
 }
 
-#[cold]
 pub(crate) fn alloc_list_root<'s>(
     cx: &mut Cx,
     s: Scope<'s>,
@@ -193,12 +178,10 @@ pub(crate) fn alloc_list_root<'s>(
     Ok(list_root)
 }
 
-#[cold]
 pub(crate) fn install_root<'s>(cx: &mut Cx, s: Scope<'s>, name: &[u8]) -> RResult<Root<'s>> {
     cx.install_rooted(s, name)
 }
 
-#[cold]
 pub(crate) fn get_list_element<'s>(cx: &mut Cx, s: Scope<'s>, list: Root<'_>, name: &[u8]) -> Option<Root<'s>> {
     let r = list.bind(cx);
     let names = robigo_rtbuiltins::attrib::get_value(r, b"names")?;

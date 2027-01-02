@@ -318,7 +318,6 @@ fn disallow_pattern_fill(cx: &mut Cx, s: Scope<'_>, gp: Root<'_>) -> RResult<()>
 // ---- Drawing primitives ----
 
 // R: grid/src/grid.c:L_moveTo
-#[cold]
 pub fn l_move_to(cx: &mut Cx, s: Scope<'_>, x: Root<'_>, y: Root<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     let currentvp = grid_state_element(cx, s, dd, GSS_VP);
@@ -347,7 +346,6 @@ pub fn l_move_to(cx: &mut Cx, s: Scope<'_>, x: Root<'_>, y: Root<'_>) -> RResult
 }
 
 // R: grid/src/grid.c:L_lineTo
-#[cold]
 pub fn l_line_to(cx: &mut Cx, s: Scope<'_>, x: Root<'_>, y: Root<'_>, arrow: Root<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     let currentvp = grid_state_element(cx, s, dd, GSS_VP);
@@ -391,7 +389,6 @@ pub fn l_line_to(cx: &mut Cx, s: Scope<'_>, x: Root<'_>, y: Root<'_>, arrow: Roo
 }
 
 // R: grid/src/grid.c:L_lines
-#[cold]
 pub fn l_lines(cx: &mut Cx, s: Scope<'_>, x: Root<'_>, y: Root<'_>, index: Root<'_>, arrow: Root<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     let currentvp = grid_state_element(cx, s, dd, GSS_VP);
@@ -671,7 +668,6 @@ fn grid_xspline(
     Ok(cx.nil().sexp())
 }
 
-#[cold]
 #[allow(clippy::too_many_arguments)]
 pub fn l_xspline(
     cx: &mut Cx,
@@ -688,7 +684,6 @@ pub fn l_xspline(
     Ok(cx.nil().sexp())
 }
 
-#[cold]
 #[allow(clippy::too_many_arguments)]
 pub fn l_xspline_bounds(
     cx: &mut Cx,
@@ -705,7 +700,6 @@ pub fn l_xspline_bounds(
     grid_xspline(cx, s, x, y, shape, o, a, rep, index, real0(cx, theta), false, false)
 }
 
-#[cold]
 #[allow(clippy::too_many_arguments)]
 pub fn l_xspline_points(
     cx: &mut Cx,
@@ -723,7 +717,6 @@ pub fn l_xspline_points(
 }
 
 // R: grid/src/grid.c:L_segments
-#[cold]
 pub fn l_segments(
     cx: &mut Cx,
     s: Scope<'_>,
@@ -773,7 +766,6 @@ pub fn l_segments(
 }
 
 // R: grid/src/grid.c:L_arrows
-#[cold]
 #[allow(clippy::too_many_arguments)]
 pub fn l_arrows(
     cx: &mut Cx,
@@ -878,7 +870,6 @@ pub fn l_arrows(
 }
 
 // R: grid/src/grid.c:L_polygon
-#[cold]
 pub fn l_polygon(cx: &mut Cx, s: Scope<'_>, x: Root<'_>, y: Root<'_>, index: Root<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     let currentvp = grid_state_element(cx, s, dd, GSS_VP);
@@ -1031,13 +1022,11 @@ fn grid_circle(
     Ok(cx.nil().sexp())
 }
 
-#[cold]
 pub fn l_circle(cx: &mut Cx, s: Scope<'_>, x: Root<'_>, y: Root<'_>, r: Root<'_>) -> RResult<Sexp> {
     let _ = grid_circle(cx, s, x, y, r, 0.0, true)?;
     Ok(cx.nil().sexp())
 }
 
-#[cold]
 pub fn l_circle_bounds(
     cx: &mut Cx,
     s: Scope<'_>,
@@ -1201,7 +1190,6 @@ fn grid_rect(
     Ok(cx.nil().sexp())
 }
 
-#[cold]
 pub fn l_rect(
     cx: &mut Cx,
     s: Scope<'_>,
@@ -1216,7 +1204,6 @@ pub fn l_rect(
     Ok(cx.nil().sexp())
 }
 
-#[cold]
 #[allow(clippy::too_many_arguments)]
 pub fn l_rect_bounds(
     cx: &mut Cx,
@@ -1233,7 +1220,6 @@ pub fn l_rect_bounds(
 }
 
 // R: grid/src/grid.c:L_path
-#[cold]
 pub fn l_path(cx: &mut Cx, s: Scope<'_>, x: Root<'_>, y: Root<'_>, index: Root<'_>, rule: Root<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     let currentvp = grid_state_element(cx, s, dd, GSS_VP);
@@ -1289,7 +1275,6 @@ pub fn l_path(cx: &mut Cx, s: Scope<'_>, x: Root<'_>, y: Root<'_>, index: Root<'
 }
 
 // R: grid/src/grid.c:L_raster
-#[cold]
 #[allow(clippy::too_many_arguments)]
 pub fn l_raster(
     cx: &mut Cx,
@@ -1392,7 +1377,6 @@ pub fn l_raster(
 }
 
 // R: grid/src/grid.c:L_cap
-#[cold]
 pub fn l_cap(cx: &mut Cx, s: Scope<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     let raster = ge_cap(cx, s, dd)?;
@@ -1575,7 +1559,6 @@ fn grid_text(
     Ok(cx.nil().sexp())
 }
 
-#[cold]
 #[allow(clippy::too_many_arguments)]
 pub fn l_text(
     cx: &mut Cx,
@@ -1592,7 +1575,6 @@ pub fn l_text(
     Ok(cx.nil().sexp())
 }
 
-#[cold]
 #[allow(clippy::too_many_arguments)]
 pub fn l_text_bounds(
     cx: &mut Cx,
@@ -1610,7 +1592,6 @@ pub fn l_text_bounds(
 }
 
 // R: grid/src/grid.c:L_clip
-#[cold]
 pub fn l_clip(
     cx: &mut Cx,
     s: Scope<'_>,
@@ -1660,13 +1641,11 @@ pub fn l_clip(
 }
 
 // R: grid/src/grid.c:L_pretty & L_pretty2
-#[cold]
 pub fn l_pretty(cx: &mut Cx, s: Scope<'_>, scale: Root<'_>) -> RResult<Sexp> {
     let five = scalar_int(cx, s, 5)?;
     l_pretty2(cx, s, scale, five)
 }
 
-#[cold]
 pub fn l_pretty2(cx: &mut Cx, s: Scope<'_>, scale: Root<'_>, n_arg: Root<'_>) -> RResult<Sexp> {
     let mut min = numeric(cx, scale, 0);
     let mut max = numeric(cx, scale, 1);
@@ -1713,7 +1692,6 @@ pub fn l_pretty2(cx: &mut Cx, s: Scope<'_>, scale: Root<'_>, n_arg: Root<'_>) ->
 }
 
 // R: grid/src/grid.c:L_locator
-#[cold]
 pub fn l_locator(cx: &mut Cx, s: Scope<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     ge_mode(cx, 2, dd)?;
@@ -1732,7 +1710,6 @@ pub fn l_locator(cx: &mut Cx, s: Scope<'_>) -> RResult<Sexp> {
 }
 
 // R: grid/src/grid.c:L_locnBounds
-#[cold]
 pub fn l_locn_bounds(cx: &mut Cx, s: Scope<'_>, x: Root<'_>, y: Root<'_>, theta: Root<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     let currentvp = grid_state_element(cx, s, dd, GSS_VP);
@@ -1783,7 +1760,6 @@ pub fn l_locn_bounds(cx: &mut Cx, s: Scope<'_>, x: Root<'_>, y: Root<'_>, theta:
 }
 
 // R: grid/src/grid.c:L_stringMetric
-#[cold]
 pub fn l_string_metric(cx: &mut Cx, s: Scope<'_>, label: Root<'_>) -> RResult<Sexp> {
     let dd = get_device(cx)?;
     let currentvp = grid_state_element(cx, s, dd, GSS_VP);

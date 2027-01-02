@@ -128,7 +128,7 @@ pub(crate) unsafe fn closure_guards_ok(
     free_scalars: &[FreeScalarGuard],
     sub_callees: &[SubCalleeGuard],
 ) -> bool {
-    if !guard_syms.iter().all(|&sym| super::loops::base_guard_ok(cx, sym, cloenv)) {
+    if !guard_syms.iter().all(|&sym| super::base_guard_ok(cx, sym, cloenv)) {
         return false;
     }
     for fg in free_scalars {

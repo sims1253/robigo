@@ -9,7 +9,7 @@ use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 /// Cached immutable length-1 STRSXPs for `Rf_type2rstr` (`util.c:InitTypeTables`),
 /// initialized in [`install`] so valid `Rf_type2rstr` calls allocate nothing (L8).
 #[derive(robigo_rtcore::Persist)]
-struct TypeRstrs(HashMap<u8, Global>);
+struct TypeRstrs(HashMap<u8, Global, robigo_rtcore::BuildFx>);
 robigo_rtcore::impl_persist_ext!(TypeRstrs, "rtapi::TypeRstrs");
 
 pub(crate) fn restore_after_load(
@@ -26,7 +26,7 @@ pub(crate) fn restore_after_load(
 
 #[inline(always)]
 pub(crate) fn install(cx: &mut Cx) {
-    let mut map = HashMap::new();
+    let mut map = HashMap::default();
     for t in 0u8..=25u8 {
         if let Some(cs) = static_type_cstr(t)
             && let Some(g) = crate::alloc_immutable_char1_global(cx, cs.to_bytes())
