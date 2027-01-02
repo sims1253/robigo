@@ -487,37 +487,47 @@ m <- 1:4; dim(m) <- c(2L, 2L)
 fn s3_calls_leave_what_the_real_calls_leave() {
     let mut r = jit_isolated();
     r.val(S3);
-    // (inline: whether the calls are expected to run so)
-    for (src, inline) in [
-        ("p <- function() { s <- 0; for (k in 1:5) s <- s + area(sq); s }; p()", true),
+    // (inline: whether the calls are expected to run so; super_assign:
+    // whether a callee uses `<<-`, whose box `gctorture()` refuses in every
+    // inline run, leaving 0 inline runs)
+    for (src, inline, super_assign) in [
+        ("p <- function() { s <- 0; for (k in 1:5) s <- s + area(sq); s }; p()", true, false),
         (
             "p <- function() { s <- 0; for (k in 1:5) s <- s + area(rc) + area(rc, 3) + area(rc, scale = k); s }; p()",
             true,
+            false,
         ),
         (
             "p <- function() { s <- 0; for (k in 1:5) s <- s + area(1.5) + area(k * 2) + area(m) + area(\"a\"); s }; p()",
             true,
+            false,
         ),
-        ("p <- function() { s <- 0; for (k in 1:5) s <- s + both(sq, rc); s }; p()", false),
-        ("p <- function() { s <- 0; for (k in 1:5) s <- s + arg(sq$side) + arg(en$v); s }; p()", true),
-        ("p <- function() { n <<- 0; for (k in 1:5) who(foo, k); who(foo, 1) }; p()", true),
-        ("p <- function() { s <- 0; for (k in 1:5) s <- s + who(cen, k); s }; p()", true),
+        ("p <- function() { s <- 0; for (k in 1:5) s <- s + both(sq, rc); s }; p()", false, false),
+        ("p <- function() { s <- 0; for (k in 1:5) s <- s + arg(sq$side) + arg(en$v); s }; p()", true, false),
+        // `who.foo` uses `<<-`, so under `ROBIGO_GCTORTURE=1` every inline run falls back to the real call.
+        ("p <- function() { n <<- 0; for (k in 1:5) who(foo, k); who(foo, 1) }; p()", true, true),
+        ("p <- function() { s <- 0; for (k in 1:5) s <- s + who(cen, k); s }; p()", true, false),
         // (an argument no method reads is not forced; a forced one is, once)
-        ("p <- function() { for (k in 1:5) area(sq, stop(\"no\")); area(sq) }; p()", false),
-        ("p <- function() { for (k in 1:5) z <- who(rc, stop(\"yes\")); z }; p()", false),
+        ("p <- function() { for (k in 1:5) area(sq, stop(\"no\")); area(sq) }; p()", false, false),
+        ("p <- function() { for (k in 1:5) z <- who(rc, stop(\"yes\")); z }; p()", false, false),
         // what only the real call can do
-        ("p <- function() { for (k in 1:5) z <- who(sq, k); z }; p()", false),
-        ("p <- function() { for (k in 1:5) z <- who(dol, k); z }; p()", false),
-        ("p <- function() { for (k in 1:5) z <- who(1, k); z }; p()", false),
-        ("p <- function() { for (k in 1:5) z <- area(); z }; p()", false),
-        ("p <- function() { for (k in 1:5) z <- part(sq); z }; p()", false),
-        ("p <- function() { for (k in 1:5) z <- none(en); z }; p()", true),
-        ("p <- function() { for (k in 1:5) z <- none(1); z }; p()", false),
+        ("p <- function() { for (k in 1:5) z <- who(sq, k); z }; p()", false, false),
+        ("p <- function() { for (k in 1:5) z <- who(dol, k); z }; p()", false, false),
+        ("p <- function() { for (k in 1:5) z <- who(1, k); z }; p()", false, false),
+        ("p <- function() { for (k in 1:5) z <- area(); z }; p()", false, false),
+        ("p <- function() { for (k in 1:5) z <- part(sq); z }; p()", false, false),
+        ("p <- function() { for (k in 1:5) z <- none(en); z }; p()", true, false),
+        ("p <- function() { for (k in 1:5) z <- none(1); z }; p()", false, false),
         // a method in the caller's frame, and a method defined between calls
-        ("p <- function() { area.sq <- function(s, ...) -1; s <- 0; for (k in 1:5) s <- s + area(sq); s }; p()", false),
+        (
+            "p <- function() { area.sq <- function(s, ...) -1; s <- 0; for (k in 1:5) s <- s + area(sq); s }; p()",
+            false,
+            false,
+        ),
         (
             "p <- function() { s <- 0; for (k in 1:9) { if (k == 6) area.new <<- function(s, ...) 7; \
              s <- s * 10 + area(st(1, \"new\")) }; .Internal(remove(\"area.new\", globalenv(), FALSE)); s }; p()",
+            false,
             false,
         ),
     ] {
@@ -526,7 +536,14 @@ fn s3_calls_leave_what_the_real_calls_leave() {
         }
         let (on, off, n) = both(&mut r, src);
         assert_eq!(on, off, "{src}");
-        assert!(!inline || n >= if gctorture() { 1 } else { 3 }, "{src}: inline runs {n}");
+        let min_runs = if !inline {
+            0
+        } else if gctorture() {
+            if super_assign { 0 } else { 1 }
+        } else {
+            3
+        };
+        assert!(n >= min_runs, "{src}: inline runs {n}");
     }
 }
 
