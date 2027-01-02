@@ -984,6 +984,7 @@ _bindtextdomain
 _cPsort
 _cgmin
 _d1mach_
+_dblepr1_
 _dblepr_
 _dcgettext
 _dcngettext
@@ -1035,8 +1036,10 @@ _gettext
 _i1mach_
 _iPsort
 _interv_
+_intpr1_
 _intpr_
 _isMethodsDispatchOn
+_labelpr_
 _lbfgsb
 _locale2charset
 _mbcslocale
@@ -1058,6 +1061,7 @@ _qsort3_
 _qsort4_
 _rPsort
 _rchkusr_
+_realpr1_
 _realpr_
 _removeInputHandler
 _revsort

@@ -96,12 +96,12 @@
 //! **Lazy process-global state.** A `OnceLock` caught mid-initialization by
 //! a fork would stay "running" in the child. So the process-global
 //! initializers an isolate's start, an environment write or an install
-//! reaches run under `FORK` ([`once_excluding_fork`]):
+//! reaches run under `FORK` ([`once_excluding_fork`] / [`excluding_fork`]):
 //! - robigo-heap: `heapsize::settings`, `shared::shared`,
 //!   `set_symbol_bits`, `gc.time`'s start instant;
 //! - robigo-rtcore: `clib`'s two C locales and the glibc version,
-//!   `icu`'s cache and library handle, `lapack`'s system library handle,
-//!   `vstack`'s poison switch;
+//!   `icu`'s cache and library handle, `lapack`'s system library handle and
+//!   `ensure_blas_lapack_global`, `vstack`'s poison switch;
 //! - robigo-rt / robigo-rtbuiltins: `compress`'s zlib/libdeflate/libzstd
 //!   handles, `internet`'s libcurl handle, and the remaining runtime
 //!   `OnceLock` caches.
@@ -191,6 +191,32 @@ fn this_thread() -> usize {
     crate::os::this_thread_id()
 }
 
+/// Runs `f` with `FORK` held so no fork occurs between `f`'s start and end
+/// (and waits for any in-flight fork to finish first). Reentrant on the
+/// holding thread via [`FORK_HOLDER`].
+///
+/// `f` must not fork, and must take only the process's later locks
+/// (`LIVE_ISOLATES`, `ENV`, the arena): `FORK` comes first in the order.
+/// For the same reason, callers must not invoke this while holding one of
+/// those later locks.
+pub fn excluding_fork<R>(f: impl FnOnce() -> R) -> R {
+    if FORK_HOLDER.load(Ordering::SeqCst) == this_thread() {
+        return f();
+    }
+    struct Held;
+    impl Drop for Held {
+        fn drop(&mut self) {
+            FORK_HOLDER.store(0, Ordering::SeqCst);
+            // SAFETY: taken below by this thread.
+            unsafe { FORK.unlock() };
+        }
+    }
+    FORK.lock();
+    FORK_HOLDER.store(this_thread(), Ordering::SeqCst);
+    let _held = Held;
+    f()
+}
+
 /// `cell.get_or_init(f)` with no fork between `f`'s start and the value's
 /// publication. A process-global `OnceLock` caught by a fork mid-initialization
 /// stays "running" in the child, where no thread will finish it, and the
@@ -215,21 +241,7 @@ pub fn once_excluding_fork<T: Send + Sync>(cell: &'static std::sync::OnceLock<T>
     if let Some(v) = cell.get() {
         return v;
     }
-    if FORK_HOLDER.load(Ordering::SeqCst) == this_thread() {
-        return cell.get_or_init(f);
-    }
-    struct Held;
-    impl Drop for Held {
-        fn drop(&mut self) {
-            FORK_HOLDER.store(0, Ordering::SeqCst);
-            // SAFETY: taken below by this thread.
-            unsafe { FORK.unlock() };
-        }
-    }
-    FORK.lock();
-    FORK_HOLDER.store(this_thread(), Ordering::SeqCst);
-    let _held = Held;
-    cell.get_or_init(f)
+    excluding_fork(|| cell.get_or_init(f))
 }
 
 /// `FORK` held by the caller until the guard drops, as a fork's `prepare`

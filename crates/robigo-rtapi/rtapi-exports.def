@@ -985,6 +985,7 @@ EXPORTS
     cPsort
     cgmin
     d1mach_
+    dblepr1_
     dblepr_
     dcgettext
     dcngettext
@@ -1036,8 +1037,10 @@ EXPORTS
     i1mach_
     iPsort
     interv_
+    intpr1_
     intpr_
     isMethodsDispatchOn
+    labelpr_
     lbfgsb
     locale2charset
     mbcslocale DATA
@@ -1059,6 +1062,7 @@ EXPORTS
     qsort4_
     rPsort
     rchkusr_
+    realpr1_
     realpr_
     removeInputHandler
     revsort
