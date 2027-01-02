@@ -1052,20 +1052,20 @@ mod tests {
     use robigo_rtcore::{Hooks, OwnedIsolate};
     use std::cell::RefCell;
 
-    thread_local! {
-        static WARNS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-    }
+    #[derive(Default)]
+    struct WarnLog(RefCell<Vec<String>>);
+    robigo_rtcore::impl_rebuilt_ext!(WarnLog);
 
-    fn record_warn(_cx: &mut Cx, _call: Option<Root<'_>>, msg: &[u8]) -> RResult<()> {
-        WARNS.with(|w| w.borrow_mut().push(String::from_utf8_lossy(msg).into_owned()));
+    fn record_warn(cx: &mut Cx, _call: Option<Root<'_>>, msg: &[u8]) -> RResult<()> {
+        cx.ext::<WarnLog>().expect("WarnLog installed").0.borrow_mut().push(String::from_utf8_lossy(msg).into_owned());
         Ok(())
     }
 
     #[test]
     fn string_answer_warns_earlier_real_before_later_type_error() {
-        WARNS.with(|w| w.borrow_mut().clear());
         let mut iso = OwnedIsolate::new();
         let cx = iso.cx();
+        cx.set_ext(WarnLog::default());
         cx.install_hooks(Hooks { warning: record_warn, ..Hooks::default() });
         cx.set_out_dec(b".1.");
         cx.scope(|cx, s| {
@@ -1089,10 +1089,9 @@ mod tests {
             assert_eq!(text, "type 'symbol' is unimplemented in 'StringAnswer'");
             cx.resolve_exit(e, None);
         });
-        WARNS.with(|w| {
-            let ws = w.borrow();
-            assert_eq!(ws.len(), 1, "expected 1 warning before error, got {ws:?}");
-            assert!(ws[0].contains("more than one character wide"), "{}", ws[0]);
-        });
+        let log = cx.ext::<WarnLog>().unwrap();
+        let ws = log.0.borrow();
+        assert_eq!(ws.len(), 1, "expected 1 warning before error, got {ws:?}");
+        assert!(ws[0].contains("more than one character wide"), "{}", ws[0]);
     }
 }

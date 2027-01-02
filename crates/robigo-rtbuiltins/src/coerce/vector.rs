@@ -1047,15 +1047,17 @@ fn atomic_to_strings_streaming(
                     if robigo_text::is_na(z.r) || robigo_text::is_na(z.i) {
                         false
                     } else {
-                        // R: coerce.c:349, printutils.c:371-376 — `EncodeComplex`
-                        // receives one `OutDec` per complex element and passes the
-                        // same mark to both `EncodeReal0` calls.
+                        // R: coerce.c:349, printutils.c:371-376 — `formatComplex`
+                        // reads `scipen` before `EncodeComplex`, and `EncodeComplex`
+                        // receives one `OutDec` per complex element for both
+                        // `EncodeReal0` calls.
                         let dec = cx.out_dec();
+                        let scipen = cx.scipen();
                         if let Some(m) = cx.decimal_mark_warning(&dec) {
                             cx.warning(m)?;
                             cx.warning(m)?;
                         }
-                        complex_string_scipen(&mut buf, z, &dec, cx.scipen())
+                        complex_string_scipen(&mut buf, z, &dec, scipen)
                     }
                 }
                 _ => unreachable!("robigo: streaming OutDec path is only for REALSXP/CPLXSXP"),
@@ -1109,9 +1111,26 @@ pub fn atomic_to_strings_mode(
         cx.fill_strings(out, n, |cx, fill| {
             let v = v.bind(cx);
             let mut buf = Vec::new();
-            for i in fill.start()..n {
-                if fill.put(i, string_elt(cx, v, i, &mut buf))? {
-                    return Ok(Ok(()));
+            if let Some((dec, scipen)) = snapshot
+                && ty == REALSXP
+            {
+                let rv = v.as_vector::<f64>().expect("robigo: REALSXP");
+                for i in fill.start()..n {
+                    buf.clear();
+                    let ch = if real_string_scipen(&mut buf, rv.get(i), &dec, scipen) {
+                        cx.mk_char(&buf, Encoding::Native)
+                    } else {
+                        Ok(cx.na_string())
+                    };
+                    if fill.put(i, ch)? {
+                        return Ok(Ok(()));
+                    }
+                }
+            } else {
+                for i in fill.start()..n {
+                    if fill.put(i, string_elt(cx, v, i, &mut buf))? {
+                        return Ok(Ok(()));
+                    }
                 }
             }
             Ok(Ok(()))
@@ -1674,21 +1693,21 @@ mod tests {
     use robigo_rtcore::{Hooks, OwnedIsolate};
     use std::cell::RefCell;
 
-    thread_local! {
-        static WARNS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-    }
+    #[derive(Default)]
+    struct WarnLog(RefCell<Vec<String>>);
+    robigo_rtcore::impl_rebuilt_ext!(WarnLog);
 
     fn reset_outdec_on_warn(cx: &mut Cx, _call: Option<Root<'_>>, msg: &[u8]) -> RResult<()> {
-        WARNS.with(|w| w.borrow_mut().push(String::from_utf8_lossy(msg).into_owned()));
+        cx.ext::<WarnLog>().expect("WarnLog installed").0.borrow_mut().push(String::from_utf8_lossy(msg).into_owned());
         cx.set_out_dec(b".");
         Ok(())
     }
 
     #[test]
     fn complex_outdec_keeps_one_mark_per_element_when_handler_mutates() {
-        WARNS.with(|w| w.borrow_mut().clear());
         let mut iso = OwnedIsolate::new();
         let cx = iso.cx();
+        cx.set_ext(WarnLog::default());
         cx.install_hooks(Hooks { warning: reset_outdec_on_warn, ..Hooks::default() });
         cx.set_out_dec(b".1.");
         cx.scope(|cx, s| {
@@ -1706,6 +1725,6 @@ mod tests {
             assert_eq!(sv.get(0).bytes(), b"1.1.5+2.1.5i");
             assert_eq!(sv.get(1).bytes(), b"3.5+4.5i");
         });
-        WARNS.with(|w| assert_eq!(w.borrow().len(), 2));
+        assert_eq!(cx.ext::<WarnLog>().unwrap().0.borrow().len(), 2);
     }
 }

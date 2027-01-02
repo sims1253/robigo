@@ -275,15 +275,15 @@ pub fn do_nchar(cx: &mut Cx, call: Root<'_>, args: Args<'_>, env: Root<'_>, out:
     // measuring; when `OutDec` warns, coerce REALSXP/CPLXSXP eagerly under
     // `&mut Cx` so `EncodeRealDrop0`/`EncodeComplex` warnings fire here.
     cx.scope(|cx, s| {
-        let (ty_x, is_pkg_altrep, has_attr) = {
+        let (ty_x, is_pkg_altrep) = {
             let r = x.bind(cx);
-            (r.sexptype(), r.needs_rooted_altrep(), attrib::has_attrib(r))
+            (r.sexptype(), r.needs_rooted_altrep())
         };
         let sx = if !is_pkg_altrep
             && matches!(ty_x, REALSXP | CPLXSXP)
             && cx.decimal_mark_warning(&cx.out_dec()).is_some()
         {
-            let snap = (ty_x == REALSXP && !has_attr).then(|| (cx.out_dec(), cx.scipen()));
+            let snap = (ty_x == REALSXP && !attrib::has_attrib(x.bind(cx))).then(|| (cx.out_dec(), cx.scipen()));
             s.capture(cx, |cx, o| crate::coerce::vector::atomic_to_strings_mode(cx, x, false, snap, o))?
         } else {
             x
@@ -2426,21 +2426,21 @@ mod tests {
     use robigo_rtcore::{Hooks, OwnedIsolate};
     use std::cell::RefCell;
 
-    thread_local! {
-        static WARNS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-    }
+    #[derive(Default)]
+    struct WarnLog(RefCell<Vec<String>>);
+    robigo_rtcore::impl_rebuilt_ext!(WarnLog);
 
     fn reset_outdec_on_warn(cx: &mut Cx, _call: Option<Root<'_>>, msg: &[u8]) -> RResult<()> {
-        WARNS.with(|w| w.borrow_mut().push(String::from_utf8_lossy(msg).into_owned()));
+        cx.ext::<WarnLog>().expect("WarnLog installed").0.borrow_mut().push(String::from_utf8_lossy(msg).into_owned());
         cx.set_out_dec(b".");
         Ok(())
     }
 
     #[test]
     fn nchar_bare_real_keeps_snapshot_outdec_when_handler_mutates() {
-        WARNS.with(|w| w.borrow_mut().clear());
         let mut iso = OwnedIsolate::new();
         let cx = iso.cx();
+        cx.set_ext(WarnLog::default());
         cx.install_hooks(Hooks { warning: reset_outdec_on_warn, ..Hooks::default() });
         cx.set_out_dec(b".1.");
         cx.scope(|cx, s| {
@@ -2455,6 +2455,6 @@ mod tests {
             let iv = out.bind(cx).as_vector::<i32>().unwrap();
             assert_eq!(iv.as_slice().unwrap(), &[5, 5]);
         });
-        WARNS.with(|w| assert_eq!(w.borrow().len(), 2));
+        assert_eq!(cx.ext::<WarnLog>().unwrap().0.borrow().len(), 2);
     }
 }
