@@ -1788,6 +1788,7 @@ jobs:
           python3 scripts/test-callgrind-diff.py
           python3 scripts/test-perf-select.py
           python3 scripts/test-perf-gnur.py
+          python3 scripts/test-perf-steady.py
           python3 scripts/test-history.py
           python3 scripts/perf-select.py --github-output | tee -a "$GITHUB_STEP_SUMMARY"
       # The base, HEAD^1, built by perf-base and measured here, on this
