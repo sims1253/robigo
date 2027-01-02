@@ -43,7 +43,7 @@
 //! RETURNJMP) never replaces it.
 #![allow(unsafe_code)]
 
-use crate::ir::{R_ENV, Reg};
+use crate::ir::{Profile, R_CODE, R_ENV, Reg};
 use crate::links;
 use crate::prims::{self, Kind};
 use crate::specials::{Evaluated, ev_promise};
@@ -994,14 +994,22 @@ unsafe fn can_fast_subassign(cx: &Cx, plan: Sexp) -> Option<u8> {
 }
 
 /// # Safety
-/// `plan` is a live assignment plan of `act`'s code (one of its constants).
+/// `plan` is a live assignment plan of `act`'s code (its constant at `plan_k`).
 // R: eval.c: STARTASSIGN, STARTASSIGN2, ENDASSIGN, ENDASSIGN2 (bcEval)
 // (never inlined into the VM loop: its body would shape the loop's code)
 #[inline(never)]
-pub unsafe fn run(cx: &mut Cx, act: &mut Act, dst: Reg, rhs: Reg, plan: Sexp, super_: bool) -> RResult<()> {
+pub unsafe fn run(
+    cx: &mut Cx,
+    act: &mut Act,
+    dst: Reg,
+    rhs: Reg,
+    plan: Sexp,
+    plan_k: u16,
+    super_: bool,
+) -> RResult<()> {
     act.protect_callers(cx);
     // SAFETY: caller's contract; callers are now protected.
-    unsafe { run_protected(cx, act, dst, rhs, plan, super_) }
+    unsafe { run_protected(cx, act, dst, rhs, plan, plan_k, super_) }
 }
 
 /// As [`run`], after `act.protect_callers(cx)` has already run (used by
@@ -1016,6 +1024,7 @@ pub(crate) unsafe fn run_protected(
     dst: Reg,
     rhs: Reg,
     plan: Sexp,
+    plan_k: u16,
     super_: bool,
 ) -> RResult<()> {
     let mut box_retry = false;
@@ -1023,7 +1032,9 @@ pub(crate) unsafe fn run_protected(
         // SAFETY: `plan` is a live assignment plan constant of this isolate (caller's contract).
         match unsafe { can_fast_subassign(cx, plan) } {
             Some(K_DOLLAR) => {
-                // SAFETY: caller's contract.
+                // SAFETY: caller's contract. Note `try_dollar_fast` may box/collect
+                // before returning `false`, so `run_slow` reloads `plan` from the
+                // rooted `R_CODE` constant pool via `plan_k`.
                 if unsafe { try_dollar_fast(cx, act, dst, rhs, plan) } {
                     return Ok(());
                 }
@@ -1039,28 +1050,36 @@ pub(crate) unsafe fn run_protected(
             None => {}
         }
     }
-    // SAFETY: caller's contract.
-    unsafe { run_slow(cx, act, dst, rhs, plan, super_, box_retry) }
+    // SAFETY: caller's contract; `run_slow` reloads `plan` from rooted `R_CODE`.
+    unsafe { run_slow(cx, act, dst, rhs, plan_k, super_, box_retry) }
 }
 
 /// Slow path of [`run_protected`], kept out of line so the `Store::Done` fast
 /// path pays no frame setup or register spills for `cx.scope` / `body`.
+/// Reloads the assignment plan from `act`'s rooted code object (`plan_k`) so
+/// any allocation/moving GC in `try_dollar_fast` or `try_simple_subassign_fast`
+/// cannot leave a stale `plan` pointer.
 ///
 /// # Safety
-/// As for [`run_protected`].
+/// `plan_k` is a verified constant-pool index of `act`'s live code object
+/// holding the assignment plan.
 #[inline(never)]
 unsafe fn run_slow(
     cx: &mut Cx,
     act: &Act,
     dst: Reg,
     rhs: Reg,
-    plan: Sexp,
+    plan_k: u16,
     super_: bool,
     box_retry: bool,
 ) -> RResult<()> {
     cx.scope(|cx, s| {
-        // SAFETY: a constant of the rooted code.
-        let plan = s.root(cx, unsafe { Ref::from_sexp(plan, cx) });
+        // SAFETY: `act.obj(R_CODE)` is the rooted running code object and
+        // `plan_k` is its verified assignment plan constant index.
+        let (plan, as_eval) = unsafe {
+            let v = crate::code::View::of(act.obj(R_CODE));
+            (s.root(cx, Ref::from_sexp(v.k(plan_k), cx)), v.profile == Profile::AsEval)
+        };
         if box_retry {
             crate::vm::boxed(cx, act, rhs)?;
             let p = plan.bind(cx).sexp();
@@ -1078,7 +1097,7 @@ unsafe fn run_slow(
         let rho = act.root(R_ENV);
         // INCLNK_stack_commit: the stack's values hold links meanwhile
         let old = links::commit(cx);
-        let r = if act.as_eval() {
+        let r = if as_eval {
             body_as_eval(cx, s, plan, rho, saverhs, super_)
         } else {
             body(cx, s, plan, rho, saverhs, super_)

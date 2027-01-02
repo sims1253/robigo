@@ -297,6 +297,26 @@ fn has_active_finalizer(cx: &Cx) -> bool {
     })
 }
 
+/// Whether `v` is base's exact canonical unattributed scalar for a
+/// `cenv::CONST_NAMES` symbol (`T`, `F`, `pi`).
+#[allow(unsafe_code)]
+unsafe fn is_canonical_const(cx: &Cx, sym: Sexp, v: Sexp) -> bool {
+    // SAFETY: `sym` is an immortal symbol and `v` is a live object of this isolate.
+    unsafe {
+        if v.is_object() || v.attrib_raw() != cx.nil().sexp() || v.is_altrep() || v.std_len() != 1 {
+            return false;
+        }
+        match Ref::from_sexp(sym, cx).as_sym().map(|s| s.name_bytes()) {
+            Some(b"T") => v.typ() == LGLSXP && *(v.std_data() as *const i32) == 1,
+            Some(b"F") => v.typ() == LGLSXP && *(v.std_data() as *const i32) == 0,
+            Some(b"pi") => {
+                v.typ() == REALSXP && (*(v.std_data() as *const f64)).to_bits() == std::f64::consts::PI.to_bits()
+            }
+            _ => false,
+        }
+    }
+}
+
 /// Whether the loop's functions are base's and its variables hold plain
 /// values, each written one bound in the frame `rho` and writable.
 #[allow(unsafe_code)]
@@ -321,15 +341,20 @@ fn holds(cx: &Cx, n: &Names, rho: Sexp) -> bool {
             let b = unsafe { cx.var_lookup_raw(s, rho) };
             // Bc compilation constant-folds `cenv::CONST_NAMES` (`pi`, `T`, `F`)
             // from base, so decline takeover (`No::Now`) if any read const name
-            // does not currently resolve to base's exact binding value.
+            // does not currently resolve to base's exact canonical unattributed
+            // scalar (covering both local shadowing and `baseenv()` rebinds).
             // SAFETY: `s` is an immortal symbol.
             if unsafe { crate::cenv::is_const_name(cx, s) } {
                 // SAFETY: `s` is an immortal symbol and `base_env()` is rooted.
                 let base_b = unsafe { cx.var_lookup_raw(s, cx.base_env().sexp()) };
-                let matches_base = matches!(
-                    (crate::bcassign::forced_value(cx, b), crate::bcassign::forced_value(cx, base_b)),
-                    (Some(v), Some(bv)) if v == bv
-                );
+                let matches_base =
+                    match (crate::bcassign::forced_value(cx, b), crate::bcassign::forced_value(cx, base_b)) {
+                        (Some(v), Some(bv)) if v == bv => {
+                            // SAFETY: `s` is an immortal symbol and `v` is a live binding value.
+                            unsafe { is_canonical_const(cx, s, v) }
+                        }
+                        _ => false,
+                    };
                 if !matches_base {
                     return false;
                 }
@@ -695,7 +720,7 @@ mod tests {
             let ex = s.capture(cx, |cx, o| crate::lower::parse(cx, "act_v + 1", o)).unwrap();
             let e = s.root(cx, ex.bind(cx).as_vector::<Ref<'_>>().unwrap().get(0));
             let g = s.root(cx, cx.global_env());
-            let code = crate::compile::compile(cx, e, g, crate::Profile::Bc).unwrap();
+            let code = crate::compile::compile(cx, e, g, crate::Profile::AsEval).unwrap();
             // SAFETY: fresh code object from `compile`, rooted immediately.
             let code = s.root(cx, unsafe { Ref::from_sexp(code, cx) });
             let out = s.out(cx);
@@ -715,7 +740,7 @@ mod tests {
             let ex = s.capture(cx, |cx, o| crate::lower::parse(cx, "z[[1L]][[2L]] <- 99", o)).unwrap();
             let e = s.root(cx, ex.bind(cx).as_vector::<Ref<'_>>().unwrap().get(0));
             let g = s.root(cx, cx.global_env());
-            let code = crate::compile::compile(cx, e, g, crate::Profile::Bc).unwrap();
+            let code = crate::compile::compile(cx, e, g, crate::Profile::AsEval).unwrap();
             // SAFETY: fresh code object from `compile`, rooted immediately.
             let code = s.root(cx, unsafe { Ref::from_sexp(code, cx) });
             let out = s.out(cx);
@@ -740,7 +765,7 @@ mod tests {
                         cx.scope(|cx, inner| {
                             let out = inner.out(cx);
                             let res = if as_eval {
-                                let code = crate::compile::compile(cx, e, g, crate::Profile::Bc).unwrap();
+                                let code = crate::compile::compile(cx, e, g, crate::Profile::AsEval).unwrap();
                                 // SAFETY: fresh code object from `compile`, rooted immediately.
                                 let code = inner.root(cx, unsafe { Ref::from_sexp(code, cx) });
                                 let slot = std::ptr::NonNull::new(out.root().as_ptr() as *mut Slot).unwrap();
@@ -774,12 +799,8 @@ mod tests {
                                     .as_vector::<robigo_rtcore::Char<'_>>()
                                     .map(|c| String::from_utf8_lossy(c.get(0).bytes()).into_owned())
                                     .unwrap_or_default();
-                                let call_head = call
-                                    .as_cons()
-                                    .and_then(|c| c.car().as_sym())
-                                    .map(|sym| String::from_utf8_lossy(sym.name_bytes()).into_owned())
-                                    .unwrap_or_default();
-                                got = Some((call_head, msg));
+                                let call_str = crate::repl::deparse_call_line(cx, call);
+                                got = Some((call_str, msg));
                                 Err(err)
                             } else {
                                 Ok(())
@@ -792,10 +813,10 @@ mod tests {
         };
         let eval_err = run_err(cx, false);
         let as_eval_err = run_err(cx, true);
-        assert_eq!(eval_err.0, "<-", "Eval must report full assignment call");
+        assert_eq!(eval_err.0, "z[[1L]][[2L]] <- 1:2", "Eval must report full assignment call");
         assert_eq!(as_eval_err, eval_err, "exec_as_eval multi-step error call/message must match Eval");
 
-        // Verify direct `exec_as_eval` VM `Op::Arith` (`vm::run::<true>`'s
+        // Verify direct `exec_as_eval` VM `Op::Arith` (`Profile::AsEval`'s
         // `ops::arith2(..., false)` path) preserves AST NaN/NA operand ordering.
         eval_src(cx, "a_nan <- NaN; b_na <- NA_integer_").unwrap();
         let eval_as_eval_f64 = |cx: &mut Cx, src: &str| -> f64 {
@@ -803,7 +824,7 @@ mod tests {
                 let ex = s.capture(cx, |cx, o| crate::lower::parse(cx, src, o)).unwrap();
                 let e = s.root(cx, ex.bind(cx).as_vector::<Ref<'_>>().unwrap().get(0));
                 let g = s.root(cx, cx.global_env());
-                let code = crate::compile::compile(cx, e, g, crate::Profile::Bc).unwrap();
+                let code = crate::compile::compile(cx, e, g, crate::Profile::AsEval).unwrap();
                 // SAFETY: fresh code object from `compile`, rooted immediately.
                 let code = s.root(cx, unsafe { Ref::from_sexp(code, cx) });
                 let out = s.out(cx);

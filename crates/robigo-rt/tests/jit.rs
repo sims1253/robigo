@@ -313,9 +313,14 @@ fn compiled_complex_assignment_binds_no_tmp() {
     assert_eq!(r.val("y"), Val::Real(vec![1.0, 7.0]));
 }
 
+#[cfg(feature = "jit")]
+fn materialize_env() -> bool {
+    std::env::var_os("ROBIGO_MATERIALIZE").is_some_and(|v| !v.is_empty() && v != "0")
+}
+
 #[test]
 fn eval_tier_as_eval_preserves_ast_na_nan_order() {
-    // 1. Native-loop path under AS_EVAL: both eval_tier (256) and
+    // 1. Native-loop path under Profile::AsEval: both eval_tier (256) and
     // native_jit::loops take over.
     {
         let mut r = Session::jit();
@@ -338,9 +343,16 @@ fn eval_tier_as_eval_preserves_ast_na_nan_order() {
             }), e, NULL))
         "#;
         assert_eq!(r.val(src), Val::Lgl(vec![1, 1, 1, 1]), "native_jit AS_EVAL loop");
+        #[cfg(feature = "jit")]
+        if !materialize_env() {
+            assert!(
+                robigo_rt::native_jit::stats(r.cx()).loops_compiled > 0,
+                "expected native_jit::loops to compile the Profile::AsEval loop"
+            );
+        }
     }
 
-    // 2. Direct VM `vm::run::<true>` (`ops::arith2(..., false)`) path under
+    // 2. Direct VM `Profile::AsEval` (`ops::arith2(..., false)`) path under
     // eval_tier without native_jit::loops compiling the loop (`c(...)` is
     // allowed by eval_tier but rejected by native_jit::loops).
     {
@@ -369,7 +381,7 @@ fn eval_tier_as_eval_preserves_ast_na_nan_order() {
         assert_eq!(
             robigo_rt::native_jit::stats(r.cx()).loops_compiled,
             0,
-            "VM-only AS_EVAL test must stay in vm::run::<true>, not native_jit::loops"
+            "VM-only AS_EVAL test must stay in VM Profile::AsEval, not native_jit::loops"
         );
     }
 }
@@ -482,21 +494,44 @@ fn eval_tier_respects_locked_env_and_tmp_binding_on_complex_subassign() {
     );
 }
 
+fn install_base_lapply(r: &mut Session) {
+    // Bind `lapply` in `base_namespace()` (as in a full R session) so
+    // `robigo_rtbuiltins::apply::do_lapply` recognizes it as base's `lapply`
+    // and activates the native apply fast path (`try_apply` / `batch_lapply`).
+    r.val(".__base_lapply__ <- function(X, FUN, ...) .Internal(lapply(X, FUN))");
+    let cx = r.cx();
+    cx.scope(|cx, s| {
+        let g = s.root(cx, cx.global_env());
+        let ns = s.root(cx, cx.base_namespace());
+        let tmp_sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b".__base_lapply__")?.into()))).unwrap();
+        let fun = s.capture(cx, |cx, o| cx.find_var_in_frame3(g, tmp_sym, true, o)).unwrap();
+        let sym = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"lapply")?.into()))).unwrap();
+        cx.define_var(sym, fun, ns).unwrap();
+    });
+}
+
 #[test]
 fn native_closure_ldconst_numeric_preserves_shared_identity_in_lapply() {
     let mut r = Session::jit();
+    install_base_lapply(&mut r);
     // Uncompiled (`Profile::Eval`) closure returning a numeric literal uses
     // `Op::LdConst`, which returns the shared constant-pool object on every
     // call (unlike `Profile::Bc`'s `Op::LdScalar`, which boxes freshly).
     r.val(
         "
-        lapply <- function(X, FUN, ...) .Internal(lapply(X, FUN))
         mk <- function() { if (FALSE) browser(); function(x) 7 }
         f <- mk()
         a <- lapply(1:2000, f)
         ",
     );
     assert_eq!(r.val("jitstate(f)"), s("nojit"));
+    #[cfg(feature = "jit")]
+    if !materialize_env() {
+        assert!(
+            robigo_rt::native_jit::stats(r.cx()).closures_compiled >= 1,
+            "expected native_jit to compile the Eval LdConst closure"
+        );
+    }
     if !common::gc_move_on() {
         assert_eq!(r.val("tracemem(a[[1999L]]) == tracemem(a[[2000L]])"), Val::Lgl(vec![1]));
     }
@@ -593,15 +628,89 @@ fn eval_tier_guards_rebound_const_names_t_and_pi() {
 }
 
 #[test]
+fn eval_tier_base_rebind_const_names_invalidates_cached_fold() {
+    let mut r = Session::jit();
+    // Seed canonical `T`, `F`, and `pi` in `baseenv()`.
+    {
+        let cx = r.cx();
+        cx.scope(|cx, s| {
+            let base = s.root(cx, cx.base_env());
+            let sym_t = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"T")?.into()))).unwrap();
+            let val_t = s
+                .capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_with(1, |_| robigo_rtcore::Lgl(1))?.finish().into())))
+                .unwrap();
+            cx.define_var(sym_t, val_t, base).unwrap();
+
+            let sym_f = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"F")?.into()))).unwrap();
+            let val_f = s
+                .capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_with(1, |_| robigo_rtcore::Lgl(0))?.finish().into())))
+                .unwrap();
+            cx.define_var(sym_f, val_f, base).unwrap();
+
+            let sym_pi = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"pi")?.into()))).unwrap();
+            let val_pi = s
+                .capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_with(1, |_| std::f64::consts::PI)?.finish().into())))
+                .unwrap();
+            cx.define_var(sym_pi, val_pi, base).unwrap();
+        });
+    }
+    r.val(
+        "
+        e <- new.env()
+        ex_t <- quote({ s <- 0; for (i in 1:600) { if (T) s <- s + 1 else s <- s + 2 }; s })
+        ex_f <- quote({ s <- 0; for (i in 1:600) { if (F) s <- s + 1 else s <- s + 2 }; s })
+        ex_pi <- quote({ s <- 0; for (i in 1:600) s <- s + pi; s })
+        ",
+    );
+    // Warm the eval_tier cache with base's canonical `T`, `F`, and `pi`.
+    assert_eq!(r.val(".Internal(eval(ex_t, e, NULL))"), real(600.0));
+    assert_eq!(r.val(".Internal(eval(ex_f, e, NULL))"), real(1200.0));
+    let pi_sum = match r.val(".Internal(eval(ex_pi, e, NULL))") {
+        Val::Real(v) => v[0],
+        other => panic!("expected real, got {other:?}"),
+    };
+    assert!((pi_sum - 600.0 * std::f64::consts::PI).abs() < 1e-9, "got {pi_sum}");
+
+    // Now rebind `T`, `F`, and `pi` directly inside `baseenv()` (equivalent to
+    // `unlockBinding(..., baseenv()); assign(..., baseenv())`): eval_tier's
+    // `holds()` must verify canonical base values, not just `v == base_v`!
+    {
+        let cx = r.cx();
+        cx.scope(|cx, s| {
+            let base = s.root(cx, cx.base_env());
+            let sym_t = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"T")?.into()))).unwrap();
+            let val_t = s
+                .capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_with(1, |_| robigo_rtcore::Lgl(0))?.finish().into())))
+                .unwrap();
+            cx.define_var(sym_t, val_t, base).unwrap();
+
+            let sym_f = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"F")?.into()))).unwrap();
+            let val_f = s
+                .capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_with(1, |_| robigo_rtcore::Lgl(1))?.finish().into())))
+                .unwrap();
+            cx.define_var(sym_f, val_f, base).unwrap();
+
+            let sym_pi = s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.install(b"pi")?.into()))).unwrap();
+            let val_pi =
+                s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_with(1, |_| 3.0f64)?.finish().into()))).unwrap();
+            cx.define_var(sym_pi, val_pi, base).unwrap();
+        });
+    }
+    assert_eq!(r.val(".Internal(eval(ex_t, e, NULL))"), real(1200.0), "base-rebound T must not use folded TRUE");
+    assert_eq!(r.val(".Internal(eval(ex_f, e, NULL))"), real(600.0), "base-rebound F must not use folded FALSE");
+    assert_eq!(r.val(".Internal(eval(ex_pi, e, NULL))"), real(1800.0), "base-rebound pi must not use folded base pi");
+}
+
+#[test]
 fn native_ast_apply_closure_preserves_ast_na_nan_order() {
     let mut r = Session::jit();
+    install_base_lapply(&mut r);
     // Uncompiled (`Profile::Eval` / `nojit`) apply-closures compiled by
     // `compile_ast_apply_closure` via `emit_self_arg` must preserve GNU R AST
     // NaN/NA ordering (`NaN + NA_integer_ -> NA`, `NA_integer_ + NaN -> NaN`,
     // and likewise for `*`).
     r.val(
         "
-        lapply <- function(X, FUN, ...) .Internal(lapply(X, FUN))
         mk1 <- function() { if (FALSE) browser(); function(x) x + NA_integer_ }
         mk2 <- function() { if (FALSE) browser(); function(x) NA_integer_ + x }
         mk3 <- function() { if (FALSE) browser(); function(x) x * NA_integer_ }
@@ -616,6 +725,13 @@ fn native_ast_apply_closure_preserves_ast_na_nan_order() {
     );
     assert_eq!(r.val("jitstate(f1)"), s("nojit"));
     assert_eq!(r.val("jitstate(f2)"), s("nojit"));
+    #[cfg(feature = "jit")]
+    if !materialize_env() {
+        assert!(
+            robigo_rt::native_jit::stats(r.cx()).closures_compiled >= 4,
+            "expected native_jit to compile all 4 AST apply closures"
+        );
+    }
     assert_eq!(
         r.val(
             "c(

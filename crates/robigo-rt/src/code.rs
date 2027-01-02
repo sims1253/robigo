@@ -611,7 +611,9 @@ unsafe fn plan_ok<const FROM_CACHE: bool>(p: Sexp) -> bool {
     };
     let is_code_any = |x: Sexp| -> bool {
         // SAFETY: caller's contract (`x` is live).
-        unsafe { is_code_object(x, Profile::Bc) || is_code_object(x, Profile::Eval) }
+        unsafe {
+            is_code_object(x, Profile::Bc) || is_code_object(x, Profile::Eval) || is_code_object(x, Profile::AsEval)
+        }
     };
     // SAFETY: caller's contract (`p` is live).
     unsafe {
@@ -733,7 +735,9 @@ unsafe fn ins_typed_ok<const CHECKED: bool, const FROM_CACHE: bool>(b: &Built, i
     let call = |x: u16, n: usize| -> bool { k(x).is_some_and(|c| call_sexp(c, n)) };
     let is_code_any = |x: Sexp| -> bool {
         // SAFETY: the caller's contract (`x` is live).
-        unsafe { is_code_object(x, Profile::Bc) || is_code_object(x, Profile::Eval) }
+        unsafe {
+            is_code_object(x, Profile::Bc) || is_code_object(x, Profile::Eval) || is_code_object(x, Profile::AsEval)
+        }
     };
     // BcAssign's plan: VECSXP[3] = {symbol, steps, steps}
     let plan = |x: u16| -> bool {
@@ -3183,6 +3187,7 @@ pub unsafe fn cache_on(e: Sexp, code: Sexp) {
     // SAFETY: the caller's contract; traced words, stores with the barrier.
     unsafe {
         let p = View::of(code).profile;
+        debug_assert_ne!(p, Profile::AsEval, "robigo: AsEval code must not be cached on an expression");
         let x = e.aux();
         if is_code_object(x, other(p)) {
             x.set_elt(OTHER, code);
@@ -3201,6 +3206,7 @@ fn other(p: Profile) -> Profile {
     match p {
         Profile::Eval => Profile::Bc,
         Profile::Bc => Profile::Eval,
+        Profile::AsEval => unreachable!("robigo: AsEval code is never cached on an expression"),
     }
 }
 

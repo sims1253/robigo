@@ -50,7 +50,7 @@ pub fn eval_bytecode_inline(cx: &mut Cx, e: Root<'_>, rho: Root<'_>, out: Out<'_
         BCODESXP => return bc_eval_inline(cx, e, rho, out),
         _ => return eval_bytecode(cx, e, rho, out),
     }
-    let profile = prims::state(cx).forced.unwrap_or(Profile::Bc);
+    let profile = prims::state(cx).forced.unwrap_or(if cx.in_byte_code() { Profile::Bc } else { Profile::Eval });
     check_env(cx, rho.bind(cx).sexp())?;
     cx.scope(|cx, s| {
         let code = expr_code(cx, e, rho, profile)?;

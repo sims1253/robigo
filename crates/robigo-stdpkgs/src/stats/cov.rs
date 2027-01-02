@@ -568,3 +568,66 @@ pub fn cov(
 ) -> RResult<Sexp> {
     corcov(cx, s, x, y, na_method, kendall, false)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{kendall_pairs, kendall_sum, r_sign};
+
+    // Reference loops matching GNU R 4.6.2 `stats/src/cov.c` verbatim:
+    // - `cov_complete1`/`cov_complete2`/`cov_na_1`/`cov_na_2` sum over all
+    //   ordered pairs `(k, j)` including `k == j` (where `Inf - Inf` is `NaN`).
+    // - `cov_pairwise1`/`cov_pairwise2` sum over unordered pairs `j < k`.
+    fn ref_kendall_sum(xx: &[f64], yy: &[f64]) -> f64 {
+        let mut sum = 0.0;
+        for k in 0..xx.len() {
+            for j in 0..xx.len() {
+                sum += r_sign(xx[k] - xx[j]) * r_sign(yy[k] - yy[j]);
+            }
+        }
+        sum
+    }
+
+    fn ref_kendall_pairs(xx: &[f64], yy: &[f64]) -> f64 {
+        let mut sum = 0.0;
+        for k in 0..xx.len() {
+            for j in 0..k {
+                sum += r_sign(xx[k] - xx[j]) * r_sign(yy[k] - yy[j]);
+            }
+        }
+        sum
+    }
+
+    #[test]
+    fn kendall_matches_gnu_r_cov_c_on_finite_and_infinite_inputs() {
+        let cases: &[(&[f64], &[f64])] = &[
+            (&[], &[]),
+            (&[1.0, 2.0, 3.0], &[1.0, 2.0, 3.0]),
+            (&[1.0, 2.0, 2.0, 4.0], &[4.0, 3.0, 2.0, 1.0]),
+            (&[1.0, 2.0, f64::INFINITY], &[1.0, 2.0, 3.0]),
+            (&[1.0, f64::NEG_INFINITY, f64::INFINITY], &[1.0, 2.0, 3.0]),
+            (&[1.0, f64::INFINITY, f64::INFINITY], &[1.0, 2.0, 3.0]),
+            (&[1.0, 2.0, 3.0], &[1.0, f64::NEG_INFINITY, 3.0]),
+        ];
+        for &(x, y) in cases {
+            let got_sum = kendall_sum(x, y);
+            let want_sum = ref_kendall_sum(x, y);
+            assert_eq!(got_sum.is_nan(), want_sum.is_nan(), "kendall_sum NaN mismatch for {x:?}, {y:?}");
+            if !want_sum.is_nan() {
+                assert_eq!(got_sum, want_sum, "kendall_sum value mismatch for {x:?}, {y:?}");
+            }
+
+            let got_pairs = kendall_pairs(x, y);
+            let want_pairs = ref_kendall_pairs(x, y);
+            assert_eq!(got_pairs.is_nan(), want_pairs.is_nan(), "kendall_pairs NaN mismatch for {x:?}, {y:?}");
+            if !want_pairs.is_nan() {
+                assert_eq!(got_pairs, want_pairs, "kendall_pairs value mismatch for {x:?}, {y:?}");
+            }
+        }
+        // Explicitly confirm GNU R `cov.c` semantics: `cov_complete*`/`cov_na_*`
+        // (`kendall_sum`) yields NaN on any ±Inf because of the diagonal `k == j`,
+        // while `cov_pairwise*` (`kendall_pairs`) yields finite 3.0 for a single Inf.
+        assert!(kendall_sum(&[1.0, 2.0, f64::INFINITY], &[1.0, 2.0, 3.0]).is_nan());
+        assert_eq!(kendall_pairs(&[1.0, 2.0, f64::INFINITY], &[1.0, 2.0, 3.0]), 3.0);
+        assert!(kendall_pairs(&[1.0, f64::INFINITY, f64::INFINITY], &[1.0, 2.0, 3.0]).is_nan());
+    }
+}
