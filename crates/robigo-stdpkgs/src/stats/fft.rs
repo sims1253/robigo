@@ -166,8 +166,8 @@ impl FftPlan {
 }
 
 /// Singleton's mixed-radix FFT (`stats/src/fft.c:fftmx`) operating directly on
-/// `&mut [Rcomplex]` with `inc = |isn| = 1`, where 1-based `a[k]` is `ab[k - 1].r`
-/// and `b[k]` is `ab[k - 1].i`.
+/// `&mut [Rcomplex]` with `inc = |isn| = 2`, where 1-based `a[2*k + 1]` is `ab[k].r`
+/// and `b[2*k + 1]` is `ab[k].i`.
 // R: stats/src/fft.c:fftmx
 #[allow(clippy::too_many_arguments, clippy::many_single_char_names)]
 fn fftmx(
@@ -185,15 +185,21 @@ fn fftmx(
     np: &mut [i32],
     nfac: &mut [i32; 20],
 ) {
-    // 1-based indexing helpers matching Singleton's `a--; b--;` with `inc = 1`.
+    #[inline(always)]
+    fn fft_idx(idx: i32) -> usize {
+        debug_assert_eq!((idx - 1) & 1, 0);
+        ((idx - 1) >> 1) as usize
+    }
+
+    // 1-based indexing helpers matching Singleton's `a--; b--;` with `inc = 2`.
     macro_rules! a {
         ($idx:expr) => {
-            ab[($idx - 1) as usize].r
+            ab[fft_idx($idx)].r
         };
     }
     macro_rules! b {
         ($idx:expr) => {
-            ab[($idx - 1) as usize].i
+            ab[fft_idx($idx)].i
         };
     }
 
@@ -645,7 +651,7 @@ fn fftmx(
         if n == ntot {
             'l370: loop {
                 loop {
-                    ab.swap((kk - 1) as usize, (k2 - 1) as usize);
+                    ab.swap(fft_idx(kk), fft_idx(k2));
                     kk += inc;
                     k2 += kspan;
                     if k2 >= ks {
@@ -683,7 +689,7 @@ fn fftmx(
                 loop {
                     let k = kk + jc;
                     while kk < k {
-                        ab.swap((kk - 1) as usize, (k2 - 1) as usize);
+                        ab.swap(fft_idx(kk), fft_idx(k2));
                         kk += inc;
                         k2 += inc;
                     }
@@ -880,7 +886,7 @@ pub fn fft(cx: &mut Cx, s: Scope<'_>, z: Root<'_>, inverse: Root<'_>) -> RResult
     crate::util::safepoint(cx)?;
     let z = prepare_complex(cx, s, z)?;
     let inv_lgl = as_logical(cx, inverse)?;
-    let inv = if inv_lgl == NA_INTEGER || inv_lgl == 0 { -1 } else { 1 };
+    let inv = if inv_lgl == NA_INTEGER || inv_lgl == 0 { -2 } else { 2 };
 
     let len = xlength(cx, z)?;
     if len > 1 {
@@ -949,7 +955,7 @@ pub fn mvfft(cx: &mut Cx, s: Scope<'_>, z: Root<'_>, inverse: Root<'_>) -> RResu
 
     let z = prepare_complex(cx, s, z)?;
     let inv_lgl = as_logical(cx, inverse)?;
-    let inv = if inv_lgl == NA_INTEGER || inv_lgl == 0 { -1 } else { 1 };
+    let inv = if inv_lgl == NA_INTEGER || inv_lgl == 0 { -2 } else { 2 };
 
     if n > 1 {
         let maxsize = usize::MAX / 4;
@@ -1111,5 +1117,141 @@ pub fn nextn(cx: &mut Cx, s: Scope<'_>, n: Root<'_>, f: Root<'_>) -> RResult<Sex
         }
         let ans = alloc_real_copy(cx, s, &out)?;
         Ok(sexp(cx, ans))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_fft_1d(data: &mut [Rcomplex], inv: i32) {
+        let n = data.len() as i32;
+        let plan = FftPlan::factor(n).expect("factorization failed");
+        let mut scratch = FftScratch::new(plan.maxf as usize, plan.maxp.max(1) as usize);
+        assert!(plan.work_with_scratch(data, 1, n, 1, inv, &mut scratch));
+    }
+
+    fn dft_ref(x: &[Rcomplex], inv: bool) -> Vec<Rcomplex> {
+        let n = x.len();
+        let sign = if inv { 1.0 } else { -1.0 };
+        let mut out = vec![Rcomplex { r: 0.0, i: 0.0 }; n];
+        for (k, slot) in out.iter_mut().enumerate() {
+            let mut sum_r = 0.0;
+            let mut sum_i = 0.0;
+            for (j, xj) in x.iter().enumerate() {
+                let angle = sign * 2.0 * std::f64::consts::PI * ((j * k) % n) as f64 / n as f64;
+                let (s, c) = angle.sin_cos();
+                sum_r += xj.r * c - xj.i * s;
+                sum_i += xj.r * s + xj.i * c;
+            }
+            slot.r = sum_r;
+            slot.i = sum_i;
+        }
+        out
+    }
+
+    #[test]
+    fn fft_roundtrip_and_dft_parity_for_inc2_regression_lengths() {
+        // Lengths that previously hung in L300 (99, 195, 297, 495) or L170 (132)
+        // when inv was +/-1 instead of GNU R's +/-2.
+        for &n in &[99usize, 132, 195, 297, 495] {
+            let orig: Vec<Rcomplex> = (1..=n).map(|i| Rcomplex { r: i as f64, i: 0.0 }).collect();
+            let mut buf = orig.clone();
+            run_fft_1d(&mut buf, -2);
+
+            let expected = dft_ref(&orig, false);
+            for (k, (got, exp)) in buf.iter().zip(&expected).enumerate() {
+                assert!(
+                    (got.r - exp.r).abs() < 1e-8 && (got.i - exp.i).abs() < 1e-8,
+                    "n={n} bin={k}: got ({}, {}), expected ({}, {})",
+                    got.r,
+                    got.i,
+                    exp.r,
+                    exp.i
+                );
+            }
+
+            run_fft_1d(&mut buf, 2);
+            for (k, (got, orig_k)) in buf.iter().zip(&orig).enumerate() {
+                let rr = got.r / n as f64;
+                let ri = got.i / n as f64;
+                assert!(
+                    (rr - orig_k.r).abs() < 1e-10 && (ri - orig_k.i).abs() < 1e-10,
+                    "roundtrip n={n} k={k}: got ({rr}, {ri}), expected ({}, {})",
+                    orig_k.r,
+                    orig_k.i
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fft_2d_99_by_3_roundtrip_and_dft_parity() {
+        let dims = [99i32, 3i32];
+        let total = (dims[0] * dims[1]) as usize;
+        let orig: Vec<Rcomplex> = (1..=total).map(|i| Rcomplex { r: i as f64, i: (i % 7) as f64 }).collect();
+        let mut buf = orig.clone();
+
+        let apply_2d = |data: &mut [Rcomplex], inv: i32| {
+            let mut maxmaxf = 1i32;
+            let mut maxmaxp = 1i32;
+            let mut plans = Vec::with_capacity(dims.len());
+            for &di in &dims {
+                let plan = FftPlan::factor(di).expect("factorization failed");
+                maxmaxf = maxmaxf.max(plan.maxf);
+                maxmaxp = maxmaxp.max(plan.maxp);
+                plans.push((di, plan));
+            }
+            let mut scratch = FftScratch::new(maxmaxf as usize, maxmaxp.max(1) as usize);
+            let mut nseg = total as i32;
+            let mut n = 1i32;
+            let mut nspn = 1i32;
+            for (di, plan) in plans {
+                nspn *= n;
+                n = di;
+                nseg /= n;
+                assert!(plan.work_with_scratch(data, nseg, n, nspn, inv, &mut scratch));
+            }
+        };
+
+        apply_2d(&mut buf, -2);
+
+        // Compare against separable DFT (columns of length 99, then rows of length 3).
+        let (rows, cols) = (dims[0] as usize, dims[1] as usize);
+        let mut expected = orig.clone();
+        for c in 0..cols {
+            let off = c * rows;
+            let col_dft = dft_ref(&expected[off..off + rows], false);
+            expected[off..off + rows].copy_from_slice(&col_dft);
+        }
+        for r in 0..rows {
+            let row_in: Vec<Rcomplex> = (0..cols).map(|c| expected[c * rows + r]).collect();
+            let row_dft = dft_ref(&row_in, false);
+            for c in 0..cols {
+                expected[c * rows + r] = row_dft[c];
+            }
+        }
+        for (k, (got, exp)) in buf.iter().zip(&expected).enumerate() {
+            assert!(
+                (got.r - exp.r).abs() < 1e-8 && (got.i - exp.i).abs() < 1e-8,
+                "2D idx={k}: got ({}, {}), expected ({}, {})",
+                got.r,
+                got.i,
+                exp.r,
+                exp.i
+            );
+        }
+
+        apply_2d(&mut buf, 2);
+        for (k, (got, orig_k)) in buf.iter().zip(&orig).enumerate() {
+            let rr = got.r / total as f64;
+            let ri = got.i / total as f64;
+            assert!(
+                (rr - orig_k.r).abs() < 1e-10 && (ri - orig_k.i).abs() < 1e-10,
+                "2D roundtrip idx={k}: got ({rr}, {ri}), expected ({}, {})",
+                orig_k.r,
+                orig_k.i
+            );
+        }
     }
 }

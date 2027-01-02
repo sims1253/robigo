@@ -103,7 +103,17 @@ fn push_coercion_warnings(warn: u8, out: &mut Vec<String>) {
 }
 
 // R: coerce.c:CoercionWarning
+#[inline]
 pub fn coercion_warning(cx: &mut Cx, warn: u8) -> RResult<()> {
+    if warn == 0 {
+        return Ok(());
+    }
+    coercion_warning_slow(cx, warn)
+}
+
+#[cold]
+#[inline(never)]
+fn coercion_warning_slow(cx: &mut Cx, warn: u8) -> RResult<()> {
     if warn & WARN_NA != 0 {
         cx.warning("NAs introduced by coercion")?;
     }
@@ -367,12 +377,14 @@ pub fn as_complex(cx: &Cx, x: Ref<'_>) -> Result<(Rcomplex, u8), Vec<u8>> {
     Ok((v, w))
 }
 
+#[inline]
 pub fn as_integer_warn(cx: &mut Cx, x: Root<'_>) -> RResult<i32> {
     let (v, w) = as_integer(cx, x.bind(cx)).map_err(|m| cx.error_bytes(&m))?;
     coercion_warning(cx, w)?;
     Ok(v)
 }
 
+#[inline]
 pub fn as_real_warn(cx: &mut Cx, x: Root<'_>) -> RResult<f64> {
     let (v, w) = as_real(cx, x.bind(cx)).map_err(|m| cx.error_bytes(&m))?;
     coercion_warning(cx, w)?;

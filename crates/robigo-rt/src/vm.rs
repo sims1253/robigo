@@ -2695,7 +2695,7 @@ fn switch_entry(cx: &mut Cx, act: &Act, r: Reg, call: Sexp, names: Sexp, ni: usi
             let nm = nm.as_vector::<robigo_rtcore::Char<'_>>().expect("robigo: switch names are a character vector");
             return Ok((0..nc - 1).find(|&i| nm.get(i).bytes() == key).unwrap_or(nc - 1));
         }
-        let w = crate::specials::as_integer(cx, value)?;
+        let w = robigo_rtbuiltins::coerce::vector::as_integer_warn(cx, value)?;
         let which = if w == i32::MIN || w < 1 || w as usize > ni { ni - 1 } else { w as usize - 1 };
         if ni == 1 {
             cx.warning_call(Some(call), "'switch' with no alternatives")?;
