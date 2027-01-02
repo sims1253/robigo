@@ -157,9 +157,6 @@ const CHOOSE_BUF_SIZE: usize = 1024;
 pub fn do_filechoose(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out: Out<'_>) -> RResult<()> {
     crate::row!("file.choose", true).check_arity(cx, call, args)?;
     let _new = crate::util::as_logical(cx, args.get(cx, 0));
-    if !crate::sysutils::interactive(cx) {
-        return Err(cx.error("file choice cancelled"));
-    }
     let Some(mut buf) = cx.read_console(b"Enter file name: ", CHOOSE_BUF_SIZE, 0)? else {
         return Err(cx.error("file choice cancelled"));
     };
@@ -1195,14 +1192,24 @@ mod tests {
     use robigo_rtcore::{Hooks, OwnedIsolate, Scope};
     use std::cell::RefCell;
 
-    thread_local! {
-        static NEXT_CONSOLE: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
-        static LAST_PROMPT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    struct TestReadConsole {
+        next: RefCell<Option<Vec<u8>>>,
+        last_prompt: RefCell<Vec<u8>>,
+    }
+    robigo_rtcore::impl_rebuilt_ext!(TestReadConsole);
+
+    fn set_next_console(cx: &Cx, next: Option<Vec<u8>>) {
+        *cx.ext::<TestReadConsole>().unwrap().next.borrow_mut() = next;
     }
 
-    fn stub_read_console(_: &mut Cx, prompt: &[u8], _len: usize, _hist: i32) -> RResult<Option<Vec<u8>>> {
-        LAST_PROMPT.with(|p| *p.borrow_mut() = prompt.to_vec());
-        Ok(NEXT_CONSOLE.with(|c| c.borrow_mut().take()))
+    fn last_prompt(cx: &Cx) -> Vec<u8> {
+        cx.ext::<TestReadConsole>().unwrap().last_prompt.borrow().clone()
+    }
+
+    fn stub_read_console(cx: &mut Cx, prompt: &[u8], _len: usize, _hist: i32) -> RResult<Option<Vec<u8>>> {
+        let st = cx.ext::<TestReadConsole>().unwrap();
+        *st.last_prompt.borrow_mut() = prompt.to_vec();
+        Ok(st.next.borrow_mut().take())
     }
 
     fn invoke_filechoose(cx: &mut Cx, s: Scope<'_>, args: &[Root<'_>]) -> Result<String, String> {
@@ -1235,6 +1242,7 @@ mod tests {
 
         let mut iso = OwnedIsolate::new();
         let cx = iso.cx();
+        cx.set_ext(TestReadConsole { next: RefCell::new(None), last_prompt: RefCell::new(Vec::new()) });
         cx.install_hooks(Hooks::builder().with_read_console(stub_read_console).build());
 
         cx.scope(|cx, s| {
@@ -1252,29 +1260,34 @@ mod tests {
                 "2 arguments passed to .Internal(file.choose) which requires 1"
             );
 
-            // Non-interactive always cancels (even if console has input)
+            // Non-interactive calls R_ReadConsole just like GNU R's Rstd_ChooseFile:
+            // EOF cancels; a line fed on stdin/console returns the trimmed, expanded path.
             crate::sysutils::set_interactive(cx, false);
-            NEXT_CONSOLE.with(|c| *c.borrow_mut() = Some(b"/tmp/foo.R\n".to_vec()));
+            set_next_console(cx, None);
             assert_eq!(invoke_filechoose(cx, s, &[f_false]).unwrap_err(), "file choice cancelled");
+            assert_eq!(last_prompt(cx), b"Enter file name: ");
+
+            set_next_console(cx, Some(b"foo.txt\n".to_vec()));
+            assert_eq!(invoke_filechoose(cx, s, &[f_false]).unwrap(), "foo.txt");
 
             // Interactive EOF, empty, whitespace-only
             crate::sysutils::set_interactive(cx, true);
-            NEXT_CONSOLE.with(|c| *c.borrow_mut() = None);
+            set_next_console(cx, None);
             assert_eq!(invoke_filechoose(cx, s, &[f_false]).unwrap_err(), "file choice cancelled");
-            assert_eq!(LAST_PROMPT.with(|p| p.borrow().clone()), b"Enter file name: ");
+            assert_eq!(last_prompt(cx), b"Enter file name: ");
 
-            NEXT_CONSOLE.with(|c| *c.borrow_mut() = Some(b"".to_vec()));
+            set_next_console(cx, Some(b"".to_vec()));
             assert_eq!(invoke_filechoose(cx, s, &[f_true]).unwrap_err(), "file choice cancelled");
 
-            NEXT_CONSOLE.with(|c| *c.borrow_mut() = Some(b"  \t\x0b\x0c\r\n".to_vec()));
+            set_next_console(cx, Some(b"  \t\x0b\x0c\r\n".to_vec()));
             assert_eq!(invoke_filechoose(cx, s, &[f_na]).unwrap_err(), "file choice cancelled");
 
             // Too long (>= 1023 bytes after trimming)
-            NEXT_CONSOLE.with(|c| *c.borrow_mut() = Some(vec![b'a'; 1023]));
+            set_next_console(cx, Some(vec![b'a'; 1023]));
             assert_eq!(invoke_filechoose(cx, s, &[f_false]).unwrap_err(), "file name too long");
 
             // Valid path trimmed
-            NEXT_CONSOLE.with(|c| *c.borrow_mut() = Some(b"/tmp/example.R \t\n".to_vec()));
+            set_next_console(cx, Some(b"/tmp/example.R \t\n".to_vec()));
             assert_eq!(invoke_filechoose(cx, s, &[f_false]).unwrap(), "/tmp/example.R");
         });
     }

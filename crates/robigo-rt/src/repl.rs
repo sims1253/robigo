@@ -820,7 +820,25 @@ pub(crate) fn read_console_hook(cx: &mut Cx, prompt: &[u8], len: usize, addtohis
     if let Some(line) = try_front_end_read_console(cx, prompt, len, addtohistory)? {
         return Ok(line);
     }
-    read_console_bytes(cx, prompt, len)
+    let interactive = robigo_rtbuiltins::sysutils::interactive(cx);
+    let suppress = !interactive && cx.no_echo();
+    let shown = if suppress { b"" } else { prompt };
+    let Some(mut line) = read_console_bytes(cx, shown, len)? else {
+        return Ok(None);
+    };
+    if !interactive {
+        // R: unix/sys-std.c:Rstd_ReadConsole strips CR in CRLF and echoes unless R_NoEcho
+        let n = line.len();
+        if n >= 2 && line[n - 1] == b'\n' && line[n - 2] == b'\r' {
+            line[n - 2] = b'\n';
+            line.pop();
+        }
+        if !cx.no_echo() {
+            cx.write_console_out(&line);
+            cx.flush_console();
+        }
+    }
+    Ok(Some(line))
 }
 
 // R: unix/sys-std.c:Rstd_ReadConsole

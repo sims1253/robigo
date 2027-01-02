@@ -302,16 +302,7 @@ impl Keys for StrKeys<'_> {
     fn hash(&self, i: usize, t: &Table<'_>) -> usize {
         match &self.utf8 {
             None => t.scatter(ptrhash(self.v[i].as_ref())),
-            Some(u) => {
-                // GNU R's loop: `while (*p++) k = 11 * k + *p;`
-                let p = &u[i];
-                let mut k: u32 = 0;
-                for idx in 0..p.len() {
-                    let next = p.get(idx + 1).copied().unwrap_or(0);
-                    k = k.wrapping_mul(11).wrapping_add(next as u32);
-                }
-                t.scatter(k)
-            }
+            Some(u) => shash_bytes(&u[i], t.k as i32) as usize,
         }
     }
     // R: unique.c:sequal
@@ -353,15 +344,23 @@ fn scatter_bits(key: u32, k: i32) -> u32 {
 #[inline(always)]
 fn shash_bytes(p: &[u8], k: i32) -> u32 {
     // GNU R's loop: `while (*p++) k = 11 * k + (unsigned int) *p;`
+    // On x86-64 Linux `char` is signed, so bytes >= 0x80 sign-extend before
+    // casting to `unsigned int`.
     let mut h: u32 = 0;
     for idx in 0..p.len() {
         if p[idx] == 0 {
             break;
         }
         let next = p.get(idx + 1).copied().unwrap_or(0);
-        h = h.wrapping_mul(11).wrapping_add(next as u32);
+        h = h.wrapping_mul(11).wrapping_add((next as i8) as i32 as u32);
     }
     scatter_bits(h, k)
+}
+
+#[inline(always)]
+fn mix_key(key: &mut u32, h: u32) {
+    *key ^= h;
+    *key = key.wrapping_mul(97);
 }
 
 #[inline(always)]
@@ -385,32 +384,28 @@ fn vhash_one_impl(cx: &Cx, x: Ref<'_>, k: i32, use_utf8: bool, use_clo_env: bool
     }
     let len = crate::coerce::xlength(x) as u32;
     let mut key: u32 = (x.is_object() as u32) + 2 * (x.sexptype() as u32) + 100u32.wrapping_mul(len);
-    let mut mix = |h: u32| {
-        key ^= h;
-        key = key.wrapping_mul(97);
-    };
     match x.view() {
         View::Lgl(v) => {
             for i in 0..v.len() {
                 let xi = v.get(i).0;
-                mix(if xi == NA_INTEGER { 2 } else { xi as u32 });
+                mix_key(&mut key, if xi == NA_INTEGER { 2 } else { xi as u32 });
             }
         }
         View::Int(v) => {
             for i in 0..v.len() {
                 let xi = v.get(i);
-                mix(if xi == NA_INTEGER { 0 } else { scatter_bits(xi as u32, k) });
+                mix_key(&mut key, if xi == NA_INTEGER { 0 } else { scatter_bits(xi as u32, k) });
             }
         }
         View::Real(v) => {
             for i in 0..v.len() {
                 let b = real_key(v.get(i));
-                mix(scatter_bits((b as u32).wrapping_add((b >> 32) as u32), k));
+                mix_key(&mut key, scatter_bits((b as u32).wrapping_add((b >> 32) as u32), k));
             }
         }
         View::Cplx(v) => {
             for i in 0..v.len() {
-                mix(cplx_hash_bits(v.get(i), k));
+                mix_key(&mut key, cplx_hash_bits(v.get(i), k));
             }
         }
         View::Str(v) => {
@@ -422,30 +417,33 @@ fn vhash_one_impl(cx: &Cx, x: Ref<'_>, k: i32, use_utf8: bool, use_clo_env: bool
                 } else {
                     scatter_bits(ptrhash(c.as_ref()), k)
                 };
-                mix(h);
+                mix_key(&mut key, h);
             }
         }
         View::Raw(v) => {
             for i in 0..v.len() {
-                mix(scatter_bits(v.get(i) as u32, k));
+                mix_key(&mut key, scatter_bits(v.get(i) as u32, k));
             }
         }
         View::List(v) | View::Expr(v) => {
             for i in 0..v.len() {
-                mix(vhash_one_impl(cx, v.get(i), k, use_utf8, use_clo_env, extptr_as_ref));
+                mix_key(&mut key, vhash_one_impl(cx, v.get(i), k, use_utf8, use_clo_env, extptr_as_ref));
             }
         }
         View::Lang(_) | View::Pairlist(_) => {
             let mut c = x.as_cons();
             while let Some(cell) = c {
-                mix(vhash_one_impl(cx, cell.car(), k, use_utf8, use_clo_env, extptr_as_ref));
+                mix_key(&mut key, vhash_one_impl(cx, cell.car(), k, use_utf8, use_clo_env, extptr_as_ref));
                 c = cell.cdr().as_cons();
             }
         }
         View::Closure(c) => {
-            mix(vhash_one_impl(cx, crate::bytecode::expr(cx, c.body()), k, use_utf8, use_clo_env, extptr_as_ref));
+            mix_key(
+                &mut key,
+                vhash_one_impl(cx, crate::bytecode::expr(cx, c.body()), k, use_utf8, use_clo_env, extptr_as_ref),
+            );
             if use_clo_env {
-                mix(vhash_one_impl(cx, c.env(), k, use_utf8, use_clo_env, extptr_as_ref));
+                mix_key(&mut key, vhash_one_impl(cx, c.env(), k, use_utf8, use_clo_env, extptr_as_ref));
             }
         }
         View::Sym(_) => {
@@ -473,20 +471,233 @@ fn vhash_one_impl(cx: &Cx, x: Ref<'_>, k: i32, use_utf8: bool, use_clo_env: bool
     scatter_bits(key, k)
 }
 
+// Rooted `vhash_one` for `do_vhash`: supports all own and package ALTREP
+// vectors (via `altrep_length` / `alt*_elt`) and checks the C stack before
+// recursing on lists, expressions, calls, and pairlists (`R_CheckStack`).
+// R: unique.c:vhash_one
+fn vhash_one_mut(
+    cx: &mut Cx,
+    x: Root<'_>,
+    k: i32,
+    use_utf8: bool,
+    use_clo_env: bool,
+    extptr_as_ref: bool,
+) -> RResult<u32> {
+    let (st, is_obj, is_alt) = {
+        let v = x.bind(cx);
+        (v.sexptype(), v.is_object(), v.needs_rooted_altrep())
+    };
+    if st == ENVSXP {
+        return Ok(scatter_bits(ptrhash(x.bind(cx)), k));
+    }
+    let len = if is_alt { cx.altrep_length(x)? } else { crate::coerce::xlength(x.bind(cx)) };
+    let mut key: u32 = (is_obj as u32) + 2 * (st as u32) + 100u32.wrapping_mul(len as u32);
+    if is_alt {
+        match st {
+            LGLSXP => {
+                for i in 0..len {
+                    let xi = cx.altlogical_elt(x, i)?;
+                    mix_key(&mut key, if xi == NA_INTEGER { 2 } else { xi as u32 });
+                }
+            }
+            INTSXP => {
+                for i in 0..len {
+                    let xi = cx.altinteger_elt(x, i)?;
+                    mix_key(&mut key, if xi == NA_INTEGER { 0 } else { scatter_bits(xi as u32, k) });
+                }
+            }
+            REALSXP => {
+                for i in 0..len {
+                    let b = real_key(cx.altreal_elt(x, i)?);
+                    mix_key(&mut key, scatter_bits((b as u32).wrapping_add((b >> 32) as u32), k));
+                }
+            }
+            CPLXSXP => {
+                for i in 0..len {
+                    let z = cx.altcomplex_elt(x, i)?;
+                    mix_key(&mut key, cplx_hash_bits(z, k));
+                }
+            }
+            RAWSXP => {
+                for i in 0..len {
+                    let b = cx.altraw_elt(x, i)?;
+                    mix_key(&mut key, scatter_bits(b as u32, k));
+                }
+            }
+            STRSXP => {
+                for i in 0..len {
+                    let h = cx.scope(|cx, inner| {
+                        let ch = inner.capture(cx, |cx, o| cx.altstring_elt_root(x, i, o))?;
+                        let cv = ch.bind(cx);
+                        let c = cv.as_char().expect("robigo: ALTSTRING_ELT returned CHARSXP");
+                        Ok(if use_utf8 {
+                            let bytes = utf8_bytes(cx, c);
+                            shash_bytes(&bytes, k)
+                        } else {
+                            scatter_bits(ptrhash(c.as_ref()), k)
+                        })
+                    })?;
+                    mix_key(&mut key, h);
+                }
+            }
+            VECSXP | EXPRSXP => {
+                cx.check_c_stack()?;
+                for i in 0..len {
+                    let h = cx.scope(|cx, inner| {
+                        let elem = inner.capture(cx, |cx, o| cx.altlist_elt(x, i, o))?;
+                        vhash_one_mut(cx, elem, k, use_utf8, use_clo_env, extptr_as_ref)
+                    })?;
+                    mix_key(&mut key, h);
+                }
+            }
+            _ => {
+                return Err(cx.error(&format!("robigo: 'vhash' of ALTREP SEXPTYPE {st} is not implemented yet")));
+            }
+        }
+        return Ok(scatter_bits(key, k));
+    }
+
+    match st {
+        LGLSXP => {
+            let v = x.bind(cx).as_vector::<Lgl>().unwrap();
+            for i in 0..v.len() {
+                let xi = v.get(i).0;
+                mix_key(&mut key, if xi == NA_INTEGER { 2 } else { xi as u32 });
+            }
+        }
+        INTSXP => {
+            let v = x.bind(cx).as_vector::<i32>().unwrap();
+            for i in 0..v.len() {
+                let xi = v.get(i);
+                mix_key(&mut key, if xi == NA_INTEGER { 0 } else { scatter_bits(xi as u32, k) });
+            }
+        }
+        REALSXP => {
+            let v = x.bind(cx).as_vector::<f64>().unwrap();
+            for i in 0..v.len() {
+                let b = real_key(v.get(i));
+                mix_key(&mut key, scatter_bits((b as u32).wrapping_add((b >> 32) as u32), k));
+            }
+        }
+        CPLXSXP => {
+            let v = x.bind(cx).as_vector::<Rcomplex>().unwrap();
+            for i in 0..v.len() {
+                mix_key(&mut key, cplx_hash_bits(v.get(i), k));
+            }
+        }
+        STRSXP => {
+            let v = x.bind(cx).as_vector::<Char<'_>>().unwrap();
+            for i in 0..v.len() {
+                let c = v.get(i);
+                let h = if use_utf8 {
+                    let bytes = utf8_bytes(cx, c);
+                    shash_bytes(&bytes, k)
+                } else {
+                    scatter_bits(ptrhash(c.as_ref()), k)
+                };
+                mix_key(&mut key, h);
+            }
+        }
+        RAWSXP => {
+            let v = x.bind(cx).as_vector::<u8>().unwrap();
+            for i in 0..v.len() {
+                mix_key(&mut key, scatter_bits(v.get(i) as u32, k));
+            }
+        }
+        VECSXP | EXPRSXP => {
+            cx.check_c_stack()?;
+            for i in 0..len {
+                let h = cx.scope(|cx, inner| {
+                    let elem = inner.root(cx, x.bind(cx).as_vector::<Ref<'_>>().unwrap().get(i));
+                    vhash_one_mut(cx, elem, k, use_utf8, use_clo_env, extptr_as_ref)
+                })?;
+                mix_key(&mut key, h);
+            }
+        }
+        LANGSXP | LISTSXP => {
+            cx.check_c_stack()?;
+            cx.scope(|cx, s| {
+                let mut cur = x;
+                loop {
+                    let has_next = cx.scope(|cx, inner| {
+                        let (car, has_next) = {
+                            let v = cur.bind(cx);
+                            let Some(cell) = v.as_cons() else { return Ok(None) };
+                            (inner.root(cx, cell.car()), cell.cdr().as_cons().is_some())
+                        };
+                        let h = vhash_one_mut(cx, car, k, use_utf8, use_clo_env, extptr_as_ref)?;
+                        mix_key(&mut key, h);
+                        Ok(Some(has_next))
+                    })?;
+                    match has_next {
+                        Some(true) => {
+                            let next = cur.bind(cx).as_cons().unwrap().cdr();
+                            cur = s.root(cx, next);
+                        }
+                        _ => break,
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        CLOSXP => {
+            cx.scope(|cx, s| {
+                let (body, clo_env) = {
+                    let v = x.bind(cx);
+                    let View::Closure(c) = v.view() else { unreachable!("robigo: CLOSXP") };
+                    (s.root(cx, crate::bytecode::expr(cx, c.body())), s.root(cx, c.env()))
+                };
+                let hb = vhash_one_mut(cx, body, k, use_utf8, use_clo_env, extptr_as_ref)?;
+                mix_key(&mut key, hb);
+                if use_clo_env {
+                    let he = vhash_one_mut(cx, clo_env, k, use_utf8, use_clo_env, extptr_as_ref)?;
+                    mix_key(&mut key, he);
+                }
+                Ok(())
+            })?;
+        }
+        SYMSXP => {
+            key = key.wrapping_mul(ptrhash(x.bind(cx)));
+            key = key.wrapping_mul(97);
+        }
+        CHARSXP => {
+            if !use_utf8 {
+                key = key.wrapping_mul(ptrhash(x.bind(cx)));
+            }
+            key = key.wrapping_mul(97);
+        }
+        EXTPTRSXP => {
+            let v = x.bind(cx);
+            let View::ExtPtr(p) = v.view() else { unreachable!("robigo: EXTPTRSXP") };
+            let ptr_h = if extptr_as_ref {
+                ptrhash(v)
+            } else {
+                let z = p.addr() as usize as u64;
+                (z as u32) ^ ((z >> 32) as u32)
+            };
+            key ^= ptr_h;
+            key = key.wrapping_mul(97);
+        }
+        _ => {}
+    }
+    Ok(scatter_bits(key, k))
+}
+
 // R: unique.c:hash_identical
-fn hash_identical(cx: &Cx, x: Ref<'_>, k: i32, use_clo_env: bool) -> i32 {
+fn hash_identical(cx: &mut Cx, x: Root<'_>, k: i32, use_clo_env: bool) -> RResult<i32> {
     // using 31 seems to work reasonably
     let k = if k == 0 || k > 31 { 31 } else { k };
-    // Hash strings by UTF-8 content so hashing is deterministic across copies
-    // and GC moves (instead of raw uninterned CHARSXP pointer addresses).
-    let val = vhash_one_impl(cx, x, k, true, use_clo_env, true) as i32;
-    if val == NA_INTEGER {
+    // Hash all strings (including ASCII/bytes) by UTF-8 content so vhash stays
+    // deterministic across copies and robigo's moving GC (uninterned CHARSXPs
+    // do not share stable pointer addresses).
+    let val = vhash_one_mut(cx, x, k, true, use_clo_env, true)? as i32;
+    Ok(if val == NA_INTEGER {
         0
     } else if val < 0 {
         -val
     } else {
         val
-    }
+    })
 }
 
 // R: unique.c:do_vhash
@@ -494,7 +705,6 @@ pub fn do_vhash(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     // names.c arity is -1; GNU R never calls checkArity here and reads missing
     // arguments as R_NilValue.
     let n = args.len();
-    let x = (n >= 1).then(|| args.root(0));
     let k = if n >= 2 && args.get(cx, 1).sexptype() != NILSXP {
         crate::coerce::vector::as_integer_warn(cx, args.root(1))?
     } else {
@@ -505,10 +715,10 @@ pub fn do_vhash(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     } else {
         true
     };
-    let val = match x {
-        Some(xr) => hash_identical(cx, xr.bind(cx), k, use_clo_env),
-        None => hash_identical(cx, cx.nil(), k, use_clo_env),
-    };
+    let val = cx.scope(|cx, s| {
+        let x = if n >= 1 { args.root(0) } else { s.root(cx, cx.nil()) };
+        hash_identical(cx, x, k, use_clo_env)
+    })?;
     cx.build_scalar(out, val)
 }
 
@@ -2733,6 +2943,89 @@ mod tests {
 
             assert_eq!(invoke_vhash(cx, s, &[f1, k31, l_na]).unwrap_err(), "NA in coercion to boolean");
             assert_eq!(invoke_vhash(cx, s, &[f1, k31, l_two]).unwrap_err(), "'length = 2' in coercion to 'logical(1)'");
+        });
+    }
+
+    #[test]
+    fn vhash_shash_sign_extends_utf8_bytes() {
+        // GNU R 4.6.2 unique.c:shash casts signed char `*p` to unsigned int on x86-64 Linux.
+        let e_acute = "é".as_bytes();
+        assert_eq!(shash_bytes(e_acute, 31), 2_133_952_787);
+
+        let mut iso = OwnedIsolate::new();
+        let cx = iso.cx();
+        cx.scope(|cx, s| {
+            let x = mk_str(cx, s, e_acute);
+            // key = 0 + 2*16 + 100*1 = 132; scatter(((132 ^ 2133952787) * 97), 31) = 1743018565
+            assert_eq!(invoke_vhash(cx, s, &[x]).unwrap(), 1_743_018_565);
+        });
+    }
+
+    #[test]
+    fn vhash_handles_altrep_deferred_strings() {
+        let mut iso = OwnedIsolate::new();
+        let cx = iso.cx();
+        cx.scope(|cx, s| {
+            let src3 =
+                s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&[1i32, 2, 3])?.finish().into()))).unwrap();
+            let src4 =
+                s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.alloc_copy(&[1i32, 2, 3, 4])?.finish().into()))).unwrap();
+            let ds3 = s.capture(cx, |cx, o| cx.new_deferred_string(src3, o)).unwrap();
+            let ds4 = s.capture(cx, |cx, o| cx.new_deferred_string(src4, o)).unwrap();
+            let plain3 = s
+                .capture(cx, |cx, o| {
+                    cx.build(o, |cx| {
+                        let mut v = cx.alloc_vector::<Char<'_>>(3)?;
+                        v.set(0, cx.mk_char(b"1", Encoding::Native)?);
+                        v.set(1, cx.mk_char(b"2", Encoding::Native)?);
+                        v.set(2, cx.mk_char(b"3", Encoding::Native)?);
+                        Ok(v.finish().into())
+                    })
+                })
+                .unwrap();
+
+            assert_eq!(invoke_vhash(cx, s, &[ds3]).unwrap(), invoke_vhash(cx, s, &[plain3]).unwrap());
+            assert_ne!(invoke_vhash(cx, s, &[ds3]).unwrap(), invoke_vhash(cx, s, &[ds4]).unwrap());
+
+            let list_of = |cx: &mut Cx, elem: Root<'_>| {
+                s.capture(cx, |cx, o| {
+                    cx.build(o, |cx| {
+                        let mut l = cx.alloc_vector::<Ref<'_>>(1)?;
+                        l.set(0, elem.bind(cx));
+                        Ok(l.finish().into())
+                    })
+                })
+                .unwrap()
+            };
+            let l_ds3 = list_of(cx, ds3);
+            let l_ds4 = list_of(cx, ds4);
+            let l_plain3 = list_of(cx, plain3);
+            assert_eq!(invoke_vhash(cx, s, &[l_ds3]).unwrap(), invoke_vhash(cx, s, &[l_plain3]).unwrap());
+            assert_ne!(invoke_vhash(cx, s, &[l_ds3]).unwrap(), invoke_vhash(cx, s, &[l_ds4]).unwrap());
+        });
+    }
+
+    #[test]
+    fn vhash_checks_c_stack_on_nested_lists() {
+        let mut iso = OwnedIsolate::new();
+        let cx = iso.cx();
+        cx.scope(|cx, s| {
+            let mut cur = s.capture(cx, |cx, o| cx.build_scalar(o, 1i32)).unwrap();
+            for _ in 0..8 {
+                cur = s
+                    .capture(cx, |cx, o| {
+                        cx.build(o, |cx| {
+                            let mut l = cx.alloc_vector::<Ref<'_>>(1)?;
+                            l.set(0, cur.bind(cx));
+                            Ok(l.finish().into())
+                        })
+                    })
+                    .unwrap();
+            }
+            let prev = cx.set_cstack_limit(Some(1));
+            let err = invoke_vhash(cx, s, &[cur]).unwrap_err();
+            cx.set_cstack_limit(prev);
+            assert!(err.contains("C stack usage") && err.contains("too close to the limit"), "unexpected error: {err}");
         });
     }
 }
