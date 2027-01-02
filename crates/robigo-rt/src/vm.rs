@@ -1352,7 +1352,12 @@ fn math1(cx: &mut Cx, act: &mut Act, pc_after: &mut usize) -> RResult<()> {
             && let Some(o) = act.get(i.b).as_object()
             // SAFETY: `o` is a live rooted operand object in `act`.
             && unsafe {
-                o.typ() == REALSXP && !o.is_altrep() && o.std_len() >= crate::native_jit::FUSION_MIN_LEN as isize
+                if o.is_altrep() {
+                    o.is_compact_seq()
+                        && robigo_rtcore::altrep::own::own_len(o) >= crate::native_jit::FUSION_MIN_LEN
+                } else {
+                    o.typ() == REALSXP && o.std_len() >= crate::native_jit::FUSION_MIN_LEN as isize
+                }
             }
         {
             if let Some(next_pc) = crate::native_jit::Active::try_fuse_vec(cx, act, pc)? {
@@ -1447,16 +1452,20 @@ fn slow_builtin(cx: &mut Cx, act: &mut Act, pc_after: &mut usize, n: usize) -> R
     // SAFETY: `pc` is the executing instruction index.
     let i = unsafe { v.at(pc) };
     if matches!(i.op, Op::Arith | Op::Arith1) {
-        let has_long_real = act.get(i.b).as_object().is_some_and(|o| {
-            // SAFETY: `o` is a live rooted operand object in `act`.
-            unsafe { o.typ() == REALSXP && !o.is_altrep() && o.std_len() >= crate::native_jit::FUSION_MIN_LEN as isize }
-        }) || (n == 2
-            && act.get(i.c).as_object().is_some_and(|o| {
+        let is_fusable_vec = |s: Slot| {
+            s.as_object().is_some_and(|o| {
                 // SAFETY: `o` is a live rooted operand object in `act`.
                 unsafe {
-                    o.typ() == REALSXP && !o.is_altrep() && o.std_len() >= crate::native_jit::FUSION_MIN_LEN as isize
+                    if o.is_altrep() {
+                        o.is_compact_seq()
+                            && robigo_rtcore::altrep::own::own_len(o) >= crate::native_jit::FUSION_MIN_LEN
+                    } else {
+                        o.typ() == REALSXP && o.std_len() >= crate::native_jit::FUSION_MIN_LEN as isize
+                    }
                 }
-            }));
+            })
+        };
+        let has_long_real = is_fusable_vec(act.get(i.b)) || (n == 2 && is_fusable_vec(act.get(i.c)));
         if !has_long_real {
             if i.op == Op::Arith && short_vec_arith(cx, act, &i)? {
                 clear_operands(act, &i, pc + 1);

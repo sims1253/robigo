@@ -1883,6 +1883,220 @@ fn single_expression_guarded_vector_fusion_matches_vm_and_preserves_warnings() {
 }
 
 #[test]
+fn single_expression_fusion_handles_compact_seq_unmaterialized_and_materialized() {
+    let mut jit = jit_session(eager_verify_cfg());
+    let mut vm = jit_session(Config::disabled());
+
+    let assert_bits_eq = |jv: &Val, vv: &Val, label: &str| match (jv, vv) {
+        (Val::Real(ja), Val::Real(va)) => {
+            assert_eq!(ja.len(), va.len(), "{label}: length mismatch");
+            for (idx, (a, b)) in ja.iter().zip(va.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "{label}: bit mismatch at {idx}: jit={a} ({:#x}) vs vm={b} ({:#x})",
+                    a.to_bits(),
+                    b.to_bits()
+                );
+            }
+        }
+        _ => panic!("{label}: expected Real vectors, got jit={jv:?}, vm={vv:?}"),
+    };
+
+    // Note: the test harness overrides `:` with a plain-vector stub, so bind
+    // real CompactIntseq & CompactRealseq objects via `cx.compact_intrange`
+    // alongside `seq_len` / `seq_along` (which produce real CompactSeqs in R).
+    let install_seqs = |sess: &mut Session| {
+        let cx = sess.cx();
+        cx.scope(|cx, s| {
+            let g = s.root(cx, cx.global_env());
+            let defs: &[(&[u8], i64, i64)] = &[
+                (b"cs_asc", 1, 100),
+                (b"cs_desc", 100, 1),
+                (b"cs_real_asc", 2_147_483_640, 2_147_483_740),
+                (b"cs_real_desc", 2_147_483_740, 2_147_483_640),
+                (b"cs_mat_int", 1, 100),
+                (b"cs_mat_real", 2_147_483_640, 2_147_483_740),
+            ];
+            for &(name, a, b) in defs {
+                let sym = s.root(cx, cx.install(name).unwrap().as_ref());
+                let val = s.capture(cx, |cx, o| cx.compact_intrange(a, b, o)).unwrap();
+                assert!(val.bind(cx).is_compact_seq(), "expected CompactSeq for {}", String::from_utf8_lossy(name));
+                cx.define_var(sym, val, g).unwrap();
+            }
+            let sym_one = s.root(cx, cx.install(b"cs_one").unwrap().as_ref());
+            let val_one = s.capture(cx, |cx, o| cx.compact_intrange(1, 1, o)).unwrap();
+            cx.define_var(sym_one, val_one, g).unwrap();
+        });
+    };
+    install_seqs(&mut jit);
+    install_seqs(&mut vm);
+
+    // Unmaterialized CompactIntseq & CompactRealseq cases: ascending, descending,
+    // seq_len, seq_along, runtime scalar (churn.R pattern), two compact seqs,
+    // sqrt, CompactRealseq past INT_MAX, and length-1 compact seq scalar.
+    let cases = [
+        (
+            "intseq_const_scalar",
+            r#"
+                f1 <- function(x) x * 0.5 + 3
+                f1(cs_asc)
+            "#,
+        ),
+        (
+            "intseq_neg_step_and_runtime_scalar",
+            r#"
+                f2 <- function(x, k) x * 0.5 + k
+                f2(cs_desc, 7L)
+            "#,
+        ),
+        (
+            "intseq_seq_len_and_seq_along",
+            r#"
+                f3 <- function(x) {
+                    s1 <- seq_len(128L)
+                    s2 <- seq_along(x)
+                    (s1 * 0.25 + s2) / 2 + 1
+                }
+                f3(seq_len(128L))
+            "#,
+        ),
+        (
+            "intseq_two_seqs_mixed_with_real",
+            r#"
+                f4 <- function(a, b, r) { a; b; r * 0.5 + a - b }
+                f4(cs_asc, cs_desc, as.double(seq_len(100L)))
+            "#,
+        ),
+        (
+            "intseq_sqrt_and_div",
+            r#"
+                f5 <- function(a, b) { a; b / 4L + sqrt(a) }
+                f5(cs_asc, cs_desc)
+            "#,
+        ),
+        (
+            "realseq_asc_and_desc",
+            r#"
+                f6 <- function(a, b) {
+                    u <- a * 0.5 + 1
+                    v <- b - 2147483640 + 0.25
+                    u + v
+                }
+                f6(cs_real_asc, cs_real_desc)
+            "#,
+        ),
+        (
+            "length_one_compact_seq_scalar",
+            r#"
+                f7 <- function(a, s) { s; a * 0.5 + s }
+                f7(cs_asc, cs_one)
+            "#,
+        ),
+    ];
+
+    for (label, script) in cases {
+        let before = native_jit::stats(jit.cx()).fused_entries;
+        let jv = jit.val(script);
+        let vv = vm.val(script);
+        assert_bits_eq(&jv, &vv, label);
+        let after = native_jit::stats(jit.cx()).fused_entries;
+        assert!(after > before, "{label}: expected fused kernel to run (before={before}, after={after})");
+        jit.cx().scope(|cx, s| {
+            let g = s.root(cx, cx.global_env());
+            for name in [b"cs_asc".as_slice(), b"cs_desc", b"cs_real_asc", b"cs_real_desc"] {
+                let sym = s.root(cx, cx.install(name).unwrap().as_ref());
+                let o = s.out(cx);
+                let r = o.root();
+                cx.find_var(sym, g, o).unwrap();
+                assert!(
+                    !r.bind(cx).own_is_expanded(),
+                    "{label}: {} must stay unmaterialized after fused execution",
+                    String::from_utf8_lossy(name)
+                );
+            }
+        });
+    }
+
+    // Edge cases that must match VM cleanly without miscompiling:
+    // empty compact seq, length-1 only, integer-only ops (must stay INTSXP!),
+    // and attributed compact seq.
+    let edge_cases = [
+        ("empty_seq", "seq_len(0L) * 0.5 + 1"),
+        ("len1_only", "cs_one * 0.5 + 3"),
+        ("int_plus_int", "f_ii <- function(x) x + 1L + 2L; list(.Internal(typeof(f_ii(cs_asc))), f_ii(cs_asc))"),
+        ("int_unary_neg", "f_neg <- function(x) -(x + 1L); list(.Internal(typeof(f_neg(cs_asc))), f_neg(cs_asc))"),
+        ("int_abs", "f_abs <- function(x) abs(x); list(.Internal(typeof(f_abs(cs_asc))), f_abs(cs_asc))"),
+        ("attributed_seq", "f_attr <- function(x) { attr(x, 'foo') <- 99; x * 0.5 + 1 }; attr(f_attr(cs_asc), 'foo')"),
+    ];
+    for (label, script) in edge_cases {
+        assert_eq!(jit.val(script), vm.val(script), "edge case {label} mismatch");
+    }
+
+    // Materialized CompactIntseq and CompactRealseq (simulating C DATAPTR writes
+    // per tests/rt/capi/compact-seq.R:41-48, including NA_INTEGER -> NA_REAL).
+    let setup_mat = |sess: &mut Session| {
+        sess.run(
+            r#"
+            f_mat_int <- function(x) x * 0.5 + 3
+            f_mat_real <- function(x) x * 0.5 - 1073741820
+        "#,
+        )
+        .unwrap();
+        let cx = sess.cx();
+        cx.scope(|cx, s| {
+            let g = s.root(cx, cx.global_env());
+            let sym_i = s.root(cx, cx.install(b"cs_mat_int").unwrap().as_ref());
+            let out_i = s.out(cx);
+            let ri = out_i.root();
+            cx.find_var(sym_i, g, out_i).unwrap();
+            cx.materialize(ri).unwrap();
+            // SAFETY: `cs_mat_int` is a materialized length-100 `CompactIntseq`.
+            unsafe {
+                let d2 = robigo_rtcore::altrep::own::expanded(ri.bind(cx).sexp()).unwrap();
+                let pi = d2.std_data() as *mut i32;
+                *pi.add(0) = 999;
+                *pi.add(5) = robigo_heap::NA_INTEGER;
+                *pi.add(99) = -42;
+            }
+            let sym_r = s.root(cx, cx.install(b"cs_mat_real").unwrap().as_ref());
+            let out_r = s.out(cx);
+            let rr = out_r.root();
+            cx.find_var(sym_r, g, out_r).unwrap();
+            cx.materialize(rr).unwrap();
+            // SAFETY: `cs_mat_real` is a materialized length-101 `CompactRealseq`.
+            unsafe {
+                let d2 = robigo_rtcore::altrep::own::expanded(rr.bind(cx).sexp()).unwrap();
+                let pr = d2.std_data() as *mut f64;
+                *pr.add(0) = 1234.5;
+                *pr.add(5) = robigo_heap::NA_REAL;
+                *pr.add(6) = f64::NAN;
+            }
+        });
+    };
+    setup_mat(&mut jit);
+    setup_mat(&mut vm);
+
+    let before_int = native_jit::stats(jit.cx()).fused_entries;
+    let ji = jit.val("f_mat_int(cs_mat_int)");
+    let vi = vm.val("f_mat_int(cs_mat_int)");
+    assert_bits_eq(&ji, &vi, "materialized_compact_intseq");
+    assert!(
+        native_jit::stats(jit.cx()).fused_entries > before_int,
+        "materialized CompactIntseq should run fused DenseInt32 kernel"
+    );
+
+    let before_real = native_jit::stats(jit.cx()).fused_entries;
+    let jr = jit.val("f_mat_real(cs_mat_real)");
+    let vr = vm.val("f_mat_real(cs_mat_real)");
+    assert_bits_eq(&jr, &vr, "materialized_compact_realseq");
+    assert!(
+        native_jit::stats(jit.cx()).fused_entries > before_real,
+        "materialized CompactRealseq should run fused RealOrScalar kernel"
+    );
+}
+
+#[test]
 fn scalar_builtins_in_local_callees_use_the_current_function() {
     let mut jit = jit_session(eager_verify_cfg());
     let mut vm = jit_session(Config::disabled());

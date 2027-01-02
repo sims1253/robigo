@@ -612,15 +612,16 @@ fn a_full_vector_heap_makes_a_collection_due() {
     c.set_torture(false);
     let v_size = c.heap_sizes().v_size;
     assert_eq!(v_size, (67_108_864 + 1) / 8);
-    // seven 8 MB vectors fit in 64 MB (with what startup took)
-    for _ in 0..7 {
-        c.alloc_vector(REALSXP, 1 << 20).unwrap();
+    // seven 8 MB tranches of medium vectors fit in 64 MB without triggering
+    // the 16 MiB young-large minor-GC trigger
+    for _ in 0..(7 * 256) {
+        c.alloc_vector(REALSXP, 4096).unwrap();
     }
     assert!(!c.gc_due());
     let valloc = c.heap_sizes().vecrecs_in_use;
     assert!(valloc >= 7 << 20);
     c.alloc_vector(REALSXP, 1 << 20).unwrap();
-    assert!(c.gc_due(), "the eighth 8 MB vector makes a collection due");
+    assert!(c.gc_due(), "the eighth 8 MB tranche makes a collection due");
     assert_eq!(c.stats.collections, 0);
     assert_eq!(c.stats.large_while_due, 0, "the request that crossed the trigger was not made while due");
     safepoint(&mut c, &mut ());
@@ -1076,15 +1077,17 @@ fn a_node_limit_refuses_under_cx_and_fails_on_live_nodes() {
 fn alloc_rooted_collects_before_a_request_that_crosses_the_trigger() {
     let mut c = core();
     c.set_torture(false);
-    for _ in 0..7 {
-        c.alloc_vector(REALSXP, 1 << 20).unwrap();
+    // Fill 56 MiB via medium vectors so the R_VSIZE trigger (not young_large)
+    // is what the eighth 8 MiB request crosses.
+    for _ in 0..(7 * 256) {
+        c.alloc_vector(REALSXP, 4096).unwrap();
     }
     assert!(!c.gc_due());
     let before = c.heap_reserved();
     let x = unsafe { c.alloc_rooted(REALSXP, 1 << 20, &mut ()) }.unwrap();
     assert_eq!(c.stats.collections_by_kind[Safepoint::Rooted as usize], 1);
     assert!(!c.gc_due());
-    // the seven garbage vectors' chunks went back before the eighth came
+    // the dead garbage chunks went back before the 8 MiB vector came
     assert!(c.heap_reserved() < before, "{} >= {before}", c.heap_reserved());
     unsafe { assert_eq!(x.std_len(), 1 << 20) };
     // below the trigger it does not collect
@@ -3159,8 +3162,13 @@ fn a_large_frame_collects_first_when_it_would_make_a_collection_due() {
     let r = c.heap_sizes();
     let free = r.v_size - r.vecrecs_in_use;
     assert!(free > need + 100_000);
-    // garbage that leaves 100,000 VECRECs free
-    c.alloc_vector(REALSXP, free - 100_000).unwrap();
+    // garbage (in medium vectors, so young_large stays 0) that leaves 100,000 VECRECs free
+    let mut rem = free - 100_000;
+    while rem > 0 {
+        let step = rem.min(4096);
+        c.alloc_vector(REALSXP, step).unwrap();
+        rem -= step;
+    }
     assert!(!c.gc_due());
     let n0 = c.stats.collections;
     let e = unsafe { c.alloc_slot_frame(32_768, nil) }.expect_err("a collection first");

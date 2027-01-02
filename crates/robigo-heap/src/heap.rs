@@ -328,14 +328,23 @@ pub struct ClassState {
 pub struct Heap {
     pub chunks: Vec<Chunk>,
     pub classes: [ClassState; SIZES.len()],
-    pub empty_pool: Vec<*mut Block>,
+    /// Empty small/medium blocks ready for reuse, paired with whether their
+    /// data pages have already been advised with `MADV_DONTNEED`. Invariant:
+    /// advised blocks form a prefix (`[true]* [false]*`), so hot blocks are
+    /// popped first from the back and each cold block is advised at most once.
+    pub empty_pool: Vec<(*mut Block, bool)>,
     pub min_addr: usize,
     pub max_addr: usize,
     pub reserved: usize,
     pub remembered: *mut Remembered,
     pub refuse_chunks: bool,
     pub young_blocks: Vec<*mut Block>,
-    pub young_large: Vec<usize>,
+    /// Live young large chunks as `(base, chunk_bytes)`.
+    pub young_large: Vec<(usize, usize)>,
+    /// Total chunk bytes currently tracked in `young_large`.
+    pub young_large_bytes: usize,
+    /// Total chunk bytes of live tenured (old / immortal / image) large chunks.
+    pub tenured_large_bytes: usize,
     pub large_cache: HashMap<usize, Vec<Chunk>, BuildFx>,
     pub large_cache_bytes: usize,
     /// Base address of the sole small chunk (if any) that still has unclaimed
@@ -344,8 +353,10 @@ pub struct Heap {
     pub cur_small_chunk: Option<usize>,
 }
 
-pub const LARGE_CACHE_MAX_BYTES: usize = 512 << 20;
-pub const LARGE_CACHE_MAX_CHUNK: usize = 32 << 20;
+pub const LARGE_CACHE_MAX_BYTES: usize = 8 << 20;
+pub const LARGE_CACHE_MAX_CHUNK: usize = 2 << 20;
+/// Empty small/medium blocks kept warm (unadvised) in `empty_pool` (`1 MiB`).
+pub const EMPTY_POOL_HOT_BLOCKS: usize = 16;
 
 impl Default for Heap {
     fn default() -> Self {
@@ -383,6 +394,8 @@ impl Heap {
             remembered: std::ptr::null_mut(),
             young_blocks: Vec::new(),
             young_large: Vec::new(),
+            young_large_bytes: 0,
+            tenured_large_bytes: 0,
             large_cache: HashMap::with_hasher(BuildFx::default()),
             large_cache_bytes: 0,
             cur_small_chunk: None,
@@ -420,6 +433,51 @@ impl Heap {
             }
         }
         self.large_cache_bytes = 0;
+    }
+
+    /// Release physical pages for excess empty blocks beyond
+    /// [`EMPTY_POOL_HOT_BLOCKS`], advising each cold block once while keeping
+    /// the entire `Block` header (`[0, header_end)`) untouched.
+    pub fn advise_empty_pool(&mut self) {
+        let len = self.empty_pool.len();
+        if len <= EMPTY_POOL_HOT_BLOCKS {
+            return;
+        }
+        let page = crate::os::page_size();
+        if page == 0 || !page.is_power_of_two() {
+            return;
+        }
+        let header_end = page.max(DATA_OFF.next_multiple_of(page));
+        if header_end >= BLOCK {
+            return;
+        }
+        let release_len = BLOCK - header_end;
+        let cold_end = len - EMPTY_POOL_HOT_BLOCKS;
+        for (b, advised) in self.empty_pool[..cold_end].iter_mut().rev() {
+            if *advised {
+                break;
+            }
+            // SAFETY: `*b` is a `BLOCK`-aligned empty block (`live_objects == 0`)
+            // in a live chunk; `header_end` is a page multiple `>= DATA_OFF` and
+            // `< BLOCK`, so `[b + header_end, b + BLOCK)` is page-aligned unused
+            // data memory and the entire `Block` header stays intact.
+            unsafe {
+                crate::os::release_pages((*b).cast::<u8>().add(header_end), release_len);
+            }
+            *advised = true;
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn debug_assert_large_accounting(&self) {
+        let young_sum: usize = self.young_large.iter().map(|&(_, sz)| sz).sum();
+        debug_assert_eq!(self.young_large_bytes, young_sum, "robigo: young_large_bytes mismatch");
+        let total_large: usize = self.chunks.iter().filter(|c| c.large).map(|c| c.end - c.base).sum();
+        debug_assert_eq!(
+            self.young_large_bytes + self.tenured_large_bytes,
+            total_large,
+            "robigo: young_large_bytes + tenured_large_bytes != live large chunks"
+        );
     }
 
     /// # Safety
@@ -661,7 +719,7 @@ impl Heap {
                 unsafe { self.track_young_block(found) };
                 continue;
             }
-            if let Some(b) = self.empty_pool.pop() {
+            if let Some((b, _advised)) = self.empty_pool.pop() {
                 // SAFETY: as for the class lists, and a pooled block has no
                 // objects.
                 let bb = unsafe { &mut *b };
@@ -754,9 +812,21 @@ impl Heap {
     }
 
     pub fn try_alloc_large(&mut self, size: usize, cells: usize) -> Option<*mut u8> {
+        self.try_alloc_large_with_gen(size, cells, true)
+    }
+
+    /// Allocate a large chunk directly in the tenured large generation (for
+    /// moving-GC evacuations during a major collection, where `young_large`
+    /// has already been cleared).
+    pub fn try_alloc_large_tenured(&mut self, size: usize, cells: usize) -> Option<*mut u8> {
+        self.try_alloc_large_with_gen(size, cells, false)
+    }
+
+    fn try_alloc_large_with_gen(&mut self, size: usize, cells: usize, young: bool) -> Option<*mut u8> {
         // object header + payload live after a pseudo block header area
         let total_payload = size.checked_add(DATA_OFF)?;
-        let (base, _) = self.try_new_chunk(true, total_payload)?;
+        let (base, idx) = self.try_new_chunk(true, total_payload)?;
+        let total = self.chunks[idx].end - self.chunks[idx].base;
         let base = base as usize;
         // a large chunk has no block header: clear the magic word so
         // per-block bookkeeping never mistakes it for one, and the object's
@@ -767,11 +837,16 @@ impl Heap {
             *(base as *mut u64) = 0;
             *(base as *mut u64).add(1) = 0;
             // +16: generational age for large chunks (0 = fresh, 1 = survived 1 minor GC, 2 = tenured).
-            *(base as *mut u64).add(2) = 0;
+            *(base as *mut u64).add(2) = if young { 0 } else { 2 };
             crate::put_ptr_word((base + REMEMBERED_OFF) as *mut u8, self.remembered.cast());
             *((base + LARGE_CELLS_OFF) as *mut u64) = cells as u64;
         }
-        self.young_large.push(base);
+        if young {
+            self.young_large.push((base, total));
+            self.young_large_bytes += total;
+        } else {
+            self.tenured_large_bytes += total;
+        }
         Some((base + DATA_OFF) as *mut u8)
     }
 
@@ -872,10 +947,14 @@ impl Heap {
     pub fn add_image_chunk(&mut self, c: Chunk) {
         debug_assert!(c.image && c.base.is_multiple_of(BLOCK) && c.end > c.base);
         let idx = self.chunks.partition_point(|ch| ch.base < c.base);
+        let total = c.end - c.base;
+        if c.large {
+            self.tenured_large_bytes += total;
+        }
         self.chunks.insert(idx, c);
         self.min_addr = self.min_addr.min(c.base);
         self.max_addr = self.max_addr.max(c.end);
-        self.reserved += c.end - c.base;
+        self.reserved += total;
     }
 
     #[inline]

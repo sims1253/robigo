@@ -71,20 +71,36 @@ struct AlignedScalar([f64; 4]);
 /// Returns `0` on success, `1` on domain-error NaN / poll bail (run unfused).
 type FusedFn = unsafe extern "C" fn(*mut JitCtx, *mut f64, *const *const f64, *const usize, usize) -> u32;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputKind {
+    /// Plain `REALSXP` vector, materialized `CompactRealseq`, or scalar `f64`
+    /// broadcast (`stride == 8` or `0`).
+    RealOrScalar,
+    /// Unmaterialized `CompactSeq` (`data2 == R_NilValue`), evaluated in-place
+    /// as `first + (i as f64) * inc`; `ptrs[k]` points to `[first, inc]`.
+    CompactSeq,
+    /// Materialized `CompactIntseq` (`data2` is a standard `INTSXP`);
+    /// `ptrs[k]` points to `i32` elements (`stride == 4`) converted to `f64`
+    /// with `NA_INTEGER -> NA_REAL`.
+    DenseInt32,
+}
+
 #[derive(Clone, Copy, Debug)]
 enum FusionInput {
     /// Already-evaluated VM register `r` live before `start_pc`.
     EntryReg(Reg),
     /// Variable loaded by `Op::GetVar` inside `(start_pc + 1)..=end_pc`.
     Var { sym: Sexp, slot: u16 },
+    /// Constant-pool vector (e.g. constant-folded `CompactSeq` from `Op::LdConst`).
+    Const(u16),
 }
 
 #[derive(Clone, Copy, Debug)]
 enum FusedNode {
     /// Input slot `0..inputs.len()`.
     Input(u16),
-    /// Constant `f64` literal.
-    Const(f64),
+    /// Constant `f64` literal (with whether the R constant was `REALSXP`).
+    Const { val: f64, is_real: bool },
     /// Binary arithmetic (`PLUSOP`, `MINUSOP`, `TIMESOP`, `DIVOP`, `POWOP`).
     Bin { op: u8, lhs: u16, rhs: u16 },
     /// Unary negation `-x`.
@@ -115,7 +131,10 @@ pub(crate) struct CompiledFusion {
     meta_idx: u32,
     end_pc: usize,
     out_reg: Reg,
+    root_node: u16,
     inputs: Vec<FusionInput>,
+    input_kinds: Vec<InputKind>,
+    nodes: Vec<FusedNode>,
     base_guards: Vec<Sexp>,
     cleared_regs: Vec<Reg>,
     tick_count: i32,
@@ -127,17 +146,18 @@ pub(crate) enum FusedEntry {
     Rejected,
 }
 
-/// Inspect a `Slot` as either a plain attribute-free `REALSXP` vector of length
-/// `>= 1` or a plain numeric/logical scalar convertible to `f64`.
+/// Inspect a `Slot` as either a plain attribute-free `REALSXP` vector, an
+/// attribute-free `CompactSeq` (unmaterialized or materialized), or a plain
+/// numeric/logical scalar convertible to `f64`.
 ///
 /// # Safety
 /// Any object inside `slot` is a live object of this isolate.
 unsafe fn classify_slot(slot: Slot) -> Option<OperandVal> {
     match slot.tag() {
-        Tag::Real => Some(OperandVal::Scalar(slot.as_real().unwrap())),
+        Tag::Real => Some(OperandVal::Scalar { val: slot.as_real().unwrap(), is_real: true }),
         Tag::Int | Tag::Logical => {
             let i = slot.as_int().unwrap();
-            Some(OperandVal::Scalar(if i == NA_INTEGER { NA_REAL } else { i as f64 }))
+            Some(OperandVal::Scalar { val: if i == NA_INTEGER { NA_REAL } else { i as f64 }, is_real: false })
         }
         Tag::Object => {
             let x = slot.as_object()?;
@@ -150,20 +170,100 @@ unsafe fn classify_slot(slot: Slot) -> Option<OperandVal> {
 
 #[derive(Clone, Copy)]
 enum OperandVal {
-    Scalar(f64),
+    Scalar { val: f64, is_real: bool },
     VecReal(usize),
+    CompactSeq { len: usize, first: f64, inc: f64, is_real: bool },
+    VecInt32(usize),
 }
 
-/// Classify a live `Sexp` as a plain attribute-free `REALSXP` vector (len >= 1)
-/// or plain scalar (`REALSXP`/`INTSXP`/`LGLSXP`, len == 1).
+impl OperandVal {
+    #[inline]
+    fn vec_len(self) -> Option<usize> {
+        match self {
+            OperandVal::Scalar { .. } => None,
+            OperandVal::VecReal(len) | OperandVal::CompactSeq { len, .. } | OperandVal::VecInt32(len) => Some(len),
+        }
+    }
+
+    #[inline]
+    fn is_real(self) -> bool {
+        match self {
+            OperandVal::Scalar { is_real, .. } | OperandVal::CompactSeq { is_real, .. } => is_real,
+            OperandVal::VecReal(_) => true,
+            OperandVal::VecInt32(_) => false,
+        }
+    }
+
+    #[inline]
+    fn input_kind(self) -> InputKind {
+        match self {
+            OperandVal::Scalar { .. } | OperandVal::VecReal(_) => InputKind::RealOrScalar,
+            OperandVal::CompactSeq { .. } => InputKind::CompactSeq,
+            OperandVal::VecInt32(_) => InputKind::DenseInt32,
+        }
+    }
+}
+
+/// Classify a live `Sexp` as a plain attribute-free `REALSXP` vector, an
+/// attribute-free `CompactSeq` (`INTSXP` or `REALSXP`, materialized or not),
+/// or a plain scalar (`REALSXP`/`INTSXP`/`LGLSXP`, len == 1).
 ///
 /// # Safety
 /// `x` is a live object of this isolate.
 unsafe fn classify_sexp(x: Sexp) -> Option<OperandVal> {
     // SAFETY: caller's contract.
     unsafe {
-        if x.is_altrep() || x.has_flag(flags::EXTDATA) || x.is_object() || x.attrib_raw().typ() != NILSXP {
+        if x.has_flag(flags::EXTDATA) || x.is_object() || x.attrib_raw().typ() != NILSXP {
             return None;
+        }
+        if x.is_altrep() {
+            if !x.is_compact_seq() {
+                return None;
+            }
+            let typ = x.typ();
+            if !matches!(typ, INTSXP | REALSXP) {
+                return None;
+            }
+            let is_real = typ == REALSXP;
+            if let Some(data2) = robigo_rtcore::altrep::own::expanded(x) {
+                if data2.is_altrep() || data2.has_flag(flags::EXTDATA) {
+                    return None;
+                }
+                let len = data2.std_len() as usize;
+                if len == 0 {
+                    return None;
+                }
+                return match data2.typ() {
+                    REALSXP => {
+                        if len == 1 {
+                            Some(OperandVal::Scalar { val: *(data2.std_data() as *const f64), is_real: true })
+                        } else {
+                            Some(OperandVal::VecReal(len))
+                        }
+                    }
+                    INTSXP => {
+                        if len == 1 {
+                            let i = *(data2.std_data() as *const i32);
+                            Some(OperandVal::Scalar {
+                                val: if i == NA_INTEGER { NA_REAL } else { i as f64 },
+                                is_real: false,
+                            })
+                        } else {
+                            Some(OperandVal::VecInt32(len))
+                        }
+                    }
+                    _ => None,
+                };
+            }
+            let (len, first, inc) = robigo_rtcore::altrep::own::compact_info(x);
+            if len == 0 {
+                return None;
+            }
+            if len == 1 {
+                let val = if is_real { first + inc * 0.0 } else { first };
+                return Some(OperandVal::Scalar { val, is_real });
+            }
+            return Some(OperandVal::CompactSeq { len, first, inc, is_real });
         }
         match x.typ() {
             REALSXP => {
@@ -171,23 +271,57 @@ unsafe fn classify_sexp(x: Sexp) -> Option<OperandVal> {
                 if len == 0 {
                     None
                 } else if len == 1 {
-                    Some(OperandVal::Scalar(*(x.std_data() as *const f64)))
+                    Some(OperandVal::Scalar { val: *(x.std_data() as *const f64), is_real: true })
                 } else {
                     Some(OperandVal::VecReal(len))
                 }
             }
             INTSXP | LGLSXP if x.std_len() == 1 => {
                 let i = *(x.std_data() as *const i32);
-                Some(OperandVal::Scalar(if i == NA_INTEGER { NA_REAL } else { i as f64 }))
+                Some(OperandVal::Scalar { val: if i == NA_INTEGER { NA_REAL } else { i as f64 }, is_real: false })
             }
             _ => None,
         }
     }
 }
 
+/// Verify that every arithmetic/math op in `nodes` and the final `root_node`
+/// evaluates to `REALSXP` under R's type rules (so no `INTSXP`-producing op or
+/// 32-bit integer overflow can be miscompiled as `f64`).
+fn all_ops_produce_real(nodes: &[FusedNode], root_node: u16, input_is_real: &[bool]) -> bool {
+    let mut is_real = [false; 256];
+    if nodes.len() > is_real.len() || (root_node as usize) >= nodes.len() {
+        return false;
+    }
+    for (ni, &node) in nodes.iter().enumerate() {
+        let r = match node {
+            FusedNode::Input(ii) => input_is_real[ii as usize],
+            FusedNode::Const { is_real, .. } => is_real,
+            FusedNode::Bin { op, lhs, rhs } => {
+                if op == DIVOP {
+                    true
+                } else if is_real[lhs as usize] || is_real[rhs as usize] {
+                    true
+                } else {
+                    return false;
+                }
+            }
+            FusedNode::Neg(arg) | FusedNode::Abs(arg) => {
+                if !is_real[arg as usize] {
+                    return false;
+                }
+                is_real[arg as usize]
+            }
+            FusedNode::Trunc(_) | FusedNode::Sqrt(_) => true,
+        };
+        is_real[ni] = r;
+    }
+    is_real[root_node as usize]
+}
+
 /// Fast pre-filter: check whether `start_pc` currently has a large plain
-/// attribute-free `REALSXP` operand (`len >= FUSION_MIN_LEN`) before touching
-/// `Engine` or analyzing the bytecode.
+/// attribute-free `REALSXP` or `CompactSeq` operand (`len >= FUSION_MIN_LEN`)
+/// before touching `Engine` or analyzing the bytecode.
 fn quick_vec_len(cx: &Cx, act: &Act, v: &View, start_pc: usize) -> Option<usize> {
     // SAFETY: `start_pc < v.nins`.
     let ins = unsafe { v.at(start_pc) };
@@ -201,36 +335,33 @@ fn quick_vec_len(cx: &Cx, act: &Act, v: &View, start_pc: usize) -> Option<usize>
             let a = unsafe { classify_slot(act.get(ins.b)) }?;
             // SAFETY: activation registers are live and rooted.
             let b = unsafe { classify_slot(act.get(ins.c)) }?;
-            match (a, b) {
-                (OperandVal::VecReal(la), OperandVal::VecReal(lb)) if la == lb && la >= FUSION_MIN_LEN => Some(la),
-                (OperandVal::VecReal(len), OperandVal::Scalar(_))
-                | (OperandVal::Scalar(_), OperandVal::VecReal(len))
-                    if len >= FUSION_MIN_LEN =>
-                {
-                    Some(len)
-                }
+            if op != DIVOP && !a.is_real() && !b.is_real() {
+                return None;
+            }
+            match (a.vec_len(), b.vec_len()) {
+                (Some(la), Some(lb)) if la == lb && la >= FUSION_MIN_LEN => Some(la),
+                (Some(len), None) | (None, Some(len)) if len >= FUSION_MIN_LEN => Some(len),
                 _ => None,
             }
         }
         Op::Arith1 => {
-            if !matches!(ins.g as u8, PLUSOP | MINUSOP) {
+            let op = ins.g as u8;
+            if !matches!(op, PLUSOP | MINUSOP) {
                 return None;
             }
             // SAFETY: activation register is live and rooted.
-            match unsafe { classify_slot(act.get(ins.b)) } {
-                Some(OperandVal::VecReal(len)) if len >= FUSION_MIN_LEN => Some(len),
-                _ => None,
+            let a = unsafe { classify_slot(act.get(ins.b)) }?;
+            if op == MINUSOP && !a.is_real() {
+                return None;
             }
+            a.vec_len().filter(|&len| len >= FUSION_MIN_LEN)
         }
         Op::Math1 => {
             if ins.c != 1 || ins.g != MATH_SQRT {
                 return None;
             }
             // SAFETY: activation register is live and rooted.
-            match unsafe { classify_slot(act.get(ins.b)) } {
-                Some(OperandVal::VecReal(len)) if len >= FUSION_MIN_LEN => Some(len),
-                _ => None,
-            }
+            unsafe { classify_slot(act.get(ins.b)) }?.vec_len().filter(|&len| len >= FUSION_MIN_LEN)
         }
         Op::CallBuiltin => {
             if ins.c != 1 || ins.fl & F_NAMES != 0 {
@@ -244,10 +375,11 @@ fn quick_vec_len(cx: &Cx, act: &Act, v: &View, start_pc: usize) -> Option<usize>
                 return None;
             }
             // SAFETY: activation register is live and rooted.
-            match unsafe { classify_slot(act.get(ins.b)) } {
-                Some(OperandVal::VecReal(len)) if len >= FUSION_MIN_LEN => Some(len),
-                _ => None,
+            let a = unsafe { classify_slot(act.get(ins.b)) }?;
+            if name == "abs" && !a.is_real() {
+                return None;
             }
+            a.vec_len().filter(|&len| len >= FUSION_MIN_LEN)
         }
         _ => None,
     }
@@ -345,6 +477,7 @@ pub(crate) fn try_fuse_vec(cx: &mut Cx, act: &mut Act, start_pc: usize) -> RResu
         // (avoids compiling kernels for attributed/matrix or length-mismatched
         // expressions that would immediately bail on every invocation).
         let mut pre_scalars = [AlignedScalar([0.0f64; 4]); MAX_FUSED_INPUTS];
+        let mut pre_kinds = [InputKind::RealOrScalar; MAX_FUSED_INPUTS];
         let mut pre_is_vec = [false; MAX_FUSED_INPUTS];
         if !validate_fusion_operands(
             cx,
@@ -352,9 +485,13 @@ pub(crate) fn try_fuse_vec(cx: &mut Cx, act: &mut Act, start_pc: usize) -> RResu
             v,
             &plan.base_guards,
             &plan.inputs,
+            &plan.nodes,
+            plan.root_node,
+            None,
             vec_len,
             is_slot_frame,
             &mut pre_scalars,
+            &mut pre_kinds,
             &mut pre_is_vec,
         ) {
             st.native_hot.reject(hot_key);
@@ -365,6 +502,7 @@ pub(crate) fn try_fuse_vec(cx: &mut Cx, act: &mut Act, start_pc: usize) -> RResu
             }
             return Ok(None);
         }
+        let input_kinds: Vec<InputKind> = pre_kinds[..plan.inputs.len()].to_vec();
         ensure_engine(cx);
         let compiled = {
             let eng = cx.ext::<super::Engine>().expect("robigo: native JIT engine");
@@ -374,7 +512,7 @@ pub(crate) fn try_fuse_vec(cx: &mut Cx, act: &mut Act, start_pc: usize) -> RResu
                 super::engine::PrepareOutcome::Proceed => {}
                 super::engine::PrepareOutcome::Deferred => return Ok(None),
             }
-            match compile_fusion(&mut inner, cx, v, &plan, cfg) {
+            match compile_fusion(&mut inner, cx, v, &plan, &input_kinds, cfg) {
                 Some(cf) => {
                     inner.stats.fused_compiled += 1;
                     if cfg.trace {
@@ -459,7 +597,7 @@ fn analyze_fusion(cx: &Cx, v: &View, start_pc: usize, is_slot_frame: bool) -> Op
     // `start_pc` (when `start_pc` is not a jump target) so entry constants become
     // `FusedNode::Const` and entry `GetVar` registers deduplicate with later
     // `GetVar`s of the same variable inside `start_pc..=end_pc`.
-    let mut pre_const: Vec<Option<f64>> = vec![None; v.nregs];
+    let mut pre_const: Vec<Option<(f64, bool)>> = vec![None; v.nregs];
     let mut pre_var: Vec<Option<(Sexp, u16)>> = vec![None; v.nregs];
     let pre_targets = collect_jump_targets(v, start_pc.saturating_sub(3), start_pc + 1);
     let mut pre_pc = start_pc;
@@ -489,18 +627,18 @@ fn analyze_fusion(cx: &Cx, v: &View, start_pc: usize, is_slot_frame: bool) -> Op
                     };
                     if is_plain {
                         // SAFETY: verified inline length-1 Real/Int/Lgl above.
-                        let d = unsafe {
+                        let (d, is_real) = unsafe {
                             let p = k.inline_data();
                             match k.typ() {
-                                REALSXP => *(p as *const f64),
+                                REALSXP => (*(p as *const f64), true),
                                 INTSXP | LGLSXP => {
                                     let iv = *(p as *const i32);
-                                    if iv == NA_INTEGER { NA_REAL } else { iv as f64 }
+                                    (if iv == NA_INTEGER { NA_REAL } else { iv as f64 }, false)
                                 }
                                 _ => unreachable!(),
                             }
                         };
-                        pre_const[dst] = Some(d);
+                        pre_const[dst] = Some((d, is_real));
                     }
                 }
             }
@@ -560,6 +698,26 @@ fn analyze_fusion(cx: &Cx, v: &View, start_pc: usize, is_slot_frame: bool) -> Op
             Some(ni)
         };
 
+    let add_const_input = |kidx: u16, inputs: &mut Vec<FusionInput>, nodes: &mut Vec<FusedNode>| -> Option<u16> {
+        for (idx, inp) in inputs.iter().enumerate() {
+            if matches!(inp, FusionInput::Const(ci) if *ci == kidx) {
+                for (ni, nd) in nodes.iter().enumerate() {
+                    if matches!(nd, FusedNode::Input(ii) if *ii == idx as u16) {
+                        return Some(ni as u16);
+                    }
+                }
+            }
+        }
+        if inputs.len() >= MAX_FUSED_INPUTS {
+            return None;
+        }
+        let ii = inputs.len() as u16;
+        inputs.push(FusionInput::Const(kidx));
+        let ni = nodes.len() as u16;
+        nodes.push(FusedNode::Input(ii));
+        Some(ni)
+    };
+
     let read_operand = |r: Reg,
                         reg_node: &[Option<u16>],
                         reg_dirty: &[bool],
@@ -569,9 +727,9 @@ fn analyze_fusion(cx: &Cx, v: &View, start_pc: usize, is_slot_frame: bool) -> Op
         if let Some(n) = reg_node[r as usize] {
             Some(n)
         } else if !reg_dirty[r as usize] {
-            if let Some(d) = pre_const[r as usize] {
+            if let Some((val, is_real)) = pre_const[r as usize] {
                 let ni = nodes.len() as u16;
-                nodes.push(FusedNode::Const(d));
+                nodes.push(FusedNode::Const { val, is_real });
                 return Some(ni);
             }
             if let Some((sym, slot)) = pre_var[r as usize] {
@@ -648,33 +806,48 @@ fn analyze_fusion(cx: &Cx, v: &View, start_pc: usize, is_slot_frame: bool) -> Op
                 // SAFETY: constant pool entry.
                 let k = unsafe { v.k(ins.e) };
                 // SAFETY: `k` is a live constant.
-                let is_plain = unsafe {
+                let is_plain_scalar = unsafe {
                     matches!(k.typ(), REALSXP | INTSXP | LGLSXP)
                         && !k.is_altrep()
                         && !k.has_flag(robigo_heap::flags::EXTDATA)
                         && k.std_len() == 1
                         && k.attrib_raw().typ() == NILSXP
                 };
-                if !is_plain {
+                // SAFETY: `k` is a live constant pool entry.
+                let is_compact_seq = unsafe {
+                    k.is_compact_seq()
+                        && !k.has_flag(robigo_heap::flags::EXTDATA)
+                        && !k.is_object()
+                        && k.attrib_raw().typ() == NILSXP
+                };
+                if is_plain_scalar {
+                    // SAFETY: verified inline length-1 Real/Int/Lgl above.
+                    let (val, is_real) = unsafe {
+                        let p = k.inline_data();
+                        match k.typ() {
+                            REALSXP => (*(p as *const f64), true),
+                            INTSXP | LGLSXP => {
+                                let iv = *(p as *const i32);
+                                (if iv == NA_INTEGER { NA_REAL } else { iv as f64 }, false)
+                            }
+                            _ => break,
+                        }
+                    };
+                    let ni = nodes.len() as u16;
+                    nodes.push(FusedNode::Const { val, is_real });
+                    reg_node[ins.a as usize] = Some(ni);
+                    reg_dirty[ins.a as usize] = true;
+                    reg_cleared[ins.a as usize] = false;
+                } else if is_compact_seq {
+                    let Some(ni) = add_const_input(ins.e, &mut inputs, &mut nodes) else {
+                        break;
+                    };
+                    reg_node[ins.a as usize] = Some(ni);
+                    reg_dirty[ins.a as usize] = true;
+                    reg_cleared[ins.a as usize] = false;
+                } else {
                     break;
                 }
-                // SAFETY: verified inline length-1 Real/Int/Lgl above.
-                let d = unsafe {
-                    let p = k.inline_data();
-                    match k.typ() {
-                        REALSXP => *(p as *const f64),
-                        INTSXP | LGLSXP => {
-                            let iv = *(p as *const i32);
-                            if iv == NA_INTEGER { NA_REAL } else { iv as f64 }
-                        }
-                        _ => break,
-                    }
-                };
-                let ni = nodes.len() as u16;
-                nodes.push(FusedNode::Const(d));
-                reg_node[ins.a as usize] = Some(ni);
-                reg_dirty[ins.a as usize] = true;
-                reg_cleared[ins.a as usize] = false;
             }
             Op::Arith => {
                 let op = ins.g as u8;
@@ -856,6 +1029,7 @@ fn compile_fusion(
     cx: &Cx,
     v: &View,
     plan: &FusionPlan,
+    input_kinds: &[InputKind],
     cfg: super::Config,
 ) -> Option<CompiledFusion> {
     let gen_id = inner.active_gen_id();
@@ -881,7 +1055,10 @@ fn compile_fusion(
 
     let poll_id = inner.helpers().interrupt_check;
     let poll_ref = inner.active_gen.module.as_mut().unwrap().declare_func_in_func(poll_id, &mut inner.cl_ctx.func);
-    let use_simd = cfg!(target_arch = "x86_64") && !plan.nodes.iter().any(|n| matches!(n, FusedNode::Trunc(_)));
+    let has_dense_i32 = input_kinds.contains(&InputKind::DenseInt32);
+    let has_compact = input_kinds.contains(&InputKind::CompactSeq);
+    let use_simd =
+        cfg!(target_arch = "x86_64") && !has_dense_i32 && !plan.nodes.iter().any(|n| matches!(n, FusedNode::Trunc(_)));
 
     {
         let mut fb = FunctionBuilder::new(&mut inner.cl_ctx.func, &mut inner.builder_ctx);
@@ -905,11 +1082,19 @@ fn compile_fusion(
         let n_inputs = plan.inputs.len();
         let mut in_bases: Vec<CValue> = Vec::with_capacity(n_inputs);
         let mut in_strides: Vec<CValue> = Vec::with_capacity(n_inputs);
+        let mut compact_scalar: Vec<Option<(CValue, CValue)>> = vec![None; n_inputs];
         let ptr_size = ptr_ty.bytes() as i32;
         for k in 0..n_inputs {
             let off = (k as i32) * ptr_size;
-            in_bases.push(fb.ins().load(ptr_ty, MemFlagsData::trusted(), ptrs_arr, off));
-            in_strides.push(fb.ins().load(ptr_ty, MemFlagsData::trusted(), strides_arr, off));
+            let base = fb.ins().load(ptr_ty, MemFlagsData::trusted(), ptrs_arr, off);
+            let stride = fb.ins().load(ptr_ty, MemFlagsData::trusted(), strides_arr, off);
+            in_bases.push(base);
+            in_strides.push(stride);
+            if input_kinds[k] == InputKind::CompactSeq {
+                let first = fb.ins().load(types::F64, MemFlagsData::trusted(), base, 0);
+                let inc = fb.ins().load(types::F64, MemFlagsData::trusted(), base, 8);
+                compact_scalar[k] = Some((first, inc));
+            }
         }
 
         // Tail scalar loop params: `(i, out_cur, in_cur[0..n_inputs])`.
@@ -933,11 +1118,34 @@ fn compile_fusion(
             let zero_v = fb.ins().splat(types::F64X2, zero_f64);
             let mut const_vecs: Vec<Option<CValue>> = vec![None; plan.nodes.len()];
             for (ni, &node) in plan.nodes.iter().enumerate() {
-                if let FusedNode::Const(d) = node {
-                    let s = fb.ins().f64const(d);
+                if let FusedNode::Const { val, .. } = node {
+                    let s = fb.ins().f64const(val);
                     const_vecs[ni] = Some(fb.ins().splat(types::F64X2, s));
                 }
             }
+            let mut compact_vecs: Vec<Option<(CValue, CValue)>> = vec![None; n_inputs];
+            let compact_idx_consts = if has_compact {
+                for k in 0..n_inputs {
+                    if let Some((first, inc)) = compact_scalar[k] {
+                        compact_vecs[k] =
+                            Some((fb.ins().splat(types::F64X2, first), fb.ins().splat(types::F64X2, inc)));
+                    }
+                }
+                let one_f = fb.ins().f64const(1.0);
+                let two_f = fb.ins().f64const(2.0);
+                let four_f = fb.ins().f64const(4.0);
+                let six_f = fb.ins().f64const(6.0);
+                let eight_f = fb.ins().f64const(8.0);
+                Some((
+                    fb.ins().insertlane(zero_v, one_f, 1),
+                    fb.ins().splat(types::F64X2, two_f),
+                    fb.ins().splat(types::F64X2, four_f),
+                    fb.ins().splat(types::F64X2, six_f),
+                    fb.ins().splat(types::F64X2, eight_f),
+                ))
+            } else {
+                None
+            };
 
             let mut all_vec_mask = in_strides[0];
             for &st in &in_strides[1..] {
@@ -987,20 +1195,41 @@ fn compile_fusion(
             let over = fb.ins().icmp(IntCC::UnsignedGreaterThan, chunk_next, av_end_bytes);
             let chunk_end = fb.ins().select(over, av_end_bytes, chunk_next);
             fb.append_block_param(av_inner_hdr, ptr_ty); // byte_off
-            fb.ins().jump(av_inner_hdr, &[outer_boff.into()]);
+            if let Some((idx01_v, _, _, _, _)) = compact_idx_consts {
+                fb.append_block_param(av_inner_hdr, types::F64X2); // [i, i+1]
+                let three_p = fb.ins().iconst(ptr_ty, 3);
+                let outer_elems = fb.ins().ushr(outer_boff, three_p);
+                let outer_f = fb.ins().fcvt_from_sint(types::F64, outer_elems);
+                let outer_splat = fb.ins().splat(types::F64X2, outer_f);
+                let outer_fv = fb.ins().fadd(outer_splat, idx01_v);
+                fb.ins().jump(av_inner_hdr, &[outer_boff.into(), outer_fv.into()]);
+            } else {
+                fb.ins().jump(av_inner_hdr, &[outer_boff.into()]);
+            }
 
             fb.switch_to_block(av_inner_hdr);
             let boff = fb.block_params(av_inner_hdr)[0];
+            let av_idx_v0 = compact_idx_consts.map(|_| fb.block_params(av_inner_hdr)[1]);
             let chunk_done = fb.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, boff, chunk_end);
             fb.ins().brif(chunk_done, av_outer_hdr, &[boff.into()], av_inner_body, &[]);
 
             fb.switch_to_block(av_inner_body);
             // Compute input base + byte_off once per input (4 lanes share offsets 0, 16, 32, 48).
             let mut in_ptrs_cur: Vec<CValue> = Vec::with_capacity(n_inputs);
-            for &b in &in_bases {
-                in_ptrs_cur.push(fb.ins().iadd(b, boff));
+            for (k, &b) in in_bases.iter().enumerate() {
+                if input_kinds[k] == InputKind::CompactSeq {
+                    in_ptrs_cur.push(b);
+                } else {
+                    in_ptrs_cur.push(fb.ins().iadd(b, boff));
+                }
             }
             let out_p_cur = fb.ins().iadd(out_base, boff);
+            let av_idx_lanes = if let (Some(iv0), Some((_, two_v, four_v, six_v, _))) = (av_idx_v0, compact_idx_consts)
+            {
+                Some([iv0, fb.ins().fadd(iv0, two_v), fb.ins().fadd(iv0, four_v), fb.ins().fadd(iv0, six_v)])
+            } else {
+                None
+            };
 
             let mut vlanes: [Vec<CValue>; 4] = [
                 Vec::with_capacity(plan.nodes.len()),
@@ -1013,12 +1242,20 @@ fn compile_fusion(
                 let mut res4 = [zero_v; 4];
                 match node {
                     FusedNode::Input(ii) => {
-                        let p = in_ptrs_cur[ii as usize];
-                        for (l, dst) in res4.iter_mut().enumerate() {
-                            *dst = fb.ins().load(types::F64X2, MemFlagsData::trusted(), p, (l as i32) * 16);
+                        if let Some((first_v, inc_v)) = compact_vecs[ii as usize] {
+                            let idx4 = av_idx_lanes.unwrap();
+                            for (l, dst) in res4.iter_mut().enumerate() {
+                                let prod = fb.ins().fmul(idx4[l], inc_v);
+                                *dst = fb.ins().fadd(first_v, prod);
+                            }
+                        } else {
+                            let p = in_ptrs_cur[ii as usize];
+                            for (l, dst) in res4.iter_mut().enumerate() {
+                                *dst = fb.ins().load(types::F64X2, MemFlagsData::trusted(), p, (l as i32) * 16);
+                            }
                         }
                     }
-                    FusedNode::Const(_) => {
+                    FusedNode::Const { .. } => {
                         let cv = const_vecs[ni].unwrap();
                         res4 = [cv; 4];
                     }
@@ -1074,14 +1311,23 @@ fn compile_fusion(
                 fb.ins().store(MemFlagsData::trusted(), lane_vals[root_ni], out_p_cur, (l as i32) * 16);
             }
             let boff_next = fb.ins().iadd_imm_u(boff, 64);
-            fb.ins().jump(av_inner_hdr, &[boff_next.into()]);
+            if let (Some(iv0), Some((_, _, _, _, eight_v))) = (av_idx_v0, compact_idx_consts) {
+                let iv0_next = fb.ins().fadd(iv0, eight_v);
+                fb.ins().jump(av_inner_hdr, &[boff_next.into(), iv0_next.into()]);
+            } else {
+                fb.ins().jump(av_inner_hdr, &[boff_next.into()]);
+            }
 
             fb.switch_to_block(av_to_tail);
             let mut av_tail_args = Vec::with_capacity(2 + n_inputs);
             av_tail_args.push(av_end_elems.into());
             av_tail_args.push(fb.ins().iadd(out_base, av_end_bytes).into());
-            for &b in &in_bases {
-                av_tail_args.push(fb.ins().iadd(b, av_end_bytes).into());
+            for (k, &b) in in_bases.iter().enumerate() {
+                if input_kinds[k] == InputKind::CompactSeq {
+                    av_tail_args.push(b.into());
+                } else {
+                    av_tail_args.push(fb.ins().iadd(b, av_end_bytes).into());
+                }
             }
             fb.ins().jump(tail_hdr, &av_tail_args);
 
@@ -1102,12 +1348,18 @@ fn compile_fusion(
             for _ in 0..n_inputs {
                 fb.append_block_param(simd_hdr, ptr_ty);
             }
+            if has_compact {
+                fb.append_block_param(simd_hdr, types::F64X2); // [i, i+1]
+            }
 
-            let mut init_args = Vec::with_capacity(2 + n_inputs);
+            let mut init_args = Vec::with_capacity(3 + n_inputs);
             init_args.push(zero_p.into());
             init_args.push(out_base.into());
             for &b in &in_bases {
                 init_args.push(b.into());
+            }
+            if let Some((idx01_v, _, _, _, _)) = compact_idx_consts {
+                init_args.push(idx01_v.into());
             }
             fb.ins().jump(simd_hdr, &init_args);
 
@@ -1115,6 +1367,7 @@ fn compile_fusion(
             let s_idx = fb.block_params(simd_hdr)[0];
             let s_out = fb.block_params(simd_hdr)[1];
             let s_ins: Vec<CValue> = (0..n_inputs).map(|k| fb.block_params(simd_hdr)[2 + k]).collect();
+            let s_idx_v0 = compact_idx_consts.map(|_| fb.block_params(simd_hdr)[2 + n_inputs]);
 
             let s_done = fb.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, s_idx, simd_end);
             let s_check_poll = fb.create_block();
@@ -1141,19 +1394,32 @@ fn compile_fusion(
             fb.ins().brif(need_b, exit_bail, &[], simd_body, &[]);
 
             fb.switch_to_block(simd_body);
+            let s_idx_v1 = if let (Some(iv0), Some((_, two_v, _, _, _))) = (s_idx_v0, compact_idx_consts) {
+                Some(fb.ins().fadd(iv0, two_v))
+            } else {
+                None
+            };
             let mut vals0: Vec<CValue> = Vec::with_capacity(plan.nodes.len());
             let mut vals1: Vec<CValue> = Vec::with_capacity(plan.nodes.len());
             let mut any_sqrt_neg: Option<CValue> = None;
             for (ni, &node) in plan.nodes.iter().enumerate() {
                 let (v0, v1) = match node {
                     FusedNode::Input(ii) => {
-                        let p = s_ins[ii as usize];
-                        (
-                            fb.ins().load(types::F64X2, MemFlagsData::trusted(), p, 0),
-                            fb.ins().load(types::F64X2, MemFlagsData::trusted(), p, 16),
-                        )
+                        if let Some((first_v, inc_v)) = compact_vecs[ii as usize] {
+                            let iv0 = s_idx_v0.unwrap();
+                            let iv1 = s_idx_v1.unwrap();
+                            let p0 = fb.ins().fmul(iv0, inc_v);
+                            let p1 = fb.ins().fmul(iv1, inc_v);
+                            (fb.ins().fadd(first_v, p0), fb.ins().fadd(first_v, p1))
+                        } else {
+                            let p = s_ins[ii as usize];
+                            (
+                                fb.ins().load(types::F64X2, MemFlagsData::trusted(), p, 0),
+                                fb.ins().load(types::F64X2, MemFlagsData::trusted(), p, 16),
+                            )
+                        }
                     }
-                    FusedNode::Const(_) => {
+                    FusedNode::Const { .. } => {
                         let cv = const_vecs[ni].unwrap();
                         (cv, cv)
                     }
@@ -1201,11 +1467,18 @@ fn compile_fusion(
 
             let s_idx_next = fb.ins().iadd_imm_u(s_idx, 4);
             let s_out_next = fb.ins().iadd_imm_u(s_out, 32);
-            let mut next_args = Vec::with_capacity(2 + n_inputs);
+            let mut next_args = Vec::with_capacity(3 + n_inputs);
             next_args.push(s_idx_next.into());
             next_args.push(s_out_next.into());
             for k in 0..n_inputs {
-                next_args.push(fb.ins().iadd(s_ins[k], in_strides4[k]).into());
+                if input_kinds[k] == InputKind::CompactSeq {
+                    next_args.push(s_ins[k].into());
+                } else {
+                    next_args.push(fb.ins().iadd(s_ins[k], in_strides4[k]).into());
+                }
+            }
+            if let (Some(iv0), Some((_, _, four_v, _, _))) = (s_idx_v0, compact_idx_consts) {
+                next_args.push(fb.ins().fadd(iv0, four_v).into());
             }
             fb.ins().jump(simd_hdr, &next_args);
         } else {
@@ -1248,11 +1521,28 @@ fn compile_fusion(
         fb.ins().brif(need_b, exit_bail, &[], tail_body, &[]);
 
         fb.switch_to_block(tail_body);
+        let tail_idx_f = if has_compact { Some(fb.ins().fcvt_from_sint(types::F64, idx)) } else { None };
+        let na_real_c = if has_dense_i32 { Some(fb.ins().f64const(NA_REAL)) } else { None };
         let mut vals: Vec<CValue> = Vec::with_capacity(plan.nodes.len());
         for &node in &plan.nodes {
             let val = match node {
-                FusedNode::Input(ii) => fb.ins().load(types::F64, MemFlagsData::trusted(), in_curs[ii as usize], 0),
-                FusedNode::Const(d) => fb.ins().f64const(d),
+                FusedNode::Input(ii) => match input_kinds[ii as usize] {
+                    InputKind::RealOrScalar => {
+                        fb.ins().load(types::F64, MemFlagsData::trusted(), in_curs[ii as usize], 0)
+                    }
+                    InputKind::CompactSeq => {
+                        let (first, inc) = compact_scalar[ii as usize].unwrap();
+                        let prod = fb.ins().fmul(tail_idx_f.unwrap(), inc);
+                        fb.ins().fadd(first, prod)
+                    }
+                    InputKind::DenseInt32 => {
+                        let iv = fb.ins().load(types::I32, MemFlagsData::trusted(), in_curs[ii as usize], 0);
+                        let is_na = fb.ins().icmp_imm_s(IntCC::Equal, iv, i64::from(NA_INTEGER));
+                        let fv = fb.ins().fcvt_from_sint(types::F64, iv);
+                        fb.ins().select(is_na, na_real_c.unwrap(), fv)
+                    }
+                },
+                FusedNode::Const { val, .. } => fb.ins().f64const(val),
                 FusedNode::Bin { op, lhs, rhs } => {
                     let a = vals[lhs as usize];
                     let b = vals[rhs as usize];
@@ -1313,7 +1603,11 @@ fn compile_fusion(
         next_args.push(idx_next.into());
         next_args.push(out_next.into());
         for k in 0..n_inputs {
-            next_args.push(fb.ins().iadd(in_curs[k], in_strides[k]).into());
+            if input_kinds[k] == InputKind::CompactSeq {
+                next_args.push(in_curs[k].into());
+            } else {
+                next_args.push(fb.ins().iadd(in_curs[k], in_strides[k]).into());
+            }
         }
         fb.ins().jump(tail_hdr, &next_args);
 
@@ -1383,7 +1677,10 @@ fn compile_fusion(
         meta_idx,
         end_pc: plan.end_pc,
         out_reg: plan.out_reg,
+        root_node: plan.root_node,
         inputs: plan.inputs.clone(),
+        input_kinds: input_kinds.to_vec(),
+        nodes: plan.nodes.clone(),
         base_guards: plan.base_guards.clone(),
         cleared_regs: plan.cleared_regs.clone(),
         tick_count: plan.tick_count,
@@ -1392,9 +1689,10 @@ fn compile_fusion(
 }
 
 /// Validate base-builtin guards and all inputs for a fusion plan or compiled
-/// kernel, populating `scalar_buf` and `input_is_vec`. Returns `false` if any
-/// guard fails or any operand is unforced, active, attributed, non-`REALSXP`,
-/// or has a length mismatch (`!= vec_len`).
+/// kernel, populating `scalar_buf`, `input_kinds`, and `input_is_vec`. Returns
+/// `false` if any guard fails, any operand is unforced/active/attributed/wrong
+/// type or length, `expected_kinds` differs, or any op in `nodes` would
+/// produce `INTSXP` instead of `REALSXP`.
 #[allow(clippy::too_many_arguments)]
 fn validate_fusion_operands(
     cx: &Cx,
@@ -1402,9 +1700,13 @@ fn validate_fusion_operands(
     v: &View,
     base_guards: &[Sexp],
     inputs: &[FusionInput],
+    nodes: &[FusedNode],
+    root_node: u16,
+    expected_kinds: Option<&[InputKind]>,
     vec_len: usize,
     is_slot_frame: bool,
     scalar_buf: &mut [AlignedScalar; MAX_FUSED_INPUTS],
+    input_kinds: &mut [InputKind; MAX_FUSED_INPUTS],
     input_is_vec: &mut [bool; MAX_FUSED_INPUTS],
 ) -> bool {
     let rho = act.rho();
@@ -1413,6 +1715,7 @@ fn validate_fusion_operands(
             return false;
         }
     }
+    let mut input_is_real = [false; MAX_FUSED_INPUTS];
     for (k, &inp) in inputs.iter().enumerate() {
         let oval = match inp {
             FusionInput::EntryReg(r) => {
@@ -1439,12 +1742,12 @@ fn validate_fusion_operands(
                     }
                 };
                 match b {
-                    RawBinding::Scalar(Scalar::Real(d)) => OperandVal::Scalar(d),
+                    RawBinding::Scalar(Scalar::Real(d)) => OperandVal::Scalar { val: d, is_real: true },
                     RawBinding::Scalar(Scalar::Int(i)) => {
-                        OperandVal::Scalar(if i == NA_INTEGER { NA_REAL } else { i as f64 })
+                        OperandVal::Scalar { val: if i == NA_INTEGER { NA_REAL } else { i as f64 }, is_real: false }
                     }
                     RawBinding::Scalar(Scalar::Lgl(l)) => {
-                        OperandVal::Scalar(if l.0 == NA_INTEGER { NA_REAL } else { l.0 as f64 })
+                        OperandVal::Scalar { val: if l.0 == NA_INTEGER { NA_REAL } else { l.0 as f64 }, is_real: false }
                     }
                     RawBinding::Forced(x) | RawBinding::Value(x) => {
                         // SAFETY: `x` is a live binding value.
@@ -1458,21 +1761,45 @@ fn validate_fusion_operands(
                     _ => return false,
                 }
             }
+            FusionInput::Const(kidx) => {
+                // SAFETY: constant pool entry of the live code object.
+                let x = unsafe { v.k(kidx) };
+                // SAFETY: `x` is live.
+                let Some(ov) = (unsafe { classify_sexp(x) }) else {
+                    return false;
+                };
+                ov
+            }
         };
+        let kind = oval.input_kind();
+        if let Some(exp) = expected_kinds
+            && exp[k] != kind
+        {
+            return false;
+        }
+        input_kinds[k] = kind;
+        input_is_real[k] = oval.is_real();
         match oval {
-            OperandVal::Scalar(d) => {
-                scalar_buf[k] = AlignedScalar([d, d, d, d]);
+            OperandVal::Scalar { val, .. } => {
+                scalar_buf[k] = AlignedScalar([val, val, val, val]);
                 input_is_vec[k] = false;
             }
-            OperandVal::VecReal(len) => {
+            OperandVal::VecReal(len) | OperandVal::VecInt32(len) => {
                 if len != vec_len {
                     return false;
                 }
                 input_is_vec[k] = true;
             }
+            OperandVal::CompactSeq { len, first, inc, .. } => {
+                if len != vec_len {
+                    return false;
+                }
+                scalar_buf[k] = AlignedScalar([first, inc, 0.0, 0.0]);
+                input_is_vec[k] = true;
+            }
         }
     }
-    true
+    all_ops_produce_real(nodes, root_node, &input_is_real[..inputs.len()])
 }
 
 /// Validate guards & operands, allocate one output `REALSXP`, run the fused
@@ -1490,7 +1817,20 @@ fn run_compiled_fusion(
     let Some(eng) = cx.ext::<super::Engine>() else {
         return Ok(None);
     };
-    let (gen_id, code_ptr, meta_idx, end_pc, out_reg, inputs, base_guards, cleared_regs, tick_count) = {
+    let (
+        gen_id,
+        code_ptr,
+        meta_idx,
+        end_pc,
+        out_reg,
+        root_node,
+        inputs,
+        expected_kinds,
+        nodes,
+        base_guards,
+        cleared_regs,
+        tick_count,
+    ) = {
         let inner = eng.inner.borrow();
         let Some(FusedEntry::Compiled(cf)) = inner.fused_vecs.get(&(stamp, start_pc)) else {
             return Ok(None);
@@ -1501,7 +1841,10 @@ fn run_compiled_fusion(
             cf.meta_idx,
             cf.end_pc,
             cf.out_reg,
+            cf.root_node,
             cf.inputs.clone(),
+            cf.input_kinds.clone(),
+            cf.nodes.clone(),
             cf.base_guards.clone(),
             cf.cleared_regs.clone(),
             cf.tick_count,
@@ -1509,8 +1852,9 @@ fn run_compiled_fusion(
     };
 
     // Validate all inputs BEFORE allocating the output vector (if any binding
-    // is unforced, active, attributed, or wrong length, bail cleanly).
+    // is unforced, active, attributed, wrong kind/type, or wrong length, bail cleanly).
     let mut scalar_buf = [AlignedScalar([0.0f64; 4]); MAX_FUSED_INPUTS];
+    let mut input_kinds = [InputKind::RealOrScalar; MAX_FUSED_INPUTS];
     let mut input_is_vec = [false; MAX_FUSED_INPUTS];
     if !validate_fusion_operands(
         cx,
@@ -1518,28 +1862,45 @@ fn run_compiled_fusion(
         v,
         &base_guards,
         &inputs,
+        &nodes,
+        root_node,
+        Some(&expected_kinds),
         vec_len,
         is_slot_frame,
         &mut scalar_buf,
+        &mut input_kinds,
         &mut input_is_vec,
     ) {
         return Ok(None);
     }
 
     // Allocate the single output `REALSXP` BEFORE deriving raw data pointers
-    // (because `retry_alloc` may trigger a moving GC!).
-    let out_sexp = cx.retry_alloc(|cx| cx.alloc_vector_raw(REALSXP, vec_len))?;
+    // (because allocation may trigger a moving GC!). Requests >= `LARGE` go
+    // through `alloc_vector_rooted_raw` so due/young-large GCs run first.
+    let out_sexp = if vec_len.saturating_mul(8).saturating_add(64) >= robigo_rtcore::LARGE {
+        cx.alloc_vector_rooted_raw(REALSXP, vec_len)?
+    } else {
+        cx.retry_alloc(|cx| cx.alloc_vector_raw(REALSXP, vec_len))?
+    };
 
     // Re-resolve raw data pointers AFTER allocation (safe under moving GC!).
     let rho_post = act.rho();
     // SAFETY: `act.obj(R_CODE)` is rooted across the allocation above.
-    let shape_post = unsafe { View::of(act.obj(crate::ir::R_CODE)) }.shape;
+    let v_post = unsafe { View::of(act.obj(crate::ir::R_CODE)) };
+    let shape_post = v_post.shape;
     let mut ptrs: [*const f64; MAX_FUSED_INPUTS] = [std::ptr::null(); MAX_FUSED_INPUTS];
     let mut strides: [usize; MAX_FUSED_INPUTS] = [0; MAX_FUSED_INPUTS];
     for (k, &inp) in inputs.iter().enumerate() {
         if !input_is_vec[k] {
             ptrs[k] = scalar_buf[k].0.as_ptr();
             strides[k] = 0;
+            continue;
+        }
+        if input_kinds[k] == InputKind::CompactSeq {
+            // `scalar_buf[k]` holds `[first, inc, 0.0, 0.0]`; `strides[k] = 8`
+            // keeps `is_all_vec` true when all inputs are vectors/sequences.
+            ptrs[k] = scalar_buf[k].0.as_ptr();
+            strides[k] = 8;
             continue;
         }
         let sexp = match inp {
@@ -1568,10 +1929,37 @@ fn run_compiled_fusion(
                     _ => return Ok(None),
                 }
             }
+            FusionInput::Const(kidx) => {
+                // SAFETY: constant pool entry of the rooted code object.
+                unsafe { v_post.k(kidx) }
+            }
         };
-        // SAFETY: `sexp` was verified plain non-ALTREP `REALSXP` of length `vec_len`.
-        ptrs[k] = unsafe { sexp.std_data() as *const f64 };
-        strides[k] = 8;
+        // SAFETY: `sexp` was verified above as either a plain `REALSXP` or a
+        // materialized `CompactSeq` (`data2 != R_NilValue`). Never call
+        // `std_data()` on an ALTREP node.
+        let data_sexp = unsafe {
+            if sexp.is_altrep() {
+                let Some(d2) = robigo_rtcore::altrep::own::expanded(sexp) else {
+                    return Ok(None);
+                };
+                d2
+            } else {
+                sexp
+            }
+        };
+        match input_kinds[k] {
+            InputKind::RealOrScalar => {
+                // SAFETY: `data_sexp` is plain non-ALTREP `REALSXP` of length `vec_len`.
+                ptrs[k] = unsafe { data_sexp.std_data() as *const f64 };
+                strides[k] = 8;
+            }
+            InputKind::DenseInt32 => {
+                // SAFETY: `data_sexp` is plain non-ALTREP `INTSXP` of length `vec_len`.
+                ptrs[k] = unsafe { data_sexp.std_data() as *const f64 };
+                strides[k] = 4;
+            }
+            InputKind::CompactSeq => unreachable!(),
+        }
     }
 
     // SAFETY: `out_sexp` is a freshly allocated plain `REALSXP` of length `vec_len`.
