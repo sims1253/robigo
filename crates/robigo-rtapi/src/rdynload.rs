@@ -1915,6 +1915,15 @@ pub(crate) fn add_dll(cx: &mut Cx, path: &str, local: bool, now: bool) -> RResul
         Plan::Listed(k) => Ok(k),
         Plan::Refused(m) => Err(m),
         Plan::Open { cpath, flags } => {
+            // GNU R links libRblas/libRlapack globally (src/main/Makefile.in);
+            // load robigo's bundled copies once before the first external
+            // `dlopen` so packages such as `survey` resolve `dgemm_` with zero
+            // startup cost when unused.
+            let r_home =
+                dlls(cx).boot_r_home.clone().or_else(|| robigo_inputs::var_os("R_HOME").filter(|h| !h.is_empty()));
+            if let Some(ref home) = r_home {
+                robigo_rtcore::lapack::ensure_blas_lapack_global(std::path::Path::new(home));
+            }
             // SAFETY: a NUL-terminated path. The library's initializers run
             // inside `dlopen` as GNU R runs them: inside a native entry so
             // C++ static initializers may call R C API exports (`Rf_install`,

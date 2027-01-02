@@ -437,12 +437,12 @@ pub unsafe extern "C" fn interv_(
 // ---- Fortran printing, interrupt, and error helpers (entries) ---------------
 
 unsafe fn print_label(cx: &mut Cx, label: *const c_char, nchar: c_int, len: usize, what: &str) -> RResult<()> {
-    let nc = if nchar < 0 { len as c_int } else { nchar };
+    let nc = if nchar < 0 { len } else { nchar as usize };
     if nc > 255 {
         cx.warning(&format!("invalid character length in '{what}'"))?;
     } else if nc > 0 && !label.is_null() {
         // SAFETY: caller guarantees valid pointers and array dimensions per R_ext/Linpack.h / Fortran ABI.
-        let b = unsafe { std::slice::from_raw_parts(label.cast::<u8>(), nc as usize) };
+        let b = unsafe { std::slice::from_raw_parts(label.cast::<u8>(), nc) };
         let mut s = b.to_vec();
         s.push(b'\n');
         cx.write_console_out(&s);
@@ -535,6 +535,41 @@ entry! {
         unsafe {
             print_label(cx, l, *nchar, len, "realpr")?;
             print_f32s(cx, data, *ndata)
+        }
+    }
+
+    // R: main/xxxpr.f:intpr1
+    [4] fn intpr1_(l: *const c_char, nchar: *const c_int, var: *const c_int, len: usize) -> () => |cx, _s| {
+        // SAFETY: caller guarantees valid pointers and Fortran ABI (R_ext/Print.h).
+        unsafe {
+            print_label(cx, l, *nchar, len, "intpr")?;
+            print_ints(cx, var, 1)
+        }
+    }
+
+    // R: main/xxxpr.f:dblepr1
+    [4] fn dblepr1_(l: *const c_char, nchar: *const c_int, var: *const f64, len: usize) -> () => |cx, _s| {
+        // SAFETY: caller guarantees valid pointers and Fortran ABI (R_ext/Print.h).
+        unsafe {
+            print_label(cx, l, *nchar, len, "dblepr")?;
+            print_reals(cx, var, 1)
+        }
+    }
+
+    // R: main/xxxpr.f:realpr1
+    [4] fn realpr1_(l: *const c_char, nchar: *const c_int, var: *const f32, len: usize) -> () => |cx, _s| {
+        // SAFETY: caller guarantees valid pointers and Fortran ABI (R_ext/Print.h).
+        unsafe {
+            print_label(cx, l, *nchar, len, "realpr")?;
+            print_f32s(cx, var, 1)
+        }
+    }
+
+    // R: main/xxxpr.f:labelpr
+    [3] fn labelpr_(l: *const c_char, nchar: *const c_int, len: usize) -> () => |cx, _s| {
+        // SAFETY: caller guarantees valid pointers and Fortran ABI (R_ext/Print.h).
+        unsafe {
+            print_label(cx, l, *nchar, len, "intpr")
         }
     }
 
@@ -640,5 +675,125 @@ mod tests {
         assert_eq!(b, [0.0]);
         assert_eq!(rsd, [1.0, 2.0]);
         assert_eq!(qty, [7.0, 8.0]);
+    }
+
+    #[test]
+    fn xxxpr1_and_labelpr_match_gnu_r_formatting() {
+        use std::io::{self, Write};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+        impl Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut iso = robigo_rtcore::OwnedIsolate::new();
+        let cx = iso.cx();
+        robigo_rt::install(cx);
+        crate::install(cx);
+
+        let out = SharedBuf::default();
+        let err = SharedBuf::default();
+        let old = cx.replace_console(robigo_rtcore::Console::new(Box::new(out.clone()), Box::new(err.clone())));
+
+        unsafe extern "C" fn call_all() {
+            let lbl = b"hello world";
+            let nc_normal: c_int = 5;
+            let nc_neg: c_int = -1;
+            let nc_zero: c_int = 0;
+            let iv: c_int = 42;
+            let dv: f64 = 1.5;
+            let fv: f32 = 2.25;
+            // SAFETY: stack values match the Fortran ABI parameter types and lengths.
+            unsafe {
+                intpr1_(lbl.as_ptr().cast(), &nc_normal, &iv, lbl.len());
+                intpr1_(lbl.as_ptr().cast(), &nc_neg, &iv, lbl.len());
+                intpr1_(lbl.as_ptr().cast(), &nc_zero, &iv, lbl.len());
+                realpr1_(lbl.as_ptr().cast(), &nc_normal, &fv, lbl.len());
+                dblepr1_(lbl.as_ptr().cast(), &nc_neg, &dv, lbl.len());
+                labelpr_(lbl.as_ptr().cast(), &nc_normal, lbl.len());
+                labelpr_(lbl.as_ptr().cast(), &nc_neg, lbl.len());
+                labelpr_(lbl.as_ptr().cast(), &nc_zero, lbl.len());
+            }
+        }
+
+        // SAFETY: invoking our own `entry!` wrappers inside a native segment on the isolate's thread.
+        unsafe {
+            cx.call_c(call_all as unsafe extern "C" fn(), [], 0).unwrap();
+        }
+        let got_out = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+        let got_err = String::from_utf8(err.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            got_out,
+            concat!(
+                "hello\n[1] 42\n",
+                "hello world\n[1] 42\n",
+                "[1] 42\n",
+                "hello\n[1] 2.25\n",
+                "hello world\n[1] 1.5\n",
+                "hello\n",
+                "hello world\n",
+            )
+        );
+        assert!(got_err.is_empty(), "unexpected stderr: {got_err:?}");
+
+        // nc > 255 emits GNU R's exact warning text (xxxpr.f forwards to intpr0/realp0/dblep0).
+        out.0.lock().unwrap().clear();
+        err.0.lock().unwrap().clear();
+        unsafe extern "C" fn call_too_long() {
+            let lbl = b"x";
+            let nc_bad: c_int = 256;
+            let iv: c_int = 7;
+            let dv: f64 = 3.0;
+            let fv: f32 = 4.0;
+            // SAFETY: stack values match the Fortran ABI parameter types; `print_label` warns before reading `lbl`.
+            unsafe {
+                intpr1_(lbl.as_ptr().cast(), &nc_bad, &iv, 1);
+                realpr1_(lbl.as_ptr().cast(), &nc_bad, &fv, 1);
+                dblepr1_(lbl.as_ptr().cast(), &nc_bad, &dv, 1);
+            }
+        }
+        // SAFETY: invoking our own `entry!` wrappers inside a native segment on the isolate's thread.
+        unsafe {
+            cx.call_c(call_too_long as unsafe extern "C" fn(), [], 0).unwrap();
+        }
+        // Default warn=0 collects warnings until PrintWarnings runs.
+        robigo_rt::conditions::print_warnings(cx);
+        let got_out = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+        let got_err = String::from_utf8(err.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(got_out, "[1] 7\n[1] 4\n[1] 3\n");
+        assert!(got_err.contains("invalid character length in 'intpr'"), "stderr: {got_err:?}");
+        assert!(got_err.contains("invalid character length in 'realpr'"), "stderr: {got_err:?}");
+        assert!(got_err.contains("invalid character length in 'dblepr'"), "stderr: {got_err:?}");
+
+        // Dedicated labelpr_ nc > 255 warning check, separate from intpr1_.
+        out.0.lock().unwrap().clear();
+        err.0.lock().unwrap().clear();
+        unsafe extern "C" fn call_labelpr_too_long() {
+            let lbl = b"x";
+            let nc_bad: c_int = 256;
+            // SAFETY: stack values match the Fortran ABI parameter types; `print_label` warns before reading `lbl`.
+            unsafe {
+                labelpr_(lbl.as_ptr().cast(), &nc_bad, 1);
+            }
+        }
+        // SAFETY: invoking our own `entry!` wrapper inside a native segment on the isolate's thread.
+        unsafe {
+            cx.call_c(call_labelpr_too_long as unsafe extern "C" fn(), [], 0).unwrap();
+        }
+        robigo_rt::conditions::print_warnings(cx);
+        let got_out = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+        let got_err = String::from_utf8(err.0.lock().unwrap().clone()).unwrap();
+        assert!(got_out.is_empty(), "unexpected stdout from labelpr_(nc=256): {got_out:?}");
+        assert!(got_err.contains("invalid character length in 'intpr'"), "labelpr_ stderr: {got_err:?}");
+
+        cx.replace_console(old);
     }
 }

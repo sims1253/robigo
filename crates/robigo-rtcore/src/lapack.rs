@@ -481,6 +481,9 @@ unsafe fn win_get_proc(handle: *mut libc::c_void, name: *const libc::c_char) -> 
     unsafe { GetProcAddress(handle, name) }
 }
 
+#[cfg(all(unix, not(robigo_no_c)))]
+const BUNDLED_BLAS_REL: &str = if cfg!(target_os = "macos") { "lib/libRblas.dylib" } else { "lib/libRblas.so" };
+
 #[cfg(not(robigo_no_c))]
 const BUNDLED_LAPACK_REL: &str = if cfg!(target_os = "macos") {
     "lib/libRlapack.dylib"
@@ -495,9 +498,58 @@ fn open_bundled_lapack(r_home: Option<&std::ffi::OsStr>) -> Option<*mut libc::c_
     let home = r_home.filter(|p| !p.is_empty())?;
     let bundled = std::path::Path::new(home).join(BUNDLED_LAPACK_REL);
     let path = std::ffi::CString::new(crate::clib::os_bytes(bundled.as_os_str())).ok()?;
-    let h = robigo_inputs::dlopen(&path, libc::RTLD_LAZY | libc::RTLD_LOCAL);
+    let h = robigo_inputs::dlopen(&path, libc::RTLD_LAZY | libc::RTLD_GLOBAL);
     (!h.is_null()).then_some(h)
 }
+
+/// Ensures bundled `libRblas` and `libRlapack` under `r_home` are loaded with
+/// global symbol visibility (`RTLD_NOW | RTLD_GLOBAL`) so external package
+/// shared libraries (e.g. `survey` referencing `dgemm_`) resolve BLAS/LAPACK
+/// symbols just as under GNU R, which links them globally.
+///
+/// Each library's loaded bit is set only after its `dlopen` succeeds, so a
+/// first call with a missing or incomplete `r_home` does not prevent later
+/// recovery. Non-null handles are intentionally discarded (never `dlclose`d)
+/// so both libraries remain resident globally for the process lifetime,
+/// matching `open_lapack`.
+///
+/// Called lazily before the first external `dyn.load` so startups that never
+/// load external packages pay zero RSS and instruction cost. Non-fatal if
+/// either library is absent; no-op on non-Unix and `robigo_no_c`.
+// R: src/main/Makefile.in:101,106-107 (libR links BLAS/LAPACK globally)
+#[cfg(all(unix, not(robigo_no_c)))]
+pub fn ensure_blas_lapack_global(r_home: &std::path::Path) {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    const BLAS: u8 = 1 << 0;
+    const LAPACK: u8 = 1 << 1;
+    const BOTH: u8 = BLAS | LAPACK;
+    static STATE: AtomicU8 = AtomicU8::new(0);
+
+    if STATE.load(Ordering::Acquire) == BOTH {
+        return;
+    }
+    // Exclude `fork()` across `dlopen` via `robigo_heap`'s registered `FORK`
+    // lock (no private `Mutex` that could deadlock a forked child).
+    robigo_heap::excluding_fork(|| {
+        let bits = STATE.load(Ordering::Acquire);
+        for (bit, rel) in [(BLAS, BUNDLED_BLAS_REL), (LAPACK, BUNDLED_LAPACK_REL)] {
+            if bits & bit != 0 {
+                continue;
+            }
+            let path = r_home.join(rel);
+            if let Ok(c_path) = std::ffi::CString::new(crate::clib::os_bytes(path.as_os_str())) {
+                let h = robigo_inputs::dlopen(&c_path, libc::RTLD_NOW | libc::RTLD_GLOBAL);
+                if !h.is_null() {
+                    STATE.fetch_or(bit, Ordering::Release);
+                }
+            }
+        }
+    });
+}
+
+#[cfg(any(not(unix), robigo_no_c))]
+pub fn ensure_blas_lapack_global(_r_home: &std::path::Path) {}
 
 #[cfg(all(windows, not(robigo_no_c)))]
 fn open_bundled_lapack(r_home: Option<&std::ffi::OsStr>) -> Option<*mut libc::c_void> {
@@ -1783,5 +1835,58 @@ mod tests {
         }
         #[cfg(not(unix))]
         let _ = probe;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_blas_lapack_global_exposes_dgemm_and_retries_after_miss() {
+        let cached_blas = std::env::var_os("ROBIGO_RESEARCH_CACHE")
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache/robigo-research")))
+            .map(|c| c.join("rlapack"))
+            .and_then(|dir| {
+                let target_name = if cfg!(target_os = "macos") { "libRblas.dylib" } else { "libRblas.so" };
+                std::fs::read_dir(dir).ok()?.flatten().find_map(|entry| {
+                    let p = entry.path().join(target_name);
+                    p.exists().then_some(p)
+                })
+            });
+        let probe = cached_blas.or_else(|| {
+            [
+                "/usr/lib/x86_64-linux-gnu/libblas.so.3",
+                "/usr/lib/aarch64-linux-gnu/libblas.so.3",
+                "/usr/lib64/libblas.so.3",
+                "/usr/lib/libblas.so.3",
+            ]
+            .into_iter()
+            .map(std::path::PathBuf::from)
+            .find(|p| p.exists())
+        });
+        let Some(probe) = probe else {
+            eprintln!("SKIPPED global BLAS dgemm_ check: no libRblas/libblas found on host");
+            return;
+        };
+
+        // First call with a missing directory must not latch failure.
+        let missing = std::path::Path::new("/nonexistent/robigo/rhome");
+        super::ensure_blas_lapack_global(missing);
+
+        struct RemoveDir<'a>(&'a std::path::Path);
+        impl Drop for RemoveDir<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("robigo-blas-global-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("lib")).unwrap();
+        let _cleanup = RemoveDir(&dir);
+        std::os::unix::fs::symlink(&probe, dir.join(super::BUNDLED_BLAS_REL)).unwrap();
+
+        super::ensure_blas_lapack_global(&dir);
+        super::ensure_blas_lapack_global(&dir);
+        // SAFETY: `RTLD_DEFAULT` is valid and `c"dgemm_"` is a NUL-terminated literal.
+        let sym = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"dgemm_".as_ptr()) };
+        assert!(!sym.is_null(), "expected dgemm_ to be globally visible via RTLD_DEFAULT");
     }
 }

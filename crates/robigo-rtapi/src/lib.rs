@@ -809,7 +809,8 @@ exports! {
         dpbsl_ dsvdc_ Rf_d1mach d1mach_ findInterval2 findInterval interv_;
     (entry 0), true => rchkusr_;
     (entry 2), true => rexit_ rwarn_;
-    (entry 3), true => rexitc_ rwarnc_;
+    (entry 3), true => rexitc_ rwarnc_ labelpr_;
+    (entry 4), true => intpr1_ dblepr1_ realpr1_;
     (entry 5), true => intpr_ dblepr_ realpr_;
     // appl/ (optim.c, lbfgsb.c, uncmin.c, integrate.c): pure-Rust in C mode (calling entries for alloc/errors/callbacks)
     (c), true => vmmin nmmin cgmin lbfgsb samin optif9 fdhess Rdqagi Rdqags;

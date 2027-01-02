@@ -83,9 +83,9 @@ use types::*;
 
 #[cfg(feature = "test-support")]
 pub use arena::hold_lock_for_test as hold_arena_lock_for_test;
+pub use fork::{excluding_fork, once_excluding_fork, set_fork_locks};
 #[cfg(feature = "test-support")]
 pub use fork::{fork_prepares, hold_fork_lock_for_test};
-pub use fork::{once_excluding_fork, set_fork_locks};
 pub use heap::{BLOCK, DATA_OFF};
 pub use layout::{AltrepStorage, elt_size, extra, flags, gp, own_seq};
 
