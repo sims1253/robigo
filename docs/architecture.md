@@ -245,8 +245,7 @@ standard of trust.
     mark-sweep GC, C shims, and heap images (`image/`, `gc/image.rs`): the
     body's `mmap`, the writer's copies of objects into heap blocks, and the
     loader's relocation of the words its bitmap names. Rust's aliasing model does not describe memory
-    shared with C, so the heap follows the rules in `docs/g3.md` §3 and
-    `docs/core.md`.
+    shared with C, so the heap follows the rules in `docs/g3.md` §3.
   - `robigo-rtapi`: `extern "C"` C API exports over raw SEXPs (except
     `#[forbid(unsafe_code)] pub mod stats_kernels`). Exports that may collect
     or exit enter through naked machine-entry stubs (`entry.rs`'s `entry!`,
@@ -257,9 +256,9 @@ standard of trust.
 
 **Supported targets:** `x86_64-unknown-linux-gnu` is the primary CI-gated
 target (x87 `long double`, Cranelift Tier 1 JIT, naked C-API entry stubs,
-glibc `dlsym`). `aarch64` (Linux and macOS) and `wasm32` are scoped in G5;
-target-specific `unsafe` blocks are gated behind `#[cfg(...)]` with portable
-fallbacks where implemented.
+glibc `dlsym`). `aarch64` (Linux and macOS) and `wasm32` (WASI, VM-only) are
+supported and CI-gated (G5 closed); target-specific `unsafe` blocks are gated
+behind `#[cfg(...)]` with portable fallbacks.
 
 Every `unsafe` block has a `// SAFETY:` comment giving the reason, not a
 restatement (`clippy::undocumented_unsafe_blocks`), and every `unsafe fn` a
@@ -366,4 +365,5 @@ no `libicu`, no port of ICU. `robigo-text` takes the locale as a value
   for Arrow, NumPy, Polars.
 - **Rust embedding:** `OwnedIsolate` and `Cx` in `robigo-rtcore` with
   explicit ownership and multiple isolates per process.
-- **WebAssembly:** `wasm32` build without Cranelift/x87 (G5).
+- **WebAssembly:** `wasm32` WASI build without Cranelift/x87 (CI-gated via
+  Wasmtime).
