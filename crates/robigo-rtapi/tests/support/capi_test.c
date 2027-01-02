@@ -559,6 +559,37 @@ SEXP rt_over_unprotect(void)
     return R_NilValue;
 }
 
+SEXP rt_unprotect_n(SEXP n)
+{
+    UNPROTECT(asInteger(n));
+    return R_NilValue;
+}
+
+SEXP rt_unprotect_underflow_then_protect(void)
+{
+    SEXP x = PROTECT(ScalarInteger(1));
+    UNPROTECT(2); /* C top becomes -1, still within logical evaluator top */
+    /* Subsequent PROTECT/UNPROTECT when C top < 0 must not access R_PPStack[-1]. */
+    PROTECT(ScalarInteger(2));
+    UNPROTECT(1);
+    return x;
+}
+
+SEXP rt_unprotect_ptr_when_negative(void)
+{
+    UNPROTECT(1);
+    Rf_unprotect_ptr(R_NilValue);
+    return R_NilValue;
+}
+
+extern void R_signal_reprotect_error(PROTECT_INDEX i);
+
+SEXP rt_signal_reprotect_error(SEXP i)
+{
+    R_signal_reprotect_error(asInteger(i));
+    return R_NilValue;
+}
+
 SEXP rt_warn(void)
 {
     warning("a warning from C: %d", 3);

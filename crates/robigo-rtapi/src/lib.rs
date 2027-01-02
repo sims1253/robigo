@@ -866,9 +866,9 @@ internal_entries! {
         robigo_rtapi_altraw_elt robigo_rtapi_altlist_elt;
     (entry 3), true => robigo_rtapi_altcomplex_elt robigo_rtapi_altstring_set_elt robigo_rtapi_altlist_set_elt;
     // api.c internal error/warning entries
-    (entry 0), true => robigo_rtapi_protect_error robigo_rtapi_unprotect_error;
-    (entry 1), true => robigo_rtapi_error robigo_rtapi_not_yet robigo_rtapi_warning robigo_rtapi_reprotect_error
-        robigo_rtapi_charsxp_error robigo_rtapi_dataptr_type_error;
+    (entry 0), true => robigo_rtapi_protect_error;
+    (entry 1), true => robigo_rtapi_error robigo_rtapi_not_yet robigo_rtapi_warning robigo_rtapi_unprotect_underflow
+        robigo_rtapi_reprotect_error robigo_rtapi_charsxp_error robigo_rtapi_dataptr_type_error;
     (entry 2), true => robigo_rtapi_errorcall robigo_rtapi_warningcall robigo_rtapi_warningcall_immediate
         robigo_rtapi_extptr_error;
     (entry 3), true => robigo_rtapi_type_error robigo_rtapi_index_error robigo_rtapi_set_index_error;
@@ -979,7 +979,7 @@ struct ApiRustHooks {
     charsxp_error: unsafe extern "C" fn(robigo_rtcore::CSexp),
     extptr_error: unsafe extern "C" fn(*const std::ffi::c_char, robigo_rtcore::CSexp),
     protect_error: unsafe extern "C" fn(),
-    unprotect_error: unsafe extern "C" fn(),
+    unprotect_underflow: unsafe extern "C" fn(std::ffi::c_int),
     reprotect_error: unsafe extern "C" fn(std::ffi::c_int),
     not_yet: unsafe extern "C" fn(*const std::ffi::c_char),
     warning: unsafe extern "C" fn(*const std::ffi::c_char),
@@ -1057,7 +1057,7 @@ fn init_api_hooks() {
         charsxp_error: errors::robigo_rtapi_charsxp_error,
         extptr_error: errors::robigo_rtapi_extptr_error,
         protect_error: errors::robigo_rtapi_protect_error,
-        unprotect_error: errors::robigo_rtapi_unprotect_error,
+        unprotect_underflow: errors::robigo_rtapi_unprotect_underflow,
         reprotect_error: errors::robigo_rtapi_reprotect_error,
         not_yet: errors::robigo_rtapi_not_yet,
         warning: errors::robigo_rtapi_warning,

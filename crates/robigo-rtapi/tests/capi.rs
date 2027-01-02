@@ -920,7 +920,7 @@ fn accessor_errors_are_gnu_rs() {
             s.err(".Call(\"rt_integer_of\", \"a\")"),
             "INTEGER() can only be applied to a 'integer', not a 'character'"
         );
-        assert_eq!(s.err(".Call(\"rt_over_unprotect\")"), "unprotect(): only 0 protected items");
+        assert_eq!(s.err(".Call(\"rt_unprotect_n\", 100L)"), "unprotect(): only 2 protected items");
         assert_eq!(s.err(".Call(\"nope\")"), "C symbol name \"nope\" not in load table");
         assert_eq!(
             s.err(".Call(\"rt_noop3\", 1, 2, 3, PACKAGE = \"other\")"),
@@ -1074,6 +1074,44 @@ fn an_unbalanced_routine_gets_the_stack_imbalance_warning() {
         assert_eq!(
             s.stderr(),
             "Warning: stack imbalance in '.Call', 2 then 3\nWarning: stack imbalance in 'invisible', 1 then 2\n"
+        );
+    });
+}
+
+/// Logical `R_PPStackTop` in `Rf_unprotect` and `R_signal_reprotect_error`:
+/// - `UNPROTECT` within GNU R's logical top (even below C's 0) warns stack
+///   imbalance instead of erroring, and subsequent `PROTECT`/`UNPROTECT` or
+///   `Rf_unprotect_ptr` with negative C top never access out of bounds.
+/// - `UNPROTECT` exceeding the logical top still errors with GNU R's exact
+///   message naming the logical count.
+/// - `R_signal_reprotect_error` reports the logical count.
+#[test]
+fn logical_pp_top_handles_underflow_and_reports_logical_counts() {
+    booted(|| {
+        let mut s = Session::new(Profile::Eval);
+        s.stderr();
+        // Underflow by 1 (within logical top 3): returns NULL and warns stack imbalance.
+        assert_eq!(s.val("invisible(.Call(\"rt_over_unprotect\"))"), Val::Null);
+        assert_eq!(
+            s.stderr(),
+            "Warning: stack imbalance in '.Call', 2 then 1\nWarning: stack imbalance in 'invisible', 1 then 0\n"
+        );
+        // Underflow then PROTECT/UNPROTECT when C top is already negative (-1 -> -2): no OOB access.
+        assert_eq!(s.val("invisible(.Call(\"rt_unprotect_underflow_then_protect\"))"), int(1));
+        assert_eq!(
+            s.stderr(),
+            "Warning: stack imbalance in '.Call', 1 then 0\nWarning: stack imbalance in 'invisible', 0 then -1\n"
+        );
+        // Reset C top to 0 (as the top-level REPL loop does between statements).
+        s.cx().set_pp_top(0);
+        // Rf_unprotect_ptr when C top is negative: errors cleanly instead of OOB read.
+        assert_eq!(s.err(".Call(\"rt_unprotect_ptr_when_negative\")"), "unprotect_ptr: pointer not found");
+        // Underflow past logical top: errors with GNU R's exact message naming logical count.
+        assert_eq!(s.err(".Call(\"rt_unprotect_n\", 100L)"), "unprotect(): only 2 protected items");
+        // R_signal_reprotect_error reports logical count.
+        assert_eq!(
+            s.err(".Call(\"rt_signal_reprotect_error\", 7L)"),
+            "R_Reprotect: only 2 protected items, can't reprotect index 7"
         );
     });
 }

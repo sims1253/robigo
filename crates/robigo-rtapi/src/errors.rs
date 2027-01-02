@@ -131,16 +131,21 @@ crate::entry_internal! {
         Err(cx.error_condition_call(None, &cond))
     }
 
-    // R: memory.c:R_signal_unprotect_error
-    [0] fn robigo_rtapi_unprotect_error() -> () => |cx, _s| {
-        let n = cx.pp_top();
-        let what = if n == 1 { "item" } else { "items" };
-        Err(cx.error(&format!("unprotect(): only {n} protected {what}")))
+    // R: memory.c:unprotect, memory.c:R_signal_unprotect_error
+    [1] fn robigo_rtapi_unprotect_underflow(l: c_int) -> () => |cx, _s| {
+        let n = cx.pp_logical_top();
+        if n >= l {
+            cx.set_pp_top(cx.pp_top() - l);
+            Ok(())
+        } else {
+            let what = if n == 1 { "item" } else { "items" };
+            Err(cx.error(&format!("unprotect(): only {n} protected {what}")))
+        }
     }
 
     // R: memory.c:R_signal_reprotect_error
     [1] fn robigo_rtapi_reprotect_error(i: c_int) -> () => |cx, _s| {
-        let n = cx.pp_top();
+        let n = cx.pp_logical_top();
         let what = if n == 1 { "item" } else { "items" };
         Err(cx.error(&format!("R_Reprotect: only {n} protected {what}, can't reprotect index {i}")))
     }

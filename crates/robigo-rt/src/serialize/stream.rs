@@ -2,10 +2,6 @@
 //! bytes and strings (`OutInteger`, `OutReal`, `OutString`, `InInteger`,
 //! `InReal`, `InString`, `InWord`, ...), over an output buffer and an
 //! input that is memory or a connection read on demand.
-//!
-//! The input keeps what it has read while a look-ahead is open
-//! ([`InStream::mark`]): the reader peeks at an environment's contents
-//! before it makes the environment (`read.rs`), and rewinds.
 use super::Format;
 use crate::connections::Held;
 use robigo_rtcore::{Cx, Out, RError, RResult, Root};
@@ -528,7 +524,6 @@ struct NativeState {
     /// with it, and [`InStream::error`] gives it (GNU R's longjmp has left
     /// the reader at the failed read).
     error: Option<RError>,
-    offset_base: usize,
 }
 
 pub struct InStream {
@@ -536,7 +531,6 @@ pub struct InStream {
     data: Vec<u8>,
     pos: usize,
     src: Source,
-    marks: usize,
     /// A connection's stream's state: `Some` exactly when `src` is
     /// `Source::Conn` (`InStream::conn`, the only maker of a connection's
     /// stream, sets both; `fill`, `sync_slow` and `raise` rely on it). None
@@ -552,8 +546,7 @@ pub struct InStream {
 struct ConnState {
     /// What the connection's read failed with (a message of the
     /// connection layer, given instead of the stream's own): every later
-    /// read fails with it, without reading again (a look-ahead's failed
-    /// read is the one the read after it would make).
+    /// read fails with it, without reading again.
     error: Option<String>,
     /// What the connection's reads warned or printed, held (no R code runs
     /// in a read: the reader fills objects nothing has rooted yet), each
@@ -568,7 +561,6 @@ struct ConnState {
     /// `InStream::data` (to be rewound via [`InStream::return_buffered`] when
     /// the stream finishes or before R hooks).
     gz_borrowed: usize,
-    offset_base: usize,
 }
 
 #[inline]
@@ -578,11 +570,11 @@ fn is_space(c: u8) -> bool {
 
 impl InStream {
     pub fn memory(data: Vec<u8>) -> InStream {
-        InStream { fmt: Format::Any, data, pos: 0, src: Source::Memory, marks: 0, conn: None, native: None }
+        InStream { fmt: Format::Any, data, pos: 0, src: Source::Memory, conn: None, native: None }
     }
 
     pub fn file(data: Vec<u8>) -> InStream {
-        InStream { fmt: Format::Any, data, pos: 0, src: Source::File, marks: 0, conn: None, native: None }
+        InStream { fmt: Format::Any, data, pos: 0, src: Source::File, conn: None, native: None }
     }
 
     pub fn conn(n: i32, text: bool) -> InStream {
@@ -591,7 +583,6 @@ impl InStream {
             data: Vec::new(),
             pos: 0,
             src: Source::Conn(n, text),
-            marks: 0,
             conn: Some(Box::default()),
             native: None,
         }
@@ -603,22 +594,9 @@ impl InStream {
             data: Vec::new(),
             pos: 0,
             src: Source::Native,
-            marks: 0,
             conn: None,
-            native: Some(Box::new(NativeState { io, error: None, offset_base: 0 })),
+            native: Some(Box::new(NativeState { io, error: None })),
         }
-    }
-
-    #[inline]
-    pub fn abs_pos(&self) -> usize {
-        let base = if let Some(st) = &self.conn {
-            st.offset_base
-        } else if let Some(st) = &self.native {
-            st.offset_base
-        } else {
-            0
-        };
-        base + self.pos
     }
 
     pub fn is_native(&self) -> bool {
@@ -630,21 +608,11 @@ impl InStream {
     }
 
     /// The C API stream's `PersistentRestore(stream, x)` ([`NativeIn::restore`]).
-    /// The reader's look-ahead stops before a hooked object
-    /// (`Reader::skip_item`), so it has consumed every byte it took when
-    /// the hook reads the stream.
     pub fn native_restore(&mut self, cx: &mut Cx, x: Root<'_>, out: Out<'_>) -> RResult<()> {
-        if self.pos < self.data.len() {
-            return Err(
-                cx.error("robigo: a stream's hook reading after the reader's look-ahead is not implemented yet")
-            );
-        }
+        debug_assert!(self.pos == self.data.len());
         let st = self.native.as_mut().expect("a C API stream");
-        if self.marks == 0 {
-            st.offset_base += self.pos;
-            self.data.clear();
-            self.pos = 0;
-        }
+        self.data.clear();
+        self.pos = 0;
         st.io.restore(cx, x, out)
     }
 
@@ -663,9 +631,8 @@ impl InStream {
         if st.error.is_some() {
             return Err(NATIVE_READ_FAILED.into());
         }
-        if self.marks == 0 && self.pos > 0 {
+        if self.pos > 0 {
             self.data.drain(..self.pos);
-            st.offset_base += self.pos;
             self.pos = 0;
         }
         match st.io.read_char(cx) {
@@ -707,7 +674,7 @@ impl InStream {
                 if st.error.is_some() {
                     return Err(NATIVE_READ_FAILED.into());
                 }
-                if self.marks == 0 && self.pos > 0 {
+                if self.pos > 0 {
                     self.data.drain(..self.pos);
                     self.pos = 0;
                 }
@@ -731,11 +698,11 @@ impl InStream {
                     return Err(m.clone());
                 }
                 // Return any unconsumed gz read-ahead tail before draining or
-                // reading further so `need` re-reads it cleanly and an error or
-                // active mark never strands untracked borrowed bytes.
+                // reading further so `need` re-reads it cleanly and an error
+                // never strands untracked borrowed bytes.
                 self.return_buffered(cx);
                 let st = self.conn.as_mut().expect("a connection's stream");
-                if self.marks == 0 && self.pos > 0 {
+                if self.pos > 0 {
                     if self.pos == self.data.len() {
                         self.data.clear();
                     } else {
@@ -744,7 +711,6 @@ impl InStream {
                     for (at, _) in &mut st.pending {
                         *at = at.saturating_sub(self.pos);
                     }
-                    st.offset_base += self.pos;
                     self.pos = 0;
                 }
                 let need = self.pos + n - self.data.len();
@@ -866,16 +832,6 @@ impl InStream {
 
     pub fn is_conn(&self) -> bool {
         matches!(self.src, Source::Conn(..))
-    }
-
-    pub fn mark(&mut self) -> usize {
-        self.marks += 1;
-        self.pos
-    }
-
-    pub fn reset(&mut self, at: usize) {
-        self.marks -= 1;
-        self.pos = at;
     }
 
     #[inline(always)]

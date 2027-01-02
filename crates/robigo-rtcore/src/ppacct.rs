@@ -65,6 +65,13 @@ impl Cx {
         f(self)
     }
 
+    /// GNU R's logical `R_PPStackTop`: the evaluator's depth plus its
+    /// excess plus C's own protections ([`Cx::pp_top`]).
+    #[inline(always)]
+    pub fn pp_logical_top(&self) -> i32 {
+        self.eval_depth() + self.pp_excess() + self.pp_top()
+    }
+
     #[inline]
     pub fn pp_save(&self, off: i32) -> PpSave {
         let cpp = self.pp_top();
