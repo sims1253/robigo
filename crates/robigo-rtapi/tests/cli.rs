@@ -1709,7 +1709,7 @@ fn slave_pty_no_echo_no_ansi_and_preserves_write_ahead() {
     let mut child = pty.spawn(&["--vanilla", "--slave"]);
     pty.wait_echo_off(Duration::from_secs(30));
 
-    let payload = b"{ cat(\"BEFORE\\n\"); flush.console(); con <- file(\"/dev/stdin\", \"rb\"); b <- readBin(con, \"raw\", 1L); close(con); cat(\"GOT_RAW:\", rawToChar(b), \"\\n\", sep = \"\"); flush.console() }\nX";
+    let payload = b"{ cat(\"BEFORE\\n\"); con <- file(\"/dev/stdin\", \"rb\"); b <- readBin(con, \"raw\", 1L); close(con); cat(\"GOT_RAW:\", rawToChar(b), \"\\n\", sep = \"\") }\nX";
     pty.master.write_all(payload).unwrap();
     pty.master.flush().unwrap();
 

@@ -871,8 +871,8 @@ unsafe fn read_console_raw(
         cx.flush_console();
     }
     let len = CONSOLE_BUFFER_SIZE;
-    // SAFETY: `input_ptr` is live; borrow is dropped before any R code runs.
     let stdin_state = if interactive || cx.no_echo() {
+        // SAFETY: `input_ptr` is live; borrow is dropped before any R code runs.
         match unsafe { &*input_ptr } {
             Input::Stdin(r) => Some(match cx.ext::<ConsoleStdin>() {
                 Some(shared) => {
@@ -2239,8 +2239,8 @@ mod tests {
             let master = pty.master;
             let writer = std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(20));
-                // SAFETY: valid buffer; `master` stays open until after join.
                 let msg = b"1+1\nQ";
+                // SAFETY: valid buffer; `master` stays open until after join.
                 assert_eq!(unsafe { libc::write(master, msg.as_ptr().cast(), msg.len()) } as usize, msg.len());
             });
 
