@@ -8,7 +8,7 @@
 
 The mapping is data: scripts/ci-selection.toml (rules from path globs to a
 mode). The result is `full` (run every job the event would normally run) or
-`light` (skip build-dependent heavy jobs: build, test, corpora, fuzz, cran,
+`light` (skip build-dependent heavy jobs: build, test, corpora, cran,
 perf, and the `rt` jobs). lint runs on every selection. The main-only jobs
 (ci-check.py's MAIN_ONLY, and the corpora's `vm` tier) run on no pull request,
 whatever it changes: ci.yml's own conditions, not this selection.
@@ -21,7 +21,7 @@ workflow_dispatch) runs everything. Never silently skip a needed check.
 
 A stacked pull request (its base is not main: `--base-ref`, default
 $GITHUB_BASE_REF) runs only the cheap jobs: select, lint, rt (with its
-rdb-data) and agent-context; the heavy ones run once it targets main.
+oracle-data) and agent-context; the heavy ones run once it targets main.
 Its `Check` then fails on purpose (scripts/ci-check.py): a retarget starts
 no run, so a green stacked `Check` would let the pull request merge into
 main with the heavy jobs never run.
@@ -126,14 +126,14 @@ def changed_paths(base, head):
 def summary(mode, why, rows, stacked=None, pull_request=True):
     """The step summary. `stacked`: the pull request's base, when it is not
     main (only lint and rt run)."""
-    heavy = "build, test, corpora, fuzz, cran, perf, perf-rt, perf-rt-starts"
+    heavy = "build, test, corpora, cran, perf, perf-rt"
     if stacked:
         rt = mode != "light"
         why = (f"Stacked on `{stacked}`: the heavy jobs run once the pull request targets main. Retargeting "
                "starts no run: push, or close and reopen the pull request, after it. `Check` fails until then. "
                f"(Not stacked, this diff would be `{mode}`: {why})")
-        run = "lint and rt (with rdb-data)" if rt else "lint"
-        skip = heavy + ("" if rt else ", rt and rdb-data")
+        run = "lint and rt (with oracle-data)" if rt else "lint"
+        skip = heavy + ("" if rt else ", rt and oracle-data")
         mode = "stacked"
     elif mode == "full":
         run = f"{heavy}, rt and lint" + ("" if pull_request else f", and main's own: {MAIN_ONLY}")
