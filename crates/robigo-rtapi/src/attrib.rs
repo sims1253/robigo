@@ -9,7 +9,7 @@ use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 /// Cached immutable length-1 STRSXPs for `Rf_type2rstr` (`util.c:InitTypeTables`),
 /// initialized in [`install`] so valid `Rf_type2rstr` calls allocate nothing (L8).
 #[derive(robigo_rtcore::Persist)]
-struct TypeRstrs(HashMap<u8, Global>);
+struct TypeRstrs(HashMap<u8, Global, robigo_rtcore::BuildFx>);
 robigo_rtcore::impl_persist_ext!(TypeRstrs, "rtapi::TypeRstrs");
 
 pub(crate) fn restore_after_load(
@@ -26,7 +26,7 @@ pub(crate) fn restore_after_load(
 
 #[inline(always)]
 pub(crate) fn install(cx: &mut Cx) {
-    let mut map = HashMap::new();
+    let mut map = HashMap::default();
     for t in 0u8..=25u8 {
         if let Some(cs) = static_type_cstr(t)
             && let Some(g) = crate::alloc_immutable_char1_global(cx, cs.to_bytes())
@@ -571,10 +571,7 @@ entry! {
 
     // R: identical.c:R_compute_identical
     [3] fn R_compute_identical(x: Sexp, y: Sexp, flags: c_int) -> c_int => |cx, _s| {
-        match robigo_rtbuiltins::identical::compute_identical(cx, x.bind(cx), y.bind(cx), flags as u32) {
-            Ok(b) => Ok(b as c_int),
-            Err(e) => Err(not_yet(cx, e.0)),
-        }
+        Ok(robigo_rtbuiltins::identical::compute_identical_eval(cx, x, y, flags as u32)? as c_int)
     }
 
     // R: duplicate.c:copyVector
@@ -657,6 +654,15 @@ pub(crate) fn sort_vector_in_place(cx: &mut Cx, x: Root<'_>, decreasing: bool) -
     }
     if is_alt {
         return Err(not_yet(cx, "sortVector on ALTREP"));
+    }
+    if matches!(ty, LGLSXP | INTSXP | REALSXP | STRSXP) {
+        // (written through `DATAPTR`: a wrapper forgets its order)
+        // SAFETY: a live standard vector.
+        unsafe { sx.clear_sorted_meta() };
+    }
+    if ty == STRSXP {
+        // SAFETY: a live vector of this isolate.
+        cx.forget_name_cache(unsafe { Ref::from_sexp(sx, cx) });
     }
     match ty {
         LGLSXP | INTSXP => {
@@ -805,6 +811,10 @@ fn copy_vector_impl(cx: &mut Cx, dst: Root<'_>, src: Root<'_>, byrow: Option<(us
                 let sv = src_std.bind(cx).as_vector::<Char<'_>>().unwrap();
                 (0..nt).map(|i| sv.get(i).as_ref().sexp()).collect()
             };
+            // SAFETY: a live standard vector.
+            unsafe { ds.clear_sorted_meta() };
+            // SAFETY: a live vector of this isolate.
+            cx.forget_name_cache(unsafe { Ref::from_sexp(ds, cx) });
             // SAFETY: live standard STRSXP of length `ns`; no safepoints in loop.
             let ddata = unsafe { ds.std_data().cast::<Sexp>() };
             for k in 0..ns {
@@ -828,6 +838,14 @@ fn copy_vector_impl(cx: &mut Cx, dst: Root<'_>, src: Root<'_>, byrow: Option<(us
     } else {
         dst.bind(cx).sexp()
     };
+    if matches!(dt, LGLSXP | INTSXP | REALSXP | STRSXP) {
+        // SAFETY: a live standard vector.
+        unsafe { ds.clear_sorted_meta() };
+    }
+    if dt == STRSXP {
+        // SAFETY: a live vector of this isolate.
+        cx.forget_name_cache(unsafe { Ref::from_sexp(ds, cx) });
+    }
     match dt {
         LGLSXP => {
             let vals: Vec<i32> = {

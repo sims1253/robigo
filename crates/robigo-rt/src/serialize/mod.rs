@@ -19,7 +19,7 @@
 //! package ALTREP classes
 //! (robigo-rtapi's; base's compact sequences are robigo-rt's own,
 //! `robigo_rtcore::altrep::own`, written and read as GNU R writes them),
-//! bzip2 and xz compressed databases, and native encodings other than
+//! and native encodings other than
 //! UTF-8, Latin-1 and ASCII.
 #![allow(unsafe_code)]
 
@@ -627,6 +627,146 @@ fn compress1(data: &[u8]) -> Vec<u8> {
     out
 }
 
+fn bz_error_code(err: bzip2::Error) -> i32 {
+    match err {
+        bzip2::Error::Sequence => -1,  // BZ_SEQUENCE_ERROR
+        bzip2::Error::Param => -2,     // BZ_PARAM_ERROR
+        bzip2::Error::Data => -4,      // BZ_DATA_ERROR
+        bzip2::Error::DataMagic => -5, // BZ_DATA_ERROR_MAGIC
+    }
+}
+
+/// Raw bzip2 buffer compression mirroring `BZ2_bzBuffToBuffCompress(..., 9, 0, 0)`.
+fn bz_compress_buf(data: &[u8]) -> Result<Vec<u8>, i32> {
+    use bzip2::{Action, Compress, Compression, Status};
+    let cap = data.len().saturating_add(data.len() / 100).saturating_add(600);
+    let mut strm = Compress::new(Compression::new(9), 0);
+    let mut buf = vec![0u8; cap];
+    loop {
+        let in0 = strm.total_in() as usize;
+        let out0 = strm.total_out() as usize;
+        match strm.compress(&data[in0..], &mut buf[out0..], Action::Finish) {
+            Ok(Status::StreamEnd) => {
+                buf.truncate(strm.total_out() as usize);
+                return Ok(buf);
+            }
+            Ok(Status::Ok | Status::RunOk | Status::FinishOk) => {
+                let in1 = strm.total_in() as usize;
+                let out1 = strm.total_out() as usize;
+                if in1 == in0 && out1 == out0 {
+                    return Err(-8); // BZ_OUTBUFF_FULL
+                }
+            }
+            Ok(Status::FlushOk) => return Err(-1),   // BZ_SEQUENCE_ERROR
+            Ok(Status::MemNeeded) => return Err(-3), // BZ_MEM_ERROR
+            Err(e) => return Err(bz_error_code(e)),
+        }
+    }
+}
+
+/// Raw bzip2 buffer decompression mirroring `BZ2_bzBuffToBuffDecompress(..., 0, 0)`.
+fn bz_decompress_buf(src: &[u8], outlen: usize) -> Result<Vec<u8>, i32> {
+    use bzip2::{Decompress, Status};
+    let mut strm = Decompress::new(false);
+    let mut out = vec![0u8; outlen];
+    loop {
+        let in0 = strm.total_in() as usize;
+        let out0 = strm.total_out() as usize;
+        match strm.decompress(&src[in0..], &mut out[out0..]) {
+            Ok(Status::StreamEnd) => {
+                out.truncate(strm.total_out() as usize);
+                return Ok(out);
+            }
+            Ok(Status::Ok) => {
+                let in1 = strm.total_in() as usize;
+                let out1 = strm.total_out() as usize;
+                if in1 == in0 && out1 == out0 {
+                    return Err(if out1 == outlen {
+                        -8 // BZ_OUTBUFF_FULL
+                    } else {
+                        -7 // BZ_UNEXPECTED_EOF
+                    });
+                }
+            }
+            Ok(Status::MemNeeded) => return Err(-3), // BZ_MEM_ERROR
+            Ok(_) => return Err(-1),                 // BZ_SEQUENCE_ERROR
+            Err(e) => return Err(bz_error_code(e)),
+        }
+    }
+}
+
+/// `R_compress2(in)` (bzip2 level 9): 4-byte BE length, type byte `'2'`
+/// (or `'0'` uncompressed if compressed length exceeds `inlen`), then payload.
+// R: connections.c:R_compress2
+fn compress2_bytes(data: &[u8]) -> Result<Vec<u8>, i32> {
+    let inlen = data.len();
+    let compressed = bz_compress_buf(data)?;
+    if compressed.len() > inlen {
+        let mut out = Vec::with_capacity(5 + inlen);
+        out.extend_from_slice(&(inlen as u32).to_be_bytes());
+        out.push(b'0');
+        out.extend_from_slice(data);
+        Ok(out)
+    } else {
+        let mut out = Vec::with_capacity(5 + compressed.len());
+        out.extend_from_slice(&(inlen as u32).to_be_bytes());
+        out.push(b'2');
+        out.extend_from_slice(&compressed);
+        Ok(out)
+    }
+}
+
+// R: connections.c:R_compress2
+fn compress2(cx: &mut Cx, data: &[u8]) -> RResult<Vec<u8>> {
+    compress2_bytes(data).map_err(|code| cx.error(&format!("internal error {code} in R_compress2")))
+}
+
+/// Raw zlib buffer decompression mirroring `zlib`'s `uncompress()` as used by
+/// `R_decompress2` and `R_decompress3`'s type `'1'` branches (returning zlib's
+/// `ReturnCode` values, e.g. `Z_DATA_ERROR = -3`, `Z_BUF_ERROR = -5`).
+fn uncompress1_zlib(src: &[u8], outlen: usize) -> Result<Vec<u8>, i32> {
+    let mut out = vec![0u8; outlen];
+    let (decoded, rc) = zlib_rs::decompress_slice(&mut out, src, zlib_rs::InflateConfig::default());
+    if rc == zlib_rs::ReturnCode::Ok {
+        let len = decoded.len();
+        out.truncate(len);
+        Ok(out)
+    } else {
+        Err(rc as i32)
+    }
+}
+
+/// `R_decompress2(in, &err)`: decode 4-byte BE length + type byte (`'2'`
+/// bzip2, `'1'` zlib, `'0'` uncompressed).
+// R: connections.c:R_decompress2
+fn decompress2(cx: &mut Cx, data: &[u8]) -> RResult<Option<Vec<u8>>> {
+    if data.len() < 5 {
+        return Ok(None);
+    }
+    let outlen = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
+    match data[4] {
+        b'2' => match bz_decompress_buf(&data[5..], outlen) {
+            Ok(buf) => Ok(Some(buf)),
+            Err(code) => {
+                cx.warning(&format!("internal error {code} in R_decompress2"))?;
+                Ok(None)
+            }
+        },
+        b'1' => match uncompress1_zlib(&data[5..], outlen) {
+            Ok(buf) => Ok(Some(buf)),
+            Err(code) => {
+                cx.warning(&format!("internal error {code} in R_decompress1"))?;
+                Ok(None)
+            }
+        },
+        b'0' => Ok(data[5..].get(..outlen).map(<[u8]>::to_vec)),
+        _ => {
+            cx.warning("unknown type in R_decompress2")?;
+            Ok(None)
+        }
+    }
+}
+
 /// `R_compress3(in)` (raw LZMA2, preset 6): 4-byte BE length, type byte `'Z'`
 /// (or `'0'` uncompressed if expansion exceeds `inlen + 5`), then payload.
 // R: connections.c:R_compress3
@@ -682,14 +822,21 @@ fn decompress3(cx: &mut Cx, data: &[u8]) -> RResult<Option<Vec<u8>>> {
                 _ => Ok(None),
             }
         }
-        b'1' => {
-            let mut with_len = Vec::with_capacity(4 + data.len() - 5);
-            with_len.extend_from_slice(&data[..4]);
-            with_len.extend_from_slice(&data[5..]);
-            decompress1(cx, &with_len)
-        }
-        b'2' => Err(cx.error("robigo: bzip2 compressed lazy-load databases are not implemented yet")),
-        b'0' => Ok(Some(data[5..].to_vec())),
+        b'1' => match uncompress1_zlib(&data[5..], outlen) {
+            Ok(buf) => Ok(Some(buf)),
+            Err(code) => {
+                cx.warning(&format!("internal error {code} in R_decompress1"))?;
+                Ok(None)
+            }
+        },
+        b'2' => match bz_decompress_buf(&data[5..], outlen) {
+            Ok(buf) => Ok(Some(buf)),
+            Err(code) => {
+                cx.warning(&format!("internal error {code} in R_decompress2"))?;
+                Ok(None)
+            }
+        },
+        b'0' => Ok(data[5..].get(..outlen).map(<[u8]>::to_vec)),
         _ => {
             cx.warning("unknown type in R_decompress3")?;
             Ok(None)
@@ -716,9 +863,7 @@ pub fn do_lazyload_dbfetch(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Ro
     });
     let data = match compressed {
         0 => Some(raw),
-        2 => {
-            return Err(cx.error("robigo: bzip2 compressed lazy-load databases are not implemented yet"));
-        }
+        2 => decompress2(cx, &raw)?,
         3 => decompress3(cx, &raw)?,
         _ => decompress1(cx, &raw)?,
     };
@@ -885,9 +1030,7 @@ pub fn do_lazyload_dbinsert_value(
     let raw = write::serialize(cx, value, OutStream::new(fmt, version), hook)?;
     let stored = match compress {
         0 => None,
-        2 => {
-            return Err(cx.error("robigo: bzip2 compressed lazy-load databases are not implemented yet"));
-        }
+        2 => Some(compress2(cx, &raw)?),
         3 => Some(compress3(&raw)),
         _ => Some(compress1(&raw)),
     };
@@ -1070,7 +1213,7 @@ pub fn fuzz_decode(data: &[u8]) -> bool {
 
 #[cfg(test)]
 mod fuzz_tests {
-    use super::fuzz_decode;
+    use super::{compress2_bytes, fuzz_decode};
 
     #[test]
     fn fuzz_decode_handles_primitive_stream() {
@@ -1081,5 +1224,275 @@ mod fuzz_tests {
         ];
         assert!(fuzz_decode(stream));
         assert!(!fuzz_decode(b"not an rds stream"));
+    }
+
+    #[test]
+    fn bzip2_compress2_header_and_fallback() {
+        // Empty input: BZ2 output (14 bytes) > inlen (0), so GNU R falls back to type '0'.
+        assert_eq!(compress2_bytes(b"").unwrap(), b"\x00\x00\x00\x000");
+
+        // Short incompressible input: compressed > inlen -> type '0' raw fallback.
+        let short = b"abc";
+        let packed_short = compress2_bytes(short).unwrap();
+        assert_eq!(&packed_short[..4], &(short.len() as u32).to_be_bytes());
+        assert_eq!(packed_short[4], b'0');
+        assert_eq!(&packed_short[5..], short);
+
+        // Compressible input: type '2' with bzip2 magic "BZh9" (level 9).
+        let rep = vec![b'A'; 4096];
+        let packed_rep = compress2_bytes(&rep).unwrap();
+        assert_eq!(&packed_rep[..4], &(rep.len() as u32).to_be_bytes());
+        assert_eq!(packed_rep[4], b'2');
+        assert_eq!(&packed_rep[5..9], b"BZh9");
+        assert!(packed_rep.len() - 5 <= rep.len());
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)] // inputs: a test, an example or a build script reads the machine directly, no start
+mod bzip2_lazyload_tests {
+    use super::{compress1, compress2_bytes, decompress2, decompress3};
+    use robigo_rtcore::{Cx, OwnedIsolate};
+
+    fn with_rt<R>(f: impl FnOnce(&mut Cx) -> R) -> R {
+        let mut iso = OwnedIsolate::new();
+        let cx = iso.cx();
+        crate::install(cx);
+        f(cx)
+    }
+
+    fn capture_warning(
+        cx: &mut Cx,
+        f: impl FnOnce(&mut Cx) -> robigo_rtcore::RResult<Option<Vec<u8>>>,
+    ) -> (Option<Vec<u8>>, Vec<String>) {
+        cx.clear_warnings();
+        let res = f(cx).unwrap();
+        let warns =
+            cx.collected_warnings().into_iter().map(|(_, m)| String::from_utf8_lossy(m.bytes()).into_owned()).collect();
+        (res, warns)
+    }
+
+    #[test]
+    fn decompress2_roundtrip_all_types() {
+        with_rt(|cx| {
+            // Empty input ('0' fallback)
+            assert_eq!(decompress2(cx, b"\x00\x00\x00\x000").unwrap(), Some(Vec::new()));
+
+            // Short raw fallback ('0')
+            let raw = compress2_bytes(b"hello world").unwrap();
+            assert_eq!(raw[4], b'0');
+            assert_eq!(decompress2(cx, &raw).unwrap(), Some(b"hello world".to_vec()));
+
+            // Truncated raw ('0') returns None
+            assert_eq!(decompress2(cx, b"\x00\x00\x00\x050abc").unwrap(), None);
+
+            // Short input (< 5 bytes) returns None
+            assert_eq!(decompress2(cx, b"\x00\x00\x00\x01").unwrap(), None);
+
+            // Compressible bzip2 ('2')
+            let payload: Vec<u8> = (0..8192).map(|i| (i % 7) as u8).collect();
+            let bz = compress2_bytes(&payload).unwrap();
+            assert_eq!(bz[4], b'2');
+            assert_eq!(decompress2(cx, &bz).unwrap(), Some(payload.clone()));
+
+            // Empty valid bzip2 stream ('2')
+            let mut empty_bz = vec![0u8, 0, 0, 0, b'2'];
+            empty_bz.extend_from_slice(&super::bz_compress_buf(b"").unwrap());
+            assert_eq!(decompress2(cx, &empty_bz).unwrap(), Some(Vec::new()));
+
+            // Type '1' (zlib) inside decompress2
+            let z = compress1(&payload);
+            let mut z2 = Vec::with_capacity(z.len() + 1);
+            z2.extend_from_slice(&z[..4]);
+            z2.push(b'1');
+            z2.extend_from_slice(&z[4..]);
+            assert_eq!(decompress2(cx, &z2).unwrap(), Some(payload.clone()));
+
+            // Type '0' truncates to header outlen (matching GNU R R_decompress2 / R_decompress3)
+            assert_eq!(decompress2(cx, b"\x00\x00\x00\x030abcdef").unwrap(), Some(b"abc".to_vec()));
+            assert_eq!(decompress3(cx, b"\x00\x00\x00\x030abcdef").unwrap(), Some(b"abc".to_vec()));
+            assert_eq!(decompress3(cx, b"\x00\x00\x00\x050abc").unwrap(), None);
+
+            // Type '2' inside decompress3 (used by lazy-load compress = 3 with bzip2 entries)
+            assert_eq!(decompress3(cx, &bz).unwrap(), Some(payload));
+        });
+    }
+
+    #[test]
+    fn decompress2_and_decompress3_verbatim_warnings() {
+        // Unknown type in R_decompress2
+        with_rt(|cx| {
+            let (v, warns) = capture_warning(cx, |cx| decompress2(cx, b"\x00\x00\x00\x01Xabc"));
+            assert!(v.is_none());
+            assert_eq!(warns, vec!["unknown type in R_decompress2"]);
+        });
+
+        // Bad magic in R_decompress2 (BZ_DATA_ERROR_MAGIC = -5)
+        with_rt(|cx| {
+            let (v, warns) = capture_warning(cx, |cx| decompress2(cx, b"\x00\x00\x00\x042nope"));
+            assert!(v.is_none());
+            assert_eq!(warns, vec!["internal error -5 in R_decompress2"]);
+        });
+
+        // Truncated bzip2 stream mid-block in R_decompress2 (BZ_UNEXPECTED_EOF = -7)
+        let payload = vec![b'Z'; 4096];
+        let mut truncated = compress2_bytes(&payload).unwrap();
+        truncated.truncate(12);
+        with_rt(|cx| {
+            let (v, warns) = capture_warning(cx, |cx| decompress2(cx, &truncated));
+            assert!(v.is_none());
+            assert_eq!(warns, vec!["internal error -7 in R_decompress2"]);
+        });
+
+        // Truncated bzip2 footer whose decoded output fills outlen returns BZ_OUTBUFF_FULL (-8)
+        let mut truncated_footer = compress2_bytes(&payload).unwrap();
+        truncated_footer.pop();
+        with_rt(|cx| {
+            let (v, warns) = capture_warning(cx, |cx| decompress2(cx, &truncated_footer));
+            assert!(v.is_none());
+            assert_eq!(warns, vec!["internal error -8 in R_decompress2"]);
+        });
+
+        // Undersized output length header (BZ_OUTBUFF_FULL = -8)
+        let mut undersized = compress2_bytes(&payload).unwrap();
+        undersized[..4].copy_from_slice(&10u32.to_be_bytes());
+        with_rt(|cx| {
+            let (v, warns) = capture_warning(cx, |cx| decompress2(cx, &undersized));
+            assert!(v.is_none());
+            assert_eq!(warns, vec!["internal error -8 in R_decompress2"]);
+        });
+
+        // Corrupt type '1' (zlib) in R_decompress2 and R_decompress3 emits exact GNU R warning
+        // without "with libdeflate" suffix (Z_DATA_ERROR = -3)
+        with_rt(|cx| {
+            let (v, warns) = capture_warning(cx, |cx| decompress2(cx, b"\x00\x00\x00\x041nope"));
+            assert!(v.is_none());
+            assert_eq!(warns, vec!["internal error -3 in R_decompress1"]);
+        });
+        with_rt(|cx| {
+            let (v, warns) = capture_warning(cx, |cx| decompress3(cx, b"\x00\x00\x00\x041nope"));
+            assert!(v.is_none());
+            assert_eq!(warns, vec!["internal error -3 in R_decompress1"]);
+        });
+
+        // Undersized type '1' (zlib) buffer returns Z_BUF_ERROR (-5)
+        let z = compress1(&payload);
+        let mut z_short = Vec::with_capacity(z.len() + 1);
+        z_short.extend_from_slice(&10u32.to_be_bytes());
+        z_short.push(b'1');
+        z_short.extend_from_slice(&z[4..]);
+        with_rt(|cx| {
+            let (v, warns) = capture_warning(cx, |cx| decompress2(cx, &z_short));
+            assert!(v.is_none());
+            assert_eq!(warns, vec!["internal error -5 in R_decompress1"]);
+        });
+
+        // Truncated type '1' (zlib) Adler-32 trailer after output fills outlen returns Z_BUF_ERROR (-5)
+        // (matching GNU zlib's uncompress(): avail_out == 0 && left == 0).
+        let mut z_trunc_trailer = Vec::with_capacity(z.len() + 1);
+        z_trunc_trailer.extend_from_slice(&z[..4]);
+        z_trunc_trailer.push(b'1');
+        z_trunc_trailer.extend_from_slice(&z[4..z.len() - 2]);
+        with_rt(|cx| {
+            let (v, warns) = capture_warning(cx, |cx| decompress2(cx, &z_trunc_trailer));
+            assert!(v.is_none());
+            assert_eq!(warns, vec!["internal error -5 in R_decompress1"]);
+        });
+
+        // Truncated type '1' (zlib) stream mid-block with spare output space returns Z_DATA_ERROR (-3).
+        let mut z_trunc_mid = Vec::with_capacity(z.len() + 1);
+        z_trunc_mid.extend_from_slice(&z[..4]);
+        z_trunc_mid.push(b'1');
+        z_trunc_mid.extend_from_slice(&z[4..4 + (z.len() - 4) / 2]);
+        with_rt(|cx| {
+            let (v, warns) = capture_warning(cx, |cx| decompress2(cx, &z_trunc_mid));
+            assert!(v.is_none());
+            assert_eq!(warns, vec!["internal error -3 in R_decompress1"]);
+        });
+
+        // Bad magic in R_decompress3 type '2' also warns "internal error -5 in R_decompress2"
+        with_rt(|cx| {
+            let (v, warns) = capture_warning(cx, |cx| decompress3(cx, b"\x00\x00\x00\x042nope"));
+            assert!(v.is_none());
+            assert_eq!(warns, vec!["internal error -5 in R_decompress2"]);
+        });
+    }
+
+    #[test]
+    #[cfg(not(target_os = "wasi"))]
+    fn lazyload_db_insert_and_fetch_bzip2_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("robigo-bzip2-lazyload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("test.rdb");
+        let db_str = db.to_string_lossy().replace('\\', "/");
+        let big_str = "abcdefgh".repeat(512);
+
+        with_rt(|cx| {
+            cx.scope(|cx, s| -> robigo_rtcore::RResult<()> {
+                let code = format!(
+                    r#"
+                    k_big <- .Internal(lazyLoadDBinsertValue("{big_str}", "{db_str}", FALSE, 2L, NULL))
+                    k_small <- .Internal(lazyLoadDBinsertValue(42L, "{db_str}", FALSE, 2L, NULL))
+                    got_big <- lazyLoadDBfetch(k_big, "{db_str}", 2L, NULL)
+                    got_small <- lazyLoadDBfetch(k_small, "{db_str}", 2L, NULL)
+                    .Internal(lazyLoadDBflush("{db_str}"))
+                    got_big3 <- lazyLoadDBfetch(k_big, "{db_str}", 3L, NULL)
+                    .Internal(lazyLoadDBflush("{db_str}"))
+                    "#
+                );
+                let exprs = s.capture(cx, |cx, o| crate::lower::parse(cx, &code, o))?;
+                let n = exprs.bind(cx).as_vector::<robigo_rtcore::Ref<'_>>().unwrap().len();
+                let base = s.root(cx, cx.base_env());
+                for i in 0..n {
+                    let e = s.root(cx, exprs.bind(cx).as_vector::<robigo_rtcore::Ref<'_>>().unwrap().get(i));
+                    let o = s.out(cx);
+                    crate::eval(cx, e, base, o)?;
+                }
+                let lookup = |cx: &mut Cx, name: &[u8]| -> (usize, usize) {
+                    cx.scope(|cx, t| {
+                        let sym = cx.install_rooted(t, name).unwrap();
+                        let o = t.out(cx);
+                        let r = o.root();
+                        cx.find_var_in_frame3(base, sym, true, o).unwrap();
+                        let kv = r.bind(cx).as_vector::<i32>().unwrap();
+                        (kv.get(0) as usize, kv.get(1) as usize)
+                    })
+                };
+                let (off_big, len_big) = lookup(cx, b"k_big");
+                let (off_small, len_small) = lookup(cx, b"k_small");
+                let bytes = std::fs::read(&db).unwrap();
+                assert_eq!(bytes[off_big + 4], b'2', "expected bzip2 type byte '2' in lazy-load DB record");
+                assert_eq!(&bytes[off_big + 5..off_big + 9], b"BZh9", "expected level-9 bzip2 stream header");
+                assert!(off_big + len_big <= bytes.len());
+                assert!(off_small + len_small <= bytes.len());
+
+                let read_str = |cx: &mut Cx, name: &[u8]| -> Vec<u8> {
+                    cx.scope(|cx, t| {
+                        let sym = cx.install_rooted(t, name).unwrap();
+                        let o = t.out(cx);
+                        let r = o.root();
+                        cx.find_var_in_frame3(base, sym, true, o).unwrap();
+                        r.bind(cx).as_vector::<robigo_rtcore::Char<'_>>().unwrap().get(0).bytes().to_vec()
+                    })
+                };
+                let read_int = |cx: &mut Cx, name: &[u8]| -> i32 {
+                    cx.scope(|cx, t| {
+                        let sym = cx.install_rooted(t, name).unwrap();
+                        let o = t.out(cx);
+                        let r = o.root();
+                        cx.find_var_in_frame3(base, sym, true, o).unwrap();
+                        r.bind(cx).as_vector::<i32>().unwrap().get(0)
+                    })
+                };
+                assert_eq!(read_str(cx, b"got_big"), big_str.as_bytes());
+                assert_eq!(read_str(cx, b"got_big3"), big_str.as_bytes());
+                assert_eq!(read_int(cx, b"got_small"), 42);
+                Ok(())
+            })
+            .unwrap();
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

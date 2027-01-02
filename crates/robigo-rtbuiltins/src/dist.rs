@@ -484,83 +484,6 @@ fn bessel_k_ex_462(x: f64, alpha: f64, expo: f64, work: &mut [f64]) -> f64 {
     bessel::bessel_k_ex(x, alpha, expo, work)
 }
 
-fn dwilcox_462(x: f64, m: f64, n: f64, give_log: bool) -> Result<f64, String> {
-    let mf = robigo_numerics::r_forceint(m);
-    let nf = robigo_numerics::r_forceint(n);
-    if mf <= 0.0 || nf <= 0.0 {
-        return Ok(f64::NAN);
-    }
-    if robigo_numerics::r_nonint(x) {
-        return Ok(robigo_numerics::r_d__0(give_log));
-    }
-    let xf = robigo_numerics::r_forceint(x);
-    if xf < 0.0 || xf > mf * nf {
-        return Ok(robigo_numerics::r_d__0(give_log));
-    }
-    if mf > i32::MAX as f64 {
-        return Err(format!("m({}) > INT_MAX", robigo_numerics::fmt_g(mf)));
-    }
-    if nf > i32::MAX as f64 {
-        return Err(format!("n({}) > INT_MAX", robigo_numerics::fmt_g(nf)));
-    }
-    if xf > i32::MAX as f64 {
-        return Err(format!("x({}) > INT_MAX", robigo_numerics::fmt_g(xf)));
-    }
-    Ok(wilcox::dwilcox(x, m, n, give_log))
-}
-
-fn pwilcox_462(q: f64, m: f64, n: f64, lower_tail: bool, log_p: bool) -> Result<f64, String> {
-    if !m.is_finite() || !n.is_finite() {
-        return Ok(f64::NAN);
-    }
-    let mf = robigo_numerics::r_forceint(m);
-    let nf = robigo_numerics::r_forceint(n);
-    if mf <= 0.0 || nf <= 0.0 {
-        return Ok(f64::NAN);
-    }
-    let qf = (q + 1e-7).floor();
-    if qf < 0.0 {
-        return Ok(robigo_numerics::r_dt_0(lower_tail, log_p));
-    }
-    if qf >= mf * nf {
-        return Ok(robigo_numerics::r_dt_1(lower_tail, log_p));
-    }
-    if mf > i32::MAX as f64 {
-        return Err(format!("m({}) > INT_MAX", robigo_numerics::fmt_g(mf)));
-    }
-    if nf > i32::MAX as f64 {
-        return Err(format!("n({}) > INT_MAX", robigo_numerics::fmt_g(nf)));
-    }
-    Ok(wilcox::pwilcox(q, m, n, lower_tail, log_p))
-}
-
-fn qwilcox_462(x: f64, m: f64, n: f64, lower_tail: bool, log_p: bool) -> Result<f64, String> {
-    if !x.is_finite() || !m.is_finite() || !n.is_finite() {
-        return Ok(f64::NAN);
-    }
-    if (log_p && x > 0.0) || (!log_p && !(0.0..=1.0).contains(&x)) {
-        return Ok(f64::NAN);
-    }
-    let mf = robigo_numerics::r_forceint(m);
-    let nf = robigo_numerics::r_forceint(n);
-    if mf <= 0.0 || nf <= 0.0 {
-        return Ok(f64::NAN);
-    }
-    if x == robigo_numerics::r_dt_0(lower_tail, log_p) {
-        return Ok(0.0);
-    }
-    if x == robigo_numerics::r_dt_1(lower_tail, log_p) {
-        return Ok(mf * nf);
-    }
-    if mf > i32::MAX as f64 {
-        return Err(format!("m({}) > INT_MAX", robigo_numerics::fmt_g(mf)));
-    }
-    if nf > i32::MAX as f64 {
-        return Err(format!("n({}) > INT_MAX", robigo_numerics::fmt_g(nf)));
-    }
-    Ok(wilcox::qwilcox(x, m, n, lower_tail, log_p))
-}
-
 fn math3_1_try(
     cx: &mut Cx,
     sa: Root<'_>,
@@ -1336,9 +1259,9 @@ pub fn do_math3<const CODE: i32>(
         37 => math3_1(cx, sa, sb, sc, args.root(3), nt::dnt, out),
         38 => math3_2(cx, sa, sb, sc, args.root(3), args.root(4), nt::pnt, out),
         39 => math3_2(cx, sa, sb, sc, args.root(3), args.root(4), nt::qnt, out),
-        40 => math3_1_try(cx, sa, sb, sc, args.root(3), dwilcox_462, out),
-        41 => math3_2_try(cx, sa, sb, sc, args.root(3), args.root(4), pwilcox_462, out),
-        42 => math3_2_try(cx, sa, sb, sc, args.root(3), args.root(4), qwilcox_462, out),
+        40 => math3_1_try(cx, sa, sb, sc, args.root(3), wilcox::dwilcox, out),
+        41 => math3_2_try(cx, sa, sb, sc, args.root(3), args.root(4), wilcox::pwilcox, out),
+        42 => math3_2_try(cx, sa, sb, sc, args.root(3), args.root(4), wilcox::qwilcox, out),
         43 => math3_bessel(cx, sa, sb, sc, bessel_i_ex_462, out),
         44 => math3_bessel(cx, sa, sb, sc, bessel_k_ex_462, out),
         45 => math3_1(cx, sa, sb, sc, args.root(3), nbinom::dnbinom_mu, out),

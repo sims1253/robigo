@@ -67,6 +67,11 @@ pub enum Flow {
     Ret,
     RegionEnd,
     Return,
+    /// At a back-edge of an `Eval` loop, to be looked at
+    /// ([`crate::eval_tier::back_edge`]). Only the loop's own region run sees
+    /// it (`call.rs`'s `loop_context`): `Eval` code's loops all have one, and
+    /// [`exec_from_pc`] resumes inside a loop in byte code only.
+    BackEdge,
 }
 
 impl Act {
@@ -102,6 +107,11 @@ impl Act {
             backjmp_mask: 0,
             backjmp_hot: 0,
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn depth(&self) -> i32 {
+        self.depth
     }
 
     #[inline]
@@ -310,7 +320,7 @@ pub unsafe fn exec(cx: &mut Cx, code: Sexp, rho: Sexp, out: NonNull<Slot>, body:
             act.set(R_ENV, Slot::object(rho));
             act.set(R_CODE, Slot::object(code));
         }
-        if v.profile == Profile::Bc {
+        if v.profile.is_bc_compiled() {
             // R: eval.c:eval (the BCODESXP case's INCREMENT_EVAL_DEPTH), and
             // bcEval's entry poll (eval.c:7539)
             act.depth = entry + 1;
@@ -328,6 +338,85 @@ pub unsafe fn exec(cx: &mut Cx, code: Sexp, rho: Sexp, out: NonNull<Slot>, body:
         if flow == Flow::Return && v.profile == Profile::Eval {
             // R: eval.c:do_return, findcontext's longjmp to the function's
             // record (the innermost now) restores R_PPStackTop
+            cx.pp_restore_innermost();
+        }
+        Ok(act.left_unboxed)
+    });
+    cx.set_eval_depth(entry);
+    if v.profile == Profile::Eval {
+        cx.set_pp_excess(excess);
+    }
+    r
+}
+
+/// [`exec`] of a loop's [`Profile::AsEval`] code in place of `Eval` code
+/// ([`crate::eval_tier`]): `R_BCIntActive` stays 0, `act.depth` is set to the
+/// loop's exact AST `eval_depth`, and `for_entry` (if any) seeds a cached `for`
+/// loop's sequence register and starts directly at `Op::ForPrep`.
+///
+/// Kept `#[cold]` and `#[inline(never)]` with its own `cx.scope` closure so
+/// `vm::exec`'s single hot `cx.scope` closure inlines without an extra C stack
+/// frame.
+///
+/// # Safety
+/// As for [`exec`]; if `for_entry` is `Some((start_pc, reg, seq))`, then
+/// `start_pc < View::of(code).nins`, `reg < View::of(code).nregs`, and `seq`
+/// is a live rooted object of this isolate.
+#[cold]
+#[inline(never)]
+pub(crate) unsafe fn exec_as_eval(
+    cx: &mut Cx,
+    code: Sexp,
+    rho: Sexp,
+    out: NonNull<Slot>,
+    depth: i32,
+    for_entry: Option<(usize, Reg, Sexp)>,
+) -> RResult<bool> {
+    // SAFETY: the caller's contract.
+    let v = unsafe { View::of(code) };
+    debug_assert_ne!(v.profile, Profile::Bc, "robigo: exec_as_eval must not run Profile::Bc");
+    let entry = cx.eval_depth();
+    cx.check_value_stack(crate::links::FRAME_HEAD + v.nregs)?;
+    let excess = cx.pp_excess();
+    let r = cx.scope(|cx, s| {
+        let frame = s.frame(cx, crate::links::FRAME_HEAD + v.nregs);
+        // SAFETY: fresh empty slots of this scope; the registers follow the
+        // head.
+        let base = unsafe {
+            crate::links::mark_frame(frame, v.nregs);
+            frame.add(crate::links::FRAME_HEAD)
+        };
+        // SAFETY: `v.nregs` fresh slots of this scope follow the head, live
+        // until the scope ends with the activation; the compiler names only
+        // registers below `v.nregs`; `out` as the caller's contract says.
+        let mut act = unsafe { Act::new(base, v.nregs, out, entry, false, false, excess) };
+        // SAFETY: `rho`, `code`, and any `for_entry` sequence are live and
+        // rooted by the caller, and nothing collected since they were read
+        // (no safepoint between): from here on the registers hold them.
+        let start_pc = unsafe {
+            act.set(R_ENV, Slot::object(rho));
+            act.set(R_CODE, Slot::object(code));
+            if let Some((pc, reg, seq)) = for_entry {
+                act.set(reg, Slot::object(seq));
+                pc
+            } else {
+                0
+            }
+        };
+        if v.profile.is_bc_compiled() {
+            act.depth = depth;
+            cx.eval_depth_at(act.depth)?;
+            crate::eval::bc_tick(cx)?;
+            if v.has_backjmp {
+                crate::eval::init_backjmp_state(cx, &mut act, v.stamp);
+            }
+        } else {
+            cx.check_c_stack()?;
+        }
+        cx.safepoint(Safepoint::Entry)?;
+        // R_BCIntActive stays 0 for AsEval (and Eval).
+        let flow = cx.bc_activation(false, |cx| act.execute(cx, start_pc))?;
+        if flow == Flow::Return && v.profile == Profile::Eval {
             cx.pp_restore_innermost();
         }
         Ok(act.left_unboxed)
@@ -388,7 +477,7 @@ pub unsafe fn exec_from_pc(
                 act.set(reg, slot);
             }
         }
-        if v.profile == Profile::Bc {
+        if v.profile.is_bc_compiled() {
             act.depth = entry + 1;
             cx.eval_depth_at(act.depth)?;
             if v.has_backjmp {
@@ -403,6 +492,7 @@ pub unsafe fn exec_from_pc(
             _ => {}
         }
         let flow = cx.bc_activation(v.profile == Profile::Bc, |cx| act.execute(cx, start_pc))?;
+        debug_assert_ne!(flow, Flow::BackEdge, "robigo: `Eval` code resumed inside a loop");
         if flow == Flow::Return && v.profile == Profile::Eval {
             cx.pp_restore_innermost();
         }
@@ -419,7 +509,7 @@ pub unsafe fn exec_from_pc(
 /// excess where GNU R's AST runs code there (robigo_rtcore's ppacct). Byte
 /// code keeps the excess its activation started with.
 #[inline(always)]
-fn pp_point(cx: &Cx, act: &Act, v: &View, pc: usize) {
+pub(crate) fn pp_point(cx: &Cx, act: &Act, v: &View, pc: usize) {
     if v.profile == Profile::Eval {
         // SAFETY: `pc` is an instruction of the live `Eval` code.
         cx.set_pp_excess(act.e0 + unsafe { v.ppk(pc) });
@@ -535,19 +625,19 @@ fn exec_set_srcref(cx: &mut Cx, act: &mut Act, v: &View, i: Ins) {
     }
 }
 
+// Keeping the dispatch loop in a closure called from an `#[inline(always)]`
+// wrapper keeps `pc` in a stack slot instead of burning callee-saved registers
+// (`pc` + `pc * 16`) that otherwise force `act` to reload on every opcode.
 #[inline(always)]
 pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
     (|| {
         // SAFETY: the code register holds the activation's live code object.
         let mut v = unsafe { View::of(act.obj(R_CODE)) };
-        // an evaluation point of depth d errs when depth + d > R_Expressions
-        let mut slack = cx.expressions() - act.depth;
         macro_rules! reload {
             () => {{
                 // SAFETY: as above: the code register is rooted, and its object
                 // may have moved.
                 v = unsafe { View::of(act.obj(R_CODE)) };
-                slack = cx.expressions() - act.depth;
             }};
         }
         loop {
@@ -559,9 +649,12 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                 if i.fl & F_TICK != 0 && crate::eval::tick(cx)? {
                     reload!();
                 }
-                if i.fl & F_DEPTH != 0 && i.d as i32 > slack {
-                    // R: eval.c:INCREMENT_EVAL_DEPTH
-                    cx.eval_depth_at(act.depth + i.d as i32)?;
+                if i.fl & F_DEPTH != 0 {
+                    let d = act.depth + i.d as i32;
+                    if d > cx.expressions() {
+                        // R: eval.c:INCREMENT_EVAL_DEPTH
+                        cx.eval_depth_at(d)?;
+                    }
                 }
             }
             match i.op {
@@ -799,17 +892,13 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                     reload!();
                 }
                 Op::BcAssign => {
-                    // SAFETY: a constant of the code.
-                    let plan = unsafe { v.k(i.e) };
                     // SAFETY: the running code's constants (or rooted values): live, of this isolate.
-                    unsafe { crate::bcassign::run(cx, act, i.a, i.b, plan, i.g == 1) }?;
+                    unsafe { crate::bcassign::run(cx, act, i.a, i.b, i.e, i.g == 1) }?;
                     reload!();
                 }
                 Op::BcAssignTop => {
-                    // SAFETY: a constant of the code.
-                    let plan = unsafe { v.k(i.e) };
                     // SAFETY: the running code's constants (or rooted values): live, of this isolate.
-                    if unsafe { bc_assign_top(cx, act, i.a, i.b, plan, i.g == 1) }? {
+                    if unsafe { bc_assign_top(cx, act, i.a, i.b, i.e, i.g == 1) }? {
                         return Ok(Flow::Ret);
                     }
                     reload!();
@@ -886,12 +975,14 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                     // SAFETY: registers of the running activation: their objects are live, rooted.
                     let (x, y) = (unsafe { num(cx, act.get(i.b)) }, unsafe { num(cx, act.get(i.c)) });
                     let fast = match (x, y) {
-                        (Some(x), Some(y)) => match ops::arith2(i.g as u8, x, y, v.profile == Profile::Bc) {
-                            (r, false) => Some(r),
-                            // an overflow's or a lost modulus's warning is the
-                            // builtin's to signal
-                            (_, true) => None,
-                        },
+                        (Some(x), Some(y)) => {
+                            match ops::arith2(i.g as u8, x, y, v.profile == Profile::Bc) {
+                                (r, false) => Some(r),
+                                // an overflow's or a lost modulus's warning is the
+                                // builtin's to signal
+                                (_, true) => None,
+                            }
+                        }
                         _ => None,
                     };
                     match fast {
@@ -1121,7 +1212,7 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                 Op::LoopEnd => return Ok(Flow::RegionEnd),
                 Op::Loop => {
                     let end = i.target();
-                    match crate::call::loop_region(cx, act, pc, i.a, v.nregs as Reg, v.profile)? {
+                    match crate::call::loop_region(cx, act, pc, i.a, act.nregs as Reg, v.profile)? {
                         Flow::Return => return Ok(Flow::Return),
                         _ => pc = end + 1,
                     }
@@ -1155,20 +1246,21 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                     }
                 }
                 Op::BackJmp => {
-                    let mut moved = false;
                     if cx.safepoint_pending() {
                         cx.safepoint(Safepoint::Loop)?;
-                        moved = true;
-                    }
-                    pc = if v.profile == Profile::Bc {
-                        let (next_pc, ticked) = crate::eval::bc_tick_backjmp(cx, act, i.target(), pc - 1, i.c)?;
-                        moved |= ticked;
-                        next_pc
-                    } else {
-                        i.target()
-                    };
-                    if moved {
                         reload!();
+                    }
+                    if v.profile.is_bc_compiled() {
+                        if let Some(next_pc) = crate::eval::bc_tick_backjmp(cx, act, i.target(), pc - 1, i.c)? {
+                            pc = next_pc;
+                            reload!();
+                        } else {
+                            pc = i.target();
+                        }
+                    } else if crate::eval_tier::tick(cx, pc - 1) {
+                        return Ok(Flow::BackEdge);
+                    } else {
+                        pc = i.target();
                     }
                 }
                 Op::Resume | Op::LoopResume => {
@@ -1201,7 +1293,7 @@ pub(crate) fn run(cx: &mut Cx, act: &mut Act, mut pc: usize) -> RResult<Flow> {
                     // SAFETY: a constant of the rooted code.
                     let e = unsafe { act.scratch(R_SCRATCH, v.k(i.e)) };
                     // (byte code's `eval` runs one level below bcEval's)
-                    let base = if v.profile == Profile::Bc { act.depth } else { act.depth + i.d as i32 - 1 };
+                    let base = if v.profile.is_bc_compiled() { act.depth } else { act.depth + i.d as i32 - 1 };
                     cx.set_eval_depth(base);
                     pp_point(cx, act, &v, pc - 1);
                     let r = crate::eval::eval(cx, e, act.root(R_ENV), act.out(i.a));
@@ -2605,7 +2697,7 @@ fn switch_entry(cx: &mut Cx, act: &Act, r: Reg, call: Sexp, names: Sexp, ni: usi
             let nm = nm.as_vector::<robigo_rtcore::Char<'_>>().expect("robigo: switch names are a character vector");
             return Ok((0..nc - 1).find(|&i| nm.get(i).bytes() == key).unwrap_or(nc - 1));
         }
-        let w = crate::specials::as_integer(cx, value)?;
+        let w = robigo_rtbuiltins::coerce::vector::as_integer_warn(cx, value)?;
         let which = if w == i32::MIN || w < 1 || w as usize > ni { ni - 1 } else { w as usize - 1 };
         if ni == 1 {
             cx.warning_call(Some(call), "'switch' with no alternatives")?;
@@ -2648,7 +2740,7 @@ fn top_loop(cx: &mut Cx, act: &Act, dst: Reg, call: Sexp, depth: i32) -> RResult
 // R: eval.c:bcEval (RETURN)
 #[cold]
 #[inline(never)]
-unsafe fn bc_assign_top(cx: &mut Cx, act: &mut Act, dst: Reg, rhs: Reg, plan: Sexp, super_: bool) -> RResult<bool> {
+unsafe fn bc_assign_top(cx: &mut Cx, act: &mut Act, dst: Reg, rhs: Reg, plan_k: u16, super_: bool) -> RResult<bool> {
     act.protect_callers(cx);
     cx.scope(|cx, s| {
         // (the RETURN's operand: `dst` is the right-hand side's register
@@ -2662,7 +2754,7 @@ unsafe fn bc_assign_top(cx: &mut Cx, act: &mut Act, dst: Reg, rhs: Reg, plan: Se
             cx.with_hidden_target(act.root(R_ENV), Some(value), |cx, id| {
                 crate::prims::state(cx).part_host.set(Some(id));
                 // SAFETY: the caller's contract; `act.protect_callers(cx)` ran above.
-                unsafe { crate::bcassign::run_protected(cx, act, dst, rhs, plan, super_) }
+                unsafe { crate::bcassign::run_protected(cx, act, dst, rhs, plan_k, super_) }
             })
         };
         match r {
@@ -2941,7 +3033,7 @@ fn for_next_chunk(cx: &mut Cx, act: &Act, a: Reg, sym: Sexp, call: Sexp, profile
         let idx = i as usize;
         // SAFETY: unboxed f64 slot.
         unsafe { act.set(a + 1, Slot::real(i + 1.0)) };
-        if profile == Profile::Bc {
+        if profile.is_bc_compiled() {
             // R: eval.c:BC_CHECK_SIGINT_LOOP(i)
             crate::eval::bc_tick_loop(cx, idx)?;
         }
@@ -2953,7 +3045,7 @@ fn for_next_chunk(cx: &mut Cx, act: &Act, a: Reg, sym: Sexp, call: Sexp, profile
     // Nudge `bc_evalcount` by +1 on each 1024-element compact chunk boundary so
     // a loop whose body executes an even number of `bc_tick`s per iteration
     // cannot stay permanently phase-locked away from `(c & native_loop_mask) == 0`.
-    if profile == Profile::Bc {
+    if profile.is_bc_compiled() {
         let c = cx.bc_evalcount().get();
         if c < 1023 {
             cx.bc_evalcount().set(c + 1);
@@ -2982,7 +3074,7 @@ fn for_step_in<const FIRST: bool>(
     let idx = i as usize;
     // SAFETY: an unboxed value.
     unsafe { act.set(a + 1, Slot::real(i + 1.0)) };
-    if profile == Profile::Bc {
+    if profile.is_bc_compiled() {
         // R: eval.c:BC_CHECK_SIGINT_LOOP(i)
         crate::eval::bc_tick_loop(cx, idx)?;
     }

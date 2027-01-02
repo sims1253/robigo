@@ -604,6 +604,118 @@ pub(crate) fn ev_promise<'s>(cx: &mut Cx, s: Scope<'s>, expr: Root<'_>, value: R
     Ok(s.root(cx, unsafe { Ref::from_sexp(p, cx) }))
 }
 
+/// The value of the call `x[[k]]` when `x` is a variable that holds an
+/// unclassed list with that element, `k` a number and `[[` base's; read
+/// without evaluating anything.
+///
+/// # Safety
+/// `e` (a call) and `rho` are live objects of this isolate.
+unsafe fn list_element_expr(cx: &Cx, e: Sexp, rho: Sexp) -> Option<Sexp> {
+    if cx.any_fun_trace() {
+        return None;
+    }
+    let nil = cx.nil().sexp();
+    // SAFETY: the caller's contract; read in one `&Cx` interval.
+    unsafe {
+        let a1 = e.cdr();
+        if e.car().typ() != SYMSXP || a1 == nil {
+            return None;
+        }
+        let a2 = a1.cdr();
+        if a2 == nil || a2.cdr() != nil || a1.tag() != nil || a2.tag() != nil {
+            return None;
+        }
+        let (x, k) = (a1.car(), a2.car());
+        if x.typ() != SYMSXP || x.gp() & robigo_rtcore::DDVAL != 0 || !matches!(k.typ(), INTSXP | REALSXP) {
+            return None;
+        }
+        let l = crate::bcassign::forced_value(cx, cx.var_lookup_raw(x, rho))?;
+        if l.typ() != VECSXP || l.is_object() || l.is_altrep() {
+            return None;
+        }
+        let k = crate::bcassign::fast_idx_expr(cx, k, rho)? as usize - 1;
+        let f = cx.fun_lookup_raw(e.car(), rho)?;
+        if prims::prim_name(cx, Ref::from_sexp(f, cx)) != Some("[[") {
+            return None;
+        }
+        match Ref::from_sexp(l, cx).view() {
+            robigo_rtcore::View::List(v) if k < v.len() => Some(v.get(k).sexp()),
+            _ => None,
+        }
+    }
+}
+
+/// `x[i]` or (`SUB2`) `x[[i]]` for a variable `x` that holds an unclassed
+/// vector with that element (for `[` without attributes) and a variable or
+/// number `i`: the element; also `x[[k]][[i]]` over a list `x` (the
+/// arguments of `mapply`'s call). Else `out` back, with nothing done. Only when
+/// GNU R's evaluation of the two arguments cannot be seen: no poll, no
+/// pending safepoint work, no depth error ([`crate::apply`]'s `force_x_i`).
+// R: subset.c:do_subset, do_subset2
+fn subset_scalar<'o, const SUB2: bool>(
+    cx: &mut Cx,
+    call: Root<'_>,
+    rho: Root<'_>,
+    out: Out<'o>,
+) -> RResult<Option<Out<'o>>> {
+    let nil = cx.nil().sexp();
+    // SAFETY: the rooted call's cells and the rooted environment, read in
+    // this `&Cx` interval.
+    let found = unsafe {
+        let a1 = call.bind(cx).sexp().cdr();
+        if a1 == nil {
+            return Ok(Some(out));
+        }
+        let a2 = a1.cdr();
+        if a2 == nil || a2.cdr() != nil || a1.tag() != nil || a2.tag() != nil {
+            return Ok(Some(out));
+        }
+        let (x, i) = (a1.car(), a2.car());
+        let ddval = |s: Sexp| s.typ() == SYMSXP && s.gp() & robigo_rtcore::DDVAL != 0;
+        if !(x.typ() == SYMSXP || SUB2 && x.typ() == LANGSXP)
+            || !matches!(i.typ(), SYMSXP | INTSXP | REALSXP)
+            || ddval(x)
+            || ddval(i)
+        {
+            return Ok(Some(out));
+        }
+        // eval's count (constants too): `x` and `i`, and the inner call's
+        // own two arguments
+        let nested = x.typ() == LANGSXP;
+        let ticks = if nested { 4 } else { 2 };
+        if cx.evalcount().get() + ticks > 1000
+            || cx.safepoint_pending()
+            || cx.eval_depth() + 3 > cx.expressions()
+            || !cx.c_stack_headroom(crate::apply::X_I_STACK)
+        {
+            return Ok(Some(out));
+        }
+        let rho = rho.bind(cx).sexp();
+        let v = if nested {
+            list_element_expr(cx, x, rho)
+        } else {
+            crate::bcassign::forced_value(cx, cx.var_lookup_raw(x, rho))
+        };
+        let Some(v) = v else { return Ok(Some(out)) };
+        let bare = || Ref::from_sexp(v, cx).attrib().is_none_or(|a| a == cx.nil());
+        if v.is_object() || !robigo_heap::is_vector_type(v.typ()) || !(SUB2 || (v.typ() != VECSXP && bare())) {
+            return Ok(Some(out));
+        }
+        let Some(i) = crate::bcassign::fast_idx_expr(cx, i, rho) else { return Ok(Some(out)) };
+        (v, i as usize - 1, ticks)
+    };
+    let (v, i, ticks) = found;
+    cx.scope(|cx, s| {
+        // SAFETY: live, found in this interval.
+        let x = s.root(cx, unsafe { Ref::from_sexp(v, cx) });
+        let left = crate::apply::element(cx, x, i, out)?;
+        if left.is_none() {
+            cx.evalcount().set(cx.evalcount().get() + ticks);
+        }
+        Ok(left)
+    })
+}
+
 // R: subset.c:do_subset
 pub fn do_subset(
     cx: &mut Cx,
@@ -613,6 +725,13 @@ pub fn do_subset(
     rho: Root<'_>,
     out: Out<'_>,
 ) -> RResult<()> {
+    let out = match args {
+        None => match subset_scalar::<false>(cx, call, rho, out)? {
+            None => return Ok(()),
+            Some(out) => out,
+        },
+        Some(_) => out,
+    };
     cx.scope(|cx, s| {
         let ac = match arg_call(cx, s, call, args)? {
             Some(a) => a,
@@ -638,6 +757,13 @@ pub fn do_subset2(
     rho: Root<'_>,
     out: Out<'_>,
 ) -> RResult<()> {
+    let out = match args {
+        None => match subset_scalar::<true>(cx, call, rho, out)? {
+            None => return Ok(()),
+            Some(out) => out,
+        },
+        Some(_) => out,
+    };
     cx.scope(|cx, s| {
         let ac = match arg_call(cx, s, call, args)? {
             Some(a) => a,
@@ -1314,35 +1440,6 @@ fn set_dflt(cx: &mut Cx, w: &[(Root<'_>, Sexp)], i: usize, dflt: &mut Option<usi
     Ok(())
 }
 
-// R: coerce.c:asInteger
-pub(crate) fn as_integer(cx: &mut Cx, x: Root<'_>) -> RResult<i32> {
-    const NA: i32 = i32::MIN;
-    let v = x.bind(cx);
-    let (r, warn) = match v.view() {
-        robigo_rtcore::View::Lgl(l) => (l.get(0).0, None),
-        robigo_rtcore::View::Int(l) => (l.get(0), None),
-        robigo_rtcore::View::Real(l) => {
-            let d = l.get(0);
-            if d.is_nan() {
-                (NA, None)
-            } else if d >= i32::MAX as f64 + 1.0 || d <= i32::MIN as f64 {
-                (NA, Some("NAs introduced by coercion to integer range"))
-            } else {
-                (d as i32, None)
-            }
-        }
-        robigo_rtcore::View::Cplx(_) | robigo_rtcore::View::Str(_) => {
-            return Err(cx.error("robigo: 'switch' on a complex or character code (asInteger) is not implemented yet"));
-        }
-        robigo_rtcore::View::Raw(_) => return Err(cx.error("unimplemented type 'raw' in 'asInteger'\n")),
-        _ => (NA, None),
-    };
-    if let Some(m) = warn {
-        cx.warning(m)?;
-    }
-    Ok(r)
-}
-
 /// `do_switch`: `switch(EXPR, ...)`. The chosen alternative is evaluated
 /// (its value visible as it leaves it); no match is NULL, invisible.
 // R: builtin.c:do_switch
@@ -1385,7 +1482,7 @@ fn switch_in(cx: &mut Cx, call: Root<'_>, ac: Root<'_>, rho: Root<'_>, out: Out<
         if !robigo_rtbuiltins::attrib::is_vector(xv) || xv.len() != Some(1) {
             return Err(cx.error_call(Some(call), "EXPR must be a length 1 vector"));
         }
-        if robigo_rtbuiltins::attrib::inherits(xv, b"factor") {
+        if xv.sexptype() == INTSXP && robigo_rtbuiltins::attrib::inherits(xv, b"factor") {
             cx.warning_call(
                 Some(call),
                 "EXPR is a \"factor\", treated as integer.\n Consider using 'switch(as.character( * ), ...)' instead.",
@@ -1441,7 +1538,7 @@ fn switch_in(cx: &mut Cx, call: Root<'_>, ac: Root<'_>, rho: Root<'_>, out: Out<
                     return cx.with_pp_excess(2, |cx| eval(cx, w[d].0, rho, out));
                 }
             } else {
-                let argval = as_integer(cx, x)?;
+                let argval = robigo_rtbuiltins::coerce::vector::as_integer_warn(cx, x)?;
                 if argval != i32::MIN && argval >= 1 && argval as usize <= w.len() {
                     let alt = w[argval as usize - 1].0;
                     if alt.bind(cx).sexp() == missing {
@@ -1764,153 +1861,17 @@ pub fn do_substitute(
     })
 }
 
-fn unwrap_prexpr<'g>(cx: &'g Cx, s: Sexp) -> Ref<'g> {
-    // SAFETY: `s` is a live object of this isolate.
-    let mut r = unsafe { Ref::from_sexp(s, cx) };
-    while r.sexptype() == PROMSXP {
-        r = prexpr(cx, r);
-    }
-    r
-}
-
-/// Recursive `substituteList(el, rho)` (`coerce.c:substituteList`), looking up
-/// each symbol occurrence on demand so repeated active bindings are invoked each time.
-// R: coerce.c:substituteList
-fn substitute_list_env(cx: &mut Cx, el: Root<'_>, env: Option<Root<'_>>, out: Out<'_>) -> RResult<()> {
-    cx.scope(|cx, s| {
-        if el.bind(cx).sexptype() == NILSXP {
-            out.set(cx, cx.nil());
-            return Ok(());
-        }
-        let dots = prims::state(cx).syms.dots;
-        // Walk the list cells, building substituted elements in `items: Vec<(Option<Root>, Root)>`.
-        let mut items: Vec<(Option<Root<'_>>, Root<'_>, bool)> = Vec::new();
-        let mut cur = Some(el);
-        while let Some(cell_r) = cur {
-            let lang_cell = cell_r.bind(cx).sexptype() == LANGSXP;
-            let (car_r, tag_r, next_r) = {
-                let Some(c) = cell_r.bind(cx).as_cons() else {
-                    break;
-                };
-                let car = s.root(cx, c.car());
-                let tag = (c.tag().sexptype() != NILSXP).then(|| s.root(cx, c.tag()));
-                let next = (c.cdr().sexptype() != NILSXP).then(|| s.root(cx, c.cdr()));
-                (car, tag, next)
-            };
-            let car_ty = car_r.bind(cx).sexptype();
-            if car_ty == SYMSXP && car_r.bind(cx).sexp() == dots {
-                // `...` splice
-                if let Some(env_r) = env {
-                    let v = s.capture(cx, |cx, o| cx.find_var_in_frame3(env_r, car_r, true, o))?;
-                    let vt = v.bind(cx).sexptype();
-                    if v.bind(cx) == cx.unbound() {
-                        // R: coerce.c:2861: unbound `...` becomes `LCONS(R_DotsSymbol, R_NilValue)`.
-                        items.push((None, car_r, true));
-                    } else if vt == DOTSXP {
-                        // R: coerce.c:2866: h = substituteList(h, R_NilValue)
-                        let spliced = s.capture(cx, |cx, o| substitute_list_env(cx, v, None, o))?;
-                        let mut dcur = Some(spliced);
-                        while let Some(dc_r) = dcur {
-                            let (dcar, dtag, dlang, dnext) = {
-                                let Some(dc) = dc_r.bind(cx).as_cons() else {
-                                    break;
-                                };
-                                (
-                                    s.root(cx, dc.car()),
-                                    (dc.tag().sexptype() != NILSXP).then(|| s.root(cx, dc.tag())),
-                                    dc.as_ref().sexptype() == LANGSXP,
-                                    (dc.cdr().sexptype() != NILSXP).then(|| s.root(cx, dc.cdr())),
-                                )
-                            };
-                            items.push((dtag, dcar, dlang));
-                            dcur = dnext;
-                        }
-                    } else if vt == NILSXP || v.bind(cx) == cx.missing_arg() {
-                        // empty ... splices nothing
-                    } else {
-                        return Err(cx.error("'...' used in an incorrect context"));
-                    }
-                } else {
-                    // R: coerce.c:2856-2861: rho == R_NilValue -> LCONS(R_DotsSymbol, R_NilValue).
-                    items.push((None, car_r, true));
-                }
-            } else {
-                let sub = s.capture(cx, |cx, o| substitute_sexp_inner(cx, car_r, env, o))?;
-                items.push((tag_r, sub, lang_cell));
-            }
-            cur = next_r;
-        }
-        cx.build(out, |cx| {
-            let mut acc = cx.nil();
-            for (tag, val, lang) in items.iter().rev() {
-                let cell = if *lang { cx.lcons(val.bind(cx), acc)? } else { cx.cons(val.bind(cx), acc)? };
-                if let Some(t) = tag {
-                    // SAFETY: fresh cons cell and live tag of this isolate.
-                    unsafe { cell.sexp().set_tag(t.bind(cx).sexp()) };
-                }
-                acc = cell;
-            }
-            Ok(acc)
-        })
-    })
-}
-
-fn substitute_sexp_inner(cx: &mut Cx, lang: Root<'_>, env: Option<Root<'_>>, out: Out<'_>) -> RResult<()> {
-    cx.scope(|cx, s| {
-        let cur = if lang.bind(cx).sexptype() == PROMSXP {
-            let unwrapped = unwrap_prexpr(cx, lang.bind(cx).sexp());
-            s.root(cx, unwrapped)
-        } else {
-            lang
-        };
-        let ty = cur.bind(cx).sexptype();
-        match ty {
-            SYMSXP => {
-                if let Some(env_r) = env {
-                    let dots = prims::state(cx).syms.dots;
-                    let o = s.out(cx);
-                    let r = o.root();
-                    cx.find_var_in_frame3(env_r, cur, true, o)?;
-                    let v = r.bind(cx);
-                    if v != cx.unbound() {
-                        if v.sexptype() == PROMSXP {
-                            let unwrapped = unwrap_prexpr(cx, v.sexp());
-                            out.set(cx, unwrapped);
-                            return Ok(());
-                        } else if v.sexptype() == DOTSXP && cur.bind(cx).sexp() != dots {
-                            return Err(cx.error("'...' used in an incorrect context"));
-                        }
-                        out.set(cx, v);
-                        return Ok(());
-                    }
-                }
-                out.set(cx, cur.bind(cx));
-                Ok(())
-            }
-            LANGSXP => substitute_list_env(cx, cur, env, out),
-            _ => {
-                out.set(cx, cur.bind(cx));
-                Ok(())
-            }
-        }
-    })
-}
-
 // R: coerce.c:substitute
 pub fn substitute_sexp(cx: &mut Cx, lang: Root<'_>, rho: Root<'_>, out: Out<'_>) -> RResult<()> {
     cx.scope(|cx, s| {
         let ev = rho.bind(cx);
-        let env = if ev == cx.global_env() {
-            None
-        } else {
-            match ev.sexptype() {
-                NILSXP => None,
-                ENVSXP => Some(rho),
-                VECSXP | LISTSXP => Some(list_env(cx, s, rho)?),
-                _ => return Err(cx.error("invalid environment specified")),
-            }
+        let env = match ev.sexptype() {
+            NILSXP => None,
+            ENVSXP => Some(rho),
+            VECSXP | LISTSXP => Some(list_env(cx, s, rho)?),
+            _ => return Err(cx.error("invalid environment specified")),
         };
-        substitute_sexp_inner(cx, lang, env, out)
+        robigo_rtbuiltins::substitute::substitute_env(cx, lang, env, out)
     })
 }
 

@@ -282,6 +282,7 @@
     R_InitFileOutPStream;
     R_InitInPStream;
     R_InitOutPStream;
+    R_InputHandlers;
     R_IsNA;
     R_IsNaN;
     R_IsNamespaceEnv;
@@ -312,6 +313,7 @@
     R_ParseEvalString;
     R_ParseString;
     R_ParseVector;
+    R_PolledEvents;
     R_PosInf;
     R_PreserveInMSet;
     R_PreserveObject;
@@ -540,6 +542,7 @@
     R_unLockBinding;
     R_unif_index;
     R_useDynamicSymbols;
+    R_wait_usec;
     R_withCallingErrorHandler;
     Rconn_fgetc;
     Rconn_printf;
@@ -918,7 +921,9 @@
     Rf_wtransChar;
     Rf_xlength;
     Rf_xlengthgets;
+    Rg_PolledEvents;
     Rg_set_col_ptrs;
+    Rg_wait_usec;
     Ri18n_iswctype;
     Ri18n_wctype;
     Ri18n_wcwidth;

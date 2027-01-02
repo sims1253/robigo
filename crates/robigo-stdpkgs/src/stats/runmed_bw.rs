@@ -10,8 +10,103 @@ const NA_BIG_ALTERNATE_M: i32 = 2;
 const NA_OMIT: i32 = 3;
 const NA_FAIL: i32 = 4;
 
+struct TrTrace<'a> {
+    level: i32,
+    buf: String,
+    emit: &'a mut dyn FnMut(&str),
+}
+
+impl TrTrace<'_> {
+    #[inline]
+    fn flush(&mut self) {
+        if !self.buf.is_empty() {
+            (self.emit)(&self.buf);
+            self.buf.clear();
+        }
+    }
+}
+
 #[cold]
-fn tr_swap(l: usize, r: usize, window: &mut [f64], outlist: &mut [i32], nrlist: &mut [i32]) {
+fn fmt_c_g(val: f64, width: usize, prec: usize, space: bool) -> String {
+    if !val.is_finite() {
+        let s = if val.is_nan() {
+            "nan"
+        } else if val.is_sign_negative() {
+            "-inf"
+        } else {
+            "inf"
+        };
+        return format!("{s:>width$}");
+    }
+    let p = prec.max(1);
+    let prec_e = p - 1;
+    let raw = format!("{val:.prec_e$e}");
+    let (mant, exp_str) = raw.split_once('e').unwrap_or((&raw, "0"));
+    let exp: i32 = exp_str.parse().unwrap_or(0);
+    let body = if exp < -4 || exp >= p as i32 {
+        let trimmed = if mant.contains('.') { mant.trim_end_matches('0').trim_end_matches('.') } else { mant };
+        let sign = if exp < 0 { '-' } else { '+' };
+        format!("{trimmed}e{sign}{:02}", exp.abs())
+    } else {
+        let frac = (p as i32 - 1 - exp).max(0) as usize;
+        let fixed = format!("{val:.frac$}");
+        if fixed.contains('.') { fixed.trim_end_matches('0').trim_end_matches('.').to_string() } else { fixed }
+    };
+    let s = if space && !val.is_sign_negative() && body.len() >= width { format!(" {body}") } else { body };
+    format!("{s:>width$}")
+}
+
+#[cold]
+fn tr_print_4vec(out: &mut String, k: usize, window: &[f64], nrlist: &[i32], outlist: &[i32]) {
+    use std::fmt::Write;
+    let _ = write!(out, " {:>9}: ", "j");
+    for j in 0..=(2 * k) {
+        let _ = write!(out, "{j:6}");
+    }
+    out.push('\n');
+    let _ = write!(out, " {:>9}: ", "window []");
+    for &w in &window[..=(2 * k)] {
+        if w == BIG_DBL {
+            let _ = write!(out, "{:>6}", "+BIG");
+        } else if w == -BIG_DBL {
+            let _ = write!(out, "{:>6}", "-BIG");
+        } else if w == 2.0 * BIG_DBL {
+            let _ = write!(out, "{:>6}", "+2B");
+        } else if w == -2.0 * BIG_DBL {
+            let _ = write!(out, "{:>6}", "-2B");
+        } else {
+            let s = fmt_c_g(w, 6, 4, true);
+            out.push_str(&s);
+        }
+    }
+    out.push('\n');
+    let _ = write!(out, " {:>9}: ", " nrlist[]");
+    for &v in &nrlist[..=(2 * k)] {
+        let _ = write!(out, "{v:6}");
+    }
+    out.push('\n');
+    let _ = write!(out, " {:>9}: ", "outlist[]");
+    for &v in &outlist[..=k] {
+        let _ = write!(out, "{v:6}");
+    }
+    out.push('\n');
+}
+
+#[cold]
+fn tr_swap(
+    l: usize,
+    r: usize,
+    window: &mut [f64],
+    outlist: &mut [i32],
+    nrlist: &mut [i32],
+    trace: Option<&mut TrTrace<'_>>,
+) {
+    use std::fmt::Write;
+    if let Some(t) = trace
+        && t.level >= 3
+    {
+        let _ = write!(t.buf, " SW({l},{r}) ");
+    }
     window.swap(l, r);
     let nl = nrlist[l];
     let nr = nrlist[r];
@@ -22,10 +117,24 @@ fn tr_swap(l: usize, r: usize, window: &mut [f64], outlist: &mut [i32], nrlist: 
 }
 
 #[cold]
-fn tr_siftup(l: usize, r: usize, window: &mut [f64], outlist: &mut [i32], nrlist: &mut [i32]) {
+fn tr_siftup(
+    l: usize,
+    r: usize,
+    window: &mut [f64],
+    outlist: &mut [i32],
+    nrlist: &mut [i32],
+    mut trace: Option<&mut TrTrace<'_>>,
+) {
+    use std::fmt::Write;
     let mut i = l;
     let nrold = nrlist[i];
     let x = window[i];
+    if let Some(t) = trace.as_deref_mut()
+        && t.level >= 2
+    {
+        let xs = fmt_c_g(x, 0, 6, false);
+        let _ = write!(t.buf, "siftup({l},{r}): x={xs}: ");
+    }
     loop {
         let mut j = 2 * i;
         if j > r {
@@ -45,20 +154,48 @@ fn tr_siftup(l: usize, r: usize, window: &mut [f64], outlist: &mut [i32], nrlist
     window[i] = x;
     outlist[nrold as usize] = i as i32;
     nrlist[i] = nrold;
+    if let Some(t) = trace
+        && t.level >= 2
+    {
+        let _ = writeln!(t.buf, "-> nrlist[i={i}] := {nrold}");
+    }
 }
 
 #[cold]
-fn tr_heapsort(low: usize, up: usize, window: &mut [f64], outlist: &mut [i32], nrlist: &mut [i32]) {
+fn tr_heapsort(
+    low: usize,
+    up: usize,
+    window: &mut [f64],
+    outlist: &mut [i32],
+    nrlist: &mut [i32],
+    mut trace: Option<&mut TrTrace<'_>>,
+) {
+    use std::fmt::Write;
     let mut l = (up / 2) + 1;
     let mut u = up;
+    if let Some(t) = trace.as_deref_mut()
+        && t.level >= 1
+    {
+        let _ = writeln!(t.buf, "R_heapsort({low}, {up},..): l={l}:");
+    }
     while l > low {
+        if let Some(t) = trace.as_deref_mut()
+            && t.level >= 2
+        {
+            t.buf.push_str(" l > low: ");
+        }
         l -= 1;
-        tr_siftup(l, u, window, outlist, nrlist);
+        tr_siftup(l, u, window, outlist, nrlist, trace.as_deref_mut());
     }
     while u > low {
-        tr_swap(l, u, window, outlist, nrlist);
+        if let Some(t) = trace.as_deref_mut()
+            && t.level >= 2
+        {
+            t.buf.push_str(" u > low: ");
+        }
+        tr_swap(l, u, window, outlist, nrlist, trace.as_deref_mut());
         u -= 1;
-        tr_siftup(l, u, window, outlist, nrlist);
+        tr_siftup(l, u, window, outlist, nrlist, trace.as_deref_mut());
     }
 }
 
@@ -71,13 +208,24 @@ fn tr_inittree(
     window: &mut [f64],
     outlist: &mut [i32],
     nrlist: &mut [i32],
+    mut trace: Option<&mut TrTrace<'_>>,
 ) {
     for i in 1..=k {
         window[i] = data[i - 1];
         outlist[i] = i as i32;
         nrlist[i] = i as i32;
     }
-    tr_heapsort(1, k, window, outlist, nrlist);
+    if let Some(t) = trace.as_deref_mut()
+        && t.level >= 1
+    {
+        nrlist[0] = -12345;
+        window[0] = -80.08;
+        for j in (k + 1)..=(2 * k) {
+            nrlist[j] = -12345;
+            window[j] = -80.08;
+        }
+    }
+    tr_heapsort(1, k, window, outlist, nrlist, trace.as_deref_mut());
 
     let mut big = window[k].abs().max(window[1].abs());
     for i in (1..=k).rev() {
@@ -99,6 +247,12 @@ fn tr_inittree(
         window[i] = -big;
         window[k + k2p1 + i] = big;
     }
+    if let Some(t) = trace
+        && t.level >= 1
+    {
+        tr_print_4vec(&mut t.buf, k, window, nrlist, outlist);
+        t.flush();
+    }
 }
 
 #[cold]
@@ -112,18 +266,35 @@ fn tr_toroot(
     window: &mut [f64],
     outlist: &mut [i32],
     nrlist: &mut [i32],
+    mut trace: Option<&mut TrTrace<'_>>,
 ) {
+    use std::fmt::Write;
+    if let Some(t) = trace.as_deref_mut()
+        && t.level >= 2
+    {
+        let _ = write!(t.buf, "  toroot({outvirt},{k}, nn={nrnew}, outn={outnext}) ");
+    }
     loop {
         let father = outvirt / 2;
         let dst = (outvirt + k) as usize;
         let src = (father + k) as usize;
         window[dst] = window[src];
         outlist[nrlist[src] as usize] = dst as i32;
+        if let Some(t) = trace.as_deref_mut()
+            && t.level >= 3
+        {
+            let _ = write!(t.buf, " nrl[{dst}] := nrl[{src}] = {};", nrlist[src]);
+        }
         nrlist[dst] = nrlist[src];
         outvirt = father;
         if father == 0 {
             break;
         }
+    }
+    if let Some(t) = trace
+        && t.level >= 2
+    {
+        t.buf.push_str("\n  ");
     }
     let ku = k as usize;
     window[ku] = data[nrnew];
@@ -132,7 +303,20 @@ fn tr_toroot(
 }
 
 #[cold]
-fn tr_downtoleave(mut outvirt: isize, k: isize, window: &mut [f64], outlist: &mut [i32], nrlist: &mut [i32]) {
+fn tr_downtoleave(
+    mut outvirt: isize,
+    k: isize,
+    window: &mut [f64],
+    outlist: &mut [i32],
+    nrlist: &mut [i32],
+    mut trace: Option<&mut TrTrace<'_>>,
+) {
+    use std::fmt::Write;
+    if let Some(t) = trace.as_deref_mut()
+        && t.level >= 2
+    {
+        let _ = write!(t.buf, " downtoleave({outvirt}, {k})  ");
+    }
     loop {
         let mut childl = outvirt * 2;
         let childr = childl - 1;
@@ -142,13 +326,31 @@ fn tr_downtoleave(mut outvirt: isize, k: isize, window: &mut [f64], outlist: &mu
         if window[(outvirt + k) as usize] >= window[(childl + k) as usize] {
             break;
         }
-        tr_swap((outvirt + k) as usize, (childl + k) as usize, window, outlist, nrlist);
+        tr_swap((outvirt + k) as usize, (childl + k) as usize, window, outlist, nrlist, trace.as_deref_mut());
         outvirt = childl;
+    }
+    if let Some(t) = trace
+        && t.level >= 2
+    {
+        t.buf.push_str("\n ");
     }
 }
 
 #[cold]
-fn tr_uptoleave(mut outvirt: isize, k: isize, window: &mut [f64], outlist: &mut [i32], nrlist: &mut [i32]) {
+fn tr_uptoleave(
+    mut outvirt: isize,
+    k: isize,
+    window: &mut [f64],
+    outlist: &mut [i32],
+    nrlist: &mut [i32],
+    mut trace: Option<&mut TrTrace<'_>>,
+) {
+    use std::fmt::Write;
+    if let Some(t) = trace.as_deref_mut()
+        && t.level >= 2
+    {
+        let _ = write!(t.buf, " uptoleave({outvirt}, {k})  ");
+    }
     loop {
         let mut childl = outvirt * 2;
         let childr = childl + 1;
@@ -158,19 +360,47 @@ fn tr_uptoleave(mut outvirt: isize, k: isize, window: &mut [f64], outlist: &mut 
         if window[(outvirt + k) as usize] <= window[(childl + k) as usize] {
             break;
         }
-        tr_swap((outvirt + k) as usize, (childl + k) as usize, window, outlist, nrlist);
+        tr_swap((outvirt + k) as usize, (childl + k) as usize, window, outlist, nrlist, trace.as_deref_mut());
         outvirt = childl;
+    }
+    if let Some(t) = trace
+        && t.level >= 2
+    {
+        t.buf.push_str("\n ");
     }
 }
 
 #[cold]
-fn tr_upperoutupperin(mut outvirt: isize, k: isize, window: &mut [f64], outlist: &mut [i32], nrlist: &mut [i32]) {
-    tr_uptoleave(outvirt, k, window, outlist, nrlist);
+fn tr_upperoutupperin(
+    mut outvirt: isize,
+    k: isize,
+    window: &mut [f64],
+    outlist: &mut [i32],
+    nrlist: &mut [i32],
+    mut trace: Option<&mut TrTrace<'_>>,
+) {
+    use std::fmt::Write;
+    if let Some(t) = trace.as_deref_mut()
+        && t.level >= 2
+    {
+        let _ = write!(t.buf, "UpperoutUPPERin({outvirt}, {k})\n  ");
+    }
+    tr_uptoleave(outvirt, k, window, outlist, nrlist, trace.as_deref_mut());
     let mut father = outvirt / 2;
     while window[(outvirt + k) as usize] < window[(father + k) as usize] {
-        tr_swap((outvirt + k) as usize, (father + k) as usize, window, outlist, nrlist);
+        if let Some(t) = trace.as_deref_mut()
+            && t.level >= 2
+        {
+            let _ = write!(t.buf, " UpperoutUP(win[{}]):  ", outvirt + k);
+        }
+        tr_swap((outvirt + k) as usize, (father + k) as usize, window, outlist, nrlist, trace.as_deref_mut());
         outvirt = father;
         father = outvirt / 2;
+    }
+    if let Some(t) = trace
+        && t.level >= 2
+    {
+        t.buf.push('\n');
     }
 }
 
@@ -185,21 +415,46 @@ fn tr_upperoutdownin(
     window: &mut [f64],
     outlist: &mut [i32],
     nrlist: &mut [i32],
+    mut trace: Option<&mut TrTrace<'_>>,
 ) {
-    tr_toroot(outvirt, k, nrnew, outnext, data, window, outlist, nrlist);
+    use std::fmt::Write;
+    if let Some(t) = trace.as_deref_mut()
+        && t.level >= 2
+    {
+        let _ = write!(t.buf, "__upperoutDOWNin({outvirt}, {k}, ..)\n  ");
+    }
+    tr_toroot(outvirt, k, nrnew, outnext, data, window, outlist, nrlist, trace.as_deref_mut());
     let ku = k as usize;
     if window[ku] < window[ku - 1] {
-        tr_swap(ku, ku - 1, window, outlist, nrlist);
-        tr_downtoleave(-1, k, window, outlist, nrlist);
+        if let Some(t) = trace.as_deref_mut()
+            && t.level >= 2
+        {
+            let _ = write!(t.buf, " upperoutDN(win[{k}]):  ");
+        }
+        tr_swap(ku, ku - 1, window, outlist, nrlist, trace.as_deref_mut());
+        tr_downtoleave(-1, k, window, outlist, nrlist, trace);
     }
 }
 
 #[cold]
-fn tr_downoutdownin(mut outvirt: isize, k: isize, window: &mut [f64], outlist: &mut [i32], nrlist: &mut [i32]) {
-    tr_downtoleave(outvirt, k, window, outlist, nrlist);
+fn tr_downoutdownin(
+    mut outvirt: isize,
+    k: isize,
+    window: &mut [f64],
+    outlist: &mut [i32],
+    nrlist: &mut [i32],
+    mut trace: Option<&mut TrTrace<'_>>,
+) {
+    use std::fmt::Write;
+    if let Some(t) = trace.as_deref_mut()
+        && t.level >= 2
+    {
+        let _ = write!(t.buf, "DownoutDOWNin({outvirt}, {k})\n  ");
+    }
+    tr_downtoleave(outvirt, k, window, outlist, nrlist, trace.as_deref_mut());
     let mut father = outvirt / 2;
     while window[(outvirt + k) as usize] > window[(father + k) as usize] {
-        tr_swap((outvirt + k) as usize, (father + k) as usize, window, outlist, nrlist);
+        tr_swap((outvirt + k) as usize, (father + k) as usize, window, outlist, nrlist, trace.as_deref_mut());
         outvirt = father;
         father = outvirt / 2;
     }
@@ -216,12 +471,160 @@ fn tr_downoutupperin(
     window: &mut [f64],
     outlist: &mut [i32],
     nrlist: &mut [i32],
+    mut trace: Option<&mut TrTrace<'_>>,
 ) {
-    tr_toroot(outvirt, k, nrnew, outnext, data, window, outlist, nrlist);
+    use std::fmt::Write;
+    if let Some(t) = trace.as_deref_mut()
+        && t.level >= 2
+    {
+        let _ = write!(t.buf, "__downoutUPPERin({outvirt}, {k}, ..)\n  ");
+    }
+    tr_toroot(outvirt, k, nrnew, outnext, data, window, outlist, nrlist, trace.as_deref_mut());
     let ku = k as usize;
     if window[ku] > window[ku + 1] {
-        tr_swap(ku, ku + 1, window, outlist, nrlist);
-        tr_uptoleave(1, k, window, outlist, nrlist);
+        tr_swap(ku, ku + 1, window, outlist, nrlist, trace.as_deref_mut());
+        tr_uptoleave(1, k, window, outlist, nrlist, trace);
+    }
+}
+
+#[cold]
+fn tr_wentoutone(
+    k: isize,
+    window: &mut [f64],
+    outlist: &mut [i32],
+    nrlist: &mut [i32],
+    mut trace: Option<&mut TrTrace<'_>>,
+) {
+    use std::fmt::Write;
+    if let Some(t) = trace.as_deref_mut()
+        && t.level >= 2
+    {
+        let _ = write!(t.buf, " wentOUT_1({k})\n  ");
+    }
+    let ku = k as usize;
+    tr_swap(ku, ku + 1, window, outlist, nrlist, trace.as_deref_mut());
+    tr_uptoleave(1, k, window, outlist, nrlist, trace);
+}
+
+#[cold]
+fn tr_wentouttwo(
+    k: isize,
+    window: &mut [f64],
+    outlist: &mut [i32],
+    nrlist: &mut [i32],
+    mut trace: Option<&mut TrTrace<'_>>,
+) {
+    use std::fmt::Write;
+    if let Some(t) = trace.as_deref_mut()
+        && t.level >= 2
+    {
+        let _ = write!(t.buf, " wentOUT_2({k})\n  ");
+    }
+    let ku = k as usize;
+    tr_swap(ku, ku - 1, window, outlist, nrlist, trace.as_deref_mut());
+    tr_downtoleave(-1, k, window, outlist, nrlist, trace);
+}
+
+#[cold]
+fn trunmed_inner(
+    x: &[f64],
+    median: &mut [f64],
+    n: usize,
+    k: usize,
+    end_rule: i32,
+    mut trace: Option<&mut TrTrace<'_>>,
+) {
+    use std::fmt::Write;
+    let k2 = (k - 1) / 2;
+    let mut window = vec![0.0f64; 2 * k + 1];
+    let mut nrlist = vec![0i32; 2 * k + 1];
+    let mut outlist = vec![0i32; k + 1];
+
+    tr_inittree(n, k, k2, x, &mut window, &mut outlist, &mut nrlist, trace.as_deref_mut());
+
+    if end_rule != 0 {
+        for m in &mut median[..=k2] {
+            *m = window[k];
+        }
+    } else {
+        median[..k2].copy_from_slice(&x[..k2]);
+        median[k2] = window[k];
+    }
+
+    let every_i = if trace.as_deref().is_some_and(|t| t.level >= 2) { if n > 100 { n / 10 } else { 10 } } else { 1 };
+    let ki = k as isize;
+    let mut outnext = 0i32;
+    for i in (k2 + 1)..(n - k2) {
+        let out = outlist[outnext as usize] as isize;
+        let nrnew = i + k2;
+        window[out as usize] = x[nrnew];
+        let outvirt = out - ki;
+        if out > ki {
+            if x[nrnew] >= window[k] {
+                tr_upperoutupperin(outvirt, ki, &mut window, &mut outlist, &mut nrlist, trace.as_deref_mut());
+            } else {
+                tr_upperoutdownin(
+                    outvirt,
+                    ki,
+                    nrnew,
+                    outnext,
+                    x,
+                    &mut window,
+                    &mut outlist,
+                    &mut nrlist,
+                    trace.as_deref_mut(),
+                );
+            }
+        } else if out < ki {
+            if x[nrnew] < window[k] {
+                tr_downoutdownin(outvirt, ki, &mut window, &mut outlist, &mut nrlist, trace.as_deref_mut());
+            } else {
+                tr_downoutupperin(
+                    outvirt,
+                    ki,
+                    nrnew,
+                    outnext,
+                    x,
+                    &mut window,
+                    &mut outlist,
+                    &mut nrlist,
+                    trace.as_deref_mut(),
+                );
+            }
+        } else if window[k] > window[k + 1] {
+            tr_wentoutone(ki, &mut window, &mut outlist, &mut nrlist, trace.as_deref_mut());
+        } else if window[k] < window[k - 1] {
+            tr_wentouttwo(ki, &mut window, &mut outlist, &mut nrlist, trace.as_deref_mut());
+        }
+        median[i] = window[k];
+        outnext = (outnext + 1) % (k as i32);
+        if let Some(t) = trace.as_deref_mut()
+            && t.level >= 2
+        {
+            let med_s = fmt_c_g(median[i], 11, 6, false);
+            let _ = writeln!(
+                t.buf,
+                "i={i:2} (out={out:2}, *virt={outvirt:2}): med[i] := window[k]={med_s}, outnext={outnext:3}"
+            );
+            if t.level >= 3 || i % every_i == 0 {
+                tr_print_4vec(&mut t.buf, k, &window, &nrlist, &outlist);
+            }
+            t.flush();
+        }
+    }
+    if let Some(t) = trace
+        && t.level >= 2
+    {
+        t.buf.push('\n');
+        t.flush();
+    }
+
+    if end_rule != 0 {
+        for m in &mut median[(n - k2)..n] {
+            *m = window[k];
+        }
+    } else {
+        median[(n - k2)..n].copy_from_slice(&x[(n - k2)..n]);
     }
 }
 
@@ -239,103 +642,12 @@ fn trunmed(
     if k == 0 || k > n {
         return Err(cx.error("bandwidth/span of running medians is larger than n"));
     }
-    let k2 = (k - 1) / 2;
-    let mut window = vec![0.0f64; 2 * k + 1];
-    let mut nrlist = vec![0i32; 2 * k + 1];
-    let mut outlist = vec![0i32; k + 1];
-
     if print_level >= 1 {
-        nrlist[0] = -12345;
-        window[0] = -80.08;
-        for j in (k + 1)..=(2 * k) {
-            nrlist[j] = -12345;
-            window[j] = -80.08;
-        }
-        let l = (k / 2) + 1;
-        let msg = format!("R_heapsort(1, {k},..): l={l}:\n");
-        cx.rprintf(msg.as_bytes());
-    }
-    tr_inittree(n, k, k2, x, &mut window, &mut outlist, &mut nrlist);
-    if print_level >= 1 {
-        let mut s = String::new();
-        s.push_str(&format!(" {:>9}: ", "j"));
-        for j in 0..=(2 * k) {
-            s.push_str(&format!("{j:6}"));
-        }
-        s.push('\n');
-        s.push_str(&format!(" {:>9}: ", "window []"));
-        for &w in &window[..=(2 * k)] {
-            if w == BIG_DBL {
-                s.push_str(&format!("{:>6}", "+BIG"));
-            } else if w == -BIG_DBL {
-                s.push_str(&format!("{:>6}", "-BIG"));
-            } else if w == 2.0 * BIG_DBL {
-                s.push_str(&format!("{:>6}", "+2B"));
-            } else if w == -2.0 * BIG_DBL {
-                s.push_str(&format!("{:>6}", "-2B"));
-            } else {
-                s.push_str(&format!("{w:6}"));
-            }
-        }
-        s.push('\n');
-        s.push_str(&format!(" {:>9}: ", " nrlist[]"));
-        for &v in &nrlist[..=(2 * k)] {
-            s.push_str(&format!("{v:6}"));
-        }
-        s.push('\n');
-        s.push_str(&format!(" {:>9}: ", "outlist[]"));
-        for &v in &outlist[..=k] {
-            s.push_str(&format!("{v:6}"));
-        }
-        s.push('\n');
-        cx.rprintf(s.as_bytes());
-    }
-
-    if end_rule != 0 {
-        for m in &mut median[..=k2] {
-            *m = window[k];
-        }
+        let mut emit = |s: &str| cx.rprintf(s.as_bytes());
+        let mut trace = TrTrace { level: print_level, buf: String::new(), emit: &mut emit };
+        trunmed_inner(x, median, n, k, end_rule, Some(&mut trace));
     } else {
-        median[..k2].copy_from_slice(&x[..k2]);
-        median[k2] = window[k];
-    }
-
-    let ki = k as isize;
-    let mut outnext = 0i32;
-    for i in (k2 + 1)..(n - k2) {
-        let out = outlist[outnext as usize] as isize;
-        let nrnew = i + k2;
-        window[out as usize] = x[nrnew];
-        let outvirt = out - ki;
-        if out > ki {
-            if x[nrnew] >= window[k] {
-                tr_upperoutupperin(outvirt, ki, &mut window, &mut outlist, &mut nrlist);
-            } else {
-                tr_upperoutdownin(outvirt, ki, nrnew, outnext, x, &mut window, &mut outlist, &mut nrlist);
-            }
-        } else if out < ki {
-            if x[nrnew] < window[k] {
-                tr_downoutdownin(outvirt, ki, &mut window, &mut outlist, &mut nrlist);
-            } else {
-                tr_downoutupperin(outvirt, ki, nrnew, outnext, x, &mut window, &mut outlist, &mut nrlist);
-            }
-        } else if window[k] > window[k + 1] {
-            tr_swap(k, k + 1, &mut window, &mut outlist, &mut nrlist);
-            tr_uptoleave(1, ki, &mut window, &mut outlist, &mut nrlist);
-        } else if window[k] < window[k - 1] {
-            tr_swap(k, k - 1, &mut window, &mut outlist, &mut nrlist);
-            tr_downtoleave(-1, ki, &mut window, &mut outlist, &mut nrlist);
-        }
-        median[i] = window[k];
-        outnext = (outnext + 1) % (k as i32);
-    }
-
-    if end_rule != 0 {
-        for m in &mut median[(n - k2)..n] {
-            *m = window[k];
-        }
-    } else {
-        median[(n - k2)..n].copy_from_slice(&x[(n - k2)..n]);
+        trunmed_inner(x, median, n, k, end_rule, None);
     }
     Ok(())
 }
@@ -1098,5 +1410,87 @@ mod tests {
         autocorrelate_counts(&hist, &mut got);
         assert_eq!(got, expected);
         assert!(got[1] < 0.0, "expected negative correlation at lag 1, got {}", got[1]);
+    }
+
+    fn capture_trunmed_trace(x: &[f64], k: usize, print_level: i32) -> (Vec<f64>, String) {
+        let mut median = vec![0.0f64; x.len()];
+        let mut out = String::new();
+        if print_level >= 1 {
+            let mut emit = |s: &str| out.push_str(s);
+            let mut trace = TrTrace { level: print_level, buf: String::new(), emit: &mut emit };
+            trunmed_inner(x, &mut median, x.len(), k, 1, Some(&mut trace));
+        } else {
+            trunmed_inner(x, &mut median, x.len(), k, 1, None);
+        }
+        (median, out)
+    }
+
+    #[test]
+    fn trunmed_print_level_traces_match_gnu_r() {
+        let x = [5.0, 2.0, 8.0, 1.0, 9.0, 3.0];
+
+        let (med0, out0) = capture_trunmed_trace(&x, 3, 0);
+        assert!(out0.is_empty(), "print_level = 0 must emit no trace");
+        assert_eq!(med0, vec![5.0, 5.0, 2.0, 8.0, 3.0, 3.0]);
+
+        let (med1, out1) = capture_trunmed_trace(&x, 3, 1);
+        assert_eq!(med1, med0);
+        assert_eq!(
+            out1,
+            concat!(
+                "R_heapsort(1, 3,..): l=2:\n",
+                "         j:      0     1     2     3     4     5     6\n",
+                " window []:    -19   -19     2     5     8    19    19\n",
+                "  nrlist[]: -12345     2     1     0     2-12345-12345\n",
+                " outlist[]:      3     2     4     3\n",
+            )
+        );
+
+        let (med2, out2) = capture_trunmed_trace(&x, 3, 2);
+        assert_eq!(med2, med0);
+        assert_eq!(
+            out2,
+            concat!(
+                "R_heapsort(1, 3,..): l=2:\n",
+                " l > low: siftup(1,3): x=5: -> nrlist[i=3] := 1\n",
+                " u > low: siftup(1,2): x=5: -> nrlist[i=1] := 1\n",
+                " u > low: siftup(1,1): x=2: -> nrlist[i=1] := 2\n",
+                "         j:      0     1     2     3     4     5     6\n",
+                " window []:    -19   -19     2     5     8    19    19\n",
+                "  nrlist[]: -12345     2     1     0     2-12345-12345\n",
+                " outlist[]:      3     2     4     3\n",
+                " wentOUT_2(3)\n",
+                "   downtoleave(-1, 3)  \n",
+                " i= 2 (out= 3, *virt= 0): med[i] := window[k]=          2, outnext=  1\n",
+                " wentOUT_1(3)\n",
+                "   uptoleave(1, 3)  \n",
+                " i= 3 (out= 3, *virt= 0): med[i] := window[k]=          8, outnext=  2\n",
+                "i= 4 (out= 3, *virt= 0): med[i] := window[k]=          3, outnext=  0\n",
+                "\n",
+            )
+        );
+
+        let (med3, out3) = capture_trunmed_trace(&x, 3, 3);
+        assert_eq!(med3, med0);
+        assert!(out3.contains(" SW(1,3) "), "expected swap trace at print_level = 3, got:\n{out3}");
+        assert!(out3.contains(" SW(1,2) "), "expected swap trace at print_level = 3, got:\n{out3}");
+        assert!(out3.contains("i= 2 (out= 3, *virt= 0): med[i] := window[k]=          2, outnext=  1\n         j:"));
+
+        // Also cover toroot / upperout / downout branches at print_level = 3.
+        let x2 = [1.0, 5.0, 2.0, 8.0, 3.0, 0.0, 9.0, 4.0];
+        let (_med_t, out_t) = capture_trunmed_trace(&x2, 5, 3);
+        assert!(out_t.contains("toroot("), "expected toroot trace, got:\n{out_t}");
+        assert!(out_t.contains(" nrl["), "expected nrl trace at print_level = 3, got:\n{out_t}");
+    }
+
+    #[test]
+    fn fmt_c_g_matches_printf_semantics() {
+        assert_eq!(fmt_c_g(1.23456, 6, 4, true), " 1.235");
+        assert_eq!(fmt_c_g(123456.0, 6, 4, true), " 1.235e+05");
+        assert_eq!(fmt_c_g(-123456.0, 6, 4, true), "-1.235e+05");
+        assert_eq!(fmt_c_g(9.9999, 6, 4, true), "    10");
+        assert_eq!(fmt_c_g(9999.9, 6, 4, true), " 1e+04");
+        assert_eq!(fmt_c_g(0.0, 6, 4, true), "     0");
+        assert_eq!(fmt_c_g(2.0, 11, 6, false), "          2");
     }
 }

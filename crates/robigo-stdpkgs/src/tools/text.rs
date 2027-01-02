@@ -2,30 +2,23 @@ use robigo_heap::NA_LOGICAL;
 use robigo_rtcore::types::*;
 use robigo_rtcore::{Char, Cx, Encoding, Lgl, RResult, Root, Scope, Sexp};
 
-/// Advance one UTF-8 character (or 1 byte on invalid UTF-8) in `s[idx..]`.
+/// Advance one UTF-8 character in `s[idx..]`, or return GNU R's
+/// `"invalid multibyte string at '...'"` error in a UTF-8 locale.
+// R: tools/src/text.c:delim_match, main/util.c:Rf_mbrtowc
 #[cold]
-fn next_char_len(s: &[u8], idx: usize, utf8: bool) -> usize {
+fn next_char_len_raw(s: &[u8], idx: usize, utf8: bool) -> Result<usize, Vec<u8>> {
     if !utf8 {
-        return 1;
+        return Ok(1);
     }
-    let b = s[idx];
-    if b < 0x80 {
-        return 1;
-    }
-    let need = if b & 0xE0 == 0xC0 {
-        2
-    } else if b & 0xF0 == 0xE0 {
-        3
-    } else if b & 0xF8 == 0xF0 {
-        4
-    } else {
-        return 1;
-    };
-    if idx + need <= s.len() && std::str::from_utf8(&s[idx..idx + need]).is_ok() { need } else { 1 }
+    robigo_text::mbrtowc_checked(s, idx, 6).map(|(used, _)| used)
+}
+
+#[cold]
+fn next_char_len(cx: &mut Cx, s: &[u8], idx: usize, utf8: bool) -> RResult<usize> {
+    next_char_len_raw(s, idx, utf8).map_err(|msg| cx.error_bytes(&msg))
 }
 
 // R: tools/src/text.c:delim_match
-#[cold]
 pub fn delim_match(cx: &mut Cx, s: Scope<'_>, x: Root<'_>, delims: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     if x.bind(cx).sexptype() != STRSXP || delims.bind(cx).sexptype() != STRSXP || delims.bind(cx).len() != Some(2) {
@@ -80,7 +73,11 @@ pub fn delim_match(cx: &mut Cx, s: Scope<'_>, x: Root<'_>, delims: Root<'_>) -> 
                 is_escaped = false;
             } else if c == b'%' {
                 while idx < s_bytes.len() && s_bytes[idx] != b'\n' {
-                    idx += next_char_len(&s_bytes, idx, utf8_locale);
+                    let used = next_char_len(cx, &s_bytes, idx, utf8_locale)?;
+                    if used == 0 {
+                        break;
+                    }
+                    idx += used;
                     pos += 1;
                 }
                 if idx >= s_bytes.len() {
@@ -102,7 +99,11 @@ pub fn delim_match(cx: &mut Cx, s: Scope<'_>, x: Root<'_>, delims: Root<'_>) -> 
                 }
                 delim_depth += 1;
             }
-            idx += next_char_len(&s_bytes, idx, utf8_locale);
+            let used = next_char_len(cx, &s_bytes, idx, utf8_locale)?;
+            if used == 0 {
+                break;
+            }
+            idx += used;
             pos += 1;
         }
 
@@ -123,7 +124,6 @@ pub fn delim_match(cx: &mut Cx, s: Scope<'_>, x: Root<'_>, delims: Root<'_>) -> 
 }
 
 // R: tools/src/text.c:check_nonASCII
-#[cold]
 pub fn check_non_ascii(cx: &mut Cx, _s: Scope<'_>, text: Root<'_>, ignore_quotes: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     if text.bind(cx).sexptype() != STRSXP {
@@ -171,7 +171,6 @@ pub fn check_non_ascii(cx: &mut Cx, _s: Scope<'_>, text: Root<'_>, ignore_quotes
 }
 
 // R: tools/src/text.c:check_nonASCII2
-#[cold]
 pub fn check_non_ascii2(cx: &mut Cx, s: Scope<'_>, text: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     if text.bind(cx).sexptype() != STRSXP {
@@ -193,7 +192,6 @@ pub fn check_non_ascii2(cx: &mut Cx, s: Scope<'_>, text: Root<'_>) -> RResult<Se
 }
 
 // R: tools/src/text.c:doTabExpand
-#[cold]
 pub fn do_tab_expand(cx: &mut Cx, s: Scope<'_>, strings: Root<'_>, starts: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     let n = {
@@ -273,7 +271,6 @@ pub fn do_tab_expand(cx: &mut Cx, s: Scope<'_>, strings: Root<'_>, starts: Root<
 }
 
 // R: tools/src/text.c:splitString
-#[cold]
 pub fn split_string(cx: &mut Cx, s: Scope<'_>, string: Root<'_>, delims: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     if string.bind(cx).sexptype() != STRSXP || string.bind(cx).len() != Some(1) {
@@ -325,7 +322,6 @@ pub fn split_string(cx: &mut Cx, s: Scope<'_>, string: Root<'_>, delims: Root<'_
 }
 
 // R: tools/src/text.c:nonASCII
-#[cold]
 pub fn non_ascii(cx: &mut Cx, s: Scope<'_>, text: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     if text.bind(cx).sexptype() != STRSXP {
@@ -350,4 +346,31 @@ pub fn non_ascii(cx: &mut Cx, s: Scope<'_>, text: Root<'_>) -> RResult<Sexp> {
         out
     };
     crate::util::build_sexp(cx, s, |cx| Ok(cx.alloc_copy(&res)?.finish().into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_char_len_valid_ascii_and_utf8() {
+        assert_eq!(next_char_len_raw(b"abc", 0, true), Ok(1));
+        assert_eq!(next_char_len_raw("é".as_bytes(), 0, true), Ok(2));
+        assert_eq!(next_char_len_raw("€".as_bytes(), 0, true), Ok(3));
+        assert_eq!(next_char_len_raw("😀".as_bytes(), 0, true), Ok(4));
+        assert_eq!(next_char_len_raw(b"\x00", 0, true), Ok(0));
+        // Non-UTF-8 locale always advances 1 byte.
+        assert_eq!(next_char_len_raw(b"\xffabc", 0, false), Ok(1));
+    }
+
+    #[test]
+    fn next_char_len_invalid_utf8_reports_verbatim_error() {
+        assert_eq!(next_char_len_raw(b"\xff", 0, true), Err(b"invalid multibyte string at '<ff>'".to_vec()));
+        assert_eq!(next_char_len_raw(b"a\xc3(b", 1, true), Err(b"invalid multibyte string at '<c3>(b'".to_vec()));
+        assert_eq!(next_char_len_raw(b"a\xc3", 1, true), Err(b"invalid multibyte string at '<c3>'".to_vec()));
+        assert_eq!(
+            next_char_len_raw(b"\xffabcdefg", 0, true),
+            Err(b"invalid multibyte string at '<ff>abcde<66>g'".to_vec())
+        );
+    }
 }

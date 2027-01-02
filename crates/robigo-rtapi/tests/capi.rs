@@ -1389,6 +1389,24 @@ fn envir_binding_dot_and_any_duplicated_exports() {
     });
 }
 
+/// `Rf_sortVector` and `Rf_copyVector` write through the vector, so what
+/// `wrap_meta` (`sort`'s) recorded of its order and NAs ends.
+#[test]
+fn sort_and_copy_vector_end_the_recorded_order() {
+    booted(|| {
+        let mut s = Session::new(Profile::Eval);
+        for x in ["c(1, 2, 3)", "c(1L, 2L, 4L)", "c('a', 'b', 'c')"] {
+            s.val(&format!("x <- .Internal(wrap_meta({x}, 1L, 1L))"));
+            assert_eq!(s.val(".Internal(is.unsorted(x, FALSE))"), Val::Lgl(vec![0]), "{x}");
+            s.val(".Call('rt_sort_vector_call', x, TRUE)");
+            assert_eq!(s.val(".Internal(is.unsorted(x, FALSE))"), Val::Lgl(vec![1]), "{x} sorted down");
+            s.val(&format!("x <- .Internal(wrap_meta({x}, 1L, 1L))"));
+            s.val(".Call('rt_copy_vector_call', x, x[c(3L, NA, 1L)])");
+            assert_eq!(s.val("anyNA(x)"), Val::Lgl(vec![1]), "{x} copied over");
+        }
+    });
+}
+
 /// #1272: header-mutating C writers (`SET_OBJECT`, `SET_S4_OBJECT`,
 /// `UNSET_S4_OBJECT`, `SET_TYPEOF`) refuse mutating the process-shared
 /// immutable constants and leave no-op calls unwritten.
@@ -1752,6 +1770,41 @@ fn graphics_engine_glyph_accessors_and_var_bounds() {
         assert_eq!(
             s.val("e <- new.env(parent = emptyenv()); identical(.Call(\"rt_ge_glyph_id_weakref_test\", e, 42L), e)"),
             Val::Lgl(vec![1])
+        );
+    });
+}
+
+#[test]
+fn eventloop_symbols_and_handlers_roundtrip() {
+    for sym in [
+        "R_InputHandlers",
+        "R_PolledEvents",
+        "R_wait_usec",
+        "Rg_PolledEvents",
+        "Rg_wait_usec",
+        "addInputHandler",
+        "removeInputHandler",
+        "getInputHandler",
+        "R_SelectEx",
+        "R_checkActivity",
+        "R_runHandlers",
+        "getSelectedHandler",
+        "R_setStartTime",
+    ] {
+        let name = std::ffi::CString::new(sym).unwrap();
+        let p = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+        assert!(!p.is_null(), "eventloop symbol {sym} is not exported");
+    }
+    booted(|| {
+        let mut s = Session::new(Profile::Eval);
+        assert_eq!(s.val(".Call(\"rt_eventloop_roundtrip_test\")"), Val::Lgl(vec![1]));
+        assert_eq!(
+            s.err(".Call(\"rt_eventloop_add_bad_fd\", .Call(\"rt_eventloop_fd_setsize\"))"),
+            "file descriptor is too large for select()"
+        );
+        assert_eq!(
+            s.err(".Call(\"rt_eventloop_select_bad_n\", .Call(\"rt_eventloop_fd_setsize\") + 1L)"),
+            "file descriptor is too large for select()"
         );
     });
 }

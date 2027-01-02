@@ -78,7 +78,6 @@ paths = [
   ".github/workflows/nightly.yml",
   ".github/workflows/packages.yml",
   ".github/workflows/publish.yml",
-  ".github/workflows/ocr-review.yml",
   ".github/actions/package-cache/**",
   "LICENSE*",
   ".gitignore",

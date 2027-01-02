@@ -79,7 +79,6 @@ struct Sha256Ctx {
 }
 
 impl Sha256Ctx {
-    #[cold]
     fn new() -> Self {
         Self {
             state: [
@@ -209,7 +208,6 @@ fn sha256_reader(mut f: File) -> std::io::Result<[u8; 32]> {
 }
 
 // R: tools/src/Rsha256.c:Rsha256
-#[cold]
 pub fn r_sha256(cx: &mut Cx, s: Scope<'_>, files: Root<'_>) -> RResult<Sexp> {
     crate::util::safepoint(cx)?;
     if files.bind(cx).sexptype() == RAWSXP {
