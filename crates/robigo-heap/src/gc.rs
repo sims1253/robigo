@@ -2037,6 +2037,22 @@ impl Core {
         if size <= MAX_MEDIUM { self.alloc_object(t, n, size, cells) } else { self.alloc_large(t, n, size, cells) }
     }
 
+    /// Trigger minor sweep (`GC_DUE`, L7) when the node heap is lightly
+    /// occupied (`nodes_in_use <= n_size / 4`) and newly allocated young large
+    /// chunks reach `max(16 MiB, 2 * tenured_large_bytes)`.
+    ///
+    /// Gating on low node-heap occupancy prevents repeated extra minor sweeps
+    /// on node-heavy workloads (where normal `n_trigger`/`v_trigger` cadence
+    /// already governs GC) while still reclaiming transient large-vector churn
+    /// promptly.
+    #[inline]
+    fn young_large_due(&self, extra_bytes: usize) -> bool {
+        const YOUNG_LARGE_TRIGGER_MIN: usize = 16 << 20;
+        self.sizes.nodes_in_use <= self.sizes.n_size / 4
+            && self.heap.young_large_bytes.saturating_add(extra_bytes)
+                >= YOUNG_LARGE_TRIGGER_MIN.max(self.heap.tenured_large_bytes.saturating_mul(2))
+    }
+
     #[inline(never)]
     fn alloc_large(&mut self, t: u8, n: usize, bytes: usize, cells: usize) -> Result<Sexp, NeedGc> {
         if bytes >= LARGE && t == ENVSXP {
@@ -2064,6 +2080,9 @@ impl Core {
         // SAFETY: `p` is fresh, with `bytes` bytes.
         let x = unsafe { self.init_header(p, t) };
         self.count(bytes, cells);
+        if !self.due && self.young_large_due(0) {
+            self.set_due();
+        }
         Ok(x)
     }
 
@@ -2442,7 +2461,8 @@ impl Core {
         }
         let forced = !self.due && self.force_wait > 0 && self.force_gc();
         let majors_before = self.stats.major_collections;
-        if forced || self.due || self.sizes.due(cells) {
+        let young_large_trigger = bytes > MAX_MEDIUM && self.heap.young_large_bytes > 0 && self.young_large_due(bytes);
+        if forced || self.due || self.sizes.due(cells) || young_large_trigger {
             // SAFETY: the caller's contract.
             unsafe { self.room_for(cells, Safepoint::Rooted, roots)? };
         }
@@ -2475,6 +2495,9 @@ impl Core {
             x
         };
         self.count(bytes, cells);
+        if !self.due && bytes > MAX_MEDIUM && self.young_large_due(0) {
+            self.set_due();
+        }
         self.maybe_report_profmem(bytes);
         Ok(x)
     }
@@ -3991,6 +4014,8 @@ impl Core {
             for b in self.heap.young_blocks.drain(..) {
                 (*b).set_young_tracked(false);
             }
+            self.heap.tenured_large_bytes += self.heap.young_large_bytes;
+            self.heap.young_large_bytes = 0;
             self.heap.young_large.clear();
             self.young_chars.clear();
             self.clear_unprotected_old();
@@ -4387,6 +4412,7 @@ impl Core {
     fn sweep_minor(&mut self) {
         let young_blocks = std::mem::take(&mut self.heap.young_blocks);
         let young_large = std::mem::take(&mut self.heap.young_large);
+        self.heap.young_large_bytes = 0;
         let mut freed = 0u64;
         let mut freed_bytes = 0u64;
         let mut to_list: Vec<(usize, *mut Block)> = Vec::new();
@@ -4471,12 +4497,14 @@ impl Core {
         let mut released_large = false;
         let epoch = self.epoch;
         let mut surviving_young_large = Vec::new();
-        for base in young_large {
+        let mut surviving_young_large_bytes = 0usize;
+        for (base, total) in young_large {
             let obj = (base + DATA_OFF) as *mut u8;
             // SAFETY: `base` is a live large chunk tracked in `young_large`.
             let (f, mark_ep, age) =
                 unsafe { (*obj.add(header::OFF_FLAGS), *(base as *const u64).add(1), *(base as *const u64).add(2)) };
             if f & flags::IMMORTAL != 0 {
+                self.heap.tenured_large_bytes += total;
                 continue;
             }
             if mark_ep == epoch {
@@ -4488,6 +4516,7 @@ impl Core {
                 unsafe {
                     *(base as *mut u64).add(2) = next_age;
                     if next_age >= 2 {
+                        self.heap.tenured_large_bytes += total;
                         let p = Sexp::of(obj);
                         if self.gen_gc_enabled && !self.gc_move && p.typ() != CHARSXP {
                             if p.extra() & crate::extra::SEEN_BY_C != 0 && matches!(p.typ(), VECSXP | STRSXP | EXPRSXP)
@@ -4501,7 +4530,8 @@ impl Core {
                             }
                         }
                     } else {
-                        surviving_young_large.push(base);
+                        surviving_young_large.push((base, total));
+                        surviving_young_large_bytes += total;
                     }
                 }
                 continue;
@@ -4511,7 +4541,8 @@ impl Core {
                 if c.end == 0 {
                     continue;
                 }
-                let total = c.end - c.base;
+                let chunk_total = c.end - c.base;
+                debug_assert_eq!(chunk_total, total, "robigo: young_large chunk size mismatch");
                 // SAFETY: dead large chunk; release its cells and EXTDATA hook,
                 // then either cache the backing chunk for reuse (avoiding
                 // mmap/munmap page-fault churn on steady-state temporaries) or
@@ -4534,22 +4565,23 @@ impl Core {
                         // an image's chunk is its mapping's: dropped from
                         // the list only
                     } else if self.force_gap == 0
-                        && total <= crate::heap::LARGE_CACHE_MAX_CHUNK
-                        && self.heap.large_cache_bytes + total <= cache_cap
+                        && chunk_total <= crate::heap::LARGE_CACHE_MAX_CHUNK
+                        && self.heap.large_cache_bytes + chunk_total <= cache_cap
                     {
                         self.heap.push_large_cache(c);
                     } else {
                         std::alloc::dealloc(c.base as *mut u8, c.layout());
                     }
                 }
-                self.heap.reserved -= total;
+                self.heap.reserved -= chunk_total;
                 self.heap.chunks[idx].end = 0;
                 freed += 1;
-                freed_bytes += total as u64;
+                freed_bytes += chunk_total as u64;
                 released_large = true;
             }
         }
         self.heap.young_large = surviving_young_large;
+        self.heap.young_large_bytes = surviving_young_large_bytes;
         if released_large {
             self.heap.chunks.retain(|c| c.end != 0);
             if let (Some(first), Some(last)) = (self.heap.chunks.first(), self.heap.chunks.last()) {
@@ -4570,8 +4602,11 @@ impl Core {
             self.heap.classes[ci].blocks.push(b);
         }
         for b in to_pool {
-            self.heap.empty_pool.push(b);
+            self.heap.empty_pool.push((b, false));
         }
+        self.heap.advise_empty_pool();
+        #[cfg(debug_assertions)]
+        self.heap.debug_assert_large_accounting();
         for cs in &mut self.heap.classes {
             cs.cur = std::ptr::null_mut();
         }
@@ -4587,6 +4622,7 @@ impl Core {
     fn sweep(&mut self) {
         let keep_sticky = self.gen_gc_enabled && !self.gc_move && !self.torture();
         let mut live_bytes = 0u64;
+        let mut live_large_bytes = 0usize;
         let mut live_objects = 0u64;
         let mut freed = 0u64;
         let mut to_list: Vec<(usize, *mut Block)> = Vec::new();
@@ -4606,7 +4642,9 @@ impl Core {
                 let f = unsafe { *obj.add(header::OFF_FLAGS) };
                 // SAFETY: +8 of a chunk at least a block long.
                 if f & flags::IMMORTAL != 0 || unsafe { *(c.base as *const u64).add(1) } >= self.full_epoch {
-                    live_bytes += (c.end - c.base) as u64;
+                    let total = c.end - c.base;
+                    live_bytes += total as u64;
+                    live_large_bytes += total;
                     live_objects += 1;
                 } else {
                     // R: memory.c:ReleaseLargeFreeVectors (R_LargeVallocSize
@@ -4798,7 +4836,7 @@ impl Core {
             self.heap.classes[ci].blocks.push(b);
         }
         for b in to_pool {
-            self.heap.empty_pool.push(b);
+            self.heap.empty_pool.push((b, false));
         }
         if !dead_small_chunks.is_empty() {
             debug_assert!(dead_small_chunks.windows(2).all(|w| w[0].2 <= w[1].1));
@@ -4811,7 +4849,7 @@ impl Core {
                     k > 0 && addr < dead_small_chunks[k - 1].2
                 }
             };
-            self.heap.empty_pool.retain(|&b| !is_dead(b));
+            self.heap.empty_pool.retain(|&(b, _)| !is_dead(b));
             for cs in &mut self.heap.classes {
                 cs.blocks.retain(|&b| !is_dead(b));
             }
@@ -4847,7 +4885,13 @@ impl Core {
         for cs in &mut self.heap.classes {
             cs.cur = std::ptr::null_mut();
         }
+        self.heap.young_large.clear();
+        self.heap.young_large_bytes = 0;
+        self.heap.tenured_large_bytes = live_large_bytes;
+        self.heap.advise_empty_pool();
         self.heap.flush_large_cache();
+        #[cfg(debug_assertions)]
+        self.heap.debug_assert_large_accounting();
         self.stats.frees += freed;
         self.stats.live_bytes = live_bytes;
         self.stats.live_objects = live_objects;
@@ -6048,5 +6092,194 @@ mod tests {
                 assert_eq!(*(child.std_data() as *const i32), i as i32 + 100);
             }
         }
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn young_large_and_tenured_large_accounting_and_trigger() {
+        let mut c = Core::new();
+        c.set_torture(false);
+        c.set_freeze_enabled(false);
+        let mut roots: Vec<Sexp> = Vec::new();
+        // Initial major GC establishes sticky marks so minor GCs run.
+        // SAFETY: empty roots.
+        unsafe { c.collect(&mut roots) };
+        assert_eq!(c.heap.young_large_bytes, 0);
+        assert_eq!(c.heap.tenured_large_bytes, 0);
+
+        // One 8 MiB large vector stays below the 16 MiB young-large trigger.
+        let v1 = c.alloc_vector(REALSXP, 1_000_000).unwrap();
+        let v1_bytes = c.heap.young_large_bytes;
+        assert!((8_000_000..(16 << 20)).contains(&v1_bytes));
+        assert_eq!(c.heap.tenured_large_bytes, 0);
+        assert!(!c.gc_due());
+
+        // Second + third 8 MiB large vectors cross the 16 MiB trigger and set GC_DUE.
+        let _v2 = c.alloc_vector(REALSXP, 1_000_000).unwrap();
+        let _v3 = c.alloc_vector(REALSXP, 1_000_000).unwrap();
+        assert!(c.gc_due(), "young_large_bytes >= 16 MiB must set GC_DUE");
+
+        // Keep v1 rooted across minor GC #1: v2/v3 die, v1 becomes age 1 (still young).
+        roots.push(v1);
+        // SAFETY: `roots` holds live `v1`.
+        assert!(unsafe { c.safepoint(Safepoint::PollAlloc, &mut roots) });
+        assert_eq!(c.stats.minor_collections, 1);
+        assert_eq!(c.heap.young_large_bytes, v1_bytes);
+        assert_eq!(c.heap.tenured_large_bytes, 0);
+
+        // Cross 16 MiB again with dead vectors -> minor GC #2 promotes v1 to tenured (age 2).
+        let _ = c.alloc_vector(REALSXP, 1_000_000).unwrap();
+        let _ = c.alloc_vector(REALSXP, 1_000_000).unwrap();
+        assert!(c.gc_due());
+        // SAFETY: `roots` holds live `v1`.
+        assert!(unsafe { c.safepoint(Safepoint::PollAlloc, &mut roots) });
+        assert_eq!(c.stats.minor_collections, 2);
+        assert_eq!(c.heap.young_large_bytes, 0);
+        assert_eq!(c.heap.tenured_large_bytes, v1_bytes);
+
+        // Tenure a 20 MiB large vector via major GC so threshold becomes 2 * tenured (> 40 MiB).
+        let big = c.alloc_vector(REALSXP, 2_500_000).unwrap();
+        roots.push(big);
+        // SAFETY: `roots` holds `v1` and `big`.
+        unsafe { c.collect(&mut roots) };
+        let tenured = c.heap.tenured_large_bytes;
+        assert_eq!(c.heap.young_large_bytes, 0);
+        assert!(tenured >= 28_000_000, "tenured={tenured}");
+
+        // Allocate 24 MiB young large (> 16 MiB, but < 2 * tenured): must NOT trigger yet.
+        for _ in 0..3 {
+            let _ = c.alloc_vector(REALSXP, 1_000_000).unwrap();
+        }
+        assert!(!c.gc_due(), "young_large_bytes={} < 2 * tenured={}", c.heap.young_large_bytes, tenured * 2);
+
+        // Allocate until crossing 2 * tenured_large_bytes: must trigger GC_DUE.
+        while c.heap.young_large_bytes < tenured * 2 {
+            let _ = c.alloc_vector(REALSXP, 1_000_000).unwrap();
+        }
+        assert!(c.gc_due(), "crossing 2 * tenured_large_bytes must set GC_DUE");
+
+        // Dropping all roots + major GC zeroes both counters.
+        roots.clear();
+        // SAFETY: empty roots.
+        unsafe { c.collect(&mut roots) };
+        assert_eq!(c.heap.young_large_bytes, 0);
+        assert_eq!(c.heap.tenured_large_bytes, 0);
+
+        // Verify node-occupancy gate: when `nodes_in_use > n_size / 4`,
+        // `young_large_due` must stay silent.
+        let saved_n_size = c.sizes.n_size;
+        c.sizes.n_size = c.sizes.nodes_in_use.saturating_mul(3);
+        let _hi1 = c.alloc_vector(REALSXP, 1_000_000).unwrap();
+        let _hi2 = c.alloc_vector(REALSXP, 1_000_000).unwrap();
+        let _hi3 = c.alloc_vector(REALSXP, 1_000_000).unwrap();
+        assert!(!c.gc_due(), "young_large_due must stay gated off when nodes_in_use > n_size / 4");
+        c.sizes.n_size = saved_n_size;
+        // SAFETY: empty roots.
+        unsafe { c.collect(&mut roots) };
+        assert_eq!(c.heap.young_large_bytes, 0);
+
+        // Verify `alloc_rooted` also arms `GC_DUE` after counting a large
+        // allocation that crosses `young_large_due(0)` (e.g. first >= 16 MiB
+        // allocation when `young_large_bytes` was 0 so pre-alloc trigger did not fire).
+        // SAFETY: empty roots.
+        let _rooted_big = unsafe { c.alloc_rooted(REALSXP, 2_500_000, &mut roots) }.unwrap();
+        assert!(c.heap.young_large_bytes >= (16 << 20));
+        assert!(c.gc_due(), "alloc_rooted crossing young_large_due(0) must set GC_DUE");
+        // SAFETY: empty roots.
+        unsafe { c.collect(&mut roots) };
+        assert_eq!(c.heap.young_large_bytes, 0);
+
+        // Verify moving GC (`evacuate` + `retire_large`) preserves large accounting.
+        // SAFETY: enabling the debug mover has no preconditions here.
+        unsafe { c.set_gc_move(true) };
+        let mv = c.alloc_vector(REALSXP, 100_000).unwrap();
+        let mv_bytes = c.heap.young_large_bytes;
+        roots.push(mv);
+        // SAFETY: `roots` holds live `mv`.
+        unsafe { c.collect(&mut roots) };
+        assert_eq!(c.heap.young_large_bytes, 0);
+        assert_eq!(c.heap.tenured_large_bytes, mv_bytes);
+        roots.clear();
+        // SAFETY: empty roots.
+        unsafe { c.collect(&mut roots) };
+        assert_eq!(c.heap.tenured_large_bytes, 0);
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn large_cache_caps_and_empty_pool_madvise() {
+        assert_eq!(crate::heap::LARGE_CACHE_MAX_BYTES, 8 << 20);
+        assert_eq!(crate::heap::LARGE_CACHE_MAX_CHUNK, 2 << 20);
+
+        let mut c = Core::new();
+        c.set_torture(false);
+        c.set_freeze_enabled(false);
+        let mut roots: Vec<Sexp> = Vec::new();
+        // Initial major GC so subsequent safepoints run minor GCs.
+        // SAFETY: empty roots.
+        unsafe { c.collect(&mut roots) };
+
+        // A dead 3 MiB chunk (> LARGE_CACHE_MAX_CHUNK = 2 MiB) bypasses large_cache.
+        let _big_dead = c.alloc_vector(REALSXP, 400_000).unwrap();
+        let _pad1 = c.alloc_vector(REALSXP, 1_000_000).unwrap();
+        let _pad2 = c.alloc_vector(REALSXP, 1_000_000).unwrap();
+        assert!(c.gc_due());
+        // SAFETY: empty roots.
+        assert!(unsafe { c.safepoint(Safepoint::PollAlloc, &mut roots) });
+        assert_eq!(c.heap.large_cache_bytes, 0, "chunks > 2 MiB must bypass large_cache");
+
+        // Dead 1 MiB chunks (<= 2 MiB) cache up to LARGE_CACHE_MAX_BYTES (8 MiB), never more.
+        for _ in 0..18 {
+            let _ = c.alloc_vector(REALSXP, 130_000).unwrap();
+        }
+        assert!(c.gc_due());
+        // SAFETY: empty roots.
+        assert!(unsafe { c.safepoint(Safepoint::PollAlloc, &mut roots) });
+        assert!(c.heap.large_cache_bytes > 0);
+        assert!(
+            c.heap.large_cache_bytes <= crate::heap::LARGE_CACHE_MAX_BYTES,
+            "large_cache_bytes={} exceeded 8 MiB cap",
+            c.heap.large_cache_bytes
+        );
+
+        // Exercise empty_pool advising beyond EMPTY_POOL_HOT_BLOCKS (16):
+        // keep 1 object alive per chunk so chunks stay mapped while > 20 blocks
+        // empty into `empty_pool` during minor sweep.
+        for i in 0..48 {
+            let v = c.alloc_vector(REALSXP, 4000).unwrap();
+            if i % 16 == 0 {
+                roots.push(v);
+            }
+        }
+        // Trigger minor GC via large allocations.
+        let _ = c.alloc_vector(REALSXP, 1_000_000).unwrap();
+        let _ = c.alloc_vector(REALSXP, 1_000_000).unwrap();
+        let _ = c.alloc_vector(REALSXP, 1_000_000).unwrap();
+        assert!(c.gc_due());
+        // SAFETY: `roots` holds pinned anchor vectors.
+        assert!(unsafe { c.safepoint(Safepoint::PollAlloc, &mut roots) });
+        let pool_len = c.heap.empty_pool.len();
+        assert!(
+            pool_len > crate::heap::EMPTY_POOL_HOT_BLOCKS,
+            "expected > {} empty blocks, got {pool_len}",
+            crate::heap::EMPTY_POOL_HOT_BLOCKS
+        );
+        let page = crate::os::page_size();
+        if page > 0 && page.max(DATA_OFF.next_multiple_of(page)) < BLOCK {
+            // Immediately after a sweep into an empty pool, the LIFO hot suffix
+            // of length `EMPTY_POOL_HOT_BLOCKS` stays warm (best-effort across
+            // subsequent pop/retain cycles) and the older cold prefix is advised.
+            let cold = pool_len - crate::heap::EMPTY_POOL_HOT_BLOCKS;
+            assert!(c.heap.empty_pool[..cold].iter().all(|&(_, adv)| adv), "cold prefix must be advised");
+            assert!(c.heap.empty_pool[cold..].iter().all(|&(_, adv)| !adv), "hot suffix must stay warm");
+        }
+        // Reusing blocks popped from empty_pool (including advised ones) works cleanly.
+        for _ in 0..64 {
+            let v = c.alloc_vector(REALSXP, 4000).unwrap();
+            roots.push(v);
+        }
+        // SAFETY: `roots` holds all allocated vectors.
+        unsafe { c.collect(&mut roots) };
+        assert!(roots.len() >= 64);
     }
 }

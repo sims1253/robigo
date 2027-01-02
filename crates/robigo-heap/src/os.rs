@@ -595,6 +595,41 @@ pub(crate) fn page_size() -> usize {
     usize::try_from(n).unwrap_or(0)
 }
 
+#[cfg(not(all(unix, not(miri))))]
+pub(crate) fn page_size() -> usize {
+    0
+}
+
+/// Advise the operating system that the physical pages backing
+/// `[ptr, ptr + len)` are no longer needed (`madvise(MADV_DONTNEED)`). The
+/// virtual mapping stays valid and subsequent reads return zero-filled pages
+/// on anonymous mappings. No-op when `len == 0` or on non-Unix, WebAssembly,
+/// and Miri targets.
+///
+/// # Safety
+/// `[ptr, ptr + len)` must be page-aligned and lie within a live private
+/// writable allocation owned by the caller whose contents in that range are
+/// no longer needed.
+#[cfg(all(unix, not(miri)))]
+#[allow(unsafe_code)]
+pub(crate) unsafe fn release_pages(ptr: *mut u8, len: usize) {
+    if len == 0 {
+        return;
+    }
+    // SAFETY: the caller's contract: `[ptr, ptr + len)` is a page-aligned dead
+    // range of a live heap block; `MADV_DONTNEED` drops physical backing pages
+    // while keeping the virtual mapping intact.
+    unsafe {
+        let _ = libc::madvise(ptr.cast::<libc::c_void>(), len, libc::MADV_DONTNEED);
+    }
+}
+
+/// # Safety
+/// Matches the Unix [`release_pages`] contract; no-op on this target.
+#[cfg(not(all(unix, not(miri))))]
+#[allow(unsafe_code)]
+pub(crate) unsafe fn release_pages(_ptr: *mut u8, _len: usize) {}
+
 /// # Safety
 /// The range is page-aligned, inside one mapping [`map_file`] made, and
 /// nothing reads or writes it again.

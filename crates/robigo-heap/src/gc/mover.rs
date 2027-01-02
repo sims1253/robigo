@@ -392,7 +392,7 @@ impl Core {
                 let c = self.heap.chunks[ci];
                 let size = c.end - base - DATA_OFF;
                 // (its charge goes with it: the old chunk is retired, not swept)
-                let q = self.heap.try_alloc_large(size, *crate::heap::large_cells(base) as usize)?;
+                let q = self.heap.try_alloc_large_tenured(size, *crate::heap::large_cells(base) as usize)?;
                 std::ptr::copy_nonoverlapping(p.0, q, size);
                 *((q as usize - DATA_OFF) as *mut u64).add(1) = self.epoch;
                 self.young.moved.large.push(base);
@@ -543,7 +543,7 @@ impl Core {
             // (its charge goes with it: the old chunk is retired, not swept)
             // SAFETY: `base` is a large chunk's.
             let charged = unsafe { *crate::heap::large_cells(base) } as usize;
-            let Some(q) = self.heap.try_alloc_large(size, charged) else { continue };
+            let Some(q) = self.heap.try_alloc_large_tenured(size, charged) else { continue };
             // SAFETY: both are large objects' payloads of `size` bytes in
             // different chunks; the copy's chunk header gets this
             // collection's mark.
@@ -677,6 +677,12 @@ impl Core {
             if c.end == 0 {
                 continue;
             }
+            let total = c.end - c.base;
+            debug_assert!(
+                self.heap.tenured_large_bytes >= total,
+                "robigo: retired large chunk exceeds tenured_large_bytes"
+            );
+            self.heap.tenured_large_bytes = self.heap.tenured_large_bytes.saturating_sub(total);
             self.heap.chunks[i].end = 0;
             any = true;
             // SAFETY: the chunk is out of the heap's list (compacted below,

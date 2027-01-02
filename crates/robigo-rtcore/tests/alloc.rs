@@ -97,6 +97,107 @@ fn alloc_rooted_collects_before_a_large_request() {
     });
 }
 
+#[cfg(not(miri))]
+#[test]
+fn coerce_compact_to_real_preserves_expansion_ignores_data2_and_collects_before_large_request() {
+    use robigo_rtcore::altrep::own::OwnClass;
+
+    let mut iso = OwnedIsolate::new();
+    let cx = iso.cx();
+    cx.scope(|cx, s| {
+        let seq = s.capture(cx, |cx, o| cx.compact_intrange(1, 1 << 18, o)).unwrap();
+        cx.materialize(seq).unwrap();
+        // Mutate expanded data2 to confirm compact_intseq_Coerce ignores it,
+        // matching GNU R 4.6.2 (COMPACT_INTSEQ_MUTABLE undefined).
+        // SAFETY: `seq` is a materialized length-(1<<18) `CompactIntseq`.
+        unsafe {
+            let d2 = robigo_rtcore::altrep::own::expanded(seq.bind(cx).sexp()).unwrap();
+            *(d2.std_data() as *mut i32).add(5) = robigo_heap::NA_INTEGER;
+        }
+
+        // 1. `coerce_compact_to_real_lazy` returns an unexpanded CompactRealseq
+        // ignoring mutated data2 and without allocating a large expansion.
+        make_due(cx);
+        let large = cx.gc_stats().large_while_due;
+        let lazy = s.capture(cx, |cx, o| cx.coerce_compact_to_real_lazy(seq, o)).unwrap();
+        assert_eq!(cx.gc_stats().large_while_due, large, "lazy compact_intseq_Coerce must not allocate large data2");
+        let lr = lazy.bind(cx);
+        assert_eq!(lr.own_class(), Some(OwnClass::CompactRealseq));
+        assert!(!lr.own_is_expanded(), "lazy coerced CompactRealseq must stay unexpanded (data2 == NULL)");
+        let lv = lr.as_vector::<f64>().unwrap();
+        assert_eq!(lv.dataptr_or_null(), None);
+        assert_eq!(lv.len(), 1 << 18);
+        assert_eq!(lv.get(0), 1.0);
+        assert_eq!(lv.get(5), 6.0);
+        assert_eq!(lv.get((1 << 18) - 1), (1 << 18) as f64);
+
+        // 2. `coerce_compact_to_real` on an expanded CompactIntseq returns an
+        // expanded CompactRealseq (so `as_slice::<f64>()` succeeds), computes
+        // values from `(n, first, inc)` ignoring mutated data2, and collects
+        // via `alloc_rooted` before the large request (0 `large_while_due`
+        // overshoot).
+        make_due(cx);
+        let (rooted, large) = (by_kind(cx, Safepoint::Rooted), cx.gc_stats().large_while_due);
+        let expanded = s.capture(cx, |cx, o| cx.coerce_compact_to_real(seq, o)).unwrap();
+        assert_eq!(by_kind(cx, Safepoint::Rooted), rooted + 1);
+        assert_eq!(cx.gc_stats().large_while_due, large, "large expanded coerce_compact_to_real must not overshoot");
+        let er = expanded.bind(cx);
+        assert_eq!(er.own_class(), Some(OwnClass::CompactRealseq));
+        assert!(er.own_is_expanded(), "coercing an expanded CompactIntseq must stay expanded");
+        let ev = er.as_vector::<f64>().unwrap();
+        let esl = ev.as_slice().unwrap();
+        assert_eq!(esl.len(), 1 << 18);
+        assert_eq!(esl[0], 1.0);
+        assert_eq!(esl[5], 6.0);
+        assert_eq!(esl[(1 << 18) - 1], (1 << 18) as f64);
+
+        // 3. `coerce_compact_to_real` on an unexpanded CompactIntseq returns an
+        // unexpanded CompactRealseq in O(1).
+        let unexp_seq = s.capture(cx, |cx, o| cx.compact_intrange(1, 1 << 18, o)).unwrap();
+        assert!(!unexp_seq.bind(cx).own_is_expanded());
+        make_due(cx);
+        let large = cx.gc_stats().large_while_due;
+        let unexp_coerced = s.capture(cx, |cx, o| cx.coerce_compact_to_real(unexp_seq, o)).unwrap();
+        assert_eq!(cx.gc_stats().large_while_due, large, "unexpanded coerce_compact_to_real must allocate O(1)");
+        let ur = unexp_coerced.bind(cx);
+        assert_eq!(ur.own_class(), Some(OwnClass::CompactRealseq));
+        assert!(!ur.own_is_expanded(), "coercing an unexpanded CompactIntseq must stay unexpanded");
+        let uv = ur.as_vector::<f64>().unwrap();
+        assert_eq!(uv.dataptr_or_null(), None);
+        assert_eq!(uv.len(), 1 << 18);
+        assert_eq!(uv.get(0), 1.0);
+        assert_eq!(uv.get(5), 6.0);
+        assert_eq!(uv.get((1 << 18) - 1), (1 << 18) as f64);
+
+        // 4. Also verify `&Cx` `coerce_compact` keeps unexpanded inputs
+        // unexpanded and expanded inputs expanded (ignoring mutated data2).
+        let via_cx_unexp = s
+            .capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.coerce_compact(unexp_seq.bind(cx), REALSXP)?.unwrap())))
+            .unwrap();
+        let cu = via_cx_unexp.bind(cx);
+        assert_eq!(cu.own_class(), Some(OwnClass::CompactRealseq));
+        assert!(!cu.own_is_expanded());
+        assert_eq!(cu.as_vector::<f64>().unwrap().dataptr_or_null(), None);
+        assert_eq!(cu.as_vector::<f64>().unwrap().get(5), 6.0);
+
+        let small = s.capture(cx, |cx, o| cx.compact_intrange(1, 16, o)).unwrap();
+        cx.materialize(small).unwrap();
+        // SAFETY: `small` is a materialized length-16 `CompactIntseq`.
+        unsafe {
+            let d2 = robigo_rtcore::altrep::own::expanded(small.bind(cx).sexp()).unwrap();
+            *(d2.std_data() as *mut i32).add(5) = robigo_heap::NA_INTEGER;
+        }
+        let via_cx_exp =
+            s.capture(cx, |cx, o| cx.build(o, |cx| Ok(cx.coerce_compact(small.bind(cx), REALSXP)?.unwrap()))).unwrap();
+        let ce = via_cx_exp.bind(cx);
+        assert_eq!(ce.own_class(), Some(OwnClass::CompactRealseq));
+        assert!(ce.own_is_expanded());
+        let cesl = ce.as_vector::<f64>().unwrap().as_slice().unwrap();
+        assert_eq!(cesl.len(), 16);
+        assert_eq!(cesl[5], 6.0);
+    });
+}
+
 /// The same request under `&Cx` while due is counted. Under
 /// `ROBIGO_GC_STATS=check` (the gctorture pass of `scripts/rt-ci.py`) it
 /// panics where it is made instead, which is that check's point, so this

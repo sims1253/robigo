@@ -912,14 +912,16 @@ impl Cx {
     }
 
     /// `coerceVector`'s `ALTREP_COERCE` under `&Cx`: the class's `Coerce`
-    /// of a compact integer sequence to double, a compact real sequence of
-    /// the same range (`compact_intseq_Coerce`), marked not mutable.
+    /// of a compact integer sequence to double, returning a `CompactRealseq`
+    /// (or scalar `REALSXP` for `n == 1`) computed from `(n, n1, inc)`, marked
+    /// not mutable.
     ///
-    /// When `x` is unexpanded (e.g., `as.double(1:1e7)`), returns an
-    /// **unexpanded** `CompactRealseq` in O(1) without allocating `8*n` bytes.
-    /// When `x` was already expanded (e.g. a non-ALTREP-aware builtin whose
-    /// `materialize_args` expanded `x` and now expects `as_slice()`), keeps it
-    /// expanded so `&Cx` slice readers never panic.
+    /// When `x` is unexpanded, returns an **unexpanded** `CompactRealseq` in
+    /// O(1) without allocating `8*n` bytes. When `x` was already expanded
+    /// (e.g. a non-ALTREP-aware builtin whose `materialize_args` expanded `x`
+    /// and now expects `as_slice()`), keeps it expanded so `&Cx` slice readers
+    /// never panic, computing elements from `(n, n1, inc)` to match GNU R 4.6.2
+    /// (ignoring `data2`).
     // R: coerce.c:coerceVector, altclasses.c:compact_intseq_Coerce
     pub fn coerce_compact<'g>(&'g self, x: Ref<'g>, t: u8) -> Result<Option<Ref<'g>>, crate::NeedGc> {
         if x.own_class() != Some(OwnClass::CompactIntseq)
@@ -929,6 +931,13 @@ impl Cx {
             return Ok(None);
         }
         let (n, n1, inc) = x.compact_info();
+        if n != 1 && inc != 1.0 && inc != -1.0 {
+            return Ok(None);
+        }
+        let (n1, inc) = (n1 as i32 as f64, inc as i32 as f64);
+        if n == 1 {
+            return Ok(Some(self.alloc_copy(&[n1])?.finish().into()));
+        }
         let info: Ref<'g> = self.alloc_copy(&[n as f64, n1, inc])?.finish().into();
         let exp: Sexp = if x.own_is_expanded() {
             let e: Ref<'g> = self.alloc_with(n, |i| n1 + inc * i as f64)?.finish().into();
@@ -938,8 +947,8 @@ impl Cx {
         };
         // (made with the integer class, which `x` is an instance of)
         let class = self.own_class_object(OwnClass::CompactRealseq);
-        // SAFETY: fresh `info`, optional expansion, and the immortal class object
-        // of this heap; the flag is set before anything can collect.
+        // SAFETY: fresh `info`, optional expansion, and the immortal class
+        // object of this heap; the flag is set before anything can collect.
         unsafe {
             let y = self.alloc_node_raw(REALSXP, info.sexp(), exp, class)?;
             y.set_flag(robigo_heap::flags::ALTREP, true);
@@ -949,12 +958,73 @@ impl Cx {
         }
     }
 
-    /// Always-lazy `compact_intseq_Coerce` to `CompactRealseq` (for `as.double` /
-    /// `as.numeric`), returning an unexpanded `CompactRealseq` even if the source
-    /// `CompactIntseq` was previously expanded.
-    // R: altclasses.c:compact_intseq_Coerce
+    /// Rooted `compact_intseq_Coerce` to `CompactRealseq` for attribute-free
+    /// `CompactIntseq` → `REALSXP` coercion in `coerce_vector_with`.
+    ///
+    /// When `x` is unexpanded, returns an **unexpanded** `CompactRealseq` (or
+    /// scalar `REALSXP` for `n == 1`) in O(1) without allocating `8*n` bytes.
+    /// When `x` was already expanded (e.g. a non-ALTREP-aware builtin whose
+    /// `materialize_args` expanded `x` and now expects `as_slice()`), allocates
+    /// the `n`-element `REALSXP` expansion via [`Cx::alloc_rooted`] so due
+    /// collections run before any large allocation (preventing
+    /// `large_while_due` overshoot), filling elements from `(n, n1, inc)` to
+    /// match GNU R 4.6.2 (ignoring `data2`).
+    // R: coerce.c:coerceVector, altclasses.c:compact_intseq_Coerce
+    pub fn coerce_compact_to_real(&mut self, x: Root<'_>, out: Out<'_>) -> RResult<()> {
+        let (expanded, n, n1_raw, inc_raw) = {
+            let r = x.bind(self);
+            let (n, n1, inc) = r.compact_info();
+            (r.own_is_expanded(), n, n1, inc)
+        };
+        if n == 1 {
+            let n1 = n1_raw as i32 as f64;
+            return self.build(out, |cx| Ok(cx.alloc_copy(&[n1])?.finish().into()));
+        }
+        if inc_raw != 1.0 && inc_raw != -1.0 {
+            return Err(self.error(&format!("compact sequences with increment {inc_raw:.6} not supported yet")));
+        }
+        let (n1, inc) = (n1_raw as i32 as f64, inc_raw as i32 as f64);
+        if !expanded {
+            return self.new_compact(OwnClass::CompactRealseq, n, n1, inc, out);
+        }
+        self.ensure_own_classes()?;
+        self.scope(|cx, s| {
+            let o = s.out(cx);
+            let v = o.root();
+            let mut e = cx.alloc_rooted::<f64>(n)?;
+            for (i, d) in e.as_mut_slice().iter_mut().enumerate() {
+                *d = n1 + inc * i as f64;
+            }
+            let c = e.cx();
+            o.set(c, e.finish());
+            cx.build(out, |cx| {
+                let info: Ref<'_> = cx.alloc_copy(&[n as f64, n1, inc])?.finish().into();
+                let class = cx.own_class_object(OwnClass::CompactRealseq);
+                // SAFETY: fresh `info`, rooted `v` (`data2`), and the immortal
+                // class object of this heap; flags are set before any GC.
+                unsafe {
+                    let y = cx.alloc_node_raw(REALSXP, info.sexp(), v.bind(cx).sexp(), class)?;
+                    y.set_flag(robigo_heap::flags::ALTREP, true);
+                    mark_own(y, OwnClass::CompactRealseq);
+                    crate::env::chain::mark_not_mutable(y);
+                    Ok(Ref::from_sexp(y, cx))
+                }
+            })
+        })
+    }
+
+    /// Always-lazy `compact_intseq_Coerce` to `CompactRealseq` (for
+    /// `as.double` / `as.numeric`), returning an unexpanded `CompactRealseq`
+    /// (or scalar `REALSXP` for `n == 1`) directly from `(n, n1, inc)` even if
+    /// the source `CompactIntseq` was previously expanded. Matches GNU R 4.6.2
+    /// (where `COMPACT_INTSEQ_MUTABLE` is undefined).
+    // R: altclasses.c:compact_intseq_Coerce, altclasses.c:new_compact_realseq
     pub fn coerce_compact_to_real_lazy(&mut self, x: Root<'_>, out: Out<'_>) -> RResult<()> {
         let (n, n1, inc) = x.bind(self).compact_info();
+        if n != 1 && inc != 1.0 && inc != -1.0 {
+            return Err(self.error(&format!("compact sequences with increment {inc:.6} not supported yet")));
+        }
+        let (n1, inc) = (n1 as i32 as f64, inc as i32 as f64);
         self.new_compact(OwnClass::CompactRealseq, n, n1, inc, out)
     }
 
