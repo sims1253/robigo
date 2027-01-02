@@ -431,11 +431,7 @@ fn split_perl(
         let mut p = 0;
         // each match on the rest of the string, without PCRE2_NOTBOL
         while p < buf.len() {
-            let Some(tail) = subject.tail(p) else {
-                // after a match ending inside a character (`\C`): GNU R goes
-                // on with PCRE2_NO_UTF_CHECK, which PCRE2 leaves undefined
-                return Err(Fail::NotYet("a PCRE match from inside a UTF-8 character (strsplit after '\\C')".into()));
-            };
+            let tail = subject.tail(p).expect("robigo: p < buf.len()");
             let rest = tail.as_bytes();
             match pm.match_at(tail, 0, false) {
                 Ok(true) => {

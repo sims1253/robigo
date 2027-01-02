@@ -15,10 +15,11 @@
 //!   force it and start again, so promises are forced in GNU R's order. A
 //!   caller under `&Cx` (an error's call, the deparse hook) says "not
 //!   implemented" instead;
-//! - `SYMVALUE(op)` of a call's function is read from base without
-//!   forcing; GNU R forces a lazy base binding only to see whether it is
-//!   the closure of `::` or `:::`, which are primitives in R 4.6.2, so the
-//!   forced value never changes the text;
+//! - `SYMVALUE(op)` of a call's function: under `DeparseMode::Forcing`, a
+//!   `PROMSXP` base binding is forced via `eval(val, R_BaseEnv)` matching
+//!   `deparse.c:1424-1428` (so promise errors/effects happen and rebound
+//!   `::`/`:::` closures deparse as infix). Under `DeparseMode::ReadOnly`,
+//!   base bindings are read without forcing.
 //! - S4 objects (`new("cls", ...)` through methods), srcrefs
 //!   (`as.character(srcref)`) and the `hexNumeric`, `digits17` and `S_compatible`
 //!   encodings of numbers say "not implemented".
@@ -389,6 +390,57 @@ impl<'g> DeparseCx<'g> {
         globals.push(mg);
         Ok(Handle::Pin(idx))
     }
+
+    /// `val = SYMVALUE(op); if (TYPEOF(val) == PROMSXP) val = eval(val, R_BaseEnv);`
+    /// returning whether `TYPEOF(val) == CLOSXP`. Under [`DeparseMode::ReadOnly`],
+    /// reads without forcing promises.
+    // R: deparse.c:1424-1428
+    fn force_base_symvalue_is_closure(&mut self, op: Handle<'g>) -> Result<bool, Stop> {
+        match (&mut self.0, op) {
+            (DeparseMode::ReadOnly(cx), Handle::Ref(op_r)) => {
+                let Some(sym) = op_r.as_sym() else { return Ok(false) };
+                let val = cx.symvalue(sym);
+                if val.sexptype() == PROMSXP {
+                    let robigo_rtcore::View::Promise(p) = val.view() else { unreachable!() };
+                    Ok(p.value().sexp() != cx.unbound().sexp() && p.value().sexptype() == CLOSXP)
+                } else {
+                    Ok(val.sexptype() == CLOSXP)
+                }
+            }
+            (DeparseMode::Forcing { cx, globals, .. }, Handle::Pin(i)) => {
+                let op_r = globals[i].bind(cx);
+                let Some(sym) = op_r.as_sym() else { return Ok(false) };
+                let val = cx.symvalue(sym);
+                if val.sexptype() != PROMSXP {
+                    return Ok(val.sexptype() == CLOSXP);
+                }
+                let robigo_rtcore::View::Promise(p) = val.view() else { unreachable!() };
+                if p.value().sexp() != cx.unbound().sexp() {
+                    return Ok(p.value().sexptype() == CLOSXP);
+                }
+                force_base_symvalue_slow(cx, &globals[i])
+            }
+            _ => unreachable!("robigo: mismatched DeparseCx handle"),
+        }
+    }
+}
+
+// R: deparse.c:1424-1428
+#[cold]
+#[inline(never)]
+fn force_base_symvalue_slow(cx: &mut Cx, op_g: &robigo_rtcore::Global) -> Result<bool, Stop> {
+    cx.scope(|cx, s| {
+        let Some(sym) = op_g.bind(cx).as_sym() else { return Ok(false) };
+        let val = cx.symvalue(sym);
+        if val.sexptype() != PROMSXP {
+            return Ok(val.sexptype() == CLOSXP);
+        }
+        let val_root = s.root(cx, val);
+        let base = s.root(cx, cx.base_env());
+        let forced = s.capture(cx, |cx, o| crate::eval(cx, val_root, base, o))?;
+        Ok::<_, robigo_rtcore::RError>(forced.bind(cx).sexptype() == CLOSXP)
+    })
+    .map_err(Stop::Err)
 }
 
 /// `deparse1WithCutoff(call, abbrev, cutoff, backtick, opts, nlines)`:
@@ -1703,17 +1755,37 @@ impl<'g> State<'g> {
                     }
                 }
             } else {
-                // a closure, or unbound in base: a regular call (`::` and
-                // `:::`, the special cases here, are primitives in 4.6.2)
-                if d_opts_in & S_COMPAT != 0 {
-                    self.quotify_sym(op, b'\'')?;
+                // R: deparse.c:1422-1455
+                let val_is_clos = self.dcx.force_base_symvalue_is_closure(op)?;
+                let colon: Option<&[u8]> = if val_is_clos {
+                    let op_r = self.dcx.bind(op);
+                    if sym_is(op_r, b"::") {
+                        Some(b"::")
+                    } else if sym_is(op_r, b":::") {
+                        Some(b":::")
+                    } else {
+                        None
+                    }
                 } else {
-                    self.quotify_sym(op, b'`')?;
+                    None
+                };
+                if let Some(colon) = colon {
+                    let cadr = self.dcx.pin_child(s0, |cx, r| nth(cx, r.as_cons().unwrap().cdr(), 0));
+                    let caddr = self.dcx.pin_child(s0, |cx, r| nth(cx, r.as_cons().unwrap().cdr(), 1));
+                    self.deparse2buff(cadr)?;
+                    self.print(colon);
+                    self.deparse2buff(caddr)?;
+                } else {
+                    if d_opts_in & S_COMPAT != 0 {
+                        self.quotify_sym(op, b'\'')?;
+                    } else {
+                        self.quotify_sym(op, b'`')?;
+                    }
+                    self.print(b"(");
+                    let rest = self.dcx.pin_child(s0, |_cx, r| r.as_cons().unwrap().cdr());
+                    self.args2buff(rest, false, false)?;
+                    self.print(b")");
                 }
-                self.print(b"(");
-                let rest = self.dcx.pin_child(s0, |_cx, r| r.as_cons().unwrap().cdr());
-                self.args2buff(rest, false, false)?;
-                self.print(b")");
             }
         } else {
             // a function object, or a lambda expression
@@ -2270,5 +2342,124 @@ pub fn encode_element0(cx: &Cx, x: Ref<'_>, i: usize, quote: u8, dec: &[u8], pp:
         }
         robigo_rtcore::View::Raw(v) => encode_raw(out, v.get(i), b""),
         _ => panic!("robigo: EncodeElement of a non-atomic vector"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DEFAULT_CUTOFF, DEFAULTDEPARSE, deparse1_with_cutoff, deparse1_with_cutoff_forcing};
+    use robigo_rtcore::{OwnedIsolate, Ref};
+
+    fn parse_one<'s>(cx: &mut robigo_rtcore::Cx, s: robigo_rtcore::Scope<'s>, src: &str) -> robigo_rtcore::Root<'s> {
+        let ex = s.out(cx);
+        let exr = ex.root();
+        crate::lower::parse(cx, src, ex).expect("parse failed");
+        s.root(cx, exr.bind(cx).as_vector::<Ref<'_>>().unwrap().get(0))
+    }
+
+    fn bind_base_promise(cx: &mut robigo_rtcore::Cx, name: &[u8], expr_src: &str) {
+        cx.scope(|cx, s| {
+            let sym = cx.install_rooted(s, name).unwrap();
+            let expr = parse_one(cx, s, expr_src);
+            let global = s.root(cx, cx.global_env());
+            let base = s.root(cx, cx.base_env());
+            let prom = s.capture(cx, |cx, o| cx.build(o, |cx| cx.mk_promise(expr.bind(cx), global.bind(cx)))).unwrap();
+            cx.define_var(sym, prom, base).unwrap();
+        });
+    }
+
+    #[test]
+    fn forcing_deparse_forces_base_promise_and_readonly_does_not() {
+        let mut iso = OwnedIsolate::new();
+        let cx = iso.cx();
+        crate::install(cx);
+
+        // Bind a base promise that errors when forced (`+` is a primitive installed by `crate::install`).
+        bind_base_promise(cx, b"myfn", "1 + \"a\"");
+        // Bind a base promise with an observable side effect (`<<-` is a primitive).
+        bind_base_promise(cx, b"myeff", "{ forced_count <<- 1L; NULL }");
+        // Bind a user binop base promise; R's deparse.c:1126-1128 takes the operator branch and does not force it.
+        bind_base_promise(cx, b"%myop%", "1 + \"a\"");
+        // Bind `::` in base to a promise returning a closure; R's deparse.c:1424-1435 forces it and prints infix.
+        bind_base_promise(cx, b"::", "function(a, b) NULL");
+
+        cx.scope(|cx, s| {
+            let call = parse_one(cx, s, "myfn(1)");
+
+            // ReadOnly mode MUST NOT force the base promise.
+            let ro = deparse1_with_cutoff(cx, call.bind(cx), false, DEFAULT_CUTOFF, true, DEFAULTDEPARSE, -1)
+                .expect("readonly deparse must not force");
+            assert_eq!(ro.lines, vec![b"myfn(1)".to_vec()]);
+            // Verify the promise is still unforced.
+            let sym = cx.install_rooted(s, b"myfn").unwrap();
+            let val = cx.symvalue(sym.bind(cx).as_sym().unwrap());
+            let robigo_rtcore::View::Promise(p) = val.view() else { panic!("expected PROMSXP") };
+            assert_eq!(p.value().sexp(), cx.unbound().sexp());
+
+            // Forcing mode MUST force the base promise and propagate the error.
+            let g = s.root(cx, cx.global_env());
+            let base = s.root(cx, cx.base_env());
+            let mut forced_err = false;
+            let done = cx
+                .toplevel(g, base, |cx| {
+                    match deparse1_with_cutoff_forcing(cx, call, false, DEFAULT_CUTOFF, true, DEFAULTDEPARSE, -1) {
+                        Ok(_) => Ok(()),
+                        Err(e) => {
+                            forced_err = true;
+                            Err(e)
+                        }
+                    }
+                })
+                .expect("toplevel caught error");
+            assert!(!done && forced_err, "forcing deparse must force base promise and raise its error");
+
+            // Side-effect base promise: not forced under ReadOnly, forced under Forcing.
+            let eff_call = parse_one(cx, s, "myeff(1)");
+            let eff_ro = deparse1_with_cutoff(cx, eff_call.bind(cx), false, DEFAULT_CUTOFF, true, DEFAULTDEPARSE, -1)
+                .expect("readonly deparse ok");
+            assert_eq!(eff_ro.lines, vec![b"myeff(1)".to_vec()]);
+            let flag_sym = cx.install_rooted(s, b"forced_count").unwrap();
+            let g_env = match cx.global_env().view() {
+                robigo_rtcore::View::Env(e) => e,
+                _ => unreachable!(),
+            };
+            assert!(matches!(
+                cx.frame_binding(g_env, flag_sym.bind(cx).as_sym().unwrap()),
+                robigo_rtcore::Lookup::Unbound
+            ));
+            let eff_forced =
+                deparse1_with_cutoff_forcing(cx, eff_call, false, DEFAULT_CUTOFF, true, DEFAULTDEPARSE, -1)
+                    .expect("forcing myeff ok")
+                    .expect("deparse ok");
+            assert_eq!(eff_forced.lines, vec![b"myeff(1)".to_vec()]);
+            let g_env = match cx.global_env().view() {
+                robigo_rtcore::View::Env(e) => e,
+                _ => unreachable!(),
+            };
+            assert!(matches!(
+                cx.frame_binding(g_env, flag_sym.bind(cx).as_sym().unwrap()),
+                robigo_rtcore::Lookup::Bound(_)
+            ));
+
+            // User binop takes the operator branch and does NOT force its base promise.
+            let binop_call = parse_one(cx, s, "1 %myop% 2");
+            let binop_res =
+                deparse1_with_cutoff_forcing(cx, binop_call, false, DEFAULT_CUTOFF, true, DEFAULTDEPARSE, -1)
+                    .expect("user binop must not force")
+                    .expect("deparse ok");
+            assert_eq!(binop_res.lines, vec![b"1 %myop% 2".to_vec()]);
+
+            // `::` bound to a base promise evaluating to a closure forces and deparses as infix.
+            let colon_call = parse_one(cx, s, "a::b");
+            let colon_ro =
+                deparse1_with_cutoff(cx, colon_call.bind(cx), false, DEFAULT_CUTOFF, true, DEFAULTDEPARSE, -1)
+                    .expect("readonly deparse ok");
+            assert_eq!(colon_ro.lines, vec![b"`::`(a, b)".to_vec()]);
+            let colon_forced =
+                deparse1_with_cutoff_forcing(cx, colon_call, false, DEFAULT_CUTOFF, true, DEFAULTDEPARSE, -1)
+                    .expect("forcing :: promise ok")
+                    .expect("deparse ok");
+            assert_eq!(colon_forced.lines, vec![b"a::b".to_vec()]);
+        });
     }
 }
