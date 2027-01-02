@@ -287,7 +287,7 @@ impl Cx {
         if !iso.contexts().is_at_toplevel() {
             return Err(SnapshotError::NotQuiescent("active R context above top level"));
         }
-        if self.pp_top() != 0 {
+        if self.pp_top() != 0 || self.pp_deficit() != 0 {
             return Err(SnapshotError::NotQuiescent("C protect stack (R_PPStackTop) is non-empty"));
         }
         if !iso.envs().is_quiescent() {

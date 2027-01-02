@@ -280,15 +280,6 @@ rt_build = true
 # one file per case (expected/<id>.json): branches adding cases never conflict
 expected_file = "expected"
 
-[capi.volatile]
-# The number of protected items is R_PPStackTop, which no package can rely
-# on: GNU R counts the interpreter's own PROTECTs below the C function's
-# (19 at this call), robigo-rt only what native code protected (0). The
-# index is the caller's (7) and is compared.
-errors = [
-    { after = '\[1\] "protect\(\): protection stack overflow"', expect = '''\[1\] "R_Reprotect: only [0-9]+ protected items?, can't reprotect index 7"''', reason = "R_PPStackTop: GNU R's counts the interpreter's PROTECTs below the C function's (19 here), robigo-rt's only native code's (0)" },
-]
-
 [gnur-examples]
 description = "The examples of every help page in GNU R 4.6.2's base and recommended-free packages"
 mode = "echo"

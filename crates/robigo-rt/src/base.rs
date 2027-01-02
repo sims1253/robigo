@@ -661,7 +661,7 @@ fn repl_file(cx: &mut Cx, bytes: &[u8], rho: for<'g> fn(&'g Cx) -> Ref<'g>, expr
             }
         }
     }
-    let savestack = cx.pp_top();
+    let savestack = cx.pp_state();
     for (e, ws) in &stmts {
         *exprs += 1;
         if !repl_eval_toplevel(cx, e, None, ws, rho, savestack, (1, 0)) {
@@ -712,11 +712,11 @@ pub(crate) fn repl_eval_toplevel(
     src: Option<&[u8]>,
     warnings: &[String],
     rho: for<'g> fn(&'g Cx) -> Ref<'g>,
-    savestack: i32,
+    savestack: (i32, i32),
     pp: (i32, i32),
 ) -> bool {
     // a C routine's imbalance does not outlive its statement
-    cx.set_pp_top(savestack);
+    cx.set_pp_state(savestack);
     cx.scope(|cx, s| {
         let e = s.out(cx);
         let er = e.root();

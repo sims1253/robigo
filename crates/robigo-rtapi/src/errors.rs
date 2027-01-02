@@ -135,7 +135,13 @@ crate::entry_internal! {
     [1] fn robigo_rtapi_unprotect_underflow(l: c_int) -> () => |cx, _s| {
         let n = cx.pp_logical_top();
         if n >= l {
-            cx.set_pp_top(cx.pp_top() - l);
+            // Keep R_PPStackTop >= 0 always so subsequent PROTECT /
+            // R_ProtectWithIndex / R_Reprotect / Rf_unprotect_ptr and
+            // precise GC tracing stay valid; record the evaluator-depth
+            // deficit separately.
+            let deficit = l - cx.pp_top();
+            cx.set_pp_top(0);
+            cx.set_pp_deficit(cx.pp_deficit() + deficit);
             Ok(())
         } else {
             let what = if n == 1 { "item" } else { "items" };

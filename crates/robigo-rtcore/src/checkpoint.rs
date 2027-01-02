@@ -79,6 +79,7 @@ pub fn panic_payload_message(payload: &(dyn Any + Send)) -> String {
 pub(crate) struct ScalarSnapshot {
     exit_count: usize,
     pp_excess: i32,
+    pp_deficit: i32,
     pp_top: i32,
     global_ctx: *mut Context,
     toplevel_ctx: *mut Context,
@@ -110,6 +111,7 @@ impl ScalarSnapshot {
         ScalarSnapshot {
             exit_count: iso.exit_count(),
             pp_excess: ctxs.pp_excess.get(),
+            pp_deficit: ctxs.pp_deficit.get(),
             pp_top: cx.pp_top(),
             global_ctx: ctxs.global.get(),
             toplevel_ctx: ctxs.toplevel.get(),
@@ -146,6 +148,7 @@ impl ScalarSnapshot {
         }
         iso.exit_truncate(self.exit_count);
         ctxs.pp_excess.set(self.pp_excess);
+        ctxs.pp_deficit.set(self.pp_deficit);
         iso.capi_globals().pptop.set(self.pp_top);
         ctxs.toplevel.set(self.toplevel_ctx);
         ctxs.exit_context.set(self.exit_ctx);

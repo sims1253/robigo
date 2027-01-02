@@ -59,6 +59,7 @@ const size_t robigo_rcntxt_layout[] = {
     F(robigo.scantop),
     F(robigo.scanroutine),
     F(robigo.scanchain),
+    F(robigo.ppdeficit),
     sizeof(R_bcstack_t),
     offsetof(R_bcstack_t, u),
 };

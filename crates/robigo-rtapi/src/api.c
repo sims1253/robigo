@@ -1660,9 +1660,7 @@ SEXP Rf_protect(SEXP s)
     struct robigo_cglobals *g = robigo_cg;
     if (g->R_PPStackTop >= g->R_PPStackSize)
         R_signal_protect_error();
-    int idx = g->R_PPStackTop++;
-    if (idx >= 0)
-        g->R_PPStack[idx] = s;
+    g->R_PPStack[g->R_PPStackTop++] = s;
     return s;
 }
 
@@ -1696,7 +1694,7 @@ void Rf_unprotect_ptr(SEXP s)
     struct robigo_cglobals *g = robigo_cg;
     int i = g->R_PPStackTop;
     do {
-        if (i <= 0)
+        if (i == 0)
             robigo_rtapi_error("unprotect_ptr: pointer not found");
     } while (g->R_PPStack[--i] != s);
     while (++i < g->R_PPStackTop)

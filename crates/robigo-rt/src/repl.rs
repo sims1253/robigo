@@ -249,7 +249,7 @@ fn run_console_inner(cx: &mut Cx, input: &mut Input<'_>, reset_last_value: bool)
             return false;
         }
     }
-    let savestack = cx.pp_top();
+    let savestack = cx.pp_state();
     let arena = robigo_syntax::Arena::new();
     let mut iob: Vec<u8> = Vec::new();
     // R_ReplState: whether the last parse was PARSE_INCOMPLETE, and the
@@ -1115,7 +1115,7 @@ fn eval_statement_with_input(
     expr: &robigo_syntax::Expr<'_>,
     src: &[u8],
     warnings: &[String],
-    savestack: i32,
+    savestack: (i32, i32),
 ) -> bool {
     let prev = crate::prims::state(cx).console_input.replace(std::ptr::from_mut(input).cast());
     let guard = ConsoleInputScope { cx, prev };
@@ -1131,7 +1131,7 @@ fn eval_statement(
     expr: &robigo_syntax::Expr<'_>,
     src: &[u8],
     warnings: &[String],
-    savestack: i32,
+    savestack: (i32, i32),
 ) -> bool {
     // R: main.c:Rf_ReplIteration (resetTimeLimits before evaluating each top-level statement)
     cx.reset_time_limits();
@@ -1793,7 +1793,7 @@ fn repl_dll_do1_inner(cx: &mut Cx) -> RResult<i32> {
         st.bufp = i;
         st.iob.clone()
     };
-    cx.set_pp_top(0);
+    cx.set_pp_state((0, 0));
     let arena = robigo_syntax::Arena::new();
     let text = robigo_syntax::lexable(&iob);
     let source = robigo_syntax::Source::new(&text, &iob).known_to_be_utf8(cx.locale().utf8);
