@@ -284,8 +284,12 @@ pub fn stage0(cx: &mut Cx, home: &Path) -> Result<Stage0, String> {
     // (base's lazy-load frame is recorded while this file runs, and only
     // then: robigo-rtcore's Cx::note_lazy_load_frame)
     if !cx.while_reading_base_file(|cx| repl_file(cx, &bytes, |cx| cx.base_namespace(), &mut exprs)) {
+        crate::connections::clear_gz_pool(cx);
         return Ok(Stage0::Halt);
     }
+    // Drop the idle gzip Decompress retained from baseloader.R's
+    // readRDS(base.rdx) before Rprofile parses and runs.
+    crate::connections::clear_gz_pool(cx);
     if let Ok(bytes) = robigo_inputs::read(home.join("library/base/R/Rprofile"))
         && !repl_file(cx, &bytes, |cx| cx.base_namespace(), &mut exprs)
     {
@@ -472,6 +476,8 @@ pub fn after_boundary1(cx: &mut Cx, home: &Path, a: AfterProfile) -> AfterBounda
     }
     let ok = call_startup(cx, b".First", |cx| cx.global_env(), |cx| cx.global_env())
         && call_startup(cx, b".First.sys", |cx| cx.base_namespace(), |cx| cx.base_env());
+    // Drop any idle gzip Decompress retained after default packages attach.
+    crate::connections::clear_gz_pool(cx);
     AfterBoundary1 { ok, ran_user_code }
 }
 
@@ -524,6 +530,9 @@ pub fn init_jit(cx: &mut Cx) -> JitStart {
         let base = s.root(cx, cx.base_env());
         cx.repl_toplevel(g, base, crate::jit::init_jit_enabled).expect("robigo: an exit that passed the top level")
     });
+    // Drop the idle gzip Decompress retained after loading the compiler
+    // namespace so startup t-gmax does not include unused zlib-rs state.
+    crate::connections::clear_gz_pool(cx);
     if ok {
         JitStart::Done
     } else if !crate::repl::check_session_exit(cx) {

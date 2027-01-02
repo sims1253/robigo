@@ -217,6 +217,19 @@ impl Connections {
     fn gz_pool(&self) -> GzDecompressPool {
         std::rc::Rc::clone(&self.gz_decompress_pool)
     }
+
+    pub fn clear_gz_pool(&self) {
+        self.gz_decompress_pool.set(None);
+    }
+}
+
+/// Drop any cached [`Decompress`] in this isolate's gzip pool so idle
+/// zlib-rs inflate state (~47 KiB) is not retained after startup or batch
+/// `.rds` reads finish.
+pub fn clear_gz_pool(cx: &Cx) {
+    if let Some(t) = cx.ext::<Connections>() {
+        t.clear_gz_pool();
+    }
 }
 
 impl Default for Connections {
@@ -3268,17 +3281,7 @@ fn conn_seek_inner(cx: &mut Cx, n: i32, where_pos: f64, origin: i32, rw: i32) ->
                                     pos as f64,
                                 );
                             }
-                            let mut file = match r.src.try_clone() {
-                                Ok(f) => f,
-                                Err(_) => {
-                                    return SeekOut::WarnPos(
-                                        "seek on a gzfile connection returned an internal error".into(),
-                                        pos as f64,
-                                    );
-                                }
-                            };
-                            let _ = file.seek(std::io::SeekFrom::Start(0));
-                            r.reset_with_src(file);
+                            r.reset();
                         }
                         let mut skip = target.saturating_sub(r.out_pos);
                         let mut scratch = [0u8; 4096];
@@ -3902,10 +3905,9 @@ impl<R: GzSrc> GzReader<R> {
         }
     }
 
-    /// Rewind a `GzReader` onto a fresh source while reusing its `Decompress`
-    /// instance and scratch buffers in place.
-    fn reset_with_src(&mut self, src: R) {
-        self.src = src;
+    /// Reset a `GzReader` after rewinding its source while reusing its
+    /// `Decompress` instance and scratch buffers in place.
+    fn reset(&mut self) {
         self.pos = 0;
         self.end = 0;
         self.src_eof = false;
@@ -3924,6 +3926,14 @@ impl<R: GzSrc> GzReader<R> {
         self.inflate_init = true;
         self.stale = false;
         self.out_pos = 0;
+    }
+
+    /// Rewind a `GzReader` onto a fresh source while reusing its `Decompress`
+    /// instance and scratch buffers in place.
+    #[cfg(test)]
+    fn reset_with_src(&mut self, src: R) {
+        self.src = src;
+        self.reset();
     }
 
     /// One read of the source into `buf[at..]`: `fread`'s count (a failed
@@ -8077,6 +8087,16 @@ mod gz_reader_tests {
             assert_eq!(drain(&mut outer), payload_c);
         }
         assert!(pool_has_cached(&pool), "pool stays valid after nested drops");
+
+        // 6. Clearing the pool releases the cached Decompress; subsequent reads
+        //    allocate cleanly and repopulate it.
+        pool.set(None);
+        assert!(!pool_has_cached(&pool));
+        {
+            let mut r = GzReader::new_pooled(Cursor::new(gz(&payload_a)), GzKind::File, true, Some(pool.clone()));
+            assert_eq!(drain(&mut r), payload_a);
+        }
+        assert!(pool_has_cached(&pool));
     }
 }
 

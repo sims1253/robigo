@@ -164,7 +164,7 @@ pub enum FormalEntryState {
     Value,
 }
 
-const EXT_PLACES: usize = 256;
+const EXT_PLACES: usize = 128;
 const EXT_MASK: usize = EXT_PLACES - 1;
 
 /// Owned type-erased extension stored as a raw pointer (`Box::into_raw`) so
@@ -276,9 +276,9 @@ pub struct Isolate {
     /// Open-addressed linear-probing table of `ext_index` keyed by
     /// [`ext_place`]. Extensions are append-only (or replaced in place via
     /// `set_ext`, never removed), so `None` terminates a probe chain with no
-    /// tombstones needed. At ~25–30 extensions in 256 slots (<12% load),
-    /// every registered extension resolves in 1–2 probes with zero fallback
-    /// scans regardless of `TypeId` hash distribution.
+    /// tombstones needed. At ~25–30 extensions in 128 slots (<23% load),
+    /// every registered extension resolves in ~1.15 average probes with zero
+    /// fallback scans regardless of `TypeId` hash distribution.
     #[persist(rebuild = "no_ext_table()")]
     ext_table: UnsafeCell<ExtTable>,
     #[persist(rebuild = "UnsafeCell::new(Vec::new())")]
@@ -2782,14 +2782,6 @@ mod ext_table_tests {
         push16!(v, 96);
         push16!(v, 112);
         push16!(v, 128);
-        push16!(v, 144);
-        push16!(v, 160);
-        push16!(v, 176);
-        push16!(v, 192);
-        push16!(v, 208);
-        push16!(v, 224);
-        push16!(v, 240);
-        push16!(v, 256);
         v
     }
 
@@ -2875,10 +2867,10 @@ mod ext_table_tests {
 
         // Replacing both table-resident and overflow entries updates them cleanly.
         (ops[0].set)(cx, 9000);
-        (ops[EXT_PLACES - 1].set)(cx, 9255);
+        (ops[EXT_PLACES - 1].set)(cx, 9000 + EXT_PLACES - 1);
         (ops[ops.len() - 1].set)(cx, 9999);
         assert_eq!((ops[0].get)(cx), Some(9000));
-        assert_eq!((ops[EXT_PLACES - 1].get)(cx), Some(9255));
+        assert_eq!((ops[EXT_PLACES - 1].get)(cx), Some(9000 + EXT_PLACES - 1));
         assert_eq!((ops[ops.len() - 1].get)(cx), Some(9999));
     }
 
