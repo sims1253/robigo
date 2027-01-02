@@ -1,0 +1,2 @@
+Warning in x[as.integer(if (i == n) "z" else "1")] <- i :
+  NAs introduced by coercion

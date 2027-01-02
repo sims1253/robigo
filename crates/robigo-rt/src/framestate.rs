@@ -184,12 +184,12 @@ pub struct FrameStateRegistry {
 
 struct InternTable {
     strings: Vec<String>,
-    by_str: HashMap<String, u32>,
+    by_str: HashMap<String, u32, robigo_heap::BuildFx>,
 }
 
 impl InternTable {
     fn new(zero: &str) -> Self {
-        let mut by_str = HashMap::new();
+        let mut by_str = HashMap::default();
         by_str.insert(zero.to_string(), 0);
         Self { strings: vec![zero.to_string()], by_str }
     }

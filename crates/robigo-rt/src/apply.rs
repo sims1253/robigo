@@ -336,10 +336,13 @@ fn force_x_i(
     let depth = cx.eval_depth();
     cx.set_eval_depth(depth + 2);
     let r: RResult<()> = (|| {
-        let idx = ind.bind(cx).as_std_ints().filter(|s| s.len() == 1).map(|s| s[0]);
+        // Fast path: direct element extraction for plain unclassed vectors
+        // (standard storage or robigo's compact_intseq) with in-bounds scalar
+        // integer `ind`, bypassing `do_subset2_dflt` and `materialize_subset_args`.
+        let idx = ind.bind(cx).as_std_ints().filter(|s| s.len() == 1).map(|s| s[0]).filter(|&i| i >= 1);
         let v = match idx {
-            Some(idx) if idx >= 1 => elt_direct(cx, s, x, (idx - 1) as usize, v)?,
-            _ => Some(v),
+            Some(i) => element(cx, x, (i - 1) as usize, v)?,
+            None => Some(v),
         };
         if let Some(v) = v {
             let tmp = s.root(cx, call.bind(cx).as_cons().unwrap().cdr().as_cons().unwrap().car());
@@ -353,6 +356,53 @@ fn force_x_i(
     r?;
     cx.set_promise_forced(p, vr);
     Ok(true)
+}
+
+/// `x[[i + 1]]` of an unclassed vector into `out`, when `x` is in standard
+/// storage or a compact sequence and has the element; else `out` back.
+/// The caller rejects a classed `x`: it is not looked for here, and its
+/// `[[` method would be passed over.
+// R: subset.c:do_subset2_dflt
+#[inline]
+pub(crate) fn element<'o>(cx: &mut Cx, x: Root<'_>, i: usize, out: Out<'o>) -> RResult<Option<Out<'o>>> {
+    use robigo_rtcore::View as V;
+    let xv = x.bind(cx);
+    if xv.needs_rooted_altrep()
+        || (xv.is_altrep() && !(xv.is_compact_seq() && xv.attrib().is_none_or(|a| a == cx.nil())))
+    {
+        return Ok(Some(out));
+    }
+    match xv.view() {
+        V::Int(v) if i < v.len() => {
+            let e = v.get(i);
+            cx.build_scalar(out, e)?;
+        }
+        V::Real(v) if i < v.len() => {
+            let e = v.get(i);
+            cx.build_scalar(out, e)?;
+        }
+        V::Lgl(v) if i < v.len() => {
+            let e = v.get(i);
+            cx.build_scalar(out, e)?;
+        }
+        V::Raw(v) if i < v.len() => {
+            let e = v.get(i);
+            cx.build_scalar(out, e)?;
+        }
+        V::Cplx(v) if i < v.len() => {
+            let e = v.get(i);
+            cx.build_scalar(out, e)?;
+        }
+        V::List(v) if i < v.len() => out.set(cx, v.get(i)),
+        V::Str(v) if i < v.len() => cx.build(out, |cx| {
+            let mut u = cx.alloc_vector::<robigo_rtcore::Char<'_>>(1)?;
+            let V::Str(s) = x.bind(cx).view() else { unreachable!() };
+            u.set(0, s.get(i));
+            Ok(u.finish().into())
+        })?,
+        _ => return Ok(Some(out)),
+    }
+    Ok(None)
 }
 
 pub(crate) fn x_i_guards(cx: &Cx, call: Root<'_>, rho: Root<'_>, x: Root<'_>, ind: Root<'_>) -> bool {
@@ -393,74 +443,7 @@ unsafe fn is_base_subset2(cx: &Cx, sym: Sexp, rho: Sexp) -> bool {
 /// As for [`is_base_subset2`].
 unsafe fn bound_value(cx: &Cx, sym: Sexp, rho: Sexp) -> Option<Sexp> {
     // SAFETY: the caller's contract; read only.
-    match unsafe { cx.var_lookup_raw(sym, rho) } {
-        robigo_rtcore::RawBinding::Value(v) | robigo_rtcore::RawBinding::Forced(v) => {
-            // a forced promise reads as its value
-            // SAFETY: a live object read from a live frame.
-            if unsafe { v.typ() } == PROMSXP {
-                // SAFETY: as above; read within this `&Cx` interval.
-                match unsafe { Ref::from_sexp(v, cx) }.view() {
-                    robigo_rtcore::View::Promise(pr) if !pr.is_unboxed() && pr.value() != cx.unbound() => {
-                        Some(pr.value().sexp())
-                    }
-                    _ => None,
-                }
-            } else {
-                Some(v)
-            }
-        }
-        _ => None,
-    }
-}
-
-/// `x[[idx0 + 1]]` of an unclassed vector into `v`; `v` back when `x` is of
-/// another type, or has no such element.
-fn elt_direct<'o>(
-    cx: &mut Cx,
-    s: robigo_rtcore::Scope<'_>,
-    x: Root<'_>,
-    idx0: usize,
-    v: Out<'o>,
-) -> RResult<Option<Out<'o>>> {
-    use robigo_rtcore::View;
-    let xv = x.bind(cx);
-    let simple_x = !xv.needs_rooted_altrep()
-        && (!xv.is_altrep() || (xv.is_compact_seq() && xv.attrib().is_none_or(|a| a == cx.nil())));
-    if !simple_x || xv.len().is_none_or(|n| idx0 >= n) {
-        return Ok(Some(v));
-    }
-    match xv.view() {
-        View::Int(vec) => {
-            let elem = vec.get(idx0);
-            cx.build_scalar(v, elem)?;
-        }
-        View::Real(vec) => {
-            let elem = vec.get(idx0);
-            cx.build_scalar(v, elem)?;
-        }
-        View::Lgl(vec) => {
-            let elem = vec.get(idx0);
-            cx.build_scalar(v, elem)?;
-        }
-        View::Raw(vec) => {
-            let elem = vec.get(idx0);
-            cx.build_scalar(v, elem)?;
-        }
-        View::List(vec) => {
-            let elem = vec.get(idx0);
-            v.set(cx, elem);
-        }
-        View::Str(vec) => {
-            let elem = s.root(cx, vec.get(idx0));
-            cx.build(v, |cx| {
-                let mut u = cx.alloc_vector::<robigo_rtcore::Char<'_>>(1)?;
-                u.set(0, elem.bind(cx).as_char().unwrap());
-                Ok(u.finish().into())
-            })?;
-        }
-        _ => return Ok(Some(v)),
-    }
-    Ok(None)
+    crate::bcassign::forced_value(cx, unsafe { cx.var_lookup_raw(sym, rho) })
 }
 
 /// What evaluating an argument reads, as [`plain_read`] finds it.
@@ -488,6 +471,8 @@ unsafe fn plain_read(cx: &Cx, expr: Sexp, rho: Sexp, ticks: &mut i32, depth: &mu
     // within this `&Cx` interval.
     unsafe {
         match expr.typ() {
+            // (`..1` is read from the dots, not from a variable of that name)
+            SYMSXP if expr.gp() & robigo_rtcore::DDVAL != 0 => None,
             SYMSXP => {
                 let v = bound_value(cx, expr, rho)?;
                 (v != cx.missing_arg().sexp() && v != cx.unbound().sexp()).then_some(Read::Obj(v))
@@ -554,7 +539,7 @@ fn force_plain(cx: &mut Cx, s: robigo_rtcore::Scope<'_>, p: Root<'_>, rho: Root<
             let vr = v.root();
             // (the depth GNU R allocates the element at)
             cx.set_eval_depth(depth + 2);
-            let left = elt_direct(cx, s, x, i, v);
+            let left = element(cx, x, i, v);
             cx.set_eval_depth(depth);
             if left?.is_some() {
                 return Ok(false);
@@ -695,4 +680,119 @@ pub(crate) fn apply_resolved(cx: &mut Cx, call: Root<'_>, fr: Root<'_>, rho: Roo
             _ => Err(cx.error("attempt to apply non-function")),
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use robigo_rtcore::{Encoding, OwnedIsolate};
+
+    #[test]
+    fn element_and_lapply_strsxp_survive_moving_gc_retry() {
+        let mut iso =
+            OwnedIsolate::with_options(robigo_rtcore::Options { vsize: Some(1_048_576), ..Default::default() });
+        let cx = iso.cx();
+        crate::install_with(cx, None);
+        crate::set_compiler(cx, crate::jit::Compiler::V2);
+        // SAFETY: no C code holds raw SEXPs across this unit test.
+        unsafe { cx.set_gc_move(true) };
+
+        let expected: [&[u8]; 4] = [b"alpha", b"beta", b"gamma", b"delta"];
+
+        // 1. Direct `element()` on a fresh nursery STRSXP under moving GC:
+        //    pin `max_vsize` to the current vector heap size, fill all but
+        //    <= 1,024 cells with unrooted garbage, allocate `x` in the nursery,
+        //    and loop `element()` until `alloc_vector::<Char>(1)` returns
+        //    `Err(NeedGc)`, triggers a moving GC that relocates `x`, and
+        //    retries `cx.build` before `u.set(0, s.get(i))`.
+        cx.scope(|cx, s| {
+            let v_limit = cx.heap_report().v_size;
+            assert!(cx.set_max_vsize(Some(v_limit * 8)));
+
+            let scratch_r = s.out(cx).root();
+            let prefill_epoch = cx.gc_move_epoch();
+            for _ in 0..2_000usize {
+                let rep = cx.heap_report();
+                if rep.v_size.saturating_sub(rep.vecrecs_in_use) <= 1_024 || cx.gc_move_epoch() > prefill_epoch {
+                    break;
+                }
+                let o = scratch_r.reset(cx);
+                cx.build(o, |cx| Ok(cx.alloc_vector::<f64>(1_000)?.finish().into())).unwrap();
+            }
+            // Release the last throwaway vector so the NeedGc collection frees it.
+            let _ = scratch_r.reset(cx);
+
+            let x = s
+                .capture(cx, |cx, o| {
+                    cx.build(o, |cx| {
+                        let mut v = cx.alloc_vector::<robigo_rtcore::Char<'_>>(expected.len())?;
+                        for (i, bytes) in expected.iter().enumerate() {
+                            let c = cx.mk_char(bytes, Encoding::Native)?;
+                            v.set(i, c);
+                        }
+                        Ok(v.finish().into())
+                    })
+                })
+                .unwrap();
+
+            let out_r = s.out(cx).root();
+            let epoch_before = cx.gc_move_epoch();
+            let x_addr_before = x.bind(cx).sexp();
+            let mut moved = false;
+            let mut x_relocated = false;
+            let mut after_move = 0usize;
+            for k in 0..4_000usize {
+                let i = k % expected.len();
+                let out = out_r.reset(cx);
+                let left = element(cx, x, i, out).unwrap();
+                assert!(left.is_none(), "expected direct element fast path for STRSXP[{i}]");
+                let got = out_r.bind(cx).as_vector::<robigo_rtcore::Char<'_>>().unwrap();
+                assert_eq!(got.len(), 1);
+                assert_eq!(got.get(0).bytes(), expected[i]);
+                if !moved && cx.gc_move_epoch() > epoch_before {
+                    moved = true;
+                    x_relocated = x.bind(cx).sexp() != x_addr_before;
+                } else if moved {
+                    after_move += 1;
+                    if after_move >= 16 {
+                        break;
+                    }
+                }
+            }
+            assert!(cx.set_max_vsize(None));
+            assert!(moved, "expected moving GC to run during element() NeedGc retry");
+            assert!(x_relocated, "expected nursery STRSXP x to relocate during moving GC");
+        });
+
+        // 2. End-to-end `lapply(x, function(e) e)` over a STRSXP
+        //    under moving GC + gctorture(1, 0).
+        cx.scope(|cx, s| {
+            let src = "lapply <- function(X, FUN, ...) .Internal(lapply(X, FUN)); \
+                       x <- c('alpha', 'beta', 'gamma', 'delta'); \
+                       lapply(x, function(e) e)";
+            let ex = s.capture(cx, |cx, o| crate::lower::parse(cx, src, o)).unwrap();
+            let n = ex.bind(cx).as_vector::<Ref<'_>>().unwrap().len();
+            let g = s.root(cx, cx.global_env());
+            let base = s.root(cx, cx.base_env());
+            cx.gc_torture(1, 0);
+            let mut last = None;
+            for i in 0..n {
+                let e = s.root(cx, ex.bind(cx).as_vector::<Ref<'_>>().unwrap().get(i));
+                let out = s.out(cx);
+                let out_r = out.root();
+                let ok = cx.toplevel(g, base, |cx| crate::eval::eval(cx, e, g, out)).unwrap();
+                assert!(ok, "lapply over STRSXP failed under moving GC torture");
+                last = Some(out_r);
+            }
+            cx.gc_torture(0, 0);
+            let res = last.unwrap();
+            let list = res.bind(cx).as_vector::<Ref<'_>>().unwrap();
+            assert_eq!(list.len(), expected.len());
+            for (i, want) in expected.iter().enumerate() {
+                let elt = list.get(i).as_vector::<robigo_rtcore::Char<'_>>().unwrap();
+                assert_eq!(elt.len(), 1);
+                assert_eq!(elt.get(0).bytes(), *want);
+            }
+        });
+    }
 }

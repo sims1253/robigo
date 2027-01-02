@@ -664,6 +664,131 @@ fn try_front_end_read_console(cx: &mut Cx, prompt: &[u8], len: usize, hist: i32)
     Ok(Some(Some(cbuf)))
 }
 
+enum NoEchoRead {
+    Line { bytes: Vec<u8>, hit_eof: bool },
+    Eof,
+    Interrupt,
+}
+
+#[cfg(unix)]
+struct NoEchoGuard {
+    fd: i32,
+    orig: libc::termios,
+}
+
+#[cfg(unix)]
+impl NoEchoGuard {
+    #[allow(unsafe_code)]
+    fn enter(fd: i32) -> Option<Self> {
+        // SAFETY: `termios` is plain C data initialized immediately by `tcgetattr`.
+        let mut orig: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: `orig` is a valid mutable `libc::termios`.
+        if unsafe { libc::tcgetattr(fd, &mut orig) } != 0 {
+            return None;
+        }
+        let echo_bits = libc::ECHO | libc::ECHONL;
+        if (orig.c_lflag & echo_bits) == 0 {
+            return None;
+        }
+        let mut noecho = orig;
+        noecho.c_lflag &= !echo_bits;
+        // SAFETY: `noecho` is derived from `orig` and valid; `TCSADRAIN`
+        // waits for output without discarding unread input.
+        if unsafe { libc::tcsetattr(fd, libc::TCSADRAIN, &noecho) } != 0 {
+            return None;
+        }
+        Some(Self { fd, orig })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for NoEchoGuard {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        // SAFETY: `self.orig` was obtained from `tcgetattr(self.fd, ...)`.
+        let _ = unsafe { libc::tcsetattr(self.fd, libc::TCSADRAIN, &self.orig) };
+    }
+}
+
+/// Read one line byte-at-a-time from a terminal fd under `R_NoEcho`
+/// (`--slave` / `--no-echo` / `options(echo = FALSE)`), with `ECHO` and
+/// `ECHONL` temporarily disabled and restored on drop. Reading one byte per
+/// syscall leaves any write-ahead bytes sent after `\n` (such as keypresses
+/// for `cli::keypress()`) unread in the kernel pty buffer.
+// R: unix/sys-std.c:Rstd_ReadConsole
+fn read_line_no_echo_tty(
+    fd: i32,
+    len: usize,
+    check_interrupt: bool,
+    mut pending_interrupt: impl FnMut() -> bool,
+) -> NoEchoRead {
+    if len <= 1 {
+        return NoEchoRead::Eof;
+    }
+    #[cfg(unix)]
+    let _guard = NoEchoGuard::enter(fd);
+    let max_bytes = len - 1;
+    let mut line = Vec::new();
+    let mut hit_eof = false;
+    let mut byte = [0u8; 1];
+    loop {
+        if check_interrupt && pending_interrupt() {
+            return NoEchoRead::Interrupt;
+        }
+        if check_interrupt {
+            match robigo_rtcore::clib::wait_readable_or(fd, &mut pending_interrupt) {
+                Ok(robigo_rtcore::clib::Ready::Interrupt) => return NoEchoRead::Interrupt,
+                Ok(robigo_rtcore::clib::Ready::Input) => {}
+                Err(_) => {
+                    hit_eof = true;
+                    break;
+                }
+            }
+        }
+        match robigo_rtcore::clib::read_fd(fd, &mut byte) {
+            Ok(0) => {
+                hit_eof = true;
+                break;
+            }
+            Ok(_) => {
+                let b = byte[0];
+                line.push(b);
+                if b == b'\n' || line.len() >= max_bytes {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if !check_interrupt && robigo_rtcore::clib::wait_readable_or(fd, || false).is_err() {
+                    hit_eof = true;
+                    break;
+                }
+                continue;
+            }
+            Err(_) => {
+                hit_eof = true;
+                break;
+            }
+        }
+    }
+    if line.is_empty() { NoEchoRead::Eof } else { NoEchoRead::Line { bytes: line, hit_eof } }
+}
+
+/// # Safety
+/// `input_ptr` must point to a valid, live [`Input`] for the duration of this
+/// call.
+#[allow(unsafe_code)]
+unsafe fn mark_stdin_eof(cx: &mut Cx, input_ptr: *mut Input<'static>) {
+    if let Some(shared) = cx.ext::<ConsoleStdin>() {
+        shared.0.borrow_mut().eof = true;
+    } else if let Input::Stdin(r) =
+        // SAFETY: caller guarantees `input_ptr` is valid and unaliased.
+        unsafe { &mut *input_ptr }
+    {
+        r.eof = true;
+    }
+}
+
 /// # Safety
 /// `input_ptr` must point to a valid, live [`Input`] for the duration of this
 /// call. Any borrow of `*input_ptr` is released before running R code
@@ -697,7 +822,7 @@ unsafe fn read_console_raw(
     }
     cx.check_console_reader()?;
     let interactive = robigo_rtbuiltins::sysutils::interactive(cx);
-    if interactive && crate::history::using_readline(cx) {
+    if interactive && !cx.no_echo() && crate::history::using_readline(cx) {
         // SAFETY: `input_ptr` is live; borrow is dropped before calling the editor.
         let use_line_edit = match unsafe { &*input_ptr } {
             Input::Stdin(r) => {
@@ -746,12 +871,9 @@ unsafe fn read_console_raw(
         cx.flush_console();
     }
     let len = CONSOLE_BUFFER_SIZE;
-    // interactive: the wait for input takes a user interrupt (sys-std.c's
-    // R_checkActivityEx with handleInterrupt), one already pending first
-    // (the input buffered or at its end, there is no wait)
-    if interactive {
+    let stdin_state = if interactive || cx.no_echo() {
         // SAFETY: `input_ptr` is live; borrow is dropped before any R code runs.
-        let stdin_state = match unsafe { &*input_ptr } {
+        match unsafe { &*input_ptr } {
             Input::Stdin(r) => Some(match cx.ext::<ConsoleStdin>() {
                 Some(shared) => {
                     let b = shared.0.borrow();
@@ -760,8 +882,37 @@ unsafe fn read_console_raw(
                 None => (r.buffered(), r.eof, r.raw_fd()),
             }),
             _ => None,
-        };
-        if let Some((buffered, eof, fd)) = stdin_state {
+        }
+    } else {
+        None
+    };
+    let (read, hit_eof) = if let Some((buffered, eof, fd)) = stdin_state
+        && !buffered
+        && !eof
+        && fd == 0
+        && cx.no_echo()
+        && robigo_inputs::is_terminal(0)
+    {
+        match read_line_no_echo_tty(fd, len, interactive, || cx.take_user_interrupt()) {
+            NoEchoRead::Line { bytes, hit_eof } => (std::borrow::Cow::Owned(bytes), hit_eof),
+            NoEchoRead::Eof => {
+                // SAFETY: `input_ptr` is live and unaliased.
+                unsafe { mark_stdin_eof(cx, input_ptr) };
+                return Ok(Read::End);
+            }
+            NoEchoRead::Interrupt => {
+                if in_browser {
+                    return Err(crate::conditions::onintr_no_resume(cx));
+                }
+                interrupt_at_top(cx);
+                return Ok(Read::Reset);
+            }
+        }
+    } else {
+        // interactive: the wait for input takes a user interrupt (sys-std.c's
+        // R_checkActivityEx with handleInterrupt), one already pending first
+        // (the input buffered or at its end, there is no wait)
+        if interactive && let Some((buffered, eof, fd)) = stdin_state {
             let interrupted = if !buffered && !eof {
                 matches!(
                     robigo_rtcore::clib::wait_readable_or(fd, || cx.take_user_interrupt()),
@@ -780,15 +931,20 @@ unsafe fn read_console_raw(
                 return Ok(Read::Reset);
             }
         }
-    }
-    // SAFETY: `input_ptr` is live; `fgets` performs only raw I/O / slice
-    // operations and never re-enters R, so this `&mut` borrow cannot alias.
-    let Some(read) = (unsafe { &mut *input_ptr }).fgets(cx, len) else {
-        return Ok(Read::End);
+        // SAFETY: `input_ptr` is live; `fgets` performs only raw I/O / slice
+        // operations and never re-enters R, so this `&mut` borrow cannot alias.
+        let Some(read) = (unsafe { &mut *input_ptr }).fgets(cx, len) else {
+            return Ok(Read::End);
+        };
+        (read, false)
     };
+    if hit_eof {
+        // SAFETY: `input_ptr` is live and unaliased.
+        unsafe { mark_stdin_eof(cx, input_ptr) };
+    }
     // feof: fgets stopped at the end of the input, not at a newline or the
     // end of the buffer
-    let eof = !read.ends_with(b"\n") && read.len() < len - 1;
+    let eof = hit_eof || (!read.ends_with(b"\n") && read.len() < len - 1);
     // Rf_ReplIteration (and strlen) take the buffer up to its first NUL
     let ll = read.iter().position(|&b| b == 0).unwrap_or(read.len());
     let mut buf = read.into_owned();
@@ -821,6 +977,9 @@ pub(crate) fn read_console_hook(cx: &mut Cx, prompt: &[u8], len: usize, addtohis
         return Ok(line);
     }
     let interactive = robigo_rtbuiltins::sysutils::interactive(cx);
+    // R: unix/sys-std.c:Rstd_ReadConsole — only the non-interactive branch
+    // suppresses an explicit prompt under R_NoEcho; interactive callers
+    // (e.g. file.choose) emit their prompt unconditionally.
     let suppress = !interactive && cx.no_echo();
     let shown = if suppress { b"" } else { prompt };
     let Some(mut line) = read_console_bytes(cx, shown, len)? else {
@@ -858,6 +1017,23 @@ pub fn read_console_bytes(cx: &mut Cx, prompt: &[u8], len: usize) -> RResult<Opt
         }
         None => (false, true, 0),
     };
+    if !buffered && !eof && fd == 0 && cx.no_echo() && robigo_inputs::is_terminal(0) {
+        return match read_line_no_echo_tty(fd, len, true, || cx.take_user_interrupt()) {
+            NoEchoRead::Line { bytes, hit_eof } => {
+                if hit_eof && let Some(shared) = cx.ext::<ConsoleStdin>() {
+                    shared.0.borrow_mut().eof = true;
+                }
+                Ok(Some(bytes))
+            }
+            NoEchoRead::Eof => {
+                if let Some(shared) = cx.ext::<ConsoleStdin>() {
+                    shared.0.borrow_mut().eof = true;
+                }
+                Ok(None)
+            }
+            NoEchoRead::Interrupt => Err(crate::conditions::onintr_no_resume(cx)),
+        };
+    }
     if !buffered && !eof {
         match robigo_rtcore::clib::wait_readable_or(fd, || cx.take_user_interrupt()) {
             Ok(robigo_rtcore::clib::Ready::Interrupt) => {
@@ -961,6 +1137,55 @@ pub(crate) fn read_console_line(cx: &mut Cx, prompt: &[u8]) -> RResult<Option<Ve
         }
         None => (false, true, 0),
     };
+    let push_chunk = |chunk: &[u8], out: &mut Vec<u8>, skipping_leading: &mut bool| -> bool {
+        let ended = chunk.ends_with(b"\n");
+        let body = if ended { &chunk[..chunk.len() - 1] } else { chunk };
+        for &b in body {
+            if *skipping_leading {
+                if b == b' ' || b == b'\t' {
+                    continue;
+                }
+                *skipping_leading = false;
+            }
+            if out.len() < MAX_KEEP {
+                out.push(b);
+            }
+        }
+        ended
+    };
+    if !buffered && !eof && fd == 0 && cx.no_echo() && robigo_inputs::is_terminal(0) {
+        let mut out = Vec::new();
+        let mut skipping_leading = true;
+        let mut saw_any = false;
+        loop {
+            match read_line_no_echo_tty(fd, CONSOLE_BUFFER_SIZE, true, || cx.take_user_interrupt()) {
+                NoEchoRead::Line { bytes, hit_eof } => {
+                    saw_any = true;
+                    if hit_eof && let Some(shared) = cx.ext::<ConsoleStdin>() {
+                        shared.0.borrow_mut().eof = true;
+                    }
+                    let ended = push_chunk(&bytes, &mut out, &mut skipping_leading);
+                    if ended || hit_eof {
+                        break;
+                    }
+                }
+                NoEchoRead::Eof => {
+                    if let Some(shared) = cx.ext::<ConsoleStdin>() {
+                        shared.0.borrow_mut().eof = true;
+                    }
+                    break;
+                }
+                NoEchoRead::Interrupt => return Err(crate::conditions::onintr_no_resume(cx)),
+            }
+        }
+        if !saw_any {
+            return Ok(None);
+        }
+        while matches!(out.last(), Some(b'\r' | b' ' | b'\t')) {
+            out.pop();
+        }
+        return Ok(Some(out));
+    }
     if !buffered && !eof {
         match robigo_rtcore::clib::wait_readable_or(fd, || cx.take_user_interrupt()) {
             Ok(robigo_rtcore::clib::Ready::Interrupt) => {
@@ -980,20 +1205,7 @@ pub(crate) fn read_console_line(cx: &mut Cx, prompt: &[u8]) -> RResult<Option<Ve
     let mut saw_any = false;
     while let Some(chunk) = r.fgets(CONSOLE_BUFFER_SIZE) {
         saw_any = true;
-        let ended = chunk.ends_with(b"\n");
-        let body = if ended { &chunk[..chunk.len() - 1] } else { &chunk[..] };
-        for &b in body {
-            if skipping_leading {
-                if b == b' ' || b == b'\t' {
-                    continue;
-                }
-                skipping_leading = false;
-            }
-            if out.len() < MAX_KEEP {
-                out.push(b);
-            }
-        }
-        if ended {
+        if push_chunk(&chunk, &mut out, &mut skipping_leading) {
             break;
         }
     }
@@ -1881,6 +2093,177 @@ fn repl_dll_do1_inner(cx: &mut Cx) -> RResult<i32> {
             // R: main.c:413 — R_ReplDLLdo1 calls R_Busy(0) after PARSE_OK
             cx.r_busy(0)?;
             Ok(1)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    #[allow(unsafe_code)]
+    mod unix {
+        use super::super::*;
+
+        struct PtyPair {
+            master: i32,
+            slave: i32,
+        }
+
+        impl PtyPair {
+            fn open() -> Self {
+                let (mut master, mut slave) = (-1, -1);
+                // SAFETY: valid out-pointers; null name/termios/winsize are allowed by POSIX openpty.
+                let rc = unsafe {
+                    libc::openpty(
+                        &mut master,
+                        &mut slave,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                };
+                assert_eq!(rc, 0, "openpty failed: {}", std::io::Error::last_os_error());
+                Self { master, slave }
+            }
+
+            fn termios(&self, fd: i32) -> libc::termios {
+                // SAFETY: plain C struct initialized by tcgetattr.
+                let mut t: libc::termios = unsafe { std::mem::zeroed() };
+                // SAFETY: valid mutable pointer.
+                assert_eq!(unsafe { libc::tcgetattr(fd, &mut t) }, 0);
+                t
+            }
+
+            fn set_termios(&self, fd: i32, t: &libc::termios) {
+                // SAFETY: `t` came from tcgetattr on `fd`.
+                assert_eq!(unsafe { libc::tcsetattr(fd, libc::TCSANOW, t) }, 0);
+            }
+
+            fn write_master(&self, bytes: &[u8]) {
+                // SAFETY: valid buffer of length `bytes.len()`.
+                let n = unsafe { libc::write(self.master, bytes.as_ptr().cast(), bytes.len()) };
+                assert_eq!(n as usize, bytes.len());
+            }
+
+            fn close_master(&mut self) {
+                if self.master >= 0 {
+                    // SAFETY: `self.master` is owned by this struct and closed once.
+                    unsafe { libc::close(self.master) };
+                    self.master = -1;
+                }
+            }
+        }
+
+        impl Drop for PtyPair {
+            fn drop(&mut self) {
+                self.close_master();
+                // SAFETY: `self.slave` was opened by openpty and is owned by this struct.
+                unsafe { libc::close(self.slave) };
+            }
+        }
+
+        #[test]
+        fn no_echo_tty_preserves_write_ahead_bytes() {
+            let pty = PtyPair::open();
+            let mut t = pty.termios(pty.slave);
+            // Turn off canonical buffering and echo translation to test exact byte-by-byte stop at '\n'.
+            t.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ECHONL);
+            t.c_iflag &= !libc::ICRNL;
+            pty.set_termios(pty.slave, &t);
+
+            pty.write_master(b"cat('ok')\r\nXYZ");
+            match read_line_no_echo_tty(pty.slave, CONSOLE_BUFFER_SIZE, true, || false) {
+                NoEchoRead::Line { bytes, hit_eof } => {
+                    // Raw bytes are preserved so non-interactive callers strip at most one CR before LF.
+                    assert_eq!(bytes, b"cat('ok')\r\n");
+                    assert!(!hit_eof);
+                }
+                NoEchoRead::Eof => panic!("unexpected EOF"),
+                NoEchoRead::Interrupt => panic!("unexpected interrupt"),
+            }
+
+            let mut rest = [0u8; 8];
+            let n = robigo_rtcore::clib::read_fd(pty.slave, &mut rest).unwrap();
+            assert_eq!(&rest[..n], b"XYZ");
+
+            // Double CR before LF: callers strip at most one CR (R: sys-std.c:1004-1008).
+            pty.write_master(b"a\r\r\n");
+            match read_line_no_echo_tty(pty.slave, CONSOLE_BUFFER_SIZE, true, || false) {
+                NoEchoRead::Line { mut bytes, hit_eof } => {
+                    assert_eq!(bytes, b"a\r\r\n");
+                    assert!(!hit_eof);
+                    if bytes.ends_with(b"\r\n") {
+                        bytes.truncate(bytes.len() - 2);
+                        bytes.push(b'\n');
+                    }
+                    assert_eq!(bytes, b"a\r\n");
+                }
+                NoEchoRead::Eof => panic!("unexpected EOF"),
+                NoEchoRead::Interrupt => panic!("unexpected interrupt"),
+            }
+        }
+
+        #[test]
+        fn no_echo_guard_disables_and_restores_echo_flags() {
+            let pty = PtyPair::open();
+            let mut t = pty.termios(pty.slave);
+            t.c_lflag |= libc::ECHO | libc::ECHONL;
+            pty.set_termios(pty.slave, &t);
+
+            let before = pty.termios(pty.slave);
+            assert_ne!(before.c_lflag & (libc::ECHO | libc::ECHONL), 0);
+            {
+                let guard = NoEchoGuard::enter(pty.slave).expect("guard entered");
+                let during = pty.termios(pty.slave);
+                assert_eq!(during.c_lflag & (libc::ECHO | libc::ECHONL), 0);
+                drop(guard);
+            }
+            let after = pty.termios(pty.slave);
+            assert_eq!(after.c_lflag & (libc::ECHO | libc::ECHONL), before.c_lflag & (libc::ECHO | libc::ECHONL));
+        }
+
+        #[test]
+        fn no_echo_tty_handles_nonblocking_fd_and_eio_eof() {
+            let pty = PtyPair::open();
+            let mut t = pty.termios(pty.slave);
+            t.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ECHONL);
+            pty.set_termios(pty.slave, &t);
+            // SAFETY: standard F_GETFL/F_SETFL fcntl on our open slave fd.
+            unsafe {
+                let flags = libc::fcntl(pty.slave, libc::F_GETFL);
+                assert!(flags >= 0);
+                assert_eq!(libc::fcntl(pty.slave, libc::F_SETFL, flags | libc::O_NONBLOCK), 0);
+            }
+
+            let slave = pty.slave;
+            let master = pty.master;
+            let writer = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                let msg = b"1+1\nQ";
+                // SAFETY: valid buffer; `master` stays open until after join.
+                assert_eq!(unsafe { libc::write(master, msg.as_ptr().cast(), msg.len()) } as usize, msg.len());
+            });
+
+            match read_line_no_echo_tty(slave, CONSOLE_BUFFER_SIZE, false, || false) {
+                NoEchoRead::Line { bytes, hit_eof } => {
+                    assert_eq!(bytes, b"1+1\n");
+                    assert!(!hit_eof);
+                }
+                NoEchoRead::Eof => panic!("unexpected EOF"),
+                NoEchoRead::Interrupt => panic!("unexpected interrupt"),
+            }
+            writer.join().unwrap();
+
+            let mut b = [0u8; 4];
+            assert_eq!(robigo_rtcore::clib::read_fd(slave, &mut b).unwrap(), 1);
+            assert_eq!(b[0], b'Q');
+            assert!(matches!(read_line_no_echo_tty(slave, CONSOLE_BUFFER_SIZE, true, || true), NoEchoRead::Interrupt));
+
+            // Closing the master yields EIO on Linux pty slaves, reported as EOF.
+            let mut pty2 = PtyPair::open();
+            pty2.close_master();
+            let res = read_line_no_echo_tty(pty2.slave, CONSOLE_BUFFER_SIZE, true, || false);
+            assert!(matches!(res, NoEchoRead::Eof));
         }
     }
 }

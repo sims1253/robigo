@@ -21,6 +21,7 @@ use super::abi::{
     OFF_FOR_START, OFF_FOR_STEP, OFF_FOR_STEPPED, OFF_VEC_DATA, OFF_VEC_LEN, OFF_VEC_START, OFF_VEC_STEP,
     OFF_VEC_WRITABLE, STATUS_DEOPT, STATUS_OK, VEC_DESC_SIZE, VIS_FALSE, VIS_KEEP, VIS_TRUE, VecDesc,
 };
+use super::base_guard_ok;
 use super::closures::{FreeScalarGuard, MAX_ARGS, MAX_NATIVE_DEPTH, SubCalleeGuard};
 use super::scalar_builtin::{ScalarBuiltin, emit_integer_from_real};
 use super::{LOOP_THRESHOLD, ensure_engine};
@@ -66,6 +67,7 @@ pub(crate) struct LoopKey {
     callee_stamps: Vec<u64>,
     pub fast_flags: u8,
     pub policy: robigo_rtcore::NumericPolicy,
+    pub bc_arith: bool,
 }
 
 type LoopFn = unsafe extern "C" fn(*mut JitCtx, *mut u64, *mut u8, *mut VecDesc, *mut ForDesc, *mut u64);
@@ -81,6 +83,9 @@ struct VarSpec {
     needs_entry: bool,
     named: bool,
     super_assign: bool,
+    /// The loop may store into the vector the variable holds (`x[i] <- v`,
+    /// or `x <- y` copied in place).
+    stored: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -334,7 +339,7 @@ fn enter_loop(
     // and hashing the full variable signature again is costly for short loops.
     let cached = cx.ext::<super::Engine>().and_then(|eng| {
         let inner = eng.inner.borrow();
-        let key = inner.loop_sites.get(&(stamp, head, end, cx.numeric_policy()))?;
+        let key = inner.loop_sites.get(&(stamp, head, end, cx.numeric_policy(), cx.in_byte_code()))?;
         match inner.loops.get(key) {
             Some(LoopEntry::Compiled(cl))
                 if cl.watched == cx.watched_changes()
@@ -460,6 +465,7 @@ fn enter_loop(
         var_types: plan.vars.iter().map(|vs| (vs.ty, vs.named)).collect(),
         fast_flags,
         policy: cx.numeric_policy(),
+        bc_arith: cx.in_byte_code(),
     };
 
     // Lazily initialize the Cranelift Engine in `Cx::ext` ONLY now!
@@ -507,7 +513,7 @@ fn enter_loop(
             }
             let cl = std::rc::Rc::new(c);
             inner.loops.insert(key.clone(), LoopEntry::Compiled(std::rc::Rc::clone(&cl)));
-            inner.loop_sites.insert((stamp, head, end, key.policy), key);
+            inner.loop_sites.insert((stamp, head, end, key.policy, key.bc_arith), key);
             Some(cl)
         } else {
             inner.loops.insert(key, LoopEntry::Rejected);
@@ -1428,6 +1434,7 @@ fn analyze_loop(
             needs_entry,
             named: false,
             super_assign: false,
+            stored: false,
         });
         var_map.insert((sym, slot), idx);
         Some(idx)
@@ -2077,6 +2084,9 @@ fn analyze_loop(
             return Err(RejectReason::UnsupportedType);
         }
         vars[idx].super_assign = true;
+    }
+    for (vi, vs) in vars.iter_mut().enumerate() {
+        vs.stored = vs.written || local_subassign_vars.contains(&vi) || super_subassign_vars.contains(&vi);
     }
 
     // Pass 2: determine every variable's runtime `JType` and assign buffer indices.
@@ -3079,19 +3089,6 @@ fn probe_for_elem_type(act: &Act, state_reg: Reg) -> Option<JType> {
     }
 }
 
-pub(crate) fn base_guard_ok(cx: &Cx, sym: Sexp, rho: Sexp) -> bool {
-    // SAFETY: `sym` is immortal, `rho` is rooted, `base_env` is immortal.
-    unsafe {
-        let base = cx.base_env().sexp();
-        if let (Some(f), RawBinding::Value(b)) = (cx.fun_lookup_raw(sym, rho), cx.var_lookup_raw(sym, base)) {
-            let b = if b.typ() == PROMSXP && b.promise_tag() == 0 { b.car() } else { b };
-            b != cx.unbound().sexp() && f == b
-        } else {
-            false
-        }
-    }
-}
-
 fn cl_type(ty: JType) -> Type {
     match ty {
         JType::Real | JType::Complex => types::F64,
@@ -3656,6 +3653,10 @@ fn compile_loop(
     cfg: super::Config,
 ) -> Option<CompiledLoop> {
     let gen_id = inner.active_gen_id();
+    // Under `eval_tier::exec_as_eval` (`!cx.in_byte_code()`), mixed
+    // double/integer `+` and `*` follow GNU R's AST operand destination order
+    // (`y` is dest, so `NaN + NA_integer_` yields `NA` instead of `NaN`).
+    let bc_arith = cx.in_byte_code();
     // Compile any non-inlined pure scalar callees BEFORE touching `inner.cl_ctx`.
     let mut callee_func_ids: Vec<Option<FuncId>> = Vec::with_capacity(plan.callees.len());
     let mut callee_guards: Vec<CalleeGuard> = Vec::with_capacity(plan.callees.len());
@@ -4353,7 +4354,9 @@ fn compile_loop(
                                 // POWOP/MODOP/int-arith, which are covered above.
                                 ins_blks[rel]
                             };
-                            emit_arith(&mut fb, ctx_ptr, op, vb, tb, vc, tc, deopt, pow_ref, fmod_ref, floor_ref)
+                            emit_arith_mode(
+                                &mut fb, ctx_ptr, op, vb, tb, vc, tc, bc_arith, deopt, pow_ref, fmod_ref, floor_ref,
+                            )
                         };
                         write_reg(&mut fb, ins.a, res_ty, res);
                     }
@@ -6397,16 +6400,40 @@ pub(crate) fn emit_arith(
     fmod_ref: cranelift_codegen::ir::FuncRef,
     floor_ref: cranelift_codegen::ir::FuncRef,
 ) -> CValue {
+    emit_arith_mode(fb, ctx_ptr, op, a, ta, b, tb, true, deopt, pow_ref, fmod_ref, floor_ref)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_arith_mode(
+    fb: &mut FunctionBuilder,
+    ctx_ptr: CValue,
+    op: u8,
+    a: CValue,
+    ta: JType,
+    b: CValue,
+    tb: JType,
+    bc_arith: bool,
+    deopt: Block,
+    pow_ref: cranelift_codegen::ir::FuncRef,
+    fmod_ref: cranelift_codegen::ir::FuncRef,
+    floor_ref: cranelift_codegen::ir::FuncRef,
+) -> CValue {
     let real_path = ta == JType::Real || tb == JType::Real || op == DIVOP || op == POWOP;
     if real_path {
         let fa = if ta == JType::Real { a } else { emit_int_to_real(fb, a) };
         let fbv = if tb == JType::Real { b } else { emit_int_to_real(fb, b) };
+        // GNU R's AST scalar `+`/`*` on mixed double/integer makes `y` the
+        // destination (`NaN + NA_integer_` -> `NA`), whereas bytecode makes `x`.
+        let swap_nan = !bc_arith
+            && matches!(op, PLUSOP | TIMESOP)
+            && matches!((ta, tb), (JType::Real, JType::Int) | (JType::Int, JType::Real));
+        let (x, y) = if swap_nan { (fbv, fa) } else { (fa, fbv) };
         let x86_nan = |fb: &mut FunctionBuilder, r: CValue| {
-            if cfg!(target_arch = "x86_64") { r } else { emit_x86_nan(fb, r, fa, fbv) }
+            if cfg!(target_arch = "x86_64") { r } else { emit_x86_nan(fb, r, x, y) }
         };
         match op {
             PLUSOP => {
-                let r = fb.ins().fadd(fa, fbv);
+                let r = fb.ins().fadd(x, y);
                 x86_nan(fb, r)
             }
             MINUSOP => {
@@ -6414,7 +6441,7 @@ pub(crate) fn emit_arith(
                 x86_nan(fb, r)
             }
             TIMESOP => {
-                let r = fb.ins().fmul(fa, fbv);
+                let r = fb.ins().fmul(x, y);
                 x86_nan(fb, r)
             }
             DIVOP => {
@@ -6753,6 +6780,10 @@ fn run_compiled_loop(
                         && binding_writable
                         // SAFETY: `src_vec` is a live standard vector.
                         && unsafe { src_vec.refcnt() <= 1 && (src_vec.extra() & extra::vector::TRACE == 0) };
+                    if writable && vs.stored {
+                        // SAFETY: `src_vec` is a live standard vector.
+                        unsafe { src_vec.clear_sorted_meta() };
+                    }
                     vecs[vs.buf_idx] = VecDesc {
                         // SAFETY: `src_vec` is a non-ALTREP standard vector.
                         data: unsafe { src_vec.std_data() },
@@ -6777,6 +6808,10 @@ fn run_compiled_loop(
                         && binding_writable
                         // SAFETY: `b_val` is a live standard matrix.
                         && unsafe { b_val.refcnt() <= 1 && (b_val.extra() & extra::vector::TRACE == 0) };
+                    if writable && vs.stored {
+                        // SAFETY: `b_val` is a live standard matrix.
+                        unsafe { b_val.clear_sorted_meta() };
+                    }
                     // SAFETY: `probe_sexp_type` verified `dim` is a length-2 `INTSXP`.
                     let (nrow, ncol) = unsafe {
                         let (d, _) = matrix_dim_attrs(cx, b_val.attrib_raw())?;
