@@ -39,8 +39,9 @@ fn repo_root() -> PathBuf {
 
 fn rt_cmd(bin: &Path, policy: &str) -> Command {
     let mut cmd = db_tree::command_for(bin);
+    // db_tree::command_for already strips USER_VARS (R_HOME, R_ENVIRON*,
+    // R_LIBS*, ROBIGO_NUMERIC_OPTION).
     for v in [
-        "R_HOME",
         "R_SHARE_DIR",
         "R_INCLUDE_DIR",
         "R_DOC_DIR",
@@ -49,14 +50,8 @@ fn rt_cmd(bin: &Path, policy: &str) -> Command {
         "ROBIGO_BOOT_VERBOSE",
         "ROBIGO_RT_BIN",
         "ROBIGO_NUMERIC",
-        "ROBIGO_NUMERIC_OPTION",
-        "R_ENVIRON",
-        "R_ENVIRON_USER",
         "TZDIR",
         "LOCPATH",
-        "R_LIBS",
-        "R_LIBS_USER",
-        "R_LIBS_SITE",
     ] {
         cmd.env_remove(v);
     }

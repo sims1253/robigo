@@ -21,8 +21,9 @@ fn rt_bin() -> std::path::PathBuf {
 /// report lines, so that its cases hold under the inherited modes.)
 fn front_end<V: AsRef<std::ffi::OsStr>>(env: &[(&str, V)]) -> Command {
     let mut cmd = db_tree::command_for(&rt_bin());
+    // db_tree::command_for already strips USER_VARS (R_HOME, R_ENVIRON*,
+    // ROBIGO_NUMERIC_OPTION).
     for v in [
-        "R_HOME",
         "R_SHARE_DIR",
         "R_INCLUDE_DIR",
         "R_DOC_DIR",
@@ -32,9 +33,6 @@ fn front_end<V: AsRef<std::ffi::OsStr>>(env: &[(&str, V)]) -> Command {
         "ROBIGO_RT_BOOT",
         "ROBIGO_RT_BIN",
         "ROBIGO_NUMERIC",
-        "ROBIGO_NUMERIC_OPTION",
-        "R_ENVIRON",
-        "R_ENVIRON_USER",
     ] {
         cmd.env_remove(v);
     }

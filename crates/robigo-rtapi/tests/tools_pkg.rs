@@ -5,26 +5,7 @@ mod db_tree;
 use std::path::{Path, PathBuf};
 
 fn run_rt(expr: &str) -> (String, String, Option<i32>) {
-    let home = db_tree::home_in(&std::env::temp_dir(), "robigo-tools-test");
-    let mut cmd = db_tree::rt_command();
-    db_tree::without_modes(&mut cmd);
-    let out = cmd
-        .args(["--vanilla", "--no-echo", "-e", expr])
-        .current_dir(&home)
-        .env("HOME", &home)
-        .env("TMPDIR", &home)
-        .env("ROBIGO_RT_BOOT", "rdb")
-        .env("LC_ALL", "C.UTF-8")
-        .env_remove("R_DEFAULT_PACKAGES")
-        .env_remove("R_HOME")
-        .output()
-        .expect("spawn robigo-rt");
-    let _ = std::fs::remove_dir_all(&home);
-    (
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-        out.status.code(),
-    )
+    db_tree::run_rt("robigo-tools-test", expr)
 }
 
 #[test]
@@ -366,23 +347,8 @@ fn tools_loads_when_tools_so_is_absent_on_disk() {
         fake_rhome.display()
     );
 
-    let mut cmd = db_tree::command_in(&bin, &fake_checkout);
-    db_tree::without_modes(&mut cmd);
-    let out = cmd
-        .args(["--vanilla", "--no-echo", "-e", &expr])
-        .current_dir(&tmp_root)
-        .env("HOME", &tmp_root)
-        .env("TMPDIR", &tmp_root)
-        .env("ROBIGO_RT_BOOT", "rdb")
-        .env("LC_ALL", "C.UTF-8")
-        .env_remove("R_DEFAULT_PACKAGES")
-        .env_remove("R_HOME")
-        .output()
-        .expect("spawn robigo-rt");
-
+    let (stdout, stderr, status) = db_tree::run_rt_in(db_tree::command_in(&bin, &fake_checkout), &tmp_root, &expr, &[]);
     let _ = std::fs::remove_dir_all(&tmp_root);
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(0), "stderr:\n{stderr}\nstdout:\n{stdout}");
+    assert_eq!(status, Some(0), "stderr:\n{stderr}\nstdout:\n{stdout}");
     assert!(stdout.ends_with("OK\n"), "stderr:\n{stderr}\nstdout:\n{stdout}");
 }
