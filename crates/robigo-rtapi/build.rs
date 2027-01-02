@@ -16,6 +16,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=ROBIGO_WORKTREE");
     println!("cargo:rerun-if-env-changed=ROBIGO_RELEASE");
     println!("cargo:rerun-if-changed=src/api.c");
+    println!("cargo:rerun-if-changed=src/eventloop.c");
     println!("cargo:rerun-if-changed=rtapi-exports.ver");
     println!("cargo:rerun-if-changed=rtapi-exports.exp");
     println!("cargo:rerun-if-changed=rtapi-exports.def");
@@ -54,6 +55,7 @@ fn main() {
         let stubs = libr_stubs();
         cc::Build::new()
             .file("src/api.c")
+            .file("src/eventloop.c")
             .file(&stubs)
             .include(&rtcore)
             .include(&layout)
