@@ -1527,14 +1527,22 @@ pub fn do_which(cx: &mut Cx, call: Root<'_>, args: Args<'_>, _env: Root<'_>, out
     if v.needs_rooted_altrep() {
         return Err(not_yet(cx, Some(call), "which() of a package ALTREP vector"));
     }
-    let pos: Vec<i32> =
-        l.as_slice().unwrap().iter().enumerate().filter(|(_, x)| x.0 == 1).map(|(i, _)| i as i32 + 1).collect();
+    let count = l.as_slice().unwrap().iter().filter(|x| x.0 == 1).count();
     let x = args.root(0);
     cx.build(out, |cx| {
-        let mut ans = cx.alloc_copy(&pos)?;
+        let mut ans = cx.alloc_vector::<i32>(count)?;
+        let src = x.bind(cx).as_vector::<Lgl>().unwrap().as_slice().unwrap();
+        let out_slice = ans.as_mut_slice();
+        let mut k = 0usize;
+        for (i, v) in src.iter().enumerate() {
+            if v.0 == 1 {
+                out_slice[k] = i as i32 + 1;
+                k += 1;
+            }
+        }
         if let Some(nm) = crate::attrib::names(x.bind(cx)).and_then(|n| n.as_vector::<Char<'_>>()) {
-            let mut n = cx.alloc_vector::<Char<'_>>(pos.len())?;
-            for (k, &p) in pos.iter().enumerate() {
+            let mut n = cx.alloc_vector::<Char<'_>>(count)?;
+            for (k, &p) in ans.as_slice().iter().enumerate() {
                 n.set(k, nm.get(p as usize - 1));
             }
             let mut a = crate::attrib::Attrs::new();
