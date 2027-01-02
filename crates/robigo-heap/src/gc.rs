@@ -5859,6 +5859,11 @@ mod tests {
     fn precious_set_handles_duplicates_fifo_lifo_and_gc_move() {
         for gc_move in [false, true] {
             let mut c = Core::new();
+            // (the freeze's check is refused under a mover: rt-ci's check step
+            // runs these tests with ROBIGO_GC_FREEZE=1 ROBIGO_GC_FREEZE_CHECK=1)
+            if gc_move {
+                c.freeze_check = 0;
+            }
             // SAFETY: fresh core with no collections run yet.
             unsafe { c.set_gc_move(gc_move) };
             let mut roots: Vec<Sexp> = Vec::new();

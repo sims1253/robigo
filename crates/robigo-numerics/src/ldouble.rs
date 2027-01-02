@@ -43,7 +43,7 @@ impl std::fmt::Debug for LDouble {
     }
 }
 
-#[cfg(all(target_arch = "x86_64", not(feature = "soft-ldouble")))]
+#[cfg(all(target_arch = "x86_64", not(feature = "soft-ldouble"), not(miri)))]
 mod imp {
     use super::LDouble;
     use std::arch::asm;
@@ -1272,7 +1272,7 @@ mod imp {
 // implementation, never a silent f64 fallback; on x86_64 too with the
 // `soft-ldouble` feature, which runs another platform's numerics on x86_64
 // (the conformance with the results aarch64 and wasm32 compute).
-#[cfg(any(not(target_arch = "x86_64"), feature = "soft-ldouble"))]
+#[cfg(any(not(target_arch = "x86_64"), feature = "soft-ldouble", miri))]
 mod imp {
     pub use super::soft::*;
 }
@@ -1338,11 +1338,11 @@ impl LDouble {
     /// intermediate 80-bit rounding, without storing temporary operands.
     #[inline]
     pub fn mul_i64_to_f64(a: i64, b: i64) -> f64 {
-        #[cfg(all(target_arch = "x86_64", not(feature = "soft-ldouble")))]
+        #[cfg(all(target_arch = "x86_64", not(feature = "soft-ldouble"), not(miri)))]
         {
             imp::mul_i64_to_f64(a, b)
         }
-        #[cfg(any(not(target_arch = "x86_64"), feature = "soft-ldouble"))]
+        #[cfg(any(not(target_arch = "x86_64"), feature = "soft-ldouble", miri))]
         {
             (Self::from_i64(a) * Self::from_i64(b)).to_f64()
         }
@@ -1352,18 +1352,18 @@ impl LDouble {
     /// intermediate rounding as [`Self::mul_i64_to_f64`].
     #[inline]
     pub fn div_i64_to_f64(a: i64, b: i64) -> f64 {
-        #[cfg(all(target_arch = "x86_64", not(feature = "soft-ldouble")))]
+        #[cfg(all(target_arch = "x86_64", not(feature = "soft-ldouble"), not(miri)))]
         {
             imp::div_i64_to_f64(a, b)
         }
-        #[cfg(any(not(target_arch = "x86_64"), feature = "soft-ldouble"))]
+        #[cfg(any(not(target_arch = "x86_64"), feature = "soft-ldouble", miri))]
         {
             (Self::from_i64(a) / Self::from_i64(b)).to_f64()
         }
     }
 
     /// `floorl(self)`.
-    #[cfg(any(test, not(target_arch = "x86_64"), feature = "soft-ldouble"))]
+    #[cfg(any(test, not(target_arch = "x86_64"), feature = "soft-ldouble", miri))]
     fn floor(self) -> LDouble {
         let r = self.rint();
         if r > self { r - 1.0 } else { r }
@@ -1374,11 +1374,11 @@ impl LDouble {
     // R: arithmetic.c:myfmod
     #[inline]
     pub fn fmod_rest(x1: f64, x2: f64, fq: f64) -> f64 {
-        #[cfg(all(target_arch = "x86_64", not(feature = "soft-ldouble")))]
+        #[cfg(all(target_arch = "x86_64", not(feature = "soft-ldouble"), not(miri)))]
         {
             imp::fmod_rest(x1, x2, fq)
         }
-        #[cfg(any(not(target_arch = "x86_64"), feature = "soft-ldouble"))]
+        #[cfg(any(not(target_arch = "x86_64"), feature = "soft-ldouble", miri))]
         {
             Self::fmod_rest_by_op(x1, x2, fq)
         }
@@ -1389,24 +1389,24 @@ impl LDouble {
     // R: arithmetic.c:myfloor
     #[inline]
     pub fn floor_div_rest(x1: f64, x2: f64, fq: f64) -> f64 {
-        #[cfg(all(target_arch = "x86_64", not(feature = "soft-ldouble")))]
+        #[cfg(all(target_arch = "x86_64", not(feature = "soft-ldouble"), not(miri)))]
         {
             imp::floor_div_rest(x1, x2, fq)
         }
-        #[cfg(any(not(target_arch = "x86_64"), feature = "soft-ldouble"))]
+        #[cfg(any(not(target_arch = "x86_64"), feature = "soft-ldouble", miri))]
         {
             Self::floor_div_rest_by_op(x1, x2, fq)
         }
     }
 
-    #[cfg(any(test, not(target_arch = "x86_64"), feature = "soft-ldouble"))]
+    #[cfg(any(test, not(target_arch = "x86_64"), feature = "soft-ldouble", miri))]
     fn fmod_rest_by_op(x1: f64, x2: f64, fq: f64) -> f64 {
         let x2 = Self::from_f64(x2);
         let t = Self::from_f64(x1) - Self::from_f64(fq) * x2;
         (t - (t / x2).floor() * x2).to_f64()
     }
 
-    #[cfg(any(test, not(target_arch = "x86_64"), feature = "soft-ldouble"))]
+    #[cfg(any(test, not(target_arch = "x86_64"), feature = "soft-ldouble", miri))]
     fn floor_div_rest_by_op(x1: f64, x2: f64, fq: f64) -> f64 {
         let (x2, fq) = (Self::from_f64(x2), Self::from_f64(fq));
         let t = Self::from_f64(x1) - fq * x2;
@@ -1496,11 +1496,11 @@ impl LDouble {
 
     /// R: nmath/phyper.c:pdhyper inner loop.
     pub(crate) fn pdhyper_sum(x: f64, nb_m_n: f64, n1: f64, nr1: f64) -> f64 {
-        #[cfg(all(target_arch = "x86_64", not(feature = "soft-ldouble")))]
+        #[cfg(all(target_arch = "x86_64", not(feature = "soft-ldouble"), not(miri)))]
         {
             imp::pdhyper_sum(x, nb_m_n, n1, nr1)
         }
-        #[cfg(any(not(target_arch = "x86_64"), feature = "soft-ldouble"))]
+        #[cfg(any(not(target_arch = "x86_64"), feature = "soft-ldouble", miri))]
         {
             let mut x = x;
             let mut sum = LDouble::ZERO;
@@ -1516,11 +1516,11 @@ impl LDouble {
 
     /// R: nmath/dnbeta.c:dnbeta inner left+right sum.
     pub(crate) fn dnbeta_sum(k_max: f64, a: f64, b: f64, dx2: f64, eps: f64) -> LDouble {
-        #[cfg(all(target_arch = "x86_64", not(feature = "soft-ldouble")))]
+        #[cfg(all(target_arch = "x86_64", not(feature = "soft-ldouble"), not(miri)))]
         {
             imp::dnbeta_sum(k_max, a, b, dx2, eps)
         }
-        #[cfg(any(not(target_arch = "x86_64"), feature = "soft-ldouble"))]
+        #[cfg(any(not(target_arch = "x86_64"), feature = "soft-ldouble", miri))]
         {
             let mut sum = LDouble::ONE;
             let mut term = LDouble::ONE;
@@ -1548,11 +1548,11 @@ impl LDouble {
 
     /// R: nmath/dnchisq.c:dnchisq upper + lower tail sum.
     pub(crate) fn dnchisq_sum(mid: f64, dfmid: f64, imax: f64, x2: f64, eps: f64) -> f64 {
-        #[cfg(all(target_arch = "x86_64", not(feature = "soft-ldouble")))]
+        #[cfg(all(target_arch = "x86_64", not(feature = "soft-ldouble"), not(miri)))]
         {
             imp::dnchisq_sum(mid, dfmid, imax, x2, eps)
         }
-        #[cfg(any(not(target_arch = "x86_64"), feature = "soft-ldouble"))]
+        #[cfg(any(not(target_arch = "x86_64"), feature = "soft-ldouble", miri))]
         {
             let mut sum = LDouble::from_f64(mid);
             let mut term = LDouble::from_f64(mid);
@@ -1601,11 +1601,11 @@ impl LDouble {
         errmax: f64,
         j_max: f64,
     ) -> (LDouble, f64, f64) {
-        #[cfg(all(target_arch = "x86_64", not(feature = "soft-ldouble")))]
+        #[cfg(all(target_arch = "x86_64", not(feature = "soft-ldouble"), not(miri)))]
         {
             imp::pnbeta_loop(ans, sumq, q, gx, temp, j, x, a, b, c, errmax, j_max)
         }
-        #[cfg(any(not(target_arch = "x86_64"), feature = "soft-ldouble"))]
+        #[cfg(any(not(target_arch = "x86_64"), feature = "soft-ldouble", miri))]
         {
             let mut ans = ans;
             let mut sumq = sumq;
@@ -1649,11 +1649,11 @@ impl LDouble {
         errmax: f64,
         itrmax: i32,
     ) -> (LDouble, i32) {
-        #[cfg(all(target_arch = "x86_64", not(feature = "soft-ldouble")))]
+        #[cfg(all(target_arch = "x86_64", not(feature = "soft-ldouble"), not(miri)))]
         {
             imp::pnt_loop(tnc, s, p, q, xodd, godd, xeven, geven, a, b, x, lambda, errmax, itrmax)
         }
-        #[cfg(any(not(target_arch = "x86_64"), feature = "soft-ldouble"))]
+        #[cfg(any(not(target_arch = "x86_64"), feature = "soft-ldouble", miri))]
         {
             let mut tnc = tnc;
             let mut s = s;
@@ -1710,11 +1710,11 @@ impl LDouble {
         errmax: f64,
         reltol: f64,
     ) -> (LDouble, i32) {
-        #[cfg(all(target_arch = "x86_64", not(feature = "soft-ldouble")))]
+        #[cfg(all(target_arch = "x86_64", not(feature = "soft-ldouble"), not(miri)))]
         {
             imp::pnchisq_hot_loop(ans, v, u, t, term, n, itrmax, f_2n, f_x_2n, x, lam, errmax, reltol)
         }
-        #[cfg(any(not(target_arch = "x86_64"), feature = "soft-ldouble"))]
+        #[cfg(any(not(target_arch = "x86_64"), feature = "soft-ldouble", miri))]
         {
             let mut ans = ans;
             let mut v = v;
@@ -1946,7 +1946,7 @@ mod tests {
 /// both are available; the counts are controlled by
 /// `ROBIGO_LDPROP_N` (default 1_000_000 random inputs per operation and
 /// generator).
-#[cfg(all(test, target_arch = "x86_64", not(feature = "soft-ldouble")))]
+#[cfg(all(test, target_arch = "x86_64", not(feature = "soft-ldouble"), not(miri)))]
 mod x87_vs_soft {
     use super::LDouble;
     use super::imp;
